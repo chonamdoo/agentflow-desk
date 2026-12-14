@@ -15,8 +15,8 @@ use tokio::process::Command;
 use tokio::sync::oneshot;
 
 use crate::agent_instructions::{
-    AUTO_SKILLS_REMINDER_HEADER, AUTO_SKILLS_SECTION_HEADER, RESPONSE_STYLE_SECTION_HEADER,
-    TOKEN_SAVER_SECTION_HEADER,
+    ACTIVE_INSTRUCTIONS_SECTION_HEADER, AUTO_SKILLS_REMINDER_HEADER, AUTO_SKILLS_SECTION_HEADER,
+    RESPONSE_STYLE_SECTION_HEADER, TOKEN_SAVER_SECTION_HEADER,
 };
 use crate::agy_account::resolve_user_home_dir;
 use crate::agy_acp::{AcpTurnRequest, run_agy_acp_turn};
@@ -1351,8 +1351,9 @@ pub fn frame_prompt(
     formatted
 }
 
-const HOST_TURN_SECTION_HEADERS: [&str; 5] = [
+const HOST_TURN_SECTION_HEADERS: [&str; 6] = [
     "[Turn Context]",
+    ACTIVE_INSTRUCTIONS_SECTION_HEADER,
     RESPONSE_STYLE_SECTION_HEADER,
     TOKEN_SAVER_SECTION_HEADER,
     AUTO_SKILLS_SECTION_HEADER,
@@ -3984,5 +3985,48 @@ printf '%s\n' '{{"type":"turn.completed","usage":{{"input_tokens":10,"output_tok
         );
         let fresh = vec!["exec".to_string(), "--json".to_string()];
         assert_eq!(super::extract_codex_resume_token(&fresh), None);
+    }
+
+    #[test]
+    fn frame_prompt_does_not_duplicate_user_message_for_active_instructions_prefix() {
+        let effective_prompt = format!(
+            "{}\n{}\n\nPROJECT_RULE_1\n\n[User Message]\ncontinue task",
+            crate::agent_instructions::ACTIVE_INSTRUCTIONS_SECTION_HEADER,
+            crate::agent_instructions::ACTIVE_INSTRUCTIONS_SUPERSEDES_LINE,
+        );
+        let framed = super::frame_prompt(
+            &effective_prompt,
+            Some("Role instructions"),
+            Some("[Previous Conversation Handoff]\nsummary"),
+        );
+        assert_eq!(
+            framed.matches("[User Message]").count(),
+            1,
+            "frame_prompt must emit [User Message] exactly once: {framed}"
+        );
+        assert!(
+            framed.ends_with("[User Message]\ncontinue task"),
+            "{framed}"
+        );
+
+        let cleared_prompt = format!(
+            "{}\n{}\n\n[User Message]\ncontinue cleared",
+            crate::agent_instructions::ACTIVE_INSTRUCTIONS_SECTION_HEADER,
+            crate::agent_instructions::ACTIVE_INSTRUCTIONS_CLEARED_LINE,
+        );
+        let framed_cleared = super::frame_prompt(
+            &cleared_prompt,
+            Some("Role instructions"),
+            Some("[Previous Conversation Handoff]\nsummary"),
+        );
+        assert_eq!(
+            framed_cleared.matches("[User Message]").count(),
+            1,
+            "frame_prompt must emit [User Message] exactly once for cleared instructions: {framed_cleared}"
+        );
+        assert!(
+            framed_cleared.ends_with("[User Message]\ncontinue cleared"),
+            "{framed_cleared}"
+        );
     }
 }

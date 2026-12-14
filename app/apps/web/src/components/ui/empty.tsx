@@ -50,10 +50,12 @@ export function EmptyView({
         <div className="t-title text-fg">{title}</div>
         {description && <div className="t-2xs ink3 measure">{description}</div>}
       </div>
-      {actions && <div className="flex flex-wrap items-center justify-center gap-2">{actions}</div>}
+      {actions && (
+        <div className="flex flex-wrap items-center justify-center gap-[var(--s2u)]">{actions}</div>
+      )}
       {cappedSuggestions && cappedSuggestions.length > 0 && (
-        <div className="mt-2 w-full max-w-[720px]">
-          <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+        <div className="mt-[var(--s2u)] w-full max-w-[720px]">
+          <div className="grid grid-cols-1 gap-[var(--s3u)] sm:grid-cols-2">
             {cappedSuggestions.map((item) => (
               <button
                 key={item.prompt}
@@ -70,7 +72,9 @@ export function EmptyView({
               </button>
             ))}
           </div>
-          {suggestionsHint && <p className="mt-4 text-center t-2xs ink3">{suggestionsHint}</p>}
+          {suggestionsHint && (
+            <p className="mt-[var(--s4u)] text-center t-2xs ink3">{suggestionsHint}</p>
+          )}
         </div>
       )}
     </div>
@@ -89,10 +93,10 @@ export function RowSkeleton({ count = 3, className }: { count?: number; classNam
       {slots.map((slotKey) => (
         <div
           key={slotKey}
-          className="flex items-start gap-3 rounded-[var(--r-lg)] bg-s1 p-3 shadow-[inset_0_1px_0_var(--hl),inset_0_0_0_1px_var(--line)]"
+          className="flex items-start gap-[var(--s3u)] rounded-[var(--r-lg)] bg-s1 p-[var(--s3u)] shadow-[inset_0_1px_0_var(--hl),inset_0_0_0_1px_var(--line)]"
         >
           <span className="sk size-8 shrink-0 rounded-full" />
-          <span className="grid min-w-0 flex-1 gap-2">
+          <span className="grid min-w-0 flex-1 gap-[var(--s2u)]">
             <span className="sk h-3 w-[62%]" />
             <span className="sk h-2.5 w-[40%]" />
             <span className="sk h-[17px] w-[116px] rounded-full" />
