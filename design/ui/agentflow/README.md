@@ -1,5 +1,23 @@
 # AgentFlow 최종 화면 시안
 
+## 홈 · 프로젝트 시작 화면 최종 D안
+
+[네 플랫폼 시안](supplements/project-home/index.html) · [검증 보고서](supplements/project-home/report.html) · [구현 프롬프트와 수락 조건](supplements/project-home/README.md)
+
+홈과 프로젝트의 시작 화면, 최근 자료, 요청 예시, 봇 제안과 결과 카드는 D안을 기준으로 합니다. 아래 과거 홈 화면은 비교용입니다. 파일 변경 승인, 작업 탐색, 업데이트 등 다른 화면은 각 영역의 기준을 유지합니다.
+
+## 변경 검토 · 승인과 수정 요청
+
+[모바일·웹·Mac 비교](supplements/approval-review/index.html) · [검증 보고서](supplements/approval-review/report.html) · [구현 프롬프트](supplements/approval-review/README.md)
+
+파일 변경 승인 화면은 이 개선안을 우선 참고합니다. 홈과 확인 목록에서 원래 요청을 열어 문서 변경 범위를 확인합니다. 라이트·다크, 와이어프레임, 긴 내용과 연결 끊김을 선택할 수 있습니다. 승인과 전송은 예시입니다.
+
+## 웹 작업 · 이슈 · PR 탐색
+
+[기본 규모](supplements/task-navigation/index.html#issues) · [각 1,000건](supplements/task-navigation/index.html#large) · [비교 보고서](supplements/task-navigation/report.html) · [구현 프롬프트와 수락 조건](supplements/task-navigation/README.md)
+
+기본 시안은 작업 120건, 이슈 170건, PR 70건을 구분합니다. 상단에서 현행과 개선안을 비교하고, 하단에서 합성 데이터 규모를 바꿉니다.
+
 ## 앱 업데이트와 답장 입력창
 
 [업데이트 48장](journeys.html?section=updates) · [전체 시안 196장](journeys.html) · [입력창 수정 전](journeys/reply-before.jpg) · [수정 후](journeys/reply-after.jpg)
@@ -11,7 +29,7 @@
 ## 프로젝트와 봇으로 대화 시작하기
 
 - [프로젝트 · 봇 · 이슈와 PR](Mobile.html)에서 처음 만든 세 화면을 직접 누를 수 있습니다. 휴대폰에서는 한 화면씩 열립니다.
-- [모바일 홈](Mobile.html?flow=home)에서 받는 프로젝트와 권한을 고릅니다. 전체 대화에서 과거 요청을 찾습니다.
+- [이전 모바일 홈](Mobile.html?flow=home)에서 받는 프로젝트와 권한을 고릅니다. 전체 대화에서 과거 요청을 찾습니다.
 - [네 플랫폼의 새 시안](journeys.html)에서 다크와 라이트 테마를 고릅니다. 첫 화면에서 이전 대화나 예시를 선택해 보세요.
 - [시각 검수와 재현 절차](design-qa.md)에서 기존 화면과의 차이, 조작 결과, 미확인 범위를 확인합니다.
 
@@ -20,7 +38,7 @@
 - [프로젝트 대화 펼치기](AgentFlow.html?flow=tree)에서 폴더 화살표로 대화를 접고 펼칩니다.
 - [세 줄 입력](journeys/desktop-compose.jpg) · [작업 패널과 첨부](journeys/web-compose.jpg) · [모바일 두 줄](journeys/mobile-compose.jpg) · [모바일 네 줄](journeys/mobile-four.jpg)
 
-- [웹과 Mac](AgentFlow.html?flow=home)은 상단 프로젝트를 확인하고 아래에 입력합니다. 예시 카드는 초안에 문장을 추가합니다.
+- [이전 웹과 Mac 홈](AgentFlow.html?flow=home)은 상단 프로젝트를 확인하고 아래에 입력합니다. 예시 카드는 초안에 문장을 추가합니다.
 - [이전 작업의 오류](AgentFlow.html?flow=test)는 이전 대화에서 근거를 확인합니다. [재로그인](AgentFlow.html?flow=expired)은 인증 뒤에 한 번 더 눌러야 요청을 보냅니다.
 - [작업 패널](AgentFlow.html?flow=files)에서 파일 이름이나 내용을 찾아 첨부해 보세요. 시안은 파일명만 보관합니다.
 

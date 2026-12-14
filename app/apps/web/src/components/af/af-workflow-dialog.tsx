@@ -58,6 +58,13 @@ import { isCapabilityAvailable } from "@/lib/capabilities";
 import { snapshotKey, useOptionalSnapshotData, useSnapshotData } from "@/lib/queries";
 import { cn } from "@/lib/utils";
 import { buildBuiltinCompositionItems, useAfKitUpgrade } from "./af-composition-helpers";
+import {
+  evaluateAfStartProviderBlock,
+  isAfCodingProviderId,
+  lookupProjectDefaultProvider,
+  readSnapshotProviderDescriptors,
+  resolveInheritedAfProvider,
+} from "./af-provider-policy";
 import { AfReviewPanel, formatAfReviewStageSummary } from "./af-review-panel";
 import {
   clampAfEffortForModel,
@@ -150,12 +157,19 @@ export function AfWorkflowDialog({
   const effortMaxAvailable = isCapabilityAvailable(capabilities, "af.effort_max");
   const runnerProviders = useSnapshotData((s) => s.runner.providers, []);
   const roleDefaults = useSnapshotData((s) => s.settings.providers, FALLBACK_SETTINGS.providers);
+  const disabledProviders = roleDefaults.disabled;
+  const agentDefaultProvider = roleDefaults.agent.provider;
+  const executionMatrix = useOptionalSnapshotData((s) => s.executionMatrix, undefined);
+  const providerDescriptors = useOptionalSnapshotData(
+    (s) => readSnapshotProviderDescriptors(s),
+    undefined,
+  );
   const workflowDefaults = useSnapshotData(
     (s) => s.settings?.af?.workflowDefaults ?? EMPTY_WORKFLOW_DEFAULTS,
     EMPTY_WORKFLOW_DEFAULTS,
   );
   const projectDefaultProvider = useSnapshotData(
-    (s) => s.projects.find((p) => p.id === projectId)?.defaultProvider,
+    (s) => lookupProjectDefaultProvider(s, projectId),
     undefined,
   );
   const presets = useSnapshotData((s) => s.af?.presets, []);
@@ -304,14 +318,59 @@ export function AfWorkflowDialog({
     }
   }, [selectedFlowKey, trackedModelFlowKey, savedFlowDefault, modelDefaultDirty]);
 
-  const effectiveDefaultProviderId = useMemo<"claude" | "codex">(() => {
-    if (defaultProviderChoice === "codex") return "codex";
-    if (defaultProviderChoice === "claude") return "claude";
-    return projectDefaultProvider === "codex" ? "codex" : "claude";
-  }, [defaultProviderChoice, projectDefaultProvider]);
+  const inheritedFollowProvider = useMemo(
+    () =>
+      resolveInheritedAfProvider({
+        presets,
+        projectDefaultProvider,
+        agentDefaultProvider,
+        runnerProviders,
+        disabledProviders,
+        executionMatrix,
+        providerDescriptors,
+      }),
+    [
+      presets,
+      projectDefaultProvider,
+      agentDefaultProvider,
+      runnerProviders,
+      disabledProviders,
+      executionMatrix,
+      providerDescriptors,
+    ],
+  );
+
+  const selectedWorkflowProvider =
+    defaultProviderChoice === "follow" ? inheritedFollowProvider : defaultProviderChoice;
+
+  const workflowProviderBlock = useMemo(
+    () =>
+      evaluateAfStartProviderBlock({
+        providerId: selectedWorkflowProvider,
+        disabledProviders,
+        runnerProviders,
+        executionMatrix,
+        providerDescriptors,
+      }),
+    [
+      selectedWorkflowProvider,
+      disabledProviders,
+      runnerProviders,
+      executionMatrix,
+      providerDescriptors,
+    ],
+  );
+
+  const effectiveDefaultProviderId = useMemo<"claude" | "codex" | null>(() => {
+    if (isAfCodingProviderId(selectedWorkflowProvider)) return selectedWorkflowProvider;
+    return null;
+  }, [selectedWorkflowProvider]);
 
   const defaultModelOptions = useMemo(
-    () => resolveAfProviderModels(runnerProviders, effectiveDefaultProviderId),
+    () =>
+      effectiveDefaultProviderId
+        ? resolveAfProviderModels(runnerProviders, effectiveDefaultProviderId)
+        : [],
     [runnerProviders, effectiveDefaultProviderId],
   );
 
@@ -1593,15 +1652,18 @@ export function AfWorkflowDialog({
                                     key={opt.id}
                                     type="button"
                                     data-testid={`af-wf-default-provider-${opt.id}`}
+                                    data-inherited-provider={
+                                      opt.id === "follow" ? inheritedFollowProvider : undefined
+                                    }
                                     onClick={() => {
                                       const nextEffective =
                                         opt.id === "codex"
                                           ? "codex"
                                           : opt.id === "claude"
                                             ? "claude"
-                                            : projectDefaultProvider === "codex"
-                                              ? "codex"
-                                              : "claude";
+                                            : isAfCodingProviderId(inheritedFollowProvider)
+                                              ? inheritedFollowProvider
+                                              : null;
                                       setDefaultProviderChoice(opt.id);
                                       if (nextEffective !== effectiveDefaultProviderId) {
                                         setDefaultModelId("");
@@ -1628,6 +1690,22 @@ export function AfWorkflowDialog({
                               코딩 작업 흐름(af)은 격리 실행이 검증된 Claude·Codex만 지원합니다.
                               (Antigravity는 홈·봇 대화에서 사용)
                             </p>
+                            {workflowProviderBlock && (
+                              <p
+                                role="alert"
+                                data-testid={
+                                  defaultProviderChoice === "follow" &&
+                                  workflowProviderBlock.provider === "agy"
+                                    ? "af-wf-provider-agy-warning"
+                                    : "af-wf-provider-blocked"
+                                }
+                                data-block-code={workflowProviderBlock.code}
+                                data-provider={workflowProviderBlock.provider}
+                                className="mt-[var(--s1u)] text-[11px] text-[var(--refusal)]"
+                              >
+                                {workflowProviderBlock.title}: {workflowProviderBlock.reason}
+                              </p>
+                            )}
                           </div>
 
                           <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">

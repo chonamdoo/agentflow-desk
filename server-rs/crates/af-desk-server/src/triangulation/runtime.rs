@@ -296,6 +296,7 @@ impl SecondVoteRunner for HostSecondVoteRunner {
                 usage_sink: None,
                 file_sink: None,
                 activity_sink: None,
+                launch_gate: None,
                 cancel_rx: Some(acp_cancel_rx),
             };
             let mut turn_fut = std::pin::pin!(run_turn(&cli, &transport, handles, |_| {}));

@@ -937,6 +937,11 @@ describe("P5 Working Bots 2.0 UI, O8 Isolation, Hot Projection & Safe Modal Flow
             templateId: "tpl-1",
             policyEpoch: 3,
             listing: makeTemplatesData().templates[0],
+            defaultSkill: { skillId: "write-for-work", version: "1.0.0" },
+            defaultSkills: [
+              { skillId: "write-for-work", version: "1.0.0" },
+              { skillId: "edit-manuscript", version: "1.0.0" },
+            ],
             preview: {
               intentId: "intent-tpl-1",
               ownerId: "local",
@@ -1056,6 +1061,7 @@ describe("P5 Working Bots 2.0 UI, O8 Isolation, Hot Projection & Safe Modal Flow
       await waitFor(() => {
         expect(onPreviewReady).toHaveBeenCalledTimes(1);
       });
+      expect(onPreviewReady.mock.calls[0]?.[0].preview.skillsCount).toBe(2);
       const previewCall = fetchSpy.mock.calls.find(([u]) =>
         String(u).includes("/api/bots/templates/tpl-1/preview"),
       );

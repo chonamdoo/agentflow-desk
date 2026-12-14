@@ -17,6 +17,7 @@
         "fakeProviders": { "type": "object", "additionalProperties": false, "properties": { "claude": { "$ref": "#/$defs/fakeProvider" }, "codex": { "$ref": "#/$defs/fakeProvider" }, "agy": { "$ref": "#/$defs/fakeProvider" }, "cursor": { "$ref": "#/$defs/fakeProvider" } } },
         "fakeScript": { "type": "array", "items": { "type": "object" } },
         "fakeAf": { "type": "boolean" },
+        "fakeAfAllBoard": { "type": "object" },
         "fakeGh": { "type": "boolean" },
         "fakeGhIssues": { "type": "array", "items": { "type": "object" } },
         "fakeGhPrs": { "type": "array", "items": { "type": "object" } },

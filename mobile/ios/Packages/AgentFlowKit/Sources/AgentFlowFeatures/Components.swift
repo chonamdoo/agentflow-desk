@@ -67,7 +67,7 @@ struct EmptyStateCard: View {
             if let actionTitle, let action {
                 Button(actionTitle, action: action)
                     .buttonStyle(AchromaticPrimaryButtonStyle())
-                    .padding(.top, AgentFlowSpace.u1)
+                    .padding(.top, 4)
             }
         }
         .padding(AgentFlowSpace.u4)

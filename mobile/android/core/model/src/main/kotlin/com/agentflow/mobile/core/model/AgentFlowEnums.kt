@@ -238,6 +238,9 @@ enum class ActionClass(
     companion object {
         fun fromWire(raw: String): ActionClass {
             val normalized = raw.trim().lowercase()
+            if (normalized == "write_scoped" || normalized == "draft_local") {
+                return WRITE_LOCAL
+            }
             return entries.firstOrNull { it.wireName == normalized } ?: WRITE_EXTERNAL
         }
     }

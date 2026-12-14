@@ -38,6 +38,7 @@ import {
   Timestamp,
   VisionResponse,
 } from "@codeden/contracts";
+import { z } from "zod";
 import { ApiRequestError, type Fetcher } from "./http";
 
 /**
@@ -380,6 +381,43 @@ function parseFactoryStatus(v: unknown): { status: FactoryStatus; adapted: boole
   throw status.error;
 }
 
+const savedFactoryLimits = FactoryLimits.extend({
+  dailyBudgetUsd: z.number().positive().nullish(),
+  itemBudgetUsd: z.number().positive().nullish(),
+  maxConcurrentBuilds: z.int().positive().optional(),
+  consecutiveFailureLimit: z.int().positive().optional(),
+}).transform(
+  ({ dailyBudgetUsd, itemBudgetUsd, maxConcurrentBuilds, consecutiveFailureLimit, ...limits }) => {
+    if (dailyBudgetUsd != null) limits.dailyBudget.usd = dailyBudgetUsd;
+    if (itemBudgetUsd != null) limits.itemBudget.usd = itemBudgetUsd;
+    if (maxConcurrentBuilds != null) limits.maxConcurrentSessions = maxConcurrentBuilds;
+    if (consecutiveFailureLimit != null) {
+      limits.pauseAfterConsecutiveFailures = consecutiveFailureLimit;
+    }
+    return limits;
+  },
+);
+
+const savedMode = SetAutonomyModeResponse.pick({ projectId: true, mode: true }).extend({
+  ok: z.literal(true),
+  autonomyMode: AutonomyMode,
+  factoryLimits: savedFactoryLimits.nullable(),
+});
+
+function parseSavedMode(value: unknown): SetAutonomyModeResponse {
+  if (!isRecord(value) || !("ok" in value || "autonomyMode" in value || "factoryLimits" in value)) {
+    return SetAutonomyModeResponse.parse(value);
+  }
+  const { projectId, mode, autonomyMode, factoryLimits } = savedMode.parse(value);
+  if (autonomyMode !== mode) throw new Error("The server returned conflicting modes");
+  return {
+    projectId,
+    mode,
+    limits: factoryLimits ?? FactoryLimits.parse({}),
+    experimental: isFactoryMode(mode),
+  };
+}
+
 const globalStopSetting = GlobalKillSwitchResponse.transform(({ killSwitch, revision }) => ({
   killSwitch,
   killSwitchRevision: revision,
@@ -446,8 +484,13 @@ export function httpFactoryApi(http: Fetcher): FactoryApi {
       get(`${p(id)}/factory/items/${enc(itemId)}`, (v) => FactoryItemResponse.parse(v)),
     scorecard: (id, days) =>
       get(`${p(id)}/factory/scorecard?days=${days}`, (v) => FactoryScorecard.parse(v)),
-    setMode: (id, req) =>
-      call("PUT", `${p(id)}/autonomy`, req, (v) => SetAutonomyModeResponse.parse(v)),
+    setMode: async (id, req) => {
+      const saved = parseSavedMode(await call<unknown>("PUT", `${p(id)}/autonomy`, req));
+      if (saved.projectId !== id || saved.mode !== req.mode) {
+        throw new Error("The server confirmed a different project or mode");
+      }
+      return saved;
+    },
     vision: (id) => get(`${p(id)}/vision`, (v) => VisionResponse.parse(v)),
     saveVision: (id, contents) =>
       call("PUT", `${p(id)}/vision`, { contents }, (v) => VisionResponse.parse(v)),

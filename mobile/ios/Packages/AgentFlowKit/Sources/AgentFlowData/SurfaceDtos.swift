@@ -885,9 +885,11 @@ public struct SnapshotSessionsDTO: Decodable, Sendable {
 
 public struct OrchestratorInput: Encodable, Sendable {
     public let text: String
+    public let attachments: [ChatAttachmentUploadDTO]?
 
-    public init(text: String) {
+    public init(text: String, attachments: [ChatAttachmentDraft] = []) {
         self.text = text
+        self.attachments = attachments.isEmpty ? nil : attachments.map(ChatAttachmentUploadDTO.init)
     }
 }
 
@@ -915,6 +917,8 @@ public struct OrchestratorMessageRequestDTO: Encodable, Sendable {
 public struct OrchestratorMessageResponseDTO: Decodable, Sendable {
     public let sessionId: String?
     public let turnId: String?
+    public let itemId: String?
+    public let clientMessageId: String?
     public let status: String?
 }
 

@@ -1,6 +1,6 @@
 use std::collections::BTreeMap;
 
-use af_desk_db::models::{ItemRecord, SessionRecord, ThreadRecord, TurnRecord};
+use af_desk_db::models::{ItemRecord, SessionRecord, SessionWireRole, ThreadRecord, TurnRecord};
 use af_desk_db::write::now_iso;
 use af_redact::redact_sensitive_text_untruncated;
 use serde_json::{Map, Value, json};
@@ -179,10 +179,14 @@ pub fn build_session_export_payload(
     }
     orphan_items.sort_by_key(|it| it.position);
 
+    let wire_role = session
+        .wire_role()
+        .map(SessionWireRole::as_str)
+        .unwrap_or(&session.role);
     let mut md = format!("# {raw_title}\n\n");
     md.push_str(&format!(
         "- Session: `{}`\n- Role: `{}`\n- Provider: `{}`\n",
-        session.id, session.role, session.provider
+        session.id, wire_role, session.provider
     ));
     if let Some(model) = session.model.as_deref().filter(|s| !s.is_empty()) {
         md.push_str(&format!("- Model: `{model}`\n"));
@@ -255,7 +259,7 @@ pub fn build_session_export_payload(
         "id": session.id,
         "title": session.title,
         "purpose": session.purpose,
-        "role": session.role,
+        "role": wire_role,
         "provider": session.provider,
         "model": session.model,
         "projectId": session.project_id,

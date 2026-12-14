@@ -33,15 +33,16 @@ public struct BriefingView: View {
     }
 
     @FocusState private var composerFocused: Bool
+    @AccessibilityFocusState private var targetButtonFocused: Bool
     @State private var quickAccessPresented = false
     @State private var deviceUpdateMenuPresented = false
     @State private var pendingDeviceUpdateAction: PendingDeviceUpdateAction?
     @State private var pendingOpenUpdatesAfterQuickAccess = false
     @State private var choosingTarget = false
+    @State private var focusComposerAfterTargetDismiss = false
+    @State private var focusComposerAfterDraftSheetDismiss = false
     @State private var searching = false
-    @State private var needsTarget = false
     @AppStorage("home.showSuggestions") private var suggestions = true
-    @AppStorage("home.sendSuggestion") private var immediate = false
     @State private var pendingQuickAccessAction: HomeQuickAccessAction?
     @State private var attentionExpanded = false
 
@@ -99,9 +100,12 @@ public struct BriefingView: View {
 
         GeometryReader { proxy in
             ScrollView {
-                if state.messages.isEmpty {
+                if isConnected && state.isLoading && state.messages.isEmpty {
+                    HomeConversationLoadingView()
+                        .frame(maxWidth: .infinity, minHeight: max(260, proxy.size.height - AgentFlowSpace.u3))
+                } else if state.messages.isEmpty {
                     idleCanvas(
-                        minHeight: max(260, proxy.size.height - AgentFlowSpace.u3),
+                        minHeight: max(0, proxy.size.height),
                         boardState: boardState,
                         orchestratorState: state,
                         isConnected: isConnected
@@ -129,7 +133,7 @@ public struct BriefingView: View {
         .screenBackground(palette)
         .safeAreaInset(edge: .top, spacing: 0) {
             HomeTopChrome(
-                title: state.selectedProjectName ?? "홈",
+                title: state.selectedProjectName ?? "AgentFlow",
                 pillState: topPill,
                 hasAttentionDot: unreadCount > 0 || qaPendingCount > 0,
                 estopActive: estopActive,
@@ -139,6 +143,7 @@ public struct BriefingView: View {
                 },
                 onTapPill: { handlePillAction(topPill.action) }
             )
+            .background(palette.bg)
         }
         .safeAreaInset(edge: .bottom, spacing: 0) {
             VStack(spacing: AgentFlowSpace.u1) {
@@ -152,29 +157,57 @@ public struct BriefingView: View {
                     onOpenSession: onOpenProjectSession
                 )
 
+                if state.canUndoStarter {
+                    HomeStarterUndoStrip(
+                        attachmentCount: state.attachments.count,
+                        onUndo: {
+                            orchestrator.send(.undoStarterDraft)
+                            composerFocused = true
+                        }
+                    )
+                }
+
                 if isConnected, let projects {
                     HStack {
                         Button {
                             composerFocused = false
+                            focusComposerAfterTargetDismiss = false
                             choosingTarget = true
                         } label: {
-                            Label(needsTarget ? "받는 곳 다시 선택" : state.selectedProjectName ?? "홈 전체", systemImage: state.selectedProjectId == nil ? "house" : "folder")
-                                .multilineTextAlignment(.leading)
-                                .lineLimit(2)
-                            Image(systemName: "chevron.up.chevron.down")
+                            HStack(spacing: AgentFlowSpace.u1) {
+                                Label(needsTarget ? "받는 곳 다시 선택" : state.selectedProjectName ?? "홈 전체", systemImage: state.selectedProjectId == nil ? "house" : "folder")
+                                    .multilineTextAlignment(.leading)
+                                    .lineLimit(2)
+                                Image(systemName: "chevron.up.chevron.down")
+                            }
+                            .frame(minWidth: 44, minHeight: 44, alignment: .leading)
+                            .contentShape(Rectangle())
                         }
-                        .frame(minHeight: 44)
                         .disabled(state.isSending)
+                        .accessibilityFocused($targetButtonFocused)
                         .accessibilityIdentifier("home-project-target")
                         Spacer()
                         Button { searching = true } label: {
-                            Label("전체 검색", systemImage: "magnifyingglass").labelStyle(.iconOnly).frame(width: 44, height: 44)
+                            Label("전체 검색", systemImage: "magnifyingglass")
+                                .labelStyle(.iconOnly)
+                                .frame(width: 44, height: 44)
+                                .contentShape(Rectangle())
                         }
                         .keyboardShortcut("k")
                     }
                     .padding(.horizontal, AgentFlowSpace.u4)
-                    .sheet(isPresented: $choosingTarget, onDismiss: { composerFocused = true }) {
-                        ProjectChooser(store: projects, connection: connection, selected: state.selectedProjectId, home: true, choose: target)
+                    .sheet(isPresented: $choosingTarget, onDismiss: {
+                        if TargetSheetDismissPolicy.shouldFocusComposer(didSelectTarget: focusComposerAfterTargetDismiss) {
+                            focusComposerAfterTargetDismiss = false
+                            composerFocused = true
+                        } else {
+                            targetButtonFocused = true
+                        }
+                    }) {
+                        ProjectChooser(store: projects, connection: connection, selected: state.selectedProjectId, home: true) { project in
+                            target(project)
+                            focusComposerAfterTargetDismiss = true
+                        }
                     }
                     .sheet(isPresented: $searching) {
                         TranscriptSearch(store: projects, connection: connection) { session, project in
@@ -183,6 +216,12 @@ public struct BriefingView: View {
                         }
                     }
                 }
+
+                let allowsHomeAttachments = HomeComposerStateHelper.allowsHomeAttachments(
+                    selectedProjectId: state.selectedProjectId,
+                    composerText: state.composerText,
+                    attachments: state.attachments
+                )
 
                 UnifiedChatComposer(
                     text: Binding(
@@ -193,6 +232,7 @@ public struct BriefingView: View {
                     isSending: state.isSending,
                     canSend: canSubmit && HomeComposerStateHelper.canSend(
                         text: state.composerText,
+                        attachments: state.attachments,
                         isConnected: isConnected,
                         isSending: state.isSending
                     ),
@@ -202,6 +242,11 @@ public struct BriefingView: View {
                         return true
                     },
                     onQuickAction: handleComposerQuickAction,
+                    attachments: allowsHomeAttachments ? Binding(
+                        get: { orchestrator.state.attachments },
+                        set: { orchestrator.send(.updateAttachments($0)) }
+                    ) : nil,
+                    onAttachmentError: allowsHomeAttachments ? { orchestrator.send(.reportAttachmentError($0)) } : nil,
                     modelConfig: state.selectedProjectId == nil && parseHomeProjectDirective(state.composerText) == nil ? modelRepository.map { repo in
                         let target: ComposerModelTarget? = state.sessionId.flatMap { id in
                             id.isEmpty ? nil : .session(id)
@@ -218,10 +263,47 @@ public struct BriefingView: View {
                         )
                     } : nil,
                     footerLabel: isConnected ? footer : nil,
+                    footerStyle: footerStyle,
+                    cursorEndRequestToken: state.cursorEndRequestToken,
                     textFieldIdentifier: "home-composer-field",
                     sendButtonIdentifier: "home-composer-send",
                     onSubmit: submitPrompt
                 )
+            }
+            .background(palette.bg)
+            .sheet(
+                isPresented: Binding(
+                    get: { orchestrator.state.pendingStarterConfirmation != nil },
+                    set: { presented in
+                        if !presented {
+                            orchestrator.send(.cancelPendingStarter)
+                        }
+                    }
+                ),
+                onDismiss: {
+                    if TargetSheetDismissPolicy.shouldFocusComposer(didSelectTarget: focusComposerAfterDraftSheetDismiss) {
+                        focusComposerAfterDraftSheetDismiss = false
+                        composerFocused = true
+                    }
+                }
+            ) {
+                if let confirmation = orchestrator.state.pendingStarterConfirmation {
+                    HomeStarterDraftProtectionSheet(
+                        confirmation: confirmation,
+                        onAppend: {
+                            focusComposerAfterDraftSheetDismiss = true
+                            orchestrator.send(.applyPendingStarter(.append))
+                        },
+                        onReplace: {
+                            focusComposerAfterDraftSheetDismiss = true
+                            orchestrator.send(.applyPendingStarter(.replace))
+                        },
+                        onCancel: {
+                            focusComposerAfterDraftSheetDismiss = false
+                            orchestrator.send(.cancelPendingStarter)
+                        }
+                    )
+                }
             }
         }
         .onAppear {
@@ -234,11 +316,12 @@ public struct BriefingView: View {
             }
         }
         .onChange(of: connection.state.activeProfile?.id) { _, _ in
-            needsTarget = false
             quickAccessPresented = false
             deviceUpdateMenuPresented = false
             pendingDeviceUpdateAction = nil
             choosingTarget = false
+            focusComposerAfterTargetDismiss = false
+            focusComposerAfterDraftSheetDismiss = false
             searching = false
         }
         .onChange(of: scenePhase) { _, phase in
@@ -332,14 +415,15 @@ public struct BriefingView: View {
         )
 
         return VStack(spacing: AgentFlowSpace.u4) {
-            if !isConnected {
-                Spacer(minLength: AgentFlowSpace.u6)
-                HomeIdleHero(
-                    greeting: HomeGreeting.greeting(for: Date()),
-                    idlePill: idlePill,
-                    onTapPill: handlePillAction
-                )
-            }
+            Spacer(minLength: AgentFlowSpace.u5)
+
+            HomeStartSection(
+                items: HomeStarterItem.defaultItems,
+                showStarters: suggestions && !orchestratorState.isSending,
+                idlePill: idlePill,
+                onTapPill: handlePillAction,
+                onSelectStarter: handleStarterItem
+            )
 
             if let appUpdates,
                appUpdates.state.showsHomeNotice,
@@ -354,6 +438,8 @@ public struct BriefingView: View {
                 RefusalNoticeBanner(title: "지시를 보내지 못했습니다", detail: error)
             }
 
+            Spacer(minLength: AgentFlowSpace.u3)
+
             if isConnected && !boardState.attentionCards.isEmpty {
                 HomeAttentionCardsSection(
                     cards: boardState.attentionCards,
@@ -364,26 +450,9 @@ public struct BriefingView: View {
                     onOpenConfirmations: onOpenConfirmations
                 )
             }
-            if let profile = connection.state.activeProfile {
-                HomeRequestGuide(
-                    host: profile.label,
-                    live: connection.state.health?.ok == true && !connection.state.requiresRepair,
-                    projects: projects?.state.projects ?? [],
-                    selectedProjectId: orchestratorState.selectedProjectId,
-                    showExamples: suggestions && orchestratorState.composerText.isEmpty && !orchestratorState.isSending && !orchestratorState.isAwaitingReply,
-                    onSearch: projects == nil ? nil : { searching = true },
-                    onOpenSession: onOpenProjectSession,
-                    onEdit: { prompt in
-                        guard orchestrator.state.composerText.isEmpty, !orchestrator.state.isSending else { return }
-                        orchestrator.send(.updateComposer(prompt))
-                        composerFocused = true
-                    }
-                )
-            }
-            Spacer(minLength: AgentFlowSpace.u6)
         }
         .padding(.horizontal, AgentFlowSpace.u4)
-        .padding(.bottom, AgentFlowSpace.u2)
+        .padding(.bottom, AgentFlowSpace.u4)
         .frame(maxWidth: .infinity, minHeight: minHeight)
     }
 
@@ -392,7 +461,10 @@ public struct BriefingView: View {
         orchestratorState: OrchestratorState,
         isConnected: Bool
     ) -> some View {
-        VStack(alignment: .leading, spacing: AgentFlowSpace.u4) {
+        let lastAssistantOffset = orchestratorState.messages.lastIndex { $0.role == .orchestrator }
+        let choiceBlocked = !canSubmit || orchestratorState.isSending || orchestratorState.showsThinkingIndicator
+
+        return VStack(alignment: .leading, spacing: AgentFlowSpace.u4) {
             if let appUpdates,
                appUpdates.state.showsHomeNotice,
                let latestVersion = appUpdates.state.availableSnapshot?.latestVersion {
@@ -401,7 +473,6 @@ public struct BriefingView: View {
                     onOpenAppUpdates()
                 }
             }
-
             if isConnected && !boardState.attentionCards.isEmpty {
                 HomeAttentionCardsSection(
                     cards: boardState.attentionCards,
@@ -413,14 +484,26 @@ public struct BriefingView: View {
                 )
             }
 
-            ForEach(orchestratorState.messages) { message in
+            ForEach(Array(orchestratorState.messages.enumerated()), id: \.element.id) { offset, message in
+                let isLatestAssistant = offset == lastAssistantOffset
+                    && !orchestratorState.messages[(offset + 1)...].contains { $0.role == .user }
                 Group {
                     if message.isError {
                         RefusalNoticeBanner(title: "실행 오류", detail: message.text)
                     } else if message.role == .user {
                         HomeUserBubble(text: message.text)
                     } else {
-                        HomeAssistantProse(text: message.text)
+                        HomeAssistantProse(
+                            text: message.text,
+                            genuiBlocksJson: message.genuiBlocksJson,
+                            canChoose: isLatestAssistant && !choiceBlocked,
+                            submittedBlockIds: orchestratorState.submittedChoiceBlockIds,
+                            isSendingChoice: orchestratorState.isSending && orchestratorState.activeSendIsChoice,
+                            onSelectChoice: { block, optionId in
+                                guard let option = block.options.first(where: { $0.id == optionId }) else { return }
+                                orchestrator.send(.submitChoice(option.title, blockId: block.id))
+                            }
+                        )
                     }
                 }
                 .id(message.id)
@@ -441,6 +524,10 @@ public struct BriefingView: View {
         .frame(maxWidth: .infinity, alignment: .leading)
     }
 
+    private var needsTarget: Bool {
+        orchestrator.state.needsTargetReselection
+    }
+
     private var footer: String {
         if needsTarget { return "선택한 프로젝트가 없습니다. 받는 곳을 다시 선택하세요." }
         if estopActive { return "긴급 중지 중입니다." }
@@ -449,6 +536,16 @@ public struct BriefingView: View {
             return "\(name) · 담당 PM에게 요청"
         }
         return "홈 에이전트 · 읽기 전용 · 파일이 바뀌지 않습니다."
+    }
+
+    private var footerStyle: ComposerFooterStyle {
+        HomeComposerStateHelper.footerStyle(
+            selectedProjectName: orchestrator.state.selectedProjectName,
+            hasDirective: parseHomeProjectDirective(orchestrator.state.composerText) != nil,
+            needsTarget: needsTarget,
+            estopActive: estopActive,
+            canEditWorkspace: connection.state.canEditWorkspace
+        )
     }
 
     private var canSubmit: Bool {
@@ -461,19 +558,16 @@ public struct BriefingView: View {
         guard !orchestrator.state.isSending else { return }
         if let project, projects?.state.projects.contains(where: { $0.id == project.id }) != true { return }
         orchestrator.send(.selectProjectTarget(id: project?.id, name: project?.name))
-        needsTarget = false
     }
 
     private func syncTargets(_ updated: [ProjectSummary]) {
-        if let id = orchestrator.state.selectedProjectId, !updated.contains(where: { $0.id == id }) {
-            needsTarget = true
-        }
         orchestrator.send(.syncAvailableProjects(updated))
     }
 
     private func submitPrompt() {
         guard canSubmit, HomeComposerStateHelper.canSend(
             text: orchestrator.state.composerText,
+            attachments: orchestrator.state.attachments,
             isConnected: connection.state.activeProfile != nil,
             isSending: orchestrator.state.isSending
         ) else {
@@ -483,20 +577,37 @@ public struct BriefingView: View {
         orchestrator.send(.submitPrompt)
     }
 
+    private func handleStarterItem(_ item: HomeStarterItem) {
+        switch item.action {
+        case .fillPrompt(let prompt):
+            applyStarterDraft(prompt)
+        case .openProjectPicker:
+            composerFocused = false
+            if connection.state.activeProfile != nil, projects != nil {
+                focusComposerAfterTargetDismiss = false
+                choosingTarget = true
+            } else if connection.state.activeProfile == nil {
+                onPair()
+            } else {
+                onOpenProjects()
+            }
+        }
+    }
+
+    private func applyStarterDraft(_ prompt: String) {
+        guard !orchestrator.state.isSending else { return }
+        orchestrator.send(.requestStarterPrompt(prompt))
+        if orchestrator.state.pendingStarterConfirmation == nil {
+            composerFocused = true
+        } else {
+            composerFocused = false
+        }
+    }
+
     private func handleComposerQuickAction(_ destination: HomeComposerQuickAction.Destination) {
         switch destination {
         case .fillPrompt(let prompt):
-            guard connection.state.activeProfile != nil else {
-                composerFocused = false
-                onPair()
-                return
-            }
-            orchestrator.send(.updateComposer(prompt))
-            if immediate && canSubmit && !orchestrator.state.isSending {
-                submitPrompt()
-            } else {
-                composerFocused = true
-            }
+            applyStarterDraft(prompt)
         case .openConfirmations:
             composerFocused = false
             onOpenConfirmations()
@@ -585,108 +696,6 @@ public struct BriefingView: View {
                 store.send(.refresh)
             }
         }
-    }
-}
-
-private struct HomeRequestGuide: View {
-    @Environment(\.colorScheme) private var colorScheme
-    @ScaledMetric(relativeTo: .title2) private var titleSize: CGFloat = 25
-    let host: String
-    let live: Bool
-    let projects: [ProjectSummary]
-    let selectedProjectId: String?
-    let showExamples: Bool
-    let onSearch: (() -> Void)?
-    let onOpenSession: (String, String, String) -> Void
-    let onEdit: (String) -> Void
-
-    private var recent: ProjectSessionSummary? {
-        projects.lazy
-            .filter { selectedProjectId == nil || $0.id == selectedProjectId }
-            .flatMap { project in project.sessions.lazy.filter { !$0.isArchived && $0.projectId == project.id } }
-            .max { ($0.updatedAt ?? .distantPast) < ($1.updatedAt ?? .distantPast) }
-    }
-
-    var body: some View {
-        let palette = AgentFlowPalette.resolved(for: colorScheme)
-        let session = recent
-        let failed = session?.statusTone == .failed
-        let recentTint = failed ? palette.needs : palette.accent
-        let recentShape = RoundedRectangle(cornerRadius: AgentFlowRadius.xl)
-        VStack(alignment: .leading, spacing: AgentFlowSpace.u2) {
-            Text("무엇을 맡길까요?").font(.system(size: titleSize, weight: .bold)).foregroundStyle(palette.fg)
-            Label(live ? "\(host) · 연결됨" : host, systemImage: "laptopcomputer")
-                .font(.subheadline).foregroundStyle(palette.fg3)
-            if let onSearch {
-                HStack {
-                    if session != nil {
-                        Text(failed ? "이어서 확인할 일" : "최근 대화").font(.headline)
-                    }
-                    Spacer()
-                    Button(action: onSearch) {
-                        HStack(spacing: AgentFlowSpace.u1) {
-                            Text("전체 대화")
-                            Image(systemName: "chevron.right").font(.caption)
-                        }.font(.subheadline).frame(minHeight: 44)
-                    }.foregroundStyle(palette.accent)
-                }
-            }
-            if let session, let project = projects.first(where: { $0.id == session.projectId }) {
-                Button {
-                    onOpenSession(project.id, project.name, session.id)
-                } label: {
-                    HStack(spacing: AgentFlowSpace.u3) {
-                        Image(systemName: failed ? "exclamationmark.triangle" : "clock")
-                            .foregroundStyle(recentTint)
-                            .frame(width: 34, height: 34)
-                            .background(recentTint.opacity(0.14), in: RoundedRectangle(cornerRadius: AgentFlowRadius.sm))
-                        VStack(alignment: .leading, spacing: AgentFlowSpace.u1) {
-                            Text(session.title).font(.subheadline.weight(.semibold)).lineLimit(2)
-                            Text("\(project.name) · \(session.statusLabelKo) · 이전 대화 열기")
-                                .font(.footnote).foregroundStyle(palette.fg3)
-                        }.frame(maxWidth: .infinity, alignment: .leading)
-                        Image(systemName: "chevron.right").font(.caption).foregroundStyle(palette.fg3)
-                    }
-                    .padding(AgentFlowSpace.u3)
-                    .frame(minHeight: 70)
-                    .background(palette.s1, in: recentShape)
-                    .overlay(recentShape.strokeBorder(palette.line, lineWidth: 1))
-                    .contentShape(recentShape)
-                }.buttonStyle(.plain)
-            }
-            if showExamples {
-                Text("새 요청 예시").font(.headline).padding(.top, AgentFlowSpace.u3)
-                HStack(alignment: .top, spacing: AgentFlowSpace.u2) {
-                    example("주요 폴더와 처음 읽을 파일을 알려 줘", icon: "folder", tint: palette.accent, palette: palette)
-                    example("최근 변경에서 주의할 부분을 짚어 줘", icon: "list.bullet", tint: palette.running, palette: palette)
-                }.fixedSize(horizontal: false, vertical: true)
-                Text("누르면 입력창에서 수정할 수 있어요.").font(.footnote).foregroundStyle(palette.fg3)
-            }
-        }
-        .foregroundStyle(palette.fg)
-        .multilineTextAlignment(.leading)
-    }
-
-    private func example(_ prompt: String, icon: String, tint: Color, palette: AgentFlowPalette) -> some View {
-        let shape = RoundedRectangle(cornerRadius: AgentFlowRadius.lg)
-        return Button {
-            onEdit(prompt)
-        } label: {
-            VStack(alignment: .leading, spacing: AgentFlowSpace.u3) {
-                Image(systemName: icon).foregroundStyle(tint)
-                    .frame(width: 36, height: 36)
-                    .background(tint.opacity(0.12), in: RoundedRectangle(cornerRadius: AgentFlowRadius.sm))
-                Text(prompt).font(.subheadline.weight(.medium)).lineSpacing(3)
-                    .fixedSize(horizontal: false, vertical: true)
-            }
-            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-            .padding(AgentFlowSpace.u4)
-            .background(palette.s1, in: shape)
-            .overlay(shape.strokeBorder(palette.line, lineWidth: 1))
-            .contentShape(shape)
-        }
-        .buttonStyle(.plain)
-        .accessibilityHint("입력창에 초안을 채웁니다. 전송하지 않습니다.")
     }
 }
 

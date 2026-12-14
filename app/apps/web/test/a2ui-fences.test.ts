@@ -1,7 +1,11 @@
 import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { describe, expect, it } from "vitest";
-import { extractA2UiFences, stripA2UiFencesByIndex } from "@/lib/a2ui-fences";
+import {
+  extractA2UiFences,
+  scanA2UiSentinelBlocks,
+  stripA2UiFencesByIndex,
+} from "@/lib/a2ui-fences";
 
 interface FenceCase {
   id: string;
@@ -55,5 +59,79 @@ describe("a2ui fence extraction shared fixture", () => {
     const result = extractA2UiFences(finalCr?.text ?? "");
     expect(result.textWithoutTargetFences).toBe(finalCr?.expected.textWithoutTargetFences);
     expect(result.textWithoutTargetFences.endsWith("\r")).toBe(true);
+  });
+
+  it("strips outside-fence Express and DirectJson sentinels using legacy_fence_count + offset", () => {
+    const text = [
+      "먼저",
+      "```a2ui",
+      '{"kind":"choice_list"}',
+      "```",
+      "<a2ui>",
+      'root = Card(Text("요약"))',
+      "</a2ui>",
+      "<a2ui-json>",
+      '[{"version":"1.0"}]',
+      "</a2ui-json>",
+      "끝",
+    ].join("\n");
+
+    const sentinels = scanA2UiSentinelBlocks(text, 1);
+    expect(sentinels.map((s) => ({ index: s.index, kind: s.kind }))).toEqual([
+      { index: 1, kind: "express" },
+      { index: 2, kind: "direct_json" },
+    ]);
+
+    expect(stripA2UiFencesByIndex(text, new Set([1]))).toBe(
+      [
+        "먼저",
+        "```a2ui",
+        '{"kind":"choice_list"}',
+        "```",
+        "<a2ui-json>",
+        '[{"version":"1.0"}]',
+        "</a2ui-json>",
+        "끝",
+      ].join("\n"),
+    );
+    expect(stripA2UiFencesByIndex(text, new Set([0, 1, 2]))).toBe(["먼저", "끝"].join("\n"));
+  });
+
+  it("preserves indices when an Express sentinel precedes a legacy fence and ignores fenced sentinels", () => {
+    const text = [
+      "<a2ui>",
+      'root = Card(Text("선행"))',
+      "</a2ui>",
+      "```rust",
+      'let raw = "<a2ui>root = Card(Text(\\"no\\"))</a2ui>";',
+      "```",
+      "```a2ui",
+      '{"kind":"choice_list"}',
+      "```",
+    ].join("\n");
+
+    const sentinels = scanA2UiSentinelBlocks(text, 1);
+    expect(sentinels).toHaveLength(1);
+    expect(sentinels[0]?.index).toBe(1);
+
+    expect(stripA2UiFencesByIndex(text, new Set([1]))).toBe(
+      [
+        "```rust",
+        'let raw = "<a2ui>root = Card(Text(\\"no\\"))</a2ui>";',
+        "```",
+        "```a2ui",
+        '{"kind":"choice_list"}',
+        "```",
+      ].join("\n"),
+    );
+    expect(stripA2UiFencesByIndex(text, new Set([0, 1]))).toBe(
+      ["```rust", 'let raw = "<a2ui>root = Card(Text(\\"no\\"))</a2ui>";', "```"].join("\n"),
+    );
+  });
+
+  it("strips inline sentinel blocks without dropping surrounding prose", () => {
+    const text = '요약 <a2ui>root = Card(Text("인라인"))</a2ui> 끝';
+    expect(stripA2UiFencesByIndex(text, new Set([0]))).toBe("요약  끝");
+    expect(stripA2UiFencesByIndex(text, new Set([1]))).toBe(text);
   });
 });

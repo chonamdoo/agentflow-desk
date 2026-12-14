@@ -600,12 +600,15 @@ public struct BotLiveRunView: View {
     private let sentCount: Int
     private let initialDraft: String?
     private let onConsumeInitialDraft: (() -> Void)?
+    private let storedDraft: ComposerDraftSnapshot
+    private let onUpdateDraft: ((ComposerDraftSnapshot) -> Void)?
     private let onSendPrompt: (String, ComposerModel?, [ChatAttachmentDraft], Bool?) -> Void
     private let onSubmitForm: (String, [String: String]) -> Void
     private let onOpenApproval: (String) -> Void
     private let onOpenApprovals: () -> Void
     @State private var viewModel = BotLiveStreamViewModel()
     @State private var draft = ""
+    @State private var syncedDraftBotId: String
     @State private var deepDrill: Bool
     @State private var attachments: [ChatAttachmentDraft] = []
     @State private var attachmentError: String?
@@ -631,6 +634,8 @@ public struct BotLiveRunView: View {
         sentCount: Int = 0,
         initialDraft: String? = nil,
         onConsumeInitialDraft: (() -> Void)? = nil,
+        storedDraft: ComposerDraftSnapshot = .empty,
+        onUpdateDraft: ((ComposerDraftSnapshot) -> Void)? = nil,
         botSummary: BotSummary? = nil,
         activeConversationId: String? = nil,
         chatMessages: [BotChatMessage] = [],
@@ -778,7 +783,11 @@ public struct BotLiveRunView: View {
         self.sentCount = sentCount
         self.initialDraft = initialDraft
         self.onConsumeInitialDraft = onConsumeInitialDraft
-        self._draft = State(initialValue: Self.resolvedInitialDraft(initialDraft))
+        self.storedDraft = storedDraft
+        self.onUpdateDraft = onUpdateDraft
+        self._syncedDraftBotId = State(initialValue: botId)
+        self._draft = State(initialValue: storedDraft.text.isEmpty ? Self.resolvedInitialDraft(initialDraft) : storedDraft.text)
+        self._attachments = State(initialValue: storedDraft.attachments)
         self.onSendPrompt = onSendPrompt
         self.onSubmitForm = onSubmitForm
         self.onOpenApproval = onOpenApproval
@@ -787,6 +796,55 @@ public struct BotLiveRunView: View {
 
     nonisolated static func resolvedInitialDraft(_ raw: String?) -> String {
         raw?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+    }
+
+    nonisolated static func reconciledDraftAfterSend(
+        currentDraft: String,
+        currentAttachments: [ChatAttachmentDraft],
+        storedDraft: ComposerDraftSnapshot,
+        usesStoredDraft: Bool,
+        lastSubmittedPrompt: String?,
+        lastSubmittedAttachments: [ChatAttachmentDraft]
+    ) -> ComposerDraftSnapshot {
+        if usesStoredDraft {
+            return storedDraft
+        }
+        let nextText = currentDraft.trimmingCharacters(in: .whitespacesAndNewlines) == lastSubmittedPrompt
+            ? ""
+            : currentDraft
+        let sentIds = Set(lastSubmittedAttachments.map(\.id))
+        let nextAttachments = currentAttachments.filter { !sentIds.contains($0.id) }
+        return ComposerDraftSnapshot(text: nextText, attachments: nextAttachments)
+    }
+
+    private func unpersistedStreamMessages(in sessionState: AgUiSessionState) -> [AgUiTranscriptMessage] {
+        let persistedIds = Set(chatMessages.map(\.messageId))
+        let lastPersistedText = chatMessages
+            .last(where: { $0.role == .assistant })?
+            .content
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        return sessionState.messages.filter { msg in
+            guard !msg.text.isEmpty else { return false }
+            if persistedIds.contains(msg.id) { return false }
+            let trimmed = msg.text.trimmingCharacters(in: .whitespacesAndNewlines)
+            return trimmed.isEmpty || trimmed != lastPersistedText
+        }
+    }
+
+    private func handleSentCountChanged() {
+        let reconciled = Self.reconciledDraftAfterSend(
+            currentDraft: draft,
+            currentAttachments: attachments,
+            storedDraft: storedDraft,
+            usesStoredDraft: onUpdateDraft != nil,
+            lastSubmittedPrompt: lastSubmittedPrompt,
+            lastSubmittedAttachments: lastSubmittedAttachments
+        )
+        draft = reconciled.text
+        attachments = reconciled.attachments
+        lastSubmittedPrompt = nil
+        lastSubmittedAttachments = []
+        attachmentError = nil
     }
 
     nonisolated static func applyStagedInitialDraft(
@@ -1082,7 +1140,7 @@ public struct BotLiveRunView: View {
                 }
 
                 DisclosureGroup(isExpanded: $diagnosticsExpanded) {
-                    VStack(alignment: .leading, spacing: AgentFlowSpace.u1) {
+                    VStack(alignment: .leading, spacing: 4) {
                         Text("봇 ID: \(botId)").font(AgentFlowFont.monoSmall).foregroundStyle(palette.fg2)
                         if let runId {
                             Text("작업 ID: \(runId)").font(AgentFlowFont.monoSmall).foregroundStyle(palette.fg2)
@@ -1097,7 +1155,7 @@ public struct BotLiveRunView: View {
                         }
                     }
                     .frame(maxWidth: .infinity, alignment: .leading)
-                    .padding(.top, AgentFlowSpace.u1)
+                    .padding(.top, 4)
                 } label: {
                     Text(UserFacingCopy.diagnosticsSectionTitle)
                         .font(AgentFlowFont.xxs.weight(.semibold))
@@ -1111,18 +1169,7 @@ public struct BotLiveRunView: View {
                     botChatMessageCard(message, sessionState: state, palette: palette)
                 }
 
-                let persistedIds = Set(chatMessages.map(\.messageId))
-                let lastPersistedText = chatMessages
-                    .last(where: { $0.role == .assistant })?
-                    .content
-                    .trimmingCharacters(in: .whitespacesAndNewlines)
-                let unpersistedStreamMessages = state.messages.filter { msg in
-                    guard !msg.text.isEmpty else { return false }
-                    if persistedIds.contains(msg.id) { return false }
-                    let trimmed = msg.text.trimmingCharacters(in: .whitespacesAndNewlines)
-                    return trimmed.isEmpty || trimmed != lastPersistedText
-                }
-                ForEach(unpersistedStreamMessages) { message in
+                ForEach(unpersistedStreamMessages(in: state)) { message in
                     BotProseCard(agentName: botName, text: message.text)
                 }
             }
@@ -1206,12 +1253,25 @@ public struct BotLiveRunView: View {
                 )
             }
         }
+        .onChange(of: botId) { _, nextBotId in
+            syncedDraftBotId = nextBotId
+            draft = storedDraft.text.isEmpty ? Self.resolvedInitialDraft(initialDraft) : storedDraft.text
+            attachments = storedDraft.attachments
+        }
+        .onChange(of: draft) { _, updated in
+            guard syncedDraftBotId == botId else { return }
+            let nextSnapshot = ComposerDraftSnapshot(text: updated, attachments: attachments)
+            guard nextSnapshot != storedDraft else { return }
+            onUpdateDraft?(nextSnapshot)
+        }
+        .onChange(of: attachments) { _, updated in
+            guard syncedDraftBotId == botId else { return }
+            let nextSnapshot = ComposerDraftSnapshot(text: draft, attachments: updated)
+            guard nextSnapshot != storedDraft else { return }
+            onUpdateDraft?(nextSnapshot)
+        }
         .onChange(of: sentCount) { _, _ in
-            if draft.trimmingCharacters(in: .whitespacesAndNewlines) == lastSubmittedPrompt { draft = "" }
-            let sentIds = Set(lastSubmittedAttachments.map(\.id))
-            attachments.removeAll { sentIds.contains($0.id) }
-            lastSubmittedAttachments = []
-            attachmentError = nil
+            handleSentCountChanged()
         }
         .onChange(of: state.isRunning) { wasRunning, isRunning in
             if isRunning && !wasRunning {
@@ -1268,6 +1328,9 @@ public struct BotLiveRunView: View {
                 stagedInitialDraft: initialDraft,
                 consume: { onConsumeInitialDraft?() }
             )
+            if storedDraft.text.isEmpty && !draft.isEmpty {
+                onUpdateDraft?(ComposerDraftSnapshot(text: draft, attachments: attachments))
+            }
             if state.isRunning, runStartedAt == nil {
                 runStartedAt = Date()
                 lastEventAt = Date()
@@ -1463,7 +1526,7 @@ public struct BotLiveRunView: View {
                             .font(AgentFlowFont.xxxs.weight(.semibold))
                             .foregroundStyle(palette.fg3)
                     }
-                    .padding(.horizontal, AgentFlowSpace.u1)
+                    .padding(.horizontal, 4)
                     .accessibilityIdentifier("bot-chat-message-progress-\(message.messageId)")
                 }
                 BotProseCard(
@@ -1683,7 +1746,7 @@ public struct BotLiveRunView: View {
                         Text(item.stateLabelKo)
                             .font(AgentFlowFont.xxxs.weight(.semibold))
                             .foregroundStyle(textColor)
-                            .padding(.horizontal, AgentFlowSpace.u2)
+                            .padding(.horizontal, 8)
                             .padding(.vertical, 3)
                             .background(Capsule(style: .continuous).fill(tint.opacity(0.15)))
                             .overlay(Capsule(style: .continuous).strokeBorder(tint.opacity(0.30), lineWidth: 1))
@@ -1721,7 +1784,7 @@ public struct BotLiveRunView: View {
                         Text(run.status.labelKo)
                             .font(AgentFlowFont.xxxs.weight(.semibold))
                             .foregroundStyle(palette.badgeTextColor(for: run.status.tone, isDark: colorScheme == .dark))
-                            .padding(.horizontal, AgentFlowSpace.u2)
+                            .padding(.horizontal, 8)
                             .padding(.vertical, 3)
                             .background(Capsule(style: .continuous).fill(palette.color(for: run.status.tone).opacity(0.15)))
                     }
@@ -2420,7 +2483,7 @@ public struct ResumableSessionsBanner: View {
                     }
                 }
                 .padding(.horizontal, AgentFlowSpace.u3)
-                .padding(.vertical, AgentFlowSpace.u2)
+                .padding(.vertical, 8)
                 .agentFlowCard(borderColor: palette.needs.opacity(0.36))
             }
         }
@@ -2466,7 +2529,7 @@ public struct PreSendMcpPreviewCard: View {
                             Text(server.status.labelKo)
                                 .font(AgentFlowFont.xxxs.weight(.semibold))
                                 .foregroundStyle(textColor)
-                                .padding(.horizontal, AgentFlowSpace.u2)
+                                .padding(.horizontal, 8)
                                 .padding(.vertical, 2)
                                 .background(Capsule(style: .continuous).fill(tint.opacity(0.15)))
                                 .overlay(Capsule(style: .continuous).strokeBorder(tint.opacity(0.30), lineWidth: 1))

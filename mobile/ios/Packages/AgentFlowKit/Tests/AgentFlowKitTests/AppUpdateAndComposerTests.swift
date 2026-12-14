@@ -726,6 +726,14 @@ final class AppUpdateAndComposerTests: XCTestCase {
         XCTAssertGreaterThan(chipRect.width, nameRect.width)
         XCTAssertGreaterThan(chipRect.width, removeRect.width)
         XCTAssertLessThanOrEqual(nameRect.maxX, removeRect.minX + 1.0)
+
+        let disabledEmptyMenuFrames = Self.measureSingleRowRoomComposerFrames(
+            text: "",
+            attachments: [],
+            isInputDisabled: true,
+            scheme: .dark
+        )
+        XCTAssertNil(disabledEmptyMenuFrames["composer-plus"])
     }
 
     @MainActor
@@ -839,13 +847,18 @@ final class AppUpdateAndComposerTests: XCTestCase {
     private static func measureSingleRowRoomComposerFrames(
         text: String,
         attachments: [ChatAttachmentDraft],
+        isInputDisabled: Bool = false,
         scheme: ColorScheme
     ) -> [String: CGRect] {
         final class Box: @unchecked Sendable {
             var frames: [String: CGRect] = [:]
         }
         let box = Box()
-        let view = SingleRowRoomComposerGeometryHarness(initialText: text, initialAttachments: attachments)
+        let view = SingleRowRoomComposerGeometryHarness(
+            initialText: text,
+            initialAttachments: attachments,
+            isInputDisabled: isInputDisabled
+        )
             .frame(width: 390)
             .environment(\.colorScheme, scheme)
             .onPreferenceChange(ComposerActionFramePreferenceKey.self) { next in
@@ -865,11 +878,13 @@ final class AppUpdateAndComposerTests: XCTestCase {
 private struct SingleRowRoomComposerGeometryHarness: View {
     @State private var text: String
     @State private var attachments: [ChatAttachmentDraft]
+    let isInputDisabled: Bool
     @FocusState private var isFocused: Bool
 
-    init(initialText: String, initialAttachments: [ChatAttachmentDraft]) {
+    init(initialText: String, initialAttachments: [ChatAttachmentDraft], isInputDisabled: Bool = false) {
         _text = State(initialValue: initialText)
         _attachments = State(initialValue: initialAttachments)
+        self.isInputDisabled = isInputDisabled
     }
 
     var body: some View {
@@ -877,7 +892,8 @@ private struct SingleRowRoomComposerGeometryHarness: View {
             text: $text,
             placeholder: "답장을 입력하세요",
             isSending: false,
-            canSend: !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+            canSend: !isInputDisabled && !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+            isInputDisabled: isInputDisabled,
             isFocused: $isFocused,
             attachments: $attachments,
             replyTargetConfig: UnifiedComposerReplyTargetConfig(

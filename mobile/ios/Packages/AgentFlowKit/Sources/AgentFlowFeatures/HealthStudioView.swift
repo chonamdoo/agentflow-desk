@@ -357,7 +357,7 @@ public struct HealthStudioView: View {
 
     private func skillHealthCard(skill: SkillHealthEntry, palette: AgentFlowPalette) -> some View {
         HStack(alignment: .top, spacing: AgentFlowSpace.u2) {
-            VStack(alignment: .leading, spacing: AgentFlowSpace.u1) {
+            VStack(alignment: .leading, spacing: 4) {
                 AgentFlowWrapLayout(spacing: 6) {
                     Text(skill.skillId)
                         .font(AgentFlowFont.monoSmall.weight(.semibold))
@@ -697,7 +697,7 @@ public struct HealthStudioView: View {
     ) -> some View {
         let isDark = colorScheme == .dark
         let valueColor: Color = tone.map { palette.badgeTextColor(for: $0, isDark: isDark) } ?? palette.fg
-        return VStack(alignment: .leading, spacing: AgentFlowSpace.u1) {
+        return VStack(alignment: .leading, spacing: 4) {
             Text(label)
                 .font(AgentFlowFont.xxs.weight(.semibold))
                 .foregroundStyle(palette.fg3)
@@ -727,7 +727,7 @@ public struct HealthStudioView: View {
         palette: AgentFlowPalette
     ) -> some View {
         let clamped = min(max(fraction.isFinite ? fraction : 0, 0), 1)
-        return VStack(alignment: .leading, spacing: AgentFlowSpace.u1) {
+        return VStack(alignment: .leading, spacing: 4) {
             HStack(spacing: AgentFlowSpace.u2) {
                 Text(label)
                     .font(AgentFlowFont.xxs)
@@ -782,7 +782,7 @@ public struct HealthStudioView: View {
         identifier: String,
         palette: AgentFlowPalette
     ) -> some View {
-        VStack(alignment: .leading, spacing: AgentFlowSpace.u1) {
+        VStack(alignment: .leading, spacing: 4) {
             fieldLabel(label, palette: palette)
             TextField(placeholder, text: text, axis: axis)
                 .font(mono ? AgentFlowFont.monoSmall : AgentFlowFont.body)
@@ -927,7 +927,7 @@ private struct OncallReproPlanCard: View {
                 }
 
                 DisclosureGroup(isExpanded: $diagnosticsExpanded) {
-                    VStack(alignment: .leading, spacing: AgentFlowSpace.u1) {
+                    VStack(alignment: .leading, spacing: 4) {
                         diagnosticRow("계획 ID", plan.planId, palette: palette)
                         if let actor = plan.decisionActor, !actor.isEmpty {
                             diagnosticRow("결정 주체", actor, palette: palette)
@@ -937,7 +937,7 @@ private struct OncallReproPlanCard: View {
                         diagnosticRow("검증 완료 범위", plan.evidenceReceipt.verifiedScope.joined(separator: ", "), palette: palette)
                         diagnosticRow("미검증 범위", plan.evidenceReceipt.unverifiedScope.joined(separator: ", "), palette: palette)
                     }
-                    .padding(.top, AgentFlowSpace.u1)
+                    .padding(.top, 4)
                 } label: {
                     Text(UserFacingCopy.diagnosticsSectionTitle)
                         .font(AgentFlowFont.xxs.weight(.semibold))
@@ -1002,7 +1002,7 @@ private struct HillClimbRunCard: View {
                 }
             }
 
-            VStack(alignment: .leading, spacing: AgentFlowSpace.u1) {
+            VStack(alignment: .leading, spacing: 4) {
                 HStack {
                     Text("기준 점수 → 최고 점수")
                         .font(AgentFlowFont.xxs)
@@ -1061,14 +1061,14 @@ private struct HillClimbRunCard: View {
             }
 
             DisclosureGroup(isExpanded: $diagnosticsExpanded) {
-                VStack(alignment: .leading, spacing: AgentFlowSpace.u1) {
+                VStack(alignment: .leading, spacing: 4) {
                     diagnosticRow("실행 ID", run.runId, palette: palette)
                     diagnosticRow("원시 판정 코드", run.verdict, palette: palette)
                     diagnosticRow("벤치마크 해시", run.benchmarkSha256 ?? "—", palette: palette)
                     diagnosticRow("유료 모델 호출", "\(run.paidLlmCalls)회", palette: palette)
                     diagnosticRow("배포 버전 교체", run.requiresOwnerApprovalToSwapPin ? "소유자 승인 필수" : "확인 필요", palette: palette)
                 }
-                .padding(.top, AgentFlowSpace.u1)
+                .padding(.top, 4)
             } label: {
                 Text(UserFacingCopy.diagnosticsSectionTitle)
                     .font(AgentFlowFont.xxs.weight(.semibold))

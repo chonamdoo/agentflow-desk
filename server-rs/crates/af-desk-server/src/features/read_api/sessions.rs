@@ -15,6 +15,8 @@ use crate::routes_batch1::{
 };
 use crate::routes_wave0::{json_error_opts, json_response_opts};
 
+use super::registry::Registry;
+
 const MAX_READ_FILE_BYTES: usize = 1024 * 1024;
 
 pub async fn handle(path: &str, ctx: &Batch1Context<'_>) -> Option<Response<Full<Bytes>>> {
@@ -25,12 +27,21 @@ pub async fn handle(path: &str, ctx: &Batch1Context<'_>) -> Option<Response<Full
         let status = q.get("status").cloned();
         let include_archived = q.get("archived").is_some_and(|v| v == "true");
         let res = run_db(ctx.db, move |db| {
-            db.list_sessions(
+            let registry = Registry::aliases(db)?;
+            let mut project_id = project_id;
+            if let Some(id) = &mut project_id {
+                registry.storage_id(id);
+            }
+            let mut sessions = db.list_visible_sessions(
                 project_id.as_deref(),
                 role.as_deref(),
                 status.as_deref(),
                 include_archived,
-            )
+            )?;
+            for session in &mut sessions {
+                registry.session(session);
+            }
+            Ok(sessions)
         })
         .await;
         return Some(match res {
@@ -40,7 +51,17 @@ pub async fn handle(path: &str, ctx: &Batch1Context<'_>) -> Option<Response<Full
     }
 
     if path == "/sessions/resumable" {
-        let res = run_db(ctx.db, |db| db.list_resumable_sessions()).await;
+        let res = run_db(ctx.db, |db| {
+            let mut sessions = db.list_resumable_sessions()?;
+            let registry = Registry::aliases(db)?;
+            for session in &mut sessions {
+                if let Some(id) = &mut session.project_id {
+                    registry.public_id(id);
+                }
+            }
+            Ok(sessions)
+        })
+        .await;
         return Some(match res {
             Ok(sessions) => json_response_opts(
                 StatusCode::OK,
@@ -63,7 +84,9 @@ pub async fn handle(path: &str, ctx: &Batch1Context<'_>) -> Option<Response<Full
     match sub {
         None => {
             let res = run_db(ctx.db, move |db| {
-                let session = db.get_session(&id)?;
+                let mut session = db.get_session(&id)?;
+                session.validate_wire_role()?;
+                Registry::aliases(db)?.session(&mut session);
                 let threads = db.list_threads(&id)?;
                 let turns = db.list_turns(&id)?;
                 let items = db.list_items(&id)?;
@@ -108,7 +131,7 @@ pub async fn handle(path: &str, ctx: &Batch1Context<'_>) -> Option<Response<Full
                 if limit.is_none() && (q.contains_key("before") || q.contains_key("item")) {
                     return Err(invalid());
                 }
-                db.session_snapshot(
+                let mut snapshot = db.session_snapshot(
                     &id,
                     limit.map(|turns| af_desk_db::read::SnapshotQuery {
                         turns,
@@ -116,7 +139,9 @@ pub async fn handle(path: &str, ctx: &Batch1Context<'_>) -> Option<Response<Full
                         item: q.get("item").map(String::as_str),
                         count_earlier: count,
                     }),
-                )
+                )?;
+                Registry::aliases(db)?.session(&mut snapshot.session);
+                Ok(snapshot)
             })
             .await;
             Some(match res {
@@ -126,7 +151,7 @@ pub async fn handle(path: &str, ctx: &Batch1Context<'_>) -> Option<Response<Full
         }
         Some("queue") => {
             let res = run_db(ctx.db, move |db| {
-                let _ = db.get_session(&id)?;
+                db.get_session(&id)?.validate_wire_role()?;
                 db.list_queued_messages(&id)
             })
             .await;
@@ -142,7 +167,9 @@ pub async fn handle(path: &str, ctx: &Batch1Context<'_>) -> Option<Response<Full
         }
         Some("export") => {
             let res = run_db(ctx.db, move |db| {
-                let session = db.get_session(&id)?;
+                let mut session = db.get_session(&id)?;
+                session.validate_wire_role()?;
+                Registry::aliases(db)?.session(&mut session);
                 let threads = db.list_threads(&id)?;
                 let turns = db.list_turns(&id)?;
                 let items = db.list_items(&id)?;
@@ -161,7 +188,12 @@ pub async fn handle(path: &str, ctx: &Batch1Context<'_>) -> Option<Response<Full
             })
         }
         Some("commands") => {
-            let res = run_db(ctx.db, move |db| db.get_session(&id)).await;
+            let res = run_db(ctx.db, move |db| {
+                let session = db.get_session(&id)?;
+                session.validate_wire_role()?;
+                Ok(session)
+            })
+            .await;
             let session = match res {
                 Ok(s) => s,
                 Err(err) => return Some(db_error_response(err, ctx)),
@@ -209,7 +241,12 @@ pub async fn handle(path: &str, ctx: &Batch1Context<'_>) -> Option<Response<Full
             ))
         }
         Some("files") => {
-            let res = run_db(ctx.db, move |db| db.get_session(&id)).await;
+            let res = run_db(ctx.db, move |db| {
+                let session = db.get_session(&id)?;
+                session.validate_wire_role()?;
+                Ok(session)
+            })
+            .await;
             let session = match res {
                 Ok(s) => s,
                 Err(err) => return Some(db_error_response(err, ctx)),
@@ -254,7 +291,12 @@ pub async fn handle(path: &str, ctx: &Batch1Context<'_>) -> Option<Response<Full
                     ctx.skip_csp,
                 ));
             };
-            let res = run_db(ctx.db, move |db| db.get_session(&id)).await;
+            let res = run_db(ctx.db, move |db| {
+                let session = db.get_session(&id)?;
+                session.validate_wire_role()?;
+                Ok(session)
+            })
+            .await;
             let session = match res {
                 Ok(s) => s,
                 Err(err) => return Some(db_error_response(err, ctx)),
@@ -310,6 +352,7 @@ async fn handle_nested_thread_or_item(
         let sid = session_id.to_string();
         let tid = thread_id.to_string();
         let res = run_db(ctx.db, move |db| {
+            db.get_session(&sid)?.validate_wire_role()?;
             db.list_thread_items(&sid, &tid, limit, offset)
         })
         .await;
@@ -327,6 +370,7 @@ async fn handle_nested_thread_or_item(
         let sid = session_id.to_string();
         let iid = item_id.to_string();
         let res = run_db(ctx.db, move |db| {
+            db.get_session(&sid)?.validate_wire_role()?;
             let record = db.get_item(&sid, &iid)?;
             let kind = record
                 .item

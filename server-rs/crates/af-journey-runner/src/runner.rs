@@ -1097,6 +1097,7 @@ fn build_cfg(
     if let Some(s) = spec {
         cfg.fake_script = s.fixtures.fake_script.clone();
         cfg.fake_af = s.fixtures.fake_af;
+        cfg.fake_af_all_board = s.fixtures.fake_af_all_board.clone();
         cfg.fake_gh = s.fixtures.fake_gh;
         cfg.fake_gh_issues = s.fixtures.fake_gh_issues.clone();
         cfg.fake_gh_prs = s.fixtures.fake_gh_prs.clone();

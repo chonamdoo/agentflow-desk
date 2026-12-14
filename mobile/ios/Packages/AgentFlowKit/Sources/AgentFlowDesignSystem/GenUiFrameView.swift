@@ -10,7 +10,6 @@ public struct GenUiFrameView: View {
 
     /// Forms with more fields than this open in a sheet instead of inline.
     public static let inlineFieldLimit = 3
-    nonisolated public static let minimumTouchTargetHeight: CGFloat = 44
 
     @Environment(\.colorScheme) private var colorScheme
     private let block: GenUiBlock
@@ -169,7 +168,7 @@ public struct GenUiFrameView: View {
             .navigationBarTitleDisplayMode(.inline)
             #endif
             .safeAreaInset(edge: .bottom, spacing: 0) {
-                VStack(spacing: AgentFlowSpace.u2) {
+                VStack(spacing: 8) {
                     submitButton
                         .accessibilityIdentifier("form-submit")
                     Text("보내면 확인 요청으로 올라갑니다")
@@ -206,7 +205,7 @@ public struct GenUiFrameView: View {
     private func fieldList(palette: AgentFlowPalette) -> some View {
         VStack(alignment: .leading, spacing: AgentFlowSpace.u3) {
             ForEach(block.fields) { field in
-                VStack(alignment: .leading, spacing: AgentFlowSpace.u1) {
+                VStack(alignment: .leading, spacing: 4) {
                     Text(field.label)
                         .font(AgentFlowFont.xxs)
                         .foregroundStyle(palette.fg3)
@@ -222,7 +221,7 @@ public struct GenUiFrameView: View {
                     .focused($focusedField, equals: field.id)
                     .textFieldStyle(.plain)
                     .disabled(isSubmitted || isSending)
-                    .padding(.horizontal, AgentFlowSpace.u3)
+                    .padding(.horizontal, 12)
                     .frame(minHeight: 44)
                     .background(RoundedRectangle(cornerRadius: AgentFlowRadius.md, style: .continuous).fill(palette.sunk))
                     .overlay(
@@ -303,7 +302,7 @@ public struct GenUiFrameView: View {
                                     .foregroundStyle(isSelected ? palette.fg : palette.fg4)
                             }
                             .padding(AgentFlowSpace.u2)
-                            .frame(minHeight: Self.minimumTouchTargetHeight)
+                            .frame(minHeight: AgentFlowSpace.u7 + AgentFlowSpace.u3)
                             .background(RoundedRectangle(cornerRadius: AgentFlowRadius.sm, style: .continuous).fill(isSelected ? palette.s3 : palette.s2))
                             .overlay(
                                 RoundedRectangle(cornerRadius: AgentFlowRadius.sm, style: .continuous)

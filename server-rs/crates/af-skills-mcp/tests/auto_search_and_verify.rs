@@ -817,6 +817,35 @@ fn mcp_exposes_readonly_multi_platform_ui_design_with_receipts_and_no_backend_po
 }
 
 #[test]
+fn writing_skills_distinguish_manuscripts_from_work_prose_in_korean() {
+    let wire = SkillsWireState::from_embedded(None).expect("wire");
+    for (query, expected) in [
+        ("에세이를 다듬어 줘", Some("edit-manuscript")),
+        ("소설을 써 줘", Some("edit-manuscript")),
+        ("회고록 퇴고", Some("edit-manuscript")),
+        ("사업 보고서 작성", Some("write-for-work")),
+        ("메일 초안", Some("write-for-work")),
+        ("테이블 칼럼 추가", None),
+        ("Rust compile error", None),
+    ] {
+        let response = wire.dispatch_request(&json!({
+            "jsonrpc":"2.0", "id":1, "method":"tools/call",
+            "params":{"name":"search_skills","arguments":{"query":query,"taskKind":"general","limit":6}}
+        })).expect("search");
+        let rows = response["result"]["structuredContent"]["skills"]
+            .as_array()
+            .unwrap();
+        for name in ["edit-manuscript", "write-for-work"] {
+            assert_eq!(
+                rows.iter().any(|row| row["id"] == name),
+                expected == Some(name),
+                "{query}: {name}"
+            );
+        }
+    }
+}
+
+#[test]
 fn database_design_skill_is_published_in_mcp_and_matches_db_queries_without_ui_cross_trigger() {
     let wire = SkillsWireState::from_embedded(None).expect("wire");
 

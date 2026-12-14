@@ -262,7 +262,7 @@ public struct ProjectSessionView: View {
     private func messageCard(_ message: ProjectSessionMessage, palette: AgentFlowPalette, canChoose: Bool) -> some View {
         if message.role == .user {
             HStack {
-                Spacer(minLength: AgentFlowSpace.u7)
+                Spacer(minLength: 32)
                 Text(message.content)
                     .font(AgentFlowFont.ui)
                     .foregroundStyle(palette.fg)

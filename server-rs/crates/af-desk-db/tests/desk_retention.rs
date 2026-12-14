@@ -267,6 +267,17 @@ fn history_purge_temp_blob_ttl_estop_and_tier1_ledger_isolation() {
     db.pin_temp_blob("tb-2", "deliverable.sealed", "deliv-1")
         .expect("pin sealed deliverable");
     db.register_temp_blob(
+        "tb-2",
+        "chat-attachments/sealed.png",
+        "chat_attachment",
+        past_ms + 1,
+    )
+    .expect("refresh sealed attach ttl");
+    assert!(
+        db.pin_temp_blob("tb-2", "deliverable.sealed", "deliv-1")
+            .expect("duplicate pin stays idempotent")
+    );
+    db.register_temp_blob(
         "tb-3",
         "bots/bot-a/screenshots/shot.png",
         "bot_screenshot",
