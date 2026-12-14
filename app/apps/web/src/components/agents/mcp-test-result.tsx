@@ -4,7 +4,7 @@ import {
   type McpServerTestResult,
   type McpTestStage,
 } from "@codeden/contracts";
-import { CheckCircle2, Loader2, X, XCircle } from "lucide-react";
+import { AlertTriangle, CheckCircle2, Loader2, X, XCircle } from "lucide-react";
 import { useCallback, useRef, useState } from "react";
 import { Button } from "@/components/ui/button";
 import { useClient } from "@/lib/api";
@@ -21,8 +21,15 @@ const COLLAPSED_TOOLS = 12;
 
 const STAGE_LABEL: Record<McpTestStage, string> = {
   start: "Couldn't start or reach the server",
+  spawn: "Couldn't start the server process",
   connect: "Handshake failed",
+  initialize: "MCP initialize handshake failed",
   list_tools: "Couldn't list its tools",
+  tools_list: "Couldn't list its tools",
+  schema_validation: "Tool schema validation failed",
+  secrets: "Required secret is missing",
+  config_validation: "Invalid MCP server configuration",
+  timeout: "Connection test timed out",
 };
 
 const duration = (ms: number) => (ms < 1000 ? `${ms} ms` : `${(ms / 1000).toFixed(1)} s`);
@@ -82,10 +89,22 @@ export function McpTestResultView({
     const r = state.result;
     const tools = showAll ? r.tools : r.tools.slice(0, COLLAPSED_TOOLS);
     const hidden = r.tools.length - tools.length;
-    icon = <CheckCircle2 className="size-4 text-status-done" />;
-    headline = (
+    const configOnly = r.server.version === "config-valid" && r.toolCount === 0 && !r.morePages;
+    const hasTools = r.toolCount > 0 || r.morePages;
+    icon = hasTools ? (
+      <CheckCircle2 className="size-4 text-status-done" />
+    ) : (
+      <AlertTriangle className="size-4 text-status-waiting" />
+    );
+    headline = configOnly ? (
       <span>
-        Connected ·{" "}
+        Config syntax valid (not connected) ·{" "}
+        <span className="font-medium">{r.server.title || r.server.name || "server"}</span>
+        <span className="text-muted-foreground"> · 0 tools verified</span>
+      </span>
+    ) : (
+      <span>
+        {hasTools ? "Connected" : "Connected · unusable (0 tools)"} ·{" "}
         <span className="font-medium">{r.server.title || r.server.name || "server"}</span>
         {r.server.version && <span className="text-muted-foreground"> {r.server.version}</span>}
         {" · "}
@@ -99,7 +118,11 @@ export function McpTestResultView({
     );
     body =
       r.toolCount === 0 && !r.morePages ? (
-        <p className="text-2xs text-muted-foreground">The server offers no tools.</p>
+        <p className="text-2xs text-muted-foreground">
+          {configOnly
+            ? "Only configuration syntax was validated. Live tool invocation is not verified yet."
+            : "The server offers no tools and cannot be marked usable from connection alone."}
+        </p>
       ) : (
         <div className="flex flex-wrap gap-1">
           {r.morePages && (
@@ -110,7 +133,7 @@ export function McpTestResultView({
           {tools.map((t) => (
             <span
               key={t.name}
-              title={t.description}
+              title={t.description ?? undefined}
               className="rounded bg-muted px-1.5 py-px font-mono text-3xs text-muted-foreground"
             >
               {t.name}

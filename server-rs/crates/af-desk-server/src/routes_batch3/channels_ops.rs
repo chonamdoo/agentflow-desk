@@ -1,5 +1,6 @@
 use std::fmt::Write as _;
 
+use af_desk_db::channel_tickets::RecordSignedWebhookDeliveryInput;
 use af_desk_db::write::{new_uuid, now_millis, sha256_lower_hex};
 use af_desk_db::{
     AnswerNeedsYouRunInput, CHANNEL_PROVIDERS, CreateChannelTicketInput, IssueBotActionTicketInput,
@@ -1611,15 +1612,15 @@ async fn handle_signed_webhook(
     let exp_owned = explicit_delivery_id.clone();
     let body_id_owned = body_event_id.clone();
     let fresh = match run_db(ctx.db, move |db| {
-        db.record_signed_webhook_delivery(
-            &prov_owned,
-            &cid_owned,
-            &env_owned,
-            &body_owned,
-            exp_owned.as_deref(),
-            body_id_owned.as_deref(),
-            WEBHOOK_DEDUP_TTL_MS,
-        )
+        db.record_signed_webhook_delivery(RecordSignedWebhookDeliveryInput {
+            provider: &prov_owned,
+            connector_id: &cid_owned,
+            envelope_digest: &env_owned,
+            body_digest: &body_owned,
+            explicit_delivery_id: exp_owned.as_deref(),
+            body_event_id: body_id_owned.as_deref(),
+            ttl_ms: WEBHOOK_DEDUP_TTL_MS,
+        })
     })
     .await
     {

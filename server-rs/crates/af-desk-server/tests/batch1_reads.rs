@@ -322,6 +322,51 @@ async fn batch1_serves_standalone_reads_static_web_and_containment_guards() {
     check_search_scope(port, state.db.as_ref().expect("fixture db")).await;
     check_transcript_windows(port, state.db.as_ref().expect("fixture db")).await;
 
+    let commands = proj_dir.join(".claude/commands");
+    fs::create_dir_all(&commands).expect("project commands");
+    fs::write(commands.join("repo-check.md"), "Check this project").expect("project command");
+    af_desk_db::ProjectionWriter::for_data_dir(&data_dir)
+        .apply_snapshot_value(&serde_json::json!({
+            "schema": "af-board/1",
+            "projects": [{
+                "id": "registered",
+                "path": proj_dir,
+                "board": {"runs": [], "cards": []}
+            }]
+        }))
+        .expect("register existing project");
+    let (status, _, body) = send_get(port, "/api/commands?projectId=registered", true).await;
+    assert_eq!(status, StatusCode::OK);
+    let commands: Vec<Value> = serde_json::from_slice(&body).unwrap();
+    assert!(
+        commands
+            .iter()
+            .any(|command| command["name"] == "repo-check")
+    );
+    let (status, _, body) = send_get(
+        port,
+        "/api/files?root=project&projectId=registered&path=src/main.rs",
+        true,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        serde_json::from_slice::<Value>(&body).unwrap()["content"],
+        "fn main() {}\n"
+    );
+    let (status, _, _) = send_get(
+        port,
+        "/api/files?root=project&projectId=registered&path=.git/config",
+        true,
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    fs::write(data_dir.join("projection.db"), b"broken projection").unwrap();
+    for path in ["/api/projects", "/api/snapshot"] {
+        let (status, _, body) = send_get(port, path, true).await;
+        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+        assert!(!String::from_utf8_lossy(&body).contains(&proj_dir.display().to_string()));
+    }
     server.shutdown().await;
     let _ = fs::remove_dir_all(&root);
 }

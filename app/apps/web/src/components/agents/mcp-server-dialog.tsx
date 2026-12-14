@@ -58,13 +58,14 @@ export function McpServerDialog({
   onOpenChange,
   projectId,
   editing,
+  existingServers = [],
   onSaved,
 }: {
   open: boolean;
   onOpenChange: (open: boolean) => void;
   projectId: string | null;
-  /** The server being edited (provider, scope and name are then fixed). */
   editing: McpServerEntry | null;
+  existingServers?: readonly McpServerEntry[];
   onSaved: () => void;
 }) {
   const client = useClient();
@@ -111,8 +112,17 @@ export function McpServerDialog({
   });
   const needsProject = scope !== "user" && !projectId;
   const nameValid = /^[A-Za-z0-9_.-]+$/.test(name);
-  const valid = nameValid && mcpFormValid(form) && !needsProject;
-  // The test needs no name: it runs the values in the form, saved or not.
+  const duplicateEntry =
+    editing === null && nameValid
+      ? (existingServers.find(
+          (entry) =>
+            entry.provider === provider &&
+            entry.scope === scope &&
+            (scope === "user" ? entry.projectId === null : entry.projectId === projectId) &&
+            entry.name === name,
+        ) ?? null)
+      : null;
+  const valid = nameValid && mcpFormValid(form) && !needsProject && duplicateEntry === null;
   const testable = mcpFormValid(form) && !needsProject;
 
   const runTest = () => void test.run({ ...target, name: nameValid ? name : "unsaved", spec });
@@ -161,11 +171,12 @@ export function McpServerDialog({
                     resetTest();
                     setProvider(p);
                     setScope("user");
-                    if (p === "codex" && form.type === "sse") set({ type: "http" });
+                    if (p !== "claude" && form.type === "sse") set({ type: "http" });
                   }}
                   options={[
                     { value: "claude", label: "Claude Code" },
                     { value: "codex", label: "Codex" },
+                    { value: "agy", label: "AGY" },
                   ]}
                 />
                 <Segmented
@@ -181,6 +192,12 @@ export function McpServerDialog({
             {needsProject && (
               <p className="text-2xs text-status-waiting">
                 Pick a project above to use this scope.
+              </p>
+            )}
+            {duplicateEntry && (
+              <p className="text-2xs text-status-failed" data-testid="mcp-duplicate-server-warning">
+                {duplicateEntry.name} ({duplicateEntry.provider} · {duplicateEntry.scope}) is
+                already configured. Edit the existing server instead of creating a duplicate.
               </p>
             )}
             <div className="grid grid-cols-[1fr_auto] items-end gap-3">

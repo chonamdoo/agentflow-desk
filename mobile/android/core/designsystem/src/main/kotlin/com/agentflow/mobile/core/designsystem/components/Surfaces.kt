@@ -20,14 +20,17 @@ import androidx.compose.foundation.layout.ColumnScope
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.WindowInsetsSides
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.ime
-import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.navigationBars
+import androidx.compose.foundation.layout.only
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Badge
@@ -68,6 +71,7 @@ import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.drawscope.clipPath
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.selected
@@ -79,6 +83,7 @@ import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.agentflow.mobile.core.designsystem.icons.DsIcons
+import com.agentflow.mobile.core.designsystem.theme.AgentFlowDockMetrics
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowMotion
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowRadius
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowSpacing
@@ -118,6 +123,12 @@ fun ScreenTitle(text: String, modifier: Modifier = Modifier, subtitle: String? =
     }
 }
 
+internal fun backHeaderMinHeight(screenWidthDp: Int, screenHeightDp: Int): Dp =
+    if (screenHeightDp <= 760 && screenWidthDp <= 760) 62.dp else 74.dp
+
+internal fun dockBottomPadding(navBarBottom: Dp): Dp =
+    navBarBottom.coerceAtLeast(AgentFlowDockMetrics.bottomInsetMin)
+
 /** Top row of a pushed screen: a 48dp back target with its label, and an optional trailing slot. */
 @Composable
 fun BackHeader(
@@ -129,10 +140,12 @@ fun BackHeader(
     subtitle: String? = null,
 ) {
     val tokens = AgentFlowTokens.colors
+    val config = LocalConfiguration.current
+    val headerMinHeight = backHeaderMinHeight(config.screenWidthDp, config.screenHeightDp)
     Row(
         modifier = modifier
             .fillMaxWidth()
-            .heightIn(min = 62.dp),
+            .heightIn(min = headerMinHeight),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.SpaceBetween,
     ) {
@@ -626,7 +639,10 @@ fun AgentFlowTabBar(
     visible: Boolean = true,
 ) {
     val tokens = AgentFlowTokens.colors
-    val imeVisible = WindowInsets.ime.getBottom(LocalDensity.current) > 0
+    val density = LocalDensity.current
+    val imeVisible = WindowInsets.ime.getBottom(density) > 0
+    val navBarBottom = with(density) { WindowInsets.navigationBars.getBottom(this).toDp() }
+    val bottomGap = dockBottomPadding(navBarBottom)
     val showDock = visible && !imeVisible
 
     AnimatedVisibility(
@@ -642,8 +658,13 @@ fun AgentFlowTabBar(
         Box(
             modifier = Modifier
                 .fillMaxWidth()
-                .navigationBarsPadding()
-                .padding(start = 14.dp, end = 14.dp, top = 0.dp, bottom = 14.dp),
+                .windowInsetsPadding(WindowInsets.navigationBars.only(WindowInsetsSides.Horizontal))
+                .padding(
+                    start = AgentFlowDockMetrics.horizontalInset,
+                    end = AgentFlowDockMetrics.horizontalInset,
+                    top = 0.dp,
+                    bottom = bottomGap,
+                ),
             contentAlignment = Alignment.Center,
         ) {
             Row(
@@ -654,7 +675,7 @@ fun AgentFlowTabBar(
                     .clip(capsuleShape)
                     .background(containerColor, capsuleShape)
                     .border(1.dp, tokens.line, capsuleShape)
-                    .padding(5.dp),
+                    .padding(AgentFlowDockMetrics.capsulePadding),
                 horizontalArrangement = Arrangement.spacedBy(0.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {

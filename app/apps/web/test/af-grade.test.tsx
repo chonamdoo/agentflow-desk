@@ -1,12 +1,14 @@
 import { type AfProjectState, InboxItem, type Snapshot } from "@codeden/contracts";
-import { fireEvent, screen, waitFor, within } from "@testing-library/react";
+import { act, fireEvent, screen, waitFor, within } from "@testing-library/react";
 import { useState } from "react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { AfCardList } from "@/components/af/af-card-list";
+import { buildBuiltinCompositionItems } from "@/components/af/af-composition-helpers";
 import { AfInboxCard } from "@/components/af/af-inbox-card";
 import { createHttpClient } from "@/lib/api/http-client";
 import { createMockClient } from "@/lib/api/mock";
 import { ProjectPage } from "@/routes/project";
+import { useLocaleStore } from "@/stores/locale";
 import { renderWithClient } from "./utils";
 
 function ProjectSwitchHarness({ initial, next }: { initial: string; next: string }) {
@@ -25,6 +27,22 @@ const BEST_EFFORT_TEXT =
   "이 환경에서는 취소 뒤에 남는 프로세스가 없다는 것을 보증하지 않습니다. 취소는 접수되고, 새 실행은 막히고, 알려진 프로세스는 끝냅니다.";
 const ABORTING_SLOW_TEXT = "남은 프로세스가 있을 수 있다. 확인하는 법";
 const CLI_OK = { code: 0, stdout: "", stderr: "", timedOut: false };
+
+function makeCompositionsJson(project: string) {
+  return {
+    project,
+    kit: {
+      version: "2.0.0-alpha.2",
+      capabilities: ["afdesk/5"],
+      supportsCustomWorkflows: true,
+      differsFromMachine: false,
+    },
+    hasLiveRuns: false,
+    activeRunCount: 0,
+    builtins: buildBuiltinCompositionItems(),
+    customs: [],
+  };
+}
 
 async function buildSnapshot(
   projectId: string,
@@ -103,7 +121,14 @@ describe("M4 C23 screen grade and best-effort notices", () => {
     expect(header).not.toBeNull();
     expect(within(badge).getByTestId("af-header-grade").textContent).toContain("C");
     expect(within(badge).getByTestId("af-header-containment").textContent).toContain("none");
-    expect(within(badge).getByTestId("af-header-recovery-timer").textContent).toMatch(/off|false/i);
+    const timer = within(badge).getByTestId("af-header-recovery-timer");
+    expect(timer.getAttribute("data-recovery-timer")).toBe("false");
+    expect(timer.textContent).toBe("Recovery timer: Off");
+    act(() => useLocaleStore.getState().setLanguage("ko"));
+    expect(within(badge).getByTestId("af-header-grade").textContent).toContain("격리 등급: C");
+    expect(within(badge).getByTestId("af-header-containment").textContent).toBe("격리 방식: none");
+    expect(timer.textContent).toBe("복구 타이머: 꺼짐");
+    expect(timer.getAttribute("data-recovery-timer")).toBe("false");
   });
 
   it("grade-badge-always-visible even when af metadata is pending", async () => {
@@ -132,9 +157,66 @@ describe("M4 C23 screen grade and best-effort notices", () => {
     );
 
     const badge = await screen.findByTestId("af-scope-header-badge");
-    expect(within(badge).getByTestId("af-header-grade").textContent).toContain("미확인");
-    expect(within(badge).getByTestId("af-header-containment").textContent).toContain("미확인");
-    expect(within(badge).getByTestId("af-header-recovery-timer").textContent).toContain("미확인");
+    const grade = within(badge).getByTestId("af-header-grade");
+    const containment = within(badge).getByTestId("af-header-containment");
+    const timer = within(badge).getByTestId("af-header-recovery-timer");
+    expect(grade.textContent).toContain("Scope grade: Unknown");
+    expect(containment.textContent).toBe("Containment: Unknown");
+    expect(timer.textContent).toBe("Recovery timer: Unknown");
+    expect(timer.getAttribute("data-recovery-timer")).toBe("");
+    act(() => useLocaleStore.getState().setLanguage("ko"));
+    expect(grade.textContent).toContain("격리 등급: 미확인");
+    expect(containment.textContent).toBe("격리 방식: 미확인");
+    expect(timer.textContent).toBe("복구 타이머: 미확인");
+  });
+
+  it("only checks isolation on request and rejects another project or state root", async () => {
+    const project = {
+      id: "proj-c",
+      path: "/repos/proj-c",
+      state_root: "/state/c",
+      cards: [],
+      runs: [],
+      scope: { grade: "C" },
+    };
+    const snapshot = await buildSnapshot(project.id, project);
+    const checks: string[] = [];
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (url: string, init?: RequestInit) => {
+        if (url.endsWith("/api/snapshot")) return Response.json(snapshot);
+        if (!url.endsWith("/api/af/doctor")) return Response.json(CLI_OK);
+        checks.push(JSON.parse(String(init?.body)).argv[1]);
+        const doctor = {
+          project: { id: checks.length === 1 ? "other" : project.id, registered: true },
+          state_root: {
+            mismatch: false,
+            resolved: checks.length === 2 ? "/state/other" : project.state_root,
+          },
+          scope: { grade: "C", containment: "none" },
+          recovery: { timer: false },
+        };
+        return Response.json({ ...CLI_OK, stdout: JSON.stringify({ doctor }) });
+      }),
+    );
+    renderWithClient(
+      <ProjectPage projectId={project.id} tab="overview" />,
+      createHttpClient("http://desk"),
+      { withRouter: true },
+    );
+    const check = await screen.findByRole("button", { name: "Check isolation" });
+    const timer = screen.getByTestId("af-header-recovery-timer");
+    expect(checks).toEqual([]);
+    fireEvent.click(check);
+    const retry = await screen.findByRole("button", { name: "Retry isolation check" });
+    expect(timer.textContent).toBe("Recovery timer: Unknown");
+    fireEvent.click(retry);
+    await waitFor(() => expect(checks).toHaveLength(2));
+    await waitFor(() => expect(retry.hasAttribute("disabled")).toBe(false));
+    expect(timer.textContent).toBe("Recovery timer: Unknown");
+    fireEvent.click(retry);
+    await waitFor(() => expect(timer.textContent).toBe("Recovery timer: Off"));
+    expect(checks).toEqual([project.id, project.id, project.id]);
   });
 
   it("best-effort-notice-after-cancel", async () => {
@@ -198,6 +280,9 @@ describe("M4 C23 screen grade and best-effort notices", () => {
       "fetch",
       vi.fn(async (url: string) => {
         if (url.endsWith("/api/snapshot")) return Response.json(gradeDSnapshot);
+        if (url.includes("/api/af/compositions")) {
+          return Response.json(makeCompositionsJson("proj-d"));
+        }
         if (url.endsWith("/api/af/start")) {
           return Response.json({
             code: 0,
@@ -223,6 +308,9 @@ describe("M4 C23 screen grade and best-effort notices", () => {
       target: { value: "First task" },
     });
     fireEvent.change(screen.getByTestId("af-task-desc-input"), { target: { value: "Do work" } });
+    await waitFor(() =>
+      expect(screen.getByTestId<HTMLButtonElement>("af-start-dialog-submit").disabled).toBe(false),
+    );
     fireEvent.click(screen.getByTestId("af-start-dialog-submit"));
 
     const startNotice = await screen.findByTestId("af-best-effort-notice");
@@ -239,6 +327,9 @@ describe("M4 C23 screen grade and best-effort notices", () => {
       target: { value: "Second task" },
     });
     fireEvent.change(screen.getByTestId("af-task-desc-input"), { target: { value: "Do more" } });
+    await waitFor(() =>
+      expect(screen.getByTestId<HTMLButtonElement>("af-start-dialog-submit").disabled).toBe(false),
+    );
     fireEvent.click(screen.getByTestId("af-start-dialog-submit"));
 
     await waitFor(() => expect(screen.queryByTestId("af-start-dialog")).toBeNull());
@@ -260,6 +351,9 @@ describe("M4 C23 screen grade and best-effort notices", () => {
       "fetch",
       vi.fn(async (url: string) => {
         if (url.endsWith("/api/snapshot")) return Response.json(gradeASnapshot);
+        if (url.includes("/api/af/compositions")) {
+          return Response.json(makeCompositionsJson("proj-a"));
+        }
         if (url.endsWith("/api/af/start")) {
           return Response.json({
             code: 0,
@@ -284,7 +378,11 @@ describe("M4 C23 screen grade and best-effort notices", () => {
     const badge = await screen.findByTestId("af-scope-header-badge");
     expect(within(badge).getByTestId("af-header-grade").textContent).toContain("A");
     expect(within(badge).getByTestId("af-header-containment").textContent).toContain("landlock");
-    expect(within(badge).getByTestId("af-header-recovery-timer").textContent).toMatch(/on|true/i);
+    const timer = within(badge).getByTestId("af-header-recovery-timer");
+    expect(timer.getAttribute("data-recovery-timer")).toBe("true");
+    expect(timer.textContent).toBe("Recovery timer: On");
+    act(() => useLocaleStore.getState().setLanguage("ko"));
+    expect(timer.textContent).toBe("복구 타이머: 켜짐");
 
     fireEvent.click(screen.getByTestId("af-action-new-task"));
     expect(screen.queryByTestId("af-start-best-effort-notice")).toBeNull();
@@ -292,6 +390,9 @@ describe("M4 C23 screen grade and best-effort notices", () => {
       target: { value: "Grade A task" },
     });
     fireEvent.change(screen.getByTestId("af-task-desc-input"), { target: { value: "Run safely" } });
+    await waitFor(() =>
+      expect(screen.getByTestId<HTMLButtonElement>("af-start-dialog-submit").disabled).toBe(false),
+    );
     fireEvent.click(screen.getByTestId("af-start-dialog-submit"));
     await waitFor(() => expect(screen.queryByTestId("af-start-dialog")).toBeNull());
     expect(screen.queryByText(BEST_EFFORT_TEXT)).toBeNull();

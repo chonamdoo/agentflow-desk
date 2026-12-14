@@ -925,7 +925,7 @@ impl gpui::Element for ModalPromptHook {
         } else {
             map_newline_offset(&self.text, self.selected.end).min(single_line.len())
         };
-        let caret_x = bounds.left() + px(12.0) + shaped.x_for_index(cursor_utf8);
+        let caret_x = bounds.left() + px(space::S3U) + shaped.x_for_index(cursor_utf8);
         self.modal.update(cx, |m, _| {
             m.input_bounds = Some(bounds);
             m.input_caret_x = Some(caret_x);
@@ -951,7 +951,10 @@ impl gpui::Element for ModalPromptHook {
         );
         if let Some(line) = prepaint.take() {
             window.with_content_mask(Some(gpui::ContentMask { bounds }), |window| {
-                let origin = gpui::point(bounds.left() + px(12.0), bounds.top() + px(16.0));
+                let origin = gpui::point(
+                    bounds.left() + px(space::S3U),
+                    bounds.top() + px(space::S4U),
+                );
                 let _ = line.paint(origin, px(20.0), window, cx);
                 if self.focused {
                     let single_line_len = self.text.replace('\n', " ↵ ").len();

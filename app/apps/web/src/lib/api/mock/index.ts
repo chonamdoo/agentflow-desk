@@ -245,6 +245,50 @@ export function createMockClient(opts: MockClientOptions = {}): CodeDenClient {
         sessionId: createSession(projectId, prompt, workKey, input.planMode === true),
       };
     },
+    starterIssues: {
+      async list(projectId) {
+        const project = world.snapshot.projects.find((p) => p.id === projectId);
+        if (project?.kind !== "github") {
+          return {
+            status: "unlinked",
+            repo: null,
+            syncedAt: null,
+            staleAfterSec: 900,
+            items: [],
+          };
+        }
+        return {
+          status: "never_synced",
+          repo: `${project.github.owner}/${project.github.repo}`,
+          syncedAt: null,
+          staleAfterSec: 900,
+          items: [],
+        };
+      },
+      async revalidate(projectId, issueNumber) {
+        const project = world.snapshot.projects.find((p) => p.id === projectId);
+        if (project?.kind !== "github") {
+          return {
+            valid: false,
+            status: "unlinked",
+            repo: null,
+            number: issueNumber,
+            syncedAt: null,
+            staleAfterSec: 900,
+            item: null,
+          };
+        }
+        return {
+          valid: false,
+          status: "never_synced",
+          repo: `${project.github.owner}/${project.github.repo}`,
+          number: issueNumber,
+          syncedAt: null,
+          staleAfterSec: 900,
+          item: null,
+        };
+      },
+    },
     async stopSession(sessionId) {
       queue.clear(sessionId);
       running.get(sessionId)?.cancel();

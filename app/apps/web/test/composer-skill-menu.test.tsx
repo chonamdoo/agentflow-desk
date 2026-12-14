@@ -170,6 +170,11 @@ describe("composer skill & command menu", () => {
         JSON.stringify({
           skills: [
             {
+              skillId: "custom-triage",
+              name: "custom-triage",
+              description: "Custom bot triage skill",
+            },
+            {
               skillId: "deploy-check",
               name: "deploy-check",
               description: "Verify build and release readiness for this repo",

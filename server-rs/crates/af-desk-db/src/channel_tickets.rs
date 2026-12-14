@@ -80,6 +80,17 @@ pub struct AnswerNeedsYouRunInput {
     pub actor: String,
 }
 
+#[derive(Debug, Clone, Copy)]
+pub struct RecordSignedWebhookDeliveryInput<'a> {
+    pub provider: &'a str,
+    pub connector_id: &'a str,
+    pub envelope_digest: &'a str,
+    pub body_digest: &'a str,
+    pub explicit_delivery_id: Option<&'a str>,
+    pub body_event_id: Option<&'a str>,
+    pub ttl_ms: i64,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct BotActionTicketRecord {
@@ -905,14 +916,17 @@ impl DeskDb {
 
     pub fn record_signed_webhook_delivery(
         &self,
-        provider: &str,
-        connector_id: &str,
-        envelope_digest: &str,
-        body_digest: &str,
-        explicit_delivery_id: Option<&str>,
-        body_event_id: Option<&str>,
-        ttl_ms: i64,
+        input: RecordSignedWebhookDeliveryInput<'_>,
     ) -> Result<bool, DbError> {
+        let RecordSignedWebhookDeliveryInput {
+            provider,
+            connector_id,
+            envelope_digest,
+            body_digest,
+            explicit_delivery_id,
+            body_event_id,
+            ttl_ms,
+        } = input;
         let now_ms = now_millis();
         let expires_at = now_ms + ttl_ms.max(60_000);
         let env_key =
