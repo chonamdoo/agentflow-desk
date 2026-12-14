@@ -92,9 +92,12 @@ export function AutonomyDialog({
         mode,
         ...(factory ? { limits, ...(tuning ? { tuning } : {}) } : {}),
       }),
-    onSuccess: (res) => {
+    onMutate: () => project.autonomyMode,
+    onSuccess: (res, _, previousMode) => {
       toast.success(
-        same ? "Settings saved" : `${project.name} is now a ${MODE_LABEL[res.mode].toLowerCase()}`,
+        res.mode === previousMode
+          ? "Settings saved"
+          : `${project.name} is now a ${MODE_LABEL[res.mode].toLowerCase()}`,
       );
       void queryClient.invalidateQueries({ queryKey: factoryKeys.all });
       onOpenChange(false);
