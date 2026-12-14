@@ -409,15 +409,20 @@ export function ProjectPage({
         queueMicrotask(() => {
           const currentScrollEl = workScrollRef.current;
           if (!currentScrollEl || drawerRef.current) return;
-          if (
-            document.activeElement === document.body ||
-            !document.activeElement ||
-            !document.activeElement.isConnected
-          ) {
-            const fallbackTarget = resolveRestoreFocusTarget(currentScrollEl, pending.origin);
-            fallbackTarget?.focus({ preventScroll: true });
+          const microTarget = resolveRestoreFocusTarget(currentScrollEl, pending.origin);
+          if (microTarget && document.activeElement !== microTarget) {
+            microTarget.focus({ preventScroll: true });
             currentScrollEl.scrollTop = pending.scrollTop;
           }
+        });
+        requestAnimationFrame(() => {
+          const frameScrollEl = workScrollRef.current;
+          if (!frameScrollEl || drawerRef.current) return;
+          const frameTarget = resolveRestoreFocusTarget(frameScrollEl, pending.origin);
+          if (frameTarget && document.activeElement !== frameTarget) {
+            frameTarget.focus({ preventScroll: true });
+          }
+          frameScrollEl.scrollTop = pending.scrollTop;
         });
       };
     },
@@ -578,8 +583,8 @@ export function ProjectPage({
                 aria-selected={selected}
                 className={
                   selected
-                    ? "ds-press bg-[var(--s2)] font-semibold text-[var(--fg)] [box-shadow:inset_0_1px_0_var(--hl),inset_0_0_0_1px_var(--line),var(--lift-1)]"
-                    : "ds-press"
+                    ? "ds-press bg-[var(--s2)] font-semibold text-[var(--fg)] [box-shadow:inset_0_1px_0_var(--hl),inset_0_0_0_1px_var(--line),var(--lift-1)] max-sm:min-h-11"
+                    : "ds-press max-sm:min-h-11"
                 }
                 onClick={() => go(tabId === "chat" ? {} : { tab: "work" })}
               >

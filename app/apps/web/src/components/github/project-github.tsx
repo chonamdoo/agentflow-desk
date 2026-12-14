@@ -375,7 +375,7 @@ function IssueRow({
           aria-label={`Open issue #${issue.number} details`}
           data-testid={`issue-detail-open-${issue.number}`}
           onClick={onOpenDetail}
-          className="inline-flex min-h-9 min-w-9 items-center justify-center rounded-[var(--r-sm)] pl-2 pr-[var(--s3u)] text-[var(--fg4)] transition-colors hover:bg-[var(--s2)] hover:text-[var(--fg)] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--ring)] max-sm:min-h-11 max-sm:min-w-11"
+          className="inline-flex min-h-9 min-w-9 items-center justify-end rounded-[var(--r-sm)] pl-2 pr-[var(--s3u)] text-[var(--fg4)] transition-colors hover:bg-[var(--s2)] hover:text-[var(--fg)] focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-[var(--ring)] max-sm:min-h-11 max-sm:min-w-11"
         >
           <ChevronRight className="size-4 shrink-0" aria-hidden />
         </button>
@@ -850,6 +850,11 @@ function ProjectGithubWorkspace({
           writeScrollTop(savedScroll);
         }
         matched.focus({ preventScroll: true });
+        if (savedScroll !== null) {
+          requestAnimationFrame(() => {
+            writeScrollTop(savedScroll);
+          });
+        }
         return;
       }
 

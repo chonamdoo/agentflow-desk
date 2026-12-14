@@ -127,6 +127,8 @@ export function PrDetailsView({
     queryKey: ["github", "pr", prId],
     queryFn: () => client.github.pr(prId),
     refetchInterval: 30_000,
+    networkMode: "always",
+    retry: false,
   });
   if (isLoading)
     return (

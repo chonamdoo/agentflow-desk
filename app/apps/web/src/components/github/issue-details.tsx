@@ -40,6 +40,8 @@ export function IssueDetailsView({
   } = useQuery({
     queryKey: ["github", "issue", projectId, issueNumber],
     queryFn: () => client.github.issue(projectId, issueNumber),
+    networkMode: "always",
+    retry: false,
   });
 
   if (isLoading) {
