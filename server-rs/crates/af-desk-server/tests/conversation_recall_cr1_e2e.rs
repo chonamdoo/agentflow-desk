@@ -7,7 +7,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use af_desk_db::DeskDb;
 use af_desk_db::conversation_recall::MAX_ONE_SHOT_QUOTE_BYTES;
-use af_desk_db::rusqlite::{Connection, params};
+use af_desk_db::rusqlite::params;
 use af_desk_db::write_sessions::TurnOrigin;
 use af_desk_server::agent_instructions::RESPONSE_STYLE_SECTION_HEADER;
 use af_desk_server::config::{Config, HostMode};
