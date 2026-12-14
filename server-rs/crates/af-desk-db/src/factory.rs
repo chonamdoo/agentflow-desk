@@ -43,15 +43,88 @@ pub struct SpotCheckFilingReservation {
     pub attempt_token: String,
 }
 
-fn spot_check_publication_conflict(status: &str) -> DbError {
+struct SpotCheckPublicationRow {
+    status: String,
+    issue_number: Option<i64>,
+    issue_url: Option<String>,
+    last_error: Option<String>,
+    started_at: String,
+    updated_at: String,
+}
+
+fn load_spot_check_publication_on_tx(
+    tx: &Connection,
+    project_id: &str,
+    item_id: &str,
+    sample_key: &str,
+) -> Result<Option<SpotCheckPublicationRow>, DbError> {
+    tx.query_row(
+        "SELECT status, issue_number, issue_url, last_error, started_at, updated_at \
+         FROM factory_spot_check_publications \
+         WHERE project_id = ?1 AND item_id = ?2 AND sampled_at = ?3 LIMIT 1",
+        params![project_id, item_id, sample_key],
+        |r| {
+            Ok(SpotCheckPublicationRow {
+                status: r.get(0)?,
+                issue_number: r.get(1)?,
+                issue_url: r.get(2)?,
+                last_error: r.get(3)?,
+                started_at: r.get(4)?,
+                updated_at: r.get(5)?,
+            })
+        },
+    )
+    .optional()
+    .map_err(Into::into)
+}
+
+fn spot_check_publication_conflict(
+    status: &str,
+    existing: Option<&SpotCheckPublicationRow>,
+) -> DbError {
     let message = if status == "filed" {
-        "A follow-up issue has already been filed for this spot-check"
+        match existing {
+            Some(row) => match (row.issue_number, row.issue_url.as_deref()) {
+                (Some(num), Some(url)) => format!(
+                    "A follow-up issue (#{num}, {url}) has already been filed for this spot-check (updated {})",
+                    row.updated_at
+                ),
+                (Some(num), None) => format!(
+                    "A follow-up issue (#{num}) has already been filed for this spot-check (updated {})",
+                    row.updated_at
+                ),
+                (None, Some(url)) => format!(
+                    "A follow-up issue ({url}) has already been filed for this spot-check (updated {})",
+                    row.updated_at
+                ),
+                (None, None) => format!(
+                    "A follow-up issue has already been filed for this spot-check (updated {})",
+                    row.updated_at
+                ),
+            },
+            None => "A follow-up issue has already been filed for this spot-check".to_string(),
+        }
     } else {
-        "A follow-up issue filing attempt is already in progress or unconfirmed for this spot-check"
+        match existing {
+            Some(row) => match row.last_error.as_deref() {
+                Some(err) if !err.is_empty() => format!(
+                    "A follow-up issue filing attempt started at {} is already in progress or unconfirmed for this spot-check (updated {}, last error: {err})",
+                    row.started_at, row.updated_at
+                ),
+                _ => format!(
+                    "A follow-up issue filing attempt started at {} is already in progress or unconfirmed for this spot-check (updated {})",
+                    row.started_at, row.updated_at
+                ),
+            },
+            None => {
+                "A follow-up issue filing attempt is already in progress or unconfirmed for this spot-check"
+                    .to_string()
+            }
+        }
     };
     DbError::Conflict {
         code: "spot_check_issue_filed",
-        message: message.to_string(),
+        message,
     }
 }
 
@@ -62,18 +135,11 @@ fn reserve_spot_check_publication_on_tx(
     sample_key: &str,
     now: &str,
 ) -> Result<String, DbError> {
-    let existing: Option<String> = tx
-        .query_row(
-            "SELECT status FROM factory_spot_check_publications \
-             WHERE project_id = ?1 AND item_id = ?2 AND sampled_at = ?3 LIMIT 1",
-            params![project_id, item_id, sample_key],
-            |r| r.get(0),
-        )
-        .optional()?;
-    if let Some(status) = existing.as_deref()
-        && status != "failed"
+    let existing = load_spot_check_publication_on_tx(tx, project_id, item_id, sample_key)?;
+    if let Some(row) = existing.as_ref()
+        && row.status != "failed"
     {
-        return Err(spot_check_publication_conflict(status));
+        return Err(spot_check_publication_conflict(&row.status, Some(row)));
     }
     let attempt_token = new_uuid();
     let changed = tx.execute(
@@ -92,7 +158,7 @@ fn reserve_spot_check_publication_on_tx(
         params![project_id, item_id, sample_key, attempt_token, now],
     )?;
     if changed != 1 {
-        return Err(spot_check_publication_conflict("filing"));
+        return Err(spot_check_publication_conflict("filing", None));
     }
     Ok(attempt_token)
 }
@@ -2075,18 +2141,12 @@ impl DeskDb {
                     .filter(|s| !s.is_empty())
                     .unwrap_or("")
                     .to_string();
-                let existing: Option<String> = tx
-                    .query_row(
-                        "SELECT status FROM factory_spot_check_publications \
-                         WHERE project_id = ?1 AND item_id = ?2 AND sampled_at = ?3 LIMIT 1",
-                        params![project_id, item_id, sample_key],
-                        |r| r.get(0),
-                    )
-                    .optional()?;
-                if let Some(status) = existing.as_deref()
-                    && status != "failed"
+                let existing =
+                    load_spot_check_publication_on_tx(tx, project_id, item_id, &sample_key)?;
+                if let Some(row) = existing.as_ref()
+                    && row.status != "failed"
                 {
-                    return Err(spot_check_publication_conflict(status));
+                    return Err(spot_check_publication_conflict(&row.status, Some(row)));
                 }
                 if !has_repo {
                     return Err(DbError::Conflict {
@@ -2168,7 +2228,9 @@ impl DeskDb {
                     ],
                 )?;
                 if changed != 1 {
-                    return Err(spot_check_publication_conflict("filed"));
+                    let existing =
+                        load_spot_check_publication_on_tx(tx, project_id, item_id, sample_key)?;
+                    return Err(spot_check_publication_conflict("filed", existing.as_ref()));
                 }
                 if !matches_current_problem_sample {
                     return Ok(CompleteSpotCheckOutcome::StaleSample);

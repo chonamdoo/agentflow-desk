@@ -9,11 +9,11 @@ use http_body_util::Full;
 use hyper::Response;
 use serde_json::{Value, json};
 
+use super::{Registry, project_response};
 use crate::factory::github_gh::GhCli;
 use crate::factory::ports::{PortError, RepoRef};
 use crate::routes_batch1::{db_error_response, run_db};
 use crate::routes_batch3::Batch3Context;
-use crate::routes_wave0::json_response_opts;
 
 const FOLLOW_UP_LABEL: &str = "codeden-follow-up";
 const MAX_SET_TYPE_REASON_CHARS: usize = 500;
@@ -200,6 +200,7 @@ fn extract_follow_ups_vec(
 
 pub(super) async fn handle_set_type(
     project_id: String,
+    aliases: &Registry,
     ctx: &Batch3Context<'_>,
 ) -> Response<Full<Bytes>> {
     let b1 = ctx.as_batch1();
@@ -294,7 +295,7 @@ pub(super) async fn handle_set_type(
             if let Some(sup) = ctx.state.factory_supervisor() {
                 sup.notify_project_if_tracked(&pid_notify);
             }
-            json_response_opts(StatusCode::OK, &updated, ctx.csp_host, ctx.skip_csp)
+            project_response(aliases, ctx, StatusCode::OK, updated)
         }
         Err(err) => db_error_response(err, &b1),
     }
@@ -303,6 +304,7 @@ pub(super) async fn handle_set_type(
 pub(super) async fn handle_follow_up_file(
     project_id: String,
     item_id: String,
+    aliases: &Registry,
     ctx: &Batch3Context<'_>,
 ) -> Response<Full<Bytes>> {
     let b1 = ctx.as_batch1();
@@ -335,7 +337,7 @@ pub(super) async fn handle_follow_up_file(
     };
     let entry = &list[index];
     if entry.get("issue").is_some_and(|v| !v.is_null()) {
-        return json_response_opts(StatusCode::OK, &item_row, ctx.csp_host, ctx.skip_csp);
+        return project_response(aliases, ctx, StatusCode::OK, item_row);
     }
 
     let Some(title) = entry
@@ -400,7 +402,7 @@ pub(super) async fn handle_follow_up_file(
     .await;
 
     match res {
-        Ok(updated) => json_response_opts(StatusCode::OK, &updated, ctx.csp_host, ctx.skip_csp),
+        Ok(updated) => project_response(aliases, ctx, StatusCode::OK, updated),
         Err(err) => db_error_response(err, &b1),
     }
 }
@@ -408,6 +410,7 @@ pub(super) async fn handle_follow_up_file(
 pub(super) async fn handle_follow_up_dismiss(
     project_id: String,
     item_id: String,
+    aliases: &Registry,
     ctx: &Batch3Context<'_>,
 ) -> Response<Full<Bytes>> {
     let b1 = ctx.as_batch1();
@@ -453,7 +456,7 @@ pub(super) async fn handle_follow_up_dismiss(
     .await;
 
     match res {
-        Ok(updated) => json_response_opts(StatusCode::OK, &updated, ctx.csp_host, ctx.skip_csp),
+        Ok(updated) => project_response(aliases, ctx, StatusCode::OK, updated),
         Err(err) => db_error_response(err, &b1),
     }
 }
@@ -461,6 +464,7 @@ pub(super) async fn handle_follow_up_dismiss(
 pub(super) async fn handle_spot_check_file_issue(
     project_id: String,
     item_id: String,
+    aliases: &Registry,
     ctx: &Batch3Context<'_>,
 ) -> Response<Full<Bytes>> {
     let b1 = ctx.as_batch1();
@@ -507,25 +511,31 @@ pub(super) async fn handle_spot_check_file_issue(
         );
     };
 
-    publish_reserved_spot_check_issue(project_id, item_id, repo, reservation, ctx).await
+    publish_reserved_spot_check_issue(project_id, item_id, repo, reservation, aliases, ctx).await
 }
 
 fn is_ambiguous_command_failure_message(message: &str) -> bool {
     let lower = message.to_ascii_lowercase();
     if lower
         .split(|ch: char| !ch.is_ascii_alphanumeric())
-        .any(|token| matches!(token, "500" | "502" | "503" | "504" | "eof"))
+        .any(|token| {
+            matches!(
+                token,
+                "500" | "502" | "503" | "504" | "520" | "522" | "524" | "eof" | "goaway"
+            )
+        })
     {
         return true;
     }
     [
+        "gh command failed",
         "connection reset",
+        "connection lost",
         "broken pipe",
         "context deadline exceeded",
         "timed out",
         "timeout",
         "tls handshake",
-        "i/o timeout",
         "bad gateway",
         "service unavailable",
         "gateway timeout",
@@ -555,13 +565,14 @@ fn is_definite_non_creation_error(err: &PortError) -> bool {
 pub(super) fn spot_check_response(
     item: &Value,
     issue_error: Option<&str>,
+    aliases: &ProjectAliasMap,
     ctx: &Batch3Context<'_>,
 ) -> Response<Full<Bytes>> {
-    json_response_opts(
+    project_response(
+        aliases,
+        ctx,
         StatusCode::OK,
-        &json!({ "item": item, "spotCheck": item["spotCheck"], "issueError": issue_error }),
-        ctx.csp_host,
-        ctx.skip_csp,
+        json!({ "item": item, "spotCheck": item["spotCheck"], "issueError": issue_error }),
     )
 }
 
@@ -570,6 +581,7 @@ pub(super) async fn publish_reserved_spot_check_issue(
     item_id: String,
     repo: RepoRef,
     reservation: SpotCheckFilingReservation,
+    aliases: &ProjectAliasMap,
     ctx: &Batch3Context<'_>,
 ) -> Response<Full<Bytes>> {
     let note = match SpotCheckVerdict::Problem.validated_note(Some(&reservation.note)) {
@@ -624,7 +636,7 @@ pub(super) async fn publish_reserved_spot_check_issue(
                 )
             })
             .await;
-            return spot_check_response(&reservation.item, Some(&err_text), ctx);
+            return spot_check_response(&reservation.item, Some(&err_text), aliases, ctx);
         }
     };
     let issue_ref = json!({
@@ -645,7 +657,7 @@ pub(super) async fn publish_reserved_spot_check_issue(
     .await;
 
     match res {
-        Ok(updated_item) => spot_check_response(&updated_item, None, ctx),
+        Ok(updated_item) => spot_check_response(&updated_item, None, aliases, ctx),
         Err(err) => db_error_response(err, &ctx.as_batch1()),
     }
 }
@@ -700,6 +712,12 @@ mod tests {
             "HTTP 502: Bad Gateway",
             "HTTP 503 Service Unavailable",
             "HTTP 504 Gateway Timeout",
+            "HTTP 520 Web Server Returned an Unknown Error",
+            "HTTP 522 Connection Timed Out",
+            "HTTP 524 A Timeout Occurred",
+            "gh command failed",
+            "http2: server sent GOAWAY and closed the connection",
+            "stream error: connection lost",
             "Post https://api.github.com/repos/a/b/issues: unexpected EOF",
             "read tcp: connection reset by peer",
             "write tcp: broken pipe",

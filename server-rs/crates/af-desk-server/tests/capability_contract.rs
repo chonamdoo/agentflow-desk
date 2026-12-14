@@ -79,6 +79,7 @@ const EXPECTED_IDS: &[&str] = &[
     "channels.webhook_bot_wake",
     "af.unverified_start_models",
     "providers.cli_update",
+    "sessions.starter_issues",
 ];
 
 const RUNTIME_PROBED_IDS: &[&str] = &[
@@ -135,6 +136,16 @@ const BUILT_PROBES: &[(&str, &str, &str)] = &[
     ("POST", "/api/sessions/s-1/handoff", "sessions.handoff"),
     ("POST", "/api/sessions/s-1/promote", "sessions.promote"),
     ("POST", "/api/sessions/s-1/side-chat", "sessions.side_chat"),
+    (
+        "GET",
+        "/api/projects/p-1/starter-issues",
+        "sessions.starter_issues",
+    ),
+    (
+        "GET",
+        "/api/projects/p-1/starter-issues/1",
+        "sessions.starter_issues",
+    ),
     (
         "POST",
         "/api/bots/estop/release-challenge",
@@ -483,6 +494,7 @@ fn methods_for(verb: Verb) -> &'static [&'static str] {
     match verb {
         Verb::Get => &["GET", "HEAD"],
         Verb::Post => &["POST"],
+        Verb::GetPost => &["GET", "HEAD", "POST"],
         Verb::Any => &["GET", "HEAD", "POST", "PUT", "DELETE", "PATCH", "OPTIONS"],
     }
 }

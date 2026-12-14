@@ -2,8 +2,11 @@ import {
   byStart,
   hasEarlierTurns,
   type ItemEntry,
+  isTerminalItemStatus,
+  isTerminalTurnStatus,
   type ThreadState,
   type TranscriptState,
+  type TurnState,
 } from "./reducer";
 
 // A loaded transcript is always the latest turns of the root thread (§6): a snapshot asks for
@@ -12,8 +15,31 @@ import {
 // only ever start at the end), so the lower count is the transcript reaching further back.
 
 /** Whether `have` already holds all of `next`: it is as new, and reaches back as far. */
+function hasNewerTerminalTransition(have: TranscriptState, next: TranscriptState): boolean {
+  for (const [id, turn] of Object.entries(next.turns)) {
+    const existing = have.turns[id];
+    if (isTerminalTurnStatus(turn.status) && (!existing || existing.status === "running")) {
+      return true;
+    }
+  }
+  for (const [id, entry] of Object.entries(next.items)) {
+    const existing = have.items[id];
+    if (
+      isTerminalItemStatus(entry.item.status) &&
+      existing &&
+      existing.item.status === "in_progress"
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
 export function coversTranscript(have: TranscriptState, next: TranscriptState): boolean {
   const coverage = compareCoverage(have, next);
+  if (have.seq === next.seq && hasNewerTerminalTransition(have, next)) {
+    return false;
+  }
   return have.seq >= next.seq && coverage !== undefined && coverage <= 0;
 }
 
@@ -49,12 +75,49 @@ export function mergeTranscripts(have: TranscriptState, next: TranscriptState): 
   const nextHasCount =
     coverage === 0 && have.hasMoreTurns !== undefined && next.hasMoreTurns === undefined;
   const [back, front] = nextIsEarlier || nextHasCount ? [next, have] : [have, next];
+  const sameSeq = next.seq === have.seq;
+  const turns: Record<string, TurnState> = { ...older.turns };
+  for (const [id, turn] of Object.entries(newer.turns)) {
+    const prev = turns[id];
+    if (prev && isTerminalTurnStatus(prev.status) && turn.status === "running") {
+      continue;
+    }
+    if (sameSeq && prev?.status === "interrupted" && turn.status === "completed") {
+      continue;
+    }
+    turns[id] = turn;
+  }
   const items: Record<string, ItemEntry> = { ...older.items };
   for (const [id, entry] of Object.entries(newer.items)) {
-    const position = entry.position ?? older.items[id]?.position;
-    items[id] = position === undefined ? entry : { ...entry, position };
+    const prev = older.items[id];
+    const position = entry.position ?? prev?.position;
+    if (prev && isTerminalItemStatus(prev.item.status) && entry.item.status === "in_progress") {
+      items[id] = position === undefined ? prev : { ...prev, position };
+      continue;
+    }
+    const ownerTurn = turns[entry.turnId];
+    if (
+      ownerTurn?.status === "interrupted" &&
+      sameSeq &&
+      prev?.item.status === "cancelled" &&
+      entry.item.status !== "cancelled"
+    ) {
+      items[id] = position === undefined ? prev : { ...prev, position };
+      continue;
+    }
+    const resolvedItem =
+      ownerTurn?.status === "interrupted" && entry.item.status === "in_progress"
+        ? { ...entry.item, status: "cancelled" as const }
+        : entry.item;
+    const nextEntry: ItemEntry =
+      resolvedItem === entry.item ? entry : { ...entry, item: resolvedItem };
+    items[id] = position === undefined ? nextEntry : { ...nextEntry, position };
   }
-  const turns = { ...older.turns, ...newer.turns };
+  for (const [id, entry] of Object.entries(items)) {
+    if (turns[entry.turnId]?.status === "interrupted" && entry.item.status === "in_progress") {
+      items[id] = { ...entry, item: { ...entry.item, status: "cancelled" } };
+    }
+  }
   const threads: Record<string, ThreadState> = {};
   for (const id of new Set([...Object.keys(back.threads), ...Object.keys(front.threads)])) {
     const meta = newer.threads[id] ?? older.threads[id];

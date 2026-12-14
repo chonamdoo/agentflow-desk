@@ -305,6 +305,17 @@ pub async fn handle_bot_workflows_subroute(
     Some(reply(ctx, StatusCode::OK, notify, res).await)
 }
 
+fn parse_optional_generation(v: Option<&Value>) -> Result<Option<i64>, &'static str> {
+    match v {
+        None | Some(Value::Null) => Ok(None),
+        Some(val) => val
+            .as_i64()
+            .filter(|&g| g >= 1)
+            .map(Some)
+            .ok_or("Field `generation` must be a positive integer"),
+    }
+}
+
 pub async fn handle_workflow_handoff_complete(
     run_id: &str,
     handoff_id: &str,
@@ -313,6 +324,14 @@ pub async fn handle_workflow_handoff_complete(
     if let Some(r) = ro_err(ctx) {
         return r;
     }
+    let rid = match decode_wf_id(run_id) {
+        Ok(id) => id,
+        Err(m) => return ctx.err(StatusCode::BAD_REQUEST, "invalid_workflow_handoff", m),
+    };
+    let hid = match decode_wf_id(handoff_id) {
+        Ok(id) => id,
+        Err(m) => return ctx.err(StatusCode::BAD_REQUEST, "invalid_workflow_handoff", m),
+    };
     let body = match ctx.parse_json_or_empty() {
         Ok(v) => v,
         Err(r) => return *r,
@@ -330,7 +349,25 @@ pub async fn handle_workflow_handoff_complete(
             "Conflicting `approved` values in request body",
         );
     }
-    let out = body.get("output").cloned().unwrap_or(body);
+    let top_gen = match parse_optional_generation(body.get("generation")) {
+        Ok(v) => v,
+        Err(m) => return ctx.err(StatusCode::BAD_REQUEST, "invalid_workflow_handoff", m),
+    };
+    let out_gen =
+        match parse_optional_generation(body.get("output").and_then(|v| v.get("generation"))) {
+            Ok(v) => v,
+            Err(m) => return ctx.err(StatusCode::BAD_REQUEST, "invalid_workflow_handoff", m),
+        };
+    if let (Some(tg), Some(og)) = (top_gen, out_gen)
+        && tg != og
+    {
+        return ctx.err(
+            StatusCode::BAD_REQUEST,
+            "invalid_workflow_handoff",
+            "Conflicting `generation` values in request body",
+        );
+    }
+    let mut out = body.get("output").cloned().unwrap_or(body);
     if out.get("approved").and_then(Value::as_bool).is_none() {
         return ctx.err(
             StatusCode::BAD_REQUEST,
@@ -338,7 +375,12 @@ pub async fn handle_workflow_handoff_complete(
             "Field `approved` (boolean) is required",
         );
     }
-    let (rid, hid) = (run_id.to_string(), handoff_id.to_string());
+    if let Some(g) = top_gen
+        && out_gen.is_none()
+        && let Some(obj) = out.as_object_mut()
+    {
+        obj.insert("generation".into(), json!(g));
+    }
     let host_mode_adv = ctx.host_state.current_mode();
     let rid_stop = rid.clone();
     let data_dir_adv = ctx.data_dir.to_path_buf();
@@ -396,63 +438,65 @@ pub async fn handle_workflow_handoff_complete(
     if let Err(stop_err) = crate::policy_shadow::enforce_stop_run_db_result(stop_check) {
         return stop_err.http_response(ctx.csp_host, ctx.skip_csp);
     }
-    let shadow_db = std::sync::Arc::clone(ctx.db);
     let shadow_rid = rid.clone();
     let shadow_hid = hid.clone();
-    let shadow_data_dir = ctx.data_dir.to_path_buf();
-    let shadow_host_mode = ctx.host_state.current_mode();
-    crate::policy_shadow::spawn_shadow_task("workflow_step_advance", move || {
-        let bot_id = shadow_db
-            .get_workflow_run_bot_id(&shadow_rid)
-            .ok()
-            .flatten();
-        let Ok((req_provider, pref_model, pref_account, bot_paused)) =
-            crate::policy_shadow::bot_requested_provider_target(&shadow_db, bot_id.as_deref())
-        else {
-            return;
-        };
-        let actual_estop = shadow_db.is_estop_active().unwrap_or(false);
-        let _ = crate::policy_shadow::evaluate_provider_site_shadow(
-            crate::policy_shadow::ProviderShadowParams {
-                db: &shadow_db,
-                data_dir: &shadow_data_dir,
-                host_mode: shadow_host_mode,
-                site: "workflow_step_advance",
-                session_id: None,
-                ctx: crate::policy_shadow::ShadowContext {
-                    bot_id,
-                    project_id: None,
-                    reference_id: Some(format!("{shadow_rid}:{shadow_hid}")),
-                },
-                scope_paused: bot_paused,
-                project_paused: false,
-                requested_provider: &req_provider,
-                requested_model: pref_model.as_deref(),
-                requested_account: pref_account.as_deref(),
-                account_ready: true,
-                backup_accounts: Vec::new(),
-                write_target: None,
-                requested_autonomy: af_protocol::policy::AutonomyLevel::ReadOnly,
-                shape_cap: af_protocol::policy::AutonomyLevel::ReadOnly,
-                parent_cap: af_protocol::policy::AutonomyLevel::Full,
-                grant: af_protocol::policy::ElevationGrant::Owner,
-                attended: false,
-                is_blackbox: false,
-                actual: crate::policy_shadow::ActualExecution {
-                    will_start: !actual_estop,
-                    deny_reason: actual_estop.then(|| "estop_active".to_string()),
-                    provider: Some(req_provider.clone()),
-                    model: pref_model.clone(),
-                    account: pref_account.clone(),
-                    autonomy: Some(af_protocol::policy::AutonomyLevel::ReadOnly),
-                    ask: Some(af_protocol::policy::ApprovalAskPolicy::Reject),
-                },
-            },
-        );
-    });
     let r = run_db(ctx.db, move |db| {
         db.complete_workflow_handoff_and_advance(&rid, &hid, &out)
     })
     .await;
+    if r.is_ok() {
+        let shadow_db = std::sync::Arc::clone(ctx.db);
+        let shadow_data_dir = ctx.data_dir.to_path_buf();
+        let shadow_host_mode = ctx.host_state.current_mode();
+        crate::policy_shadow::spawn_shadow_task("workflow_step_advance", move || {
+            let bot_id = shadow_db
+                .get_workflow_run_bot_id(&shadow_rid)
+                .ok()
+                .flatten();
+            let Ok((req_provider, pref_model, pref_account, bot_paused)) =
+                crate::policy_shadow::bot_requested_provider_target(&shadow_db, bot_id.as_deref())
+            else {
+                return;
+            };
+            let actual_estop = shadow_db.is_estop_active().unwrap_or(false);
+            let _ = crate::policy_shadow::evaluate_provider_site_shadow(
+                crate::policy_shadow::ProviderShadowParams {
+                    db: &shadow_db,
+                    data_dir: &shadow_data_dir,
+                    host_mode: shadow_host_mode,
+                    site: "workflow_step_advance",
+                    session_id: None,
+                    ctx: crate::policy_shadow::ShadowContext {
+                        bot_id,
+                        project_id: None,
+                        reference_id: Some(format!("{shadow_rid}:{shadow_hid}")),
+                    },
+                    scope_paused: bot_paused,
+                    project_paused: false,
+                    requested_provider: &req_provider,
+                    requested_model: pref_model.as_deref(),
+                    requested_account: pref_account.as_deref(),
+                    account_ready: true,
+                    backup_accounts: Vec::new(),
+                    write_target: None,
+                    requested_autonomy: af_protocol::policy::AutonomyLevel::ReadOnly,
+                    shape_cap: af_protocol::policy::AutonomyLevel::ReadOnly,
+                    parent_cap: af_protocol::policy::AutonomyLevel::Full,
+                    grant: af_protocol::policy::ElevationGrant::Owner,
+                    attended: false,
+                    is_blackbox: false,
+                    actual: crate::policy_shadow::ActualExecution {
+                        will_start: !actual_estop,
+                        deny_reason: actual_estop.then(|| "estop_active".to_string()),
+                        provider: Some(req_provider.clone()),
+                        model: pref_model.clone(),
+                        account: pref_account.clone(),
+                        autonomy: Some(af_protocol::policy::AutonomyLevel::ReadOnly),
+                        ask: Some(af_protocol::policy::ApprovalAskPolicy::Reject),
+                    },
+                },
+            );
+        });
+    }
     reply(ctx, StatusCode::OK, true, r).await
 }

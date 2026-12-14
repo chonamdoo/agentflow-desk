@@ -3,6 +3,7 @@ import {
   AfStateSchema,
   AGENT_EVENT_TYPES,
   AgentEvent,
+  ArchivedSessionsPage,
   Automation,
   agentEventToNewEvent,
   ClaudeSdkStatus,
@@ -23,6 +24,7 @@ import {
   isAgentEnvelope,
   Project,
   ProviderStatus,
+  Role,
   RuntimeResponse,
   ServerToClientMessage,
   Session,
@@ -32,6 +34,8 @@ import {
   Snapshot,
   SOURCE_VERSION,
   sortProjects,
+  TranscriptSearchQuery,
+  TranscriptSearchRole,
   Turn,
 } from "../src";
 import {
@@ -227,6 +231,32 @@ describe("persisted events", () => {
         type: "automation.updated",
         sessionId: null,
         payload: { automationId: sampleAutomation.id, projectId: null },
+      },
+      {
+        type: "schedule.updated",
+        sessionId: null,
+        payload: {
+          action: "automation_schedule_updated",
+          automationId: sampleAutomation.id,
+          projectId: "p1",
+          paused: null,
+          botId: null,
+          routineId: null,
+          runId: null,
+          estop: null,
+        },
+      },
+      {
+        type: "schedule.updated",
+        sessionId: null,
+        payload: {
+          action: "routine_updated",
+          botId: "bot-1",
+          routineId: "rt-1",
+          runId: null,
+          paused: false,
+          estop: null,
+        },
       },
       { type: "settings.updated", sessionId: null, payload: { settings: defaultSettings() } },
       {
@@ -821,5 +851,66 @@ describe("health response", () => {
       HealthResponse.safeParse({ ok: true, name: "other", version: "0.7.10", uptimeSec: 12 })
         .success,
     ).toBe(false);
+  });
+});
+
+describe("§40 unified session role policy", () => {
+  it("accepts the four canonical wire roles and preserves worker in sessions and archived pages", () => {
+    for (const role of ["orchestrator", "pm", "agent", "worker"] as const) {
+      expect(Role.parse(role)).toBe(role);
+      const parsed = roundTrip(Session, { ...sampleSession, role });
+      expect(parsed.role).toBe(role);
+    }
+    const archivedWorker = Session.parse({
+      ...sampleSession,
+      id: "worker-archived-1",
+      role: "worker",
+      status: "archived",
+      archivedAt: ts,
+    });
+    const archivedPage = roundTrip(ArchivedSessionsPage, {
+      sessions: [archivedWorker],
+      nextCursor: null,
+    });
+    expect(archivedPage.sessions[0]?.role).toBe("worker");
+    const env = roundTrip(EventEnvelope, {
+      seq: 12,
+      ts,
+      sessionId: archivedWorker.id,
+      type: "session.updated",
+      payload: { session: archivedWorker },
+    });
+    expect(env.type === "session.updated" && env.payload.session.role).toBe("worker");
+  });
+
+  it("rejects unknown and legacy session roles on wire schemas", () => {
+    for (const invalid of [
+      "unknown",
+      "legacy-custom",
+      "coder",
+      "explorer",
+      "researcher",
+      "readonly",
+      "read-only",
+      "worker2",
+      "",
+    ]) {
+      expect(Role.safeParse(invalid).success, invalid).toBe(false);
+      expect(Session.safeParse({ ...sampleSession, role: invalid }).success, invalid).toBe(false);
+    }
+  });
+
+  it("keeps §34.1 transcript search role filter restricted to orchestrator, pm, and agent", () => {
+    for (const allowed of ["orchestrator", "pm", "agent"] as const) {
+      expect(TranscriptSearchRole.parse(allowed)).toBe(allowed);
+      expect(TranscriptSearchQuery.parse({ q: "needle", role: allowed }).role).toBe(allowed);
+    }
+    for (const disallowed of ["worker", "unknown", "explorer", "coder", "readonly"]) {
+      expect(TranscriptSearchRole.safeParse(disallowed).success, disallowed).toBe(false);
+      expect(
+        TranscriptSearchQuery.safeParse({ q: "needle", role: disallowed }).success,
+        disallowed,
+      ).toBe(false);
+    }
   });
 });

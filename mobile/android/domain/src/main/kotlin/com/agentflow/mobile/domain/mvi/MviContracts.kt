@@ -14,8 +14,10 @@ import kotlinx.collections.immutable.persistentSetOf
 import kotlinx.collections.immutable.toImmutableList
 import kotlinx.collections.immutable.toImmutableSet
 import com.agentflow.mobile.core.model.ChatModelOption
+import com.agentflow.mobile.core.model.ApprovalDispatchMetrics
 import com.agentflow.mobile.core.model.ApprovalOutcome
 import com.agentflow.mobile.core.model.ApprovalScopeChoice
+import com.agentflow.mobile.core.model.ApprovalScreenReadState
 import com.agentflow.mobile.core.model.BotApprovalItem
 import com.agentflow.mobile.core.model.BotAutomationSummary
 import com.agentflow.mobile.core.model.BotBrowserCapabilityState
@@ -61,7 +63,11 @@ data class HomeUiState(
     val vpnState: VpnTransportState = VpnTransportState(),
     val errorMessage: String? = null,
     val authExpired: Boolean = false,
-)
+    val connectionLost: Boolean = false,
+) {
+    val isHostOffline: Boolean
+        get() = activeHost != null && !authExpired && (connectionLost || !errorMessage.isNullOrBlank())
+}
 
 sealed interface HomeUiIntent {
     data object Refresh : HomeUiIntent
@@ -84,16 +90,28 @@ object HomeReducer : MviReducer<HomeUiState, HomeUiIntent, HomeUiEffect> {
         when (intent) {
             HomeUiIntent.Refresh -> Reduction(state.copy(isLoading = true, errorMessage = null))
             is HomeUiIntent.SnapshotLoaded -> Reduction(
-                state.copy(isLoading = false, snapshot = intent.snapshot, errorMessage = null, authExpired = false),
+                state.copy(
+                    isLoading = false,
+                    snapshot = intent.snapshot,
+                    errorMessage = null,
+                    authExpired = false,
+                    connectionLost = false,
+                ),
             )
             is HomeUiIntent.LoadFailed -> Reduction(
-                state.copy(isLoading = false, errorMessage = intent.message, authExpired = intent.authExpired),
+                state.copy(
+                    isLoading = false,
+                    errorMessage = intent.message,
+                    authExpired = intent.authExpired,
+                    connectionLost = !intent.authExpired,
+                ),
             )
             is HomeUiIntent.HostChanged -> Reduction(
                 state.copy(
                     activeHost = intent.host,
                     vpnState = intent.vpn,
                     authExpired = if (intent.host != state.activeHost) false else state.authExpired,
+                    connectionLost = if (intent.host != state.activeHost) false else state.connectionLost,
                     snapshot = state.snapshot.takeIf { intent.host == state.activeHost },
                     errorMessage = state.errorMessage.takeIf { intent.host == state.activeHost },
                     isLoading = state.isLoading && intent.host == state.activeHost,
@@ -130,6 +148,9 @@ data class InboxUiState(
     val approvals: List<BotApprovalItem> = emptyList(),
     val pendingApprovalIds: Set<String> = emptySet(),
     val awaitingSnapshotIds: Set<String> = emptySet(),
+    val terminalApprovalIds: Set<String> = emptySet(),
+    val readState: ApprovalScreenReadState = ApprovalScreenReadState.Authoritative,
+    val dispatchMetrics: ApprovalDispatchMetrics = ApprovalDispatchMetrics(),
     val lastOutcome: ApprovalOutcome? = null,
     val rejectDraftById: Map<String, String> = emptyMap(),
     val errorMessage: String? = null,
@@ -139,10 +160,15 @@ sealed interface InboxUiIntent {
     data object Refresh : InboxUiIntent
     data class Loaded(val items: List<BotApprovalItem>) : InboxUiIntent
     data class LoadFailed(val message: String) : InboxUiIntent
+    data class FeedReadStateChanged(val readState: ApprovalScreenReadState) : InboxUiIntent
+    data class HostSessionReset(val readState: ApprovalScreenReadState) : InboxUiIntent
+    data class DispatchMetricsChanged(
+        val metrics: ApprovalDispatchMetrics,
+        val terminalApprovalIds: Set<String>,
+    ) : InboxUiIntent
     data class UpdateRejectDraft(val approvalId: String, val reason: String) : InboxUiIntent
     data class RequestDecision(val item: BotApprovalItem, val scope: ApprovalScopeChoice) : InboxUiIntent
     data class DecisionCompleted(val outcome: ApprovalOutcome) : InboxUiIntent
-    /** The request never got an answer (network error): release the pending lock so the buttons recover. */
     data class DecisionFailed(val approvalId: String, val message: String) : InboxUiIntent
 }
 
@@ -161,39 +187,75 @@ sealed interface InboxUiEffect {
 }
 
 object InboxReducer : MviReducer<InboxUiState, InboxUiIntent, InboxUiEffect> {
+    private val terminalConflictMarkers = listOf(
+        "approval_not_pending",
+        "approval_already_consumed",
+        "ticket_already_consumed",
+        "approval_expired",
+        "approval_not_found",
+    )
+
     override fun reduce(state: InboxUiState, intent: InboxUiIntent): Reduction<InboxUiState, InboxUiEffect> =
         when (intent) {
             InboxUiIntent.Refresh -> Reduction(state.copy(isLoading = true, errorMessage = null))
-            is InboxUiIntent.Loaded -> Reduction(
+            is InboxUiIntent.Loaded -> {
+                val activeIds = intent.items.mapTo(mutableSetOf()) { it.approvalId }
+                Reduction(
+                    state.copy(
+                        isLoading = false,
+                        approvals = intent.items,
+                        awaitingSnapshotIds = state.awaitingSnapshotIds.intersect(activeIds),
+                        errorMessage = (state.readState as? ApprovalScreenReadState.Error)?.message,
+                    ),
+                )
+            }
+            is InboxUiIntent.LoadFailed -> Reduction(state.copy(isLoading = false, errorMessage = intent.message))
+            is InboxUiIntent.FeedReadStateChanged -> Reduction(
                 state.copy(
-                    isLoading = false,
-                    approvals = intent.items,
-                    awaitingSnapshotIds = state.awaitingSnapshotIds.intersect(intent.items.map { it.approvalId }.toSet()),
-                    errorMessage = null,
+                    readState = intent.readState,
+                    isLoading = intent.readState is ApprovalScreenReadState.Loading,
+                    errorMessage = (intent.readState as? ApprovalScreenReadState.Error)?.message,
                 ),
             )
-            is InboxUiIntent.LoadFailed -> Reduction(state.copy(isLoading = false, errorMessage = intent.message))
+            is InboxUiIntent.HostSessionReset -> Reduction(
+                InboxUiState(
+                    isLoading = intent.readState is ApprovalScreenReadState.Loading,
+                    readState = intent.readState,
+                    errorMessage = (intent.readState as? ApprovalScreenReadState.Error)?.message,
+                ),
+            )
+            is InboxUiIntent.DispatchMetricsChanged -> Reduction(
+                state.copy(
+                    dispatchMetrics = intent.metrics,
+                    terminalApprovalIds = intent.terminalApprovalIds,
+                ),
+            )
             is InboxUiIntent.UpdateRejectDraft -> Reduction(
                 state.copy(rejectDraftById = state.rejectDraftById + (intent.approvalId to intent.reason)),
             )
             is InboxUiIntent.RequestDecision -> {
+                val approvalId = intent.item.approvalId
                 val actionClass = intent.item.descriptor.actionClass
-                if (intent.scope == ApprovalScopeChoice.ALWAYS && !actionClass.allowsAlwaysPromotion) {
-                    Reduction(
-                        state,
-                        listOf(InboxUiEffect.ShowMessage("이 작업 종류는 자동 실행 불가 (매번 확인 필수)", isRefusal = true)),
-                    )
-                } else {
-                    Reduction(
-                        state.copy(pendingApprovalIds = state.pendingApprovalIds + intent.item.approvalId),
-                        listOf(
-                            InboxUiEffect.ExecuteDecision(
-                                item = intent.item,
-                                scope = intent.scope,
-                                rejectionReason = state.rejectDraftById[intent.item.approvalId],
+                when {
+                    approvalId in state.pendingApprovalIds ||
+                        approvalId in state.awaitingSnapshotIds ||
+                        approvalId in state.terminalApprovalIds -> Reduction(state)
+                    intent.scope == ApprovalScopeChoice.ALWAYS && !actionClass.allowsAlwaysPromotion ->
+                        Reduction(
+                            state,
+                            listOf(InboxUiEffect.ShowMessage("이 작업 종류는 자동 실행 불가 (매번 확인 필수)", isRefusal = true)),
+                        )
+                    else ->
+                        Reduction(
+                            state.copy(pendingApprovalIds = state.pendingApprovalIds + approvalId),
+                            listOf(
+                                InboxUiEffect.ExecuteDecision(
+                                    item = intent.item,
+                                    scope = intent.scope,
+                                    rejectionReason = state.rejectDraftById[approvalId],
+                                ),
                             ),
-                        ),
-                    )
+                        )
                 }
             }
             is InboxUiIntent.DecisionFailed -> Reduction(
@@ -206,10 +268,18 @@ object InboxReducer : MviReducer<InboxUiState, InboxUiIntent, InboxUiEffect> {
                 } else {
                     state.awaitingSnapshotIds
                 }
+                val isTerminalConflict = !intent.outcome.accepted &&
+                    terminalConflictMarkers.any { intent.outcome.detail.contains(it) }
+                val nextTerminal = if (isTerminalConflict) {
+                    state.terminalApprovalIds + intent.outcome.approvalId
+                } else {
+                    state.terminalApprovalIds
+                }
                 Reduction(
                     state.copy(
                         pendingApprovalIds = state.pendingApprovalIds - intent.outcome.approvalId,
                         awaitingSnapshotIds = nextAwaiting,
+                        terminalApprovalIds = nextTerminal,
                         lastOutcome = intent.outcome,
                     ),
                     listOf(

@@ -120,7 +120,8 @@ open class StubApiService : AgentFlowApiService {
     override suspend fun getSnapshot(): Response<SnapshotResponseDto> = Response.success(SnapshotResponseDto())
     override suspend fun getBots(): Response<BotsListResponseDto> = Response.success(BotsListResponseDto())
     override suspend fun getBotsStatus(): Response<BotsStatusDto> = Response.success(BotsStatusDto())
-    override suspend fun getBotApprovals(): Response<BotApprovalsResponseDto> = Response.success(BotApprovalsResponseDto())
+    override suspend fun getBotApprovals(): Response<BotApprovalsResponseDto> =
+        Response.success(BotApprovalsResponseDto(approvals = emptyList()))
     override suspend fun issueBotTicket(request: IssueBotTicketRequestDto): Response<IssueBotTicketResponseDto> =
         Response.success(IssueBotTicketResponseDto(ticket = null))
     override suspend fun dispatchBotTicket(request: SignedTicketDispatchRequestDto): Response<TicketDispatchResponseDto> =

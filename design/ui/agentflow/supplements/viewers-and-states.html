@@ -1,0 +1,669 @@
+<!doctype html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<title>AgentFlow · 보완 시안 Batch 2 (뷰어 · 스킬 · 업데이트 · 승인)</title>
+<link rel="stylesheet" href="viewers-and-states.css">
+</head>
+<body>
+<div class="lab" id="lab" role="toolbar" aria-label="보완 시안 Batch 2 전환">
+  <strong>#1042 Batch 2</strong>
+  <select id="selPlatform" aria-label="플랫폼">
+    <option value="웹">웹 · 1280×800</option>
+    <option value="Mac">Mac · 1440×900</option>
+    <option value="Android">Android · 360×740</option>
+    <option value="iOS">iOS · 390×844</option>
+  </select>
+  <select id="selTheme" aria-label="테마">
+    <option value="dark">다크</option>
+    <option value="light">라이트</option>
+  </select>
+  <button type="button" data-scene="stored-page-blocks">StoredPage 블록 5종</button>
+  <button type="button" data-scene="stored-page-states">StoredPage 로딩·만료·오류</button>
+  <button type="button" data-scene="skills-sync-states">SkillSync 4상태</button>
+  <button type="button" data-scene="bot-pinned-skills">BotPinnedSkills 3상태</button>
+  <button type="button" data-scene="update-entry-states">업데이트 배지·숨김복원·새로고침</button>
+  <button type="button" data-scene="mobile-update-states">모바일 업데이트 누락 상태</button>
+  <button type="button" data-scene="approvals-edge-states">모바일 승인 빈·오류·거절·만료</button>
+</div>
+<div class="app-root" id="root"></div>
+<script>
+const ICONS = {
+  home:'<path d="m3 10.5 9-7.5 9 7.5M5 9.5V20h5v-6h4v6h5V9.5"/>',
+  shield:'<path d="M12 2.5 4 6v5.5c0 4.8 3.6 8.3 8 10 4.4-1.7 8-5.2 8-10V6Z"/><path d="m9 12 2 2 4-4"/>',
+  folder:'<path d="M3 6a1.5 1.5 0 0 1 1.5-1.5h4.8l2 2.5h8.2A1.5 1.5 0 0 1 21 8.5v9.5a1.5 1.5 0 0 1-1.5 1.5h-15A1.5 1.5 0 0 1 3 18Z"/>',
+  bots:'<path d="M7 6V5a2 2 0 0 1 2-2h10a2 2 0 0 1 2 2v7a2 2 0 0 1-2 2h-1M3 10a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v6a2 2 0 0 1-2 2H8l-4 3v-3q-1 0-1-2Z"/>',
+  layers:'<path d="m3 7 9-4.5L21 7l-9 4.5Z"/><path d="m3 12 9 4.5 9-4.5"/><path d="m3 17 9 4.5 9-4.5"/>',
+  download:'<path d="M12 4v11"/><path d="m7.5 11.5 4.5 4.5 4.5-4.5"/><path d="M4 19h16"/>',
+  right:'<path d="m9 6 6 6-6 6"/>',
+  refresh:'<path d="M20 11a8 8 0 1 0 2 5.3"/><path d="M20 4v7h-7"/>',
+  close:'<path d="M6 6 18 18M18 6 6 18"/>',
+  lock:'<rect x="5" y="10" width="14" height="10" rx="2"/><path d="M8 10V7a4 4 0 1 1 8 0v3"/>',
+  warn:'<path d="M12 3 2.5 19.5h19Z"/><path d="M12 9.5v4.5"/><path d="M12 17h.01"/>',
+  check:'<path d="m4.5 12.5 5 5L19.5 7"/>',
+  search:'<circle cx="11" cy="11" r="7"/><path d="m20 20-3.5-3.5"/>',
+  laptop:'<path d="M4 16V6a1 1 0 0 1 1-1h14a1 1 0 0 1 1 1v10"/><path d="M2 16h20a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2Z"/>',
+  upload:'<path d="M12 16V5"/><path d="m7.5 9.5 4.5-4.5 4.5 4.5"/><path d="M4 19h16"/>',
+  spark:'<path d="M12 3c1 5 2 6 7 7-5 1-6 2-7 7-1-5-2-6-7-7 5-1 6-2 7-7Z"/>'
+};
+
+function ico(name, size = 18) {
+  return `<svg width="${size}" height="${size}" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">${ICONS[name] || ''}</svg>`;
+}
+
+const ALL_SCENES = [
+  'stored-page-blocks',
+  'stored-page-states',
+  'skills-sync-states',
+  'bot-pinned-skills',
+  'update-entry-states',
+  'mobile-update-states',
+  'approvals-edge-states'
+];
+
+const params = new URLSearchParams(location.search);
+const state = {
+  platform: ['웹', 'Mac', 'Android', 'iOS'].includes(params.get('p')) ? params.get('p') : '웹',
+  theme: params.get('theme') === 'light' ? 'light' : 'dark',
+  scene: ALL_SCENES.includes(params.get('scene')) ? params.get('scene') : 'stored-page-blocks',
+  clean: params.has('clean'),
+  alertEnabled: true
+};
+
+function isMobile() {
+  return state.platform === 'Android' || state.platform === 'iOS';
+}
+
+function renderStoredPageBlocks() {
+  return `
+    <div class="scene-head">
+      <h1>StoredPage · 저장 대시보드 블록 뷰</h1>
+      <span class="scene-badge">#1060 · #807 · page_blocks_v1</span>
+    </div>
+    <section class="card" data-measure="bot-pages-viewer" aria-label="저장 페이지 뷰어">
+      <div class="card-head">
+        <div>
+          <h2 class="card-title">주간 릴리즈 현황 대시보드</h2>
+          <p class="card-sub">PR 리뷰 · 버전 v3 · 불활성 투영 (sandbox="") · 잔여 유효 9분 42초</p>
+        </div>
+        <div class="btn-row">
+          <span class="pill good">무폴링 · 로컬 만료 감시</span>
+          <button type="button" class="btn btn-soft" data-measure="close-page-viewer-btn">미리보기 닫기</button>
+        </div>
+      </div>
+
+      <div class="grid-2" data-measure="stored-page-content">
+        <article class="sub-card" data-measure="block-kpi-grid">
+          <div class="sub-head">
+            <h3>핵심 지표 요약</h3>
+            <span class="mono-tag">KpiGrid</span>
+          </div>
+          <div class="kpi-grid">
+            <div class="kpi-item"><span class="kpi-label">통과율</span><strong class="kpi-val">98.4%</strong></div>
+            <div class="kpi-item"><span class="kpi-label">실패 건</span><strong class="kpi-val">2건</strong></div>
+            <div class="kpi-item"><span class="kpi-label">평균 응답</span><strong class="kpi-val">142ms</strong></div>
+          </div>
+        </article>
+
+        <article class="sub-card" data-measure="block-callout">
+          <div class="sub-head">
+            <h3>배포 전 확인 메모</h3>
+            <span class="mono-tag">Callout</span>
+          </div>
+          <div class="alert-box wash">
+            <strong>세션 만료 검사 기준 변경</strong>
+            <span>HTTP Date 헤더와 단조 시계(performance.now) 중 큰 경과값을 사용해 절전 복귀 즉시 만료 페이지를 숨깁니다.</span>
+          </div>
+        </article>
+
+        <article class="sub-card" data-measure="block-slide-deck">
+          <div class="sub-head">
+            <h3>주요 변경 슬라이드</h3>
+            <span class="mono-tag">SlideDeck</span>
+          </div>
+          <div class="slide-box">
+            <h4>1 / 2 · 이중 시계 로컬 만료 판정</h4>
+            <p>10초 네트워크 폴링을 제거하고 표시 중일 때만 최대 15초 로컬 재평가 타이머를 실행합니다.</p>
+            <small>캡션 · hidden 전환 시 타이머·리스너 0건</small>
+          </div>
+        </article>
+
+        <article class="sub-card" data-measure="block-svg-chart">
+          <div class="sub-head">
+            <h3>일별 회귀 통과 추이</h3>
+            <span class="mono-tag">SvgChart</span>
+          </div>
+          <div class="chart-box">
+            <svg class="chart-svg" viewBox="0 0 280 74" role="img" aria-label="월~금 회귀 통과 추이 막대 차트">
+              <rect x="10" y="34" width="36" height="34" rx="6" fill="var(--soft)"/>
+              <rect x="64" y="24" width="36" height="44" rx="6" fill="var(--soft)"/>
+              <rect x="118" y="18" width="36" height="50" rx="6" fill="var(--wash)"/>
+              <rect x="172" y="12" width="36" height="56" rx="6" fill="var(--primary)"/>
+              <rect x="226" y="6" width="36" height="62" rx="6" fill="var(--good)"/>
+            </svg>
+            <div class="chart-legend"><span>월 84</span><span>화 89</span><span>수 93</span><span>목 96</span><span>금 98</span></div>
+          </div>
+        </article>
+      </div>
+
+      <article class="sub-card" data-measure="block-data-table">
+        <div class="sub-head">
+          <h3>저장 번들 형식 대조표</h3>
+          <span class="mono-tag">DataTable</span>
+        </div>
+        <div class="table-wrap">
+          <table class="data-table">
+            <thead>
+              <tr><th>페이지 ID</th><th>형식</th><th>검증 상태</th><th>만료 정책</th></tr>
+            </thead>
+            <tbody>
+              <tr><td>page-release-01</td><td>page_blocks_v1</td><td>SHA-256 일치</td><td>HTTP Date + 단조 시계</td></tr>
+              <tr><td>page-summary-02</td><td>html_subset</td><td>무속성 불활성 투영</td><td>철회 시 410 즉시 차단</td></tr>
+            </tbody>
+          </table>
+        </div>
+      </article>
+    </section>
+  `;
+}
+
+function renderStoredPageStates() {
+  return `
+    <div class="scene-head">
+      <h1>StoredPage · 로딩 · 만료 · 오류 · 불활성 빈 상태</h1>
+      <span class="scene-badge">#1060 · #807 · fail-closed</span>
+    </div>
+    <div class="grid-3">
+      <section class="card" data-measure="stored-state-loading" aria-label="로딩 상태">
+        <div class="sub-head">
+          <h2 class="card-title">불러오는 중</h2>
+          <span class="mono-tag">loading</span>
+        </div>
+        <p class="card-sub" role="status">저장된 미리보기 번들과 서명을 확인하는 중…</p>
+        <div class="skel-stack" aria-hidden="true">
+          <div class="skel-bar w60"></div>
+          <div class="skel-bar w85"></div>
+          <div class="skel-bar w40"></div>
+        </div>
+        <div class="btn-row">
+          <button type="button" class="btn btn-soft" data-measure="stored-loading-close">닫기</button>
+        </div>
+      </section>
+
+      <section class="card" data-measure="stored-state-expired" aria-label="만료 상태">
+        <div class="sub-head">
+          <h2 class="card-title">미리보기 만료</h2>
+          <span class="pill warn">expired</span>
+        </div>
+        <div class="alert-box warn" role="status">
+          <strong>표시 유효 시간이 지났습니다</strong>
+          <span>절전 복귀 또는 잔여 시간 만료로 본문을 즉시 숨겼습니다. 추가 폴링 요청은 보내지 않았습니다.</span>
+        </div>
+        <div class="btn-row">
+          <button type="button" class="btn btn-primary" data-measure="stored-expired-reload">${ico('refresh', 16)}<span>새 토큰으로 다시 열기</span></button>
+        </div>
+      </section>
+
+      <section class="card" data-measure="stored-state-error" aria-label="오류 및 철회 상태">
+        <div class="sub-head">
+          <h2 class="card-title">표시 차단 · 오류</h2>
+          <span class="pill danger">error · 410</span>
+        </div>
+        <div class="alert-box danger" role="alert">
+          <strong>미리보기를 열 수 없습니다 (HTTP 410)</strong>
+          <span>철회된 페이지이거나 SHA-256·Date 헤더 검증에 실패해 fail-closed로 차단했습니다.</span>
+        </div>
+        <div class="btn-row">
+          <button type="button" class="btn btn-soft" data-measure="stored-error-retry">다시 시도</button>
+          <button type="button" class="btn btn-soft" data-measure="stored-error-close">닫기</button>
+        </div>
+      </section>
+    </div>
+
+    <section class="card" data-measure="stored-html-subset-empty" aria-label="불활성 빈 본문 상태">
+      <div class="sub-head">
+        <h2 class="card-title">html_subset 빈 본문 구분</h2>
+        <span class="mono-tag">html_subset · sandbox=""</span>
+      </div>
+      <div class="alert-box neutral">
+        <strong>아직 표시할 내용이 없습니다.</strong>
+        <span>허용되지 않은 태그와 스크립트를 제거한 뒤 남은 텍스트가 없어 빈 상태로 분리 표시합니다.</span>
+      </div>
+    </section>
+  `;
+}
+
+function renderSkillsSyncStates() {
+  return `
+    <div class="scene-head">
+      <h1>스킬 동기화 패널 · /agents?tab=skills 4상태</h1>
+      <span class="scene-badge">#1063 · #842 · SkillSyncPanel</span>
+    </div>
+    <div class="grid-2">
+      <section class="card" data-measure="skills-sync-ready" aria-label="동기화 정상 상태">
+        <div class="sub-head">
+          <h2 class="card-title">동기화 정상 · 제안 있음</h2>
+          <span class="pill good">ready</span>
+        </div>
+        <div class="version-row">
+          <span>채널 <strong>stable</strong> · rev 14</span>
+          <span>적용 4 · 제거 0 · 차단 1</span>
+        </div>
+        <div class="sub-card">
+          <div class="sub-head">
+            <h3>버전 교체 제안 (2건 · 자동 적용 안 함)</h3>
+            <span class="mono-tag">재승인 필요</span>
+          </div>
+          <ul class="skill-list">
+            <li class="skill-row"><span>PR 리뷰 · <code>pr-review-checklist</code></span><code>1.4.0 → 1.5.0</code></li>
+            <li class="skill-row"><span>딥 드릴 · <code>release-smoke</code></span><code>2.1.0 → 2.2.0</code></li>
+          </ul>
+        </div>
+        <div class="btn-row">
+          <button type="button" class="btn btn-primary" data-measure="skills-sync-run-btn">${ico('refresh', 16)}<span>지금 동기화</span></button>
+        </div>
+      </section>
+
+      <section class="card" data-measure="skills-sync-empty" aria-label="동기화 제안 0건 상태">
+        <div class="sub-head">
+          <h2 class="card-title">실제 빈 제안 목록</h2>
+          <span class="pill accent">ready · 0건</span>
+        </div>
+        <div class="version-row">
+          <span>채널 <strong>stable</strong> · rev 14</span>
+          <span>적용 4 · 제거 0 · 차단 0</span>
+        </div>
+        <div class="alert-box neutral">
+          <strong>버전 교체 제안 0건</strong>
+          <span>고정된 스킬은 수동 교체 전까지 유지됩니다. 정상 응답일 때만 0건으로 표시합니다.</span>
+        </div>
+        <div class="btn-row">
+          <button type="button" class="btn btn-soft" data-measure="skills-sync-empty-refresh">${ico('refresh', 16)}<span>다시 확인</span></button>
+        </div>
+      </section>
+
+      <section class="card" data-measure="skills-sync-error" aria-label="동기화 오류 500 상태">
+        <div class="sub-head">
+          <h2 class="card-title">제안 조회 오류</h2>
+          <span class="pill danger">오류 (500)</span>
+        </div>
+        <div class="alert-box danger" role="alert">
+          <strong>제안 조회 오류 (HTTP 500 · sync_proposals_failed)</strong>
+          <span>서버 오류를 0건 빈 목록으로 숨기지 않고 오류 경보로 분리 표시합니다.</span>
+        </div>
+        <div class="btn-row">
+          <button type="button" class="btn btn-soft" data-measure="skills-sync-error-retry">${ico('refresh', 16)}<span>다시 시도</span></button>
+        </div>
+      </section>
+
+      <section class="card" data-measure="skills-sync-disabled" aria-label="동기화 빌드 미지원 상태">
+        <div class="sub-head">
+          <h2 class="card-title">동기화 빌드 미지원</h2>
+          <span class="pill">feature_disabled</span>
+        </div>
+        <div class="alert-box neutral">
+          <strong>동기화 제안 미지원 (skills_sync_disabled)</strong>
+          <span>현재 서버 빌드에서 스킬 동기화 기능이 비활성화되어 있습니다.</span>
+        </div>
+        <div class="btn-row">
+          <button type="button" class="btn btn-soft" data-measure="skills-sync-disabled-btn" disabled>지금 동기화</button>
+        </div>
+      </section>
+    </div>
+  `;
+}
+
+function renderBotPinnedSkills() {
+  return `
+    <div class="scene-head">
+      <h1>봇 인스펙터 · BotPinnedSkillsSection 3상태</h1>
+      <span class="scene-badge">#1063 · #842 · 고정 스킬</span>
+    </div>
+    <div class="grid-3">
+      <section class="card" data-measure="pinned-ready" aria-label="고정 스킬 목록 있음">
+        <div class="sub-head">
+          <h2 class="card-title">고정 스킬</h2>
+          <span class="pill accent">2</span>
+        </div>
+        <ul class="skill-list">
+          <li class="skill-row">
+            <span><strong>pr-review-checklist</strong> <code>v1.4.0</code></span>
+            <button type="button" class="btn btn-soft" data-measure="pinned-unpin-btn">고정 해제</button>
+          </li>
+          <li class="skill-row">
+            <span><strong>release-smoke</strong> <code>v2.1.0</code></span>
+            <button type="button" class="btn btn-soft" data-measure="pinned-unpin-btn-2">고정 해제</button>
+          </li>
+        </ul>
+        <input class="field-input" value="pr-review-checklist" aria-label="스킬 ID 지정" data-measure="pinned-id-input">
+        <div class="btn-row">
+          <button type="button" class="btn btn-primary" data-measure="pinned-import-btn">${ico('upload', 16)}<span>ZIP 고정 등록</span></button>
+        </div>
+        <p class="card-sub">버전 변경 시 이전 승인 세대는 자동 무효화됩니다.</p>
+      </section>
+
+      <section class="card" data-measure="pinned-empty" aria-label="고정 스킬 빈 상태">
+        <div class="sub-head">
+          <h2 class="card-title">고정 스킬</h2>
+          <span class="pill">0</span>
+        </div>
+        <div class="alert-box neutral">
+          <strong>고정된 스킬이 없습니다.</strong>
+          <span>정상 응답이 비어 있을 때만 표시합니다. ZIP 패키지로 새 스킬을 고정할 수 있습니다.</span>
+        </div>
+        <div class="btn-row">
+          <button type="button" class="btn btn-soft" data-measure="pinned-empty-upload">${ico('upload', 16)}<span>ZIP 파일 선택</span></button>
+        </div>
+      </section>
+
+      <section class="card" data-measure="pinned-error" aria-label="고정 스킬 오류 상태">
+        <div class="sub-head">
+          <h2 class="card-title">고정 스킬</h2>
+          <span class="pill danger">오류</span>
+        </div>
+        <div class="alert-box danger" role="alert">
+          <strong>고정 스킬 목록 조회 실패 (HTTP 500)</strong>
+          <span>조회 실패 시 "고정된 스킬이 없습니다" 문구를 표시하지 않습니다.</span>
+        </div>
+        <div class="btn-row">
+          <button type="button" class="btn btn-soft" data-measure="pinned-error-retry">${ico('refresh', 16)}<span>다시 시도</span></button>
+        </div>
+      </section>
+    </div>
+  `;
+}
+
+function renderUpdateEntryStates() {
+  return `
+    <div class="scene-head">
+      <h1>업데이트 진입 배지 · 확인 중 · 숨김 복원 · 새로고침 안내</h1>
+      <span class="scene-badge">#1053 · #1062 · 누락 상태 정본</span>
+    </div>
+    <div class="grid-2">
+      <section class="card" data-measure="update-checking-card" aria-label="업데이트 확인 중 상태">
+        <div class="sub-head">
+          <h2 class="card-title">업데이트 확인 중 · 버전 분리</h2>
+          <span class="pill accent">checking</span>
+        </div>
+        <div class="version-row">
+          <span>웹 번들 <strong>0.7.14</strong></span>
+          <span>원격 서버 <strong>0.7.15</strong></span>
+        </div>
+        <p class="card-sub">원격 서버 버전을 웹 번들 최신 상태로 오인하지 않습니다. 확인 중 중복 요청은 차단합니다.</p>
+        <div class="btn-row">
+          <button type="button" class="btn btn-soft" data-measure="update-checking-btn" disabled>${ico('refresh', 16)}<span>확인 중…</span></button>
+          <button type="button" class="btn-rail-icon" data-measure="sidebar-rail-update-notice" aria-label="축소 사이드바 새 버전 0.7.15 알림">${ico('download', 18)}</button>
+        </div>
+      </section>
+
+      <section class="card" data-measure="update-dismissed-card" aria-label="알림 숨기기 취소 및 피드 미설정">
+        <div class="sub-head">
+          <h2 class="card-title">숨김 복원 · 피드 미설정</h2>
+          <span class="pill warn">dismissed / unconfigured</span>
+        </div>
+        <div class="alert-box wash" role="status">
+          <strong>0.7.15 알림을 이번 실행에서 숨겼습니다.</strong>
+          <span>설정의 취소 버튼으로 사이드바 알림을 즉시 다시 표시할 수 있습니다.</span>
+        </div>
+        <div class="alert-box neutral">
+          <strong>업데이트 피드가 설정되지 않았습니다 (unconfigured)</strong>
+          <span>피드 미설정 상태를 최신 버전으로 오인하지 않습니다.</span>
+        </div>
+        <div class="btn-row">
+          <button type="button" class="btn btn-primary" data-measure="update-undo-dismiss-btn">알림 숨기기 취소</button>
+        </div>
+      </section>
+    </div>
+
+    <section class="guide-modal" data-measure="web-refresh-guide-dialog" role="dialog" aria-label="웹 새로고침 안내">
+      <div class="guide-modal-hd">
+        <b>새 버전 적용 방법 · 웹 0.7.15</b>
+        <button type="button" class="btn btn-soft" data-measure="web-refresh-guide-close" aria-label="새로고침 안내 닫기">${ico('close', 18)}</button>
+      </div>
+      <div class="guide-modal-bd">
+        <ol>
+          <li>열린 대화의 초안과 첨부 파일 전송 여부를 먼저 확인하세요.</li>
+          <li>브라우저 새로고침(⌘R 또는 F5)으로 새 번들을 직접 불러옵니다. 자동 재로드는 실행하지 않습니다.</li>
+        </ol>
+        <div class="alert-box wash" data-measure="web-refresh-guide-unsaved">
+          <strong>작성 중인 초안 1건 · 첨부 2개가 열려 있습니다.</strong>
+          <span>확인을 눌러도 페이지가 자동으로 새로고침되지 않습니다.</span>
+        </div>
+        <div class="btn-row">
+          <button type="button" class="btn btn-primary" data-measure="web-refresh-guide-confirm">확인</button>
+        </div>
+      </div>
+    </section>
+  `;
+}
+
+function renderMobileUpdateStates() {
+  return `
+    <div class="scene-head">
+      <h1>모바일 업데이트 누락 상태</h1>
+      <span class="scene-badge">#1049 · #1051 · ${state.platform}</span>
+    </div>
+
+    <section class="card" data-measure="mob-update-checking" aria-label="모바일 업데이트 확인 중">
+      <div class="sub-head">
+        <h2 class="card-title">새 버전 확인 중</h2>
+        <span class="pill accent">checking</span>
+      </div>
+      <div class="version-row">
+        <span>앱 번들 <strong>0.7.14</strong></span>
+        <span>서버 <strong>0.7.15</strong></span>
+      </div>
+      <p class="card-sub">원격 서버·CLI 버전과 설치된 앱 버전을 분리해 확인합니다.</p>
+      <div class="btn-row">
+        <button type="button" class="btn btn-soft" data-measure="mob-checking-btn" disabled>${ico('refresh', 16)}<span>확인 중…</span></button>
+      </div>
+    </section>
+
+    <section class="card" data-measure="mob-update-dismissed" aria-label="모바일 알림 숨기기 취소">
+      <div class="sub-head">
+        <h2 class="card-title">알림 숨김 복원</h2>
+        <span class="pill warn">dismissed</span>
+      </div>
+      <div class="alert-box wash" role="status">
+        <strong>0.7.15 홈 알림을 숨겼습니다</strong>
+        <span>현재 실행·해당 버전에만 적용되며 초안과 첨부는 유지됩니다.</span>
+      </div>
+      <button type="button" class="toggle-row" role="switch" aria-checked="${state.alertEnabled}" data-measure="mob-alert-toggle">
+        <span><strong>새 버전 알림</strong><small>앱 실행 시 스토어 업데이트 안내</small></span>
+        <span class="switch-track" aria-hidden="true"><span class="switch-thumb"></span></span>
+      </button>
+      <div class="btn-row">
+        <button type="button" class="btn btn-primary" data-measure="mob-undo-dismiss-btn">알림 숨기기 취소</button>
+      </div>
+    </section>
+
+    <section class="card" data-measure="mob-update-mismatch" aria-label="대상 불일치 및 피드 미설정">
+      <div class="sub-head">
+        <h2 class="card-title">피드 미설정 · 대상 불일치</h2>
+        <span class="pill">targetMismatch</span>
+      </div>
+      <div class="alert-box neutral">
+        <strong>이 기기 채널의 업데이트 정보를 확인할 수 없습니다</strong>
+        <span>타 플랫폼·타 채널 응답은 최신 상태나 설치 가능으로 표시하지 않습니다.</span>
+      </div>
+    </section>
+  `;
+}
+
+function renderApprovalsEdgeStates() {
+  return `
+    <div class="scene-head">
+      <h1>승인 대기 · 빈 목록 · 오류 · 권한 거절 · 만료</h1>
+      <span class="scene-badge">#1065 · #811 · ${state.platform}</span>
+    </div>
+
+    <section class="card" data-measure="approval-empty-card" aria-label="실제 빈 승인 목록">
+      <div class="sub-head">
+        <h2 class="card-title">확인 0</h2>
+        <span class="pill good">Authoritative</span>
+      </div>
+      <div class="alert-box neutral">
+        <strong>처리할 항목이 없습니다</strong>
+        <span>서버가 정상 빈 배열을 반환한 경우에만 0건으로 표시합니다.</span>
+      </div>
+    </section>
+
+    <section class="card" data-measure="approval-error-card" aria-label="승인 조회 오류">
+      <div class="sub-head">
+        <h2 class="card-title">승인 목록 조회 실패</h2>
+        <span class="pill danger">HTTP 500</span>
+      </div>
+      <div class="alert-box danger" role="alert">
+        <strong>승인 목록을 불러오지 못했습니다</strong>
+        <span>서버 오류·오프라인·형식 오류는 0건 빈 목록으로 숨기지 않습니다.</span>
+      </div>
+      <div class="btn-row">
+        <button type="button" class="btn btn-soft" data-measure="approval-error-retry">${ico('refresh', 16)}<span>다시 시도</span></button>
+      </div>
+    </section>
+
+    <section class="card" data-measure="approval-readonly-card" aria-label="읽기 전용 권한 거절">
+      <div class="sub-head">
+        <h2 class="card-title">읽기 전용 기기 · 403</h2>
+        <span class="pill warn">mobile:readonly</span>
+      </div>
+      <div class="alert-box warn" role="status">
+        <strong>이 기기에서는 승인·거절을 실행할 수 없습니다</strong>
+        <span>mobile:readonly 권한 기기는 외부 전송 0회로 사전 차단합니다.</span>
+      </div>
+      <div class="btn-row">
+        <button type="button" class="btn btn-primary" data-measure="approval-readonly-approve" disabled>${ico('lock', 16)}<span>승인 불가 (읽기 전용)</span></button>
+      </div>
+    </section>
+
+    <section class="card" data-measure="approval-expired-card" aria-label="인증 만료">
+      <div class="sub-head">
+        <h2 class="card-title">기기 인증 만료</h2>
+        <span class="pill danger">401 · AuthExpired</span>
+      </div>
+      <div class="alert-box danger" role="alert">
+        <strong>기기 인증이 만료됐습니다</strong>
+        <span>다시 페어링하거나 인증을 갱신한 뒤 승인 목록을 확인하세요.</span>
+      </div>
+      <div class="btn-row">
+        <button type="button" class="btn btn-primary" data-measure="approval-reauth-btn">다시 연결하기</button>
+      </div>
+    </section>
+  `;
+}
+
+function renderSceneBody() {
+  switch (state.scene) {
+    case 'stored-page-blocks': return renderStoredPageBlocks();
+    case 'stored-page-states': return renderStoredPageStates();
+    case 'skills-sync-states': return renderSkillsSyncStates();
+    case 'bot-pinned-skills': return renderBotPinnedSkills();
+    case 'update-entry-states': return renderUpdateEntryStates();
+    case 'mobile-update-states': return renderMobileUpdateStates();
+    case 'approvals-edge-states': return renderApprovalsEdgeStates();
+    default: return renderStoredPageBlocks();
+  }
+}
+
+function renderDesktop() {
+  return `
+    <div class="desk-shell">
+      <aside class="rail" aria-label="탐색 사이드바">
+        <div class="rail-top"><span class="brand-mark" aria-hidden="true">A</span><span>AgentFlow</span></div>
+        <div class="rail-scroll">
+          <button type="button" class="rail-item ${state.scene === 'stored-page-blocks' ? 'selected' : ''}" data-nav="stored-page-blocks">${ico('layers', 17)}<span>StoredPage 블록</span></button>
+          <button type="button" class="rail-item ${state.scene === 'stored-page-states' ? 'selected' : ''}" data-nav="stored-page-states">${ico('warn', 17)}<span>StoredPage 상태</span></button>
+          <button type="button" class="rail-item ${state.scene === 'skills-sync-states' ? 'selected' : ''}" data-nav="skills-sync-states">${ico('spark', 17)}<span>SkillSync 4상태</span></button>
+          <button type="button" class="rail-item ${state.scene === 'bot-pinned-skills' ? 'selected' : ''}" data-nav="bot-pinned-skills">${ico('bots', 17)}<span>고정 스킬 3상태</span></button>
+          <button type="button" class="rail-item ${state.scene === 'update-entry-states' ? 'selected' : ''}" data-nav="update-entry-states">${ico('download', 17)}<span>업데이트 상태</span></button>
+          <div class="rail-cap">프로젝트 · 24</div>
+          <button type="button" class="rail-item">${ico('folder', 17)}<span>atlas-api</span></button>
+        </div>
+        <button type="button" class="rail-notice" data-measure="sidebar-update-notice" data-nav="update-entry-states">
+          ${ico('download', 18)}<span>새 버전 0.7.15</span>${ico('right', 17)}
+        </button>
+        <div class="rail-foot">
+          <button type="button" class="rail-item">${ico('laptop', 17)}<span>Studio Mac · ${state.platform}</span></button>
+        </div>
+      </aside>
+      <div class="workspace">
+        <header class="topbar">
+          <span class="topbar-title">atlas-api</span>
+          <span class="conn-pill"><span class="conn-dot" aria-hidden="true"></span><span>Studio Mac 연결됨</span></span>
+          <span class="topbar-spacer"></span>
+          <button type="button" class="topbar-btn">${ico('search', 16)}<span>검색</span></button>
+        </header>
+        <main class="scroll-stage">
+          <div class="stage-inner">${renderSceneBody()}</div>
+        </main>
+        <footer class="status-bar">
+          <span class="conn-pill"><span class="conn-dot" aria-hidden="true"></span><span>연결됨</span></span>
+          <div class="status-group"><span>웹 0.7.14</span><span>서버 0.7.15</span></div>
+        </footer>
+      </div>
+    </div>
+  `;
+}
+
+function renderMobile() {
+  const title = state.scene === 'approvals-edge-states' ? '확인 · 승인 대기' : '기기 · 앱 업데이트';
+  const isApproval = state.scene === 'approvals-edge-states';
+  return `
+    <div class="phone-shell">
+      <header class="phone-head">
+        <button type="button" class="icon-circle" aria-label="프로젝트 목록">${ico('folder', 19)}</button>
+        <div class="phone-head-center">
+          <b>${title}</b>
+          <small>${state.platform} · atlas-api · Studio Mac</small>
+        </div>
+        <button type="button" class="icon-circle" aria-label="기기 연결 상태">${ico('laptop', 19)}</button>
+      </header>
+      <main class="phone-body">
+        ${renderSceneBody()}
+      </main>
+      <footer class="phone-footer">
+        <nav class="phone-nav" aria-label="하단 탐색">
+          <button type="button" class="${!isApproval ? 'sel' : ''}">${ico('home', 19)}<span>홈</span></button>
+          <button type="button" class="${isApproval ? 'sel' : ''}">${ico('shield', 19)}<span>확인</span></button>
+          <button type="button">${ico('folder', 19)}<span>프로젝트</span></button>
+          <button type="button">${ico('bots', 19)}<span>봇</span></button>
+        </nav>
+      </footer>
+    </div>
+  `;
+}
+
+function render() {
+  const html = document.documentElement;
+  html.classList.toggle('dark', state.theme === 'dark');
+  html.classList.toggle('light', state.theme === 'light');
+  html.classList.toggle('mobile', isMobile());
+  html.classList.toggle('clean', state.clean);
+  document.getElementById('selPlatform').value = state.platform;
+  document.getElementById('selTheme').value = state.theme;
+  document.querySelectorAll('#lab [data-scene]').forEach((b) => {
+    b.setAttribute('aria-pressed', String(b.dataset.scene === state.scene));
+  });
+  document.getElementById('root').innerHTML = isMobile() ? renderMobile() : renderDesktop();
+}
+
+document.getElementById('selPlatform').addEventListener('change', (e) => { state.platform = e.target.value; render(); });
+document.getElementById('selTheme').addEventListener('change', (e) => { state.theme = e.target.value; render(); });
+document.getElementById('lab').addEventListener('click', (e) => {
+  const b = e.target.closest('[data-scene]');
+  if (!b) return;
+  state.scene = b.dataset.scene;
+  render();
+});
+document.getElementById('root').addEventListener('click', (e) => {
+  const nav = e.target.closest('[data-nav]');
+  if (nav) { state.scene = nav.dataset.nav; render(); return; }
+  const tog = e.target.closest('[data-measure="mob-alert-toggle"]');
+  if (tog) { state.alertEnabled = !state.alertEnabled; render(); }
+});
+
+render();
+</script>
+</body>
+</html>

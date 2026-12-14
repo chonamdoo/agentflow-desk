@@ -852,6 +852,8 @@ impl ModelDiscoveryCache {
                     "reasoningEffort": desc.models.reasoning_effort,
                     "mcp": true,
                     "skills": true,
+                    "liveTodoStream": provider.live_todo_stream_support().is_supported(),
+                    "liveSubagentStream": provider.live_subagent_stream_support().is_supported(),
                     "discoveryStatus": status,
                     "discoveryError": error,
                     "fetchedAt": fetched_at,

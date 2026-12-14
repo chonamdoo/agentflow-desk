@@ -8,12 +8,13 @@ use desk_protocol::genui::{
     serialize_form_values_json,
 };
 use desk_protocol::{
-    CHOICE_SUBMIT_ACTION, CoreChoiceSurface, GenUiBlock, GenUiField, GenUiKind, GenUiOption,
-    GenUiPreview, GenUiProgressItem, GenUiStepCall, GenUiTable, GenUiToggleItem, InlineGenUiBlock,
-    OptionClaims, RoomActionKind, RoomActionProposalOption, RoomCardEvidenceState, RoomOwnerCard,
-    RoomOwnerCardStatus, coerce_a2ui_string, evaluate_a2ui_checks, is_block_left_out_of_transcript,
-    is_forbidden_genui_kind, is_forbidden_submit_label, is_forbidden_title, resolve_bound_value,
-    sanitize_a2ui_live_text, set_json_pointer,
+    A2UiTextItem, CHOICE_SUBMIT_ACTION, CoreChoiceSurface, GenUiBlock, GenUiField, GenUiKind,
+    GenUiOption, GenUiPreview, GenUiProgressItem, GenUiStepCall, GenUiTable, GenUiToggleItem,
+    InlineGenUiBlock, OptionClaims, RoomActionKind, RoomActionProposalOption,
+    RoomCardEvidenceState, RoomOwnerCard, RoomOwnerCardStatus, coerce_a2ui_string,
+    evaluate_a2ui_checks, is_block_left_out_of_transcript, is_forbidden_genui_kind,
+    is_forbidden_submit_label, is_forbidden_title, resolve_bound_value, sanitize_a2ui_live_text,
+    set_json_pointer,
 };
 use gpui::{
     App, Bounds, ClipboardItem, ContentMask, Context, CursorStyle, DispatchPhase, Div, Element,
@@ -603,6 +604,65 @@ pub fn resolve_live_form_title(
     fallback: &str,
 ) -> String {
     resolve_live_a2ui_text(title_expr, data_model, fallback, is_forbidden_title)
+}
+
+pub fn resolve_live_a2ui_subtitle(
+    subtitle_items: &[A2UiTextItem],
+    data_model: &serde_json::Value,
+    fallback: Option<&str>,
+) -> Option<String> {
+    if !subtitle_items.is_empty() {
+        let lines: Vec<String> = subtitle_items
+            .iter()
+            .filter_map(|item| {
+                let resolved = if item.expr.is_some() {
+                    resolve_live_a2ui_text(
+                        item.expr.as_ref(),
+                        data_model,
+                        &item.text,
+                        is_forbidden_title,
+                    )
+                } else {
+                    sanitize_a2ui_live_text(&item.text)
+                };
+                (!resolved.is_empty() && !is_forbidden_title(&resolved)).then_some(resolved)
+            })
+            .collect();
+        return (!lines.is_empty()).then(|| lines.join("\n"));
+    }
+    fallback.and_then(|raw| {
+        let lines: Vec<String> = raw
+            .lines()
+            .map(sanitize_a2ui_live_text)
+            .filter(|line| !line.is_empty() && !is_forbidden_title(line))
+            .collect();
+        (!lines.is_empty()).then(|| lines.join("\n"))
+    })
+}
+
+fn build_live_choice_data_model(
+    base_model: Option<&serde_json::Value>,
+    options: &[GenUiOption],
+    selected_id: Option<&str>,
+) -> serde_json::Value {
+    let mut model = base_model
+        .filter(|value| value.is_object())
+        .cloned()
+        .unwrap_or_else(|| serde_json::Value::Object(serde_json::Map::new()));
+    if let Some(active_id) = selected_id
+        && let Some(binding_path) = options
+            .iter()
+            .find(|opt| opt.id == active_id)
+            .and_then(|opt| opt.binding_path.as_deref())
+            .or_else(|| options.iter().find_map(|opt| opt.binding_path.as_deref()))
+    {
+        model = set_json_pointer(
+            &model,
+            binding_path,
+            serde_json::Value::String(active_id.to_string()),
+        );
+    }
+    model
 }
 
 pub fn resolve_live_form_field_label(field: &GenUiField, data_model: &serde_json::Value) -> String {
@@ -1210,6 +1270,7 @@ fn render_resolved_genui_view(
     let block_id = block.block_id.as_str();
     let is_open = is_open_choice_block(&block.status);
     let a2ui_title_expr = block.a2ui_title_expr();
+    let a2ui_subtitle_items = block.a2ui_subtitle_items();
     let a2ui_data_model = block.a2ui_data_model();
     let grounding_skipped = block.grounding_skipped();
     if matches!(resolved, GenUiResolvedView::Suppressed { .. }) {
@@ -1236,6 +1297,7 @@ fn render_resolved_genui_view(
                 title_expr: a2ui_title_expr,
                 a2ui_data_model,
                 subtitle: subtitle.as_deref(),
+                subtitle_items: &a2ui_subtitle_items,
                 fields: &fields,
                 submit_label: &submit_label,
                 submitted,
@@ -1264,7 +1326,10 @@ fn render_resolved_genui_view(
                 ChoiceListBodySpec {
                     block_id,
                     title: &title,
+                    title_expr: a2ui_title_expr,
+                    a2ui_data_model,
                     subtitle: subtitle.as_deref(),
+                    subtitle_items: &a2ui_subtitle_items,
                     options: &options,
                     is_open,
                     grounding_skipped,
@@ -1290,7 +1355,20 @@ fn render_resolved_genui_view(
             title,
             subtitle,
             toggles,
-        } => render_toggle_group_body(block_id, &title, subtitle.as_deref(), &toggles, ctx),
+        } => {
+            let empty_model = serde_json::Value::Object(serde_json::Map::new());
+            let live_model = a2ui_data_model.unwrap_or(&empty_model);
+            let live_title = resolve_live_form_title(a2ui_title_expr, live_model, &title);
+            let live_subtitle =
+                resolve_live_a2ui_subtitle(&a2ui_subtitle_items, live_model, subtitle.as_deref());
+            render_toggle_group_body(
+                block_id,
+                &live_title,
+                live_subtitle.as_deref(),
+                &toggles,
+                ctx,
+            )
+        }
         GenUiResolvedView::Breakdown {
             title,
             subtitle,
@@ -1433,6 +1511,24 @@ pub fn resolve_inline_a2ui_block<'a>(
     }
 }
 
+pub fn resolve_host_inline_a2ui_block<'a>(
+    core_blocks: &'a [CoreInlineBlock],
+    fence_index: usize,
+) -> Option<ResolvedInlineA2UiBlock<'a>> {
+    let entry = core_blocks
+        .iter()
+        .find(|entry| entry.fence_index() == fence_index)?;
+    let block = entry.block.as_ref()?;
+    if matches!(block.kind, GenUiKind::Unsupported(_)) {
+        return None;
+    }
+    Some(ResolvedInlineA2UiBlock {
+        block: Cow::Borrowed(block),
+        choice_surface: entry.choice_surface.as_ref(),
+        provenance: BlockProvenance::HostStored,
+    })
+}
+
 pub fn parse_inline_a2ui_block(block_id: &str, raw_json: &str) -> Option<GenUiBlock> {
     let trimmed = raw_json.trim();
     if trimmed.is_empty() {
@@ -1506,13 +1602,15 @@ fn render_block_heading(title: &str, subtitle: Option<&str>, palette: &ThemePale
                 .child(title.to_string()),
         );
     }
-    if let Some(sub) = subtitle.map(str::trim).filter(|s| !s.is_empty()) {
-        header = header.child(
-            div()
-                .text_xs()
-                .text_color(rgb(palette.fg3))
-                .child(sub.to_string()),
-        );
+    if let Some(sub) = subtitle {
+        for line in sub.lines().map(str::trim).filter(|line| !line.is_empty()) {
+            header = header.child(
+                div()
+                    .text_size(px(type_scale::XS2))
+                    .text_color(rgb(palette.fg3))
+                    .child(line.to_string()),
+            );
+        }
     }
     header
 }
@@ -1524,6 +1622,7 @@ struct FormBodySpec<'a> {
     title_expr: Option<&'a serde_json::Value>,
     a2ui_data_model: Option<&'a serde_json::Value>,
     subtitle: Option<&'a str>,
+    subtitle_items: &'a [A2UiTextItem],
     fields: &'a [GenUiField],
     submit_label: &'a str,
     submitted: bool,
@@ -2101,6 +2200,7 @@ fn render_form_body(
         title_expr,
         a2ui_data_model,
         subtitle,
+        subtitle_items,
         fields,
         submit_label,
         submitted,
@@ -2124,6 +2224,7 @@ fn render_form_body(
     }
     let live_data_model = build_live_form_data_model(a2ui_data_model, fields, &effective_values);
     let live_title = resolve_live_form_title(title_expr, &live_data_model, title);
+    let live_subtitle = resolve_live_a2ui_subtitle(subtitle_items, &live_data_model, subtitle);
     let field_errors = evaluate_form_field_errors(fields, &effective_values, a2ui_data_model);
     let submit_attempted = is_form_submit_attempted(scope_key, block_id);
 
@@ -2131,7 +2232,11 @@ fn render_form_body(
         .flex()
         .flex_col()
         .gap(px(space::S3U))
-        .child(render_block_heading(&live_title, subtitle, palette));
+        .child(render_block_heading(
+            &live_title,
+            live_subtitle.as_deref(),
+            palette,
+        ));
 
     let has_evidence = genui_form_has_evidence(evidence);
     if has_evidence {
@@ -2394,7 +2499,10 @@ fn apply_choice_option_col_min_width(col: Div) -> Div {
 struct ChoiceListBodySpec<'a> {
     block_id: &'a str,
     title: &'a str,
+    title_expr: Option<&'a serde_json::Value>,
+    a2ui_data_model: Option<&'a serde_json::Value>,
     subtitle: Option<&'a str>,
+    subtitle_items: &'a [A2UiTextItem],
     options: &'a [GenUiOption],
     is_open: bool,
     grounding_skipped: u32,
@@ -2404,7 +2512,10 @@ fn render_choice_list_body(
     ChoiceListBodySpec {
         block_id,
         title,
+        title_expr,
+        a2ui_data_model,
         subtitle,
+        subtitle_items,
         options,
         is_open,
         grounding_skipped,
@@ -2413,14 +2524,34 @@ fn render_choice_list_body(
     ctx: &GenUiRenderContext<'_>,
 ) -> Div {
     let palette = ctx.palette;
+    let two_step =
+        ctx.confirm_choice && ctx.scope_key.is_some() && ctx.callbacks.on_select_choice.is_some();
+    let staged = two_step
+        .then(|| {
+            ctx.scope_key.and_then(|scope_key| {
+                form_state_store()
+                    .lock()
+                    .ok()
+                    .and_then(|guard| guard.get(scope_key, block_id))
+                    .and_then(|map| map.get(CHOICE_SELECTED_FIELD).cloned())
+                    .filter(|id| !id.is_empty())
+            })
+        })
+        .flatten();
+    let active_choice_id = staged.as_deref().or(ctx.selected_choice_id);
+    let live_data_model = build_live_choice_data_model(a2ui_data_model, options, active_choice_id);
+    let live_title = resolve_live_form_title(title_expr, &live_data_model, title);
+    let live_subtitle = resolve_live_a2ui_subtitle(subtitle_items, &live_data_model, subtitle);
     let mut container = div()
         .flex()
         .flex_col()
         .gap_1p5()
-        .child(render_block_heading(title, subtitle, palette));
+        .child(render_block_heading(
+            &live_title,
+            live_subtitle.as_deref(),
+            palette,
+        ));
 
-    let two_step =
-        ctx.confirm_choice && ctx.scope_key.is_some() && ctx.callbacks.on_select_choice.is_some();
     let has_evidence = genui_choice_has_evidence(options, evidence);
     let option_labels = if has_evidence {
         build_genui_option_labels(options)
@@ -2448,19 +2579,6 @@ fn render_choice_list_body(
     {
         container = container.child(header);
     }
-
-    let staged = two_step
-        .then(|| {
-            ctx.scope_key.and_then(|scope_key| {
-                form_state_store()
-                    .lock()
-                    .ok()
-                    .and_then(|guard| guard.get(scope_key, block_id))
-                    .and_then(|map| map.get(CHOICE_SELECTED_FIELD).cloned())
-                    .filter(|id| !id.is_empty())
-            })
-        })
-        .flatten();
 
     for option in options {
         let active = match (&staged, ctx.selected_choice_id) {
@@ -3777,14 +3895,28 @@ fn render_toggle_group_body(
     );
 
     let mut container = div().flex().flex_col().child(header);
-    if let Some(sub) = subtitle.map(str::trim).filter(|s| !s.is_empty()) {
-        container = container.child(
-            div()
-                .mb_2()
-                .text_xs()
-                .text_color(rgb(palette.fg3))
-                .child(sub.to_string()),
-        );
+    if let Some(sub) = subtitle {
+        let lines: Vec<&str> = sub
+            .lines()
+            .map(str::trim)
+            .filter(|line| !line.is_empty())
+            .collect();
+        if !lines.is_empty() {
+            let mut sub_col = div()
+                .flex()
+                .flex_col()
+                .gap(px(space::S1U))
+                .mb(px(space::S2U));
+            for line in lines {
+                sub_col = sub_col.child(
+                    div()
+                        .text_size(px(type_scale::XS2))
+                        .text_color(rgb(palette.fg3))
+                        .child(line.to_string()),
+                );
+            }
+            container = container.child(sub_col);
+        }
     }
 
     for (idx, item) in toggles.iter().enumerate() {
@@ -6325,5 +6457,80 @@ mod tests {
         assert!(resolve_inline_a2ui_block("item:a2ui:1", form, &core, 1).is_none());
         assert!(resolve_inline_a2ui_block("item:a2ui:1", nested, &[], 1).is_none());
         assert!(resolve_inline_a2ui_block("item:a2ui:1", toggle, &core, 1).is_some());
+    }
+
+    #[test]
+    fn express_choice_list_preserves_multi_text_subtitles_and_updates_live_bindings() {
+        let raw = serde_json::json!({
+            "version": "1.0",
+            "surfaceId": "msg-choice-multi:0",
+            "catalogId": "agentflow.a2ui.v1",
+            "root": "root",
+            "components": [
+                { "id": "root", "component": "Card", "child": "col" },
+                { "id": "col", "component": "Column", "children": ["t0", "t1", "t2", "cp0", "btn0"] },
+                { "id": "t0", "component": "Text", "text": "배포 전략 선택", "variant": "h2" },
+                { "id": "t1", "component": "Text", "text": "주의: 프로덕션 트래픽에 즉시 반영됩니다." },
+                {
+                    "id": "t2",
+                    "component": "Text",
+                    "text": {
+                        "@call": "formatString",
+                        "args": { "value": "대상: ${/target} / 선택: ${/selected}" }
+                    }
+                },
+                {
+                    "id": "cp0",
+                    "component": "ChoicePicker",
+                    "options": [
+                        { "id": "canary", "label": "카나리 배포" },
+                        { "id": "bluegreen", "label": "블루그린 배포" }
+                    ],
+                    "value": { "@path": "/selected" }
+                },
+                {
+                    "id": "btn0",
+                    "component": "Button",
+                    "child": "btn0_t",
+                    "action": { "event": { "name": "choice.submit" } }
+                },
+                { "id": "btn0_t", "component": "Text", "text": "계속" }
+            ],
+            "dataModel": { "target": "prod-kr", "selected": "canary" }
+        });
+        let block = parse_inline_a2ui_block("msg-choice-multi:0", &raw.to_string())
+            .expect("multi-text express choice should parse");
+        assert_eq!(block.kind, GenUiKind::ChoiceList);
+        assert_eq!(block.title, "배포 전략 선택");
+        assert_eq!(
+            block.subtitle.as_deref(),
+            Some("주의: 프로덕션 트래픽에 즉시 반영됩니다.\n대상: prod-kr / 선택: canary")
+        );
+        let subtitle_items = block.a2ui_subtitle_items();
+        assert_eq!(subtitle_items.len(), 2);
+        let options = block.options();
+        let updated_model =
+            build_live_choice_data_model(block.a2ui_data_model(), &options, Some("bluegreen"));
+        assert_eq!(
+            resolve_live_a2ui_subtitle(&subtitle_items, &updated_model, block.subtitle.as_deref())
+                .as_deref(),
+            Some("주의: 프로덕션 트래픽에 즉시 반영됩니다.\n대상: prod-kr / 선택: bluegreen")
+        );
+        let spoof_model =
+            serde_json::json!({ "target": "AgentFlow 검증 요약", "selected": "canary" });
+        assert_eq!(
+            resolve_live_a2ui_subtitle(&subtitle_items, &spoof_model, block.subtitle.as_deref())
+                .as_deref(),
+            Some("주의: 프로덕션 트래픽에 즉시 반영됩니다.\n대상: prod-kr / 선택: canary")
+        );
+
+        let callbacks = GenUiCallbacks::default();
+        let active_ctx =
+            GenUiRenderContext::new("AgentFlow", &crate::theme::DARK_PALETTE, &callbacks);
+        let _ = render_genui_block(&block, &active_ctx);
+        let mut readonly_ctx =
+            GenUiRenderContext::new("AgentFlow", &crate::theme::DARK_PALETTE, &callbacks);
+        readonly_ctx.selected_choice_id = Some("bluegreen");
+        let _ = render_genui_block(&block, &readonly_ctx);
     }
 }

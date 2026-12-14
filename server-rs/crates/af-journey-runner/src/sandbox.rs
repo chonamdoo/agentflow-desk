@@ -28,10 +28,11 @@ use crate::schema::{GitRepoFixture, StageSkillFixture};
 use crate::ws_db::CheckError;
 
 pub const SANDBOX_TOKEN: &str = "journey-l1-sandbox-token-0123456789abcdef";
+pub const UNSHIP_TRIGGER: &str = "Remove class_b_off AFDESK_B_OFF/AFDESK_QA_MCP_OFF forwarding in sandbox.rs once all Class B toggles are retired from af-desk-server.";
 pub const CLOSED_LOOPBACK_PROXY_URL: &str = "http://127.0.0.1:1";
 pub const FORBIDDEN_ENV_PREFIXES: &str =
     "ANTHROPIC_ OPENAI_ GEMINI_ GOOGLE_ CLAUDE_ CODEX_ AGY_ CURSOR_";
-pub const FORBIDDEN_EXACT_ENV_KEYS: [&str; 1] = ["AFDESK_VAULT_KEY"];
+pub const FORBIDDEN_EXACT_ENV_KEYS: [&str; 2] = ["AFDESK_VAULT_KEY", "AF_JOURNEY_SIGNING_KEY"];
 pub const ALLOWED_PASSTHROUGH_ENV_KEYS: [&str; 3] = ["TMPDIR", "LANG", "LC_ALL"];
 pub const POSIX_UTILITY_ALLOWLIST: &str =
     "sh cat sed sleep env mkdir rmdir rm dirname basename kill df";
@@ -77,6 +78,7 @@ pub struct SandboxLaunchConfig {
     pub stubbed_providers: BTreeMap<String, FakeProviderSpec>,
     pub fake_script: Vec<FakeScriptRule>,
     pub fake_af: bool,
+    pub fake_af_all_board: Option<Value>,
     pub fake_gh: bool,
     pub fake_gh_issues: Vec<Value>,
     pub fake_gh_prs: Vec<Value>,
@@ -86,6 +88,8 @@ pub struct SandboxLaunchConfig {
     pub stage_skills: Vec<StageSkillFixture>,
     pub extra_parent_env: Vec<(String, String)>,
     pub audit_child_env: bool,
+    pub class_b_off: bool,
+    pub web_dir: Option<PathBuf>,
 }
 
 #[derive(Debug, Clone)]
@@ -417,6 +421,49 @@ fn sh_quote(val: &str) -> String {
     format!("'{}'", val.replace('\'', "'\\''"))
 }
 
+fn expand_af_board_placeholders(
+    value: &Value,
+    root: &Path,
+    repos: &BTreeMap<String, PathBuf>,
+) -> Value {
+    let mut pairs: Vec<(String, String)> = Vec::with_capacity(repos.len() + 1);
+    pairs.push(("$SANDBOX_ROOT".to_string(), root.display().to_string()));
+    for (name, path) in repos {
+        pairs.push((
+            format!("$REPO_{}", name.to_ascii_uppercase()),
+            path.display().to_string(),
+        ));
+    }
+    pairs.sort_by(|a, b| b.0.len().cmp(&a.0.len()));
+    expand_value_placeholders(value, &pairs)
+}
+
+fn expand_value_placeholders(value: &Value, pairs: &[(String, String)]) -> Value {
+    match value {
+        Value::String(raw) => {
+            let mut out = raw.clone();
+            for (token, replacement) in pairs {
+                if out.contains(token.as_str()) {
+                    out = out.replace(token.as_str(), replacement.as_str());
+                }
+            }
+            Value::String(out)
+        }
+        Value::Array(items) => Value::Array(
+            items
+                .iter()
+                .map(|item| expand_value_placeholders(item, pairs))
+                .collect(),
+        ),
+        Value::Object(map) => Value::Object(
+            map.iter()
+                .map(|(k, v)| (k.clone(), expand_value_placeholders(v, pairs)))
+                .collect(),
+        ),
+        other => other.clone(),
+    }
+}
+
 fn find_host_git() -> Result<PathBuf, String> {
     [
         "/usr/bin/git",
@@ -482,7 +529,14 @@ async fn spawn_server_process(
 ) -> Result<(Child, u16, String), String> {
     let tok_file = root.join("install-token");
     let stderr_path = root.join("server.stderr");
-    let env = build_sanitized_server_env(std::env::vars(), &cfg.extra_parent_env, root);
+    let mut env = build_sanitized_server_env(std::env::vars(), &cfg.extra_parent_env, root);
+    if cfg.class_b_off {
+        env.insert("AFDESK_B_OFF".to_owned(), "1".to_owned());
+        env.insert("AFDESK_QA_MCP_OFF".to_owned(), "1".to_owned());
+    }
+    if let Some(web_dir) = &cfg.web_dir {
+        env.insert("AFDESK_WEB_DIR".to_owned(), web_dir.display().to_string());
+    }
     let mut cmd = Command::new(&cfg.paths.server_bin);
     let base_flags = "--host 127.0.0.1 --port 0 --version 0.2.0-journey-l1";
     cmd.env_clear()
@@ -757,6 +811,14 @@ impl OutOfProcessSandbox {
             for sub in ["af-state", "af-wt"] {
                 fs::create_dir_all(root.join(sub)).map_err(s)?;
             }
+            if let Some(board) = &cfg.fake_af_all_board {
+                let expanded = expand_af_board_placeholders(board, &root, &repos);
+                write_mode(
+                    &fake.join("af-all-board.json"),
+                    &serde_json::to_vec(&expanded).map_err(s)?,
+                    None,
+                )?;
+            }
             let af_bin = bin.join("af");
             let af_sh = format!("#!/bin/sh\nexec {rq} fake-af --state-dir {sq} -- \"$@\"\n");
             write_mode(&af_bin, af_sh.as_bytes(), Some(0o755))?;
@@ -803,7 +865,7 @@ impl OutOfProcessSandbox {
         })
     }
 
-    pub async fn restart_server(&mut self, host_mode: Option<&str>) -> Result<(), String> {
+    pub async fn stop_server(&mut self) {
         if let Some(mut c) = self.child.take() {
             if let Some(pid) = c.id().filter(|&pid| pid > 1) {
                 let _ = Command::new(self.path("bin/kill"))
@@ -816,6 +878,10 @@ impl OutOfProcessSandbox {
                 let _ = c.wait().await;
             }
         }
+    }
+
+    pub async fn restart_server(&mut self, host_mode: Option<&str>) -> Result<(), String> {
+        self.stop_server().await;
         let next_seq = SANDBOX_SEQ.fetch_add(1, Ordering::Relaxed);
         let (child, port, base_url) =
             spawn_server_process(&self.root, &self.cfg, next_seq, host_mode).await?;
@@ -1998,17 +2064,28 @@ mod tests {
     #[test]
     fn sanitized_env_and_child_allowlist_always_scrub_afdesk_vault_key() {
         let vault_key = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        let signing_key = "c50-test-signing-key-never-in-child-env";
         assert!(!is_allowed_child_env_key("AFDESK_VAULT_KEY"));
         assert!(!is_allowed_child_env_key("afdesk_vault_key"));
+        assert!(is_forbidden_exact_env_key("AF_JOURNEY_SIGNING_KEY"));
+        assert!(!is_allowed_child_env_key("AF_JOURNEY_SIGNING_KEY"));
+        assert!(!is_allowed_child_env_key("af_journey_signing_key"));
         let parent_env = vec![
             ("AFDESK_VAULT_KEY".to_owned(), vault_key.to_owned()),
             ("afdesk_vault_key".to_owned(), vault_key.to_owned()),
+            ("AF_JOURNEY_SIGNING_KEY".to_owned(), signing_key.to_owned()),
+            ("af_journey_signing_key".to_owned(), signing_key.to_owned()),
             ("TMPDIR".to_owned(), "/tmp/sbox".to_owned()),
         ];
-        let extra = vec![("AFDESK_VAULT_KEY".to_owned(), vault_key.to_owned())];
+        let extra = vec![
+            ("AFDESK_VAULT_KEY".to_owned(), vault_key.to_owned()),
+            ("AF_JOURNEY_SIGNING_KEY".to_owned(), signing_key.to_owned()),
+        ];
         let map = build_sanitized_server_env(parent_env, &extra, Path::new("/tmp/sbox-root"));
         assert!(!map.contains_key("AFDESK_VAULT_KEY"));
         assert!(!map.contains_key("afdesk_vault_key"));
+        assert!(!map.contains_key("AF_JOURNEY_SIGNING_KEY"));
+        assert!(!map.contains_key("af_journey_signing_key"));
         assert_eq!(map.get("TMPDIR").map(String::as_str), Some("/tmp/sbox"));
     }
 
@@ -2057,5 +2134,31 @@ mod tests {
             .await
             .expect_err("closed port must fail");
         assert!(matches!(err_conn, CheckError::Harness(_)), "{err_conn:?}");
+    }
+
+    #[test]
+    fn expands_af_board_placeholders_longest_first() {
+        let root = Path::new("/tmp/sb-root");
+        let mut repos = BTreeMap::new();
+        repos.insert("main".into(), PathBuf::from("/tmp/sb-root/repos/main"));
+        repos.insert(
+            "main_ext".into(),
+            PathBuf::from("/tmp/sb-root/repos/main_ext"),
+        );
+        let raw = json!({
+            "state_root": "$SANDBOX_ROOT/af-state",
+            "projects": [
+                { "path": "$REPO_MAIN", "worktree": "$SANDBOX_ROOT/af-wt" },
+                { "path": "$REPO_MAIN_EXT" }
+            ]
+        });
+        let expanded = expand_af_board_placeholders(&raw, root, &repos);
+        assert_eq!(expanded["state_root"], "/tmp/sb-root/af-state");
+        assert_eq!(expanded["projects"][0]["path"], "/tmp/sb-root/repos/main");
+        assert_eq!(expanded["projects"][0]["worktree"], "/tmp/sb-root/af-wt");
+        assert_eq!(
+            expanded["projects"][1]["path"],
+            "/tmp/sb-root/repos/main_ext"
+        );
     }
 }

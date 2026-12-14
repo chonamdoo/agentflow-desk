@@ -190,6 +190,22 @@ export function RightPanel({ sessionId, width }: { sessionId: string; width: num
   );
 }
 
+function keepTabVisible(button: HTMLButtonElement | null) {
+  const list = button?.parentElement;
+  if (!button || !list) return;
+
+  const observer = new ResizeObserver(() => {
+    if (list.scrollWidth <= list.clientWidth) return;
+    const bounds = list.getBoundingClientRect();
+    const tab = button.getBoundingClientRect();
+    if (tab.left < bounds.left) list.scrollLeft += Math.floor(tab.left - bounds.left);
+    else if (tab.right > bounds.right) list.scrollLeft += Math.ceil(tab.right - bounds.right);
+  });
+  observer.observe(list);
+  for (const tab of list.children) observer.observe(tab);
+  return () => observer.disconnect();
+}
+
 function TabButton({
   active,
   onClick,
@@ -211,6 +227,7 @@ function TabButton({
     <button
       type="button"
       role="tab"
+      ref={active ? keepTabVisible : undefined}
       aria-selected={active}
       aria-label={label}
       title={label}

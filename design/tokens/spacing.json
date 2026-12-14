@@ -1,0 +1,123 @@
+{
+  "schema": "agentflow.design.spacing.v1",
+  "base_unit_px": 4,
+  "tokens": [
+    {
+      "id": "s0_5u",
+      "px": 2,
+      "css": "--s0_5u",
+      "rust": "S0_5U",
+      "kotlin": "s0_5u",
+      "swift": "u0_5",
+      "half_step": true
+    },
+    {
+      "id": "s1u",
+      "px": 4,
+      "css": "--s1u",
+      "rust": "S1U",
+      "kotlin": "s1u",
+      "swift": "u1",
+      "half_step": false
+    },
+    {
+      "id": "s1_5u",
+      "px": 6,
+      "css": "--s1_5u",
+      "rust": "S1_5U",
+      "kotlin": "s1_5u",
+      "swift": "u1_5",
+      "half_step": true
+    },
+    {
+      "id": "s2u",
+      "px": 8,
+      "css": "--s2u",
+      "rust": "S2U",
+      "kotlin": "s2u",
+      "swift": "u2",
+      "half_step": false
+    },
+    {
+      "id": "s2_5u",
+      "px": 10,
+      "css": "--s2_5u",
+      "rust": "S2_5U",
+      "kotlin": "s2_5u",
+      "swift": "u2_5",
+      "half_step": true
+    },
+    {
+      "id": "s3u",
+      "px": 12,
+      "css": "--s3u",
+      "rust": "S3U",
+      "kotlin": "s3u",
+      "swift": "u3",
+      "half_step": false
+    },
+    {
+      "id": "s3_5u",
+      "px": 14,
+      "css": "--s3_5u",
+      "rust": "S3_5U",
+      "kotlin": "s3_5u",
+      "swift": "u3_5",
+      "half_step": true
+    },
+    {
+      "id": "s4u",
+      "px": 16,
+      "css": "--s4u",
+      "rust": "S4U",
+      "kotlin": "s4u",
+      "swift": "u4",
+      "half_step": false
+    },
+    {
+      "id": "s5u",
+      "px": 20,
+      "css": "--s5u",
+      "rust": "S5U",
+      "kotlin": "s5u",
+      "swift": "u5",
+      "half_step": false
+    },
+    {
+      "id": "s6u",
+      "px": 24,
+      "css": "--s6u",
+      "rust": "S6U",
+      "kotlin": "s6u",
+      "swift": "u6",
+      "half_step": false
+    },
+    {
+      "id": "s7u",
+      "px": 32,
+      "css": "--s7u",
+      "rust": "S7U",
+      "kotlin": "s7u",
+      "swift": "u7",
+      "half_step": false
+    },
+    {
+      "id": "s8u",
+      "px": 48,
+      "css": "--s8u",
+      "rust": "S8U",
+      "kotlin": "s8u",
+      "swift": "u8",
+      "half_step": false
+    },
+    {
+      "id": "s9u",
+      "px": 72,
+      "css": "--s9u",
+      "rust": "S9U",
+      "kotlin": "s9u",
+      "swift": "u9",
+      "half_step": false
+    }
+  ]
+}

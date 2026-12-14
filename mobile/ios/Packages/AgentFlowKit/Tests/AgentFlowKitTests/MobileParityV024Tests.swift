@@ -339,6 +339,10 @@ final class MobileParityV024Tests: XCTestCase {
             let method = request.httpMethod ?? "GET"
             let path = url.path
 
+            if method == "GET" && path == "/api/bots/rooms/room_new" {
+                let json = #"{"roomId":"room_new","roomSendScope":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","maxHops":6}"#
+                return (HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!, Data(json.utf8))
+            }
             if method == "POST" && path == "/api/bots/rooms" {
                 let body = try XCTUnwrap(try JSONSerialization.jsonObject(with: self.readBody(request)) as? [String: Any])
                 XCTAssertEqual(body["name"] as? String, "기획 회의")
@@ -605,6 +609,27 @@ final class MobileParityV024Tests: XCTestCase {
             live = AgUiStateReducer.apply(event, to: live)
         }
         XCTAssertEqual(live.botChatRevision, 3)
+    }
+
+    func testWritingTemplateFromServerCatalogMapsBothSkillsOnce() throws {
+        var root = URL(fileURLWithPath: #filePath)
+        for _ in 0..<7 { root.deleteLastPathComponent() }
+        let data = try Data(contentsOf: root.appendingPathComponent("server-rs/crates/af-desk-server/src/routes_batch3/bot_templates_catalog.json"))
+        let source = try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: Any])
+        let entries = try XCTUnwrap(source["templates"] as? [[String: Any]])
+        let listings = try entries.map { try XCTUnwrap($0["listing"] as? [String: Any]) }
+        let payload = try JSONSerialization.data(withJSONObject: [
+            "categories": try XCTUnwrap(source["categories"]), "templates": listings, "asOf": 0
+        ])
+        let dto = try JSONDecoder().decode(BotTemplatesResponseDTO.self, from: payload)
+        let rows = DtoMapper.mapTemplatesCatalog(dto).templates.filter { $0.templateId == "writing-editor" }
+        XCTAssertEqual(rows.count, 1)
+        let writing = try XCTUnwrap(rows.first)
+        XCTAssertEqual(writing.titleKo, "글쓰기")
+        XCTAssertEqual(writing.galleryCategory, "planning_docs")
+        XCTAssertEqual(writing.bundledSkillNamesKo, ["업무 글쓰기", "원고 쓰기와 퇴고"])
+        XCTAssertFalse(writing.needsSetup)
+        XCTAssertEqual(writing.executionMode, .singlePass)
     }
 
     func testExecutionModeDecodingAcrossBotListDetailAndTemplates() throws {
