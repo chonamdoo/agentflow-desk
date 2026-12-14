@@ -150,40 +150,120 @@ export const NetworkAddress = z.object({
 });
 export type NetworkAddress = z.infer<typeof NetworkAddress>;
 
-/** A signed-in remote device, as listed in Settings › Network access (never the token). */
-export const RemoteDevice = z.object({
+const WIRE_FIELD_CONFLICT = Symbol("wire-field-conflict");
+
+function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function resolveAliasedBoolean(
+  record: Record<string, unknown>,
+  primaryKey: string,
+  aliasKey: string,
+): unknown {
+  const hasPrimary = record[primaryKey] !== undefined;
+  const hasAlias = record[aliasKey] !== undefined;
+  if (!hasPrimary && !hasAlias) return undefined;
+  if (hasPrimary && hasAlias) {
+    if (typeof record[primaryKey] !== "boolean" || typeof record[aliasKey] !== "boolean") {
+      return WIRE_FIELD_CONFLICT;
+    }
+    return record[primaryKey] === record[aliasKey] ? record[primaryKey] : WIRE_FIELD_CONFLICT;
+  }
+  return hasPrimary ? record[primaryKey] : record[aliasKey];
+}
+
+function resolveAliasedNullableTimestamp(
+  record: Record<string, unknown>,
+  primaryKey: string,
+  aliasKey: string,
+): unknown {
+  const hasPrimary = record[primaryKey] !== undefined;
+  const hasAlias = record[aliasKey] !== undefined;
+  if (!hasPrimary && !hasAlias) return null;
+  if (hasPrimary && hasAlias) {
+    return record[primaryKey] === record[aliasKey] ? record[primaryKey] : WIRE_FIELD_CONFLICT;
+  }
+  return hasPrimary ? record[primaryKey] : record[aliasKey];
+}
+
+function normalizeRemoteDeviceWire(value: unknown): unknown {
+  if (!isPlainRecord(value)) return value;
+  return {
+    ...value,
+    address: value.address === undefined ? null : value.address,
+    boundHost: value.boundHost === null ? undefined : value.boundHost,
+    scope: value.scope === null ? undefined : value.scope,
+    platform: value.platform === null ? undefined : value.platform,
+    lastSeenAt: resolveAliasedNullableTimestamp(value, "lastSeenAt", "last_seen_at"),
+    current: resolveAliasedBoolean(value, "current", "is_current"),
+  };
+}
+
+function normalizeNetworkStatusWire(value: unknown): unknown {
+  if (!isPlainRecord(value)) return value;
+  return {
+    ...value,
+    passwordSet: resolveAliasedBoolean(value, "passwordSet", "hasPassword"),
+    passwordSetAt: value.passwordSetAt === undefined ? null : value.passwordSetAt,
+  };
+}
+
+const RemoteDeviceShape = z.object({
   id: z.string(),
-  /** The browser's user agent when it signed in (trimmed). */
   label: z.string(),
-  /** The address it signed in from. */
   address: z.string().nullable(),
+  boundHost: z.string().optional(),
+  scope: z.string().min(1).optional(),
+  platform: z.string().min(1).optional(),
   createdAt: Timestamp,
-  lastSeenAt: Timestamp,
+  lastSeenAt: Timestamp.nullable(),
   expiresAt: Timestamp,
-  /** The device making this request. */
   current: z.boolean(),
 });
+
+export const RemoteDevice = z.preprocess(normalizeRemoteDeviceWire, RemoteDeviceShape);
 export type RemoteDevice = z.infer<typeof RemoteDevice>;
 
-/**
- * `GET /api/network`: whether network access is on, where CodeDen answers, and who is signed
- * in. `remote` tells the caller whether it is itself a remote device (management is
- * loopback-only, so the UI shows the controls read-only there).
- */
-export const NetworkStatus = z.object({
+export const RevokeDeviceResponse = z.object({
+  ok: z.literal(true),
+  revoked: z.boolean(),
+  id: z.string().min(1),
+});
+export type RevokeDeviceResponse = z.infer<typeof RevokeDeviceResponse>;
+
+export const RevokeAllDevicesResponse = z.object({
+  ok: z.literal(true),
+});
+export type RevokeAllDevicesResponse = z.infer<typeof RevokeAllDevicesResponse>;
+
+export type RemoteDeviceKind = "mobile" | "ssh-attach" | "lan";
+
+export function classifyRemoteDevice(device: RemoteDevice): RemoteDeviceKind {
+  if (device.scope === "desktop:attach") return "ssh-attach";
+  if (
+    device.address === "tailscale-serve" ||
+    device.platform ||
+    device.scope?.startsWith("mobile:")
+  ) {
+    return "mobile";
+  }
+  return "lan";
+}
+
+const NetworkStatusShape = z.object({
   enabled: z.boolean(),
   passwordSet: z.boolean(),
   passwordSetAt: Timestamp.nullable(),
-  /** Where the HTTP listener is bound right now. */
   listening: z.enum(["loopback", "network"]),
   port: z.int().nonnegative(),
-  /** Addresses CodeDen answers on: localhost always, LAN and VPN addresses when enabled. */
   addresses: z.array(NetworkAddress),
-  /** Addresses it would answer on once enabled (for the off state's preview). */
   candidates: z.array(NetworkAddress),
   devices: z.array(RemoteDevice),
   remote: z.boolean(),
 });
+
+export const NetworkStatus = z.preprocess(normalizeNetworkStatusWire, NetworkStatusShape);
 export type NetworkStatus = z.infer<typeof NetworkStatus>;
 
 /**
@@ -264,7 +344,9 @@ export const TailscaleStatus = z.object({
       scope: MobileScope,
       expiresAt: Timestamp,
     })
-    .nullable(),
+    .nullable()
+    .optional()
+    .default(null),
   pairedDeviceCount: z.int().nonnegative(),
   lastError: z
     .object({

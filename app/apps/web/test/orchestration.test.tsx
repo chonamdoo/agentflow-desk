@@ -5,6 +5,10 @@ import { NoticeBatchCard, noticeBatchOf } from "@/components/thread/cards/notice
 import { UserMessage } from "@/components/thread/messages";
 import { createFetcher } from "@/lib/api/http";
 import { httpOrchestrationApi, httpSessionConflictApi } from "@/lib/api/http-orchestration";
+import {
+  conflicts as fixtureConflicts,
+  sessions as fixtureSessions,
+} from "@/lib/api/mock/fixtures/sessions";
 import { foldDigest } from "@/lib/orchestration";
 import { renderWithClient } from "./utils";
 
@@ -263,5 +267,38 @@ describe("http orchestration api", () => {
       ["GET", "http://127.0.0.1:1/api/conflicts?projectId=p1"],
     ]);
     expect(calls[1]?.body).toEqual({ input: { text: "hey" }, whenBusy: "steer" });
+  });
+
+  it("unwraps both array and { conflicts } object payloads from GET /api/conflicts", async () => {
+    const sample = fixtureConflicts[0];
+    expect(sample).toBeDefined();
+    const payloads: unknown[] = [{ conflicts: [] }, { conflicts: [sample] }, [sample]];
+    let idx = 0;
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async () => new Response(JSON.stringify(payloads[idx++]), { status: 200 })),
+    );
+    const api = httpSessionConflictApi(createFetcher("http://127.0.0.1:1", () => {}));
+    expect(await api.listConflicts()).toEqual([]);
+    expect(await api.listConflicts({ projectId: sample?.projectId ?? undefined })).toEqual([
+      sample,
+    ]);
+    expect(await api.listConflicts({ projectId: sample?.projectId ?? undefined })).toEqual([
+      sample,
+    ]);
+  });
+
+  it("unwraps both { session, worktree, seq } and bare Session payloads from POST /api/sessions/:id/unarchive", async () => {
+    const sample = fixtureSessions[0];
+    expect(sample).toBeDefined();
+    const payloads: unknown[] = [{ session: sample, worktree: null, seq: 12 }, sample];
+    let idx = 0;
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async () => new Response(JSON.stringify(payloads[idx++]), { status: 200 })),
+    );
+    const api = httpSessionConflictApi(createFetcher("http://127.0.0.1:1", () => {}));
+    expect(await api.unarchiveSession(sample?.id ?? "s1")).toEqual(sample);
+    expect(await api.unarchiveSession(sample?.id ?? "s1")).toEqual(sample);
   });
 });

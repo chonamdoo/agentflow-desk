@@ -441,8 +441,12 @@ final class MobileDesignTests: XCTestCase {
         XCTAssertEqual(AgentFlowPalette.dark.badgeTextColor(for: .done, isDark: true), AgentFlowPalette.dark.done)
         XCTAssertFalse(BrandMonogramShape().path(in: CGRect(x: 0, y: 0, width: 100, height: 100)).isEmpty)
         XCTAssertFalse(BrandMonogramShape(opticalSmall: true).path(in: CGRect(x: 0, y: 0, width: 20, height: 20)).isEmpty)
-        XCTAssertEqual(AgentFlowRadius.xl, 16)
-        XCTAssertEqual(AgentFlowRadius.xl2, 22)
+        XCTAssertEqual(AgentFlowRadius.xs, 8)
+        XCTAssertEqual(AgentFlowRadius.sm, 10)
+        XCTAssertEqual(AgentFlowRadius.md, 15)
+        XCTAssertEqual(AgentFlowRadius.lg, 18)
+        XCTAssertEqual(AgentFlowRadius.xl, 20)
+        XCTAssertEqual(AgentFlowRadius.xl2, 28)
         XCTAssertEqual(AgentFlowDuration.d1, 0.12)
         XCTAssertEqual(AgentFlowDuration.d2, 0.18)
         XCTAssertEqual(AgentFlowDuration.d3, 0.26)
@@ -450,45 +454,110 @@ final class MobileDesignTests: XCTestCase {
         XCTAssertGreaterThanOrEqual(AgentFlowLayout.scrollBottomClearance, 36)
         XCTAssertGreaterThanOrEqual(AgentFlowLayout.sheetBottomClearance, 32)
         XCTAssertGreaterThanOrEqual(AgentFlowLayout.tabBarBottomPadding, 8)
+        XCTAssertEqual(AgentFlowLayout.controlMinHeight, 48)
+        XCTAssertEqual(AgentFlowLayout.headerMinHeight, 74)
+        XCTAssertEqual(AgentFlowLayout.screenHorizontalPadding, 20)
         XCTAssertEqual(AgentFlowMotion.pressScale, 0.985)
 
         func hex(_ color: Color) -> String {
             let c = srgb(color)
             return String(format: "#%02x%02x%02x", Int((c.0 * 255).rounded()), Int((c.1 * 255).rounded()), Int((c.2 * 255).rounded()))
         }
-        XCTAssertEqual(hex(AgentFlowPalette.dark.bg), "#07090f")
-        XCTAssertEqual(hex(AgentFlowPalette.dark.sunk), "#040509")
-        XCTAssertEqual(hex(AgentFlowPalette.dark.s1), "#0e1117")
-        XCTAssertEqual(hex(AgentFlowPalette.dark.s2), "#151920")
-        XCTAssertEqual(hex(AgentFlowPalette.dark.s3), "#1e2129")
-        XCTAssertEqual(hex(AgentFlowPalette.dark.ember), "#ffaa3d")
+        XCTAssertEqual(hex(AgentFlowPalette.dark.bg), "#1b1a21")
+        XCTAssertEqual(hex(AgentFlowPalette.dark.sunk), "#14131a")
+        XCTAssertEqual(hex(AgentFlowPalette.dark.s1), "#27262f")
+        XCTAssertEqual(hex(AgentFlowPalette.dark.s2), "#2b2a35")
+        XCTAssertEqual(hex(AgentFlowPalette.dark.s3), "#34323f")
+        XCTAssertEqual(hex(AgentFlowPalette.dark.accent), "#c9afff")
+        XCTAssertEqual(hex(AgentFlowPalette.dark.action), "#bb9af9")
+        XCTAssertEqual(hex(AgentFlowPalette.dark.actionInk), "#241932")
+        XCTAssertEqual(hex(AgentFlowPalette.dark.accentTint), "#403359")
+        XCTAssertEqual(hex(AgentFlowPalette.dark.accentTintInk), "#c9afff")
+        XCTAssertEqual(hex(AgentFlowPalette.dark.userBubbleBg), "#483665")
+        XCTAssertEqual(hex(AgentFlowPalette.dark.ember), "#efbc86")
         XCTAssertGreaterThanOrEqual(
             wcag(srgb(AgentFlowPalette.dark.ember), srgb(AgentFlowPalette.dark.emberInk)),
             4.5
         )
-        XCTAssertEqual(hex(AgentFlowPalette.dark.needs), "#fbad35")
-        XCTAssertEqual(hex(AgentFlowPalette.dark.running), "#3cb2f9")
-        XCTAssertEqual(hex(AgentFlowPalette.dark.done), "#43cc87")
-        XCTAssertEqual(hex(AgentFlowPalette.dark.failed), "#fd595f")
-        XCTAssertEqual(hex(AgentFlowPalette.dark.idle), "#71747d")
-        XCTAssertEqual(hex(AgentFlowPalette.dark.refusal), "#89a3bf")
-        XCTAssertEqual(hex(AgentFlowPalette.dark.sealed), "#8e96ff")
-        XCTAssertEqual(hex(AgentFlowPalette.dark.human), "#00c0de")
-        XCTAssertEqual(hex(AgentFlowPalette.dark.merged), "#bd96f6")
-        XCTAssertEqual(hex(AgentFlowPalette.dark.taint), "#e273d4")
-        XCTAssertEqual(hex(AgentFlowPalette.light.bg), "#fafbfc")
-        XCTAssertEqual(hex(AgentFlowPalette.light.sunk), "#f0f1f4")
+        XCTAssertGreaterThanOrEqual(
+            wcag(srgb(AgentFlowPalette.dark.action), srgb(AgentFlowPalette.dark.actionInk)),
+            4.5
+        )
+        XCTAssertGreaterThanOrEqual(
+            wcag(srgb(AgentFlowPalette.dark.accentTint), srgb(AgentFlowPalette.dark.accentTintInk)),
+            4.5
+        )
+        XCTAssertEqual(hex(AgentFlowPalette.dark.needs), "#efbc86")
+        XCTAssertEqual(hex(AgentFlowPalette.dark.running), "#70cfe8")
+        XCTAssertEqual(hex(AgentFlowPalette.dark.done), "#6dd4a0")
+        XCTAssertEqual(hex(AgentFlowPalette.dark.failed), "#ff8b90")
+        XCTAssertEqual(hex(AgentFlowPalette.dark.idle), "#9793a6")
+        XCTAssertEqual(hex(AgentFlowPalette.dark.refusal), "#a6cafd")
+        XCTAssertEqual(hex(AgentFlowPalette.dark.sealed), "#c9afff")
+        XCTAssertEqual(hex(AgentFlowPalette.dark.human), "#65ccdf")
+        XCTAssertEqual(hex(AgentFlowPalette.dark.merged), "#d4bafa")
+        XCTAssertEqual(hex(AgentFlowPalette.dark.taint), "#f29be0")
+        XCTAssertEqual(hex(AgentFlowPalette.light.bg), "#f5f4fa")
+        XCTAssertEqual(hex(AgentFlowPalette.light.sunk), "#edeaf6")
         XCTAssertEqual(hex(AgentFlowPalette.light.s1), "#ffffff")
-        XCTAssertEqual(hex(AgentFlowPalette.light.s2), "#f6f7f9")
-        XCTAssertEqual(hex(AgentFlowPalette.light.ember), "#da7000")
-        XCTAssertEqual(hex(AgentFlowPalette.light.needs), "#b26200")
-        XCTAssertEqual(hex(AgentFlowPalette.light.running), "#006dbd")
-        XCTAssertEqual(hex(AgentFlowPalette.light.done), "#007f43")
-        XCTAssertEqual(hex(AgentFlowPalette.light.failed), "#d01d21")
-        XCTAssertEqual(hex(AgentFlowPalette.light.refusal), "#4d667f")
-        XCTAssertEqual(hex(AgentFlowPalette.light.sealed), "#4d47cd")
-        XCTAssertEqual(hex(AgentFlowPalette.light.human), "#00779a")
-        XCTAssertEqual(hex(AgentFlowPalette.light.merged), "#7444b4")
-        XCTAssertEqual(hex(AgentFlowPalette.light.taint), "#b0267c")
+        XCTAssertEqual(hex(AgentFlowPalette.light.s2), "#f7f6fc")
+        XCTAssertEqual(hex(AgentFlowPalette.light.s3), "#edeaf6")
+        XCTAssertEqual(hex(AgentFlowPalette.light.accent), "#6945aa")
+        XCTAssertEqual(hex(AgentFlowPalette.light.action), "#6745bf")
+        XCTAssertEqual(hex(AgentFlowPalette.light.actionInk), "#ffffff")
+        XCTAssertEqual(hex(AgentFlowPalette.light.accentTint), "#e2d6fc")
+        XCTAssertEqual(hex(AgentFlowPalette.light.accentTintInk), "#4c2e86")
+        XCTAssertEqual(hex(AgentFlowPalette.light.userBubbleBg), "#483665")
+        XCTAssertEqual(hex(AgentFlowPalette.light.ember), "#9a5311")
+        XCTAssertGreaterThanOrEqual(
+            wcag(srgb(AgentFlowPalette.light.action), srgb(AgentFlowPalette.light.actionInk)),
+            4.5
+        )
+        XCTAssertGreaterThanOrEqual(
+            wcag(srgb(AgentFlowPalette.light.accentTint), srgb(AgentFlowPalette.light.accentTintInk)),
+            4.5
+        )
+        XCTAssertEqual(hex(AgentFlowPalette.light.needs), "#814712")
+        XCTAssertEqual(hex(AgentFlowPalette.light.running), "#0062a8")
+        XCTAssertEqual(hex(AgentFlowPalette.light.done), "#0d6e3b")
+        XCTAssertEqual(hex(AgentFlowPalette.light.failed), "#b91c22")
+        XCTAssertEqual(hex(AgentFlowPalette.light.refusal), "#3d526b")
+        XCTAssertEqual(hex(AgentFlowPalette.light.sealed), "#533d85")
+        XCTAssertEqual(hex(AgentFlowPalette.light.human), "#006885")
+        XCTAssertEqual(hex(AgentFlowPalette.light.merged), "#5d389e")
+        XCTAssertEqual(hex(AgentFlowPalette.light.taint), "#9b1f6c")
+        XCTAssertEqual(hex(AgentFlowPalette.light.fg4), "#706c80")
+        XCTAssertEqual(hex(AgentFlowPalette.light.stopBg), "#f6e2e4")
+        XCTAssertEqual(hex(AgentFlowPalette.light.hl2), "#ffffff")
+        let darkHl2 = AgentFlowPalette.dark.hl2.resolve(in: EnvironmentValues())
+        XCTAssertEqual(Double(darkHl2.red), 1.0, accuracy: 0.01)
+        XCTAssertEqual(Double(darkHl2.green), 1.0, accuracy: 0.01)
+        XCTAssertEqual(Double(darkHl2.blue), 1.0, accuracy: 0.01)
+        XCTAssertEqual(Double(darkHl2.opacity), 0.09, accuracy: 0.01)
+
+        XCTAssertGreaterThanOrEqual(
+            wcag(srgb(AgentFlowPalette.light.fg4), srgb(AgentFlowPalette.light.bg)),
+            4.5
+        )
+        XCTAssertGreaterThanOrEqual(
+            wcag(srgb(AgentFlowPalette.dark.stopFg), srgb(AgentFlowPalette.dark.stopBg)),
+            4.5
+        )
+        XCTAssertGreaterThanOrEqual(
+            wcag(srgb(AgentFlowPalette.light.stopFg), srgb(AgentFlowPalette.light.stopBg)),
+            4.5
+        )
+        for (index, color) in AgentFlowPalette.dark.agents.enumerated() {
+            let onS1 = wcag(srgb(color), srgb(AgentFlowPalette.dark.s1))
+            let onBg = wcag(srgb(color), srgb(AgentFlowPalette.dark.bg))
+            XCTAssertGreaterThanOrEqual(onS1, 3.0, "dark.agents[\(index)] on s1 contrast \(onS1) < 3.0")
+            XCTAssertGreaterThanOrEqual(onBg, 3.0, "dark.agents[\(index)] on bg contrast \(onBg) < 3.0")
+        }
+        for (index, color) in AgentFlowPalette.light.agents.enumerated() {
+            let onS1 = wcag(srgb(color), srgb(AgentFlowPalette.light.s1))
+            let onBg = wcag(srgb(color), srgb(AgentFlowPalette.light.bg))
+            XCTAssertGreaterThanOrEqual(onS1, 4.5, "light.agents[\(index)] on s1 contrast \(onS1) < 4.5")
+            XCTAssertGreaterThanOrEqual(onBg, 3.0, "light.agents[\(index)] on bg contrast \(onBg) < 3.0")
+        }
     }
 }

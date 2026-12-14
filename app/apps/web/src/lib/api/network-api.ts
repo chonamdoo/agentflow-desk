@@ -3,6 +3,8 @@ import {
   type NetworkAddress,
   NetworkStatus,
   passwordProblem,
+  RevokeAllDevicesResponse,
+  RevokeDeviceResponse,
   SetNetworkPasswordResponse,
   type TailscaleEnableRequest,
   type TailscalePairRequest,
@@ -28,8 +30,8 @@ export interface NetworkApi {
   setPassword(
     input: { password: string } | { generate: true },
   ): Promise<SetNetworkPasswordResponse>;
-  signOutDevice(id: string, options?: { isCurrent?: boolean }): Promise<NetworkStatus>;
-  signOutAll(options?: { includesCurrent?: boolean }): Promise<NetworkStatus>;
+  signOutDevice(id: string, options?: { isCurrent?: boolean }): Promise<RevokeDeviceResponse>;
+  signOutAll(options?: { includesCurrent?: boolean }): Promise<RevokeAllDevicesResponse>;
   readonly tailscale: TailscaleNetworkApi;
 }
 
@@ -48,23 +50,25 @@ export function httpNetworkApi(http: Fetcher): NetworkApi {
     setPassword: (input) =>
       http.post("/network/password", input, (v) => SetNetworkPasswordResponse.parse(v)),
     signOutDevice: async (id, options) => {
-      const next = await http.call(
+      const res = await http.call(
         "DELETE",
         `/network/devices/${encodeURIComponent(id)}`,
         undefined,
-        parse,
+        (v) => RevokeDeviceResponse.parse(v),
       );
-      if (options?.isCurrent) {
+      if (options?.isCurrent && res.ok && res.revoked && res.id === id) {
         purgePersistedComposerDrafts();
       }
-      return next;
+      return res;
     },
     signOutAll: async (options) => {
-      const next = await http.call("DELETE", "/network/devices", undefined, parse);
-      if (options?.includesCurrent) {
+      const res = await http.call("DELETE", "/network/devices", undefined, (v) =>
+        RevokeAllDevicesResponse.parse(v),
+      );
+      if (options?.includesCurrent && res.ok) {
         purgePersistedComposerDrafts();
       }
-      return next;
+      return res;
     },
     tailscale: {
       status: () => http.get("/network/tailscale", parseTailscale),
@@ -194,8 +198,23 @@ export function mockNetworkApi(): NetworkApi {
       const next = set({ passwordSet: true, passwordSetAt: new Date().toISOString(), devices: [] });
       return { status: next, generated };
     },
-    signOutDevice: async (id) => set({ devices: status.devices.filter((d) => d.id !== id) }),
-    signOutAll: async () => set({ devices: [] }),
+    signOutDevice: async (id, options) => {
+      const existed = status.devices.some((d) => d.id === id);
+      set({ devices: status.devices.filter((d) => d.id !== id) });
+      const res = { ok: true as const, revoked: existed, id };
+      if (options?.isCurrent && res.ok && res.revoked && res.id === id) {
+        purgePersistedComposerDrafts();
+      }
+      return res;
+    },
+    signOutAll: async (options) => {
+      set({ devices: [] });
+      const res = { ok: true as const };
+      if (options?.includesCurrent && res.ok) {
+        purgePersistedComposerDrafts();
+      }
+      return res;
+    },
     tailscale: {
       status: async () => {
         syncTailscaleCount();

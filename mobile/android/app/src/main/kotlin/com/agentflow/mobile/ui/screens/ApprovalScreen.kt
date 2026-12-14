@@ -49,13 +49,17 @@ import com.agentflow.mobile.core.designsystem.theme.AgentFlowRadius
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowTokens
 import com.agentflow.mobile.core.model.ActionClass
 import com.agentflow.mobile.core.model.AfExitCode
+import com.agentflow.mobile.core.model.ApprovalFeedState
+import com.agentflow.mobile.core.model.ApprovalReadFailureKind
 import com.agentflow.mobile.core.model.ApprovalScopeChoice
+import com.agentflow.mobile.core.model.ApprovalScreenReadState
 import com.agentflow.mobile.core.model.BotApprovalItem
 import com.agentflow.mobile.core.model.BotControlPolicy
 import com.agentflow.mobile.core.model.HostMode
 import com.agentflow.mobile.core.model.MobileScope
 import com.agentflow.mobile.core.model.OutboundSendPreview
 import com.agentflow.mobile.core.model.StatusTone
+import com.agentflow.mobile.domain.mvi.HomeUiState
 import com.agentflow.mobile.domain.mvi.InboxUiIntent
 import com.agentflow.mobile.domain.mvi.InboxUiState
 import com.agentflow.mobile.ui.UiFormat
@@ -80,8 +84,9 @@ fun ApprovalPanel(
         else -> ButtonPhase.IDLE
     }
     val busy = phase != ButtonPhase.IDLE
+    val isTerminal = item.approvalId in inbox.terminalApprovalIds
     val isOutboundSend = item.sendPreview != null || descriptor.actionClass == ActionClass.SEND
-    val canAct = if (isOutboundSend) {
+    val scopeAllowsAction = if (isOutboundSend) {
         BotControlPolicy.canApproveOutboundSend(scope, estopActive, hostMode)
     } else {
         MobileScope.isMobileOwner(scope) &&
@@ -89,6 +94,7 @@ fun ApprovalPanel(
             hostMode != HostMode.QUARANTINE &&
             hostMode != HostMode.ADOPTING
     }
+    val canAct = !isTerminal && scopeAllowsAction
     var rejecting by rememberSaveable(item.approvalId) { mutableStateOf(false) }
     val refusal = inbox.lastOutcome?.takeIf { it.approvalId == item.approvalId && !it.accepted }
 
@@ -108,7 +114,9 @@ fun ApprovalPanel(
                 if (descriptor.tainted) {
                     add(AuthorityEntry("주의", "외부 입력이 포함돼 내용 확인이 필요합니다"))
                 }
-                item.summary?.createdAtEpochMs?.takeIf { it > 0 }?.let {
+                val requestedAtMs = item.summary?.createdAtEpochMs?.takeIf { it > 0L }
+                    ?: item.createdAtEpochMs.takeIf { it > 0L }
+                requestedAtMs?.let {
                     add(AuthorityEntry("요청", UiFormat.relativeAgo(nowMs, it)))
                 }
                 add(AuthorityEntry("만료", UiFormat.expiresLabel(nowMs, item.expiresAtEpochMs)))
@@ -122,6 +130,7 @@ fun ApprovalPanel(
         }
         if (!canAct) {
             val blockReason = when {
+                isTerminal -> "이 승인 요청은 이미 처리되었거나 만료되어 다시 실행할 수 없습니다."
                 estopActive -> "전체 봇 멈춤이 켜져 있어 승인·거절할 수 없습니다."
                 !MobileScope.isMobileOwner(scope) -> "보기만 권한에서는 승인·거절할 수 없습니다."
                 isOutboundSend && hostMode == HostMode.BOOT_HOLD -> "재개 대기 중에는 외부 전송을 승인할 수 없습니다."
@@ -275,6 +284,35 @@ fun OutboundSendPreviewCard(
     )
 }
 
+internal fun HomeUiState.approvalReadState(): ApprovalScreenReadState {
+    val currentError = errorMessage
+    val currentSnapshot = snapshot
+    return when {
+        authExpired -> ApprovalScreenReadState.AuthExpired
+        activeHost == null -> ApprovalScreenReadState.Disconnected
+        currentError != null -> ApprovalScreenReadState.Error(
+            kind = ApprovalReadFailureKind.OFFLINE,
+            message = currentError,
+        )
+        currentSnapshot == null -> ApprovalScreenReadState.Loading
+        else -> when (val feed = currentSnapshot.approvalFeedState) {
+            is ApprovalFeedState.Loaded -> ApprovalScreenReadState.Authoritative
+            is ApprovalFeedState.Error -> ApprovalScreenReadState.Error(
+                kind = feed.kind,
+                message = feed.message,
+                httpStatus = feed.httpStatus,
+            )
+        }
+    }
+}
+
+internal fun ApprovalReadFailureKind.titleKo(): String = when (this) {
+    ApprovalReadFailureKind.FORBIDDEN -> "승인 요청 권한이 없습니다"
+    ApprovalReadFailureKind.OFFLINE -> "승인 서버에 연결할 수 없습니다"
+    ApprovalReadFailureKind.SERVER_ERROR -> "승인 요청을 불러오지 못했습니다"
+    ApprovalReadFailureKind.MALFORMED_RESPONSE -> "승인 요청 형식을 해석하지 못했습니다"
+}
+
 @Composable
 fun ApprovalScreen(
     item: BotApprovalItem?,
@@ -286,10 +324,53 @@ fun ApprovalScreen(
     scope: String = MobileScope.MOBILE_STANDARD.wire,
     estopActive: Boolean = false,
     hostMode: HostMode = HostMode.NORMAL,
+    readStateOverride: ApprovalScreenReadState? = null,
 ) {
     val tokens = AgentFlowTokens.colors
+    val effectiveReadState = readStateOverride ?: inbox.readState
     ScreenList(modifier = modifier) {
         item { BackHeader(onBack = onBack, label = "확인") }
+        when (effectiveReadState) {
+            ApprovalScreenReadState.Disconnected -> {
+                item {
+                    NoticeBox(
+                        title = "승인 요청",
+                        body = "승인 요청을 보려면 호스트에 연결하세요.",
+                    )
+                }
+                return@ScreenList
+            }
+            ApprovalScreenReadState.AuthExpired -> {
+                item {
+                    NoticeBox(
+                        title = "승인 요청",
+                        body = "인증이 만료되었습니다. 호스트에 다시 연결하세요.",
+                        tone = NoticeTone.WARN,
+                    )
+                }
+                return@ScreenList
+            }
+            ApprovalScreenReadState.Loading -> {
+                item {
+                    NoticeBox(
+                        title = "승인 요청",
+                        body = "승인 요청을 불러오는 중입니다.",
+                    )
+                }
+                return@ScreenList
+            }
+            is ApprovalScreenReadState.Error -> {
+                item {
+                    NoticeBox(
+                        title = effectiveReadState.kind.titleKo(),
+                        body = effectiveReadState.message,
+                        tone = if (effectiveReadState.kind == ApprovalReadFailureKind.FORBIDDEN) NoticeTone.DANGER else NoticeTone.WARN,
+                    )
+                }
+                return@ScreenList
+            }
+            ApprovalScreenReadState.Authoritative -> Unit
+        }
         if (item == null) {
             item {
                 NoticeBox(

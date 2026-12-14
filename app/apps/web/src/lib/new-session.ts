@@ -156,6 +156,7 @@ export function buildStartRequest(
   const key = workKey.trim();
   return {
     projectId,
+    role: "agent",
     input,
     autonomy: resolved.autonomy,
     ...(resolved.planMode ? { planMode: true } : {}),

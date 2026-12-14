@@ -3,6 +3,9 @@ import { fireEvent, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { SessionComposer } from "@/components/composer/composer";
 import { ComposerBox } from "@/components/composer/composer-box";
+import { NetworkSettings } from "@/components/settings/sections-network";
+import type { CodeDenClient } from "@/lib/api";
+import { ApiRequestError } from "@/lib/api/http";
 import { createMockClient } from "@/lib/api/mock";
 import { makeSession } from "@/lib/api/mock/fixtures/helpers";
 import { httpAuthApi, httpNetworkApi } from "@/lib/api/network-api";
@@ -156,10 +159,16 @@ describe("Unified #1080 + #1158 U07 pre-send drafts, attachments, mentions, and 
     expect(sessionStorage.getItem(COMPOSER_SCOPED_DRAFT_STORAGE_KEY)).toBeNull();
     expect(localStorage.getItem(LEGACY_LOCAL_KEY)).toBeNull();
     expect(getDraft(useComposerStore.getState(), newKey)).toEqual({ text: "", attachments: [] });
-    expect(getDraft(useComposerStore.getState(), sessionKey)).toEqual({ text: "", attachments: [] });
+    expect(getDraft(useComposerStore.getState(), sessionKey)).toEqual({
+      text: "",
+      attachments: [],
+    });
     await useComposerStore.persist.rehydrate();
     expect(getDraft(useComposerStore.getState(), newKey)).toEqual({ text: "", attachments: [] });
-    expect(getDraft(useComposerStore.getState(), sessionKey)).toEqual({ text: "", attachments: [] });
+    expect(getDraft(useComposerStore.getState(), sessionKey)).toEqual({
+      text: "",
+      attachments: [],
+    });
 
     useConnectionStore.setState({
       auth: "ok",
@@ -178,7 +187,10 @@ describe("Unified #1080 + #1158 U07 pre-send drafts, attachments, mentions, and 
     expect(localStorage.getItem(LEGACY_LOCAL_KEY)).toBeNull();
     expect(readScopedComposerDrafts()).toEqual({});
     expect(getDraft(useComposerStore.getState(), newKey)).toEqual({ text: "", attachments: [] });
-    expect(getDraft(useComposerStore.getState(), sessionKey)).toEqual({ text: "", attachments: [] });
+    expect(getDraft(useComposerStore.getState(), sessionKey)).toEqual({
+      text: "",
+      attachments: [],
+    });
 
     useComposerStore.getState().setText(newKey, "@doc.md new host-alpha");
     useComposerStore.getState().addAttachments(newKey, [att]);
@@ -189,7 +201,10 @@ describe("Unified #1080 + #1158 U07 pre-send drafts, attachments, mentions, and 
     expect(localStorage.getItem(LEGACY_LOCAL_KEY)).toBeNull();
     expect(readScopedComposerDrafts()).toEqual({});
     expect(getDraft(useComposerStore.getState(), newKey)).toEqual({ text: "", attachments: [] });
-    expect(getDraft(useComposerStore.getState(), sessionKey)).toEqual({ text: "", attachments: [] });
+    expect(getDraft(useComposerStore.getState(), sessionKey)).toEqual({
+      text: "",
+      attachments: [],
+    });
 
     useComposerStore.getState().setText(newKey, "@doc.md before signout");
     useComposerStore.getState().addAttachments(newKey, [att]);
@@ -204,13 +219,10 @@ describe("Unified #1080 + #1158 U07 pre-send drafts, attachments, mentions, and 
     const fakeFetcher = {
       get: vi.fn(),
       post: vi.fn(),
-      call: vi.fn().mockResolvedValue({
-        enabled: false,
-        hasPassword: false,
-        addresses: [],
-        devices: [],
-        tailscale: { available: false, enabled: false, state: "stopped", url: null, hostname: null },
-      }),
+      call: vi.fn(
+        async (_method: string, _path: string, _body: unknown, parse: (v: unknown) => unknown) =>
+          parse({ ok: true }),
+      ),
       raw: vi.fn(),
     };
     const netApi = httpNetworkApi(fakeFetcher as unknown as Parameters<typeof httpNetworkApi>[0]);
@@ -478,19 +490,24 @@ describe("Unified #1080 + #1158 U07 pre-send drafts, attachments, mentions, and 
   it("preserves drafts when revoking another device or when revoke fails, and purges only on confirmed self-revoke or sign-out", async () => {
     const draftKey = newSessionDraftKey("proj-revoke");
     const att = makeFileAttachment("att-revoke", "keep.txt", "unsent-work");
-    const okStatus = {
-      enabled: false,
-      passwordSet: false,
-      passwordSetAt: null,
-      listening: "loopback",
-      port: 4317,
-      addresses: [],
-      candidates: [],
-      devices: [],
-      remote: false,
-    };
-
-    const callMock = vi.fn().mockResolvedValue(okStatus);
+    const responses: Array<unknown | Error> = [
+      { ok: true, revoked: true, id: "dev-other-phone" },
+      new ApiRequestError(403, "forbidden", "Forbidden"),
+      new Error("Server error 500"),
+      { ok: true, revoked: false, id: "dev-current" },
+      { ok: true, revoked: true, id: "dev-mismatch" },
+      { ok: true, revoked: true, id: "dev-current" },
+      new ApiRequestError(403, "forbidden", "Forbidden"),
+      { ok: false },
+      { ok: true },
+    ];
+    const callMock = vi.fn(
+      async (_method: string, _path: string, _body: unknown, parse: (v: unknown) => unknown) => {
+        const next = responses.shift();
+        if (next instanceof Error) throw next;
+        return parse(next);
+      },
+    );
     const fakeFetcher = {
       get: vi.fn(),
       post: vi.fn(),
@@ -509,24 +526,65 @@ describe("Unified #1080 + #1158 U07 pre-send drafts, attachments, mentions, and 
     });
     expect(readScopedComposerDrafts()[draftKey]?.attachments).toEqual([att]);
 
-    callMock.mockRejectedValueOnce(new Error("Server error 500"));
-    await expect(netApi.signOutDevice("dev-other-phone")).rejects.toThrow("Server error 500");
+    await expect(netApi.signOutDevice("dev-current", { isCurrent: true })).rejects.toThrow(
+      "Forbidden",
+    );
     expect(getDraft(useComposerStore.getState(), draftKey)).toEqual({
       text: "@README.md keep while revoking phone",
       attachments: [att],
     });
 
-    callMock.mockRejectedValueOnce(new Error("Server error 500"));
-    await expect(
-      netApi.signOutDevice("dev-current", { isCurrent: true }),
-    ).rejects.toThrow("Server error 500");
+    await expect(netApi.signOutDevice("dev-current", { isCurrent: true })).rejects.toThrow(
+      "Server error 500",
+    );
     expect(getDraft(useComposerStore.getState(), draftKey)).toEqual({
       text: "@README.md keep while revoking phone",
       attachments: [att],
     });
 
-    callMock.mockResolvedValueOnce(okStatus);
-    await netApi.signOutDevice("dev-current", { isCurrent: true });
+    await expect(netApi.signOutDevice("dev-current", { isCurrent: true })).resolves.toEqual({
+      ok: true,
+      revoked: false,
+      id: "dev-current",
+    });
+    expect(getDraft(useComposerStore.getState(), draftKey)).toEqual({
+      text: "@README.md keep while revoking phone",
+      attachments: [att],
+    });
+
+    await expect(netApi.signOutDevice("dev-current", { isCurrent: true })).resolves.toEqual({
+      ok: true,
+      revoked: true,
+      id: "dev-mismatch",
+    });
+    expect(getDraft(useComposerStore.getState(), draftKey)).toEqual({
+      text: "@README.md keep while revoking phone",
+      attachments: [att],
+    });
+
+    await expect(netApi.signOutDevice("dev-current", { isCurrent: true })).resolves.toEqual({
+      ok: true,
+      revoked: true,
+      id: "dev-current",
+    });
+    expect(sessionStorage.getItem(COMPOSER_SCOPED_DRAFT_STORAGE_KEY)).toBeNull();
+    expect(getDraft(useComposerStore.getState(), draftKey)).toEqual({ text: "", attachments: [] });
+
+    useComposerStore.getState().setText(draftKey, "@README.md keep on failed signOutAll");
+    useComposerStore.getState().addAttachments(draftKey, [att]);
+    await expect(netApi.signOutAll({ includesCurrent: true })).rejects.toThrow("Forbidden");
+    expect(getDraft(useComposerStore.getState(), draftKey)).toEqual({
+      text: "@README.md keep on failed signOutAll",
+      attachments: [att],
+    });
+
+    await expect(netApi.signOutAll({ includesCurrent: true })).rejects.toThrow();
+    expect(getDraft(useComposerStore.getState(), draftKey)).toEqual({
+      text: "@README.md keep on failed signOutAll",
+      attachments: [att],
+    });
+
+    await expect(netApi.signOutAll({ includesCurrent: true })).resolves.toEqual({ ok: true });
     expect(sessionStorage.getItem(COMPOSER_SCOPED_DRAFT_STORAGE_KEY)).toBeNull();
     expect(getDraft(useComposerStore.getState(), draftKey)).toEqual({ text: "", attachments: [] });
 
@@ -543,5 +601,83 @@ describe("Unified #1080 + #1158 U07 pre-send drafts, attachments, mentions, and 
     await httpAuthApi("http://localhost:4317").signOut();
     expect(sessionStorage.getItem(COMPOSER_SCOPED_DRAFT_STORAGE_KEY)).toBeNull();
     expect(getDraft(useComposerStore.getState(), draftKey)).toEqual({ text: "", attachments: [] });
+  });
+
+  it("purges current-device draft on NetworkSettings revoke-all even when subsequent GET fails and invalidates both network queries", async () => {
+    const draftKey = newSessionDraftKey("proj-revoke-all-ui");
+    const att = makeFileAttachment("att-revoke-all", "all.txt", "revoke-all");
+    const client = createMockClient();
+    const baseStatus = await client.network.status();
+    const currentDeviceStatus = {
+      ...baseStatus,
+      devices: [
+        {
+          id: "dev-lan-current",
+          label: "Current Browser",
+          address: "192.168.1.44",
+          createdAt: new Date(Date.now() - 3_600_000).toISOString(),
+          lastSeenAt: new Date().toISOString(),
+          expiresAt: new Date(Date.now() + 86_400_000).toISOString(),
+          current: true,
+        },
+      ],
+    };
+
+    let statusCalls = 0;
+    let tailscaleCalls = 0;
+    const fakeFetcher = {
+      get: vi.fn(),
+      post: vi.fn(),
+      call: vi.fn(
+        async (_method: string, _path: string, _body: unknown, parse: (v: unknown) => unknown) =>
+          parse({ ok: true }),
+      ),
+      raw: vi.fn(),
+    };
+    const realHttpNetwork = httpNetworkApi(
+      fakeFetcher as unknown as Parameters<typeof httpNetworkApi>[0],
+    );
+    const customClient: CodeDenClient = {
+      ...client,
+      network: {
+        ...client.network,
+        status: vi.fn(async () => {
+          statusCalls += 1;
+          if (statusCalls > 1) {
+            throw new ApiRequestError(401, "unauthorized", "Unauthorized");
+          }
+          return currentDeviceStatus;
+        }),
+        signOutAll: vi.fn((options) => realHttpNetwork.signOutAll(options)),
+        tailscale: {
+          ...client.network.tailscale,
+          status: vi.fn(async () => {
+            tailscaleCalls += 1;
+            return client.network.tailscale.status();
+          }),
+        },
+      },
+    };
+
+    useComposerStore.getState().setText(draftKey, "@README.md clear on revoke all");
+    useComposerStore.getState().addAttachments(draftKey, [att]);
+
+    renderWithClient(<NetworkSettings />, customClient);
+    await screen.findByTestId("network-device");
+    await waitFor(() => expect(tailscaleCalls).toBeGreaterThanOrEqual(1));
+    const statusBefore = statusCalls;
+    const tailscaleBefore = tailscaleCalls;
+
+    fireEvent.click(screen.getByRole("button", { name: /Sign out all/i }));
+
+    await waitFor(() => {
+      expect(customClient.network.signOutAll).toHaveBeenCalledWith({ includesCurrent: true });
+    });
+    expect(sessionStorage.getItem(COMPOSER_SCOPED_DRAFT_STORAGE_KEY)).toBeNull();
+    expect(getDraft(useComposerStore.getState(), draftKey)).toEqual({ text: "", attachments: [] });
+    await waitFor(() => {
+      expect(statusCalls).toBeGreaterThan(statusBefore);
+      expect(tailscaleCalls).toBeGreaterThan(tailscaleBefore);
+    });
   });
 });

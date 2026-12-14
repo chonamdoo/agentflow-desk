@@ -22,8 +22,11 @@ const queryClient = new QueryClient({
     queries: {
       staleTime: 10_000,
       refetchOnWindowFocus: false,
-      // Client errors (missing route, bad request, no checkpoints yet) won't fix themselves.
       retry: shouldRetryQuery,
+    },
+    mutations: {
+      networkMode: "always",
+      retry: false,
     },
   },
 });
