@@ -63,6 +63,7 @@ pub struct FixturesSpec {
     pub fake_providers: BTreeMap<String, FakeProviderSpec>,
     pub fake_script: Vec<FakeScriptRule>,
     pub fake_af: bool,
+    pub fake_af_all_board: Option<Value>,
     pub fake_gh: bool,
     pub fake_gh_issues: Vec<Value>,
     pub fake_gh_prs: Vec<Value>,
@@ -578,6 +579,14 @@ pub fn parse_and_validate_journey(raw: &str) -> Result<JourneySpec, String> {
         .any(|p| !SUPPORTED_PROVIDERS.contains(&p.as_str()))
     {
         return Err("unsupported fake provider".into());
+    }
+    if let Some(board) = &s.fixtures.fake_af_all_board {
+        if !s.fixtures.fake_af {
+            return Err("fixtures.fakeAfAllBoard requires fixtures.fakeAf=true".into());
+        }
+        if !board.is_object() {
+            return Err("fixtures.fakeAfAllBoard must be a JSON object".into());
+        }
     }
     let clients: BTreeSet<&str> = s.clients.iter().map(String::as_str).collect();
     let mut ids = BTreeSet::new();
@@ -1378,5 +1387,33 @@ mod tests {
                 "non-async control/queue route must not match: {non_async}"
             );
         }
+    }
+
+    #[test]
+    fn validates_fake_af_all_board_fixture() {
+        let chk = |d: Value| parse_and_validate_journey(&d.to_string());
+
+        let mut ok_doc = base_doc();
+        ok_doc["fixtures"]["fakeAf"] = json!(true);
+        ok_doc["fixtures"]["fakeAfAllBoard"] = json!({"schema": "af-board/1", "projects": []});
+        assert!(chk(ok_doc).is_ok());
+
+        let mut missing_flag = base_doc();
+        missing_flag["fixtures"]["fakeAfAllBoard"] =
+            json!({"schema": "af-board/1", "projects": []});
+        assert!(
+            chk(missing_flag)
+                .expect_err("fakeAfAllBoard without fakeAf must fail")
+                .contains("fakeAf=true")
+        );
+
+        let mut bad_type = base_doc();
+        bad_type["fixtures"]["fakeAf"] = json!(true);
+        bad_type["fixtures"]["fakeAfAllBoard"] = json!([]);
+        assert!(
+            chk(bad_type)
+                .expect_err("non-object fakeAfAllBoard must fail")
+                .contains("JSON object")
+        );
     }
 }

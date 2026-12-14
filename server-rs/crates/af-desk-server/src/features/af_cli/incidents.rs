@@ -5,6 +5,7 @@ use std::sync::{Mutex, OnceLock};
 
 use af_desk_db::write::{new_uuid, now_iso, write_json_atomic};
 use af_redact::{
+    SecretVerdict, inspect_text_for_persistence, is_sensitive_json_key,
     redact_sensitive_text_untruncated, redact_text_secrets_untruncated_json, sha256_hex,
 };
 use bytes::Bytes;
@@ -14,6 +15,7 @@ use hyper::Response;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 
+use super::cli::{is_canonical_uuid_str, is_diagnostic_user_input_key, sanitize_diagnostic_str};
 use crate::boot_hold::boot_hold_response;
 use crate::config::HostMode;
 use crate::oncall_repro::{is_oncall_repro_disabled, is_owner_approval_actor};
@@ -903,11 +905,144 @@ fn is_readonly_actor(actor: &str) -> bool {
     lower.contains("readonly") || lower.starts_with("mobile:readonly")
 }
 
+const INCIDENT_ID_KEYS: [&str; 6] = [
+    "id",
+    "draftId",
+    "draft_id",
+    "incidentId",
+    "incident_id",
+    "targetId",
+];
+
+fn parse_safe_incident_id(raw: &str, install_token: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed == "[REDACTED]" {
+        return None;
+    }
+    if !install_token.is_empty() && (trimmed == install_token || trimmed.contains(install_token)) {
+        return None;
+    }
+    if is_canonical_uuid_str(trimmed) {
+        return Some(trimmed.to_ascii_lowercase());
+    }
+    if is_valid_incident_id(trimmed)
+        && !trimmed.bytes().all(|b| b.is_ascii_hexdigit())
+        && inspect_text_for_persistence(trimmed) == SecretVerdict::Clean
+        && sanitize_diagnostic_str(trimmed, install_token) == trimmed
+    {
+        return Some(trimmed.to_string());
+    }
+    None
+}
+
+fn resolve_incident_id_from_body(body: &Value, install_token: &str) -> (Option<String>, bool) {
+    let Some(obj) = body.as_object() else {
+        return (None, false);
+    };
+    let mut saw_any = false;
+    for key in INCIDENT_ID_KEYS {
+        if let Some(raw) = non_empty_json_str(obj.get(key)) {
+            saw_any = true;
+            if let Some(valid) = parse_safe_incident_id(raw, install_token) {
+                return (Some(valid), true);
+            }
+        }
+    }
+    (None, saw_any)
+}
+
+fn is_preserved_incident_structured_key(key: &str) -> bool {
+    matches!(
+        key,
+        "reproKey"
+            | "repro_key"
+            | "reasonCode"
+            | "reason_code"
+            | "idempotencyKey"
+            | "idempotency_key"
+            | "deliveryKey"
+            | "delivery_key"
+            | "approvalKey"
+            | "approval_key"
+    )
+}
+
+fn sanitize_incident_value(
+    value: &Value,
+    install_token: &str,
+    is_top_level: bool,
+    canonical_id: Option<&str>,
+) -> Value {
+    match value {
+        Value::String(s) => Value::String(sanitize_diagnostic_str(s, install_token)),
+        Value::Array(items) => Value::Array(
+            items
+                .iter()
+                .map(|v| sanitize_incident_value(v, install_token, false, None))
+                .collect(),
+        ),
+        Value::Object(map) => {
+            let mut out = Map::with_capacity(map.len());
+            for (k, v) in map {
+                if is_top_level && INCIDENT_ID_KEYS.contains(&k.as_str()) {
+                    if v.is_null() {
+                        out.insert(k.clone(), Value::Null);
+                    } else if let (Some(raw_val), Some(expected)) = (v.as_str(), canonical_id)
+                        && parse_safe_incident_id(raw_val, install_token).as_deref()
+                            == Some(expected)
+                    {
+                        out.insert(k.clone(), Value::String(expected.to_string()));
+                    } else {
+                        out.insert(k.clone(), Value::String("[REDACTED]".to_string()));
+                    }
+                } else if is_diagnostic_user_input_key(k) {
+                    out.insert(k.clone(), Value::String("[OMITTED_USER_INPUT]".to_string()));
+                } else if !is_preserved_incident_structured_key(k) && is_sensitive_json_key(k) {
+                    out.insert(k.clone(), Value::String("[REDACTED]".to_string()));
+                } else {
+                    out.insert(
+                        k.clone(),
+                        sanitize_incident_value(v, install_token, false, None),
+                    );
+                }
+            }
+            Value::Object(out)
+        }
+        other => other.clone(),
+    }
+}
+
+fn scrub_install_token_in_value(value: &mut Value, install_token: &str) {
+    if install_token.is_empty() {
+        return;
+    }
+    match value {
+        Value::String(s) => {
+            if s.contains(install_token) {
+                *s = s.replace(install_token, "[REDACTED]");
+            }
+        }
+        Value::Array(items) => {
+            for item in items {
+                scrub_install_token_in_value(item, install_token);
+            }
+        }
+        Value::Object(map) => {
+            for v in map.values_mut() {
+                scrub_install_token_in_value(v, install_token);
+            }
+        }
+        _ => {}
+    }
+}
+
 fn incident_entry_id(val: &Value) -> Option<&str> {
-    non_empty_json_str(val.get("id"))
-        .or_else(|| non_empty_json_str(val.get("draftId")))
-        .or_else(|| non_empty_json_str(val.get("draft_id")))
-        .or_else(|| non_empty_json_str(val.get("targetId")))
+    for key in INCIDENT_ID_KEYS {
+        if let Some(id) = non_empty_json_str(val.get(key)) {
+            return Some(id);
+        }
+    }
+    None
 }
 
 fn merge_incident_data(existing_record: Option<&Value>, body: &Value) -> Value {
@@ -1132,8 +1267,9 @@ fn build_incident_record(
     existing_record: Option<&Value>,
     tracking: Option<&IncidentTrackingRecord>,
     now: &str,
+    install_token: &str,
 ) -> Value {
-    let sanitized_body = redact_value(body);
+    let sanitized_body = sanitize_incident_value(body, install_token, true, Some(id));
     let data = merge_incident_data(existing_record, &sanitized_body);
     let created_at = existing_record
         .and_then(|r| {
@@ -1437,6 +1573,15 @@ fn persist_store(data_dir: &Path, store: &Value) -> Result<(), IncidentHttpError
             format!("Failed to persist incidents store: {err}"),
         )
     })
+}
+
+fn persist_store_with_token(
+    data_dir: &Path,
+    store: &mut Value,
+    install_token: &str,
+) -> Result<(), IncidentHttpError> {
+    scrub_install_token_in_value(store, install_token);
+    persist_store(data_dir, store)
 }
 
 fn persist_tracking_mirror(
@@ -2285,7 +2430,7 @@ fn has_privileged_tracking_mutation(body: &Value) -> bool {
         "postMergeReplay",
     ]
     .into_iter()
-    .any(|key| body.get(key).is_some_and(|v| !v.is_null()))
+    .any(|key| body.get(key).is_some())
 }
 
 fn apply_tracking_update(
@@ -2326,6 +2471,17 @@ fn apply_tracking_update(
 
     if let Some(core_val) = body.get("coreTrack") {
         if core_val.is_null() {
+            if updated
+                .core_track
+                .as_ref()
+                .is_some_and(|track| track.pull_request.merged)
+            {
+                return Err(IncidentHttpError::new(
+                    StatusCode::CONFLICT,
+                    "immutable_merge_history",
+                    "Merged coreTrack history cannot be cleared.",
+                ));
+            }
             updated.core_track = None;
         } else {
             updated.core_track = Some(parse_and_validate_repo_track(
@@ -2337,6 +2493,17 @@ fn apply_tracking_update(
     }
     if let Some(desk_val) = body.get("deskTrack") {
         if desk_val.is_null() {
+            if updated
+                .desk_track
+                .as_ref()
+                .is_some_and(|track| track.pull_request.merged)
+            {
+                return Err(IncidentHttpError::new(
+                    StatusCode::CONFLICT,
+                    "immutable_merge_history",
+                    "Merged deskTrack history cannot be cleared.",
+                ));
+            }
             updated.desk_track = None;
         } else {
             updated.desk_track = Some(parse_and_validate_repo_track(
@@ -2992,6 +3159,31 @@ pub fn execute_incident_action(
     action: &str,
     body: &Value,
 ) -> Result<(StatusCode, Value), IncidentHttpError> {
+    execute_incident_action_with_token(data_dir, actor, host_mode, action, body, "")
+}
+
+pub fn execute_incident_action_with_token(
+    data_dir: &Path,
+    actor: &str,
+    host_mode: HostMode,
+    action: &str,
+    body: &Value,
+    install_token: &str,
+) -> Result<(StatusCode, Value), IncidentHttpError> {
+    let (status, mut payload) =
+        execute_incident_action_inner(data_dir, actor, host_mode, action, body, install_token)?;
+    scrub_install_token_in_value(&mut payload, install_token);
+    Ok((status, payload))
+}
+
+fn execute_incident_action_inner(
+    data_dir: &Path,
+    actor: &str,
+    host_mode: HostMode,
+    action: &str,
+    body: &Value,
+    install_token: &str,
+) -> Result<(StatusCode, Value), IncidentHttpError> {
     if is_readonly_actor(actor) {
         return Err(IncidentHttpError::with_extra(
             StatusCode::FORBIDDEN,
@@ -3062,7 +3254,7 @@ pub fn execute_incident_action(
                     .and_then(|d| d.get(&existing_id))
                     .cloned()
                     .unwrap_or_else(|| json!({ "id": existing_id }));
-                persist_store(data_dir, &store)?;
+                persist_store_with_token(data_dir, &mut store, install_token)?;
                 return Ok((
                     StatusCode::OK,
                     json!({
@@ -3146,18 +3338,17 @@ pub fn execute_incident_action(
         cfg.unattended_updates_enabled = false;
         store_publish_config(&mut store, &cfg);
 
-        let id = match incident_entry_id(body) {
-            Some(raw) => {
-                if !is_valid_incident_id(raw) {
-                    return Err(IncidentHttpError::new(
-                        StatusCode::BAD_REQUEST,
-                        "invalid_request",
-                        "Incident draftId/id is invalid",
-                    ));
-                }
-                raw.to_string()
+        let (resolved_id, saw_id_key) = resolve_incident_id_from_body(body, install_token);
+        let id = match (resolved_id, saw_id_key) {
+            (Some(valid), _) => valid,
+            (None, true) => {
+                return Err(IncidentHttpError::new(
+                    StatusCode::BAD_REQUEST,
+                    "invalid_request",
+                    "Incident draftId/id is invalid",
+                ));
             }
-            None => new_uuid(),
+            (None, false) => new_uuid(),
         };
         let existing = store.get("drafts").and_then(|d| d.get(&id)).cloned();
         let existing_trk = store
@@ -3171,8 +3362,9 @@ pub fn execute_incident_action(
             existing.as_ref(),
             existing_trk.as_ref(),
             &now,
+            install_token,
         );
-        if existing.is_some() || incident_entry_id(body).is_some() {
+        if existing.is_some() || saw_id_key {
             if let Some(drafts) = store.get_mut("drafts").and_then(Value::as_object_mut) {
                 drafts.insert(id.clone(), record.clone());
             }
@@ -3180,7 +3372,7 @@ pub fn execute_incident_action(
                 upsert_incident_list_entry(incidents, &id, &record);
             }
         }
-        persist_store(data_dir, &store)?;
+        persist_store_with_token(data_dir, &mut store, install_token)?;
         let cfg_val = serde_json::to_value(&cfg).unwrap_or_else(|_| json!({}));
         let payload = merge_extra_fields(
             cfg_val,
@@ -3195,34 +3387,33 @@ pub fn execute_incident_action(
         return Ok((StatusCode::OK, payload));
     }
 
-    let id = match incident_entry_id(body) {
-        Some(raw) => {
-            if !is_valid_incident_id(raw) {
-                return Err(IncidentHttpError::new(
-                    StatusCode::BAD_REQUEST,
-                    "invalid_request",
-                    "Incident draftId/id is invalid",
-                ));
-            }
-            raw.to_string()
+    let (resolved_id, saw_id_key) = resolve_incident_id_from_body(body, install_token);
+    let id = match (resolved_id, saw_id_key) {
+        (Some(valid), _) => valid,
+        (None, _) if action == "report" => new_uuid(),
+        (None, true) => {
+            return Err(IncidentHttpError::new(
+                StatusCode::BAD_REQUEST,
+                "invalid_request",
+                "Incident draftId/id is invalid",
+            ));
         }
-        None if action == "report" => new_uuid(),
-        None if action == "forward-diagnostic" => {
+        (None, false) if action == "forward-diagnostic" => {
             match non_empty_json_str(body.get("diagnosticDraftId")) {
-                Some(raw) => {
-                    if !is_valid_incident_id(raw) {
+                Some(raw) => match parse_safe_incident_id(raw, install_token) {
+                    Some(valid) => valid,
+                    None => {
                         return Err(IncidentHttpError::new(
                             StatusCode::BAD_REQUEST,
                             "invalid_request",
                             "diagnosticDraftId is invalid",
                         ));
                     }
-                    raw.to_string()
-                }
+                },
                 None => new_uuid(),
             }
         }
-        None => {
+        (None, false) => {
             return Err(IncidentHttpError::new(
                 StatusCode::BAD_REQUEST,
                 "invalid_request",
@@ -3284,8 +3475,15 @@ pub fn execute_incident_action(
                 tracking.reproduction.repro_executed = false;
                 tracking.refresh_lifecycle_summary();
             }
-            let record =
-                build_incident_record(&id, action, body, existing.as_ref(), Some(&tracking), &now);
+            let record = build_incident_record(
+                &id,
+                action,
+                body,
+                existing.as_ref(),
+                Some(&tracking),
+                &now,
+                install_token,
+            );
             if let Some(drafts) = store.get_mut("drafts").and_then(Value::as_object_mut) {
                 drafts.insert(id.clone(), record.clone());
             }
@@ -3304,7 +3502,7 @@ pub fn execute_incident_action(
                     },
                 );
             }
-            persist_store(data_dir, &store)?;
+            persist_store_with_token(data_dir, &mut store, install_token)?;
             persist_tracking_mirror(data_dir, &id, &tracking, &record)?;
             Ok((
                 StatusCode::OK,
@@ -3353,8 +3551,15 @@ pub fn execute_incident_action(
             tracking.updated_at = now.clone();
             tracking.refresh_lifecycle_summary();
 
-            let record =
-                build_incident_record(&id, action, body, existing.as_ref(), Some(&tracking), &now);
+            let record = build_incident_record(
+                &id,
+                action,
+                body,
+                existing.as_ref(),
+                Some(&tracking),
+                &now,
+                install_token,
+            );
             if let Some(drafts) = store.get_mut("drafts").and_then(Value::as_object_mut) {
                 drafts.insert(id.clone(), record.clone());
             }
@@ -3362,7 +3567,7 @@ pub fn execute_incident_action(
                 upsert_incident_list_entry(incidents, &id, &record);
             }
             store_tracking_record(&mut store, &id, &tracking);
-            persist_store(data_dir, &store)?;
+            persist_store_with_token(data_dir, &mut store, install_token)?;
             persist_tracking_mirror(data_dir, &id, &tracking, &record)?;
             let payload = merge_extra_fields(
                 record.clone(),
@@ -3395,6 +3600,7 @@ pub fn execute_incident_action(
                 existing.as_ref(),
                 Some(&updated_tracking),
                 &now,
+                install_token,
             );
             for rec in approvals.values() {
                 store_approval(&mut store, rec);
@@ -3406,7 +3612,7 @@ pub fn execute_incident_action(
                 upsert_incident_list_entry(incidents, &id, &record);
             }
             store_tracking_record(&mut store, &id, &updated_tracking);
-            persist_store(data_dir, &store)?;
+            persist_store_with_token(data_dir, &mut store, install_token)?;
             persist_tracking_mirror(data_dir, &id, &updated_tracking, &record)?;
             let trk_val = serde_json::to_value(&updated_tracking).unwrap_or_else(|_| json!({}));
             let payload = merge_extra_fields(
@@ -3424,8 +3630,15 @@ pub fn execute_incident_action(
         "evaluate-reopen" => {
             let (decision, provenance, proposal) =
                 evaluate_reopen_decision(body, existing.as_ref(), &mut tracking, &now)?;
-            let record =
-                build_incident_record(&id, action, body, existing.as_ref(), Some(&tracking), &now);
+            let record = build_incident_record(
+                &id,
+                action,
+                body,
+                existing.as_ref(),
+                Some(&tracking),
+                &now,
+                install_token,
+            );
             if let Some(drafts) = store.get_mut("drafts").and_then(Value::as_object_mut) {
                 drafts.insert(id.clone(), record.clone());
             }
@@ -3433,7 +3646,7 @@ pub fn execute_incident_action(
                 upsert_incident_list_entry(incidents, &id, &record);
             }
             store_tracking_record(&mut store, &id, &tracking);
-            persist_store(data_dir, &store)?;
+            persist_store_with_token(data_dir, &mut store, install_token)?;
             persist_tracking_mirror(data_dir, &id, &tracking, &record)?;
             Ok((
                 StatusCode::OK,
@@ -3514,15 +3727,22 @@ pub fn execute_incident_action(
                     .or(Some(snapshot)),
             };
             store_approval(&mut store, &approval);
-            let record =
-                build_incident_record(&id, action, body, existing.as_ref(), Some(&tracking), &now);
+            let record = build_incident_record(
+                &id,
+                action,
+                body,
+                existing.as_ref(),
+                Some(&tracking),
+                &now,
+                install_token,
+            );
             if let Some(drafts) = store.get_mut("drafts").and_then(Value::as_object_mut) {
                 drafts.insert(id.clone(), record.clone());
             }
             if let Some(incidents) = store.get_mut("incidents").and_then(Value::as_array_mut) {
                 upsert_incident_list_entry(incidents, &id, &record);
             }
-            persist_store(data_dir, &store)?;
+            persist_store_with_token(data_dir, &mut store, install_token)?;
             let appr_val = serde_json::to_value(&approval).unwrap_or_else(|_| json!({}));
             let payload = merge_extra_fields(
                 appr_val,
@@ -3770,12 +3990,26 @@ pub fn execute_incident_action(
             ))
         }
         "split" => {
-            let record =
-                build_incident_record(&id, action, body, existing.as_ref(), Some(&tracking), &now);
+            let record = build_incident_record(
+                &id,
+                action,
+                body,
+                existing.as_ref(),
+                Some(&tracking),
+                &now,
+                install_token,
+            );
             let split_id = next_valid_split_id(&id, &store);
             let split_tracking = IncidentTrackingRecord::new(&split_id, &now);
-            let split_record =
-                build_incident_record(&split_id, action, body, None, Some(&split_tracking), &now);
+            let split_record = build_incident_record(
+                &split_id,
+                action,
+                body,
+                None,
+                Some(&split_tracking),
+                &now,
+                install_token,
+            );
             if let Some(drafts) = store.get_mut("drafts").and_then(Value::as_object_mut) {
                 drafts.insert(id.clone(), record.clone());
                 drafts.insert(split_id.clone(), split_record.clone());
@@ -3785,7 +4019,7 @@ pub fn execute_incident_action(
                 upsert_incident_list_entry(incidents, &split_id, &split_record);
             }
             store_tracking_record(&mut store, &split_id, &split_tracking);
-            persist_store(data_dir, &store)?;
+            persist_store_with_token(data_dir, &mut store, install_token)?;
             persist_tracking_mirror(data_dir, &split_id, &split_tracking, &split_record)?;
             Ok((
                 StatusCode::OK,
@@ -3831,8 +4065,15 @@ pub fn execute_incident_action(
                     "Source incident draft not found",
                 ));
             }
-            let mut merged_record =
-                build_incident_record(&id, action, body, existing.as_ref(), Some(&tracking), &now);
+            let mut merged_record = build_incident_record(
+                &id,
+                action,
+                body,
+                existing.as_ref(),
+                Some(&tracking),
+                &now,
+                install_token,
+            );
             if let Some(ref src_id) = source_id_opt {
                 let mut aliases: Vec<String> = merged_record
                     .get("aliases")
@@ -3890,7 +4131,7 @@ pub fn execute_incident_action(
             if let Some(incidents) = store.get_mut("incidents").and_then(Value::as_array_mut) {
                 upsert_incident_list_entry(incidents, &id, &merged_record);
             }
-            persist_store(data_dir, &store)?;
+            persist_store_with_token(data_dir, &mut store, install_token)?;
             let payload = merge_extra_fields(
                 merged_record.clone(),
                 json!({
@@ -3903,15 +4144,22 @@ pub fn execute_incident_action(
             Ok((StatusCode::OK, payload))
         }
         _ => {
-            let record =
-                build_incident_record(&id, action, body, existing.as_ref(), Some(&tracking), &now);
+            let record = build_incident_record(
+                &id,
+                action,
+                body,
+                existing.as_ref(),
+                Some(&tracking),
+                &now,
+                install_token,
+            );
             if let Some(drafts) = store.get_mut("drafts").and_then(Value::as_object_mut) {
                 drafts.insert(id.clone(), record.clone());
             }
             if let Some(incidents) = store.get_mut("incidents").and_then(Value::as_array_mut) {
                 upsert_incident_list_entry(incidents, &id, &record);
             }
-            persist_store(data_dir, &store)?;
+            persist_store_with_token(data_dir, &mut store, install_token)?;
             let payload = merge_extra_fields(
                 record.clone(),
                 json!({
@@ -3943,7 +4191,8 @@ fn next_valid_split_id(base_id: &str, store: &Value) -> String {
 pub fn handle_get_incidents(ctx: &Batch2Context<'_>) -> Response<Full<Bytes>> {
     match load_incidents_store_strict(ctx.data_dir) {
         Ok(store) => {
-            let overview = build_incidents_overview_from_store(&store);
+            let mut overview = build_incidents_overview_from_store(&store);
+            scrub_install_token_in_value(&mut overview, ctx.install_token);
             json_response_opts(StatusCode::OK, &overview, ctx.csp_host, ctx.skip_csp)
         }
         Err(err) => err.into_response(ctx),
@@ -3977,6 +4226,7 @@ pub fn handle_get_draft(ctx: &Batch2Context<'_>, draft_id: &str) -> Response<Ful
             {
                 obj.insert("tracking".to_string(), tracking_val);
             }
+            scrub_install_token_in_value(&mut draft, ctx.install_token);
             json_response_opts(StatusCode::OK, &draft, ctx.csp_host, ctx.skip_csp)
         }
         None => json_error_opts(
@@ -3999,7 +4249,14 @@ pub fn handle_post_incident_action(
     {
         return boot_hold_response(ctx.csp_host, ctx.skip_csp);
     }
-    match execute_incident_action(ctx.data_dir, ctx.actor, host_mode, action, body) {
+    match execute_incident_action_with_token(
+        ctx.data_dir,
+        ctx.actor,
+        host_mode,
+        action,
+        body,
+        ctx.install_token,
+    ) {
         Ok((status, payload)) => json_response_opts(status, &payload, ctx.csp_host, ctx.skip_csp),
         Err(err) => err.into_response(ctx),
     }
@@ -6250,6 +6507,8 @@ mod tests {
             json!({ "draftId": draft_a, "independentReview": { "reviewer": "neon", "verdict": "approved", "reviewedSha": "bbbb222" } }),
             json!({ "draftId": draft_a, "rollout": { "deployed": true } }),
             json!({ "draftId": draft_a, "coreTrack": { "issueRef": "chonamdoo/agentflow-core#1" } }),
+            json!({ "draftId": draft_a, "coreTrack": Value::Null }),
+            json!({ "draftId": draft_a, "deskTrack": Value::Null }),
             json!({ "draftId": draft_a, "fixVerification": { "sameTestPassed": true } }),
             json!({ "draftId": draft_a, "postMergeReplay": { "mainSha": "eeee555", "reproduced": false } }),
         ] {
@@ -6308,6 +6567,58 @@ mod tests {
             ok_track["tracking"]["coreTrack"]["pullRequest"]["approvalPolicyRef"],
             super::DEFAULT_APPROVAL_POLICY_REF
         );
+
+        let (st, merged_tracks) = send_request(
+            port,
+            "POST",
+            "/api/af/incidents/tracking",
+            Some(TEST_TOKEN),
+            Some(&json!({
+                "draftId": draft_a,
+                "coreTrack": {
+                    "issueRef": "chonamdoo/agentflow-core#10",
+                    "pullRequest": {
+                        "url": "https://github.com/chonamdoo/agentflow-core/pull/11",
+                        "author": "worker-core",
+                        "headSha": "cccc111",
+                        "merged": true,
+                        "mergeSha": "cccc999"
+                    }
+                },
+                "deskTrack": {
+                    "issueRef": "chonamdoo/agentflow-desk#20",
+                    "pullRequest": {
+                        "url": "https://github.com/chonamdoo/agentflow-desk/pull/21",
+                        "author": "worker-desk",
+                        "headSha": "dddd111",
+                        "merged": true,
+                        "mergeSha": "dddd999"
+                    }
+                }
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "merged tracks setup: {merged_tracks}");
+
+        for null_track in [
+            json!({ "draftId": draft_a, "coreTrack": Value::Null }),
+            json!({ "draftId": draft_a, "deskTrack": Value::Null }),
+        ] {
+            let (st, blocked) = send_request(
+                port,
+                "POST",
+                "/api/af/incidents/tracking",
+                Some(TEST_TOKEN),
+                Some(&null_track),
+            )
+            .await;
+            assert_eq!(
+                st,
+                StatusCode::CONFLICT,
+                "clearing merged track must fail: {blocked}"
+            );
+            assert_eq!(blocked["error"]["code"], "immutable_merge_history");
+        }
 
         let long_id = format!("inc-{}", "a".repeat(120));
         let (st, _) = send_request(

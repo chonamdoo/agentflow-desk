@@ -88,6 +88,7 @@ object DsIcons {
     val DrawerMenu = build("drawer-menu", line("M4.8 9.2h14.4"), line("M4.8 14.8h10.4"))
     val Plus = build("plus", line("M12 5.2v13.6"), line("M5.2 12h13.6"))
     val ArrowUp = build("arrow-up", line("M12 19V5.4"), line("M6.4 11 12 5.4 17.6 11"))
+    val ArrowUpRight = build("arrow-up-right", line("M7 17 17 7"), line("M9 7h8v8"))
     val Chevron = build("chevron", line("M9 4.8 16.2 12 9 19.2"))
     val ChevronDown = build("chevron-down", line("M4.8 9 12 16.2 19.2 9"))
     val ChevronUp = build("chevron-up", line("M4.8 15 12 7.8 19.2 15"))
@@ -101,6 +102,25 @@ object DsIcons {
     val Folder = build(
         "folder",
         line("M3.6 5.2a1.8 1.8 0 0 1 1.8-1.8h3.9l2.1 3h7.2a1.8 1.8 0 0 1 1.8 1.8v10.6a1.8 1.8 0 0 1-1.8 1.8H5.4a1.8 1.8 0 0 1-1.8-1.8z"),
+    )
+    val Checklist = build(
+        "checklist",
+        line("M10 6h11"),
+        line("M10 12h11"),
+        line("M10 18h11"),
+        line("M3 5l1 1 2-2"),
+        line("M3 11l1 1 2-2"),
+        line("M3 17l1 1 2-2"),
+    )
+    val EditNote = build(
+        "edit-note",
+        line("M4.2 19.8h4.2l10.6-10.6a2.1 2.1 0 0 0-3-3L5.4 16.8v3z"),
+        line("M13.6 8.2l3 3"),
+    )
+    val Device = build(
+        "device",
+        line("M4 17V5a1 1 0 0 1 1-1h14a1 1 0 0 1 1 1v12"),
+        line("M2 17h20a3 3 0 0 1-3 3H5a3 3 0 0 1-3-3Z"),
     )
     val Terminal = build(
         "terminal",

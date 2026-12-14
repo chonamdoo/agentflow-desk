@@ -2,7 +2,7 @@ import { type EverydayLens, isEverydaySession, type SessionMode } from "@codeden
 import { useMutation } from "@tanstack/react-query";
 import { Link, useNavigate } from "@tanstack/react-router";
 import { ArrowUp, Lightbulb, Sparkles } from "lucide-react";
-import { useState } from "react";
+import { useRef, useState } from "react";
 import { toast } from "sonner";
 import { StatusDot } from "@/components/common/status-dot";
 import { MobileNavButton } from "@/components/shell/mobile-nav";
@@ -10,6 +10,11 @@ import { Button } from "@/components/ui/button";
 import { useClient } from "@/lib/api";
 import { EVERYDAY_LENS_OPTIONS, EVERYDAY_MODE_OPTIONS, everydayLensLabel } from "@/lib/everyday";
 import { useI18n } from "@/lib/i18n";
+import {
+  createOfflineApiError,
+  isClientDisconnected,
+  offlineActionErrorMessage,
+} from "@/lib/offline-guard";
 import { useSnapshot } from "@/lib/queries";
 import { cn } from "@/lib/utils";
 
@@ -17,24 +22,31 @@ export function ThinkPage() {
   const client = useClient();
   const navigate = useNavigate();
   const { data } = useSnapshot();
-  const { t } = useI18n();
+  const { lang, t } = useI18n();
   const [sessionMode, setSessionMode] = useState<Exclude<SessionMode, "code">>("ideation");
   const [lens, setLens] = useState<EverydayLens>("free_brainstorm");
   const [prompt, setPrompt] = useState("");
+  const startInFlightRef = useRef(false);
 
   const threads = (data?.sessions ?? [])
     .filter((session) => isEverydaySession(session) && !session.archivedAt)
     .toReversed();
 
   const start = useMutation({
-    mutationFn: async (text: string) =>
-      client.startSession({
+    networkMode: "always",
+    retry: false,
+    mutationFn: async (text: string) => {
+      if (isClientDisconnected()) {
+        throw createOfflineApiError(lang);
+      }
+      return client.startSession({
         projectId: null,
         role: "agent",
         sessionMode,
         lens,
         input: { text },
-      }),
+      });
+    },
     onSuccess: (result) => {
       if (result.status === "started" || result.status === "queued" || result.status === "joined") {
         setPrompt("");
@@ -46,11 +58,19 @@ export function ThinkPage() {
         description: error instanceof Error ? error.message : String(error),
       });
     },
+    onSettled: () => {
+      startInFlightRef.current = false;
+    },
   });
 
   const submit = () => {
     const text = prompt.trim();
-    if (!text || start.isPending) return;
+    if (!text || start.isPending || startInFlightRef.current) return;
+    if (isClientDisconnected()) {
+      toast.error(t("think.startError"), { description: offlineActionErrorMessage(lang) });
+      return;
+    }
+    startInFlightRef.current = true;
     start.mutate(text);
   };
 

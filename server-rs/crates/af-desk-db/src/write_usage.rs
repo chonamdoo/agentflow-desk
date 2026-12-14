@@ -37,6 +37,7 @@ pub struct RecordTurnUsageInput {
     pub prefix_sha256: Option<String>,
     pub peak_context_tokens: Option<i64>,
     pub started_at: Option<i64>,
+    pub usage_observed: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -243,6 +244,8 @@ struct StoredCodexCumulativeState {
     prev: CumulativeTokenCounts,
     last_turn_id: String,
     last: CumulativeTokenCounts,
+    #[serde(default)]
+    last_model: Option<String>,
 }
 
 fn load_codex_cumulative_state(
@@ -307,7 +310,7 @@ fn apply_codex_cumulative_delta(
             + input.cache_read_tokens.max(0)
             + input.cache_write_tokens.max(0)
             + input.reasoning_tokens.max(0);
-        return Ok(total > 0 || input.reported_cost_usd.is_some());
+        return Ok(total > 0 || input.reported_cost_usd.is_some() || input.usage_observed);
     }
     let session_id = input.session_id.trim();
     let turn_id = input.turn_id.trim();
@@ -340,8 +343,28 @@ fn apply_codex_cumulative_delta(
     let (delta_inp, delta_outp, delta_cr, delta_cw, delta_reas, next_last) = if ctx.is_cumulative {
         let cur_raw_in = cur.input_tokens + cur.cache_read_tokens;
         let base_raw_in = baseline.input_tokens + baseline.cache_read_tokens;
+        let cur_model = non_empty_trimmed(Some(&input.model));
+        let model_changed = stored.as_ref().is_some_and(|s| {
+            let prev = s
+                .last_model
+                .as_deref()
+                .map(str::trim)
+                .filter(|m| !m.is_empty())
+                .map(str::to_ascii_lowercase);
+            let next = cur_model
+                .as_deref()
+                .map(str::trim)
+                .filter(|m| !m.is_empty())
+                .map(str::to_ascii_lowercase);
+            prev != next
+        });
         if ctx.is_resumed
-            && (cur_raw_in < base_raw_in || cur.output_tokens < baseline.output_tokens)
+            && (cur_raw_in < base_raw_in
+                || cur.output_tokens < baseline.output_tokens
+                || (model_changed
+                    && cur_raw_in == base_raw_in
+                    && cur.output_tokens == baseline.output_tokens
+                    && (cur_raw_in > 0 || cur.output_tokens > 0)))
         {
             baseline = CumulativeTokenCounts::default();
         }
@@ -385,10 +408,16 @@ fn apply_codex_cumulative_delta(
         )
     };
 
+    let base_total = baseline.input_tokens
+        + baseline.output_tokens
+        + baseline.cache_read_tokens
+        + baseline.cache_write_tokens
+        + baseline.reasoning_tokens;
     let next_state = StoredCodexCumulativeState {
         prev: baseline,
         last_turn_id: turn_id.to_string(),
         last: next_last,
+        last_model: non_empty_trimmed(Some(&input.model)),
     };
     let encoded = serde_json::to_string(&next_state)?;
     let updated_ms = Utc::now().timestamp_millis();
@@ -404,7 +433,9 @@ fn apply_codex_cumulative_delta(
     input.cache_write_tokens = delta_cw;
     input.reasoning_tokens = delta_reas;
     let delta_total = delta_inp + delta_outp + delta_cr + delta_cw + delta_reas;
-    Ok(delta_total > 0 || input.reported_cost_usd.is_some())
+    Ok(delta_total > 0
+        || input.reported_cost_usd.is_some()
+        || (input.usage_observed && (!ctx.is_resumed || !ctx.is_cumulative || base_total == 0)))
 }
 
 fn resolve_turn_idle_gap_ms(
@@ -504,6 +535,10 @@ fn record_turn_usage_on_conn(
         non_empty_trimmed(input.prefix_sha256.as_deref()).map(|s| s.to_ascii_lowercase());
     let peak_context_tokens = input.peak_context_tokens.filter(|&v| v >= 0);
     let started_at = input.started_at.filter(|&ms| ms >= 0);
+    let tokens_observed = total_tokens > 0
+        || last_context_tokens > 0
+        || peak_context_tokens.is_some_and(|v| v > 0)
+        || input.usage_observed;
 
     conn.execute(
         "INSERT INTO usage_ledger (
@@ -513,8 +548,8 @@ fn record_turn_usage_on_conn(
             reported_cost_usd, ts, updated_at,
             turn_kind, api_request_count, last_context_tokens,
             cache_write_5m_tokens, cache_write_1h_tokens, idle_gap_ms,
-            prefix_sha256, peak_context_tokens, started_at
-        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26)
+            prefix_sha256, peak_context_tokens, started_at, tokens_observed
+        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27)
         ON CONFLICT(session_id, turn_id) DO UPDATE SET
             thread_id = excluded.thread_id,
             project_id = excluded.project_id,
@@ -539,7 +574,8 @@ fn record_turn_usage_on_conn(
             idle_gap_ms = COALESCE(excluded.idle_gap_ms, usage_ledger.idle_gap_ms),
             prefix_sha256 = COALESCE(excluded.prefix_sha256, usage_ledger.prefix_sha256),
             peak_context_tokens = COALESCE(excluded.peak_context_tokens, usage_ledger.peak_context_tokens),
-            started_at = COALESCE(excluded.started_at, usage_ledger.started_at)",
+            started_at = COALESCE(excluded.started_at, usage_ledger.started_at),
+            tokens_observed = excluded.tokens_observed",
         params![
             session_id,
             turn_id,
@@ -567,6 +603,7 @@ fn record_turn_usage_on_conn(
             prefix_sha256,
             peak_context_tokens,
             started_at,
+            i64::from(tokens_observed),
         ],
     )?;
     Ok(())
@@ -1651,5 +1688,95 @@ mod tests {
         assert!(!r_inc3);
         assert_eq!(inc3.input_tokens, 0);
         assert_eq!(inc3.cache_read_tokens, 0);
+    }
+
+    #[test]
+    fn codex_resumed_cumulative_zero_delta_is_suppressed_even_when_usage_observed() {
+        let db = DeskDb::open_in_memory(Some(&migrations_dir())).expect("db");
+        let thread_ctx_initial = CodexCumulativeContext {
+            codex_thread_id: "codex-zero-delta-th".to_string(),
+            is_resumed: false,
+            is_cumulative: true,
+        };
+        let thread_ctx_resumed = CodexCumulativeContext {
+            codex_thread_id: "codex-zero-delta-th".to_string(),
+            is_resumed: true,
+            is_cumulative: true,
+        };
+
+        let mut turn1 = RecordTurnUsageInput {
+            session_id: "s-zd".to_string(),
+            turn_id: "t-zd-1".to_string(),
+            thread_id: "th-zd".to_string(),
+            provider: "codex".to_string(),
+            model: "gpt-5.4".to_string(),
+            role: "agent".to_string(),
+            source: "user".to_string(),
+            input_tokens: 1_200,
+            output_tokens: 300,
+            usage_observed: true,
+            ts: Some("2026-11-30T04:00:00Z".to_string()),
+            ..Default::default()
+        };
+        let persist_1 = db
+            .with_conn(|conn| {
+                super::apply_codex_cumulative_delta(conn, &mut turn1, &thread_ctx_initial)
+            })
+            .expect("turn 1");
+        assert!(persist_1);
+        assert_eq!(turn1.input_tokens, 1_200);
+        assert_eq!(turn1.output_tokens, 300);
+
+        let mut turn2_same = RecordTurnUsageInput {
+            session_id: "s-zd".to_string(),
+            turn_id: "t-zd-2".to_string(),
+            thread_id: "th-zd".to_string(),
+            provider: "codex".to_string(),
+            model: "gpt-5.4".to_string(),
+            role: "agent".to_string(),
+            source: "user".to_string(),
+            input_tokens: 1_200,
+            output_tokens: 300,
+            usage_observed: true,
+            ts: Some("2026-11-30T04:01:00Z".to_string()),
+            ..Default::default()
+        };
+        let persist_2 = db
+            .with_conn(|conn| {
+                super::apply_codex_cumulative_delta(conn, &mut turn2_same, &thread_ctx_resumed)
+            })
+            .expect("turn 2 same totals");
+        assert!(!persist_2);
+        assert_eq!(turn2_same.input_tokens, 0);
+        assert_eq!(turn2_same.output_tokens, 0);
+
+        let mut turn3_non_cumulative_zero = RecordTurnUsageInput {
+            session_id: "s-zd-nc".to_string(),
+            turn_id: "t-zd-nc-1".to_string(),
+            thread_id: "th-zd-nc".to_string(),
+            provider: "codex".to_string(),
+            model: "gpt-5.4".to_string(),
+            role: "agent".to_string(),
+            source: "user".to_string(),
+            input_tokens: 0,
+            output_tokens: 0,
+            usage_observed: true,
+            ts: Some("2026-11-30T04:02:00Z".to_string()),
+            ..Default::default()
+        };
+        let persist_3 = db
+            .with_conn(|conn| {
+                super::apply_codex_cumulative_delta(
+                    conn,
+                    &mut turn3_non_cumulative_zero,
+                    &CodexCumulativeContext {
+                        codex_thread_id: "codex-zero-delta-th".to_string(),
+                        is_resumed: true,
+                        is_cumulative: false,
+                    },
+                )
+            })
+            .expect("turn 3 non-cumulative observed zero");
+        assert!(persist_3);
     }
 }

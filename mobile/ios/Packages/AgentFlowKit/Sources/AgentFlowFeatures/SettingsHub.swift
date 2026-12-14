@@ -46,7 +46,7 @@ enum DeskPreference: String, CaseIterable, Identifiable {
         case .connectors: "설치 목록 · 커넥터 상태"
         case .flow: "예약 · QA · 실행 상태 · 사고 내역"
         case .usage: "구독 한도 · 비용 · 예산 알림"
-        case .device: "기기 연결 · 페어링 · 연결 해제"
+        case .device: "기기 연결 · 페어링 · 앱 업데이트"
         case .diagnostics: "전송 경로 · 결과 코드 · 화면 구성 요소"
         case .about: "앱 버전"
         }
@@ -172,7 +172,6 @@ struct PreferenceControls: View {
     var title: String { page.title(utilityModelAvailable: images.utilityModelAvailable) }
     @AppStorage("desk.appearance") private var appearance = "system"
     @AppStorage("home.showSuggestions") private var suggestions = true
-    @AppStorage("home.sendSuggestion") private var immediate = false
     @State private var adding = false
 
     @ViewBuilder var body: some View {
@@ -186,8 +185,7 @@ struct PreferenceControls: View {
                 }.pickerStyle(.segmented)
                 LabeledContent("표시 언어", value: "한국어")
                 Toggle("후속 제안 표시", isOn: $suggestions)
-                Toggle("후속 제안 즉시 전송", isOn: $immediate).disabled(!suggestions)
-                Text("즉시 전송을 끄면 제안을 선택해도 입력창에만 채워집니다.").font(.footnote).foregroundStyle(.secondary)
+                Text("예시를 선택하면 입력창에만 채워지고 보내기 전까지 전송되지 않습니다.").font(.footnote).foregroundStyle(.secondary)
             }.padding().agentFlowCard()
         case .accounts:
             if let failover {
@@ -215,7 +213,19 @@ struct PreferenceControls: View {
         case .flow:
             Button("예약 작업") { router.push(.schedules) }
         case .device:
-            Text("앱 업데이트는 이 기기에 설치한 배포 경로에서 확인하세요.").font(.footnote)
+            let installed = InstalledAppIdentity.current()
+            Button {
+                router.push(.appUpdates)
+            } label: {
+                NavRowLabel(
+                    title: "앱 업데이트",
+                    subtitle: "현재 v\(installed.version) · \(installed.channel.displayName) 안내"
+                )
+                .agentFlowCard()
+            }
+            .buttonStyle(TactileCardButtonStyle())
+            .accessibilityIdentifier("settings-device-app-updates")
+            Text("앱 업데이트는 이 기기에 설치한 배포 경로(\(installed.channel.displayName))에서 확인하세요.").font(.footnote)
         case .diagnostics, .usage, .connectors, .about:
             EmptyView()
         }

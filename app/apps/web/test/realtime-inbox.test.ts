@@ -15,6 +15,7 @@ import {
   liveClient,
   outageItem,
   snapshotHookWrapper,
+  stubSnapshotFetch,
 } from "./support/realtime";
 
 let stop: (() => void) | undefined;
@@ -41,7 +42,7 @@ describe("realtime inbox", () => {
       .mockResolvedValueOnce(Response.json(degraded));
     const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
     vi.stubGlobal("WebSocket", MockWebSocket);
-    vi.stubGlobal("fetch", fetchSnapshot);
+    stubSnapshotFetch(fetchSnapshot);
     vi.useFakeTimers();
     stop = startRealtime(createHttpClient("http://localhost"), queryClient);
 
@@ -234,7 +235,7 @@ describe("realtime inbox", () => {
     const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
     const cached = () => queryClient.getQueryData<Snapshot>(snapshotKey);
     vi.stubGlobal("WebSocket", MockWebSocket);
-    vi.stubGlobal("fetch", fetchSnapshot);
+    stubSnapshotFetch(fetchSnapshot);
     stop = startRealtime(client, queryClient);
     const hook = renderHook(useSnapshot, { wrapper: snapshotHookWrapper(client, queryClient) });
 

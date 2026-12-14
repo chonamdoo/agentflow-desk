@@ -13,7 +13,7 @@ import { AutonomyBadge } from "@/components/thread/autonomy";
 import { Button } from "@/components/ui/button";
 import { AuthoritySummary } from "@/components/ui/design-system";
 import { Switch } from "@/components/ui/switch";
-import { SessionCostText } from "@/components/usage/session-cost";
+import { SessionCostText, useLiveSessionUsage } from "@/components/usage/session-cost";
 import { useCompactSession } from "@/lib/compact-session";
 import { forkOriginLabel, forkOriginText } from "@/lib/fork-origin";
 import { ago, compact, duration, statusLabel } from "@/lib/format";
@@ -132,14 +132,38 @@ function CompactNow({ session }: { session: Session }) {
  * session's cost from the usage ledger. A figure that wasn't reported shows as "—" (§12.6).
  */
 function ContextWindow({ session }: { session: Session }) {
-  const usage = useTranscriptsStore((s) => s.byId[session.id]?.usage ?? null);
-  const used = usage?.contextTokens;
-  const size = usage?.contextWindow;
-  const pct = used !== undefined && size ? Math.min(100, (used / size) * 100) : null;
+  const liveUsage = useTranscriptsStore((s) => s.byId[session.id]?.usage ?? null);
+  const { data: sessionUsage } = useLiveSessionUsage(
+    session.id,
+    `${session.model}:${session.status}`,
+  );
+  const restContext = sessionUsage?.contextUsage;
+  const restObserved = restContext?.usageStatus === "observed" && restContext.usedTokens !== null;
+  const used =
+    liveUsage?.contextTokens ?? (restObserved ? (restContext.usedTokens ?? undefined) : undefined);
+  const restWindow =
+    restContext?.contextWindowTokens && restContext.contextWindowTokens > 0
+      ? restContext.contextWindowTokens
+      : undefined;
+  const size = restWindow ?? liveUsage?.contextWindow;
+  const hasObservedUsage = used !== undefined;
+  const rawPct =
+    hasObservedUsage && size
+      ? liveUsage?.contextTokens === undefined &&
+        restContext?.usedPercent !== null &&
+        restContext?.usedPercent !== undefined
+        ? restContext.usedPercent
+        : (used / size) * 100
+      : null;
+  const pct = rawPct !== null ? Math.min(100, rawPct) : null;
+  const pctLabel = rawPct !== null ? `${Math.round(rawPct)}%` : null;
   const reading =
-    used === undefined && size === undefined
+    !hasObservedUsage && size === undefined
       ? "—"
-      : `${used !== undefined ? compact(used) : "—"} / ${size ? compact(size) : "—"} tokens`;
+      : `${hasObservedUsage ? compact(used) : "—"} / ${size ? compact(size) : "—"} tokens${pctLabel !== null ? ` · ${pctLabel}` : ""}`;
+  const compaction = restContext?.compaction;
+  const thresholdPercent = compaction?.thresholdPercent ?? null;
+  const thresholdTokens = compaction?.thresholdTokens ?? null;
   return (
     <section className="space-y-2">
       <div className="flex items-center justify-between gap-3">
@@ -165,9 +189,25 @@ function ContextWindow({ session }: { session: Session }) {
         </div>
       )}
       <div className="flex justify-between gap-3 text-2xs text-muted-foreground tabular-nums">
-        <span title={pct === null ? "Not reported by the provider yet" : undefined}>{reading}</span>
+        <span
+          data-testid="context-window-reading"
+          data-usage-status={hasObservedUsage ? "observed" : "unknown"}
+          title={pct === null ? "Not reported by the provider yet" : undefined}
+        >
+          {reading}
+        </span>
         <SessionCostText sessionId={session.id} />
       </div>
+      {thresholdPercent !== null && (
+        <div
+          data-testid="context-compaction-policy"
+          className="text-3xs text-muted-foreground/80 tabular-nums"
+        >
+          Auto-compact at {thresholdPercent}%
+          {thresholdTokens !== null ? ` (${compact(thresholdTokens)} tokens)` : ""}
+          {compaction?.wouldTrigger ? " · threshold reached" : ""}
+        </div>
+      )}
     </section>
   );
 }

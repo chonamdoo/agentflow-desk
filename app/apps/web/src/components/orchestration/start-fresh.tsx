@@ -18,9 +18,7 @@ import { useClient } from "@/lib/api";
 import { snapshotKey, useProjectArchived, useSnapshotData } from "@/lib/queries";
 import { withArchivedSession } from "@/lib/snapshot-reducer";
 
-type RoleSession = Session & { role: "orchestrator" | "pm" };
-
-const isRole = (session: Session): session is RoleSession => session.role !== "agent";
+const isRole = ({ role }: Pick<Session, "role">) => role === "orchestrator" || role === "pm";
 
 const roleName = (session: Session) => (session.role === "pm" ? "PM" : "orchestrator");
 
@@ -224,4 +222,4 @@ export function ArchivedRoleNotice({ session }: { session: Session }) {
 
 /** An archived orchestrator or PM conversation: read-only (§8.1). */
 export const isArchivedRole = (session: Pick<Session, "role" | "archivedAt">) =>
-  session.role !== "agent" && Boolean(session.archivedAt);
+  isRole(session) && Boolean(session.archivedAt);

@@ -290,7 +290,8 @@ async fn mobile_qa_dto_and_route_contracts_match_ios_and_android_clients() {
             "nodeId": "node-contract-1",
             "sessionId": "sess-contract-1",
             "platforms": ["android"],
-            "projectIds": [pid]
+            "projectIds": [pid],
+            "simulators": [{ "platform": "android", "udidOrAvd": "contract-android" }]
         })),
     )
     .await;
@@ -316,7 +317,7 @@ async fn mobile_qa_dto_and_route_contracts_match_ios_and_android_clients() {
         port,
         "POST",
         &format!("/api/qa-node/jobs/{qid}/android/1/started"),
-        Some(&json!({ "leaseId": lease_1, "nodeId": "node-contract-1" })),
+        Some(&json!({ "leaseId": lease_1, "nodeId": "node-contract-1", "deviceId": "contract-android" })),
     )
     .await;
     assert_eq!(st, StatusCode::OK);
@@ -329,6 +330,7 @@ async fn mobile_qa_dto_and_route_contracts_match_ios_and_android_clients() {
         Some(&json!({
             "leaseId": lease_1,
             "nodeId": "node-contract-1",
+            "deviceId": "contract-android",
             "verdict": "pass",
             "builtCommitSha": "deadbeef1234",
             "checkoutSha": "deadbeef1234",

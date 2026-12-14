@@ -629,6 +629,30 @@ final class ProjectSessionRealtimeRecoveryTests: XCTestCase {
         XCTAssertTrue(state.isTurnInFlight)
     }
 
+    private actor SignalGate {
+        private var signalled = false
+        private var waiters: [CheckedContinuation<Void, Never>] = []
+        func signal() {
+            guard !signalled else { return }
+            signalled = true
+            let pending = waiters
+            waiters.removeAll()
+            for waiter in pending {
+                waiter.resume()
+            }
+        }
+        func wait() async {
+            if signalled { return }
+            await withCheckedContinuation { continuation in
+                if signalled {
+                    continuation.resume()
+                } else {
+                    waiters.append(continuation)
+                }
+            }
+        }
+    }
+
     @MainActor
     func testForceRefreshSupersedesHungFetchAndPreventsStaleCachedSessionOverwrite() async throws {
         let runningSession = ProjectSessionSummary(
@@ -652,19 +676,22 @@ final class ProjectSessionRealtimeRecoveryTests: XCTestCase {
             ]
         )
 
-        final class CancellationCounter: @unchecked Sendable {
-            private let lock = NSLock()
+        actor CancellationCounter {
             private var value = 0
-            func increment() { lock.withLock { value += 1 } }
-            var count: Int { lock.withLock { value } }
+            func increment() { value += 1 }
+            func count() -> Int { value }
         }
+        let firstFetchEntered = SignalGate()
+        let firstFetchCancelled = SignalGate()
         let cancellations = CancellationCounter()
         let repo = ControlledProjectRepository { callIndex, _ in
             if callIndex == 1 {
+                await firstFetchEntered.signal()
                 do {
                     try await Task.sleep(for: .seconds(60))
                 } catch {
-                    cancellations.increment()
+                    await cancellations.increment()
+                    await firstFetchCancelled.signal()
                     throw error
                 }
             }
@@ -675,6 +702,8 @@ final class ProjectSessionRealtimeRecoveryTests: XCTestCase {
         store.send(.open(sessionId: sessionId, projectName: "agentflow-desk", cachedSession: runningSession))
         XCTAssertTrue(store.state.isFetching)
         XCTAssertEqual(store.state.loadGeneration, 1)
+
+        await firstFetchEntered.wait()
 
         store.send(.refresh)
         XCTAssertEqual(store.state.loadGeneration, 1)
@@ -692,13 +721,15 @@ final class ProjectSessionRealtimeRecoveryTests: XCTestCase {
             }
         }
 
+        await firstFetchCancelled.wait()
         try await waitUntilIdle()
 
         XCTAssertFalse(store.state.isFetching)
         XCTAssertNil(store.state.errorMessage)
         XCTAssertEqual(store.state.session?.status, "idle")
         XCTAssertEqual(store.state.messages.last?.id, assistantItemId)
-        XCTAssertEqual(cancellations.count, 1)
+        let cancelCount = await cancellations.count()
+        XCTAssertEqual(cancelCount, 1)
 
         ProjectSessionView.handleScenePhaseChange(from: .inactive, to: .active, store: store)
         XCTAssertEqual(store.state.loadGeneration, 3)
@@ -713,6 +744,117 @@ final class ProjectSessionRealtimeRecoveryTests: XCTestCase {
         XCTAssertEqual(store.state.loadGeneration, 5)
         try await waitUntilIdle()
         XCTAssertFalse(store.state.isFetching)
+    }
+
+    @MainActor
+    func testPreStartCancelledFetchSkipsNetworkCallAndIsolatesSessionSwitch() async throws {
+        actor RequestRecorder {
+            private var ids: [String] = []
+            func record(_ id: String) { ids.append(id) }
+            func snapshot() -> [String] { ids }
+        }
+        let runningSession = ProjectSessionSummary(
+            id: sessionId,
+            projectId: "299774561c21",
+            title: "하잉",
+            status: "running",
+            role: "pm"
+        )
+        let idleDetail = ProjectSessionDetail(
+            session: ProjectSessionSummary(
+                id: sessionId,
+                projectId: "299774561c21",
+                title: "하잉",
+                status: "idle",
+                role: "pm"
+            ),
+            messages: [
+                ProjectSessionMessage(id: "u-32", role: .user, content: "아"),
+                ProjectSessionMessage(id: assistantItemId, role: .assistant, content: "완료 응답")
+            ]
+        )
+
+        let refreshDone = SignalGate()
+        let refreshRecorder = RequestRecorder()
+        let refreshRepo = ControlledProjectRepository { _, requestedId in
+            await refreshRecorder.record(requestedId)
+            await refreshDone.signal()
+            return idleDetail
+        }
+        let refreshStore = AppStores.makeProjectSessionStore(projectRepo: refreshRepo)
+        refreshStore.send(.open(sessionId: sessionId, projectName: "agentflow-desk", cachedSession: runningSession))
+        ProjectSessionView.handleScenePhaseChange(from: .background, to: .active, store: refreshStore)
+        XCTAssertEqual(refreshStore.state.loadGeneration, 2)
+
+        await refreshDone.wait()
+        while refreshStore.state.isFetching {
+            await Task.yield()
+        }
+        await Task.yield()
+
+        XCTAssertEqual(refreshRepo.totalFetchCalls, 1)
+        let recordedRefreshIds = await refreshRecorder.snapshot()
+        XCTAssertEqual(recordedRefreshIds, [sessionId])
+        XCTAssertFalse(refreshStore.state.isFetching)
+        XCTAssertNil(refreshStore.state.errorMessage)
+        XCTAssertEqual(refreshStore.state.session?.status, "idle")
+        XCTAssertEqual(refreshStore.state.messages.last?.id, assistantItemId)
+
+        let sessionAId = "session-prestart-a"
+        let sessionBId = "session-prestart-b"
+        let runningA = ProjectSessionSummary(
+            id: sessionAId,
+            projectId: "299774561c21",
+            title: "세션 A",
+            status: "running",
+            role: "pm"
+        )
+        let runningB = ProjectSessionSummary(
+            id: sessionBId,
+            projectId: "299774561c21",
+            title: "세션 B",
+            status: "running",
+            role: "pm"
+        )
+        let idleDetailB = ProjectSessionDetail(
+            session: ProjectSessionSummary(
+                id: sessionBId,
+                projectId: "299774561c21",
+                title: "세션 B",
+                status: "idle",
+                role: "pm"
+            ),
+            messages: [
+                ProjectSessionMessage(id: "u-b", role: .user, content: "질문 B"),
+                ProjectSessionMessage(id: "assistant-b", role: .assistant, content: "응답 B")
+            ]
+        )
+
+        let switchDone = SignalGate()
+        let switchRecorder = RequestRecorder()
+        let switchRepo = ControlledProjectRepository { _, requestedId in
+            await switchRecorder.record(requestedId)
+            await switchDone.signal()
+            return idleDetailB
+        }
+        let switchStore = AppStores.makeProjectSessionStore(projectRepo: switchRepo)
+        switchStore.send(.open(sessionId: sessionAId, projectName: "agentflow-desk", cachedSession: runningA))
+        switchStore.send(.open(sessionId: sessionBId, projectName: "agentflow-desk", cachedSession: runningB))
+
+        await switchDone.wait()
+        while switchStore.state.isFetching {
+            await Task.yield()
+        }
+        await Task.yield()
+
+        XCTAssertEqual(switchRepo.totalFetchCalls, 1)
+        let recordedSwitchIds = await switchRecorder.snapshot()
+        XCTAssertEqual(recordedSwitchIds, [sessionBId])
+        XCTAssertEqual(switchStore.state.sessionId, sessionBId)
+        XCTAssertFalse(switchStore.state.isFetching)
+        XCTAssertNil(switchStore.state.errorMessage)
+        XCTAssertEqual(switchStore.state.session?.status, "idle")
+        XCTAssertEqual(switchStore.state.messages.last?.id, "assistant-b")
     }
 
     func testOpenRunningCachedSessionPreservesServerUserTimestampForElapsedClock() {

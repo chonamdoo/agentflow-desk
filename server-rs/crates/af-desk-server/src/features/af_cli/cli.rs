@@ -11,7 +11,7 @@ use af_desk_db::write::{new_uuid, now_iso};
 use af_desk_db::{DeskDb, ProjectionReader, normalize_autonomy_level};
 use af_redact::{
     SecretVerdict, inspect_text_for_persistence, is_sensitive_json_key,
-    redact_text_secrets_untruncated_json, redacted_marker,
+    redact_sensitive_text_untruncated, redact_text_secrets_untruncated_json, redacted_marker,
 };
 use bytes::Bytes;
 use http::{Method, StatusCode};
@@ -28,11 +28,12 @@ use super::grade_d_model_preset::{
 use super::start_model::{
     StartModelArgs, codex_managed_start_refusal, requested_start_model, select_start_model,
 };
+use crate::features::read_api::registry::Registry;
 use crate::providers::SupportedProvider;
 use crate::publish_credential::{
     PublishCredentialHandle, strip_publish_credential_env_with_isolation,
 };
-use crate::routes_batch1::run_db;
+use crate::routes_batch1::{db_error_response, run_db};
 use crate::routes_batch2::{Batch2Context, parse_json_body, parse_json_body_or_empty_obj};
 use crate::routes_wave0::{json_error_opts, json_response_opts};
 
@@ -154,9 +155,14 @@ pub async fn handle(
 ) -> Option<Response<Full<Bytes>>> {
     if path == "/af/diagnostics" && *method == Method::GET {
         let payload = if let Ok(guard) = ctx.state.diagnostics.lock() {
+            let traces: Vec<Value> = guard
+                .traces
+                .iter()
+                .map(|trace| sanitize_diagnostic_trace_for_output(trace, ctx.install_token))
+                .collect();
             json!({
                 "enabled": guard.enabled,
-                "traces": guard.traces,
+                "traces": traces,
             })
         } else {
             json!({ "enabled": false, "traces": [] })
@@ -194,10 +200,11 @@ pub async fn handle(
             Ok(v) => v,
             Err(r) => return Some(*r),
         };
+        let sanitized_body = sanitize_diagnostic_json(&body, ctx.install_token);
         let trace = json!({
             "id": new_uuid(),
             "ts": now_iso(),
-            "payload": body,
+            "payload": sanitized_body,
         });
         if let Ok(mut guard) = ctx.state.diagnostics.lock() {
             if guard.traces.len() >= 200 {
@@ -326,10 +333,17 @@ pub async fn handle(
         };
         let cwd = if needs_project {
             let pid = body.get("project").and_then(Value::as_str).unwrap_or("");
-            match resolve_af_project_cwd(ctx.data_dir, pid) {
-                Some(p) => p,
-                None if !pid.is_empty() => PathBuf::from(pid),
-                None => ctx.data_dir.to_path_buf(),
+            if op == "start" && !pid.is_empty() {
+                match super::review::resolve_start_project(pid.trim(), ctx).await {
+                    Ok((_, root)) => root,
+                    Err(resp) => return Some(resp),
+                }
+            } else {
+                match resolve_af_project_cwd(ctx.data_dir, pid) {
+                    Some(p) => p,
+                    None if !pid.is_empty() => PathBuf::from(pid),
+                    None => ctx.data_dir.to_path_buf(),
+                }
             }
         } else {
             ctx.data_dir.to_path_buf()
@@ -490,6 +504,16 @@ pub async fn handle(
                 );
             });
         }
+        let removal_id = if op == "project-remove"
+            && let Some(target) = non_empty_body_str(&body, &["id", "project"]).map(str::to_owned)
+        {
+            match run_db(ctx.db, move |db| Registry::removal_id(db, target)).await {
+                Ok(id) => id,
+                Err(err) => return Some(db_error_response(err, &ctx.as_batch1())),
+            }
+        } else {
+            None
+        };
         let mut res = invoke_af_with_options(AfInvokeOptions {
             home_dir: ctx.data_dir,
             cwd: &cwd,
@@ -551,52 +575,32 @@ pub async fn handle(
             })
             .await;
         }
-        if op == "project-remove"
-            && let Ok(ref out) = res
-            && !out.timed_out
-            && out.code == Some(0)
-            && let Some(remove_target) =
-                non_empty_body_str(&body, &["id", "project"]).map(ToString::to_string)
-        {
-            let _ = run_db(ctx.db, move |db| {
-                if db.archive_project(&remove_target).is_err()
-                    && let Ok(projects) = db.list_projects(false)
-                    && let Some(matched) = projects.into_iter().find(|p| p.path == remove_target)
+        let mutated = kind == AfCallKind::Write
+            && res
+                .as_ref()
+                .is_ok_and(|out| !out.timed_out && out.code == Some(0));
+        let response = match (op, res) {
+            ("project-add", result) => project_add_result_response(result, ctx).await,
+            ("project-remove", Ok(out)) => {
+                if mutated
+                    && let Some(id) = removal_id
+                    && let Err(err) = run_db(ctx.db, move |db| db.archive_project(&id)).await
                 {
-                    let _ = db.archive_project(&matched.id);
+                    db_error_response(err, &ctx.as_batch1())
+                } else {
+                    project_remove_result_response(&out, ctx)
                 }
-                Ok(())
-            })
-            .await;
+            }
+            ("start", Ok(out)) => af_start_result_response(&out, ctx),
+            (_, result) => af_result_response(result, ctx),
+        };
+        if mutated
+            && let Some(state) = &ctx.server_state
+            && let Some(projector) = &state.af_projector
+        {
+            projector.notify_refresh();
         }
-        if op == "project-remove" {
-            return Some(match res {
-                Ok(out) => project_remove_result_response(&out, ctx),
-                Err(err) => json_error_opts(
-                    StatusCode::BAD_GATEWAY,
-                    err.code,
-                    &err.message,
-                    ctx.csp_host,
-                    ctx.skip_csp,
-                ),
-            });
-        }
-        if op == "project-add" {
-            return Some(project_add_result_response(res, ctx).await);
-        }
-        if op == "start" {
-            return Some(match res {
-                Ok(out) => af_start_result_response(&out, ctx),
-                Err(err) => json_error_opts(
-                    StatusCode::BAD_GATEWAY,
-                    err.code,
-                    &err.message,
-                    ctx.csp_host,
-                    ctx.skip_csp,
-                ),
-            });
-        }
-        return Some(af_result_response(res, ctx));
+        return Some(response);
     }
 
     None
@@ -3015,27 +3019,9 @@ async fn project_add_result_response(
                 && out.code == Some(0)
                 && let Some(reg) = parse_project_add_registration(&out.stdout)
             {
-                if let (Some(reg_id), Some(reg_path)) = (
-                    reg.get("project")
-                        .and_then(|p| p.get("id"))
-                        .and_then(Value::as_str)
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                        .map(ToString::to_string),
-                    reg.get("project")
-                        .and_then(|p| p.get("path"))
-                        .and_then(Value::as_str)
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                        .map(ToString::to_string),
-                ) {
-                    let _ = run_db(ctx.db, move |db| {
-                        if db.get_project(&reg_id).is_err() {
-                            let _ = db.create_project(&json!({ "id": reg_id, "path": reg_path }));
-                        }
-                        Ok(())
-                    })
-                    .await;
+                let project = reg["project"].clone();
+                if let Err(err) = run_db(ctx.db, move |db| Registry::register(db, &project)).await {
+                    return db_error_response(err, &ctx.as_batch1());
                 }
                 return af_result_response_with_extra(&out, Some(&reg), ctx);
             }
@@ -3080,6 +3066,113 @@ pub(crate) fn resolve_af_project_cwd(data_dir: &Path, project_id: &str) -> Optio
     path.map(PathBuf::from).filter(|p| p.is_dir())
 }
 
+pub(super) fn is_diagnostic_user_input_key(key: &str) -> bool {
+    matches!(
+        key.trim().to_ascii_lowercase().as_str(),
+        "userinput"
+            | "user_input"
+            | "usermessage"
+            | "user_message"
+            | "prompt"
+            | "rawprompt"
+            | "raw_prompt"
+            | "rawinput"
+            | "raw_input"
+    )
+}
+
+pub(super) fn sanitize_diagnostic_str(raw: &str, install_token: &str) -> String {
+    let scrubbed = if !install_token.is_empty() && raw.contains(install_token) {
+        raw.replace(install_token, "[REDACTED]")
+    } else {
+        raw.to_string()
+    };
+    redact_sensitive_text_untruncated(&scrubbed)
+}
+
+fn sanitize_diagnostic_json(value: &Value, install_token: &str) -> Value {
+    match value {
+        Value::String(s) => Value::String(sanitize_diagnostic_str(s, install_token)),
+        Value::Array(items) => Value::Array(
+            items
+                .iter()
+                .map(|v| sanitize_diagnostic_json(v, install_token))
+                .collect(),
+        ),
+        Value::Object(map) => {
+            let mut out = serde_json::Map::with_capacity(map.len());
+            for (k, v) in map {
+                if is_sensitive_json_key(k) {
+                    out.insert(k.clone(), Value::String("[REDACTED]".to_string()));
+                } else if is_diagnostic_user_input_key(k) {
+                    out.insert(k.clone(), Value::String("[OMITTED_USER_INPUT]".to_string()));
+                } else {
+                    out.insert(k.clone(), sanitize_diagnostic_json(v, install_token));
+                }
+            }
+            Value::Object(out)
+        }
+        other => other.clone(),
+    }
+}
+
+pub(super) fn is_canonical_uuid_str(raw: &str) -> bool {
+    let bytes = raw.as_bytes();
+    if bytes.len() != 36 {
+        return false;
+    }
+    bytes.iter().enumerate().all(|(idx, ch)| match idx {
+        8 | 13 | 18 | 23 => *ch == b'-',
+        _ => ch.is_ascii_hexdigit(),
+    })
+}
+
+fn parse_canonical_incident_id(raw: &str, install_token: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed == "[REDACTED]" {
+        return None;
+    }
+    if !install_token.is_empty() && (trimmed == install_token || trimmed.contains(install_token)) {
+        return None;
+    }
+    if is_canonical_uuid_str(trimmed) {
+        return Some(trimmed.to_ascii_lowercase());
+    }
+    if trimmed.len() <= 32
+        && trimmed.as_bytes()[0].is_ascii_alphabetic()
+        && !trimmed.bytes().all(|b| b.is_ascii_hexdigit())
+        && trimmed
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+        && inspect_text_for_persistence(trimmed) == SecretVerdict::Clean
+        && sanitize_diagnostic_str(trimmed, install_token) == trimmed
+    {
+        return Some(trimmed.to_string());
+    }
+    None
+}
+
+fn sanitize_diagnostic_trace_for_output(trace: &Value, install_token: &str) -> Value {
+    let Some(map) = trace.as_object() else {
+        return sanitize_diagnostic_json(trace, install_token);
+    };
+    let mut out = serde_json::Map::with_capacity(map.len());
+    for (k, v) in map {
+        if k == "id"
+            && let Some(raw_id) = v.as_str()
+            && let Some(valid_id) = parse_canonical_incident_id(raw_id, install_token)
+        {
+            out.insert(k.clone(), Value::String(valid_id));
+        } else if is_sensitive_json_key(k) {
+            out.insert(k.clone(), Value::String("[REDACTED]".to_string()));
+        } else if is_diagnostic_user_input_key(k) {
+            out.insert(k.clone(), Value::String("[OMITTED_USER_INPUT]".to_string()));
+        } else {
+            out.insert(k.clone(), sanitize_diagnostic_json(v, install_token));
+        }
+    }
+    Value::Object(out)
+}
 #[cfg(test)]
 mod tests {
     use serde_json::json;
@@ -4407,6 +4500,215 @@ mod tests {
         assert_eq!(legacy_incidents.len(), 1);
         assert_eq!(legacy_incidents[0]["id"], "legacy-1");
         assert_eq!(legacy_incidents[0]["data"]["summary"], "Legacy draft only");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn incidents_store_separates_distinct_uuid_incidents_without_redacted_key_collision() {
+        let dir = std::env::temp_dir().join(format!(
+            "af-cli-incidents-sep-{}-{}",
+            std::process::id(),
+            super::new_uuid()
+        ));
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+
+        let owner = "desktop:owner";
+        let mode = crate::config::HostMode::Normal;
+        let run_action = |action: &str, body: &serde_json::Value, tok: &str| {
+            let (_, payload) =
+                crate::features::af_cli::incidents::execute_incident_action_with_token(
+                    &dir, owner, mode, action, body, tok,
+                )
+                .unwrap_or_else(|err| panic!("{action} failed: {err:?}"));
+            (
+                payload["id"].as_str().expect("id").to_string(),
+                payload["record"].clone(),
+            )
+        };
+
+        let (id_a, _) = run_action(
+            "report",
+            &json!({ "summary": "Incident Alpha summary", "title": "Alpha" }),
+            "install-secret-token-xyz",
+        );
+        let (id_b, _) = run_action(
+            "report",
+            &json!({ "summary": "Incident Beta summary", "title": "Beta" }),
+            "install-secret-token-xyz",
+        );
+        assert_ne!(id_a, id_b);
+        assert_ne!(id_a, "[REDACTED]");
+        assert_ne!(id_b, "[REDACTED]");
+
+        let (ret_a, rec_a) = run_action(
+            "forward-diagnostic",
+            &json!({ "id": id_a, "projectId": "proj-a" }),
+            "install-secret-token-xyz",
+        );
+        let (ret_b, rec_b) = run_action(
+            "reassign",
+            &json!({ "id": id_b, "draftId": id_b, "target": "desk/repo#99" }),
+            "install-secret-token-xyz",
+        );
+        assert_eq!(ret_a, id_a);
+        assert_eq!(ret_b, id_b);
+        assert_eq!(rec_a["data"]["summary"], "Incident Alpha summary");
+        assert_eq!(rec_b["data"]["summary"], "Incident Beta summary");
+        assert_eq!(rec_b["data"]["target"], "desk/repo#99");
+        assert!(rec_a["data"].get("target").is_none());
+
+        let (ret_a_draft_unshadowed, rec_a_draft_unshadowed) = run_action(
+            "approve",
+            &json!({ "id": "[REDACTED]", "draftId": id_a }),
+            "install-secret-token-xyz",
+        );
+        assert_eq!(ret_a_draft_unshadowed, id_a);
+        assert_eq!(rec_a_draft_unshadowed["id"], id_a);
+        assert_eq!(rec_a_draft_unshadowed["data"]["draftId"], id_a);
+        assert_eq!(
+            rec_a_draft_unshadowed["data"]["summary"],
+            "Incident Alpha summary"
+        );
+
+        let secret_shadow = format!("{}{}", "sk-ant-api03-", "shadow_secret_9876543210123456");
+        let (ret_b_incident_id, rec_b_incident_id) = run_action(
+            "tracking",
+            &json!({ "id": secret_shadow, "incidentId": id_b, "assigned": true }),
+            "install-secret-token-xyz",
+        );
+        assert_eq!(ret_b_incident_id, id_b);
+        assert_eq!(rec_b_incident_id["id"], id_b);
+        assert_eq!(rec_b_incident_id["data"]["incidentId"], id_b);
+        assert_eq!(rec_b_incident_id["data"]["id"], "[REDACTED]");
+        assert!(
+            !serde_json::to_string(&rec_b_incident_id)
+                .expect("serialize")
+                .contains(&secret_shadow)
+        );
+
+        let store = crate::features::af_cli::incidents::read_incidents_store(&dir);
+        let drafts = store["drafts"].as_object().expect("drafts map");
+        assert_eq!(drafts.len(), 2);
+        assert!(drafts.get("[REDACTED]").is_none());
+        assert_eq!(drafts[&id_a]["id"], id_a);
+        assert_eq!(drafts[&id_a]["data"]["draftId"], id_a);
+        assert_eq!(drafts[&id_b]["id"], id_b);
+        assert_eq!(drafts[&id_b]["data"]["incidentId"], id_b);
+        let incidents = store["incidents"].as_array().expect("incidents list");
+        assert_eq!(incidents.len(), 2);
+        assert!(incidents.iter().any(|item| item["id"] == id_a));
+        assert!(incidents.iter().any(|item| item["id"] == id_b));
+
+        let trace_id_a = super::new_uuid();
+        let trace_id_b = super::new_uuid();
+        assert_ne!(trace_id_a, trace_id_b);
+        let trace_a = super::sanitize_diagnostic_trace_for_output(
+            &json!({
+                "id": trace_id_a,
+                "ts": "2026-12-13T19:00:00Z",
+                "payload": {
+                    "nested": {
+                        "id": format!("{}{}", "sk-ant-api03-", "nested_secret_value_1234567890"),
+                        "userInput": "PRIVATE_NESTED_PROMPT"
+                    }
+                }
+            }),
+            "install-secret-token-xyz",
+        );
+        let trace_b = super::sanitize_diagnostic_trace_for_output(
+            &json!({
+                "id": trace_id_b,
+                "ts": "2026-12-13T19:00:01Z",
+                "payload": { "incidentId": id_b }
+            }),
+            "install-secret-token-xyz",
+        );
+        assert_eq!(trace_a["id"], trace_id_a);
+        assert_eq!(trace_b["id"], trace_id_b);
+        assert_ne!(trace_a["id"], trace_b["id"]);
+        let trace_text = serde_json::to_string(&trace_a).expect("serialize trace");
+        assert!(!trace_text.contains("nested_secret_value_1234567890"));
+        assert!(!trace_text.contains("PRIVATE_NESTED_PROMPT"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn incidents_and_diagnostics_redact_token_shaped_ids_nested_ids_and_user_input() {
+        let dir = std::env::temp_dir().join(format!(
+            "af-cli-incidents-redact-{}-{}",
+            std::process::id(),
+            super::new_uuid()
+        ));
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+
+        let install_tok = "99999999-8888-4777-8666-555555555555";
+        let anthropic_tok = format!("{}{}", "sk-ant-api03-", "secret_cli_token_0987654321");
+        let github_tok = format!("{}{}", "ghp_", "abcdef0123456789abcdef0123456789abcd");
+        let bearer_tok = format!("Authorization: Bearer {anthropic_tok}");
+        let hex_secret = "a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4";
+        let b64_secret = "dG9rZW4tc2VjcmV0LXZhbHVlLTIwMjYtMTItMTM=";
+        let user_prose = "please fix my secret account password right now";
+
+        for bad_id in [
+            install_tok,
+            anthropic_tok.as_str(),
+            github_tok.as_str(),
+            bearer_tok.as_str(),
+            hex_secret,
+            b64_secret,
+            user_prose,
+            "[REDACTED]",
+        ] {
+            let (_, payload) =
+                crate::features::af_cli::incidents::execute_incident_action_with_token(
+                    &dir,
+                    "desktop:owner",
+                    crate::config::HostMode::Normal,
+                    "report",
+                    &json!({
+                        "id": bad_id,
+                        "draftId": bad_id,
+                        "summary": format!("diag with {github_tok} and {bearer_tok}"),
+                        "userInput": user_prose,
+                        "nested": {
+                            "id": anthropic_tok,
+                            "tokenId": github_tok,
+                            "nestedHex": { "id": hex_secret },
+                            "nestedB64": { "id": b64_secret },
+                            "nestedUser": { "id": user_prose },
+                            "installRef": install_tok
+                        }
+                    }),
+                    install_tok,
+                )
+                .expect("report succeeds with safe generated id");
+            let assigned_id = payload["id"].as_str().expect("id").to_string();
+            let rec = payload["record"].clone();
+            assert_ne!(
+                assigned_id, bad_id,
+                "secret/prose must not become record id"
+            );
+            assert_ne!(assigned_id, "[REDACTED]");
+            assert!(super::is_canonical_uuid_str(&assigned_id));
+            let rec_text = serde_json::to_string(&rec).expect("serialize rec");
+            assert!(!rec_text.contains(install_tok));
+            assert!(!rec_text.contains(&anthropic_tok));
+            assert!(!rec_text.contains(&github_tok));
+            assert!(!rec_text.contains(hex_secret));
+            assert!(!rec_text.contains(b64_secret));
+            assert!(!rec_text.contains(user_prose));
+        }
+
+        let disk_raw =
+            std::fs::read_to_string(dir.join("af-incidents.json")).expect("read disk store");
+        assert!(!disk_raw.contains(install_tok));
+        assert!(!disk_raw.contains(&anthropic_tok));
+        assert!(!disk_raw.contains(&github_tok));
+        assert!(!disk_raw.contains(hex_secret));
+        assert!(!disk_raw.contains(b64_secret));
+        assert!(!disk_raw.contains(user_prose));
 
         let _ = std::fs::remove_dir_all(&dir);
     }

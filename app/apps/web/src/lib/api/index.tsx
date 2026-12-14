@@ -1,5 +1,4 @@
 import { createContext, type ReactNode, useContext } from "react";
-import { useConnectionStore } from "@/stores/connection";
 import type { CodeDenClient } from "./client";
 import { createHttpClient } from "./http-client";
 import { createMockClient } from "./mock";
@@ -29,9 +28,7 @@ export const serverOrigin: string = import.meta.env.VITE_CODEDEN_SERVER ?? windo
 
 export function createClient(): CodeDenClient {
   if (isMockMode) return createMockClient({ ambient: true });
-  return createHttpClient(serverOrigin, {
-    onUnauthorized: () => useConnectionStore.getState().setAuth("unauthorized"),
-  });
+  return createHttpClient(serverOrigin);
 }
 
 const ClientContext = createContext<CodeDenClient | null>(null);
