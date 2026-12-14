@@ -3,17 +3,20 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use af_desk_db::write::now_millis;
+use af_desk_db::write::{now_millis, sha256_lower_hex};
 use af_desk_server::config::{Config, HostMode};
 use af_desk_server::server::{RunningServer, spawn_server};
+use futures_util::StreamExt;
 use http::StatusCode;
 use http_body_util::{BodyExt, Full};
 use hyper::Request;
 use hyper_util::rt::TokioIo;
 use serde_json::{Value, json};
 use tokio::net::TcpStream;
+use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+use tokio_tungstenite::{MaybeTlsStream, WebSocketStream};
 
 const TEST_TOKEN: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
 static TEMP_SEQ: AtomicU64 = AtomicU64::new(1);
@@ -1183,5 +1186,832 @@ async fn n01_r2_preview_isolation_confirm_binding_receipt_replay_milestone_reval
     }
 
     server.shutdown().await;
+    let _ = fs::remove_dir_all(&root);
+}
+
+type C13WsClient = WebSocketStream<MaybeTlsStream<TcpStream>>;
+
+async fn send_request_with_headers(
+    port: u16,
+    method: &str,
+    path: &str,
+    auth: Option<&str>,
+    json_body: Option<&Value>,
+) -> (StatusCode, http::HeaderMap, Value) {
+    let stream = TcpStream::connect(("127.0.0.1", port))
+        .await
+        .expect("connect");
+    let io = TokioIo::new(stream);
+    let (mut sender, conn) = hyper::client::conn::http1::handshake(io)
+        .await
+        .expect("handshake");
+    tokio::spawn(async move {
+        let _ = conn.await;
+    });
+    let mut builder = Request::builder()
+        .method(method)
+        .uri(path)
+        .header("host", format!("127.0.0.1:{port}"));
+    if let Some(tok) = auth {
+        builder = builder.header("authorization", format!("Bearer {tok}"));
+    }
+    let body_bytes = match json_body {
+        Some(v) => {
+            builder = builder.header("content-type", "application/json");
+            serde_json::to_vec(v).expect("serialize body")
+        }
+        None => Vec::new(),
+    };
+    let req = builder
+        .body(Full::new(bytes::Bytes::from(body_bytes)))
+        .expect("build request");
+    let resp = sender.send_request(req).await.expect("send request");
+    let status = resp.status();
+    let headers = resp.headers().clone();
+    let collected = resp.into_body().collect().await.expect("read body");
+    let val = serde_json::from_slice(&collected.to_bytes()).unwrap_or(Value::Null);
+    (status, headers, val)
+}
+
+async fn connect_c13_ws(port: u16) -> C13WsClient {
+    let mut req = format!("ws://127.0.0.1:{port}/ws")
+        .into_client_request()
+        .expect("ws req");
+    req.headers_mut().insert(
+        "authorization",
+        format!("Bearer {TEST_TOKEN}").parse().expect("auth header"),
+    );
+    let (mut ws, _) = tokio_tungstenite::connect_async(req)
+        .await
+        .expect("ws connect");
+    let hello = tokio::time::timeout(Duration::from_secs(5), ws.next())
+        .await
+        .expect("hello timeout")
+        .expect("hello frame")
+        .expect("hello ok");
+    let hello_json: Value =
+        serde_json::from_str(hello.to_text().expect("hello text")).expect("hello json");
+    assert_eq!(hello_json["type"], "hello");
+    ws
+}
+
+async fn next_page_updated_event(
+    ws: &mut C13WsClient,
+    expected_page_id: &str,
+    expected_action: &str,
+) -> Value {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let rem = deadline.saturating_duration_since(tokio::time::Instant::now());
+        assert!(
+            !rem.is_zero(),
+            "timed out waiting for bot.page_updated ({expected_page_id}, {expected_action})"
+        );
+        let frame = tokio::time::timeout(rem, ws.next())
+            .await
+            .expect("ws timeout")
+            .expect("ws stream open")
+            .expect("ws frame ok");
+        let Ok(text) = frame.to_text() else {
+            continue;
+        };
+        let Ok(msg) = serde_json::from_str::<Value>(text) else {
+            continue;
+        };
+        if msg.get("type").and_then(Value::as_str) != Some("event") {
+            continue;
+        }
+        let ev = &msg["event"];
+        if ev.get("type").and_then(Value::as_str) == Some("bot.page_updated")
+            && ev["payload"]["pageId"].as_str() == Some(expected_page_id)
+            && ev["payload"]["action"].as_str() == Some(expected_action)
+        {
+            return ev.clone();
+        }
+    }
+}
+
+fn assert_strict_page_updated_payload(payload: &Value) {
+    let obj = payload.as_object().expect("payload object");
+    for key in obj.keys() {
+        assert!(
+            matches!(
+                key.as_str(),
+                "pageId"
+                    | "botId"
+                    | "title"
+                    | "visibility"
+                    | "action"
+                    | "bundleSha256"
+                    | "updatedAt"
+            ),
+            "unexpected BotPageUpdatedPayload key: {key} in {payload}"
+        );
+    }
+    assert!(obj.get("pageId").and_then(Value::as_str).is_some());
+    assert!(obj.get("botId").and_then(Value::as_str).is_some());
+    assert!(obj.get("action").and_then(Value::as_str).is_some());
+    assert!(obj.get("updatedAt").and_then(Value::as_i64).is_some());
+    let sha = obj
+        .get("bundleSha256")
+        .and_then(Value::as_str)
+        .expect("bundleSha256");
+    assert_eq!(sha.len(), 64);
+}
+
+fn assert_strict_stored_bundle_keys(bundle: &Value) {
+    let obj = bundle.as_object().expect("bundle object");
+    for key in obj.keys() {
+        assert!(
+            matches!(
+                key.as_str(),
+                "pageId"
+                    | "title"
+                    | "sourceKind"
+                    | "cspHeader"
+                    | "blocks"
+                    | "content"
+                    | "dataSnapshot"
+            ),
+            "unexpected storedPageSchema key: {key} in {bundle}"
+        );
+    }
+    assert_eq!(obj["cspHeader"], "default-src 'none'; sandbox");
+}
+
+#[tokio::test]
+async fn c13_bot_pages_persist_both_formats_hashes_fail_closed_and_stream_live_events() {
+    let root = temp_dir("c13-pages");
+    let server = spawn_test_server(&root).await;
+    let port = server.port();
+
+    let bot_a = create_bot(port, "c13-bot-a", "C13 Bot A").await;
+    let bot_b = create_bot(port, "c13-bot-b", "C13 Bot B").await;
+
+    let mut ws = connect_c13_ws(port).await;
+
+    let blocks_v1_body = json!({
+        "pageId": "pg-c13-blocks",
+        "sourceKind": "page_blocks_v1",
+        "blocksSpec": {
+            "schemaVersion": "page_blocks_v1",
+            "title": "Sales Snapshot",
+            "subtitle": "Week 1",
+            "blocks": [
+                {
+                    "kind": "Callout",
+                    "tone": "info",
+                    "title": "Summary",
+                    "body": "Initial release metrics"
+                },
+                {
+                    "kind": "DataTable",
+                    "columns": [
+                        { "key": "region", "label": "Region", "dataType": "string" },
+                        { "key": "orders", "label": "Orders", "dataType": "number" }
+                    ]
+                }
+            ]
+        },
+        "dataSnapshot": {
+            "dateColumn": "day",
+            "columns": [
+                { "key": "day", "label": "Day", "dataType": "date" },
+                { "key": "region", "label": "Region", "dataType": "string" },
+                { "key": "orders", "label": "Orders", "dataType": "number" }
+            ],
+            "rows": [
+                { "day": "2026-12-01", "region": "KR", "orders": 12 },
+                { "day": "2026-12-02", "region": "US", "orders": 18 }
+            ],
+            "declaredKpis": [
+                {
+                    "id": "kpi-orders",
+                    "label": "Total Orders",
+                    "column": "orders",
+                    "op": "sum",
+                    "expectedValue": 30
+                }
+            ]
+        }
+    });
+    let (st_b1, p_b1) = send_request(
+        port,
+        "POST",
+        &format!("/api/bots/{bot_a}/pages"),
+        Some(TEST_TOKEN),
+        Some(&blocks_v1_body),
+    )
+    .await;
+    assert_eq!(st_b1, StatusCode::CREATED, "{p_b1}");
+    assert_eq!(p_b1["pageId"], "pg-c13-blocks");
+    assert_eq!(p_b1["botId"], bot_a);
+    assert_eq!(p_b1["ownerId"], "local-human");
+    assert_eq!(p_b1["title"], "Sales Snapshot");
+    assert_eq!(p_b1["sourceKind"], "page_blocks_v1");
+    assert_eq!(p_b1["currentVersion"], 1);
+    assert_eq!(p_b1["compilerVersion"], "v1");
+    let blocks_sha_v1 = p_b1["compiledSha256"].as_str().expect("sha v1").to_string();
+    let blocks_src_v1 = p_b1["sourceSha256"].as_str().expect("src v1").to_string();
+    let blocks_ds_v1 = p_b1["dataSnapshotSha256"]
+        .as_str()
+        .expect("ds v1")
+        .to_string();
+
+    let ev_b1 = next_page_updated_event(&mut ws, "pg-c13-blocks", "created").await;
+    assert_strict_page_updated_payload(&ev_b1["payload"]);
+    assert_eq!(ev_b1["payload"]["bundleSha256"], blocks_sha_v1);
+    assert_eq!(ev_b1["payload"]["botId"], bot_a);
+
+    let blocks_v2_body = json!({
+        "pageId": "pg-c13-blocks",
+        "title": "Sales Snapshot",
+        "sourceKind": "page_blocks_v1",
+        "blocksSpec": {
+            "schemaVersion": "page_blocks_v1",
+            "title": "Sales Snapshot",
+            "subtitle": "Week 2 updated",
+            "blocks": [
+                {
+                    "kind": "Callout",
+                    "tone": "success",
+                    "title": "Summary",
+                    "body": "Updated metrics after reconciliation"
+                },
+                {
+                    "kind": "DataTable",
+                    "columns": [
+                        { "key": "region", "label": "Region", "dataType": "string" },
+                        { "key": "orders", "label": "Orders", "dataType": "number" }
+                    ]
+                }
+            ]
+        },
+        "dataSnapshot": {
+            "dateColumn": "day",
+            "columns": [
+                { "key": "day", "label": "Day", "dataType": "date" },
+                { "key": "region", "label": "Region", "dataType": "string" },
+                { "key": "orders", "label": "Orders", "dataType": "number" }
+            ],
+            "rows": [
+                { "day": "2026-12-01", "region": "KR", "orders": 15 },
+                { "day": "2026-12-02", "region": "US", "orders": 25 }
+            ],
+            "declaredKpis": [
+                {
+                    "id": "kpi-orders",
+                    "label": "Total Orders",
+                    "column": "orders",
+                    "op": "sum",
+                    "expectedValue": 40
+                }
+            ]
+        }
+    });
+    let (st_b2, p_b2) = send_request(
+        port,
+        "POST",
+        &format!("/api/bots/{bot_a}/pages"),
+        Some(TEST_TOKEN),
+        Some(&blocks_v2_body),
+    )
+    .await;
+    assert_eq!(st_b2, StatusCode::CREATED, "{p_b2}");
+    assert_eq!(p_b2["currentVersion"], 2);
+    let blocks_sha_v2 = p_b2["compiledSha256"].as_str().expect("sha v2").to_string();
+    let blocks_src_v2 = p_b2["sourceSha256"].as_str().expect("src v2").to_string();
+    let blocks_ds_v2 = p_b2["dataSnapshotSha256"]
+        .as_str()
+        .expect("ds v2")
+        .to_string();
+    assert_ne!(
+        blocks_sha_v2, blocks_sha_v1,
+        "content/row update with identical title must change compiledSha256"
+    );
+    assert_ne!(
+        blocks_src_v2, blocks_src_v1,
+        "block update with identical title must change sourceSha256"
+    );
+    assert_ne!(
+        blocks_ds_v2, blocks_ds_v1,
+        "row update must change dataSnapshotSha256"
+    );
+
+    let ev_b2 = next_page_updated_event(&mut ws, "pg-c13-blocks", "updated").await;
+    assert_strict_page_updated_payload(&ev_b2["payload"]);
+    assert_eq!(ev_b2["payload"]["bundleSha256"], blocks_sha_v2);
+
+    let html_v1_body = json!({
+        "pageId": "pg-c13-html",
+        "title": "HTML Report",
+        "sourceKind": "html_subset",
+        "htmlSource": "<section><h2>Q4</h2><p>Alpha v1</p></section>",
+        "dataSnapshot": {
+            "columns": [
+                { "key": "metric", "label": "Metric", "dataType": "string" },
+                { "key": "val", "label": "Value", "dataType": "number" }
+            ],
+            "rows": [{ "metric": "latency_ms", "val": 42 }]
+        }
+    });
+    let (st_h1, p_h1) = send_request(
+        port,
+        "POST",
+        &format!("/api/bots/{bot_a}/pages"),
+        Some(TEST_TOKEN),
+        Some(&html_v1_body),
+    )
+    .await;
+    assert_eq!(st_h1, StatusCode::CREATED, "{p_h1}");
+    assert_eq!(p_h1["currentVersion"], 1);
+    let html_sha_v1 = p_h1["compiledSha256"]
+        .as_str()
+        .expect("html sha v1")
+        .to_string();
+    let _ = next_page_updated_event(&mut ws, "pg-c13-html", "created").await;
+
+    let html_v2_body = json!({
+        "pageId": "pg-c13-html",
+        "title": "HTML Report",
+        "sourceKind": "html_subset",
+        "htmlSource": "<section><h2>Q4</h2><p>Alpha v2 revised</p></section>",
+        "dataSnapshot": {
+            "columns": [
+                { "key": "metric", "label": "Metric", "dataType": "string" },
+                { "key": "val", "label": "Value", "dataType": "number" }
+            ],
+            "rows": [{ "metric": "latency_ms", "val": 31 }]
+        }
+    });
+    let (st_h2, p_h2) = send_request(
+        port,
+        "POST",
+        &format!("/api/bots/{bot_a}/pages"),
+        Some(TEST_TOKEN),
+        Some(&html_v2_body),
+    )
+    .await;
+    assert_eq!(st_h2, StatusCode::CREATED, "{p_h2}");
+    assert_eq!(p_h2["currentVersion"], 2);
+    let html_sha_v2 = p_h2["compiledSha256"]
+        .as_str()
+        .expect("html sha v2")
+        .to_string();
+    assert_ne!(html_sha_v2, html_sha_v1);
+    let _ = next_page_updated_event(&mut ws, "pg-c13-html", "updated").await;
+
+    for (label, bad_body, expected_code) in [
+        (
+            "traversal pageId",
+            json!({ "pageId": "../escape", "title": "Bad", "sourceKind": "page_blocks_v1" }),
+            "invalid_page_id",
+        ),
+        (
+            "unknown sourceKind",
+            json!({ "pageId": "pg-bad-kind", "title": "Bad", "sourceKind": "markdown" }),
+            "invalid_source_kind",
+        ),
+        (
+            "empty title",
+            json!({ "pageId": "pg-bad-title", "title": "   ", "sourceKind": "page_blocks_v1" }),
+            "invalid_page_title",
+        ),
+        (
+            "html_subset with blocks",
+            json!({
+                "pageId": "pg-bad-html-blocks",
+                "title": "Bad",
+                "sourceKind": "html_subset",
+                "htmlSource": "<p>ok</p>",
+                "blocks": [{ "kind": "Callout", "tone": "info", "title": "x", "body": "y" }]
+            }),
+            "invalid_page_payload",
+        ),
+        (
+            "page_blocks_v1 with htmlSource",
+            json!({
+                "pageId": "pg-bad-blocks-html",
+                "title": "Bad",
+                "sourceKind": "page_blocks_v1",
+                "htmlSource": "<p>nope</p>"
+            }),
+            "invalid_page_payload",
+        ),
+        (
+            "conflicting content and htmlSource",
+            json!({
+                "pageId": "pg-bad-conflict",
+                "title": "Bad",
+                "sourceKind": "html_subset",
+                "content": "<p>one</p>",
+                "htmlSource": "<p>two</p>"
+            }),
+            "invalid_page_payload",
+        ),
+        (
+            "invalid dataSnapshot column dataType",
+            json!({
+                "pageId": "pg-bad-ds",
+                "title": "Bad",
+                "sourceKind": "page_blocks_v1",
+                "dataSnapshot": {
+                    "columns": [{ "key": "a", "label": "A", "dataType": "bogus" }],
+                    "rows": []
+                }
+            }),
+            "invalid_data_snapshot",
+        ),
+        (
+            "non-positive ttlSeconds",
+            json!({
+                "pageId": "pg-bad-ttl",
+                "title": "Bad",
+                "sourceKind": "page_blocks_v1",
+                "ttlSeconds": 0
+            }),
+            "invalid_page_expiry",
+        ),
+    ] {
+        let (st_bad, bad_resp) = send_request(
+            port,
+            "POST",
+            &format!("/api/bots/{bot_a}/pages"),
+            Some(TEST_TOKEN),
+            Some(&bad_body),
+        )
+        .await;
+        assert_eq!(
+            st_bad,
+            StatusCode::BAD_REQUEST,
+            "case {label} should be 400: {bad_resp}"
+        );
+        assert_eq!(
+            bad_resp["error"]["code"], expected_code,
+            "case {label}: {bad_resp}"
+        );
+    }
+
+    let (st_hijack, hijack_resp) = send_request(
+        port,
+        "POST",
+        &format!("/api/bots/{bot_b}/pages"),
+        Some(TEST_TOKEN),
+        Some(&json!({
+            "pageId": "pg-c13-blocks",
+            "title": "Hijacked",
+            "sourceKind": "page_blocks_v1",
+            "blocks": [{ "kind": "Callout", "tone": "danger", "title": "bad", "body": "bad" }]
+        })),
+    )
+    .await;
+    assert_eq!(st_hijack, StatusCode::CONFLICT, "{hijack_resp}");
+    assert_eq!(hijack_resp["error"]["code"], "page_id_owned_by_other_bot");
+
+    let (st_kind_swap, kind_swap_resp) = send_request(
+        port,
+        "POST",
+        &format!("/api/bots/{bot_a}/pages"),
+        Some(TEST_TOKEN),
+        Some(&json!({
+            "pageId": "pg-c13-blocks",
+            "title": "Sales Snapshot",
+            "sourceKind": "html_subset",
+            "htmlSource": "<p>swap</p>"
+        })),
+    )
+    .await;
+    assert_eq!(st_kind_swap, StatusCode::CONFLICT, "{kind_swap_resp}");
+    assert_eq!(kind_swap_resp["error"]["code"], "page_source_kind_mismatch");
+
+    let blocking_bundle_dir = root.join("data/pages/pg-disk-fail/bundle.json");
+    fs::create_dir_all(&blocking_bundle_dir).expect("create blocking bundle dir");
+    let (st_disk_fail, disk_fail_resp) = send_request(
+        port,
+        "POST",
+        &format!("/api/bots/{bot_a}/pages"),
+        Some(TEST_TOKEN),
+        Some(&json!({
+            "pageId": "pg-disk-fail",
+            "title": "Disk Failure Page",
+            "sourceKind": "page_blocks_v1",
+            "blocks": []
+        })),
+    )
+    .await;
+    assert_eq!(
+        st_disk_fail,
+        StatusCode::INTERNAL_SERVER_ERROR,
+        "{disk_fail_resp}"
+    );
+    assert_eq!(disk_fail_resp["error"]["code"], "page_bundle_write_failed");
+
+    let (st_list_pre, list_pre) = send_request(
+        port,
+        "GET",
+        &format!("/api/bots/{bot_a}/pages"),
+        Some(TEST_TOKEN),
+        None,
+    )
+    .await;
+    assert_eq!(st_list_pre, StatusCode::OK, "{list_pre}");
+    let pre_ids: Vec<&str> = list_pre["pages"]
+        .as_array()
+        .expect("pages array")
+        .iter()
+        .filter_map(|p| p["pageId"].as_str())
+        .collect();
+    assert_eq!(
+        pre_ids.len(),
+        2,
+        "failed/invalid posts must create zero DB rows: {pre_ids:?}"
+    );
+    assert!(pre_ids.contains(&"pg-c13-blocks"));
+    assert!(pre_ids.contains(&"pg-c13-html"));
+
+    drop(ws);
+    server.shutdown().await;
+
+    let server2 = spawn_test_server(&root).await;
+    let port2 = server2.port();
+    let mut ws2 = connect_c13_ws(port2).await;
+
+    let (st_gb, hdr_gb, gb) = send_request_with_headers(
+        port2,
+        "GET",
+        &format!("/api/bots/{bot_a}/pages/pg-c13-blocks/bundle"),
+        Some(TEST_TOKEN),
+        None,
+    )
+    .await;
+    assert_eq!(st_gb, StatusCode::OK, "{gb}");
+    assert!(
+        hdr_gb
+            .get("content-security-policy")
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|v| v.contains("sandbox")),
+        "missing sandbox CSP header: {hdr_gb:?}"
+    );
+    assert_strict_stored_bundle_keys(&gb["bundle"]);
+    assert_eq!(gb["page"]["currentVersion"], 2);
+    assert_eq!(gb["page"]["ownerId"], "local-human");
+    assert_eq!(gb["page"]["compilerVersion"], "v1");
+    assert_eq!(gb["page"]["compiledSha256"], blocks_sha_v2);
+    assert_eq!(gb["page"]["sourceSha256"], blocks_src_v2);
+    assert_eq!(gb["page"]["dataSnapshotSha256"], blocks_ds_v2);
+    assert_eq!(gb["bundle"]["blocks"].as_array().map(Vec::len), Some(2));
+    assert_eq!(
+        gb["bundle"]["blocks"][0]["body"],
+        "Updated metrics after reconciliation"
+    );
+    assert_eq!(
+        gb["bundle"]["dataSnapshot"]["columns"]
+            .as_array()
+            .map(Vec::len),
+        Some(3)
+    );
+    assert_eq!(gb["bundle"]["dataSnapshot"]["rows"][1]["orders"], 25);
+    assert_eq!(
+        gb["bundle"]["dataSnapshot"]["declaredKpis"][0]["expectedValue"],
+        40.0
+    );
+    let disk_blocks_bytes =
+        fs::read(root.join("data/pages/pg-c13-blocks/bundle.json")).expect("read blocks bundle");
+    assert_eq!(sha256_lower_hex(&disk_blocks_bytes), blocks_sha_v2);
+
+    let (st_gh, gh) = send_request(
+        port2,
+        "GET",
+        &format!("/api/bots/{bot_a}/pages/pg-c13-html/bundle"),
+        Some(TEST_TOKEN),
+        None,
+    )
+    .await;
+    assert_eq!(st_gh, StatusCode::OK, "{gh}");
+    assert_strict_stored_bundle_keys(&gh["bundle"]);
+    assert_eq!(gh["page"]["currentVersion"], 2);
+    assert_eq!(gh["page"]["compiledSha256"], html_sha_v2);
+    assert_eq!(
+        gh["bundle"]["content"],
+        "<section><h2>Q4</h2><p>Alpha v2 revised</p></section>"
+    );
+    assert_eq!(gh["bundle"]["blocks"], json!([]));
+    assert_eq!(gh["bundle"]["dataSnapshot"]["rows"][0]["val"], 31);
+
+    let (st_lib, lib_resp) = send_request(
+        port2,
+        "GET",
+        &format!("/api/bots/{bot_a}/library"),
+        Some(TEST_TOKEN),
+        None,
+    )
+    .await;
+    assert_eq!(st_lib, StatusCode::OK, "{lib_resp}");
+    let lib_entry = lib_resp["entries"]
+        .as_array()
+        .expect("entries")
+        .iter()
+        .find(|e| e["id"] == "pg-c13-blocks")
+        .expect("blocks page in library");
+    assert_eq!(lib_entry["integrity"], "DRAFT");
+    assert_eq!(lib_entry["version"], 2);
+    assert_eq!(lib_entry["expectedSha256"], blocks_sha_v2);
+
+    let (st_pair, pair_resp) = send_request(
+        port2,
+        "POST",
+        "/api/network/mobile-pair",
+        Some(TEST_TOKEN),
+        Some(&json!({ "scope": "mobile:readonly", "allowLoopback": true })),
+    )
+    .await;
+    assert_eq!(st_pair, StatusCode::CREATED, "{pair_resp}");
+    let code = pair_resp["code"].as_str().expect("pair code");
+    let (st_ex, ex_resp) = send_request(
+        port2,
+        "POST",
+        "/api/auth/pair/exchange",
+        None,
+        Some(&json!({ "code": code, "deviceName": "C13 Reader", "scope": "mobile:readonly" })),
+    )
+    .await;
+    assert_eq!(st_ex, StatusCode::OK, "{ex_resp}");
+    let ro_token = ex_resp["sessionToken"].as_str().expect("ro token");
+
+    let (st_ro_get, _) = send_request(
+        port2,
+        "GET",
+        &format!("/api/bots/{bot_a}/pages/pg-c13-blocks/bundle"),
+        Some(ro_token),
+        None,
+    )
+    .await;
+    assert_eq!(st_ro_get, StatusCode::OK);
+    let (st_ro_revoke, _) = send_request(
+        port2,
+        "POST",
+        &format!("/api/bots/{bot_a}/pages/pg-c13-blocks/revoke"),
+        Some(ro_token),
+        None,
+    )
+    .await;
+    assert_eq!(st_ro_revoke, StatusCode::FORBIDDEN);
+
+    let (st_other_revoke, other_revoke) = send_request(
+        port2,
+        "POST",
+        &format!("/api/bots/{bot_b}/pages/pg-c13-blocks/revoke"),
+        Some(TEST_TOKEN),
+        None,
+    )
+    .await;
+    assert_eq!(st_other_revoke, StatusCode::NOT_FOUND, "{other_revoke}");
+    assert_eq!(other_revoke["error"]["code"], "page_not_found");
+
+    let html_bundle_path = root.join("data/pages/pg-c13-html/bundle.json");
+    let html_bundle_backup = fs::read(&html_bundle_path).expect("backup html bundle");
+    fs::write(&html_bundle_path, b"{\"tampered\":true}").expect("tamper html bundle");
+    let (st_tampered, tampered_resp) = send_request(
+        port2,
+        "GET",
+        &format!("/api/bots/{bot_a}/pages/pg-c13-html/bundle"),
+        Some(TEST_TOKEN),
+        None,
+    )
+    .await;
+    assert_eq!(
+        st_tampered,
+        StatusCode::INTERNAL_SERVER_ERROR,
+        "{tampered_resp}"
+    );
+    assert_eq!(
+        tampered_resp["error"]["code"],
+        "page_bundle_integrity_mismatch"
+    );
+
+    fs::remove_file(&html_bundle_path).expect("remove html bundle");
+    let (st_missing, missing_resp) = send_request(
+        port2,
+        "GET",
+        &format!("/api/bots/{bot_a}/pages/pg-c13-html/bundle"),
+        Some(TEST_TOKEN),
+        None,
+    )
+    .await;
+    assert_eq!(
+        st_missing,
+        StatusCode::INTERNAL_SERVER_ERROR,
+        "{missing_resp}"
+    );
+    assert_eq!(missing_resp["error"]["code"], "page_bundle_missing");
+    fs::write(&html_bundle_path, &html_bundle_backup).expect("restore html bundle");
+
+    let (st_rev, rev_resp) = send_request(
+        port2,
+        "POST",
+        &format!("/api/bots/{bot_a}/pages/pg-c13-blocks/revoke"),
+        Some(TEST_TOKEN),
+        None,
+    )
+    .await;
+    assert_eq!(st_rev, StatusCode::OK, "{rev_resp}");
+    assert_eq!(rev_resp["revoked"], true);
+    let ev_rev = next_page_updated_event(&mut ws2, "pg-c13-blocks", "revoked").await;
+    assert_strict_page_updated_payload(&ev_rev["payload"]);
+    assert_eq!(ev_rev["payload"]["bundleSha256"], blocks_sha_v2);
+
+    let (st_rev_get, rev_get) = send_request(
+        port2,
+        "GET",
+        &format!("/api/bots/{bot_a}/pages/pg-c13-blocks/bundle"),
+        Some(TEST_TOKEN),
+        None,
+    )
+    .await;
+    assert_eq!(st_rev_get, StatusCode::GONE, "{rev_get}");
+    assert_eq!(rev_get["error"]["code"], "page_revoked");
+
+    let (st_rev_upd, rev_upd) = send_request(
+        port2,
+        "POST",
+        &format!("/api/bots/{bot_a}/pages"),
+        Some(TEST_TOKEN),
+        Some(&json!({
+            "pageId": "pg-c13-blocks",
+            "title": "Resurrect attempt",
+            "sourceKind": "page_blocks_v1",
+            "blocks": []
+        })),
+    )
+    .await;
+    assert_eq!(st_rev_upd, StatusCode::CONFLICT, "{rev_upd}");
+    assert_eq!(rev_upd["error"]["code"], "page_revoked");
+
+    let exp_at = now_millis() + 300;
+    let (st_exp_create, exp_create) = send_request(
+        port2,
+        "POST",
+        &format!("/api/bots/{bot_a}/pages"),
+        Some(TEST_TOKEN),
+        Some(&json!({
+            "pageId": "pg-c13-expiring",
+            "title": "Short TTL Page",
+            "sourceKind": "html_subset",
+            "htmlSource": "<p>temporary</p>",
+            "expiresAt": exp_at
+        })),
+    )
+    .await;
+    assert_eq!(st_exp_create, StatusCode::CREATED, "{exp_create}");
+    let (st_exp_before, _) = send_request(
+        port2,
+        "GET",
+        &format!("/api/bots/{bot_a}/pages/pg-c13-expiring/bundle"),
+        Some(TEST_TOKEN),
+        None,
+    )
+    .await;
+    assert_eq!(st_exp_before, StatusCode::OK);
+
+    tokio::time::sleep(Duration::from_millis(450)).await;
+    let (st_exp_after, exp_after) = send_request(
+        port2,
+        "GET",
+        &format!("/api/bots/{bot_a}/pages/pg-c13-expiring/bundle"),
+        Some(TEST_TOKEN),
+        None,
+    )
+    .await;
+    assert_eq!(st_exp_after, StatusCode::GONE, "{exp_after}");
+    assert_eq!(exp_after["error"]["code"], "page_expired");
+
+    drop(ws2);
+    server2.shutdown().await;
+
+    let server3 = spawn_test_server(&root).await;
+    let port3 = server3.port();
+    let (st_rev_restart, rev_restart) = send_request(
+        port3,
+        "GET",
+        &format!("/api/bots/{bot_a}/pages/pg-c13-blocks/bundle"),
+        Some(TEST_TOKEN),
+        None,
+    )
+    .await;
+    assert_eq!(st_rev_restart, StatusCode::GONE, "{rev_restart}");
+    assert_eq!(rev_restart["error"]["code"], "page_revoked");
+
+    let (st_exp_restart, exp_restart) = send_request(
+        port3,
+        "GET",
+        &format!("/api/bots/{bot_a}/pages/pg-c13-expiring/bundle"),
+        Some(TEST_TOKEN),
+        None,
+    )
+    .await;
+    assert_eq!(st_exp_restart, StatusCode::GONE, "{exp_restart}");
+    assert_eq!(exp_restart["error"]["code"], "page_expired");
+
+    server3.shutdown().await;
     let _ = fs::remove_dir_all(&root);
 }
