@@ -1,7 +1,7 @@
 import { chmodSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { delimiter, join } from "node:path";
 import { expect, type Page, test } from "@playwright/test";
-import { startE2eServer } from "./support/server";
+import { makeTempRepo, startE2eServer } from "./support/server";
 
 function writeSupervisedClaudeStub(binDir: string, markerDir: string) {
   mkdirSync(binDir, { recursive: true });
@@ -291,15 +291,28 @@ test("Approval Review Phase 1 (#1192 / #1299): real tool-approvals path (zero DB
     const sessionId = supJson.session?.id ?? supJson.sessionId ?? supJson.id ?? "";
     expect(sessionId).not.toBe("");
 
+    const otherRepoParent = join(server.home, "other-repo-parent");
+    mkdirSync(otherRepoParent, { recursive: true });
+    const otherRepo = makeTempRepo(otherRepoParent);
+    const otherProjRes = await fetch(`${server.url}/api/projects`, {
+      method: "POST",
+      headers: authHeaders,
+      body: JSON.stringify({ source: { type: "local", path: otherRepo } }),
+    });
+    expect(otherProjRes.status).toBeLessThan(300);
+    const otherProjJson = (await otherProjRes.json()) as { id?: string; project?: { id: string } };
+    const otherProjectId = otherProjJson.project?.id ?? otherProjJson.id ?? "";
+    expect(otherProjectId).not.toBe("");
+
     const otherRes = await fetch(`${server.url}/api/sessions`, {
       method: "POST",
       headers: authHeaders,
       body: JSON.stringify({
-        projectId,
+        projectId: otherProjectId,
         role: "worker",
         provider: "claude",
         autonomy: "supervised",
-        cwd: server.repo,
+        cwd: otherRepo,
         purpose: "Unrelated Supervised Session 1192",
         title: "Unrelated Supervised Session 1192",
         workKey: `task:approval-1192-other-${Date.now()}`,
