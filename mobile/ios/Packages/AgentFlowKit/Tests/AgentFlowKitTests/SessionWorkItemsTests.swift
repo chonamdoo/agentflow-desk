@@ -486,6 +486,163 @@ final class SessionWorkItemsTests: XCTestCase {
         XCTAssertTrue(vm.historyEntries.isEmpty)
     }
 
+    @MainActor
+    func testSameContextRefreshLoadsExternalItemsForReadonlyAndSessionLifecycleTriggersRefresh() async {
+        let repo = FakeSessionWorkItemsRepository()
+        let initialItem = SessionWorkItem(
+            id: "wi-init",
+            sessionId: "sess-1",
+            projectId: "proj-1",
+            originTurnSeq: 1,
+            title: "기존 항목",
+            assignee: nil,
+            dependsOn: [],
+            verbatimConstraint: nil,
+            status: .open,
+            evidenceRef: nil,
+            revision: 1,
+            createdAt: "2026-12-15T00:00:00Z",
+            updatedAt: "2026-12-15T00:00:00Z"
+        )
+        let externalItem = SessionWorkItem(
+            id: "wi-ext",
+            sessionId: "sess-1",
+            projectId: "proj-1",
+            originTurnSeq: 2,
+            title: "타 기기 신규 항목",
+            assignee: "agent",
+            dependsOn: [],
+            verbatimConstraint: nil,
+            status: .inProgress,
+            evidenceRef: nil,
+            revision: 1,
+            createdAt: "2026-12-15T00:01:00Z",
+            updatedAt: "2026-12-15T00:01:00Z"
+        )
+        await repo.seed(sessionId: "sess-1", items: [initialItem])
+
+        let vm = SessionWorkItemsViewModel()
+        let readonlyContext = "host-1:1:readonly:1"
+        await vm.load(sessionId: "sess-1", hostId: "host-1", authContextKey: readonlyContext, repository: repo)
+        XCTAssertEqual(vm.items.map(\.id), ["wi-init"])
+
+        await repo.seed(sessionId: "sess-1", items: [initialItem, externalItem])
+        await vm.load(sessionId: "sess-1", hostId: "host-1", authContextKey: readonlyContext, repository: repo)
+        XCTAssertEqual(vm.items.map(\.id), ["wi-init", "wi-ext"])
+        XCTAssertEqual(vm.items.last?.title, "타 기기 신규 항목")
+
+        let store = ProjectSessionStore(initialState: ProjectSessionState(), reducer: ProjectSessionReducer()) { _, _ in }
+        store.send(.open(sessionId: "sess-1", projectName: "proj-1", cachedSession: nil))
+        var refreshCount = 0
+        ProjectSessionView.handleScenePhaseChange(from: .background, to: .active, store: store) {
+            refreshCount += 1
+        }
+        ProjectSessionView.handleRealtimeEvent(.progress(sessionId: "sess-1", turnId: "t1", label: "작업 중"), store: store) {
+            refreshCount += 1
+        }
+        ProjectSessionView.handleRealtimeEvent(.terminal(sessionId: "sess-1", turnId: "t1"), store: store) {
+            refreshCount += 1
+        }
+        ProjectSessionView.handleRealtimeEvent(.resync(sessionId: "sess-1"), store: store) {
+            refreshCount += 1
+        }
+        XCTAssertEqual(refreshCount, 3)
+
+        actor SleepCounter {
+            var count = 0
+            func next() -> Int {
+                count += 1
+                return count
+            }
+        }
+        let sleepCounter = SleepCounter()
+        var pollRefreshCount = 0
+        let pollStore = ProjectSessionStore(initialState: ProjectSessionState(sessionId: "sess-1"), reducer: ProjectSessionReducer()) { _, _ in }
+        await ProjectSessionView.runSyncLoop(
+            sessionId: "sess-1",
+            store: pollStore,
+            cachedSession: nil,
+            sleep: { _ in
+                if await sleepCounter.next() > 1 {
+                    throw CancellationError()
+                }
+            },
+            onRefresh: {
+                pollRefreshCount += 1
+            }
+        )
+        XCTAssertEqual(pollRefreshCount, 1)
+    }
+
+    @MainActor
+    func testVerificationSubmitConflictDismissesSheetAndAllowsRetryWithLatestRevision() async throws {
+        let repo = FakeSessionWorkItemsRepository()
+        let staleItem = SessionWorkItem(
+            id: "wi-1",
+            sessionId: "sess-1",
+            projectId: "proj-1",
+            originTurnSeq: 1,
+            title: "검증 시트 항목",
+            assignee: "ios",
+            dependsOn: [],
+            verbatimConstraint: nil,
+            status: .open,
+            evidenceRef: nil,
+            revision: 1,
+            createdAt: "2026-12-15T00:00:00Z",
+            updatedAt: "2026-12-15T00:00:00Z"
+        )
+        let latestItem = SessionWorkItem(
+            id: "wi-1",
+            sessionId: "sess-1",
+            projectId: "proj-1",
+            originTurnSeq: 1,
+            title: "검증 시트 항목",
+            assignee: "ios",
+            dependsOn: [],
+            verbatimConstraint: nil,
+            status: .inProgress,
+            evidenceRef: nil,
+            revision: 2,
+            createdAt: "2026-12-15T00:00:00Z",
+            updatedAt: "2026-12-15T00:02:00Z"
+        )
+        await repo.seed(sessionId: "sess-1", items: [staleItem])
+
+        let vm = SessionWorkItemsViewModel()
+        await vm.load(sessionId: "sess-1", hostId: "host-1", repository: repo)
+        XCTAssertEqual(vm.items.first?.revision, 1)
+
+        await repo.seed(sessionId: "sess-1", items: [latestItem])
+        let conflictOutcome = await vm.submitVerification(
+            sessionId: "sess-1",
+            hostId: "host-1",
+            canMutate: true,
+            item: staleItem,
+            evidenceRef: "commit:verify-r2",
+            repository: repo
+        )
+        XCTAssertEqual(conflictOutcome, .dismissedForConflict)
+        XCTAssertNotNil(vm.conflictNotice)
+        XCTAssertEqual(vm.items.first?.revision, 2)
+        XCTAssertEqual(vm.items.first?.status, .inProgress)
+
+        let refreshedItem = try XCTUnwrap(vm.items.first)
+        let retryOutcome = await vm.submitVerification(
+            sessionId: "sess-1",
+            hostId: "host-1",
+            canMutate: true,
+            item: refreshedItem,
+            evidenceRef: "commit:verify-r2",
+            repository: repo
+        )
+        XCTAssertEqual(retryOutcome, .succeeded)
+        XCTAssertNil(vm.conflictNotice)
+        XCTAssertEqual(vm.items.first?.revision, 3)
+        XCTAssertEqual(vm.items.first?.status, .verifiedDone)
+        XCTAssertEqual(vm.items.first?.evidenceRef, "commit:verify-r2")
+    }
+
     func testSnapshotForcesRunDoneTruthFalse() {
         let snapshot = SessionWorkItemsSnapshot(
             sessionId: "s1",

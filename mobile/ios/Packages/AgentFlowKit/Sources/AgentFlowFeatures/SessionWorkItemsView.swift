@@ -5,6 +5,12 @@ import Foundation
 import Observation
 import SwiftUI
 
+public enum SessionWorkItemVerifySubmitOutcome: Equatable, Sendable {
+    case succeeded
+    case dismissedForConflict
+    case failed
+}
+
 @MainActor
 @Observable
 public final class SessionWorkItemsViewModel {
@@ -266,6 +272,34 @@ public final class SessionWorkItemsViewModel {
             return false
         }
     }
+
+    public func submitVerification(
+        sessionId: String,
+        hostId: String?,
+        authContextKey: String? = nil,
+        canMutate: Bool,
+        item: SessionWorkItem,
+        evidenceRef: String?,
+        repository: (any SessionWorkItemsRepository)?
+    ) async -> SessionWorkItemVerifySubmitOutcome {
+        let ok = await transitionItem(
+            sessionId: sessionId,
+            hostId: hostId,
+            authContextKey: authContextKey,
+            canMutate: canMutate,
+            item: item,
+            to: .verifiedDone,
+            evidenceRef: evidenceRef,
+            repository: repository
+        )
+        if ok {
+            return .succeeded
+        }
+        if conflictNotice != nil {
+            return .dismissedForConflict
+        }
+        return .failed
+    }
 }
 
 public struct SessionWorkItemsSectionView: View {
@@ -274,6 +308,7 @@ public struct SessionWorkItemsSectionView: View {
     private let hostId: String?
     private let authContextKey: String?
     private let canMutate: Bool
+    private let refreshTrigger: UInt64
     private let repository: (any SessionWorkItemsRepository)?
 
     private var resolvedAuthContextKey: String {
@@ -295,12 +330,14 @@ public struct SessionWorkItemsSectionView: View {
         hostId: String?,
         authContextKey: String? = nil,
         canMutate: Bool,
+        refreshTrigger: UInt64 = 0,
         repository: (any SessionWorkItemsRepository)?
     ) {
         self.sessionId = sessionId
         self.hostId = hostId
         self.authContextKey = authContextKey
         self.canMutate = canMutate
+        self.refreshTrigger = refreshTrigger
         self.repository = repository
     }
 
@@ -388,17 +425,34 @@ public struct SessionWorkItemsSectionView: View {
                     }
                 }
 
-                if canMutate {
-                    Button("항목 추가") {
-                        newTitle = ""
-                        newAssignee = ""
-                        newConstraint = ""
-                        showingCreateSheet = true
+                AgentFlowWrapLayout(spacing: AgentFlowSpace.u2) {
+                    if canMutate {
+                        Button("항목 추가") {
+                            newTitle = ""
+                            newAssignee = ""
+                            newConstraint = ""
+                            viewModel.errorMessage = nil
+                            showingCreateSheet = true
+                        }
+                        .buttonStyle(SurfaceSecondaryButtonStyle())
+                        .disabled(viewModel.isMutating)
+                        .accessibilityIdentifier("session-work-items-add")
+                    }
+                    Button("새로고침") {
+                        Task {
+                            await viewModel.load(
+                                sessionId: sessionId,
+                                hostId: hostId,
+                                authContextKey: resolvedAuthContextKey,
+                                repository: repository
+                            )
+                        }
                     }
                     .buttonStyle(SurfaceSecondaryButtonStyle())
-                    .disabled(viewModel.isMutating)
-                    .accessibilityIdentifier("session-work-items-add")
-                } else {
+                    .disabled(viewModel.isLoading)
+                    .accessibilityIdentifier("session-work-items-refresh-button")
+                }
+                if !canMutate {
                     Text("읽기 전용 또는 제한 상태에서는 체크리스트를 조회만 할 수 있습니다.")
                         .font(AgentFlowFont.xxxs)
                         .foregroundStyle(palette.fg3)
@@ -408,7 +462,7 @@ public struct SessionWorkItemsSectionView: View {
         .padding(AgentFlowSpace.u3)
         .frame(maxWidth: .infinity, alignment: .leading)
         .agentFlowCard()
-        .task(id: "\(sessionId)-\(resolvedAuthContextKey)") {
+        .task(id: "\(sessionId)-\(resolvedAuthContextKey)-\(refreshTrigger)") {
             await viewModel.load(
                 sessionId: sessionId,
                 hostId: hostId,
@@ -424,6 +478,13 @@ public struct SessionWorkItemsSectionView: View {
         .sheet(isPresented: $showingCreateSheet) {
             NavigationStack {
                 Form {
+                    if let errorMessage = viewModel.errorMessage {
+                        Section {
+                            RefusalNoticeBanner(title: "작업 항목 오류", detail: errorMessage) {
+                                viewModel.errorMessage = nil
+                            }
+                        }
+                    }
                     Section("새 작업 항목") {
                         TextField("제목", text: $newTitle)
                         TextField("담당자 (선택)", text: $newAssignee)
@@ -465,9 +526,17 @@ public struct SessionWorkItemsSectionView: View {
         .sheet(item: $pendingVerifyItem) { item in
             NavigationStack {
                 Form {
+                    if let errorMessage = viewModel.errorMessage {
+                        Section {
+                            RefusalNoticeBanner(title: "검증 완료 오류", detail: errorMessage) {
+                                viewModel.errorMessage = nil
+                            }
+                        }
+                    }
                     Section("종결 증거 입력 (필수)") {
                         Text(item.title).font(AgentFlowFont.ui.weight(.semibold))
                         TextField("예: commit SHA, test log path", text: $evidenceInput)
+                            .accessibilityIdentifier("session-work-items-verify-evidence-input")
                         Text(SessionWorkItemsPolicy.runDoneBoundaryNoticeKo)
                             .font(AgentFlowFont.xxxs)
                     }
@@ -484,22 +553,27 @@ public struct SessionWorkItemsSectionView: View {
                         Button("완료 기록") {
                             let evidence = evidenceInput
                             Task {
-                                let ok = await viewModel.transitionItem(
+                                let outcome = await viewModel.submitVerification(
                                     sessionId: sessionId,
                                     hostId: hostId,
                                     authContextKey: resolvedAuthContextKey,
                                     canMutate: canMutate,
                                     item: item,
-                                    to: .verifiedDone,
                                     evidenceRef: evidence,
                                     repository: repository
                                 )
-                                if ok {
+                                switch outcome {
+                                case .succeeded:
                                     evidenceInput = ""
                                     pendingVerifyItem = nil
+                                case .dismissedForConflict:
+                                    pendingVerifyItem = nil
+                                case .failed:
+                                    break
                                 }
                             }
                         }
+                        .accessibilityIdentifier("session-work-items-verify-submit-button")
                         .disabled(evidenceInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || viewModel.isMutating)
                     }
                 }
@@ -631,9 +705,11 @@ public struct SessionWorkItemsSectionView: View {
                         }
                     }
                     actionButton("검증 완료", palette: palette) {
+                        viewModel.errorMessage = nil
                         evidenceInput = item.evidenceRef ?? ""
                         pendingVerifyItem = item
                     }
+                    .accessibilityIdentifier("session-work-items-verify-\(item.id)")
                     actionButton("제외", palette: palette) {
                         Task {
                             await viewModel.transitionItem(
