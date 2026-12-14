@@ -472,6 +472,8 @@ impl ServerState {
                     }
                     let _ = opened.reconcile_orphaned_bot_messages_on_boot()?;
                     let _ = opened.reconcile_orphaned_rooms_on_boot()?;
+                    let _ =
+                        crate::room_runner::reconcile_all_unknown_room_queue_launches(&opened, dir);
                     let _ = opened.revoke_all_session_work_items_tokens()?;
                     crate::policy_shadow::log_provider_policy_seed(
                         "boot",
@@ -860,12 +862,13 @@ impl ServerState {
         batch3_state.set_vault(Some(Arc::clone(&vault)));
         let af_projector = if config.legacy_upstream.is_none()
             && config.host_mode == HostMode::Normal
-            && let Some(ref dir) = data_dir
+            && let (Some(dir), Some(db)) = (&data_dir, &db)
         {
-            Some(AfProjector::new(
+            Some(AfProjector::new_with_realtime(
                 dir.clone(),
                 publish_credential.clone(),
                 shutdown_tx.subscribe(),
+                Some((Arc::clone(db), Arc::clone(&batch4_state))),
             ))
         } else {
             None
@@ -3826,11 +3829,9 @@ async fn dispatch_authenticated(
             ) && resp.status().is_success()
             {
                 sync_db_events_and_notify(db, &state.batch4_state).await;
-                if decoded_path.starts_with("/api/af/")
-                    && !matches!(
-                        decoded_path.as_str(),
-                        "/api/af/cost" | "/api/af/board" | "/api/af/doctor"
-                    )
+                if (decoded_path.starts_with("/api/af/review/")
+                    || (matches!(parts.method, Method::PUT | Method::DELETE)
+                        && decoded_path.starts_with("/api/af/compositions/")))
                     && let Some(projector) = &state.af_projector
                 {
                     projector.notify_refresh();
@@ -3874,15 +3875,6 @@ async fn dispatch_authenticated(
             ) && resp.status().is_success()
             {
                 sync_db_events_and_notify(db, &state.batch4_state).await;
-                if decoded_path.starts_with("/api/af/")
-                    && !matches!(
-                        decoded_path.as_str(),
-                        "/api/af/cost" | "/api/af/board" | "/api/af/doctor"
-                    )
-                    && let Some(projector) = &state.af_projector
-                {
-                    projector.notify_refresh();
-                }
             }
             return Ok(finalize_local_response(
                 attach_cookie(resp, set_cookie),

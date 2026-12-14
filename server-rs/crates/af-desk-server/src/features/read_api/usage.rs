@@ -323,12 +323,12 @@ fn breakdown_totals_json(totals: &TokenCountsSummary) -> Value {
     })
 }
 
-fn af_row_cost_status<'a>(
-    cost_status: &'a str,
+fn af_row_cost_status(
+    cost_status: &str,
     turns: i64,
     unpriced_turns: i64,
     estimated_cost_usd: f64,
-) -> &'a str {
+) -> &str {
     if !cost_status.is_empty() {
         cost_status
     } else if turns <= 0 {

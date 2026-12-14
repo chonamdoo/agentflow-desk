@@ -212,7 +212,7 @@ test.describe("M1 C13 Web UI & Server Assembly", () => {
     };
     expect(origin).toMatch(/^card:/);
     expect(requested).toMatch(/^[0-9a-f-]{36}$/);
-    expect(run).toBe("run-e2e");
+    expect(run).toMatch(/^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i);
 
     await expectHumanCall([
       "start",
@@ -243,7 +243,7 @@ test.describe("M1 C13 Web UI & Server Assembly", () => {
     ]);
     expect(abortRes.status()).toBe(200);
 
-    await expectHumanCall(["abort", "--origin", origin]);
+    await expectHumanCall(["abort", "--run", run]);
 
     const cancelledCard = page.getByTestId(`af-card-${origin}`);
     await expect(cancelledCard.getByTestId("af-card-state")).toHaveText("CANCELLED");

@@ -59,6 +59,8 @@ const MULTI_PLATFORM_UI_DESIGN_SKILL_ID: &str = "multi-platform-ui-design";
 const MULTI_PLATFORM_UI_DESIGN_SKILL_VERSION: &str = "1.0.1";
 const CODEBASE_GARDENER_SKILL_ID: &str = "codebase-gardener";
 const CODEBASE_GARDENER_SKILL_VERSION: &str = "1.0.0";
+const WRITING_EDITOR_SKILL_ID: &str = "write-for-work";
+const WRITING_EDITOR_SKILL_VERSION: &str = "1.0.0";
 
 pub fn is_market_research_bot(slug: &str, origin_template_id: Option<&str>) -> bool {
     let template_match = origin_template_id
@@ -91,21 +93,45 @@ pub fn is_codebase_gardener_bot(slug: &str, origin_template_id: Option<&str>) ->
         || normalized_slug.starts_with("codebase-gardener-")
 }
 
-fn default_skill_spec_for_bot(
-    slug: &str,
-    origin_template_id: Option<&str>,
-) -> Option<(&'static str, &'static str)> {
-    if is_market_research_bot(slug, origin_template_id) {
-        Some((DEEP_RESEARCH_SKILL_ID, DEEP_RESEARCH_SKILL_VERSION))
+fn is_writing_editor_bot(slug: &str, origin_template_id: Option<&str>) -> bool {
+    match origin_template_id
+        .map(str::trim)
+        .filter(|id| !id.is_empty())
+    {
+        Some(id) => matches!(id, "writing-editor" | "writing_editor"),
+        None => {
+            let slug = slug.trim();
+            slug == "writing-editor"
+                || slug.strip_prefix("writing-editor-").is_some_and(|suffix| {
+                    !suffix.is_empty() && suffix.bytes().all(|b| b.is_ascii_digit())
+                })
+        }
+    }
+}
+
+type SkillSpec = (&'static str, &'static str);
+
+pub(super) fn default_template_skills(id: &str) -> &'static [SkillSpec] {
+    default_skills_for_bot("", Some(id))
+}
+
+fn default_skills_for_bot(slug: &str, origin_template_id: Option<&str>) -> &'static [SkillSpec] {
+    if is_writing_editor_bot(slug, origin_template_id) {
+        &[
+            (WRITING_EDITOR_SKILL_ID, WRITING_EDITOR_SKILL_VERSION),
+            ("edit-manuscript", "1.0.0"),
+        ]
+    } else if is_market_research_bot(slug, origin_template_id) {
+        &[(DEEP_RESEARCH_SKILL_ID, DEEP_RESEARCH_SKILL_VERSION)]
     } else if is_ui_design_bot(slug, origin_template_id) {
-        Some((
+        &[(
             MULTI_PLATFORM_UI_DESIGN_SKILL_ID,
             MULTI_PLATFORM_UI_DESIGN_SKILL_VERSION,
-        ))
+        )]
     } else if is_codebase_gardener_bot(slug, origin_template_id) {
-        Some((CODEBASE_GARDENER_SKILL_ID, CODEBASE_GARDENER_SKILL_VERSION))
+        &[(CODEBASE_GARDENER_SKILL_ID, CODEBASE_GARDENER_SKILL_VERSION)]
     } else {
-        None
+        &[]
     }
 }
 
@@ -116,10 +142,20 @@ pub fn ensure_default_skills_for_bot(
     slug: &str,
     origin_template_id: Option<&str>,
 ) -> Result<bool, String> {
-    let Some((skill_id, skill_version)) = default_skill_spec_for_bot(slug, origin_template_id)
-    else {
-        return Ok(false);
-    };
+    let mut installed = false;
+    for &(skill_id, skill_version) in default_skills_for_bot(slug, origin_template_id) {
+        installed |= ensure_default_skill(db, bots_root, bot_id, skill_id, skill_version)?;
+    }
+    Ok(installed)
+}
+
+fn ensure_default_skill(
+    db: &af_desk_db::DeskDb,
+    bots_root: &Path,
+    bot_id: &str,
+    skill_id: &str,
+    skill_version: &str,
+) -> Result<bool, String> {
     let releases = af_skill_bundle::registry::reviewed_releases().map_err(|e| e.to_string())?;
     let existing = db.list_bot_skills(bot_id).map_err(|e| e.to_string())?;
     let installed_tree = existing
@@ -526,6 +562,12 @@ fn check_existing_dir_no_symlink(path: &Path) -> Result<bool, PathGuardError> {
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(false),
         Err(err) => Err((StatusCode::BAD_REQUEST, "invalid_path", err.to_string())),
     }
+}
+
+pub(super) fn default_bots_root(ctx: &Batch3Context<'_>) -> PathBuf {
+    desk_storage_root(ctx)
+        .map(|(_, canon)| canon.join("bots"))
+        .unwrap_or_else(|_| ctx.db.data_dir().unwrap_or(ctx.data_dir).join("bots"))
 }
 
 fn desk_storage_root(ctx: &Batch3Context<'_>) -> Result<(PathBuf, PathBuf), PathGuardError> {
@@ -2288,6 +2330,52 @@ fn room_sender(ctx: &Batch3Context<'_>, room: &str) -> Option<RoomSender> {
     })
 }
 
+fn room_send_error_response(
+    err: af_desk_db::DbError,
+    ctx: &Batch3Context<'_>,
+    b1: &crate::routes_batch1::Batch1Context<'_>,
+) -> Response<Full<Bytes>> {
+    match err {
+        af_desk_db::DbError::Conflict { code, message }
+            if code == crate::providers::CAPABILITY_UNAVAILABLE_CODE =>
+        {
+            crate::providers::agy_read_only_unavailable_response_with_message(
+                Some(ctx.data_dir),
+                &message,
+                ctx.csp_host,
+                ctx.skip_csp,
+            )
+        }
+        af_desk_db::DbError::Conflict { code, message }
+            if matches!(
+                code,
+                "room_queue_launch_uncertain" | "room_queue_launch_reserved"
+            ) =>
+        {
+            let launch_state = if code == "room_queue_launch_uncertain" {
+                "unknown"
+            } else {
+                "reserved"
+            };
+            json_response_opts(
+                StatusCode::CONFLICT,
+                &json!({
+                    "error": {
+                        "code": code,
+                        "message": message,
+                        "state": launch_state,
+                    },
+                    "state": launch_state,
+                    "launchState": launch_state,
+                }),
+                ctx.csp_host,
+                ctx.skip_csp,
+            )
+        }
+        other => db_error_response(other, b1),
+    }
+}
+
 async fn handle_rooms_route(
     method: &Method,
     sub: &str,
@@ -2417,9 +2505,19 @@ async fn handle_rooms_route(
         let rid = rest.to_string();
         return match *method {
             Method::GET => {
-                let res = run_db(ctx.db, move |db| db.get_p4_room(&rid)).await;
+                let data_dir = ctx.data_dir.to_path_buf();
+                let res = run_db(ctx.db, move |db| {
+                    let (_, reconciled) = crate::room_runner::reconcile_room_unknown_queue_launches(
+                        db, &data_dir, &rid,
+                    );
+                    Ok((db.get_p4_room(&rid)?, reconciled))
+                })
+                .await;
                 Some(match res {
-                    Ok(mut v) => {
+                    Ok((mut v, reconciled)) => {
+                        if reconciled {
+                            sync_db_events_and_notify(ctx.db, ctx.realtime).await;
+                        }
                         if let Some(sender) = room_sender(ctx, rest) {
                             v["roomSendScope"] = Value::String(sender.scope);
                         }
@@ -2569,7 +2667,7 @@ async fn handle_rooms_route(
                         ));
                     }
                     Ok((None, key)) => Some(key),
-                    Err(err) => return Some(db_error_response(err, &b1)),
+                    Err(err) => return Some(room_send_error_response(err, ctx, &b1)),
                 }
             } else {
                 None
@@ -2749,17 +2847,7 @@ async fn handle_rooms_route(
             .unwrap_or_else(|err| Err(af_desk_db::DbError::Io(std::io::Error::other(err))));
             Some(match res {
                 Ok(v) => json_response_opts(StatusCode::OK, &v, ctx.csp_host, ctx.skip_csp),
-                Err(af_desk_db::DbError::Conflict { code, message })
-                    if code == crate::providers::CAPABILITY_UNAVAILABLE_CODE =>
-                {
-                    crate::providers::agy_read_only_unavailable_response_with_message(
-                        Some(ctx.data_dir),
-                        &message,
-                        ctx.csp_host,
-                        ctx.skip_csp,
-                    )
-                }
-                Err(err) => db_error_response(err, &b1),
+                Err(err) => room_send_error_response(err, ctx, &b1),
             })
         }
         "advance" => {
@@ -3911,9 +3999,7 @@ pub async fn handle(
                 Ok(v) => v,
                 Err(r) => return Some(*r),
             };
-            let bots_root = desk_storage_root(ctx)
-                .map(|(_, canon)| canon.join("bots"))
-                .unwrap_or_else(|_| ctx.db.data_dir().unwrap_or(ctx.data_dir).join("bots"));
+            let bots_root = default_bots_root(ctx);
             let create_actor = ctx.actor.to_string();
             let res = run_db(ctx.db, move |db| {
                 let bot = db.create_bot_with_actor(&body, &create_actor)?;
@@ -5583,10 +5669,27 @@ async fn handle_bot_subroute(
                 .is_some_and(|v| v == "1" || v == "true");
             let as_pack = q.get("pack").is_some_and(|v| v == "1" || v == "true");
             let token_cap = q.get("tokenCap").and_then(|v| v.parse::<i64>().ok());
+            let scope_filter = q
+                .get("scopeRef")
+                .map(|v| v.trim().to_string())
+                .filter(|v| !v.is_empty());
             let bid = bot_id.clone();
             if as_pack {
+                let data_dir = ctx.data_dir.to_path_buf();
                 let res = run_db(ctx.db, move |db| {
-                    db.build_bot_memory_pack(&bid, None, token_cap)
+                    let allowed = scope_filter.map(|s| {
+                        let mut set = std::collections::HashSet::new();
+                        set.insert(s);
+                        set
+                    });
+                    let prior_units = load_bot_memory_pack_prior_units(&data_dir, db, &bid)?;
+                    db.build_bot_memory_pack_scoped(
+                        &bid,
+                        None,
+                        token_cap,
+                        allowed.as_ref(),
+                        &prior_units,
+                    )
                 })
                 .await;
                 return Some(match res {
@@ -5634,21 +5737,28 @@ async fn handle_bot_subroute(
             let pinned = body.get("pinned").and_then(Value::as_bool).unwrap_or(false);
             let priority = body.get("priority").and_then(Value::as_i64).unwrap_or(0);
             let expires_at = body.get("expiresAt").and_then(Value::as_i64);
+            let source_ref = body
+                .get("sourceRef")
+                .and_then(Value::as_str)
+                .map(ToString::to_string);
             let scope_ref = body
                 .get("scopeRef")
                 .and_then(Value::as_str)
                 .map(ToString::to_string);
             let res = run_db(ctx.db, move |db| {
-                db.append_bot_memory_note(AppendMemoryNoteInput {
-                    bot_id: &bot_id,
-                    note_id: &note_id,
-                    title: &title,
-                    body: &note_body,
-                    pinned,
-                    priority,
-                    expires_at,
-                    scope_ref: scope_ref.as_deref(),
-                })
+                db.append_bot_memory_note_with_source(
+                    AppendMemoryNoteInput {
+                        bot_id: &bot_id,
+                        note_id: &note_id,
+                        title: &title,
+                        body: &note_body,
+                        pinned,
+                        priority,
+                        expires_at,
+                        scope_ref: scope_ref.as_deref(),
+                    },
+                    source_ref.as_deref(),
+                )
             })
             .await;
             return Some(match res {
@@ -5660,9 +5770,20 @@ async fn handle_bot_subroute(
 
     if tail == "memory/pack" && *method == Method::GET {
         let token_cap = q.get("tokenCap").and_then(|v| v.parse::<i64>().ok());
+        let scope_filter = q
+            .get("scopeRef")
+            .map(|v| v.trim().to_string())
+            .filter(|v| !v.is_empty());
         let bid = bot_id.clone();
+        let data_dir = ctx.data_dir.to_path_buf();
         let res = run_db(ctx.db, move |db| {
-            db.build_bot_memory_pack(&bid, None, token_cap)
+            let allowed = scope_filter.map(|s| {
+                let mut set = std::collections::HashSet::new();
+                set.insert(s);
+                set
+            });
+            let prior_units = load_bot_memory_pack_prior_units(&data_dir, db, &bid)?;
+            db.build_bot_memory_pack_scoped(&bid, None, token_cap, allowed.as_ref(), &prior_units)
         })
         .await;
         return Some(match res {
@@ -5810,22 +5931,29 @@ async fn handle_bot_subroute(
                 let pinned = body.get("pinned").and_then(Value::as_bool).unwrap_or(false);
                 let priority = body.get("priority").and_then(Value::as_i64).unwrap_or(0);
                 let expires_at = body.get("expiresAt").and_then(Value::as_i64);
+                let source_ref = body
+                    .get("sourceRef")
+                    .and_then(Value::as_str)
+                    .map(ToString::to_string);
                 let scope_ref = body
                     .get("scopeRef")
                     .and_then(Value::as_str)
                     .map(ToString::to_string);
                 let res = run_db(ctx.db, move |db| {
-                    db.update_bot_memory_note(UpdateMemoryNoteInput {
-                        bot_id: &bot_id,
-                        note_id: &nid,
-                        expected_rev,
-                        title: &title,
-                        body: &note_body,
-                        pinned,
-                        priority,
-                        expires_at,
-                        scope_ref: scope_ref.as_deref(),
-                    })
+                    db.update_bot_memory_note_with_source(
+                        UpdateMemoryNoteInput {
+                            bot_id: &bot_id,
+                            note_id: &nid,
+                            expected_rev,
+                            title: &title,
+                            body: &note_body,
+                            pinned,
+                            priority,
+                            expires_at,
+                            scope_ref: scope_ref.as_deref(),
+                        },
+                        source_ref.as_deref(),
+                    )
                 })
                 .await;
                 return Some(match res {
@@ -6951,6 +7079,39 @@ fn decode_routine_path_id(raw: &str) -> Result<String, &'static str> {
         return Err("Invalid routine id");
     }
     Ok(decoded)
+}
+
+fn load_bot_memory_pack_prior_units(
+    data_dir: &Path,
+    db: &af_desk_db::DeskDb,
+    bot_id: &str,
+) -> Result<Vec<af_desk_db::memory_scope::PriorInstructionUnit>, af_desk_db::DbError> {
+    let bot = db.get_bot(bot_id)?;
+    let canonical_id = bot["botId"].as_str().unwrap_or(bot_id);
+    let project_id = bot
+        .get("projectId")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let project_dir = db.resolve_bot_project_dir(canonical_id)?;
+    let include_response_style = db.get_bot_tone_file(canonical_id)?.is_none();
+    let shared = crate::providers::EffectiveInstructions::load_for_bot_project(
+        data_dir,
+        project_dir.as_deref(),
+        project_id,
+        false,
+        include_response_style,
+    );
+    let mut deduper = af_desk_db::memory_scope::StructuredMemoryDeduper::new(shared.prior_units());
+    if let Some(raw_inst) = db.get_bot_effective_instructions_md(canonical_id)? {
+        let _ = deduper.dedup_instruction_document(
+            &raw_inst,
+            af_desk_db::memory_scope::MemorySourceKind::BotInstructions,
+            af_desk_db::memory_scope::MemorySubject::Bot(canonical_id.to_string()),
+            None,
+        );
+    }
+    Ok(deduper.prior_units().to_vec())
 }
 
 #[cfg(test)]

@@ -15,6 +15,7 @@ use hyper::Response;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
+use super::registry::Registry;
 use crate::artifact_security::{
     content_disposition_header, safe_inline_content_type, with_sandboxed_artifact_headers,
 };
@@ -753,7 +754,7 @@ async fn read_config_file(
                 ctx.skip_csp,
             );
         };
-        let proj = match run_db(ctx.db, move |db| db.get_project(&pid)).await {
+        let proj = match run_db(ctx.db, move |db| Registry::project(db, &pid)).await {
             Ok(p) => p,
             Err(err) => return db_error_response(err, ctx),
         };

@@ -529,6 +529,11 @@ public protocol ProjectRepository: Sendable {
     func fetchIssues(projectId: String) async throws -> [IssueSummary]
     func resolveOrchestratorSession() async throws -> ProjectSessionSummary
     func sendOrchestratorPrompt(_ prompt: String, model: ComposerModel?) async throws -> OrchestratorPromptReceipt
+    func sendOrchestratorPrompt(
+        _ prompt: String,
+        model: ComposerModel?,
+        attachments: [ChatAttachmentDraft]
+    ) async throws -> OrchestratorPromptReceipt
     func sendHomeProjectRequest(_ input: HomeProjectRequestInput) async throws -> HomeProjectRequestResult
     func confirmHomeProjectRequest(
         bindingId: String,
@@ -546,6 +551,14 @@ public protocol ProjectRepository: Sendable {
 }
 
 public extension ProjectRepository {
+    func sendOrchestratorPrompt(
+        _ prompt: String,
+        model: ComposerModel?,
+        attachments: [ChatAttachmentDraft]
+    ) async throws -> OrchestratorPromptReceipt {
+        try await sendOrchestratorPrompt(prompt, model: model)
+    }
+
     func sendSessionMessage(
         sessionId: String,
         text: String,

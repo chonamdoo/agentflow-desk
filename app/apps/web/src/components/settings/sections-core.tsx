@@ -303,7 +303,7 @@ export function GeneralSettings() {
   );
 }
 
-const roles: { role: Role; label: string; help: string }[] = [
+const roles: { role: Exclude<Role, "worker">; label: string; help: string }[] = [
   { role: "orchestrator", label: "Orchestrator", help: "Your front door across projects." },
   { role: "pm", label: "Project managers", help: "Triage, planning and follow-up per project." },
   { role: "agent", label: "Agent sessions", help: "Default for new coding sessions." },

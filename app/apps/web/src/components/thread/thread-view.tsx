@@ -121,6 +121,9 @@ export function ThreadView({
   focusItemId,
   aboveComposer,
   composerExtraOptions,
+  pinnedBanner,
+  beforeSend,
+  onSendSuccess,
   checkInterceptSend,
   onInterceptBlocked,
   onInterceptSend,
@@ -131,6 +134,9 @@ export function ThreadView({
   focusItemId?: string;
   aboveComposer?: React.ReactNode;
   composerExtraOptions?: React.ReactNode;
+  pinnedBanner?: React.ReactNode;
+  beforeSend?: (input: UserInputInit) => Promise<boolean>;
+  onSendSuccess?: (projectId: string | null) => void;
   checkInterceptSend?: (input: UserInputInit) => HomeProjectInterceptDecision;
   onInterceptBlocked?: (targetLabel: string, content: string, message: string) => void;
   onInterceptSend?: (input: UserInputInit) => Promise<unknown>;
@@ -227,7 +233,7 @@ export function ThreadView({
 
   return (
     <div
-      className="flex min-h-0 flex-1 flex-col"
+      className="flex min-h-0 flex-1 flex-col overflow-y-auto scroll-thin"
       data-retained-transcripts={retainedTranscriptCount}
     >
       <ThreadHeader session={session} running={running} />
@@ -263,7 +269,9 @@ export function ThreadView({
           <TranscriptSkeleton />
         </div>
       ) : (
-        <div className="flex min-h-0 flex-1 flex-col">{empty}</div>
+        <div className="flex min-h-28 flex-1 flex-col overflow-y-auto scroll-pb-10 scroll-thin">
+          {empty}
+        </div>
       )}
       {!history &&
         (isArchivedRole(session) ? (
@@ -308,33 +316,40 @@ export function ThreadView({
                 running={running}
                 checking={checking}
                 extraOptions={composerExtraOptions}
+                beforeSend={beforeSend}
+                onSendSuccess={onSendSuccess}
                 checkInterceptSend={checkInterceptSend}
                 onInterceptBlocked={onInterceptBlocked}
                 onInterceptSend={onInterceptSend}
                 interceptSending={interceptSending}
                 onMessageSent={() => setScrollSignal((n) => n + 1)}
                 pinnedBanner={
-                  pinnedQuestion ? (
-                    <div
-                      className="flex items-center gap-2 rounded-t-[16px] border border-[color-mix(in_oklch,var(--needs,var(--status-waiting))_38%,transparent)] bg-[color-mix(in_oklch,var(--needs,var(--status-waiting))_9%,var(--s1,var(--card)))] px-3.5 py-2 text-xs"
-                      data-testid="pinned-question-strip"
-                    >
-                      <MessageCircleQuestion className="size-3.5 shrink-0 text-[var(--needs,var(--status-waiting))]" />
-                      <span className="shrink-0 font-semibold text-[var(--needs,var(--status-waiting))]">
-                        Replying to:
-                      </span>
-                      <span className="min-w-0 flex-1 truncate text-[var(--fg,var(--foreground))]">
-                        {pinnedQuestion.questions[0]?.question}
-                      </span>
-                      <button
-                        type="button"
-                        aria-label="Dismiss pinned question"
-                        onClick={() => setDismissedRequestId(pinnedQuestion.requestId)}
-                        className="inline-flex size-5 shrink-0 items-center justify-center rounded-md text-[var(--fg3,var(--muted-foreground))] transition-colors hover:bg-[var(--s2,var(--accent))] hover:text-[var(--fg,var(--foreground))]"
-                      >
-                        <X className="size-3" />
-                      </button>
-                    </div>
+                  pinnedQuestion || pinnedBanner ? (
+                    <>
+                      {pinnedQuestion ? (
+                        <div
+                          className="flex items-center gap-2 rounded-t-[16px] border border-[color-mix(in_oklch,var(--needs,var(--status-waiting))_38%,transparent)] bg-[color-mix(in_oklch,var(--needs,var(--status-waiting))_9%,var(--s1,var(--card)))] px-3.5 py-2 text-xs"
+                          data-testid="pinned-question-strip"
+                        >
+                          <MessageCircleQuestion className="size-3.5 shrink-0 text-[var(--needs,var(--status-waiting))]" />
+                          <span className="shrink-0 font-semibold text-[var(--needs,var(--status-waiting))]">
+                            Replying to:
+                          </span>
+                          <span className="min-w-0 flex-1 truncate text-[var(--fg,var(--foreground))]">
+                            {pinnedQuestion.questions[0]?.question}
+                          </span>
+                          <button
+                            type="button"
+                            aria-label="Dismiss pinned question"
+                            onClick={() => setDismissedRequestId(pinnedQuestion.requestId)}
+                            className="inline-flex size-5 shrink-0 items-center justify-center rounded-md text-[var(--fg3,var(--muted-foreground))] transition-colors hover:bg-[var(--s2,var(--accent))] hover:text-[var(--fg,var(--foreground))]"
+                          >
+                            <X className="size-3" />
+                          </button>
+                        </div>
+                      ) : null}
+                      {pinnedBanner}
+                    </>
                   ) : undefined
                 }
               />

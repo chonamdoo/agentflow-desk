@@ -200,7 +200,7 @@ export function ThreadHeader({ session, running }: { session: Session; running: 
         )}
         {/* Agents show their model and permissions under the message box; the PM and the
             orchestrator have no permission picker there, so their read-only badge stays. */}
-        {session.role !== "agent" && <ReadOnlyBadge />}
+        {(session.role === "orchestrator" || session.role === "pm") && <ReadOnlyBadge />}
         <SessionGithubBadges session={session} className="hidden @[44rem]:inline-flex" />
       </div>
 

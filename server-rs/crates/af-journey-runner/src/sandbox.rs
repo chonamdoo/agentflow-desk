@@ -78,6 +78,7 @@ pub struct SandboxLaunchConfig {
     pub stubbed_providers: BTreeMap<String, FakeProviderSpec>,
     pub fake_script: Vec<FakeScriptRule>,
     pub fake_af: bool,
+    pub fake_af_all_board: Option<Value>,
     pub fake_gh: bool,
     pub fake_gh_issues: Vec<Value>,
     pub fake_gh_prs: Vec<Value>,
@@ -418,6 +419,49 @@ fn validate_stubbed_providers(
 
 fn sh_quote(val: &str) -> String {
     format!("'{}'", val.replace('\'', "'\\''"))
+}
+
+fn expand_af_board_placeholders(
+    value: &Value,
+    root: &Path,
+    repos: &BTreeMap<String, PathBuf>,
+) -> Value {
+    let mut pairs: Vec<(String, String)> = Vec::with_capacity(repos.len() + 1);
+    pairs.push(("$SANDBOX_ROOT".to_string(), root.display().to_string()));
+    for (name, path) in repos {
+        pairs.push((
+            format!("$REPO_{}", name.to_ascii_uppercase()),
+            path.display().to_string(),
+        ));
+    }
+    pairs.sort_by(|a, b| b.0.len().cmp(&a.0.len()));
+    expand_value_placeholders(value, &pairs)
+}
+
+fn expand_value_placeholders(value: &Value, pairs: &[(String, String)]) -> Value {
+    match value {
+        Value::String(raw) => {
+            let mut out = raw.clone();
+            for (token, replacement) in pairs {
+                if out.contains(token.as_str()) {
+                    out = out.replace(token.as_str(), replacement.as_str());
+                }
+            }
+            Value::String(out)
+        }
+        Value::Array(items) => Value::Array(
+            items
+                .iter()
+                .map(|item| expand_value_placeholders(item, pairs))
+                .collect(),
+        ),
+        Value::Object(map) => Value::Object(
+            map.iter()
+                .map(|(k, v)| (k.clone(), expand_value_placeholders(v, pairs)))
+                .collect(),
+        ),
+        other => other.clone(),
+    }
 }
 
 fn find_host_git() -> Result<PathBuf, String> {
@@ -766,6 +810,14 @@ impl OutOfProcessSandbox {
         if cfg.fake_af {
             for sub in ["af-state", "af-wt"] {
                 fs::create_dir_all(root.join(sub)).map_err(s)?;
+            }
+            if let Some(board) = &cfg.fake_af_all_board {
+                let expanded = expand_af_board_placeholders(board, &root, &repos);
+                write_mode(
+                    &fake.join("af-all-board.json"),
+                    &serde_json::to_vec(&expanded).map_err(s)?,
+                    None,
+                )?;
             }
             let af_bin = bin.join("af");
             let af_sh = format!("#!/bin/sh\nexec {rq} fake-af --state-dir {sq} -- \"$@\"\n");
@@ -2082,5 +2134,31 @@ mod tests {
             .await
             .expect_err("closed port must fail");
         assert!(matches!(err_conn, CheckError::Harness(_)), "{err_conn:?}");
+    }
+
+    #[test]
+    fn expands_af_board_placeholders_longest_first() {
+        let root = Path::new("/tmp/sb-root");
+        let mut repos = BTreeMap::new();
+        repos.insert("main".into(), PathBuf::from("/tmp/sb-root/repos/main"));
+        repos.insert(
+            "main_ext".into(),
+            PathBuf::from("/tmp/sb-root/repos/main_ext"),
+        );
+        let raw = json!({
+            "state_root": "$SANDBOX_ROOT/af-state",
+            "projects": [
+                { "path": "$REPO_MAIN", "worktree": "$SANDBOX_ROOT/af-wt" },
+                { "path": "$REPO_MAIN_EXT" }
+            ]
+        });
+        let expanded = expand_af_board_placeholders(&raw, root, &repos);
+        assert_eq!(expanded["state_root"], "/tmp/sb-root/af-state");
+        assert_eq!(expanded["projects"][0]["path"], "/tmp/sb-root/repos/main");
+        assert_eq!(expanded["projects"][0]["worktree"], "/tmp/sb-root/af-wt");
+        assert_eq!(
+            expanded["projects"][1]["path"],
+            "/tmp/sb-root/repos/main_ext"
+        );
     }
 }

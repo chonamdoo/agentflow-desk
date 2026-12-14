@@ -335,7 +335,7 @@ pub fn create_starter_set(
             });
             db.create_automation_with_actor(&payload, actor)?
         };
-        let item = automation_to_list_item(db, &record, None);
+        let item = automation_to_list_item(db, &record, None)?;
         if let Some(auto_json) = item.get("automation") {
             created_or_existing.push(auto_json.clone());
         }
@@ -379,10 +379,25 @@ pub fn list_upcoming_runs(
     project_id_filter: Option<&str>,
     limit: usize,
 ) -> Result<Value, DbError> {
-    let clamped_limit = limit.clamp(1, 100);
     if !read_automations_enabled(&read_settings_json(data_dir)) {
         return Ok(json!([]));
     }
+    upcoming_for_automations(db, &db.list_automations()?, project_id_filter, limit)
+}
+
+pub(crate) fn upcoming_for_automations(
+    db: &DeskDb,
+    automations: &[AutomationRecord],
+    project_id_filter: Option<&str>,
+    limit: usize,
+) -> Result<Value, DbError> {
+    if !automations
+        .iter()
+        .any(|auto| jstr(&auto.trigger, "type").is_some_and(|t| t.eq_ignore_ascii_case("cron")))
+    {
+        return Ok(json!([]));
+    }
+    let clamped_limit = limit.clamp(1, 100);
     let all_projects = db.list_projects(true)?;
     let mut archived_ids = HashSet::new();
     let mut active_project_ids = Vec::new();
@@ -396,7 +411,6 @@ pub fn list_upcoming_runs(
         }
     }
 
-    let automations = db.list_automations()?;
     let snap = db.load_automation_schedule_snapshot()?;
     let now_ms = chrono::Utc::now().timestamp_millis();
     let start_ms = now_ms.saturating_add(1);
@@ -435,33 +449,18 @@ pub fn list_upcoming_runs(
             vec![None]
         };
 
-        let global_row = snap
-            .schedules
-            .get(&(auto.id.clone(), "_global".to_string()));
-        let wk = scheduled_work_key(&auto);
+        let wk = scheduled_work_key(auto);
 
         for scope_pid in scopes {
-            if let Some(pid) = scope_pid.as_deref()
-                && !snap.project_enabled.get(pid).copied().unwrap_or(true)
-            {
+            let eff = crate::automation_engine::resolve_project_schedule_state(
+                auto,
+                scope_pid.as_deref(),
+                &snap,
+            );
+            if !eff.enabled {
                 continue;
             }
-            let proj_row = scope_pid
-                .as_deref()
-                .and_then(|pid| snap.schedules.get(&(auto.id.clone(), pid.to_string())));
-            let effective_enabled = proj_row
-                .and_then(|r| r.enabled_override)
-                .or_else(|| global_row.and_then(|r| r.enabled_override))
-                .unwrap_or(auto.enabled);
-            if !effective_enabled {
-                continue;
-            }
-            let paused = proj_row.is_some_and(|r| r.paused) || global_row.is_some_and(|r| r.paused);
-            if paused {
-                continue;
-            }
-            let has_skip = proj_row.is_some_and(|r| r.skip_at.is_some())
-                || global_row.is_some_and(|r| r.skip_at.is_some());
+            let has_skip = eff.has_skip;
 
             let tz_name = jstr(&auto.trigger, "timezone").or_else(|| {
                 scope_pid

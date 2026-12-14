@@ -28,11 +28,12 @@ use super::grade_d_model_preset::{
 use super::start_model::{
     StartModelArgs, codex_managed_start_refusal, requested_start_model, select_start_model,
 };
+use crate::features::read_api::registry::Registry;
 use crate::providers::SupportedProvider;
 use crate::publish_credential::{
     PublishCredentialHandle, strip_publish_credential_env_with_isolation,
 };
-use crate::routes_batch1::run_db;
+use crate::routes_batch1::{db_error_response, run_db};
 use crate::routes_batch2::{Batch2Context, parse_json_body, parse_json_body_or_empty_obj};
 use crate::routes_wave0::{json_error_opts, json_response_opts};
 
@@ -361,10 +362,17 @@ pub async fn handle(
         };
         let cwd = if needs_project {
             let pid = body.get("project").and_then(Value::as_str).unwrap_or("");
-            match resolve_af_project_cwd(ctx.data_dir, pid) {
-                Some(p) => p,
-                None if !pid.is_empty() => PathBuf::from(pid),
-                None => ctx.data_dir.to_path_buf(),
+            if op == "start" && !pid.is_empty() {
+                match super::review::resolve_start_project(pid.trim(), ctx).await {
+                    Ok((_, root)) => root,
+                    Err(resp) => return Some(resp),
+                }
+            } else {
+                match resolve_af_project_cwd(ctx.data_dir, pid) {
+                    Some(p) => p,
+                    None if !pid.is_empty() => PathBuf::from(pid),
+                    None => ctx.data_dir.to_path_buf(),
+                }
             }
         } else {
             ctx.data_dir.to_path_buf()
@@ -525,6 +533,16 @@ pub async fn handle(
                 );
             });
         }
+        let removal_id = if op == "project-remove"
+            && let Some(target) = non_empty_body_str(&body, &["id", "project"]).map(str::to_owned)
+        {
+            match run_db(ctx.db, move |db| Registry::removal_id(db, target)).await {
+                Ok(id) => id,
+                Err(err) => return Some(db_error_response(err, &ctx.as_batch1())),
+            }
+        } else {
+            None
+        };
         let mut res = invoke_af_with_options(AfInvokeOptions {
             home_dir: ctx.data_dir,
             cwd: &cwd,
@@ -586,52 +604,32 @@ pub async fn handle(
             })
             .await;
         }
-        if op == "project-remove"
-            && let Ok(ref out) = res
-            && !out.timed_out
-            && out.code == Some(0)
-            && let Some(remove_target) =
-                non_empty_body_str(&body, &["id", "project"]).map(ToString::to_string)
-        {
-            let _ = run_db(ctx.db, move |db| {
-                if db.archive_project(&remove_target).is_err()
-                    && let Ok(projects) = db.list_projects(false)
-                    && let Some(matched) = projects.into_iter().find(|p| p.path == remove_target)
+        let mutated = kind == AfCallKind::Write
+            && res
+                .as_ref()
+                .is_ok_and(|out| !out.timed_out && out.code == Some(0));
+        let response = match (op, res) {
+            ("project-add", result) => project_add_result_response(result, ctx).await,
+            ("project-remove", Ok(out)) => {
+                if mutated
+                    && let Some(id) = removal_id
+                    && let Err(err) = run_db(ctx.db, move |db| db.archive_project(&id)).await
                 {
-                    let _ = db.archive_project(&matched.id);
+                    db_error_response(err, &ctx.as_batch1())
+                } else {
+                    project_remove_result_response(&out, ctx)
                 }
-                Ok(())
-            })
-            .await;
+            }
+            ("start", Ok(out)) => af_start_result_response(&out, ctx),
+            (_, result) => af_result_response(result, ctx),
+        };
+        if mutated
+            && let Some(state) = &ctx.server_state
+            && let Some(projector) = &state.af_projector
+        {
+            projector.notify_refresh();
         }
-        if op == "project-remove" {
-            return Some(match res {
-                Ok(out) => project_remove_result_response(&out, ctx),
-                Err(err) => json_error_opts(
-                    StatusCode::BAD_GATEWAY,
-                    err.code,
-                    &err.message,
-                    ctx.csp_host,
-                    ctx.skip_csp,
-                ),
-            });
-        }
-        if op == "project-add" {
-            return Some(project_add_result_response(res, ctx).await);
-        }
-        if op == "start" {
-            return Some(match res {
-                Ok(out) => af_start_result_response(&out, ctx),
-                Err(err) => json_error_opts(
-                    StatusCode::BAD_GATEWAY,
-                    err.code,
-                    &err.message,
-                    ctx.csp_host,
-                    ctx.skip_csp,
-                ),
-            });
-        }
-        return Some(af_result_response(res, ctx));
+        return Some(response);
     }
 
     None
@@ -3050,27 +3048,9 @@ async fn project_add_result_response(
                 && out.code == Some(0)
                 && let Some(reg) = parse_project_add_registration(&out.stdout)
             {
-                if let (Some(reg_id), Some(reg_path)) = (
-                    reg.get("project")
-                        .and_then(|p| p.get("id"))
-                        .and_then(Value::as_str)
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                        .map(ToString::to_string),
-                    reg.get("project")
-                        .and_then(|p| p.get("path"))
-                        .and_then(Value::as_str)
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                        .map(ToString::to_string),
-                ) {
-                    let _ = run_db(ctx.db, move |db| {
-                        if db.get_project(&reg_id).is_err() {
-                            let _ = db.create_project(&json!({ "id": reg_id, "path": reg_path }));
-                        }
-                        Ok(())
-                    })
-                    .await;
+                let project = reg["project"].clone();
+                if let Err(err) = run_db(ctx.db, move |db| Registry::register(db, &project)).await {
+                    return db_error_response(err, &ctx.as_batch1());
                 }
                 return af_result_response_with_extra(&out, Some(&reg), ctx);
             }

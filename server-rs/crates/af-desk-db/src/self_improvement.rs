@@ -1744,7 +1744,7 @@ impl DeskDb {
         let now = now_iso();
         self.with_conn(|conn| {
             with_write_tx(conn, |tx| {
-                let existing: Option<(
+                type ExistingProposalUpdateRow = (
                     String,
                     String,
                     String,
@@ -1752,7 +1752,8 @@ impl DeskDb {
                     String,
                     Option<String>,
                     String,
-                )> = tx
+                );
+                let existing: Option<ExistingProposalUpdateRow> = tx
                     .query_row(
                         "SELECT kind, status, lesson, remove_when, review_status, model_observed, payload_json
                          FROM self_improvement_proposals
@@ -1921,7 +1922,7 @@ impl DeskDb {
         let now = now_iso();
         self.with_conn(|conn| {
             with_write_tx(conn, |tx| {
-                let existing: Option<(
+                type ExistingProposalReviewRow = (
                     String,
                     String,
                     String,
@@ -1931,7 +1932,8 @@ impl DeskDb {
                     Option<String>,
                     String,
                     String,
-                )> = tx
+                );
+                let existing: Option<ExistingProposalReviewRow> = tx
                     .query_row(
                         "SELECT kind, status, device_class, cue, lesson, remove_when, model_observed, payload_json, updated_at
                          FROM self_improvement_proposals
@@ -3982,7 +3984,7 @@ mod tests {
             "evidence": ["ev-1"],
             "sourceRunIds": ["run-1"],
         });
-        db.upsert_self_improvement_proposals("proj-r3-ap", &[base_lx.clone()])
+        db.upsert_self_improvement_proposals("proj-r3-ap", std::slice::from_ref(&base_lx))
             .expect("insert base lx");
         let approved = db
             .record_proposal_review(
@@ -4721,7 +4723,7 @@ mod tests {
             "authorId": "system:af_retro",
             "evidence": ["ev-1"],
         });
-        db.upsert_self_improvement_proposals("proj-r2", &[base_prop.clone()])
+        db.upsert_self_improvement_proposals("proj-r2", std::slice::from_ref(&base_prop))
             .expect("seed proposal");
 
         let approve_record = json!({

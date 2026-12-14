@@ -44,6 +44,7 @@ use crate::factory::vision::{
     evaluate_project_diff_gates_with_manifest, resolve_project_effective_limits,
 };
 use crate::features::af_cli::attach::AfAttachSupervisor;
+use crate::features::read_api::registry::Registry;
 use crate::routes_batch1::run_db;
 use crate::routes_wave0::HostModeHandle;
 
@@ -1040,7 +1041,7 @@ impl FactorySupervisor {
         let pid = project_id.to_string();
         let data_dir = self.data_dir.clone();
         let snapshot = run_db(&self.db, move |db| {
-            let project = db.get_project(&pid)?;
+            let project = Registry::project(db, &pid)?;
             let estop = db.is_estop_active()?;
             let loop_row = db.get_factory_loop_row(&pid)?;
             let items = db.list_factory_item_states(&pid)?;
@@ -3569,7 +3570,7 @@ impl FactorySupervisor {
                 ) {
                     let pid = args.project_id.to_string();
                     let (project, mut items) = run_db(&self.db, move |db| {
-                        let project = db.get_project(&pid)?;
+                        let project = Registry::project(db, &pid)?;
                         let items = db.list_factory_item_states(&pid)?;
                         Ok((project, items))
                     })

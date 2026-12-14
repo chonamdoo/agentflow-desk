@@ -45,5 +45,6 @@ export function tokenSaverLevel(
   projectId: string | null,
 ): TokenSaverLevel {
   const project = projectId ? settings.projects[projectId] : undefined;
-  return project?.level ?? settings.roles[role] ?? settings.default;
+  const roleKey = role === "worker" ? "agent" : role;
+  return project?.level ?? settings.roles[roleKey] ?? settings.default;
 }
