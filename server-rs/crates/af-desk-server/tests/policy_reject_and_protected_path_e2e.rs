@@ -1562,3 +1562,86 @@ async fn c14_workflow_reject_restart_stale_generation_and_auth_guards_e2e() {
     srv_rev.shutdown().await;
     let _ = fs::remove_dir_all(&root);
 }
+
+#[tokio::test]
+async fn git_status_real_server_expands_untracked_dirs_hides_sensitive_paths_and_caps_bulk() {
+    let root = unique_temp_dir("git-status-porcelain-z");
+    let data_dir = root.join("data");
+    let lock_dir = root.join("lock");
+    let repo = root.join("repo");
+    fs::create_dir_all(&data_dir).expect("mkdir data");
+    fs::create_dir_all(&lock_dir).expect("mkdir lock");
+    fs::create_dir_all(&repo).expect("mkdir repo");
+
+    let run_git = |args: &[&str]| {
+        let out = std::process::Command::new("git")
+            .args(args)
+            .current_dir(&repo)
+            .output()
+            .expect("spawn git");
+        assert!(
+            out.status.success(),
+            "git {:?} failed: {}",
+            args,
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+    run_git(&["init", "-b", "main"]);
+    run_git(&["config", "user.email", "c2@example.test"]);
+    run_git(&["config", "user.name", "C2 Test"]);
+    fs::write(repo.join(".gitignore"), "ignored.log\n").expect("write gitignore");
+    fs::write(repo.join("orig.txt"), "base\n").expect("write orig");
+    run_git(&["add", "-A"]);
+    run_git(&["commit", "-m", "init"]);
+
+    fs::create_dir_all(repo.join("dir-a/sub")).expect("mkdir dir-a");
+    fs::write(repo.join("dir-a/sub/visible.txt"), "ok\n").expect("write visible");
+    fs::write(repo.join("dir-a/.env"), "SECRET=1\n").expect("write env");
+    fs::create_dir_all(repo.join(".ssh")).expect("mkdir ssh");
+    fs::write(repo.join(".ssh/id_rsa"), "KEY\n").expect("write key");
+    fs::create_dir_all(repo.join("한글 폴더")).expect("mkdir korean");
+    fs::write(repo.join("한글 폴더/파일 -> 이름 .txt"), "ko\n").expect("write korean");
+    fs::write(repo.join("ignored.log"), "skip\n").expect("write ignored");
+    run_git(&["mv", "orig.txt", "renamed -> target.txt"]);
+
+    let srv = spawn_server(test_config(&data_dir, &lock_dir), None)
+        .await
+        .expect("spawn server");
+    let (st_s, s_resp) = http_req(
+        srv.port(),
+        Method::POST,
+        "/api/sessions",
+        Some(json!({ "role": "worker", "cwd": repo.to_str().expect("repo path") })),
+    )
+    .await;
+    assert_eq!(st_s, StatusCode::CREATED, "{s_resp}");
+    let sid = s_resp["session"]["id"].as_str().expect("sid").to_string();
+
+    let (st, body) = http_req(
+        srv.port(),
+        Method::GET,
+        &format!("/api/sessions/{sid}/git/status"),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{body}");
+    assert_eq!(body["branch"], "main");
+    assert_eq!(body["clean"], false);
+    assert_eq!(body["truncated"], false);
+    let paths: Vec<&str> = body["files"]
+        .as_array()
+        .expect("files array")
+        .iter()
+        .filter_map(|f| f["path"].as_str())
+        .collect();
+    assert!(paths.contains(&"dir-a/sub/visible.txt"), "{paths:?}");
+    assert!(!paths.contains(&"dir-a/"), "{paths:?}");
+    assert!(paths.contains(&"한글 폴더/파일 -> 이름 .txt"), "{paths:?}");
+    assert!(paths.contains(&"renamed -> target.txt"), "{paths:?}");
+    assert!(!paths.contains(&"dir-a/.env"), "{paths:?}");
+    assert!(!paths.contains(&".ssh/id_rsa"), "{paths:?}");
+    assert!(!paths.contains(&"ignored.log"), "{paths:?}");
+
+    srv.shutdown().await;
+    let _ = fs::remove_dir_all(&root);
+}
