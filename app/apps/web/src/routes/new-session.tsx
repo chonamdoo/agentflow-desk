@@ -288,7 +288,7 @@ export function NewSessionPage({ projectId }: { projectId: string }) {
                 <div
                   role="status"
                   data-testid="draft-policy"
-                  className="flex max-h-32 flex-wrap items-center gap-2 overflow-y-auto px-3 py-2 text-sm"
+                  className="flex max-h-32 flex-wrap items-center gap-[var(--s2u)] overflow-y-auto px-[var(--s3u)] py-[var(--s2u)] text-sm"
                 >
                   <span>{policy.message}</span>
                   {policy.candidates.map(({ provider, model, account }) => (
@@ -325,7 +325,7 @@ export function NewSessionPage({ projectId }: { projectId: string }) {
                   role="status"
                   data-testid="starter-issue-send-blocked"
                   data-revalidation-status={start.issueBlocked.reason}
-                  className="flex flex-wrap items-center justify-between gap-2 px-3 py-2 text-xs text-[var(--fg)]"
+                  className="flex flex-wrap items-center justify-between gap-[var(--s2u)] px-[var(--s3u)] py-[var(--s2u)] text-xs text-[var(--fg)]"
                 >
                   <div className="min-w-0 flex-1">
                     <p className="font-medium text-[var(--needs)]">
@@ -353,7 +353,7 @@ export function NewSessionPage({ projectId }: { projectId: string }) {
                   role="status"
                   data-testid="starter-issue-draft-pill"
                   data-issue-number={draft.starterIssue.number}
-                  className="flex flex-wrap items-center justify-between gap-2 px-3 py-2 text-xs text-[var(--fg2)]"
+                  className="flex flex-wrap items-center justify-between gap-[var(--s2u)] px-[var(--s3u)] py-[var(--s2u)] text-xs text-[var(--fg2)]"
                 >
                   <span className="min-w-0 flex-1">
                     {starterCopy.issueDraftBanner(draft.starterIssue.number)}
