@@ -912,4 +912,112 @@ describe("Direct ?tab=github route entry and read-only issue/PR navigation (G1)"
     );
     expect(mutatingRequests).toEqual([]);
   });
+
+  it("restores exact pre-drawer scroll across repeated desktop reflows, disables overflowAnchor during close, and cancels stale rAFs on rapid reopen", async () => {
+    const fixture = makeTaskFixture(PROJ_A, 120);
+    const snapshot = await buildSnapshot([fixture]);
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (url: string) => {
+        if (url.endsWith("/api/snapshot")) return Response.json(snapshot);
+        return Response.json({ code: 0, stdout: "", stderr: "", timedOut: false });
+      }),
+    );
+
+    const rafQueue: Array<{ id: number; cb: FrameRequestCallback; cancelled: boolean }> = [];
+    let nextRafId = 1;
+    vi.stubGlobal("requestAnimationFrame", (cb: FrameRequestCallback) => {
+      const id = nextRafId;
+      nextRafId += 1;
+      rafQueue.push({ id, cb, cancelled: false });
+      return id;
+    });
+    vi.stubGlobal("cancelAnimationFrame", (id: number) => {
+      const entry = rafQueue.find((item) => item.id === id);
+      if (entry) entry.cancelled = true;
+    });
+    const flushOneFrame = () => {
+      const batch = rafQueue.splice(0, rafQueue.length);
+      for (const item of batch) {
+        if (!item.cancelled) {
+          item.cb(16);
+        }
+      }
+    };
+
+    renderProjectHarness(createHttpClient("http://desk"));
+
+    const runBtn047 = await screen.findByTestId("af-card-select-run-047");
+    const scrollBox = screen.getByTestId("project-work-scroll");
+    const topToggle = screen.getByTestId("project-work-drawer-toggle");
+
+    scrollBox.scrollTop = 5280;
+    fireEvent.scroll(scrollBox);
+
+    const methods = ["topbar", "panel-x", "Escape"] as const;
+    for (let rep = 1; rep <= 3; rep += 1) {
+      for (const method of methods) {
+        expect(scrollBox.scrollTop).toBe(5280);
+        fireEvent.click(runBtn047);
+        expect(await screen.findByTestId("project-work-drawer")).toBeTruthy();
+
+        scrollBox.scrollTop = 5280 + 909;
+        fireEvent.scroll(scrollBox);
+        expect(useAfTaskNavStore.getState().byProject[PROJ_A]?.scrollTop).toBe(5280);
+
+        if (method === "topbar") {
+          fireEvent.click(topToggle);
+        } else if (method === "panel-x") {
+          fireEvent.click(screen.getByTestId("af-run-panel-close"));
+        } else {
+          fireEvent.keyDown(document, { key: "Escape" });
+        }
+
+        expect(screen.queryByTestId("project-work-drawer")).toBeNull();
+        expect(scrollBox.style.overflowAnchor).toBe("none");
+        expect(scrollBox.scrollTop).toBe(5280);
+        expect(document.activeElement).toBe(runBtn047);
+
+        flushOneFrame();
+        scrollBox.scrollTop = 5280 + 442;
+        flushOneFrame();
+
+        expect(scrollBox.scrollTop).toBe(5280);
+        expect(scrollBox.style.overflowAnchor).toBe("");
+        expect(document.activeElement).toBe(runBtn047);
+
+        fireEvent.click(runBtn047);
+        expect(await screen.findByTestId("project-work-drawer")).toBeTruthy();
+        scrollBox.scrollTop = 5280 + 909;
+        fireEvent.scroll(scrollBox);
+
+        fireEvent.click(screen.getByTestId("af-run-panel-close"));
+        flushOneFrame();
+        flushOneFrame();
+        expect(scrollBox.scrollTop).toBe(5280);
+      }
+    }
+
+    fireEvent.click(runBtn047);
+    expect(await screen.findByTestId("project-work-drawer")).toBeTruthy();
+    fireEvent.click(topToggle);
+    expect(scrollBox.style.overflowAnchor).toBe("none");
+
+    fireEvent.wheel(scrollBox);
+    expect(scrollBox.style.overflowAnchor).toBe("");
+    scrollBox.scrollTop = 6100;
+    fireEvent.scroll(scrollBox);
+    flushOneFrame();
+    flushOneFrame();
+    expect(scrollBox.scrollTop).toBe(6100);
+
+    fireEvent.click(topToggle);
+    expect(await screen.findByTestId("project-work-drawer")).toBeTruthy();
+    scrollBox.scrollTop = 6100 + 909;
+    fireEvent.scroll(scrollBox);
+    fireEvent.click(topToggle);
+    flushOneFrame();
+    flushOneFrame();
+    expect(scrollBox.scrollTop).toBe(6100);
+  });
 });

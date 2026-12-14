@@ -136,6 +136,7 @@ export function ProjectPage({
     element: HTMLElement | null;
   } | null>(null);
   const pendingRestoreRef = useRef<{
+    projectId: string;
     origin: {
       projectId: string;
       cardKey: string | null;
@@ -145,6 +146,14 @@ export function ProjectPage({
     } | null;
     scrollTop: number;
   } | null>(null);
+  const activeCloseRestoreRef = useRef<{
+    seq: number;
+    scrollEl: HTMLDivElement | null;
+    prevOverflowAnchor: string;
+    raf1: number | null;
+    raf2: number | null;
+  } | null>(null);
+  const restoreSeqRef = useRef(0);
   const savedScrollTopRef = useRef(0);
   const drawerOpenScrollTopRef = useRef<number | null>(null);
   const retrySeqRef = useRef(0);
@@ -221,10 +230,23 @@ export function ProjectPage({
 
   activeScopeRef.current = { projectId: effectiveAfProjId, runId: selectedRunId };
 
+  const cancelCloseRestore = useCallback(() => {
+    restoreSeqRef.current += 1;
+    const active = activeCloseRestoreRef.current;
+    if (!active) return;
+    activeCloseRestoreRef.current = null;
+    if (active.raf1 !== null) cancelAnimationFrame(active.raf1);
+    if (active.raf2 !== null) cancelAnimationFrame(active.raf2);
+    if (active.scrollEl) {
+      active.scrollEl.style.overflowAnchor = active.prevOverflowAnchor;
+    }
+  }, []);
+
   const closeDrawer = useCallback(
     (_source: "top" | "x" | "esc" | "filter" | "switch", restoreFocus = true) => {
       const origin = originTriggerRef.current;
       const savedTop = drawerOpenScrollTopRef.current ?? savedScrollTopRef.current;
+      const scopeProjectId = activeScopeRef.current.projectId;
       originTriggerRef.current = null;
       drawerOpenScrollTopRef.current = null;
       retrySeqRef.current += 1;
@@ -233,12 +255,20 @@ export function ProjectPage({
       setDetailRetrying(false);
       setDetailRetryError(null);
       if (restoreFocus) {
-        pendingRestoreRef.current = { origin, scrollTop: savedTop };
+        savedScrollTopRef.current = savedTop;
+        if (scopeProjectId) {
+          setWorkScrollTop(scopeProjectId, savedTop);
+        }
+        pendingRestoreRef.current = {
+          projectId: scopeProjectId,
+          origin,
+          scrollTop: savedTop,
+        };
       } else {
         pendingRestoreRef.current = null;
       }
     },
-    [],
+    [setWorkScrollTop],
   );
 
   const handleRetryDetail = useCallback(async () => {
@@ -285,21 +315,27 @@ export function ProjectPage({
       });
       return () => {
         cancelAnimationFrame(rafId);
+        cancelCloseRestore();
         if (workScrollRef.current === node) {
           workScrollRef.current = null;
         }
       };
     },
-    [effectiveAfProjId, effectiveWorkSection, showArchived],
+    [cancelCloseRestore, effectiveAfProjId, effectiveWorkSection, showArchived],
   );
 
   const handleWorkSectionChange = useCallback(
     (nextSection: ProjectNavigationTab) => {
+      cancelCloseRestore();
       if (workScrollRef.current) {
         const currentTop = workScrollRef.current.scrollTop;
         if (effectiveWorkSection === "tasks") {
-          savedScrollTopRef.current = currentTop;
-          setWorkScrollTop(effectiveAfProjId, currentTop);
+          const taskTop =
+            drawerOpen && drawerOpenScrollTopRef.current !== null
+              ? drawerOpenScrollTopRef.current
+              : currentTop;
+          savedScrollTopRef.current = taskTop;
+          setWorkScrollTop(effectiveAfProjId, taskTop);
         } else {
           setGithubTabState(projectId, effectiveWorkSection, { scrollTop: currentTop });
         }
@@ -319,7 +355,15 @@ export function ProjectPage({
         });
       }
     },
-    [closeDrawer, drawerOpen, effectiveAfProjId, effectiveWorkSection, projectId, setWorkScrollTop],
+    [
+      cancelCloseRestore,
+      closeDrawer,
+      drawerOpen,
+      effectiveAfProjId,
+      effectiveWorkSection,
+      projectId,
+      setWorkScrollTop,
+    ],
   );
 
   const isNarrowViewport = useSyncExternalStore(
@@ -403,36 +447,76 @@ export function ProjectPage({
         const pending = pendingRestoreRef.current;
         if (!pending) return;
         pendingRestoreRef.current = null;
+        cancelCloseRestore();
+        const seq = restoreSeqRef.current;
         const scrollEl = workScrollRef.current;
+        const prevOverflowAnchor = scrollEl ? scrollEl.style.overflowAnchor : "";
         if (scrollEl) {
-          scrollEl.scrollTop = pending.scrollTop;
+          scrollEl.style.overflowAnchor = "none";
         }
-        const target = resolveRestoreFocusTarget(scrollEl, pending.origin);
-        target?.focus({ preventScroll: true });
-        if (scrollEl) {
-          scrollEl.scrollTop = pending.scrollTop;
-        }
-        queueMicrotask(() => {
+        const restoreState: {
+          seq: number;
+          scrollEl: HTMLDivElement | null;
+          prevOverflowAnchor: string;
+          raf1: number | null;
+          raf2: number | null;
+        } = {
+          seq,
+          scrollEl,
+          prevOverflowAnchor,
+          raf1: null,
+          raf2: null,
+        };
+        activeCloseRestoreRef.current = restoreState;
+
+        const applyRestore = () => {
           const currentScrollEl = workScrollRef.current;
-          if (!currentScrollEl || drawerRef.current) return;
-          const microTarget = resolveRestoreFocusTarget(currentScrollEl, pending.origin);
-          if (microTarget && document.activeElement !== microTarget) {
-            microTarget.focus({ preventScroll: true });
-            currentScrollEl.scrollTop = pending.scrollTop;
+          if (
+            !currentScrollEl ||
+            drawerRef.current ||
+            restoreSeqRef.current !== seq ||
+            (pending.projectId && activeScopeRef.current.projectId !== pending.projectId)
+          ) {
+            return false;
           }
+          currentScrollEl.scrollTop = pending.scrollTop;
+          const target = resolveRestoreFocusTarget(currentScrollEl, pending.origin);
+          if (target && document.activeElement !== target) {
+            target.focus({ preventScroll: true });
+          }
+          currentScrollEl.scrollTop = pending.scrollTop;
+          savedScrollTopRef.current = pending.scrollTop;
+          return true;
+        };
+
+        applyRestore();
+
+        queueMicrotask(() => {
+          applyRestore();
         });
-        requestAnimationFrame(() => {
-          const frameScrollEl = workScrollRef.current;
-          if (!frameScrollEl || drawerRef.current) return;
-          const frameTarget = resolveRestoreFocusTarget(frameScrollEl, pending.origin);
-          if (frameTarget && document.activeElement !== frameTarget) {
-            frameTarget.focus({ preventScroll: true });
+
+        restoreState.raf1 = requestAnimationFrame(() => {
+          restoreState.raf1 = null;
+          if (!applyRestore()) {
+            if (activeCloseRestoreRef.current === restoreState) {
+              cancelCloseRestore();
+            }
+            return;
           }
-          frameScrollEl.scrollTop = pending.scrollTop;
+          restoreState.raf2 = requestAnimationFrame(() => {
+            restoreState.raf2 = null;
+            applyRestore();
+            if (activeCloseRestoreRef.current === restoreState) {
+              activeCloseRestoreRef.current = null;
+              if (restoreState.scrollEl) {
+                restoreState.scrollEl.style.overflowAnchor = restoreState.prevOverflowAnchor;
+              }
+            }
+          });
         });
       };
     },
-    [closeDrawer, isNarrowViewport],
+    [cancelCloseRestore, closeDrawer, isNarrowViewport],
   );
 
   useEffect(() => {
@@ -488,6 +572,7 @@ export function ProjectPage({
       closeDrawer("x", true);
       return;
     }
+    cancelCloseRestore();
     const scrollEl = workScrollRef.current;
     const currentTop = scrollEl?.scrollTop ?? 0;
     if (!drawerOpen) {
@@ -615,7 +700,9 @@ export function ProjectPage({
               if (drawerOpen) {
                 closeDrawer("top", true);
               } else {
+                cancelCloseRestore();
                 const currentTop = workScrollRef.current?.scrollTop ?? 0;
+                drawerOpenScrollTopRef.current = currentTop;
                 savedScrollTopRef.current = currentTop;
                 setWorkScrollTop(effectiveAfProjId, currentTop);
                 originTriggerRef.current = {
@@ -793,9 +880,12 @@ export function ProjectPage({
             <div
               ref={workScrollRefCallback}
               data-testid="project-work-scroll"
+              onWheel={cancelCloseRestore}
+              onTouchMove={cancelCloseRestore}
               onScroll={(event) => {
                 const top = event.currentTarget.scrollTop;
                 if (effectiveWorkSection === "tasks") {
+                  if (drawerRef.current || activeCloseRestoreRef.current) return;
                   savedScrollTopRef.current = top;
                   setWorkScrollTop(effectiveAfProjId, top);
                 } else {

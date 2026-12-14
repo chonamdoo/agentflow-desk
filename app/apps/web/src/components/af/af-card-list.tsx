@@ -32,7 +32,6 @@ import { BEST_EFFORT_NOTICE, isBestEffortGrade, isBestEffortStdout } from "./af-
 import { AfStartDialog, type AfStartRefusalState } from "./af-start-dialog";
 import {
   collectTaskStateOptions,
-  EMPTY_WORK_NAV_STATE,
   escapeAttrValue,
   formatTaskStateLabel,
   isImeComposingEvent,
@@ -77,7 +76,8 @@ export function AfCardList({
     trigger: "start" | "cancel";
   } | null>(null);
   const [keyboardHint, setKeyboardHint] = useState<string | null>(null);
-  const navState = useAfTaskNavStore((s) => s.byProject[projectId] ?? EMPTY_WORK_NAV_STATE);
+  const searchQuery = useAfTaskNavStore((s) => s.byProject[projectId]?.query ?? "");
+  const stateFilter = useAfTaskNavStore((s) => s.byProject[projectId]?.stateFilter ?? "");
   const setSearchQuery = useAfTaskNavStore((s) => s.setQuery);
   const setStateFilter = useAfTaskNavStore((s) => s.setStateFilter);
   const resetNavFilters = useAfTaskNavStore((s) => s.resetFilters);
@@ -126,14 +126,9 @@ export function AfCardList({
   );
   const empty = cards.length === 0 && runs.length === 0;
   const stateOptions = collectTaskStateOptions(cards);
-  const hasActiveFilter = Boolean(navState.query.trim() || navState.stateFilter);
+  const hasActiveFilter = Boolean(searchQuery.trim() || stateFilter);
   const filteredCards = cards.filter((card) =>
-    matchesAfCardFilter(
-      card,
-      card.run ? prMap.get(card.run) : undefined,
-      navState.query,
-      navState.stateFilter,
-    ),
+    matchesAfCardFilter(card, card.run ? prMap.get(card.run) : undefined, searchQuery, stateFilter),
   );
 
   const searchInputRefCallback = useCallback((node: HTMLInputElement | null) => {
@@ -223,7 +218,7 @@ export function AfCardList({
     ) {
       return;
     }
-    if (event.key === "Escape" && navState.query) {
+    if (event.key === "Escape" && searchQuery) {
       event.preventDefault();
       event.stopPropagation();
       handleResetFilters(false);
@@ -662,7 +657,7 @@ export function AfCardList({
                 <input
                   ref={searchInputRefCallback}
                   type="search"
-                  value={navState.query}
+                  value={searchQuery}
                   autoComplete="off"
                   aria-label="작업 검색"
                   aria-keyshortcuts="/"
@@ -678,7 +673,7 @@ export function AfCardList({
                   onKeyDown={handleSearchKeyDown}
                   className="min-w-0 flex-1 appearance-none bg-transparent py-1.5 text-xs text-[var(--fg)] placeholder:text-[var(--fg4)] focus:outline-none [&::-webkit-search-cancel-button]:hidden [&::-webkit-search-cancel-button]:appearance-none [&::-webkit-search-decoration]:appearance-none"
                 />
-                {navState.query ? (
+                {searchQuery ? (
                   <button
                     type="button"
                     aria-label="검색어 지우기"
@@ -698,7 +693,7 @@ export function AfCardList({
                 <select
                   aria-label="작업 상태"
                   data-testid="af-task-state-filter"
-                  value={navState.stateFilter}
+                  value={stateFilter}
                   onChange={(event) => handleStateFilterChange(event.target.value)}
                   className="min-h-11 w-full cursor-pointer appearance-none rounded-[var(--r-md)] border border-[var(--line)] bg-[var(--bg)] pl-[var(--s3u)] pr-9 text-xs text-[var(--fg)] transition-colors focus-visible:border-[var(--ember)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[color-mix(in_oklch,var(--ember)_28%,transparent)] md:min-h-9"
                 >
