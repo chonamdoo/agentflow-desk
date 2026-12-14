@@ -1627,12 +1627,13 @@ pub fn load_effective_instructions_with_options(
         None,
         no_comment_policy,
         false,
+        true,
         None,
     )
     .rendered
 }
 
-#[cfg(any(test, feature = "test-support"))]
+#[cfg(test)]
 pub fn load_effective_instructions_outside_checkout(
     data_dir: &Path,
     project_dir: Option<&Path>,
@@ -1644,9 +1645,28 @@ pub fn load_effective_instructions_outside_checkout(
         None,
         no_comment_policy,
         true,
+        true,
         None,
     )
     .rendered
+}
+
+pub fn load_effective_instructions_structured_for_bot(
+    data_dir: &Path,
+    project_dir: Option<&Path>,
+    project_id: Option<&str>,
+    outside_checkout: bool,
+    include_response_style: bool,
+) -> LoadedEffectiveInstructions {
+    load_effective_instructions_structured_inner(
+        data_dir,
+        project_dir,
+        project_id,
+        false,
+        outside_checkout,
+        include_response_style,
+        None,
+    )
 }
 
 #[cfg(any(test, feature = "test-support"))]
@@ -1664,6 +1684,7 @@ pub fn load_effective_instructions_for_session(
         project_id,
         no_comment_policy,
         outside_checkout,
+        true,
         Some((role, project_id)),
     )
     .rendered
@@ -1682,6 +1703,7 @@ pub fn load_effective_instructions_structured_with_options(
         project_id,
         no_comment_policy,
         outside_checkout,
+        true,
         None,
     )
 }
@@ -1700,6 +1722,7 @@ pub fn load_effective_instructions_structured_for_session(
         project_id,
         no_comment_policy,
         outside_checkout,
+        true,
         Some((role, project_id)),
     )
 }
@@ -1710,6 +1733,7 @@ fn load_effective_instructions_structured_inner(
     project_scope_id: Option<&str>,
     no_comment_policy: bool,
     include_repo_instruction_files: bool,
+    include_response_style: bool,
     token_saver_scope: Option<(&str, Option<&str>)>,
 ) -> LoadedEffectiveInstructions {
     use af_desk_db::memory_scope::{
@@ -1718,18 +1742,20 @@ fn load_effective_instructions_structured_inner(
 
     let mut sections = Vec::new();
     let mut deduper = StructuredMemoryDeduper::default();
-    let (_, style_prompt) = load_active_response_style(data_dir);
     let mut clean_style: Option<String> = None;
-    if let Some(style) = style_prompt {
-        let trimmed = style.trim();
-        if let Some(clean) = deduper.dedup_instruction_document(
-            trimmed,
-            MemorySourceKind::ResponseStyle,
-            MemorySubject::Global,
-            None,
-        ) {
-            sections.push(format!("{RESPONSE_STYLE_SECTION_HEADER}\n{clean}"));
-            clean_style = Some(clean);
+    if include_response_style {
+        let (_, style_prompt) = load_active_response_style(data_dir);
+        if let Some(style) = style_prompt {
+            let trimmed = style.trim();
+            if let Some(clean) = deduper.dedup_instruction_document(
+                trimmed,
+                MemorySourceKind::ResponseStyle,
+                MemorySubject::Global,
+                None,
+            ) {
+                sections.push(format!("{RESPONSE_STYLE_SECTION_HEADER}\n{clean}"));
+                clean_style = Some(clean);
+            }
         }
     }
     let global_path = global_instructions_path(data_dir);

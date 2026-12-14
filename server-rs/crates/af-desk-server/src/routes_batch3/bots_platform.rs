@@ -7008,11 +7008,13 @@ fn load_bot_memory_pack_prior_units(
         .map(str::trim)
         .filter(|s| !s.is_empty());
     let project_dir = db.resolve_bot_project_dir(canonical_id)?;
+    let include_response_style = db.get_bot_tone_file(canonical_id)?.is_none();
     let shared = crate::providers::EffectiveInstructions::load_for_bot_project(
         data_dir,
         project_dir.as_deref(),
         project_id,
         false,
+        include_response_style,
     );
     let mut deduper = af_desk_db::memory_scope::StructuredMemoryDeduper::new(shared.prior_units());
     if let Some(raw_inst) = db.get_bot_effective_instructions_md(canonical_id)? {
