@@ -1719,32 +1719,105 @@
 
   .set {
     display: grid;
-    grid-template-columns: 212px minmax(0, 1fr);
+    grid-template-columns: 270px minmax(0, 1fr);
     gap: 0;
     min-block-size: 0;
+    background: var(--bg);
   }
   .set-rail {
-    padding: var(--s4u) var(--s4u) var(--s8u);
+    background: var(--sunk);
     box-shadow: inset -1px 0 0 var(--line);
+    min-block-size: 0;
+    min-width: 0;
+    flex-direction: column;
+    overflow: hidden;
+  }
+  .set-exit {
+    display: flex;
+    align-items: center;
+    gap: var(--s3u);
+    width: 100%;
+    min-height: 56px;
+    padding: 0 var(--s5u);
+    border: 0;
+    border-bottom: 1px solid var(--line);
+    background: transparent;
+    color: var(--fg);
+    font-size: var(--t-body);
+    font-weight: 500;
+    cursor: pointer;
+    text-align: left;
+  }
+  .set-exit:hover {
+    background: var(--s1);
+  }
+  .set-index {
+    flex: 1;
     min-block-size: 0;
     overflow-y: auto;
     overscroll-behavior: contain;
+    padding: var(--s4u) var(--s3_5u) var(--s8u);
     scroll-padding-bottom: var(--s8u);
+  }
+  .set-index-title {
+    margin: 0 var(--s2_5u) var(--s3_5u);
+    font-size: var(--t-h2);
+    font-weight: 700;
+    letter-spacing: -0.04em;
+    color: var(--fg);
+  }
+  .set-search {
+    display: flex;
+    align-items: center;
+    gap: var(--s2u);
+    padding: 0 var(--s3u);
+    background: var(--s1);
+    border: 1px solid var(--line);
+    border-radius: var(--r-lg);
+    color: var(--fg3);
+  }
+  .set-search:focus-within {
+    border-color: var(--ring);
+  }
+  .set-search input {
+    flex: 1;
+    min-width: 0;
+    min-height: var(--sz-control-lg);
+    border: 0;
+    background: transparent;
+    padding: 0;
+    color: var(--fg);
+    font-size: var(--t-body);
+    outline: none;
+  }
+  .set-group {
+    margin-top: var(--s5u);
+  }
+  .set-group-title {
+    margin: 0 0 var(--s2u);
+    padding: 0 var(--s2_5u);
+    font-size: var(--t-ui);
+    font-weight: 600;
+    color: var(--fg3);
   }
   .set-row {
     display: flex;
     align-items: center;
-    gap: 10px;
+    gap: var(--s3u);
     width: 100%;
-    padding: 7px 10px;
+    min-height: var(--sz-control-lg);
+    padding: var(--s1u) var(--s3u);
+    margin-block: var(--s0_5u);
     border: 0;
     background: none;
     border-radius: var(--r-md);
     cursor: pointer;
     text-align: left;
-    font-size: var(--t-ui);
-    color: var(--fg3);
+    font-size: var(--t-body);
+    font-weight: 500;
+    color: var(--fg);
   }
+  .set-row[aria-current="page"],
   .set-row[aria-current="true"] {
     background: var(--s2);
     color: var(--fg);
@@ -1753,15 +1826,64 @@
       inset 0 1px 0 var(--hl),
       inset 0 0 0 1px var(--line);
   }
+  .set-workspace {
+    display: flex;
+    min-block-size: 0;
+    min-width: 0;
+    flex-direction: column;
+    overflow: hidden;
+  }
+  .set-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: var(--s3u);
+    min-height: 56px;
+    padding: 0 var(--s6u);
+    border-bottom: 1px solid var(--line);
+    color: var(--fg3);
+    font-size: var(--t-ui);
+    flex-shrink: 0;
+  }
   .set-body {
     min-block-size: 0;
+    flex: 1;
     overflow-y: auto;
     overscroll-behavior: contain;
-    padding: var(--s5u) var(--s6u) var(--s8u);
-    scroll-padding-bottom: var(--s8u);
+    padding: var(--s8u) var(--s8u) var(--s9u);
+    scroll-padding-bottom: var(--s9u);
+  }
+  .set-detail {
+    max-width: 780px;
+    width: 100%;
+    margin: 0 auto;
+  }
+  .set-heading {
+    margin: 0;
+    font-size: var(--t-display);
+    font-weight: 700;
+    letter-spacing: -0.045em;
+    color: var(--fg);
+  }
+  .set-subtitle {
+    margin: var(--s1_5u) 0 var(--s6u);
+    font-size: var(--t-body);
+    color: var(--fg3);
   }
   .set-g {
     margin-bottom: var(--s5u);
+  }
+  @media (max-width: 767.98px) {
+    .set {
+      display: flex;
+      flex-direction: column;
+    }
+    .set-head {
+      padding: 0 var(--s3u);
+    }
+    .set-body {
+      padding: var(--s5u) var(--s4u) var(--s8u);
+    }
   }
 
   .banner {

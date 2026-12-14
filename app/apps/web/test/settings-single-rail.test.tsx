@@ -1,0 +1,129 @@
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import {
+  createMemoryHistory,
+  createRootRoute,
+  createRoute,
+  createRouter,
+  RouterProvider,
+} from "@tanstack/react-router";
+import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { AppShell } from "@/components/shell/app-shell";
+import { TooltipProvider } from "@/components/ui/tooltip";
+import { ClientProvider } from "@/lib/api";
+import { createMockClient } from "@/lib/api/mock";
+import { SettingsPage } from "@/routes/settings";
+import { useLocaleStore } from "@/stores/locale";
+import { useUiStore } from "@/stores/ui";
+
+function mockDesktopViewport(width = 1280) {
+  Object.defineProperty(window, "innerWidth", {
+    configurable: true,
+    writable: true,
+    value: width,
+  });
+  vi.spyOn(window, "matchMedia").mockImplementation(
+    (query: string) =>
+      ({
+        matches:
+          (query.includes("767.98px") && width < 768) ||
+          (query.includes("1023.98px") && width < 1024) ||
+          (query.includes("1279.98px") && width < 1280),
+        media: query,
+        onchange: null,
+        addListener: () => {},
+        removeListener: () => {},
+        addEventListener: () => {},
+        removeEventListener: () => {},
+        dispatchEvent: () => false,
+      }) as unknown as MediaQueryList,
+  );
+}
+
+function renderSettingsInShell(initialEntries: string[]) {
+  const root = createRootRoute({ component: AppShell });
+  const homeRoute = createRoute({
+    getParentRoute: () => root,
+    path: "/",
+    component: () => <div data-testid="home-surface">Home</div>,
+  });
+  const settingsRoute = createRoute({
+    getParentRoute: () => root,
+    path: "/settings/$section",
+    component: function SettingsRoute() {
+      const { section } = settingsRoute.useParams();
+      return <SettingsPage section={section} />;
+    },
+  });
+  const router = createRouter({
+    routeTree: root.addChildren([homeRoute, settingsRoute]),
+    history: createMemoryHistory({
+      initialEntries,
+      initialIndex: initialEntries.length - 1,
+    }),
+  });
+  const view = render(
+    <ClientProvider client={createMockClient()}>
+      <QueryClientProvider
+        client={new QueryClient({ defaultOptions: { queries: { retry: false } } })}
+      >
+        <TooltipProvider>
+          <RouterProvider router={router} />
+        </TooltipProvider>
+      </QueryClientProvider>
+    </ClientProvider>,
+  );
+  return { ...view, router };
+}
+
+describe("Canonical single-sidebar Settings shell (#1042)", () => {
+  beforeEach(() => {
+    act(() => {
+      useLocaleStore.getState().setLanguage("ko");
+      useUiStore.getState().setNavOpen(false);
+    });
+  });
+
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  it("renders strictly 1 <aside> on desktop /settings/* with breadcrumb, canonical H1, search filter, and exits cleanly back to workspace", async () => {
+    mockDesktopViewport(1280);
+    const { container } = renderSettingsInShell(["/", "/settings/about"]);
+
+    const rail = await screen.findByTestId("settings-rail");
+    expect(container.querySelectorAll("aside")).toHaveLength(1);
+    expect(container.querySelector("aside")).toBe(rail);
+    expect(screen.queryByTestId("ambient-bar")).toBeNull();
+    expect(screen.queryByTestId("ambient-footer")).toBeNull();
+    expect(screen.getByTestId("settings-breadcrumb").textContent).toBe("설정 / 시스템");
+    expect(screen.getByTestId("settings-section-heading").textContent).toBe("기기 · 업데이트");
+    expect(screen.getByTestId("settings-exit-btn").textContent).toContain("작업으로 돌아가기");
+
+    const search = screen.getByTestId("settings-search-input") as HTMLInputElement;
+    fireEvent.change(search, { target: { value: "단축키" } });
+    expect(within(rail).getByText("키보드 단축키")).toBeTruthy();
+    expect(within(rail).queryByText("네트워크 접근")).toBeNull();
+
+    fireEvent.change(search, { target: { value: "존재하지않는검색어xyz" } });
+    expect(screen.getByTestId("settings-search-empty").textContent).toContain(
+      "맞는 설정을 찾지 못했습니다.",
+    );
+
+    fireEvent.click(screen.getByTestId("settings-close-btn"));
+    await waitFor(() => expect(screen.getByTestId("home-surface")).toBeTruthy());
+    expect(screen.getByTestId("ambient-bar")).toBeTruthy();
+    expect(screen.getByTestId("ambient-footer")).toBeTruthy();
+  });
+
+  it("keeps mobile section picker and mobile back controls available at 360px", async () => {
+    mockDesktopViewport(360);
+    renderSettingsInShell(["/settings/general"]);
+
+    const picker = (await screen.findByTestId("settings-section-picker")) as HTMLSelectElement;
+    expect(picker.value).toBe("general");
+    expect(screen.getByTestId("settings-mobile-back-btn")).toBeTruthy();
+    expect(screen.getByTestId("settings-section-heading").textContent).toBe("일반");
+  });
+});

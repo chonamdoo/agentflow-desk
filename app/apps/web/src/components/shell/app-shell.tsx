@@ -67,6 +67,8 @@ export function AppShell() {
   const viewportWidth = useWindowWidth();
   const setNavOpen = useUiStore((s) => s.setNavOpen);
   const sessionId = useCurrentSessionId();
+  const pathname = useRouterState({ select: (s) => s.location.pathname });
+  const isSettingsRoute = pathname === "/settings" || pathname.startsWith("/settings/");
   const currentSession = useSession(sessionId);
   const shellChrome = useShellChromeMode(currentSession);
   const hasWorkbench = hasRightPanel(currentSession);
@@ -77,7 +79,7 @@ export function AppShell() {
   useRightPanelAutoOpen(sessionId, hasWorkbench);
   useGlobalShortcuts();
   useFirstRunRedirect();
-  const inlineSidebar = !viewport.drawerNav;
+  const inlineSidebar = !viewport.drawerNav && !isSettingsRoute;
   const collapsed = viewport.railNav || layout.sidebarCollapsed;
   const sidebarWidth = resolveSidebarWidth(layout.sidebarWidth, viewportWidth);
   const rightPanelLayout = resolveRightPanelLayout({
@@ -97,6 +99,7 @@ export function AppShell() {
     <div
       data-e810-shell="true"
       data-shell-chrome={shellChrome.bottomChrome}
+      data-settings-shell={isSettingsRoute ? "true" : undefined}
       className="flex h-dvh overflow-hidden bg-[var(--bg)] text-[var(--fg)]"
     >
       {inlineSidebar ? (
@@ -141,7 +144,7 @@ export function AppShell() {
             isDisconnected && "pointer-events-none opacity-60",
           )}
         >
-          {shellChrome.isPhone ? null : <AmbientTopBar key="shell-top-bar" />}
+          {shellChrome.isPhone || isSettingsRoute ? null : <AmbientTopBar key="shell-top-bar" />}
           <HostDisconnectBanner />
           <HostModeBanner />
           <FirstRunAfBanner />
@@ -151,7 +154,7 @@ export function AppShell() {
           <div key="shell-outlet" className="flex min-h-0 flex-1 flex-col overflow-hidden">
             <Outlet />
           </div>
-          {shellChrome.bottomChrome === "desktop-footer" ? (
+          {shellChrome.bottomChrome === "desktop-footer" && !isSettingsRoute ? (
             <AmbientStatusFooter key="shell-desktop-footer" />
           ) : shellChrome.bottomChrome === "phone-tabs" ? (
             <MobileBottomNav

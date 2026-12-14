@@ -2,6 +2,7 @@ import { CODEDEN_VERSION } from "@codeden/contracts";
 import { Link, useNavigate, useRouter } from "@tanstack/react-router";
 import {
   AppWindow,
+  ArrowLeft,
   Bell,
   Bot,
   ChartColumnBig,
@@ -14,12 +15,14 @@ import {
   type LucideIcon,
   MessageSquare,
   Mic,
+  Search,
   Settings2,
   ShieldAlert,
   ShieldCheck,
   SlidersHorizontal,
   Smartphone,
   Sparkles,
+  X,
 } from "lucide-react";
 import { type ReactNode, useState } from "react";
 import { AfWorkflowDialog } from "@/components/af/af-workflow-dialog";
@@ -39,6 +42,7 @@ import { SettingRow, SettingsSection } from "@/components/settings/settings-ui";
 import { SettingsShortcuts } from "@/components/settings/shortcuts-section";
 import { UpdateCheck } from "@/components/settings/update-check";
 import { Logo } from "@/components/shell/logo";
+import { MobileNavButton } from "@/components/shell/mobile-nav";
 import { Button } from "@/components/ui/button";
 import { isMockMode } from "@/lib/api";
 import { isCapabilityAvailable } from "@/lib/capabilities";
@@ -46,7 +50,6 @@ import { type MessageKey, useI18n } from "@/lib/i18n";
 import { platform } from "@/lib/platform";
 import { useOptionalSnapshotData, useSnapshot, useSnapshotData } from "@/lib/queries";
 import { cn } from "@/lib/utils";
-import { PageHeader } from "./page-header";
 
 function CodingWorkflowSettingsCard() {
   const projects = useSnapshotData((s) => s.projects, []);
@@ -149,82 +152,237 @@ function About() {
   );
 }
 
-const SECTIONS: { id: string; labelKey: MessageKey; icon: LucideIcon; render: () => ReactNode }[] =
-  [
-    {
-      id: "general",
-      labelKey: "settings.nav.general",
-      icon: Settings2,
-      render: () => (
-        <>
-          <div id="af-workflow">
-            <CodingWorkflowSettingsCard />
-          </div>
-          <GeneralSettings />
-        </>
-      ),
-    },
-    {
-      id: "providers",
-      labelKey: "settings.nav.providers",
-      icon: Bot,
-      render: () => <ProviderSettings />,
-    },
-    {
-      id: "autonomy",
-      labelKey: "settings.nav.autonomy",
-      icon: ShieldCheck,
-      render: () => <AutonomySettings />,
-    },
-    {
-      id: "github",
-      labelKey: "settings.nav.github",
-      icon: GitPullRequest,
-      render: () => <GithubSettings />,
-    },
-    { id: "voice", labelKey: "settings.nav.voice", icon: Mic, render: () => <VoiceSettings /> },
-    {
-      id: "images",
-      labelKey: "settings.nav.images",
-      icon: ImageIcon,
-      render: () => <ImageSettings />,
-    },
-    {
-      id: "utility",
-      labelKey: "settings.nav.utility",
-      icon: Cpu,
-      render: () => <UtilitySettings />,
-    },
-    {
-      id: "notifications",
-      labelKey: "settings.nav.notifications",
-      icon: Bell,
-      render: () => <NotificationSettings />,
-    },
-    {
-      id: "network",
-      labelKey: "settings.nav.network",
-      icon: Smartphone,
-      render: () => <NetworkSettings />,
-    },
-    ...(platform.capabilities.osIntegration
-      ? [
-          {
-            id: "desktop",
-            labelKey: "settings.nav.desktop" as const,
-            icon: AppWindow,
-            render: () => <DesktopSettings />,
-          },
-        ]
-      : []),
-    {
-      id: "shortcuts",
-      labelKey: "settings.nav.shortcuts",
-      icon: Keyboard,
-      render: () => <SettingsShortcuts />,
-    },
-    { id: "about", labelKey: "settings.nav.about", icon: Info, render: () => <About /> },
-  ];
+type SettingsGroupId = "personal" | "workspace" | "system";
+
+interface SettingsSectionDef {
+  id: string;
+  group: SettingsGroupId;
+  labelKey: MessageKey;
+  headingKey?: MessageKey;
+  descKey: MessageKey;
+  keywords: string;
+  icon: LucideIcon;
+  render: () => ReactNode;
+}
+
+interface SettingsCrossLink {
+  to: "/channels" | "/agents" | "/reports" | "/incidents" | "/setup";
+  group: SettingsGroupId;
+  labelKey: MessageKey;
+  keywords: string;
+  icon: LucideIcon;
+}
+
+const GROUP_ORDER: { id: SettingsGroupId; labelKey: MessageKey }[] = [
+  { id: "personal", labelKey: "settings.group.personal" },
+  { id: "workspace", labelKey: "settings.group.workspace" },
+  { id: "system", labelKey: "settings.group.system" },
+];
+
+const SECTIONS: SettingsSectionDef[] = [
+  {
+    id: "general",
+    group: "personal",
+    labelKey: "settings.nav.general",
+    descKey: "settings.desc.general",
+    keywords:
+      "일반 테마 언어 다크 라이트 후속 재시도 워크트리 정지 작업 흐름 general theme language",
+    icon: Settings2,
+    render: () => (
+      <>
+        <div id="af-workflow">
+          <CodingWorkflowSettingsCard />
+        </div>
+        <GeneralSettings />
+      </>
+    ),
+  },
+  {
+    id: "notifications",
+    group: "personal",
+    labelKey: "settings.nav.notifications",
+    descKey: "settings.desc.notifications",
+    keywords: "알림 소리 조용한 시간 notifications sound quiet",
+    icon: Bell,
+    render: () => <NotificationSettings />,
+  },
+  {
+    id: "voice",
+    group: "personal",
+    labelKey: "settings.nav.voice",
+    descKey: "settings.desc.voice",
+    keywords: "음성 받아쓰기 마이크 whisper voice dictation microphone",
+    icon: Mic,
+    render: () => <VoiceSettings />,
+  },
+  {
+    id: "shortcuts",
+    group: "personal",
+    labelKey: "settings.nav.shortcuts",
+    descKey: "settings.desc.shortcuts",
+    keywords: "단축키 키보드 핫키 shortcuts keyboard hotkeys",
+    icon: Keyboard,
+    render: () => <SettingsShortcuts />,
+  },
+  {
+    id: "providers",
+    group: "workspace",
+    labelKey: "settings.nav.providers",
+    descKey: "settings.desc.providers",
+    keywords: "프로바이더 모델 계정 claude codex antigravity providers models accounts",
+    icon: Bot,
+    render: () => <ProviderSettings />,
+  },
+  {
+    id: "autonomy",
+    group: "workspace",
+    labelKey: "settings.nav.autonomy",
+    descKey: "settings.desc.autonomy",
+    keywords: "자율 권한 승인 정책 autonomy permissions approvals",
+    icon: ShieldCheck,
+    render: () => <AutonomySettings />,
+  },
+  {
+    id: "github",
+    group: "workspace",
+    labelKey: "settings.nav.github",
+    descKey: "settings.desc.github",
+    keywords: "github pr 저장소 풀리퀘스트 repository",
+    icon: GitPullRequest,
+    render: () => <GithubSettings />,
+  },
+  {
+    id: "images",
+    group: "workspace",
+    labelKey: "settings.nav.images",
+    descKey: "settings.desc.images",
+    keywords: "이미지 생성 모델 images generation",
+    icon: ImageIcon,
+    render: () => <ImageSettings />,
+  },
+  {
+    id: "utility",
+    group: "workspace",
+    labelKey: "settings.nav.utility",
+    descKey: "settings.desc.utility",
+    keywords: "유틸리티 보조 모델 요약 utility auxiliary",
+    icon: Cpu,
+    render: () => <UtilitySettings />,
+  },
+  {
+    id: "network",
+    group: "system",
+    labelKey: "settings.nav.network",
+    descKey: "settings.desc.network",
+    keywords: "네트워크 페어링 모바일 원격 기기 tailscale network pairing remote devices",
+    icon: Smartphone,
+    render: () => <NetworkSettings />,
+  },
+  ...(platform.capabilities.osIntegration
+    ? [
+        {
+          id: "desktop",
+          group: "system" as const,
+          labelKey: "settings.nav.desktop" as const,
+          descKey: "settings.desc.desktop" as const,
+          keywords: "앱 데스크톱 시스템 desktop app os",
+          icon: AppWindow,
+          render: () => <DesktopSettings />,
+        },
+      ]
+    : []),
+  {
+    id: "about",
+    group: "system",
+    labelKey: "settings.nav.about",
+    headingKey: "settings.heading.about",
+    descKey: "settings.desc.about",
+    keywords: "정보 버전 업데이트 기기 about version updates release",
+    icon: Info,
+    render: () => <About />,
+  },
+];
+
+const CROSS_LINKS: SettingsCrossLink[] = [
+  {
+    to: "/channels",
+    group: "workspace",
+    labelKey: "settings.nav.connections",
+    keywords: "연결 채널 수신 channels connections",
+    icon: MessageSquare,
+  },
+  {
+    to: "/agents",
+    group: "workspace",
+    labelKey: "settings.nav.devConfig",
+    keywords: "개발 설정 에이전트 구성 mcp 훅 스킬 agents config",
+    icon: SlidersHorizontal,
+  },
+  {
+    to: "/reports",
+    group: "system",
+    labelKey: "settings.nav.usage",
+    keywords: "사용량 리포트 비용 예산 usage reports cost budget",
+    icon: ChartColumnBig,
+  },
+  {
+    to: "/incidents",
+    group: "system",
+    labelKey: "settings.nav.safety",
+    keywords: "안전 진단 장애 문제 해결 safety diagnostics incidents",
+    icon: ShieldAlert,
+  },
+  {
+    to: "/setup",
+    group: "system",
+    labelKey: "settings.nav.firstRunSetup",
+    keywords: "초기 설정 온보딩 first run setup",
+    icon: Sparkles,
+  },
+];
+
+function SettingsCrossNavLink({ link, label }: { link: SettingsCrossLink; label: string }) {
+  const cls =
+    "set-row transition-colors hover:bg-[var(--s1)] hover:text-foreground pointer-coarse:min-h-11";
+  const body = (
+    <>
+      <link.icon className="size-4 shrink-0 text-[var(--fg3)]" />
+      <span>{label}</span>
+    </>
+  );
+  switch (link.to) {
+    case "/channels":
+      return (
+        <Link to="/channels" data-testid="settings-nav-connections" className={cls}>
+          {body}
+        </Link>
+      );
+    case "/agents":
+      return (
+        <Link to="/agents" data-testid="settings-nav-dev-config" className={cls}>
+          {body}
+        </Link>
+      );
+    case "/reports":
+      return (
+        <Link to="/reports" data-testid="settings-nav-usage" className={cls}>
+          {body}
+        </Link>
+      );
+    case "/incidents":
+      return (
+        <Link to="/incidents" data-testid="settings-nav-safety" className={cls}>
+          {body}
+        </Link>
+      );
+    case "/setup":
+      return (
+        <Link to="/setup" className={cls}>
+          {body}
+        </Link>
+      );
+  }
+}
 
 export function SettingsPage({ section }: { section: string }) {
   const capabilities = useOptionalSnapshotData((s) => s.capabilities, undefined);
@@ -233,6 +391,7 @@ export function SettingsPage({ section }: { section: string }) {
     ? SECTIONS
     : SECTIONS.filter((s) => s.id !== "utility");
   const active = visibleSections.find((s) => s.id === section) ?? visibleSections[0];
+  const [searchQuery, setSearchQuery] = useState("");
   const navigate = useNavigate();
   const router = useRouter({ warn: false });
   const { t } = useI18n();
@@ -243,123 +402,161 @@ export function SettingsPage({ section }: { section: string }) {
     }
     void navigate({ to: "/" });
   };
+  const queryTerms = searchQuery.trim().normalize("NFC").toLowerCase().split(/\s+/).filter(Boolean);
+  const matchesQuery = (label: string, extra: string) => {
+    if (queryTerms.length === 0) return true;
+    const haystack = `${label} ${extra}`.normalize("NFC").toLowerCase();
+    return queryTerms.every((term) => haystack.includes(term));
+  };
+  const activeGroup = GROUP_ORDER.find((g) => g.id === active?.group) ?? GROUP_ORDER[0];
+  const filteredGroups = GROUP_ORDER.map((group) => ({
+    ...group,
+    sections: visibleSections.filter(
+      (s) => s.group === group.id && matchesQuery(t(s.labelKey), `${t(s.descKey)} ${s.keywords}`),
+    ),
+    links: CROSS_LINKS.filter(
+      (link) => link.group === group.id && matchesQuery(t(link.labelKey), link.keywords),
+    ),
+  })).filter((g) => g.sections.length > 0 || g.links.length > 0);
+
   return (
-    <>
-      <PageHeader
-        icon={<Settings2 />}
-        title={t("settings.title")}
-        meta={active ? t(active.labelKey) : undefined}
-        onBack={handleBack}
-      />
-      <div className="shrink-0 border-b border-border px-4 py-2 md:hidden">
-        <select
-          aria-label={t("settings.sectionPicker")}
-          className="in h-10 px-3 text-[13px]"
-          value={active?.id}
-          onChange={(e) =>
-            void navigate({ to: "/settings/$section", params: { section: e.target.value } })
-          }
-          data-testid="settings-section-picker"
+    <div className="set min-h-0 flex-1" data-testid="settings-shell">
+      <aside
+        aria-label={t("settings.sectionNav")}
+        className="set-rail hidden md:flex"
+        data-testid="settings-rail"
+      >
+        <button
+          type="button"
+          onClick={handleBack}
+          aria-label="Back"
+          title={t("settings.exitToWork")}
+          data-testid="settings-exit-btn"
+          className="set-exit ds-press"
         >
-          {visibleSections.map((s) => (
-            <option key={s.id} value={s.id}>
-              {t(s.labelKey)}
-            </option>
-          ))}
-        </select>
-      </div>
-      <div className="set min-h-0 flex-1 max-md:flex max-md:flex-col">
-        <nav
-          aria-label={t("settings.sectionNav")}
-          className="set-rail hidden space-y-0.5 md:block"
-          data-testid="settings-rail"
-        >
-          {visibleSections.slice(0, 2).map((s) => {
-            const current = s.id === active?.id;
-            return (
-              <Link
-                key={s.id}
-                to="/settings/$section"
-                params={{ section: s.id }}
-                aria-current={current ? "page" : undefined}
-                data-section={s.id}
-                className={cn(
-                  "set-row ds-press hover:bg-[var(--s1)] hover:text-foreground pointer-coarse:min-h-10",
-                  current &&
-                    "bg-[var(--s2)] font-[620] text-foreground shadow-[inset_0_1px_0_var(--hl),inset_0_0_0_1px_var(--line),var(--lift-1)]",
-                )}
-              >
-                <s.icon className={cn("size-4 shrink-0", current && "text-[var(--ember)]")} />
-                <span>{t(s.labelKey)}</span>
-              </Link>
-            );
-          })}
-          <Link
-            to="/channels"
-            data-testid="settings-nav-connections"
-            className="set-row transition-colors hover:bg-[var(--s1)] hover:text-foreground"
+          <ArrowLeft className="size-4 shrink-0" />
+          <span>{t("settings.exitToWork")}</span>
+        </button>
+        <div className="set-index scroll-thin">
+          <h2 className="set-index-title">{t("settings.title")}</h2>
+          <label className="set-search">
+            <Search className="size-4 shrink-0" aria-hidden="true" />
+            <input
+              type="search"
+              value={searchQuery}
+              onChange={(e) => setSearchQuery(e.target.value)}
+              aria-label={t("settings.searchPlaceholder")}
+              placeholder={t("settings.searchPlaceholder")}
+              data-testid="settings-search-input"
+            />
+          </label>
+          {filteredGroups.length > 0 ? (
+            filteredGroups.map((group) => (
+              <section key={group.id} className="set-group" data-settings-group={group.id}>
+                <h4 className="set-group-title">{t(group.labelKey)}</h4>
+                {group.sections.map((s) => {
+                  const current = s.id === active?.id;
+                  return (
+                    <Link
+                      key={s.id}
+                      to="/settings/$section"
+                      params={{ section: s.id }}
+                      aria-current={current ? "page" : undefined}
+                      data-section={s.id}
+                      className={cn(
+                        "set-row ds-press hover:bg-[var(--s1)] hover:text-foreground pointer-coarse:min-h-11",
+                        current &&
+                          "bg-[var(--s2)] font-semibold text-foreground shadow-[inset_0_1px_0_var(--hl),inset_0_0_0_1px_var(--line),var(--lift-1)]",
+                      )}
+                    >
+                      <s.icon
+                        className={cn(
+                          "size-4 shrink-0",
+                          current ? "text-[var(--action)]" : "text-[var(--fg3)]",
+                        )}
+                      />
+                      <span>{t(s.labelKey)}</span>
+                    </Link>
+                  );
+                })}
+                {group.links.map((link) => (
+                  <SettingsCrossNavLink key={link.to} link={link} label={t(link.labelKey)} />
+                ))}
+              </section>
+            ))
+          ) : (
+            <p
+              className="mt-[var(--s6u)] px-[var(--s2_5u)] text-[length:var(--t-body)] text-[var(--fg3)]"
+              data-testid="settings-search-empty"
+            >
+              {t("settings.searchEmpty")}
+            </p>
+          )}
+        </div>
+      </aside>
+
+      <div className="set-workspace">
+        <header className="set-head" data-testid="settings-head">
+          <div className="flex min-w-0 flex-1 items-center gap-[var(--s2u)] md:hidden">
+            <MobileNavButton />
+            <Button
+              type="button"
+              size="icon-sm"
+              variant="ghost"
+              aria-label={t("settings.exitToWork")}
+              onClick={handleBack}
+              data-testid="settings-mobile-back-btn"
+            >
+              <ArrowLeft className="size-4" />
+            </Button>
+            <select
+              aria-label={t("settings.sectionPicker")}
+              className="in h-[var(--sz-control-md)] min-w-0 flex-1 px-[var(--s3u)] text-[length:var(--t-ui)]"
+              value={active?.id}
+              onChange={(e) =>
+                void navigate({ to: "/settings/$section", params: { section: e.target.value } })
+              }
+              data-testid="settings-section-picker"
+            >
+              {visibleSections.map((s) => (
+                <option key={s.id} value={s.id}>
+                  {t(s.labelKey)}
+                </option>
+              ))}
+            </select>
+          </div>
+          <span className="hidden md:inline" data-testid="settings-breadcrumb">
+            {t("settings.title")} / {activeGroup ? t(activeGroup.labelKey) : ""}
+          </span>
+          <Button
+            type="button"
+            size="icon-sm"
+            variant="ghost"
+            aria-label={t("settings.close")}
+            title={t("settings.close")}
+            onClick={handleBack}
+            data-testid="settings-close-btn"
+            className="hidden shrink-0 md:inline-flex"
           >
-            <MessageSquare className="size-4 shrink-0" />
-            <span>{t("settings.nav.connections")}</span>
-          </Link>
-          <Link
-            to="/agents"
-            data-testid="settings-nav-dev-config"
-            className="set-row transition-colors hover:bg-[var(--s1)] hover:text-foreground"
-          >
-            <SlidersHorizontal className="size-4 shrink-0" />
-            <span>{t("settings.nav.devConfig")}</span>
-          </Link>
-          <Link
-            to="/reports"
-            data-testid="settings-nav-usage"
-            className="set-row transition-colors hover:bg-[var(--s1)] hover:text-foreground"
-          >
-            <ChartColumnBig className="size-4 shrink-0" />
-            <span>{t("settings.nav.usage")}</span>
-          </Link>
-          <Link
-            to="/incidents"
-            data-testid="settings-nav-safety"
-            className="set-row transition-colors hover:bg-[var(--s1)] hover:text-foreground"
-          >
-            <ShieldAlert className="size-4 shrink-0" />
-            <span>{t("settings.nav.safety")}</span>
-          </Link>
-          <hr className="hr my-2.5 mx-2" />
-          {visibleSections.slice(2).map((s) => {
-            const current = s.id === active?.id;
-            return (
-              <Link
-                key={s.id}
-                to="/settings/$section"
-                params={{ section: s.id }}
-                aria-current={current ? "page" : undefined}
-                data-section={s.id}
-                className={cn(
-                  "set-row ds-press hover:bg-[var(--s1)] hover:text-foreground pointer-coarse:min-h-10",
-                  current &&
-                    "bg-[var(--s2)] font-[620] text-foreground shadow-[inset_0_1px_0_var(--hl),inset_0_0_0_1px_var(--line),var(--lift-1)]",
-                )}
-              >
-                <s.icon className={cn("size-4 shrink-0", current && "text-[var(--ember)]")} />
-                <span>{t(s.labelKey)}</span>
-              </Link>
-            );
-          })}
-          <hr className="hr my-2.5 mx-2" />
-          <Link
-            to="/setup"
-            className="set-row transition-colors hover:bg-[var(--s1)] hover:text-foreground"
-          >
-            <Sparkles className="size-4 shrink-0" />
-            <span>{t("settings.nav.firstRunSetup")}</span>
-          </Link>
-        </nav>
-        <div className="set-body min-h-0 flex-1 scroll-thin">
-          <div className="mx-auto w-full max-w-3xl">{active?.render()}</div>
+            <X className="size-4" />
+          </Button>
+        </header>
+        <div className="set-body scroll-thin">
+          <div className="set-detail">
+            {active ? (
+              <>
+                <h1 className="set-heading" data-testid="settings-section-heading">
+                  {t(active.headingKey ?? active.labelKey)}
+                </h1>
+                <p className="set-subtitle" data-testid="settings-section-subtitle">
+                  {t(active.descKey)}
+                </p>
+              </>
+            ) : null}
+            {active?.render()}
+          </div>
         </div>
       </div>
-    </>
+    </div>
   );
 }
