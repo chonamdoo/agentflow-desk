@@ -192,6 +192,9 @@ function normalizeRemoteDeviceWire(value: unknown): unknown {
   return {
     ...value,
     address: value.address === undefined ? null : value.address,
+    boundHost: value.boundHost === null ? undefined : value.boundHost,
+    scope: value.scope === null ? undefined : value.scope,
+    platform: value.platform === null ? undefined : value.platform,
     lastSeenAt: resolveAliasedNullableTimestamp(value, "lastSeenAt", "last_seen_at"),
     current: resolveAliasedBoolean(value, "current", "is_current"),
   };
@@ -341,7 +344,9 @@ export const TailscaleStatus = z.object({
       scope: MobileScope,
       expiresAt: Timestamp,
     })
-    .nullable(),
+    .nullable()
+    .optional()
+    .default(null),
   pairedDeviceCount: z.int().nonnegative(),
   lastError: z
     .object({

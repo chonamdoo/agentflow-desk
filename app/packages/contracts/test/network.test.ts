@@ -20,6 +20,7 @@ import {
   SetNetworkPasswordRequest,
   SetNetworkPasswordResponse,
   TailscalePairRequest,
+  TailscaleStatus,
 } from "../src";
 
 const roundTrip = <T>(schema: { parse: (v: unknown) => T }, value: T) =>
@@ -173,6 +174,48 @@ describe("network access contracts", () => {
     });
     expect(classifyRemoteDevice(sshAttachDevice)).toBe("ssh-attach");
 
+    const nullOptionalsDevice = RemoteDevice.parse({
+      id: "mob-null-opt",
+      label: "Paired Without Platform",
+      platform: null,
+      scope: "mobile:standard",
+      boundHost: null,
+      createdAt: "2026-12-13T12:00:00.000Z",
+      last_seen_at: "2026-12-13T12:01:00.000Z",
+      expiresAt: "2027-01-12T12:00:00.000Z",
+      is_current: false,
+    });
+    expect(nullOptionalsDevice).toEqual({
+      id: "mob-null-opt",
+      label: "Paired Without Platform",
+      address: null,
+      boundHost: undefined,
+      scope: "mobile:standard",
+      platform: undefined,
+      createdAt: "2026-12-13T12:00:00.000Z",
+      lastSeenAt: "2026-12-13T12:01:00.000Z",
+      expiresAt: "2027-01-12T12:00:00.000Z",
+      current: false,
+    });
+    expect(classifyRemoteDevice(nullOptionalsDevice)).toBe("mobile");
+
+    const nullScopeDevice = RemoteDevice.parse({
+      id: "lan-null-opt",
+      label: "Safari on Mac",
+      address: "192.168.1.50",
+      platform: null,
+      scope: null,
+      boundHost: null,
+      createdAt: "2026-12-13T12:05:00.000Z",
+      last_seen_at: null,
+      expiresAt: "2027-01-12T12:05:00.000Z",
+      is_current: false,
+    });
+    expect(nullScopeDevice.platform).toBeUndefined();
+    expect(nullScopeDevice.scope).toBeUndefined();
+    expect(nullScopeDevice.boundHost).toBeUndefined();
+    expect(classifyRemoteDevice(nullScopeDevice)).toBe("lan");
+
     const withDevices = NetworkStatus.parse({
       ...loopbackWire,
       hasPassword: true,
@@ -180,6 +223,8 @@ describe("network access contracts", () => {
         {
           id: "mob-1",
           label: "iPhone 16",
+          platform: null,
+          scope: "mobile:standard",
           boundHost: "https://desk.tailnet.ts.net",
           createdAt: "2026-12-13T10:00:00.000Z",
           last_seen_at: "2026-12-13T10:05:00.000Z",
@@ -195,14 +240,49 @@ describe("network access contracts", () => {
           current: true,
           is_current: true,
         },
+        {
+          id: "mob-null-opt",
+          label: "Loopback Phone",
+          platform: null,
+          scope: "mobile:standard",
+          boundHost: null,
+          createdAt: "2026-12-13T12:00:00.000Z",
+          last_seen_at: "2026-12-13T12:01:00.000Z",
+          expiresAt: "2027-01-12T12:00:00.000Z",
+          is_current: false,
+        },
       ],
     });
     expect(withDevices.passwordSet).toBe(true);
     expect(withDevices.passwordSetAt).toBeNull();
     expect(withDevices.devices[0]?.address).toBeNull();
+    expect(withDevices.devices[0]?.platform).toBeUndefined();
     expect(withDevices.devices[0]?.boundHost).toBe("https://desk.tailnet.ts.net");
     expect(withDevices.devices[1]?.lastSeenAt).toBeNull();
     expect(withDevices.devices[1]?.current).toBe(true);
+    expect(withDevices.devices[2]?.platform).toBeUndefined();
+    expect(withDevices.devices[2]?.boundHost).toBeUndefined();
+    expect(withDevices.devices[2] && classifyRemoteDevice(withDevices.devices[2])).toBe("mobile");
+
+    const tsStatusWithoutActivePairing = TailscaleStatus.parse({
+      featureEnabled: true,
+      enabled: false,
+      available: false,
+      ok: false,
+      state: "disabled",
+      host: null,
+      magicDnsName: null,
+      dnsName: null,
+      baseUrl: null,
+      servePort: 443,
+      tsIngressPort: null,
+      tailscaleIps: [],
+      httpsServeEnabled: false,
+      pairedDeviceCount: 2,
+      lastError: null,
+    });
+    expect(tsStatusWithoutActivePairing.activePairing).toBeNull();
+    expect(tsStatusWithoutActivePairing.pairedDeviceCount).toBe(2);
   });
 
   it("classifies paired mobile, desktop:attach, and LAN devices distinctly and validates strict revoke responses", () => {

@@ -272,6 +272,33 @@ describe("Settings › Network access", () => {
     expect(screen.getByTestId("tailscale-mobile-device")).toBeTruthy();
   });
 
+  it("does not treat signOutAll ok:false as successful sign-out", async () => {
+    const user = userEvent.setup();
+    const client = createMockClient();
+    const baseStatus = await client.network.status();
+    let statusCalls = 0;
+    const signOutAll = vi.fn(async () => ({ ok: false as unknown as true }));
+    const customClient: CodeDenClient = {
+      ...client,
+      network: {
+        ...client.network,
+        status: async () => {
+          statusCalls += 1;
+          return baseStatus;
+        },
+        signOutAll,
+      },
+    };
+
+    renderWithClient(<NetworkSettings />, customClient);
+    await screen.findByTestId("network-device");
+    const callsBefore = statusCalls;
+    await user.click(screen.getByRole("button", { name: /Sign out all/i }));
+    await waitFor(() => expect(signOutAll).toHaveBeenCalledTimes(1));
+    expect(statusCalls).toBe(callsBefore);
+    expect(screen.getByTestId("network-device")).toBeTruthy();
+  });
+
   it("explains how to enable Tailscale mobile pairing when the feature flag is off", async () => {
     const client = createMockClient();
     const disabledClient: CodeDenClient = {

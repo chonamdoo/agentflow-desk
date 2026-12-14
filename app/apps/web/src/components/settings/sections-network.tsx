@@ -215,7 +215,7 @@ function DeviceRow({
   testId?: string;
 }) {
   const { t } = useI18n();
-  const mobile = /iphone|ipad|android/i.test(device.label);
+  const mobile = classifyRemoteDevice(device) === "mobile";
   const Icon = mobile ? Smartphone : Monitor;
   return (
     <div className="flex items-center gap-3 px-4 py-3" data-testid={testId}>
@@ -320,6 +320,51 @@ function TailscaleMobileSection({
     onError: (e) => toast.error(t("settings.network.tsQrError"), { description: e.message }),
   });
 
+  const pairedDevicesList = (
+    <div className="border-t border-border" data-testid="tailscale-devices">
+      <div className="flex items-center justify-between px-4 py-2.5 text-2xs font-medium text-muted-foreground">
+        <span>{t("settings.network.tsPairedDevices", { count: devices.length })}</span>
+      </div>
+      {devices.length === 0 ? (
+        <p className="px-4 pb-3.5 text-[13px] text-muted-foreground">
+          {t("settings.network.tsNoPairedDevices")}
+        </p>
+      ) : (
+        devices.map((device) => (
+          <div
+            key={device.id}
+            className="flex items-center gap-3 border-t border-border/60 px-4 py-3"
+            data-testid="tailscale-mobile-device"
+          >
+            <Smartphone className="size-4 shrink-0 text-muted-foreground" />
+            <div className="min-w-0 flex-1">
+              <div className="truncate text-[13.5px] font-medium" title={device.label}>
+                {device.label || deviceName(device.label)}
+              </div>
+              <div className="truncate text-2xs text-muted-foreground">
+                {t("settings.network.tsDeviceMeta", {
+                  seen: device.lastSeenAt
+                    ? ago(device.lastSeenAt)
+                    : t("settings.network.unknownLastSeen"),
+                  paired: ago(device.createdAt),
+                })}
+              </div>
+            </div>
+            <Button
+              size="sm"
+              variant="outline"
+              data-testid="tailscale-revoke-device"
+              disabled={revoking}
+              onClick={() => onRevokeDevice(device.id)}
+            >
+              <LogOut /> {t("settings.network.tsRevoke")}
+            </Button>
+          </div>
+        ))
+      )}
+    </div>
+  );
+
   if (remote) {
     return (
       <SettingsSection
@@ -349,6 +394,7 @@ function TailscaleMobileSection({
         >
           {disabled ? t("settings.network.tsDisabledBody") : tsError.message}
         </p>
+        {devices.length > 0 && pairedDevicesList}
       </SettingsSection>
     );
   }
@@ -571,48 +617,7 @@ function TailscaleMobileSection({
           </SettingRow>
         )}
 
-        <div className="border-t border-border" data-testid="tailscale-devices">
-          <div className="flex items-center justify-between px-4 py-2.5 text-2xs font-medium text-muted-foreground">
-            <span>{t("settings.network.tsPairedDevices", { count: devices.length })}</span>
-          </div>
-          {devices.length === 0 ? (
-            <p className="px-4 pb-3.5 text-[13px] text-muted-foreground">
-              {t("settings.network.tsNoPairedDevices")}
-            </p>
-          ) : (
-            devices.map((device) => (
-              <div
-                key={device.id}
-                className="flex items-center gap-3 border-t border-border/60 px-4 py-3"
-                data-testid="tailscale-mobile-device"
-              >
-                <Smartphone className="size-4 shrink-0 text-muted-foreground" />
-                <div className="min-w-0 flex-1">
-                  <div className="truncate text-[13.5px] font-medium" title={device.label}>
-                    {device.label || deviceName(device.label)}
-                  </div>
-                  <div className="truncate text-2xs text-muted-foreground">
-                    {t("settings.network.tsDeviceMeta", {
-                      seen: device.lastSeenAt
-                        ? ago(device.lastSeenAt)
-                        : t("settings.network.unknownLastSeen"),
-                      paired: ago(device.createdAt),
-                    })}
-                  </div>
-                </div>
-                <Button
-                  size="sm"
-                  variant="outline"
-                  data-testid="tailscale-revoke-device"
-                  disabled={revoking}
-                  onClick={() => onRevokeDevice(device.id)}
-                >
-                  <LogOut /> {t("settings.network.tsRevoke")}
-                </Button>
-              </div>
-            ))
-          )}
-        </div>
+        {pairedDevicesList}
       </SettingsSection>
     </div>
   );
@@ -652,7 +657,11 @@ export function NetworkSettings() {
         }
         return res;
       }
-      return client.network.signOutAll();
+      const res = await client.network.signOutAll();
+      if (!res.ok) {
+        throw new Error(t("settings.network.signOutError"));
+      }
+      return res;
     },
     onSuccess: () => {
       void queryClient.invalidateQueries({ queryKey: NETWORK_KEY });
