@@ -4525,7 +4525,12 @@ impl DeskDb {
     }
 
     pub fn upsert_bot_page(&self, bot_id: &str, body: &Value) -> Result<Value, DbError> {
-        let _ = self.get_bot(bot_id)?;
+        let bot = self.get_bot(bot_id)?;
+        let bid = bot
+            .get("botId")
+            .and_then(Value::as_str)
+            .unwrap_or(bot_id)
+            .to_string();
         let page_id = body
             .get("pageId")
             .and_then(Value::as_str)
@@ -4543,25 +4548,56 @@ impl DeskDb {
             .filter(|k| *k == "html_subset" || *k == "page_blocks_v1")
             .unwrap_or("page_blocks_v1")
             .to_string();
-        let sha = sha256_lower_hex(format!("{bot_id}:{page_id}:{title}").as_bytes());
         let now = now_millis();
+        let expires_at = body.get("expiresAt").and_then(Value::as_i64).or_else(|| {
+            body.get("ttlSeconds")
+                .and_then(Value::as_i64)
+                .filter(|s| *s > 0)
+                .map(|s| now.saturating_add(s.saturating_mul(1000)))
+        });
+        let sha = sha256_lower_hex(format!("{bid}:{page_id}:{title}:{source_kind}").as_bytes());
         self.with_conn(|conn| {
             with_write_tx(conn, |tx| {
+                let existing_owner: Option<String> = tx
+                    .query_row(
+                        "SELECT bot_id FROM bot_pages WHERE page_id = ?1 LIMIT 1",
+                        params![page_id],
+                        |r| r.get(0),
+                    )
+                    .optional()?;
+                if let Some(owner_bot) = existing_owner
+                    && owner_bot != bid
+                {
+                    return Err(DbError::Conflict {
+                        code: "page_id_owned_by_other_bot",
+                        message: "Page ID already belongs to another bot".to_string(),
+                    });
+                }
                 tx.execute(
                     "INSERT INTO bot_pages (page_id, bot_id, owner_id, title, source_kind, current_version, \
                      visibility, allowed_readers_json, bundle_path, compiled_sha256, source_sha256, \
-                     data_snapshot_sha256, assets_sha256, style_sha256, compiler_version, created_at, updated_at) \
-                     VALUES (?1, ?2, 'local-human', ?3, ?4, 1, 'private', '[]', ?5, ?6, ?6, ?6, ?6, ?6, 'v1', ?7, ?7) \
-                     ON CONFLICT(page_id) DO UPDATE SET title = excluded.title, current_version = current_version + 1, updated_at = excluded.updated_at",
-                    params![page_id, bot_id, title, source_kind, format!("pages/{page_id}"), sha, now],
+                     data_snapshot_sha256, assets_sha256, style_sha256, compiler_version, expires_at, created_at, updated_at) \
+                     VALUES (?1, ?2, 'local-human', ?3, ?4, 1, 'private', '[]', ?5, ?6, ?6, ?6, ?6, ?6, 'v1', ?7, ?8, ?8) \
+                     ON CONFLICT(page_id) DO UPDATE SET title = excluded.title, source_kind = excluded.source_kind, \
+                     expires_at = COALESCE(excluded.expires_at, bot_pages.expires_at), \
+                     current_version = current_version + 1, updated_at = excluded.updated_at",
+                    params![page_id, bid, title, source_kind, format!("pages/{page_id}"), sha, expires_at, now],
                 )?;
                 append_event_on_conn(
                     tx,
                     None,
                     "bot.page.updated",
-                    &json!({ "botId": bot_id, "pageId": page_id }),
+                    &json!({ "botId": bid, "pageId": page_id }),
                 )?;
-                Ok(json!({ "pageId": page_id, "botId": bot_id, "title": title, "sourceKind": source_kind, "visibility": "private" }))
+                Ok(json!({
+                    "pageId": page_id,
+                    "botId": bid,
+                    "title": title,
+                    "sourceKind": source_kind,
+                    "visibility": "private",
+                    "expiresAt": expires_at,
+                    "updatedAt": now
+                }))
             })
         })
     }
@@ -5258,13 +5294,19 @@ impl DeskDb {
     }
 
     pub fn revoke_bot_page(&self, bot_id: &str, page_id: &str) -> Result<Value, DbError> {
+        let bot = self.get_bot(bot_id)?;
+        let bid = bot
+            .get("botId")
+            .and_then(Value::as_str)
+            .unwrap_or(bot_id)
+            .to_string();
         let now = now_millis();
         self.with_conn(|conn| {
             with_write_tx(conn, |tx| {
                 let exists: Option<i64> = tx
                     .query_row(
                         "SELECT 1 FROM bot_pages WHERE page_id = ?1 AND bot_id = ?2 LIMIT 1",
-                        params![page_id, bot_id],
+                        params![page_id, bid],
                         |r| r.get(0),
                     )
                     .optional()?;
@@ -5279,18 +5321,18 @@ impl DeskDb {
                      SET visibility = 'private', approved_version = NULL, share_approval_id = NULL, \
                      share_approval_digest = NULL, revoked_at = COALESCE(revoked_at, ?1), updated_at = ?1 \
                      WHERE page_id = ?2 AND bot_id = ?3",
-                    params![now, page_id, bot_id],
+                    params![now, page_id, bid],
                 )?;
                 append_event_on_conn(
                     tx,
                     None,
                     "bot.page.revoked",
-                    &json!({ "botId": bot_id, "pageId": page_id, "revokedAt": now }),
+                    &json!({ "botId": bid, "pageId": page_id, "revokedAt": now }),
                 )?;
                 Ok(())
             })
         })?;
-        let page = self.get_bot_page(bot_id, page_id)?;
+        let page = self.get_bot_page(&bid, page_id)?;
         Ok(json!({ "ok": true, "revoked": true, "page": page }))
     }
 
