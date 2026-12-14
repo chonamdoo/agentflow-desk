@@ -17,7 +17,9 @@ use crate::bench::BenchTracker;
 use crate::cli::Args;
 use crate::composer::{ComposerAttachment, ComposerAttachmentKind};
 use crate::icons::DeskAssets;
+use crate::project_home_confirm::PreSendReadiness;
 use crate::project_home_starters::{StarterAction, StarterResolutionMode, home_starter_cards};
+use crate::thread_pane::can_interrupt_session;
 use crate::ui_components::home_project_request::HomeProjectTarget;
 use crate::{CenterMode, DeskApp, build_app_keybindings};
 
@@ -1380,6 +1382,54 @@ pub fn run() {
                 assert_eq!(overwrite_undo_text, "기존 홈 작업 메모");
                 assert_eq!(overwrite_undo_files, vec!["home-keep.txt".to_string()]);
 
+                let (orch_sid_before_block, pre_send_precond) = app_entity
+                    .read_with(cx, |app, cx| {
+                        let pane = app.thread_pane.read(cx);
+                        (
+                            app.orchestrator_session_id.clone(),
+                            (
+                                pane.session_status.clone(),
+                                can_interrupt_session(&pane.session_status),
+                                pane.is_session_archived(),
+                                pane.can_send(),
+                                app.current_thread_pre_send_readiness(),
+                            ),
+                        )
+                    })
+                    .expect("read pre-send preconditions");
+                println!(
+                    "PRE_SEND_PRECONDITIONS session_status={} can_interrupt={} archived={} can_send={} readiness_before={:?}",
+                    pre_send_precond.0,
+                    pre_send_precond.1,
+                    pre_send_precond.2,
+                    pre_send_precond.3,
+                    pre_send_precond.4
+                );
+                assert!(
+                    !pre_send_precond.1,
+                    "thread_pane must not be in interruptible state before stale-target block"
+                );
+                assert!(
+                    !pre_send_precond.2,
+                    "thread_pane must not be archived before stale-target block"
+                );
+                assert!(
+                    pre_send_precond.3,
+                    "thread_pane.can_send() must be true before stale-target block"
+                );
+                assert_eq!(
+                    pre_send_precond.4,
+                    PreSendReadiness::Ready,
+                    "baseline PreSendReadiness must be Ready before stale target injection"
+                );
+                let snap_before_block = runtime_flow
+                    .block_on(client_flow.get_snapshot())
+                    .expect("GET /api/snapshot before stale-target block");
+                let orch_sid_check = orch_sid_before_block.expect("orchestrator session id");
+                let orch_before_block = runtime_flow
+                    .block_on(client_flow.get_session_snapshot(&orch_sid_check, None))
+                    .expect("GET /api/sessions/:orch before stale-target block");
+
                 let expected_block_notice = app_entity
                     .update(cx, |app, cx| {
                         *app.home_project_target_slot
@@ -1390,11 +1440,20 @@ pub fn run() {
                             target_epoch: Some("stale-epoch-1242".to_string()),
                         });
                         app.sync_pre_send_readiness_slot();
-                        let notice = app
-                            .current_thread_pre_send_readiness()
+                        let readiness = app.current_thread_pre_send_readiness();
+                        assert_eq!(
+                            readiness,
+                            PreSendReadiness::BlockedStaleTarget,
+                            "stale Home target must yield distinct BlockedStaleTarget readiness"
+                        );
+                        let notice = readiness
                             .notice_message()
-                            .expect("stale Home target must block PreSendReadiness")
+                            .expect("BlockedStaleTarget notice")
                             .to_string();
+                        assert_eq!(
+                            notice,
+                            "선택한 프로젝트 상태가 바뀌었어요. 대상을 다시 선택해 주세요."
+                        );
                         app.action_notice = None;
                         app.thread_pane.update(cx, |pane, cx| {
                             pane.error_message = None;
@@ -1413,6 +1472,9 @@ pub fn run() {
                         .expect("read send-block action_notice")
                 })
                 .await;
+                println!(
+                    "PRE_SEND_BLOCKED_OBSERVED readiness=BlockedStaleTarget notice={expected_block_notice}"
+                );
                 settle_and_draw(cx, any_win).await;
                 let (blocked_text, blocked_files) = read_thread_draft(cx, &app_entity);
                 assert_eq!(
@@ -1428,6 +1490,33 @@ pub fn run() {
                 let final_snapshot = runtime_flow
                     .block_on(client_flow.get_snapshot())
                     .expect("GET /api/snapshot final");
+                let orch_after_block = runtime_flow
+                    .block_on(client_flow.get_session_snapshot(&orch_sid_check, None))
+                    .expect("GET /api/sessions/:orch after stale-target block");
+                assert_eq!(
+                    orch_after_block.turns.len(),
+                    orch_before_block.turns.len(),
+                    "blocked stale-target send must create 0 orchestrator turns on server"
+                );
+                assert_eq!(
+                    orch_after_block.items.len(),
+                    orch_before_block.items.len(),
+                    "blocked stale-target send must create 0 orchestrator items on server"
+                );
+                assert_eq!(
+                    final_snapshot.sessions.len(),
+                    snap_before_block.sessions.len(),
+                    "blocked stale-target send must create 0 sessions on server"
+                );
+                println!(
+                    "PRE_SEND_SERVER_ZERO_SENDS_VERIFIED before_turns={} after_turns={} before_items={} after_items={} before_sessions={} after_sessions={}",
+                    orch_before_block.turns.len(),
+                    orch_after_block.turns.len(),
+                    orch_before_block.items.len(),
+                    orch_after_block.items.len(),
+                    snap_before_block.sessions.len(),
+                    final_snapshot.sessions.len()
+                );
                 let live_project_sessions: Vec<&str> = final_snapshot
                     .sessions
                     .iter()
