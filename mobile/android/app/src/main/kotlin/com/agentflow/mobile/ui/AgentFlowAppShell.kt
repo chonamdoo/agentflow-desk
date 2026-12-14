@@ -68,6 +68,7 @@ import com.agentflow.mobile.domain.mvi.InboxUiEffect
 import com.agentflow.mobile.navigation.AppDestination
 import com.agentflow.mobile.navigation.TopLevelTab
 import com.agentflow.mobile.ui.screens.ApprovalScreen
+import com.agentflow.mobile.ui.screens.approvalReadState
 import com.agentflow.mobile.ui.screens.BoardScreen
 import com.agentflow.mobile.ui.screens.BotCatalogScreen
 import com.agentflow.mobile.ui.screens.BotThreadScreen
@@ -925,6 +926,8 @@ fun AgentFlowAppShell(
                         scope = actionScope,
                         estopActive = snapshot?.estop?.active == true,
                         hostMode = effectiveHostStatus?.mode ?: com.agentflow.mobile.core.model.HostMode.NORMAL,
+                        readStateOverride = homeState.approvalReadState(),
+                        onRetry = homeViewModel::refresh,
                     )
                 }
                 entry<AppDestination.EvidenceDetail> { key ->

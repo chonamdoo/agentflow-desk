@@ -37,6 +37,7 @@ import com.agentflow.mobile.core.designsystem.components.CardStateBadge
 import com.agentflow.mobile.core.designsystem.components.CollapsibleDiagnosticsCard
 import com.agentflow.mobile.core.designsystem.components.DangerActionButton
 import com.agentflow.mobile.core.designsystem.components.DsCard
+import com.agentflow.mobile.core.designsystem.components.EmptyStateCard
 import com.agentflow.mobile.core.designsystem.components.NoticeBox
 import com.agentflow.mobile.core.designsystem.components.NoticeTone
 import com.agentflow.mobile.core.designsystem.components.PhasedActionButton
@@ -306,6 +307,36 @@ internal fun HomeUiState.approvalReadState(): ApprovalScreenReadState {
     }
 }
 
+internal fun sanitizeApprovalNetworkError(raw: String): String {
+    val trimmed = raw.trim()
+    if (trimmed.isEmpty()) {
+        return "호스트에 연결할 수 없습니다. 데스크톱 상태를 확인한 뒤 다시 시도해 주세요."
+    }
+    val lower = trimmed.lowercase()
+    val markers = listOf(
+        "failed to connect",
+        "unable to resolve host",
+        "connection refused",
+        "connection reset",
+        "connect timed out",
+        "read timed out",
+        "socket timeout",
+        "sockettimeoutexception",
+        "connectexception",
+        "unknownhostexception",
+        "eofexception",
+        "socketexception",
+        "unexpected end of stream",
+        "127.0.0.1",
+        "localhost:",
+    )
+    return if (markers.any { it in lower }) {
+        "호스트에 연결할 수 없습니다. 데스크톱 상태를 확인한 뒤 다시 시도해 주세요."
+    } else {
+        trimmed
+    }
+}
+
 internal fun ApprovalReadFailureKind.titleKo(): String = when (this) {
     ApprovalReadFailureKind.FORBIDDEN -> "승인 요청 권한이 없습니다"
     ApprovalReadFailureKind.OFFLINE -> "승인 서버에 연결할 수 없습니다"
@@ -325,6 +356,7 @@ fun ApprovalScreen(
     estopActive: Boolean = false,
     hostMode: HostMode = HostMode.NORMAL,
     readStateOverride: ApprovalScreenReadState? = null,
+    onRetry: (() -> Unit)? = null,
 ) {
     val tokens = AgentFlowTokens.colors
     val effectiveReadState = readStateOverride ?: inbox.readState
@@ -360,12 +392,22 @@ fun ApprovalScreen(
                 return@ScreenList
             }
             is ApprovalScreenReadState.Error -> {
+                val localizedError = sanitizeApprovalNetworkError(effectiveReadState.message)
                 item {
-                    NoticeBox(
-                        title = effectiveReadState.kind.titleKo(),
-                        body = effectiveReadState.message,
-                        tone = if (effectiveReadState.kind == ApprovalReadFailureKind.FORBIDDEN) NoticeTone.DANGER else NoticeTone.WARN,
-                    )
+                    if (onRetry != null) {
+                        EmptyStateCard(
+                            title = effectiveReadState.kind.titleKo(),
+                            body = localizedError,
+                            actionLabel = "다시 시도",
+                            onAction = onRetry,
+                        )
+                    } else {
+                        NoticeBox(
+                            title = effectiveReadState.kind.titleKo(),
+                            body = localizedError,
+                            tone = if (effectiveReadState.kind == ApprovalReadFailureKind.FORBIDDEN) NoticeTone.DANGER else NoticeTone.WARN,
+                        )
+                    }
                 }
                 return@ScreenList
             }

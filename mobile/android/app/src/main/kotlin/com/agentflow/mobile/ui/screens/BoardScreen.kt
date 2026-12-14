@@ -112,15 +112,17 @@ fun BoardHeader(
             contentDescription = if (unreadCount > 0) "알림함, 안 읽음 $unreadCount" else "알림함",
             onClick = onOpenNotifications,
         )
-        HeaderActionButton(
-            icon = DsIcons.Stop,
-            label = if (estopActive) "정지 중" else "정지",
-            contentDescription = "전체 봇 멈춤 열기",
-            onClick = onOpenHalt,
-            tint = if (estopActive) tokens.fg else tokens.failed,
-            container = if (estopActive) tokens.failed else tokens.failed.copy(alpha = 0.14f),
-            border = tokens.failed.copy(alpha = 0.42f),
-        )
+        if (estopActive) {
+            HeaderActionButton(
+                icon = DsIcons.Stop,
+                label = "정지 중",
+                contentDescription = "전체 봇 멈춤 열기",
+                onClick = onOpenHalt,
+                tint = tokens.fg,
+                container = tokens.failed,
+                border = tokens.failed.copy(alpha = 0.42f),
+            )
+        }
     }
 }
 
@@ -203,9 +205,10 @@ fun BoardScreen(
 
         if (state.errorMessage != null && snapshot == null) {
             item {
+                val formatted = sanitizeApprovalNetworkError(state.errorMessage.orEmpty())
                 EmptyStateCard(
                     title = "확인 목록을 불러오지 못했습니다",
-                    body = "${state.errorMessage}\n데스크톱이 켜져 있는지 확인하거나 기기를 다시 연결하세요.",
+                    body = "$formatted\n데스크톱이 켜져 있는지 확인하거나 기기를 다시 연결하세요.",
                     actionLabel = "다시 시도",
                     onAction = onRetry,
                     secondaryActionLabel = "기기 연결",
@@ -234,7 +237,14 @@ fun BoardScreen(
         }
 
         if (state.errorMessage != null) {
-            item { NoticeBox("최신 상태를 받지 못했습니다", state.errorMessage.orEmpty(), tone = NoticeTone.WARN, emphasized = false) }
+            item {
+                EmptyStateCard(
+                    title = "최신 상태를 받지 못했습니다",
+                    body = sanitizeApprovalNetworkError(state.errorMessage.orEmpty()),
+                    actionLabel = "다시 시도",
+                    onAction = onRetry,
+                )
+            }
         }
 
         (snapshot.approvalFeedState as? ApprovalFeedState.Error)?.let { feedError ->
@@ -269,7 +279,7 @@ fun BoardScreen(
         if (countsAvailable && view.attention.isEmpty() && view.notFailures.isEmpty()) {
             item {
                 EmptyStateCard(
-                    title = "처리할 항목이 없습니다",
+                    title = "확인할 항목이 없습니다",
                     body = "확인이 필요한 요청이나 작업이 생기면 여기에 올라옵니다.",
                 )
             }
