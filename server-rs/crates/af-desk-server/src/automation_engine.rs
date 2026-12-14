@@ -345,6 +345,60 @@ fn compute_next_run_iso(
         .map(|dt| dt.to_rfc3339_opts(SecondsFormat::Millis, true))
 }
 
+pub(crate) struct EffectiveProjectScheduleState {
+    pub(crate) project_enabled: bool,
+    pub(crate) enabled_override: Option<bool>,
+    pub(crate) effective_auto_enabled: bool,
+    pub(crate) global_paused: bool,
+    pub(crate) project_schedule_paused: bool,
+    pub(crate) paused: bool,
+    pub(crate) enabled: bool,
+    pub(crate) has_skip: bool,
+}
+
+pub(crate) fn resolve_project_schedule_state(
+    auto: &AutomationRecord,
+    pid: Option<&str>,
+    snap: &AutomationScheduleSnapshot,
+) -> EffectiveProjectScheduleState {
+    let project_enabled = pid
+        .and_then(|p| snap.project_enabled.get(p).copied())
+        .unwrap_or(true);
+    let proj_row = pid.and_then(|p| snap.schedules.get(&(auto.id.clone(), p.to_string())));
+    let global_row = snap
+        .schedules
+        .get(&(auto.id.clone(), "_global".to_string()));
+    let enabled_override = proj_row.and_then(|r| r.enabled_override);
+    let effective_auto_enabled = enabled_override
+        .or_else(|| global_row.and_then(|r| r.enabled_override))
+        .unwrap_or(auto.enabled);
+    let global_paused = global_row.is_some_and(|r| r.paused);
+    let project_schedule_paused = proj_row.is_some_and(|r| r.paused);
+    let paused = project_schedule_paused || global_paused;
+    let enabled = project_enabled && effective_auto_enabled && !paused;
+    let has_skip = proj_row.is_some_and(|r| r.skip_at.is_some())
+        || global_row.is_some_and(|r| r.skip_at.is_some());
+    EffectiveProjectScheduleState {
+        project_enabled,
+        enabled_override,
+        effective_auto_enabled,
+        global_paused,
+        project_schedule_paused,
+        paused,
+        enabled,
+        has_skip,
+    }
+}
+
+fn is_bot_targeted_automation(target: &Value) -> bool {
+    target
+        .get("botId")
+        .or_else(|| target.get("bot_id"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .is_some_and(|s| !s.is_empty())
+}
+
 fn build_project_state_value(
     auto: &AutomationRecord,
     pid: &str,
@@ -353,30 +407,22 @@ fn build_project_state_value(
     automations_enabled: bool,
     now_ms: i64,
 ) -> Value {
-    let project_enabled = snap.project_enabled.get(pid).copied().unwrap_or(true);
-    let proj_row = snap.schedules.get(&(auto.id.clone(), pid.to_string()));
-    let global_row = snap
-        .schedules
-        .get(&(auto.id.clone(), "_global".to_string()));
-    let enabled_override = proj_row.and_then(|r| r.enabled_override);
-    let effective_auto_enabled = enabled_override
-        .or_else(|| global_row.and_then(|r| r.enabled_override))
-        .unwrap_or(auto.enabled);
-    let paused = proj_row.is_some_and(|r| r.paused) || global_row.is_some_and(|r| r.paused);
-    let enabled = project_enabled && effective_auto_enabled && !paused;
-    let has_skip = proj_row.is_some_and(|r| r.skip_at.is_some())
-        || global_row.is_some_and(|r| r.skip_at.is_some());
-    let next_run_at = if automations_enabled && enabled {
+    let eff = resolve_project_schedule_state(auto, Some(pid), snap);
+    let next_run_at = if automations_enabled && eff.enabled {
         compute_next_run_iso(auto, pid, project_tz, now_ms)
     } else {
         None
     };
-    let skip_next_at = if has_skip { next_run_at.clone() } else { None };
+    let skip_next_at = if eff.has_skip {
+        next_run_at.clone()
+    } else {
+        None
+    };
     json!({
         "projectId": pid,
-        "enabled": enabled,
-        "enabledOverride": enabled_override,
-        "paused": paused,
+        "enabled": eff.enabled,
+        "enabledOverride": eff.enabled_override,
+        "paused": eff.paused,
         "nextRunAt": next_run_at,
         "skipNextAt": skip_next_at,
     })
@@ -465,6 +511,10 @@ pub fn automation_to_list_item(
             active_project_ids.push(proj.id);
         }
     }
+    let automations_enabled = db
+        .db_path()
+        .and_then(|p| p.parent())
+        .is_none_or(|dir| read_automations_enabled(&read_settings_json(dir)));
     let now_ms = chrono::Utc::now().timestamp_millis();
     Ok(automation_to_list_item_with_context(
         auto,
@@ -473,7 +523,7 @@ pub fn automation_to_list_item(
         &snap,
         &active_project_ids,
         &project_tz,
-        true,
+        automations_enabled,
         now_ms,
     ))
 }
@@ -1963,16 +2013,26 @@ pub async fn run_automation_scheduler_tick(
     let window_start = sched_state.last_checked_ms;
     sched_state.last_checked_ms = now_ms;
     let db_list = Arc::clone(&runtime.db);
-    let Ok(Ok(automations)) = tokio::task::spawn_blocking(move || db_list.list_automations()).await
+    let Ok(Ok((automations, active_projects))) = tokio::task::spawn_blocking(move || {
+        let autos = db_list.list_automations()?;
+        let projects = db_list.list_projects(false)?;
+        Ok::<_, DbError>((autos, projects))
+    })
+    .await
     else {
         return Vec::new();
     };
+    let mut project_tz: HashMap<String, Option<String>> = HashMap::new();
+    let mut active_project_ids: Vec<String> = Vec::new();
+    for proj in active_projects {
+        project_tz.insert(proj.id.clone(), proj.timezone);
+        active_project_ids.push(proj.id);
+    }
     let mut dispatched = Vec::new();
     for auto in automations {
-        if !auto.enabled
-            || !jstr(&auto.trigger, "type")
-                .unwrap_or("manual")
-                .eq_ignore_ascii_case("cron")
+        if !jstr(&auto.trigger, "type")
+            .unwrap_or("manual")
+            .eq_ignore_ascii_case("cron")
         {
             continue;
         }
@@ -1982,64 +2042,104 @@ pub async fn run_automation_scheduler_tick(
         let Ok(parsed) = ParsedCron::parse(expr) else {
             continue;
         };
-        let offset = resolve_timezone_offset(jstr(&auto.trigger, "timezone"), 0);
-        let Some(latest_due) = parsed
-            .expand_in_range(window_start, now_ms, offset, 8)
-            .into_iter()
-            .rfind(|ts| *ts > window_start)
-        else {
-            continue;
+        let target_pid = target_project_id(&auto.target);
+        let is_bot_target = is_bot_targeted_automation(&auto.target);
+        let is_all_projects = target_pid.is_none() && !is_bot_target;
+        let scopes: Vec<Option<String>> = if let Some(pid) = target_pid {
+            vec![Some(pid.to_string())]
+        } else if is_bot_target {
+            vec![None]
+        } else if !active_project_ids.is_empty() {
+            active_project_ids.iter().cloned().map(Some).collect()
+        } else {
+            vec![None]
         };
-        let slot_key = format!("cron:{}:{}", auto.id, latest_due / 60_000);
-        let (auto_c, sk_c) = (auto.clone(), slot_key.clone());
-        let sched_data_dir = runtime.data_dir.clone();
-        let sched_host_mode = runtime.state.current_host_mode();
-        let state = Arc::clone(&runtime.state);
-        let Ok(Some((eff_pid, skipped))) = run_db_err(&runtime.db, move |db| {
-            let eff_pid = resolve_effective_project_id(db, &auto_c, None);
-            let settings = af_desk_db::read_settings_json(&sched_data_dir);
-            let global_paused = crate::policy_shadow::read_automations_globally_paused(&settings);
-            let local_paused = db.is_automation_paused(&auto_c.id, None)?;
-            let project_paused = match eff_pid.as_deref() {
-                Some(pid) => db.is_automation_paused(&auto_c.id, Some(pid))?,
-                None => false,
+        for scope_pid in scopes {
+            let tz_name = jstr(&auto.trigger, "timezone").or_else(|| {
+                scope_pid
+                    .as_deref()
+                    .and_then(|pid| project_tz.get(pid).and_then(|t| t.as_deref()))
+            });
+            let offset = resolve_timezone_offset(tz_name, 0);
+            let Some(latest_due) = parsed
+                .expand_in_range(window_start, now_ms, offset, 8)
+                .into_iter()
+                .rfind(|ts| *ts > window_start)
+            else {
+                continue;
             };
-            if crate::policy_shadow::enforce_stop_policy(
-                db,
-                sched_host_mode,
-                global_paused || local_paused,
-                project_paused,
+            let minute_bucket = latest_due / 60_000;
+            let legacy_slot_key = format!("cron:{}:{}", auto.id, minute_bucket);
+            let slot_key = match (is_all_projects, scope_pid.as_deref()) {
+                (true, Some(pid)) => format!("cron:{}:{}:{}", auto.id, pid, minute_bucket),
+                _ => legacy_slot_key.clone(),
+            };
+            let (auto_c, sk_c, legacy_sk_c, scope_c) = (
+                auto.clone(),
+                slot_key.clone(),
+                legacy_slot_key.clone(),
+                scope_pid.clone(),
+            );
+            let sched_data_dir = runtime.data_dir.clone();
+            let sched_host_mode = runtime.state.current_host_mode();
+            let state = Arc::clone(&runtime.state);
+            let Ok(Some((eff_pid, skipped))) = run_db_err(&runtime.db, move |db| {
+                let snap = db.load_automation_schedule_snapshot()?;
+                let eff = resolve_project_schedule_state(&auto_c, scope_c.as_deref(), &snap);
+                if !eff.effective_auto_enabled {
+                    return Ok(None);
+                }
+                let settings = af_desk_db::read_settings_json(&sched_data_dir);
+                let global_paused =
+                    crate::policy_shadow::read_automations_globally_paused(&settings);
+                let project_paused = !eff.project_enabled || eff.project_schedule_paused;
+                if crate::policy_shadow::enforce_stop_policy(
+                    db,
+                    sched_host_mode,
+                    global_paused || eff.global_paused,
+                    project_paused,
+                )
+                .is_err()
+                {
+                    return Ok(None);
+                }
+                let _admission = lock_admission(db, &state)?;
+                if db.has_automation_run_for_work_key(&auto_c.id, &sk_c)? {
+                    return Ok(None);
+                }
+                if sk_c != legacy_sk_c
+                    && db.has_automation_run_for_work_key_and_project(
+                        &auto_c.id,
+                        &legacy_sk_c,
+                        scope_c.as_deref(),
+                    )?
+                {
+                    return Ok(None);
+                }
+                let skipped =
+                    db.consume_automation_skip_next(&auto_c, scope_c.as_deref(), &sk_c)?;
+                Ok(Some((scope_c, skipped)))
+            })
+            .await
+            else {
+                continue;
+            };
+            if let Some(skipped) = skipped {
+                dispatched.push(skipped);
+                continue;
+            }
+            if let Ok(run) = execute_automation_run(
+                runtime,
+                &auto.id,
+                eff_pid.as_deref(),
+                "cron",
+                None,
+                Some(&slot_key),
             )
-            .is_err()
+            .await
             {
-                return Ok(None);
+                dispatched.push(run);
             }
-            let _admission = lock_admission(db, &state)?;
-            if db.has_automation_run_for_work_key(&auto_c.id, &sk_c)? {
-                return Ok(None);
-            }
-            let skipped = db.consume_automation_skip_next(&auto_c, eff_pid.as_deref(), &sk_c)?;
-            Ok(Some((eff_pid, skipped)))
-        })
-        .await
-        else {
-            continue;
-        };
-        if let Some(skipped) = skipped {
-            dispatched.push(skipped);
-            continue;
-        }
-        if let Ok(run) = execute_automation_run(
-            runtime,
-            &auto.id,
-            eff_pid.as_deref(),
-            "cron",
-            None,
-            Some(&slot_key),
-        )
-        .await
-        {
-            dispatched.push(run);
         }
     }
     dispatched
@@ -2139,35 +2239,64 @@ pub async fn dispatch_automation_event(
     };
     let mut dispatched = Vec::new();
     for auto in automations {
-        if !auto.enabled
-            || !jstr(&auto.trigger, "type")
-                .unwrap_or("manual")
-                .eq_ignore_ascii_case("event")
+        if !jstr(&auto.trigger, "type")
+            .unwrap_or("manual")
+            .eq_ignore_ascii_case("event")
             || jstr(&auto.trigger, "event") != Some(event_type)
             || !matches_event_filter(&auto.trigger, payload)
         {
             continue;
         }
-        let target_pid = jstr(&auto.target, "projectId");
+        let target_pid = target_project_id(&auto.target);
         if let (Some(want), Some(actual)) = (target_pid, project_id)
             && want != actual
         {
             continue;
         }
-        let eff_ev_pid = project_id.or(target_pid).map(ToString::to_string);
-        let ev_auto_id = auto.id.clone();
-        let ev_paused = run_db_err(&runtime.db, move |db| {
-            db.is_automation_paused(&ev_auto_id, eff_ev_pid.as_deref())
+        let explicit_or_target = project_id.or(target_pid).map(ToString::to_string);
+        let auto_c = auto.clone();
+        let ev_data_dir = runtime.data_dir.clone();
+        let ev_host_mode = runtime.state.current_host_mode();
+        let ev_check = run_db_err(&runtime.db, move |db| {
+            let snap = db.load_automation_schedule_snapshot()?;
+            let settings = af_desk_db::read_settings_json(&ev_data_dir);
+            let global_paused = crate::policy_shadow::read_automations_globally_paused(&settings);
+            let check_pid = if explicit_or_target.is_some() {
+                explicit_or_target.clone()
+            } else if is_bot_targeted_automation(&auto_c.target) {
+                None
+            } else {
+                let global_eff = resolve_project_schedule_state(&auto_c, None, &snap);
+                if !global_eff.effective_auto_enabled {
+                    return Ok(None);
+                }
+                resolve_effective_project_id(db, &auto_c, None)
+            };
+            let eff = resolve_project_schedule_state(&auto_c, check_pid.as_deref(), &snap);
+            if !eff.effective_auto_enabled {
+                return Ok(None);
+            }
+            let project_paused = !eff.project_enabled || eff.project_schedule_paused;
+            if crate::policy_shadow::enforce_stop_policy(
+                db,
+                ev_host_mode,
+                global_paused || eff.global_paused,
+                project_paused,
+            )
+            .is_err()
+            {
+                return Ok(None);
+            }
+            Ok(Some(check_pid))
         })
-        .await
-        .unwrap_or(true);
-        if ev_paused {
+        .await;
+        let Ok(Some(resolved_pid)) = ev_check else {
             continue;
-        }
+        };
         if let Ok(run) = execute_automation_run(
             runtime,
             &auto.id,
-            project_id.or(target_pid),
+            resolved_pid.as_deref(),
             "event",
             Some(payload),
             None,

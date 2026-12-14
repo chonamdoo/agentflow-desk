@@ -2085,12 +2085,21 @@ async fn handle_automations(
                 })
                 .await;
                 return Some(match res {
-                    Ok(payload) => json_response_opts(
-                        StatusCode::CREATED,
-                        &payload,
-                        ctx.csp_host,
-                        ctx.skip_csp,
-                    ),
+                    Ok(payload) => {
+                        if let Some(ref server_state) = ctx.server_state {
+                            crate::event_hub::sync_db_events_and_notify(
+                                ctx.db,
+                                &server_state.batch4_state,
+                            )
+                            .await;
+                        }
+                        json_response_opts(
+                            StatusCode::CREATED,
+                            &payload,
+                            ctx.csp_host,
+                            ctx.skip_csp,
+                        )
+                    }
                     Err(err) => db_error_response(err, &b1),
                 });
             }

@@ -2029,27 +2029,6 @@ impl DeskDb {
         })
     }
 
-    pub fn is_automation_paused(
-        &self,
-        automation_id: &str,
-        project_id: Option<&str>,
-    ) -> Result<bool, DbError> {
-        self.with_conn(|conn| {
-            if let Some(project) = project_id {
-                let pe: Option<i64> = conn.query_row("SELECT enabled FROM automation_projects WHERE project_id = ?1 LIMIT 1", [project], |r| r.get(0)).optional()?;
-                if pe == Some(0) {
-                    return Ok(true);
-                }
-                let sp: Option<i64> = conn.query_row("SELECT paused FROM automation_schedules WHERE automation_id = ?1 AND project_id = ?2 LIMIT 1", params![automation_id, project], |r| r.get(0)).optional()?;
-                if sp.unwrap_or(0) != 0 {
-                    return Ok(true);
-                }
-            }
-            let gp: Option<i64> = conn.query_row("SELECT paused FROM automation_schedules WHERE automation_id = ?1 AND project_id = '_global' LIMIT 1", [automation_id], |r| r.get(0)).optional()?;
-            Ok(gp.unwrap_or(0) != 0)
-        })
-    }
-
     pub fn consume_automation_skip_next(
         &self,
         auto: &AutomationRecord,
@@ -2101,6 +2080,35 @@ impl DeskDb {
                 params![aid, wk],
                 |r| r.get(0),
             )?;
+            Ok(count > 0)
+        })
+    }
+
+    pub fn has_automation_run_for_work_key_and_project(
+        &self,
+        automation_id: &str,
+        work_key: &str,
+        project_id: Option<&str>,
+    ) -> Result<bool, DbError> {
+        let aid = automation_id.to_string();
+        let wk = work_key.to_string();
+        let pid = project_id.map(ToString::to_string);
+        self.with_conn(|conn| {
+            let count: i64 = match pid.as_deref() {
+                Some(p) => conn.query_row(
+                    "SELECT COUNT(*) FROM automation_runs
+                     WHERE automation_id = ?1 AND work_key = ?2
+                       AND (project_id = ?3 OR project_id IS NULL)",
+                    params![aid, wk, p],
+                    |r| r.get(0),
+                )?,
+                None => conn.query_row(
+                    "SELECT COUNT(*) FROM automation_runs
+                     WHERE automation_id = ?1 AND work_key = ?2",
+                    params![aid, wk],
+                    |r| r.get(0),
+                )?,
+            };
             Ok(count > 0)
         })
     }

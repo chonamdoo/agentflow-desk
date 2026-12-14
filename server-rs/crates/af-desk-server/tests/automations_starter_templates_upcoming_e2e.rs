@@ -1,4 +1,9 @@
+use af_desk_server::automation_engine::{
+    AutomationRuntime, AutomationSchedulerState, dispatch_automation_event,
+    run_automation_scheduler_tick,
+};
 use af_desk_server::config::{Config, HostMode};
+use af_desk_server::power::{FakePowerStateProvider, PowerGate, PowerStateProvider};
 use af_desk_server::server::{RunningServer, spawn_server_with_isolated_discovery};
 use http_body_util::{BodyExt, Full};
 use hyper::body::Bytes;
@@ -7,6 +12,7 @@ use hyper_util::rt::TokioIo;
 use serde_json::{Value, json};
 use std::fs;
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 use tokio::net::TcpStream;
@@ -1125,6 +1131,459 @@ async fn t4_automations_project_scoping_raw_compat_and_skip_next_contract() {
             "scheduled entry must carry boolean skipped: {entry}"
         );
     }
+
+    h.shutdown().await;
+}
+
+#[tokio::test]
+async fn t5_project_overrides_cron_event_pause_skip_restart_and_compat() {
+    let h = Harness::start("t5-override-dispatch").await;
+    let dir_a = h.root.join("repo-a");
+    let dir_b = h.root.join("repo-b");
+    fs::create_dir_all(&dir_a).expect("mkdir repo a");
+    fs::create_dir_all(&dir_b).expect("mkdir repo b");
+
+    let (st, pa_json) = req_json(
+        h.port(),
+        TOKEN,
+        "POST",
+        "/api/projects",
+        Some(&json!({ "name": "ProjA", "path": dir_a.to_string_lossy() })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "{pa_json}");
+    let pa = pa_json["id"].as_str().expect("pa id").to_string();
+
+    let (st, pb_json) = req_json(
+        h.port(),
+        TOKEN,
+        "POST",
+        "/api/projects",
+        Some(&json!({ "name": "ProjB", "path": dir_b.to_string_lossy() })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "{pb_json}");
+    let pb = pb_json["id"].as_str().expect("pb id").to_string();
+
+    let (st, cron_on) = req_json(
+        h.port(),
+        TOKEN,
+        "POST",
+        "/api/automations",
+        Some(&json!({
+            "name": "AllProj Cron Default On",
+            "enabled": true,
+            "trigger": { "type": "cron", "cron": "* * * * *" },
+            "action": { "type": "start_session", "prompt": "Cron default on" },
+            "target": { "type": "all_projects" }
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "{cron_on}");
+    let cron_on_id = cron_on["id"].as_str().expect("cron_on id").to_string();
+
+    let (st, cron_off) = req_json(
+        h.port(),
+        TOKEN,
+        "POST",
+        "/api/automations",
+        Some(&json!({
+            "name": "AllProj Cron Default Off",
+            "enabled": false,
+            "trigger": { "type": "cron", "cron": "* * * * *" },
+            "action": { "type": "start_session", "prompt": "Cron default off" },
+            "target": { "type": "all_projects" }
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "{cron_off}");
+    let cron_off_id = cron_off["id"].as_str().expect("cron_off id").to_string();
+
+    let (st, ev_on) = req_json(
+        h.port(),
+        TOKEN,
+        "POST",
+        "/api/automations",
+        Some(&json!({
+            "name": "AllProj Event Default On",
+            "enabled": true,
+            "trigger": { "type": "event", "event": "ci.completed" },
+            "action": { "type": "start_session", "prompt": "Event default on" },
+            "target": { "type": "all_projects" }
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "{ev_on}");
+    let ev_on_id = ev_on["id"].as_str().expect("ev_on id").to_string();
+
+    let (st, ev_off) = req_json(
+        h.port(),
+        TOKEN,
+        "POST",
+        "/api/automations",
+        Some(&json!({
+            "name": "AllProj Event Default Off",
+            "enabled": false,
+            "trigger": { "type": "event", "event": "ci.completed" },
+            "action": { "type": "start_session", "prompt": "Event default off" },
+            "target": { "type": "all_projects" }
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "{ev_off}");
+    let ev_off_id = ev_off["id"].as_str().expect("ev_off id").to_string();
+
+    let (st, _) = req_json(
+        h.port(),
+        TOKEN,
+        "POST",
+        &format!("/api/automations/{cron_on_id}/disable"),
+        Some(&json!({ "projectId": pa })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let (st, _) = req_json(
+        h.port(),
+        TOKEN,
+        "POST",
+        &format!("/api/automations/{cron_off_id}/enable"),
+        Some(&json!({ "projectId": pa })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let (st, _) = req_json(
+        h.port(),
+        TOKEN,
+        "POST",
+        &format!("/api/automations/{ev_on_id}/disable"),
+        Some(&json!({ "projectId": pa })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let (st, _) = req_json(
+        h.port(),
+        TOKEN,
+        "POST",
+        &format!("/api/automations/{ev_off_id}/enable"),
+        Some(&json!({ "projectId": pa })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    let (st, list_a) = req_json(
+        h.port(),
+        TOKEN,
+        "GET",
+        &format!("/api/automations?projectId={pa}"),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{list_a}");
+    let find_enabled = |body: &Value, id: &str| -> bool {
+        body["automations"]
+            .as_array()
+            .expect("automations array")
+            .iter()
+            .find(|item| item["automation"]["id"].as_str() == Some(id))
+            .and_then(|item| {
+                item["states"]
+                    .as_array()?
+                    .first()?
+                    .get("enabled")?
+                    .as_bool()
+            })
+            .expect("state enabled")
+    };
+    assert!(!find_enabled(&list_a, &cron_on_id));
+    assert!(find_enabled(&list_a, &cron_off_id));
+    assert!(!find_enabled(&list_a, &ev_on_id));
+    assert!(find_enabled(&list_a, &ev_off_id));
+
+    let (st, list_b) = req_json(
+        h.port(),
+        TOKEN,
+        "GET",
+        &format!("/api/automations?projectId={pb}"),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{list_b}");
+    assert!(find_enabled(&list_b, &cron_on_id));
+    assert!(!find_enabled(&list_b, &cron_off_id));
+    assert!(find_enabled(&list_b, &ev_on_id));
+    assert!(!find_enabled(&list_b, &ev_off_id));
+
+    let srv_state = h.server.state();
+    let db = Arc::clone(srv_state.db.as_ref().expect("db"));
+    let runtime = AutomationRuntime {
+        db: Arc::clone(&db),
+        state: Arc::clone(&srv_state.batch3_state),
+        realtime: Arc::clone(&srv_state.batch4_state),
+        data_dir: h.data_dir.clone(),
+    };
+    let power_gate = PowerGate::from_provider(
+        Arc::new(FakePowerStateProvider::new(false, true, 1)) as Arc<dyn PowerStateProvider>,
+    );
+    let base_ms: i64 = 1_766_000_000_000;
+    let mut sched = AutomationSchedulerState::new(base_ms);
+
+    let tick1 =
+        run_automation_scheduler_tick(&runtime, &power_gate, &mut sched, base_ms + 60_000).await;
+    assert_eq!(
+        tick1.len(),
+        2,
+        "expected exactly 1 run for cron_on(B) and 1 run for cron_off(A): {tick1:?}"
+    );
+    let run_on_b = tick1
+        .iter()
+        .find(|r| r.automation_id == cron_on_id)
+        .expect("cron_on must run on B");
+    assert_eq!(run_on_b.project_id.as_deref(), Some(pb.as_str()));
+    let sess_on_b = run_on_b.session_id.as_deref().expect("cron_on session");
+    assert_eq!(
+        db.get_session(sess_on_b)
+            .expect("sess b")
+            .project_id
+            .as_deref(),
+        Some(pb.as_str())
+    );
+    let run_off_a = tick1
+        .iter()
+        .find(|r| r.automation_id == cron_off_id)
+        .expect("cron_off must run on A");
+    assert_eq!(run_off_a.project_id.as_deref(), Some(pa.as_str()));
+    let sess_off_a = run_off_a.session_id.as_deref().expect("cron_off session");
+    assert_eq!(
+        db.get_session(sess_off_a)
+            .expect("sess a")
+            .project_id
+            .as_deref(),
+        Some(pa.as_str())
+    );
+
+    let mut restarted = AutomationSchedulerState::new(base_ms);
+    let tick1_dup =
+        run_automation_scheduler_tick(&runtime, &power_gate, &mut restarted, base_ms + 60_000)
+            .await;
+    assert!(
+        tick1_dup.is_empty(),
+        "restarted scheduler must not double-fire same slot: {tick1_dup:?}"
+    );
+
+    let ev_runs_a =
+        dispatch_automation_event(&runtime, "ci.completed", Some(&pa), &json!({ "ok": true }))
+            .await;
+    assert_eq!(
+        ev_runs_a.len(),
+        1,
+        "only ev_off enabled on A: {ev_runs_a:?}"
+    );
+    assert_eq!(ev_runs_a[0].automation_id, ev_off_id);
+    assert_eq!(ev_runs_a[0].project_id.as_deref(), Some(pa.as_str()));
+    assert_eq!(
+        db.get_session(ev_runs_a[0].session_id.as_deref().expect("ev a sess"))
+            .expect("get ev a sess")
+            .project_id
+            .as_deref(),
+        Some(pa.as_str())
+    );
+
+    let ev_runs_b =
+        dispatch_automation_event(&runtime, "ci.completed", Some(&pb), &json!({ "ok": true }))
+            .await;
+    assert_eq!(ev_runs_b.len(), 1, "only ev_on enabled on B: {ev_runs_b:?}");
+    assert_eq!(ev_runs_b[0].automation_id, ev_on_id);
+    assert_eq!(ev_runs_b[0].project_id.as_deref(), Some(pb.as_str()));
+    assert_eq!(
+        db.get_session(ev_runs_b[0].session_id.as_deref().expect("ev b sess"))
+            .expect("get ev b sess")
+            .project_id
+            .as_deref(),
+        Some(pb.as_str())
+    );
+
+    let (st, _) = req_json(
+        h.port(),
+        TOKEN,
+        "POST",
+        &format!("/api/automations/{cron_on_id}/clear-override"),
+        Some(&json!({ "projectId": pa })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let (st, _) = req_json(
+        h.port(),
+        TOKEN,
+        "POST",
+        &format!("/api/automations/{cron_on_id}/skip-next"),
+        Some(&json!({ "projectId": pa })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    let tick2 =
+        run_automation_scheduler_tick(&runtime, &power_gate, &mut sched, base_ms + 120_000).await;
+    let cron_on_t2: Vec<_> = tick2
+        .iter()
+        .filter(|r| r.automation_id == cron_on_id)
+        .collect();
+    assert_eq!(
+        cron_on_t2.len(),
+        2,
+        "cron_on must isolate skip_next on A from execution on B: {cron_on_t2:?}"
+    );
+    let skip_a = cron_on_t2
+        .iter()
+        .find(|r| r.project_id.as_deref() == Some(pa.as_str()))
+        .expect("A skipped run");
+    assert_eq!(skip_a.status, "skipped");
+    assert_eq!(skip_a.skip_reason.as_deref(), Some("skip_next"));
+    assert!(skip_a.session_id.is_none());
+    let exec_b = cron_on_t2
+        .iter()
+        .find(|r| r.project_id.as_deref() == Some(pb.as_str()))
+        .expect("B executed run");
+    assert_ne!(exec_b.status, "skipped");
+    assert!(exec_b.session_id.is_some());
+
+    let mut restarted_t2 = AutomationSchedulerState::new(base_ms + 60_000);
+    let tick2_dup =
+        run_automation_scheduler_tick(&runtime, &power_gate, &mut restarted_t2, base_ms + 120_000)
+            .await;
+    assert!(
+        tick2_dup.is_empty(),
+        "restarted scheduler must not re-fire skipped or executed per-project slots: {tick2_dup:?}"
+    );
+
+    let legacy_slot_ms = base_ms + 180_000;
+    let legacy_key = format!("cron:{cron_on_id}:{}", legacy_slot_ms / 60_000);
+    db.create_automation_run_with_details(
+        &cron_on_id,
+        Some(&pa),
+        "cron",
+        "completed",
+        None,
+        None,
+        Some(&legacy_key),
+    )
+    .expect("seed legacy key for A");
+    let tick3 =
+        run_automation_scheduler_tick(&runtime, &power_gate, &mut sched, legacy_slot_ms).await;
+    let cron_on_t3: Vec<_> = tick3
+        .iter()
+        .filter(|r| r.automation_id == cron_on_id)
+        .collect();
+    assert_eq!(
+        cron_on_t3.len(),
+        1,
+        "legacy single key on A must dedup A without blocking B: {cron_on_t3:?}"
+    );
+    assert_eq!(cron_on_t3[0].project_id.as_deref(), Some(pb.as_str()));
+
+    let (st, _) = req_json(
+        h.port(),
+        TOKEN,
+        "POST",
+        &format!("/api/automations/{cron_on_id}/pause"),
+        Some(&json!({ "projectId": pb })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let (st, _) = req_json(
+        h.port(),
+        TOKEN,
+        "POST",
+        &format!("/api/automations/{ev_on_id}/pause"),
+        Some(&json!({ "projectId": pb })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let tick4 =
+        run_automation_scheduler_tick(&runtime, &power_gate, &mut sched, base_ms + 240_000).await;
+    let cron_on_t4: Vec<_> = tick4
+        .iter()
+        .filter(|r| r.automation_id == cron_on_id)
+        .collect();
+    assert_eq!(cron_on_t4.len(), 1);
+    assert_eq!(cron_on_t4[0].project_id.as_deref(), Some(pa.as_str()));
+    let ev_b_paused =
+        dispatch_automation_event(&runtime, "ci.completed", Some(&pb), &json!({ "ok": true }))
+            .await;
+    assert!(
+        ev_b_paused.is_empty(),
+        "paused project B must block event dispatch"
+    );
+
+    let (st, _) = req_json(
+        h.port(),
+        TOKEN,
+        "PATCH",
+        "/api/settings",
+        Some(&json!({ "automations": { "paused": true } })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let tick5 =
+        run_automation_scheduler_tick(&runtime, &power_gate, &mut sched, base_ms + 300_000).await;
+    assert!(
+        tick5.is_empty(),
+        "global pause must block all cron ticks: {tick5:?}"
+    );
+    let ev_a_global_paused =
+        dispatch_automation_event(&runtime, "ci.completed", Some(&pa), &json!({ "ok": true }))
+            .await;
+    assert!(
+        ev_a_global_paused.is_empty(),
+        "global pause must block all event dispatches: {ev_a_global_paused:?}"
+    );
+    let (st, manual_paused) = req_json(
+        h.port(),
+        TOKEN,
+        "POST",
+        &format!("/api/automations/{cron_on_id}/run"),
+        Some(&json!({ "projectId": pa })),
+    )
+    .await;
+    assert_eq!(
+        st,
+        StatusCode::CONFLICT,
+        "global pause must still block manual run: {manual_paused}"
+    );
+
+    let (st, _) = req_json(
+        h.port(),
+        TOKEN,
+        "PATCH",
+        "/api/settings",
+        Some(&json!({ "automations": { "paused": false } })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let (st, manual_ok) = req_json(
+        h.port(),
+        TOKEN,
+        "POST",
+        &format!("/api/automations/{cron_on_id}/run"),
+        Some(&json!({ "projectId": pa })),
+    )
+    .await;
+    assert_eq!(
+        st,
+        StatusCode::OK,
+        "manual run must work after global unpause: {manual_ok}"
+    );
+    assert_eq!(manual_ok["status"].as_str(), Some("started"));
+
+    let (st, dup_resp) = req_json(
+        h.port(),
+        TOKEN,
+        "POST",
+        &format!("/api/automations/{cron_on_id}/duplicate?format=list"),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "{dup_resp}");
+    assert_eq!(dup_resp["automation"]["enabled"].as_bool(), Some(false));
 
     h.shutdown().await;
 }

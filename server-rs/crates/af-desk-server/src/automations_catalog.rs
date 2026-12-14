@@ -449,33 +449,18 @@ pub(crate) fn upcoming_for_automations(
             vec![None]
         };
 
-        let global_row = snap
-            .schedules
-            .get(&(auto.id.clone(), "_global".to_string()));
         let wk = scheduled_work_key(auto);
 
         for scope_pid in scopes {
-            if let Some(pid) = scope_pid.as_deref()
-                && !snap.project_enabled.get(pid).copied().unwrap_or(true)
-            {
+            let eff = crate::automation_engine::resolve_project_schedule_state(
+                auto,
+                scope_pid.as_deref(),
+                snap,
+            );
+            if !eff.enabled {
                 continue;
             }
-            let proj_row = scope_pid
-                .as_deref()
-                .and_then(|pid| snap.schedules.get(&(auto.id.clone(), pid.to_string())));
-            let effective_enabled = proj_row
-                .and_then(|r| r.enabled_override)
-                .or_else(|| global_row.and_then(|r| r.enabled_override))
-                .unwrap_or(auto.enabled);
-            if !effective_enabled {
-                continue;
-            }
-            let paused = proj_row.is_some_and(|r| r.paused) || global_row.is_some_and(|r| r.paused);
-            if paused {
-                continue;
-            }
-            let has_skip = proj_row.is_some_and(|r| r.skip_at.is_some())
-                || global_row.is_some_and(|r| r.skip_at.is_some());
+            let has_skip = eff.has_skip;
 
             let tz_name = jstr(&auto.trigger, "timezone").or_else(|| {
                 scope_pid
