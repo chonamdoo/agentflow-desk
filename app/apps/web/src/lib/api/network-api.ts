@@ -3,6 +3,8 @@ import {
   type NetworkAddress,
   NetworkStatus,
   passwordProblem,
+  RevokeAllDevicesResponse,
+  RevokeDeviceResponse,
   SetNetworkPasswordResponse,
   type TailscaleEnableRequest,
   type TailscalePairRequest,
@@ -27,8 +29,8 @@ export interface NetworkApi {
   setPassword(
     input: { password: string } | { generate: true },
   ): Promise<SetNetworkPasswordResponse>;
-  signOutDevice(id: string): Promise<NetworkStatus>;
-  signOutAll(): Promise<NetworkStatus>;
+  signOutDevice(id: string): Promise<RevokeDeviceResponse>;
+  signOutAll(): Promise<RevokeAllDevicesResponse>;
   readonly tailscale: TailscaleNetworkApi;
 }
 
@@ -47,8 +49,11 @@ export function httpNetworkApi(http: Fetcher): NetworkApi {
     setPassword: (input) =>
       http.post("/network/password", input, (v) => SetNetworkPasswordResponse.parse(v)),
     signOutDevice: (id) =>
-      http.call("DELETE", `/network/devices/${encodeURIComponent(id)}`, undefined, parse),
-    signOutAll: () => http.call("DELETE", "/network/devices", undefined, parse),
+      http.call("DELETE", `/network/devices/${encodeURIComponent(id)}`, undefined, (v) =>
+        RevokeDeviceResponse.parse(v),
+      ),
+    signOutAll: () =>
+      http.call("DELETE", "/network/devices", undefined, (v) => RevokeAllDevicesResponse.parse(v)),
     tailscale: {
       status: () => http.get("/network/tailscale", parseTailscale),
       enable: (input) => http.post("/network/tailscale/enable", input ?? {}, parseTailscale),
@@ -174,8 +179,15 @@ export function mockNetworkApi(): NetworkApi {
       const next = set({ passwordSet: true, passwordSetAt: new Date().toISOString(), devices: [] });
       return { status: next, generated };
     },
-    signOutDevice: async (id) => set({ devices: status.devices.filter((d) => d.id !== id) }),
-    signOutAll: async () => set({ devices: [] }),
+    signOutDevice: async (id) => {
+      const existed = status.devices.some((d) => d.id === id);
+      set({ devices: status.devices.filter((d) => d.id !== id) });
+      return { ok: true as const, revoked: existed, id };
+    },
+    signOutAll: async () => {
+      set({ devices: [] });
+      return { ok: true as const };
+    },
     tailscale: {
       status: async () => {
         syncTailscaleCount();
