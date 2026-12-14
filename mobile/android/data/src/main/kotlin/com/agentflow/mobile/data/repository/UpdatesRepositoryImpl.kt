@@ -126,9 +126,13 @@ internal object UpdatesMapper {
     fun mapInstallState(check: SetupCheckDto?): CliInstallState {
         if (check == null) return CliInstallState.UNKNOWN
         if (!check.installed && check.broken.isNotEmpty()) return CliInstallState.BROKEN
-        if (!check.installed || check.state.equals("missing", ignoreCase = true)) return CliInstallState.MISSING
+        if (!check.installed) return CliInstallState.MISSING
         if (check.state.equals("error", ignoreCase = true)) return CliInstallState.BROKEN
-        if (check.state.equals("warn", ignoreCase = true) || check.state.equals("warning", ignoreCase = true)) {
+        if (check.loggedIn == false ||
+            check.state.equals("missing", ignoreCase = true) ||
+            check.state.equals("warn", ignoreCase = true) ||
+            check.state.equals("warning", ignoreCase = true)
+        ) {
             return CliInstallState.WARNING
         }
         return CliInstallState.READY
@@ -241,6 +245,8 @@ internal object UpdatesMapper {
             installState = mapInstallState(check),
             installed = check.installed,
             version = if (check.installed) check.version?.trim()?.takeIf { it.isNotEmpty() } else null,
+            executablePath = if (check.installed) check.executablePath?.trim()?.takeIf { it.isNotEmpty() } else null,
+            loggedIn = if (check.installed) check.loggedIn else null,
             message = check.message.trim(),
             brokenExecutables = mapBrokenExecutables(check.broken).toImmutableList(),
         )

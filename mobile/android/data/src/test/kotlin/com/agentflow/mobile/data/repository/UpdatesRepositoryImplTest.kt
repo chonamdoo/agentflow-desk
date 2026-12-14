@@ -1,6 +1,7 @@
 package com.agentflow.mobile.data.repository
 
 import com.agentflow.mobile.core.model.CapabilityAvailability
+import com.agentflow.mobile.core.model.CapabilityDecision
 import com.agentflow.mobile.core.model.CliInstallState
 import com.agentflow.mobile.core.model.CliProviderId
 import com.agentflow.mobile.core.model.CliUpdateOutcome
@@ -701,5 +702,135 @@ class UpdatesRepositoryImplTest {
         val res401 = UpdatesRepositoryImpl(hostRepo("mobile:standard"), api401).loadOverview()
         assertTrue(res401.exceptionOrNull() is UnauthorizedSessionException)
         assertEquals(0, mutationCalls)
+    }
+
+    @Test
+    fun installedLoggedOutCliMapsToWarningWhilePreservingAllFiveStates() = runTest {
+        val api = object : StubApiService() {
+            override suspend fun getSnapshot(): Response<SnapshotResponseDto> =
+                Response.success(snapshotWithCapabilities(appSelfUpdate = "unavailable", cliUpdate = "available"))
+
+            override suspend fun getServerUpdates(refresh: Int?): Response<ServerUpdateStatusDto> =
+                Response.success(ServerUpdateStatusDto(current = "0.7.14", enabled = false))
+
+            override suspend fun getSetupStatus(refresh: Int?): Response<SetupStatusResponseDto> =
+                Response.success(
+                    SetupStatusResponseDto(
+                        checkedAt = "2026-12-14T18:00:00Z",
+                        ready = false,
+                        checks = listOf(
+                            SetupCheckDto(
+                                id = "claude",
+                                label = "Claude Code",
+                                state = "missing",
+                                installed = true,
+                                version = "2.1.101",
+                                executablePath = "/usr/local/bin/claude",
+                                loggedIn = false,
+                                message = "Claude Code 로그인이 필요합니다",
+                            ),
+                            SetupCheckDto(
+                                id = "codex",
+                                label = "Codex",
+                                state = "missing",
+                                installed = false,
+                                message = "Codex가 설치되지 않았습니다",
+                            ),
+                            SetupCheckDto(
+                                id = "agy",
+                                label = "Antigravity CLI",
+                                state = "error",
+                                installed = false,
+                                message = "실행 파일이 깨졌습니다",
+                                broken = listOf(
+                                    BrokenExecutableDto(
+                                        path = "/usr/local/bin/agy",
+                                        code = "broken_symlink",
+                                        reason = "missing target",
+                                    ),
+                                ),
+                            ),
+                            SetupCheckDto(
+                                id = "github",
+                                label = "GitHub CLI",
+                                state = "missing",
+                                installed = true,
+                                version = "2.67.0",
+                                executablePath = "/opt/homebrew/bin/gh",
+                                loggedIn = false,
+                                message = "GitHub CLI 로그인이 필요합니다",
+                            ),
+                        ),
+                    ),
+                )
+
+            override suspend fun getProviderCliUpdate(providerId: String): Response<ProviderCliUpdateStatusDto> =
+                when (providerId) {
+                    "claude" -> cliJsonError(403, """{"error":{"code":"forbidden","message":"mobile forbidden"}}""")
+                    "codex" -> cliJsonError(409, """{"error":{"code":"conflict","message":"probe busy"}}""")
+                    else -> cliJsonError(403, """{"error":{"code":"forbidden","message":"mobile forbidden"}}""")
+                }
+        }
+
+        val overview = UpdatesRepositoryImpl(hostRepo("mobile:standard"), api).loadOverview(refresh = false).getOrThrow()
+
+        val claude = overview.providerCliTools.first { it.provider == CliProviderId.CLAUDE }
+        assertEquals(CliInstallState.WARNING, claude.installState)
+        assertTrue(claude.installed)
+        assertTrue(claude.isCurrentlyRunnable)
+        assertFalse(claude.isConfirmedUnrunnable)
+        assertEquals("로그인 필요", claude.statusPillLabelKo)
+        assertEquals("2.1.101", claude.currentVersion)
+        assertEquals("/usr/local/bin/claude", claude.executablePath)
+        assertEquals(false, claude.loggedIn)
+        assertEquals("Claude Code 로그인이 필요합니다", claude.setupMessage)
+        assertNull(claude.lastHealthyCache)
+        assertEquals(RemoteUpdateAccess.SERVER_FORBIDDEN_403, claude.remoteUpdateAccess)
+
+        val codex = overview.providerCliTools.first { it.provider == CliProviderId.CODEX }
+        assertEquals(CliInstallState.MISSING, codex.installState)
+        assertFalse(codex.installed)
+        assertTrue(codex.isConfirmedUnrunnable)
+        assertNull(codex.currentVersion)
+        assertNull(codex.executablePath)
+        assertEquals(409, codex.probeHttpStatus)
+        assertEquals(RemoteUpdateAccess.CONFLICT_409, codex.remoteUpdateAccess)
+
+        val agy = overview.providerCliTools.first { it.provider == CliProviderId.AGY }
+        assertEquals(CliInstallState.BROKEN, agy.installState)
+        assertFalse(agy.installed)
+        assertTrue(agy.isConfirmedUnrunnable)
+        assertEquals(1, agy.brokenExecutables.size)
+
+        val gh = overview.systemCliTools.first { it.id == "github" }
+        assertEquals(CliInstallState.WARNING, gh.installState)
+        assertTrue(gh.installed)
+        assertEquals("로그인 필요", gh.statusPillLabelKo)
+        assertEquals("2.67.0", gh.version)
+        assertEquals("/opt/homebrew/bin/gh", gh.executablePath)
+        assertEquals(false, gh.loggedIn)
+        assertEquals("GitHub CLI 로그인이 필요합니다", gh.message)
+
+        val conflictTool = UpdatesMapper.mapProviderCliTool(
+            provider = CliProviderId.CLAUDE,
+            scope = "desktop:owner",
+            cliUpdateCapability = CapabilityDecision(CapabilityAvailability.AVAILABLE),
+            setupCheck = SetupCheckDto(
+                id = "claude",
+                label = "Claude Code",
+                state = "missing",
+                installed = true,
+                version = "2.1.101",
+                executablePath = "/usr/local/bin/claude",
+                loggedIn = false,
+                message = "Claude Code 로그인이 필요합니다",
+            ),
+            updateDto = ProviderCliUpdateStatusDto(provider = "claude", installed = false),
+            probeAccess = RemoteUpdateAccess.AVAILABLE,
+            probeMessage = null,
+        )
+        assertEquals(CliInstallState.MISSING, conflictTool.installState)
+        assertFalse(conflictTool.installed)
+        assertEquals("2.1.101", conflictTool.unconfirmedObservedVersion)
     }
 }

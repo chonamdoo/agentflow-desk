@@ -173,13 +173,20 @@ fun UpdateStatusSection(
                                     style = MaterialTheme.typography.bodyLarge,
                                     color = tokens.fg,
                                 )
+                                val version = tool.version
+                                val subtitle = when {
+                                    version != null && tool.installState != CliInstallState.READY && tool.message.isNotBlank() ->
+                                        "$version · ${tool.message}"
+                                    version != null -> version
+                                    else -> tool.message.ifBlank { tool.statusPillLabelKo }
+                                }
                                 Text(
-                                    text = tool.version ?: tool.message.ifBlank { tool.installState.labelKo },
+                                    text = subtitle,
                                     style = MaterialTheme.typography.bodyMedium.copy(fontFamily = FontFamily.Monospace),
                                     color = tokens.fg3,
                                 )
                             }
-                            StatusPill(tool.installState.labelKo, tool.installState.tone)
+                            StatusPill(tool.statusPillLabelKo, tool.installState.tone)
                         }
                     }
                 }
@@ -386,7 +393,7 @@ private fun ProviderCliUpdateCard(
                 style = MaterialTheme.typography.titleMedium,
                 color = tokens.fg,
             )
-            StatusPill(tool.installState.labelKo, tool.installState.tone)
+            StatusPill(tool.statusPillLabelKo, tool.installState.tone)
         }
 
         val currentVer = tool.currentVersion

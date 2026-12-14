@@ -36,6 +36,7 @@ import com.agentflow.mobile.core.model.ServerInstallSource
 import com.agentflow.mobile.core.model.ServerInstalledVersion
 import com.agentflow.mobile.core.model.ServerUpdateMode
 import com.agentflow.mobile.core.model.ServerUpdatePhase
+import com.agentflow.mobile.core.model.SystemCliToolStatus
 import com.agentflow.mobile.core.model.TailscaleTransportKind
 import com.agentflow.mobile.core.model.UpdateAccessPolicy
 import com.agentflow.mobile.core.model.UpdateActionException
@@ -1146,6 +1147,121 @@ class UpdatesSettingsViewModelAndUiTest {
         assertEquals(0, composeRule.onAllNodesWithText("새 버전 있음").fetchSemanticsNodes().size)
         composeRule.onNode(
             hasText("확인 불가") and hasAnyAncestor(hasTestTag("update-server-card")),
+        ).performScrollTo().assertIsDisplayed()
+    }
+
+    @Test
+    fun installedLoggedOutProviderAndGithubCliShowLoginRequiredWithVersionPreserved() {
+        val host = hostProfile("mobile:standard")
+        val updatesState = UpdatesUiState(
+            androidApp = AndroidAppUpdateInfo(installedVersion = "0.7.12", versionCode = 712),
+            activeScope = "mobile:standard",
+            overview = HostUpdatesOverview(
+                serverUpdate = ServerDeskUpdateStatus(
+                    currentVersion = "0.7.14",
+                    checkEnabled = false,
+                    phase = ServerUpdatePhase.IDLE,
+                ),
+                providerCliTools = persistentListOf(
+                    ProviderCliToolStatus(
+                        provider = CliProviderId.CLAUDE,
+                        label = "Claude Code",
+                        installState = CliInstallState.WARNING,
+                        installed = true,
+                        currentVersion = "2.1.101",
+                        executablePath = "/usr/local/bin/claude",
+                        loggedIn = false,
+                        setupMessage = "Claude Code 로그인이 필요합니다",
+                        remoteUpdateAccess = RemoteUpdateAccess.SERVER_FORBIDDEN_403,
+                        remoteBlockMessage = "서버가 모바일 세션의 원격 CLI 업데이트를 거절했습니다 (HTTP 403).",
+                    ),
+                ),
+                systemCliTools = persistentListOf(
+                    SystemCliToolStatus(
+                        id = "github",
+                        label = "GitHub CLI",
+                        installState = CliInstallState.WARNING,
+                        installed = true,
+                        version = "2.67.0",
+                        executablePath = "/opt/homebrew/bin/gh",
+                        loggedIn = false,
+                        message = "GitHub CLI 로그인이 필요합니다",
+                    ),
+                ),
+            ),
+        )
+        val workspaceVm = WorkspaceViewModel(FakeWorkspace(), DevicePrefs(RuntimeEnvironment.getApplication()))
+
+        composeRule.setContent {
+            AgentFlowTheme {
+                SettingsScreen(
+                    host = host,
+                    serverVersion = "0.7.14",
+                    reachable = true,
+                    prefs = DevicePrefsState(),
+                    onNotifications = {},
+                    onReadAloud = {},
+                    onQuietHours = {},
+                    onQuietRange = { _, _ -> },
+                    onDisplayMode = {},
+                    onFollowUps = {},
+                    onProjects = {},
+                    onSchedules = {},
+                    onBots = {},
+                    writable = true,
+                    workspace = workspaceVm,
+                    onOpenScope = {},
+                    onOpenUsage = {},
+                    onOpenIncidents = {},
+                    onOpenReference = {},
+                    onOpenPairing = {},
+                    onSignOut = {},
+                    devices = Loadable.Idle,
+                    nowMs = 1_700_000_000_000L,
+                    onLoadDevices = {},
+                    onRevokeCurrentDevice = {},
+                    onRegisterBiometric = {},
+                    onBack = {},
+                    updatesState = updatesState,
+                    onRefreshUpdates = {},
+                    onRequestProviderCliUpdate = {},
+                )
+            }
+        }
+
+        val list = composeRule.onNode(hasScrollToNodeAction())
+        list.performScrollToNode(hasText("기기 · 업데이트"))
+        composeRule.onNodeWithText("기기 · 업데이트").performClick()
+        list.performScrollToNode(hasTestTag("update-cli-card-claude"))
+        composeRule.onNode(
+            hasText("로그인 필요") and hasAnyAncestor(hasTestTag("update-cli-card-claude")),
+        ).performScrollTo().assertIsDisplayed()
+        composeRule.onNode(
+            hasText("2.1.101") and hasAnyAncestor(hasTestTag("update-cli-card-claude")),
+        ).performScrollTo().assertIsDisplayed()
+        composeRule.onNode(
+            hasText("Claude Code 로그인이 필요합니다") and hasAnyAncestor(hasTestTag("update-cli-card-claude")),
+        ).performScrollTo().assertIsDisplayed()
+        assertEquals(
+            0,
+            composeRule.onAllNodes(
+                hasText("미설치") and hasAnyAncestor(hasTestTag("update-cli-card-claude")),
+            ).fetchSemanticsNodes().size,
+        )
+        assertEquals(
+            0,
+            composeRule.onAllNodes(
+                hasText("설치되지 않았거나 깨진 CLI는 원격으로 설치하지 않습니다. 데스크톱에서 직접 설치하세요.") and
+                    hasAnyAncestor(hasTestTag("update-cli-card-claude")),
+            ).fetchSemanticsNodes().size,
+        )
+
+        list.performScrollToNode(hasTestTag("update-system-cli-card"))
+        composeRule.onNode(
+            hasText("로그인 필요") and hasAnyAncestor(hasTestTag("update-system-cli-card")),
+        ).performScrollTo().assertIsDisplayed()
+        composeRule.onNode(
+            hasText("2.67.0 · GitHub CLI 로그인이 필요합니다") and hasAnyAncestor(hasTestTag("update-system-cli-card")),
         ).performScrollTo().assertIsDisplayed()
     }
 }

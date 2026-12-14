@@ -334,6 +334,13 @@ data class ProviderCliToolStatus(
     val isUnknownState: Boolean
         get() = installState == CliInstallState.UNKNOWN
 
+    val statusPillLabelKo: String
+        get() = if (installState == CliInstallState.WARNING && loggedIn == false) {
+            "로그인 필요"
+        } else {
+            installState.labelKo
+        }
+
     val preservedVersionAfterFailure: String?
         get() {
             val record = lastUpdate ?: return null
@@ -364,9 +371,18 @@ data class SystemCliToolStatus(
     val installState: CliInstallState,
     val installed: Boolean,
     val version: String? = null,
+    val executablePath: String? = null,
+    val loggedIn: Boolean? = null,
     val message: String = "",
     val brokenExecutables: ImmutableList<BrokenCliExecutable> = persistentListOf(),
-)
+) {
+    val statusPillLabelKo: String
+        get() = if (installState == CliInstallState.WARNING && loggedIn == false) {
+            "로그인 필요"
+        } else {
+            installState.labelKo
+        }
+}
 
 @Immutable
 data class HostUpdatesOverview(
@@ -674,6 +690,8 @@ object UpdateAccessPolicy {
                     "${tool.preservedVersionAfterFailure} (실패·기존 유지)"
                 tool.lastUpdate?.outcome == CliUpdateOutcome.FAILED ->
                     "${tool.currentVersion ?: "설치됨"} (업데이트 실패)"
+                tool.installState == CliInstallState.WARNING && tool.loggedIn == false ->
+                    if (!tool.currentVersion.isNullOrBlank()) "${tool.currentVersion} (로그인 필요)" else "로그인 필요"
                 !tool.currentVersion.isNullOrBlank() -> tool.currentVersion
                 else -> "설치됨"
             }
