@@ -2460,44 +2460,6 @@ mod qa_evidence_security_tests {
 
         let _ = fs::remove_dir_all(&base);
     }
-
-    #[test]
-    fn parse_git_status_output_z_preserves_utf8_spaces_arrows_renames_caps_and_hides_sensitive_untracked()
-     {
-        let mut raw = Vec::new();
-        raw.extend_from_slice(b"## main...origin/main [ahead 3, behind 2]\0");
-        raw.extend_from_slice("?? 한글 폴더/파일 -> 이름 .txt\0".as_bytes());
-        raw.extend_from_slice(b"??  lead-and-trail \0");
-        raw.extend_from_slice(b"R  renamed/new -> path.txt\0old/src.txt\0");
-        raw.extend_from_slice(b"?? dir-a/.env\0");
-        raw.extend_from_slice(b"?? dir-a/.env.local\0");
-        raw.extend_from_slice(b"?? .ssh/id_rsa\0");
-        raw.extend_from_slice(b"?? certs/server.pem\0");
-        raw.extend_from_slice(b"?? .agent-flow/state.json\0");
-        raw.extend_from_slice(b" M tracked.rs\0");
-
-        let (branch, ahead, behind, files, truncated) = parse_git_status_output_z(&raw, 100);
-        assert_eq!(branch.as_deref(), Some("main"));
-        assert_eq!(ahead, 3);
-        assert_eq!(behind, 2);
-        assert!(!truncated);
-        let paths: Vec<&str> = files.iter().filter_map(|f| f["path"].as_str()).collect();
-        assert_eq!(
-            paths,
-            vec![
-                "한글 폴더/파일 -> 이름 .txt",
-                " lead-and-trail ",
-                "renamed/new -> path.txt",
-                "tracked.rs"
-            ]
-        );
-        assert_eq!(files[2]["status"], "R ");
-        assert_eq!(files[2]["origPath"], "old/src.txt");
-
-        let (_, _, _, capped, is_truncated) = parse_git_status_output_z(&raw, 2);
-        assert_eq!(capped.len(), 2);
-        assert!(is_truncated);
-    }
 }
 
 #[cfg(test)]
@@ -2601,7 +2563,7 @@ mod workbench_subpath_tests {
         raw.extend_from_slice(b"?? .agent-flow/state.json\0");
         raw.extend_from_slice(b" M tracked.rs\0");
 
-        let (branch, ahead, behind, files, truncated) = parse_git_status_output_z(&raw, 100);
+        let (branch, ahead, behind, files, truncated) = super::parse_git_status_output_z(&raw, 100);
         assert_eq!(branch.as_deref(), Some("main"));
         assert_eq!(ahead, 3);
         assert_eq!(behind, 2);
@@ -2619,7 +2581,7 @@ mod workbench_subpath_tests {
         assert_eq!(files[2]["status"], "R ");
         assert_eq!(files[2]["origPath"], "old/src.txt");
 
-        let (_, _, _, capped, is_truncated) = parse_git_status_output_z(&raw, 2);
+        let (_, _, _, capped, is_truncated) = super::parse_git_status_output_z(&raw, 2);
         assert_eq!(capped.len(), 2);
         assert!(is_truncated);
     }
