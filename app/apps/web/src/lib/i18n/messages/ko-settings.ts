@@ -4,6 +4,26 @@ export const koSettings: Record<keyof typeof enSettings, string> = {
   "settings.title": "설정",
   "settings.sectionPicker": "설정 섹션",
   "settings.sectionNav": "설정 섹션",
+  "settings.exitToWork": "작업으로 돌아가기",
+  "settings.searchPlaceholder": "설정 검색",
+  "settings.searchEmpty": "맞는 설정을 찾지 못했습니다.",
+  "settings.close": "설정 닫기",
+  "settings.group.personal": "개인 설정",
+  "settings.group.workspace": "작업 공간",
+  "settings.group.system": "시스템",
+  "settings.desc.general": "테마, 언어와 대화 방식",
+  "settings.desc.providers": "기본 모델, 프로바이더와 계정 전환",
+  "settings.desc.autonomy": "실행 권한, 승인과 연결된 프로젝트 정책",
+  "settings.desc.github": "GitHub 저장소와 PR 연동 설정",
+  "settings.desc.voice": "음성 입력과 받아쓰기 언어",
+  "settings.desc.images": "이미지 생성 모델과 출력 설정",
+  "settings.desc.utility": "요약과 보조 작업에 사용하는 모델",
+  "settings.desc.notifications": "알림음, 시스템 알림과 조용한 시간",
+  "settings.desc.network": "연결된 기기, 모바일 페어링과 원격 접속",
+  "settings.desc.desktop": "데스크톱 앱 동작과 시스템 통합",
+  "settings.desc.shortcuts": "작업 공간과 대화에서 쓰는 키",
+  "settings.desc.about": "연결된 기기, 버전 정보와 업데이트",
+  "settings.heading.about": "기기 · 업데이트",
   "settings.saveError": "설정을 저장하지 못했습니다",
   "settings.nav.general": "일반",
   "settings.nav.providers": "프로바이더",
@@ -59,8 +79,10 @@ export const koSettings: Record<keyof typeof enSettings, string> = {
   "settings.general.automationsHelp":
     "전체 마스터 스위치입니다. 각 자동화는 개별적으로 활성화하기 전까지 꺼져 있습니다.",
   "settings.general.killSwitch": "자동 작업 정지",
-  "settings.general.killSwitchUnknownHelp": "현재 정지 설정을 확인할 수 없어요. 정지는 요청할 수 있어요.",
-  "settings.general.killSwitchOnHelp": "모든 프로젝트의 자동 작업 정지 설정이 켜졌어요. 실행 중인 작업의 상태는 따로 확인하세요.",
+  "settings.general.killSwitchUnknownHelp":
+    "현재 정지 설정을 확인할 수 없어요. 정지는 요청할 수 있어요.",
+  "settings.general.killSwitchOnHelp":
+    "모든 프로젝트의 자동 작업 정지 설정이 켜졌어요. 실행 중인 작업의 상태는 따로 확인하세요.",
   "settings.general.killSwitchOffHelp": "모든 프로젝트의 자동 작업 정지를 요청해요.",
   "settings.general.worktreesTitle": "워크트리",
   "settings.general.worktreesDesc":
@@ -133,8 +155,7 @@ export const koSettings: Record<keyof typeof enSettings, string> = {
   "settings.notifications.catNeedsYouHelp":
     "사람이 병합해야 하는 PR, 팩토리가 확인을 요청한 결정, 충돌, 항목별 예산 한도에 도달해 보류된 팩토리 작업.",
   "settings.notifications.catFailure": "실패",
-  "settings.notifications.catFailureHelp":
-    "내 세션의 실행 실패, 회귀, 제거하지 못한 워크트리.",
+  "settings.notifications.catFailureHelp": "내 세션의 실행 실패, 회귀, 제거하지 못한 워크트리.",
   "settings.notifications.catFactory": "팩토리 활동",
   "settings.notifications.catFactoryHelp":
     "팩토리가 스스로 처리하는 항목: 자체 결정, 리뷰·병합한 PR, 팩토리 세션 실패, 일일 요약.",
