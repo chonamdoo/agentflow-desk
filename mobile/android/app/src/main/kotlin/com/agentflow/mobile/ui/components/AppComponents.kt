@@ -32,13 +32,11 @@ import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.input.nestedscroll.NestedScrollConnection
 import androidx.compose.ui.input.nestedscroll.NestedScrollSource
 import androidx.compose.ui.input.nestedscroll.nestedScroll
-import androidx.compose.ui.layout.layout
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
@@ -137,20 +135,10 @@ fun ChatScreenList(
     }
     val jumpSize = AgentFlowSpacing.s8u
     val jumpBottomInset = AgentFlowSpacing.s3u
-    val viewport = if (showJumpToBottom) {
-        Modifier.clipToBounds().layout { measurable, constraints ->
-            val fullList = measurable.measure(constraints)
-            val jumpArea = (AgentFlowSpacing.s1u + jumpSize + jumpBottomInset).roundToPx()
-            layout(fullList.width, (fullList.height - jumpArea).coerceAtLeast(0)) {
-                fullList.placeRelative(0, 0)
-            }
-        }
-    } else {
-        Modifier
-    }
+    val jumpArea = if (showJumpToBottom) AgentFlowSpacing.s1u + jumpSize + jumpBottomInset else 0.dp
     Box(modifier = modifier.fillMaxSize()) {
         ScreenList(
-            modifier = viewport.nestedScroll(gestures),
+            modifier = Modifier.padding(bottom = jumpArea).nestedScroll(gestures),
             state = state,
             spacing = spacing,
             bottomPadding = bottomPadding,

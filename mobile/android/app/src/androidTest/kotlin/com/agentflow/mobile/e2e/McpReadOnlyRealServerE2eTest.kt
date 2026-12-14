@@ -234,7 +234,9 @@ class McpReadOnlyRealServerE2eTest {
         val badge = badgeNode.boundsInWindow
         val button = jump.assertIsDisplayed().assertIsEnabled().assertHasClickAction()
             .assertWidthIsAtLeast(48.dp).assertHeightIsAtLeast(48.dp).fetchSemanticsNode().boundsInWindow
-        val viewport = list.fetchSemanticsNode().boundsInWindow
+        val listNode = list.fetchSemanticsNode()
+        val viewport = listNode.boundsInWindow
+        assertTrue("Scroll viewport is clipped: $viewport vs ${listNode.size}", viewport.height >= listNode.size.height - 1)
         val tray = composeRule.onNodeWithText("전송 전 MCP 상태").fetchSemanticsNode().boundsInWindow
         val geometry = "list=$viewport badge=$badge button=$button tray=$tray bottomBadge=$bottomBadge"
         Log.i("McpJourney", geometry)
