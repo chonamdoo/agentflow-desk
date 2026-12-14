@@ -225,7 +225,11 @@ function DeviceRow({
           className="flex items-center gap-2 truncate text-[13.5px] font-medium"
           title={device.label}
         >
-          <span className="truncate">{deviceName(device.label)}</span>
+          <span className="truncate">
+            {device.scope === "desktop:attach" && device.label
+              ? device.label
+              : deviceName(device.label)}
+          </span>
           {device.scope === "desktop:attach" && (
             <span
               data-testid="ssh-attach-badge"

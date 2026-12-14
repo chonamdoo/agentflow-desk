@@ -6,7 +6,7 @@ import { deviceName, NetworkSettings } from "@/components/settings/sections-netw
 import type { CodeDenClient } from "@/lib/api";
 import { ApiRequestError } from "@/lib/api/http";
 import { createMockClient } from "@/lib/api/mock";
-import { httpAuthApi, mockAuthApi } from "@/lib/api/network-api";
+import { httpAuthApi, httpNetworkApi, mockAuthApi } from "@/lib/api/network-api";
 import { viewportFrom } from "@/lib/viewport";
 import { renderWithClient } from "./utils";
 
@@ -224,6 +224,54 @@ describe("Settings › Network access", () => {
     expect(screen.getAllByTestId("network-device")).toHaveLength(1);
   });
 
+  it("does not treat revoked:false or mismatched id as successful device revocation", async () => {
+    const user = userEvent.setup();
+    const client = createMockClient();
+    const baseStatus = await client.network.status();
+    let statusCalls = 0;
+    const signOutDevice = vi
+      .fn()
+      .mockResolvedValueOnce({ ok: true, revoked: false, id: "mob-1" })
+      .mockResolvedValueOnce({ ok: true, revoked: true, id: "other-id" });
+    const customClient: CodeDenClient = {
+      ...client,
+      network: {
+        ...client.network,
+        status: async () => {
+          statusCalls += 1;
+          return {
+            ...baseStatus,
+            devices: [
+              {
+                id: "mob-1",
+                label: "iPhone 16e",
+                address: null,
+                scope: "mobile:standard",
+                platform: "ios",
+                boundHost: "https://desk.tailnet.ts.net",
+                createdAt: new Date(Date.now() - 3_600_000).toISOString(),
+                lastSeenAt: null,
+                expiresAt: new Date(Date.now() + 29 * 86_400_000).toISOString(),
+                current: false,
+              },
+            ],
+          };
+        },
+        signOutDevice,
+      },
+    };
+
+    renderWithClient(<NetworkSettings />, customClient);
+    const mobileRow = await screen.findByTestId("tailscale-mobile-device");
+    const callsBefore = statusCalls;
+    await user.click(within(mobileRow).getByTestId("tailscale-revoke-device"));
+    await waitFor(() => expect(signOutDevice).toHaveBeenCalledTimes(1));
+    await user.click(within(mobileRow).getByTestId("tailscale-revoke-device"));
+    await waitFor(() => expect(signOutDevice).toHaveBeenCalledTimes(2));
+    expect(statusCalls).toBe(callsBefore);
+    expect(screen.getByTestId("tailscale-mobile-device")).toBeTruthy();
+  });
+
   it("explains how to enable Tailscale mobile pairing when the feature flag is off", async () => {
     const client = createMockClient();
     const disabledClient: CodeDenClient = {
@@ -266,6 +314,51 @@ describe("remote auth api", () => {
   it("offers no password sign-in", () => {
     expect(Object.keys(httpAuthApi("http://127.0.0.1:4317")).sort()).toEqual(["signOut", "status"]);
     expect(Object.keys(mockAuthApi()).sort()).toEqual(["signOut", "status"]);
+  });
+
+  it("validates strict revoke responses without accepting NetworkStatus union", async () => {
+    const responses: unknown[] = [
+      { ok: true, revoked: true, id: "dev-1" },
+      {
+        enabled: false,
+        passwordSet: false,
+        passwordSetAt: null,
+        addresses: [],
+        candidates: [],
+        devices: [],
+        remote: false,
+      },
+      { ok: true },
+      {
+        enabled: false,
+        passwordSet: false,
+        passwordSetAt: null,
+        addresses: [],
+        candidates: [],
+        devices: [],
+        remote: false,
+      },
+    ];
+    const fetcher = {
+      get: vi.fn(),
+      post: vi.fn(),
+      patch: vi.fn(),
+      del: vi.fn(),
+      call: vi.fn(
+        async (_method: string, _path: string, _body: unknown, parse: (v: unknown) => unknown) =>
+          parse(responses.shift()),
+      ),
+    };
+    const api = httpNetworkApi(fetcher as unknown as Parameters<typeof httpNetworkApi>[0]);
+
+    await expect(api.signOutDevice("dev-1")).resolves.toEqual({
+      ok: true,
+      revoked: true,
+      id: "dev-1",
+    });
+    await expect(api.signOutDevice("dev-1")).rejects.toThrow();
+    await expect(api.signOutAll()).resolves.toEqual({ ok: true });
+    await expect(api.signOutAll()).rejects.toThrow();
   });
 });
 
