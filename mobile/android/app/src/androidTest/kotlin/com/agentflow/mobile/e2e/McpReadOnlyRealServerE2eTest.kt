@@ -23,6 +23,7 @@ import androidx.compose.ui.test.assertIsSelected
 import androidx.compose.ui.test.assertWidthIsAtLeast
 import androidx.compose.ui.test.click
 import androidx.compose.ui.test.hasAnyAncestor
+import androidx.compose.ui.test.hasAnyDescendant
 import androidx.compose.ui.test.hasClickAction
 import androidx.compose.ui.test.hasScrollAction
 import androidx.compose.ui.test.hasScrollToNodeAction
@@ -82,8 +83,20 @@ class McpReadOnlyRealServerE2eTest {
             }
         }
         deadlineMs = SystemClock.elapsedRealtime() + 20_000L
+        val teardown = AutoCloseable {
+            try {
+                composeRule.waitUntil("MainActivity DESTROYED", 15_000L) {
+                    composeRule.runOnUiThread {
+                        activities.forEach { if (!it.isFinishing && !it.isDestroyed) it.finish() }
+                        activities.all { it.isDestroyed && monitor.getLifecycleStageOf(it) == Stage.DESTROYED }
+                    }
+                }
+            } finally {
+                monitor.removeLifecycleCallback(observer)
+            }
+        }
         monitor.addLifecycleCallback(observer)
-        try {
+        teardown.use {
             val launched = instrumentation.startActivitySync(intent) as MainActivity
             composeRule.waitUntil("MainActivity RESUMED", remainingMs()) {
                 composeRule.runOnUiThread {
@@ -95,17 +108,6 @@ class McpReadOnlyRealServerE2eTest {
             openBotThread()
             assertReadOnlyMcp()
             verifyJumpToBottom()
-        } finally {
-            try {
-                composeRule.waitUntil("MainActivity DESTROYED", remainingMs().coerceAtMost(15_000L)) {
-                    composeRule.runOnUiThread {
-                        activities.forEach { if (!it.isFinishing && !it.isDestroyed) it.finish() }
-                        activities.all { it.isDestroyed && monitor.getLifecycleStageOf(it) == Stage.DESTROYED }
-                    }
-                }
-            } finally {
-                monitor.removeLifecycleCallback(observer)
-            }
         }
         assertTrue("MCP journey including teardown exceeded 20s", SystemClock.elapsedRealtime() <= deadlineMs)
     }
@@ -212,8 +214,8 @@ class McpReadOnlyRealServerE2eTest {
         val detail = "stdio · 인증 없음"
         val list = screenList
         val jump = composeRule.onNodeWithContentDescription("맨 아래로 이동")
-        val integration = hasText("연결됨") and !hasAnyAncestor(hasTestTag("mcp-row-mcp-attached"))
-        val status = composeRule.onNode(integration, useUnmergedTree = true)
+        val integration = hasTestTag("bot-integration-row") and hasAnyDescendant(hasText(detail))
+        val status = composeRule.onNode(hasText("연결됨") and hasAnyAncestor(integration), useUnmergedTree = true)
         fun atBottom(): Boolean {
             val scroll = list.fetchSemanticsNode().config[SemanticsProperties.VerticalScrollAxisRange]
             return scroll.value() == scroll.maxValue()
@@ -226,7 +228,7 @@ class McpReadOnlyRealServerE2eTest {
         val bottomBadge = status.assertIsDisplayed().fetchSemanticsNode().boundsInWindow
 
         list.performTouchInput {
-            swipeDown(startY = centerY, endY = centerY + 24.dp.toPx(), durationMillis = 600L)
+            swipeDown(startY = centerY, endY = centerY + 44.dp.toPx(), durationMillis = 600L)
         }
         assertTrue("Thread must still scroll forward before jumping", !atBottom())
         composeRule.onNodeWithText(detail).assertIsDisplayed()
@@ -243,6 +245,10 @@ class McpReadOnlyRealServerE2eTest {
         capture("06-integration-badge-and-jump", detail, "연결됨", "맨 아래로 이동")
         assertTrue(geometry, badge.top > bottomBadge.top && badge.height >= badgeNode.size.height - 1)
         assertTrue(geometry, badge.bottom <= viewport.bottom && viewport.bottom <= button.top && button.bottom <= tray.top)
+        val diagnostics = composeRule.onNodeWithText("문제 해결 정보")
+        if (diagnostics.isDisplayed()) {
+            assertTrue(geometry, diagnostics.fetchSemanticsNode().boundsInWindow.bottom <= viewport.bottom)
+        }
 
         jump.performTouchInput { click() }
         composeRule.waitUntil("Thread scrolled to bottom by button", remainingMs()) { atBottom() }
