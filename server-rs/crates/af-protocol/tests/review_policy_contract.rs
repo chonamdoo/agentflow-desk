@@ -421,3 +421,192 @@ fn quorum_and_error_code_roundtrip_match_contract() {
     assert_eq!(unusable_err.code, ReviewPolicyErrorCode::ProviderUnusable);
     assert_eq!(unusable_err.reason.as_deref(), Some("logged_out"));
 }
+
+#[test]
+fn quota_overlap_and_fallback_selection_contract_roundtrips_and_enforces_quorum() {
+    use af_protocol::review_policy::{
+        BackupSkipReason, CandidateAvailability, CandidateQuotaInput,
+        DEFAULT_QUOTA_CACHE_MAX_AGE_MS, ReviewCandidateAccessState, ReviewCandidateBillingMode,
+        ReviewCandidateProbe, ReviewCandidateRuntimeSignal, ReviewFallbackTrigger,
+        ReviewQuotaHoldReason, ReviewQuotaTelemetryState, ReviewQuotaWindow, ReviewQuotaWindowKind,
+        ReviewQuotaWindowStatus, RoundSlotAssignment, SlotReviewerDecision,
+        SlotReviewerSelectionInput, evaluate_candidate_quota, select_slot_reviewer_candidate,
+    };
+
+    let catalog = full_catalog();
+    let now = 1_765_000_000_000i64;
+    let reset_5h = now + 18_000_000;
+    let reset_weekly = now + 604_800_000;
+
+    let slot_a = ReviewSlot {
+        id: "slot-a".to_string(),
+        primary: ReviewCandidate {
+            provider: "claude".to_string(),
+            account_id: "acc-c1".to_string(),
+            model: Some("claude-opus-5-5".to_string()),
+            effort: Some("high".to_string()),
+        },
+        backups: vec![
+            ReviewCandidate {
+                provider: "codex".to_string(),
+                account_id: "acc-x1".to_string(),
+                model: Some("gpt-6-3-astra".to_string()),
+                effort: Some("high".to_string()),
+            },
+            ReviewCandidate {
+                provider: "agy".to_string(),
+                account_id: "acc-g1".to_string(),
+                model: Some("gemini-4-neon".to_string()),
+                effort: Some("high".to_string()),
+            },
+        ],
+    };
+
+    let probe = |provider: &str, account_id: &str| ReviewCandidateProbe {
+        provider: provider.to_string(),
+        account_id: account_id.to_string(),
+        model: None,
+        access: ReviewCandidateAccessState::Active,
+        billing_mode: ReviewCandidateBillingMode::Subscription,
+        telemetry: ReviewQuotaTelemetryState::Supported,
+        signal: ReviewCandidateRuntimeSignal::Ok,
+        resolved_model: None,
+    };
+    let probes = vec![
+        probe("claude", "acc-c1"),
+        probe("codex", "acc-x1"),
+        probe("agy", "acc-g1"),
+    ];
+
+    let windows = vec![
+        ReviewQuotaWindow {
+            provider: "claude".to_string(),
+            account_id: "acc-c1".to_string(),
+            window_id: "5h".to_string(),
+            kind: ReviewQuotaWindowKind::FiveHour,
+            model_scope: None,
+            status: ReviewQuotaWindowStatus::Exhausted,
+            resets_at_ms: Some(reset_5h),
+            resets_at_raw: Some("2026-12-13T17:00:00Z".to_string()),
+            resets_at_invalid: false,
+            observed_at_ms: Some(now - 500),
+            stale: false,
+        },
+        ReviewQuotaWindow {
+            provider: "claude".to_string(),
+            account_id: "acc-c1".to_string(),
+            window_id: "weekly".to_string(),
+            kind: ReviewQuotaWindowKind::Weekly,
+            model_scope: None,
+            status: ReviewQuotaWindowStatus::Exhausted,
+            resets_at_ms: Some(reset_weekly),
+            resets_at_raw: Some("2026-12-20T00:00:00Z".to_string()),
+            resets_at_invalid: false,
+            observed_at_ms: Some(now - 500),
+            stale: false,
+        },
+    ];
+
+    let primary_eval = evaluate_candidate_quota(&CandidateQuotaInput {
+        candidate: &slot_a.primary,
+        probe: Some(&probes[0]),
+        windows: &windows,
+        now_ms: now,
+        max_cache_age_ms: DEFAULT_QUOTA_CACHE_MAX_AGE_MS,
+    });
+    assert_eq!(
+        primary_eval.availability,
+        CandidateAvailability::BlockedConfirmedExhausted
+    );
+    assert_eq!(primary_eval.earliest_recheck_at_ms, Some(reset_5h));
+    assert!(!primary_eval.recheck_confirms_availability);
+
+    let selection = select_slot_reviewer_candidate(&SlotReviewerSelectionInput {
+        slot: &slot_a,
+        floor: ReviewFloor::CrossProvider,
+        min_approvals: 2,
+        total_policy_slots: 2,
+        catalog: &catalog,
+        probes: &probes,
+        windows: &windows,
+        attempted_candidates: &[],
+        other_slot_assignments: &[RoundSlotAssignment {
+            slot_id: "slot-b".to_string(),
+            provider: "codex".to_string(),
+            account_id: "acc-x1".to_string(),
+        }],
+        trigger: ReviewFallbackTrigger::Initial,
+        now_ms: now,
+        max_cache_age_ms: DEFAULT_QUOTA_CACHE_MAX_AGE_MS,
+    });
+
+    assert_eq!(
+        selection.skipped_backups[0].reason,
+        BackupSkipReason::DuplicateReviewerAccount
+    );
+    let chosen = match &selection.decision {
+        SlotReviewerDecision::UseBackup {
+            backup_index,
+            candidate,
+        } => {
+            assert_eq!(*backup_index, 1);
+            candidate.clone()
+        }
+        other => panic!("expected UseBackup(agy), got {other:?}"),
+    };
+    assert_eq!(chosen.provider, "agy");
+
+    let encoded = serde_json::to_string(&selection).expect("serialize selection");
+    let decoded: af_protocol::review_policy::SlotReviewerSelection =
+        serde_json::from_str(&encoded).expect("deserialize selection");
+    assert_eq!(decoded, selection);
+
+    let quorum = evaluate_review_quorum(
+        ReviewFloor::CrossProvider,
+        2,
+        &["slot-a", "slot-b"],
+        &[
+            SlotQuorumReceipt {
+                slot_id: "slot-a".to_string(),
+                provider: chosen.provider,
+                outcome: SlotReviewOutcome::Approve,
+                current_head: true,
+                valid_entitlement: true,
+            },
+            SlotQuorumReceipt {
+                slot_id: "slot-b".to_string(),
+                provider: "codex".to_string(),
+                outcome: SlotReviewOutcome::Approve,
+                current_head: true,
+                valid_entitlement: true,
+            },
+        ],
+    );
+    assert!(quorum.approved);
+    assert_eq!(quorum.distinct_approved_providers, 2);
+
+    let at_5h_reset_unrechecked = select_slot_reviewer_candidate(&SlotReviewerSelectionInput {
+        slot: &ReviewSlot {
+            id: "slot-single".to_string(),
+            primary: slot_a.primary.clone(),
+            backups: vec![slot_a.backups[1].clone()],
+        },
+        floor: ReviewFloor::Single,
+        min_approvals: 1,
+        total_policy_slots: 1,
+        catalog: &catalog,
+        probes: &probes,
+        windows: &[windows[0].clone()],
+        attempted_candidates: &[],
+        other_slot_assignments: &[],
+        trigger: ReviewFallbackTrigger::Initial,
+        now_ms: reset_5h,
+        max_cache_age_ms: DEFAULT_QUOTA_CACHE_MAX_AGE_MS,
+    });
+    assert_eq!(
+        at_5h_reset_unrechecked.decision,
+        SlotReviewerDecision::Hold {
+            reason: ReviewQuotaHoldReason::ResetRecheckRequired
+        }
+    );
+}
