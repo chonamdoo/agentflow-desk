@@ -489,7 +489,7 @@ fun BotThreadScreen(
     }
     val openBlocks = remember(allowed, formStates) {
         allowed.filter {
-            !it.isSubmitted &&
+            it.isOpen &&
                 formStates[it.id] !is FormSubmitState.Accepted &&
                 formStates[it.id] !is FormSubmitState.AlreadySubmitted
         }
@@ -581,6 +581,7 @@ fun BotThreadScreen(
             val allowedBlock = block as? GenUiGateResult.Allowed
             allowedBlock == null || (
                 !allowedBlock.isSubmitted &&
+                    (allowedBlock.kind != GenUiAllowedKind.FORM || allowedBlock.isOpen) &&
                     formStates[allowedBlock.id] !is FormSubmitState.Accepted &&
                     formStates[allowedBlock.id] !is FormSubmitState.AlreadySubmitted
                 )

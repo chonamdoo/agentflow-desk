@@ -201,12 +201,19 @@ object GenUiStatus {
     const val EXPIRED = "expired"
     const val CANCELLED = "cancelled"
 
+    fun isOpen(raw: String): Boolean = raw.trim().equals(OPEN, ignoreCase = true)
+
+    fun isTerminal(raw: String): Boolean = when (raw.trim().lowercase()) {
+        DISMISSED, CLOSED, EXPIRED, CANCELLED -> true
+        else -> false
+    }
+
     fun rank(raw: String): Int = when (raw.trim().lowercase()) {
         OPEN -> 0
         SUBMITTING -> 1
         SUBMITTED -> 2
         DISMISSED, CLOSED, EXPIRED, CANCELLED -> 3
-        else -> 0
+        else -> 1
     }
 }
 
@@ -225,7 +232,9 @@ sealed interface GenUiGateResult {
         val conversationId: String? = null,
         val approvalId: String? = null,
     ) : GenUiGateResult {
-        val isSubmitted: Boolean get() = status.equals(GenUiStatus.SUBMITTED, ignoreCase = true)
+        val isOpen: Boolean get() = GenUiStatus.isOpen(status)
+        val isSubmitted: Boolean get() = status.trim().equals(GenUiStatus.SUBMITTED, ignoreCase = true)
+        val isTerminal: Boolean get() = GenUiStatus.isTerminal(status)
     }
 
     @Immutable

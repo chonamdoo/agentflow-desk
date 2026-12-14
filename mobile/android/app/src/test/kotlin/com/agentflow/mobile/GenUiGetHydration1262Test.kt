@@ -1,9 +1,19 @@
 package com.agentflow.mobile
 
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.width
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.test.assertCountEquals
+import androidx.compose.ui.test.junit4.v2.createComposeRule
+import androidx.compose.ui.test.onAllNodesWithText
+import androidx.compose.ui.unit.dp
 import com.agentflow.mobile.core.agui.AgUiActivity
 import com.agentflow.mobile.core.agui.AgUiConnectionStatus
 import com.agentflow.mobile.core.agui.AgUiEvent
 import com.agentflow.mobile.core.agui.AgUiStreamSignal
+import com.agentflow.mobile.core.agui.AgUiStreamState
+import com.agentflow.mobile.core.designsystem.theme.AgentFlowTheme
 import com.agentflow.mobile.core.model.AgentHueSlot
 import com.agentflow.mobile.core.model.BotCharacterState
 import com.agentflow.mobile.core.model.BotChatSendResult
@@ -26,6 +36,9 @@ import com.agentflow.mobile.core.model.TailscaleTransportKind
 import com.agentflow.mobile.core.model.VpnTransportState
 import com.agentflow.mobile.core.network.di.NetworkModule
 import com.agentflow.mobile.data.repository.GenUiRepositoryImpl
+import com.agentflow.mobile.domain.mvi.BotChatComposerState
+import com.agentflow.mobile.domain.mvi.BotLiveUiState
+import com.agentflow.mobile.domain.mvi.InboxUiState
 import com.agentflow.mobile.domain.repository.BotChatRepository
 import com.agentflow.mobile.domain.repository.BotStreamRepository
 import com.agentflow.mobile.domain.repository.GenUiRepository
@@ -33,9 +46,13 @@ import com.agentflow.mobile.domain.repository.HostConnectionRepository
 import com.agentflow.mobile.domain.repository.UnauthorizedSessionException
 import com.agentflow.mobile.domain.usecase.GenUiActivityMapper
 import com.agentflow.mobile.domain.usecase.ObserveBotLiveRunUseCase
+import com.agentflow.mobile.ui.screens.BotThreadScreen
 import com.agentflow.mobile.viewmodel.BotLiveViewModel
 import java.io.IOException
 import java.util.concurrent.atomic.AtomicInteger
+import kotlinx.collections.immutable.persistentListOf
+import kotlinx.collections.immutable.persistentMapOf
+import kotlinx.collections.immutable.toImmutableList
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
@@ -62,7 +79,11 @@ import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Before
+import org.junit.Rule
 import org.junit.Test
+import org.junit.runner.RunWith
+import org.robolectric.RobolectricTestRunner
+import org.robolectric.annotation.Config
 
 @OptIn(ExperimentalCoroutinesApi::class)
 class GenUiGetHydration1262Test {
@@ -379,5 +400,238 @@ class GenUiGetHydration1262Test {
         val afterSse = vm.state.value.genUiBlocks.filterIsInstance<GenUiGateResult.Allowed>().single()
         assertTrue(afterSse.isSubmitted)
         assertEquals("apr-77", afterSse.approvalId)
+    }
+
+    @Test
+    fun terminalFourAndUnknownStatusesBlockEditingSubmitAndClosedToOpenRegression() = runTest {
+        val statuses = listOf(
+            GenUiStatus.DISMISSED,
+            GenUiStatus.CLOSED,
+            GenUiStatus.EXPIRED,
+            GenUiStatus.CANCELLED,
+            "archived",
+            "",
+        )
+        val rawBlocks = statuses.mapIndexed { idx, status ->
+            parseObj("""{"blockId":"blk-$idx","botId":"bot-a","kind":"form","title":"종료 $idx","status":"$status","fields":[{"id":"t","label":"T","value":"v"}]}""")
+        }
+        val evaluated = GenUiActivityMapper.evaluateStoredBlocks("Ops", rawBlocks)
+            .filterIsInstance<GenUiGateResult.Allowed>()
+        assertEquals(statuses.size, evaluated.size)
+        evaluated.forEach { block ->
+            assertEquals(false, block.isOpen)
+        }
+        assertEquals(4, evaluated.count { it.isTerminal })
+
+        val postCount = AtomicInteger(0)
+        val sseFlow = MutableSharedFlow<AgUiStreamSignal>(extraBufferCapacity = 8)
+        val genUiRepo = object : GenUiRepository {
+            override suspend fun loadBlocks(botId: String): Result<List<JsonObject>> = Result.success(rawBlocks)
+            override suspend fun submit(botId: String, blockId: String, values: Map<String, String>): Result<GenUiSubmission> {
+                postCount.incrementAndGet()
+                return Result.success(GenUiSubmission(blockId, "apr-x", "apr:apr-x", "write_external"))
+            }
+        }
+        val streamRepo = object : BotStreamRepository {
+            override fun observeBotStream(botId: String, runId: String?): Flow<AgUiStreamSignal> = sseFlow
+        }
+        val chatRepo = object : BotChatRepository {
+            override suspend fun loadMessages(botId: String, conversationId: String?) = Result.success(BotChatThread())
+            override suspend fun sendMessage(botId: String, prompt: String, conversationId: String?, selection: ChatModelOption?) =
+                Result.success(BotChatSendResult())
+        }
+        val vm = BotLiveViewModel(ObserveBotLiveRunUseCase(streamRepo), genUiRepo, chatRepo)
+        vm.attach(sampleBot("bot-a"))
+        advanceUntilIdle()
+
+        evaluated.forEach { block ->
+            vm.submitForm("bot-a", block, mapOf("t" to "v"))
+        }
+        advanceUntilIdle()
+        assertEquals(0, postCount.get())
+        assertTrue(vm.formStates.value.isEmpty())
+
+        sseFlow.emit(
+            AgUiStreamSignal.EventReceived(
+                AgUiEvent.ActivitySnapshot(
+                    messageId = "genui:blk-1",
+                    activityType = GenUiActivityMapper.ACTIVITY_TYPE,
+                    content = parseObj("""{"blockId":"blk-1","kind":"form","title":"종료 1","status":"open","fields":[{"id":"t","label":"T","value":"v"}]}"""),
+                    replace = true,
+                    timestamp = 50L,
+                ),
+            ),
+        )
+        advanceUntilIdle()
+        val closedBlock = vm.state.value.genUiBlocks.filterIsInstance<GenUiGateResult.Allowed>().first { it.blockId == "blk-1" }
+        assertEquals(GenUiStatus.CLOSED, closedBlock.status)
+        assertEquals(false, closedBlock.isOpen)
+    }
+
+    @Test
+    fun authFailure401And403SuppressCachedSseAcrossSubsequentSignalsUntilFreshGetRecovery() = runTest {
+        val sseFlow = MutableSharedFlow<AgUiStreamSignal>(extraBufferCapacity = 16)
+        val postCount = AtomicInteger(0)
+        var nextLoadResult: Result<List<JsonObject>> = Result.success(emptyList())
+
+        val genUiRepo = object : GenUiRepository {
+            override suspend fun loadBlocks(botId: String): Result<List<JsonObject>> = nextLoadResult
+            override suspend fun submit(botId: String, blockId: String, values: Map<String, String>): Result<GenUiSubmission> {
+                postCount.incrementAndGet()
+                return Result.success(GenUiSubmission(blockId, "apr-x", "apr:apr-x", "write_external"))
+            }
+        }
+        val streamRepo = object : BotStreamRepository {
+            override fun observeBotStream(botId: String, runId: String?): Flow<AgUiStreamSignal> = sseFlow
+        }
+        val chatRepo = object : BotChatRepository {
+            override suspend fun loadMessages(botId: String, conversationId: String?) = Result.success(BotChatThread())
+            override suspend fun sendMessage(botId: String, prompt: String, conversationId: String?, selection: ChatModelOption?) =
+                Result.success(BotChatSendResult())
+        }
+        val vm = BotLiveViewModel(ObserveBotLiveRunUseCase(streamRepo), genUiRepo, chatRepo)
+        vm.attach(sampleBot("bot-a"))
+        advanceUntilIdle()
+
+        sseFlow.emit(
+            AgUiStreamSignal.EventReceived(
+                AgUiEvent.ActivitySnapshot(
+                    messageId = "genui:blk-sse",
+                    activityType = GenUiActivityMapper.ACTIVITY_TYPE,
+                    content = parseObj("""{"blockId":"blk-sse","kind":"form","title":"SSE 폼","status":"open","fields":[{"id":"t","label":"T","value":"v"}]}"""),
+                    replace = true,
+                    timestamp = 100L,
+                ),
+            ),
+        )
+        advanceUntilIdle()
+        val cachedBeforeDeny = vm.state.value.genUiBlocks.filterIsInstance<GenUiGateResult.Allowed>().single()
+        assertEquals("blk-sse", cachedBeforeDeny.blockId)
+
+        nextLoadResult = Result.failure(SecurityException("HTTP 403"))
+        vm.refreshHistory("bot-a")
+        advanceUntilIdle()
+        assertTrue(vm.state.value.genUiBlocks.isEmpty())
+
+        sseFlow.emit(AgUiStreamSignal.ConnectionChanged(AgUiConnectionStatus.LIVE))
+        sseFlow.emit(AgUiStreamSignal.ConnectionChanged(AgUiConnectionStatus.RECONNECTING))
+        advanceUntilIdle()
+        assertTrue(vm.state.value.genUiBlocks.isEmpty())
+
+        vm.submitForm("bot-a", cachedBeforeDeny, mapOf("t" to "v"))
+        advanceUntilIdle()
+        assertEquals(0, postCount.get())
+
+        nextLoadResult = Result.failure(UnauthorizedSessionException())
+        vm.refreshHistory("bot-a")
+        advanceUntilIdle()
+        sseFlow.emit(AgUiStreamSignal.ConnectionChanged(AgUiConnectionStatus.LIVE))
+        advanceUntilIdle()
+        assertTrue(vm.state.value.genUiBlocks.isEmpty())
+        assertEquals(0, postCount.get())
+
+        nextLoadResult = Result.success(emptyList())
+        vm.refreshHistory("bot-a")
+        advanceUntilIdle()
+        assertTrue(vm.state.value.genUiBlocks.isEmpty())
+
+        nextLoadResult = Result.success(
+            listOf(
+                parseObj("""{"blockId":"blk-fresh","botId":"bot-a","kind":"form","title":"회복 폼","status":"closed","fields":[{"id":"t","label":"T","value":"v"}]}"""),
+            ),
+        )
+        vm.refreshHistory("bot-a")
+        advanceUntilIdle()
+        val recovered = vm.state.value.genUiBlocks.filterIsInstance<GenUiGateResult.Allowed>()
+        assertEquals(listOf("blk-fresh"), recovered.map { it.blockId })
+        assertEquals(GenUiStatus.CLOSED, recovered.single().status)
+
+        sseFlow.emit(
+            AgUiStreamSignal.EventReceived(
+                AgUiEvent.ActivitySnapshot(
+                    messageId = "genui:blk-fresh",
+                    activityType = GenUiActivityMapper.ACTIVITY_TYPE,
+                    content = parseObj("""{"blockId":"blk-fresh","kind":"form","title":"회복 폼","status":"open","fields":[{"id":"t","label":"T","value":"v"}]}"""),
+                    replace = true,
+                    timestamp = 90L,
+                ),
+            ),
+        )
+        advanceUntilIdle()
+        val afterOldSse = vm.state.value.genUiBlocks.filterIsInstance<GenUiGateResult.Allowed>().single()
+        assertEquals(GenUiStatus.CLOSED, afterOldSse.status)
+        assertEquals(false, afterOldSse.isOpen)
+        assertEquals(0, postCount.get())
+    }
+}
+
+@RunWith(RobolectricTestRunner::class)
+@Config(sdk = [34])
+class GenUiTerminalStatusesUi1262Test {
+    @get:Rule
+    val composeRule = createComposeRule()
+
+    @Test
+    fun botThreadScreenHidesEditableAndSubmitUiForAllFourTerminalAndUnknownStatuses() {
+        val statuses = listOf(
+            GenUiStatus.DISMISSED,
+            GenUiStatus.CLOSED,
+            GenUiStatus.EXPIRED,
+            GenUiStatus.CANCELLED,
+            "archived",
+            "",
+        )
+        val json = Json { ignoreUnknownKeys = true }
+        val blocks = GenUiActivityMapper.evaluateStoredBlocks(
+            "Ops Bot",
+            statuses.mapIndexed { idx, status ->
+                json.parseToJsonElement(
+                    """{"blockId":"blk-term-$idx","botId":"bot-a","kind":"form","title":"종료 폼 $idx","status":"$status","fields":[{"id":"target","label":"Target $idx","value":"v$idx"}]}""",
+                ).jsonObject
+            },
+        )
+        val bot = BotSummary(
+            botId = "bot-a",
+            displayName = "Ops Bot",
+            role = "Ops",
+            autonomyLevel = 1,
+            cardState = CardState.IDLE,
+            characterState = BotCharacterState.IDLE,
+            hueSlot = AgentHueSlot.VIOLET,
+        )
+        composeRule.setContent {
+            AgentFlowTheme(darkTheme = true) {
+                Box(modifier = Modifier.width(360.dp).height(1200.dp)) {
+                    BotThreadScreen(
+                        bot = bot,
+                        live = BotLiveUiState(
+                            bot = bot,
+                            streamState = AgUiStreamState(connectionStatus = AgUiConnectionStatus.LIVE),
+                            genUiBlocks = blocks.toImmutableList(),
+                        ),
+                        composerStateFlow = MutableStateFlow(BotChatComposerState()),
+                        approvals = persistentListOf(),
+                        inbox = InboxUiState(),
+                        nowMs = 1_765_500_000_000L,
+                        dispatchInbox = {},
+                        formStates = persistentMapOf(),
+                        onSubmitForm = { _, _ -> throw AssertionError("submit must not be invoked") },
+                        onLoadModels = { Result.success(emptyList()) },
+                        onSelectModel = {},
+                        canToggleMcp = true,
+                        onOpenApproval = {},
+                        onBack = {},
+                        scope = MobileScope.MOBILE_STANDARD.wire,
+                    )
+                }
+            }
+        }
+        composeRule.waitForIdle()
+        composeRule.onAllNodesWithText("보내기").assertCountEquals(0)
+        composeRule.onAllNodesWithText("보내면 승인 카드로 올라갑니다").assertCountEquals(0)
+        composeRule.onAllNodesWithText("제출된 양식").assertCountEquals(0)
+        statuses.indices.forEach { idx ->
+            composeRule.onAllNodesWithText("Target $idx").assertCountEquals(0)
+        }
     }
 }

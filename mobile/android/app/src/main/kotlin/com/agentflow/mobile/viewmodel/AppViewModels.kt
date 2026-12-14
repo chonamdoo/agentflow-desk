@@ -524,7 +524,8 @@ class BotLiveViewModel @Inject constructor(
     fun submitForm(botId: String, block: GenUiGateResult.Allowed, values: Map<String, String>) {
         val current = formsByBot[botId]?.get(block.id)
         if (
-            block.isSubmitted ||
+            !block.isOpen ||
+            genUiAccessDeniedBotId == botId ||
             current is FormSubmitState.Submitting ||
             current is FormSubmitState.Accepted ||
             current is FormSubmitState.AlreadySubmitted
@@ -605,6 +606,8 @@ class BotLiveViewModel @Inject constructor(
     private var genUiHydrateGeneration = 0L
     private var hydratedGenUiBotId: String? = null
     private var hydratedGenUiBlocks: List<GenUiGateResult> = emptyList()
+    private var genUiAccessDeniedBotId: String? = null
+    private val invalidatedGenUiActivitiesByBot = mutableMapOf<String, MutableMap<String, Long>>()
     private data class PendingReplyRefresh(
         val conversationId: String,
         val contentRevision: Long?,
@@ -641,6 +644,8 @@ class BotLiveViewModel @Inject constructor(
         genUiHydrateJob = null
         hydratedGenUiBotId = null
         hydratedGenUiBlocks = emptyList()
+        genUiAccessDeniedBotId = null
+        invalidatedGenUiActivitiesByBot.clear()
         pendingReplyPollJob?.cancel()
         pendingReplyPollJob = null
         replyRefreshJob?.cancel()
@@ -718,6 +723,9 @@ class BotLiveViewModel @Inject constructor(
             genUiHydrateJob = null
             hydratedGenUiBotId = null
             hydratedGenUiBlocks = emptyList()
+            if (genUiAccessDeniedBotId != bot.botId) {
+                genUiAccessDeniedBotId = null
+            }
             refreshedReplies.clear()
             replyRefreshJob?.cancel()
             replyRefreshJob = null
@@ -860,14 +868,23 @@ class BotLiveViewModel @Inject constructor(
             }
             result.onSuccess { rawBlocks ->
                 val resolvedName = mutableState.value.bot?.displayName?.takeIf { it.isNotBlank() } ?: botDisplayName
+                if (genUiAccessDeniedBotId == botId) {
+                    genUiAccessDeniedBotId = null
+                }
                 hydratedGenUiBotId = botId
                 hydratedGenUiBlocks = GenUiActivityMapper.evaluateStoredBlocks(resolvedName, rawBlocks)
                 rebuildGenUiBlocks(botId, resolvedName)
             }.onFailure { error ->
                 if (error is UnauthorizedSessionException || error is SecurityException) {
+                    genUiAccessDeniedBotId = botId
                     if (hydratedGenUiBotId == botId) {
                         hydratedGenUiBotId = null
                         hydratedGenUiBlocks = emptyList()
+                    }
+                    invalidateCachedGenUiActivities(botId, mutableState.value.streamState.activities.values)
+                    formsByBot.remove(botId)
+                    if (activeFormBotId == botId) {
+                        mutableForms.value = persistentMapOf()
                     }
                     mutableState.value = BotLiveReducer.reduce(
                         mutableState.value,
@@ -878,12 +895,43 @@ class BotLiveViewModel @Inject constructor(
         }
     }
 
+    private fun invalidateCachedGenUiActivities(botId: String, activities: Collection<com.agentflow.mobile.core.agui.AgUiActivity>) {
+        val cutoffs = invalidatedGenUiActivitiesByBot.getOrPut(botId) { mutableMapOf() }
+        activities.forEach { activity ->
+            if (activity.activityType.equals(GenUiActivityMapper.ACTIVITY_TYPE, ignoreCase = true)) {
+                val prev = cutoffs[activity.messageId]
+                if (prev == null || activity.updatedAt > prev) {
+                    cutoffs[activity.messageId] = activity.updatedAt
+                }
+            }
+        }
+    }
+
     private fun rebuildGenUiBlocks(botId: String, botDisplayName: String) {
         val current = mutableState.value
         val currentBot = current.bot ?: return
         if (currentBot.botId != botId) return
+        if (genUiAccessDeniedBotId == botId) {
+            invalidateCachedGenUiActivities(botId, current.streamState.activities.values)
+            if (current.genUiBlocks.isNotEmpty()) {
+                mutableState.value = BotLiveReducer.reduce(
+                    current,
+                    BotLiveUiIntent.GenUiEvaluated(emptyList()),
+                ).state
+            }
+            return
+        }
         val resolvedName = currentBot.displayName.takeIf { it.isNotBlank() } ?: botDisplayName
-        val streamEvaluated = GenUiActivityMapper.evaluate(resolvedName, current.streamState.activities.values)
+        val cutoffs = invalidatedGenUiActivitiesByBot[botId]
+        val activeStreamActivities = if (cutoffs.isNullOrEmpty()) {
+            current.streamState.activities.values
+        } else {
+            current.streamState.activities.values.filter { activity ->
+                val cutoff = cutoffs[activity.messageId]
+                cutoff == null || activity.updatedAt > cutoff
+            }
+        }
+        val streamEvaluated = GenUiActivityMapper.evaluate(resolvedName, activeStreamActivities)
         val hydrated = if (hydratedGenUiBotId == botId) hydratedGenUiBlocks else emptyList()
         val merged = GenUiActivityMapper.mergeMonotonic(
             existing = current.genUiBlocks,
