@@ -211,17 +211,28 @@ async fn drain_ws_events_to_head(
         let deduped: Vec<EventRecord> = events.into_iter().filter(|ev| ev.seq > since).collect();
         if let Some(last) = deduped.last() {
             let last_seq = last.seq;
-            progress_gate.record_persisted(&deduped);
-            let frame = json!({
-                "type": "events",
-                "events": deduped
-            });
-            if ws
-                .send(Message::Text(frame.to_string().into()))
-                .await
-                .is_err()
-            {
-                return Err(());
+            let mut visible = Vec::with_capacity(deduped.len());
+            for mut ev in deduped {
+                if af_desk_db::models::normalize_session_event_payload(
+                    &ev.event_type,
+                    &mut ev.payload,
+                ) {
+                    visible.push(ev);
+                }
+            }
+            if !visible.is_empty() {
+                progress_gate.record_persisted(&visible);
+                let frame = json!({
+                    "type": "events",
+                    "events": visible
+                });
+                if ws
+                    .send(Message::Text(frame.to_string().into()))
+                    .await
+                    .is_err()
+                {
+                    return Err(());
+                }
             }
             *cursor_seq = last_seq;
         }
@@ -327,7 +338,13 @@ async fn run_main_ws(
             }
             ephemeral = ephemeral_rx.recv() => {
                 match ephemeral {
-                    Ok(ev) => {
+                    Ok(mut ev) => {
+                        if !af_desk_db::models::normalize_session_event_payload(
+                            &ev.event_type,
+                            &mut ev.payload,
+                        ) {
+                            continue;
+                        }
                         if progress_gate.should_drop_ephemeral(&ev.event_type, &ev.payload) {
                             continue;
                         }

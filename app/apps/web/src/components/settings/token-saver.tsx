@@ -11,7 +11,7 @@ const LEVELS: { value: TokenSaverLevel; labelKey: MessageKey }[] = [
   { value: "full", labelKey: "settings.tokenSaver.full" },
   { value: "ultra", labelKey: "settings.tokenSaver.ultra" },
 ];
-const ROLES: { role: Role; labelKey: MessageKey }[] = [
+const ROLES: { role: Exclude<Role, "worker">; labelKey: MessageKey }[] = [
   { role: "orchestrator", labelKey: "settings.tokenSaver.roleOrchestrator" },
   { role: "pm", labelKey: "settings.tokenSaver.rolePm" },
   { role: "agent", labelKey: "settings.tokenSaver.roleAgent" },

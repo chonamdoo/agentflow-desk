@@ -305,11 +305,7 @@ pub fn run_to_contract(r: &AutomationRunRecord) -> Value {
     v
 }
 
-pub fn automation_to_list_item(
-    db: &DeskDb,
-    auto: &AutomationRecord,
-    last_run: Option<&AutomationRunRecord>,
-) -> Value {
+pub(crate) fn automation_to_contract(auto: &AutomationRecord) -> Value {
     let source = match auto.source.as_str() {
         "builtin" | "global_file" | "project_file" | "database" => auto.source.as_str(),
         _ => "database",
@@ -322,13 +318,6 @@ pub fn automation_to_list_item(
         Some(pid) => json!({ "type": "project", "projectId": pid }),
         None => json!({ "type": "all_projects" }),
     };
-    let states: Vec<Value> = jstr(&target, "projectId")
-        .map(|pid| {
-            let paused = db.is_automation_paused(&auto.id, Some(pid)).unwrap_or(false);
-            json!({ "projectId": pid, "enabled": auto.enabled && !paused, "enabledOverride": Value::Null, "paused": paused, "nextRunAt": Value::Null, "skipNextAt": Value::Null })
-        })
-        .into_iter()
-        .collect();
     let mut auto_json = json!({
         "id": auto.id, "name": auto.name, "description": auto.description, "enabled": auto.enabled,
         "source": source, "templateId": auto.template_id, "trigger": normalize_trigger_for_contract(&auto.trigger),
@@ -344,7 +333,22 @@ pub fn automation_to_list_item(
     if let Some(aa) = auto.approved_autonomy.as_deref() {
         auto_json["approvedAutonomy"] = json!(aa);
     }
-    json!({ "automation": auto_json, "states": states, "lastRun": last_run.map(run_to_contract), "path": Value::Null, "readOnly": false })
+    auto_json
+}
+
+pub fn automation_to_list_item(
+    db: &DeskDb,
+    auto: &AutomationRecord,
+    last_run: Option<&AutomationRunRecord>,
+) -> Value {
+    let states: Vec<Value> = jstr(&auto.target, "projectId")
+        .map(|pid| {
+            let paused = db.is_automation_paused(&auto.id, Some(pid)).unwrap_or(false);
+            json!({ "projectId": pid, "enabled": auto.enabled && !paused, "enabledOverride": Value::Null, "paused": paused, "nextRunAt": Value::Null, "skipNextAt": Value::Null })
+        })
+        .into_iter()
+        .collect();
+    json!({ "automation": automation_to_contract(auto), "states": states, "lastRun": last_run.map(run_to_contract), "path": Value::Null, "readOnly": false })
 }
 
 pub fn build_automation_list_response(db: &DeskDb) -> Result<(usize, Vec<Value>), DbError> {

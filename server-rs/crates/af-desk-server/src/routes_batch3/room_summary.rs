@@ -166,8 +166,11 @@ fn build_chain_summary_payload(
 async fn handle_get_summary(ctx: &Batch3Context<'_>, room_id: &str) -> Response<Full<Bytes>> {
     let b1 = ctx.as_batch1();
     let rid = room_id.to_string();
+    let data_dir = ctx.data_dir.to_path_buf();
     let token = ctx.install_token.to_string();
     let res = run_db(ctx.db, move |db| {
+        let (_, reconciled) =
+            crate::room_runner::reconcile_room_unknown_queue_launches(db, &data_dir, &rid);
         let room = db.get_p4_room(&rid)?;
         let cp = room
             .get("activeChainId")
@@ -189,24 +192,32 @@ async fn handle_get_summary(ctx: &Batch3Context<'_>, room_id: &str) -> Response<
             .and_then(Value::as_array)
             .map(Vec::len)
             .unwrap_or(0);
-        Ok(json!({
-            "roomId": rid,
-            "name": room.get("name"),
-            "mode": mode,
-            "state": room.get("state"),
-            "activeChainId": room.get("activeChainId"),
-            "summary": summary_text,
-            "messageCount": msg_count,
-            "passCount": room.get("passCount").and_then(Value::as_u64).unwrap_or(0),
-            "queuedCount": room.get("queuedCount").and_then(Value::as_u64).unwrap_or(0),
-            "queuedMessages": room.get("queuedMessages").cloned().unwrap_or_else(|| json!([])),
-            "isEmpty": msg_count == 0,
-            "starterSuggestions": starter_suggestions_for_room(mode, member_count),
-        }))
+        Ok((
+            json!({
+                "roomId": rid,
+                "name": room.get("name"),
+                "mode": mode,
+                "state": room.get("state"),
+                "activeChainId": room.get("activeChainId"),
+                "summary": summary_text,
+                "messageCount": msg_count,
+                "passCount": room.get("passCount").and_then(Value::as_u64).unwrap_or(0),
+                "queuedCount": room.get("queuedCount").and_then(Value::as_u64).unwrap_or(0),
+                "queuedMessages": room.get("queuedMessages").cloned().unwrap_or_else(|| json!([])),
+                "isEmpty": msg_count == 0,
+                "starterSuggestions": starter_suggestions_for_room(mode, member_count),
+            }),
+            reconciled,
+        ))
     })
     .await;
     match res {
-        Ok(payload) => json_response_opts(StatusCode::OK, &payload, ctx.csp_host, ctx.skip_csp),
+        Ok((payload, reconciled)) => {
+            if reconciled {
+                sync_db_events_and_notify(ctx.db, ctx.realtime).await;
+            }
+            json_response_opts(StatusCode::OK, &payload, ctx.csp_host, ctx.skip_csp)
+        }
         Err(err) => db_error_response(err, &b1),
     }
 }
@@ -341,13 +352,28 @@ async fn handle_room_queue(
     match (method, queue_id) {
         (&Method::GET, None) => {
             let rid = room_id.to_string();
+            let data_dir = ctx.data_dir.to_path_buf();
             let res = run_db(ctx.db, move |db| {
+                let (launch_states, reconciled) =
+                    crate::room_runner::reconcile_room_unknown_queue_launches(db, &data_dir, &rid);
                 let queue = db.list_p4_room_queue(&rid)?;
-                Ok(json!({ "roomId": rid, "queue": queue }))
+                Ok((
+                    json!({
+                        "roomId": rid,
+                        "queue": queue,
+                        "launchStates": launch_states,
+                    }),
+                    reconciled,
+                ))
             })
             .await;
             Some(match res {
-                Ok(v) => json_response_opts(StatusCode::OK, &v, ctx.csp_host, ctx.skip_csp),
+                Ok((v, reconciled)) => {
+                    if reconciled {
+                        sync_db_events_and_notify(ctx.db, ctx.realtime).await;
+                    }
+                    json_response_opts(StatusCode::OK, &v, ctx.csp_host, ctx.skip_csp)
+                }
                 Err(err) => db_error_response(err, &b1),
             })
         }

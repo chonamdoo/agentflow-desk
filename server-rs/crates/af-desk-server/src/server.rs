@@ -467,8 +467,13 @@ impl ServerState {
                 let opened = DeskDb::open(&db_path, migrations_dir.as_deref())?;
                 if config.legacy_upstream.is_none() {
                     opened.recover_pm_swarm_slices_on_restart()?;
+                    if config.host_mode == HostMode::Normal {
+                        crate::chat_attachments::recover_bot_uploads_on_boot(&opened, dir)?;
+                    }
                     let _ = opened.reconcile_orphaned_bot_messages_on_boot()?;
                     let _ = opened.reconcile_orphaned_rooms_on_boot()?;
+                    let _ =
+                        crate::room_runner::reconcile_all_unknown_room_queue_launches(&opened, dir);
                     let _ = opened.expire_pending_session_tool_approvals(
                         false,
                         "server_restarted",
