@@ -257,7 +257,7 @@ export function GeneralSettings() {
           label={t("settings.general.inactiveFor")}
           help={t("settings.general.inactiveForHelp")}
         >
-          <div className="flex items-baseline gap-2 text-xs text-muted-foreground">
+          <div className="flex items-baseline gap-[var(--s2u)] text-xs text-muted-foreground">
             <NumberField
               min={1}
               max={365}
@@ -279,7 +279,7 @@ export function GeneralSettings() {
         {afState?.state_root_mismatch && (
           <div
             data-testid="af-state-root-mismatch"
-            className="mx-4 mt-3.5 flex items-center gap-2 rounded-[var(--r-md,9px)] border border-[color-mix(in_oklch,var(--status-waiting)_35%,transparent)] bg-[color-mix(in_oklch,var(--status-waiting)_10%,transparent)] p-3 text-xs text-status-waiting"
+            className="mx-[var(--s4u)] mt-3.5 flex items-center gap-[var(--s2u)] rounded-[var(--r-md,9px)] border border-[color-mix(in_oklch,var(--status-waiting)_35%,transparent)] bg-[color-mix(in_oklch,var(--status-waiting)_10%,transparent)] p-[var(--s3u)] text-xs text-status-waiting"
           >
             <AlertTriangle className="size-4 shrink-0" />
             <span>
@@ -391,7 +391,7 @@ export function ProviderSettings() {
           const auto = current.provider === "auto";
           return (
             <SettingRow key={role} label={label} help={help}>
-              <div className="rounded-lg border border-border px-1 py-0.5">
+              <div className="rounded-lg border border-border px-[var(--s1u)] py-0.5">
                 <ModelPicker
                   providers={enabledProviders}
                   align="end"
@@ -448,7 +448,10 @@ export function AutonomySettings() {
       title="Default permissions"
       description="From Read-only to Full, mapped onto each provider's native enforcement. Override per project, per session and per automation."
     >
-      <div className="grid gap-3 p-[17px] sm:grid-cols-2" data-testid="autonomy-cards">
+      <div
+        className="grid gap-[var(--s3u)] p-[var(--s4u)] sm:grid-cols-2"
+        data-testid="autonomy-cards"
+      >
         {(Object.keys(AUTONOMY) as (keyof typeof AUTONOMY)[]).map((level) => {
           const a = AUTONOMY[level];
           const active = settings.autonomy.default === level;
@@ -467,10 +470,14 @@ export function AutonomySettings() {
                   aria-hidden="true"
                 />
                 <span className="t-ui flex-1 font-semibold text-foreground">{a.label}</span>
-                {level === "auto" && <span className="chip t-3xs py-px px-2">recommended</span>}
+                {level === "auto" && (
+                  <span className="chip t-3xs py-[var(--s0_5u)] px-[var(--s2u)]">recommended</span>
+                )}
               </span>
-              <span className="t-2xs ink3 mt-2 block leading-relaxed">{a.description}</span>
-              <code className="t-3xs ink4 mono mt-2 block">{level}</code>
+              <span className="t-2xs ink3 mt-[var(--s2u)] block leading-relaxed">
+                {a.description}
+              </span>
+              <code className="t-3xs ink4 mono mt-[var(--s2u)] block">{level}</code>
             </button>
           );
         })}
@@ -510,7 +517,7 @@ export function UtilitySettings() {
         description="One small, cheap model for side jobs. Runs through an installed provider, no extra API key. It also writes read-aloud TL;DRs, chosen in Voice."
       >
         <SettingRow label="Model">
-          <div className="rounded-lg border border-border px-1 py-0.5">
+          <div className="rounded-lg border border-border px-[var(--s1u)] py-0.5">
             <ModelPicker
               providers={providers}
               align="end"
