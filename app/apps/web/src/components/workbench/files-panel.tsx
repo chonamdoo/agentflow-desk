@@ -37,6 +37,18 @@ function formatBadgeCount(count: number): string {
   return count > 99 ? "99+" : String(count);
 }
 
+const GIT_C_ESCAPES: Record<string, number> = {
+  '"': 34,
+  "\\": 92,
+  a: 7,
+  b: 8,
+  t: 9,
+  n: 10,
+  v: 11,
+  f: 12,
+  r: 13,
+};
+
 function decodeGitQuotedPath(raw: string): string {
   const trimmed = raw.trim();
   if (trimmed.length < 2 || !trimmed.startsWith('"') || !trimmed.endsWith('"')) {
@@ -49,31 +61,25 @@ function decodeGitQuotedPath(raw: string): string {
     const ch = inner[i] ?? "";
     if (ch === "\\" && i + 1 < inner.length) {
       const oct = inner.slice(i + 1, i + 4);
-      if (/^[0-7]{3}$/.test(oct)) {
+      if (/^[0-3][0-7]{2}$/.test(oct)) {
         bytes.push(Number.parseInt(oct, 8));
         i += 3;
         continue;
       }
-      const next = inner[i + 1];
-      if (next === '"' || next === "\\") {
-        bytes.push(next.charCodeAt(0));
-        i += 1;
-        continue;
-      }
-      if (next === "t") {
-        bytes.push(9);
-        i += 1;
-        continue;
-      }
-      if (next === "n") {
-        bytes.push(10);
+      const next = inner[i + 1] ?? "";
+      const escapedByte = GIT_C_ESCAPES[next];
+      if (escapedByte !== undefined) {
+        bytes.push(escapedByte);
         i += 1;
         continue;
       }
     }
-    for (const b of encoder.encode(ch)) {
+    const cp = inner.codePointAt(i);
+    if (cp === undefined) continue;
+    for (const b of encoder.encode(String.fromCodePoint(cp))) {
       bytes.push(b);
     }
+    if (cp > 0xffff) i += 1;
   }
   return new TextDecoder("utf-8", { fatal: false }).decode(new Uint8Array(bytes));
 }
@@ -190,7 +196,7 @@ function TreeNode({
   node: FileNode;
   depth: number;
   selected: string | null;
-  revealedDir: string | null;
+  revealedDir: { path: string; seq: number } | null;
   dirtyDirs: Set<string>;
   gitMetaByPath: Map<string, { letter: GitChangeLetter; colorClass: string }>;
   forceExpand: boolean;
@@ -218,9 +224,10 @@ function TreeNode({
   useEffect(() => {
     if (!isDir) return;
     const prefix = `${node.path}/`;
+    const revealedPath = revealedDir?.path ?? null;
     if (
-      (selected && selected.startsWith(prefix)) ||
-      (revealedDir && (node.path === revealedDir || revealedDir.startsWith(prefix)))
+      selected?.startsWith(prefix) ||
+      (revealedPath !== null && (node.path === revealedPath || revealedPath.startsWith(prefix)))
     ) {
       setOpen(true);
     }
@@ -324,7 +331,10 @@ export function FilesPanel({ sessionId }: { sessionId: string }) {
   const archived = useProjectArchived(session?.projectId);
   const canAttach = session?.role === "agent" && !archived;
   const [selected, setSelected] = useState<string | null>(null);
-  const [revealedDir, setRevealedDir] = useState<string | null>(null);
+  const [revealedDir, setRevealedDir] = useState<{ path: string; seq: number } | null>(null);
+  const revealDir = (path: string) => {
+    setRevealedDir((prev) => ({ path, seq: (prev?.seq ?? 0) + 1 }));
+  };
   const [searchQuery, setSearchQuery] = useState("");
   const [changedOnly, setChangedOnly] = useState(false);
   const [attaching, setAttaching] = useState(false);
@@ -369,16 +379,21 @@ export function FilesPanel({ sessionId }: { sessionId: string }) {
 
   useEffect(() => {
     if (!git.data) return;
-    const currentPaths = git.data.files.map((f) => f.path);
+    const normalizedEntries = git.data.files.map((f) => splitFilePath(f.path));
+    const currentKeys = normalizedEntries
+      .map((p) => (p.isDir ? `${p.normalizedPath}/` : p.normalizedPath))
+      .filter(Boolean);
     if (seenChangedRef.current === null) {
-      seenChangedRef.current = new Set(currentPaths);
+      seenChangedRef.current = new Set(currentKeys);
       return;
     }
     const prev = seenChangedRef.current;
-    const added = currentPaths.filter((p) => !prev.has(p) && !splitFilePath(p).isDir);
-    seenChangedRef.current = new Set(currentPaths);
-    if (followChanges && added.length > 0) {
-      const nextPath = added[added.length - 1];
+    const addedFiles = normalizedEntries
+      .filter((p) => !p.isDir && Boolean(p.normalizedPath) && !prev.has(p.normalizedPath))
+      .map((p) => p.normalizedPath);
+    seenChangedRef.current = new Set(currentKeys);
+    if (followChanges && addedFiles.length > 0) {
+      const nextPath = addedFiles[addedFiles.length - 1];
       if (nextPath) {
         setSelected(nextPath);
         setMdMode("preview");
@@ -387,6 +402,15 @@ export function FilesPanel({ sessionId }: { sessionId: string }) {
   }, [git.data, followChanges]);
 
   const changedFiles = git.data?.files ?? [];
+  const decodedGitFiles = useMemo(
+    () =>
+      git.data?.files.flatMap((f) => {
+        const parsed = splitFilePath(f.path);
+        if (parsed.isDir || !parsed.normalizedPath) return [];
+        return [{ ...f, path: parsed.normalizedPath }];
+      }),
+    [git.data?.files],
+  );
   const gitMetaByPath = useMemo(() => {
     const map = new Map<string, { letter: GitChangeLetter; colorClass: string }>();
     for (const f of changedFiles) {
@@ -399,8 +423,8 @@ export function FilesPanel({ sessionId }: { sessionId: string }) {
   }, [changedFiles]);
 
   const tree = useMemo(
-    () => (list.data ? buildFileTree(list.data.entries, git.data?.files) : []),
-    [list.data, git.data?.files],
+    () => (list.data ? buildFileTree(list.data.entries, decodedGitFiles) : []),
+    [list.data, decodedGitFiles],
   );
   const dirtyDirs = useMemo(() => collectDirtyDirs(tree), [tree]);
   const filteredTree = useMemo(
@@ -484,7 +508,7 @@ export function FilesPanel({ sessionId }: { sessionId: string }) {
   const selectFile = (path: string) => {
     const parsed = splitFilePath(path);
     if (parsed.isDir) {
-      if (parsed.normalizedPath) setRevealedDir(parsed.normalizedPath);
+      if (parsed.normalizedPath) revealDir(parsed.normalizedPath);
       return;
     }
     setSelected(parsed.normalizedPath || path);
@@ -593,13 +617,13 @@ export function FilesPanel({ sessionId }: { sessionId: string }) {
                     data-changed-path={isDir ? `${normalizedPath}/` : normalizedPath || item.path}
                     onClick={() =>
                       isDir
-                        ? normalizedPath && setRevealedDir(normalizedPath)
+                        ? normalizedPath && revealDir(normalizedPath)
                         : selectFile(normalizedPath || item.path)
                     }
                     className={cn(
                       "flex w-full items-center gap-1.5 rounded-[var(--r-sm)] px-1.5 py-1 text-left text-xs hover:bg-[var(--s3,var(--accent))]",
                       (isDir
-                        ? revealedDir === normalizedPath
+                        ? revealedDir?.path === normalizedPath
                         : selected === (normalizedPath || item.path)) &&
                         "bg-[var(--s3,var(--accent))]",
                     )}

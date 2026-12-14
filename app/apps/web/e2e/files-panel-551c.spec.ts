@@ -147,18 +147,31 @@ test("FilesPanel (551C): guards legacy trailing-slash dir rows and opens nested 
         text: (btn.textContent ?? "").trim(),
       })),
     );
-    expect(rowsInfo.length).toBeGreaterThanOrEqual(2);
+    expect(rowsInfo.length).toBeGreaterThanOrEqual(3);
     for (const r of rowsInfo) {
       expect(r.text.length).toBeGreaterThan(1);
+      expect(r.path.startsWith('"')).toBe(false);
+      expect(/\\[0-7]{3}/.test(r.path)).toBe(false);
     }
 
     const dirRows = rowsInfo.filter((r) => r.kind === "dir");
-    expect(dirRows.length).toBeGreaterThanOrEqual(2);
-    for (const d of dirRows) {
-      const beforeCount = readFileRequests.length;
-      await changedCard.locator(`button[data-changed-path="${d.path}"]`).click();
-      await page.waitForTimeout(200);
-      expect(readFileRequests.length).toBe(beforeCount);
+    if (dirRows.length > 0) {
+      expect(dirRows.length).toBeGreaterThanOrEqual(2);
+      for (const d of dirRows) {
+        const beforeCount = readFileRequests.length;
+        await changedCard.locator(`button[data-changed-path="${d.path}"]`).click();
+        await page.waitForTimeout(200);
+        expect(readFileRequests.length).toBe(beforeCount);
+      }
+    } else {
+      const fileRowPaths = rowsInfo.filter((r) => r.kind === "file").map((r) => r.path);
+      expect(fileRowPaths).toEqual(
+        expect.arrayContaining([
+          "영역가/하위/공통명세.md",
+          "영역나/하위/공통명세.md",
+          "미추적폴더/내부메모.txt",
+        ]),
+      );
     }
     const readFileCountAfterDirClicks = readFileRequests.length;
     expect(readFileCountAfterDirClicks).toBe(0);

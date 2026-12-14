@@ -716,4 +716,89 @@ describe("FilesPanel and RightPanel workbench upgrades", () => {
     expect(readFileSpy).toHaveBeenCalledWith(WORKTREE_SESSION.id, "폴더가/중첩/동일문서.md");
     expect(readFileSpy).toHaveBeenCalledWith(WORKTREE_SESSION.id, "폴더나/중첩/동일문서.md");
   });
+
+  it("decodes git-quoted UTF-8 files for followChanges, changedOnly tree filter, C-escapes/surrogates, and re-expands a collapsed dir on repeat click", async () => {
+    const readFileSpy = vi.fn<CodeDenClient["readFile"]>(async (_sid, path) => {
+      const content = `# ${path}\n\n한글-자동열기-본문`;
+      return {
+        path,
+        content,
+        sizeBytes: new TextEncoder().encode(content).byteLength,
+        binary: false,
+        truncated: false,
+      };
+    });
+
+    const entries: SessionFileEntry[] = [
+      { path: "nested", kind: "dir" },
+      { path: "nested/dir-b", kind: "dir" },
+      { path: "nested/dir-b/deep.txt", kind: "file", sizeBytes: 12 },
+      { path: "docs", kind: "dir" },
+      { path: "docs/한글.md", kind: "file", sizeBytes: 40 },
+      { path: "docs/🚀note.txt", kind: "file", sizeBytes: 10 },
+      { path: "docs/untouched.txt", kind: "file", sizeBytes: 10 },
+    ];
+
+    let gitFiles = [
+      { path: "nested/dir-b/", status: "??" },
+      { path: '"docs/🚀note.txt"', status: "M" },
+      { path: '"docs/\\400bad.txt"', status: "M" },
+    ];
+    const gitStatusSpy = vi.fn<CodeDenClient["gitStatus"]>(async () => ({
+      branch: "feat/files-panel-r2",
+      baseBranch: "main",
+      ahead: 0,
+      behind: 0,
+      files: gitFiles,
+    }));
+
+    const client: CodeDenClient = {
+      ...makeClient([WORKTREE_SESSION], { entries, gitStatus: gitStatusSpy }),
+      readFile: readFileSpy,
+    };
+
+    const { queryClient } = renderWithClient(
+      <FilesPanel sessionId={WORKTREE_SESSION.id} />,
+      client,
+    );
+    const card = await screen.findByTestId("changed-files-card");
+
+    expect(card.querySelector('button[data-changed-path="docs/🚀note.txt"]')).not.toBeNull();
+    expect(card.querySelector('button[data-changed-path="docs/400bad.txt"]')).toBeNull();
+
+    const dirBBtn = card.querySelector(
+      'button[data-changed-path="nested/dir-b/"]',
+    ) as HTMLButtonElement;
+    fireEvent.click(dirBBtn);
+    await waitFor(() => {
+      expect(within(screen.getByTestId("files-tree")).getByText("deep.txt")).toBeTruthy();
+    });
+    fireEvent.click(within(screen.getByTestId("files-tree")).getByText("dir-b"));
+    await waitFor(() => {
+      expect(within(screen.getByTestId("files-tree")).queryByText("deep.txt")).toBeNull();
+    });
+    fireEvent.click(dirBBtn);
+    await waitFor(() => {
+      expect(within(screen.getByTestId("files-tree")).getByText("deep.txt")).toBeTruthy();
+    });
+
+    gitFiles = [...gitFiles, { path: '"docs/\\355\\225\\234\\352\\270\\200.md"', status: "??" }];
+    await act(async () => {
+      await queryClient.invalidateQueries({ queryKey: ["git-status", WORKTREE_SESSION.id] });
+    });
+
+    await waitFor(() => {
+      expect(readFileSpy).toHaveBeenCalledWith(WORKTREE_SESSION.id, "docs/한글.md");
+    });
+    await waitFor(() => {
+      expect(screen.getByText(/한글-자동열기-본문/)).toBeTruthy();
+    });
+
+    fireEvent.click(screen.getByRole("button", { name: "변경만" }));
+    await waitFor(() => {
+      const tree = screen.getByTestId("files-tree");
+      expect(within(tree).getByText("한글.md")).toBeTruthy();
+      expect(within(tree).queryByText("untouched.txt")).toBeNull();
+    });
+  });
 });
