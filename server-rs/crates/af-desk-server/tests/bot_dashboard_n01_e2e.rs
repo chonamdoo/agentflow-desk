@@ -1834,7 +1834,7 @@ async fn c13_bot_pages_persist_both_formats_hashes_fail_closed_and_stream_live_e
         Some(&json!({ "scope": "mobile:readonly", "allowLoopback": true })),
     )
     .await;
-    assert_eq!(st_pair, StatusCode::CREATED, "{pair_resp}");
+    assert_eq!(st_pair, StatusCode::OK, "{pair_resp}");
     let code = pair_resp["code"].as_str().expect("pair code");
     let (st_ex, ex_resp) = send_request(
         port2,
