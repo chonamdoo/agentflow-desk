@@ -345,6 +345,15 @@ struct UnifiedChatComposer: View {
                                         .foregroundStyle(singleRow ? palette.accent : palette.fg)
                                         .lineLimit(1)
                                         .frame(maxWidth: 150, alignment: .leading)
+                                        .background(
+                                            GeometryReader { proxy in
+                                                Color.clear.preference(
+                                                    key: ComposerActionFramePreferenceKey.self,
+                                                    value: ["composer-attachment-name-\(item.id)": proxy.frame(in: .global)]
+                                                )
+                                            }
+                                        )
+                                        .accessibilityIdentifier("composer-attachment-name-\(item.id)")
                                     Button {
                                         attachmentsBinding.wrappedValue.removeAll { $0.id == item.id }
                                     } label: {
@@ -374,12 +383,22 @@ struct UnifiedChatComposer: View {
                                 .frame(minHeight: ComposerLayoutMetrics.buttonTouchTarget)
                                 .background(
                                     RoundedRectangle(cornerRadius: AgentFlowRadius.md, style: .continuous)
-                                        .fill(singleRow ? Color.clear : chipFill)
+                                        .fill(singleRow ? cardFill.opacity(0.001) : chipFill)
                                 )
                                 .overlay(
                                     RoundedRectangle(cornerRadius: AgentFlowRadius.md, style: .continuous)
                                         .strokeBorder(singleRow ? Color.clear : palette.line, lineWidth: 1)
                                 )
+                                .background(
+                                    GeometryReader { proxy in
+                                        Color.clear.preference(
+                                            key: ComposerActionFramePreferenceKey.self,
+                                            value: ["composer-attachment-chip-\(item.id)": proxy.frame(in: .global)]
+                                        )
+                                    }
+                                )
+                                .accessibilityElement(children: .contain)
+                                .accessibilityIdentifier("composer-attachment-chip-\(item.id)")
                             }
                         }
                         .padding(.horizontal, AgentFlowSpace.u1)

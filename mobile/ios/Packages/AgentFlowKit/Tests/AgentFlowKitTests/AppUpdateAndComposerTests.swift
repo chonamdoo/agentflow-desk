@@ -716,6 +716,78 @@ final class AppUpdateAndComposerTests: XCTestCase {
         let voiceRect = try XCTUnwrap(emptyFrames["room-composer-voice-mic"])
         XCTAssertGreaterThanOrEqual(voiceRect.width, 44)
         XCTAssertGreaterThanOrEqual(voiceRect.height, 44)
+
+        let chipRect = try XCTUnwrap(draftFrames["composer-attachment-chip-att-1"])
+        let nameRect = try XCTUnwrap(draftFrames["composer-attachment-name-att-1"])
+        let removeRect = try XCTUnwrap(draftFrames["composer-attachment-remove-att-1"])
+        XCTAssertGreaterThanOrEqual(removeRect.width, 44)
+        XCTAssertGreaterThanOrEqual(removeRect.height, 44)
+        XCTAssertGreaterThanOrEqual(chipRect.height, 44)
+        XCTAssertGreaterThan(chipRect.width, nameRect.width)
+        XCTAssertGreaterThan(chipRect.width, removeRect.width)
+        XCTAssertLessThanOrEqual(nameRect.maxX, removeRect.minX + 1.0)
+    }
+
+    @MainActor
+    func testRoomOfflineReconnectSingleButtonSpansFullWidthAndConnectionCircleIs44pt() throws {
+        for scheme in [ColorScheme.dark, ColorScheme.light] {
+            let palette = AgentFlowPalette.resolved(for: scheme)
+            var reconnectCount = 0
+            let button = RoomOfflineReconnectButton(
+                hasDraft: true,
+                palette: palette,
+                onReconnect: { reconnectCount += 1 }
+            )
+            XCTAssertEqual(button.accessibilityText, "오프라인 · 초안 보관 중 다시 연결")
+            let noDraftButton = RoomOfflineReconnectButton(
+                hasDraft: false,
+                palette: palette,
+                onReconnect: {}
+            )
+            XCTAssertEqual(noDraftButton.accessibilityText, "오프라인 다시 연결")
+
+            final class Box: @unchecked Sendable {
+                var frames: [String: CGRect] = [:]
+            }
+            let box = Box()
+            let view = button
+                .frame(width: 390)
+                .environment(\.colorScheme, scheme)
+                .onPreferenceChange(ComposerActionFramePreferenceKey.self) { next in
+                    box.frames = next
+                }
+            let host = NSHostingView(rootView: view)
+            let fitting = host.fittingSize
+            host.frame = CGRect(x: 0, y: 0, width: 390, height: max(60, fitting.height))
+            host.layoutSubtreeIfNeeded()
+            RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.02))
+            host.layoutSubtreeIfNeeded()
+
+            let rect = try XCTUnwrap(box.frames["room-offline-reconnect"])
+            XCTAssertEqual(rect.width, 362, accuracy: 1.0)
+            XCTAssertGreaterThanOrEqual(rect.height, 44)
+
+            button.onReconnect()
+            XCTAssertEqual(reconnectCount, 1)
+
+            let circleHost = NSHostingView(
+                rootView: AgentFlowCircleIconButton(
+                    systemName: "laptopcomputer",
+                    accessibilityLabel: "기기 연결",
+                    accessibilityIdentifier: "room-connection-button",
+                    action: {}
+                )
+                .environment(\.colorScheme, scheme)
+            )
+            let circleSize = circleHost.fittingSize
+            XCTAssertGreaterThanOrEqual(circleSize.width, 44)
+            XCTAssertGreaterThanOrEqual(circleSize.height, 44)
+        }
+
+        let reducer = RoomDetailReducer()
+        let initial = RoomDetailState(roomId: "room-1", errorMessage: "Could not connect to the server.")
+        let reduced = reducer.reduce(state: initial, intent: .refresh)
+        XCTAssertEqual(reduced.effects, [.fetchRoom(roomId: "room-1")])
     }
     #endif
 

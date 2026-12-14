@@ -366,6 +366,7 @@ public struct RoomDetailView: View {
     private let onOpenConnection: (() -> Void)?
 
     @Environment(\.scenePhase) private var scenePhase
+    @Environment(\.dismiss) private var dismiss
     @State private var editSheetPresented = false
     @FocusState private var composerFocused: Bool
 
@@ -448,8 +449,52 @@ public struct RoomDetailView: View {
         let state = store.state
         let room = state.room
         let candidates = memberCandidates(for: room)
+        let memberSubtitle = Self.memberSubtitle(
+            for: room,
+            resolvedNames: room.map { currentRoom in
+                resolvedMemberDetails(for: currentRoom).map { member in
+                    member.displayName ?? botById[member.botId]?.displayName ?? member.botId
+                }
+            } ?? []
+        )
 
-        ScrollView {
+        VStack(spacing: 0) {
+            #if os(iOS)
+            AgentFlowMobileHeader(
+                title: room?.name ?? initialRoomName,
+                subtitle: memberSubtitle,
+                subtitleIdentifier: "room-member-subtitle"
+            ) {
+                AgentFlowCircleIconButton(
+                    systemName: "arrow.left",
+                    accessibilityLabel: "뒤로",
+                    accessibilityIdentifier: "room-back-button"
+                ) {
+                    dismiss()
+                }
+            } trailing: {
+                if let onOpenConnection {
+                    AgentFlowCircleIconButton(
+                        systemName: "laptopcomputer",
+                        accessibilityLabel: "기기 연결",
+                        accessibilityIdentifier: "room-connection-button",
+                        action: onOpenConnection
+                    )
+                } else if canMutate, room != nil {
+                    AgentFlowCircleIconButton(
+                        systemName: "person.2",
+                        accessibilityLabel: UserFacingCopy.editRoomMembersTitle,
+                        accessibilityIdentifier: "room-edit-members-button"
+                    ) {
+                        editSheetPresented = true
+                    }
+                } else {
+                    Color.clear.frame(width: 44, height: 44)
+                }
+            }
+            #endif
+
+            ScrollView {
             VStack(alignment: .leading, spacing: AgentFlowSpace.u3) {
                 if let error = state.errorMessage, !Self.isOfflineConnectionError(error) {
                     RefusalNoticeBanner(title: "그룹 대화 오류", detail: error)
@@ -649,32 +694,25 @@ public struct RoomDetailView: View {
             .background(ChatBottomAnchor())
             #endif
         }
-        .refreshable {
-            store.send(.refresh)
+            .refreshable {
+                store.send(.refresh)
+            }
+            .scrollDismissesKeyboard(.immediately)
         }
-        .scrollDismissesKeyboard(.immediately)
         .screenBackground(palette)
-        .navigationTitle(room?.name ?? initialRoomName)
         #if os(iOS)
-        .navigationBarTitleDisplayMode(.inline)
-        #endif
+        .toolbar(.hidden, for: .navigationBar)
+        #else
+        .navigationTitle(room?.name ?? initialRoomName)
         .toolbar {
             ToolbarItem(placement: .principal) {
-                let subtitle = Self.memberSubtitle(
-                    for: room,
-                    resolvedNames: room.map { currentRoom in
-                        resolvedMemberDetails(for: currentRoom).map { member in
-                            member.displayName ?? botById[member.botId]?.displayName ?? member.botId
-                        }
-                    } ?? []
-                )
                 VStack(spacing: AgentFlowSpace.u0_5) {
                     Text(room?.name ?? initialRoomName)
                         .font(AgentFlowFont.title)
                         .foregroundStyle(palette.fg)
                         .lineLimit(1)
-                    if let subtitle {
-                        Text(subtitle)
+                    if let memberSubtitle {
+                        Text(memberSubtitle)
                             .font(AgentFlowFont.xxxs)
                             .foregroundStyle(palette.fg3)
                             .lineLimit(1)
@@ -682,11 +720,9 @@ public struct RoomDetailView: View {
                     }
                 }
             }
-            if onOpenConnection != nil {
+            if let onOpenConnection {
                 ToolbarItem(placement: .primaryAction) {
-                    Button {
-                        onOpenConnection?()
-                    } label: {
+                    Button(action: onOpenConnection) {
                         Image(systemName: "laptopcomputer")
                             .font(.system(size: 16, weight: .medium))
                             .foregroundStyle(palette.fg)
@@ -705,6 +741,7 @@ public struct RoomDetailView: View {
                 }
             }
         }
+        #endif
         .safeAreaInset(edge: .bottom, spacing: 0) {
             composerBar(room: room, candidates: candidates, palette: palette)
         }
@@ -1366,6 +1403,7 @@ public struct RoomDetailView: View {
                         if isOfflineError {
                             Button("다시 연결") { store.send(.refresh) }
                                 .foregroundStyle(palette.accent)
+                                .frame(minHeight: 44)
                                 .accessibilityIdentifier("room-offline-reconnect")
                         }
                         Button("기록 지우기", role: .destructive) { store.send(.discardDelivery(record)) }
@@ -1431,24 +1469,11 @@ public struct RoomDetailView: View {
             }
 
             if isOfflineError && store.state.pending == nil {
-                HStack(spacing: AgentFlowSpace.u3) {
-                    Text(hasDraft ? "오프라인 · 초안 보관 중" : "오프라인")
-                        .font(AgentFlowFont.xxs.weight(.medium))
-                        .foregroundStyle(palette.accent)
-                        .lineLimit(1)
-                    Button("다시 연결") {
-                        store.send(.refresh)
-                    }
-                    .font(AgentFlowFont.xxs.weight(.semibold))
-                    .foregroundStyle(palette.accent)
-                    .buttonStyle(.plain)
-                    .frame(minHeight: 44)
-                    .accessibilityIdentifier("room-offline-reconnect")
-                    Spacer(minLength: 0)
-                }
-                .padding(.horizontal, AgentFlowSpace.u3_5)
-                .accessibilityElement(children: .contain)
-                .accessibilityIdentifier("room-offline-banner")
+                RoomOfflineReconnectButton(
+                    hasDraft: hasDraft,
+                    palette: palette,
+                    onReconnect: { store.send(.refresh) }
+                )
             }
 
             UnifiedChatComposer(
@@ -1686,5 +1711,51 @@ enum RoomAwaitingReplyCard {
             liveHeartbeatLabel: cardState == .running ? label : nil,
             note: isLate ? .lateSilence(seconds: max(20, Int(elapsedSeconds.rounded(.down)))) : nil
         )
+    }
+}
+
+struct RoomOfflineReconnectButton: View {
+    let hasDraft: Bool
+    let palette: AgentFlowPalette
+    let onReconnect: () -> Void
+
+    var statusText: String {
+        hasDraft ? "오프라인 · 초안 보관 중" : "오프라인"
+    }
+
+    var accessibilityText: String {
+        "\(statusText) 다시 연결"
+    }
+
+    var body: some View {
+        Button(action: onReconnect) {
+            HStack(spacing: AgentFlowSpace.u3) {
+                Text(statusText)
+                    .font(AgentFlowFont.xxs.weight(.medium))
+                    .foregroundStyle(palette.accent)
+                    .lineLimit(1)
+                Text("다시 연결")
+                    .font(AgentFlowFont.xxs.weight(.semibold))
+                    .foregroundStyle(palette.accent)
+                    .lineLimit(1)
+                Spacer(minLength: 0)
+            }
+            .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
+            .background(palette.bg.opacity(0.001))
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
+        .background(
+            GeometryReader { proxy in
+                Color.clear.preference(
+                    key: ComposerActionFramePreferenceKey.self,
+                    value: ["room-offline-reconnect": proxy.frame(in: .global)]
+                )
+            }
+        )
+        .accessibilityLabel(accessibilityText)
+        .accessibilityIdentifier("room-offline-reconnect")
+        .padding(.horizontal, AgentFlowSpace.u3_5)
     }
 }
