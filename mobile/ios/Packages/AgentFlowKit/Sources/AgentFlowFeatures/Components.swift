@@ -25,7 +25,7 @@ struct KeyValueCard: View {
 
     var body: some View {
         let palette = AgentFlowPalette.resolved(for: colorScheme)
-        VStack(spacing: 6) {
+        VStack(spacing: AgentFlowSpace.u1_5) {
             ForEach(Array(rows.enumerated()), id: \.offset) { _, row in
                 HStack(alignment: .firstTextBaseline, spacing: AgentFlowSpace.u3) {
                     Text(row.0)
@@ -86,7 +86,7 @@ struct NavRowLabel: View {
     var body: some View {
         let palette = AgentFlowPalette.resolved(for: colorScheme)
         HStack {
-            VStack(alignment: .leading, spacing: 2) {
+            VStack(alignment: .leading, spacing: AgentFlowSpace.u0_5) {
                 Text(title).font(AgentFlowFont.ui.weight(.semibold)).foregroundStyle(palette.fg)
                 if let subtitle {
                     Text(subtitle)

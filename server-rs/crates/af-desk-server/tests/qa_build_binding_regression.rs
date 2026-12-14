@@ -149,7 +149,11 @@ async fn create_project_and_node(port: u16, repo_path: &std::path::Path, node_id
             "sessionId": format!("sess-{node_id}"),
             "label": "qa-reg-mac",
             "platforms": ["android", "ios"],
-            "projectIds": [pid]
+            "projectIds": [pid],
+            "simulators": [
+                { "platform": "android", "udidOrAvd": format!("{node_id}-android") },
+                { "platform": "ios", "udidOrAvd": format!("{node_id}-ios") }
+            ]
         })),
     )
     .await;
@@ -196,11 +200,12 @@ async fn claim_and_start_job(
     let lease_id = job["leaseId"].as_str().expect("leaseId").to_string();
     let attempt = job["attempt"].as_i64().expect("attempt");
 
+    let device_id = format!("{node_id}-{platform}");
     let (st, started) = send_json(
         port,
         "POST",
         &format!("/api/qa-node/jobs/{rid}/{platform}/{attempt}/started"),
-        Some(&json!({ "leaseId": lease_id, "nodeId": node_id, "leaseTtlMs": 30_000 })),
+        Some(&json!({ "leaseId": lease_id, "nodeId": node_id, "deviceId": device_id, "leaseTtlMs": 30_000 })),
     )
     .await;
     assert_eq!(st, StatusCode::OK, "start failed: {started}");
@@ -361,14 +366,18 @@ async fn qa_build_binding_regression_scenario_a_different_commits() {
             "attempt": att_a,
             "leaseId": lease_a,
             "nodeId": "node-a",
+            "deviceId": "node-a-android",
             "verdict": "PASS",
             "builtCommitSha": commit_a,
             "checkoutSha": commit_a,
             "artifactSha256": sha_a,
             "installedSha256": sha_a,
             "appQaRunId": format!("dq-{rid_a}-android-{att_a}"),
-            "requiredTestIds": ["smoke.login"],
-            "tests": [{ "id": "smoke.login", "status": "PASS" }]
+            "requiredTestIds": ["smoke.launch", "smoke.sync"],
+            "tests": [
+                { "id": "smoke.launch", "status": "PASS", "deviceId": "node-a-android" },
+                { "id": "smoke.sync", "status": "PASS", "deviceId": "node-a-android" }
+            ]
         })),
     )
     .await;
@@ -636,14 +645,18 @@ async fn qa_build_binding_regression_scenario_b_same_commit_different_artifacts_
             Some(&json!({
                 "leaseId": lid,
                 "nodeId": "node-b",
+                "deviceId": format!("node-b-{plat}"),
                 "verdict": "PASS",
                 "builtCommitSha": sha_same,
                 "checkoutSha": sha_same,
                 "artifactSha256": expected_hash,
                 "installedSha256": expected_hash,
                 "appQaRunId": format!("dq-{rid}-{plat}-{att}"),
-                "requiredTestIds": ["smoke.core"],
-                "tests": [{ "id": "smoke.core", "status": "PASS" }]
+                "requiredTestIds": ["smoke.launch", "smoke.sync"],
+                "tests": [
+                    { "id": "smoke.launch", "status": "PASS", "deviceId": format!("node-b-{plat}") },
+                    { "id": "smoke.sync", "status": "PASS", "deviceId": format!("node-b-{plat}") }
+                ]
             })),
         )
         .await;
@@ -792,6 +805,7 @@ async fn qa_build_binding_regression_scenario_c_control_pass() {
                 "attempt": att,
                 "leaseId": lid,
                 "nodeId": "node-c",
+                "deviceId": format!("node-c-{plat}"),
                 "verdict": "PASS",
                 "builtCommitSha": commit_b,
                 "checkoutSha": commit_b,
@@ -800,8 +814,8 @@ async fn qa_build_binding_regression_scenario_c_control_pass() {
                 "appQaRunId": format!("dq-{rid}-{plat}-{att}"),
                 "requiredTestIds": ["smoke.launch", "smoke.sync"],
                 "tests": [
-                    { "id": "smoke.launch", "status": "PASS" },
-                    { "id": "smoke.sync", "status": "PASS" }
+                    { "id": "smoke.launch", "status": "PASS", "deviceId": format!("node-c-{plat}") },
+                    { "id": "smoke.sync", "status": "PASS", "deviceId": format!("node-c-{plat}") }
                 ]
             })),
         )
@@ -864,14 +878,18 @@ async fn qa_build_binding_regression_scenario_d_android_pass_ios_cancelled() {
             "attempt": att_and,
             "leaseId": lid_and,
             "nodeId": "node-d",
+            "deviceId": "node-d-android",
             "verdict": "PASS",
             "builtCommitSha": commit_d,
             "checkoutSha": commit_d,
             "artifactSha256": sha_and,
             "installedSha256": sha_and,
             "appQaRunId": format!("dq-{rid_and}-android-{att_and}"),
-            "requiredTestIds": ["smoke.dual"],
-            "tests": [{ "id": "smoke.dual", "status": "PASS" }]
+            "requiredTestIds": ["smoke.launch", "smoke.sync"],
+            "tests": [
+                { "id": "smoke.launch", "status": "PASS", "deviceId": "node-d-android" },
+                { "id": "smoke.sync", "status": "PASS", "deviceId": "node-d-android" }
+            ]
         })),
     )
     .await;

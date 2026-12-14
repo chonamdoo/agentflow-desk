@@ -12,10 +12,10 @@ use hyper::Response;
 use serde_json::{Value, json};
 
 use crate::bot_chat_runner::{
-    BotChatOrigin, BotChatRuntime, prepare_bot_chat_turn, prepare_direct_chat_turn,
-    resolve_account_runtime_env, spawn_bot_chat_turn,
+    BotChatOrigin, BotChatRuntime, apply_direct_turn_options, prepare_bot_chat_turn,
+    prepare_direct_chat_turn, resolve_account_runtime_env, spawn_bot_chat_turn,
 };
-use crate::chat_attachments::SavedChatAttachment;
+use crate::chat_attachments::PendingUploads;
 use crate::event_hub::sync_db_events_and_notify;
 use crate::providers::{
     AccountRuntimeEnv, EffectiveInstructions, IsolationScope, ResolvedPermission,
@@ -623,6 +623,7 @@ impl TextOnlyModelExecutor for HostTextOnlyModelExecutor {
                 usage_sink: None,
                 file_sink: None,
                 activity_sink: None,
+                launch_gate: None,
                 cancel_rx: Some(acp_cancel_rx),
             };
             let mut turn_fut = std::pin::pin!(run_turn(&cli, &transport, handles, |_| {}));
@@ -655,7 +656,7 @@ pub struct PinnedSkillTurnInput<'a> {
     pub model_selection: Option<af_desk_db::write_sessions::ChatTurnModel>,
     pub effort_override: Option<String>,
     pub attachment_context: Option<String>,
-    pub saved_attachments: &'a [SavedChatAttachment],
+    pub uploads: &'a mut PendingUploads,
 }
 
 pub async fn handle_pinned_release_skill_turn(
@@ -709,6 +710,7 @@ pub async fn handle_pinned_release_skill_turn(
                 .model_selection
                 .as_ref()
                 .and_then(|m| m.account_id.clone());
+            let uploads = std::mem::take(input.uploads);
             let turn_res = tokio::task::spawn_blocking(move || {
                 let executor = HostTextOnlyModelExecutor {
                     db: Arc::clone(&db),
@@ -726,18 +728,13 @@ pub async fn handle_pinned_release_skill_turn(
                     binding: &binding,
                     executor: &executor,
                     override_targets: None,
+                    uploads,
                 })
             })
             .await;
             return Some(match turn_res {
                 Ok(Ok(v)) => {
                     let is_dup = v.get("duplicate").and_then(Value::as_bool) == Some(true);
-                    if !is_dup
-                        && let Some(conv_id) = v.get("conversationId").and_then(Value::as_str)
-                    {
-                        pin_saved_attachments_helper(ctx.db, conv_id, input.saved_attachments)
-                            .await;
-                    }
                     let status = if is_dup {
                         StatusCode::OK
                     } else {
@@ -761,26 +758,21 @@ pub async fn handle_pinned_release_skill_turn(
         let skill_instructions = binding.instructions_md.clone();
         let bid_turn = input.bot_id.to_string();
         let body_owned = input.body.clone();
-        let attachments_for_turn = input.saved_attachments.to_vec();
+        let uploads = std::mem::take(input.uploads);
         let model_selection = input.model_selection;
         let effort_override = input.effort_override;
         let attachment_context = input.attachment_context;
         let actor_grant = crate::policy_shadow::elevation_grant_for_actor(ctx.actor);
         let res = run_db(ctx.db, move |db| {
-            let (mut payload, mut turn) = prepare_direct_chat_turn(
-                db,
-                &bid_turn,
-                &body_owned,
-                &attachments_for_turn,
-                actor_grant,
-            )?;
-            if let Some(turn) = turn.as_mut() {
-                turn.model_selection = model_selection;
-                turn.effort_override = effort_override;
-                turn.attachment_context = attachment_context;
-                turn.attachments = attachments_for_turn;
-                turn.pinned_skill = Some((skill_label.clone(), skill_instructions));
-            }
+            let (mut payload, mut turn) =
+                prepare_direct_chat_turn(db, &bid_turn, &body_owned, uploads, actor_grant)?;
+            apply_direct_turn_options(
+                turn.as_mut(),
+                model_selection,
+                effort_override,
+                attachment_context,
+                Some((skill_label.clone(), skill_instructions)),
+            );
             if let Some(obj) = payload.as_object_mut() {
                 obj.insert("release".to_string(), Value::String(skill_label));
             }
@@ -789,12 +781,6 @@ pub async fn handle_pinned_release_skill_turn(
         .await;
         return Some(match res {
             Ok((payload, Some(turn))) => {
-                let is_dup = payload.get("duplicate").and_then(Value::as_bool) == Some(true);
-                if !is_dup
-                    && let Some(conv_id) = payload.get("conversationId").and_then(Value::as_str)
-                {
-                    pin_saved_attachments_helper(ctx.db, conv_id, input.saved_attachments).await;
-                }
                 sync_db_events_and_notify(ctx.db, ctx.realtime).await;
                 spawn_bot_chat_turn(
                     BotChatRuntime {
@@ -808,12 +794,6 @@ pub async fn handle_pinned_release_skill_turn(
                 json_response_opts(StatusCode::CREATED, &payload, ctx.csp_host, ctx.skip_csp)
             }
             Ok((payload, None)) => {
-                let is_dup = payload.get("duplicate").and_then(Value::as_bool) == Some(true);
-                if !is_dup
-                    && let Some(conv_id) = payload.get("conversationId").and_then(Value::as_str)
-                {
-                    pin_saved_attachments_helper(ctx.db, conv_id, input.saved_attachments).await;
-                }
                 json_response_opts(StatusCode::OK, &payload, ctx.csp_host, ctx.skip_csp)
             }
             Err(err) => super::bots_platform::direct_chat_error(err, ctx),
@@ -821,24 +801,4 @@ pub async fn handle_pinned_release_skill_turn(
     }
 
     None
-}
-
-async fn pin_saved_attachments_helper(
-    db: &Arc<DeskDb>,
-    owner_id: &str,
-    attachments: &[SavedChatAttachment],
-) {
-    let trimmed_owner = owner_id.trim();
-    if trimmed_owner.is_empty() || attachments.is_empty() {
-        return;
-    }
-    let ids: Vec<String> = attachments.iter().map(|att| att.id.clone()).collect();
-    let pin_owner = trimmed_owner.to_string();
-    let _ = run_db(db, move |d| {
-        for id in ids {
-            let _ = d.pin_temp_blob(&id, "chat_message", &pin_owner);
-        }
-        Ok(())
-    })
-    .await;
 }

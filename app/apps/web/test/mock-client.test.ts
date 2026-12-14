@@ -89,7 +89,7 @@ describe("mock client", () => {
     expect((await client.updateSettings(clear)).tokenSaver.projects).toEqual({});
   });
 
-  it("searches transcripts like the server: every term, highlighted, case-insensitively", async () => {
+  it("returns plain transcript snippets matching each term case-insensitively", async () => {
     const client = createMockClient();
     const p = client.searchTranscripts({ q: "WEBHOOKS retried" });
     const short = client.searchTranscripts({ q: "pr" });
@@ -97,10 +97,9 @@ describe("mock client", () => {
     const result = TranscriptSearchResponse.parse(await p);
     const hit = result.hits.find((h) => h.sessionId === "s-webhooks");
     expect(hit).toMatchObject({ kind: "user_message", anchorItemId: hit?.itemId });
-    expect(hit?.snippet.filter((s) => s.match).map((s) => s.text.toLowerCase())).toEqual(
-      expect.arrayContaining(["webhooks", "retried"]),
-    );
-    expect((await short).hits).toEqual([]);
+    expect(hit?.snippet).toMatch(/webhooks/i);
+    expect(hit?.snippet).toMatch(/retried/i);
+    expect((await short).hits[0]?.snippet).toMatch(/pr/i);
   });
 
   it("filters transcript search by role and archived state, newest first, a page at a time", async () => {
@@ -110,7 +109,7 @@ describe("mock client", () => {
     await vi.advanceTimersByTimeAsync(500);
     const first = TranscriptSearchResponse.parse(await all);
     expect(first.hits).toHaveLength(3);
-    const times = first.hits.map((h) => h.ts);
+    const times = first.hits.map((h) => h.createdAt);
     expect(times).toEqual([...times].sort().reverse());
     expect(first.nextCursor).not.toBeNull();
     const next = client.searchTranscripts({ q: "the", limit: 3, cursor: first.nextCursor ?? "" });

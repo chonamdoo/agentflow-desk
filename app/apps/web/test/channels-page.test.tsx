@@ -14,6 +14,7 @@ function makeInitialState() {
   const connectors: MessengerAdapterStatus[] = [
     {
       provider: "telegram",
+      connectorId: null,
       configured: false,
       enabled: false,
       mode: "webhook",
@@ -30,6 +31,7 @@ function makeInitialState() {
     },
     {
       provider: "slack",
+      connectorId: "slack",
       configured: true,
       enabled: true,
       mode: "webhook",
@@ -46,6 +48,7 @@ function makeInitialState() {
     },
     {
       provider: "discord",
+      connectorId: null,
       configured: false,
       enabled: false,
       mode: "webhook",
@@ -62,6 +65,7 @@ function makeInitialState() {
     },
     {
       provider: "whatsapp",
+      connectorId: null,
       configured: false,
       enabled: false,
       mode: "webhook",
@@ -153,6 +157,7 @@ describe("ChannelsPage Web UI", () => {
         const tg = state.connectors.find((c) => c.provider === "telegram");
         if (tg) {
           Object.assign(tg, {
+            connectorId: "telegram",
             configured: true,
             enabled: true,
             hasCredentials: true,
@@ -344,5 +349,207 @@ describe("ChannelsPage Web UI", () => {
     expect(screen.getByTestId("connector-event-evt_1")).toBeTruthy();
     fireEvent.click(screen.getByTestId("inbound-test-run-btn"));
     expect((await screen.findByTestId("inbound-test-verdict")).textContent).toBe("Would Allow");
+  });
+
+  it("renders honest unconfigured and paused adapter states and ignores malformed entries without fabricating cards", async () => {
+    const fetchMock = vi.fn(async (rawUrl: string | URL | Request, init?: RequestInit) => {
+      const url =
+        typeof rawUrl === "string" ? rawUrl : rawUrl instanceof URL ? rawUrl.href : rawUrl.url;
+      const method = (init?.method ?? "GET").toUpperCase();
+      if (url.endsWith("/api/channels/connectors") && method === "GET") {
+        return jsonResponse({
+          connectors: [
+            {
+              provider: "telegram",
+              connectorId: null,
+              configured: false,
+              enabled: false,
+              mode: "polling",
+              webhookPath: "/api/channels/connectors/telegram/webhook",
+              signatureAlgorithm: "HMAC-SHA256 (timestamp + rawBody)",
+              signatureHeader: "x-agentflow-signature",
+              signatureVerified: false,
+              hasCredentials: false,
+              credentialFingerprint: null,
+              lastInboundAt: null,
+              lastOutboundAt: null,
+              lastError: null,
+              pollingActive: false,
+            },
+            {
+              id: "slack-team-ops",
+              kind: "slack",
+              state: "paused",
+              provider: "slack",
+              connectorId: "slack-team-ops",
+              configured: true,
+              enabled: false,
+              mode: "socket",
+              webhookPath: "/api/channels/connectors/slack/webhook",
+              signatureAlgorithm: "HMAC-SHA256 (timestamp + rawBody)",
+              signatureHeader: "x-agentflow-signature",
+              signatureVerified: false,
+              hasCredentials: true,
+              credentialFingerprint: "abc123def456",
+              lastInboundAt: null,
+              lastOutboundAt: null,
+              lastError: null,
+              pollingActive: false,
+            },
+            {
+              provider: "discord",
+              connectorId: null,
+              configured: false,
+              enabled: false,
+              mode: "socket",
+              webhookPath: "/api/channels/connectors/discord/webhook",
+              signatureAlgorithm: "HMAC-SHA256 (timestamp + rawBody)",
+              signatureHeader: "x-agentflow-signature",
+            },
+            {
+              id: "legacy-row-without-provider",
+              kind: "gmail",
+              state: "disconnected",
+            },
+          ],
+          recentEvents: [],
+        });
+      }
+      if (url.endsWith("/api/channels/pairings") && method === "GET") {
+        return jsonResponse({ pairings: [], pending: [] });
+      }
+      if (url.endsWith("/api/channels/tickets") && method === "GET") {
+        return jsonResponse({ tickets: [] });
+      }
+      if (url.endsWith("/api/connectors") && method === "GET") {
+        return jsonResponse({
+          connectors: [],
+          gate: { blocked: false, code: null, hostMode: "normal", estop: false },
+          mcpConnectors: [],
+          oauthConfiguredProviders: [],
+        });
+      }
+      return jsonResponse({ error: { message: `Unhandled ${method} ${url}` } }, 404);
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    renderWithClient(<ChannelsPage />);
+
+    expect(await screen.findByTestId("connector-card-telegram")).toBeTruthy();
+    expect(screen.getByTestId("connector-status-telegram").textContent).toContain("Not configured");
+    expect(screen.getByTestId("connector-card-slack")).toBeTruthy();
+    expect(screen.getByTestId("connector-status-slack").textContent).toContain("Paused");
+    expect(screen.queryByTestId("connector-card-undefined")).toBeNull();
+    expect(screen.queryByTestId("connector-card-discord")).toBeNull();
+  });
+
+  it("scopes card reconfigure and disconnect actions to the displayed connectorId and surfaces 409 conflicts", async () => {
+    const putCalls: Array<{ url: string; body: Record<string, unknown> }> = [];
+    const deleteUrls: string[] = [];
+    let activeSlackId: string | null = "slack-team-ops";
+    let rejectNextDelete = false;
+
+    const makeSlack = (connectorId: string | null): MessengerAdapterStatus => ({
+      provider: "slack",
+      connectorId,
+      configured: connectorId !== null,
+      enabled: connectorId !== null,
+      mode: "webhook",
+      webhookPath: "/api/channels/connectors/slack/webhook",
+      signatureAlgorithm: "HMAC-SHA256 (timestamp + rawBody)",
+      signatureHeader: "x-agentflow-signature",
+      signatureVerified: false,
+      hasCredentials: connectorId !== null,
+      credentialFingerprint: connectorId ? `fp:${connectorId}` : null,
+      lastInboundAt: null,
+      lastOutboundAt: null,
+      lastError: null,
+      pollingActive: false,
+    });
+
+    const fetchMock = vi.fn(async (rawUrl: string | URL | Request, init?: RequestInit) => {
+      const url =
+        typeof rawUrl === "string" ? rawUrl : rawUrl instanceof URL ? rawUrl.href : rawUrl.url;
+      const method = (init?.method ?? "GET").toUpperCase();
+      const body =
+        typeof init?.body === "string" ? (JSON.parse(init.body) as Record<string, unknown>) : {};
+
+      if (url.endsWith("/api/channels/connectors") && method === "GET") {
+        return jsonResponse({ connectors: [makeSlack(activeSlackId)], recentEvents: [] });
+      }
+      if (url.endsWith("/api/channels/connectors/slack") && method === "PUT") {
+        putCalls.push({ url, body });
+        return jsonResponse({ connector: makeSlack(activeSlackId) });
+      }
+      if (url.includes("/api/channels/connectors/slack") && method === "DELETE") {
+        deleteUrls.push(url);
+        if (rejectNextDelete) {
+          return jsonResponse(
+            {
+              error: {
+                code: "connector_target_mismatch",
+                message: "Requested connectorId does not match currently selected slack connector",
+              },
+            },
+            409,
+          );
+        }
+        activeSlackId = "slack-sibling";
+        return jsonResponse({ ok: true, connector: makeSlack(activeSlackId) });
+      }
+      if (url.endsWith("/api/channels/pairings") && method === "GET") {
+        return jsonResponse({ pairings: [], pending: [] });
+      }
+      if (url.endsWith("/api/channels/tickets") && method === "GET") {
+        return jsonResponse({ tickets: [] });
+      }
+      if (url.endsWith("/api/connectors") && method === "GET") {
+        return jsonResponse({
+          connectors: [],
+          gate: { blocked: false, code: null, hostMode: "normal", estop: false },
+          mcpConnectors: [],
+          oauthConfiguredProviders: [],
+        });
+      }
+      return jsonResponse({ error: { message: `Unhandled ${method} ${url}` } }, 404);
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    renderWithClient(<ChannelsPage />);
+
+    expect(await screen.findByTestId("connector-card-slack")).toBeTruthy();
+
+    fireEvent.click(screen.getByTestId("connector-configure-btn-slack"));
+    fireEvent.change(screen.getByTestId("slack-bot-token-input"), {
+      target: { value: "xoxb-scoped-reconf" },
+    });
+    fireEvent.click(screen.getByTestId("connector-save-btn-slack"));
+
+    await waitFor(() => {
+      expect(putCalls).toHaveLength(1);
+    });
+    expect(putCalls[0]?.body.connectorId).toBe("slack-team-ops");
+    expect(putCalls[0]?.body.botToken).toBe("xoxb-scoped-reconf");
+
+    fireEvent.click(screen.getByTestId("connector-disconnect-btn-slack"));
+
+    await waitFor(() => {
+      expect(deleteUrls).toHaveLength(1);
+    });
+    expect(deleteUrls[0]).toContain("/api/channels/connectors/slack?connectorId=slack-team-ops");
+
+    rejectNextDelete = true;
+    await waitFor(() => {
+      expect(screen.getByTestId("connector-card-slack").textContent).toContain("fp:slack-sibling");
+    });
+    fireEvent.click(screen.getByTestId("connector-disconnect-btn-slack"));
+
+    await waitFor(() => {
+      expect(deleteUrls).toHaveLength(2);
+      expect(screen.getByTestId("connector-error-banner").textContent).toContain(
+        "does not match currently selected slack connector",
+      );
+    });
+    expect(deleteUrls[1]).toContain("/api/channels/connectors/slack?connectorId=slack-sibling");
   });
 });

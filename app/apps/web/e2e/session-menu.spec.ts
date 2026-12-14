@@ -38,7 +38,7 @@ const archivedCount = async (page: Page, project: string) => {
     .length;
 };
 
-test("archive a session from its right-click menu, find it under archived, unarchive it", async ({
+test("archive a session from the sidebar, find it under archived, unarchive it", async ({
   page,
 }) => {
   await page.goto(env("CODEDEN_E2E_LAUNCH_URL"));
@@ -47,7 +47,8 @@ test("archive a session from its right-click menu, find it under archived, unarc
   const title = `Archive me from the sidebar ${Date.now()}`;
   const started = await api<{ status: string; sessionId: string }>(page, "POST", "/sessions", {
     projectId: project,
-    provider: "fake",
+    role: "agent",
+    provider: "codex",
     purpose: title,
     workKey: `task:e2e-archive-${Date.now()}`,
   });
@@ -62,30 +63,27 @@ test("archive a session from its right-click menu, find it under archived, unarc
 
   const sidebar = page.locator("aside").first();
   const group = sidebar.locator(`[data-project-id="${project}"]`);
-  const row = group.locator(`[data-session-id="${started.sessionId}"]`);
-  const archivedRow = group.getByRole("link", { name: `${before + 1} archived` });
+  const row = group.getByTestId(`sidebar-project-task-${started.sessionId}`);
+  const deleteBtn = group.getByTestId(`sidebar-project-task-delete-${started.sessionId}`);
 
-  await test.step("right-click the session and archive it", async () => {
+  await test.step("archive the session from the sidebar task row", async () => {
     await expect(row).toBeVisible();
-    await row.click({ button: "right" });
-    const menu = page.getByRole("menu");
-    for (const item of ["Open", "Rename", "Copy link", "Archive"]) {
-      await expect(menu.getByRole("menuitem", { name: item, exact: true })).toBeVisible();
-    }
-    await menu.getByRole("menuitem", { name: "Archive", exact: true }).click();
-    await expect(page.getByText(/^Session archived/)).toBeVisible();
-    await expect(page.getByRole("button", { name: "Undo" })).toBeVisible();
+    await row.hover();
+    await deleteBtn.click();
+    const dialog = page.getByTestId(`delete-task-dialog-${started.sessionId}`);
+    await expect(dialog).toBeVisible();
+    await dialog.getByTestId("confirm-task-delete-btn").click();
+    await expect(page.getByText("대화가 삭제되었습니다")).toBeVisible();
     await expect(row).toHaveCount(0);
   });
 
   await test.step("the project lists it under archived", async () => {
-    await expect(archivedRow).toBeVisible();
-    await archivedRow.click();
+    await page.getByTestId("project-tab-work").click();
+    const archivedTab = page.getByRole("tab", { name: /^보관됨 · / });
+    await expect(archivedTab).toBeVisible();
+    await archivedTab.click();
     await expect(page).toHaveURL(/archived=true/);
-    await expect(page.getByRole("tab", { name: /^Archived · / })).toHaveAttribute(
-      "aria-selected",
-      "true",
-    );
+    await expect(archivedTab).toHaveAttribute("aria-selected", "true");
     await expect(page.locator("main").getByText(title)).toBeVisible();
   });
 

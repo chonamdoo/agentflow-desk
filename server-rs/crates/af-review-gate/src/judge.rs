@@ -9,7 +9,9 @@ use crate::disposition::{
 };
 use crate::manifest::{DiffIntegrity, ItemDisposition, ReviewManifest};
 use crate::position::{PositionOutcome, verify_finding_position};
-use crate::rounds::{MAX_REJECTIONS_PER_ROUND, MAX_REVIEW_ROUNDS, RoundState};
+use crate::rounds::{
+    MAX_REJECTIONS_PER_ROUND, RoundState, is_review_round_exceeded, validate_review_max_rounds,
+};
 use crate::submission::{ClaimState, FindingRecord, ReviewSubmission, Verdict, compute_finding_id};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -498,12 +500,14 @@ pub fn judge(
             .round
             .max(submission.round)
             .max(round_state.opened_rounds);
-        if effective_round > MAX_REVIEW_ROUNDS {
+        if validate_review_max_rounds(round_state.max_rounds).is_err()
+            || is_review_round_exceeded(effective_round, round_state.max_rounds)
+        {
             triggered.push((
                 GateDecision::NeedsHuman,
                 GateReason::RoundCapExceeded {
                     round: effective_round,
-                    max_rounds: MAX_REVIEW_ROUNDS,
+                    max_rounds: round_state.max_rounds,
                 },
             ));
         }

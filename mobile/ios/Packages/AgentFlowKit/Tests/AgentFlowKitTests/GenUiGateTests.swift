@@ -73,7 +73,8 @@ final class GenUiGateTests: XCTestCase {
     func testA2UiV1CatalogCompositionsJsonPointerAndStrictRejection() {
         XCTAssertEqual(A2UiSpec.version, "1.0")
         XCTAssertTrue(A2UiSpec.allowedCatalogComponents.contains("ProgressBar"))
-        XCTAssertEqual(A2UiSpec.rejectedCatalogComponents, ["Tabs", "Modal"])
+        let expectedRejected: Set<String> = ["Tabs", "Modal", "Map", "Favicon", "LinkCard", "Citation"]
+        XCTAssertEqual(A2UiSpec.rejectedCatalogComponents, expectedRejected)
 
         let formSurface = A2UiSurface(
             surfaceId: "s_form",
@@ -104,20 +105,22 @@ final class GenUiGateTests: XCTestCase {
             XCTFail("Expected valid A2UI v1.0 form surface, got \(res)")
         }
 
-        let modalSurface = A2UiSurface(
-            surfaceId: "bad_modal",
-            root: "root",
-            components: [
-                A2UiComponentNode(id: "root", component: "Modal", child: "t"),
-                A2UiComponentNode(id: "t", component: "Text", props: ["text": .string("위조 모달")])
-            ]
-        )
-        let rej = A2UiSurfaceValidator.validate(modalSurface, agentName: "Untrusted Bot")
-        if case .rejected(let code, _, let fallback) = rej {
-            XCTAssertEqual(code, "rejected_catalog_component")
-            XCTAssertEqual(fallback, "위조 모달")
-        } else {
-            XCTFail("Expected Modal to be rejected")
+        for rejectedComponent in expectedRejected.sorted() {
+            let rejectedSurface = A2UiSurface(
+                surfaceId: "bad_\(rejectedComponent.lowercased())",
+                root: "root",
+                components: [
+                    A2UiComponentNode(id: "root", component: rejectedComponent, child: "t"),
+                    A2UiComponentNode(id: "t", component: "Text", props: ["text": .string("거부 항목 \(rejectedComponent)")])
+                ]
+            )
+            let rej = A2UiSurfaceValidator.validate(rejectedSurface, agentName: "Untrusted Bot")
+            if case .rejected(let code, _, let fallback) = rej {
+                XCTAssertEqual(code, "rejected_catalog_component")
+                XCTAssertEqual(fallback, "거부 항목 \(rejectedComponent)")
+            } else {
+                XCTFail("Expected \(rejectedComponent) to be rejected")
+            }
         }
 
         let action = A2UiActionPayload(eventName: "genui.submit")

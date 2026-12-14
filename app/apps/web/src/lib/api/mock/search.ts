@@ -1,11 +1,9 @@
 import {
   foldSearchText,
-  type SnippetPart,
   searchableText,
   searchMatchRanges,
   searchTerms,
   TRANSCRIPT_SEARCH_DEFAULT_LIMIT,
-  TRANSCRIPT_SEARCH_MIN_TERM,
   type TranscriptSearchHit,
   type TranscriptSearchResponse,
 } from "@codeden/contracts";
@@ -27,7 +25,7 @@ export function mockSearch(
   const q = terms.join(" ");
   const folded = terms.map(foldSearchText);
   const limit = req.limit ?? TRANSCRIPT_SEARCH_DEFAULT_LIMIT;
-  if (!terms.some((t) => [...t].length >= TRANSCRIPT_SEARCH_MIN_TERM)) {
+  if (terms.length === 0) {
     return { query: q, hits: [], nextCursor: null };
   }
   const sessions = world.snapshot.sessions.filter(
@@ -52,11 +50,11 @@ export function mockSearch(
         kind: entry.item.kind,
         ...(entry.item.kind === "tool_call" ? { toolKind: entry.item.toolKind } : {}),
         snippet: snippet(text, terms),
-        ts: t.turns[entry.turnId]?.startedAt ?? session.updatedAt,
+        createdAt: t.turns[entry.turnId]?.startedAt ?? session.updatedAt,
       });
     }
   }
-  hits.sort((a, b) => b.ts.localeCompare(a.ts));
+  hits.sort((a, b) => b.createdAt.localeCompare(a.createdAt));
   const start = req.cursor ? Number(req.cursor) : 0;
   const end = start + limit;
   return {
@@ -78,23 +76,11 @@ function anchorOf(t: TranscriptState, threadId: string, itemId: string): string 
   return anchor;
 }
 
-function snippet(text: string, terms: string[]): SnippetPart[] {
+function snippet(text: string, terms: string[]): string {
   const flat = text.replace(/\s/g, " ");
   const ranges = searchMatchRanges(flat, terms);
   const first = ranges[0]?.[0] ?? 0;
   const start = Math.max(0, Math.min(first - 40, flat.length - WIDTH));
   const end = Math.min(flat.length, start + WIDTH);
-  const parts: SnippetPart[] = start > 0 ? [{ text: "…", match: false }] : [];
-  let at = start;
-  for (const [a, b] of ranges) {
-    const from = Math.max(a, start);
-    const to = Math.min(b, end);
-    if (from >= to) continue;
-    if (from > at) parts.push({ text: flat.slice(at, from), match: false });
-    parts.push({ text: flat.slice(from, to), match: true });
-    at = to;
-  }
-  if (at < end) parts.push({ text: flat.slice(at, end), match: false });
-  if (end < flat.length) parts.push({ text: "…", match: false });
-  return parts;
+  return `${start > 0 ? "…" : ""}${flat.slice(start, end)}${end < flat.length ? "…" : ""}`;
 }

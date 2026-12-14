@@ -499,6 +499,23 @@ impl DeskDb {
         })
     }
 
+    pub fn resolve_channel_pairing_lock_id(&self, id: &str) -> Result<String, DbError> {
+        let t = id.trim();
+        if t.is_empty() {
+            return Ok(String::new());
+        }
+        self.with_conn(|conn| {
+            let found: Option<String> = conn
+                .query_row(
+                    "SELECT id FROM channel_pairings WHERE id = ?1 OR pairing_id = ?1 LIMIT 1",
+                    [t],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            Ok(found.unwrap_or_else(|| t.to_string()))
+        })
+    }
+
     pub fn revoke_channel_pairing(&self, id: &str) -> Result<bool, DbError> {
         let t = id.trim();
         if t.is_empty() {
@@ -507,17 +524,39 @@ impl DeskDb {
         let revoked_at = format_ts(Utc::now());
         self.with_conn(|conn| {
             with_write_tx(conn, |tx| {
+                let paired_req_id: Option<String> = tx
+                    .query_row(
+                        "SELECT pairing_id FROM channel_pairings WHERE id = ?1 AND revoked_at IS NULL",
+                        [t],
+                        |r| r.get(0),
+                    )
+                    .optional()?
+                    .flatten();
                 let revoked = tx.execute(
                     "UPDATE channel_pairings SET revoked_at = ?1 WHERE id = ?2 AND revoked_at IS NULL",
                     params![revoked_at, t],
                 )?;
                 if revoked > 0 {
+                    tx.execute(
+                        "UPDATE channel_action_tickets \
+                         SET status = 'revoked', revoked_at = ?1 \
+                         WHERE status = 'pending' AND (record_id = ?2 OR (?3 IS NOT NULL AND record_id = ?3))",
+                        params![revoked_at, t, paired_req_id],
+                    )?;
                     return Ok(true);
                 }
                 let cancelled = tx.execute(
                     "DELETE FROM channel_pairing_requests WHERE pairing_id = ?1 AND consumed_at IS NULL",
                     [t],
                 )?;
+                if cancelled > 0 {
+                    tx.execute(
+                        "UPDATE channel_action_tickets \
+                         SET status = 'revoked', revoked_at = ?1 \
+                         WHERE status = 'pending' AND record_id = ?2",
+                        params![revoked_at, t],
+                    )?;
+                }
                 Ok(cancelled > 0)
             })
         })

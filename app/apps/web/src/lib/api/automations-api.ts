@@ -177,15 +177,21 @@ export function httpAutomationsApi(http: Fetcher): AutomationsApi {
   const projectPath = (id: string) => `/projects/${enc(id)}/automations`;
   return {
     list: (projectId) =>
-      get(`/automations${qs({ projectId })}`, (v) => AutomationListResponse.parse(v)),
-    get: (id) => get(path(id), one),
-    create: (req) => post("/automations", req, one),
-    update: (id, req) => call("PATCH", path(id), req, one),
+      get(`/automations${projectId ? qs({ projectId }) : "?format=list"}`, (v) =>
+        AutomationListResponse.parse(v),
+      ),
+    get: (id) => get(`${path(id)}?format=list`, one),
+    create: (req) => post("/automations?format=list", req, one),
+    update: (id, req) => call("PATCH", `${path(id)}?format=list`, req, one),
     async remove(id) {
       await call("DELETE", path(id));
     },
     setEnabled: (id, enabled, projectId) =>
-      post(`${path(id)}/${enabled ? "enable" : "disable"}`, projectId ? { projectId } : {}, one),
+      post(
+        `${path(id)}/${enabled ? "enable" : "disable"}?format=list`,
+        projectId ? { projectId } : {},
+        one,
+      ),
     run: (id, req) => post(`${path(id)}/run`, req, (v) => RunAutomationResponse.parse(v)),
     pause: (id, projectId) => post(`${path(id)}/pause`, { projectId }, one),
     resume: (id, projectId) => post(`${path(id)}/resume`, { projectId }, one),
@@ -220,7 +226,7 @@ export function httpAutomationsApi(http: Fetcher): AutomationsApi {
       post(`/automations/triage/${enc(itemId)}/decline`, req, (v) =>
         TriageDecisionResponse.parse(v),
       ),
-    duplicate: (id, req = {}) => post(`${path(id)}/duplicate`, req, one),
+    duplicate: (id, req = {}) => post(`${path(id)}/duplicate?format=list`, req, one),
     exportOne: (id) => get(`${path(id)}/export`, (v) => AutomationExport.parse(v)),
     exportAll: (projectId) =>
       get(`/automations/export${qs({ projectId })}`, (v) => ExportAutomationsResponse.parse(v)),

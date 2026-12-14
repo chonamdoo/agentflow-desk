@@ -171,13 +171,16 @@ test.describe("M3 C22 UI: global hold and multi-project badges", () => {
 
     await openPage(page, "/");
 
-    await expect(page.getByTestId("sidebar-orchestrator")).toBeVisible();
+    await expect(page.getByTestId("sidebar-home")).toBeVisible();
+    const stopTrigger = page.getByTestId("statusbar-stop-trigger");
+    await expect(stopTrigger).not.toHaveAttribute("data-idle", "true");
+    await stopTrigger.click();
     await page.getByTestId("af-global-hold-pause").click();
     await expectHumanCall(["hold", "--global", "--pause"]);
 
     await expect(page.getByTestId("af-global-hold-banner")).toBeVisible();
     await expect(page.getByTestId("af-global-hold-banner")).toContainText(
-      "전체 보류 중 (일시정지)",
+      "전체 자동 작업 잠김 (멈춤)",
     );
 
     await page.getByTestId("af-global-hold-clear").click();
@@ -347,7 +350,7 @@ test.describe("M3 C22 UI: global hold and multi-project badges", () => {
     const badgeBeta = page.locator(
       '[data-testid="sidebar-project-inbox-badge"][data-project-id="proj-beta"]',
     );
-    await expect(badgeAlpha).toHaveText("2");
-    await expect(badgeBeta).toHaveText("1");
+    await expect(badgeAlpha).toContainText("2");
+    await expect(badgeBeta).toContainText("1");
   });
 });

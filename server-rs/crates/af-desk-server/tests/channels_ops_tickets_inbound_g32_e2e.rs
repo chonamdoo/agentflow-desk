@@ -3,7 +3,7 @@
 use std::fs;
 use std::net::SocketAddr;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -1657,10 +1657,13 @@ async fn g32_ingress_email_preview_inbound_delivery_and_signed_webhooks() {
         "sha256={}",
         hmac_sha256_lower_hex(wh_secret.as_bytes(), fresh_signed.as_bytes())
     );
-    for wh_path in [
+    for (idx, wh_path) in [
         "/api/webhooks/slack",
         "/api/channels/connectors/slack/webhook",
-    ] {
+    ]
+    .into_iter()
+    .enumerate()
+    {
         let (st, _, ok_wh) = send_raw(
             p,
             "POST",
@@ -1673,8 +1676,17 @@ async fn g32_ingress_email_preview_inbound_delivery_and_signed_webhooks() {
             Some(wh_payload.clone()),
         )
         .await;
+        let expected_accepted = idx == 0;
+        let expected_outcome = if expected_accepted {
+            "accepted"
+        } else {
+            "duplicate"
+        };
         assert_eq!(st, StatusCode::OK, "{wh_path}: {ok_wh}");
         assert_eq!(ok_wh["verified"], true);
+        assert_eq!(ok_wh["accepted"], expected_accepted, "{wh_path}: {ok_wh}");
+        assert_eq!(ok_wh["duplicate"], !expected_accepted, "{wh_path}: {ok_wh}");
+        assert_eq!(ok_wh["outcome"], expected_outcome, "{wh_path}: {ok_wh}");
     }
 
     mock.shutdown();
@@ -1784,6 +1796,105 @@ async fn g32_local_confirmation_required_on_non_local_ticket_mutation() {
     let bytes3 = resp3.into_body().collect().await.expect("body").to_bytes();
     let val3: Value = serde_json::from_slice(&bytes3).expect("json");
     assert_eq!(val3["error"]["code"], "local_confirmation_required");
+
+    let send_body = json!({ "ticketId": "act_non_local_send" })
+        .to_string()
+        .into_bytes();
+    let send_ctx = af_desk_server::routes_batch3::Batch3Context {
+        model_discovery: &discovery,
+        db: &db,
+        b2: &b2,
+        state: &b3,
+        realtime: &b4,
+        data_dir: &h.data_dir,
+        host_state: &host_state,
+        ingress_mode: &ingress,
+        actor: "mobile:standard",
+        install_token: TOKEN,
+        version: "0.0.0-test",
+        port: h.port(),
+        csp_host: None,
+        skip_csp: true,
+        bearer_token: None,
+        raw_query: None,
+        body: &send_body,
+    };
+    let resp4 = af_desk_server::routes_batch3::try_handle_batch3(
+        &Method::POST,
+        "/api/channels/connectors/slack/send",
+        &send_ctx,
+    )
+    .await
+    .expect("handled");
+    assert_eq!(resp4.status(), StatusCode::FORBIDDEN);
+    let bytes4 = resp4.into_body().collect().await.expect("body").to_bytes();
+    let val4: Value = serde_json::from_slice(&bytes4).expect("json");
+    assert_eq!(val4["error"]["code"], "local_confirmation_required");
+
+    let test_live_body = json!({ "channelId": "C1", "dryRun": false })
+        .to_string()
+        .into_bytes();
+    let test_live_ctx = af_desk_server::routes_batch3::Batch3Context {
+        model_discovery: &discovery,
+        db: &db,
+        b2: &b2,
+        state: &b3,
+        realtime: &b4,
+        data_dir: &h.data_dir,
+        host_state: &host_state,
+        ingress_mode: &ingress,
+        actor: "mobile:standard",
+        install_token: TOKEN,
+        version: "0.0.0-test",
+        port: h.port(),
+        csp_host: None,
+        skip_csp: true,
+        bearer_token: None,
+        raw_query: None,
+        body: &test_live_body,
+    };
+    let resp5 = af_desk_server::routes_batch3::try_handle_batch3(
+        &Method::POST,
+        "/api/channels/connectors/slack/test",
+        &test_live_ctx,
+    )
+    .await
+    .expect("handled");
+    assert_eq!(resp5.status(), StatusCode::FORBIDDEN);
+    let bytes5 = resp5.into_body().collect().await.expect("body").to_bytes();
+    let val5: Value = serde_json::from_slice(&bytes5).expect("json");
+    assert_eq!(val5["error"]["code"], "local_confirmation_required");
+
+    let del_ctx = af_desk_server::routes_batch3::Batch3Context {
+        model_discovery: &discovery,
+        db: &db,
+        b2: &b2,
+        state: &b3,
+        realtime: &b4,
+        data_dir: &h.data_dir,
+        host_state: &host_state,
+        ingress_mode: &ingress,
+        actor: "mobile:standard",
+        install_token: TOKEN,
+        version: "0.0.0-test",
+        port: h.port(),
+        csp_host: None,
+        skip_csp: true,
+        bearer_token: None,
+        raw_query: None,
+        body: &[],
+    };
+    let resp6 = af_desk_server::routes_batch3::try_handle_batch3(
+        &Method::DELETE,
+        "/api/channels/connectors/slack",
+        &del_ctx,
+    )
+    .await
+    .expect("handled");
+    assert_eq!(resp6.status(), StatusCode::FORBIDDEN);
+    let bytes6 = resp6.into_body().collect().await.expect("body").to_bytes();
+    let val6: Value = serde_json::from_slice(&bytes6).expect("json");
+    assert_eq!(val6["error"]["code"], "local_confirmation_required");
 
     h.shutdown().await;
 }
@@ -2091,4 +2202,2817 @@ async fn g32_needs_you_resume_approval_gate_fail_closed_and_recovery() {
     assert_eq!(run_state(), "NEEDS_YOU");
 
     h.shutdown().await;
+}
+
+#[tokio::test]
+async fn c16_webhook_dedup_post_disconnect_redelivery_test_gate_and_ticket_retry_side_effects() {
+    let data_root = temp_data_dir("c16-channels-webhooks");
+    let h = Harness::start_with_dir(data_root.clone(), true).await;
+    let p = h.port();
+    let mock = MockUpstream::start().await;
+    h.server
+        .set_connector_egress_override("slack-c16.test:80", mock.addr);
+
+    let offline_listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind ephemeral offline port");
+    let offline_addr = offline_listener.local_addr().expect("offline addr");
+    drop(offline_listener);
+    h.server
+        .set_connector_egress_override("slack-offline-c16.test:80", offline_addr);
+
+    let wh_secret = "whsec-c16-synthetic-signing-secret-0123";
+    let (st, _, conn) = req_json(
+        p,
+        "PUT",
+        "/api/channels/connectors/slack",
+        Some(json!({
+            "label": "Slack C16",
+            "transportMode": "webhook",
+            "config": { "apiBaseUrl": "http://slack-c16.test/api" },
+            "secrets": {
+                "botToken": "xoxb-c16-synthetic-token",
+                "webhookSecret": wh_secret,
+            },
+            "persistenceMode": "memory_only",
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{conn}");
+
+    let (st, _, dry_ok) = req_json(
+        p,
+        "POST",
+        "/api/channels/connectors/slack/test",
+        Some(json!({ "channelId": "C_C16", "dryRun": true, "text": "Dry check" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{dry_ok}");
+    assert_eq!(dry_ok["dryRun"], true);
+    assert_eq!(mock.count(), 0);
+
+    let (st, _, bad_dry) = req_json(
+        p,
+        "POST",
+        "/api/channels/connectors/slack/test",
+        Some(json!({ "channelId": "C_C16", "dryRun": "false" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "{bad_dry}");
+    assert_eq!(bad_dry["error"]["code"], "invalid_dry_run");
+    assert_eq!(mock.count(), 0);
+
+    let (st, _, live_test_blocked) = req_json(
+        p,
+        "POST",
+        "/api/channels/connectors/slack/test",
+        Some(json!({
+            "channelId": "C_C16",
+            "dryRun": false,
+            "text": "Unapproved publish bypass attempt",
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN, "{live_test_blocked}");
+    assert_eq!(
+        live_test_blocked["error"]["code"],
+        "publish_approval_required"
+    );
+    assert_eq!(mock.count(), 0);
+
+    let (st, _, pr) = req_json(
+        p,
+        "POST",
+        "/api/channels/pairings/request",
+        Some(json!({
+            "provider": "slack",
+            "senderId": "U_C16_OWNER",
+            "displayName": "C16 Owner",
+            "requestedScopes": ["board:read", "action:approve"],
+            "allowedProjects": ["proj-c16"],
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "{pr}");
+    let (st, _, pc) = req_json(
+        p,
+        "POST",
+        "/api/channels/pairings/confirm",
+        Some(json!({
+            "pairingId": pr["pairingId"],
+            "confirmationCode": pr["confirmationCode"],
+            "confirmedHuman": true,
+            "isOwner": true,
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{pc}");
+    let pairing_rec_id = pc["record"]["id"]
+        .as_str()
+        .expect("pairing record id")
+        .to_string();
+
+    let (st, _, tkt_dup) = req_json(
+        p,
+        "POST",
+        "/api/channels/tickets",
+        Some(json!({
+            "recordId": pairing_rec_id,
+            "provider": "slack",
+            "channelId": "C_C16",
+            "project": "proj-c16",
+            "run": "run-c16-dup",
+            "actionKey": "publish-once",
+            "op": "approve",
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "{tkt_dup}");
+    let dup_tid = tkt_dup["ticket"]["actionId"]
+        .as_str()
+        .expect("dup_tid")
+        .to_string();
+
+    let (st, _, sent_once) = req_json(
+        p,
+        "POST",
+        "/api/channels/connectors/slack/send",
+        Some(json!({ "ticketId": dup_tid, "title": "Release", "summary": "Once only" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{sent_once}");
+    assert_eq!(sent_once["delivery"]["ok"], true);
+    assert_eq!(mock.count(), 1);
+
+    let (st, _, sent_twice) = req_json(
+        p,
+        "POST",
+        "/api/channels/connectors/slack/send",
+        Some(json!({ "ticketId": dup_tid, "title": "Release", "summary": "Duplicate retry" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CONFLICT, "{sent_twice}");
+    assert_eq!(sent_twice["error"]["code"], "ticket_already_delivered");
+    assert_eq!(mock.count(), 1);
+
+    let (st, _, off_conn) = req_json(
+        p,
+        "PUT",
+        "/api/channels/connectors/slack",
+        Some(json!({
+            "label": "Slack C16 Offline",
+            "transportMode": "webhook",
+            "config": { "apiBaseUrl": "http://slack-offline-c16.test/api" },
+            "secrets": {
+                "botToken": "xoxb-c16-synthetic-token",
+                "webhookSecret": wh_secret,
+            },
+            "persistenceMode": "memory_only",
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{off_conn}");
+
+    let (st, _, tkt_off) = req_json(
+        p,
+        "POST",
+        "/api/channels/tickets",
+        Some(json!({
+            "recordId": pairing_rec_id,
+            "provider": "slack",
+            "channelId": "C_C16",
+            "project": "proj-c16",
+            "run": "run-c16-offline",
+            "actionKey": "publish-offline",
+            "op": "approve",
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "{tkt_off}");
+    let off_tid = tkt_off["ticket"]["actionId"]
+        .as_str()
+        .expect("off_tid")
+        .to_string();
+
+    let (st, _, off_send) = req_json(
+        p,
+        "POST",
+        "/api/channels/connectors/slack/send",
+        Some(json!({ "ticketId": off_tid })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_GATEWAY, "{off_send}");
+    assert_eq!(off_send["error"]["code"], "upstream_unreachable");
+    assert_eq!(off_send["reconcileRequired"], true);
+    assert_eq!(off_send["deliveryState"], "indeterminate");
+    assert_eq!(off_send["receipt"]["state"], "indeterminate");
+    assert_eq!(off_send["receipt"]["errorCode"], "upstream_unreachable");
+    assert!(off_send["receipt"]["claimedAt"].is_i64());
+    assert_eq!(mock.count(), 1);
+
+    let (st, _, restored_conn) = req_json(
+        p,
+        "PUT",
+        "/api/channels/connectors/slack",
+        Some(json!({
+            "label": "Slack C16 Restored",
+            "transportMode": "webhook",
+            "config": { "apiBaseUrl": "http://slack-c16.test/api" },
+            "secrets": {
+                "botToken": "xoxb-c16-synthetic-token",
+                "webhookSecret": wh_secret,
+            },
+            "persistenceMode": "memory_only",
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{restored_conn}");
+
+    let (st, _, retry_failed_tkt) = req_json(
+        p,
+        "POST",
+        "/api/channels/connectors/slack/send",
+        Some(json!({ "ticketId": off_tid })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CONFLICT, "{retry_failed_tkt}");
+    assert_eq!(
+        retry_failed_tkt["error"]["code"],
+        "ticket_delivery_indeterminate"
+    );
+    assert_eq!(retry_failed_tkt["reconcileRequired"], true);
+    assert_eq!(retry_failed_tkt["receipt"]["state"], "indeterminate");
+    assert_eq!(
+        retry_failed_tkt["receipt"]["errorCode"],
+        "upstream_unreachable"
+    );
+    assert!(retry_failed_tkt["receipt"]["claimedAt"].is_i64());
+    assert_eq!(mock.count(), 1);
+
+    let count_webhook_events = |db: &DeskDb| -> i64 {
+        db.with_conn(|c| {
+            c.query_row(
+                "SELECT COUNT(*) FROM events WHERE type = 'webhook.verified'",
+                [],
+                |r| r.get(0),
+            )
+            .map_err(Into::into)
+        })
+        .expect("count webhook events")
+    };
+
+    let wh_body = br#"{"event":"message","id":"evt-c16-1"}"#.to_vec();
+    let ts1 = (now_millis() / 1_000).to_string();
+    let sig1 = format!(
+        "sha256={}",
+        hmac_sha256_lower_hex(
+            wh_secret.as_bytes(),
+            format!("{ts1}.{}", String::from_utf8_lossy(&wh_body)).as_bytes(),
+        )
+    );
+    let (st, _, wh_first) = send_raw(
+        p,
+        "POST",
+        "/api/webhooks/slack",
+        Some(TOKEN),
+        &[
+            ("x-agentflow-timestamp", &ts1),
+            ("x-agentflow-signature", &sig1),
+            ("x-agentflow-delivery-id", "deliv-c16-001"),
+        ],
+        Some(wh_body.clone()),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{wh_first}");
+    assert_eq!(wh_first["verified"], true);
+    assert_eq!(wh_first["accepted"], true);
+    assert_eq!(wh_first["duplicate"], false);
+    assert_eq!(wh_first["outcome"], "accepted");
+    assert_eq!(wh_first["deliveryId"], "deliv-c16-001");
+    assert_eq!(count_webhook_events(&h.db()), 1);
+
+    let ts2 = (now_millis() / 1_000 + 1).to_string();
+    let sig2 = format!(
+        "sha256={}",
+        hmac_sha256_lower_hex(
+            wh_secret.as_bytes(),
+            format!("{ts2}.{}", String::from_utf8_lossy(&wh_body)).as_bytes(),
+        )
+    );
+    let (st, _, wh_dup_header) = send_raw(
+        p,
+        "POST",
+        "/api/channels/connectors/slack/webhook",
+        Some(TOKEN),
+        &[
+            ("x-agentflow-timestamp", &ts2),
+            ("x-agentflow-signature", &sig2),
+            ("x-agentflow-delivery-id", "deliv-c16-001"),
+        ],
+        Some(wh_body.clone()),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{wh_dup_header}");
+    assert_eq!(wh_dup_header["verified"], true);
+    assert_eq!(wh_dup_header["accepted"], false);
+    assert_eq!(wh_dup_header["duplicate"], true);
+    assert_eq!(wh_dup_header["outcome"], "duplicate");
+    assert_eq!(count_webhook_events(&h.db()), 1);
+
+    let (st, _, wh_no_id_same_ev_ts1) = send_raw(
+        p,
+        "POST",
+        "/api/webhooks/slack",
+        Some(TOKEN),
+        &[
+            ("x-agentflow-timestamp", &ts1),
+            ("x-agentflow-signature", &sig1),
+        ],
+        Some(wh_body.clone()),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{wh_no_id_same_ev_ts1}");
+    assert_eq!(wh_no_id_same_ev_ts1["accepted"], false);
+    assert_eq!(wh_no_id_same_ev_ts1["duplicate"], true);
+    assert_eq!(count_webhook_events(&h.db()), 1);
+
+    let (st, _, wh_no_id_same_ev_ts2) = send_raw(
+        p,
+        "POST",
+        "/api/webhooks/slack",
+        Some(TOKEN),
+        &[
+            ("x-agentflow-timestamp", &ts2),
+            ("x-agentflow-signature", &sig2),
+        ],
+        Some(wh_body.clone()),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{wh_no_id_same_ev_ts2}");
+    assert_eq!(wh_no_id_same_ev_ts2["accepted"], false);
+    assert_eq!(wh_no_id_same_ev_ts2["duplicate"], true);
+    assert_eq!(count_webhook_events(&h.db()), 1);
+
+    let wh_body_2 = br#"{"event":"message","id":"evt-c16-2"}"#.to_vec();
+    let sig_ev2 = format!(
+        "sha256={}",
+        hmac_sha256_lower_hex(
+            wh_secret.as_bytes(),
+            format!("{ts1}.{}", String::from_utf8_lossy(&wh_body_2)).as_bytes(),
+        )
+    );
+    let (st, _, wh_distinct_1) = send_raw(
+        p,
+        "POST",
+        "/api/webhooks/slack",
+        Some(TOKEN),
+        &[
+            ("x-agentflow-timestamp", &ts1),
+            ("x-agentflow-signature", &sig_ev2),
+        ],
+        Some(wh_body_2.clone()),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{wh_distinct_1}");
+    assert_eq!(wh_distinct_1["accepted"], true);
+    assert_eq!(wh_distinct_1["duplicate"], false);
+    assert_eq!(count_webhook_events(&h.db()), 2);
+
+    let (st, _, wh_distinct_2) = send_raw(
+        p,
+        "POST",
+        "/api/webhooks/slack",
+        Some(TOKEN),
+        &[
+            ("x-agentflow-timestamp", &ts1),
+            ("x-agentflow-signature", &sig_ev2),
+            ("x-agentflow-delivery-id", "deliv-c16-ev2-added-hdr"),
+        ],
+        Some(wh_body_2.clone()),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{wh_distinct_2}");
+    assert_eq!(wh_distinct_2["accepted"], false);
+    assert_eq!(wh_distinct_2["duplicate"], true);
+    assert_eq!(count_webhook_events(&h.db()), 2);
+
+    let bad_sig_hdr = format!("sha256={}", "0".repeat(64));
+    let (st, _, wh_bad_sig) = send_raw(
+        p,
+        "POST",
+        "/api/webhooks/slack",
+        Some(TOKEN),
+        &[
+            ("x-agentflow-timestamp", &ts1),
+            ("x-agentflow-signature", &bad_sig_hdr),
+            ("x-agentflow-delivery-id", "deliv-c16-bad"),
+        ],
+        Some(wh_body.clone()),
+    )
+    .await;
+    assert_eq!(st, StatusCode::UNAUTHORIZED, "{wh_bad_sig}");
+    assert_eq!(wh_bad_sig["error"]["code"], "invalid_webhook_signature");
+    assert_eq!(count_webhook_events(&h.db()), 2);
+
+    let (st, _, wh_bad_deliv_id) = send_raw(
+        p,
+        "POST",
+        "/api/webhooks/slack",
+        Some(TOKEN),
+        &[
+            ("x-agentflow-timestamp", &ts2),
+            ("x-agentflow-signature", &sig2),
+            ("x-agentflow-delivery-id", "   "),
+        ],
+        Some(wh_body.clone()),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "{wh_bad_deliv_id}");
+    assert_eq!(wh_bad_deliv_id["error"]["code"], "invalid_delivery_id");
+    assert_eq!(count_webhook_events(&h.db()), 2);
+
+    let (st, _, paused_conn) = req_json(
+        p,
+        "PUT",
+        "/api/channels/connectors/slack",
+        Some(json!({
+            "label": "Slack C16 Paused",
+            "state": "paused",
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{paused_conn}");
+
+    let (st, _, wh_paused) = send_raw(
+        p,
+        "POST",
+        "/api/webhooks/slack",
+        Some(TOKEN),
+        &[
+            ("x-agentflow-timestamp", &ts2),
+            ("x-agentflow-signature", &sig2),
+            ("x-agentflow-delivery-id", "deliv-c16-paused"),
+        ],
+        Some(wh_body.clone()),
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN, "{wh_paused}");
+    assert_eq!(wh_paused["error"]["code"], "webhook_connector_paused");
+    assert_eq!(count_webhook_events(&h.db()), 2);
+
+    let (st, _, tkt_pre_del) = req_json(
+        p,
+        "POST",
+        "/api/channels/tickets",
+        Some(json!({
+            "recordId": pairing_rec_id,
+            "provider": "slack",
+            "channelId": "C_C16",
+            "project": "proj-c16",
+            "run": "run-c16-predel",
+            "actionKey": "pre-disconnect",
+            "op": "approve",
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "{tkt_pre_del}");
+    let pre_del_tid = tkt_pre_del["ticket"]["actionId"]
+        .as_str()
+        .expect("pre_del_tid")
+        .to_string();
+
+    let (st, _, send_paused) = req_json(
+        p,
+        "POST",
+        "/api/channels/connectors/slack/send",
+        Some(json!({ "ticketId": pre_del_tid })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CONFLICT, "{send_paused}");
+    assert_eq!(send_paused["error"]["code"], "connector_paused");
+    assert_eq!(mock.count(), 1);
+
+    let (st, _, del_conn) = req_json(p, "DELETE", "/api/channels/connectors/slack", None).await;
+    assert_eq!(st, StatusCode::OK, "{del_conn}");
+    assert_eq!(del_conn["ok"], true);
+
+    let (st, _, wh_after_del) = send_raw(
+        p,
+        "POST",
+        "/api/webhooks/slack",
+        Some(TOKEN),
+        &[
+            ("x-agentflow-timestamp", &ts2),
+            ("x-agentflow-signature", &sig2),
+            ("x-agentflow-delivery-id", "deliv-c16-after-del"),
+        ],
+        Some(wh_body.clone()),
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN, "{wh_after_del}");
+    assert_eq!(wh_after_del["error"]["code"], "webhook_not_configured");
+    assert_eq!(count_webhook_events(&h.db()), 2);
+
+    let (st, _, disp_after_del) = req_json(
+        p,
+        "POST",
+        "/api/bots/tickets/dispatch",
+        Some(json!({ "kind": "ticket", "ticketId": pre_del_tid })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CONFLICT, "{disp_after_del}");
+    assert_eq!(disp_after_del["error"]["code"], "ticket_revoked");
+
+    let (st, _, tkt_rev_pair) = req_json(
+        p,
+        "POST",
+        "/api/channels/tickets",
+        Some(json!({
+            "recordId": pairing_rec_id,
+            "provider": "slack",
+            "channelId": "C_C16",
+            "project": "proj-c16",
+            "run": "run-c16-revpair",
+            "actionKey": "rev-pair-act",
+            "op": "approve",
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "{tkt_rev_pair}");
+    let rev_pair_tid = tkt_rev_pair["ticket"]["actionId"]
+        .as_str()
+        .expect("rev_pair_tid")
+        .to_string();
+
+    let (st, _, rev_pair_resp) = req_json(
+        p,
+        "DELETE",
+        &format!("/api/channels/pairings/{pairing_rec_id}"),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{rev_pair_resp}");
+
+    let (st, _, inb_revoked) = req_json(
+        p,
+        "POST",
+        "/api/channels/inbound",
+        Some(json!({
+            "provider": "slack",
+            "senderId": "U_C16_OWNER",
+            "channelId": "C_C16",
+            "text": "/board proj-c16",
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN, "{inb_revoked}");
+    assert_eq!(inb_revoked["error"]["code"], "sender_not_paired");
+
+    let (st, _, send_rev_pair) = req_json(
+        p,
+        "POST",
+        "/api/channels/connectors/slack/send",
+        Some(json!({ "ticketId": rev_pair_tid })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CONFLICT, "{send_rev_pair}");
+    assert_eq!(send_rev_pair["error"]["code"], "ticket_revoked");
+    assert_eq!(mock.count(), 1);
+
+    let (st, _, new_tkt_rev_pair) = req_json(
+        p,
+        "POST",
+        "/api/channels/tickets",
+        Some(json!({
+            "recordId": pairing_rec_id,
+            "provider": "slack",
+            "channelId": "C_C16",
+            "project": "proj-c16",
+            "run": "run-c16-after-rev",
+            "actionKey": "blocked",
+            "op": "approve",
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CONFLICT, "{new_tkt_rev_pair}");
+    assert_eq!(new_tkt_rev_pair["error"]["code"], "pairing_revoked");
+
+    h.shutdown().await;
+
+    let h2 = Harness::start_with_dir(data_root, false).await;
+    h2.server
+        .set_connector_egress_override("slack-c16.test:80", mock.addr);
+    let p2 = h2.port();
+    let (st, _, reconnected) = req_json(
+        p2,
+        "PUT",
+        "/api/channels/connectors/slack",
+        Some(json!({
+            "label": "Slack C16 Reconnected",
+            "transportMode": "webhook",
+            "config": { "apiBaseUrl": "http://slack-c16.test/api" },
+            "secrets": {
+                "botToken": "xoxb-c16-synthetic-token",
+                "webhookSecret": wh_secret,
+            },
+            "persistenceMode": "memory_only",
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{reconnected}");
+
+    let (st, _, wh_after_restart) = send_raw(
+        p2,
+        "POST",
+        "/api/webhooks/slack",
+        Some(TOKEN),
+        &[
+            ("x-agentflow-timestamp", &ts2),
+            ("x-agentflow-signature", &sig2),
+            ("x-agentflow-delivery-id", "deliv-c16-001"),
+        ],
+        Some(wh_body.clone()),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{wh_after_restart}");
+    assert_eq!(wh_after_restart["accepted"], false);
+    assert_eq!(wh_after_restart["duplicate"], true);
+    assert_eq!(count_webhook_events(&h2.db()), 2);
+
+    let (st, _, wh_after_restart_no_hdr) = send_raw(
+        p2,
+        "POST",
+        "/api/webhooks/slack",
+        Some(TOKEN),
+        &[
+            ("x-agentflow-timestamp", &ts1),
+            ("x-agentflow-signature", &sig1),
+        ],
+        Some(wh_body),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{wh_after_restart_no_hdr}");
+    assert_eq!(wh_after_restart_no_hdr["accepted"], false);
+    assert_eq!(wh_after_restart_no_hdr["duplicate"], true);
+    assert_eq!(count_webhook_events(&h2.db()), 2);
+
+    mock.shutdown();
+    h2.shutdown().await;
+}
+
+#[tokio::test]
+async fn c16_r2_multi_connector_isolation_concurrent_disconnect_and_indeterminate_finalize() {
+    let h = Harness::start("c16-r2-isolation").await;
+    let p = h.port();
+    let mock_a = MockUpstream::start().await;
+    let mock_b = MockUpstream::start().await;
+    h.server
+        .set_connector_egress_override("slack-a.test:80", mock_a.addr);
+    h.server
+        .set_connector_egress_override("slack-b.test:80", mock_b.addr);
+
+    let (st, _, c_a) = req_json(
+        p,
+        "POST",
+        "/api/connectors",
+        Some(json!({
+            "id": "slack-a",
+            "kind": "slack",
+            "label": "Slack A",
+            "transportMode": "webhook",
+            "config": { "apiBaseUrl": "http://slack-a.test/api" },
+            "secrets": {
+                "botToken": "xoxb-slack-a-synthetic",
+                "webhookSecret": "whsec-slack-a-synthetic-001",
+            },
+            "persistenceMode": "memory_only",
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "{c_a}");
+
+    let (st, _, c_b) = req_json(
+        p,
+        "POST",
+        "/api/connectors",
+        Some(json!({
+            "id": "slack-b",
+            "kind": "slack",
+            "label": "Slack B",
+            "transportMode": "webhook",
+            "config": { "apiBaseUrl": "http://slack-b.test/api" },
+            "secrets": {
+                "botToken": "xoxb-slack-b-synthetic",
+                "webhookSecret": "whsec-slack-b-synthetic-002",
+            },
+            "persistenceMode": "memory_only",
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "{c_b}");
+
+    let (st, _, missing_pair_tkt) = req_json(
+        p,
+        "POST",
+        "/api/channels/tickets",
+        Some(json!({
+            "recordId": "pair-does-not-exist",
+            "provider": "slack",
+            "connectorId": "slack-a",
+            "channelId": "C_MULTI",
+            "project": "proj-multi",
+            "run": "run-missing-pair",
+            "actionKey": "act-missing-pair",
+            "op": "approve",
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CONFLICT, "{missing_pair_tkt}");
+    assert_eq!(missing_pair_tkt["error"]["code"], "pairing_not_found");
+
+    let (st, _, manual_tkt) = req_json(
+        p,
+        "POST",
+        "/api/bots/tickets/issue",
+        Some(json!({
+            "recordId": "rec-local-only-r2",
+            "provider": "slack",
+            "connectorId": "slack-a",
+            "channelId": "C_MULTI",
+            "project": "proj-multi",
+            "run": "run-local-only",
+            "actionKey": "act-local-only",
+            "op": "approve",
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "{manual_tkt}");
+    let manual_tid = manual_tkt["ticket"]["actionId"]
+        .as_str()
+        .expect("manual_tid")
+        .to_string();
+    let (st, _, send_manual_denied) = req_json(
+        p,
+        "POST",
+        "/api/channels/connectors/slack/send",
+        Some(json!({ "ticketId": manual_tid })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CONFLICT, "{send_manual_denied}");
+    assert_eq!(send_manual_denied["error"]["code"], "pairing_not_found");
+    assert_eq!(mock_a.count(), 0);
+    assert_eq!(mock_b.count(), 0);
+
+    let (st, _, pr) = req_json(
+        p,
+        "POST",
+        "/api/channels/pairings/request",
+        Some(json!({
+            "provider": "slack",
+            "senderId": "U_MULTI_OWNER",
+            "displayName": "Multi Owner",
+            "requestedScopes": ["board:read", "action:approve"],
+            "allowedProjects": ["proj-multi"],
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "{pr}");
+    let (st, _, pc) = req_json(
+        p,
+        "POST",
+        "/api/channels/pairings/confirm",
+        Some(json!({
+            "pairingId": pr["pairingId"],
+            "confirmationCode": pr["confirmationCode"],
+            "confirmedHuman": true,
+            "isOwner": true,
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{pc}");
+    let pair_id = pc["record"]["id"].as_str().expect("pair_id").to_string();
+
+    let (st, _, ambig_tkt) = req_json(
+        p,
+        "POST",
+        "/api/channels/tickets",
+        Some(json!({
+            "recordId": pair_id,
+            "provider": "slack",
+            "channelId": "C_MULTI",
+            "project": "proj-multi",
+            "run": "run-ambig",
+            "actionKey": "act-ambig",
+            "op": "approve",
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CONFLICT, "{ambig_tkt}");
+    assert_eq!(ambig_tkt["error"]["code"], "ambiguous_connector");
+
+    let (st, _, tkt_a) = req_json(
+        p,
+        "POST",
+        "/api/channels/tickets",
+        Some(json!({
+            "recordId": pair_id,
+            "provider": "slack",
+            "connectorId": "slack-a",
+            "channelId": "C_MULTI",
+            "project": "proj-multi",
+            "run": "run-a",
+            "actionKey": "act-a",
+            "op": "approve",
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "{tkt_a}");
+    let tid_a = tkt_a["ticket"]["actionId"]
+        .as_str()
+        .expect("tid_a")
+        .to_string();
+
+    let (st, _, tkt_b) = req_json(
+        p,
+        "POST",
+        "/api/channels/tickets",
+        Some(json!({
+            "recordId": pair_id,
+            "provider": "slack",
+            "connectorId": "slack-b",
+            "channelId": "C_MULTI",
+            "project": "proj-multi",
+            "run": "run-b",
+            "actionKey": "act-b",
+            "op": "approve",
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "{tkt_b}");
+    let tid_b = tkt_b["ticket"]["actionId"]
+        .as_str()
+        .expect("tid_b")
+        .to_string();
+
+    let (st, _, mismatch_send) = req_json(
+        p,
+        "POST",
+        "/api/channels/connectors/slack/send",
+        Some(json!({ "ticketId": tid_a, "connectorId": "slack-b" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CONFLICT, "{mismatch_send}");
+    assert_eq!(mismatch_send["error"]["code"], "ticket_connector_mismatch");
+    assert_eq!(mock_a.count(), 0);
+    assert_eq!(mock_b.count(), 0);
+
+    let (st, _, del_a) = req_json(p, "DELETE", "/api/connectors/slack-a", None).await;
+    assert_eq!(st, StatusCode::OK, "{del_a}");
+    assert_eq!(del_a["ok"], true);
+
+    let (st, _, send_a_after_del) = req_json(
+        p,
+        "POST",
+        "/api/channels/connectors/slack/send",
+        Some(json!({ "ticketId": tid_a })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CONFLICT, "{send_a_after_del}");
+    assert_eq!(send_a_after_del["error"]["code"], "ticket_revoked");
+    assert_eq!(mock_a.count(), 0);
+    assert_eq!(mock_b.count(), 0);
+
+    let (st, _, send_b_ok) = req_json(
+        p,
+        "POST",
+        "/api/channels/connectors/slack/send",
+        Some(json!({ "ticketId": tid_b })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{send_b_ok}");
+    assert_eq!(send_b_ok["connectorId"], "slack-b");
+    assert_eq!(mock_a.count(), 0);
+    assert_eq!(mock_b.count(), 1);
+
+    let now_s = (now_millis() / 1_000).to_string();
+    let multi_wh_body = br#"{"event":"ping","id":"multi-evt-1"}"#.to_vec();
+    let sig_a = format!(
+        "sha256={}",
+        hmac_sha256_lower_hex(
+            b"whsec-slack-a-synthetic-001",
+            format!("{now_s}.{}", String::from_utf8_lossy(&multi_wh_body)).as_bytes(),
+        )
+    );
+    let sig_b = format!(
+        "sha256={}",
+        hmac_sha256_lower_hex(
+            b"whsec-slack-b-synthetic-002",
+            format!("{now_s}.{}", String::from_utf8_lossy(&multi_wh_body)).as_bytes(),
+        )
+    );
+    let (st, _, wh_a_denied) = send_raw(
+        p,
+        "POST",
+        "/api/webhooks/slack",
+        Some(TOKEN),
+        &[
+            ("x-agentflow-timestamp", &now_s),
+            ("x-agentflow-signature", &sig_a),
+        ],
+        Some(multi_wh_body.clone()),
+    )
+    .await;
+    assert_eq!(st, StatusCode::UNAUTHORIZED, "{wh_a_denied}");
+    let (st, _, wh_b_ok) = send_raw(
+        p,
+        "POST",
+        "/api/webhooks/slack",
+        Some(TOKEN),
+        &[
+            ("x-agentflow-timestamp", &now_s),
+            ("x-agentflow-signature", &sig_b),
+        ],
+        Some(multi_wh_body),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{wh_b_ok}");
+    assert_eq!(wh_b_ok["connectorId"], "slack-b");
+    assert_eq!(wh_b_ok["accepted"], true);
+
+    let slow_listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind slow upstream");
+    let slow_addr = slow_listener.local_addr().expect("slow addr");
+    let slow_hits = Arc::new(AtomicU64::new(0));
+    let slow_hits_srv = Arc::clone(&slow_hits);
+    let slow_completed = Arc::new(AtomicBool::new(false));
+    let slow_completed_srv = Arc::clone(&slow_completed);
+    let entered_notify = Arc::new(tokio::sync::Notify::new());
+    let entered_srv = Arc::clone(&entered_notify);
+    let (slow_stop_tx, mut slow_stop_rx) = tokio::sync::oneshot::channel::<()>();
+    tokio::spawn(async move {
+        loop {
+            tokio::select! {
+                _ = &mut slow_stop_rx => break,
+                acc = slow_listener.accept() => {
+                    let Ok((stream, _)) = acc else { break; };
+                    let hits = Arc::clone(&slow_hits_srv);
+                    let completed = Arc::clone(&slow_completed_srv);
+                    let entered = Arc::clone(&entered_srv);
+                    tokio::spawn(async move {
+                        let io = TokioIo::new(stream);
+                        let svc = hyper::service::service_fn(move |req: Request<hyper::body::Incoming>| {
+                            let hits_in = Arc::clone(&hits);
+                            let completed_in = Arc::clone(&completed);
+                            let entered_in = Arc::clone(&entered);
+                            async move {
+                                let _ = req.into_body().collect().await;
+                                hits_in.fetch_add(1, Ordering::SeqCst);
+                                entered_in.notify_waiters();
+                                tokio::time::sleep(std::time::Duration::from_millis(180)).await;
+                                completed_in.store(true, Ordering::SeqCst);
+                                Ok::<_, hyper::Error>(
+                                    Response::builder()
+                                        .status(StatusCode::OK)
+                                        .header("content-type", "application/json")
+                                        .body(Full::new(Bytes::from(
+                                            json!({ "ok": true, "ts": "1700000099.000100" }).to_string(),
+                                        )))
+                                        .expect("slow resp"),
+                                )
+                            }
+                        });
+                        let _ = hyper::server::conn::http1::Builder::new()
+                            .serve_connection(io, svc)
+                            .await;
+                    });
+                }
+            }
+        }
+    });
+    h.server
+        .set_connector_egress_override("slack-race.test:80", slow_addr);
+
+    let (st, _, c_race) = req_json(
+        p,
+        "POST",
+        "/api/connectors",
+        Some(json!({
+            "id": "slack-race",
+            "kind": "slack",
+            "label": "Slack Race",
+            "transportMode": "webhook",
+            "config": { "apiBaseUrl": "http://slack-race.test/api" },
+            "secrets": { "botToken": "xoxb-slack-race-synthetic" },
+            "persistenceMode": "memory_only",
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "{c_race}");
+
+    let (st, _, t_inflight) = req_json(
+        p,
+        "POST",
+        "/api/channels/tickets",
+        Some(json!({
+            "recordId": pair_id,
+            "provider": "slack",
+            "connectorId": "slack-race",
+            "channelId": "C_RACE",
+            "project": "proj-multi",
+            "run": "run-race-1",
+            "actionKey": "act-race-1",
+            "op": "approve",
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "{t_inflight}");
+    let tid_inflight = t_inflight["ticket"]["actionId"]
+        .as_str()
+        .expect("tid_inflight")
+        .to_string();
+
+    let (st, _, t_after_del) = req_json(
+        p,
+        "POST",
+        "/api/channels/tickets",
+        Some(json!({
+            "recordId": pair_id,
+            "provider": "slack",
+            "connectorId": "slack-race",
+            "channelId": "C_RACE",
+            "project": "proj-multi",
+            "run": "run-race-2",
+            "actionKey": "act-race-2",
+            "op": "approve",
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "{t_after_del}");
+    let tid_after_del = t_after_del["ticket"]["actionId"]
+        .as_str()
+        .expect("tid_after_del")
+        .to_string();
+
+    let tid_inflight_req = tid_inflight.clone();
+    let inflight_handle = tokio::spawn(async move {
+        req_json(
+            p,
+            "POST",
+            "/api/channels/connectors/slack/send",
+            Some(json!({ "ticketId": tid_inflight_req })),
+        )
+        .await
+    });
+    entered_notify.notified().await;
+
+    let slow_hits_del = Arc::clone(&slow_hits);
+    let slow_completed_del = Arc::clone(&slow_completed);
+    let del_handle = tokio::spawn(async move {
+        let res = req_json(p, "DELETE", "/api/connectors/slack-race", None).await;
+        let hits_at_del_done = slow_hits_del.load(Ordering::SeqCst);
+        let upstream_done_at_del = slow_completed_del.load(Ordering::SeqCst);
+        (res, hits_at_del_done, upstream_done_at_del)
+    });
+
+    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    let tid_after_req = tid_after_del.clone();
+    let after_handle = tokio::spawn(async move {
+        req_json(
+            p,
+            "POST",
+            "/api/channels/connectors/slack/send",
+            Some(json!({ "ticketId": tid_after_req })),
+        )
+        .await
+    });
+
+    let ((del_st, _, del_body), hits_at_del_done, upstream_done_at_del) =
+        del_handle.await.expect("del join");
+    let (inf_st, _, inf_body) = inflight_handle.await.expect("inflight join");
+    let (aft_st, _, aft_body) = after_handle.await.expect("after join");
+    let hits_final = slow_hits.load(Ordering::SeqCst);
+
+    assert_eq!(inf_st, StatusCode::OK, "{inf_body}");
+    assert_eq!(del_st, StatusCode::OK, "{del_body}");
+    assert_eq!(del_body["ok"], true);
+    assert!(
+        upstream_done_at_del,
+        "DELETE must serialize behind in-flight send lock and not return before upstream finishes"
+    );
+    assert!(
+        matches!(aft_st, StatusCode::CONFLICT | StatusCode::NOT_FOUND),
+        "post-disconnect send must be blocked: {aft_st} {aft_body}"
+    );
+    assert_eq!(hits_at_del_done, 1);
+    assert_eq!(
+        hits_final, hits_at_del_done,
+        "zero new upstream side effects permitted after disconnect completes"
+    );
+    let _ = slow_stop_tx.send(());
+
+    let (st, _, t_fin_fail) = req_json(
+        p,
+        "POST",
+        "/api/channels/tickets",
+        Some(json!({
+            "recordId": pair_id,
+            "provider": "slack",
+            "connectorId": "slack-b",
+            "channelId": "C_MULTI",
+            "project": "proj-multi",
+            "run": "run-fin-fail",
+            "actionKey": "act-fin-fail",
+            "op": "approve",
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "{t_fin_fail}");
+    let tid_fin_fail = t_fin_fail["ticket"]["actionId"]
+        .as_str()
+        .expect("tid_fin_fail")
+        .to_string();
+
+    h.db()
+        .with_conn(|conn| {
+            conn.execute_batch(
+                "CREATE TRIGGER fail_ticket_finalize BEFORE UPDATE ON desk_flags \
+                 WHEN NEW.key LIKE 'channel_ticket_delivery:%' \
+                 BEGIN SELECT RAISE(ABORT, 'injected_finalize_failure'); END;",
+            )?;
+            Ok(())
+        })
+        .expect("install finalize fail trigger");
+
+    let (st, _, fin_fail_resp) = req_json(
+        p,
+        "POST",
+        "/api/channels/connectors/slack/send",
+        Some(json!({ "ticketId": tid_fin_fail })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::INTERNAL_SERVER_ERROR, "{fin_fail_resp}");
+    assert_eq!(fin_fail_resp["error"]["code"], "delivery_finalize_failed");
+    assert_eq!(fin_fail_resp["reconcileRequired"], true);
+    assert_eq!(fin_fail_resp["upstreamOutcome"], "succeeded");
+    assert_eq!(fin_fail_resp["receipt"]["state"], "claimed");
+    assert_eq!(fin_fail_resp["receipt"]["connectorId"], "slack-b");
+    assert!(fin_fail_resp["receipt"]["claimedAt"].is_i64());
+    let attempt_id = fin_fail_resp["deliveryAttemptId"]
+        .as_str()
+        .expect("deliveryAttemptId")
+        .to_string();
+    assert_eq!(fin_fail_resp["receipt"]["deliveryAttemptId"], attempt_id);
+    assert_eq!(mock_b.count(), 2);
+
+    h.db()
+        .with_conn(|conn| {
+            conn.execute_batch("DROP TRIGGER fail_ticket_finalize;")?;
+            Ok(())
+        })
+        .expect("drop finalize fail trigger");
+
+    let receipt = h
+        .db()
+        .get_channel_ticket_delivery_receipt(&tid_fin_fail)
+        .expect("read receipt")
+        .expect("receipt present");
+    assert_eq!(receipt["state"], "claimed");
+    assert_eq!(receipt["deliveryAttemptId"], attempt_id);
+    assert_eq!(receipt["connectorId"], "slack-b");
+
+    let (st, _, indet_retry) = req_json(
+        p,
+        "POST",
+        "/api/channels/connectors/slack/send",
+        Some(json!({ "ticketId": tid_fin_fail })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CONFLICT, "{indet_retry}");
+    assert_eq!(
+        indet_retry["error"]["code"],
+        "ticket_delivery_indeterminate"
+    );
+    assert_eq!(indet_retry["reconcileRequired"], true);
+    assert_eq!(indet_retry["receipt"]["state"], "claimed");
+    assert_eq!(indet_retry["receipt"]["deliveryAttemptId"], attempt_id);
+    assert_eq!(indet_retry["receipt"]["connectorId"], "slack-b");
+    assert!(indet_retry["receipt"]["claimedAt"].is_i64());
+    assert!(
+        !indet_retry["error"]["message"]
+            .as_str()
+            .unwrap_or("")
+            .contains("issue a new ticket"),
+        "indeterminate message must not suggest issuing a new ticket: {indet_retry}"
+    );
+    assert_eq!(mock_b.count(), 2);
+
+    mock_a.shutdown();
+    mock_b.shutdown();
+    h.shutdown().await;
+}
+
+#[tokio::test]
+async fn c16_r3_estop_lock_race_failure_classification_unbound_policy_and_webhook_namespaces() {
+    use tokio::io::AsyncWriteExt;
+
+    let h = Harness::start("c16-r3-hardening").await;
+    let p = h.port();
+
+    let (st, _, pr) = req_json(
+        p,
+        "POST",
+        "/api/channels/pairings/request",
+        Some(json!({
+            "provider": "slack",
+            "senderId": "U_R3_OWNER",
+            "displayName": "R3 Owner",
+            "requestedScopes": ["board:read", "action:approve"],
+            "allowedProjects": ["proj-r3"],
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "{pr}");
+    let (st, _, pc) = req_json(
+        p,
+        "POST",
+        "/api/channels/pairings/confirm",
+        Some(json!({
+            "pairingId": pr["pairingId"],
+            "confirmationCode": pr["confirmationCode"],
+            "confirmedHuman": true,
+            "isOwner": true,
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{pc}");
+    let pair_id = pc["record"]["id"].as_str().expect("pair_id").to_string();
+
+    let (st, _, unbound_tkt) = req_json(
+        p,
+        "POST",
+        "/api/channels/tickets",
+        Some(json!({
+            "recordId": pair_id,
+            "provider": "slack",
+            "channelId": "C_R3",
+            "project": "proj-r3",
+            "run": "run-unbound",
+            "actionKey": "act-unbound",
+            "op": "approve",
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "{unbound_tkt}");
+    let unbound_tid = unbound_tkt["ticket"]["actionId"]
+        .as_str()
+        .expect("unbound_tid")
+        .to_string();
+
+    let mock_custom = MockUpstream::start().await;
+    h.server
+        .set_connector_egress_override("slack-custom-r3.test:80", mock_custom.addr);
+    let (st, _, c_custom) = req_json(
+        p,
+        "POST",
+        "/api/connectors",
+        Some(json!({
+            "id": "slack-custom-later",
+            "kind": "slack",
+            "label": "Slack Custom Later",
+            "transportMode": "webhook",
+            "config": { "apiBaseUrl": "http://slack-custom-r3.test/api" },
+            "secrets": {
+                "botToken": "xoxb-custom-r3-synthetic",
+                "webhookSecret": "whsec-r3-custom-001",
+            },
+            "persistenceMode": "memory_only",
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "{c_custom}");
+
+    let (st, _, send_unbound_custom) = req_json(
+        p,
+        "POST",
+        "/api/channels/connectors/slack/send",
+        Some(json!({ "ticketId": unbound_tid })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CONFLICT, "{send_unbound_custom}");
+    assert_eq!(
+        send_unbound_custom["error"]["code"],
+        "ticket_connector_unbound"
+    );
+    assert_eq!(mock_custom.count(), 0);
+
+    let (st, _, send_unbound_explicit) = req_json(
+        p,
+        "POST",
+        "/api/channels/connectors/slack/send",
+        Some(json!({ "ticketId": unbound_tid, "connectorId": "slack-custom-later" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CONFLICT, "{send_unbound_explicit}");
+    assert_eq!(
+        send_unbound_explicit["error"]["code"],
+        "ticket_connector_unbound"
+    );
+    assert_eq!(mock_custom.count(), 0);
+
+    let (st, _, del_custom) =
+        req_json(p, "DELETE", "/api/connectors/slack-custom-later", None).await;
+    assert_eq!(st, StatusCode::OK, "{del_custom}");
+    assert_eq!(del_custom["ok"], true);
+
+    let (st, _, disp_unbound_after_del) = req_json(
+        p,
+        "POST",
+        "/api/bots/tickets/dispatch",
+        Some(json!({ "kind": "ticket", "ticketId": unbound_tid })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CONFLICT, "{disp_unbound_after_del}");
+    assert_eq!(disp_unbound_after_del["error"]["code"], "ticket_revoked");
+    mock_custom.shutdown();
+
+    let slow_listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind estop race listener");
+    let slow_addr = slow_listener.local_addr().expect("slow addr");
+    let estop_hits = Arc::new(AtomicU64::new(0));
+    let estop_hits_srv = Arc::clone(&estop_hits);
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let entered_srv = Arc::clone(&entered);
+    let (stop_tx, mut stop_rx) = tokio::sync::oneshot::channel::<()>();
+    tokio::spawn(async move {
+        loop {
+            tokio::select! {
+                _ = &mut stop_rx => break,
+                acc = slow_listener.accept() => {
+                    let Ok((stream, _)) = acc else { break; };
+                    let hits = Arc::clone(&estop_hits_srv);
+                    let notify = Arc::clone(&entered_srv);
+                    tokio::spawn(async move {
+                        let io = TokioIo::new(stream);
+                        let svc = hyper::service::service_fn(move |req: Request<hyper::body::Incoming>| {
+                            let hits_in = Arc::clone(&hits);
+                            let notify_in = Arc::clone(&notify);
+                            async move {
+                                let _ = req.into_body().collect().await;
+                                hits_in.fetch_add(1, Ordering::SeqCst);
+                                notify_in.notify_waiters();
+                                tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+                                Ok::<_, hyper::Error>(
+                                    Response::builder()
+                                        .status(StatusCode::OK)
+                                        .header("content-type", "application/json")
+                                        .body(Full::new(Bytes::from(
+                                            json!({ "ok": true, "ts": "1700000111.000100" }).to_string(),
+                                        )))
+                                        .expect("resp"),
+                                )
+                            }
+                        });
+                        let _ = hyper::server::conn::http1::Builder::new()
+                            .serve_connection(io, svc)
+                            .await;
+                    });
+                }
+            }
+        }
+    });
+    h.server
+        .set_connector_egress_override("slack-estop-r3.test:80", slow_addr);
+
+    let (st, _, c_estop) = req_json(
+        p,
+        "POST",
+        "/api/connectors",
+        Some(json!({
+            "id": "slack-estop-r3",
+            "kind": "slack",
+            "label": "Slack E-Stop R3",
+            "transportMode": "webhook",
+            "config": { "apiBaseUrl": "http://slack-estop-r3.test/api" },
+            "secrets": {
+                "botToken": "xoxb-estop-r3-synthetic",
+                "webhookSecret": "whsec-r3-ns-001",
+            },
+            "persistenceMode": "memory_only",
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "{c_estop}");
+
+    let mut estop_tids = Vec::new();
+    for idx in 1..=2 {
+        let (st, _, tkt) = req_json(
+            p,
+            "POST",
+            "/api/channels/tickets",
+            Some(json!({
+                "recordId": pair_id,
+                "provider": "slack",
+                "connectorId": "slack-estop-r3",
+                "channelId": "C_R3",
+                "project": "proj-r3",
+                "run": format!("run-estop-{idx}"),
+                "actionKey": format!("act-estop-{idx}"),
+                "op": "approve",
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CREATED, "{tkt}");
+        estop_tids.push(
+            tkt["ticket"]["actionId"]
+                .as_str()
+                .expect("estop_tid")
+                .to_string(),
+        );
+    }
+
+    let tid_first = estop_tids[0].clone();
+    let tid_queued = estop_tids[1].clone();
+    let h_first = tokio::spawn(async move {
+        req_json(
+            p,
+            "POST",
+            "/api/channels/connectors/slack/send",
+            Some(json!({ "ticketId": tid_first })),
+        )
+        .await
+    });
+    entered.notified().await;
+
+    let tid_queued_req = tid_queued.clone();
+    let h_queued = tokio::spawn(async move {
+        req_json(
+            p,
+            "POST",
+            "/api/channels/connectors/slack/send",
+            Some(json!({ "ticketId": tid_queued_req })),
+        )
+        .await
+    });
+    tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+
+    let (st_estop, _, estop_on) = req_json(
+        p,
+        "POST",
+        "/api/bots/estop",
+        Some(json!({ "reason": "r3_lock_race_test" })),
+    )
+    .await;
+    assert_eq!(st_estop, StatusCode::OK, "{estop_on}");
+
+    let (st_first, _, body_first) = h_first.await.expect("first join");
+    let (st_queued, _, body_queued) = h_queued.await.expect("queued join");
+    assert_eq!(st_first, StatusCode::OK, "{body_first}");
+    assert_eq!(st_queued, StatusCode::CONFLICT, "{body_queued}");
+    assert_eq!(body_queued["error"]["code"], "estop_active");
+    assert_eq!(
+        estop_hits.load(Ordering::SeqCst),
+        1,
+        "queued send must not hit upstream once E-Stop activates while waiting for connector lock"
+    );
+    assert!(
+        h.db()
+            .get_channel_ticket_delivery_receipt(&tid_queued)
+            .expect("queued receipt")
+            .is_none()
+    );
+    let _ = stop_tx.send(());
+
+    let (st_estop_off, _, _) = req_json(
+        p,
+        "POST",
+        "/api/bots/estop",
+        Some(json!({ "active": false })),
+    )
+    .await;
+    assert_eq!(st_estop_off, StatusCode::OK);
+
+    let oversize_listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind oversize listener");
+    let oversize_addr = oversize_listener.local_addr().expect("oversize addr");
+    let oversize_hits = Arc::new(AtomicU64::new(0));
+    let oversize_hits_srv = Arc::clone(&oversize_hits);
+    let (ov_stop_tx, mut ov_stop_rx) = tokio::sync::oneshot::channel::<()>();
+    tokio::spawn(async move {
+        loop {
+            tokio::select! {
+                _ = &mut ov_stop_rx => break,
+                acc = oversize_listener.accept() => {
+                    let Ok((mut stream, _)) = acc else { break; };
+                    let hits = Arc::clone(&oversize_hits_srv);
+                    tokio::spawn(async move {
+                        let mut buf = [0u8; 4096];
+                        let _ = tokio::io::AsyncReadExt::read(&mut stream, &mut buf).await;
+                        hits.fetch_add(1, Ordering::SeqCst);
+                        let _ = stream
+                            .write_all(b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n")
+                            .await;
+                        let chunk = vec![b'x'; 65_536];
+                        for _ in 0..34 {
+                            if stream.write_all(&chunk).await.is_err() {
+                                break;
+                            }
+                        }
+                        let _ = stream.shutdown().await;
+                    });
+                }
+            }
+        }
+    });
+    h.server
+        .set_connector_egress_override("slack-oversize-r3.test:80", oversize_addr);
+
+    let (st, _, c_ov) = req_json(
+        p,
+        "POST",
+        "/api/connectors",
+        Some(json!({
+            "id": "slack-oversize-r3",
+            "kind": "slack",
+            "label": "Slack Oversize R3",
+            "transportMode": "webhook",
+            "config": { "apiBaseUrl": "http://slack-oversize-r3.test/api" },
+            "secrets": { "botToken": "xoxb-ov-r3-synthetic" },
+            "persistenceMode": "memory_only",
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "{c_ov}");
+
+    let (st, _, t_ov) = req_json(
+        p,
+        "POST",
+        "/api/channels/tickets",
+        Some(json!({
+            "recordId": pair_id,
+            "provider": "slack",
+            "connectorId": "slack-oversize-r3",
+            "channelId": "C_R3",
+            "project": "proj-r3",
+            "run": "run-ov",
+            "actionKey": "act-ov",
+            "op": "approve",
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "{t_ov}");
+    let tid_ov = t_ov["ticket"]["actionId"]
+        .as_str()
+        .expect("tid_ov")
+        .to_string();
+
+    let (st, _, ov_send) = req_json(
+        p,
+        "POST",
+        "/api/channels/connectors/slack/send",
+        Some(json!({ "ticketId": tid_ov })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_GATEWAY, "{ov_send}");
+    let ov_err_code = ov_send["error"]["code"]
+        .as_str()
+        .expect("ov_send error code")
+        .to_string();
+    assert!(
+        matches!(
+            ov_err_code.as_str(),
+            "upstream_response_too_large" | "upstream_unreachable"
+        ),
+        "unexpected post-send error code: {ov_send}"
+    );
+    assert_eq!(ov_send["reconcileRequired"], true);
+    assert_eq!(ov_send["deliveryState"], "indeterminate");
+    assert_eq!(ov_send["receipt"]["state"], "indeterminate");
+    assert_eq!(ov_send["receipt"]["errorCode"], ov_err_code);
+    assert!(ov_send["receipt"]["claimedAt"].is_i64());
+    assert_eq!(oversize_hits.load(Ordering::SeqCst), 1);
+
+    let (st, _, ov_retry) = req_json(
+        p,
+        "POST",
+        "/api/channels/connectors/slack/send",
+        Some(json!({ "ticketId": tid_ov })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CONFLICT, "{ov_retry}");
+    assert_eq!(ov_retry["error"]["code"], "ticket_delivery_indeterminate");
+    assert_eq!(ov_retry["reconcileRequired"], true);
+    assert_eq!(ov_retry["receipt"]["state"], "indeterminate");
+    assert_eq!(ov_retry["receipt"]["errorCode"], ov_err_code);
+    assert!(ov_retry["receipt"]["claimedAt"].is_i64());
+    assert!(
+        !ov_retry["error"]["message"]
+            .as_str()
+            .unwrap_or("")
+            .contains("issue a new ticket")
+    );
+    assert_eq!(oversize_hits.load(Ordering::SeqCst), 1);
+    let _ = ov_stop_tx.send(());
+
+    let reject_listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind reject listener");
+    let reject_addr = reject_listener.local_addr().expect("reject addr");
+    let reject_hits = Arc::new(AtomicU64::new(0));
+    let reject_hits_srv = Arc::clone(&reject_hits);
+    let (rej_stop_tx, mut rej_stop_rx) = tokio::sync::oneshot::channel::<()>();
+    tokio::spawn(async move {
+        loop {
+            tokio::select! {
+                _ = &mut rej_stop_rx => break,
+                acc = reject_listener.accept() => {
+                    let Ok((stream, _)) = acc else { break; };
+                    let hits = Arc::clone(&reject_hits_srv);
+                    tokio::spawn(async move {
+                        let io = TokioIo::new(stream);
+                        let svc = hyper::service::service_fn(move |req: Request<hyper::body::Incoming>| {
+                            let hits_in = Arc::clone(&hits);
+                            async move {
+                                let _ = req.into_body().collect().await;
+                                let n = hits_in.fetch_add(1, Ordering::SeqCst);
+                                if n == 0 {
+                                    Ok::<_, hyper::Error>(
+                                        Response::builder()
+                                            .status(StatusCode::OK)
+                                            .header("content-type", "application/json")
+                                            .body(Full::new(Bytes::from(
+                                                json!({ "ok": false, "error": "channel_not_found" })
+                                                    .to_string(),
+                                            )))
+                                            .expect("app reject resp"),
+                                    )
+                                } else {
+                                    Ok::<_, hyper::Error>(
+                                        Response::builder()
+                                            .status(StatusCode::SERVICE_UNAVAILABLE)
+                                            .header("content-type", "application/json")
+                                            .body(Full::new(Bytes::from(
+                                                json!({ "ok": false, "error": "upstream_503" })
+                                                    .to_string(),
+                                            )))
+                                            .expect("503 resp"),
+                                    )
+                                }
+                            }
+                        });
+                        let _ = hyper::server::conn::http1::Builder::new()
+                            .serve_connection(io, svc)
+                            .await;
+                    });
+                }
+            }
+        }
+    });
+    h.server
+        .set_connector_egress_override("slack-reject-r3.test:80", reject_addr);
+
+    let (st, _, c_rej) = req_json(
+        p,
+        "POST",
+        "/api/connectors",
+        Some(json!({
+            "id": "slack-reject-r3",
+            "kind": "slack",
+            "label": "Slack Reject R3",
+            "transportMode": "webhook",
+            "config": { "apiBaseUrl": "http://slack-reject-r3.test/api" },
+            "secrets": { "botToken": "xoxb-rej-r3-synthetic" },
+            "persistenceMode": "memory_only",
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "{c_rej}");
+
+    let (st, _, t_rej_4xx) = req_json(
+        p,
+        "POST",
+        "/api/channels/tickets",
+        Some(json!({
+            "recordId": pair_id,
+            "provider": "slack",
+            "connectorId": "slack-reject-r3",
+            "channelId": "C_R3",
+            "project": "proj-r3",
+            "run": "run-rej-app",
+            "actionKey": "act-rej-app",
+            "op": "approve",
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "{t_rej_4xx}");
+    let tid_rej_app = t_rej_4xx["ticket"]["actionId"]
+        .as_str()
+        .expect("tid_rej_app")
+        .to_string();
+
+    let (st, _, rej_app_send) = req_json(
+        p,
+        "POST",
+        "/api/channels/connectors/slack/send",
+        Some(json!({ "ticketId": tid_rej_app })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_GATEWAY, "{rej_app_send}");
+    assert_eq!(rej_app_send["error"]["code"], "delivery_failed");
+    assert_eq!(reject_hits.load(Ordering::SeqCst), 1);
+
+    let (st, _, rej_app_retry) = req_json(
+        p,
+        "POST",
+        "/api/channels/connectors/slack/send",
+        Some(json!({ "ticketId": tid_rej_app })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CONFLICT, "{rej_app_retry}");
+    assert_eq!(rej_app_retry["error"]["code"], "ticket_delivery_failed");
+    assert_eq!(rej_app_retry["reconcileRequired"], false);
+    assert_eq!(rej_app_retry["receipt"]["state"], "failed");
+    assert_eq!(reject_hits.load(Ordering::SeqCst), 1);
+
+    let (st, _, t_rej_503) = req_json(
+        p,
+        "POST",
+        "/api/channels/tickets",
+        Some(json!({
+            "recordId": pair_id,
+            "provider": "slack",
+            "connectorId": "slack-reject-r3",
+            "channelId": "C_R3",
+            "project": "proj-r3",
+            "run": "run-rej-503",
+            "actionKey": "act-rej-503",
+            "op": "approve",
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "{t_rej_503}");
+    let tid_rej_503 = t_rej_503["ticket"]["actionId"]
+        .as_str()
+        .expect("tid_rej_503")
+        .to_string();
+
+    let (st, _, rej_503_send) = req_json(
+        p,
+        "POST",
+        "/api/channels/connectors/slack/send",
+        Some(json!({ "ticketId": tid_rej_503 })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_GATEWAY, "{rej_503_send}");
+    assert_eq!(rej_503_send["error"]["code"], "delivery_failed");
+    assert_eq!(rej_503_send["reconcileRequired"], true);
+    assert_eq!(rej_503_send["deliveryState"], "indeterminate");
+    assert_eq!(rej_503_send["receipt"]["state"], "indeterminate");
+    assert_eq!(reject_hits.load(Ordering::SeqCst), 2);
+
+    let (st, _, rej_503_retry) = req_json(
+        p,
+        "POST",
+        "/api/channels/connectors/slack/send",
+        Some(json!({ "ticketId": tid_rej_503 })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CONFLICT, "{rej_503_retry}");
+    assert_eq!(
+        rej_503_retry["error"]["code"],
+        "ticket_delivery_indeterminate"
+    );
+    assert_eq!(rej_503_retry["reconcileRequired"], true);
+    assert_eq!(rej_503_retry["receipt"]["state"], "indeterminate");
+    assert_eq!(reject_hits.load(Ordering::SeqCst), 2);
+    let _ = rej_stop_tx.send(());
+
+    let (st, _, c_bad_hdr) = req_json(
+        p,
+        "POST",
+        "/api/connectors",
+        Some(json!({
+            "id": "slack-badhdr-r3",
+            "kind": "slack",
+            "label": "Slack Bad Header R3",
+            "transportMode": "webhook",
+            "config": { "apiBaseUrl": "http://slack-estop-r3.test/api" },
+            "secrets": { "botToken": "xoxb-bad\r\ninject" },
+            "persistenceMode": "memory_only",
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "{c_bad_hdr}");
+
+    let (st, _, t_bad_hdr) = req_json(
+        p,
+        "POST",
+        "/api/channels/tickets",
+        Some(json!({
+            "recordId": pair_id,
+            "provider": "slack",
+            "connectorId": "slack-badhdr-r3",
+            "channelId": "C_R3",
+            "project": "proj-r3",
+            "run": "run-badhdr",
+            "actionKey": "act-badhdr",
+            "op": "approve",
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "{t_bad_hdr}");
+    let tid_bad_hdr = t_bad_hdr["ticket"]["actionId"]
+        .as_str()
+        .expect("tid_bad_hdr")
+        .to_string();
+
+    let (st, _, bad_hdr_send) = req_json(
+        p,
+        "POST",
+        "/api/channels/connectors/slack/send",
+        Some(json!({ "ticketId": tid_bad_hdr })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "{bad_hdr_send}");
+    assert_eq!(bad_hdr_send["error"]["code"], "invalid_header_value");
+
+    let (st, _, bad_hdr_retry) = req_json(
+        p,
+        "POST",
+        "/api/channels/connectors/slack/send",
+        Some(json!({ "ticketId": tid_bad_hdr })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CONFLICT, "{bad_hdr_retry}");
+    assert_eq!(bad_hdr_retry["error"]["code"], "ticket_delivery_failed");
+    assert_eq!(bad_hdr_retry["reconcileRequired"], false);
+    assert_eq!(bad_hdr_retry["receipt"]["state"], "failed");
+    assert_eq!(
+        bad_hdr_retry["receipt"]["errorCode"],
+        "invalid_header_value"
+    );
+    assert!(bad_hdr_retry["receipt"]["claimedAt"].is_i64());
+
+    let wh_secret = "whsec-r3-ns-001";
+    let now_s = now_millis() / 1_000;
+    let open_body = br#"{"id":"ent-9","action":"opened"}"#.to_vec();
+    let close_body = br#"{"id":"ent-9","action":"closed"}"#.to_vec();
+    let ts_a = now_s.to_string();
+    let ts_b = (now_s + 1).to_string();
+    let sig_open = format!(
+        "sha256={}",
+        hmac_sha256_lower_hex(
+            wh_secret.as_bytes(),
+            format!("{ts_a}.{}", String::from_utf8_lossy(&open_body)).as_bytes(),
+        )
+    );
+    let sig_close = format!(
+        "sha256={}",
+        hmac_sha256_lower_hex(
+            wh_secret.as_bytes(),
+            format!("{ts_b}.{}", String::from_utf8_lossy(&close_body)).as_bytes(),
+        )
+    );
+    let (st, _, wh_open) = send_raw(
+        p,
+        "POST",
+        "/api/webhooks/slack",
+        Some(TOKEN),
+        &[
+            ("x-agentflow-timestamp", &ts_a),
+            ("x-agentflow-signature", &sig_open),
+            ("x-agentflow-delivery-id", "deliv-open-9"),
+        ],
+        Some(open_body),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{wh_open}");
+    assert_eq!(wh_open["accepted"], true);
+    assert_eq!(wh_open["duplicate"], false);
+
+    let (st, _, wh_close) = send_raw(
+        p,
+        "POST",
+        "/api/webhooks/slack",
+        Some(TOKEN),
+        &[
+            ("x-agentflow-timestamp", &ts_b),
+            ("x-agentflow-signature", &sig_close),
+            ("x-agentflow-delivery-id", "deliv-close-9"),
+        ],
+        Some(close_body),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{wh_close}");
+    assert_eq!(wh_close["accepted"], true);
+    assert_eq!(wh_close["duplicate"], false);
+
+    let ns_payloads = [
+        br#"{"id":77}"#.to_vec(),
+        br#"{"id":"77"}"#.to_vec(),
+        br#"{"event_id":"77"}"#.to_vec(),
+        br#"{"update_id":77}"#.to_vec(),
+    ];
+    for (idx, payload) in ns_payloads.into_iter().enumerate() {
+        let ts_i = (now_s + 2 + idx as i64).to_string();
+        let sig_i = format!(
+            "sha256={}",
+            hmac_sha256_lower_hex(
+                wh_secret.as_bytes(),
+                format!("{ts_i}.{}", String::from_utf8_lossy(&payload)).as_bytes(),
+            )
+        );
+        let (st, _, first_ns) = send_raw(
+            p,
+            "POST",
+            "/api/webhooks/slack",
+            Some(TOKEN),
+            &[
+                ("x-agentflow-timestamp", &ts_i),
+                ("x-agentflow-signature", &sig_i),
+            ],
+            Some(payload.clone()),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{first_ns}");
+        assert_eq!(first_ns["accepted"], true, "payload idx={idx} {first_ns}");
+
+        let (st, _, dup_ns) = send_raw(
+            p,
+            "POST",
+            "/api/webhooks/slack",
+            Some(TOKEN),
+            &[
+                ("x-agentflow-timestamp", &ts_i),
+                ("x-agentflow-signature", &sig_i),
+            ],
+            Some(payload),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{dup_ns}");
+        assert_eq!(dup_ns["duplicate"], true, "replay idx={idx} {dup_ns}");
+    }
+
+    h.shutdown().await;
+}
+
+#[tokio::test]
+async fn channels_connectors_messenger_adapter_contract_e2e() {
+    let data_root = temp_data_dir("channels-connectors-contract");
+    let h = Harness::start_with_dir(data_root.clone(), true).await;
+    let p = h.port();
+
+    let (st, _, initial) = req_json(p, "GET", "/api/channels/connectors", None).await;
+    assert_eq!(st, StatusCode::OK, "{initial}");
+    let initial_list = initial["connectors"].as_array().expect("connectors array");
+    assert_eq!(initial_list.len(), 4, "{initial}");
+    let expected_defaults = [
+        ("telegram", "polling"),
+        ("slack", "socket"),
+        ("discord", "socket"),
+        ("whatsapp", "webhook"),
+    ];
+    for (entry, (provider, mode)) in initial_list.iter().zip(expected_defaults) {
+        assert_eq!(entry["provider"], provider, "{entry}");
+        assert!(entry["connectorId"].is_null(), "{entry}");
+        assert_eq!(entry["configured"], false, "{entry}");
+        assert_eq!(entry["enabled"], false, "{entry}");
+        assert_eq!(entry["hasCredentials"], false, "{entry}");
+        assert_eq!(entry["signatureVerified"], false, "{entry}");
+        assert_eq!(entry["pollingActive"], false, "{entry}");
+        assert_eq!(entry["mode"], mode, "{entry}");
+        assert_eq!(
+            entry["webhookPath"],
+            format!("/api/channels/connectors/{provider}/webhook"),
+            "{entry}"
+        );
+        assert_eq!(entry["signatureHeader"], "x-agentflow-signature", "{entry}");
+        assert!(
+            entry["signatureAlgorithm"]
+                .as_str()
+                .is_some_and(|s| !s.is_empty()),
+            "{entry}"
+        );
+    }
+
+    let (st, _, put_tg) = req_json(
+        p,
+        "PUT",
+        "/api/channels/connectors/telegram",
+        Some(json!({
+            "botToken": "123456789:synthetic-e2e-telegram-token",
+            "mode": "polling",
+            "webhookSecretToken": "whsec_telegram_e2e_secret_0001",
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{put_tg}");
+    assert_eq!(put_tg["connector"]["provider"], "telegram");
+    assert_eq!(put_tg["connector"]["configured"], true);
+    assert_eq!(put_tg["connector"]["enabled"], true);
+    assert_eq!(put_tg["connector"]["hasCredentials"], true);
+    assert_eq!(put_tg["connector"]["mode"], "polling");
+    assert!(
+        put_tg["connector"]["credentialFingerprint"]
+            .as_str()
+            .is_some_and(|s| !s.is_empty()),
+        "{put_tg}"
+    );
+    let raw_put_tg = put_tg.to_string();
+    assert!(!raw_put_tg.contains("synthetic-e2e-telegram-token"));
+    assert!(!raw_put_tg.contains("whsec_telegram_e2e_secret_0001"));
+
+    let (st, _, after_tg) = req_json(p, "GET", "/api/channels/connectors", None).await;
+    assert_eq!(st, StatusCode::OK, "{after_tg}");
+    let after_tg_list = after_tg["connectors"].as_array().expect("connectors array");
+    assert_eq!(after_tg_list.len(), 4);
+    assert_eq!(after_tg_list[0]["provider"], "telegram");
+    assert_eq!(after_tg_list[0]["configured"], true);
+    assert_eq!(after_tg_list[0]["enabled"], true);
+    assert_eq!(after_tg_list[0]["hasCredentials"], true);
+    assert_eq!(after_tg_list[0]["signatureVerified"], false);
+    assert_eq!(after_tg_list[0]["pollingActive"], false);
+    for other in &after_tg_list[1..] {
+        assert_eq!(other["configured"], false, "{other}");
+        assert_eq!(other["enabled"], false, "{other}");
+    }
+
+    let (st, _, bad_kind) = req_json(
+        p,
+        "PUT",
+        "/api/channels/connectors/telegram",
+        Some(json!({ "kind": "gmail", "botToken": "123:bad-kind" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "{bad_kind}");
+    assert_eq!(bad_kind["error"]["code"], "connector_provider_mismatch");
+
+    let (st, _, bad_id) = req_json(
+        p,
+        "PUT",
+        "/api/channels/connectors/telegram",
+        Some(json!({ "id": "slack", "kind": "slack", "botToken": "123:bad-id" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "{bad_id}");
+    assert_eq!(bad_id["error"]["code"], "connector_provider_mismatch");
+
+    let (st, _, blank_secret) = req_json(
+        p,
+        "PUT",
+        "/api/channels/connectors/telegram",
+        Some(json!({ "botToken": "   ", "mode": "polling" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "{blank_secret}");
+    assert_eq!(blank_secret["error"]["code"], "empty_secrets");
+
+    let (st, _, non_str_secret) = req_json(
+        p,
+        "PUT",
+        "/api/channels/connectors/telegram",
+        Some(json!({ "botToken": 42 })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "{non_str_secret}");
+    assert_eq!(non_str_secret["error"]["code"], "empty_secrets");
+
+    let (st, _, paused_tg) = req_json(
+        p,
+        "PUT",
+        "/api/channels/connectors/telegram",
+        Some(json!({ "state": "paused" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{paused_tg}");
+    assert_eq!(paused_tg["connector"]["provider"], "telegram");
+    assert_eq!(paused_tg["connector"]["configured"], true);
+    assert_eq!(paused_tg["connector"]["enabled"], false);
+    assert_eq!(paused_tg["connector"]["hasCredentials"], true);
+
+    let (st, _, resumed_tg) = req_json(
+        p,
+        "PUT",
+        "/api/channels/connectors/telegram",
+        Some(json!({
+            "botToken": "123456789:synthetic-resumed-telegram-token",
+            "mode": "polling",
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{resumed_tg}");
+    assert_eq!(resumed_tg["connector"]["provider"], "telegram");
+    assert_eq!(resumed_tg["connector"]["configured"], true);
+    assert_eq!(resumed_tg["connector"]["enabled"], true);
+    assert_eq!(resumed_tg["connector"]["state"], "disconnected");
+
+    let (st, _, gmail_created) = req_json(
+        p,
+        "POST",
+        "/api/connectors",
+        Some(json!({
+            "id": "gmail-ops",
+            "kind": "gmail",
+            "label": "Gmail Ops",
+            "transportMode": "oauth_polling",
+            "secrets": { "accessToken": "ya29-synthetic-gmail" },
+            "persistenceMode": "memory_only",
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "{gmail_created}");
+
+    let slack_team_secret = "whsec-slack-team-ops-synthetic-001";
+    let (st, _, slack_custom) = req_json(
+        p,
+        "POST",
+        "/api/connectors",
+        Some(json!({
+            "id": "slack-team-ops",
+            "kind": "slack",
+            "label": "Slack Team Ops",
+            "transportMode": "webhook",
+            "secrets": {
+                "botToken": "xoxb-synthetic-team",
+                "webhookSecret": slack_team_secret,
+            },
+            "persistenceMode": "memory_only",
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "{slack_custom}");
+
+    let (st, _, with_unified) = req_json(p, "GET", "/api/channels/connectors", None).await;
+    assert_eq!(st, StatusCode::OK, "{with_unified}");
+    let with_unified_list = with_unified["connectors"]
+        .as_array()
+        .expect("connectors array");
+    assert_eq!(with_unified_list.len(), 4, "{with_unified}");
+    assert_eq!(with_unified_list[1]["provider"], "slack");
+    assert_eq!(with_unified_list[1]["id"], "slack-team-ops");
+    assert_eq!(with_unified_list[1]["connectorId"], "slack-team-ops");
+    assert_eq!(with_unified_list[1]["configured"], true);
+    assert_eq!(with_unified_list[1]["enabled"], true);
+    assert_eq!(with_unified_list[1]["mode"], "webhook");
+    assert!(
+        with_unified_list
+            .iter()
+            .all(|entry| entry["provider"] != "gmail"),
+        "{with_unified}"
+    );
+
+    let wh_now_s = (now_millis() / 1_000).to_string();
+    let team_wh_body = br#"{"event":"ping","id":"team-ops-evt-1"}"#.to_vec();
+    let team_sig = format!(
+        "sha256={}",
+        hmac_sha256_lower_hex(
+            slack_team_secret.as_bytes(),
+            format!("{wh_now_s}.{}", String::from_utf8_lossy(&team_wh_body)).as_bytes(),
+        )
+    );
+    let (st, _, team_wh_ok) = send_raw(
+        p,
+        "POST",
+        "/api/webhooks/slack",
+        Some(TOKEN),
+        &[
+            ("x-agentflow-timestamp", &wh_now_s),
+            ("x-agentflow-signature", &team_sig),
+        ],
+        Some(team_wh_body),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{team_wh_ok}");
+    assert_eq!(team_wh_ok["connectorId"], "slack-team-ops");
+
+    let (st, _, stale_del_custom) = req_json(
+        p,
+        "DELETE",
+        "/api/channels/connectors/slack?connectorId=slack-wrong",
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::CONFLICT, "{stale_del_custom}");
+    assert_eq!(
+        stale_del_custom["error"]["code"],
+        "connector_target_mismatch"
+    );
+
+    let (st, _, del_slack_custom) = req_json(
+        p,
+        "DELETE",
+        "/api/channels/connectors/slack?connectorId=slack-team-ops",
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{del_slack_custom}");
+    assert_eq!(del_slack_custom["ok"], true);
+    assert_eq!(del_slack_custom["connector"]["provider"], "slack");
+    assert!(del_slack_custom["connector"]["connectorId"].is_null());
+    assert_eq!(del_slack_custom["connector"]["configured"], false);
+    assert_eq!(del_slack_custom["connector"]["enabled"], false);
+    assert_eq!(del_slack_custom["connector"]["hasCredentials"], false);
+
+    let (st, _, after_del_slack) = req_json(p, "GET", "/api/channels/connectors", None).await;
+    assert_eq!(st, StatusCode::OK, "{after_del_slack}");
+    assert_eq!(after_del_slack["connectors"][1]["provider"], "slack");
+    assert!(after_del_slack["connectors"][1]["connectorId"].is_null());
+    assert_eq!(after_del_slack["connectors"][1]["configured"], false);
+    assert_eq!(after_del_slack["connectors"][1]["hasCredentials"], false);
+
+    let post_del_body = br#"{"event":"ping","id":"team-ops-evt-after-del"}"#.to_vec();
+    let post_del_sig = format!(
+        "sha256={}",
+        hmac_sha256_lower_hex(
+            slack_team_secret.as_bytes(),
+            format!("{wh_now_s}.{}", String::from_utf8_lossy(&post_del_body)).as_bytes(),
+        )
+    );
+    let (st, _, team_wh_denied) = send_raw(
+        p,
+        "POST",
+        "/api/webhooks/slack",
+        Some(TOKEN),
+        &[
+            ("x-agentflow-timestamp", &wh_now_s),
+            ("x-agentflow-signature", &post_del_sig),
+        ],
+        Some(post_del_body),
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN, "{team_wh_denied}");
+    assert_eq!(team_wh_denied["error"]["code"], "webhook_not_configured");
+
+    let (st, _, sibling_bot) = req_json(
+        p,
+        "POST",
+        "/api/bots",
+        Some(json!({
+            "name": "Sibling Guard Bot",
+            "domain": "inbox",
+            "role": "ops",
+            "provider": "claude",
+            "model": "sonnet",
+            "systemPrompt": "Guard sibling bindings",
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "{sibling_bot}");
+    let sibling_bot_id = sibling_bot["bot"]["botId"]
+        .as_str()
+        .or_else(|| sibling_bot["botId"].as_str())
+        .expect("sibling_bot_id")
+        .to_string();
+
+    let slack_primary_secret = "whsec-slack-primary-old-001";
+    let (st, _, slack_primary) = req_json(
+        p,
+        "POST",
+        "/api/connectors",
+        Some(json!({
+            "id": "slack-primary",
+            "kind": "slack",
+            "label": "Slack Primary",
+            "transportMode": "webhook",
+            "secrets": {
+                "botToken": "xoxb-primary-old",
+                "webhookSecret": slack_primary_secret,
+            },
+            "persistenceMode": "memory_only",
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "{slack_primary}");
+
+    let slack_sibling_secret = "whsec-slack-sibling-keep-003";
+    let (st, _, slack_sibling) = req_json(
+        p,
+        "POST",
+        "/api/connectors",
+        Some(json!({
+            "id": "slack-sibling",
+            "kind": "slack",
+            "label": "Slack Sibling",
+            "transportMode": "webhook",
+            "secrets": {
+                "botToken": "xoxb-sibling-keep",
+                "webhookSecret": slack_sibling_secret,
+            },
+            "persistenceMode": "memory_only",
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "{slack_sibling}");
+
+    for cid in ["slack-primary", "slack-sibling"] {
+        let (st, _, bind) = req_json(
+            p,
+            "PUT",
+            &format!("/api/connectors/bots/{sibling_bot_id}/bindings/{cid}"),
+            Some(json!({
+                "mode": "send_with_approval",
+                "allowedChannels": ["C_SIBLING"],
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{bind}");
+    }
+
+    let (st, _, req_primary_appr) = req_json(
+        p,
+        "POST",
+        "/api/connectors/slack-primary/send-request",
+        Some(json!({
+            "botId": sibling_bot_id,
+            "runId": "run-primary-guard",
+            "preview": {
+                "connectorId": "slack-primary",
+                "kind": "slack",
+                "accountLabel": "Slack Primary",
+                "recipientsOrTarget": ["C_SIBLING"],
+                "bodyPreview": "Primary pending approval",
+            },
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "{req_primary_appr}");
+    let primary_appr_id = req_primary_appr["approvalId"]
+        .as_str()
+        .expect("primary_appr_id")
+        .to_string();
+
+    let (st, _, req_sibling_appr) = req_json(
+        p,
+        "POST",
+        "/api/connectors/slack-sibling/send-request",
+        Some(json!({
+            "botId": sibling_bot_id,
+            "runId": "run-sibling-guard",
+            "preview": {
+                "connectorId": "slack-sibling",
+                "kind": "slack",
+                "accountLabel": "Slack Sibling",
+                "recipientsOrTarget": ["C_SIBLING"],
+                "bodyPreview": "Sibling pending approval",
+            },
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "{req_sibling_appr}");
+    let sibling_appr_id = req_sibling_appr["approvalId"]
+        .as_str()
+        .expect("sibling_appr_id")
+        .to_string();
+
+    let (st, _, two_slack_view) = req_json(p, "GET", "/api/channels/connectors", None).await;
+    assert_eq!(st, StatusCode::OK, "{two_slack_view}");
+    let selected_slack_id = two_slack_view["connectors"][1]["connectorId"]
+        .as_str()
+        .expect("selected slack connectorId")
+        .to_string();
+    assert!(
+        selected_slack_id == "slack-primary" || selected_slack_id == "slack-sibling",
+        "{two_slack_view}"
+    );
+    let kept_sibling_id = if selected_slack_id == "slack-primary" {
+        "slack-sibling"
+    } else {
+        "slack-primary"
+    };
+    let (selected_old_secret, kept_sibling_secret, selected_appr_id, kept_appr_id) =
+        if selected_slack_id == "slack-primary" {
+            (
+                slack_primary_secret,
+                slack_sibling_secret,
+                primary_appr_id.as_str(),
+                sibling_appr_id.as_str(),
+            )
+        } else {
+            (
+                slack_sibling_secret,
+                slack_primary_secret,
+                sibling_appr_id.as_str(),
+                primary_appr_id.as_str(),
+            )
+        };
+
+    let (st, _, stale_put_sibling) = req_json(
+        p,
+        "PUT",
+        "/api/channels/connectors/slack",
+        Some(json!({
+            "connectorId": kept_sibling_id,
+            "botToken": "xoxb-wrong-target",
+            "mode": "webhook",
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CONFLICT, "{stale_put_sibling}");
+    assert_eq!(
+        stale_put_sibling["error"]["code"],
+        "connector_target_mismatch"
+    );
+
+    let (st, _, stale_put_null) = req_json(
+        p,
+        "PUT",
+        "/api/channels/connectors/slack",
+        Some(json!({
+            "connectorId": Value::Null,
+            "botToken": "xoxb-null-target",
+            "mode": "webhook",
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CONFLICT, "{stale_put_null}");
+    assert_eq!(stale_put_null["error"]["code"], "connector_target_mismatch");
+
+    let (st, _, cross_put_gmail) = req_json(
+        p,
+        "PUT",
+        "/api/channels/connectors/slack",
+        Some(json!({
+            "connectorId": "gmail-ops",
+            "botToken": "xoxb-cross-provider",
+            "mode": "webhook",
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "{cross_put_gmail}");
+    assert_eq!(
+        cross_put_gmail["error"]["code"],
+        "connector_provider_mismatch"
+    );
+
+    let slack_new_secret = "whsec-slack-reconfigured-002";
+    let (st, _, slack_reconf) = req_json(
+        p,
+        "PUT",
+        "/api/channels/connectors/slack",
+        Some(json!({
+            "connectorId": selected_slack_id,
+            "botToken": "xoxb-reconfigured-new",
+            "mode": "webhook",
+            "signingSecret": slack_new_secret,
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{slack_reconf}");
+    assert_eq!(slack_reconf["connector"]["provider"], "slack");
+    assert_eq!(slack_reconf["connector"]["id"], selected_slack_id);
+    assert_eq!(slack_reconf["connector"]["connectorId"], selected_slack_id);
+    assert_eq!(slack_reconf["connector"]["configured"], true);
+    assert_eq!(slack_reconf["connector"]["enabled"], true);
+
+    let reconf_body = br#"{"event":"ping","id":"slack-reconf-check-1"}"#.to_vec();
+    let old_sig = format!(
+        "sha256={}",
+        hmac_sha256_lower_hex(
+            selected_old_secret.as_bytes(),
+            format!("{wh_now_s}.{}", String::from_utf8_lossy(&reconf_body)).as_bytes(),
+        )
+    );
+    let new_sig = format!(
+        "sha256={}",
+        hmac_sha256_lower_hex(
+            slack_new_secret.as_bytes(),
+            format!("{wh_now_s}.{}", String::from_utf8_lossy(&reconf_body)).as_bytes(),
+        )
+    );
+    let sibling_sig = format!(
+        "sha256={}",
+        hmac_sha256_lower_hex(
+            kept_sibling_secret.as_bytes(),
+            format!("{wh_now_s}.{}", String::from_utf8_lossy(&reconf_body)).as_bytes(),
+        )
+    );
+    let (st, _, old_sig_resp) = send_raw(
+        p,
+        "POST",
+        "/api/webhooks/slack",
+        Some(TOKEN),
+        &[
+            ("x-agentflow-timestamp", &wh_now_s),
+            ("x-agentflow-signature", &old_sig),
+        ],
+        Some(reconf_body.clone()),
+    )
+    .await;
+    assert_eq!(st, StatusCode::UNAUTHORIZED, "{old_sig_resp}");
+
+    let (st, _, new_sig_resp) = send_raw(
+        p,
+        "POST",
+        "/api/webhooks/slack",
+        Some(TOKEN),
+        &[
+            ("x-agentflow-timestamp", &wh_now_s),
+            ("x-agentflow-signature", &new_sig),
+        ],
+        Some(reconf_body.clone()),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{new_sig_resp}");
+    assert_eq!(new_sig_resp["connectorId"], selected_slack_id);
+
+    let sibling_body_after_put = br#"{"event":"ping","id":"slack-sibling-after-put"}"#.to_vec();
+    let sibling_sig_after_put = format!(
+        "sha256={}",
+        hmac_sha256_lower_hex(
+            kept_sibling_secret.as_bytes(),
+            format!(
+                "{wh_now_s}.{}",
+                String::from_utf8_lossy(&sibling_body_after_put)
+            )
+            .as_bytes(),
+        )
+    );
+    let (st, _, sib_wh_after_put) = send_raw(
+        p,
+        "POST",
+        "/api/webhooks/slack",
+        Some(TOKEN),
+        &[
+            ("x-agentflow-timestamp", &wh_now_s),
+            ("x-agentflow-signature", &sibling_sig_after_put),
+        ],
+        Some(sibling_body_after_put),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{sib_wh_after_put}");
+    assert_eq!(sib_wh_after_put["connectorId"], kept_sibling_id);
+
+    let (st, _, stale_del_sibling) = req_json(
+        p,
+        "DELETE",
+        &format!("/api/channels/connectors/slack?connectorId={kept_sibling_id}"),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::CONFLICT, "{stale_del_sibling}");
+    assert_eq!(
+        stale_del_sibling["error"]["code"],
+        "connector_target_mismatch"
+    );
+
+    let (st, _, del_selected_slack) = req_json(
+        p,
+        "DELETE",
+        &format!("/api/channels/connectors/slack?connectorId={selected_slack_id}"),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{del_selected_slack}");
+    assert_eq!(del_selected_slack["ok"], true);
+    assert_eq!(del_selected_slack["connector"]["provider"], "slack");
+    assert_eq!(
+        del_selected_slack["connector"]["connectorId"],
+        kept_sibling_id
+    );
+    assert_eq!(del_selected_slack["connector"]["configured"], true);
+    assert_eq!(del_selected_slack["connector"]["hasCredentials"], true);
+
+    let (st, _, stale_del_again) = req_json(
+        p,
+        "DELETE",
+        &format!("/api/channels/connectors/slack?connectorId={selected_slack_id}"),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::CONFLICT, "{stale_del_again}");
+    assert_eq!(
+        stale_del_again["error"]["code"],
+        "connector_target_mismatch"
+    );
+
+    let after_del_selected_body = br#"{"event":"ping","id":"slack-after-del-selected"}"#.to_vec();
+    let deleted_sig = format!(
+        "sha256={}",
+        hmac_sha256_lower_hex(
+            slack_new_secret.as_bytes(),
+            format!(
+                "{wh_now_s}.{}",
+                String::from_utf8_lossy(&after_del_selected_body)
+            )
+            .as_bytes(),
+        )
+    );
+    let kept_sig = format!(
+        "sha256={}",
+        hmac_sha256_lower_hex(
+            kept_sibling_secret.as_bytes(),
+            format!(
+                "{wh_now_s}.{}",
+                String::from_utf8_lossy(&after_del_selected_body)
+            )
+            .as_bytes(),
+        )
+    );
+    let (st, _, del_wh_denied) = send_raw(
+        p,
+        "POST",
+        "/api/webhooks/slack",
+        Some(TOKEN),
+        &[
+            ("x-agentflow-timestamp", &wh_now_s),
+            ("x-agentflow-signature", &deleted_sig),
+        ],
+        Some(after_del_selected_body.clone()),
+    )
+    .await;
+    assert_eq!(st, StatusCode::UNAUTHORIZED, "{del_wh_denied}");
+
+    let (st, _, kept_wh_ok) = send_raw(
+        p,
+        "POST",
+        "/api/webhooks/slack",
+        Some(TOKEN),
+        &[
+            ("x-agentflow-timestamp", &wh_now_s),
+            ("x-agentflow-signature", &kept_sig),
+        ],
+        Some(after_del_selected_body),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{kept_wh_ok}");
+    assert_eq!(kept_wh_ok["connectorId"], kept_sibling_id);
+
+    let (st, _, unified_after_del) = req_json(p, "GET", "/api/connectors", None).await;
+    assert_eq!(st, StatusCode::OK, "{unified_after_del}");
+    let kept_row = unified_after_del["connectors"]
+        .as_array()
+        .expect("unified connectors")
+        .iter()
+        .find(|c| c["id"] == kept_sibling_id)
+        .expect("sibling connector must remain after deleting selected connector");
+    assert_eq!(kept_row["hasCredentials"], true);
+    assert_eq!(kept_row["boundBotCount"], 1);
+    assert!(
+        unified_after_del["connectors"]
+            .as_array()
+            .expect("unified connectors")
+            .iter()
+            .all(|c| c["id"] != selected_slack_id),
+        "{unified_after_del}"
+    );
+
+    let db_check = h.db();
+    let (selected_appr_status, kept_appr_status, kept_binding_count): (String, String, i64) =
+        db_check
+            .with_conn(|conn| {
+                let s1: String = conn.query_row(
+                    "SELECT status FROM outbound_send_approvals WHERE approval_id = ?1",
+                    [selected_appr_id],
+                    |r| r.get(0),
+                )?;
+                let s2: String = conn.query_row(
+                    "SELECT status FROM outbound_send_approvals WHERE approval_id = ?1",
+                    [kept_appr_id],
+                    |r| r.get(0),
+                )?;
+                let b_cnt: i64 = conn.query_row(
+                    "SELECT COUNT(*) FROM bot_channel_bindings WHERE connector_id = ?1",
+                    [kept_sibling_id],
+                    |r| r.get(0),
+                )?;
+                Ok((s1, s2, b_cnt))
+            })
+            .expect("query sibling invariants");
+    assert_eq!(selected_appr_status, "void");
+    assert_eq!(kept_appr_status, "pending");
+    assert_eq!(kept_binding_count, 1);
+
+    let (st, _, del_kept_slack) = req_json(
+        p,
+        "DELETE",
+        &format!("/api/channels/connectors/slack?connectorId={kept_sibling_id}"),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{del_kept_slack}");
+    assert_eq!(del_kept_slack["ok"], true);
+    assert!(del_kept_slack["connector"]["connectorId"].is_null());
+    assert_eq!(del_kept_slack["connector"]["configured"], false);
+    assert_eq!(del_kept_slack["connector"]["hasCredentials"], false);
+
+    let (st, _, stale_del_empty) = req_json(
+        p,
+        "DELETE",
+        &format!("/api/channels/connectors/slack?connectorId={kept_sibling_id}"),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::CONFLICT, "{stale_del_empty}");
+    assert_eq!(
+        stale_del_empty["error"]["code"],
+        "connector_target_mismatch"
+    );
+
+    let (st, _, sibling_wh_gone) = send_raw(
+        p,
+        "POST",
+        "/api/webhooks/slack",
+        Some(TOKEN),
+        &[
+            ("x-agentflow-timestamp", &wh_now_s),
+            ("x-agentflow-signature", &sibling_sig),
+        ],
+        Some(reconf_body),
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN, "{sibling_wh_gone}");
+    assert_eq!(sibling_wh_gone["error"]["code"], "webhook_not_configured");
+
+    let (st, _, ro_pair) = req_json(
+        p,
+        "POST",
+        "/api/network/mobile-pair",
+        Some(json!({ "scope": "mobile:readonly", "allowLoopback": true })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{ro_pair}");
+    let ro_code = ro_pair["code"].as_str().expect("mobile pair code");
+    let (st, _, ro_ex) = send_raw(
+        p,
+        "POST",
+        "/api/auth/pair/exchange",
+        None,
+        &[("content-type", "application/json")],
+        Some(
+            serde_json::to_vec(&json!({
+                "code": ro_code,
+                "deviceName": "Readonly Mobile",
+                "host": format!("127.0.0.1:{p}"),
+            }))
+            .expect("json"),
+        ),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{ro_ex}");
+    let ro_tok = ro_ex["sessionToken"]
+        .as_str()
+        .expect("readonly session token");
+    assert_eq!(ro_ex["scope"], "mobile:readonly");
+
+    let (st, _, ro_get) = send_raw(
+        p,
+        "GET",
+        "/api/channels/connectors",
+        Some(ro_tok),
+        &[],
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{ro_get}");
+    assert_eq!(ro_get["connectors"].as_array().map(Vec::len), Some(4));
+
+    let (st, _, ro_put) = send_raw(
+        p,
+        "PUT",
+        "/api/channels/connectors/telegram",
+        Some(ro_tok),
+        &[("content-type", "application/json")],
+        Some(serde_json::to_vec(&json!({ "botToken": "123:ro-blocked" })).expect("json")),
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN, "{ro_put}");
+
+    let (st, _, ro_del) = send_raw(
+        p,
+        "DELETE",
+        "/api/channels/connectors/telegram",
+        Some(ro_tok),
+        &[],
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN, "{ro_del}");
+
+    let (st, _, del_tg) = req_json(p, "DELETE", "/api/channels/connectors/telegram", None).await;
+    assert_eq!(st, StatusCode::OK, "{del_tg}");
+    assert_eq!(del_tg["ok"], true);
+    assert_eq!(del_tg["connector"]["provider"], "telegram");
+    assert_eq!(del_tg["connector"]["configured"], false);
+    assert_eq!(del_tg["connector"]["enabled"], false);
+    assert_eq!(del_tg["connector"]["hasCredentials"], false);
+
+    h.shutdown().await;
+
+    let h2 = Harness::start_with_dir(data_root, false).await;
+    let p2 = h2.port();
+    let (st, _, after_restart) = req_json(p2, "GET", "/api/channels/connectors", None).await;
+    assert_eq!(st, StatusCode::OK, "{after_restart}");
+    let restart_list = after_restart["connectors"]
+        .as_array()
+        .expect("connectors array");
+    assert_eq!(restart_list.len(), 4);
+    for entry in restart_list {
+        assert_eq!(entry["configured"], false, "{entry}");
+        assert_eq!(entry["enabled"], false, "{entry}");
+        assert_eq!(entry["hasCredentials"], false, "{entry}");
+    }
+
+    h2.shutdown().await;
 }

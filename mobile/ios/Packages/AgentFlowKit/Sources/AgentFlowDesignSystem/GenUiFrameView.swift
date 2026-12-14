@@ -68,7 +68,7 @@ public struct GenUiFrameView: View {
         HStack(spacing: 0) {
             Rectangle().fill(band).frame(width: 3)
             VStack(alignment: .leading, spacing: AgentFlowSpace.u3) {
-                HStack(spacing: 6) {
+                HStack(spacing: AgentFlowSpace.u1_5) {
                     Image(systemName: "square.3.layers.3d")
                         .font(.system(size: 11, weight: .medium))
                         .foregroundStyle(palette.fg4)
@@ -148,7 +148,7 @@ public struct GenUiFrameView: View {
         NavigationStack {
             ScrollView {
                 VStack(alignment: .leading, spacing: AgentFlowSpace.u3) {
-                    HStack(spacing: 6) {
+                    HStack(spacing: AgentFlowSpace.u1_5) {
                         Image(systemName: "square.3.layers.3d")
                             .font(.system(size: 11, weight: .medium))
                             .foregroundStyle(palette.fg3)
@@ -363,7 +363,7 @@ public struct GenUiFrameView: View {
             }
 
         case .table:
-            VStack(alignment: .leading, spacing: 6) {
+            VStack(alignment: .leading, spacing: AgentFlowSpace.u1_5) {
                 HStack {
                     ForEach(block.columns, id: \.self) { column in
                         Text(column)
@@ -404,7 +404,7 @@ public struct GenUiFrameView: View {
                             }
                         )
                     ) {
-                        VStack(alignment: .leading, spacing: 2) {
+                        VStack(alignment: .leading, spacing: AgentFlowSpace.u0_5) {
                             Text(option.title).font(AgentFlowFont.ui).foregroundStyle(palette.fg)
                             Text(option.subtitle).font(AgentFlowFont.xxs).foregroundStyle(palette.fg3)
                         }

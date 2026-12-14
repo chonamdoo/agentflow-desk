@@ -88,7 +88,7 @@ const ROOM_CONV_REF_PROPOSAL = {
 
 const REPLY_TEXT = `두 안 중 하나를 골라 주세요.\n\`\`\`a2ui\n${JSON.stringify(DECISION)}\n\`\`\``;
 const CONV_REF_REPLY_TEXT = `예산 제약을 확인해 선택지를 정리했습니다.\n\`\`\`a2ui\n${JSON.stringify(CONV_REF_DECISION)}\n\`\`\``;
-const ROOM_CONV_REF_REPLY_TEXT = `예산 제약을 반영해 옵션을 제안합니다.\n<action_proposal>${JSON.stringify(ROOM_CONV_REF_PROPOSAL)}</action_proposal>\n<room_control action="complete"/>`;
+const ROOM_CONV_REF_REPLY_TEXT = "예산 제약을 반영해 옵션을 제안합니다.";
 
 function writeDecisionProviderBin(base: string): string {
   const scriptPath = join(base, "decision-card-provider.mjs");
@@ -104,16 +104,79 @@ const stdinText = (() => {
   }
 })();
 const input = args.join(" ") + "\\n" + stdinText;
+
+function parseAfdeskMcp() {
+  for (let i = 0; i < args.length - 1; i += 1) {
+    if (args[i] !== "--mcp-config") continue;
+    const raw = args[i + 1];
+    let parsed;
+    try {
+      parsed = JSON.parse(raw.startsWith("{") ? raw : readFileSync(raw, "utf8"));
+    } catch (err) {
+      if (raw.includes("afdesk")) {
+        throw new Error(\`failed to parse --mcp-config for afdesk: \${err instanceof Error ? err.message : String(err)}\`);
+      }
+      continue;
+    }
+    const srv = parsed?.mcpServers?.afdesk;
+    if (srv?.url) {
+      const target = new URL(srv.url);
+      if (target.protocol !== "http:" || (target.hostname !== "127.0.0.1" && target.hostname !== "localhost")) {
+        throw new Error(\`refusing non-loopback afdesk MCP url: \${srv.url}\`);
+      }
+      const headers = {};
+      for (const [k, v] of Object.entries(srv.headers ?? {})) {
+        headers[k] = String(v).replace(/\\$\\{([A-Za-z0-9_]+)\\}/g, (_, name) => process.env[name] ?? "");
+      }
+      return { url: target.toString(), headers };
+    }
+  }
+  return null;
+}
+
+async function callMcpTool(srv, id, name, toolArgs) {
+  const res = await fetch(srv.url, {
+    method: "POST",
+    headers: { "content-type": "application/json", ...srv.headers },
+    body: JSON.stringify({
+      jsonrpc: "2.0",
+      id,
+      method: "tools/call",
+      params: { name, arguments: toolArgs },
+    }),
+  });
+  if (!res.ok) {
+    throw new Error(\`MCP \${name} HTTP \${res.status}: \${await res.text()}\`);
+  }
+  const body = await res.json();
+  if (body.error || body.result?.isError) {
+    throw new Error(\`MCP \${name} failed: \${JSON.stringify(body)}\`);
+  }
+  return body;
+}
+
 let text;
 if (input.includes("skeptical refuter stance")) {
   const match = input.match(/conv:verified:[^\\s"\\\\]+/);
   const convRef = match ? match[0] : "";
-  text = "<triangulation_vote>" + JSON.stringify({
+  const vote = {
     optionId: "opt-2",
     reason: "2차 의견으로 옵션 B를 제안합니다",
     evidenceRefs: convRef ? [convRef] : [],
-  }) + "</triangulation_vote>";
+  };
+  const afdesk = parseAfdeskMcp();
+  if (afdesk) {
+    await callMcpTool(afdesk, 1, "submit_triangulation_vote", vote);
+    text = "2차 의견을 제출했습니다.";
+  } else {
+    text = "<triangulation_vote>" + JSON.stringify(vote) + "</triangulation_vote>";
+  }
 } else if (input.includes("ROOM_CONV_REF_TRI_MARKER")) {
+  const afdesk = parseAfdeskMcp();
+  if (!afdesk) {
+    throw new Error("missing --mcp-config afdesk server for room turn");
+  }
+  await callMcpTool(afdesk, 1, "propose_next_actions", ${JSON.stringify(ROOM_CONV_REF_PROPOSAL)});
   text = ${JSON.stringify(ROOM_CONV_REF_REPLY_TEXT)};
 } else if (input.includes("안 A")) {
   text = "ACK_PICKED";

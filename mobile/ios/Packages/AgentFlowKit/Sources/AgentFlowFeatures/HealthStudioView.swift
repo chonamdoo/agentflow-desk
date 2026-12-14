@@ -227,7 +227,7 @@ public struct HealthStudioView: View {
                     }
                     ForEach(summary.botsWithFailurePatterns) { bot in
                         HStack(spacing: AgentFlowSpace.u2) {
-                            VStack(alignment: .leading, spacing: 2) {
+                            VStack(alignment: .leading, spacing: AgentFlowSpace.u0_5) {
                                 Text(bot.displayName)
                                     .font(AgentFlowFont.ui.weight(.semibold))
                                     .foregroundStyle(palette.fg)
@@ -310,7 +310,7 @@ public struct HealthStudioView: View {
     private func botHealthCard(bot: BotHealthEntry, palette: AgentFlowPalette) -> some View {
         VStack(alignment: .leading, spacing: AgentFlowSpace.u2) {
             HStack(alignment: .top, spacing: AgentFlowSpace.u2) {
-                VStack(alignment: .leading, spacing: 2) {
+                VStack(alignment: .leading, spacing: AgentFlowSpace.u0_5) {
                     Text(bot.displayName)
                         .font(AgentFlowFont.ui.weight(.semibold))
                         .foregroundStyle(palette.fg)
@@ -358,7 +358,7 @@ public struct HealthStudioView: View {
     private func skillHealthCard(skill: SkillHealthEntry, palette: AgentFlowPalette) -> some View {
         HStack(alignment: .top, spacing: AgentFlowSpace.u2) {
             VStack(alignment: .leading, spacing: AgentFlowSpace.u1) {
-                AgentFlowWrapLayout(spacing: 6) {
+                AgentFlowWrapLayout(spacing: AgentFlowSpace.u1_5) {
                     Text(skill.skillId)
                         .font(AgentFlowFont.monoSmall.weight(.semibold))
                         .foregroundStyle(palette.fg)
@@ -470,7 +470,7 @@ public struct HealthStudioView: View {
                     .foregroundStyle(palette.fg3)
             }
 
-            VStack(alignment: .leading, spacing: 6) {
+            VStack(alignment: .leading, spacing: AgentFlowSpace.u1_5) {
                 fieldLabel("확인할 영역", palette: palette)
                 ScrollView(.horizontal, showsIndicators: false) {
                     HStack(spacing: AgentFlowSpace.u2) {
@@ -791,7 +791,7 @@ public struct HealthStudioView: View {
                 .urlInputTraits()
                 .environment(\.isEnabled, !disabled)
                 .padding(.horizontal, AgentFlowSpace.u3)
-                .padding(.vertical, 10)
+                .padding(.vertical, AgentFlowSpace.u2_5)
                 .background(
                     RoundedRectangle(cornerRadius: AgentFlowRadius.md, style: .continuous)
                         .fill(palette.s2)
@@ -818,7 +818,7 @@ private struct OncallReproPlanCard: View {
         VStack(alignment: .leading, spacing: AgentFlowSpace.u2) {
             Button(action: onSelect) {
                 VStack(alignment: .leading, spacing: AgentFlowSpace.u2) {
-                    AgentFlowWrapLayout(spacing: 6) {
+                    AgentFlowWrapLayout(spacing: AgentFlowSpace.u1_5) {
                         StatusPill(text: plan.approvalStatus.labelKo, tone: plan.approvalStatus.tone)
                         StatusPill(text: "심각도 \(plan.severity.labelKo)", tone: plan.severity.tone)
                         KindTag(plan.surface.labelKo)
@@ -855,7 +855,7 @@ private struct OncallReproPlanCard: View {
                     .fixedSize(horizontal: false, vertical: true)
 
                 if let actor = plan.decisionActor, !actor.isEmpty {
-                    VStack(alignment: .leading, spacing: 2) {
+                    VStack(alignment: .leading, spacing: AgentFlowSpace.u0_5) {
                         Text("처리자: \(HealthStudioFormat.decisionActorLabelKo(actor))")
                             .font(AgentFlowFont.xxs.weight(.semibold))
                             .foregroundStyle(palette.fg2)
@@ -878,7 +878,7 @@ private struct OncallReproPlanCard: View {
                 }
 
                 if !plan.signals.isEmpty {
-                    AgentFlowWrapLayout(spacing: 6) {
+                    AgentFlowWrapLayout(spacing: AgentFlowSpace.u1_5) {
                         ForEach(plan.signals.httpStatuses, id: \.self) { status in
                             KindTag("HTTP \(status)")
                         }
@@ -978,7 +978,7 @@ private struct HillClimbRunCard: View {
 
         VStack(alignment: .leading, spacing: AgentFlowSpace.u2) {
             HStack(alignment: .top, spacing: AgentFlowSpace.u2) {
-                VStack(alignment: .leading, spacing: 2) {
+                VStack(alignment: .leading, spacing: AgentFlowSpace.u0_5) {
                     Text("\(run.skillId) v\(run.skillVersion)")
                         .font(AgentFlowFont.monoSmall.weight(.semibold))
                         .foregroundStyle(palette.fg)
@@ -991,7 +991,7 @@ private struct HillClimbRunCard: View {
                 StatusPill(text: run.verdictLabelKo, tone: run.verdictTone)
             }
 
-            AgentFlowWrapLayout(spacing: 6) {
+            AgentFlowWrapLayout(spacing: AgentFlowSpace.u1_5) {
                 StatusPill(
                     text: "향상폭 \(HealthStudioFormat.liftPoints(run.skillLift))",
                     tone: run.skillLift > 0 ? .done : .idle
@@ -1026,13 +1026,13 @@ private struct HillClimbRunCard: View {
             }
 
             if !run.rounds.isEmpty {
-                VStack(alignment: .leading, spacing: 6) {
+                VStack(alignment: .leading, spacing: AgentFlowSpace.u1_5) {
                     Text("라운드별 점수 변화")
                         .font(AgentFlowFont.xxxs.weight(.semibold))
                         .foregroundStyle(palette.fg3)
                     ForEach(run.rounds) { round in
                         HStack(spacing: AgentFlowSpace.u2) {
-                            VStack(alignment: .leading, spacing: 2) {
+                            VStack(alignment: .leading, spacing: AgentFlowSpace.u0_5) {
                                 Text("라운드 \(round.roundNumber) · \(round.candidateLabel)")
                                     .font(AgentFlowFont.xxs.weight(.semibold))
                                     .foregroundStyle(palette.fg)

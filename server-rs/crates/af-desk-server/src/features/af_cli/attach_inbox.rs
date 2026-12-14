@@ -10,6 +10,7 @@ use crate::features::af_cli::attach::{
     ATTACH_FAILED_KIND, ATTACH_STALLED_KIND, AfAttachSupervisor, AttachBlockedCard,
     attach_contract_json, epoch_ms_to_rfc3339,
 };
+use crate::features::read_api::registry::Registry;
 use crate::routes_batch1::{AF_INBOX_ID_PREFIX, AfAttachReadView, run_db};
 
 pub const AF_INBOX_READ_ONLY_CODE: &str = "af_inbox_read_only";
@@ -216,11 +217,24 @@ pub fn spawn_af_inbox_broadcaster(
             if peek == last_sent {
                 continue;
             }
-            let mut items = run_db(&db, |d| {
-                d.list_inbox(Some("open"), None, AF_INBOX_FRAME_DB_LIMIT)
+            let Ok(mut items) = run_db(&db, |db| {
+                let mut items = db.list_inbox(Some("open"), None, AF_INBOX_FRAME_DB_LIMIT)?;
+                let mut ids = items
+                    .iter_mut()
+                    .filter_map(|item| item.project_id.as_mut())
+                    .peekable();
+                if ids.peek().is_some() {
+                    let registry = Registry::aliases(db)?;
+                    for id in ids {
+                        registry.public_id(id);
+                    }
+                }
+                Ok(items)
             })
             .await
-            .unwrap_or_default();
+            else {
+                continue;
+            };
             let Some(supervisor) = weak.upgrade() else {
                 break;
             };

@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import {
   AuthStatus,
+  classifyRemoteDevice,
   DeviceExchangeRequest,
   DeviceExchangeResponse,
   DeviceIssueRequest,
@@ -11,11 +12,15 @@ import {
   PASSWORD_MIN_LENGTH,
   passwordProblem,
   RemoteAccessFile,
+  RemoteDevice,
   RemoteSessionRecord,
+  RevokeAllDevicesResponse,
+  RevokeDeviceResponse,
   SetNetworkAccessRequest,
   SetNetworkPasswordRequest,
   SetNetworkPasswordResponse,
   TailscalePairRequest,
+  TailscaleStatus,
 } from "../src";
 
 const roundTrip = <T>(schema: { parse: (v: unknown) => T }, value: T) =>
@@ -81,6 +86,321 @@ describe("network access contracts", () => {
     expect(SetNetworkPasswordRequest.safeParse({ generate: false }).success).toBe(false);
     expect(SetNetworkAccessRequest.safeParse({ enabled: "yes" }).success).toBe(false);
     expect(NetworkStatus.safeParse({ ...status, listening: "everywhere" }).success).toBe(false);
+  });
+
+  it("parses live 1178bb682 GET /api/network wire shapes without fabricating fields", () => {
+    const loopbackWire = {
+      enabled: false,
+      port: 4318,
+      hasPassword: false,
+      devices: [],
+      listening: "loopback",
+      addresses: [
+        {
+          kind: "local",
+          label: "이 컴퓨터",
+          interfaceName: null,
+          host: "127.0.0.1",
+          url: "http://127.0.0.1:4318",
+        },
+      ],
+      candidates: [
+        {
+          kind: "local",
+          label: "이 컴퓨터",
+          interfaceName: null,
+          host: "127.0.0.1",
+          url: "http://127.0.0.1:4318",
+        },
+      ],
+      remote: false,
+    };
+    expect(NetworkStatus.parse(loopbackWire)).toEqual({
+      enabled: false,
+      passwordSet: false,
+      passwordSetAt: null,
+      listening: "loopback",
+      port: 4318,
+      addresses: loopbackWire.addresses,
+      candidates: loopbackWire.candidates,
+      devices: [],
+      remote: false,
+    });
+
+    const pairedMobileDevice = RemoteDevice.parse({
+      id: "mob-1",
+      label: "iPhone 16",
+      platform: "ios",
+      scope: "mobile:standard",
+      boundHost: "https://desk.tailnet.ts.net",
+      createdAt: "2026-12-13T10:00:00.000Z",
+      last_seen_at: "2026-12-13T10:05:00.000Z",
+      expiresAt: "2027-01-12T10:00:00.000Z",
+      is_current: true,
+    });
+    expect(pairedMobileDevice).toEqual({
+      id: "mob-1",
+      label: "iPhone 16",
+      address: null,
+      boundHost: "https://desk.tailnet.ts.net",
+      scope: "mobile:standard",
+      platform: "ios",
+      createdAt: "2026-12-13T10:00:00.000Z",
+      lastSeenAt: "2026-12-13T10:05:00.000Z",
+      expiresAt: "2027-01-12T10:00:00.000Z",
+      current: true,
+    });
+
+    const sshAttachDevice = RemoteDevice.parse({
+      id: "attach-1",
+      label: "MacBook Pro",
+      scope: "desktop:attach",
+      boundHost: "http://127.0.0.1:54321",
+      createdAt: "2026-12-13T11:00:00.000Z",
+      expiresAt: "2026-12-13T23:00:00.000Z",
+      current: false,
+      is_current: false,
+    });
+    expect(sshAttachDevice).toEqual({
+      id: "attach-1",
+      label: "MacBook Pro",
+      address: null,
+      boundHost: "http://127.0.0.1:54321",
+      scope: "desktop:attach",
+      createdAt: "2026-12-13T11:00:00.000Z",
+      lastSeenAt: null,
+      expiresAt: "2026-12-13T23:00:00.000Z",
+      current: false,
+    });
+    expect(classifyRemoteDevice(sshAttachDevice)).toBe("ssh-attach");
+
+    const nullOptionalsDevice = RemoteDevice.parse({
+      id: "mob-null-opt",
+      label: "Paired Without Platform",
+      platform: null,
+      scope: "mobile:standard",
+      boundHost: null,
+      createdAt: "2026-12-13T12:00:00.000Z",
+      last_seen_at: "2026-12-13T12:01:00.000Z",
+      expiresAt: "2027-01-12T12:00:00.000Z",
+      is_current: false,
+    });
+    expect(nullOptionalsDevice).toEqual({
+      id: "mob-null-opt",
+      label: "Paired Without Platform",
+      address: null,
+      boundHost: undefined,
+      scope: "mobile:standard",
+      platform: undefined,
+      createdAt: "2026-12-13T12:00:00.000Z",
+      lastSeenAt: "2026-12-13T12:01:00.000Z",
+      expiresAt: "2027-01-12T12:00:00.000Z",
+      current: false,
+    });
+    expect(classifyRemoteDevice(nullOptionalsDevice)).toBe("mobile");
+
+    const nullScopeDevice = RemoteDevice.parse({
+      id: "lan-null-opt",
+      label: "Safari on Mac",
+      address: "192.168.1.50",
+      platform: null,
+      scope: null,
+      boundHost: null,
+      createdAt: "2026-12-13T12:05:00.000Z",
+      last_seen_at: null,
+      expiresAt: "2027-01-12T12:05:00.000Z",
+      is_current: false,
+    });
+    expect(nullScopeDevice.platform).toBeUndefined();
+    expect(nullScopeDevice.scope).toBeUndefined();
+    expect(nullScopeDevice.boundHost).toBeUndefined();
+    expect(classifyRemoteDevice(nullScopeDevice)).toBe("lan");
+
+    const withDevices = NetworkStatus.parse({
+      ...loopbackWire,
+      hasPassword: true,
+      devices: [
+        {
+          id: "mob-1",
+          label: "iPhone 16",
+          platform: null,
+          scope: "mobile:standard",
+          boundHost: "https://desk.tailnet.ts.net",
+          createdAt: "2026-12-13T10:00:00.000Z",
+          last_seen_at: "2026-12-13T10:05:00.000Z",
+          expiresAt: "2027-01-12T10:00:00.000Z",
+          is_current: false,
+        },
+        {
+          id: "attach-1",
+          label: "MacBook Pro",
+          boundHost: "http://127.0.0.1:54321",
+          createdAt: "2026-12-13T11:00:00.000Z",
+          expiresAt: "2026-12-13T23:00:00.000Z",
+          current: true,
+          is_current: true,
+        },
+        {
+          id: "mob-null-opt",
+          label: "Loopback Phone",
+          platform: null,
+          scope: "mobile:standard",
+          boundHost: null,
+          createdAt: "2026-12-13T12:00:00.000Z",
+          last_seen_at: "2026-12-13T12:01:00.000Z",
+          expiresAt: "2027-01-12T12:00:00.000Z",
+          is_current: false,
+        },
+      ],
+    });
+    expect(withDevices.passwordSet).toBe(true);
+    expect(withDevices.passwordSetAt).toBeNull();
+    expect(withDevices.devices[0]?.address).toBeNull();
+    expect(withDevices.devices[0]?.platform).toBeUndefined();
+    expect(withDevices.devices[0]?.boundHost).toBe("https://desk.tailnet.ts.net");
+    expect(withDevices.devices[1]?.lastSeenAt).toBeNull();
+    expect(withDevices.devices[1]?.current).toBe(true);
+    expect(withDevices.devices[2]?.platform).toBeUndefined();
+    expect(withDevices.devices[2]?.boundHost).toBeUndefined();
+    expect(withDevices.devices[2] && classifyRemoteDevice(withDevices.devices[2])).toBe("mobile");
+
+    const tsStatusWithoutActivePairing = TailscaleStatus.parse({
+      featureEnabled: true,
+      enabled: false,
+      available: false,
+      ok: false,
+      state: "disabled",
+      host: null,
+      magicDnsName: null,
+      dnsName: null,
+      baseUrl: null,
+      servePort: 443,
+      tsIngressPort: null,
+      tailscaleIps: [],
+      httpsServeEnabled: false,
+      pairedDeviceCount: 2,
+      lastError: null,
+    });
+    expect(tsStatusWithoutActivePairing.activePairing).toBeNull();
+    expect(tsStatusWithoutActivePairing.pairedDeviceCount).toBe(2);
+  });
+
+  it("classifies paired mobile, desktop:attach, and LAN devices distinctly and validates strict revoke responses", () => {
+    const mobilePaired = RemoteDevice.parse({
+      id: "mob-pair-1",
+      label: "iPhone 16 Pro",
+      scope: "mobile:standard",
+      platform: "ios",
+      boundHost: "https://desk.tailnet.ts.net",
+      createdAt: "2026-12-13T10:00:00.000Z",
+      last_seen_at: "2026-12-13T10:05:00.000Z",
+      expiresAt: "2027-01-12T10:00:00.000Z",
+      is_current: false,
+    });
+    const sshAttach = RemoteDevice.parse({
+      id: "ssh-1",
+      label: "MacBook Pro",
+      scope: "desktop:attach",
+      boundHost: "http://127.0.0.1:54321",
+      createdAt: "2026-12-13T11:00:00.000Z",
+      expiresAt: "2026-12-13T23:00:00.000Z",
+      is_current: true,
+    });
+    const lan = RemoteDevice.parse({
+      id: "lan-1",
+      label: "Workstation",
+      address: "192.168.1.44",
+      createdAt: "2026-12-13T11:00:00.000Z",
+      lastSeenAt: "2026-12-13T11:10:00.000Z",
+      expiresAt: "2027-01-12T11:00:00.000Z",
+      current: false,
+    });
+    expect(classifyRemoteDevice(mobilePaired)).toBe("mobile");
+    expect(classifyRemoteDevice(sshAttach)).toBe("ssh-attach");
+    expect(classifyRemoteDevice(lan)).toBe("lan");
+
+    expect(RevokeDeviceResponse.parse({ ok: true, revoked: true, id: "mob-pair-1" })).toEqual({
+      ok: true,
+      revoked: true,
+      id: "mob-pair-1",
+    });
+    expect(RevokeDeviceResponse.parse({ ok: true, revoked: false, id: "mob-pair-1" })).toEqual({
+      ok: true,
+      revoked: false,
+      id: "mob-pair-1",
+    });
+    expect(RevokeAllDevicesResponse.parse({ ok: true })).toEqual({ ok: true });
+    expect(() =>
+      RevokeDeviceResponse.parse({
+        enabled: false,
+        passwordSet: false,
+        passwordSetAt: null,
+        listening: "loopback",
+        port: 4318,
+        addresses: [],
+        candidates: [],
+        devices: [],
+        remote: false,
+      }),
+    ).toThrow();
+    expect(() => RevokeDeviceResponse.parse({ ok: true, id: "mob-pair-1" })).toThrow();
+    expect(() => RevokeAllDevicesResponse.parse({ ok: false })).toThrow();
+  });
+
+  it("rejects missing, non-boolean, or conflicting network status and device wire aliases", () => {
+    const baseStatusWithoutPassword = {
+      enabled: false,
+      listening: "loopback",
+      port: 4318,
+      addresses: [],
+      candidates: [],
+      devices: [],
+      remote: false,
+    };
+    expect(() => NetworkStatus.parse(baseStatusWithoutPassword)).toThrow();
+    expect(() =>
+      NetworkStatus.parse({ ...baseStatusWithoutPassword, hasPassword: true, passwordSet: false }),
+    ).toThrow();
+    expect(() =>
+      NetworkStatus.parse({ ...baseStatusWithoutPassword, hasPassword: "true" }),
+    ).toThrow();
+    expect(() =>
+      NetworkStatus.parse({ ...baseStatusWithoutPassword, hasPassword: true, passwordSet: "true" }),
+    ).toThrow();
+    expect(() =>
+      NetworkStatus.parse({
+        ...baseStatusWithoutPassword,
+        hasPassword: false,
+        passwordSetAt: "not-a-timestamp",
+      }),
+    ).toThrow();
+
+    const baseDeviceWithoutCurrent = {
+      id: "d-neg",
+      label: "Device",
+      createdAt: "2026-12-13T10:00:00.000Z",
+      expiresAt: "2027-01-12T10:00:00.000Z",
+    };
+    expect(() => RemoteDevice.parse(baseDeviceWithoutCurrent)).toThrow();
+    expect(() =>
+      RemoteDevice.parse({ ...baseDeviceWithoutCurrent, is_current: true, current: false }),
+    ).toThrow();
+    expect(() => RemoteDevice.parse({ ...baseDeviceWithoutCurrent, is_current: "yes" })).toThrow();
+    expect(() =>
+      RemoteDevice.parse({
+        ...baseDeviceWithoutCurrent,
+        is_current: false,
+        lastSeenAt: "2026-12-13T10:05:00.000Z",
+        last_seen_at: "2026-12-13T10:06:00.000Z",
+      }),
+    ).toThrow();
+    expect(() =>
+      RemoteDevice.parse({
+        ...baseDeviceWithoutCurrent,
+        is_current: false,
+        last_seen_at: "not-a-timestamp",
+      }),
+    ).toThrow();
   });
 
   it("defaults the persisted file to off with no password and keeps only token hashes", () => {

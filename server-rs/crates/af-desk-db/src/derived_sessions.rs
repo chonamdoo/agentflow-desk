@@ -66,17 +66,19 @@ impl DeskDb {
     ) -> Result<Vec<PriorSessionReview>, DbError> {
         self.with_conn(|conn| {
             let mut stmt = conn.prepare(
-                "SELECT t.status, s.id, s.root_thread_id,
+                "SELECT (EXISTS(
+                            SELECT 1 FROM turns active
+                            WHERE active.session_id = s.id
+                              AND active.status IN ('queued', 'starting', 'running', 'waiting')
+                        ) OR s.status IN ('queued', 'starting', 'running', 'waiting')),
+                        s.id,
+                        s.root_thread_id,
                         COALESCE(json_extract(s.forked_from, '$.reviewedSha'), c.commit_sha)
-                 FROM sessions s JOIN turns t ON t.rowid = (
-                     SELECT latest.rowid FROM turns latest
-                     WHERE latest.session_id = s.id AND latest.thread_id = s.root_thread_id
-                     ORDER BY latest.started_at DESC, latest.rowid DESC LIMIT 1)
+                 FROM sessions s
                  LEFT JOIN checkpoints c ON c.session_id = ?1
                     AND c.idx = json_extract(s.forked_from, '$.checkpoint')
                  WHERE json_valid(s.forked_from) AND json_extract(s.forked_from, '$.sessionId') = ?1
                     AND json_extract(s.forked_from, '$.kind') = 'review'
-                    AND s.status NOT IN ('failed', 'cancelled', 'interrupted')
                  ORDER BY s.created_at DESC, s.rowid DESC",
             )?;
             let mut summaries = conn.prepare(
@@ -89,18 +91,17 @@ impl DeskDb {
             let mut rows = stmt.query([source_id])?;
             let mut prior = Vec::new();
             'sessions: while let Some(row) = rows.next()? {
-                match row.get::<_, String>(0)?.as_str() {
-                    "completed" => {}
-                    "queued" | "starting" | "running" | "waiting" => {
-                        return Err(DbError::Conflict {
-                            code: "turn_running",
-                            message: "Wait for the current review to finish first".into(),
-                        });
-                    }
-                    _ => continue,
+                if row.get::<_, bool>(0)? {
+                    return Err(DbError::Conflict {
+                        code: "turn_running",
+                        message: "Wait for the current review to finish first".into(),
+                    });
                 }
+                let Some(root_thread_id) = row.get::<_, Option<String>>(2)? else {
+                    continue;
+                };
                 let mut responses =
-                    summaries.query(params![row.get::<_, String>(1)?, row.get::<_, String>(2)?])?;
+                    summaries.query(params![row.get::<_, String>(1)?, root_thread_id])?;
                 while let Some(response) = responses.next()? {
                     let Some(summary) = response.get::<_, Option<String>>(0)? else {
                         continue;
@@ -305,5 +306,167 @@ impl DeskDb {
             }
             Ok(out)
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::write_sessions::TurnOrigin;
+
+    #[test]
+    fn c56_prior_session_reviews_keeps_completed_verdict_after_interrupted_followup() {
+        let db =
+            DeskDb::open_in_memory(Some(&crate::test_support::migrations_dir())).expect("open db");
+        let (source, _) = db
+            .create_session(&json!({
+                "role": "agent",
+                "provider": "codex",
+                "purpose": "Source session",
+                "cwd": "/tmp/c56-review-src"
+            }))
+            .expect("create source");
+        let (review, _) = db
+            .create_session(&json!({
+                "role": "agent",
+                "provider": "claude",
+                "purpose": "Review round 1",
+                "autonomy": "read_only",
+                "cwd": "/tmp/c56-review-r1",
+                "forkedFrom": {
+                    "sessionId": source.id,
+                    "kind": "review",
+                    "reviewedSha": "1".repeat(40)
+                }
+            }))
+            .expect("create review");
+        let root_thread = review.root_thread_id.clone().expect("root thread");
+        let turn1 = db
+            .append_session_turn_message(
+                &review.id,
+                "messages",
+                &json!({ "text": "Round 1 prompt" }),
+                TurnOrigin::Host,
+            )
+            .expect("turn 1");
+        let turn1_id = turn1["turnId"].as_str().expect("turn1 id").to_string();
+        db.with_write_tx(|tx| {
+            tx.execute(
+                "UPDATE turns SET status = 'completed', completed_at = '2026-01-01T00:01:00Z'
+                 WHERE session_id = ?1 AND id = ?2",
+                params![review.id, turn1_id],
+            )?;
+            tx.execute(
+                "INSERT INTO items (id, session_id, thread_id, turn_id, kind, status, position, data, created_at, updated_at)
+                 VALUES ('item-r1', ?1, ?2, ?3, 'assistant_message', 'completed', 2, ?4, '2026-01-01T00:01:00Z', '2026-01-01T00:01:00Z')",
+                params![
+                    review.id,
+                    root_thread,
+                    turn1_id,
+                    json!({
+                        "id": "item-r1",
+                        "kind": "assistant_message",
+                        "status": "completed",
+                        "text": "BLOCKING: 1 | MAJOR: 0 | MINOR: 0\nVERDICT: REQUEST_CHANGES"
+                    })
+                    .to_string(),
+                ],
+            )?;
+            tx.execute(
+                "UPDATE sessions SET status = 'idle' WHERE id = ?1",
+                [&review.id],
+            )?;
+            Ok(())
+        })
+        .expect("complete review turn 1");
+
+        assert_eq!(
+            db.prior_session_reviews(&source.id).expect("round 1").len(),
+            1
+        );
+
+        let turn2 = db
+            .append_session_turn_message(
+                &review.id,
+                "messages",
+                &json!({ "text": "Follow-up question" }),
+                TurnOrigin::Host,
+            )
+            .expect("turn 2");
+        let turn2_id = turn2["turnId"].as_str().expect("turn2 id").to_string();
+        let active_err = match db.prior_session_reviews(&source.id) {
+            Err(err) => err,
+            Ok(_) => panic!("running follow-up must block concurrent review"),
+        };
+        assert!(matches!(
+            active_err,
+            DbError::Conflict {
+                code: "turn_running",
+                ..
+            }
+        ));
+
+        db.with_write_tx(|tx| {
+            tx.execute(
+                "UPDATE turns SET status = 'interrupted', completed_at = '2026-01-01T00:02:00Z'
+                 WHERE session_id = ?1 AND id = ?2",
+                params![review.id, turn2_id],
+            )?;
+            tx.execute(
+                "UPDATE sessions SET status = 'interrupted' WHERE id = ?1",
+                [&review.id],
+            )?;
+            Ok(())
+        })
+        .expect("interrupt follow-up");
+
+        let after_interrupt = db
+            .prior_session_reviews(&source.id)
+            .expect("completed verdict survives interrupted follow-up");
+        assert_eq!(after_interrupt.len(), 1);
+        assert!(after_interrupt[0].summary.contains("REQUEST_CHANGES"));
+
+        let (aborted_only, _) = db
+            .create_session(&json!({
+                "role": "agent",
+                "provider": "claude",
+                "purpose": "Interrupted first turn review",
+                "autonomy": "read_only",
+                "cwd": "/tmp/c56-review-aborted",
+                "forkedFrom": {
+                    "sessionId": source.id,
+                    "kind": "review",
+                    "reviewedSha": "2".repeat(40)
+                }
+            }))
+            .expect("create aborted-only review");
+        let aborted_turn = db
+            .append_session_turn_message(
+                &aborted_only.id,
+                "messages",
+                &json!({ "text": "Never finished" }),
+                TurnOrigin::Host,
+            )
+            .expect("aborted turn");
+        let aborted_tid = aborted_turn["turnId"].as_str().expect("tid").to_string();
+        db.with_write_tx(|tx| {
+            tx.execute(
+                "UPDATE turns SET status = 'interrupted', completed_at = '2026-01-01T00:03:00Z'
+                 WHERE session_id = ?1 AND id = ?2",
+                params![aborted_only.id, aborted_tid],
+            )?;
+            tx.execute(
+                "UPDATE sessions SET status = 'idle' WHERE id = ?1",
+                [&aborted_only.id],
+            )?;
+            Ok(())
+        })
+        .expect("interrupt only turn");
+        assert_eq!(
+            db.prior_session_reviews(&source.id)
+                .expect("aborted-only review is not counted")
+                .len(),
+            1
+        );
     }
 }

@@ -1,5 +1,6 @@
 use std::fmt::Write as _;
 
+use af_desk_db::channel_tickets::RecordSignedWebhookDeliveryInput;
 use af_desk_db::write::{new_uuid, now_millis, sha256_lower_hex};
 use af_desk_db::{
     AnswerNeedsYouRunInput, CHANNEL_PROVIDERS, CreateChannelTicketInput, IssueBotActionTicketInput,
@@ -24,6 +25,8 @@ use crate::routes_wave0::json_response_opts;
 
 const MAX_INBOUND_BODY_BYTES: usize = 262_144;
 const MAX_WEBHOOK_REPLAY_SKEW_SECS: i64 = 300;
+const WEBHOOK_DEDUP_TTL_MS: i64 = (MAX_WEBHOOK_REPLAY_SKEW_SECS * 2 + 60) * 1_000;
+const MAX_WEBHOOK_DELIVERY_ID_BYTES: usize = 160;
 const MESSENGER_PROVIDERS: [&str; 4] = ["telegram", "slack", "discord", "whatsapp"];
 
 fn with_no_store(mut resp: Response<Full<Bytes>>) -> Response<Full<Bytes>> {
@@ -250,8 +253,15 @@ pub async fn handle_channel_tickets(
                     .map(str::to_string),
                 ttl_ms: body.get("ttlMs").and_then(Value::as_i64),
             };
+            let connector_id = body
+                .get("connectorId")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
             let res = run_db(ctx.db, move |db| {
-                let ticket = db.create_channel_ticket(&input)?;
+                let ticket =
+                    db.create_channel_ticket_scoped(&input, connector_id.as_deref(), true)?;
                 let tickets = db.list_channel_tickets()?;
                 Ok((ticket, tickets))
             })
@@ -695,7 +705,17 @@ pub async fn handle_channel_connector_delivery(
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .unwrap_or("AgentFlow Desk test message");
-            let dry_run = body.get("dryRun").and_then(Value::as_bool).unwrap_or(true);
+            let dry_run = match body.get("dryRun") {
+                None | Some(Value::Null) => true,
+                Some(Value::Bool(v)) => *v,
+                Some(_) => {
+                    return Some(ctx.err(
+                        StatusCode::BAD_REQUEST,
+                        "invalid_dry_run",
+                        "dryRun must be a boolean",
+                    ));
+                }
+            };
             let formatted = match provider {
                 "slack" => json!({ "channel": channel_id, "text": text }),
                 "telegram" => json!({ "chat_id": channel_id, "text": text }),
@@ -720,27 +740,27 @@ pub async fn handle_channel_connector_delivery(
                     ctx.skip_csp,
                 ));
             }
-            if let Err(resp) = require_connector_gate_open(ctx).await {
-                return Some(resp);
+            if let Err((st, code, msg)) = require_local_owner_ingress(
+                ctx.ingress_mode,
+                ctx.actor,
+                "Channel connector test delivery requires a local Desk owner session",
+            ) {
+                return Some(ctx.err(st, code, &msg));
             }
-            let resp = deliver_messenger_payload(provider, channel_id, &formatted, ctx).await;
-            Some(match resp {
-                Ok(delivery) => json_response_opts(
-                    StatusCode::OK,
-                    &json!({
-                        "ok": delivery.get("ok") == Some(&Value::Bool(true)),
-                        "dryRun": false,
-                        "provider": provider,
-                        "formattedPayload": formatted,
-                        "delivery": delivery,
-                    }),
-                    ctx.csp_host,
-                    ctx.skip_csp,
-                ),
-                Err(err_resp) => err_resp,
-            })
+            Some(ctx.err(
+                StatusCode::FORBIDDEN,
+                "publish_approval_required",
+                "Live publishing requires explicit owner approval; connector test only permits dryRun: true",
+            ))
         }
         "send" => {
+            if let Err((st, code, msg)) = require_local_owner_ingress(
+                ctx.ingress_mode,
+                ctx.actor,
+                "Channel action ticket delivery requires a local Desk owner session",
+            ) {
+                return Some(ctx.err(st, code, &msg));
+            }
             if let Err(resp) = require_connector_gate_open(ctx).await {
                 return Some(resp);
             }
@@ -760,10 +780,26 @@ pub async fn handle_channel_connector_delivery(
                     "ticketId must be a non-empty string",
                 ));
             }
+            let requested_connector_id = body
+                .get("connectorId")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+
             let tid_q = ticket_id.to_string();
-            let (ticket, ticket_status) =
-                match run_db(ctx.db, move |db| db.get_channel_ticket_with_status(&tid_q)).await {
-                    Ok(Some(t)) => t,
+            let (ticket, ticket_status, bound_connector_id, pairing_lock_id) =
+                match run_db(ctx.db, move |db| {
+                    let Some((t, st)) = db.get_channel_ticket_with_status(&tid_q)? else {
+                        return Ok(None);
+                    };
+                    let bound = db.get_channel_ticket_bound_connector(&t.action_id)?;
+                    let pair_lock = db.resolve_channel_pairing_lock_id(&t.record_id)?;
+                    Ok(Some((t, st, bound, pair_lock)))
+                })
+                .await
+                {
+                    Ok(Some(v)) => v,
                     Ok(None) => {
                         return Some(ctx.err(
                             StatusCode::NOT_FOUND,
@@ -804,6 +840,17 @@ pub async fn handle_channel_connector_delivery(
                     "Channel action ticket provider does not match delivery provider",
                 ));
             }
+            let target_connector_id = match resolve_delivery_connector_id(
+                provider,
+                bound_connector_id.as_deref(),
+                requested_connector_id.as_deref(),
+                ctx,
+            )
+            .await
+            {
+                Ok(cid) => cid,
+                Err(err_resp) => return Some(err_resp),
+            };
             let channel_id = body
                 .get("channelId")
                 .and_then(Value::as_str)
@@ -834,15 +881,252 @@ pub async fn handle_channel_connector_delivery(
                     "text": { "body": card_text },
                 }),
             };
-            Some(
-                match deliver_messenger_payload(provider, channel_id, &formatted, ctx).await {
-                    Ok(delivery) => json_response_opts(
-                        StatusCode::OK,
-                        &json!({ "delivery": delivery }),
+
+            let conn_lock = ctx
+                .state
+                .card_commit_lock("connector_lifecycle", &target_connector_id);
+            let _conn_guard = conn_lock.lock().await;
+            let pair_lock = ctx
+                .state
+                .card_commit_lock("pairing_lifecycle", &pairing_lock_id);
+            let _pair_guard = pair_lock.lock().await;
+            let send_lock = ctx.state.card_commit_lock("channel_ticket_send", ticket_id);
+            let _send_guard = send_lock.lock().await;
+            if let Err(resp) = require_connector_gate_open(ctx).await {
+                return Some(resp);
+            }
+
+            let (url, hdrs) = match prepare_messenger_delivery_target_by_id(
+                provider,
+                &target_connector_id,
+                channel_id,
+                ctx,
+            )
+            .await
+            {
+                Ok(target) => target,
+                Err(err_resp) => return Some(err_resp),
+            };
+            let tid_claim = ticket.action_id.clone();
+            let prov_claim = provider.to_string();
+            let cid_claim = target_connector_id.clone();
+            let claimed = match run_db(ctx.db, move |db| {
+                db.claim_channel_ticket_delivery(&tid_claim, &prov_claim, &cid_claim)
+            })
+            .await
+            {
+                Ok(c) => c,
+                Err(af_desk_db::DbError::Conflict { code, message })
+                    if matches!(
+                        code,
+                        "ticket_delivery_indeterminate"
+                            | "ticket_already_delivered"
+                            | "ticket_delivery_failed"
+                    ) =>
+                {
+                    let tid_rcpt = ticket.action_id.clone();
+                    let receipt = run_db(ctx.db, move |db| {
+                        db.get_channel_ticket_delivery_receipt(&tid_rcpt)
+                    })
+                    .await
+                    .ok()
+                    .flatten();
+                    return Some(json_response_opts(
+                        StatusCode::CONFLICT,
+                        &json!({
+                            "error": {
+                                "code": code,
+                                "message": message,
+                            },
+                            "reconcileRequired": code == "ticket_delivery_indeterminate",
+                            "receipt": receipt,
+                        }),
                         ctx.csp_host,
                         ctx.skip_csp,
-                    ),
-                    Err(err_resp) => err_resp,
+                    ));
+                }
+                Err(err) => return Some(db_error_response(err, &b1)),
+            };
+
+            let tid_fin = claimed.ticket.action_id.clone();
+            let cid_fin = claimed.connector_id.clone();
+            let att_fin = claimed.delivery_attempt_id.clone();
+            Some(
+                match execute_messenger_delivery(provider, channel_id, &url, &hdrs, &formatted, ctx)
+                    .await
+                {
+                    Ok(delivery) => {
+                        let ok = delivery.get("ok") == Some(&Value::Bool(true));
+                        let http_status = delivery
+                            .get("status")
+                            .and_then(Value::as_u64)
+                            .unwrap_or(502);
+                        let final_state = if ok {
+                            "delivered"
+                        } else if (200..500).contains(&http_status) {
+                            "failed"
+                        } else {
+                            "indeterminate"
+                        };
+                        let ext_id = delivery
+                            .get("externalMessageId")
+                            .and_then(Value::as_str)
+                            .map(str::to_string);
+                        let err_code = (!ok).then_some("delivery_failed");
+                        let fin_res = run_db(ctx.db, move |db| {
+                            db.finalize_channel_ticket_delivery(
+                                &tid_fin,
+                                &cid_fin,
+                                &att_fin,
+                                final_state,
+                                ext_id.as_deref(),
+                                err_code,
+                            )
+                        })
+                        .await;
+                        if fin_res.is_err() {
+                            let tid_rcpt = claimed.ticket.action_id.clone();
+                            let receipt = run_db(ctx.db, move |db| {
+                                db.get_channel_ticket_delivery_receipt(&tid_rcpt)
+                            })
+                            .await
+                            .ok()
+                            .flatten();
+                            return Some(json_response_opts(
+                                StatusCode::INTERNAL_SERVER_ERROR,
+                                &json!({
+                                    "error": {
+                                        "code": "delivery_finalize_failed",
+                                        "message": "Delivery receipt persistence failed; inspect delivery receipt before deciding next steps"
+                                    },
+                                    "reconcileRequired": true,
+                                    "upstreamOutcome": if ok { "succeeded" } else { final_state },
+                                    "deliveryAttemptId": claimed.delivery_attempt_id,
+                                    "connectorId": claimed.connector_id,
+                                    "delivery": delivery,
+                                    "receipt": receipt,
+                                }),
+                                ctx.csp_host,
+                                ctx.skip_csp,
+                            ));
+                        }
+                        if !ok {
+                            if final_state == "indeterminate" {
+                                let tid_rcpt = claimed.ticket.action_id.clone();
+                                let receipt = run_db(ctx.db, move |db| {
+                                    db.get_channel_ticket_delivery_receipt(&tid_rcpt)
+                                })
+                                .await
+                                .ok()
+                                .flatten();
+                                json_response_opts(
+                                    StatusCode::BAD_GATEWAY,
+                                    &json!({
+                                        "error": {
+                                            "code": "delivery_failed",
+                                            "message": "Upstream messenger connector returned ambiguous server error; inspect delivery receipt before deciding next steps"
+                                        },
+                                        "reconcileRequired": true,
+                                        "deliveryState": "indeterminate",
+                                        "deliveryAttemptId": claimed.delivery_attempt_id,
+                                        "connectorId": claimed.connector_id,
+                                        "receipt": receipt,
+                                    }),
+                                    ctx.csp_host,
+                                    ctx.skip_csp,
+                                )
+                            } else {
+                                ctx.err(
+                                    StatusCode::BAD_GATEWAY,
+                                    "delivery_failed",
+                                    "Upstream messenger connector rejected delivery",
+                                )
+                            }
+                        } else {
+                            json_response_opts(
+                                StatusCode::OK,
+                                &json!({
+                                    "delivery": delivery,
+                                    "deliveryAttemptId": claimed.delivery_attempt_id,
+                                    "connectorId": claimed.connector_id,
+                                }),
+                                ctx.csp_host,
+                                ctx.skip_csp,
+                            )
+                        }
+                    }
+                    Err((err_status, err_code, err_msg)) => {
+                        let certain_fail = is_pre_send_certain_failure(err_code);
+                        let final_state = if certain_fail {
+                            "failed"
+                        } else {
+                            "indeterminate"
+                        };
+                        let fin_res = run_db(ctx.db, move |db| {
+                            db.finalize_channel_ticket_delivery(
+                                &tid_fin,
+                                &cid_fin,
+                                &att_fin,
+                                final_state,
+                                None,
+                                Some(err_code),
+                            )
+                        })
+                        .await;
+                        if fin_res.is_err() {
+                            let tid_rcpt = claimed.ticket.action_id.clone();
+                            let receipt = run_db(ctx.db, move |db| {
+                                db.get_channel_ticket_delivery_receipt(&tid_rcpt)
+                            })
+                            .await
+                            .ok()
+                            .flatten();
+                            return Some(json_response_opts(
+                                StatusCode::INTERNAL_SERVER_ERROR,
+                                &json!({
+                                    "error": {
+                                        "code": "delivery_finalize_failed",
+                                        "message": "Upstream delivery failed and local failure receipt could not be persisted; inspect delivery receipt before deciding next steps"
+                                    },
+                                    "reconcileRequired": true,
+                                    "upstreamOutcome": final_state,
+                                    "upstreamErrorCode": err_code,
+                                    "deliveryAttemptId": claimed.delivery_attempt_id,
+                                    "connectorId": claimed.connector_id,
+                                    "receipt": receipt,
+                                }),
+                                ctx.csp_host,
+                                ctx.skip_csp,
+                            ));
+                        }
+                        if certain_fail {
+                            ctx.err(err_status, err_code, &err_msg)
+                        } else {
+                            let tid_rcpt = claimed.ticket.action_id.clone();
+                            let receipt = run_db(ctx.db, move |db| {
+                                db.get_channel_ticket_delivery_receipt(&tid_rcpt)
+                            })
+                            .await
+                            .ok()
+                            .flatten();
+                            json_response_opts(
+                                err_status,
+                                &json!({
+                                    "error": {
+                                        "code": err_code,
+                                        "message": err_msg,
+                                    },
+                                    "reconcileRequired": true,
+                                    "deliveryState": "indeterminate",
+                                    "deliveryAttemptId": claimed.delivery_attempt_id,
+                                    "connectorId": claimed.connector_id,
+                                    "receipt": receipt,
+                                }),
+                                ctx.csp_host,
+                                ctx.skip_csp,
+                            )
+                        }
+                    }
                 },
             )
         }
@@ -851,27 +1135,93 @@ pub async fn handle_channel_connector_delivery(
     }
 }
 
-async fn deliver_messenger_payload(
+async fn resolve_delivery_connector_id(
     provider: &str,
-    channel_id: &str,
-    payload: &Value,
+    bound_connector_id: Option<&str>,
+    requested_connector_id: Option<&str>,
     ctx: &Batch3Context<'_>,
-) -> Result<Value, Response<Full<Bytes>>> {
+) -> Result<String, Response<Full<Bytes>>> {
+    if let Some(bound) = bound_connector_id {
+        if let Some(req) = requested_connector_id
+            && req != bound
+        {
+            return Err(ctx.err(
+                StatusCode::CONFLICT,
+                "ticket_connector_mismatch",
+                "Channel action ticket is bound to a different connector",
+            ));
+        }
+        return Ok(bound.to_string());
+    }
+    if let Some(req) = requested_connector_id {
+        if !req.eq_ignore_ascii_case(provider) {
+            return Err(ctx.err(
+                StatusCode::CONFLICT,
+                "ticket_connector_unbound",
+                "Channel action ticket was issued without a bound connector and cannot deliver through a custom connector",
+            ));
+        }
+        return Ok(req.to_string());
+    }
     let b1 = ctx.as_batch1();
-    let prov_owned = provider.to_string();
     let connectors = run_db(ctx.db, |db| db.list_connectors_rich())
         .await
         .map_err(|err| db_error_response(err, &b1))?;
-    let rec = connectors
+    let matching: Vec<_> = connectors
         .into_iter()
-        .find(|c| c.id == prov_owned || c.kind == prov_owned)
-        .ok_or_else(|| {
-            ctx.err(
-                StatusCode::NOT_FOUND,
-                "connector_not_found",
-                "No configured connector found for provider",
-            )
-        })?;
+        .filter(|c| c.id == provider || c.kind.eq_ignore_ascii_case(provider))
+        .collect();
+    if matching.is_empty() {
+        return Err(ctx.err(
+            StatusCode::NOT_FOUND,
+            "connector_not_found",
+            "No configured connector found for provider",
+        ));
+    }
+    if let Some(exact) = matching.iter().find(|c| c.id == provider) {
+        return Ok(exact.id.clone());
+    }
+    Err(ctx.err(
+        StatusCode::CONFLICT,
+        "ticket_connector_unbound",
+        "Channel action ticket was issued without a bound connector and cannot deliver through a custom connector",
+    ))
+}
+
+async fn prepare_messenger_delivery_target_by_id(
+    provider: &str,
+    connector_id: &str,
+    channel_id: &str,
+    ctx: &Batch3Context<'_>,
+) -> Result<(String, Vec<(String, String)>), Response<Full<Bytes>>> {
+    let b1 = ctx.as_batch1();
+    let cid_owned = connector_id.to_string();
+    let rec = run_db(ctx.db, move |db| {
+        db.get_connector_runtime_record(&cid_owned)
+    })
+    .await
+    .map_err(|err| db_error_response(err, &b1))?
+    .ok_or_else(|| {
+        ctx.err(
+            StatusCode::NOT_FOUND,
+            "connector_not_found",
+            "No configured connector found for provider",
+        )
+    })?;
+    if !rec.kind.eq_ignore_ascii_case(provider) {
+        return Err(ctx.err(
+            StatusCode::CONFLICT,
+            "ticket_connector_mismatch",
+            "Target connector kind does not match ticket provider",
+        ));
+    }
+    if rec.state == "paused" {
+        return Err(ctx.err(
+            StatusCode::CONFLICT,
+            "connector_paused",
+            "Connector is paused and cannot deliver outbound messages",
+        ));
+    }
     let vault = resolve_vault(ctx);
     let secrets = load_connector_secrets(&vault, &rec.id).ok_or_else(|| {
         ctx.err(
@@ -894,7 +1244,7 @@ async fn deliver_messenger_payload(
             _ => "https://graph.facebook.com/v20.0".to_string(),
         });
 
-    let (url, hdrs) = match provider {
+    let target = match provider {
         "slack" => {
             let tok = secrets
                 .get("botToken")
@@ -992,15 +1342,37 @@ async fn deliver_messenger_payload(
             )
         }
     };
+    Ok(target)
+}
 
+fn is_pre_send_certain_failure(code: &str) -> bool {
+    matches!(
+        code,
+        "invalid_header_value"
+            | "ssrf_blocked"
+            | "egress_check_failed"
+            | "invalid_url"
+            | "upstream_resolve_failed"
+            | "egress_exec_failed"
+    )
+}
+
+async fn execute_messenger_delivery(
+    provider: &str,
+    channel_id: &str,
+    url: &str,
+    hdrs: &[(String, String)],
+    payload: &Value,
+    ctx: &Batch3Context<'_>,
+) -> Result<Value, (StatusCode, &'static str, String)> {
     let body_str = payload.to_string();
-    let resp = safe_connector_http_request("POST", &url, &hdrs, Some(&body_str), ctx)
+    let resp = safe_connector_http_request("POST", url, hdrs, Some(&body_str), ctx)
         .await
         .map_err(|fail| {
-            ctx.err(
+            (
                 fail.status,
                 fail.code,
-                &af_redact::redact_sensitive_text(&fail.message),
+                af_redact::redact_sensitive_text(&fail.message),
             )
         })?;
     let parsed: Value = serde_json::from_slice(&resp.body).unwrap_or(Value::Null);
@@ -1056,6 +1428,62 @@ pub async fn handle_webhooks(
     ))
 }
 
+fn resolve_explicit_webhook_delivery_id(
+    headers: Option<&HeaderMap>,
+) -> Result<Option<String>, (&'static str, String)> {
+    const DELIVERY_HEADERS: [&str; 4] = [
+        "x-agentflow-delivery-id",
+        "x-webhook-delivery-id",
+        "x-github-delivery",
+        "x-slack-request-id",
+    ];
+    if let Some(hdrs) = headers {
+        for name in DELIVERY_HEADERS {
+            if let Some(val) = hdrs.get(name) {
+                let raw = val.to_str().map_err(|_| {
+                    (
+                        "invalid_delivery_id",
+                        format!("{name} header must be valid UTF-8"),
+                    )
+                })?;
+                let trimmed = raw.trim();
+                if trimmed.is_empty()
+                    || trimmed.len() > MAX_WEBHOOK_DELIVERY_ID_BYTES
+                    || trimmed.chars().any(char::is_control)
+                {
+                    return Err((
+                        "invalid_delivery_id",
+                        format!("{name} must be a non-empty string up to 160 printable characters"),
+                    ));
+                }
+                return Ok(Some(trimmed.to_string()));
+            }
+        }
+    }
+    Ok(None)
+}
+
+fn extract_webhook_body_event_id(body: &[u8]) -> Option<String> {
+    let parsed: Value = serde_json::from_slice(body).ok()?;
+    let obj = parsed.as_object()?;
+    for key in ["event_id", "eventId", "id", "update_id"] {
+        match obj.get(key) {
+            Some(Value::String(s)) => {
+                let trimmed = s.trim();
+                if !trimmed.is_empty()
+                    && trimmed.len() <= MAX_WEBHOOK_DELIVERY_ID_BYTES
+                    && !trimmed.chars().any(char::is_control)
+                {
+                    return Some(format!("{key}:str:{trimmed}"));
+                }
+            }
+            Some(Value::Number(n)) => return Some(format!("{key}:num:{n}")),
+            _ => {}
+        }
+    }
+    None
+}
+
 async fn handle_signed_webhook(
     provider: &str,
     headers: Option<&HeaderMap>,
@@ -1080,34 +1508,50 @@ async fn handle_signed_webhook(
         Ok(list) => list,
         Err(err) => return db_error_response(err, &b1),
     };
-    let vault = resolve_vault(ctx);
-    let signing_secret = connectors
+    let matching: Vec<_> = connectors
         .into_iter()
         .filter(|c| c.id == provider || c.kind == provider)
-        .find_map(|c| {
+        .collect();
+    if !matching.is_empty() && matching.iter().all(|c| c.state == "paused") {
+        return ctx.err(
+            StatusCode::FORBIDDEN,
+            "webhook_connector_paused",
+            "Webhook connector is paused and cannot accept inbound events",
+        );
+    }
+    let vault = resolve_vault(ctx);
+    let candidates: Vec<(String, String)> = matching
+        .into_iter()
+        .filter(|c| c.state != "paused")
+        .filter_map(|c| {
             let secrets = load_connector_secrets(&vault, &c.id)?;
-            secrets
+            let sec = secrets
                 .get("webhookSecret")
                 .or_else(|| secrets.get("signingSecret"))
                 .or_else(|| secrets.get("appSecret"))
                 .and_then(Value::as_str)
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
-                .map(str::to_string)
-        });
-    let Some(secret) = signing_secret else {
+                .map(str::to_string)?;
+            Some((c.id, sec))
+        })
+        .collect();
+    if candidates.is_empty() {
         return ctx.err(
             StatusCode::FORBIDDEN,
             "webhook_not_configured",
             "Webhook signing secret is not configured in vault for this provider",
         );
-    };
+    }
     let sig_header = headers
         .and_then(|h| h.get("x-agentflow-signature"))
         .and_then(|v| v.to_str().ok())
         .map(str::trim)
         .unwrap_or("");
-    let sig_hex = sig_header.strip_prefix("sha256=").unwrap_or(sig_header);
+    let sig_hex = sig_header
+        .strip_prefix("sha256=")
+        .unwrap_or(sig_header)
+        .to_ascii_lowercase();
     let Some(ts_raw) = headers
         .and_then(|h| h.get("x-agentflow-timestamp"))
         .and_then(|v| v.to_str().ok())
@@ -1139,20 +1583,61 @@ async fn handle_signed_webhook(
     signed_payload.extend_from_slice(ts_raw.as_bytes());
     signed_payload.push(b'.');
     signed_payload.extend_from_slice(ctx.body);
-    let expected = hmac_sha256_lower_hex(secret.as_bytes(), &signed_payload);
-    if !ct_eq_hex_64(&expected, &sig_hex.to_ascii_lowercase()) {
+
+    let matched_connector_id = candidates.iter().find_map(|(cid, secret)| {
+        let expected = hmac_sha256_lower_hex(secret.as_bytes(), &signed_payload);
+        ct_eq_hex_64(&expected, &sig_hex).then(|| cid.clone())
+    });
+    let Some(connector_id) = matched_connector_id else {
         return ctx.err(
             StatusCode::UNAUTHORIZED,
             "invalid_webhook_signature",
             "Webhook HMAC-SHA256 signature verification failed",
         );
-    }
+    };
+    let explicit_delivery_id = match resolve_explicit_webhook_delivery_id(headers) {
+        Ok(id) => id,
+        Err((code, msg)) => return ctx.err(StatusCode::BAD_REQUEST, code, &msg),
+    };
+    let envelope_digest = sha256_lower_hex(&signed_payload);
+    let body_digest = sha256_lower_hex(ctx.body);
+    let body_event_id = extract_webhook_body_event_id(ctx.body);
+    let reported_delivery_id = explicit_delivery_id
+        .clone()
+        .unwrap_or_else(|| envelope_digest.clone());
+    let prov_owned = provider.to_string();
+    let cid_owned = connector_id.clone();
+    let env_owned = envelope_digest.clone();
+    let body_owned = body_digest;
+    let exp_owned = explicit_delivery_id.clone();
+    let body_id_owned = body_event_id.clone();
+    let fresh = match run_db(ctx.db, move |db| {
+        db.record_signed_webhook_delivery(RecordSignedWebhookDeliveryInput {
+            provider: &prov_owned,
+            connector_id: &cid_owned,
+            envelope_digest: &env_owned,
+            body_digest: &body_owned,
+            explicit_delivery_id: exp_owned.as_deref(),
+            body_event_id: body_id_owned.as_deref(),
+            ttl_ms: WEBHOOK_DEDUP_TTL_MS,
+        })
+    })
+    .await
+    {
+        Ok(is_fresh) => is_fresh,
+        Err(err) => return db_error_response(err, &b1),
+    };
     json_response_opts(
         StatusCode::OK,
         &json!({
             "ok": true,
             "provider": provider,
+            "connectorId": connector_id,
             "verified": true,
+            "accepted": fresh,
+            "duplicate": !fresh,
+            "outcome": if fresh { "accepted" } else { "duplicate" },
+            "deliveryId": reported_delivery_id,
             "receivedAt": millis_to_iso_utc(now_millis()),
         }),
         ctx.csp_host,
@@ -1298,7 +1783,17 @@ pub async fn handle_bot_ticket_route(
                     .map(str::to_string),
                 ttl_ms: body.get("ttlMs").and_then(Value::as_i64),
             };
-            return match run_db(ctx.db, move |db| db.create_channel_ticket(&input)).await {
+            let connector_id = body
+                .get("connectorId")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+            return match run_db(ctx.db, move |db| {
+                db.create_channel_ticket_scoped(&input, connector_id.as_deref(), false)
+            })
+            .await
+            {
                 Ok(ticket) => with_no_store(json_response_opts(
                     StatusCode::CREATED,
                     &json!({ "ok": true, "ticket": ticket }),
@@ -1467,5 +1962,61 @@ pub async fn handle_bot_ticket_route(
                 "ticket.ticketId or ticketId is required",
             )
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{extract_webhook_body_event_id, is_pre_send_certain_failure};
+
+    #[test]
+    fn classifies_pre_send_certain_failures_versus_post_send_indeterminate_errors() {
+        for code in [
+            "invalid_header_value",
+            "ssrf_blocked",
+            "egress_check_failed",
+            "invalid_url",
+            "upstream_resolve_failed",
+            "egress_exec_failed",
+        ] {
+            assert!(
+                is_pre_send_certain_failure(code),
+                "{code} must classify as pre-send certain failure"
+            );
+        }
+        for code in [
+            "upstream_timeout",
+            "upstream_disconnected",
+            "upstream_response_too_large",
+            "upstream_unreachable",
+            "upstream_malformed",
+            "unknown_transport_error",
+        ] {
+            assert!(
+                !is_pre_send_certain_failure(code),
+                "{code} must classify as indeterminate"
+            );
+        }
+    }
+
+    #[test]
+    fn webhook_body_event_id_preserves_key_namespace_and_json_type() {
+        assert_eq!(
+            extract_webhook_body_event_id(br#"{"id": 42}"#).as_deref(),
+            Some("id:num:42")
+        );
+        assert_eq!(
+            extract_webhook_body_event_id(br#"{"id": "42"}"#).as_deref(),
+            Some("id:str:42")
+        );
+        assert_eq!(
+            extract_webhook_body_event_id(br#"{"event_id": "42"}"#).as_deref(),
+            Some("event_id:str:42")
+        );
+        assert_eq!(
+            extract_webhook_body_event_id(br#"{"update_id": 42}"#).as_deref(),
+            Some("update_id:num:42")
+        );
+        assert_eq!(extract_webhook_body_event_id(br#"{"type": "ping"}"#), None);
     }
 }

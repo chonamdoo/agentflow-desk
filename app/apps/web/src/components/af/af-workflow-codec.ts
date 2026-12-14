@@ -1005,8 +1005,49 @@ export interface FormattedStartRefusal {
 export function formatStartRefusal(
   diagnostic: AfStartRefusalDiagnostic | undefined,
   fallbackMessage?: string | null,
+  refusalCode?: string | null,
 ): FormattedStartRefusal {
   if (!diagnostic) {
+    if (refusalCode === "unsupported_af_coding_provider") {
+      return {
+        title: "이 프로바이더로는 코딩 작업을 시작할 수 없습니다",
+        summary:
+          fallbackMessage ||
+          "선택한 프로바이더는 `af start --provider` 코딩 위임을 지원하지 않습니다. 다른 프로바이더로 자동 대체하지 않습니다.",
+        actionKind: "none",
+        findings: [],
+      };
+    }
+    if (refusalCode === "unknown_provider") {
+      return {
+        title: "서버 목록에 없는 프로바이더입니다",
+        summary:
+          fallbackMessage ||
+          "선택한 프로바이더가 서버가 명시한 프로바이더 목록에 없어 시작할 수 없습니다. 다른 프로바이더로 자동 대체하지 않습니다.",
+        actionKind: "none",
+        findings: [],
+      };
+    }
+    if (refusalCode === "provider_disabled") {
+      return {
+        title: "비활성화된 프로바이더입니다",
+        summary:
+          fallbackMessage ||
+          "선택한 프로바이더가 설정에서 비활성화되어 있어 시작할 수 없습니다. 다른 프로바이더로 자동 대체하지 않습니다.",
+        actionKind: "none",
+        findings: [],
+      };
+    }
+    if (refusalCode === "managed_cost_unobserved") {
+      return {
+        title: "Codex 관리 모드 시작이 거부되었습니다",
+        summary:
+          fallbackMessage ||
+          "codex 관리 모드 워커는 비용을 관측하지 않아 시작할 수 없습니다. 모델과 관리 모드 없이 codex로 시작해 주세요.",
+        actionKind: "none",
+        findings: [],
+      };
+    }
     return {
       title: "작업을 시작하지 못했습니다",
       summary: fallbackMessage || "실행 조건을 확인한 뒤 다시 시도해 주세요.",

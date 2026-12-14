@@ -8,10 +8,14 @@ import AppKit
 #endif
 
 final class SpacingTokenMigrationLayoutTests: XCTestCase {
-    func testAgentFlowSpaceNineStepScaleValuesAndTouchTargetSeparation() {
+    func testAgentFlowSpaceThirteenStepScaleValuesAndTouchTargetSeparation() {
+        XCTAssertEqual(AgentFlowSpace.u0_5, 2)
         XCTAssertEqual(AgentFlowSpace.u1, 4)
+        XCTAssertEqual(AgentFlowSpace.u1_5, 6)
         XCTAssertEqual(AgentFlowSpace.u2, 8)
+        XCTAssertEqual(AgentFlowSpace.u2_5, 10)
         XCTAssertEqual(AgentFlowSpace.u3, 12)
+        XCTAssertEqual(AgentFlowSpace.u3_5, 14)
         XCTAssertEqual(AgentFlowSpace.u4, 16)
         XCTAssertEqual(AgentFlowSpace.u5, 20)
         XCTAssertEqual(AgentFlowSpace.u6, 24)
@@ -20,9 +24,13 @@ final class SpacingTokenMigrationLayoutTests: XCTestCase {
         XCTAssertEqual(AgentFlowSpace.u9, 72)
 
         let scale: [CGFloat] = [
+            AgentFlowSpace.u0_5,
             AgentFlowSpace.u1,
+            AgentFlowSpace.u1_5,
             AgentFlowSpace.u2,
+            AgentFlowSpace.u2_5,
             AgentFlowSpace.u3,
+            AgentFlowSpace.u3_5,
             AgentFlowSpace.u4,
             AgentFlowSpace.u5,
             AgentFlowSpace.u6,
@@ -30,8 +38,10 @@ final class SpacingTokenMigrationLayoutTests: XCTestCase {
             AgentFlowSpace.u8,
             AgentFlowSpace.u9
         ]
-        XCTAssertEqual(scale, [4, 8, 12, 16, 20, 24, 32, 48, 72])
+        XCTAssertEqual(scale, [2, 4, 6, 8, 10, 12, 14, 16, 20, 24, 32, 48, 72])
         XCTAssertEqual(GenUiFrameView.minimumTouchTargetHeight, 44)
+        XCTAssertEqual(AgentFlowLayout.controlMinHeight, 48)
+        XCTAssertEqual(AgentFlowLayout.tabBarBottomPadding, 14)
     }
 
     #if os(macOS)
@@ -195,8 +205,8 @@ final class SpacingTokenMigrationLayoutTests: XCTestCase {
     func testMigratedViewsMatchPreMigrationSizeThatFitsAcrossWidthsAndColorSchemes() {
         let schemes: [ColorScheme] = [.light, .dark]
         let expectedByWidth: [CGFloat: (form: CGFloat, choice: CGFloat, workingCard: CGFloat, workingRoom: CGFloat, badges: CGFloat, features: CGFloat)] = [
-            320: (form: 187.0, choice: 209.0, workingCard: 427.0, workingRoom: 351.0, badges: 277.0, features: 416.0),
-            390: (form: 187.0, choice: 209.0, workingCard: 424.0, workingRoom: 333.0, badges: 277.0, features: 416.0)
+            320: (form: 192.0, choice: 226.0, workingCard: 464.0, workingRoom: 360.0, badges: 309.5, features: 450.0),
+            390: (form: 192.0, choice: 226.0, workingCard: 438.0, workingRoom: 360.0, badges: 297.0, features: 450.0)
         ]
 
         for scheme in schemes {
@@ -242,9 +252,13 @@ final class SpacingTokenMigrationLayoutTests: XCTestCase {
     @MainActor
     func testAgentFlowSpaceTokensDriveMeasuredLayoutHeightDirectly() {
         let tokens: [CGFloat] = [
+            AgentFlowSpace.u0_5,
             AgentFlowSpace.u1,
+            AgentFlowSpace.u1_5,
             AgentFlowSpace.u2,
+            AgentFlowSpace.u2_5,
             AgentFlowSpace.u3,
+            AgentFlowSpace.u3_5,
             AgentFlowSpace.u4,
             AgentFlowSpace.u5,
             AgentFlowSpace.u6,
