@@ -1335,6 +1335,10 @@ async fn t5_project_overrides_cron_event_pause_skip_restart_and_compat() {
             .as_deref(),
         Some(pa.as_str())
     );
+    db.update_automation_run_state(&run_on_b.id, "completed", None, None, true)
+        .expect("complete run_on_b");
+    db.update_automation_run_state(&run_off_a.id, "completed", None, None, true)
+        .expect("complete run_off_a");
 
     let mut restarted = AutomationSchedulerState::new(base_ms);
     let tick1_dup =
@@ -1420,6 +1424,8 @@ async fn t5_project_overrides_cron_event_pause_skip_restart_and_compat() {
         .expect("B executed run");
     assert_ne!(exec_b.status, "skipped");
     assert!(exec_b.session_id.is_some());
+    db.update_automation_run_state(&exec_b.id, "completed", None, None, true)
+        .expect("complete exec_b");
 
     let mut restarted_t2 = AutomationSchedulerState::new(base_ms + 60_000);
     let tick2_dup =
@@ -1476,6 +1482,8 @@ async fn t5_project_overrides_cron_event_pause_skip_restart_and_compat() {
         "legacy single key on A must dedup A without blocking B: {cron_on_t3:?}"
     );
     assert_eq!(cron_on_t3[0].project_id.as_deref(), Some(pb.as_str()));
+    db.update_automation_run_state(&cron_on_t3[0].id, "completed", None, None, true)
+        .expect("complete cron_on_t3");
 
     let (st, _) = req_json(
         h.port(),
@@ -1503,6 +1511,8 @@ async fn t5_project_overrides_cron_event_pause_skip_restart_and_compat() {
         .collect();
     assert_eq!(cron_on_t4.len(), 1);
     assert_eq!(cron_on_t4[0].project_id.as_deref(), Some(pa.as_str()));
+    db.update_automation_run_state(&cron_on_t4[0].id, "completed", None, None, true)
+        .expect("complete cron_on_t4");
     let ev_b_paused =
         dispatch_automation_event(&runtime, "ci.completed", Some(&pb), &json!({ "ok": true }))
             .await;
