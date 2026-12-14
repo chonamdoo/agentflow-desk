@@ -1,0 +1,1216 @@
+use std::collections::HashMap;
+use std::sync::Arc;
+
+use gpui::{
+    App, Div, FocusHandle, FontWeight, Hsla, InteractiveElement, KeyDownEvent, MouseButton,
+    ParentElement, SharedString, Styled, Window, div, prelude::*, px, rgb, rgba,
+};
+
+use crate::composer::{ComposerAttachment, ComposerBuffer};
+use crate::icons::{IconName, icon_svg};
+use crate::theme::{
+    StatusTone, ThemePalette, modal_layout, primary_action_style, radius, space, thread_layout,
+    type_scale,
+};
+use crate::ui_components::{render_modal_scrim, render_secondary_button};
+
+pub const HOME_TITLE: &str = "무엇을 도와드릴까요?";
+pub const HOME_SUBTITLE: &str = "한 줄의 메모부터 함께 시작해요.";
+pub const STARTER_EDIT_HINT: &str = "보내기 전에 내용을 고칠 수 있어요.";
+pub const PROJECT_NEUTRAL_SUBTITLE: &str = "목표나 아이디어를 한 줄로 적어 보세요.";
+pub const PROJECT_NO_MATERIAL_NOTE: &str = "연결된 최근 자료가 없어 일반 예시를 보여드려요.";
+pub const DRAFT_PREVIEW_MAX_CHARS: usize = 140;
+
+const NARROW_STARTER_BREAKPOINT_PX: f32 = 700.0;
+const EVIDENCE_MODAL_BREAKPOINT_PX: f32 = 1080.0;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StarterGridLayout {
+    ThreeColumn,
+    SingleColumn,
+}
+
+pub fn resolve_starter_grid_layout(workspace_width: f32) -> StarterGridLayout {
+    if workspace_width < NARROW_STARTER_BREAKPOINT_PX {
+        StarterGridLayout::SingleColumn
+    } else {
+        StarterGridLayout::ThreeColumn
+    }
+}
+
+pub fn should_use_modal_evidence_fallback(workspace_width: f32) -> bool {
+    workspace_width < EVIDENCE_MODAL_BREAKPOINT_PX
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StarterAction {
+    FillDraft { prompt: &'static str },
+    OpenProjectResumePicker,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StarterCardSpec {
+    pub id: &'static str,
+    pub title: &'static str,
+    pub icon: IconName,
+    pub action: StarterAction,
+}
+
+const HOME_STARTERS: [StarterCardSpec; 3] = [
+    StarterCardSpec {
+        id: "home-starter-polish-writing",
+        title: "글 다듬기",
+        icon: IconName::Pencil,
+        action: StarterAction::FillDraft {
+            prompt: "보낼 글이나 메모를 더 읽기 쉽게 다듬어 줘.",
+        },
+    },
+    StarterCardSpec {
+        id: "home-starter-organize-todos",
+        title: "할 일 정리하기",
+        icon: IconName::Check,
+        action: StarterAction::FillDraft {
+            prompt: "다음에 할 일을 우선순위 순서대로 정리해 줘.",
+        },
+    },
+    StarterCardSpec {
+        id: "home-starter-resume-project",
+        title: "프로젝트 이어가기",
+        icon: IconName::Folder,
+        action: StarterAction::OpenProjectResumePicker,
+    },
+];
+
+const PROJECT_NEUTRAL_STARTERS: [StarterCardSpec; 3] = [
+    StarterCardSpec {
+        id: "project-starter-first-sentence",
+        title: "첫 문장 써 보기",
+        icon: IconName::Pencil,
+        action: StarterAction::FillDraft {
+            prompt: "어떤 내용부터 시작하면 좋을지 질문해 줘.",
+        },
+    },
+    StarterCardSpec {
+        id: "project-starter-prioritize",
+        title: "순서 정하기",
+        icon: IconName::Check,
+        action: StarterAction::FillDraft {
+            prompt: "다음에 할 일의 우선순위를 정할 수 있게 도와줘.",
+        },
+    },
+    StarterCardSpec {
+        id: "project-starter-collect-ideas",
+        title: "아이디어 모으기",
+        icon: IconName::Sparkles,
+        action: StarterAction::FillDraft {
+            prompt: "아이디어를 정리하려면 무엇부터 정하면 좋을까?",
+        },
+    },
+];
+
+pub fn home_starter_cards() -> &'static [StarterCardSpec; 3] {
+    &HOME_STARTERS
+}
+
+pub fn project_neutral_starter_cards() -> &'static [StarterCardSpec; 3] {
+    &PROJECT_NEUTRAL_STARTERS
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum DraftTargetKey {
+    Home,
+    Project(String),
+    Bot(String),
+    Room(String),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IsolatedComposerDraft {
+    pub text: String,
+    pub cursor_utf8: usize,
+    pub attachments: Vec<ComposerAttachment>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct IsolatedDraftStore {
+    drafts: HashMap<DraftTargetKey, IsolatedComposerDraft>,
+    active_target: Option<DraftTargetKey>,
+}
+
+impl IsolatedDraftStore {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn save_current(
+        &mut self,
+        target: DraftTargetKey,
+        composer: &ComposerBuffer,
+        attachments: &[ComposerAttachment],
+    ) {
+        if composer.text().is_empty() && attachments.is_empty() {
+            self.drafts.remove(&target);
+            return;
+        }
+        self.drafts.insert(
+            target,
+            IsolatedComposerDraft {
+                text: composer.text().to_string(),
+                cursor_utf8: composer.cursor_utf8(),
+                attachments: attachments.to_vec(),
+            },
+        );
+    }
+
+    pub fn switch_target(
+        &mut self,
+        next: DraftTargetKey,
+        composer: &mut ComposerBuffer,
+        attachments: &mut Vec<ComposerAttachment>,
+    ) -> bool {
+        if composer.is_composing() {
+            return false;
+        }
+        if self.active_target.as_ref() == Some(&next) {
+            return true;
+        }
+        if let Some(prev) = self.active_target.take() {
+            self.save_current(prev, composer, attachments);
+        }
+        self.restore_target(next, composer, attachments)
+    }
+
+    pub fn restore_target(
+        &mut self,
+        next: DraftTargetKey,
+        composer: &mut ComposerBuffer,
+        attachments: &mut Vec<ComposerAttachment>,
+    ) -> bool {
+        if composer.is_composing() {
+            return false;
+        }
+        if let Some(saved) = self.drafts.remove(&next) {
+            set_composer_text_exact(composer, &saved.text, saved.cursor_utf8);
+            *attachments = saved.attachments;
+        } else {
+            composer.clear();
+            attachments.clear();
+        }
+        self.active_target = Some(next);
+        true
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DraftUndoSnapshot {
+    pub target: DraftTargetKey,
+    pub previous_text: String,
+    pub previous_cursor_utf8: usize,
+    pub previous_attachment_count: usize,
+    pub applied_starter_title: &'static str,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PendingStarterPrompt {
+    pub target: DraftTargetKey,
+    pub starter_title: &'static str,
+    pub prompt: &'static str,
+    pub existing_draft_preview: String,
+    pub existing_text_empty: bool,
+    pub attachment_count: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum StarterTapOutcome {
+    BlockedByImeComposition,
+    AppliedDirectly,
+    NeedsProtectionConfirm(PendingStarterPrompt),
+    OpenProjectPicker,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StarterResolutionMode {
+    Append,
+    Overwrite,
+}
+
+pub fn format_draft_preview(text: &str, max_chars: usize) -> String {
+    let mut chars = text.chars();
+    let preview: String = chars.by_ref().take(max_chars).collect();
+    if chars.next().is_some() {
+        format!("{preview}…")
+    } else {
+        preview
+    }
+}
+
+pub fn compose_appended_draft(existing: &str, starter_prompt: &str) -> String {
+    if existing.is_empty() {
+        starter_prompt.to_string()
+    } else {
+        format!("{existing}\n{starter_prompt}")
+    }
+}
+
+pub fn set_composer_text_cursor_end(composer: &mut ComposerBuffer, text: &str) {
+    composer.clear();
+    if !text.is_empty() {
+        composer.replace_text_in_range(None, text);
+    }
+    composer.move_end();
+}
+
+fn set_composer_text_exact(composer: &mut ComposerBuffer, text: &str, cursor_utf8: usize) {
+    composer.clear();
+    if !text.is_empty() {
+        composer.replace_text_in_range(None, text);
+    }
+    composer.set_cursor_utf8(cursor_utf8.min(composer.text().len()));
+}
+
+pub fn handle_starter_tap(
+    target: DraftTargetKey,
+    starter: &'static StarterCardSpec,
+    composer: &mut ComposerBuffer,
+    attachments: &[ComposerAttachment],
+    undo_slot: &mut Option<DraftUndoSnapshot>,
+) -> StarterTapOutcome {
+    let prompt = match starter.action {
+        StarterAction::OpenProjectResumePicker => return StarterTapOutcome::OpenProjectPicker,
+        StarterAction::FillDraft { prompt } => prompt,
+    };
+    if composer.is_composing() {
+        return StarterTapOutcome::BlockedByImeComposition;
+    }
+    let existing = composer.text();
+    if !existing.is_empty() || !attachments.is_empty() {
+        return StarterTapOutcome::NeedsProtectionConfirm(PendingStarterPrompt {
+            target,
+            starter_title: starter.title,
+            prompt,
+            existing_draft_preview: format_draft_preview(existing, DRAFT_PREVIEW_MAX_CHARS),
+            existing_text_empty: existing.is_empty(),
+            attachment_count: attachments.len(),
+        });
+    }
+    *undo_slot = Some(DraftUndoSnapshot {
+        target,
+        previous_text: String::new(),
+        previous_cursor_utf8: 0,
+        previous_attachment_count: 0,
+        applied_starter_title: starter.title,
+    });
+    set_composer_text_cursor_end(composer, prompt);
+    StarterTapOutcome::AppliedDirectly
+}
+
+pub fn resolve_pending_starter(
+    pending: &PendingStarterPrompt,
+    mode: StarterResolutionMode,
+    composer: &mut ComposerBuffer,
+    attachments: &[ComposerAttachment],
+    undo_slot: &mut Option<DraftUndoSnapshot>,
+) -> bool {
+    if composer.is_composing() {
+        return false;
+    }
+    let previous_text = composer.text().to_string();
+    let previous_cursor_utf8 = composer.cursor_utf8();
+    let next_text = match mode {
+        StarterResolutionMode::Append => compose_appended_draft(&previous_text, pending.prompt),
+        StarterResolutionMode::Overwrite => pending.prompt.to_string(),
+    };
+    *undo_slot = Some(DraftUndoSnapshot {
+        target: pending.target.clone(),
+        previous_text,
+        previous_cursor_utf8,
+        previous_attachment_count: attachments.len(),
+        applied_starter_title: pending.starter_title,
+    });
+    set_composer_text_cursor_end(composer, &next_text);
+    true
+}
+
+pub fn undo_last_starter_apply(
+    target: &DraftTargetKey,
+    composer: &mut ComposerBuffer,
+    undo_slot: &mut Option<DraftUndoSnapshot>,
+) -> bool {
+    if composer.is_composing() {
+        return false;
+    }
+    if undo_slot
+        .as_ref()
+        .is_none_or(|snapshot| &snapshot.target != target)
+    {
+        return false;
+    }
+    let Some(snapshot) = undo_slot.take() else {
+        return false;
+    };
+    set_composer_text_exact(
+        composer,
+        &snapshot.previous_text,
+        snapshot.previous_cursor_utf8,
+    );
+    true
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResumeSessionHint {
+    pub session_id: String,
+    pub title: String,
+    pub subtitle: String,
+}
+
+pub type StarterSelectAction = Arc<dyn Fn(&'static StarterCardSpec, &mut Window, &mut App)>;
+pub type ResumeSessionAction = Arc<dyn Fn(String, &mut Window, &mut App)>;
+pub type SimpleWindowAction = Arc<dyn Fn(&mut Window, &mut App)>;
+
+pub struct StarterSurfaceCallbacks {
+    pub on_select_starter: StarterSelectAction,
+    pub on_resume_session: Option<ResumeSessionAction>,
+    pub on_undo_starter: Option<SimpleWindowAction>,
+}
+
+pub struct DraftProtectionCallbacks {
+    pub on_append: SimpleWindowAction,
+    pub on_overwrite: SimpleWindowAction,
+    pub on_cancel: SimpleWindowAction,
+}
+
+fn render_starter_cards_grid(
+    cards: &'static [StarterCardSpec; 3],
+    layout: StarterGridLayout,
+    palette: &'static ThemePalette,
+    on_select: StarterSelectAction,
+) -> Div {
+    let mut grid = match layout {
+        StarterGridLayout::ThreeColumn => div()
+            .w_full()
+            .flex()
+            .flex_row()
+            .items_stretch()
+            .gap(px(space::S2_5U)),
+        StarterGridLayout::SingleColumn => div().w_full().flex().flex_col().gap(px(space::S2U)),
+    };
+
+    for starter in cards.iter() {
+        let on_select = on_select.clone();
+        let trailing_icon = match starter.action {
+            StarterAction::OpenProjectResumePicker => IconName::ChevronRight,
+            StarterAction::FillDraft { .. } => IconName::ArrowUp,
+        };
+        let card = match layout {
+            StarterGridLayout::ThreeColumn => div().id(starter.id).flex_1().min_w_0(),
+            StarterGridLayout::SingleColumn => div().id(starter.id).w_full(),
+        }
+        .p(px(space::S3_5U))
+        .rounded(px(radius::LG))
+        .bg(rgb(palette.s1))
+        .hover(|s| s.bg(rgb(palette.s2)))
+        .border_1()
+        .border_color(rgba(palette.line2))
+        .shadow(palette.lift_1())
+        .cursor_pointer()
+        .flex()
+        .items_center()
+        .justify_between()
+        .gap(px(space::S2_5U))
+        .on_click(move |_, window, cx| {
+            on_select(starter, window, cx);
+        })
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .flex()
+                .items_center()
+                .gap(px(space::S2_5U))
+                .child(
+                    div()
+                        .flex_shrink_0()
+                        .p(px(space::S1_5U))
+                        .rounded(px(radius::MD))
+                        .bg(rgb(palette.s2))
+                        .border_1()
+                        .border_color(rgba(palette.line))
+                        .child(icon_svg(
+                            starter.icon,
+                            type_scale::BODY,
+                            Hsla::from(rgb(palette.fg2)),
+                        )),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .text_size(px(type_scale::UI))
+                        .line_height(px(type_scale::LH_UI))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(rgb(palette.fg))
+                        .child(starter.title),
+                ),
+        )
+        .child(div().flex_shrink_0().child(icon_svg(
+            trailing_icon,
+            type_scale::UI,
+            Hsla::from(rgb(palette.fg3)),
+        )));
+
+        grid = grid.child(card);
+    }
+
+    grid
+}
+
+fn render_undo_banner(
+    snapshot: &DraftUndoSnapshot,
+    palette: &'static ThemePalette,
+    on_undo: Option<SimpleWindowAction>,
+) -> Div {
+    let attachment_note = if snapshot.previous_attachment_count > 0 {
+        format!(" · 첨부 {}개 유지됨", snapshot.previous_attachment_count)
+    } else {
+        String::new()
+    };
+    let mut row = div()
+        .w_full()
+        .px(px(space::S3U))
+        .py(px(space::S2U))
+        .rounded(px(radius::MD))
+        .bg(rgb(palette.s1))
+        .border_1()
+        .border_color(rgba(palette.line))
+        .flex()
+        .items_center()
+        .justify_between()
+        .gap(px(space::S2U))
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .text_size(px(type_scale::XS2))
+                .line_height(px(type_scale::LH_XS2))
+                .text_color(rgb(palette.fg2))
+                .child(format!(
+                    "'{}' 예시를 입력창에 넣었어요.{attachment_note}",
+                    snapshot.applied_starter_title
+                )),
+        );
+    if let Some(undo_cb) = on_undo {
+        row = row.child(
+            render_secondary_button("project-home-starter-undo", "되돌리기", palette)
+                .on_click(move |_, window, cx| undo_cb(window, cx)),
+        );
+    }
+    row
+}
+
+pub fn render_home_starter_surface(
+    workspace_width: f32,
+    resume_hint: Option<&ResumeSessionHint>,
+    undo_snapshot: Option<&DraftUndoSnapshot>,
+    palette: &'static ThemePalette,
+    callbacks: StarterSurfaceCallbacks,
+) -> Div {
+    let layout = resolve_starter_grid_layout(workspace_width);
+    let mut inner = div()
+        .w_full()
+        .max_w(px(thread_layout::READING_MAX_WIDTH_PX))
+        .flex()
+        .flex_col()
+        .items_center()
+        .gap(px(space::S3_5U))
+        .child(
+            div()
+                .w_full()
+                .flex()
+                .flex_col()
+                .items_center()
+                .gap(px(space::S1_5U))
+                .child(
+                    div()
+                        .p(px(space::S2_5U))
+                        .rounded(px(radius::LG))
+                        .bg(rgb(palette.s1))
+                        .border_1()
+                        .border_color(rgba(palette.line2))
+                        .shadow(palette.lift_1())
+                        .child(icon_svg(
+                            IconName::BrandMark,
+                            space::S5U,
+                            Hsla::from(rgb(palette.brand_amber)),
+                        )),
+                )
+                .child(
+                    div()
+                        .text_size(px(type_scale::H2))
+                        .line_height(px(type_scale::LH_H2))
+                        .font_weight(FontWeight::BOLD)
+                        .text_color(rgb(palette.fg))
+                        .child(HOME_TITLE),
+                )
+                .child(
+                    div()
+                        .text_size(px(type_scale::BODY))
+                        .line_height(px(type_scale::LH_BODY))
+                        .text_color(rgb(palette.fg3))
+                        .child(HOME_SUBTITLE),
+                ),
+        );
+
+    if let (Some(hint), Some(on_resume)) = (resume_hint, callbacks.on_resume_session) {
+        let sid = hint.session_id.clone();
+        inner = inner.child(
+            div()
+                .w_full()
+                .flex()
+                .flex_col()
+                .gap(px(space::S1_5U))
+                .child(
+                    div()
+                        .text_size(px(type_scale::XS2))
+                        .line_height(px(type_scale::LH_XS2))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(rgb(palette.fg3))
+                        .child("이어서 하기"),
+                )
+                .child(
+                    div()
+                        .id("home-starter-resume-row")
+                        .w_full()
+                        .px(px(space::S3_5U))
+                        .py(px(space::S2_5U))
+                        .rounded(px(radius::LG))
+                        .bg(rgb(palette.s1))
+                        .hover(|s| s.bg(rgb(palette.s2)))
+                        .border_1()
+                        .border_color(rgba(palette.line2))
+                        .shadow(palette.lift_1())
+                        .cursor_pointer()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(space::S2_5U))
+                        .on_click(move |_, window, cx| on_resume(sid.clone(), window, cx))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .flex()
+                                .flex_col()
+                                .gap(px(space::S0_5U))
+                                .child(
+                                    div()
+                                        .text_size(px(type_scale::UI))
+                                        .line_height(px(type_scale::LH_UI))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(rgb(palette.fg))
+                                        .truncate()
+                                        .child(SharedString::from(hint.title.clone())),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(type_scale::XS2))
+                                        .line_height(px(type_scale::LH_XS2))
+                                        .text_color(rgb(palette.fg3))
+                                        .truncate()
+                                        .child(SharedString::from(hint.subtitle.clone())),
+                                ),
+                        )
+                        .child(div().flex_shrink_0().child(icon_svg(
+                            IconName::ChevronRight,
+                            type_scale::UI,
+                            Hsla::from(rgb(palette.fg3)),
+                        ))),
+                ),
+        );
+    }
+
+    inner = inner
+        .child(render_starter_cards_grid(
+            home_starter_cards(),
+            layout,
+            palette,
+            callbacks.on_select_starter,
+        ))
+        .child(
+            div()
+                .text_size(px(type_scale::XS2))
+                .line_height(px(type_scale::LH_XS2))
+                .text_color(rgb(palette.fg3))
+                .child(STARTER_EDIT_HINT),
+        );
+
+    if let Some(snapshot) = undo_snapshot
+        && snapshot.target == DraftTargetKey::Home
+    {
+        inner = inner.child(render_undo_banner(
+            snapshot,
+            palette,
+            callbacks.on_undo_starter,
+        ));
+    }
+
+    div()
+        .w_full()
+        .flex_shrink_0()
+        .px(px(space::S6U))
+        .pt(px(space::S4U))
+        .pb(px(space::S2U))
+        .flex()
+        .justify_center()
+        .child(inner)
+}
+
+pub fn render_project_starter_surface(
+    project_id: &str,
+    project_name: &str,
+    workspace_width: f32,
+    undo_snapshot: Option<&DraftUndoSnapshot>,
+    palette: &'static ThemePalette,
+    callbacks: StarterSurfaceCallbacks,
+) -> Div {
+    let layout = resolve_starter_grid_layout(workspace_width);
+    let target = DraftTargetKey::Project(project_id.to_string());
+    let mut inner = div()
+        .w_full()
+        .max_w(px(thread_layout::READING_MAX_WIDTH_PX))
+        .flex()
+        .flex_col()
+        .items_center()
+        .gap(px(space::S3_5U))
+        .child(
+            div()
+                .w_full()
+                .flex()
+                .flex_col()
+                .items_center()
+                .gap(px(space::S1_5U))
+                .child(
+                    div()
+                        .p(px(space::S2_5U))
+                        .rounded(px(radius::LG))
+                        .bg(rgb(palette.s1))
+                        .border_1()
+                        .border_color(rgba(palette.line2))
+                        .shadow(palette.lift_1())
+                        .child(icon_svg(
+                            IconName::Folder,
+                            space::S5U,
+                            Hsla::from(rgb(palette.fg2)),
+                        )),
+                )
+                .child(
+                    div()
+                        .text_size(px(type_scale::H2))
+                        .line_height(px(type_scale::LH_H2))
+                        .font_weight(FontWeight::BOLD)
+                        .text_color(rgb(palette.fg))
+                        .child(SharedString::from(project_name.to_string())),
+                )
+                .child(
+                    div()
+                        .text_size(px(type_scale::BODY))
+                        .line_height(px(type_scale::LH_BODY))
+                        .text_color(rgb(palette.fg3))
+                        .child(PROJECT_NEUTRAL_SUBTITLE),
+                )
+                .child(
+                    div()
+                        .text_size(px(type_scale::XS2))
+                        .line_height(px(type_scale::LH_XS2))
+                        .text_color(rgb(palette.fg4))
+                        .child(PROJECT_NO_MATERIAL_NOTE),
+                ),
+        )
+        .child(render_starter_cards_grid(
+            project_neutral_starter_cards(),
+            layout,
+            palette,
+            callbacks.on_select_starter,
+        ))
+        .child(
+            div()
+                .text_size(px(type_scale::XS2))
+                .line_height(px(type_scale::LH_XS2))
+                .text_color(rgb(palette.fg3))
+                .child(STARTER_EDIT_HINT),
+        );
+
+    if let Some(snapshot) = undo_snapshot
+        && snapshot.target == target
+    {
+        inner = inner.child(render_undo_banner(
+            snapshot,
+            palette,
+            callbacks.on_undo_starter,
+        ));
+    }
+
+    div()
+        .w_full()
+        .flex_shrink_0()
+        .px(px(space::S6U))
+        .pt(px(space::S4U))
+        .pb(px(space::S2U))
+        .flex()
+        .justify_center()
+        .child(inner)
+}
+
+pub fn render_draft_protection_modal(
+    pending: &PendingStarterPrompt,
+    focus_handle: &FocusHandle,
+    palette: &'static ThemePalette,
+    callbacks: DraftProtectionCallbacks,
+) -> Div {
+    let (action_bg, action_fg) = primary_action_style(palette, true);
+    let (badge_fg, badge_bg, badge_border) = palette.badge_colors(StatusTone::Needs);
+    let cancel_on_key = callbacks.on_cancel.clone();
+    let cancel_on_click = callbacks.on_cancel;
+    let overwrite_on_click = callbacks.on_overwrite;
+    let append_on_click = callbacks.on_append;
+
+    let mut dialog = div()
+        .id("starter-draft-protection-dialog")
+        .track_focus(focus_handle)
+        .on_key_down(move |event: &KeyDownEvent, window, cx| {
+            if event.keystroke.key == "escape" {
+                cancel_on_key(window, cx);
+                cx.stop_propagation();
+            }
+        })
+        .on_mouse_down(MouseButton::Left, |_, _, cx| {
+            cx.stop_propagation();
+        })
+        .w_full()
+        .max_w(px(modal_layout::LIMIT_SWITCH_MAX_WIDTH_PX))
+        .p(px(space::S5U))
+        .rounded(px(radius::XL))
+        .bg(rgb(palette.s1))
+        .border_1()
+        .border_color(rgba(palette.line2))
+        .shadow(palette.lift_2())
+        .flex()
+        .flex_col()
+        .gap(px(space::S3U))
+        .child(
+            div()
+                .text_size(px(type_scale::TITLE))
+                .line_height(px(type_scale::LH_TITLE))
+                .font_weight(FontWeight::BOLD)
+                .text_color(rgb(palette.fg))
+                .child("작성 중인 초안을 보호할까요?"),
+        )
+        .child(
+            div()
+                .text_size(px(type_scale::UI))
+                .line_height(px(type_scale::LH_UI))
+                .text_color(rgb(palette.fg2))
+                .child(format!(
+                    "'{}' 예시를 넣기 전에 기존 입력을 어떻게 처리할지 골라 주세요. 바로 전송하지 않아요.",
+                    pending.starter_title
+                )),
+        );
+
+    if !pending.existing_text_empty {
+        dialog = dialog.child(
+            div()
+                .w_full()
+                .p(px(space::S3U))
+                .rounded(px(radius::MD))
+                .bg(rgb(palette.sunk))
+                .border_1()
+                .border_color(rgba(palette.line))
+                .flex()
+                .flex_col()
+                .gap(px(space::S1U))
+                .child(
+                    div()
+                        .text_size(px(type_scale::XS3))
+                        .line_height(px(type_scale::LH_XS3))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(rgb(palette.fg3))
+                        .child("현재 작성 중인 초안"),
+                )
+                .child(
+                    div()
+                        .w_full()
+                        .text_size(px(type_scale::XS2))
+                        .line_height(px(type_scale::LH_XS2))
+                        .text_color(rgb(palette.fg))
+                        .child(SharedString::from(pending.existing_draft_preview.clone())),
+                ),
+        );
+    }
+
+    if pending.attachment_count > 0 {
+        dialog = dialog.child(
+            div()
+                .w_full()
+                .px(px(space::S3U))
+                .py(px(space::S2U))
+                .rounded(px(radius::MD))
+                .bg(badge_bg)
+                .border_1()
+                .border_color(badge_border)
+                .text_size(px(type_scale::XS2))
+                .line_height(px(type_scale::LH_XS2))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(badge_fg)
+                .child(format!(
+                    "첨부 파일 {}개는 이어 붙이기·덮어쓰기·되돌리기 모두에서 그대로 유지돼요.",
+                    pending.attachment_count
+                )),
+        );
+    }
+
+    dialog = dialog.child(
+        div()
+            .w_full()
+            .pt(px(space::S1U))
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .justify_end()
+            .gap(px(space::S2U))
+            .child(
+                render_secondary_button("starter-draft-cancel", "취소", palette)
+                    .on_click(move |_, window, cx| cancel_on_click(window, cx)),
+            )
+            .child(
+                render_secondary_button("starter-draft-overwrite", "덮어쓰기", palette)
+                    .on_click(move |_, window, cx| overwrite_on_click(window, cx)),
+            )
+            .child(
+                div()
+                    .id("starter-draft-append")
+                    .flex_shrink_0()
+                    .whitespace_nowrap()
+                    .px(px(space::S3_5U))
+                    .py(px(space::S1_5U))
+                    .rounded(px(radius::MD))
+                    .bg(action_bg)
+                    .text_size(px(type_scale::XS2))
+                    .line_height(px(type_scale::LH_XS2))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(action_fg)
+                    .shadow(palette.lift_1())
+                    .cursor_pointer()
+                    .on_click(move |_, window, cx| append_on_click(window, cx))
+                    .child("이어 붙이기"),
+            ),
+    );
+
+    render_modal_scrim(palette, dialog)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::PathBuf;
+
+    use crate::composer::{ComposerAttachment, ComposerAttachmentKind, ComposerBuffer};
+
+    use super::*;
+
+    fn sample_attachment(name: &str) -> ComposerAttachment {
+        ComposerAttachment {
+            path: PathBuf::from(format!("/tmp/{name}")),
+            name: name.to_string(),
+            size_bytes: 128,
+            kind: ComposerAttachmentKind::File,
+            media_type: "text/plain".to_string(),
+        }
+    }
+
+    #[test]
+    fn starter_tap_on_empty_composer_fills_draft_only_without_sending() {
+        let mut composer = ComposerBuffer::new();
+        let attachments: Vec<ComposerAttachment> = Vec::new();
+        let mut undo_slot = None;
+        let starter = &home_starter_cards()[0];
+
+        let outcome = handle_starter_tap(
+            DraftTargetKey::Home,
+            starter,
+            &mut composer,
+            &attachments,
+            &mut undo_slot,
+        );
+
+        assert_eq!(outcome, StarterTapOutcome::AppliedDirectly);
+        assert_eq!(
+            composer.text(),
+            "보낼 글이나 메모를 더 읽기 쉽게 다듬어 줘."
+        );
+        assert_eq!(composer.cursor_utf8(), composer.text().len());
+        assert!(undo_slot.is_some());
+    }
+
+    #[test]
+    fn project_resume_starter_opens_picker_without_mutating_draft() {
+        let mut composer = ComposerBuffer::new();
+        composer.replace_text_in_range(None, "기존 메모");
+        let attachments = vec![sample_attachment("memo.txt")];
+        let mut undo_slot = None;
+        let resume_starter = &home_starter_cards()[2];
+
+        let outcome = handle_starter_tap(
+            DraftTargetKey::Home,
+            resume_starter,
+            &mut composer,
+            &attachments,
+            &mut undo_slot,
+        );
+
+        assert_eq!(outcome, StarterTapOutcome::OpenProjectPicker);
+        assert_eq!(composer.text(), "기존 메모");
+        assert_eq!(attachments.len(), 1);
+        assert!(undo_slot.is_none());
+    }
+
+    #[test]
+    fn append_preserves_leading_trailing_whitespace_newlines_and_sets_cursor_end() {
+        let mut composer = ComposerBuffer::new();
+        let existing = "  첫 줄 메모\n둘째 줄   ";
+        composer.replace_text_in_range(None, existing);
+        composer.set_cursor_utf8(2);
+        let attachments = vec![sample_attachment("note.txt"), sample_attachment("plan.md")];
+        let mut undo_slot = None;
+        let starter = &home_starter_cards()[1];
+
+        let outcome = handle_starter_tap(
+            DraftTargetKey::Home,
+            starter,
+            &mut composer,
+            &attachments,
+            &mut undo_slot,
+        );
+        let pending = match outcome {
+            StarterTapOutcome::NeedsProtectionConfirm(p) => p,
+            other => panic!("expected protection confirm, got {other:?}"),
+        };
+        assert_eq!(pending.attachment_count, 2);
+        assert_eq!(pending.existing_draft_preview, existing);
+
+        let applied = resolve_pending_starter(
+            &pending,
+            StarterResolutionMode::Append,
+            &mut composer,
+            &attachments,
+            &mut undo_slot,
+        );
+        assert!(applied);
+        let expected = format!("{existing}\n{}", pending.prompt);
+        assert_eq!(composer.text(), expected);
+        assert_eq!(composer.cursor_utf8(), expected.len());
+        assert_eq!(attachments.len(), 2);
+
+        let undone = undo_last_starter_apply(&DraftTargetKey::Home, &mut composer, &mut undo_slot);
+        assert!(undone);
+        assert_eq!(composer.text(), existing);
+        assert_eq!(composer.cursor_utf8(), 2);
+        assert_eq!(attachments.len(), 2);
+    }
+
+    #[test]
+    fn overwrite_and_undo_preserve_attachments_even_when_text_was_empty() {
+        let mut composer = ComposerBuffer::new();
+        let attachments = vec![sample_attachment("draft.pdf")];
+        let mut undo_slot = None;
+        let starter = &project_neutral_starter_cards()[0];
+
+        let outcome = handle_starter_tap(
+            DraftTargetKey::Project("proj-1".to_string()),
+            starter,
+            &mut composer,
+            &attachments,
+            &mut undo_slot,
+        );
+        let pending = match outcome {
+            StarterTapOutcome::NeedsProtectionConfirm(p) => p,
+            other => panic!("expected protection confirm for attachment-only draft, got {other:?}"),
+        };
+        assert!(pending.existing_text_empty);
+        assert_eq!(pending.attachment_count, 1);
+
+        let applied = resolve_pending_starter(
+            &pending,
+            StarterResolutionMode::Overwrite,
+            &mut composer,
+            &attachments,
+            &mut undo_slot,
+        );
+        assert!(applied);
+        assert_eq!(composer.text(), pending.prompt);
+        assert_eq!(composer.cursor_utf8(), pending.prompt.len());
+        assert_eq!(attachments.len(), 1);
+
+        let wrong_target_undo =
+            undo_last_starter_apply(&DraftTargetKey::Home, &mut composer, &mut undo_slot);
+        assert!(!wrong_target_undo);
+
+        let undone = undo_last_starter_apply(
+            &DraftTargetKey::Project("proj-1".to_string()),
+            &mut composer,
+            &mut undo_slot,
+        );
+        assert!(undone);
+        assert_eq!(composer.text(), "");
+        assert_eq!(attachments.len(), 1);
+    }
+
+    #[test]
+    fn ime_composition_blocks_starter_tap_resolve_undo_and_target_switch() {
+        let mut composer = ComposerBuffer::new();
+        composer.replace_and_mark_text_in_range(None, "한", None);
+        assert!(composer.is_composing());
+        let mut attachments = vec![sample_attachment("hangul.txt")];
+        let mut undo_slot = Some(DraftUndoSnapshot {
+            target: DraftTargetKey::Home,
+            previous_text: "이전".to_string(),
+            previous_cursor_utf8: 0,
+            previous_attachment_count: 1,
+            applied_starter_title: "글 다듬기",
+        });
+
+        let outcome = handle_starter_tap(
+            DraftTargetKey::Home,
+            &home_starter_cards()[0],
+            &mut composer,
+            &attachments,
+            &mut undo_slot,
+        );
+        assert_eq!(outcome, StarterTapOutcome::BlockedByImeComposition);
+        assert_eq!(composer.text(), "한");
+
+        let pending = PendingStarterPrompt {
+            target: DraftTargetKey::Home,
+            starter_title: "글 다듬기",
+            prompt: "보낼 글이나 메모를 더 읽기 쉽게 다듬어 줘.",
+            existing_draft_preview: "한".to_string(),
+            existing_text_empty: false,
+            attachment_count: 1,
+        };
+        assert!(!resolve_pending_starter(
+            &pending,
+            StarterResolutionMode::Append,
+            &mut composer,
+            &attachments,
+            &mut undo_slot,
+        ));
+        assert!(!undo_last_starter_apply(
+            &DraftTargetKey::Home,
+            &mut composer,
+            &mut undo_slot,
+        ));
+
+        let mut store = IsolatedDraftStore::new();
+        assert!(!store.switch_target(
+            DraftTargetKey::Project("proj-2".to_string()),
+            &mut composer,
+            &mut attachments,
+        ));
+        assert_eq!(composer.text(), "한");
+        assert!(composer.is_composing());
+    }
+
+    #[test]
+    fn isolated_draft_store_separates_home_projects_bots_and_rooms() {
+        let mut store = IsolatedDraftStore::new();
+        let mut composer = ComposerBuffer::new();
+        let mut attachments: Vec<ComposerAttachment> = Vec::new();
+
+        assert!(store.switch_target(DraftTargetKey::Home, &mut composer, &mut attachments));
+        composer.replace_text_in_range(None, "  홈 초안\n");
+        attachments.push(sample_attachment("home.txt"));
+
+        assert!(store.switch_target(
+            DraftTargetKey::Project("p-alpha".to_string()),
+            &mut composer,
+            &mut attachments,
+        ));
+        assert_eq!(composer.text(), "");
+        assert!(attachments.is_empty());
+        composer.replace_text_in_range(None, "프로젝트 초안");
+
+        assert!(store.switch_target(
+            DraftTargetKey::Bot("bot-1".to_string()),
+            &mut composer,
+            &mut attachments,
+        ));
+        assert_eq!(composer.text(), "");
+        composer.replace_text_in_range(None, "개인 봇 초안");
+
+        assert!(store.switch_target(
+            DraftTargetKey::Room("room-1".to_string()),
+            &mut composer,
+            &mut attachments,
+        ));
+        assert_eq!(composer.text(), "");
+        composer.replace_text_in_range(None, "그룹 초안");
+
+        assert!(store.switch_target(DraftTargetKey::Home, &mut composer, &mut attachments));
+        assert_eq!(composer.text(), "  홈 초안\n");
+        assert_eq!(attachments.len(), 1);
+        assert_eq!(attachments[0].name, "home.txt");
+
+        assert!(store.switch_target(
+            DraftTargetKey::Project("p-alpha".to_string()),
+            &mut composer,
+            &mut attachments,
+        ));
+        assert_eq!(composer.text(), "프로젝트 초안");
+        assert!(attachments.is_empty());
+
+        assert!(store.switch_target(
+            DraftTargetKey::Bot("bot-1".to_string()),
+            &mut composer,
+            &mut attachments,
+        ));
+        assert_eq!(composer.text(), "개인 봇 초안");
+
+        assert!(store.switch_target(
+            DraftTargetKey::Room("room-1".to_string()),
+            &mut composer,
+            &mut attachments,
+        ));
+        assert_eq!(composer.text(), "그룹 초안");
+    }
+
+    #[test]
+    fn responsive_grid_and_evidence_breakpoints_match_d_option_thresholds() {
+        assert_eq!(
+            resolve_starter_grid_layout(1440.0),
+            StarterGridLayout::ThreeColumn
+        );
+        assert_eq!(
+            resolve_starter_grid_layout(700.0),
+            StarterGridLayout::ThreeColumn
+        );
+        assert_eq!(
+            resolve_starter_grid_layout(699.0),
+            StarterGridLayout::SingleColumn
+        );
+        assert!(!should_use_modal_evidence_fallback(1440.0));
+        assert!(!should_use_modal_evidence_fallback(1080.0));
+        assert!(should_use_modal_evidence_fallback(1079.0));
+    }
+
+    #[test]
+    fn project_neutral_starters_do_not_depend_on_project_name_classification() {
+        let cards = project_neutral_starter_cards();
+        assert_eq!(cards.len(), 3);
+        for card in cards {
+            assert!(!card.title.contains("PR"));
+            assert!(!card.title.contains("코드"));
+            assert!(!card.title.contains("낭독회"));
+            assert!(!card.title.contains("산책"));
+        }
+        let preview = format_draft_preview(&"가".repeat(150), DRAFT_PREVIEW_MAX_CHARS);
+        assert_eq!(preview.chars().count(), DRAFT_PREVIEW_MAX_CHARS + 1);
+        assert!(preview.ends_with('…'));
+    }
+}
