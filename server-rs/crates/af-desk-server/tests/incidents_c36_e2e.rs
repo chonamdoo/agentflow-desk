@@ -220,7 +220,7 @@ async fn c36_repro_to_reopen_chain_and_null_track_guards_hold_over_real_http() {
             Some(OWNER_TOKEN),
             Some(&json!({
                 "draftId": draft_id,
-                "reproApprovalId": approval_id,
+                "approvalId": approval_id,
                 "reproduction": {
                     "reproKey": "c36:e2e-repro-to-reopen",
                     "reproExecuted": true,
