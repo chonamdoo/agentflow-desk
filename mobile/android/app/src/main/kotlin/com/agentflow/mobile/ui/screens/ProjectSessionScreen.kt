@@ -63,6 +63,7 @@ import com.agentflow.mobile.ui.components.ChatScreenList
 import com.agentflow.mobile.ui.components.UnifiedChatComposer
 import com.agentflow.mobile.ui.components.rememberChatAttachmentPicker
 import com.agentflow.mobile.viewmodel.ProjectSessionUiState
+import com.agentflow.mobile.viewmodel.SessionWorkItemsActions
 
 internal enum class ProjectSessionComposerLockReason {
     ESTOP,
@@ -120,6 +121,7 @@ fun ProjectSessionScreen(
     onSelectModel: (ChatModelOption?) -> Unit,
     onRetry: () -> Unit,
     onBack: () -> Unit,
+    workItemsActions: SessionWorkItemsActions = SessionWorkItemsActions(),
     modifier: Modifier = Modifier,
 ) {
     val tokens = AgentFlowTokens.colors
@@ -169,6 +171,17 @@ fun ProjectSessionScreen(
                         session?.provider?.let { MonoTag(it) }
                         session?.model?.let { MonoTag(it) }
                     }
+                }
+            }
+            if (state.sessionId.isNotBlank()) {
+                item(key = "session-work-items") {
+                    SessionWorkItemsSection(
+                        sessionId = state.sessionId,
+                        state = state.workItems,
+                        canEdit = canSendRole && session?.isArchived != true,
+                        lockReason = lockReason,
+                        actions = workItemsActions,
+                    )
                 }
             }
             if (state.errorMessage != null) {

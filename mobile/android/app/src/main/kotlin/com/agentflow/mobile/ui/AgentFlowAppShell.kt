@@ -802,6 +802,7 @@ fun AgentFlowAppShell(
                             projectSessionViewModel.refresh()
                         },
                         onBack = ::pop,
+                        workItemsActions = projectSessionViewModel.workItemsActions,
                     )
                 }
                 entry<AppDestination.Bots> {
