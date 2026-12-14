@@ -9,7 +9,13 @@ import {
   pickModel,
   resolveDraftChoice,
 } from "@/lib/new-session";
-import { newSessionDraftKey, persistedDrafts } from "@/stores/composer";
+import {
+  getDraft,
+  hydrateComposerDrafts,
+  newSessionDraftKey,
+  useComposerStore,
+} from "@/stores/composer";
+import { useConnectionStore } from "@/stores/connection";
 import { useNewSessionStore } from "@/stores/new-session";
 
 const caps = (over: Partial<ProviderCapabilities> = {}): ProviderCapabilities => ({
@@ -343,10 +349,21 @@ describe("buildStartRequest", () => {
 describe("New session draft persistence", () => {
   beforeEach(() => {
     localStorage.clear();
+    sessionStorage.clear();
+    useConnectionStore.setState({
+      auth: "ok",
+      draftScope: {
+        origin: "http://localhost:4317",
+        hostEnvironmentId: "local",
+        accountScope: null,
+        deviceId: null,
+      },
+    });
+    useComposerStore.setState({ drafts: {} });
     useNewSessionStore.setState({ drafts: {}, firstMessages: {} });
   });
 
-  it("keeps New session draft text across a reload, without attachments or session drafts", () => {
+  it("restores new and follow-up drafts including attachments for a verified session", () => {
     const image = {
       id: "a1",
       type: "image" as const,
@@ -355,13 +372,18 @@ describe("New session draft persistence", () => {
       data: "AAAA",
       previewUrl: "data:image/png;base64,AAAA",
     };
-    expect(
-      persistedDrafts({
-        [newSessionDraftKey("p1")]: { text: "Write the docs", attachments: [image] },
-        [newSessionDraftKey("p2")]: { text: "", attachments: [image] },
-        "session-1": { text: "A follow-up", attachments: [] },
-      }),
-    ).toEqual({ [newSessionDraftKey("p1")]: { text: "Write the docs", attachments: [] } });
+    const store = useComposerStore.getState();
+    store.setText(newSessionDraftKey("p1"), "Write the docs");
+    store.addAttachments(newSessionDraftKey("p1"), [image]);
+    store.addAttachments(newSessionDraftKey("p2"), [image]);
+    store.setText("session-1", "A follow-up");
+    useComposerStore.setState({ drafts: {} });
+    hydrateComposerDrafts();
+    expect(useComposerStore.getState().drafts).toEqual({
+      [newSessionDraftKey("p1")]: { text: "Write the docs", attachments: [image] },
+      [newSessionDraftKey("p2")]: { text: "", attachments: [image] },
+      "session-1": { text: "A follow-up", attachments: [] },
+    });
   });
 
   it("stores the options and work key in the browser, not the first messages", () => {
@@ -369,13 +391,54 @@ describe("New session draft persistence", () => {
     store.setChoice("p1", { provider: "plain", planMode: true });
     store.setWorkKey("p1", "issue:7");
     store.setFirstMessage("s1", { text: "hello" });
-    const saved = JSON.parse(localStorage.getItem("codeden.new-session") ?? "{}");
-    expect(saved.state).toEqual({
-      drafts: {
-        p1: { choice: { ...emptyChoice, provider: "plain", planMode: true }, workKey: "issue:7" },
-      },
+    expect(localStorage.getItem("codeden.new-session")).toBeNull();
+    const saved = JSON.parse(sessionStorage.getItem("agentflow.session-drafts") ?? "{}");
+    expect(saved).not.toHaveProperty("firstMessages");
+    expect(saved.newSessions).toEqual({
+      p1: { choice: { ...emptyChoice, provider: "plain", planMode: true }, workKey: "issue:7" },
     });
     store.reset("p1");
     expect(useNewSessionStore.getState().drafts).toEqual({});
+  });
+
+  it("persists session follow-up draft text in sessionStorage and clears it on send", async () => {
+    sessionStorage.clear();
+    useComposerStore.setState({ drafts: {} });
+    useComposerStore.getState().setText("sess-852", "follow-up draft");
+    expect(sessionStorage.getItem("agentflow.session-drafts")).toContain("follow-up draft");
+    useComposerStore.setState({ drafts: {} });
+    hydrateComposerDrafts();
+    expect(getDraft(useComposerStore.getState(), "sess-852").text).toBe("follow-up draft");
+    useComposerStore.getState().clear("sess-852");
+    expect(sessionStorage.getItem("agentflow.session-drafts")).toBeNull();
+  });
+
+  it("ignores non-object JSON arrays in sessionStorage and falls back in-memory when sessionStorage getter throws SecurityError", async () => {
+    sessionStorage.setItem("agentflow.session-drafts", '["not-a-record"]');
+    useComposerStore.setState({ drafts: {} });
+    hydrateComposerDrafts();
+    expect(useComposerStore.getState().drafts).toEqual({});
+
+    const originalDescriptor = Object.getOwnPropertyDescriptor(globalThis, "sessionStorage");
+    Object.defineProperty(globalThis, "sessionStorage", {
+      configurable: true,
+      get() {
+        throw new DOMException("The operation is insecure.", "SecurityError");
+      },
+    });
+    try {
+      expect(() =>
+        useComposerStore.getState().setText("sess-restricted", "in-memory only"),
+      ).not.toThrow();
+      expect(getDraft(useComposerStore.getState(), "sess-restricted").text).toBe("in-memory only");
+      hydrateComposerDrafts();
+      expect(getDraft(useComposerStore.getState(), "sess-restricted").text).toBe("in-memory only");
+      expect(() => useComposerStore.getState().clear("sess-restricted")).not.toThrow();
+      expect(getDraft(useComposerStore.getState(), "sess-restricted").text).toBe("");
+    } finally {
+      if (originalDescriptor) {
+        Object.defineProperty(globalThis, "sessionStorage", originalDescriptor);
+      }
+    }
   });
 });

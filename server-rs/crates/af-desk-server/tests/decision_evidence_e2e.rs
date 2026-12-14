@@ -2221,4 +2221,233 @@ mod c18_grounding_and_replay {
         drop(db2);
         proc2.stop();
     }
+
+    #[tokio::test]
+    async fn express_session_journey_persists_replays_read_only_and_rejects_invalid_blocks() {
+        let root = TempDirGuard::new("express-journey");
+        let repo_dir = root.path().join("workspace");
+        fs::create_dir_all(&repo_dir).expect("workspace dir");
+
+        let (port, data_dir, srv) = spawn_test_server(root.path()).await;
+
+        let (st, proj_created) = http_req(
+            port,
+            Some(OWNER_TOKEN),
+            Method::POST,
+            "/api/projects",
+            Some(json!({
+                "name": "Express Journey Workspace",
+                "path": repo_dir.to_string_lossy()
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CREATED, "{proj_created}");
+        let project_id = proj_created["project"]["id"]
+            .as_str()
+            .or_else(|| proj_created["id"].as_str())
+            .expect("project id")
+            .to_string();
+
+        let (st, sess_created) = http_req(
+            port,
+            Some(OWNER_TOKEN),
+            Method::POST,
+            "/api/sessions",
+            Some(json!({
+                "projectId": project_id,
+                "role": "worker",
+                "provider": "claude",
+                "cwd": repo_dir.to_string_lossy()
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CREATED, "{sess_created}");
+        let session_id = sess_created["sessionId"]
+            .as_str()
+            .expect("sessionId")
+            .to_string();
+
+        let db = Arc::new(
+            DeskDb::open(
+                &data_dir.join("agentflow.db"),
+                Some(&af_desk_db::test_support::migrations_dir()),
+            )
+            .expect("open db"),
+        );
+
+        let express_assistant_text = concat!(
+            "후보를 정리했습니다.\n",
+            "```rust\n",
+            "let ignored = \"<a2ui>root = Card(Text(\\\"fenced\\\"))</a2ui>\";\n",
+            "```\n",
+            "<a2ui>\n",
+            "$/selected = \"\"\n",
+            "root = Card(Column([\n",
+            "  Text(\"배포 전략 선택\", \"h2\"),\n",
+            "  ChoicePicker([{ id: \"canary\", label: \"카나리 배포\" }, { id: \"bluegreen\", label: \"블루그린 배포\" }], $/selected),\n",
+            "  Button(Text(\"계속\"), action=Event(\"choice.submit\", { selected: $/selected }), enabled=?required($/selected))\n",
+            "]))\n",
+            "</a2ui>"
+        );
+        let built_valid = build_session_genui_blocks_in(
+            express_assistant_text,
+            Some(repo_dir.clone()),
+            ConversationScope::session(Arc::clone(&db), &session_id),
+        )
+        .await;
+        assert_eq!(built_valid.entries.len(), 1);
+        assert_eq!(built_valid.entries[0]["fenceIndex"], 0);
+
+        let turn1 = db
+            .append_session_turn_message(
+                &session_id,
+                "messages",
+                &json!({ "text": "배포 방식 제안해줘" }),
+                af_desk_db::write_sessions::TurnOrigin::Host,
+            )
+            .expect("append turn 1");
+        let thread1 = turn1["threadId"].as_str().expect("thread1").to_string();
+        let turn1_id = turn1["turnId"].as_str().expect("turn1_id").to_string();
+        db.complete_session_turn_with_params(
+            af_desk_db::write_sessions::CompleteSessionTurnParams {
+                session_id: &session_id,
+                thread_id: &thread1,
+                turn_id: &turn1_id,
+                assistant_text: express_assistant_text,
+                resume_token: None,
+                file_evidence: None,
+                genui_blocks: built_valid.entries,
+                expected_provider: None,
+                expected_account_id: None,
+            },
+        )
+        .expect("complete turn 1");
+
+        let (st, first_fetch) = http_req(
+            port,
+            Some(OWNER_TOKEN),
+            Method::GET,
+            &format!("/api/sessions/{session_id}"),
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{first_fetch}");
+        let items1 = first_fetch["items"].as_array().expect("items array");
+        let assistant1 = items1
+            .iter()
+            .find(|rec| {
+                rec["turnId"].as_str() == Some(turn1_id.as_str())
+                    && rec["item"]["kind"].as_str() == Some("assistant_message")
+            })
+            .expect("turn 1 assistant item");
+        let blocks1 = assistant1["item"]["genuiBlocks"]
+            .as_array()
+            .expect("genuiBlocks on turn 1");
+        assert_eq!(blocks1.len(), 1);
+        assert_eq!(blocks1[0]["fenceIndex"], 0);
+        assert_eq!(blocks1[0]["a2ui"]["version"], "1.0");
+        assert_eq!(blocks1[0]["a2ui"]["root"], "root");
+        assert!(
+            blocks1[0]["blockId"]
+                .as_str()
+                .is_some_and(|id| id.ends_with(":0"))
+        );
+
+        let (st, reconnect_fetch) = http_req(
+            port,
+            Some(OWNER_TOKEN),
+            Method::GET,
+            &format!("/api/sessions/{session_id}"),
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{reconnect_fetch}");
+        let assistant1_reconnect = reconnect_fetch["items"]
+            .as_array()
+            .expect("reconnect items")
+            .iter()
+            .find(|rec| {
+                rec["turnId"].as_str() == Some(turn1_id.as_str())
+                    && rec["item"]["kind"].as_str() == Some("assistant_message")
+            })
+            .expect("turn 1 assistant on reconnect");
+        assert_eq!(
+            assistant1_reconnect["item"]["genuiBlocks"], assistant1["item"]["genuiBlocks"],
+            "reconnect/reload must return identical stored genuiBlocks"
+        );
+        let replayed = af_protocol::a2ui_express::validate_stored_record(
+            &assistant1_reconnect["item"]["genuiBlocks"][0]["block"],
+            &af_protocol::a2ui_express::A2UiCompileOptions::for_untrusted_model("replay-e2e"),
+        )
+        .expect("replayed Express surface validates read-only");
+        assert_eq!(
+            replayed.surface.replay_mode,
+            af_protocol::a2ui_express::A2UiReplayMode::ReadOnlyReplay
+        );
+        assert!(!replayed.auto_dispatch_actions);
+
+        let rejected_assistant_text = concat!(
+            "<a2ui>\n",
+            "root = Card(Modal(Text(\"blocked\")))\n",
+            "</a2ui>\n",
+            "<a2ui-json>\n",
+            "{\"kind\":\"choice_list\",\"title\":\"bypass\",\"content\":{\"options\":[{\"id\":\"a\",\"title\":\"A\"}]}}\n",
+            "</a2ui-json>"
+        );
+        let built_rejected = build_session_genui_blocks_in(
+            rejected_assistant_text,
+            Some(repo_dir.clone()),
+            ConversationScope::session(Arc::clone(&db), &session_id),
+        )
+        .await;
+        assert!(built_rejected.entries.is_empty());
+
+        let turn2 = db
+            .append_session_turn_message(
+                &session_id,
+                "messages",
+                &json!({ "text": "차단 테스트" }),
+                af_desk_db::write_sessions::TurnOrigin::Host,
+            )
+            .expect("append turn 2");
+        let thread2 = turn2["threadId"].as_str().expect("thread2").to_string();
+        let turn2_id = turn2["turnId"].as_str().expect("turn2_id").to_string();
+        db.complete_session_turn_with_params(
+            af_desk_db::write_sessions::CompleteSessionTurnParams {
+                session_id: &session_id,
+                thread_id: &thread2,
+                turn_id: &turn2_id,
+                assistant_text: rejected_assistant_text,
+                resume_token: None,
+                file_evidence: None,
+                genui_blocks: built_rejected.entries,
+                expected_provider: None,
+                expected_account_id: None,
+            },
+        )
+        .expect("complete turn 2");
+
+        let (st, after_rejected) = http_req(
+            port,
+            Some(OWNER_TOKEN),
+            Method::GET,
+            &format!("/api/sessions/{session_id}"),
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{after_rejected}");
+        let assistant2 = after_rejected["items"]
+            .as_array()
+            .expect("items after turn 2")
+            .iter()
+            .find(|rec| {
+                rec["turnId"].as_str() == Some(turn2_id.as_str())
+                    && rec["item"]["kind"].as_str() == Some("assistant_message")
+            })
+            .expect("turn 2 assistant item");
+        assert!(assistant2["item"].get("genuiBlocks").is_none());
+
+        drop(db);
+        srv.shutdown().await;
+    }
 }

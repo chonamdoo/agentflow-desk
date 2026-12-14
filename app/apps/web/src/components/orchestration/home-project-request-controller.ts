@@ -1,34 +1,134 @@
-import type { UserInputInit } from "@codeden/contracts";
-import { useCallback, useMemo, useRef, useState } from "react";
+import type { Snapshot, UserInputInit } from "@codeden/contracts";
+import { useQueryClient } from "@tanstack/react-query";
+import { useCallback, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { useHostControlLocks } from "@/components/shell/host-mode-banner";
 import {
   type HomeProjectRequestUiState,
   type HomeProjectTargetOption,
   parseHomeProjectDirective,
 } from "@/components/ui/design-system";
 import { useClient } from "@/lib/api";
-import type { HomeProjectCandidate, HomeProjectRequestResult } from "@/lib/api/feature-apis";
+import type {
+  HomeProjectCandidate,
+  HomeProjectRequestInput,
+  HomeProjectRequestResult,
+} from "@/lib/api/feature-apis";
 import { ApiRequestError } from "@/lib/api/http";
-import { useSnapshotData } from "@/lib/queries";
+import {
+  createOfflineApiError,
+  isClientDisconnected,
+  offlineActionErrorMessage,
+} from "@/lib/offline-guard";
+import { snapshotKey, useSnapshotData } from "@/lib/queries";
+import { draftActionAllowed, getDraft, useComposerStore } from "@/stores/composer";
+import {
+  getComposerDraftAuthEpoch,
+  useComposerDraftAuthEpoch,
+} from "@/stores/composer-draft-storage";
+import { draftsLocked, useConnectionStore } from "@/stores/connection";
 
 export const HOME_PROJECT_ATTACHMENTS_UNSUPPORTED_MESSAGE =
   "PM 직접 요청에는 첨부 파일을 함께 보낼 수 없어요. 첨부를 빼고 보내거나 프로젝트 PM 대화에서 보내 주세요.";
 
-function nextRequestId(): string {
+const HOME_PROJECT_READONLY_BLOCKED_MESSAGE = "읽기 전용 권한에서는 PM 요청을 보낼 수 없어요.";
+
+const HOME_PROJECT_LOCKED_BLOCKED_MESSAGE =
+  "읽기 전용 또는 잠금 상태에서는 PM 요청을 보낼 수 없어요.";
+
+const HOME_PROJECT_INVALID_TARGET_MESSAGE =
+  "저장된 프로젝트에 보낼 수 없어요. 대상을 다시 선택하거나 지정을 해제해 주세요.";
+
+const HOME_PROJECT_PAUSED_MESSAGE =
+  "프로젝트가 일시 정지 상태예요. 정지를 해제한 뒤 다시 보내 주세요.";
+
+const IDLE: HomeProjectRequestUiState = { phase: "idle" };
+
+function nextRequestId(prefix: string): string {
   if (typeof crypto !== "undefined" && typeof crypto.randomUUID === "function") {
     return crypto.randomUUID();
   }
-  return `home-req-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
+  return `${prefix}-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
 }
 
-export function formatHomeProjectRequestError(error: unknown): string {
+function extractWakeProvenance(wake?: Record<string, unknown>): string | null {
+  const raw = wake?.provenance;
+  if (typeof raw !== "string") return null;
+  const trimmed = raw.trim();
+  return trimmed.length > 0 ? trimmed : null;
+}
+
+interface ClassifiedError {
+  readonly code: string | null;
+  readonly message: string;
+  readonly canRetry: boolean;
+  readonly readOnly: boolean;
+}
+
+function classifyHomeProjectRequestError(error: unknown): ClassifiedError {
+  const status = error instanceof ApiRequestError ? error.status : null;
   const code = error instanceof ApiRequestError ? error.code : "";
+  const normalizedCode = code.trim().toLowerCase();
   const raw = error instanceof Error ? error.message : "";
-  const signal = `${code} ${raw}`.toLowerCase();
-  if (signal.includes("estop_active")) {
-    return "전체 정지가 켜져 있어 요청을 전달할 수 없어요. 정지를 해제한 뒤 다시 시도해 주세요.";
+  const signal = `${normalizedCode} ${raw}`.toLowerCase();
+
+  if (normalizedCode === "offline" || signal.includes("offline")) {
+    return {
+      code: "offline",
+      message: raw.trim() || offlineActionErrorMessage(),
+      canRetry: true,
+      readOnly: false,
+    };
+  }
+  if (normalizedCode === "estop_active" || signal.includes("estop_active")) {
+    return {
+      code: "estop_active",
+      message:
+        "전체 정지가 켜져 있어 요청을 전달할 수 없어요. 정지를 해제한 뒤 다시 시도해 주세요.",
+      canRetry: false,
+      readOnly: false,
+    };
+  }
+  if (normalizedCode === "protected_path" || signal.includes("protected_path")) {
+    return {
+      code: "protected_path",
+      message: "보호된 경로 정책으로 요청이 차단되었어요. 허용된 프로젝트에서 다시 시도해 주세요.",
+      canRetry: false,
+      readOnly: false,
+    };
+  }
+  if (normalizedCode === "forbidden_origin" || signal.includes("forbidden_origin")) {
+    return {
+      code: "forbidden_origin",
+      message:
+        "허용되지 않은 출처에서 보낸 요청이에요. 앱 화면을 새로고침한 뒤 다시 시도해 주세요.",
+      canRetry: false,
+      readOnly: false,
+    };
+  }
+  if (status === 401 || normalizedCode === "unauthorized" || signal.includes("unauthorized")) {
+    return {
+      code: normalizedCode || "unauthorized",
+      message: "인증이 만료되거나 철회되어 요청을 전달할 수 없어요. 다시 로그인해 주세요.",
+      canRetry: false,
+      readOnly: false,
+    };
+  }
+  if (status === 403 && (normalizedCode === "forbidden" || normalizedCode === "")) {
+    return {
+      code: "forbidden",
+      message: HOME_PROJECT_READONLY_BLOCKED_MESSAGE,
+      canRetry: false,
+      readOnly: true,
+    };
   }
   if (signal.includes("target_epoch_mismatch")) {
-    return "프로젝트 상태가 바뀌어 요청을 전달하지 못했어요. 목록을 확인한 뒤 다시 시도해 주세요.";
+    return {
+      code: "target_epoch_mismatch",
+      message:
+        "프로젝트 상태가 바뀌어 요청을 전달하지 못했어요. 목록을 확인한 뒤 다시 시도해 주세요.",
+      canRetry: false,
+      readOnly: false,
+    };
   }
   if (
     signal.includes("binding_already_consumed") ||
@@ -36,30 +136,95 @@ export function formatHomeProjectRequestError(error: unknown): string {
     signal.includes("request_id_reused") ||
     signal.includes("home_message_already_bound")
   ) {
-    return "이미 처리된 요청이에요. 새 요청을 다시 보내 주세요.";
+    const conflictCode =
+      normalizedCode ||
+      (signal.includes("request_id_reused")
+        ? "request_id_reused"
+        : signal.includes("binding_not_pending")
+          ? "binding_not_pending"
+          : signal.includes("home_message_already_bound")
+            ? "home_message_already_bound"
+            : "binding_already_consumed");
+    return {
+      code: conflictCode,
+      message: "이미 처리된 요청이에요. 새 요청을 다시 보내 주세요.",
+      canRetry: false,
+      readOnly: false,
+    };
   }
   if (signal.includes("binding_not_found")) {
-    return "요청 정보를 찾지 못했어요. 새 요청을 다시 보내 주세요.";
+    return {
+      code: "binding_not_found",
+      message: "요청 정보를 찾지 못했어요. 새 요청을 다시 보내 주세요.",
+      canRetry: false,
+      readOnly: false,
+    };
   }
   if (signal.includes("raw_sha256_mismatch")) {
-    return "원래 요청 내용과 달라 확인하지 못했어요. 다시 요청해 주세요.";
+    return {
+      code: "raw_sha256_mismatch",
+      message: "원래 요청 내용과 달라 확인하지 못했어요. 다시 요청해 주세요.",
+      canRetry: false,
+      readOnly: false,
+    };
   }
   if (signal.includes("target_not_candidate")) {
-    return "선택한 프로젝트가 후보 목록에 없어요. 후보 중에서 다시 선택해 주세요.";
+    return {
+      code: "target_not_candidate",
+      message: "선택한 프로젝트가 후보 목록에 없어요. 후보 중에서 다시 선택해 주세요.",
+      canRetry: false,
+      readOnly: false,
+    };
   }
   if (signal.includes("target_required")) {
-    return "요청을 보낼 프로젝트를 선택하거나 이름을 입력해 주세요.";
+    return {
+      code: "target_required",
+      message: "요청을 보낼 프로젝트를 선택하거나 이름을 입력해 주세요.",
+      canRetry: false,
+      readOnly: false,
+    };
   }
   if (signal.includes("turn_budget_exhausted")) {
-    return "이 요청의 자동 전달 한도에 도달했어요. 프로젝트 PM 대화에서 이어서 진행해 주세요.";
+    return {
+      code: "turn_budget_exhausted",
+      message: "이 요청의 자동 전달 한도에 도달했어요. 프로젝트 PM 대화에서 이어서 진행해 주세요.",
+      canRetry: false,
+      readOnly: false,
+    };
   }
   if (signal.includes("project_not_found")) {
-    return "대상 프로젝트를 찾지 못했어요. 활성 프로젝트인지 확인해 주세요.";
+    return {
+      code: "project_not_found",
+      message: "대상 프로젝트를 찾지 못했어요. 활성 프로젝트인지 확인해 주세요.",
+      canRetry: false,
+      readOnly: false,
+    };
   }
   if (raw.trim()) {
-    return raw.trim();
+    return {
+      code: normalizedCode || null,
+      message: raw.trim(),
+      canRetry: status === null || status >= 500 || status === 0,
+      readOnly: false,
+    };
   }
-  return "요청을 처리하지 못했어요.";
+  return {
+    code: normalizedCode || null,
+    message: "요청을 처리하지 못했어요.",
+    canRetry: status === null || status >= 500 || status === 0,
+    readOnly: false,
+  };
+}
+
+export function formatHomeProjectRequestError(error: unknown): string {
+  return classifyHomeProjectRequestError(error).message;
+}
+
+interface PendingRetryRequest {
+  readonly requestId: string;
+  readonly homeMessageId: string;
+  readonly targetKey: string;
+  readonly content: string;
 }
 
 export type HomeProjectInterceptDecision =
@@ -73,6 +238,7 @@ export interface HomeProjectRequestController {
   setSelectedProjectId: (projectId: string | null) => void;
   state: HomeProjectRequestUiState;
   isBusy: boolean;
+  isLocked: boolean;
   checkIntercept: (input: UserInputInit) => HomeProjectInterceptDecision;
   reportBlocked: (targetLabel: string, content: string, message: string) => void;
   sendTargeted: (input: UserInputInit) => Promise<HomeProjectRequestResult | null>;
@@ -80,223 +246,364 @@ export interface HomeProjectRequestController {
   dismiss: () => void;
 }
 
-export function useHomeProjectRequestController(): HomeProjectRequestController {
+type ResolvedRequest =
+  | Exclude<HomeProjectInterceptDecision, { kind: "send" }>
+  | { kind: "send"; targetLabel: string; request: HomeProjectRequestInput };
+
+export function useHomeProjectRequestController(
+  draftKey = "role:orchestrator",
+): HomeProjectRequestController {
   const client = useClient();
+  const queryClient = useQueryClient();
+  const hostLocks = useHostControlLocks();
+  const epoch = useComposerDraftAuthEpoch();
+  const authLocked = useConnectionStore(
+    (s) => draftsLocked(s) || (Boolean(client.draftIdentity) && s.auth !== "ok"),
+  );
+  const hostLocked = useConnectionStore((s) => s.hostMode !== "normal");
+  const [readOnlyEpoch, setReadOnlyEpoch] = useState<number | null>(null);
+  const readOnlyDenied = readOnlyEpoch === epoch;
+  const isLocked = authLocked || readOnlyDenied || hostLocked || hostLocks.hostMode !== "normal";
+  const scope = useMemo(() => ({ draftKey, epoch, authLocked }), [draftKey, epoch, authLocked]);
+  const activeScope = useRef<typeof scope | null>(null);
+  const [state, setState] = useState<HomeProjectRequestUiState>(IDLE);
+  const stateRef = useRef(state);
+  const [confirmingBindingId, setConfirmingBindingId] = useState<string | null>(null);
+  const pendingSendRef = useRef<number | null>(null);
+  const pendingConfirmRef = useRef<number | null>(null);
+  const lastFailedRequestRef = useRef<PendingRetryRequest | null>(null);
+  const requestSeqRef = useRef(0);
+
+  const show = useCallback((next: HomeProjectRequestUiState) => {
+    stateRef.current = next;
+    setState(next);
+  }, []);
+
+  useLayoutEffect(() => {
+    activeScope.current = scope;
+    show(IDLE);
+    setConfirmingBindingId(null);
+    return () => {
+      activeScope.current = null;
+      requestSeqRef.current += 1;
+      pendingSendRef.current = null;
+      pendingConfirmRef.current = null;
+      lastFailedRequestRef.current = null;
+    };
+  }, [scope, show]);
+
+  const isCurrent = useCallback(() => {
+    const connection = useConnectionStore.getState();
+    return (
+      activeScope.current === scope &&
+      !scope.authLocked &&
+      scope.epoch === getComposerDraftAuthEpoch() &&
+      !draftsLocked(connection) &&
+      (!client.draftIdentity || connection.auth === "ok")
+    );
+  }, [client, scope]);
+
   const snapshotProjects = useSnapshotData((s) => s.projects, []);
-  const projects = useMemo<HomeProjectTargetOption[]>(
+  const recipient = useComposerStore((s) => getDraft(s, draftKey).recipient);
+  const projects = useMemo(
     () =>
       snapshotProjects
-        .filter((p) => !p.archivedAt)
+        .filter(
+          (p) =>
+            !p.archivedAt &&
+            (p.id !== recipient?.id || (p.createdAt === recipient.createdAt && !p.killSwitch)),
+        )
         .map((p) => ({ id: p.id, name: p.name, createdAt: p.createdAt })),
-    [snapshotProjects],
+    [recipient, snapshotProjects],
   );
-  const [selectedProjectId, setSelectedProjectId] = useState<string | null>(null);
-  const [state, setState] = useState<HomeProjectRequestUiState>({ phase: "idle" });
-  const [confirmingBindingId, setConfirmingBindingId] = useState<string | null>(null);
-  const pendingSendRef = useRef(false);
-  const pendingConfirmBindingRef = useRef<string | null>(null);
-  const requestSeqRef = useRef(0);
-  const stateRef = useRef(state);
-  stateRef.current = state;
-
-  const activeSelectedProject = useMemo(
-    () => (selectedProjectId ? (projects.find((p) => p.id === selectedProjectId) ?? null) : null),
-    [projects, selectedProjectId],
+  const setSelectedProjectId = useCallback(
+    (id: string | null) => {
+      if (!isCurrent() || !draftActionAllowed(epoch)) return;
+      const store = useComposerStore.getState();
+      if (id === null) {
+        store.setRecipient(draftKey, undefined);
+        return;
+      }
+      const selected = projects.find((p) => p.id === id);
+      if (!selected) return;
+      const live = queryClient
+        .getQueryData<Snapshot>(snapshotKey)
+        ?.projects.find((p) => p.id === id);
+      if (!live || live.archivedAt || live.createdAt !== selected.createdAt) return;
+      store.setRecipient(draftKey, { id, createdAt: live.createdAt });
+    },
+    [draftKey, epoch, isCurrent, projects, queryClient],
   );
 
-  const projectNameFor = useCallback(
-    (projectId: string, fallback?: string) =>
-      projects.find((p) => p.id === projectId)?.name ?? fallback ?? projectId,
-    [projects],
-  );
+  const lockMessage = useCallback(() => {
+    if (isClientDisconnected()) return offlineActionErrorMessage();
+    if (readOnlyDenied) return HOME_PROJECT_READONLY_BLOCKED_MESSAGE;
+    const hostMode = queryClient.getQueryData<Snapshot>(snapshotKey)?.hostMode;
+    if (!draftActionAllowed(epoch) || (hostMode && hostMode !== "normal")) {
+      return HOME_PROJECT_LOCKED_BLOCKED_MESSAGE;
+    }
+    return null;
+  }, [epoch, queryClient, readOnlyDenied]);
 
-  const resolveTarget = useCallback(
-    (input: UserInputInit) => {
-      const trimmed = input.text.trim();
-      if (activeSelectedProject) {
-        if (!trimmed) return null;
+  const resolveRequest = useCallback(
+    (input: UserInputInit): ResolvedRequest => {
+      if (!isCurrent()) {
         return {
-          content: trimmed,
-          targetProjectId: activeSelectedProject.id,
-          targetEpoch: activeSelectedProject.createdAt,
-          targetLabel: activeSelectedProject.name,
+          kind: "blocked",
+          targetLabel: "PM",
+          content: "",
+          message: HOME_PROJECT_LOCKED_BLOCKED_MESSAGE,
         };
       }
-      if (!trimmed) return null;
-      const directive = parseHomeProjectDirective(trimmed);
-      if (!directive) return null;
+      const live = getDraft(useComposerStore.getState(), draftKey).recipient;
+      const directive = recipient ? null : parseHomeProjectDirective(input.text);
+      if (!recipient && !live && !directive) return { kind: "none" };
+      const content = directive?.content ?? input.text.trim();
+      const project = recipient
+        ? queryClient
+            .getQueryData<Snapshot>(snapshotKey)
+            ?.projects.find((p) => p.id === recipient.id)
+        : undefined;
+      const targetLabel = project?.name ?? recipient?.id ?? directive?.projectName ?? "PM";
+      const blocked = (message: string) => ({
+        kind: "blocked" as const,
+        targetLabel,
+        content,
+        message,
+      });
+      if (live?.id !== recipient?.id || live?.createdAt !== recipient?.createdAt) {
+        return blocked(HOME_PROJECT_INVALID_TARGET_MESSAGE);
+      }
+      if (
+        recipient &&
+        (!project || project.archivedAt || project.createdAt !== recipient.createdAt)
+      ) {
+        return blocked(HOME_PROJECT_INVALID_TARGET_MESSAGE);
+      }
+      if (project?.killSwitch) return blocked(HOME_PROJECT_PAUSED_MESSAGE);
+      if (input.attachments?.length) return blocked(HOME_PROJECT_ATTACHMENTS_UNSUPPORTED_MESSAGE);
+      if (!content) return { kind: "none" };
+      const reason = lockMessage();
+      if (reason) return blocked(reason);
       return {
-        content: directive.content,
-        projectName: directive.projectName,
-        targetLabel: directive.projectName,
+        kind: "send",
+        targetLabel,
+        request: recipient
+          ? { content, targetProjectId: recipient.id, targetEpoch: recipient.createdAt }
+          : { content, projectName: targetLabel },
       };
     },
-    [activeSelectedProject],
+    [draftKey, isCurrent, lockMessage, queryClient, recipient],
   );
 
   const checkIntercept = useCallback(
     (input: UserInputInit): HomeProjectInterceptDecision => {
-      const hasAttachments = (input.attachments?.length ?? 0) > 0;
-      const trimmed = input.text.trim();
-      if (activeSelectedProject) {
-        if (hasAttachments) {
-          return {
-            kind: "blocked",
-            targetLabel: activeSelectedProject.name,
-            content: trimmed,
-            message: HOME_PROJECT_ATTACHMENTS_UNSUPPORTED_MESSAGE,
-          };
-        }
-        return trimmed ? { kind: "send" } : { kind: "none" };
-      }
-      const directive = parseHomeProjectDirective(trimmed);
-      if (!directive) return { kind: "none" };
-      if (hasAttachments) {
-        return {
-          kind: "blocked",
-          targetLabel: directive.projectName,
-          content: directive.content,
-          message: HOME_PROJECT_ATTACHMENTS_UNSUPPORTED_MESSAGE,
-        };
-      }
-      return { kind: "send" };
+      const decision = resolveRequest(input);
+      return decision.kind === "send" ? { kind: "send" } : decision;
     },
-    [activeSelectedProject],
+    [resolveRequest],
   );
 
-  const reportBlocked = useCallback((targetLabel: string, content: string, message: string) => {
-    requestSeqRef.current += 1;
-    setState({ phase: "error", targetLabel, content, message });
-  }, []);
+  const reportBlocked = useCallback(
+    (targetLabel: string, content: string, message: string) => {
+      if (!isCurrent()) return;
+      requestSeqRef.current += 1;
+      const errorCode =
+        message === HOME_PROJECT_ATTACHMENTS_UNSUPPORTED_MESSAGE
+          ? "attachments_unsupported"
+          : message === offlineActionErrorMessage()
+            ? "offline"
+            : message === HOME_PROJECT_READONLY_BLOCKED_MESSAGE
+              ? "forbidden"
+              : message === HOME_PROJECT_LOCKED_BLOCKED_MESSAGE
+                ? "host_locked"
+                : "blocked";
+      show({
+        phase: "error",
+        targetLabel,
+        content,
+        message,
+        errorCode,
+        failedAt: new Date().toISOString(),
+        canRetry: errorCode === "offline",
+      });
+    },
+    [isCurrent, show],
+  );
+
+  const showResult = useCallback(
+    (result: HomeProjectRequestResult, content: string, targetLabel: string) => {
+      if (result.kind === "ambiguous_project_target") {
+        show({
+          phase: "ambiguous",
+          bindingId: result.bindingId,
+          reason: result.reason,
+          content,
+          candidates: result.candidates,
+          error: null,
+          errorFailedAt: null,
+        });
+        return;
+      }
+      const snapshot = queryClient.getQueryData<Snapshot>(snapshotKey);
+      const project = snapshot?.projects.find((p) => p.id === result.projectId);
+      show({
+        phase: "delivered",
+        bindingId: result.bindingId,
+        homeMessageId: result.homeMessageId,
+        projectId: result.projectId,
+        projectName: project?.name ?? targetLabel,
+        sessionId: result.sessionId,
+        provenance: extractWakeProvenance(result.wake),
+        deliveredAt: new Date().toISOString(),
+        content,
+      });
+      void queryClient.invalidateQueries({ queryKey: snapshotKey });
+      void queryClient.invalidateQueries({ queryKey: ["session", result.sessionId] });
+    },
+    [queryClient, show],
+  );
 
   const sendTargeted = useCallback(
     async (input: UserInputInit): Promise<HomeProjectRequestResult | null> => {
-      const target = resolveTarget(input);
-      if (!target || pendingSendRef.current || (input.attachments?.length ?? 0) > 0) {
-        return null;
+      if (pendingSendRef.current !== null) return null;
+      const decision = resolveRequest(input);
+      if (decision.kind === "none") return null;
+      if (decision.kind === "blocked") {
+        const { targetLabel, content, message } = decision;
+        reportBlocked(targetLabel, content, message);
+        if (message === HOME_PROJECT_ATTACHMENTS_UNSUPPORTED_MESSAGE) return null;
+        if (message === offlineActionErrorMessage()) throw createOfflineApiError();
+        if (message === HOME_PROJECT_READONLY_BLOCKED_MESSAGE) {
+          throw new ApiRequestError(403, "forbidden", message);
+        }
+        if (message === HOME_PROJECT_LOCKED_BLOCKED_MESSAGE) {
+          throw new ApiRequestError(403, "host_locked", message);
+        }
+        throw new ApiRequestError(409, "target_unavailable", message);
       }
-      pendingSendRef.current = true;
+
+      const { request, targetLabel } = decision;
+      const { content, targetProjectId, targetEpoch, projectName } = request;
+      const targetKey = targetProjectId
+        ? `id:${targetProjectId}:${targetEpoch}`
+        : `name:${projectName}`;
+      const previous = lastFailedRequestRef.current;
+      const retry =
+        previous?.targetKey === targetKey && previous.content === content
+          ? previous
+          : {
+              requestId: nextRequestId("home-req"),
+              homeMessageId: nextRequestId("home-msg"),
+              targetKey,
+              content,
+            };
       const seq = ++requestSeqRef.current;
-      setState({
-        phase: "sending",
-        targetLabel: target.targetLabel,
-        content: target.content,
-      });
+      pendingSendRef.current = seq;
+      show({ phase: "sending", targetLabel, content });
       try {
         const result = await client.orchestration.sendHomeProjectRequest({
-          content: target.content,
-          targetProjectId: target.targetProjectId,
-          projectName: target.projectName,
-          targetEpoch: target.targetEpoch,
-          requestId: nextRequestId(),
+          ...request,
+          requestId: retry.requestId,
+          homeMessageId: retry.homeMessageId,
         });
-        if (requestSeqRef.current !== seq) {
-          return result;
-        }
-        if (result.kind === "delivered") {
-          setState({
-            phase: "delivered",
-            bindingId: result.bindingId,
-            projectId: result.projectId,
-            projectName: projectNameFor(result.projectId, target.targetLabel),
-            sessionId: result.sessionId,
-            content: target.content,
-          });
-        } else {
-          setState({
-            phase: "ambiguous",
-            bindingId: result.bindingId,
-            reason: result.reason,
-            content: target.content,
-            candidates: result.candidates,
-            error: null,
-          });
-        }
+        if (requestSeqRef.current !== seq || !isCurrent()) return null;
+        lastFailedRequestRef.current = null;
+        showResult(result, content, targetLabel);
         return result;
       } catch (error) {
-        if (requestSeqRef.current === seq) {
-          const message = formatHomeProjectRequestError(error);
-          setState({
-            phase: "error",
-            targetLabel: target.targetLabel,
-            content: target.content,
-            message,
-          });
+        if (requestSeqRef.current !== seq || !isCurrent()) throw error;
+        const classified = classifyHomeProjectRequestError(error);
+        if (classified.readOnly) setReadOnlyEpoch(epoch);
+        lastFailedRequestRef.current = classified.canRetry ? retry : null;
+        if (
+          classified.code === "binding_already_consumed" ||
+          classified.code === "binding_not_pending" ||
+          classified.code === "home_message_already_bound"
+        ) {
+          void queryClient.invalidateQueries({ queryKey: snapshotKey });
         }
+        show({
+          phase: "error",
+          targetLabel,
+          projectId: targetProjectId ?? null,
+          content,
+          message: classified.message,
+          errorCode: classified.code,
+          failedAt: new Date().toISOString(),
+          canRetry: classified.canRetry,
+        });
         throw error;
       } finally {
-        pendingSendRef.current = false;
+        if (pendingSendRef.current === seq) pendingSendRef.current = null;
       }
     },
-    [client, projectNameFor, resolveTarget],
+    [client, epoch, isCurrent, queryClient, reportBlocked, resolveRequest, show, showResult],
   );
 
   const confirmCandidate = useCallback(
     async (candidate: HomeProjectCandidate): Promise<void> => {
-      const current = stateRef.current;
-      if (current.phase !== "ambiguous") return;
-      if (pendingConfirmBindingRef.current === current.bindingId) return;
-      const bindingId = current.bindingId;
-      const originalContent = current.content;
-      pendingConfirmBindingRef.current = bindingId;
+      if (!isCurrent() || state.phase !== "ambiguous" || stateRef.current !== state) return;
+      if (pendingConfirmRef.current !== null) return;
+      const { bindingId, content, candidates } = state;
+      const selected = candidates.find(
+        (c) => c.projectId === candidate.projectId && c.targetEpoch === candidate.targetEpoch,
+      );
+      if (!selected) return;
+      const project = queryClient
+        .getQueryData<Snapshot>(snapshotKey)
+        ?.projects.find((p) => p.id === selected.projectId);
+      const reason =
+        lockMessage() ??
+        (project?.archivedAt
+          ? HOME_PROJECT_INVALID_TARGET_MESSAGE
+          : project?.killSwitch
+            ? HOME_PROJECT_PAUSED_MESSAGE
+            : null);
+      if (reason) {
+        show({ ...state, error: reason, errorFailedAt: new Date().toISOString() });
+        return;
+      }
+      const seq = ++requestSeqRef.current;
+      pendingConfirmRef.current = seq;
       setConfirmingBindingId(bindingId);
       try {
         const result = await client.orchestration.confirmHomeProjectRequest(bindingId, {
-          content: originalContent,
-          targetProjectId: candidate.projectId,
-          targetEpoch: candidate.targetEpoch,
+          content,
+          targetProjectId: selected.projectId,
+          targetEpoch: selected.targetEpoch,
         });
-        setState((prev) => {
-          if (prev.phase !== "ambiguous" || prev.bindingId !== bindingId) {
-            return prev;
-          }
-          if (result.kind === "delivered") {
-            return {
-              phase: "delivered",
-              bindingId: result.bindingId,
-              projectId: result.projectId,
-              projectName: projectNameFor(result.projectId, candidate.projectName),
-              sessionId: result.sessionId,
-              content: originalContent,
-            };
-          }
-          return {
-            phase: "ambiguous",
-            bindingId: result.bindingId,
-            reason: result.reason,
-            content: originalContent,
-            candidates: result.candidates,
-            error: null,
-          };
-        });
+        if (requestSeqRef.current !== seq || !isCurrent()) return;
+        showResult(result, content, selected.projectName);
       } catch (error) {
-        const message = formatHomeProjectRequestError(error);
-        setState((prev) =>
-          prev.phase === "ambiguous" && prev.bindingId === bindingId
-            ? { ...prev, error: message }
-            : prev,
-        );
+        if (requestSeqRef.current !== seq || !isCurrent()) return;
+        const classified = classifyHomeProjectRequestError(error);
+        if (classified.readOnly) setReadOnlyEpoch(epoch);
+        show({ ...state, error: classified.message, errorFailedAt: new Date().toISOString() });
       } finally {
-        if (pendingConfirmBindingRef.current === bindingId) {
-          pendingConfirmBindingRef.current = null;
+        if (pendingConfirmRef.current === seq) {
+          pendingConfirmRef.current = null;
+          setConfirmingBindingId(null);
         }
-        setConfirmingBindingId((prev) => (prev === bindingId ? null : prev));
       }
     },
-    [client, projectNameFor],
+    [client, epoch, isCurrent, lockMessage, queryClient, show, showResult, state],
   );
 
   const dismiss = useCallback(() => {
+    if (!isCurrent()) return;
     requestSeqRef.current += 1;
-    setState({ phase: "idle" });
-  }, []);
+    lastFailedRequestRef.current = null;
+    show(IDLE);
+  }, [isCurrent, show]);
 
   return {
     projects,
-    selectedProjectId: activeSelectedProject?.id ?? null,
+    selectedProjectId: recipient?.id ?? null,
     setSelectedProjectId,
-    state,
+    state: authLocked ? IDLE : state,
     isBusy: state.phase === "sending" || confirmingBindingId !== null,
+    isLocked,
     checkIntercept,
     reportBlocked,
     sendTargeted,

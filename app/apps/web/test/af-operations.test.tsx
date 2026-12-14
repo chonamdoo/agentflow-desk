@@ -4,6 +4,7 @@ import { toast } from "sonner";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { AfCardList } from "@/components/af/af-card-list";
 import { AfCardRow } from "@/components/af/af-card-row";
+import { buildBuiltinCompositionItems } from "@/components/af/af-composition-helpers";
 import { AfHoldBanner, AfHoldButton } from "@/components/af/af-hold-banner";
 import { AfInboxCard } from "@/components/af/af-inbox-card";
 import { ApiRequestError, createFetcher } from "@/lib/api/http";
@@ -341,7 +342,7 @@ describe("AgentFlow UI operations", () => {
               },
               hasLiveRuns: false,
               activeRunCount: 0,
-              builtins: [],
+              builtins: buildBuiltinCompositionItems(),
               customs: [],
             });
           }
@@ -356,6 +357,11 @@ describe("AgentFlow UI operations", () => {
         target: { value: "New task" },
       });
       fireEvent.change(screen.getByTestId("af-task-desc-input"), { target: { value: "Run it" } });
+      await waitFor(() =>
+        expect(screen.getByTestId<HTMLButtonElement>("af-start-dialog-submit").disabled).toBe(
+          false,
+        ),
+      );
       fireEvent.click(screen.getByTestId("af-start-dialog-submit"));
       await waitFor(() =>
         expect(error).toHaveBeenCalledWith("조작 실패", { description: expectedMessage }),

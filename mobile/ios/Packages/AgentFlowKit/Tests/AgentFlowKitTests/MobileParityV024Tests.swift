@@ -339,6 +339,10 @@ final class MobileParityV024Tests: XCTestCase {
             let method = request.httpMethod ?? "GET"
             let path = url.path
 
+            if method == "GET" && path == "/api/bots/rooms/room_new" {
+                let json = #"{"roomId":"room_new","roomSendScope":"bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","maxHops":6}"#
+                return (HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!, Data(json.utf8))
+            }
             if method == "POST" && path == "/api/bots/rooms" {
                 let body = try XCTUnwrap(try JSONSerialization.jsonObject(with: self.readBody(request)) as? [String: Any])
                 XCTAssertEqual(body["name"] as? String, "기획 회의")

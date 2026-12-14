@@ -13,6 +13,7 @@ import {
   liveClient,
   outageItem,
   snapshotHookWrapper,
+  stubSnapshotFetch,
 } from "./support/realtime";
 
 let stop: (() => void) | undefined;
@@ -60,7 +61,7 @@ describe("snapshot inbox refetch", () => {
       const counts: Array<number | undefined> = [];
       const hookCounts: Array<number | undefined> = [];
       vi.stubGlobal("WebSocket", MockWebSocket);
-      vi.stubGlobal("fetch", fetchSnapshot);
+      stubSnapshotFetch(fetchSnapshot);
       const offCache = queryClient.getQueryCache().subscribe(() => counts.push(alertCount()));
       stop = startRealtime(client, queryClient);
 
@@ -237,7 +238,7 @@ describe("snapshot inbox refetch", () => {
     const client = createHttpClient("http://localhost");
     const queryClient = new QueryClient();
     vi.stubGlobal("WebSocket", MockWebSocket);
-    vi.stubGlobal("fetch", fetchSnapshot);
+    stubSnapshotFetch(fetchSnapshot);
     stop = startRealtime(client, queryClient);
     const hook = renderHook(useSnapshot, { wrapper: snapshotHookWrapper(client, queryClient) });
 

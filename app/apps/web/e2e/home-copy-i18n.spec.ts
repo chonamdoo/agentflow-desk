@@ -30,15 +30,9 @@ test("G-29 & G-58: Home empty-state copy and Composer i18n on real af-desk-serve
 
     await test.step("0 projects in English shows honest onboarding copy and non-project suggestions", async () => {
       await page.goto(`${server.url}/`);
-      await expect(page.getByText("What should we build?")).toBeVisible();
-      await expect(
-        page.getByText(
-          "No projects are registered yet. Add a project folder below, or start a read-only chat here to plan your next task or ask how AgentFlow works.",
-        ),
-      ).toBeVisible();
-      await expect(
-        page.getByRole("button", { name: "Help me break down a feature idea into clear tasks" }),
-      ).toBeVisible();
+      await expect(page.getByText("How can I help?")).toBeVisible();
+      await expect(page.getByText("Start with a single note together.")).toBeVisible();
+      await expect(page.getByRole("button", { name: "Polish writing" })).toBeVisible();
       await expect(page.getByText(/Run a security audit across all projects/)).toHaveCount(0);
       await expect(page.getByText(/Which pull requests are waiting on me/)).toHaveCount(0);
       await expect(page.getByText(/Triage the open issues/)).toHaveCount(0);
@@ -51,26 +45,18 @@ test("G-29 & G-58: Home empty-state copy and Composer i18n on real af-desk-serve
       await expect(page.getByRole("group", { name: "Message composer" })).toBeVisible();
       await expect(page.getByRole("button", { name: "Attach files" })).toBeVisible();
 
-      await page
-        .getByRole("button", { name: "Help me break down a feature idea into clear tasks" })
-        .click();
-      await expect(enComposer).toHaveValue("Help me break down a feature idea into clear tasks");
+      await page.getByRole("button", { name: "Organize next steps" }).click();
+      await expect(enComposer).toHaveValue(
+        "Organize my next steps in priority order and note anything I should check first.",
+      );
       await enComposer.fill("");
     });
 
     await test.step("switching to Korean translates Home empty copy, Composer placeholder, aria-labels, and tooltip", async () => {
       await page.getByTestId("sidebar-language-toggle").click();
-      await expect(page.getByText("무엇을 만들어 볼까요?")).toBeVisible();
-      await expect(
-        page.getByText(
-          "아직 등록된 프로젝트가 없습니다. 아래에서 프로젝트 폴더를 추가하거나, 이곳에서 읽기 전용 대화로 작업 계획을 세우고 사용법을 물어보세요.",
-        ),
-      ).toBeVisible();
-      await expect(
-        page.getByRole("button", {
-          name: "새 기능 아이디어를 단계별 작업 계획으로 정리해 주세요",
-        }),
-      ).toBeVisible();
+      await expect(page.getByText("무엇을 도와드릴까요?")).toBeVisible();
+      await expect(page.getByText("한 줄의 메모부터 함께 시작해요.")).toBeVisible();
+      await expect(page.getByRole("button", { name: "할 일 정리하기" })).toBeVisible();
       await expect(page.getByText(/보안 감사/)).toHaveCount(0);
       await expect(page.getByText(/풀 리퀘스트/)).toHaveCount(0);
 
@@ -91,27 +77,17 @@ test("G-29 & G-58: Home empty-state copy and Composer i18n on real af-desk-serve
       ).toBeVisible();
     });
 
-    await test.step("adding a project shows the read-only Home copy and the available GitHub PR suggestion", async () => {
+    await test.step("adding a project keeps Home neutral and offers the project picker", async () => {
       await api(server, page, "POST", "/projects", {
         path: server.repo,
       });
 
       await page.reload();
-      await expect(page.getByText("무엇을 만들어 볼까요?")).toBeVisible();
-      await expect(
-        page.getByText("프로젝트 진행 상황, 미완료 작업, 최근 실행 결과를 물어보세요."),
-      ).toBeVisible();
-      await expect(
-        page.getByRole("button", { name: "내 프로젝트들에서 지금 어떤 작업이 진행 중인가요?" }),
-      ).toBeVisible();
-      await expect(
-        page.getByRole("button", {
-          name: "최근 실행 기록과 QA 상태, 검증 결과를 요약해 주세요",
-        }),
-      ).toBeVisible();
-      await expect(
-        page.getByRole("button", { name: "내 확인을 기다리는 풀 리퀘스트가 어떤 것인가요?" }),
-      ).toBeVisible();
+      await expect(page.getByText("무엇을 도와드릴까요?")).toBeVisible();
+      await expect(page.getByText("한 줄의 메모부터 함께 시작해요.")).toBeVisible();
+      await expect(page.getByRole("button", { name: "글 다듬기" })).toBeVisible();
+      await expect(page.getByRole("button", { name: "할 일 정리하기" })).toBeVisible();
+      await expect(page.getByRole("button", { name: "프로젝트 이어가기" })).toBeVisible();
       await expect(page.getByText(/보안 감사/)).toHaveCount(0);
       await expect(page.getByLabel("메시지", { exact: true })).toHaveAttribute(
         "placeholder",
@@ -119,13 +95,13 @@ test("G-29 & G-58: Home empty-state copy and Composer i18n on real af-desk-serve
       );
 
       await page.getByTestId("sidebar-language-toggle").click();
-      await expect(page.getByText("What should we build?")).toBeVisible();
+      await expect(page.getByText("How can I help?")).toBeVisible();
       await expect(page.getByLabel("Message", { exact: true })).toHaveAttribute(
         "placeholder",
         "Ask Home to check project progress, review status, or plan work…",
       );
       await expect(
-        page.getByRole("button", { name: "Which pull requests are waiting on me?" }),
+        page.getByRole("button", { name: "Continue a project" }),
       ).toBeVisible();
     });
   } finally {

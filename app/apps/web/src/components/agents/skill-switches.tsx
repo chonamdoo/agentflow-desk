@@ -26,5 +26,5 @@ export function useSkillSwitches(projectId: string | null) {
     };
   };
 
-  return { addon, dialog: null, refetch: () => list.refetch() };
+  return { addon, dialog: null, isPending: list.isPending, refetch: () => list.refetch() };
 }

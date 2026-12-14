@@ -39,60 +39,58 @@ export type McpServerTestRequest = z.infer<typeof McpServerTestRequest>;
 export const McpStdioEnv = z.enum(["inherit", "allowlist"]);
 export type McpStdioEnv = z.infer<typeof McpStdioEnv>;
 
-/** One tool a server offers. */
 export const McpTestTool = z.object({
   name: z.string(),
-  title: z.string().optional(),
-  /** Cut to `MCP_TEST_DESCRIPTION_LIMIT` characters. */
-  description: z.string().max(MCP_TEST_DESCRIPTION_LIMIT).optional(),
+  title: z.string().nullable().optional(),
+  description: z
+    .union([
+      z
+        .string()
+        .transform((v) =>
+          v.length > MCP_TEST_DESCRIPTION_LIMIT ? v.slice(0, MCP_TEST_DESCRIPTION_LIMIT) : v,
+        ),
+      z.null(),
+    ])
+    .optional(),
 });
 export type McpTestTool = z.infer<typeof McpTestTool>;
 
-/** Where a failed test stopped: starting the server, the handshake, or listing its tools. */
-export const McpTestStage = z.enum(["start", "connect", "list_tools"]);
+export const McpTestStage = z.enum([
+  "start",
+  "connect",
+  "list_tools",
+  "spawn",
+  "initialize",
+  "tools_list",
+  "schema_validation",
+  "secrets",
+  "config_validation",
+  "timeout",
+]);
 export type McpTestStage = z.infer<typeof McpTestStage>;
 
-/**
- * Result of a connection test (the `mcp.test` runner command and the HTTP route). A server
- * that fails is a result with `ok: false`, never a request error.
- */
 export const McpServerTestResult = z.discriminatedUnion("ok", [
   z.object({
     ok: z.literal(true),
-    /** Wall time from start to the end of `tools/list`. */
     durationMs: z.int().nonnegative(),
-    /** What the server reported in `initialize`. */
-    server: z.object({ name: z.string(), version: z.string(), title: z.string().optional() }),
-    /** The protocol version both sides agreed on, when known. */
+    server: z.object({
+      name: z.string(),
+      version: z.string(),
+      title: z.string().nullable().optional(),
+    }),
     protocolVersion: z.string().nullable(),
-    /**
-     * The tools on the pages read: every tool the server offers (0 when it has no tools
-     * capability), unless `morePages` is set.
-     */
     toolCount: z.int().nonnegative(),
-    /**
-     * The server still had pages after `MCP_TEST_MAX_PAGES`, which the test didn't read:
-     * `toolCount` is then a lower bound ("more than N tools").
-     */
     morePages: z.boolean(),
-    /** The first `MCP_TEST_MAX_TOOLS` of them. */
     tools: z.array(McpTestTool).max(MCP_TEST_MAX_TOOLS),
   }),
   z.object({
     ok: z.literal(false),
     durationMs: z.int().nonnegative(),
     stage: McpTestStage,
-    /** Why it failed, cut to `MCP_TEST_ERROR_LIMIT` characters. */
     error: z.string().max(MCP_TEST_ERROR_LIMIT),
-    /** The test ran out of time (the server was stopped). */
     timedOut: z.boolean(),
-    /** The end of a stdio server's stderr, when it wrote any. */
-    stderrTail: z.string().max(MCP_TEST_STDERR_LIMIT).optional(),
-    /**
-     * What may explain the failure beyond the error itself, such as the provider giving a
-     * stdio server only some of the environment (`McpStdioEnv` `allowlist`).
-     */
-    note: z.string().max(MCP_TEST_ERROR_LIMIT).optional(),
+    stderrTail: z.string().max(MCP_TEST_STDERR_LIMIT).nullable().optional(),
+    note: z.string().max(MCP_TEST_ERROR_LIMIT).nullable().optional(),
   }),
 ]);
 export type McpServerTestResult = z.infer<typeof McpServerTestResult>;
