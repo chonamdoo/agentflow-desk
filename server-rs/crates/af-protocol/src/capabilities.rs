@@ -87,6 +87,9 @@ define_capability_ids!(
     SessionsConversationQuote => "sessions.conversation_quote",
     SessionsApprovedRecall => "sessions.approved_recall",
     SessionsStarterIssues => "sessions.starter_issues",
+    ProjectsMaterials => "projects.materials",
+    SessionsMaterialRefGuard => "sessions.material_ref_guard",
+    BotsResultChecklists => "bots.result_checklists",
 );
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

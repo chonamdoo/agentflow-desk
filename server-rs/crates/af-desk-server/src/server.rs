@@ -196,7 +196,10 @@ impl ServerState {
     }
 
     pub fn af_attach_read_view(&self) -> Arc<dyn AfAttachReadView> {
-        Arc::new(AfAttachRead::new(self.af_attach.clone()))
+        Arc::new(AfAttachRead::new(
+            self.af_attach.clone(),
+            self.data_dir.clone(),
+        ))
     }
 
     pub async fn set_test_live_browser_bin(&self, bin: Option<PathBuf>) {
@@ -398,6 +401,7 @@ impl ServerState {
         if let Some(db) = self.db.clone() {
             spawn_af_inbox_broadcaster(
                 &supervisor,
+                dir.clone(),
                 db,
                 Arc::clone(&self.batch4_state),
                 self.shutdown_tx.subscribe(),
@@ -1437,6 +1441,13 @@ impl RunningServer {
     #[cfg(any(test, feature = "test-support"))]
     pub(crate) fn set_test_provider_update_timeout(&self, timeout: Option<Duration>) {
         self.state.provider_update.set_timeout_override(timeout);
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub(crate) fn set_test_material_ref_guard_disabled(&self, disabled: bool) {
+        self.state
+            .batch2_state
+            .set_test_material_ref_guard_disabled(disabled);
     }
 
     /// Returns the number of currently active turns tracked by the server.
