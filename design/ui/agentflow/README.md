@@ -1,5 +1,11 @@
 # AgentFlow 최종 화면 시안
 
+## 웹 작업 · 이슈 · PR 탐색
+
+[기본 규모](supplements/task-navigation/index.html#issues) · [각 1,000건](supplements/task-navigation/index.html#large) · [비교 보고서](supplements/task-navigation/report.html) · [구현 프롬프트와 수락 조건](supplements/task-navigation/README.md)
+
+기본 시안은 작업 120건, 이슈 170건, PR 70건을 구분합니다. 상단에서 현행과 개선안을 비교하고, 하단에서 합성 데이터 규모를 바꿉니다.
+
 ## 앱 업데이트와 답장 입력창
 
 [업데이트 48장](journeys.html?section=updates) · [전체 시안 196장](journeys.html) · [입력창 수정 전](journeys/reply-before.jpg) · [수정 후](journeys/reply-after.jpg)
