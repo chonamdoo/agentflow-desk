@@ -1571,65 +1571,95 @@ mod tests {
         .expect("seed sync state");
     }
 
-    fn seed_issue(
-        db: &DeskDb,
-        project_id: &str,
+    struct SeedIssue<'a> {
+        project_id: &'a str,
         number: i64,
-        title: &str,
-        state: &str,
-        url: &str,
-        body: &str,
-        synced_at: &str,
-    ) {
+        title: &'a str,
+        state: &'a str,
+        url: &'a str,
+        body: &'a str,
+        synced_at: &'a str,
+    }
+
+    fn seed_issue(db: &DeskDb, issue: SeedIssue<'_>) {
         db.with_conn(|conn| {
             conn.execute(
                 "INSERT OR REPLACE INTO github_issues (project_id, number, title, state, url, labels, author, body, comments, created_at, updated_at, closed_at, state_reason, synced_at)
                  VALUES (?1, ?2, ?3, ?4, ?5, '[]', 'tester', ?6, 7, ?7, ?7, NULL, NULL, ?7)",
-                params![project_id, number, title, state, url, body, synced_at],
+                params![
+                    issue.project_id,
+                    issue.number,
+                    issue.title,
+                    issue.state,
+                    issue.url,
+                    issue.body,
+                    issue.synced_at
+                ],
             )?;
             Ok(())
         })
         .expect("seed issue");
     }
 
-    fn seed_session(
-        db: &DeskDb,
-        id: &str,
-        project_id: &str,
-        title: Option<&str>,
-        status: &str,
+    struct SeedSession<'a> {
+        id: &'a str,
+        project_id: &'a str,
+        title: Option<&'a str>,
+        status: &'a str,
         issue: Option<Value>,
-        updated_at: &str,
-        archived_at: Option<&str>,
-        start_error: Option<&str>,
-    ) {
-        let issue_str = issue.map(|v| serde_json::to_string(&v).expect("issue json"));
+        updated_at: &'a str,
+        archived_at: Option<&'a str>,
+        start_error: Option<&'a str>,
+    }
+
+    fn seed_session(db: &DeskDb, session: SeedSession<'_>) {
+        let issue_str = session
+            .issue
+            .map(|v| serde_json::to_string(&v).expect("issue json"));
         db.with_conn(|conn| {
             conn.execute(
                 "INSERT INTO sessions (id, project_id, role, started_by, purpose, work_key, scope, title, provider, autonomy, plan_mode, status, cwd, issue, created_at, updated_at, archived_at, start_error)
                  VALUES (?1, ?2, 'coding', '{\"kind\":\"human\"}', 'work', 'work', '{}', ?3, 'claude', 'supervised', 0, ?4, '/tmp/demo', ?5, ?6, ?6, ?7, ?8)",
-                params![id, project_id, title, status, issue_str, updated_at, archived_at, start_error],
+                params![
+                    session.id,
+                    session.project_id,
+                    session.title,
+                    session.status,
+                    issue_str,
+                    session.updated_at,
+                    session.archived_at,
+                    session.start_error
+                ],
             )?;
             Ok(())
         })
         .expect("seed session");
     }
 
-    fn seed_inbox(
-        db: &DeskDb,
-        id: &str,
-        kind: &str,
-        status: &str,
-        project_id: &str,
-        session_id: Option<&str>,
-        item_id: Option<&str>,
-        updated_at: &str,
-    ) {
+    struct SeedInbox<'a> {
+        id: &'a str,
+        kind: &'a str,
+        status: &'a str,
+        project_id: &'a str,
+        session_id: Option<&'a str>,
+        item_id: Option<&'a str>,
+        updated_at: &'a str,
+    }
+
+    fn seed_inbox(db: &DeskDb, inbox: SeedInbox<'_>) {
         db.with_conn(|conn| {
             conn.execute(
                 "INSERT INTO inbox_items (id, kind, status, priority, notify, title, project_id, session_id, item_id, attempts, created_at, updated_at)
                  VALUES (?1, ?2, ?3, 'normal', 'normal', 'inbox title', ?4, ?5, ?6, 0, ?7, ?7)",
-                params![id, kind, status, project_id, session_id, item_id, updated_at],
+                params![
+                    inbox.id,
+                    inbox.kind,
+                    inbox.status,
+                    inbox.project_id,
+                    inbox.session_id,
+                    inbox.item_id,
+                    inbox.updated_at
+                ],
             )?;
             Ok(())
         })
@@ -1712,110 +1742,130 @@ mod tests {
 
         seed_issue(
             &db,
-            "p1",
-            10,
-            "Linked open older",
-            "open",
-            "https://github.com/example-org/demo-app/issues/10",
-            "SECRET BODY 10",
-            synced,
+            SeedIssue {
+                project_id: "p1",
+                number: 10,
+                title: "Linked open older",
+                state: "open",
+                url: "https://github.com/example-org/demo-app/issues/10",
+                body: "SECRET BODY 10",
+                synced_at: synced,
+            },
         );
         seed_issue(
             &db,
-            "p1",
-            11,
-            "Failed turn issue",
-            "open",
-            "https://github.com/example-org/demo-app/issues/11",
-            "SECRET BODY 11",
-            synced,
+            SeedIssue {
+                project_id: "p1",
+                number: 11,
+                title: "Failed turn issue",
+                state: "open",
+                url: "https://github.com/example-org/demo-app/issues/11",
+                body: "SECRET BODY 11",
+                synced_at: synced,
+            },
         );
         seed_issue(
             &db,
-            "p1",
-            12,
-            "Approval needed\n<script>x</script>",
-            "open",
-            "https://github.com/example-org/demo-app/issues/12",
-            "SECRET BODY 12",
-            synced,
+            SeedIssue {
+                project_id: "p1",
+                number: 12,
+                title: "Approval needed\n<script>x</script>",
+                state: "open",
+                url: "https://github.com/example-org/demo-app/issues/12",
+                body: "SECRET BODY 12",
+                synced_at: synced,
+            },
         );
         seed_issue(
             &db,
-            "p1",
-            13,
-            "Unlinked open issue",
-            "open",
-            "https://github.com/example-org/demo-app/issues/13",
-            "SECRET BODY 13",
-            synced,
+            SeedIssue {
+                project_id: "p1",
+                number: 13,
+                title: "Unlinked open issue",
+                state: "open",
+                url: "https://github.com/example-org/demo-app/issues/13",
+                body: "SECRET BODY 13",
+                synced_at: synced,
+            },
         );
         seed_issue(
             &db,
-            "p1",
-            14,
-            "Closed linked issue",
-            "closed",
-            "https://github.com/example-org/demo-app/issues/14",
-            "SECRET BODY 14",
-            synced,
+            SeedIssue {
+                project_id: "p1",
+                number: 14,
+                title: "Closed linked issue",
+                state: "closed",
+                url: "https://github.com/example-org/demo-app/issues/14",
+                body: "SECRET BODY 14",
+                synced_at: synced,
+            },
         );
         seed_issue(
             &db,
-            "p1",
-            15,
-            "Dropped from latest sync",
-            "open",
-            "https://github.com/example-org/demo-app/issues/15",
-            "SECRET BODY 15",
-            older_sync,
+            SeedIssue {
+                project_id: "p1",
+                number: 15,
+                title: "Dropped from latest sync",
+                state: "open",
+                url: "https://github.com/example-org/demo-app/issues/15",
+                body: "SECRET BODY 15",
+                synced_at: older_sync,
+            },
         );
         seed_issue(
             &db,
-            "p1",
-            16,
-            "Linked open tie-break lower",
-            "open",
-            "https://github.com/example-org/demo-app/issues/16",
-            "SECRET BODY 16",
-            synced,
+            SeedIssue {
+                project_id: "p1",
+                number: 16,
+                title: "Linked open tie-break lower",
+                state: "open",
+                url: "https://github.com/example-org/demo-app/issues/16",
+                body: "SECRET BODY 16",
+                synced_at: synced,
+            },
         );
         seed_issue(
             &db,
-            "p1",
-            17,
-            "Same number other repo",
-            "open",
-            "https://github.com/example-org/demo-app/issues/17",
-            "SECRET BODY 17",
-            synced,
+            SeedIssue {
+                project_id: "p1",
+                number: 17,
+                title: "Same number other repo",
+                state: "open",
+                url: "https://github.com/example-org/demo-app/issues/17",
+                body: "SECRET BODY 17",
+                synced_at: synced,
+            },
         );
 
         seed_session(
             &db,
-            "s-10",
-            "p1",
-            Some("Session 10"),
-            "idle",
-            Some(
-                json!({ "number": 10, "url": "https://github.com/example-org/demo-app/issues/10" }),
-            ),
-            "2026-12-13T03:04:00Z",
-            None,
-            None,
+            SeedSession {
+                id: "s-10",
+                project_id: "p1",
+                title: Some("Session 10"),
+                status: "idle",
+                issue: Some(
+                    json!({ "number": 10, "url": "https://github.com/example-org/demo-app/issues/10" }),
+                ),
+                updated_at: "2026-12-13T03:04:00Z",
+                archived_at: None,
+                start_error: None,
+            },
         );
         seed_session(
             &db,
-            "s-11",
-            "p1",
-            Some("Session 11"),
-            "idle",
-            Some(
-                json!({ "number": 11, "url": "https://github.com/example-org/demo-app/issues/11" }),
-            ),
-            "2026-12-13T03:01:00Z",
-            None,
-            None,
+            SeedSession {
+                id: "s-11",
+                project_id: "p1",
+                title: Some("Session 11"),
+                status: "idle",
+                issue: Some(
+                    json!({ "number": 11, "url": "https://github.com/example-org/demo-app/issues/11" }),
+                ),
+                updated_at: "2026-12-13T03:01:00Z",
+                archived_at: None,
+                start_error: None,
+            },
         );
         seed_turn(
             &db,
@@ -1827,113 +1877,131 @@ mod tests {
         );
         seed_session(
             &db,
-            "s-12-a",
-            "p1",
-            Some("Older 12"),
-            "idle",
-            Some(
-                json!({ "number": 12, "url": "https://github.com/example-org/demo-app/issues/12" }),
-            ),
-            "2026-12-13T03:00:00Z",
-            None,
-            None,
+            SeedSession {
+                id: "s-12-a",
+                project_id: "p1",
+                title: Some("Older 12"),
+                status: "idle",
+                issue: Some(
+                    json!({ "number": 12, "url": "https://github.com/example-org/demo-app/issues/12" }),
+                ),
+                updated_at: "2026-12-13T03:00:00Z",
+                archived_at: None,
+                start_error: None,
+            },
         );
         seed_session(
             &db,
-            "s-12-b",
-            "p1",
-            Some("Newer 12\x00"),
-            "idle",
-            Some(
-                json!({ "number": 12, "url": "https://github.com/example-org/demo-app/issues/12" }),
-            ),
-            "2026-12-13T03:03:00Z",
-            None,
-            None,
+            SeedSession {
+                id: "s-12-b",
+                project_id: "p1",
+                title: Some("Newer 12\x00"),
+                status: "idle",
+                issue: Some(
+                    json!({ "number": 12, "url": "https://github.com/example-org/demo-app/issues/12" }),
+                ),
+                updated_at: "2026-12-13T03:03:00Z",
+                archived_at: None,
+                start_error: None,
+            },
         );
         seed_inbox(
             &db,
-            "inb-12",
-            "approval",
-            "open",
-            "p1",
-            Some("s-12-a"),
-            None,
-            "2026-12-13T03:03:30Z",
+            SeedInbox {
+                id: "inb-12",
+                kind: "approval",
+                status: "open",
+                project_id: "p1",
+                session_id: Some("s-12-a"),
+                item_id: None,
+                updated_at: "2026-12-13T03:03:30Z",
+            },
         );
         seed_session(
             &db,
-            "s-14",
-            "p1",
-            Some("Closed session"),
-            "idle",
-            Some(
-                json!({ "number": 14, "url": "https://github.com/example-org/demo-app/issues/14" }),
-            ),
-            "2026-12-13T03:04:30Z",
-            None,
-            None,
+            SeedSession {
+                id: "s-14",
+                project_id: "p1",
+                title: Some("Closed session"),
+                status: "idle",
+                issue: Some(
+                    json!({ "number": 14, "url": "https://github.com/example-org/demo-app/issues/14" }),
+                ),
+                updated_at: "2026-12-13T03:04:30Z",
+                archived_at: None,
+                start_error: None,
+            },
         );
         seed_session(
             &db,
-            "s-15",
-            "p1",
-            Some("Stale row session"),
-            "idle",
-            Some(
-                json!({ "number": 15, "url": "https://github.com/example-org/demo-app/issues/15" }),
-            ),
-            "2026-12-13T03:04:40Z",
-            None,
-            None,
+            SeedSession {
+                id: "s-15",
+                project_id: "p1",
+                title: Some("Stale row session"),
+                status: "idle",
+                issue: Some(
+                    json!({ "number": 15, "url": "https://github.com/example-org/demo-app/issues/15" }),
+                ),
+                updated_at: "2026-12-13T03:04:40Z",
+                archived_at: None,
+                start_error: None,
+            },
         );
         seed_session(
             &db,
-            "s-16",
-            "p1",
-            Some("Session 16"),
-            "idle",
-            Some(
-                json!({ "number": 16, "url": "https://github.com/example-org/demo-app/issues/16" }),
-            ),
-            "2026-12-13T03:01:00Z",
-            None,
-            None,
+            SeedSession {
+                id: "s-16",
+                project_id: "p1",
+                title: Some("Session 16"),
+                status: "idle",
+                issue: Some(
+                    json!({ "number": 16, "url": "https://github.com/example-org/demo-app/issues/16" }),
+                ),
+                updated_at: "2026-12-13T03:01:00Z",
+                archived_at: None,
+                start_error: None,
+            },
         );
         seed_session(
             &db,
-            "s-17-other-repo",
-            "p1",
-            Some("Other repo link"),
-            "idle",
-            Some(
-                json!({ "number": 17, "url": "https://github.com/other-org/other-app/issues/17" }),
-            ),
-            "2026-12-13T03:04:50Z",
-            None,
-            None,
+            SeedSession {
+                id: "s-17-other-repo",
+                project_id: "p1",
+                title: Some("Other repo link"),
+                status: "idle",
+                issue: Some(
+                    json!({ "number": 17, "url": "https://github.com/other-org/other-app/issues/17" }),
+                ),
+                updated_at: "2026-12-13T03:04:50Z",
+                archived_at: None,
+                start_error: None,
+            },
         );
         seed_session(
             &db,
-            "s-17-invalid-url",
-            "p1",
-            Some("Fallback invalid URL"),
-            "idle",
-            Some(json!({ "number": 17, "url": "https://issue.invalid/p1/issues/17" })),
-            "2026-12-13T03:04:51Z",
-            None,
-            None,
+            SeedSession {
+                id: "s-17-invalid-url",
+                project_id: "p1",
+                title: Some("Fallback invalid URL"),
+                status: "idle",
+                issue: Some(json!({ "number": 17, "url": "https://issue.invalid/p1/issues/17" })),
+                updated_at: "2026-12-13T03:04:51Z",
+                archived_at: None,
+                start_error: None,
+            },
         );
         seed_session(
             &db,
-            "s-13-title-only",
-            "p1",
-            Some("fix #13 without explicit link"),
-            "idle",
-            None,
-            "2026-12-13T03:04:55Z",
-            None,
-            None,
+            SeedSession {
+                id: "s-13-title-only",
+                project_id: "p1",
+                title: Some("fix #13 without explicit link"),
+                status: "idle",
+                issue: None,
+                updated_at: "2026-12-13T03:04:55Z",
+                archived_at: None,
+                start_error: None,
+            },
         );
 
         let res = db
@@ -1998,13 +2066,15 @@ mod tests {
         for num in [20, 21, 22, 23] {
             seed_issue(
                 &db,
-                "p1",
-                num,
-                &format!("Issue {num}"),
-                "open",
-                &format!("https://github.com/acme/desk/issues/{num}"),
-                "BODY NEVER RETURNED",
-                synced,
+                SeedIssue {
+                    project_id: "p1",
+                    number: num,
+                    title: &format!("Issue {num}"),
+                    state: "open",
+                    url: &format!("https://github.com/acme/desk/issues/{num}"),
+                    body: "BODY NEVER RETURNED",
+                    synced_at: synced,
+                },
             );
         }
 
@@ -2157,34 +2227,42 @@ mod tests {
         seed_sync_state(&db, "p1", Some(synced), None);
         seed_issue(
             &db,
-            "p1",
-            42,
-            "Login white screen",
-            "open",
-            "https://github.com/acme/desk/issues/42",
-            "PRIVATE BODY",
-            synced,
+            SeedIssue {
+                project_id: "p1",
+                number: 42,
+                title: "Login white screen",
+                state: "open",
+                url: "https://github.com/acme/desk/issues/42",
+                body: "PRIVATE BODY",
+                synced_at: synced,
+            },
         );
         seed_issue(
             &db,
-            "p1",
-            43,
-            "Unlinked open",
-            "open",
-            "https://github.com/acme/desk/issues/43",
-            "PRIVATE BODY 43",
-            synced,
+            SeedIssue {
+                project_id: "p1",
+                number: 43,
+                title: "Unlinked open",
+                state: "open",
+                url: "https://github.com/acme/desk/issues/43",
+                body: "PRIVATE BODY 43",
+                synced_at: synced,
+            },
         );
         seed_session(
             &db,
-            "s-42",
-            "p1",
-            Some("Fix login"),
-            "idle",
-            Some(json!({ "number": 42, "url": "https://github.com/acme/desk/issues/42" })),
-            "2026-12-13T03:08:00Z",
-            None,
-            None,
+            SeedSession {
+                id: "s-42",
+                project_id: "p1",
+                title: Some("Fix login"),
+                status: "idle",
+                issue: Some(
+                    json!({ "number": 42, "url": "https://github.com/acme/desk/issues/42" }),
+                ),
+                updated_at: "2026-12-13T03:08:00Z",
+                archived_at: None,
+                start_error: None,
+            },
         );
 
         let ok = db
@@ -2236,13 +2314,15 @@ mod tests {
 
         seed_issue(
             &db,
-            "p1",
-            42,
-            "Login white screen",
-            "closed",
-            "https://github.com/acme/desk/issues/42",
-            "PRIVATE BODY",
-            synced,
+            SeedIssue {
+                project_id: "p1",
+                number: 42,
+                title: "Login white screen",
+                state: "closed",
+                url: "https://github.com/acme/desk/issues/42",
+                body: "PRIVATE BODY",
+                synced_at: synced,
+            },
         );
         let closed = db
             .revalidate_starter_issue_at(
@@ -2307,34 +2387,42 @@ mod tests {
         seed_sync_state(&db, "p1", Some(synced), None);
         seed_issue(
             &db,
-            "p1",
-            51,
-            "AF run linked session",
-            "open",
-            "https://github.com/acme/desk/issues/51",
-            "SECRET 51",
-            synced,
+            SeedIssue {
+                project_id: "p1",
+                number: 51,
+                title: "AF run linked session",
+                state: "open",
+                url: "https://github.com/acme/desk/issues/51",
+                body: "SECRET 51",
+                synced_at: synced,
+            },
         );
         seed_issue(
             &db,
-            "p1",
-            52,
-            "Plain linked session",
-            "open",
-            "https://github.com/acme/desk/issues/52",
-            "SECRET 52",
-            synced,
+            SeedIssue {
+                project_id: "p1",
+                number: 52,
+                title: "Plain linked session",
+                state: "open",
+                url: "https://github.com/acme/desk/issues/52",
+                body: "SECRET 52",
+                synced_at: synced,
+            },
         );
         seed_session(
             &db,
-            "s-51",
-            "p1",
-            Some("AF Session 51"),
-            "idle",
-            Some(json!({ "number": 51, "url": "https://github.com/acme/desk/issues/51" })),
-            "2026-12-13T03:01:00Z",
-            None,
-            None,
+            SeedSession {
+                id: "s-51",
+                project_id: "p1",
+                title: Some("AF Session 51"),
+                status: "idle",
+                issue: Some(
+                    json!({ "number": 51, "url": "https://github.com/acme/desk/issues/51" }),
+                ),
+                updated_at: "2026-12-13T03:01:00Z",
+                archived_at: None,
+                start_error: None,
+            },
         );
         db.with_conn(|conn| {
             conn.execute(
@@ -2346,14 +2434,18 @@ mod tests {
         .expect("set af_run");
         seed_session(
             &db,
-            "s-52",
-            "p1",
-            Some("Plain Session 52"),
-            "idle",
-            Some(json!({ "number": 52, "url": "https://github.com/acme/desk/issues/52" })),
-            "2026-12-13T03:08:00Z",
-            None,
-            None,
+            SeedSession {
+                id: "s-52",
+                project_id: "p1",
+                title: Some("Plain Session 52"),
+                status: "idle",
+                issue: Some(
+                    json!({ "number": 52, "url": "https://github.com/acme/desk/issues/52" }),
+                ),
+                updated_at: "2026-12-13T03:08:00Z",
+                archived_at: None,
+                start_error: None,
+            },
         );
 
         let af_signals = vec![StarterAfFailureSignal {
@@ -2402,78 +2494,100 @@ mod tests {
         seed_sync_state(&db, "p1", Some(synced), None);
         seed_issue(
             &db,
-            "p1",
-            60,
-            "Long conversation recovered",
-            "open",
-            "https://github.com/acme/desk/issues/60",
-            "SECRET 60",
-            synced,
+            SeedIssue {
+                project_id: "p1",
+                number: 60,
+                title: "Long conversation recovered",
+                state: "open",
+                url: "https://github.com/acme/desk/issues/60",
+                body: "SECRET 60",
+                synced_at: synced,
+            },
         );
         seed_issue(
             &db,
-            "p1",
-            61,
-            "Tied timestamp latest failed",
-            "open",
-            "https://github.com/acme/desk/issues/61",
-            "SECRET 61",
-            synced,
+            SeedIssue {
+                project_id: "p1",
+                number: 61,
+                title: "Tied timestamp latest failed",
+                state: "open",
+                url: "https://github.com/acme/desk/issues/61",
+                body: "SECRET 61",
+                synced_at: synced,
+            },
         );
         seed_session(
             &db,
-            "s-big",
-            "p1",
-            Some("Big linked session"),
-            "idle",
-            Some(json!({ "number": 60, "url": "https://github.com/acme/desk/issues/60" })),
-            "2026-12-13T03:05:00Z",
-            None,
-            None,
+            SeedSession {
+                id: "s-big",
+                project_id: "p1",
+                title: Some("Big linked session"),
+                status: "idle",
+                issue: Some(
+                    json!({ "number": 60, "url": "https://github.com/acme/desk/issues/60" }),
+                ),
+                updated_at: "2026-12-13T03:05:00Z",
+                archived_at: None,
+                start_error: None,
+            },
         );
         seed_session(
             &db,
-            "s-tied-fail",
-            "p1",
-            Some("Tied fail session"),
-            "idle",
-            Some(json!({ "number": 61, "url": "https://github.com/acme/desk/issues/61" })),
-            "2026-12-13T03:04:00Z",
-            None,
-            None,
+            SeedSession {
+                id: "s-tied-fail",
+                project_id: "p1",
+                title: Some("Tied fail session"),
+                status: "idle",
+                issue: Some(
+                    json!({ "number": 61, "url": "https://github.com/acme/desk/issues/61" }),
+                ),
+                updated_at: "2026-12-13T03:04:00Z",
+                archived_at: None,
+                start_error: None,
+            },
         );
         seed_session(
             &db,
-            "s-archived",
-            "p1",
-            Some("Archived session"),
-            "idle",
-            Some(json!({ "number": 60, "url": "https://github.com/acme/desk/issues/60" })),
-            "2026-12-13T03:08:00Z",
-            Some("2026-12-13T03:08:30Z"),
-            None,
+            SeedSession {
+                id: "s-archived",
+                project_id: "p1",
+                title: Some("Archived session"),
+                status: "idle",
+                issue: Some(
+                    json!({ "number": 60, "url": "https://github.com/acme/desk/issues/60" }),
+                ),
+                updated_at: "2026-12-13T03:08:00Z",
+                archived_at: Some("2026-12-13T03:08:30Z"),
+                start_error: None,
+            },
         );
         seed_session(
             &db,
-            "s-other-proj",
-            "p2",
-            Some("Other project"),
-            "idle",
-            Some(json!({ "number": 60, "url": "https://github.com/acme/desk/issues/60" })),
-            "2026-12-13T03:08:00Z",
-            None,
-            None,
+            SeedSession {
+                id: "s-other-proj",
+                project_id: "p2",
+                title: Some("Other project"),
+                status: "idle",
+                issue: Some(
+                    json!({ "number": 60, "url": "https://github.com/acme/desk/issues/60" }),
+                ),
+                updated_at: "2026-12-13T03:08:00Z",
+                archived_at: None,
+                start_error: None,
+            },
         );
         seed_session(
             &db,
-            "s-empty-issue",
-            "p1",
-            Some("Blank issue"),
-            "idle",
-            None,
-            "2026-12-13T03:08:00Z",
-            None,
-            None,
+            SeedSession {
+                id: "s-empty-issue",
+                project_id: "p1",
+                title: Some("Blank issue"),
+                status: "idle",
+                issue: None,
+                updated_at: "2026-12-13T03:08:00Z",
+                archived_at: None,
+                start_error: None,
+            },
         );
 
         db.with_conn(|conn| {
@@ -2584,45 +2698,57 @@ mod tests {
         seed_sync_state(&db, "p1", Some(synced), None);
         seed_issue(
             &db,
-            "p1",
-            70,
-            "Wrong host session only",
-            "open",
-            "https://github.com/acme/desk/issues/70",
-            "SECRET 70",
-            synced,
+            SeedIssue {
+                project_id: "p1",
+                number: 70,
+                title: "Wrong host session only",
+                state: "open",
+                url: "https://github.com/acme/desk/issues/70",
+                body: "SECRET 70",
+                synced_at: synced,
+            },
         );
         seed_issue(
             &db,
-            "p1",
-            71,
-            "Same host uppercase URL",
-            "open",
-            "https://github.com/acme/desk/issues/71",
-            "SECRET 71",
-            synced,
+            SeedIssue {
+                project_id: "p1",
+                number: 71,
+                title: "Same host uppercase URL",
+                state: "open",
+                url: "https://github.com/acme/desk/issues/71",
+                body: "SECRET 71",
+                synced_at: synced,
+            },
         );
         seed_session(
             &db,
-            "s-70-evil-host",
-            "p1",
-            Some("Other host same slug"),
-            "idle",
-            Some(json!({ "number": 70, "url": "https://evil-git.example/acme/desk/issues/70" })),
-            "2026-12-13T03:08:00Z",
-            None,
-            None,
+            SeedSession {
+                id: "s-70-evil-host",
+                project_id: "p1",
+                title: Some("Other host same slug"),
+                status: "idle",
+                issue: Some(
+                    json!({ "number": 70, "url": "https://evil-git.example/acme/desk/issues/70" }),
+                ),
+                updated_at: "2026-12-13T03:08:00Z",
+                archived_at: None,
+                start_error: None,
+            },
         );
         seed_session(
             &db,
-            "s-71-good-host",
-            "p1",
-            Some("Valid host"),
-            "idle",
-            Some(json!({ "number": 71, "url": "https://GITHUB.COM/acme/desk/issues/71" })),
-            "2026-12-13T03:07:00Z",
-            None,
-            None,
+            SeedSession {
+                id: "s-71-good-host",
+                project_id: "p1",
+                title: Some("Valid host"),
+                status: "idle",
+                issue: Some(
+                    json!({ "number": 71, "url": "https://GITHUB.COM/acme/desk/issues/71" }),
+                ),
+                updated_at: "2026-12-13T03:07:00Z",
+                archived_at: None,
+                start_error: None,
+            },
         );
         db.with_conn(|conn| {
             conn.execute(
@@ -2722,45 +2848,57 @@ mod tests {
         seed_sync_state(&db, "p-port", Some(synced), None);
         seed_issue(
             &db,
-            "p-port",
-            81,
-            "Port mismatch test",
-            "open",
-            "https://github.com/acme/desk/issues/81",
-            "SECRET 81",
-            synced,
+            SeedIssue {
+                project_id: "p-port",
+                number: 81,
+                title: "Port mismatch test",
+                state: "open",
+                url: "https://github.com/acme/desk/issues/81",
+                body: "SECRET 81",
+                synced_at: synced,
+            },
         );
         seed_issue(
             &db,
-            "p-port",
-            82,
-            "Uppercase scheme match",
-            "open",
-            "https://github.com/acme/desk/issues/82",
-            "SECRET 82",
-            synced,
+            SeedIssue {
+                project_id: "p-port",
+                number: 82,
+                title: "Uppercase scheme match",
+                state: "open",
+                url: "https://github.com/acme/desk/issues/82",
+                body: "SECRET 82",
+                synced_at: synced,
+            },
         );
         seed_session(
             &db,
-            "s-81-custom-port",
-            "p-port",
-            Some("Wrong port"),
-            "idle",
-            Some(json!({ "number": 81, "url": "https://github.com:8443/acme/desk/issues/81" })),
-            "2026-12-13T03:08:00Z",
-            None,
-            None,
+            SeedSession {
+                id: "s-81-custom-port",
+                project_id: "p-port",
+                title: Some("Wrong port"),
+                status: "idle",
+                issue: Some(
+                    json!({ "number": 81, "url": "https://github.com:8443/acme/desk/issues/81" }),
+                ),
+                updated_at: "2026-12-13T03:08:00Z",
+                archived_at: None,
+                start_error: None,
+            },
         );
         seed_session(
             &db,
-            "s-82-upper-scheme",
-            "p-port",
-            Some("Upper scheme"),
-            "idle",
-            Some(json!({ "number": 82, "url": "HTTPS://github.com:443/acme/desk/issues/82" })),
-            "2026-12-13T03:07:00Z",
-            None,
-            None,
+            SeedSession {
+                id: "s-82-upper-scheme",
+                project_id: "p-port",
+                title: Some("Upper scheme"),
+                status: "idle",
+                issue: Some(
+                    json!({ "number": 82, "url": "HTTPS://github.com:443/acme/desk/issues/82" }),
+                ),
+                updated_at: "2026-12-13T03:07:00Z",
+                archived_at: None,
+                start_error: None,
+            },
         );
         let res = db
             .list_starter_issues_at(
