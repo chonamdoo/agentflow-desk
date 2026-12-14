@@ -90,6 +90,7 @@ class ShellAndApprovalsRealServerE2eTest {
             Thread.sleep(600L)
             postControl(ctrlUrl, "/__test_ctrl/capture?name=360-dark-home")
 
+            postControl(ctrlUrl, "/__test_ctrl/mark_before_starter")
             composeRule.onAllNodesWithText("주요 폴더와 처음 읽을 파일을 알려 줘").onFirst().performClick()
             composeRule.waitForIdle()
             assertTrue(
