@@ -57,14 +57,27 @@ function GlobalStopSettingRow() {
   );
 }
 
+function parseCompactionThresholdPercent(raw: string): number | null {
+  const trimmed = raw.trim();
+  if (!/^\d+$/.test(trimmed)) return null;
+  const value = Number(trimmed);
+  if (!Number.isSafeInteger(value) || value < 1 || value > 100) return null;
+  return value;
+}
+
 function GlobalCompactionSettingRow() {
   const { settings, update } = useSettings();
   const { lang } = useI18n();
   const isKo = lang === "ko";
   const current = settings.compaction?.autoCompactThresholdPercent ?? null;
-  const [draft, setDraft] = useState<string>(current !== null ? String(current) : "50");
-  const parsed = Number.parseInt(draft.trim(), 10);
-  const valid = Number.isInteger(parsed) && parsed >= 1 && parsed <= 100;
+  const serverThreshold = current !== null ? String(current) : "50";
+  const [draftState, setDraftState] = useState<{ base: string; value: string }>({
+    base: serverThreshold,
+    value: serverThreshold,
+  });
+  const draft = draftState.base === serverThreshold ? draftState.value : serverThreshold;
+  const parsed = parseCompactionThresholdPercent(draft);
+  const valid = parsed !== null;
   return (
     <div data-testid="global-compaction-setting">
       <SettingRow
@@ -88,7 +101,7 @@ function GlobalCompactionSettingRow() {
             aria-label={isKo ? "전역 자동 압축 임계값(%)" : "Global auto-compact threshold (%)"}
             data-testid="global-compaction-input"
             value={draft}
-            onChange={(e) => setDraft(e.target.value)}
+            onChange={(e) => setDraftState({ base: serverThreshold, value: e.target.value })}
             className="h-8 w-16 rounded-md border border-border bg-background px-2 text-xs tabular-nums"
           />
           <Button
@@ -97,7 +110,10 @@ function GlobalCompactionSettingRow() {
             variant="outline"
             data-testid="global-compaction-apply"
             disabled={!valid}
-            onClick={() => update({ compaction: { autoCompactThresholdPercent: parsed } })}
+            onClick={() => {
+              if (parsed === null) return;
+              update({ compaction: { autoCompactThresholdPercent: parsed } });
+            }}
           >
             {isKo ? "적용" : "Apply"}
           </Button>

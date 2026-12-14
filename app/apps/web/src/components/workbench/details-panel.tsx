@@ -150,6 +150,14 @@ function compactionSourceLabel(compaction: SessionCompactionPolicy, isKo: boolea
   }
 }
 
+function parseCompactionThresholdPercent(raw: string): number | null {
+  const trimmed = raw.trim();
+  if (!/^\d+$/.test(trimmed)) return null;
+  const value = Number(trimmed);
+  if (!Number.isSafeInteger(value) || value < 1 || value > 100) return null;
+  return value;
+}
+
 function SessionCompactionControls({
   session,
   compaction,
@@ -161,9 +169,13 @@ function SessionCompactionControls({
   const queryClient = useQueryClient();
   const { lang } = useI18n();
   const isKo = lang === "ko";
-  const [draftPct, setDraftPct] = useState<string>(
-    compaction.thresholdPercent !== null ? String(compaction.thresholdPercent) : "50",
-  );
+  const serverThreshold =
+    compaction.thresholdPercent !== null ? String(compaction.thresholdPercent) : "50";
+  const [draftState, setDraftState] = useState<{ base: string; value: string }>({
+    base: serverThreshold,
+    value: serverThreshold,
+  });
+  const draftPct = draftState.base === serverThreshold ? draftState.value : serverThreshold;
 
   const updatePolicy = useMutation({
     mutationFn: (patch: UpdateSessionRequest) => client.updateSession(session.id, patch),
@@ -180,8 +192,8 @@ function SessionCompactionControls({
     },
   });
 
-  const parsedPct = Number.parseInt(draftPct.trim(), 10);
-  const validPct = Number.isInteger(parsedPct) && parsedPct >= 1 && parsedPct <= 100;
+  const parsedPct = parseCompactionThresholdPercent(draftPct);
+  const validPct = parsedPct !== null;
   const hasSessionOverride =
     compaction.source === "session_override" || compaction.source === "session_provider_delegation";
 
@@ -198,7 +210,7 @@ function SessionCompactionControls({
         aria-label={isKo ? "세션 자동 압축 임계값(%)" : "Session auto-compact threshold (%)"}
         data-testid="compaction-threshold-input"
         value={draftPct}
-        onChange={(e) => setDraftPct(e.target.value)}
+        onChange={(e) => setDraftState({ base: serverThreshold, value: e.target.value })}
         disabled={updatePolicy.isPending}
         className="h-7 w-16 rounded-md border border-border bg-background px-2 text-2xs tabular-nums"
       />
@@ -208,12 +220,13 @@ function SessionCompactionControls({
         variant="outline"
         data-testid="compaction-apply-custom"
         disabled={!validPct || updatePolicy.isPending}
-        onClick={() =>
+        onClick={() => {
+          if (parsedPct === null) return;
           updatePolicy.mutate({
             autoCompactMode: "custom",
             autoCompactThresholdPercent: parsedPct,
-          })
-        }
+          });
+        }}
       >
         {isKo ? "임계값 적용" : "Set %"}
       </Button>
@@ -355,7 +368,7 @@ function ContextWindow({ session }: { session: Session }) {
               : `Compactions · Auto ${compaction.autoCompactCount} · Manual ${compaction.manualCompactCount} · Total ${compaction.totalCompactCount}`}
           </div>
           {!session.archivedAt && (
-            <SessionCompactionControls session={session} compaction={compaction} />
+            <SessionCompactionControls key={session.id} session={session} compaction={compaction} />
           )}
         </div>
       )}

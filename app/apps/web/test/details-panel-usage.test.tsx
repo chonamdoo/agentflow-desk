@@ -7,7 +7,9 @@ import {
   type UsageTotals,
 } from "@codeden/contracts";
 import { fireEvent, screen, waitFor } from "@testing-library/react";
+import { useState } from "react";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { GeneralSettings } from "@/components/settings/sections-core";
 import { mockUsageApi } from "@/components/usage/mock-data";
 import { SessionCostChip } from "@/components/usage/session-cost";
 import { DetailsPanel } from "@/components/workbench/details-panel";
@@ -80,6 +82,22 @@ function render(over: Partial<Session> = {}) {
 }
 
 const MADE_UP = ["68k", "200k", "$1.84"];
+
+function CompactionSwitchHarness({ sessionA, sessionB }: { sessionA: Session; sessionB: Session }) {
+  const [active, setActive] = useState<Session>(sessionA);
+  return (
+    <>
+      <button type="button" data-testid="switch-to-a" onClick={() => setActive(sessionA)}>
+        A
+      </button>
+      <button type="button" data-testid="switch-to-b" onClick={() => setActive(sessionB)}>
+        B
+      </button>
+      <DetailsPanel session={active} />
+      <GeneralSettings />
+    </>
+  );
+}
 
 describe("DetailsPanel context window (§12.6: cost sources are labelled honestly)", () => {
   it("shows no figures for a session that has not reported usage yet", async () => {
@@ -417,5 +435,123 @@ describe("DetailsPanel context window (§12.6: cost sources are labelled honestl
     expect(releaseBtn.disabled).toBe(false);
     fireEvent.click(releaseBtn);
     await waitFor(() => expect(updateSpy).toHaveBeenCalledWith(ID, { autoCompactMode: "inherit" }));
+  });
+
+  it("resets threshold draft across cached session switches (65% -> 80%) and rejects 1e2 and 65.9 in session and global controls (#1185)", async () => {
+    const makeUsage = (sessionId: string, thresholdPercent: number) =>
+      SessionUsage.parse({
+        sessionId,
+        totals: {
+          inputTokens: 100_000,
+          outputTokens: 1_000,
+          cacheReadTokens: 0,
+          cacheWriteTokens: 0,
+          reasoningTokens: 0,
+          totalTokens: 101_000,
+          costUsd: 0.4,
+          resolvedCostUsd: 0.4,
+          costStatus: "estimated",
+          usageStatus: "observed",
+          estimatedCostUsd: 0.4,
+          unpricedTurns: 0,
+          turns: 1,
+          sessions: 1,
+          cacheHitRate: null,
+        },
+        turns: 1,
+        latestTurnContextTokens: 101_000,
+        contextUsage: {
+          model: "claude-sonnet-4-6",
+          usageStatus: "observed",
+          usedTokens: 101_000,
+          remainingTokens: 99_000,
+          contextWindowTokens: 200_000,
+          usedPercent: 51,
+          compaction: {
+            owner: "session",
+            source: "session_override",
+            inheritedFrom: null,
+            thresholdPercent,
+            thresholdTokens: thresholdPercent * 2_000,
+            wouldTrigger: false,
+            autoCompactCount: 0,
+            manualCompactCount: 0,
+            totalCompactCount: 0,
+          },
+        },
+      });
+
+    vi.spyOn(mockUsageApi, "session").mockImplementation(async (sessionId: string) =>
+      sessionId === "s-a" ? makeUsage("s-a", 65) : makeUsage("s-b", 80),
+    );
+    const client = createMockClient();
+    const updateSessionSpy = vi
+      .spyOn(client, "updateSession")
+      .mockImplementation(async (id) => session({ id }));
+    const updateSettingsSpy = vi.spyOn(client, "updateSettings");
+
+    const sessionA = session({ id: "s-a", provider: "claude", model: "claude-sonnet-4-6" });
+    const sessionB = session({ id: "s-b", provider: "claude", model: "claude-sonnet-4-6" });
+
+    renderWithClient(<CompactionSwitchHarness sessionA={sessionA} sessionB={sessionB} />, client, {
+      withRouter: true,
+    });
+
+    await waitFor(() =>
+      expect((screen.getByTestId("compaction-threshold-input") as HTMLInputElement).value).toBe(
+        "65",
+      ),
+    );
+
+    fireEvent.click(screen.getByTestId("switch-to-b"));
+    await waitFor(() =>
+      expect((screen.getByTestId("compaction-threshold-input") as HTMLInputElement).value).toBe(
+        "80",
+      ),
+    );
+
+    fireEvent.click(screen.getByTestId("switch-to-a"));
+    await waitFor(() =>
+      expect((screen.getByTestId("compaction-threshold-input") as HTMLInputElement).value).toBe(
+        "65",
+      ),
+    );
+
+    fireEvent.click(screen.getByTestId("switch-to-b"));
+    await waitFor(() =>
+      expect((screen.getByTestId("compaction-threshold-input") as HTMLInputElement).value).toBe(
+        "80",
+      ),
+    );
+
+    fireEvent.click(screen.getByTestId("compaction-apply-custom"));
+    await waitFor(() =>
+      expect(updateSessionSpy).toHaveBeenCalledWith("s-b", {
+        autoCompactMode: "custom",
+        autoCompactThresholdPercent: 80,
+      }),
+    );
+    expect(updateSessionSpy).not.toHaveBeenCalledWith("s-b", {
+      autoCompactMode: "custom",
+      autoCompactThresholdPercent: 65,
+    });
+    updateSessionSpy.mockClear();
+
+    for (const invalid of ["1e2", "65.9", "0", "101", "-5"]) {
+      const input = screen.getByTestId("compaction-threshold-input") as HTMLInputElement;
+      const applyBtn = screen.getByTestId("compaction-apply-custom") as HTMLButtonElement;
+      fireEvent.change(input, { target: { value: invalid } });
+      expect(applyBtn.disabled).toBe(true);
+      fireEvent.click(applyBtn);
+
+      const globalInput = screen.getByTestId("global-compaction-input") as HTMLInputElement;
+      const globalApply = screen.getByTestId("global-compaction-apply") as HTMLButtonElement;
+      fireEvent.change(globalInput, { target: { value: invalid } });
+      expect(globalApply.disabled).toBe(true);
+      fireEvent.click(globalApply);
+    }
+
+    expect(updateSessionSpy).not.toHaveBeenCalled();
+    expect(updateSettingsSpy).not.toHaveBeenCalled();
   });
 });
