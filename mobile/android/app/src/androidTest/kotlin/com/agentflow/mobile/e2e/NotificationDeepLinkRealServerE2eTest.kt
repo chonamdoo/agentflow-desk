@@ -3,6 +3,7 @@ package com.agentflow.mobile.e2e
 import android.content.Context
 import android.content.Intent
 import android.net.Uri
+import android.util.Log
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.test.assertCountEquals
 import androidx.compose.ui.test.assertIsDisplayed
@@ -20,6 +21,9 @@ import androidx.compose.ui.test.performScrollToNode
 import androidx.compose.ui.test.performTouchInput
 import androidx.test.core.app.ApplicationProvider
 import androidx.test.platform.app.InstrumentationRegistry
+import androidx.test.runner.lifecycle.ActivityLifecycleCallback
+import androidx.test.runner.lifecycle.ActivityLifecycleMonitorRegistry
+import androidx.test.runner.lifecycle.Stage
 import com.agentflow.mobile.MainActivity
 import org.junit.Rule
 import org.junit.Test
@@ -45,9 +49,38 @@ class NotificationDeepLinkRealServerE2eTest {
         val context = ApplicationProvider.getApplicationContext<Context>()
         val launchIntent = Intent(Intent.ACTION_VIEW, Uri.parse(pairUri), context, MainActivity::class.java)
             .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TASK)
-
-        val activity = instrumentation.startActivitySync(launchIntent) as MainActivity
-        try {
+        val monitor = ActivityLifecycleMonitorRegistry.getInstance()
+        val activities = mutableSetOf<MainActivity>()
+        val observer = ActivityLifecycleCallback { tracked, stage ->
+            if (tracked is MainActivity) {
+                activities.add(tracked)
+                Log.i(
+                    "NotificationDeepLinkJourney",
+                    "activity=${System.identityHashCode(tracked)} stage=$stage finishing=${tracked.isFinishing} destroyed=${tracked.isDestroyed}",
+                )
+            }
+        }
+        val teardown = AutoCloseable {
+            try {
+                composeRule.waitUntil("MainActivity DESTROYED", 15_000L) {
+                    composeRule.runOnUiThread {
+                        activities.forEach { if (!it.isFinishing && !it.isDestroyed) it.finish() }
+                        activities.all { it.isDestroyed && monitor.getLifecycleStageOf(it) == Stage.DESTROYED }
+                    }
+                }
+            } finally {
+                monitor.removeLifecycleCallback(observer)
+            }
+        }
+        monitor.addLifecycleCallback(observer)
+        teardown.use {
+            val activity = instrumentation.startActivitySync(launchIntent) as MainActivity
+            composeRule.waitUntil("MainActivity RESUMED", 15_000L) {
+                composeRule.runOnUiThread {
+                    activity in activities && monitor.getLifecycleStageOf(activity) == Stage.RESUMED &&
+                        !activity.isFinishing && !activity.isDestroyed
+                }
+            }
             val pairingLabels = listOf(
                 "코드가 같습니다",
                 "호스트 확인하고 연결",
@@ -113,13 +146,6 @@ class NotificationDeepLinkRealServerE2eTest {
             waitForText(botName, timeoutMs = 20_000L)
             composeRule.onAllNodesWithTag("notif-deeplink-lock-overlay").assertCountEquals(0)
             composeRule.onNodeWithText(botName).assertIsDisplayed()
-        } finally {
-            instrumentation.runOnMainSync {
-                if (!activity.isFinishing) {
-                    activity.finish()
-                }
-            }
-            instrumentation.waitForIdleSync()
         }
     }
 
