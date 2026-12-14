@@ -345,6 +345,43 @@ test("C52 (#856) session work-items & history: wide/touch, standard/readonly, 2-
       }
     }
 
+    const touch390TabVisibility: Record<string, unknown> = {};
+    const checkTouchTabVisible = async (key: string, pattern: RegExp, captureFile?: string) => {
+      const tab = pageB.getByRole("tab", { name: pattern });
+      await tab.click();
+      await expect(tab).toHaveAttribute("aria-selected", "true");
+      await pageB.waitForTimeout(120);
+      const metrics = await tab.evaluate((el) => {
+        const list = el.parentElement;
+        const tabRect = el.getBoundingClientRect();
+        const listRect = list?.getBoundingClientRect();
+        return {
+          label: el.getAttribute("aria-label") ?? el.textContent?.trim() ?? "",
+          tabLeft: tabRect.left,
+          tabRight: tabRect.right,
+          listLeft: listRect?.left ?? 0,
+          listRight: listRect?.right ?? 0,
+          fullyVisible: Boolean(
+            listRect && tabRect.left >= listRect.left - 1 && tabRect.right <= listRect.right + 1,
+          ),
+          overflowX: Math.max(0, document.documentElement.scrollWidth - window.innerWidth),
+        };
+      });
+      expect(metrics.fullyVisible).toBe(true);
+      expect(metrics.overflowX).toBe(0);
+      touch390TabVisibility[key] = metrics;
+      if (captureFile && evidDir) {
+        await pageB.screenshot({ path: join(evidDir, captureFile), animations: "disabled" });
+      }
+    };
+    await checkTouchTabVisible("firstTabChanges", /^(변경|Changes)$/i);
+    await checkTouchTabVisible(
+      "lastTabDetails",
+      /^(세부 정보|Details)$/i,
+      "c52-touch390-last-tab-visible.png",
+    );
+    await checkTouchTabVisible("workItemsTab", /^(작업 항목|Work Items)$/i);
+
     await expect(pageA.getByTestId(`work-item-row-${item2Id}`)).toBeVisible();
     const verifyBtn2 = pageA.getByTestId(`work-item-verify-${item2Id}`);
     const evInput2 = pageA.getByTestId(`work-item-evidence-${item2Id}`);
@@ -456,6 +493,7 @@ test("C52 (#856) session work-items & history: wide/touch, standard/readonly, 2-
         `${JSON.stringify(
           {
             measurements,
+            touch390TabVisibility,
             duplicateBatchCode: dupBatch.json.error?.code,
             idempotencyConflictCode: idemConflict.json.error?.code,
             staleRevisionCode: stalePatch.json.error?.code,

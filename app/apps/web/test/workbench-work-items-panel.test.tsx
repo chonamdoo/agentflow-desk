@@ -1,3 +1,4 @@
+import type { SessionWorkItem } from "@codeden/contracts";
 import { QueryClientProvider } from "@tanstack/react-query";
 import { act, fireEvent, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -403,5 +404,168 @@ describe("WorkItemsPanel (#856 C52)", () => {
     renderWithClient(<WorkItemsPanel sessionId={AGENT_SESSION.id} />, client);
     await waitFor(() => expect(useConnectionStore.getState().auth).toBe("unauthorized"));
     useConnectionStore.getState().setAuth("ok");
+  });
+
+  it("preserves newer session A revision/items and session B draft when delayed session A onSuccess arrives after A -> B -> A switch", async () => {
+    const baseItem: SessionWorkItem = {
+      id: "wi-base",
+      sessionId: AGENT_SESSION.id,
+      projectId: AGENT_SESSION.projectId,
+      originTurnSeq: 1,
+      title: "세션 A 기준 항목",
+      assignee: null,
+      dependsOn: [],
+      verbatimConstraint: null,
+      status: "open",
+      evidenceRef: null,
+      revision: 1,
+      createdAt: "2026-12-14T20:00:00Z",
+      updatedAt: "2026-12-14T20:00:00Z",
+    };
+    const rev1Item: SessionWorkItem = {
+      ...baseItem,
+      id: "wi-1",
+      sessionId: AGENT_SESSION.id,
+      status: "open",
+      revision: 1,
+      evidenceRef: null,
+    };
+    const staleRev2Item: SessionWorkItem = {
+      ...rev1Item,
+      status: "in_progress",
+      revision: 2,
+    };
+    const newerRev3Item: SessionWorkItem = {
+      ...rev1Item,
+      status: "verified_done",
+      revision: 3,
+      evidenceRef: "ci:verified-rev3",
+    };
+    const extraSessionAItem: SessionWorkItem = {
+      ...baseItem,
+      id: "wi-2",
+      sessionId: AGENT_SESSION.id,
+      title: "세션 A 후속 항목",
+      status: "open",
+      revision: 1,
+      evidenceRef: null,
+    };
+    const sessionBItem: SessionWorkItem = {
+      ...baseItem,
+      id: "wi-b-1",
+      sessionId: SECOND_SESSION.id,
+      title: "세션 B 전용 항목",
+      status: "open",
+      revision: 1,
+      evidenceRef: null,
+    };
+
+    let sessionAGetCount = 0;
+    let resolveDelayedPatch!: (res: Response) => void;
+    const delayedPatchPromise = new Promise<Response>((resolve) => {
+      resolveDelayedPatch = resolve;
+    });
+
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      const url = typeof input === "string" ? input : input.toString();
+      const method = init?.method ?? "GET";
+      if (url.includes(`/sessions/${AGENT_SESSION.id}/work-items`) && method === "GET") {
+        sessionAGetCount += 1;
+        return jsonResponse({
+          sessionId: AGENT_SESSION.id,
+          workItems: sessionAGetCount === 1 ? [rev1Item] : [newerRev3Item, extraSessionAItem],
+          completionAuthority: "af_run_done_only",
+          isRunDoneTruth: false,
+        });
+      }
+      if (url.includes(`/sessions/${SECOND_SESSION.id}/work-items`) && method === "GET") {
+        return jsonResponse({
+          sessionId: SECOND_SESSION.id,
+          workItems: [sessionBItem],
+          completionAuthority: "af_run_done_only",
+          isRunDoneTruth: false,
+        });
+      }
+      if (
+        url.includes(`/sessions/${AGENT_SESSION.id}/work-items/${rev1Item.id}`) &&
+        method === "PATCH"
+      ) {
+        return delayedPatchPromise;
+      }
+      return jsonResponse({}, 404);
+    });
+
+    const client = await makeHttpTestClient([AGENT_SESSION, SECOND_SESSION]);
+    const { rerender, queryClient } = renderWithClient(
+      <WorkItemsPanel key={AGENT_SESSION.id} sessionId={AGENT_SESSION.id} />,
+      client,
+    );
+    await screen.findByTestId("work-item-row-wi-1");
+
+    fireEvent.click(screen.getByTestId("work-item-start-wi-1"));
+
+    rerender(
+      <QueryClientProvider client={queryClient}>
+        <ClientProvider client={client}>
+          <TooltipProvider>
+            <WorkItemsPanel key={SECOND_SESSION.id} sessionId={SECOND_SESSION.id} />
+          </TooltipProvider>
+        </ClientProvider>
+      </QueryClientProvider>,
+    );
+    await screen.findByTestId("work-item-row-wi-b-1");
+    fireEvent.change(screen.getByTestId("work-item-title-input"), {
+      target: { value: "세션 B 유지 초안" },
+    });
+    expect((screen.getByTestId("work-item-title-input") as HTMLInputElement).value).toBe(
+      "세션 B 유지 초안",
+    );
+
+    rerender(
+      <QueryClientProvider client={queryClient}>
+        <ClientProvider client={client}>
+          <TooltipProvider>
+            <WorkItemsPanel key={AGENT_SESSION.id} sessionId={AGENT_SESSION.id} />
+          </TooltipProvider>
+        </ClientProvider>
+      </QueryClientProvider>,
+    );
+    await waitFor(() => {
+      expect(screen.getByTestId("work-item-row-wi-1").getAttribute("data-revision")).toBe("3");
+      expect(screen.getByTestId("work-item-row-wi-1").getAttribute("data-status")).toBe(
+        "verified_done",
+      );
+      expect(screen.getByTestId("work-item-row-wi-2")).toBeTruthy();
+    });
+    const getCountBeforeStale = sessionAGetCount;
+
+    await act(async () => {
+      resolveDelayedPatch(
+        jsonResponse({
+          sessionId: AGENT_SESSION.id,
+          workItem: staleRev2Item,
+          workItems: [staleRev2Item],
+          seq: 20,
+          deduplicated: false,
+          completionAuthority: "af_run_done_only",
+          isRunDoneTruth: false,
+        }),
+      );
+    });
+
+    await waitFor(() => {
+      expect(sessionAGetCount).toBeGreaterThan(getCountBeforeStale);
+    });
+    expect(screen.getByTestId("work-item-row-wi-1").getAttribute("data-revision")).toBe("3");
+    expect(screen.getByTestId("work-item-row-wi-1").getAttribute("data-status")).toBe(
+      "verified_done",
+    );
+    expect(screen.getByTestId("work-item-row-wi-2")).toBeTruthy();
+
+    const cachedB = queryClient.getQueryData<{ workItems: SessionWorkItem[] }>([
+      "session-work-items",
+      SECOND_SESSION.id,
+    ]);
+    expect(cachedB?.workItems.map((item) => item.id)).toEqual(["wi-b-1"]);
   });
 });

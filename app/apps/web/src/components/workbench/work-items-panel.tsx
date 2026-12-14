@@ -13,11 +13,29 @@ import {
   listSessionWorkItems,
   type SessionWorkItem,
   type SessionWorkItemStatus,
+  type SessionWorkItemsListResponse,
   sessionWorkItemsHistoryKey,
   sessionWorkItemsKey,
   transitionSessionWorkItem,
   WorkItemApiError,
 } from "./work-items-api";
+
+function mergeMonotonicWorkItems(
+  prev: SessionWorkItemsListResponse | undefined,
+  incoming: SessionWorkItemsListResponse,
+): { data: SessionWorkItemsListResponse; staleDetected: boolean } {
+  if (!prev || prev.sessionId !== incoming.sessionId) {
+    return { data: incoming, staleDetected: false };
+  }
+  const incomingById = new Map(incoming.workItems.map((item) => [item.id, item]));
+  for (const existing of prev.workItems) {
+    const nextItem = incomingById.get(existing.id);
+    if (!nextItem || nextItem.revision < existing.revision) {
+      return { data: prev, staleDetected: true };
+    }
+  }
+  return { data: incoming, staleDetected: false };
+}
 
 function statusTone(status: SessionWorkItemStatus): DsStatusTone {
   switch (status) {
@@ -106,14 +124,24 @@ export function WorkItemsPanel({ sessionId }: { sessionId: string }) {
         ...(vars.verbatimConstraint ? { verbatimConstraint: vars.verbatimConstraint } : {}),
       }),
     onSuccess: (res, vars) => {
-      queryClient.setQueryData(sessionWorkItemsKey(vars.targetSessionId), {
+      const targetKey = sessionWorkItemsKey(res.sessionId);
+      const nextPayload: SessionWorkItemsListResponse = {
         sessionId: res.sessionId,
         workItems: res.workItems,
         completionAuthority: res.completionAuthority,
         isRunDoneTruth: res.isRunDoneTruth,
+      };
+      let shouldResync = activeSessionRef.current !== vars.targetSessionId;
+      queryClient.setQueryData<SessionWorkItemsListResponse>(targetKey, (prev) => {
+        const merged = mergeMonotonicWorkItems(prev, nextPayload);
+        if (merged.staleDetected) shouldResync = true;
+        return merged.data;
       });
+      if (shouldResync) {
+        void queryClient.invalidateQueries({ queryKey: targetKey });
+      }
       void queryClient.invalidateQueries({
-        queryKey: sessionWorkItemsHistoryKey(vars.targetSessionId),
+        queryKey: sessionWorkItemsHistoryKey(res.sessionId),
       });
       if (activeSessionRef.current !== vars.targetSessionId) return;
       setErrorBanner(null);
@@ -149,14 +177,24 @@ export function WorkItemsPanel({ sessionId }: { sessionId: string }) {
       });
     },
     onSuccess: (res, vars) => {
-      queryClient.setQueryData(sessionWorkItemsKey(vars.targetSessionId), {
+      const targetKey = sessionWorkItemsKey(res.sessionId);
+      const nextPayload: SessionWorkItemsListResponse = {
         sessionId: res.sessionId,
         workItems: res.workItems,
         completionAuthority: res.completionAuthority,
         isRunDoneTruth: res.isRunDoneTruth,
+      };
+      let shouldResync = activeSessionRef.current !== vars.targetSessionId;
+      queryClient.setQueryData<SessionWorkItemsListResponse>(targetKey, (prev) => {
+        const merged = mergeMonotonicWorkItems(prev, nextPayload);
+        if (merged.staleDetected) shouldResync = true;
+        return merged.data;
       });
+      if (shouldResync) {
+        void queryClient.invalidateQueries({ queryKey: targetKey });
+      }
       void queryClient.invalidateQueries({
-        queryKey: sessionWorkItemsHistoryKey(vars.targetSessionId),
+        queryKey: sessionWorkItemsHistoryKey(res.sessionId),
       });
       if (activeSessionRef.current !== vars.targetSessionId) return;
       setErrorBanner(null);
