@@ -60,6 +60,14 @@ object HomeBriefingHelpers {
         return CONNECTIVITY_ERROR_MARKERS.any { normalized.contains(it) }
     }
 
+    fun formatUserFacingError(raw: String): String {
+        val trimmed = raw.trim()
+        if (trimmed.isEmpty() || isConnectivityError(trimmed)) {
+            return NETWORK_UNREACHABLE_KO
+        }
+        return trimmed
+    }
+
     fun resolveTopStatusPill(
         contentState: HomeContentState,
         estopActive: Boolean,
@@ -137,11 +145,25 @@ object HomeBriefingHelpers {
         "socket closed",
         "broken pipe",
         "unexpected end of stream",
+        "end of stream",
+        "failed to connect",
+        "stream was reset",
+        "cleartext",
+        "eofexception",
+        "socketexception",
+        "http://127.0.0.1",
+        "https://127.0.0.1",
+        "http://localhost",
+        "https://localhost",
+        "127.0.0.1:",
         "호스트에 연결할 수 없습니다",
         "연결할 수 없습니다",
         "연결 끊김",
         "응답 없음",
     )
+
+    private const val NETWORK_UNREACHABLE_KO =
+        "호스트에 연결할 수 없습니다. 데스크톱 상태를 확인한 뒤 다시 시도해 주세요."
 
     fun buildAttentionSection(
         contentState: HomeContentState,

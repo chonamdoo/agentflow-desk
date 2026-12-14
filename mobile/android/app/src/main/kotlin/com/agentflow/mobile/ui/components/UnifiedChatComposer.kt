@@ -35,16 +35,20 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
@@ -58,6 +62,54 @@ import com.agentflow.mobile.core.designsystem.theme.AgentFlowRadius
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowTokens
 import com.agentflow.mobile.core.model.ChatAttachmentDraft
 import com.agentflow.mobile.core.model.ChatModelOption
+import kotlin.math.abs
+
+data class BorderRingCoverage(
+    val matchedColumns: Int,
+    val totalColumns: Int,
+) {
+    val ratio: Float
+        get() = if (totalColumns <= 0) 0f else matchedColumns.toFloat() / totalColumns.toFloat()
+}
+
+fun measureTopBorderRingCoverage(
+    pixels: IntArray,
+    width: Int,
+    height: Int,
+    expectedRingArgb: Int,
+    maxChannelDiff: Int = 32,
+    maxManhattanDiff: Int = 72,
+): BorderRingCoverage {
+    if (width <= 0 || height <= 0 || pixels.size < width * height) {
+        return BorderRingCoverage(matchedColumns = 0, totalColumns = 0)
+    }
+    val targetR = (expectedRingArgb shr 16) and 0xff
+    val targetG = (expectedRingArgb shr 8) and 0xff
+    val targetB = expectedRingArgb and 0xff
+    var matchedColumns = 0
+    for (x in 0 until width) {
+        var columnMatched = false
+        for (y in 0 until height) {
+            val pixel = pixels[y * width + x]
+            val dr = abs(((pixel shr 16) and 0xff) - targetR)
+            val dg = abs(((pixel shr 8) and 0xff) - targetG)
+            val db = abs((pixel and 0xff) - targetB)
+            if (
+                dr <= maxChannelDiff &&
+                dg <= maxChannelDiff &&
+                db <= maxChannelDiff &&
+                dr + dg + db <= maxManhattanDiff
+            ) {
+                columnMatched = true
+                break
+            }
+        }
+        if (columnMatched) {
+            matchedColumns += 1
+        }
+    }
+    return BorderRingCoverage(matchedColumns = matchedColumns, totalColumns = width)
+}
 
 internal enum class ComposerPrimaryActionMode {
     SENDING,
@@ -117,6 +169,7 @@ internal fun UnifiedChatComposer(
         onEdit = onEdit,
     )
     val cardShape = RoundedCornerShape(24.dp)
+    var isInputFocused by remember { mutableStateOf(false) }
     val shadowColor = if (tokens.isDark) Color.Black.copy(alpha = 0.55f) else tokens.fg.copy(alpha = 0.14f)
     val interactionSource = remember { MutableInteractionSource() }
     val pressed by interactionSource.collectIsPressedAsState()
@@ -160,6 +213,7 @@ internal fun UnifiedChatComposer(
         )
         Column(
             modifier = Modifier
+                .testTag("unified-composer-card")
                 .fillMaxWidth()
                 .shadow(
                     elevation = 8.dp,
@@ -169,10 +223,20 @@ internal fun UnifiedChatComposer(
                 )
                 .clip(cardShape)
                 .background(tokens.s2, cardShape)
-                .innerTopHighlight(
-                    highlightColor = tokens.hl2,
-                    shape = cardShape,
-                    borderColor = tokens.line2,
+                .then(
+                    if (isInputFocused) {
+                        Modifier.border(
+                            width = 1.5.dp,
+                            color = tokens.ring,
+                            shape = cardShape,
+                        )
+                    } else {
+                        Modifier.innerTopHighlight(
+                            highlightColor = tokens.hl2,
+                            shape = cardShape,
+                            borderColor = tokens.line2,
+                        )
+                    },
                 )
                 .padding(start = 14.dp, end = 10.dp, top = 12.dp, bottom = 8.dp),
             verticalArrangement = Arrangement.spacedBy(6.dp),
@@ -222,9 +286,10 @@ internal fun UnifiedChatComposer(
                     },
                     modifier = Modifier
                         .fillMaxWidth()
+                        .onFocusChanged { isInputFocused = it.isFocused }
                         .then(if (focusRequester != null) Modifier.focusRequester(focusRequester) else Modifier),
                     textStyle = MaterialTheme.typography.bodyMedium.copy(color = tokens.fg),
-                    cursorBrush = SolidColor(tokens.fg),
+                    cursorBrush = SolidColor(tokens.ring),
                     maxLines = 5,
                     keyboardOptions = KeyboardOptions(imeAction = ImeAction.Send),
                     keyboardActions = KeyboardActions(onSend = { if (canSend) handleSend() }),
