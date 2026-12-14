@@ -735,11 +735,12 @@ function ProjectGithubWorkspace({
     page: number | null;
     scrollTop: number | null;
     focusId: string | null;
-  } | null>(
-    tabState.scrollTop > 0
-      ? { tab: subTab, page: tabState.page, scrollTop: tabState.scrollTop, focusId: null }
-      : null,
-  );
+  } | null>({
+    tab: subTab,
+    page: tabState.page,
+    scrollTop: tabState.scrollTop,
+    focusId: null,
+  });
   const requestGuardRef = useRef(createStaleRequestGuard());
 
   const github = project.kind === "github";
@@ -796,13 +797,17 @@ function ProjectGithubWorkspace({
   const handleWorkspaceRef = useCallback(
     (node: HTMLDivElement | null) => {
       if (!node) return;
+      const scrollerOnMount = findScrollContainer(node);
       return () => {
-        const top = readScrollTop();
-        setGithubTabState(project.id, activeSubTabRef.current, { scrollTop: top });
+        if (scrollerOnMount?.isConnected) {
+          setGithubTabState(project.id, activeSubTabRef.current, {
+            scrollTop: scrollerOnMount.scrollTop,
+          });
+        }
         requestGuardRef.current.invalidate();
       };
     },
-    [project.id, readScrollTop],
+    [project.id],
   );
 
   const activeLoading = subTab === "issues" ? issuesQuery.isLoading : prsQuery.isLoading;
@@ -881,6 +886,9 @@ function ProjectGithubWorkspace({
     pendingRestoreRef.current = null;
     if (savedScroll !== null) {
       writeScrollTop(savedScroll);
+      requestAnimationFrame(() => {
+        writeScrollTop(savedScroll);
+      });
     }
     if (savedId !== null) {
       const firstTrigger = getRowTriggers(listViewportRef.current)[0];

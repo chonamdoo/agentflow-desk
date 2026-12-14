@@ -62,6 +62,7 @@ import {
   getGithubTabState,
   getProjectWorkSection,
   type ProjectNavigationTab,
+  setGithubTabState,
   setProjectWorkSection,
 } from "@/lib/project-navigation-state";
 import { snapshotKey, useSnapshot } from "@/lib/queries";
@@ -123,6 +124,7 @@ export function ProjectPage({
   const { disconnected, mutationsLocked } = useHostControlLocks();
   const readOnly = mutationsLocked && !disconnected;
   const sessionsRef = useRef<HTMLElement>(null);
+  const workPaneRef = useRef<HTMLDivElement>(null);
   const workScrollRef = useRef<HTMLDivElement>(null);
   const drawerRef = useRef<HTMLElement>(null);
   const drawerCloseBtnRef = useRef<HTMLButtonElement>(null);
@@ -290,10 +292,14 @@ export function ProjectPage({
 
   const handleWorkSectionChange = useCallback(
     (nextSection: ProjectNavigationTab) => {
-      if (effectiveWorkSection === "tasks" && workScrollRef.current) {
+      if (workScrollRef.current) {
         const currentTop = workScrollRef.current.scrollTop;
-        savedScrollTopRef.current = currentTop;
-        setWorkScrollTop(effectiveAfProjId, currentTop);
+        if (effectiveWorkSection === "tasks") {
+          savedScrollTopRef.current = currentTop;
+          setWorkScrollTop(effectiveAfProjId, currentTop);
+        } else {
+          setGithubTabState(projectId, effectiveWorkSection, { scrollTop: currentTop });
+        }
       }
       if (nextSection !== "tasks" && drawerOpen) {
         closeDrawer("switch", false);
@@ -308,9 +314,6 @@ export function ProjectPage({
             workScrollRef.current.scrollTop = savedTaskTop;
           }
         });
-      } else if (workScrollRef.current) {
-        const savedGhTop = getGithubTabState(projectId, nextSection).scrollTop;
-        workScrollRef.current.scrollTop = savedGhTop;
       }
     },
     [closeDrawer, drawerOpen, effectiveAfProjId, effectiveWorkSection, projectId, setWorkScrollTop],
@@ -326,10 +329,10 @@ export function ProjectPage({
     (node: HTMLElement | null) => {
       drawerRef.current = node;
       if (!node) return;
-      const scrollElOnMount = workScrollRef.current;
-      if (isNarrowViewport && scrollElOnMount) {
-        scrollElOnMount.setAttribute("inert", "");
-        scrollElOnMount.setAttribute("aria-hidden", "true");
+      const inertTargetOnMount = workPaneRef.current ?? workScrollRef.current;
+      if (isNarrowViewport && inertTargetOnMount) {
+        inertTargetOnMount.setAttribute("inert", "");
+        inertTargetOnMount.setAttribute("aria-hidden", "true");
       }
       const initialFocus = drawerCloseBtnRef.current ?? node;
       initialFocus.focus({ preventScroll: true });
@@ -387,9 +390,9 @@ export function ProjectPage({
       document.addEventListener("keydown", handleKeyDown);
       return () => {
         document.removeEventListener("keydown", handleKeyDown);
-        if (scrollElOnMount) {
-          scrollElOnMount.removeAttribute("inert");
-          scrollElOnMount.removeAttribute("aria-hidden");
+        if (inertTargetOnMount) {
+          inertTargetOnMount.removeAttribute("inert");
+          inertTargetOnMount.removeAttribute("aria-hidden");
         }
         if (drawerRef.current === node) {
           drawerRef.current = null;
@@ -700,19 +703,9 @@ export function ProjectPage({
           className="relative flex min-h-0 flex-1 overflow-hidden"
           data-testid="project-work-view"
         >
-          <div
-            ref={workScrollRefCallback}
-            data-testid="project-work-scroll"
-            onScroll={(event) => {
-              if (effectiveWorkSection !== "tasks") return;
-              const top = event.currentTarget.scrollTop;
-              savedScrollTopRef.current = top;
-              setWorkScrollTop(effectiveAfProjId, top);
-            }}
-            className="min-h-0 flex-1 overflow-x-hidden overflow-y-auto scroll-pb-14 scroll-thin"
-          >
-            <div className="mx-auto w-full max-w-[1120px] space-y-6 px-4 pt-4 pb-14 md:px-6 md:pt-5">
-              <div className="flex flex-wrap items-center justify-between gap-2">
+          <div ref={workPaneRef} className="flex min-h-0 flex-1 flex-col overflow-hidden">
+            <div className="shrink-0 border-b border-[var(--line)] bg-[var(--bg)]">
+              <div className="mx-auto flex w-full max-w-[1120px] flex-wrap items-center justify-between gap-2 px-4 py-2.5 md:px-6">
                 <div
                   className="seg"
                   role="tablist"
@@ -790,97 +783,113 @@ export function ProjectPage({
                   )}
                 </div>
               </div>
+            </div>
+            <div
+              ref={workScrollRefCallback}
+              data-testid="project-work-scroll"
+              onScroll={(event) => {
+                const top = event.currentTarget.scrollTop;
+                if (effectiveWorkSection === "tasks") {
+                  savedScrollTopRef.current = top;
+                  setWorkScrollTop(effectiveAfProjId, top);
+                } else {
+                  setGithubTabState(projectId, effectiveWorkSection, { scrollTop: top });
+                }
+              }}
+              className="min-h-0 flex-1 overflow-x-hidden overflow-y-auto scroll-pb-14 scroll-thin"
+            >
+              <div className="mx-auto w-full max-w-[1120px] space-y-6 px-4 pt-3 pb-14 md:px-6 md:pt-4">
+                <AfHoldBanner projectId={effectiveAfProjId} />
 
-              <AfHoldBanner projectId={effectiveAfProjId} />
-
-              {effectiveWorkSection === "tasks" ? (
-                <>
-                  <NowNext work={work} projectId={projectId} titleOf={titleOf} />
-                  <section className="space-y-3" aria-label={t("project.tab.work")}>
-                    <div className="flex items-center justify-between">
-                      <SectionLabel>{t("project.tab.work")}</SectionLabel>
-                    </div>
-                    <AfCardList
-                      key={effectiveAfProjId}
-                      projectId={effectiveAfProjId}
-                      selectedRunId={selectedRunId}
-                      onSelectRun={handleSelectRun}
-                      onFilterChange={() => {
-                        if (drawerOpen) {
-                          closeDrawer("filter", false);
-                        }
-                      }}
-                    />
-                  </section>
-                  {factory && <FactoryPanel project={project} />}
-                  <section
-                    ref={sessionsRef}
-                    className="scroll-mt-6"
-                    aria-label={t("project.sessions")}
-                  >
-                    <div className="mb-3 flex flex-wrap items-center gap-3">
-                      <SectionLabel>{t("project.sessions")}</SectionLabel>
-                      <div className="seg" role="tablist" aria-label={t("project.showAria")}>
-                        {(["active", "archived"] as const).map((view) => (
-                          <button
-                            key={view}
-                            type="button"
-                            role="tab"
-                            aria-selected={sessionView === view}
-                            className={
-                              sessionView === view
-                                ? "bg-[var(--s2)] font-semibold text-[var(--fg)] [box-shadow:inset_0_1px_0_var(--hl),inset_0_0_0_1px_var(--line)]"
-                                : undefined
-                            }
-                            onClick={() => {
-                              const { archived: _archived, ...rest } = tabSearch;
-                              go(
-                                view === "archived"
-                                  ? { ...rest, tab: "work", archived: true }
-                                  : { ...rest, tab: "work" },
-                              );
-                            }}
-                          >
-                            {view === "active"
-                              ? t("project.activeCount", { count: counts[view] })
-                              : t("project.archivedCount", { count: counts[view] })}
-                          </button>
-                        ))}
+                {effectiveWorkSection === "tasks" ? (
+                  <>
+                    <NowNext work={work} projectId={projectId} titleOf={titleOf} />
+                    <section className="space-y-3" aria-label={t("project.tab.work")}>
+                      <div className="flex items-center justify-between">
+                        <SectionLabel>{t("project.tab.work")}</SectionLabel>
                       </div>
-                    </div>
-                    {showArchived ? (
-                      <ArchivedSessionsList projectId={projectId} />
-                    ) : active.length > 0 ? (
-                      <SessionsList sessions={active} />
-                    ) : (
-                      <div
-                        className="flex flex-col items-center gap-3 rounded-[var(--r-lg)] border border-dashed border-[var(--line-2)] bg-[var(--sunk)] px-4 py-6 text-center text-xs text-[var(--fg3)]"
-                        data-testid="sessions-empty"
-                      >
-                        <p>{t("project.noActiveSessions")}</p>
-                        <Button
-                          size="sm"
-                          className="bg-[var(--action)] text-[var(--action-ink)] shadow-[var(--lift-1)] hover:bg-[color-mix(in_oklch,var(--action)_90%,var(--bg))]"
-                          asChild
+                      <AfCardList
+                        key={effectiveAfProjId}
+                        projectId={effectiveAfProjId}
+                        selectedRunId={selectedRunId}
+                        onSelectRun={handleSelectRun}
+                        onFilterChange={() => {
+                          if (drawerOpen) {
+                            closeDrawer("filter", false);
+                          }
+                        }}
+                      />
+                    </section>
+                    {factory && <FactoryPanel project={project} />}
+                    <section
+                      ref={sessionsRef}
+                      className="scroll-mt-6"
+                      aria-label={t("project.sessions")}
+                    >
+                      <div className="mb-3 flex flex-wrap items-center gap-3">
+                        <SectionLabel>{t("project.sessions")}</SectionLabel>
+                        <div className="seg" role="tablist" aria-label={t("project.showAria")}>
+                          {(["active", "archived"] as const).map((view) => (
+                            <button
+                              key={view}
+                              type="button"
+                              role="tab"
+                              aria-selected={sessionView === view}
+                              className={
+                                sessionView === view
+                                  ? "bg-[var(--s2)] font-semibold text-[var(--fg)] [box-shadow:inset_0_1px_0_var(--hl),inset_0_0_0_1px_var(--line)]"
+                                  : undefined
+                              }
+                              onClick={() => {
+                                const { archived: _archived, ...rest } = tabSearch;
+                                go(
+                                  view === "archived"
+                                    ? { ...rest, tab: "work", archived: true }
+                                    : { ...rest, tab: "work" },
+                                );
+                              }}
+                            >
+                              {view === "active"
+                                ? t("project.activeCount", { count: counts[view] })
+                                : t("project.archivedCount", { count: counts[view] })}
+                            </button>
+                          ))}
+                        </div>
+                      </div>
+                      {showArchived ? (
+                        <ArchivedSessionsList projectId={projectId} />
+                      ) : active.length > 0 ? (
+                        <SessionsList sessions={active} />
+                      ) : (
+                        <div
+                          className="flex flex-col items-center gap-3 rounded-[var(--r-lg)] border border-dashed border-[var(--line-2)] bg-[var(--sunk)] px-4 py-6 text-center text-xs text-[var(--fg3)]"
+                          data-testid="sessions-empty"
                         >
-                          <Link to="/projects/$projectId/new" params={{ projectId }}>
-                            <MessageSquarePlus /> {t("project.startSession")}
-                          </Link>
-                        </Button>
-                      </div>
-                    )}
-                  </section>
-                </>
-              ) : (
-                project.kind === "github" && (
-                  <ProjectGithub
-                    project={project}
-                    controlledSubTab={effectiveWorkSection}
-                    onSubTabChange={(next) => handleWorkSectionChange(next)}
-                    hideSubTabs
-                  />
-                )
-              )}
+                          <p>{t("project.noActiveSessions")}</p>
+                          <Button
+                            size="sm"
+                            className="bg-[var(--action)] text-[var(--action-ink)] shadow-[var(--lift-1)] hover:bg-[color-mix(in_oklch,var(--action)_90%,var(--bg))]"
+                            asChild
+                          >
+                            <Link to="/projects/$projectId/new" params={{ projectId }}>
+                              <MessageSquarePlus /> {t("project.startSession")}
+                            </Link>
+                          </Button>
+                        </div>
+                      )}
+                    </section>
+                  </>
+                ) : (
+                  project.kind === "github" && (
+                    <ProjectGithub
+                      project={project}
+                      controlledSubTab={effectiveWorkSection}
+                      onSubTabChange={(next) => handleWorkSectionChange(next)}
+                      hideSubTabs
+                    />
+                  )
+                )}
+              </div>
             </div>
           </div>
 
