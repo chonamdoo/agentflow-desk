@@ -44,6 +44,7 @@
 | Web | `testid:starter-issue-detail-close`, `testid:starter-issue-open-session`, `testid:starter-issue-draft-from-detail` | 연결된 대화가 있는 열린 이슈 | 상세를 열어 저장소와 번호를 확인하고 닫는다. 다시 열어 연결된 대화를 확인한다. 새 대화에서 상세를 다시 열고 질문을 초안에 넣는다. 어느 단계에서도 전송하지 않는다. |
 | Web | `testid:starter-issue-unlink`, `testid:starter-issue-blocked-unlink` | 첨부가 있는 새 대화의 이슈 질문 초안 | 연결을 직접 해제하거나 이슈가 닫혀 전송이 차단된 뒤 해제한다. 두 경우 모두 글과 첨부를 유지하고 자동으로 보내지 않는다. |
 | Web | `testid:pm-starter-undo-replace`, `testid:pm-starter-issue-unlink`, `testid:pm-starter-issue-blocked-unlink` | 프로젝트 담당자 대화에 글과 첨부가 있는 상태 | 이슈 질문으로 교체한 뒤 되돌려 원문과 첨부를 확인한다. 이슈를 다시 선택해 직접 연결을 해제하거나 전송 전 재검증에서 차단된 뒤 해제한다. 글과 첨부는 남는다. |
+| Web | `testid:starter-last-failure-link` | 해당 프로젝트 최신 에이전트 대화의 마지막 턴이 실패한 상태에서 새 대화(`testid:new-session`) 진입 | 실패 배지·제목을 눌러 원본 실패 세션으로 이동하며 초안과 첨부를 유지하고 새 세션 생성·전송 0건을 확인한다. 이후 턴이 성공하거나 타 프로젝트·로그아웃 전환 시 링크가 즉시 사라진다. |
 
 ### 1.3 셸 탐색·모바일 하단 탭·세션 작업 기록·세션 자동 압축
 
