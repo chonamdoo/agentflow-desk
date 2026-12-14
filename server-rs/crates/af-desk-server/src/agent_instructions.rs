@@ -37,6 +37,11 @@ pub const RESPONSE_STYLE_SECTION_HEADER: &str = "[Response Style]";
 pub const RESPONSE_STYLE_SUPERSEDES_LINE: &str = "이 말투 지시가 이전 말투 지시를 대체한다.";
 pub const RESPONSE_STYLE_CLEARED_LINE: &str = "이전 말투 지시는 더 이상 적용하지 않는다.";
 
+pub const ACTIVE_INSTRUCTIONS_SECTION_HEADER: &str = "[Active Instructions]";
+pub const ACTIVE_INSTRUCTIONS_SUPERSEDES_LINE: &str = "이 지침이 이전 지침을 대체한다.";
+pub const ACTIVE_INSTRUCTIONS_CLEARED_LINE: &str =
+    "이전 추가 지침은 삭제되어 더 이상 적용하지 않는다.";
+
 pub const TOKEN_SAVER_SECTION_HEADER: &str = "[Token Saver]";
 
 pub const NO_COMMENT_POLICY_SECTION_HEADER: &str = "[Project Policy: No-Comments]";
@@ -1727,6 +1732,24 @@ pub fn load_effective_instructions_structured_for_session(
     )
 }
 
+pub fn load_core_instructions_for_session(
+    data_dir: &Path,
+    project_dir: Option<&Path>,
+    no_comment_policy: bool,
+    outside_checkout: bool,
+) -> Option<String> {
+    load_effective_instructions_structured_inner(
+        data_dir,
+        project_dir,
+        None,
+        no_comment_policy,
+        outside_checkout,
+        false,
+        None,
+    )
+    .rendered
+}
+
 fn load_effective_instructions_structured_inner(
     data_dir: &Path,
     project_dir: Option<&Path>,
@@ -2916,6 +2939,7 @@ fn discover_native_skill_file_entries(
     let user_claude_skills = home.join(".claude").join("skills");
     let user_codex_skills = home.join(".codex").join("skills");
     let user_agy_skills = home.join(".gemini").join("antigravity-cli").join("skills");
+    let user_agy_config_skills = home.join(".gemini").join("config").join("skills");
     for (dir, root, provider, scope, pid, rel_prefix) in [
         (
             user_claude_skills.as_path(),
@@ -2940,6 +2964,14 @@ fn discover_native_skill_file_entries(
             "user",
             None,
             ".gemini/antigravity-cli/skills",
+        ),
+        (
+            user_agy_config_skills.as_path(),
+            "home",
+            SupportedProvider::Agy.id(),
+            "user",
+            None,
+            ".gemini/config/skills",
         ),
     ] {
         collect_native_skill_files(
@@ -3800,14 +3832,15 @@ pub fn discover_loaded_session_config_with_context(
 ) -> Value {
     let norm_provider = normalize_provider_filter(provider);
     let clean_pid = project_id.map(str::trim).filter(|s| !s.is_empty());
-    let effective_cwd_path = session_cwd
+    let clean_session_cwd = session_cwd
         .map(str::trim)
-        .filter(|s| !s.is_empty())
+        .filter(|s| !af_desk_db::is_placeholder_session_cwd(s));
+    let effective_cwd_path = clean_session_cwd
         .map(PathBuf::from)
         .or_else(|| project_dir.map(Path::to_path_buf))
         .unwrap_or_else(|| home.to_path_buf());
     let effective_cwd = effective_cwd_path.display().to_string();
-    let hooks_project_dir = if session_cwd.is_some_and(|s| !s.trim().is_empty()) {
+    let hooks_project_dir = if clean_session_cwd.is_some() {
         Some(effective_cwd_path.as_path())
     } else {
         project_dir

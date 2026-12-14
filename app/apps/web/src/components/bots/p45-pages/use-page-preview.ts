@@ -24,7 +24,7 @@ export function usePagePreview(scope: string) {
   const active = selection?.scope === scope ? selection : null;
   if (selection && !active) select(null);
 
-  const { data, error, isFetchedAfterMount, refetch } = useQuery(
+  const { data, error, isPending, isFetching, isFetchedAfterMount, refetch } = useQuery(
     {
       queryKey: ["bot-page-preview", active],
       enabled: active !== null,
@@ -67,11 +67,13 @@ export function usePagePreview(scope: string) {
   );
 
   const visibleBundle = active && !error && isFetchedAfterMount ? (data ?? null) : null;
+  const loading = active !== null && (isPending || (isFetching && !isFetchedAfterMount));
   const expired = useExpired(visibleBundle?.displayDeadline ?? null);
   if (active && expired) select(null);
 
   return {
     bundle: expired ? null : visibleBundle,
+    loading: expired ? false : loading,
     error: active ? error?.message : undefined,
     open,
     close,

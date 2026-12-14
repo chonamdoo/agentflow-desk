@@ -96,13 +96,15 @@ import {
   type BotBrowserPendingApproval,
   createEmptyBotBrowserState,
 } from "./bot-browser-card";
+import { BotC10PersonaPanel } from "./bot-c10-persona-panel";
 import { type BotCardItem, BotCardView, type CardTicketDispatch } from "./bot-cards";
 import { BotCharacter, deriveBotCharacterState } from "./bot-character";
+import { useBotChatProgress } from "./bot-chat-progress";
 import {
   compareBotChatMessages,
-  isBotMessageFinal,
-  isBotMessageInProgress,
-  resolveBotMessagePhase,
+  formatBotChatTimestamp,
+  resolveBotChatPhaseMeta,
+  resolveBotChatSpeaker,
 } from "./bot-chat-state";
 import {
   AF_BTN_ACTION,
@@ -1624,6 +1626,14 @@ export function BotWorkspace({
   const chronologicalMessages = useMemo(() => {
     return [...botMessages].sort(compareBotChatMessages);
   }, [botMessages]);
+
+  const activeBotConversationId = chronologicalMessages.at(-1)?.conversationId || null;
+
+  const liveBotProgress = useBotChatProgress(
+    activeBot?.botId ?? null,
+    activeBotConversationId,
+    chronologicalMessages,
+  );
 
   const normalizedGenUiBlocks = useMemo(() => {
     return genUiBlocks
@@ -3194,6 +3204,7 @@ export function BotWorkspace({
               {chronologicalMessages.length === 0 &&
               chronologicalRuns.length === 0 &&
               !streamingChatMessage &&
+              !liveBotProgress &&
               !runBusy ? (
                 <div
                   className={`${AF_SURFACE_WELL} flex flex-col items-center justify-center gap-1.5 px-4 py-8 text-center text-xs text-muted-foreground`}
@@ -3222,25 +3233,46 @@ export function BotWorkspace({
                   ) : null}
                   <ul className="flex flex-col gap-3.5 pb-3">
                     {chronologicalMessages.map((msg) => {
-                      const isUser = msg.role === "user";
+                      const speaker = resolveBotChatSpeaker(msg, activeBot, orderedBots);
                       const isCtxOpen = msgContextMenu?.messageId === msg.messageId;
-                      if (isUser) {
+                      const timestampLabel = formatBotChatTimestamp(msg.createdAt);
+                      const timestampIso =
+                        Number.isFinite(msg.createdAt) && msg.createdAt > 0
+                          ? new Date(msg.createdAt).toISOString()
+                          : undefined;
+                      if (speaker.kind === "user") {
                         return (
                           <li
                             key={msg.messageId}
                             data-testid={`bot-chat-msg-${msg.messageId}`}
-                            className="ds-card-enter flex justify-end text-xs"
+                            data-message-role="user"
+                            data-message-owner={speaker.ownerId}
+                            className="ds-card-enter flex flex-col items-end gap-[var(--s0_5u)] text-xs"
                             onContextMenu={(event) => {
                               event.preventDefault();
                               setMsgContextMenu({
                                 messageId: msg.messageId,
-                                sender: "나",
+                                sender: speaker.label,
                                 content: msg.content,
                                 x: event.clientX,
                                 y: event.clientY,
                               });
                             }}
                           >
+                            <div className="flex items-center gap-[var(--s1_5u)] px-[var(--s1u)] t-3xs text-muted-foreground">
+                              <span data-testid={`bot-chat-msg-speaker-${msg.messageId}`}>
+                                {speaker.label}
+                              </span>
+                              {timestampLabel ? (
+                                <time
+                                  dateTime={timestampIso}
+                                  data-testid={`bot-chat-msg-time-${msg.messageId}`}
+                                  className="font-mono tabular-nums"
+                                >
+                                  {timestampLabel}
+                                </time>
+                              ) : null}
+                            </div>
                             <div
                               data-ctx-open={isCtxOpen ? "" : undefined}
                               className="keep max-w-[85%] rounded-[14px] rounded-br-[4px] border border-[var(--line-2,var(--border))] bg-[var(--s2,var(--secondary))] px-3.5 py-2 text-[13px] leading-relaxed tracking-normal text-foreground shadow-[inset_0_1px_0_var(--hl,oklch(1_0_0/7%)),var(--lift-1)]"
@@ -3253,43 +3285,105 @@ export function BotWorkspace({
                           </li>
                         );
                       }
-                      const messagePhase = resolveBotMessagePhase(msg);
-                      const messageFinal = isBotMessageFinal(msg);
-                      const messageInProgress = isBotMessageInProgress(msg);
+                      const phaseMeta = resolveBotChatPhaseMeta(msg);
                       const statusMeta =
                         msg.phase !== undefined
-                          ? messageInProgress
-                            ? {
-                                tone: "running" as const,
-                                glyph: "working" as const,
-                                label: "진행 중",
-                              }
-                            : messagePhase === "failed"
-                              ? { tone: "failed" as const, glyph: "alert" as const, label: "실패" }
-                              : messagePhase === "done"
-                                ? { tone: "done" as const, glyph: "done" as const, label: "완료" }
-                                : mapRunStateMeta(msg.statusCode ?? "completed")
+                          ? {
+                              tone: phaseMeta.tone,
+                              glyph: phaseMeta.glyph,
+                              label: phaseMeta.label,
+                            }
                           : mapRunStateMeta(msg.statusCode ?? "completed");
                       const showStatusBadge =
                         msg.phase !== undefined
-                          ? messageInProgress || messagePhase === "failed"
+                          ? phaseMeta.isInProgress ||
+                            phaseMeta.phase === "failed" ||
+                            (phaseMeta.phase === "done" && Boolean(msg.linkedRunId))
                           : Boolean(msg.statusCode && msg.statusCode !== "completed");
                       const toolEvents = msg.toolEvents ?? [];
                       const botCallItems = parseBotCallToolEvents(toolEvents);
                       const regularToolEvents = toolEvents.filter((ev) => !isBotCallToolEvent(ev));
                       const cleanContent = sanitizeBotSummaryDisplay(msg.content);
+                      if (!speaker.isBot) {
+                        return (
+                          <li
+                            key={msg.messageId}
+                            data-testid={`bot-chat-msg-${msg.messageId}`}
+                            data-message-role={msg.role}
+                            data-message-owner={speaker.ownerId}
+                            data-message-phase={phaseMeta.phase}
+                            data-message-final={phaseMeta.isFinal ? "true" : "false"}
+                            data-coding-run-complete="false"
+                            className="flex items-start gap-[var(--s2u)] text-xs"
+                            onContextMenu={(event) => {
+                              event.preventDefault();
+                              setMsgContextMenu({
+                                messageId: msg.messageId,
+                                sender: speaker.label,
+                                content: cleanContent,
+                                x: event.clientX,
+                                y: event.clientY,
+                              });
+                            }}
+                          >
+                            <div
+                              data-ctx-open={isCtxOpen ? "" : undefined}
+                              className="min-w-0 flex-1 space-y-[var(--s1_5u)] rounded-[var(--r-lg)] border border-dashed border-[var(--line-2,var(--border))] bg-[var(--s2,var(--secondary))] px-[var(--s3_5u)] py-[var(--s2u)]"
+                            >
+                              <div className="flex flex-wrap items-center justify-between gap-[var(--s2u)]">
+                                <div className="flex items-center gap-[var(--s2u)]">
+                                  <span
+                                    data-testid={`bot-chat-msg-speaker-${msg.messageId}`}
+                                    className="t-2xs font-semibold text-muted-foreground"
+                                  >
+                                    {speaker.label}
+                                  </span>
+                                  {timestampLabel ? (
+                                    <time
+                                      dateTime={timestampIso}
+                                      data-testid={`bot-chat-msg-time-${msg.messageId}`}
+                                      className="font-mono t-3xs text-muted-foreground tabular-nums"
+                                    >
+                                      {timestampLabel}
+                                    </time>
+                                  ) : null}
+                                </div>
+                                {showStatusBadge ? (
+                                  <ToneBadge tone={statusMeta.tone} glyph={statusMeta.glyph}>
+                                    {statusMeta.label}
+                                  </ToneBadge>
+                                ) : null}
+                              </div>
+                              <div className="text-xs leading-relaxed text-foreground">
+                                <Markdown>{cleanContent}</Markdown>
+                              </div>
+                              {phaseMeta.phase === "failed" && msg.reasonCode ? (
+                                <p
+                                  data-testid={`bot-chat-msg-reason-${msg.messageId}`}
+                                  className="font-mono t-3xs text-muted-foreground"
+                                >
+                                  사유: {msg.reasonCode}
+                                </p>
+                              ) : null}
+                            </div>
+                          </li>
+                        );
+                      }
                       return (
                         <li
                           key={msg.messageId}
                           data-testid={`bot-chat-msg-${msg.messageId}`}
-                          data-message-phase={messagePhase}
-                          data-message-final={messageFinal ? "true" : "false"}
+                          data-message-role={msg.role}
+                          data-message-owner={speaker.ownerId}
+                          data-message-phase={phaseMeta.phase}
+                          data-message-final={phaseMeta.isFinal ? "true" : "false"}
+                          data-coding-run-complete="false"
                           className="flex items-start gap-2.5 text-xs"
                           onContextMenu={(event) => {
                             event.preventDefault();
                             setMsgContextMenu({
                               messageId: msg.messageId,
-                              sender: activeBot.name,
+                              sender: speaker.label,
                               content: cleanContent,
                               x: event.clientX,
                               y: event.clientY,
@@ -3297,9 +3391,9 @@ export function BotWorkspace({
                           }}
                         >
                           <BotCharacter
-                            seed={`${activeBot.botId}:${activeBot.name}`}
+                            seed={speaker.avatarSeed ?? `${activeBot.botId}:${activeBot.name}`}
                             state={
-                              messageInProgress
+                              phaseMeta.isInProgress
                                 ? "WORKING"
                                 : statusMeta.tone === "needs"
                                   ? "NEEDS_YOU"
@@ -3314,10 +3408,24 @@ export function BotWorkspace({
                             data-ctx-open={isCtxOpen ? "" : undefined}
                             className="min-w-0 flex-1 space-y-1.5 rounded-[14px] rounded-tl-[4px] border border-[var(--line,var(--border))] bg-[var(--sunk,var(--panel))] px-3.5 py-2.5"
                           >
-                            <div className="flex items-center justify-between gap-2">
-                              <span className="text-[11px] font-semibold text-muted-foreground">
-                                {activeBot.name}
-                              </span>
+                            <div className="flex flex-wrap items-center justify-between gap-[var(--s2u)]">
+                              <div className="flex items-center gap-[var(--s2u)]">
+                                <span
+                                  data-testid={`bot-chat-msg-speaker-${msg.messageId}`}
+                                  className="t-2xs font-semibold text-muted-foreground"
+                                >
+                                  {speaker.label}
+                                </span>
+                                {timestampLabel ? (
+                                  <time
+                                    dateTime={timestampIso}
+                                    data-testid={`bot-chat-msg-time-${msg.messageId}`}
+                                    className="font-mono t-3xs text-muted-foreground tabular-nums"
+                                  >
+                                    {timestampLabel}
+                                  </time>
+                                ) : null}
+                              </div>
                               {showStatusBadge ? (
                                 <ToneBadge tone={statusMeta.tone} glyph={statusMeta.glyph}>
                                   {statusMeta.label}
@@ -3327,6 +3435,23 @@ export function BotWorkspace({
                             <div className="text-[13px] leading-relaxed text-foreground">
                               <Markdown>{cleanContent}</Markdown>
                             </div>
+                            {phaseMeta.phase === "done" && msg.linkedRunId ? (
+                              <p
+                                data-testid={`bot-chat-coding-non-promotion-${msg.messageId}`}
+                                className="t-3xs text-muted-foreground"
+                              >
+                                대화 응답 완료 · 코딩 실행({msg.linkedRunId.slice(0, 12)}) 완료는
+                                run.done 기준 별도 확인
+                              </p>
+                            ) : null}
+                            {phaseMeta.phase === "failed" && msg.reasonCode ? (
+                              <p
+                                data-testid={`bot-chat-msg-reason-${msg.messageId}`}
+                                className="font-mono t-3xs text-muted-foreground"
+                              >
+                                사유: {msg.reasonCode}
+                              </p>
+                            ) : null}
                             <BotCallCardList items={botCallItems} />
                             {regularToolEvents.length > 0 ? (
                               <details
@@ -3431,6 +3556,7 @@ export function BotWorkspace({
                       <li
                         key={`streaming-${streamingChatMessage.messageId}`}
                         data-testid="bot-chat-streaming"
+                        data-progress-phase={liveBotProgress?.phase ?? "streaming"}
                         className="flex flex-col"
                       >
                         <WorkingCard
@@ -3438,24 +3564,37 @@ export function BotWorkspace({
                           stage={streamingChatMessage.content.length > 0 ? "writing" : "thinking"}
                           startedAt={
                             streamingChatMessage.startedAt ??
+                            liveBotProgress?.startedAt ??
                             streamFallbackStartedAt ??
                             runBusyStartedAt ??
-                            Date.now()
+                            roomStartedAt
                           }
+                          lastActivityAt={liveBotProgress?.updatedAt}
+                          liveText={liveBotProgress?.label}
                           streamingText={streamingChatMessage.content}
                           testId="bot-chat-streaming-card"
                         />
                       </li>
-                    ) : runBusy ? (
+                    ) : runBusy || liveBotProgress ? (
                       <li
-                        key={`working-${activeBot.botId}`}
-                        data-testid="bot-chat-working"
+                        key={`working-${activeBot.botId}-${liveBotProgress?.messageId ?? "busy"}`}
+                        data-testid={liveBotProgress ? "bot-chat-progress" : "bot-chat-working"}
+                        data-progress-phase={liveBotProgress?.phase ?? "thinking"}
                         className="flex flex-col"
                       >
                         <WorkingCard
                           bot={{ id: activeBot.botId, name: activeBot.name }}
-                          stage="thinking"
-                          startedAt={runBusyStartedAt ?? Date.now()}
+                          stage={
+                            liveBotProgress?.phase === "pass2" || liveBotProgress?.hasOutput
+                              ? "writing"
+                              : "thinking"
+                          }
+                          startedAt={
+                            liveBotProgress?.startedAt ?? runBusyStartedAt ?? roomStartedAt
+                          }
+                          lastActivityAt={liveBotProgress?.updatedAt}
+                          liveText={liveBotProgress?.label}
+                          statusText={liveBotProgress?.label}
                           testId="bot-chat-working-card"
                         />
                       </li>
@@ -4801,6 +4940,16 @@ export function BotWorkspace({
                     </div>
                   </div>
                 </div>
+
+                <BotC10PersonaPanel
+                  key={`persona:${activeBot.botId}`}
+                  botId={activeBot.botId}
+                  initialRole={activeBot.role}
+                  initialInstructionsMd={activeBot.instructionsMd}
+                  estopActive={estopActive}
+                  bootHold={bootHold}
+                  onRefreshWorkspace={onRefreshWorkspace}
+                />
 
                 {activeBotPackCopy?.summary ? (
                   <div

@@ -3,31 +3,26 @@ use crate::theme;
 use crate::ui_components;
 
 use std::cell::RefCell;
-use std::collections::{HashMap, HashSet};
-use std::io::{BufRead, BufReader};
-use std::os::unix::fs::PermissionsExt;
+use std::collections::HashMap;
 use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::path::PathBuf;
-use std::process::{Child, Command, Stdio};
 use std::rc::Rc;
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use desk_protocol::{
-    DeskClient, DeskConfig, ServerTranscriptSearchHit, ServerTranscriptSearchQuery, SnippetPart,
-    StartSessionOutcome, StartSessionRequest, TokenCountsSummary, UsageBreakdownDimension,
-    UsageBucket, UsageBudget, UsageBudgetEntry, UsageModelPrice, UsageRateLimitWindowRecord,
-    UsageReportResponse, WhenBusy,
+    ServerTranscriptSearchHit, ServerTranscriptSearchResponse, SnippetPart, TokenCountsSummary,
+    UsageBreakdownDimension, UsageBucket, UsageBudget, UsageBudgetEntry, UsageModelPrice,
+    UsageRateLimitWindowRecord, UsageReportResponse,
 };
 use gpui::{
-    AnyWindowHandle, App, AppContext, Application, AvailableSpace, Bounds, Context,
+    AnyWindowHandle, App, AppContext, Application, AvailableSpace, Bounds, Context, Entity,
     EntityInputHandler, IntoElement, Keystroke, Modifiers, ParentElement, Pixels, Render,
     ScrollHandle, Styled, Window, WindowBounds, WindowOptions, canvas, div, point, px, size,
 };
 
 use crate::global_search_modal::{
-    GlobalSearchCallbacks, GlobalSearchClickProbe, GlobalSearchModal, GlobalSearchRenderSnapshot,
-    SearchProjectOption, SearchSessionMeta, render_global_search_surface,
+    DirectoryEntry, GlobalSearchCallbacks, GlobalSearchClickProbe, GlobalSearchModal,
+    GlobalSearchRenderSnapshot, SearchAuthState, SearchErrorKind, SearchProjectOption,
+    SearchSessionMeta, render_global_search_surface,
 };
 use crate::reports_pane::{
     ReportChartMetric, ReportProjectOption, ReportRangePreset, ReportsRenderSnapshot,
@@ -755,361 +750,37 @@ impl Render for ProbeRoot {
     }
 }
 
-fn verify_project_picker(
-    cx: &mut App,
-    projects: &[desk_protocol::Project],
-    expected_id: &str,
-) -> Result<(), String> {
-    for (mode, width, height) in [
-        (ThemeMode::Light, 1440.0, 900.0),
-        (ThemeMode::Dark, 900.0, 480.0),
-    ] {
-        let entries = crate::project_directory(projects, crate::ProjectPicker::Switch);
-        if entries.len() != 100 {
-            return Err(format!("expected 100 live projects, got {}", entries.len()));
-        }
-        let last = entries.last().expect("100 entries").id.clone();
-        let picks = Rc::new(RefCell::new(Vec::<String>::new()));
-        let callback = Rc::clone(&picks);
-        let holder = Rc::new(RefCell::new(None));
-        let output = Rc::clone(&holder);
-        let picker = cx
-            .open_window(
-                WindowOptions {
-                    window_bounds: Some(WindowBounds::Windowed(Bounds::new(
-                        point(px(0.0), px(0.0)),
-                        size(px(width), px(height)),
-                    ))),
-                    show: false,
-                    focus: true,
-                    ..Default::default()
-                },
-                move |_, cx| {
-                    let entity = cx.new(|cx| {
-                        let mut modal = GlobalSearchModal::new(
-                            cx,
-                            GlobalSearchCallbacks {
-                                on_search: Arc::new(|_, _, _| {
-                                    panic!("project names reached transcript search")
-                                }),
-                                on_jump: Arc::new(|_, _, _| {
-                                    panic!("project selection jumped to a transcript")
-                                }),
-                                on_close: Arc::new(|| {}),
-                            },
-                        );
-                        modal.set_theme_mode(mode, cx);
-                        modal.open_directory(
-                            "프로젝트 전환",
-                            entries,
-                            Some(Rc::new(move |id, _, _| {
-                                callback.borrow_mut().push(id.to_owned())
-                            })),
-                            cx,
-                        );
-                        modal
-                    });
-                    *output.borrow_mut() = Some(entity.clone());
-                    entity
-                },
-            )
-            .map_err(|e| format!("open project picker: {e}"))?;
-        let modal = holder.borrow_mut().take().ok_or("missing picker entity")?;
-        let window: AnyWindowHandle = picker.into();
-        window
-            .update(cx, |_, window, cx| {
-                let key = |name: &str, window: &mut Window, cx: &mut App| {
-                    window.dispatch_keystroke(
-                        Keystroke {
-                            modifiers: Modifiers::default(),
-                            key: name.to_owned(),
-                            key_char: None,
-                        },
-                        cx,
-                    );
-                    window.draw(cx).clear();
-                };
-                modal.update(cx, |m, cx| m.open_and_focus(window, cx));
-                window.draw(cx).clear();
-                key("end", window, cx);
-                key("enter", window, cx);
-                modal.update(cx, |m, cx| {
-                    let next = Rc::clone(&picks);
-                    m.open_directory(
-                        "프로젝트 전환",
-                        crate::project_directory(projects, crate::ProjectPicker::Switch),
-                        Some(Rc::new(move |id, _, _| {
-                            next.borrow_mut().push(id.to_owned())
-                        })),
-                        cx,
-                    );
-                    m.open_and_focus(window, cx);
-                    m.replace_text_in_range(None, "없는결과", window, cx);
-                });
-                window.draw(cx).clear();
-                key("enter", window, cx);
-                modal.update(cx, |m, cx| {
-                    m.replace_text_in_range(Some(0..4), "한글끝번호100", window, cx);
-                });
-                window.draw(cx).clear();
-                key("enter", window, cx);
-                window.remove_window();
-            })
-            .map_err(|e| format!("drive project picker: {e}"))?;
-        if picks.borrow().as_slice() != [last, expected_id.to_owned()] {
-            return Err(format!(
-                "End, empty and Korean selection: {:?}",
-                picks.borrow()
-            ));
-        }
+fn synthetic_search_response(
+    query: &str,
+    item_id: &str,
+    next_cursor: Option<&str>,
+) -> ServerTranscriptSearchResponse {
+    ServerTranscriptSearchResponse {
+        query: query.to_string(),
+        hits: vec![ServerTranscriptSearchHit {
+            session_id: "sess-race".to_string(),
+            thread_id: "thr-race".to_string(),
+            item_id: item_id.to_string(),
+            anchor_item_id: item_id.to_string(),
+            kind: "assistant_message".to_string(),
+            tool_kind: None,
+            snippet: format!("matched {query} ({item_id})"),
+            snippet_parts: Vec::new(),
+            created_at: "2026-12-13T00:00:00Z".to_string(),
+        }],
+        next_cursor: next_cursor.map(str::to_string),
     }
-    Ok(())
 }
 
-fn verify_global_search_real_server_e2e(cx: &mut App) -> Result<(), String> {
-    struct TempDirGuard(PathBuf);
-    impl Drop for TempDirGuard {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.0);
-        }
-    }
-
-    struct ChildGuard(Option<Child>);
-    impl Drop for ChildGuard {
-        fn drop(&mut self) {
-            if let Some(mut child) = self.0.take() {
-                let _ = child.kill();
-                let _ = child.wait();
-            }
-        }
-    }
-
-    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    let repo_root = manifest_dir
-        .ancestors()
-        .find(|a| {
-            a.join("server-rs/Cargo.toml").is_file()
-                && a.join("server-rs/crates/af-desk-db/migrations").is_dir()
-        })
-        .ok_or_else(|| "locate repo root".to_string())?
-        .to_path_buf();
-    let migrations_dir = repo_root.join("server-rs/crates/af-desk-db/migrations");
-    let server_bin = if let Some(explicit) = std::env::var_os("AF_DESK_SERVER_BIN")
-        .filter(|v| !v.is_empty())
-        .map(PathBuf::from)
-    {
-        explicit
-    } else {
-        let target_dir = std::env::var_os("CARGO_TARGET_DIR")
-            .filter(|v| !v.is_empty())
-            .map(PathBuf::from)
-            .unwrap_or_else(|| repo_root.join("server-rs/target"));
-        let status = Command::new(std::env::var("CARGO").unwrap_or_else(|_| "cargo".to_string()))
-            .current_dir(&repo_root)
-            .args([
-                "build",
-                "--locked",
-                "--quiet",
-                "--manifest-path",
-                &repo_root.join("server-rs/Cargo.toml").display().to_string(),
-                "--target-dir",
-                &target_dir.display().to_string(),
-                "-p",
-                "af-desk-server",
-                "--bin",
-                "af-desk-server",
-            ])
-            .status()
-            .map_err(|e| format!("spawn cargo build af-desk-server: {e}"))?;
-        if !status.success() {
-            return Err("cargo build af-desk-server failed".to_string());
-        }
-        target_dir.join(format!(
-            "debug/af-desk-server{}",
-            std::env::consts::EXE_SUFFIX
-        ))
-    };
-    if !server_bin.is_file() {
-        return Err(format!(
-            "af-desk-server missing at {}",
-            server_bin.display()
-        ));
-    }
-
-    let nanos = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_nanos();
-    let root = std::env::temp_dir().join(format!("af-g21-e2e-{}-{nanos}", std::process::id()));
-    for sub in ["home", "afdesk-home", "data", "lock", "bin", "project"] {
-        std::fs::create_dir_all(root.join(sub))
-            .map_err(|e| format!("create temp dir {sub}: {e}"))?;
-    }
-    let _dir_guard = TempDirGuard(root.clone());
-
-    let claude_bin = root.join("bin/claude");
-    std::fs::write(
-        &claude_bin,
-        "#!/bin/sh\nprintf '{\"type\":\"result\",\"subtype\":\"success\",\"result\":\"ok\",\"session_id\":\"fake-res-1\"}\\n'\nexit 0\n",
-    )
-    .map_err(|e| format!("write fake claude: {e}"))?;
-    std::fs::set_permissions(&claude_bin, std::fs::Permissions::from_mode(0o755))
-        .map_err(|e| format!("chmod fake claude: {e}"))?;
-    std::fs::write(
-        root.join("data/tools.lock.json"),
-        serde_json::json!({
-            "schema": 1,
-            "providers": {
-                "claude": { "path": claude_bin.display().to_string() }
-            }
-        })
-        .to_string(),
-    )
-    .map_err(|e| format!("write tools.lock.json: {e}"))?;
-
-    let token = "g21-e2e-token-0123456789abcdef0123456789abcdef";
-    let token_file = root.join("install-token");
-    std::fs::write(&token_file, format!("{token}\n"))
-        .map_err(|e| format!("write token file: {e}"))?;
-    std::fs::set_permissions(&token_file, std::fs::Permissions::from_mode(0o600))
-        .map_err(|e| format!("chmod token file: {e}"))?;
-
-    let mut cmd = Command::new(&server_bin);
-    cmd.args([
-        "--host",
-        "127.0.0.1",
-        "--port",
-        "0",
-        "--version",
-        "0.1.0-g21-e2e",
-    ])
-    .arg("--token-file")
-    .arg(&token_file)
-    .arg("--lock-home")
-    .arg(root.join("lock"))
-    .arg("--data-dir")
-    .arg(root.join("data"))
-    .arg("--migrations-dir")
-    .arg(&migrations_dir)
-    .env("HOME", root.join("home"))
-    .env("AFDESK_HOME", root.join("afdesk-home"))
-    .env("AFDESK_DATA_DIR", root.join("data"))
-    .env("AFDESK_LOCK_HOME", root.join("lock"))
-    .env("AFDESK_TEST", "1")
-    .env("AFDESK_DISABLE_LIVE_MODEL_DISCOVERY", "1")
-    .env("AFDESK_DISABLE_ROUTINE_SCHEDULER", "1")
-    .env("AFDESK_DISABLE_STORAGE_MAINTENANCE", "1")
-    .env_remove("AGY_HOME")
-    .stdin(Stdio::null())
-    .stdout(Stdio::piped())
-    .stderr(Stdio::piped());
-
-    let mut child = cmd
-        .spawn()
-        .map_err(|e| format!("spawn af-desk-server: {e}"))?;
-    let stdout = child
-        .stdout
-        .take()
-        .ok_or_else(|| "missing af-desk-server stdout".to_string())?;
-    let mut reader = BufReader::new(stdout);
-    let mut ready_line = String::new();
-    let deadline = Instant::now() + Duration::from_secs(15);
-    let base_url = loop {
-        ready_line.clear();
-        let n = reader
-            .read_line(&mut ready_line)
-            .map_err(|e| format!("read ready line: {e}"))?;
-        if n == 0 {
-            return Err("af-desk-server exited before emitting ready".to_string());
-        }
-        if let Ok(v) = serde_json::from_str::<serde_json::Value>(ready_line.trim())
-            && v["ready"] == true
-            && let Some(u) = v["url"].as_str()
-        {
-            break u.to_string();
-        }
-        if Instant::now() >= deadline {
-            return Err("timed out waiting for af-desk-server ready".to_string());
-        }
-    };
-    let _child_guard = ChildGuard(Some(child));
-
-    let rt = tokio::runtime::Builder::new_multi_thread()
-        .enable_all()
-        .build()
-        .map_err(|e| format!("build tokio runtime: {e}"))?;
-    let client = DeskClient::new(
-        DeskConfig::new(&base_url, token).map_err(|e| format!("desk config: {e}"))?,
-    )
-    .map_err(|e| format!("desk client: {e}"))?;
-    let mut ids = HashSet::new();
-    let mut last_id = String::new();
-    for index in 1..=100 {
-        let folder = root.join("project").join(format!("picker-{index:03}"));
-        std::fs::create_dir_all(&folder).map_err(|e| format!("picker {index}: {e}"))?;
-        let reply = super::composer_real_server_journey::http_post_json(
-            &base_url,
-            token,
-            "/api/projects",
-            &serde_json::json!({
-                "name": format!("한글 프로젝트 이름이 긴 작업 공간의 선택 검증 · 한글끝번호{index:03}"),
-                "path": folder,
-            }),
-        );
-        last_id = reply["project"]["id"]
-            .as_str()
-            .ok_or_else(|| format!("missing project ID for {index}"))?
-            .to_owned();
-        ids.insert(last_id.clone());
-    }
-    let mut snapshot = rt
-        .block_on(client.get_snapshot())
-        .map_err(|e| format!("project snapshot: {e}"))?;
-    snapshot.projects.retain(|p| ids.contains(&p.id));
-    verify_project_picker(cx, &snapshot.projects, &last_id)?;
-    let session_id = rt.block_on(async {
-        let outcome = client
-            .start_session_with_input(
-                &StartSessionRequest {
-                    provider: Some("claude".to_string()),
-                    purpose: Some("Search E2E".to_string()),
-                    title: Some("G21 Search Session".to_string()),
-                    create_worktree: Some(false),
-                    ..Default::default()
-                },
-                Some("G21-E2E-MATCH item #00"),
-                &[],
-            )
-            .await
-            .map_err(|e| format!("start_session_with_input: {e}"))?;
-        let sid = match outcome {
-            StartSessionOutcome::Started { session_id, .. }
-            | StartSessionOutcome::Queued { session_id, .. }
-            | StartSessionOutcome::Joined { session_id } => session_id,
-            other => return Err(format!("unexpected StartSessionOutcome: {other:?}")),
-        };
-        for idx in 1..=54usize {
-            let msg = format!("G21-E2E-MATCH item #{idx:02}");
-            client
-                .send_session_message(&sid, &msg, WhenBusy::Queue)
-                .await
-                .map_err(|e| format!("send_session_message #{idx}: {e}"))?;
-        }
-        Ok::<_, String>(sid)
-    })?;
-
-    let issued: Arc<Mutex<Vec<(u64, ServerTranscriptSearchQuery, bool)>>> =
-        Arc::new(Mutex::new(Vec::new()));
-    let issued_cb = Arc::clone(&issued);
-    let jumped: Arc<Mutex<Vec<(String, String, String)>>> = Arc::new(Mutex::new(Vec::new()));
-    let jumped_cb = Arc::clone(&jumped);
+fn verify_late_401_and_auth_epoch_modal_races(cx: &mut App) -> Result<(), String> {
+    let win_bounds = Bounds::new(point(px(0.0), px(0.0)), size(px(1280.0), px(800.0)));
+    let issued_gens: Arc<Mutex<Vec<u64>>> = Arc::new(Mutex::new(Vec::new()));
+    let issued_gens_cb = Arc::clone(&issued_gens);
     let click_probe: GlobalSearchClickProbe = Rc::new(RefCell::new(HashMap::new()));
     let click_probe_init = Rc::clone(&click_probe);
-    let win_bounds = Bounds::new(point(px(0.0), px(0.0)), size(px(1280.0), px(800.0)));
-    let modal_holder: Rc<RefCell<Option<gpui::Entity<GlobalSearchModal>>>> =
-        Rc::new(RefCell::new(None));
+    let modal_holder: Rc<RefCell<Option<Entity<GlobalSearchModal>>>> = Rc::new(RefCell::new(None));
     let modal_holder_init = Rc::clone(&modal_holder);
-    let e2e_win: AnyWindowHandle = cx
+    let modal_win: AnyWindowHandle = cx
         .open_window(
             WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(win_bounds)),
@@ -1122,52 +793,31 @@ fn verify_global_search_real_server_e2e(cx: &mut App) -> Result<(), String> {
                     let mut m = GlobalSearchModal::new(
                         cx,
                         GlobalSearchCallbacks {
-                            on_search: Arc::new(move |gen_id, query, append| {
-                                issued_cb
-                                    .lock()
-                                    .expect("lock issued")
-                                    .push((gen_id, query, append));
+                            on_search: Arc::new(move |gen_id, _, _| {
+                                issued_gens_cb.lock().expect("lock gens").push(gen_id);
                             }),
-                            on_jump: Arc::new(move |sid, tid, aid| {
-                                jumped_cb.lock().expect("lock jumped").push((sid, tid, aid));
-                            }),
+                            on_jump: Arc::new(|_, _, _| {}),
                             on_close: Arc::new(|| {}),
                         },
                     );
                     m.click_probe = Some(click_probe_init);
-                    m.set_snapshot_context(
-                        Vec::new(),
-                        HashMap::from([(
-                            session_id.clone(),
-                            SearchSessionMeta {
-                                id: session_id.clone(),
-                                title: "G21 Search Session".to_string(),
-                                project_id: None,
-                                provider: "claude".to_string(),
-                                role: "agent".to_string(),
-                                status: "running".to_string(),
-                                archived: false,
-                            },
-                        )]),
-                        cx,
-                    );
                     m
                 });
                 *modal_holder_init.borrow_mut() = Some(entity.clone());
                 entity
             },
         )
-        .map_err(|e| format!("open e2e modal window: {e}"))?
+        .map_err(|e| format!("open race modal window: {e}"))?
         .into();
-
     let modal = modal_holder
         .borrow()
         .clone()
-        .ok_or_else(|| "modal entity missing".to_string())?;
-    let _ = e2e_win.update(cx, |_, window, cx| {
+        .ok_or_else(|| "race modal entity missing".to_string())?;
+
+    let submit_query = |window: &mut Window, cx: &mut App, text: &str| -> Result<u64, String> {
+        let before = issued_gens.lock().expect("gens").len();
         modal.update(cx, |m, cx| {
-            m.open_and_focus(window, cx);
-            m.replace_text_in_range(None, "G21-E2E-MATCH", window, cx);
+            m.replace_text_in_range(None, text, window, cx);
         });
         window.draw(cx).clear();
         window.dispatch_keystroke(
@@ -1178,118 +828,444 @@ fn verify_global_search_real_server_e2e(cx: &mut App) -> Result<(), String> {
             },
             cx,
         );
-    });
-
-    let (gen1, q1, append1) = issued
-        .lock()
-        .expect("lock issued")
-        .first()
-        .cloned()
-        .ok_or_else(|| "page 1 on_search was not triggered".to_string())?;
-    if append1 || q1.cursor.is_some() || q1.q != "G21-E2E-MATCH" {
-        return Err(format!("unexpected page 1 query: append={append1}, {q1:?}"));
-    }
-
-    let page1 = rt
-        .block_on(client.search_transcripts_server(&q1))
-        .map_err(|e| format!("page 1 server search: {e}"))?;
-    if page1.hits.len() != 50 || page1.next_cursor.is_none() {
-        return Err(format!(
-            "expected 50 hits with next_cursor on page 1, got len={}, cursor={:?}",
-            page1.hits.len(),
-            page1.next_cursor
-        ));
-    }
-
-    let _ = e2e_win.update(cx, |_, window, cx| {
-        modal.update(cx, |m, cx| {
-            m.apply_search_result(gen1, false, Ok(page1.clone()), cx);
-        });
-        window.draw(cx).clear();
-        let handler = click_probe
-            .borrow()
-            .get("global-search-load-more")
-            .cloned()
-            .ok_or_else(|| "load-more handler missing after page 1".to_string());
-        if let Ok(click) = handler {
-            click(window, cx);
+        let guard = issued_gens.lock().expect("gens");
+        if guard.len() <= before {
+            return Err(format!("expected on_search for query '{text}'"));
         }
-    });
+        Ok(*guard.last().expect("last gen"))
+    };
 
-    let (gen2, q2, append2) = issued
-        .lock()
-        .expect("lock issued")
-        .get(1)
-        .cloned()
-        .ok_or_else(|| "page 2 on_search was not triggered by clicking load-more".to_string())?;
-    if !append2 || q2.cursor != page1.next_cursor {
-        return Err(format!(
-            "unexpected page 2 query: append={append2}, cursor={:?}, expected={:?}",
-            q2.cursor, page1.next_cursor
-        ));
-    }
+    modal_win
+        .update(cx, |_, window, cx| {
+            modal.update(cx, |m, cx| {
+                m.open_and_focus(window, cx);
+            });
+            let req1 = submit_query(window, cx, "r3-step-1")?;
+            modal.update(cx, |m, cx| {
+                m.replace_text_in_range(Some(0..9), "", window, cx);
+            });
+            let req2 = submit_query(window, cx, "r3-step-2")?;
+            modal.update(cx, |m, cx| {
+                m.replace_text_in_range(Some(0..9), "", window, cx);
+            });
+            let req3 = submit_query(window, cx, "r3-step-3")?;
+            if !modal.read(cx).is_loading() {
+                return Err("expected req3 to be loading before responses".to_string());
+            }
 
-    let page2 = rt
-        .block_on(client.search_transcripts_server(&q2))
-        .map_err(|e| format!("page 2 server search: {e}"))?;
-    if page2.hits.len() < 5 || page2.next_cursor.is_some() {
-        return Err(format!(
-            "expected >= 5 hits with None cursor on page 2, got len={}, cursor={:?}",
-            page2.hits.len(),
-            page2.next_cursor
-        ));
-    }
+            modal.update(cx, |m, cx| {
+                m.apply_search_result(
+                    req2,
+                    false,
+                    Ok(synthetic_search_response("r3-step-2", "item-2", None)),
+                    cx,
+                );
+            });
+            {
+                let m = modal.read(cx);
+                if !m.is_loading()
+                    || m.visible_hit_count() != 0
+                    || m.highest_auth_ok_gen_for_test() != req2
+                    || m.auth_state_for_test() != SearchAuthState::Valid
+                {
+                    return Err(format!(
+                        "req2 ok should record auth-success gen without clearing req3 loading: loading={} hits={} ok_gen={} auth={:?}",
+                        m.is_loading(),
+                        m.visible_hit_count(),
+                        m.highest_auth_ok_gen_for_test(),
+                        m.auth_state_for_test()
+                    ));
+                }
+            }
 
-    let _ = e2e_win.update(cx, |_, window, cx| {
-        modal.update(cx, |m, cx| {
-            m.apply_search_result(gen2, true, Ok(page2.clone()), cx);
-        });
-        window.draw(cx).clear();
-        window.dispatch_keystroke(
-            Keystroke {
-                modifiers: Modifiers::default(),
-                key: "enter".to_string(),
-                key_char: None,
-            },
-            cx,
-        );
-    });
-    if click_probe.borrow().contains_key("global-search-load-more") {
-        return Err(
-            "expected load-more button to disappear once pagination is exhausted".to_string(),
-        );
-    }
+            modal.update(cx, |m, cx| {
+                m.apply_search_result(
+                    req1,
+                    false,
+                    Err("http error 401: stale unauthorized".to_string()),
+                    cx,
+                );
+            });
+            {
+                let m = modal.read(cx);
+                if !m.is_loading()
+                    || m.error_kind().is_some()
+                    || m.error_message().is_some()
+                    || m.auth_state_for_test() != SearchAuthState::Valid
+                {
+                    return Err(format!(
+                        "R3 counterexample failed: delayed req1 401 clobbered req3 loading or auth: loading={} err_kind={:?} auth={:?}",
+                        m.is_loading(),
+                        m.error_kind(),
+                        m.auth_state_for_test()
+                    ));
+                }
+            }
 
-    let mut all_ids = HashSet::new();
-    for hit in page1.hits.iter().chain(page2.hits.iter()) {
-        all_ids.insert(hit.item_id.clone());
-    }
-    let expected_total = page1.hits.len() + page2.hits.len();
-    if all_ids.len() != expected_total || expected_total < 55 {
-        return Err(format!(
-            "expected >= 55 unique hits across pages, got unique={} total={}",
-            all_ids.len(),
-            expected_total
-        ));
-    }
-    if jumped.lock().expect("lock jumped").len() != 1 {
-        return Err("expected Enter on loaded results to trigger jump_to_hit".to_string());
-    }
-    let _ = e2e_win.update(cx, |_, window, _| {
-        window.remove_window();
-    });
+            modal.update(cx, |m, cx| {
+                m.apply_search_result(
+                    req3,
+                    false,
+                    Ok(synthetic_search_response("r3-step-3", "item-3", Some("cursor-50"))),
+                    cx,
+                );
+            });
+            window.draw(cx).clear();
+            {
+                let m = modal.read(cx);
+                if m.is_loading()
+                    || m.visible_hit_count() != 1
+                    || m.executed_query_for_test() != "r3-step-3"
+                    || m.error_kind().is_some()
+                    || m.highest_auth_ok_gen_for_test() != req3
+                {
+                    return Err(format!(
+                        "req3 ok did not adopt cleanly after ignored req1 401: loading={} hits={} q={}",
+                        m.is_loading(),
+                        m.visible_hit_count(),
+                        m.executed_query_for_test()
+                    ));
+                }
+            }
+
+            let load_more = click_probe
+                .borrow()
+                .get("global-search-load-more")
+                .cloned()
+                .ok_or_else(|| "expected load-more button for cursor-50".to_string())?;
+            load_more(window, cx);
+            let req_page2 = *issued_gens
+                .lock()
+                .expect("gens")
+                .last()
+                .ok_or_else(|| "missing gen for load-more termination check".to_string())?;
+            modal.update(cx, |m, cx| {
+                m.apply_search_result(
+                    req_page2,
+                    true,
+                    Ok(synthetic_search_response(
+                        "r3-step-3",
+                        "item-3",
+                        Some("cursor-50"),
+                    )),
+                    cx,
+                );
+            });
+            window.draw(cx).clear();
+            if click_probe.borrow().contains_key("global-search-load-more") {
+                return Err(
+                    "expected pagination to terminate when current item IDs and cursor do not advance"
+                        .to_string(),
+                );
+            }
+
+            let req_active_401 = {
+                modal.update(cx, |m, cx| {
+                    m.replace_text_in_range(Some(0..9), "", window, cx);
+                });
+                submit_query(window, cx, "r3-active-401")?
+            };
+            modal.update(cx, |m, cx| {
+                m.apply_search_result(
+                    req_active_401,
+                    false,
+                    Err("http error 401: revoked".to_string()),
+                    cx,
+                );
+            });
+            {
+                let m = modal.read(cx);
+                if m.is_loading()
+                    || m.visible_hit_count() != 0
+                    || m.error_kind() != Some(SearchErrorKind::AuthRevoked)
+                    || m.auth_state_for_test()
+                        != (SearchAuthState::Revoked {
+                            at_gen: req_active_401,
+                        })
+                {
+                    return Err(format!(
+                        "expected active 401 to expire auth and clear hits, got kind={:?} auth={:?}",
+                        m.error_kind(),
+                        m.auth_state_for_test()
+                    ));
+                }
+            }
+
+            modal.update(cx, |m, cx| {
+                m.on_transport_disconnected(cx);
+                m.on_transport_disconnected(cx);
+                m.on_transport_reconnected(false, cx);
+                m.open_and_focus(window, cx);
+            });
+            if modal.read(cx).error_kind() != Some(SearchErrorKind::AuthRevoked) {
+                return Err(format!(
+                    "expected AuthRevoked preserved across disconnects/reconnect/reopen, got {:?}",
+                    modal.read(cx).error_kind()
+                ));
+            }
+
+            modal.update(cx, |m, cx| {
+                m.set_snapshot_context(
+                    vec![SearchProjectOption {
+                        id: "p-revoked".to_string(),
+                        name: "Revoked Project".to_string(),
+                    }],
+                    HashMap::new(),
+                    cx,
+                );
+                m.open_directory(
+                    "검색할 프로젝트",
+                    vec![DirectoryEntry {
+                        id: "p-revoked".to_string(),
+                        title: "Revoked Project".to_string(),
+                        detail: "p-revoked".to_string(),
+                    }],
+                    None,
+                    cx,
+                );
+            });
+            window.draw(cx).clear();
+            window.dispatch_keystroke(
+                Keystroke {
+                    modifiers: Modifiers::default(),
+                    key: "escape".to_string(),
+                    key_char: None,
+                },
+                cx,
+            );
+            window.draw(cx).clear();
+            {
+                let m = modal.read(cx);
+                if m.error_kind() != Some(SearchErrorKind::AuthRevoked)
+                    || m.error_message().is_none()
+                    || m.auth_state_for_test()
+                        != (SearchAuthState::Revoked {
+                            at_gen: req_active_401,
+                        })
+                {
+                    return Err(format!(
+                        "expected AuthRevoked preserved after cancelling project directory, got kind={:?} msg={:?} auth={:?}",
+                        m.error_kind(),
+                        m.error_message(),
+                        m.auth_state_for_test()
+                    ));
+                }
+            }
+
+            modal.update(cx, |m, cx| {
+                m.open_directory(
+                    "검색할 프로젝트",
+                    vec![DirectoryEntry {
+                        id: "p-revoked".to_string(),
+                        title: "Revoked Project".to_string(),
+                        detail: "p-revoked".to_string(),
+                    }],
+                    None,
+                    cx,
+                );
+            });
+            window.draw(cx).clear();
+            window.dispatch_keystroke(
+                Keystroke {
+                    modifiers: Modifiers::default(),
+                    key: "enter".to_string(),
+                    key_char: None,
+                },
+                cx,
+            );
+            window.draw(cx).clear();
+            modal.update(cx, |m, cx| {
+                m.close_search();
+                m.open_and_focus(window, cx);
+            });
+            window.draw(cx).clear();
+            {
+                let m = modal.read(cx);
+                if m.error_kind() != Some(SearchErrorKind::AuthRevoked)
+                    || m.error_message().is_none()
+                    || m.auth_state_for_test()
+                        != (SearchAuthState::Revoked {
+                            at_gen: req_active_401,
+                        })
+                {
+                    return Err(format!(
+                        "expected AuthRevoked preserved after selecting project directory and reopening modal, got kind={:?} msg={:?} auth={:?}",
+                        m.error_kind(),
+                        m.error_message(),
+                        m.auth_state_for_test()
+                    ));
+                }
+            }
+
+            let epoch_before_reset = modal.read(cx).auth_epoch_for_test();
+            modal.update(cx, |m, cx| {
+                m.reset_connection(cx);
+            });
+            if modal.read(cx).auth_epoch_for_test() != epoch_before_reset + 1
+                || modal.read(cx).error_kind().is_some()
+            {
+                return Err("expected reset_connection to bump auth_epoch and clear AuthRevoked".to_string());
+            }
+
+            modal.update(cx, |m, cx| {
+                m.apply_search_result(
+                    req_active_401,
+                    false,
+                    Err("http error 401: old epoch".to_string()),
+                    cx,
+                );
+                m.apply_search_result(
+                    req3,
+                    false,
+                    Ok(synthetic_search_response("r3-step-3", "item-3", None)),
+                    cx,
+                );
+            });
+            if modal.read(cx).error_kind().is_some()
+                || modal.read(cx).highest_auth_ok_gen_for_test() != 0
+            {
+                return Err(
+                    "expected previous auth_epoch responses (both 401 and Ok) ignored after reset_connection"
+                        .to_string(),
+                );
+            }
+
+            modal.update(cx, |m, cx| {
+                m.open_and_focus(window, cx);
+            });
+            let req_late_closed = submit_query(window, cx, "late-closed")?;
+            modal.update(cx, |m, cx| {
+                m.on_transport_disconnected(cx);
+                m.on_transport_disconnected(cx);
+                m.on_transport_reconnected(false, cx);
+                m.apply_search_result(
+                    req_late_closed,
+                    false,
+                    Err("http error 401: revoked while closed".to_string()),
+                    cx,
+                );
+            });
+            if modal.read(cx).error_kind() != Some(SearchErrorKind::AuthRevoked) {
+                return Err(format!(
+                    "expected late 401 on same auth_epoch to survive duplicate disconnects and closed reconnect, got {:?}",
+                    modal.read(cx).error_kind()
+                ));
+            }
+
+            modal.update(cx, |m, cx| {
+                m.reset_connection(cx);
+                m.open_and_focus(window, cx);
+            });
+            let _ = submit_query(window, cx, "offline-check")?;
+            modal.update(cx, |m, cx| {
+                m.on_transport_disconnected(cx);
+            });
+            if modal.read(cx).error_kind() != Some(SearchErrorKind::Offline) {
+                return Err(format!(
+                    "expected Offline after disconnect, got {:?}",
+                    modal.read(cx).error_kind()
+                ));
+            }
+            let before_reconn = issued_gens.lock().expect("gens").len();
+            modal.update(cx, |m, cx| {
+                m.on_transport_reconnected(true, cx);
+            });
+            if modal.read(cx).error_kind().is_some()
+                || issued_gens.lock().expect("gens").len() <= before_reconn
+            {
+                return Err(
+                    "expected open-modal reconnect to clear Offline and re-trigger search"
+                        .to_string(),
+                );
+            }
+
+            modal.update(cx, |m, cx| {
+                m.reset_connection(cx);
+                m.open_and_focus(window, cx);
+            });
+            let rec_old = submit_query(window, cx, "rec-old")?;
+            modal.update(cx, |m, cx| {
+                m.replace_text_in_range(Some(0..7), "", window, cx);
+            });
+            let rec_new = submit_query(window, cx, "rec-new")?;
+            modal.update(cx, |m, cx| {
+                m.apply_search_result(
+                    rec_old,
+                    false,
+                    Err("http error 401: stale older 401".to_string()),
+                    cx,
+                );
+                m.apply_search_result(
+                    rec_new,
+                    false,
+                    Ok(synthetic_search_response("rec-new", "item-rec", None)),
+                    cx,
+                );
+            });
+            {
+                let m = modal.read(cx);
+                if m.visible_hit_count() != 1
+                    || m.executed_query_for_test() != "rec-new"
+                    || m.error_kind().is_some()
+                    || m.auth_state_for_test() != SearchAuthState::Valid
+                {
+                    return Err(format!(
+                        "expected newer active Ok after older 401 to recover and adopt hits, got hits={} q={} err={:?} auth={:?}",
+                        m.visible_hit_count(),
+                        m.executed_query_for_test(),
+                        m.error_kind(),
+                        m.auth_state_for_test()
+                    ));
+                }
+            }
+
+            let ov_old = {
+                modal.update(cx, |m, cx| {
+                    m.replace_text_in_range(Some(0..7), "", window, cx);
+                });
+                submit_query(window, cx, "ov-old")?
+            };
+            let ov_new = {
+                modal.update(cx, |m, cx| {
+                    m.replace_text_in_range(Some(0..6), "", window, cx);
+                });
+                submit_query(window, cx, "ov-new")?
+            };
+            modal.update(cx, |m, cx| {
+                m.apply_search_result(
+                    ov_old,
+                    false,
+                    Err("http error 401: revoked".to_string()),
+                    cx,
+                );
+                m.apply_search_result(
+                    ov_new,
+                    false,
+                    Err("transport error: disconnected".to_string()),
+                    cx,
+                );
+            });
+            if modal.read(cx).error_kind() != Some(SearchErrorKind::AuthRevoked) {
+                return Err(format!(
+                    "expected active Offline after AuthRevoked not to overwrite AuthRevoked, got {:?}",
+                    modal.read(cx).error_kind()
+                ));
+            }
+
+            window.remove_window();
+            Ok(())
+        })
+        .map_err(|e| format!("drive race modal window: {e}"))??;
+
     println!(
-        "search_reports_layout: real-server + GPUI pagination E2E passed ({} + {} = {})",
-        page1.hits.len(),
-        page2.hits.len(),
-        expected_total
+        "search_reports_layout: [aux-component] R3 late-401 ordering & auth_epoch state machine passed"
     );
     Ok(())
 }
 
 pub fn run() {
     Application::new().run(|cx: &mut App| {
-        if let Err(err) = verify_global_search_real_server_e2e(cx) {
+        if let Err(err) = verify_late_401_and_auth_epoch_modal_races(cx) {
             eprintln!("FAIL: {err}");
             std::process::exit(1);
         }

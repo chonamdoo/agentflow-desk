@@ -145,6 +145,9 @@ export type ResolveConflictResponse = z.infer<typeof ResolveConflictResponse>;
  * title mid-session. Model and effort apply on the next turn (a running turn keeps its settings);
  * `null` returns to the role default.
  */
+export const CompactionMode = z.enum(["provider", "custom", "inherit"]);
+export type CompactionMode = z.infer<typeof CompactionMode>;
+
 export const UpdateSessionRequest = z
   .object({
     model: z.string().min(1).nullable().optional(),
@@ -168,6 +171,8 @@ export const UpdateSessionRequest = z
     untilChecksPass: z.boolean().optional(),
     /** Automatic rounds for `untilChecksPass`. */
     checkRounds: CheckRounds.optional(),
+    autoCompactMode: CompactionMode.nullable().optional(),
+    autoCompactThresholdPercent: z.int().min(1).max(100).nullable().optional(),
     title: z.string().trim().min(1).max(200).optional(),
   })
   .refine(
@@ -178,6 +183,8 @@ export const UpdateSessionRequest = z
       r.planMode !== undefined ||
       r.untilChecksPass !== undefined ||
       r.checkRounds !== undefined ||
+      r.autoCompactMode !== undefined ||
+      r.autoCompactThresholdPercent !== undefined ||
       r.title !== undefined,
     { message: "Nothing to change" },
   );

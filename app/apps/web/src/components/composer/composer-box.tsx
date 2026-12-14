@@ -19,7 +19,10 @@ import { useComposerBounds } from "@/lib/toast-placement";
 import { cn } from "@/lib/utils";
 import type { SpeechToText } from "@/lib/voice/engines";
 import { type Draft, getDraft, useComposerStore } from "@/stores/composer";
-import { getComposerDraftAuthEpoch, useComposerDraftAuthEpoch } from "@/stores/composer-draft-storage";
+import {
+  getComposerDraftAuthEpoch,
+  useComposerDraftAuthEpoch,
+} from "@/stores/composer-draft-storage";
 import { draftsLocked, useConnectionStore } from "@/stores/connection";
 import {
   AttachmentStrip,
@@ -155,10 +158,17 @@ export function ComposerBox({
   };
 
   return (
-    <div className="mx-auto w-full max-w-[46rem] px-3 pb-[max(1rem,env(safe-area-inset-bottom))] sm:px-6 sm:pb-6">
+    <div className="mx-auto w-full max-w-[46rem] px-[var(--s3u)] pt-[var(--s2u)] pb-[max(var(--s4u),env(safe-area-inset-bottom))] sm:px-[var(--s6u)] sm:pb-[var(--s6u)]">
       <div className="relative">
         {menu}
-        {pinnedBanner}
+        {pinnedBanner ? (
+          <div
+            data-testid="composer-pinned-banner"
+            className="overflow-hidden rounded-t-[var(--r-xl)] border border-[var(--line-2,var(--border))] border-b-[var(--line,var(--border))] bg-[var(--s2,var(--muted))] text-[var(--fg,var(--foreground))]"
+          >
+            {pinnedBanner}
+          </div>
+        ) : null}
         <fieldset
           ref={box}
           disabled={locked}
@@ -171,7 +181,7 @@ export function ComposerBox({
           onDrop={onDrop}
           className={cn(
             "m-0 min-w-0 p-0 border border-[var(--line-2,var(--border))] bg-[var(--s1,var(--card))] shadow-[var(--lift-2,inset_0_1px_0_oklch(1_0_0/9%),0_4px_12px_-2px_oklch(0_0_0/36%))] transition-[border-color,box-shadow,transform] duration-[var(--dur-2)] ease-[var(--e-spring)] focus-within:border-[color-mix(in_oklch,var(--fg,var(--foreground))_28%,transparent)] focus-within:shadow-[0_0_0_3px_color-mix(in_oklch,var(--ring)_22%,transparent),var(--lift-2,inset_0_1px_0_oklch(1_0_0/9%),0_4px_12px_-2px_oklch(0_0_0/36%))]",
-            pinnedBanner ? "rounded-b-[16px] border-t-0" : "rounded-[16px]",
+            pinnedBanner ? "rounded-b-[var(--r-xl)] border-t-0" : "rounded-[var(--r-xl)]",
             dragging &&
               "border-dashed border-[color-mix(in_oklch,var(--ember,var(--primary))_60%,transparent)] bg-[color-mix(in_oklch,var(--ember,var(--primary))_4%,var(--s1,var(--card)))]",
           )}
