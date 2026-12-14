@@ -1,9 +1,10 @@
+use af_desk_db::write::AutomationRunSpec;
 use af_desk_server::automation_engine::{
     AutomationRuntime, AutomationSchedulerState, dispatch_automation_event,
     run_automation_scheduler_tick,
 };
 use af_desk_server::config::{Config, HostMode};
-use af_desk_server::power::{FakePowerStateProvider, PowerGate, PowerStateProvider};
+use af_desk_server::power_gate::{FakePowerStateProvider, PowerGate};
 use af_desk_server::server::{RunningServer, spawn_server_with_isolated_discovery};
 use http_body_util::{BodyExt, Full};
 use hyper::body::Bytes;
@@ -1321,9 +1322,7 @@ async fn t5_project_overrides_cron_event_pause_skip_restart_and_compat() {
         realtime: Arc::clone(&srv_state.batch4_state),
         data_dir: h.data_dir.clone(),
     };
-    let power_gate = PowerGate::from_provider(
-        Arc::new(FakePowerStateProvider::new(false, true, 1)) as Arc<dyn PowerStateProvider>,
-    );
+    let power_gate = PowerGate::from_provider(FakePowerStateProvider::new(false, true, 1));
     let base_ms: i64 = 1_766_000_000_000;
     let mut sched = AutomationSchedulerState::new(base_ms);
 
@@ -1479,15 +1478,15 @@ async fn t5_project_overrides_cron_event_pause_skip_restart_and_compat() {
 
     let legacy_slot_ms = base_ms + 180_000;
     let legacy_key = format!("cron:{cron_on_id}:{}", legacy_slot_ms / 60_000);
-    db.create_automation_run_with_details(
-        &cron_on_id,
-        Some(&pa),
-        "cron",
-        "completed",
-        None,
-        None,
-        Some(&legacy_key),
-    )
+    db.create_automation_run_with_details(AutomationRunSpec {
+        automation_id: &cron_on_id,
+        project_id: Some(&pa),
+        triggered_by: "cron",
+        status: "completed",
+        session_id: None,
+        skip_reason: None,
+        work_key_override: Some(&legacy_key),
+    })
     .expect("seed legacy key for A");
     let tick3 =
         run_automation_scheduler_tick(&runtime, &power_gate, &mut sched, legacy_slot_ms).await;
