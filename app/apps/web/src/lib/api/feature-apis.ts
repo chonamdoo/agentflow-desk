@@ -34,6 +34,7 @@ import type {
   ImageTestResponse,
   LoadedAgentConfig,
   LocalSttStatus,
+  MaterialRef,
   McpMarketplaceCatalogResponse,
   McpMarketplaceInstallRequest,
   McpMarketplaceInstallsResponse,
@@ -200,12 +201,14 @@ export interface HomeProjectRequestInput {
   homeMessageId?: string;
   requestId?: string;
   whenBusy?: "queue" | "steer" | "reject";
+  materialRef?: MaterialRef;
 }
 
 export interface ConfirmHomeProjectRequestInput {
   content: string;
   targetProjectId: string;
   targetEpoch: string;
+  materialRef?: MaterialRef;
 }
 
 export interface HomeProjectCandidate {

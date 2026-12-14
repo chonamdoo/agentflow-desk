@@ -11,7 +11,12 @@ import {
   Search,
 } from "lucide-react";
 import { useMemo, useRef, useState } from "react";
+import {
+  type HomeProjectRequestController,
+  useHomeProjectRequestController,
+} from "@/components/orchestration/home-project-request-controller";
 import { RoleChat } from "@/components/orchestration/role-chat";
+import { MaterialDraftBanner, ProjectMaterialsPanel } from "@/components/project-materials-panel";
 import { RequestExample, RequestHeading } from "@/components/request-example";
 import { ProjectTile } from "@/components/shell/sidebar/project-group";
 import { StarterOverwriteDialog } from "@/components/starter-overwrite-dialog";
@@ -419,15 +424,30 @@ function ProjectResumePickerDialog({
   );
 }
 
-function OrchestratorEmpty({ draftKey, isComposing }: { draftKey: string; isComposing: boolean }) {
+function OrchestratorEmpty({
+  draftKey,
+  isComposing,
+  homeController,
+}: {
+  draftKey: string;
+  isComposing: boolean;
+  homeController: HomeProjectRequestController;
+}) {
   const setAddProject = useUiStore((s) => s.setAddProjectOpen);
   const router = useRouter({ warn: false });
-  const { t } = useI18n();
+  const { lang, t } = useI18n();
   const { data: snapshot } = useSnapshot();
   const [pickerOpen, setPickerOpen] = useState(false);
   const pickerTriggerRef = useRef<HTMLButtonElement | null>(null);
   const isLoading = snapshot === undefined;
   const projects = snapshot?.projects ?? [];
+  const selectedProject = useMemo(
+    () =>
+      homeController.selectedProjectId
+        ? (projects.find((p) => p.id === homeController.selectedProjectId && !p.archivedAt) ?? null)
+        : null,
+    [homeController.selectedProjectId, projects],
+  );
 
   const suggestions: readonly SuggestionItem[] = [
     {
@@ -476,6 +496,17 @@ function OrchestratorEmpty({ draftKey, isComposing }: { draftKey: string; isComp
           </div>
         ) : (
           <>
+            {selectedProject && (
+              <ProjectMaterialsPanel
+                project={selectedProject}
+                draftKey={draftKey}
+                lang={lang}
+                isComposing={isComposing}
+                selectedMaterial={homeController.selectedMaterial}
+                onSelectMaterial={homeController.setSelectedMaterial}
+                testIdPrefix="home-materials"
+              />
+            )}
             <SuggestionGrid draftKey={draftKey} items={suggestions} isComposing={isComposing} />
             <p className="request-hint" data-testid="home-edit-before-send-hint">
               {t("home.hint")}
@@ -499,13 +530,34 @@ function OrchestratorEmpty({ draftKey, isComposing }: { draftKey: string; isComp
 }
 
 export function HomePage() {
+  const { lang } = useI18n();
+  const homeController = useHomeProjectRequestController();
+  const pinnedBanner =
+    homeController.selectedMaterial || homeController.materialBlocked ? (
+      <MaterialDraftBanner
+        lang={lang}
+        material={homeController.selectedMaterial}
+        blocked={homeController.materialBlocked}
+        busy={homeController.isBusy}
+        refreshing={homeController.refreshingMaterial}
+        onUnlink={homeController.unlinkMaterial}
+        onRefresh={() => void homeController.refreshMaterial()}
+        testIdPrefix="home-material"
+      />
+    ) : undefined;
   return (
     <RoleChat
       kind="orchestrator"
       projectId={null}
       hideDesktopHeader
+      homeController={homeController}
+      pinnedBanner={pinnedBanner}
       empty={(draftKey, isComposing) => (
-        <OrchestratorEmpty draftKey={draftKey} isComposing={isComposing} />
+        <OrchestratorEmpty
+          draftKey={draftKey}
+          isComposing={isComposing}
+          homeController={homeController}
+        />
       )}
     />
   );

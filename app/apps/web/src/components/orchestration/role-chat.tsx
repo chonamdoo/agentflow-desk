@@ -186,6 +186,7 @@ export function StartComposer({
       delivered: typeof onSendSuccess;
       epoch: number;
       submittedDraft: Draft;
+      deferClear: boolean;
     }) => {
       if (!draftActionAllowed(epoch) || isClientDisconnected()) {
         return Promise.reject(createOfflineApiError(lang));
@@ -195,18 +196,24 @@ export function StartComposer({
         return result;
       });
     },
-    onMutate: ({ draftKey: targetDraftKey, submittedDraft, epoch }) =>
-      clearSubmittedDraft(targetDraftKey, submittedDraft, epoch),
-    onSuccess: (_d, { targetProjectId, delivered, epoch }) => {
+    onMutate: ({ draftKey: targetDraftKey, submittedDraft, epoch, deferClear }) =>
+      deferClear ? undefined : clearSubmittedDraft(targetDraftKey, submittedDraft, epoch),
+    onSuccess: (
+      _d,
+      { targetProjectId, draftKey: targetDraftKey, submittedDraft, delivered, epoch, deferClear },
+    ) => {
       if (epoch !== getComposerDraftAuthEpoch()) return;
+      if (deferClear) {
+        clearSubmittedDraft(targetDraftKey, submittedDraft, epoch);
+      }
       delivered?.(targetProjectId);
     },
     onSettled: (_d, _e, { draftKey: targetDraftKey }) => {
       inFlightDraftKeysRef.current.delete(targetDraftKey);
     },
-    onError: (e, { epoch }, restore) => {
+    onError: (e, { epoch, deferClear }, restore) => {
       if (epoch !== getComposerDraftAuthEpoch()) return;
-      restore?.(e);
+      if (!deferClear) restore?.(e);
       if (!wasHomeProjectErrorShownInline(e)) {
         toast.error(t("role.sendError"), { description: formatHomeProjectRequestError(e) });
       }
@@ -285,6 +292,7 @@ export function StartComposer({
         delivered: onSendSuccess,
         epoch,
         submittedDraft: draft,
+        deferClear: Boolean(activeHomeController?.selectedMaterial),
       });
       return;
     }
@@ -484,6 +492,7 @@ export function RoleChat({
   pinnedBanner,
   beforeSend,
   onSendSuccess,
+  homeController: providedHomeController,
 }: {
   kind: OrchestrationRole;
   projectId: string | null;
@@ -493,13 +502,15 @@ export function RoleChat({
   pinnedBanner?: ReactNode;
   beforeSend?: (input: UserInputInit) => Promise<boolean>;
   onSendSuccess?: (projectId: string | null) => void;
+  homeController?: HomeProjectRequestController;
 }) {
   const session = useRoleSession(role, projectId);
   const project = useProject(projectId);
   const { drawerNav } = useViewport();
   const { t } = useI18n();
   const activeDraftKey = session ? session.id : roleDraftKey(role, projectId);
-  const homeController = useHomeProjectRequestController(activeDraftKey);
+  const fallbackHomeController = useHomeProjectRequestController(activeDraftKey);
+  const homeController = providedHomeController ?? fallbackHomeController;
   const [composingState, setComposingState] = useState<{
     readonly key: string;
     readonly active: boolean;
@@ -550,6 +561,7 @@ export function RoleChat({
           onInterceptBlocked={isHome ? homeController.reportBlocked : undefined}
           onInterceptSend={isHome ? homeController.sendTargeted : undefined}
           interceptSending={isHome ? homeController.isBusy : undefined}
+          deferClearOnIntercept={isHome ? Boolean(homeController.selectedMaterial) : undefined}
         />
       </div>
     );

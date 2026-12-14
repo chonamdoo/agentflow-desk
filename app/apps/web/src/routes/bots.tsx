@@ -1153,7 +1153,12 @@ function ScopedBotsPage({
   }, []);
 
   const handleRunBot = useCallback(
-    async (botId: string, prompt: string, projectId?: string): Promise<boolean> => {
+    async (
+      botId: string,
+      prompt: string,
+      projectId?: string,
+      materialRef?: import("@codeden/contracts").MaterialRef,
+    ): Promise<true | false | { ok: false; error: string; code?: string; statusCode?: number }> => {
       const trimmed = prompt.trim();
       if (!trimmed || runBusyByBotIdRef.current[botId]) return false;
       setBotRunBusy(botId, true);
@@ -1169,6 +1174,7 @@ function ScopedBotsPage({
           conversationId: currentConversationId,
           clientMessageId,
           ...(projectId ? { projectId } : {}),
+          ...(materialRef ? { materialRef } : {}),
         });
         if (chatResult.ok) {
           if (mountedRef.current) {
@@ -1194,7 +1200,12 @@ function ScopedBotsPage({
         if (!mountedRef.current) return false;
         if (!chatResult.fallbackToRuns) {
           setDispatchError(chatResult.error);
-          return false;
+          return {
+            ok: false,
+            error: chatResult.error,
+            code: chatResult.code,
+            statusCode: chatResult.statusCode,
+          };
         }
         const result = await postBotRun(botId, {
           prompt: trimmed,
@@ -1702,6 +1713,11 @@ function ScopedBotsPage({
             }
             genUiBlocks={
               effectiveSelectedBotId ? (genUiBlocksByBotId[effectiveSelectedBotId] ?? []) : []
+            }
+            activeConversationId={
+              effectiveSelectedBotId
+                ? (botTranscriptsByBotId[effectiveSelectedBotId]?.conversationId ?? null)
+                : null
             }
             onSubmitGenUiForm={handleSubmitGenUiForm}
             runBusy={Boolean(effectiveSelectedBotId && runBusyByBotId[effectiveSelectedBotId])}

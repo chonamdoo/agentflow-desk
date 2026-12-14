@@ -3,6 +3,7 @@ import {
   type ConflictRecord,
   DEFAULT_CHECK_ROUNDS,
   type GitHubIssueRef,
+  type MaterialRef,
   type ProviderInfo,
   type ReasoningEffort,
   type StartSessionRequestInit,
@@ -154,6 +155,7 @@ export function buildStartRequest(
   resolved: ResolvedDraft,
   workKey: string,
   issue?: GitHubIssueRef | null,
+  materialRef?: MaterialRef | null,
 ): StartSessionRequestInit {
   const key = workKey.trim();
   return {
@@ -171,6 +173,7 @@ export function buildStartRequest(
     ...(resolved.effort ? { effort: resolved.effort } : {}),
     ...(key ? { workKey: key } : {}),
     ...(issue ? { issue } : {}),
+    ...(materialRef ? { materialRef } : {}),
     ...(resolved.workspace === "repo_root" ? { workspace: { mode: "repo_root" as const } } : {}),
   };
 }

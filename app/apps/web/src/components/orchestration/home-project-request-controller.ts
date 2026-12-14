@@ -19,6 +19,14 @@ import {
   isClientDisconnected,
   offlineActionErrorMessage,
 } from "@/lib/offline-guard";
+import {
+  type BlockedMaterialSend,
+  classifyMaterialApiError,
+  getProjectMaterialsCopy,
+  type MaterialDraftRef,
+  toMaterialDraftRef,
+  toWireMaterialRef,
+} from "@/lib/project-materials";
 import { snapshotKey, useSnapshotData } from "@/lib/queries";
 import { draftActionAllowed, getDraft, useComposerStore } from "@/stores/composer";
 import {
@@ -135,6 +143,21 @@ function classifyHomeProjectRequestError(error: unknown): ClassifiedError {
       readOnly: true,
     };
   }
+  const materialCode = classifyMaterialApiError(error);
+  if (
+    materialCode &&
+    materialCode !== "offline" &&
+    materialCode !== "unsupported" &&
+    materialCode !== "request_failed"
+  ) {
+    const koCopy = getProjectMaterialsCopy("ko");
+    return {
+      code: materialCode,
+      message: koCopy.errorNotices[materialCode],
+      canRetry: false,
+      readOnly: false,
+    };
+  }
   if (signal.includes("target_epoch_mismatch")) {
     return {
       code: "target_epoch_mismatch",
@@ -244,6 +267,12 @@ export interface HomeProjectRequestController {
   projects: HomeProjectTargetOption[];
   selectedProjectId: string | null;
   setSelectedProjectId: (projectId: string | null) => void;
+  selectedMaterial: MaterialDraftRef | null;
+  setSelectedMaterial: (material: MaterialDraftRef | null) => void;
+  materialBlocked: BlockedMaterialSend | null;
+  refreshingMaterial: boolean;
+  refreshMaterial: () => Promise<void>;
+  unlinkMaterial: () => void;
   state: HomeProjectRequestUiState;
   isBusy: boolean;
   isLocked: boolean;
@@ -274,6 +303,9 @@ export function useHomeProjectRequestController(
   const isLocked = authLocked || readOnlyDenied || hostLocked || hostLocks.hostMode !== "normal";
   const scope = useMemo(() => ({ draftKey, epoch, authLocked }), [draftKey, epoch, authLocked]);
   const activeScope = useRef<typeof scope | null>(null);
+  const [selectedMaterial, setSelectedMaterialState] = useState<MaterialDraftRef | null>(null);
+  const [materialBlocked, setMaterialBlocked] = useState<BlockedMaterialSend | null>(null);
+  const [refreshingMaterial, setRefreshingMaterial] = useState(false);
   const [state, setState] = useState<HomeProjectRequestUiState>(IDLE);
   const stateRef = useRef(state);
   const [confirmingBindingId, setConfirmingBindingId] = useState<string | null>(null);
@@ -281,6 +313,40 @@ export function useHomeProjectRequestController(
   const pendingConfirmRef = useRef<number | null>(null);
   const lastFailedRequestRef = useRef<PendingRetryRequest | null>(null);
   const requestSeqRef = useRef(0);
+  const selectedMaterialRef = useRef(selectedMaterial);
+  selectedMaterialRef.current = selectedMaterial;
+
+  const setSelectedMaterial = useCallback((material: MaterialDraftRef | null) => {
+    setSelectedMaterialState(material);
+    setMaterialBlocked(null);
+  }, []);
+
+  const unlinkMaterial = useCallback(() => {
+    setSelectedMaterialState(null);
+    setMaterialBlocked(null);
+  }, []);
+
+  const refreshMaterial = useCallback(async () => {
+    const linked = selectedMaterialRef.current;
+    if (!linked || !client.projectMaterials) return;
+    setRefreshingMaterial(true);
+    try {
+      const fresh = await client.projectMaterials.preview(linked.projectId, linked.id, {
+        forSend: false,
+      });
+      setSelectedMaterialState(toMaterialDraftRef(fresh));
+      setMaterialBlocked(null);
+    } catch (error) {
+      setMaterialBlocked({
+        projectId: linked.projectId,
+        reason: classifyMaterialApiError(error) ?? "request_failed",
+        material: linked,
+        serverMessage: error instanceof Error ? error.message : undefined,
+      });
+    } finally {
+      setRefreshingMaterial(false);
+    }
+  }, [client.projectMaterials]);
 
   const show = useCallback((next: HomeProjectRequestUiState) => {
     stateRef.current = next;
@@ -511,20 +577,36 @@ export function useHomeProjectRequestController(
             };
       const seq = ++requestSeqRef.current;
       pendingSendRef.current = seq;
+      const linkedMaterial = selectedMaterialRef.current;
+      setMaterialBlocked(null);
       show({ phase: "sending", targetLabel, content });
       try {
         const result = await client.orchestration.sendHomeProjectRequest({
           ...request,
           requestId: retry.requestId,
           homeMessageId: retry.homeMessageId,
+          ...(linkedMaterial ? { materialRef: toWireMaterialRef(linkedMaterial) } : {}),
         });
         if (requestSeqRef.current !== seq || !isCurrent()) return null;
         lastFailedRequestRef.current = null;
+        if (result.kind === "delivered") {
+          setSelectedMaterialState(null);
+          setMaterialBlocked(null);
+        }
         showResult(result, content, targetLabel);
         return result;
       } catch (error) {
         if (requestSeqRef.current !== seq || !isCurrent()) throw error;
         const classified = classifyHomeProjectRequestError(error);
+        const materialReason = linkedMaterial ? classifyMaterialApiError(error) : null;
+        if (linkedMaterial && materialReason) {
+          setMaterialBlocked({
+            projectId: linkedMaterial.projectId,
+            reason: materialReason,
+            material: linkedMaterial,
+            serverMessage: error instanceof Error ? error.message : undefined,
+          });
+        }
         if (classified.readOnly) setReadOnlyEpoch(epoch);
         lastFailedRequestRef.current = classified.canRetry ? retry : null;
         if (
@@ -578,17 +660,32 @@ export function useHomeProjectRequestController(
       const seq = ++requestSeqRef.current;
       pendingConfirmRef.current = seq;
       setConfirmingBindingId(bindingId);
+      const linkedMaterial = selectedMaterialRef.current;
       try {
         const result = await client.orchestration.confirmHomeProjectRequest(bindingId, {
           content,
           targetProjectId: selected.projectId,
           targetEpoch: selected.targetEpoch,
+          ...(linkedMaterial ? { materialRef: toWireMaterialRef(linkedMaterial) } : {}),
         });
         if (requestSeqRef.current !== seq || !isCurrent()) return;
+        if (result.kind === "delivered") {
+          setSelectedMaterialState(null);
+          setMaterialBlocked(null);
+        }
         showResult(result, content, selected.projectName);
       } catch (error) {
         if (requestSeqRef.current !== seq || !isCurrent()) return;
         const classified = classifyHomeProjectRequestError(error);
+        const materialReason = linkedMaterial ? classifyMaterialApiError(error) : null;
+        if (linkedMaterial && materialReason) {
+          setMaterialBlocked({
+            projectId: linkedMaterial.projectId,
+            reason: materialReason,
+            material: linkedMaterial,
+            serverMessage: error instanceof Error ? error.message : undefined,
+          });
+        }
         if (classified.readOnly) setReadOnlyEpoch(epoch);
         show({ ...state, error: classified.message, errorFailedAt: new Date().toISOString() });
       } finally {
@@ -612,6 +709,12 @@ export function useHomeProjectRequestController(
     projects,
     selectedProjectId: recipient?.id ?? null,
     setSelectedProjectId,
+    selectedMaterial,
+    setSelectedMaterial,
+    materialBlocked,
+    refreshingMaterial,
+    refreshMaterial,
+    unlinkMaterial,
     state: authLocked ? IDLE : state,
     isBusy: state.phase === "sending" || confirmingBindingId !== null,
     isLocked,

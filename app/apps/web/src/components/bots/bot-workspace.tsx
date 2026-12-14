@@ -3,11 +3,14 @@ import {
   BOT_BROWSER_READ_CAPABILITY,
   type BotRealtimeEvent,
   isBotEnvelope,
+  type MaterialRef,
+  type PatchBotResultChecklistItemRequest,
   type StopReason,
   type VerifiedScopeReceipt,
   type WorkBoardSnapshot,
   type WorkBoardStreamMessage,
 } from "@codeden/contracts";
+import { QueryClient, QueryClientContext, useQueries } from "@tanstack/react-query";
 import { useRouter } from "@tanstack/react-router";
 import { ArrowUp, ChevronDown, Plus, Square } from "lucide-react";
 import {
@@ -16,6 +19,7 @@ import {
   type FormEvent,
   type KeyboardEvent,
   useCallback,
+  useContext,
   useEffect,
   useId,
   useLayoutEffect,
@@ -25,6 +29,7 @@ import {
   useSyncExternalStore,
 } from "react";
 import { toast } from "sonner";
+import { MaterialDraftBanner } from "@/components/project-materials-panel";
 import { StarterOverwriteDialog } from "@/components/starter-overwrite-dialog";
 import { Markdown } from "@/components/thread/markdown";
 import { WorkingCard, WorkingRoom, type WorkingRoomItem } from "@/components/thread/working-card";
@@ -54,10 +59,19 @@ import {
 } from "@/components/ui/fsm";
 import { GenUiSurface, normalizeServerGenUiBlock } from "@/components/ui/genui";
 import type { CodeDenClient } from "@/lib/api";
+import { isCapabilityAvailable } from "@/lib/capabilities";
 import { useCommitRoomCardMutation } from "@/lib/decision-queries";
 import { useI18n } from "@/lib/i18n";
 import { applySuggestionDraftText, getStarterCopy } from "@/lib/new-session-starters";
 import { isClientDisconnected, offlineActionErrorMessage } from "@/lib/offline-guard";
+import {
+  type BlockedMaterialSend,
+  classifyMaterialApiError,
+  formatChecklistErrorMessage,
+  getProjectMaterialsCopy,
+  type MaterialDraftRef,
+  toWireMaterialRef,
+} from "@/lib/project-materials";
 import { useOptionalSnapshotData } from "@/lib/queries";
 import { onBotEvent, onLiveEvent } from "@/lib/realtime";
 import { type BotDraftHandle, useBotDraftStore } from "@/stores/bot-drafts";
@@ -137,15 +151,18 @@ import {
 import {
   type BotChatMessageRow,
   type BotGenUiBlockRow,
+  type BotResultChecklistResult,
   type BotRoomMessageRow,
   type BotRunSummaryRow,
   type BotWriteMode,
   type CommitRoomCardPayload,
   type CommitRoomCardResult,
   commitRoomCard,
+  fetchBotResultChecklist,
   type PostBotRoomMessagePayload,
   type PostBotRoomMessageResult,
   patchBot,
+  patchBotResultChecklistItem,
   postBotRoomMessage,
   postResolveBotBrowserWall,
   type RoomActionKind,
@@ -162,6 +179,10 @@ import { useRoomOutbox } from "./use-room-outbox";
 import { WorkflowBuilder } from "./workflow-builder";
 
 export type BotInspectorTab = "overview" | "permissions" | "history";
+
+const fallbackChecklistQueryClient = new QueryClient({
+  defaultOptions: { queries: { retry: false } },
+});
 
 export interface LiveComputerFrame {
   readonly seq?: number;
@@ -365,14 +386,35 @@ export interface BotWorkspaceProps {
   readonly roomWorkingItems?: readonly WorkingRoomItem[];
   readonly onStopRoom?: (roomId: string, turnSeq?: number) => void;
   readonly genUiBlocks?: readonly BotGenUiBlockRow[];
+  readonly activeConversationId?: string | null;
   readonly onSubmitGenUiForm?: (
     botId: string,
     blockId: string,
     values: Record<string, string>,
   ) => Promise<void> | void;
+  readonly onLoadResultChecklist?: (
+    botId: string,
+    blockId: string,
+    signal?: AbortSignal,
+  ) => Promise<BotResultChecklistResult>;
+  readonly onToggleResultChecklistItem?: (
+    botId: string,
+    blockId: string,
+    itemId: string,
+    body: PatchBotResultChecklistItemRequest,
+  ) => Promise<BotResultChecklistResult>;
+  readonly botMaterialRef?: MaterialDraftRef | null;
+  readonly onChangeBotMaterialRef?: (material: MaterialDraftRef | null) => void;
+  readonly roomMaterialRef?: MaterialDraftRef | null;
+  readonly onChangeRoomMaterialRef?: (material: MaterialDraftRef | null) => void;
   readonly runBusy?: boolean;
   readonly estopActive?: boolean;
-  readonly onRunBot?: (botId: string, prompt: string, projectId?: string) => unknown;
+  readonly onRunBot?: (
+    botId: string,
+    prompt: string,
+    projectId?: string,
+    materialRef?: MaterialRef,
+  ) => unknown;
   readonly onToggleRoutine?: (botId: string, routineId: string, paused: boolean) => void;
   readonly onOpenCreateBot?: () => void;
   readonly boardSnapshot?: WorkBoardSnapshot | null;
@@ -1019,7 +1061,14 @@ export function BotWorkspace({
   roomWorkingItems,
   onStopRoom,
   genUiBlocks = [],
+  activeConversationId = null,
   onSubmitGenUiForm,
+  onLoadResultChecklist,
+  onToggleResultChecklistItem,
+  botMaterialRef = null,
+  onChangeBotMaterialRef,
+  roomMaterialRef = null,
+  onChangeRoomMaterialRef,
   runBusy = false,
   estopActive = false,
   onRunBot,
@@ -1694,6 +1743,156 @@ export function BotWorkspace({
       .map((row) => normalizeServerGenUiBlock(row.content, row.blockId));
   }, [genUiBlocks]);
 
+  const capabilities = useOptionalSnapshotData((s) => s.capabilities, undefined);
+  const resultChecklistsSupported = isCapabilityAvailable(capabilities, "bots.result_checklists");
+  const materialsCopy = useMemo(() => getProjectMaterialsCopy(lang), [lang]);
+  const ambientQueryClient = useContext(QueryClientContext);
+  const checklistQueryClient = ambientQueryClient ?? fallbackChecklistQueryClient;
+
+  type ChecklistBlockState = {
+    readonly items: Record<string, boolean>;
+    readonly conversationId: string | null;
+    readonly readOnly: boolean;
+    readonly pendingItemId: string | null;
+    readonly error: { readonly code?: string; readonly message: string } | null;
+  };
+  const [checklistOverrideByKey, setChecklistOverrideByKey] = useState<
+    Record<string, ChecklistBlockState>
+  >({});
+  const [botMaterialBlocked, setBotMaterialBlocked] = useState<BlockedMaterialSend | null>(null);
+  const [roomMaterialBlocked, setRoomMaterialBlocked] = useState<BlockedMaterialSend | null>(null);
+
+  const toggleBlockIds = useMemo(() => {
+    if (!activeBot || !resultChecklistsSupported) return [];
+    return normalizedGenUiBlocks
+      .filter((b) => b.kind === "toggle_group")
+      .map((b) => b.id ?? b.blockId)
+      .filter((id): id is string => Boolean(id));
+  }, [activeBot, normalizedGenUiBlocks, resultChecklistsSupported]);
+
+  const checklistLoader = onLoadResultChecklist ?? fetchBotResultChecklist;
+  const checklistQueries = useQueries(
+    {
+      queries: toggleBlockIds.map((blockId) => ({
+        queryKey: ["bot-result-checklist", activeBot?.botId ?? "", blockId, disconnected ? 0 : 1],
+        enabled: Boolean(
+          ambientQueryClient && activeBot && resultChecklistsSupported && !disconnected,
+        ),
+        staleTime: 0,
+        gcTime: 0,
+        retry: false,
+        networkMode: "always" as const,
+        queryFn: ({ signal }: { signal: AbortSignal }) =>
+          checklistLoader(activeBot?.botId ?? "", blockId, signal),
+      })),
+    },
+    checklistQueryClient,
+  );
+
+  const checklistStateByKey = useMemo(() => {
+    const out: Record<string, ChecklistBlockState> = { ...checklistOverrideByKey };
+    if (!activeBot || !resultChecklistsSupported) return out;
+    toggleBlockIds.forEach((blockId, index) => {
+      const stateKey = `${activeBot.botId}:${blockId}`;
+      if (out[stateKey]) return;
+      const result = checklistQueries[index]?.data;
+      if (!result) return;
+      if (result.ok) {
+        const itemMap: Record<string, boolean> = {};
+        for (const item of result.checklist.items) {
+          itemMap[item.itemId] = item.checked;
+        }
+        out[stateKey] = {
+          items: itemMap,
+          conversationId: result.checklist.conversationId,
+          readOnly: false,
+          pendingItemId: null,
+          error: null,
+        };
+        return;
+      }
+      if (result.statusCode === 404) return;
+      const formatted = formatChecklistErrorMessage(lang, result.code, result.statusCode);
+      out[stateKey] = {
+        items: {},
+        conversationId: activeConversationId,
+        readOnly: formatted.readOnly,
+        pendingItemId: null,
+        error: { code: result.code, message: formatted.message },
+      };
+    });
+    return out;
+  }, [
+    activeBot,
+    activeConversationId,
+    checklistOverrideByKey,
+    checklistQueries,
+    lang,
+    resultChecklistsSupported,
+    toggleBlockIds,
+  ]);
+  const checklistStateRef = useRef(checklistStateByKey);
+  checklistStateRef.current = checklistStateByKey;
+
+  const handleToggleChecklistItem = useCallback(
+    async (botId: string, blockId: string, itemId: string, nextChecked: boolean) => {
+      if (!resultChecklistsSupported) return;
+      const stateKey = `${botId}:${blockId}`;
+      const prevBlock = checklistStateRef.current[stateKey];
+      const baseItems = prevBlock?.items ?? {};
+      const prevChecked = baseItems[itemId] ?? !nextChecked;
+      const effectiveConversationId =
+        prevBlock?.conversationId ?? activeConversationId ?? undefined;
+      setChecklistOverrideByKey((prev) => ({
+        ...prev,
+        [stateKey]: {
+          items: { ...baseItems, ...(prev[stateKey]?.items ?? {}), [itemId]: nextChecked },
+          conversationId:
+            prev[stateKey]?.conversationId ?? prevBlock?.conversationId ?? activeConversationId,
+          readOnly: prev[stateKey]?.readOnly ?? prevBlock?.readOnly ?? false,
+          pendingItemId: itemId,
+          error: null,
+        },
+      }));
+      const patcher = onToggleResultChecklistItem ?? patchBotResultChecklistItem;
+      const result = await patcher(botId, blockId, itemId, {
+        checked: nextChecked,
+        ...(effectiveConversationId ? { conversationId: effectiveConversationId } : {}),
+      });
+      if (result.ok) {
+        const nextItems: Record<string, boolean> = {};
+        for (const item of result.checklist.items) {
+          nextItems[item.itemId] = item.checked;
+        }
+        setChecklistOverrideByKey((prev) => ({
+          ...prev,
+          [stateKey]: {
+            items: nextItems,
+            conversationId: result.checklist.conversationId,
+            readOnly: false,
+            pendingItemId: null,
+            error: null,
+          },
+        }));
+        return;
+      }
+      const formatted = formatChecklistErrorMessage(lang, result.code, result.statusCode);
+      setChecklistOverrideByKey((prev) => ({
+        ...prev,
+        [stateKey]: {
+          items: { ...baseItems, ...(prev[stateKey]?.items ?? {}), [itemId]: prevChecked },
+          conversationId:
+            prev[stateKey]?.conversationId ?? prevBlock?.conversationId ?? activeConversationId,
+          readOnly:
+            formatted.readOnly || (prev[stateKey]?.readOnly ?? prevBlock?.readOnly ?? false),
+          pendingItemId: null,
+          error: { code: result.code, message: formatted.message },
+        },
+      }));
+    },
+    [activeConversationId, lang, onToggleResultChecklistItem, resultChecklistsSupported],
+  );
+
   const selectBot = (botId: string) => {
     setInternalSelectedBotId(botId);
     setInternalSelectedRoomId(null);
@@ -1840,6 +2039,7 @@ export function BotWorkspace({
     if (rawReplyTarget === "reselect") return;
     const replyTarget = retry ? retry.replyTarget : (rawReplyTarget ?? undefined);
     if (replyTarget && !reconcileRoomReplyTarget(replyTarget, activeRoomMembers)) return;
+    const attachedRoomMaterial = roomMaterialRef;
     const payload: PostBotRoomMessagePayload = retry ?? {
       clientMessageId: roomRequestId(),
       ...(room.roomSendScope ? { roomSendScope: room.roomSendScope } : {}),
@@ -1851,6 +2051,7 @@ export function BotWorkspace({
       ...(currentAttachments.length > 0
         ? { attachments: toInputAttachments(currentAttachments) }
         : {}),
+      ...(attachedRoomMaterial ? { materialRef: toWireMaterialRef(attachedRoomMaterial) } : {}),
     };
     const ticket = roomOutbox.beginSend(draftKey, payload.clientMessageId);
     if (!ticket) return;
@@ -1889,6 +2090,15 @@ export function BotWorkspace({
         settled = true;
         roomOutbox.failSend(ticket, payload, result);
         if (draftEpoch !== getComposerDraftAuthEpoch()) return;
+        const materialReason = attachedRoomMaterial ? classifyMaterialApiError(result) : null;
+        if (attachedRoomMaterial && materialReason) {
+          setRoomMaterialBlocked({
+            projectId: attachedRoomMaterial.projectId,
+            reason: materialReason,
+            material: attachedRoomMaterial,
+            serverMessage: result.error,
+          });
+        }
         if (
           replyTarget?.mode === "bot" &&
           (result.code === "invalid_reply_target" ||
@@ -1906,6 +2116,10 @@ export function BotWorkspace({
       settled = true;
       roomOutbox.completeSend(ticket);
       if (draftEpoch !== getComposerDraftAuthEpoch()) return;
+      if (attachedRoomMaterial) {
+        setRoomMaterialBlocked(null);
+        onChangeRoomMaterialRef?.(null);
+      }
       if (result.queued) toast.success("대기열에 추가했어요.");
       else if (payload.sendMode === "stop_and_send" && result.message)
         toast.success("이전 답변을 중단하고 새 요청을 보냈어요.");
@@ -2643,12 +2857,19 @@ export function BotWorkspace({
     scrollBotChatToBottom();
     requestAnimationFrame(scrollBotChatToBottom);
     const submittedBotId = activeBot.botId;
-    const submitToken = useBotDraftStore.getState().beginSubmit(activeHandle);
+    const submittedHandle = activeHandle;
+    const submittedDraft = runPrompt;
+    const attachedBotMaterial = botMaterialRef;
+    setBotMaterialBlocked(null);
+    const submitToken = attachedBotMaterial
+      ? null
+      : useBotDraftStore.getState().beginSubmit(activeHandle);
     setPendingStarter(null);
     setStarterUndo(null);
     setSlashDismissedAt(null);
     const restoreSubmittedDraft = () => {
       if (
+        !submitToken ||
         draftEpoch !== getComposerDraftAuthEpoch() ||
         useConnectionStore.getState().auth === "unauthorized"
       ) {
@@ -2656,27 +2877,59 @@ export function BotWorkspace({
       }
       useBotDraftStore.getState().restoreFailedSubmit(submitToken);
     };
-    const result = onRunBot(submittedBotId, trimmed);
-    if (result && typeof (result as PromiseLike<unknown>).then === "function") {
-      void (result as PromiseLike<unknown>).then(
-        (ok) => {
-          if (ok === false) {
-            restoreSubmittedDraft();
-          }
-        },
-        () => {
+    const handleSendOutcome = (outcome: unknown) => {
+      if (outcome === false) {
+        restoreSubmittedDraft();
+        return;
+      }
+      if (outcome && typeof outcome === "object" && "ok" in outcome) {
+        const res = outcome as {
+          ok: boolean;
+          error?: string;
+          code?: string;
+          statusCode?: number;
+        };
+        if (!res.ok) {
           restoreSubmittedDraft();
-        },
-      );
-    } else if (result === false) {
-      restoreSubmittedDraft();
+          const materialReason = attachedBotMaterial ? classifyMaterialApiError(res) : null;
+          if (attachedBotMaterial && materialReason) {
+            setBotMaterialBlocked({
+              projectId: attachedBotMaterial.projectId,
+              reason: materialReason,
+              material: attachedBotMaterial,
+              serverMessage: res.error,
+            });
+          }
+          return;
+        }
+      }
+      if (attachedBotMaterial) {
+        const currentEntry = useBotDraftStore.getState().readDraft(submittedHandle);
+        if (currentEntry?.text === submittedDraft) {
+          useBotDraftStore.getState().clearDraftWithHandle(submittedHandle);
+        }
+        setBotMaterialBlocked(null);
+        onChangeBotMaterialRef?.(null);
+      }
+    };
+    const result = attachedBotMaterial
+      ? onRunBot(submittedBotId, trimmed, undefined, toWireMaterialRef(attachedBotMaterial))
+      : onRunBot(submittedBotId, trimmed);
+    if (result && typeof (result as PromiseLike<unknown>).then === "function") {
+      void (result as PromiseLike<unknown>).then(handleSendOutcome, () => {
+        restoreSubmittedDraft();
+      });
+    } else {
+      handleSendOutcome(result);
     }
   }, [
     activeBot,
     activeHandle,
+    botMaterialRef,
     clearRunPromptInput,
     directSendDisabled,
     draftEpoch,
+    onChangeBotMaterialRef,
     onRunBot,
     onToggleBotState,
     runPrompt,
@@ -3667,20 +3920,71 @@ export function BotWorkspace({
 
               {normalizedGenUiBlocks.length > 0 ? (
                 <div data-testid="bot-genui-mount" className="flex flex-col gap-2.5 pt-1">
-                  {normalizedGenUiBlocks.map((block) => (
-                    <GenUiSurface
-                      key={block.id}
-                      agentName={activeBot.name}
-                      block={block}
-                      locale={lang}
-                      onSubmitReview={({ blockId, values }) => {
-                        const targetId = blockId ?? block.id;
-                        if (targetId) {
-                          void onSubmitGenUiForm?.(activeBot.botId, targetId, values);
+                  {normalizedGenUiBlocks.map((block) => {
+                    const resolvedBlockId = block.id ?? block.blockId;
+                    const isChecklistBlock =
+                      block.kind === "toggle_group" && Boolean(resolvedBlockId);
+                    const checklistState =
+                      isChecklistBlock && resolvedBlockId
+                        ? checklistStateByKey[`${activeBot.botId}:${resolvedBlockId}`]
+                        : undefined;
+                    return (
+                      <GenUiSurface
+                        key={block.id}
+                        agentName={activeBot.name}
+                        block={block}
+                        locale={lang}
+                        onSubmitReview={({ blockId, values }) => {
+                          const targetId = blockId ?? block.id;
+                          if (targetId) {
+                            void onSubmitGenUiForm?.(activeBot.botId, targetId, values);
+                          }
+                        }}
+                        onToggle={
+                          isChecklistBlock && resultChecklistsSupported && resolvedBlockId
+                            ? (itemId, enabled) => {
+                                void handleToggleChecklistItem(
+                                  activeBot.botId,
+                                  resolvedBlockId,
+                                  itemId,
+                                  enabled,
+                                );
+                              }
+                            : undefined
                         }
-                      }}
-                    />
-                  ))}
+                        toggleStates={
+                          isChecklistBlock && resultChecklistsSupported
+                            ? (checklistState?.items ?? {})
+                            : undefined
+                        }
+                        toggleDisabled={
+                          isChecklistBlock && resultChecklistsSupported
+                            ? Boolean(checklistState?.readOnly)
+                            : undefined
+                        }
+                        togglePendingItemId={
+                          isChecklistBlock && resultChecklistsSupported
+                            ? (checklistState?.pendingItemId ?? null)
+                            : undefined
+                        }
+                        toggleStatusNote={
+                          isChecklistBlock && resultChecklistsSupported
+                            ? materialsCopy.checklistNonTruthNote
+                            : undefined
+                        }
+                        toggleError={
+                          isChecklistBlock && resultChecklistsSupported
+                            ? (checklistState?.error ?? null)
+                            : undefined
+                        }
+                        toggleMeta={
+                          isChecklistBlock && resultChecklistsSupported
+                            ? { isRunDoneTruth: false, createsApproval: false }
+                            : undefined
+                        }
+                      />
+                    );
+                  })}
                 </div>
               ) : null}
 
@@ -3714,6 +4018,21 @@ export function BotWorkspace({
               onSubmit={handleDirectRunSubmit}
               className="mt-3 flex flex-col rounded-[16px] border border-[var(--line-2,var(--border))] bg-[var(--s1,var(--card))] shadow-[var(--lift-2,inset_0_1px_0_oklch(1_0_0/9%),0_4px_12px_-2px_oklch(0_0_0/36%))] transition-[border-color,box-shadow,transform] duration-[var(--dur-2)] ease-[var(--e-spring)] focus-within:border-[color-mix(in_oklch,var(--fg,var(--foreground))_28%,transparent)] focus-within:shadow-[0_0_0_3px_color-mix(in_oklch,var(--ring)_22%,transparent),var(--lift-2,inset_0_1px_0_oklch(1_0_0/9%),0_4px_12px_-2px_oklch(0_0_0/36%))]"
             >
+              {(botMaterialRef || botMaterialBlocked) && (
+                <div className="border-b border-[var(--line,var(--border))]">
+                  <MaterialDraftBanner
+                    lang={lang}
+                    material={botMaterialRef}
+                    blocked={botMaterialBlocked}
+                    busy={runBusy}
+                    onUnlink={() => {
+                      setBotMaterialBlocked(null);
+                      onChangeBotMaterialRef?.(null);
+                    }}
+                    testIdPrefix="bot-material"
+                  />
+                </div>
+              )}
               <div className="flex items-center justify-between gap-2 px-3.5 pt-3 pb-2">
                 <div className="flex items-center gap-2">
                   <p className="min-w-0 break-all text-xs font-semibold text-foreground">
@@ -4610,6 +4929,21 @@ export function BotWorkspace({
                           : "border-[var(--line,var(--border))]"
                       }`}
                     >
+                      {(roomMaterialRef || roomMaterialBlocked) && (
+                        <div className="border-b border-[var(--line,var(--border))]">
+                          <MaterialDraftBanner
+                            lang={lang}
+                            material={roomMaterialRef}
+                            blocked={roomMaterialBlocked}
+                            busy={activeRoomSendBusy}
+                            onUnlink={() => {
+                              setRoomMaterialBlocked(null);
+                              onChangeRoomMaterialRef?.(null);
+                            }}
+                            testIdPrefix="room-material"
+                          />
+                        </div>
+                      )}
                       <input
                         ref={roomFileInputRef}
                         type="file"
