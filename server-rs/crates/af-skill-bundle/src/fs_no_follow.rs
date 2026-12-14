@@ -222,17 +222,25 @@ fn open_dir_fd_no_follow(dir: &Path) -> Result<rustix::fd::OwnedFd, SkillBundleE
     let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
     match rustix::fs::open(dir, flags, Mode::empty()) {
         Ok(fd) => Ok(fd),
-        Err(errno) => match fs::symlink_metadata(dir) {
-            Ok(meta) if meta.file_type().is_symlink() => Err(SkillBundleError::rejected(
-                "symlink_rejected",
-                format!("Skill directory cannot be a symlink: {}", dir.display()),
-            )),
-            Ok(meta) if !meta.file_type().is_dir() => Err(SkillBundleError::rejected(
-                "not_a_directory",
-                format!("Skill path is not a directory: {}", dir.display()),
-            )),
-            _ => Err(SkillBundleError::Io(std::io::Error::from(errno))),
-        },
+        Err(errno) => {
+            if errno == rustix::io::Errno::LOOP {
+                return Err(SkillBundleError::rejected(
+                    "symlink_rejected",
+                    format!("Skill directory cannot be a symlink: {}", dir.display()),
+                ));
+            }
+            match fs::symlink_metadata(dir) {
+                Ok(meta) if meta.file_type().is_symlink() => Err(SkillBundleError::rejected(
+                    "symlink_rejected",
+                    format!("Skill directory cannot be a symlink: {}", dir.display()),
+                )),
+                Ok(meta) if !meta.file_type().is_dir() => Err(SkillBundleError::rejected(
+                    "not_a_directory",
+                    format!("Skill path is not a directory: {}", dir.display()),
+                )),
+                _ => Err(SkillBundleError::Io(std::io::Error::from(errno))),
+            }
+        }
     }
 }
 
@@ -985,24 +993,97 @@ fn unix_dir_identity_from_stat(st: &rustix::fs::Stat) -> DirIdentity {
     }
 }
 
+#[cfg(unix)]
+fn normalize_absolute_root_segments(
+    path: &Path,
+) -> Result<Vec<std::ffi::OsString>, SkillBundleError> {
+    use std::path::Component;
+
+    if !path.is_absolute() {
+        return Err(SkillBundleError::rejected(
+            "path_escape",
+            format!("Root path must be absolute: {}", path.display()),
+        ));
+    }
+    let mut segments: Vec<std::ffi::OsString> = Vec::new();
+    for comp in path.components() {
+        match comp {
+            Component::RootDir | Component::CurDir => {}
+            Component::Normal(seg) => segments.push(seg.to_os_string()),
+            Component::ParentDir | Component::Prefix(_) => {
+                return Err(SkillBundleError::rejected(
+                    "path_escape",
+                    format!("Unsupported root path component: {}", path.display()),
+                ));
+            }
+        }
+    }
+    #[cfg(target_os = "macos")]
+    if matches!(
+        segments.first().and_then(|s| s.to_str()),
+        Some("tmp" | "var" | "etc")
+    ) {
+        segments.insert(0, std::ffi::OsString::from("private"));
+    }
+    Ok(segments)
+}
+
 impl PinnedDirHandle {
     pub fn open_trusted_root(path: &Path) -> Result<(Self, PathBuf), SkillBundleError> {
-        let meta = fs::symlink_metadata(path)?;
-        if meta.file_type().is_symlink() {
-            return Err(SkillBundleError::rejected(
-                "symlink_rejected",
-                format!("Root directory cannot be a symlink: {}", path.display()),
-            ));
+        Self::open_trusted_root_with_visitor(path, |_, _| Ok(()))
+    }
+
+    pub fn open_trusted_root_with_visitor<F>(
+        path: &Path,
+        mut on_dir: F,
+    ) -> Result<(Self, PathBuf), SkillBundleError>
+    where
+        F: FnMut(&Path, DirIdentity) -> Result<(), SkillBundleError>,
+    {
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStrExt;
+
+            let segments = normalize_absolute_root_segments(path)?;
+            let mut resolved = PathBuf::from("/");
+            let mut current = Self {
+                fd: open_dir_fd_no_follow(Path::new("/"))?,
+            };
+            let root_id = current.identity()?;
+            on_dir(&resolved, root_id)?;
+
+            for seg in segments {
+                let cname = std::ffi::CString::new(seg.as_bytes()).map_err(|_| {
+                    SkillBundleError::rejected(
+                        "path_escape",
+                        format!("NUL byte in root path segment: {}", path.display()),
+                    )
+                })?;
+                let seg_label = seg.to_string_lossy();
+                let next_fd = open_child_at_no_follow(&current.fd, &cname, true, &seg_label)?;
+                resolved.push(&seg);
+                current = Self { fd: next_fd };
+                let id = current.identity()?;
+                on_dir(&resolved, id)?;
+            }
+            Ok((current, resolved))
         }
-        if !meta.file_type().is_dir() {
-            return Err(SkillBundleError::rejected(
-                "not_a_directory",
-                format!("Root path is not a directory: {}", path.display()),
-            ));
+        #[cfg(not(unix))]
+        {
+            let (_, meta) = open_dir_no_follow(path)?;
+            if !meta.file_type().is_dir() {
+                return Err(SkillBundleError::rejected(
+                    "not_a_directory",
+                    format!("Root path is not a directory: {}", path.display()),
+                ));
+            }
+            let handle = Self {
+                path: path.to_path_buf(),
+            };
+            let id = handle.identity()?;
+            on_dir(path, id)?;
+            Ok((handle, path.to_path_buf()))
         }
-        let canon = fs::canonicalize(path)?;
-        let handle = Self::open_exact_no_follow(&canon)?;
-        Ok((handle, canon))
     }
 
     pub fn open_exact_no_follow(path: &Path) -> Result<Self, SkillBundleError> {
@@ -1117,11 +1198,17 @@ impl PinnedDirHandle {
     ) -> Result<(Vec<DirChildStat>, bool), SkillBundleError> {
         #[cfg(unix)]
         {
-            use rustix::fs::{AtFlags, Dir, FileType, statat};
+            use rustix::fs::{AtFlags, Dir, FileType, Mode, OFlags, openat, statat};
 
-            let dup_fd = dup_dir_fd_cloexec(&self.fd)?;
+            let iter_fd = openat(
+                &self.fd,
+                c".",
+                OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+                Mode::empty(),
+            )
+            .map_err(|err| SkillBundleError::Io(std::io::Error::from(err)))?;
             let mut dir =
-                Dir::new(dup_fd).map_err(|err| SkillBundleError::Io(std::io::Error::from(err)))?;
+                Dir::new(iter_fd).map_err(|err| SkillBundleError::Io(std::io::Error::from(err)))?;
             let mut out = Vec::new();
             let mut truncated = false;
             while let Some(entry_res) = dir.read() {
@@ -1390,6 +1477,85 @@ mod tests {
             .traverse_and_open_regular_file_no_follow(&["sub", "nested", "ok.txt"], |_, _| Ok(()))
             .expect_err("subsequent open after swap must reject symlink");
         assert_eq!(post_swap_err.code(), "symlink_rejected");
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    fn expect_open_err(
+        res: Result<(PinnedDirHandle, std::path::PathBuf), crate::SkillBundleError>,
+        msg: &str,
+    ) -> crate::SkillBundleError {
+        match res {
+            Ok(_) => panic!("{msg}"),
+            Err(err) => err,
+        }
+    }
+
+    #[test]
+    fn pinned_dir_handle_rejects_root_ancestor_symlink_and_swap_and_repeats_readdir() {
+        let base = fresh_temp_dir("root-ancestor");
+        let parent_dir = base.join("parent");
+        let proj_dir = parent_dir.join("project");
+        let outside_dir = base.join("outside");
+        let outside_proj = outside_dir.join("project");
+        fs::create_dir_all(&proj_dir).expect("create project");
+        fs::create_dir_all(&outside_proj).expect("create outside project");
+        fs::write(proj_dir.join("alpha.txt"), b"IN_TREE_ALPHA").expect("write alpha");
+        fs::write(proj_dir.join("beta.txt"), b"IN_TREE_BETA").expect("write beta");
+        fs::write(outside_proj.join("alpha.txt"), b"OUTSIDE_ALPHA").expect("write outside");
+
+        let linked_parent = base.join("linked-parent");
+        symlink(&outside_dir, &linked_parent).expect("symlink ancestor");
+        let linked_err = expect_open_err(
+            PinnedDirHandle::open_trusted_root(&linked_parent.join("project")),
+            "ancestor symlink must be rejected",
+        );
+        assert_eq!(linked_err.code(), "symlink_rejected");
+
+        let relative_err = expect_open_err(
+            PinnedDirHandle::open_trusted_root(Path::new("relative/project")),
+            "relative root must be rejected",
+        );
+        assert_eq!(relative_err.code(), "path_escape");
+
+        let backup_parent = base.join("parent-original");
+        let (pinned_proj, _) =
+            PinnedDirHandle::open_trusted_root_with_visitor(&proj_dir, |visited, _| {
+                if visited.file_name().and_then(|n| n.to_str()) == Some("parent") {
+                    fs::rename(&parent_dir, &backup_parent).expect("rename parent");
+                    symlink(&outside_dir, &parent_dir).expect("swap parent to symlink");
+                }
+                Ok(())
+            })
+            .expect("already-pinned ancestor fd stays on original project");
+
+        let (mut pinned_file, _) = pinned_proj
+            .open_child_regular_file_no_follow("alpha.txt")
+            .expect("open alpha via pinned project");
+        let mut content = String::new();
+        pinned_file
+            .read_to_string(&mut content)
+            .expect("read alpha");
+        assert_eq!(content, "IN_TREE_ALPHA");
+
+        let (first_entries, first_trunc) = pinned_proj
+            .read_dir_entries_no_follow(100)
+            .expect("first readdir");
+        let (second_entries, second_trunc) = pinned_proj
+            .read_dir_entries_no_follow(100)
+            .expect("second readdir on same handle");
+        assert!(!first_trunc);
+        assert!(!second_trunc);
+        let first_names: Vec<&str> = first_entries.iter().map(|e| e.name.as_str()).collect();
+        let second_names: Vec<&str> = second_entries.iter().map(|e| e.name.as_str()).collect();
+        assert_eq!(first_names, vec!["alpha.txt", "beta.txt"]);
+        assert_eq!(second_names, first_names);
+
+        let after_swap_err = expect_open_err(
+            PinnedDirHandle::open_trusted_root(&proj_dir),
+            "re-opening swapped ancestor must reject symlink",
+        );
+        assert_eq!(after_swap_err.code(), "symlink_rejected");
 
         let _ = fs::remove_dir_all(&base);
     }

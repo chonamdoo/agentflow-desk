@@ -537,12 +537,17 @@ fn pin_project_root(
     scope: &ProtectedScope,
 ) -> Result<(PinnedDirHandle, PathBuf), MaterialFsError> {
     let (handle, canon_root) =
-        PinnedDirHandle::open_trusted_root(project_root).map_err(map_bundle_fs_error)?;
+        PinnedDirHandle::open_trusted_root_with_visitor(project_root, |_ancestor_path, dir_id| {
+            if scope.is_dir_identity_protected(dir_id) {
+                return Err(SkillBundleError::rejected(
+                    "protected_dir",
+                    "Protected directory rejected during root traversal",
+                ));
+            }
+            Ok(())
+        })
+        .map_err(map_bundle_fs_error)?;
     if scope.is_abs_target_protected(&canon_root) {
-        return Err(MaterialFsError::PermissionDenied);
-    }
-    let root_id = handle.identity().map_err(map_bundle_fs_error)?;
-    if scope.is_dir_identity_protected(root_id) {
         return Err(MaterialFsError::PermissionDenied);
     }
     Ok((handle, canon_root))
@@ -2259,6 +2264,29 @@ mod tests {
             list_project_materials_on_disk("p1", &proj_dir, &nested_data_dir, 20, None)
                 .expect("list after swap");
         assert!(after_swap_list.items.is_empty());
+
+        let linked_parent = root.join("linked-parent");
+        symlink(&outside_dir, &linked_parent).expect("symlink ancestor");
+        let linked_proj = linked_parent.join("sub");
+        assert_eq!(
+            pin_project_root(&linked_proj, &scope).err(),
+            Some(MaterialFsError::PermissionDenied)
+        );
+        assert_eq!(
+            read_safe_material_file(&linked_proj, &scope, "note.md").err(),
+            Some(MaterialFsError::PermissionDenied)
+        );
+        assert_eq!(
+            list_project_materials_on_disk("p1", &linked_proj, &nested_data_dir, 20, None).err(),
+            Some(MaterialFsError::PermissionDenied)
+        );
+
+        let protected_child_proj = nested_data_dir.join("vault/nested-proj");
+        fs::create_dir_all(&protected_child_proj).expect("create protected child proj");
+        assert_eq!(
+            pin_project_root(&protected_child_proj, &scope).err(),
+            Some(MaterialFsError::PermissionDenied)
+        );
 
         let _ = fs::remove_dir_all(&root);
     }
