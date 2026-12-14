@@ -21,7 +21,8 @@ describe("ComposerBox pinnedBanner framing", () => {
     expect(screen.queryByTestId("composer-pinned-banner")).toBeNull();
     const fieldset = container.querySelector("fieldset");
     expect(fieldset).not.toBeNull();
-    expect(fieldset?.className).toContain("rounded-[var(--r-xl)]");
+    expect(fieldset?.className).toContain("message-box");
+    expect(fieldset?.className).not.toContain("rounded-t-none");
     expect(fieldset?.className).not.toContain("border-t-0");
   });
 
@@ -42,14 +43,15 @@ describe("ComposerBox pinnedBanner framing", () => {
     );
 
     const frame = screen.getByTestId("composer-pinned-banner");
-    expect(frame.className).toContain("rounded-t-[var(--r-xl)]");
+    expect(frame.className).toContain("rounded-t-[var(--r-composer)]");
     expect(frame.className).toContain("border-[var(--line-2,var(--border))]");
     expect(frame.className).toContain("bg-[var(--s2,var(--muted))]");
     expect(frame.contains(screen.getByTestId("draft-policy"))).toBe(true);
 
     const fieldset = container.querySelector("fieldset");
     expect(fieldset).not.toBeNull();
-    expect(fieldset?.className).toContain("rounded-b-[var(--r-xl)]");
+    expect(fieldset?.className).toContain("message-box");
+    expect(fieldset?.className).toContain("rounded-t-none");
     expect(fieldset?.className).toContain("border-t-0");
   });
 });

@@ -135,6 +135,7 @@ export function sendHomeProjectRequest(
   const requestId = req.requestId?.trim();
   if (requestId) body.requestId = requestId;
   if (req.whenBusy) body.whenBusy = req.whenBusy;
+  if (req.materialRef) body.materialRef = req.materialRef;
   return http.post("/orchestration/home/project-request", body, parseHomeProjectRequestResult);
 }
 

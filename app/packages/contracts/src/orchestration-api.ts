@@ -7,6 +7,7 @@ import { Session } from "./entities/session";
 import { UnpushedWork } from "./execution";
 import { UserInput } from "./input";
 import { ConflictRecord, NoticeTarget } from "./orchestration";
+import { MaterialRef } from "./project-materials";
 import { ConflictDecision } from "./work";
 
 export const ProposedSwarmBatches = z.object({
@@ -76,6 +77,7 @@ export const HomeProjectRequest = z.object({
   input: UserInput,
   whenBusy: z.enum(["queue", "steer", "reject"]).default("queue"),
   requestId: z.string().min(1).max(128).optional(),
+  materialRef: MaterialRef.optional(),
 });
 export type HomeProjectRequest = z.infer<typeof HomeProjectRequest>;
 

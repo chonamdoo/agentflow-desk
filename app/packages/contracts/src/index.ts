@@ -60,6 +60,7 @@ export * from "./orchestration-api";
 export * from "./p5-board";
 export * from "./p45-templates";
 export * from "./project-config";
+export * from "./project-materials";
 export * from "./projects-api";
 export * from "./provider";
 export * from "./provider-accounts";
