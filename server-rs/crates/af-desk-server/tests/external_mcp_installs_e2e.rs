@@ -1412,7 +1412,13 @@ mod c30_per_bot_mcp {
             assert_eq!(st, StatusCode::CREATED, "create {bot_id}: {resp}");
         }
 
-        async fn send_bot_turn(&self, bot_id: &str, text: &str) -> String {
+        async fn send_bot_turn(&self, bot_id: &str, provider: &str, text: &str) -> String {
+            let expected_token = match provider {
+                "claude" => "C30_CLAUDE_OK",
+                "codex" => "C30_CODEX_OK",
+                "agy" => "C30_AGY_OK",
+                other => panic!("unexpected provider {other}"),
+            };
             let (st, resp) = self
                 .req(
                     Method::POST,
@@ -1425,24 +1431,35 @@ mod c30_per_bot_mcp {
                 .as_str()
                 .expect("assistant messageId")
                 .to_string();
-            tokio::time::timeout(TIMEOUT, async {
+            let final_msg = tokio::time::timeout(TIMEOUT, async {
                 loop {
                     let (gst, thread) = self
                         .req(Method::GET, &format!("/api/bots/{bot_id}/messages"), None)
                         .await;
                     assert_eq!(gst, StatusCode::OK, "{thread}");
-                    if thread["messages"].as_array().is_some_and(|messages| {
+                    if let Some(found) = thread["messages"].as_array().and_then(|messages| {
                         messages
                             .iter()
-                            .any(|m| m["messageId"] == assistant_id && m["isFinal"] == true)
+                            .find(|m| m["messageId"] == assistant_id && m["isFinal"] == true)
+                            .cloned()
                     }) {
-                        return;
+                        return found;
                     }
                     tokio::time::sleep(Duration::from_millis(25)).await;
                 }
             })
             .await
             .unwrap_or_else(|_| panic!("{bot_id}: assistant message did not complete"));
+            assert_eq!(
+                final_msg["phase"], "done",
+                "{bot_id} ({provider}) assistant turn did not succeed: {final_msg}"
+            );
+            assert!(
+                final_msg["content"]
+                    .as_str()
+                    .is_some_and(|c| c.contains(expected_token)),
+                "{bot_id} ({provider}) missing expected token {expected_token}: {final_msg}"
+            );
             assistant_id
         }
 
@@ -1471,26 +1488,35 @@ mod c30_per_bot_mcp {
             for idx in 1..=count {
                 match provider {
                     "claude" => {
-                        let path = self.root.join(format!("call-{idx}.mcp.json"));
-                        if let Ok(raw) = fs::read_to_string(path)
-                            && raw.contains(server_needle)
-                        {
-                            return true;
+                        let argv_path = self.root.join(format!("call-{idx}.argv"));
+                        let argv = fs::read_to_string(&argv_path).unwrap_or_else(|e| {
+                            panic!("missing claude argv capture {}: {e}", argv_path.display())
+                        });
+                        if argv.lines().any(|line| line == "--mcp-config") {
+                            let mcp_path = self.root.join(format!("call-{idx}.mcp.json"));
+                            let raw = fs::read_to_string(&mcp_path).unwrap_or_else(|e| {
+                                panic!("missing claude mcp capture {}: {e}", mcp_path.display())
+                            });
+                            if raw.contains(server_needle) {
+                                return true;
+                            }
                         }
                     }
                     "codex" => {
                         let path = self.root.join(format!("call-{idx}.argv"));
-                        if let Ok(raw) = fs::read_to_string(path)
-                            && raw.contains(server_needle)
-                        {
+                        let raw = fs::read_to_string(&path).unwrap_or_else(|e| {
+                            panic!("missing codex argv capture {}: {e}", path.display())
+                        });
+                        if raw.contains(server_needle) {
                             return true;
                         }
                     }
                     "agy" => {
                         let path = self.root.join(format!("call-{idx}.acp-new.json"));
-                        if let Ok(raw) = fs::read_to_string(path)
-                            && raw.contains(server_needle)
-                        {
+                        let raw = fs::read_to_string(&path).unwrap_or_else(|e| {
+                            panic!("missing agy session/new capture {}: {e}", path.display())
+                        });
+                        if raw.contains(server_needle) {
                             return true;
                         }
                     }
@@ -1586,7 +1612,11 @@ printf '%s\n' "$N" > "$COUNT_FILE"
 prev=""
 for arg in "$@"; do
   printf '%s\n' "$arg" >> "$ROOT/call-$N.argv"
-  if [ "$prev" = "--mcp-config" ] && [ -f "$arg" ]; then
+  if [ "$prev" = "--mcp-config" ]; then
+    if [ ! -f "$arg" ]; then
+      printf 'missing mcp-config path: %s\n' "$arg" >&2
+      exit 1
+    fi
     /bin/cat "$arg" >> "$ROOT/call-$N.mcp.json"
     printf '\n' >> "$ROOT/call-$N.mcp.json"
   fi
@@ -1693,12 +1723,11 @@ printf '{{"type":"result","result":"C30_CLAUDE_OK","session_id":"claude-c30-1"}}
                     .req(Method::GET, &format!("/api/mcp/preview?botId={bot}"), None)
                     .await;
                 assert_eq!(pst, StatusCode::OK, "{prev}");
+                let servers = prev["servers"].as_array().expect("servers array");
                 assert!(
-                    prev["servers"].as_array().is_some_and(|list| list
-                        .iter()
-                        .any(|s| s["id"] == install_id
-                            && s["status"] == "ready"
-                            && s["scope"] == "bot")),
+                    servers.iter().any(|s| s["id"] == install_id
+                        && s["status"] == "ready"
+                        && s["scope"] == "bot"),
                     "{provider}/{bot}: expected ready bot MCP in preview: {prev}"
                 );
             }
@@ -1712,35 +1741,37 @@ printf '{{"type":"result","result":"C30_CLAUDE_OK","session_id":"claude-c30-1"}}
                 .await;
             assert_eq!(st_patch, StatusCode::OK, "{provider}: {patched}");
 
-            let (_, prev_a) = fx
+            let (st_prev_a, prev_a) = fx
                 .req(
                     Method::GET,
                     &format!("/api/mcp/preview?botId={bot_a}"),
                     None,
                 )
                 .await;
+            assert_eq!(st_prev_a, StatusCode::OK, "{provider}: {prev_a}");
+            let servers_a = prev_a["servers"].as_array().expect("servers array");
             assert!(
-                !prev_a["servers"]
-                    .as_array()
-                    .is_some_and(|list| list.iter().any(|s| s["id"] == install_id)),
+                !servers_a.iter().any(|s| s["id"] == install_id),
                 "{provider}: bot A preview must omit disabled bot target: {prev_a}"
             );
-            let (_, prev_b) = fx
+            let (st_prev_b, prev_b) = fx
                 .req(
                     Method::GET,
                     &format!("/api/mcp/preview?botId={bot_b}"),
                     None,
                 )
                 .await;
+            assert_eq!(st_prev_b, StatusCode::OK, "{provider}: {prev_b}");
+            let servers_b = prev_b["servers"].as_array().expect("servers array");
             assert!(
-                prev_b["servers"].as_array().is_some_and(|list| list
+                servers_b
                     .iter()
-                    .any(|s| s["id"] == install_id && s["status"] == "ready")),
+                    .any(|s| s["id"] == install_id && s["status"] == "ready"),
                 "{provider}: bot B preview must keep ready server: {prev_b}"
             );
 
             fx.reset_captures();
-            fx.send_bot_turn(&bot_a, "Check MCP exclusion on bot A")
+            fx.send_bot_turn(&bot_a, provider, "Check MCP exclusion on bot A")
                 .await;
             assert!(
                 !fx.capture_contains_server(provider, &install_id),
@@ -1748,7 +1779,7 @@ printf '{{"type":"result","result":"C30_CLAUDE_OK","session_id":"claude-c30-1"}}
             );
 
             fx.reset_captures();
-            fx.send_bot_turn(&bot_b, "Check MCP delivery on bot B")
+            fx.send_bot_turn(&bot_b, provider, "Check MCP delivery on bot B")
                 .await;
             assert!(
                 fx.capture_contains_server(provider, &install_id),
@@ -1772,23 +1803,29 @@ printf '{{"type":"result","result":"C30_CLAUDE_OK","session_id":"claude-c30-1"}}
                 "{provider}: failed test must record lastTestError: {fail_test}"
             );
 
-            let (_, prev_b_err) = fx
+            let (st_prev_b_err, prev_b_err) = fx
                 .req(
                     Method::GET,
                     &format!("/api/mcp/preview?botId={bot_b}"),
                     None,
                 )
                 .await;
+            assert_eq!(st_prev_b_err, StatusCode::OK, "{provider}: {prev_b_err}");
+            let servers_b_err = prev_b_err["servers"].as_array().expect("servers array");
             assert!(
-                prev_b_err["servers"].as_array().is_some_and(|list| list
+                servers_b_err
                     .iter()
-                    .any(|s| s["id"] == install_id && s["status"] == "error")),
+                    .any(|s| s["id"] == install_id && s["status"] == "error"),
                 "{provider}: failed MCP must surface status=error even when previously cached: {prev_b_err}"
             );
 
             fx.reset_captures();
-            fx.send_bot_turn(&bot_b, "Verify failed MCP does not run from stale cache")
-                .await;
+            fx.send_bot_turn(
+                &bot_b,
+                provider,
+                "Verify failed MCP does not run from stale cache",
+            )
+            .await;
             assert!(
                 !fx.capture_contains_server(provider, &install_id),
                 "{provider}: bot B must not attach failed MCP from stale cache"
@@ -1814,22 +1851,28 @@ printf '{{"type":"result","result":"C30_CLAUDE_OK","session_id":"claude-c30-1"}}
                 .await;
             assert_eq!(st_disable, StatusCode::OK, "{disabled}");
 
-            let (_, prev_b_disabled) = fx
+            let (st_prev_b_dis, prev_b_disabled) = fx
                 .req(
                     Method::GET,
                     &format!("/api/mcp/preview?botId={bot_b}"),
                     None,
                 )
                 .await;
+            assert_eq!(
+                st_prev_b_dis,
+                StatusCode::OK,
+                "{provider}: {prev_b_disabled}"
+            );
+            let servers_b_dis = prev_b_disabled["servers"]
+                .as_array()
+                .expect("servers array");
             assert!(
-                !prev_b_disabled["servers"]
-                    .as_array()
-                    .is_some_and(|list| list.iter().any(|s| s["id"] == install_id)),
+                !servers_b_dis.iter().any(|s| s["id"] == install_id),
                 "{provider}: disabled healthy MCP must be hidden distinctly from status=error: {prev_b_disabled}"
             );
 
             fx.reset_captures();
-            fx.send_bot_turn(&bot_b, "Verify disabled MCP is omitted")
+            fx.send_bot_turn(&bot_b, provider, "Verify disabled MCP is omitted")
                 .await;
             assert!(
                 !fx.capture_contains_server(provider, &install_id),
@@ -1890,7 +1933,7 @@ printf '{{"type":"result","result":"C30_CLAUDE_OK","session_id":"claude-c30-1"}}
             assert_eq!(tested["install"]["lastTestOk"], true, "{tested}");
 
             fx.reset_captures();
-            fx.send_bot_turn(&bot_id, "Write turn before permission revoke")
+            fx.send_bot_turn(&bot_id, provider, "Write turn before permission revoke")
                 .await;
             assert!(
                 fx.capture_contains_server(provider, &install_id),
@@ -1927,7 +1970,7 @@ printf '{{"type":"result","result":"C30_CLAUDE_OK","session_id":"claude-c30-1"}}
                     "503 capability_unavailable must not spawn provider CLI"
                 );
             } else {
-                fx.send_bot_turn(&bot_id, "Next turn after permission revoke")
+                fx.send_bot_turn(&bot_id, provider, "Next turn after permission revoke")
                     .await;
                 assert!(
                     !fx.capture_contains_server(provider, &install_id),
