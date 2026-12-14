@@ -412,7 +412,7 @@ export function McpMarketplaceView({ bots = [], projectId = null }: McpMarketpla
                 <div
                   key={install.installId}
                   data-testid={`mcp-installed-row-${install.installId}`}
-                  className="well flex flex-wrap items-center justify-between gap-3 p-3"
+                  className="well flex flex-col gap-[var(--s3u)] p-[var(--s3u)] sm:flex-row sm:flex-wrap sm:items-center sm:justify-between"
                 >
                   <div className="min-w-0 flex-1">
                     <div className="flex flex-wrap items-center gap-1.5">
@@ -472,7 +472,7 @@ export function McpMarketplaceView({ bots = [], projectId = null }: McpMarketpla
                       </div>
                     ) : null}
                   </div>
-                  <div className="flex flex-wrap items-center gap-1.5">
+                  <div className="flex flex-wrap items-center gap-[var(--s1_5u)] sm:shrink-0">
                     <Button
                       type="button"
                       size="xs"
