@@ -15,6 +15,17 @@ private actor FakeSessionWorkItemsRepository: SessionWorkItemsRepository {
     private(set) var createCalls = 0
     private(set) var transitionCalls = 0
     private var nextHistId = 1
+    private var startedSessions: Set<String> = []
+    private var startWaiters: [String: CheckedContinuation<Void, Never>] = [:]
+
+    func waitForFetchStart(sessionId: String) async {
+        if startedSessions.contains(sessionId) {
+            return
+        }
+        await withCheckedContinuation { continuation in
+            startWaiters[sessionId] = continuation
+        }
+    }
 
     func seed(sessionId: String, items: [SessionWorkItem]) {
         itemsBySession[sessionId] = items
@@ -29,6 +40,10 @@ private actor FakeSessionWorkItemsRepository: SessionWorkItemsRepository {
     }
 
     func fetchWorkItems(sessionId: String) async throws -> SessionWorkItemsSnapshot {
+        startedSessions.insert(sessionId)
+        if let waiter = startWaiters.removeValue(forKey: sessionId) {
+            waiter.resume()
+        }
         if let delay = delayNanosBySession[sessionId], delay > 0 {
             try await Task.sleep(nanoseconds: delay)
         }
@@ -341,6 +356,7 @@ final class SessionWorkItemsTests: XCTestCase {
 
         let vm = SessionWorkItemsViewModel()
         let slowA = Task { await vm.load(sessionId: "sess-a", hostId: "host-a", repository: repo) }
+        await repo.waitForFetchStart(sessionId: "sess-a")
         await vm.load(sessionId: "sess-b", hostId: "host-b", repository: repo)
         await slowA.value
 
