@@ -1,6 +1,6 @@
 import type { Role, UiLanguage } from "@codeden/contracts";
 import { AlertTriangle, CheckCircle2, CircleMinus } from "lucide-react";
-import type { CSSProperties } from "react";
+import { type CSSProperties, useState } from "react";
 import { ProviderMark } from "@/components/common/bits";
 import { NumberField } from "@/components/common/number-field";
 import { PickerFooterChoice } from "@/components/composer/model-picker/footer";
@@ -8,6 +8,7 @@ import { providerAvailability } from "@/components/composer/model-picker/logic";
 import { ModelPicker } from "@/components/composer/model-picker/model-picker";
 import { KillSwitchButton } from "@/components/factory/kill-switch";
 import { AUTONOMY } from "@/components/thread/autonomy";
+import { Button } from "@/components/ui/button";
 import { Switch } from "@/components/ui/switch";
 import { isCapabilityAvailable } from "@/lib/capabilities";
 import { useGlobalStopSetting } from "@/lib/factory";
@@ -39,12 +40,80 @@ function GlobalStopSettingRow() {
     <SettingRow
       label={t("settings.general.killSwitch")}
       help={t(
-        !state ? "settings.general.killSwitchUnknownHelp" :
-          state.killSwitch ? "settings.general.killSwitchOnHelp" : "settings.general.killSwitchOffHelp",
+        !state
+          ? "settings.general.killSwitchUnknownHelp"
+          : state.killSwitch
+            ? "settings.general.killSwitchOnHelp"
+            : "settings.general.killSwitchOffHelp",
       )}
     >
-      <KillSwitchButton scope="global" on={state?.killSwitch === true} revision={state?.killSwitchRevision} size="xs" />
+      <KillSwitchButton
+        scope="global"
+        on={state?.killSwitch === true}
+        revision={state?.killSwitchRevision}
+        size="xs"
+      />
     </SettingRow>
+  );
+}
+
+function GlobalCompactionSettingRow() {
+  const { settings, update } = useSettings();
+  const { lang } = useI18n();
+  const isKo = lang === "ko";
+  const current = settings.compaction?.autoCompactThresholdPercent ?? null;
+  const [draft, setDraft] = useState<string>(current !== null ? String(current) : "50");
+  const parsed = Number.parseInt(draft.trim(), 10);
+  const valid = Number.isInteger(parsed) && parsed >= 1 && parsed <= 100;
+  return (
+    <div data-testid="global-compaction-setting">
+      <SettingRow
+        label={isKo ? "자동 컨텍스트 압축" : "Auto-compact threshold"}
+        help={
+          current !== null
+            ? isKo
+              ? `컨텍스트가 ${current}%에 도달하면 자동 압축을 실행합니다. 세션별로 개별 덮어쓰기 또는 해제할 수 있습니다.`
+              : `Auto-compact sessions when context reaches ${current}%. Individual sessions can override or release.`
+            : isKo
+              ? "현재 프로바이더 기본 압축 정책에 위임 중입니다."
+              : "Currently delegated to each provider's default compaction policy."
+        }
+      >
+        <div className="flex flex-wrap items-center gap-1.5">
+          <input
+            type="number"
+            min={1}
+            max={100}
+            step={1}
+            aria-label={isKo ? "전역 자동 압축 임계값(%)" : "Global auto-compact threshold (%)"}
+            data-testid="global-compaction-input"
+            value={draft}
+            onChange={(e) => setDraft(e.target.value)}
+            className="h-8 w-16 rounded-md border border-border bg-background px-2 text-xs tabular-nums"
+          />
+          <Button
+            type="button"
+            size="sm"
+            variant="outline"
+            data-testid="global-compaction-apply"
+            disabled={!valid}
+            onClick={() => update({ compaction: { autoCompactThresholdPercent: parsed } })}
+          >
+            {isKo ? "적용" : "Apply"}
+          </Button>
+          <Button
+            type="button"
+            size="sm"
+            variant="ghost"
+            data-testid="global-compaction-clear"
+            disabled={current === null}
+            onClick={() => update({ compaction: { autoCompactThresholdPercent: null } })}
+          >
+            {isKo ? "해제" : "Reset"}
+          </Button>
+        </div>
+      </SettingRow>
+    </div>
   );
 }
 
@@ -137,6 +206,7 @@ export function GeneralSettings() {
             onCheckedChange={(v) => update({ sessions: { autoRetry: v } })}
           />
         </SettingRow>
+        <GlobalCompactionSettingRow />
       </SettingsSection>
       <ResponseStyleSettingsSection />
       <TokenSaverSettingsSection />

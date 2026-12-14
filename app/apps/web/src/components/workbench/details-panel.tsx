@@ -3,17 +3,27 @@ import {
   isSideChatSession,
   type Session,
   type SessionChecks,
+  type SessionCompactionPolicy,
+  type UpdateSessionRequest,
 } from "@codeden/contracts";
+import { useMutation, useQueryClient } from "@tanstack/react-query";
 import { Link } from "@tanstack/react-router";
 import { Brain, ChevronDown, FoldVertical, MessageSquareText } from "lucide-react";
-import type { ReactNode } from "react";
+import { type ReactNode, useState } from "react";
+import { toast } from "sonner";
 import { ProviderMark } from "@/components/common/bits";
 import { StatusDot } from "@/components/common/status-dot";
 import { AutonomyBadge } from "@/components/thread/autonomy";
 import { Button } from "@/components/ui/button";
 import { AuthoritySummary } from "@/components/ui/design-system";
 import { Switch } from "@/components/ui/switch";
-import { SessionCostText, useLiveSessionUsage } from "@/components/usage/session-cost";
+import { usageKeys } from "@/components/usage/api";
+import {
+  SessionCostText,
+  SessionTotalTokensText,
+  useLiveSessionUsage,
+} from "@/components/usage/session-cost";
+import { useClient } from "@/lib/api";
 import { useCompactSession } from "@/lib/compact-session";
 import { forkOriginLabel, forkOriginText } from "@/lib/fork-origin";
 import { ago, compact, duration, statusLabel } from "@/lib/format";
@@ -127,11 +137,117 @@ function CompactNow({ session }: { session: Session }) {
   );
 }
 
+function compactionSourceLabel(compaction: SessionCompactionPolicy, isKo: boolean): string {
+  switch (compaction.source) {
+    case "session_override":
+      return isKo ? "세션 설정" : "Session override";
+    case "session_provider_delegation":
+      return isKo ? "세션 설정 · 프로바이더 위임" : "Session override · Provider default";
+    case "user_setting":
+      return isKo ? "전역 설정 상속" : "Inherited from global";
+    case "provider_default":
+      return isKo ? "프로바이더 기본 위임" : "Provider default";
+  }
+}
+
+function SessionCompactionControls({
+  session,
+  compaction,
+}: {
+  session: Session;
+  compaction: SessionCompactionPolicy;
+}) {
+  const client = useClient();
+  const queryClient = useQueryClient();
+  const { lang } = useI18n();
+  const isKo = lang === "ko";
+  const [draftPct, setDraftPct] = useState<string>(
+    compaction.thresholdPercent !== null ? String(compaction.thresholdPercent) : "50",
+  );
+
+  const updatePolicy = useMutation({
+    mutationFn: (patch: UpdateSessionRequest) => client.updateSession(session.id, patch),
+    onSuccess: async () => {
+      await Promise.all([
+        queryClient.invalidateQueries({ queryKey: usageKeys.session(session.id) }),
+        queryClient.invalidateQueries({ queryKey: ["snapshot"] }),
+      ]);
+    },
+    onError: (err) => {
+      toast.error(isKo ? "압축 정책을 저장하지 못했습니다" : "Could not update compaction policy", {
+        description: err instanceof Error ? err.message : String(err),
+      });
+    },
+  });
+
+  const parsedPct = Number.parseInt(draftPct.trim(), 10);
+  const validPct = Number.isInteger(parsedPct) && parsedPct >= 1 && parsedPct <= 100;
+  const hasSessionOverride =
+    compaction.source === "session_override" || compaction.source === "session_provider_delegation";
+
+  return (
+    <div
+      data-testid="session-compaction-controls"
+      className="flex flex-wrap items-center gap-1.5 pt-1"
+    >
+      <input
+        type="number"
+        min={1}
+        max={100}
+        step={1}
+        aria-label={isKo ? "세션 자동 압축 임계값(%)" : "Session auto-compact threshold (%)"}
+        data-testid="compaction-threshold-input"
+        value={draftPct}
+        onChange={(e) => setDraftPct(e.target.value)}
+        disabled={updatePolicy.isPending}
+        className="h-7 w-16 rounded-md border border-border bg-background px-2 text-2xs tabular-nums"
+      />
+      <Button
+        type="button"
+        size="xs"
+        variant="outline"
+        data-testid="compaction-apply-custom"
+        disabled={!validPct || updatePolicy.isPending}
+        onClick={() =>
+          updatePolicy.mutate({
+            autoCompactMode: "custom",
+            autoCompactThresholdPercent: parsedPct,
+          })
+        }
+      >
+        {isKo ? "임계값 적용" : "Set %"}
+      </Button>
+      <Button
+        type="button"
+        size="xs"
+        variant="ghost"
+        data-testid="compaction-delegate-provider"
+        disabled={updatePolicy.isPending || compaction.source === "session_provider_delegation"}
+        onClick={() => updatePolicy.mutate({ autoCompactMode: "provider" })}
+      >
+        {isKo ? "프로바이더 위임" : "Provider"}
+      </Button>
+      <Button
+        type="button"
+        size="xs"
+        variant="ghost"
+        data-testid="compaction-release-override"
+        disabled={updatePolicy.isPending || !hasSessionOverride}
+        onClick={() => updatePolicy.mutate({ autoCompactMode: "inherit" })}
+      >
+        {isKo ? "해제" : "Release"}
+      </Button>
+    </div>
+  );
+}
+
 /**
  * How full the context window is, as the provider last reported it in this view, and the
  * session's cost from the usage ledger. A figure that wasn't reported shows as "—" (§12.6).
  */
 function ContextWindow({ session }: { session: Session }) {
+  const { lang } = useI18n();
+  const isKo = lang === "ko";
   const liveUsage = useTranscriptsStore((s) => s.byId[session.id]?.usage ?? null);
   const { data: sessionUsage } = useLiveSessionUsage(
     session.id,
@@ -164,6 +280,10 @@ function ContextWindow({ session }: { session: Session }) {
   const compaction = restContext?.compaction;
   const thresholdPercent = compaction?.thresholdPercent ?? null;
   const thresholdTokens = compaction?.thresholdTokens ?? null;
+  const hasCumulativeTotals =
+    sessionUsage !== undefined &&
+    sessionUsage.totals.turns > 0 &&
+    sessionUsage.totals.usageStatus !== "no_data";
   return (
     <section className="space-y-2">
       <div className="flex items-center justify-between gap-3">
@@ -198,14 +318,45 @@ function ContextWindow({ session }: { session: Session }) {
         </span>
         <SessionCostText sessionId={session.id} />
       </div>
-      {thresholdPercent !== null && (
-        <div
-          data-testid="context-compaction-policy"
-          className="text-3xs text-muted-foreground/80 tabular-nums"
-        >
-          Auto-compact at {thresholdPercent}%
-          {thresholdTokens !== null ? ` (${compact(thresholdTokens)} tokens)` : ""}
-          {compaction?.wouldTrigger ? " · threshold reached" : ""}
+      {hasCumulativeTotals && (
+        <div className="flex items-center justify-between gap-3 text-3xs text-muted-foreground tabular-nums">
+          <span>{isKo ? "누적 토큰" : "Cumulative total"}</span>
+          <SessionTotalTokensText sessionId={session.id} />
+        </div>
+      )}
+      {compaction && (
+        <div className="space-y-1 pt-0.5">
+          {thresholdPercent !== null && (
+            <div
+              data-testid="context-compaction-policy"
+              data-compaction-source={compaction.source}
+              data-compaction-owner={compaction.owner}
+              className="text-3xs text-muted-foreground/90 tabular-nums"
+            >
+              Auto-compact at {thresholdPercent}%
+              {thresholdTokens !== null ? ` (${compact(thresholdTokens)} tokens)` : ""}
+              {compaction.wouldTrigger ? " · threshold reached" : ""}
+            </div>
+          )}
+          <div
+            data-testid="context-compaction-source"
+            data-compaction-source={compaction.source}
+            data-compaction-owner={compaction.owner}
+            className="text-3xs text-muted-foreground/80 tabular-nums"
+          >
+            {compactionSourceLabel(compaction, isKo)}
+          </div>
+          <div
+            data-testid="context-compaction-counts"
+            className="text-3xs text-muted-foreground/75 tabular-nums"
+          >
+            {isKo
+              ? `압축 횟수 · 자동 ${compaction.autoCompactCount} · 수동 ${compaction.manualCompactCount} · 합계 ${compaction.totalCompactCount}`
+              : `Compactions · Auto ${compaction.autoCompactCount} · Manual ${compaction.manualCompactCount} · Total ${compaction.totalCompactCount}`}
+          </div>
+          {!session.archivedAt && (
+            <SessionCompactionControls session={session} compaction={compaction} />
+          )}
         </div>
       )}
     </section>
