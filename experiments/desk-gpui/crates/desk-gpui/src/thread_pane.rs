@@ -90,11 +90,11 @@ use slash_commands::{
 };
 
 pub use crate::theme::thread_layout::READING_MAX_WIDTH_PX as THREAD_READING_MAX_WIDTH_PX;
-const THREAD_COMPOSER_FONT_SIZE_PX: f32 = 14.0;
-const THREAD_COMPOSER_LINE_HEIGHT_PX: f32 = 22.0;
+const THREAD_COMPOSER_FONT_SIZE_PX: f32 = type_scale::BODY;
+const THREAD_COMPOSER_LINE_HEIGHT_PX: f32 = type_scale::LH_BODY;
 const THREAD_COMPOSER_PAD_X_PX: f32 = 0.0;
-const THREAD_COMPOSER_PAD_Y_PX: f32 = 6.0;
-const THREAD_COMPOSER_MIN_HEIGHT_PX: f32 = 40.0;
+const THREAD_COMPOSER_PAD_Y_PX: f32 = space::S1_5U;
+const THREAD_COMPOSER_MIN_HEIGHT_PX: f32 = space::S8U - space::S2U;
 
 actions!(
     desk_thread,
@@ -7043,7 +7043,7 @@ impl Render for ThreadPane {
             .bg(rgb(palette.s1))
             .border_1()
             .border_color(if composer_focused {
-                palette.active_border()
+                rgb(palette.merged).into()
             } else {
                 rgba(palette.line2)
             })
@@ -7095,6 +7095,7 @@ impl Render for ThreadPane {
                 div()
                     .w_full()
                     .min_w_0()
+                    .border_0()
                     .px(px(space::S3_5U))
                     .pt(px(space::S3U))
                     .pb(px(space::S1U))
@@ -7143,10 +7144,10 @@ impl Render for ThreadPane {
                     .flex_wrap()
                     .items_center()
                     .justify_between()
-                    .gap_2()
-                    .px_3p5()
-                    .pt_1p5()
-                    .pb_3()
+                    .gap(px(space::S2_5U))
+                    .px(px(space::S3_5U))
+                    .pt(px(space::S1_5U))
+                    .pb(px(space::S3U))
                     .when_some(self.layout_probe.clone(), |el, probe| {
                         el.on_children_prepainted(move |children, _, _| {
                             if let Ok(mut map) = probe.lock() {
@@ -7192,7 +7193,7 @@ impl Render for ThreadPane {
                             .flex()
                             .flex_wrap()
                             .items_center()
-                            .gap(px(8.0))
+                            .gap(px(space::S2_5U))
                             .when_some(self.layout_probe.clone(), |el, probe| {
                                 el.on_children_prepainted(move |children, _, _| {
                                     if let Ok(mut map) = probe.lock()
