@@ -1,0 +1,1457 @@
+use std::io::{BufRead, BufReader};
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use desk_protocol::{CreateBotRequest, CreateRoomRequest, DeskClient, DeskConfig, HostMode};
+use gpui::{
+    AnyWindowHandle, App, AppContext, Application, Bounds, Entity, WindowBounds, WindowOptions,
+    point, px, size,
+};
+use serde_json::json;
+
+use crate::backend::{BackendController, BackendMsg, ConnectionMode};
+use crate::bench::BenchTracker;
+use crate::cli::Args;
+use crate::composer::{ComposerAttachment, ComposerAttachmentKind};
+use crate::icons::DeskAssets;
+use crate::project_home_starters::{StarterAction, StarterResolutionMode, home_starter_cards};
+use crate::ui_components::home_project_request::HomeProjectTarget;
+use crate::{CenterMode, DeskApp, build_app_keybindings};
+
+struct TempDirGuard(PathBuf);
+
+impl Drop for TempDirGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+struct ChildGuard(Option<Child>);
+
+impl ChildGuard {
+    fn shutdown(&mut self) {
+        if let Some(mut child) = self.0.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+}
+
+impl Drop for ChildGuard {
+    fn drop(&mut self) {
+        self.shutdown();
+    }
+}
+
+fn write_turnless_claude_stub(home: &Path, data_dir: &Path) -> PathBuf {
+    let bin_dir = home.join("bin");
+    std::fs::create_dir_all(&bin_dir).expect("create stub bin dir");
+    let claude_bin = bin_dir.join("claude");
+    let discovery = json!({
+        "type": "control_response",
+        "response": {
+            "subtype": "success",
+            "request_id": "req_1",
+            "response": {
+                "models": [{ "value": "claude-stub-1197", "displayName": "Stub" }]
+            }
+        }
+    });
+    std::fs::write(
+        &claude_bin,
+        format!("#!/bin/sh\nread -r line\nprintf '%s\\n' '{discovery}'\n"),
+    )
+    .expect("write turnless claude stub");
+    std::fs::set_permissions(&claude_bin, std::fs::Permissions::from_mode(0o755))
+        .expect("chmod claude stub");
+    std::fs::write(
+        data_dir.join("tools.lock.json"),
+        json!({
+            "schema": 1,
+            "providers": { "claude": { "path": claude_bin.display().to_string() } }
+        })
+        .to_string(),
+    )
+    .expect("write tools.lock.json");
+    claude_bin
+}
+
+fn start_isolated_desk_server(root: &Path, token: &str) -> (String, ChildGuard) {
+    let bin = crate::test_server_bin::af_desk_server_bin();
+    let migrations_dir = crate::test_server_bin::migrations_dir();
+    assert!(
+        migrations_dir.is_dir(),
+        "migrations_dir missing: {}",
+        migrations_dir.display()
+    );
+    let lock_dir = root.join("lock");
+    let data_dir = root.join("data");
+    let xdg_config = root.join(".config");
+    let xdg_data = root.join(".local/share");
+    let xdg_state = root.join(".local/state");
+    let xdg_cache = root.join(".cache");
+    let codeden_home = root.join(".codeden");
+    for dir in [
+        &lock_dir,
+        &data_dir,
+        &xdg_config,
+        &xdg_data,
+        &xdg_state,
+        &xdg_cache,
+        &codeden_home,
+    ] {
+        std::fs::create_dir_all(dir).expect("create isolated server dir");
+    }
+    let claude_stub = write_turnless_claude_stub(root, &data_dir);
+    let mut child = Command::new(&bin)
+        .env("HOME", root)
+        .env("AFDESK_HOME", root)
+        .env("AF_DESK_HOME", root)
+        .env("XDG_CONFIG_HOME", &xdg_config)
+        .env("XDG_DATA_HOME", &xdg_data)
+        .env("XDG_STATE_HOME", &xdg_state)
+        .env("XDG_CACHE_HOME", &xdg_cache)
+        .env("CODEDEN_HOME", &codeden_home)
+        .env(
+            "AFDESK_TAILSCALE_BIN",
+            "/nonexistent/af-privacy-guard-tailscale",
+        )
+        .env("AFDESK_TEST", "1")
+        .env("AFDESK_DISABLE_LIVE_MODEL_DISCOVERY", "1")
+        .env("AFDESK_DISABLE_ROUTINE_SCHEDULER", "1")
+        .env("AFDESK_DISABLE_STORAGE_MAINTENANCE", "1")
+        .env("AFDESK_TEST_DISCOVERY_BIN_CLAUDE", &claude_stub)
+        .env("AFDESK_TEST_DISCOVERY_BIN_CODEX", root.join("absent-codex"))
+        .env("AFDESK_TEST_DISCOVERY_BIN_AGY", root.join("absent-agy"))
+        .env("NO_PROXY", "127.0.0.1,localhost,::1")
+        .env("no_proxy", "127.0.0.1,localhost,::1")
+        .env("AFDESK_TOKEN", token)
+        .arg("--host")
+        .arg("127.0.0.1")
+        .arg("--port")
+        .arg("0")
+        .arg("--lock-home")
+        .arg(&lock_dir)
+        .arg("--data-dir")
+        .arg(&data_dir)
+        .arg("--migrations-dir")
+        .arg(&migrations_dir)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::inherit())
+        .spawn()
+        .expect("spawn af-desk-server");
+
+    let stdout = child.stdout.take().expect("server stdout");
+    let mut reader = BufReader::new(stdout);
+    let mut line = String::new();
+    let mut bound_url = None;
+    for _ in 0..40 {
+        line.clear();
+        let n = reader.read_line(&mut line).expect("read server ready line");
+        if n == 0 {
+            break;
+        }
+        if let Ok(val) = serde_json::from_str::<serde_json::Value>(line.trim())
+            && val.get("ready").and_then(serde_json::Value::as_bool) == Some(true)
+            && let Some(u) = val.get("url").and_then(serde_json::Value::as_str)
+        {
+            bound_url = Some(u.to_string());
+            break;
+        }
+    }
+    let url = bound_url.expect("af-desk-server did not emit ready JSON");
+    (url, ChildGuard(Some(child)))
+}
+
+fn create_local_project(root: &Path, base_url: &str, token: &str, name: &str) -> String {
+    let project_dir = root.join("gpui-owner-workspace");
+    std::fs::create_dir_all(&project_dir).expect("create project_dir");
+    let body = json!({
+        "name": name,
+        "source": { "type": "local", "path": project_dir.to_str().expect("project path utf8") }
+    })
+    .to_string();
+    let out = Command::new("curl")
+        .arg("-fsS")
+        .arg("-X")
+        .arg("POST")
+        .arg("-H")
+        .arg(format!("Authorization: Bearer {token}"))
+        .arg("-H")
+        .arg("Content-Type: application/json")
+        .arg("-d")
+        .arg(&body)
+        .arg(format!("{base_url}/api/projects"))
+        .output()
+        .expect("POST /api/projects via curl");
+    assert!(
+        out.status.success(),
+        "POST /api/projects failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let created: serde_json::Value =
+        serde_json::from_slice(&out.stdout).expect("parse created project JSON");
+    created
+        .get("project")
+        .and_then(|p| p.get("id"))
+        .or_else(|| created.get("id"))
+        .and_then(serde_json::Value::as_str)
+        .map(str::to_string)
+        .expect("created project id")
+}
+
+fn start_turnless_session(base_url: &str, token: &str, project_id: &str, title: &str) -> String {
+    let body = json!({
+        "projectId": project_id,
+        "role": "worker",
+        "provider": "claude",
+        "title": title,
+        "purpose": title,
+        "createWorktree": false
+    })
+    .to_string();
+    let out = Command::new("curl")
+        .arg("-fsS")
+        .arg("-X")
+        .arg("POST")
+        .arg("-H")
+        .arg(format!("Authorization: Bearer {token}"))
+        .arg("-H")
+        .arg("Content-Type: application/json")
+        .arg("-d")
+        .arg(&body)
+        .arg(format!("{base_url}/api/sessions"))
+        .output()
+        .expect("POST /api/sessions via curl");
+    assert!(
+        out.status.success(),
+        "POST /api/sessions failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let created: serde_json::Value =
+        serde_json::from_slice(&out.stdout).expect("parse created session JSON");
+    created
+        .get("sessionId")
+        .or_else(|| created.get("session").and_then(|s| s.get("id")))
+        .or_else(|| created.get("id"))
+        .and_then(serde_json::Value::as_str)
+        .map(str::to_string)
+        .expect("created session id")
+}
+
+fn make_attachment(root: &Path, name: &str) -> ComposerAttachment {
+    let path = root.join(name);
+    std::fs::write(&path, format!("fixture:{name}\n")).expect("write attachment fixture");
+    ComposerAttachment {
+        path,
+        name: name.to_string(),
+        size_bytes: 32,
+        kind: ComposerAttachmentKind::File,
+        media_type: "text/plain".to_string(),
+    }
+}
+
+async fn wait_for_ui(
+    cx: &mut gpui::AsyncApp,
+    app_entity: &Entity<DeskApp>,
+    label: &str,
+    mut predicate: impl FnMut(&mut gpui::AsyncApp) -> bool,
+) {
+    let start = Instant::now();
+    while !predicate(cx) {
+        if start.elapsed() >= Duration::from_secs(10) {
+            let diag = app_entity
+                .read_with(cx, |app, cx| {
+                    let tp = app.task_pane.read(cx);
+                    format!(
+                        "mode={:?} active={:?} orch={:?} active_proj={:?} task_sessions={:?}",
+                        app.center_mode,
+                        app.active_session_id,
+                        app.orchestrator_session_id,
+                        app.active_project_id,
+                        tp.sessions
+                            .iter()
+                            .map(|s| (&s.id, &s.project_id))
+                            .collect::<Vec<_>>()
+                    )
+                })
+                .expect("read wait_for_ui diag");
+            panic!("timed out waiting for GPUI state: {label} ({diag})");
+        }
+        cx.background_executor()
+            .timer(Duration::from_millis(15))
+            .await;
+    }
+}
+
+async fn settle_and_draw(cx: &mut gpui::AsyncApp, any_win: AnyWindowHandle) {
+    cx.background_executor()
+        .timer(Duration::from_millis(25))
+        .await;
+    any_win
+        .update(cx, |_, window, cx| {
+            window.draw(cx).clear();
+        })
+        .expect("draw hidden DeskApp window");
+    cx.background_executor()
+        .timer(Duration::from_millis(25))
+        .await;
+}
+
+fn read_thread_draft(
+    cx: &mut gpui::AsyncApp,
+    app_entity: &Entity<DeskApp>,
+) -> (String, Vec<String>) {
+    app_entity
+        .read_with(cx, |app, cx| {
+            let pane = app.thread_pane.read(cx);
+            (
+                pane.composer.text().to_string(),
+                pane.pending_attachments
+                    .iter()
+                    .map(|a| a.name.clone())
+                    .collect(),
+            )
+        })
+        .expect("read thread draft")
+}
+
+fn set_thread_draft(
+    cx: &mut gpui::AsyncApp,
+    app_entity: &Entity<DeskApp>,
+    text: &str,
+    attachment: Option<ComposerAttachment>,
+) {
+    app_entity
+        .update(cx, |app, cx| {
+            app.thread_pane.update(cx, |pane, cx| {
+                pane.composer.clear();
+                if !text.is_empty() {
+                    pane.composer.replace_text_in_range(None, text);
+                }
+                pane.pending_attachments = attachment.into_iter().collect();
+                cx.notify();
+            });
+        })
+        .expect("set thread draft");
+}
+
+fn read_bots_draft(cx: &mut gpui::AsyncApp, app_entity: &Entity<DeskApp>) -> (String, Vec<String>) {
+    app_entity
+        .read_with(cx, |app, cx| {
+            let pane = app.bots_pane.read(cx);
+            (
+                pane.composer.text().to_string(),
+                pane.pending_attachments
+                    .iter()
+                    .map(|a| a.name.clone())
+                    .collect(),
+            )
+        })
+        .expect("read bots draft")
+}
+
+fn set_bots_draft(
+    cx: &mut gpui::AsyncApp,
+    app_entity: &Entity<DeskApp>,
+    text: &str,
+    attachment: Option<ComposerAttachment>,
+) {
+    app_entity
+        .update(cx, |app, cx| {
+            app.bots_pane.update(cx, |pane, cx| {
+                pane.composer.clear();
+                if !text.is_empty() {
+                    pane.composer.replace_text_in_range(None, text);
+                }
+                pane.pending_attachments = attachment.into_iter().collect();
+                cx.notify();
+            });
+        })
+        .expect("set bots draft");
+}
+
+pub fn run() {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let root = std::env::temp_dir().join(format!(
+        "af-1197-gpui-owner-journey-{}-{nanos}",
+        std::process::id()
+    ));
+    std::fs::create_dir_all(&root).expect("create temp root");
+    let tmp_guard = Arc::new(Mutex::new(Some(TempDirGuard(root.clone()))));
+
+    let token = format!("af-1242-gpui-token-s1-{nanos}");
+    let (base_url, server_guard) = start_isolated_desk_server(&root, &token);
+    let server_guard = Arc::new(Mutex::new(Some(server_guard)));
+
+    let root_s2 = root.join("server2");
+    std::fs::create_dir_all(&root_s2).expect("create server2 root");
+    let token_s2 = format!("af-1242-gpui-token-s2-{nanos}");
+    let (base_url_s2, server2_guard) = start_isolated_desk_server(&root_s2, &token_s2);
+    let server2_guard = Arc::new(Mutex::new(Some(server2_guard)));
+
+    let panic_server_guard = Arc::clone(&server_guard);
+    let panic_server2_guard = Arc::clone(&server2_guard);
+    let panic_tmp_guard = Arc::clone(&tmp_guard);
+    let default_hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        if let Ok(mut guard) = panic_server_guard.lock() {
+            drop(guard.take());
+        }
+        if let Ok(mut guard) = panic_server2_guard.lock() {
+            drop(guard.take());
+        }
+        if let Ok(mut guard) = panic_tmp_guard.lock() {
+            drop(guard.take());
+        }
+        default_hook(info);
+        std::process::exit(1);
+    }));
+
+    let runtime = Arc::new(tokio::runtime::Runtime::new().expect("tokio runtime"));
+    let config = DeskConfig::new(base_url.clone(), token.clone()).expect("desk config");
+    let client = DeskClient::new(config).expect("desk client");
+    let client_reconnect = DeskClient::new(
+        DeskConfig::new(base_url.clone(), token.clone()).expect("desk reconnect config"),
+    )
+    .expect("desk reconnect client");
+    let client_s2 = DeskClient::new(
+        DeskConfig::new(base_url_s2.clone(), token_s2.clone()).expect("desk s2 config"),
+    )
+    .expect("desk s2 client");
+    let project_id_s2 =
+        create_local_project(&root_s2, &base_url_s2, &token_s2, "GPUI 타 서버 프로젝트");
+    let bot_s2 = runtime
+        .block_on(client_s2.create_bot(&CreateBotRequest {
+            slug: "gpui-s2-bot".to_string(),
+            display_name: "타 서버 확인 도우미".to_string(),
+            kind: "specialist".to_string(),
+            role: "coding".to_string(),
+            autonomy_level: 1,
+            write_mode: Some("read_only".to_string()),
+            exec_host_id: Some("local".to_string()),
+            ..Default::default()
+        }))
+        .expect("POST /api/bots bot_s2");
+
+    let project_id = create_local_project(&root, &base_url, &token, "GPUI 초안 경계 프로젝트");
+    let session_a = start_turnless_session(&base_url, &token, &project_id, "작업 A");
+    let session_b = start_turnless_session(&base_url, &token, &project_id, "작업 B");
+    assert_ne!(session_a, session_b);
+    let seeded_snapshot = runtime
+        .block_on(client.get_snapshot())
+        .expect("GET /api/snapshot seeded");
+    assert!(
+        seeded_snapshot
+            .sessions
+            .iter()
+            .any(|s| s.id == session_a && s.archived_at.is_none()),
+        "session_a must be live before DeskApp connects"
+    );
+    assert!(
+        seeded_snapshot
+            .sessions
+            .iter()
+            .any(|s| s.id == session_b && s.archived_at.is_none()),
+        "session_b must be live before DeskApp connects"
+    );
+    let bot_a = runtime
+        .block_on(client.create_bot(&CreateBotRequest {
+            slug: "gpui-owner-bot-a".to_string(),
+            display_name: "초안 확인 도우미".to_string(),
+            kind: "specialist".to_string(),
+            role: "coding".to_string(),
+            autonomy_level: 1,
+            write_mode: Some("read_only".to_string()),
+            exec_host_id: Some("local".to_string()),
+            ..Default::default()
+        }))
+        .expect("POST /api/bots bot_a");
+    let bot_b = runtime
+        .block_on(client.create_bot(&CreateBotRequest {
+            slug: "gpui-owner-bot-b".to_string(),
+            display_name: "보조 확인 도우미".to_string(),
+            kind: "specialist".to_string(),
+            role: "coding".to_string(),
+            autonomy_level: 1,
+            write_mode: Some("read_only".to_string()),
+            exec_host_id: Some("local".to_string()),
+            ..Default::default()
+        }))
+        .expect("POST /api/bots bot_b");
+    let room = runtime
+        .block_on(client.create_room(&CreateRoomRequest {
+            room_id: None,
+            name: "실앱 우회 확인 방".to_string(),
+            mode: "pipeline".to_string(),
+            coordinator_bot_id: Some(bot_a.bot_id.clone()),
+            member_bot_ids: vec![bot_a.bot_id.clone(), bot_b.bot_id.clone()],
+            max_hops: Some(4),
+            starter_prompt: None,
+        }))
+        .expect("POST /api/bots/rooms");
+
+    let (ui_tx, ui_rx) = async_channel::unbounded();
+    let backend = Arc::new(BackendController::new(Arc::clone(&runtime), ui_tx.clone()));
+    let bench = Arc::new(Mutex::new(BenchTracker::start_from(
+        Instant::now(),
+        None,
+        None,
+    )));
+    let args = <Args as clap::Parser>::parse_from(["desk-gpui"]);
+
+    Application::new()
+        .with_assets(DeskAssets)
+        .run(move |cx: &mut App| {
+            cx.bind_keys(build_app_keybindings());
+            let bounds = Bounds::new(point(px(0.0), px(0.0)), size(px(1280.0), px(800.0)));
+            let backend_win = Arc::clone(&backend);
+            let bench_win = Arc::clone(&bench);
+            let args_win = args.clone();
+            let ui_rx_win = ui_rx.clone();
+            let app_slot = Arc::new(Mutex::new(None));
+            let app_slot_init = Arc::clone(&app_slot);
+
+            let win = cx
+                .open_window(
+                    WindowOptions {
+                        window_bounds: Some(WindowBounds::Windowed(bounds)),
+                        show: false,
+                        focus: false,
+                        ..Default::default()
+                    },
+                    move |window, cx| {
+                        let entity = cx.new(|cx| {
+                            DeskApp::new(
+                                window,
+                                cx,
+                                &args_win,
+                                backend_win,
+                                bench_win,
+                                ui_rx_win,
+                                None,
+                                ConnectionMode::Local {
+                                    is_standalone: true,
+                                    identity: None,
+                                },
+                                Some(HostMode::Normal),
+                                None,
+                            )
+                        });
+                        *app_slot_init.lock().expect("app_slot") = Some(entity.clone());
+                        entity
+                    },
+                )
+                .expect("open hidden DeskApp window");
+
+            let app_entity = app_slot
+                .lock()
+                .expect("app_slot")
+                .take()
+                .expect("DeskApp entity");
+            let server_guard_exit = Arc::clone(&server_guard);
+            let server2_guard_exit = Arc::clone(&server2_guard);
+            let tmp_guard_exit = Arc::clone(&tmp_guard);
+            let root_flow = root.clone();
+            let ui_tx_flow = ui_tx.clone();
+            let backend_flow = Arc::clone(&backend);
+            let client_flow = client.clone();
+            let client_reconnect_flow = client_reconnect.clone();
+            let client_s2_flow = client_s2.clone();
+            let runtime_flow = Arc::clone(&runtime);
+            let project_id_flow = project_id.clone();
+            let project_id_s2_flow = project_id_s2.clone();
+            let session_a_flow = session_a.clone();
+            let session_b_flow = session_b.clone();
+            let bot_a_id = bot_a.bot_id.clone();
+            let bot_b_id = bot_b.bot_id.clone();
+            let bot_s2_id = bot_s2.bot_id.clone();
+            let room_summary = room.clone();
+            let room_id = room.room_id.clone();
+
+            cx.spawn(async move |cx| {
+                let any_win: AnyWindowHandle = win.into();
+
+                set_thread_draft(
+                    cx,
+                    &app_entity,
+                    "연결 전 홈 초안",
+                    Some(make_attachment(&root_flow, "home-late.txt")),
+                );
+                settle_and_draw(cx, any_win).await;
+
+                backend_flow.connect_client(client_flow.clone());
+                let hydrate_start = Instant::now();
+                loop {
+                    let ready = app_entity
+                        .read_with(cx, |app, _| {
+                            app.has_project(&project_id_flow)
+                                && app.sessions_meta.contains_key(&session_a_flow)
+                                && app.sessions_meta.contains_key(&session_b_flow)
+                                && app.orchestrator_session_id.is_some()
+                                && app.active_session_id == app.orchestrator_session_id
+                        })
+                        .expect("read hydration state");
+                    if ready {
+                        break;
+                    }
+                    if hydrate_start.elapsed() >= Duration::from_secs(10) {
+                        let diag = app_entity
+                            .read_with(cx, |app, cx| {
+                                let tp = app.task_pane.read(cx);
+                                format!(
+                                    "projects={:?} meta_keys={:?} orch={:?} active={:?} ws_state={} err={:?}",
+                                    app.projects.iter().map(|p| &p.id).collect::<Vec<_>>(),
+                                    app.sessions_meta.keys().collect::<Vec<_>>(),
+                                    app.orchestrator_session_id,
+                                    app.active_session_id,
+                                    tp.ws_state,
+                                    tp.error_message,
+                                )
+                            })
+                            .expect("read diag");
+                        panic!("timed out waiting for GPUI hydration: {diag}");
+                    }
+                    cx.background_executor()
+                        .timer(Duration::from_millis(15))
+                        .await;
+                }
+                settle_and_draw(cx, any_win).await;
+                let (l2_text, l2_files) = read_thread_draft(cx, &app_entity);
+                assert_eq!(l2_text, "연결 전 홈 초안", "L2 late attach lost home draft");
+                assert_eq!(
+                    l2_files,
+                    vec!["home-late.txt".to_string()],
+                    "L2 late attach lost home attachment"
+                );
+
+                set_thread_draft(
+                    cx,
+                    &app_entity,
+                    "최초 홈 초안",
+                    Some(make_attachment(&root_flow, "home-first.txt")),
+                );
+                settle_and_draw(cx, any_win).await;
+
+                let _ = ui_tx_flow.try_send(BackendMsg::SelectBot(bot_a_id.clone()));
+                wait_for_ui(cx, &app_entity, "first Home -> Bot A transition", |cx| {
+                    app_entity
+                        .read_with(cx, |app, cx| {
+                            app.center_mode == CenterMode::Bots
+                                && app.bots_pane.read(cx).selected_bot_id()
+                                    == Some(bot_a_id.as_str())
+                        })
+                        .expect("read bot A state")
+                })
+                .await;
+                settle_and_draw(cx, any_win).await;
+                let (bot_a_initial_text, bot_a_initial_files) = read_bots_draft(cx, &app_entity);
+                assert_eq!(bot_a_initial_text, "", "Home draft leaked into Bot A");
+                assert!(bot_a_initial_files.is_empty());
+
+                set_bots_draft(
+                    cx,
+                    &app_entity,
+                    "봇 A 초안",
+                    Some(make_attachment(&root_flow, "bot-a.txt")),
+                );
+                settle_and_draw(cx, any_win).await;
+
+                let _ = ui_tx_flow.try_send(BackendMsg::NavigateHome);
+                wait_for_ui(cx, &app_entity, "Bot A -> Home return", |cx| {
+                    app_entity
+                        .read_with(cx, |app, _| app.center_mode == CenterMode::Home)
+                        .expect("read Home return")
+                })
+                .await;
+                settle_and_draw(cx, any_win).await;
+                let (home_text, home_files) = read_thread_draft(cx, &app_entity);
+                assert_eq!(home_text, "최초 홈 초안");
+                assert_eq!(home_files, vec!["home-first.txt".to_string()]);
+                let (bot_a_kept_text, bot_a_kept_files) = read_bots_draft(cx, &app_entity);
+                assert_eq!(bot_a_kept_text, "봇 A 초안");
+                assert_eq!(bot_a_kept_files, vec!["bot-a.txt".to_string()]);
+
+                let _ = ui_tx_flow.try_send(BackendMsg::SelectSession(session_a_flow.clone()));
+                wait_for_ui(cx, &app_entity, "select session A", |cx| {
+                    app_entity
+                        .read_with(cx, |app, _| {
+                            app.center_mode == CenterMode::Project
+                                && app.active_session_id.as_deref() == Some(session_a_flow.as_str())
+                        })
+                        .expect("read session A")
+                })
+                .await;
+                settle_and_draw(cx, any_win).await;
+                let (sess_a_init_text, sess_a_init_files) = read_thread_draft(cx, &app_entity);
+                assert_eq!(sess_a_init_text, "");
+                assert!(sess_a_init_files.is_empty());
+                set_thread_draft(
+                    cx,
+                    &app_entity,
+                    "세션 A 초안",
+                    Some(make_attachment(&root_flow, "task-a.txt")),
+                );
+                settle_and_draw(cx, any_win).await;
+
+                let _ = ui_tx_flow.try_send(BackendMsg::SelectSession(session_b_flow.clone()));
+                wait_for_ui(cx, &app_entity, "select session B in same project", |cx| {
+                    app_entity
+                        .read_with(cx, |app, _| {
+                            app.center_mode == CenterMode::Project
+                                && app.active_session_id.as_deref() == Some(session_b_flow.as_str())
+                        })
+                        .expect("read session B")
+                })
+                .await;
+                settle_and_draw(cx, any_win).await;
+                let (sess_b_init_text, sess_b_init_files) = read_thread_draft(cx, &app_entity);
+                assert_eq!(sess_b_init_text, "");
+                assert!(sess_b_init_files.is_empty());
+                set_thread_draft(
+                    cx,
+                    &app_entity,
+                    "세션 B 초안",
+                    Some(make_attachment(&root_flow, "task-b.txt")),
+                );
+                settle_and_draw(cx, any_win).await;
+
+                let _ = ui_tx_flow.try_send(BackendMsg::SelectSession(session_a_flow.clone()));
+                wait_for_ui(cx, &app_entity, "return to session A", |cx| {
+                    app_entity
+                        .read_with(cx, |app, _| {
+                            app.active_session_id.as_deref() == Some(session_a_flow.as_str())
+                        })
+                        .expect("read session A return")
+                })
+                .await;
+                settle_and_draw(cx, any_win).await;
+                let (sess_a_text, sess_a_files) = read_thread_draft(cx, &app_entity);
+                assert_eq!(sess_a_text, "세션 A 초안");
+                assert_eq!(sess_a_files, vec!["task-a.txt".to_string()]);
+
+                let _ = ui_tx_flow.try_send(BackendMsg::NavigateHome);
+                wait_for_ui(cx, &app_entity, "Home shortcut from session A", |cx| {
+                    app_entity
+                        .read_with(cx, |app, _| app.center_mode == CenterMode::Home)
+                        .expect("read Home shortcut")
+                })
+                .await;
+                settle_and_draw(cx, any_win).await;
+                let (home_again_text, home_again_files) = read_thread_draft(cx, &app_entity);
+                assert_eq!(home_again_text, "최초 홈 초안");
+                assert_eq!(home_again_files, vec!["home-first.txt".to_string()]);
+
+                let _ = ui_tx_flow.try_send(BackendMsg::SelectSession(session_a_flow.clone()));
+                wait_for_ui(cx, &app_entity, "re-enter session A before S1 archive", |cx| {
+                    app_entity
+                        .read_with(cx, |app, _| {
+                            app.active_session_id.as_deref() == Some(session_a_flow.as_str())
+                        })
+                        .expect("read session A pre-archive")
+                })
+                .await;
+                settle_and_draw(cx, any_win).await;
+                let (pre_s1_text, pre_s1_files) = read_thread_draft(cx, &app_entity);
+                assert_eq!(pre_s1_text, "세션 A 초안");
+                assert_eq!(pre_s1_files, vec!["task-a.txt".to_string()]);
+
+                runtime_flow
+                    .block_on(client_flow.archive_session(&session_a_flow, false))
+                    .expect("POST archive session A on real server");
+                let after_archive = runtime_flow
+                    .block_on(client_flow.get_snapshot())
+                    .expect("GET /api/snapshot after archive");
+                assert!(
+                    after_archive
+                        .sessions
+                        .iter()
+                        .find(|s| s.id == session_a_flow)
+                        .is_none_or(|s| s.archived_at.is_some())
+                );
+
+                app_entity
+                    .update(cx, |app, cx| {
+                        app.active_session_id = Some(session_b_flow.clone());
+                        app.load_session_surfaces(&session_b_flow, cx);
+                        cx.notify();
+                    })
+                    .expect("S1 bypassed load_session_surfaces(session_b)");
+                settle_and_draw(cx, any_win).await;
+                let (s1_b_text, s1_b_files) = read_thread_draft(cx, &app_entity);
+                assert_eq!(s1_b_text, "세션 B 초안", "S1 bypass corrupted session B draft");
+                assert_eq!(
+                    s1_b_files,
+                    vec!["task-b.txt".to_string()],
+                    "S1 bypass corrupted session B attachment"
+                );
+
+                app_entity
+                    .update(cx, |app, cx| {
+                        app.active_session_id = Some(session_a_flow.clone());
+                        app.load_session_surfaces(&session_a_flow, cx);
+                        cx.notify();
+                    })
+                    .expect("S1 bypassed return load_session_surfaces(session_a)");
+                settle_and_draw(cx, any_win).await;
+                let (s1_a_text, s1_a_files) = read_thread_draft(cx, &app_entity);
+                assert_eq!(s1_a_text, "세션 A 초안", "S1 bypass lost session A draft");
+                assert_eq!(
+                    s1_a_files,
+                    vec!["task-a.txt".to_string()],
+                    "S1 bypass lost session A attachment"
+                );
+
+                let _ = ui_tx_flow.try_send(BackendMsg::SelectBot(bot_a_id.clone()));
+                wait_for_ui(cx, &app_entity, "return to Bot A", |cx| {
+                    app_entity
+                        .read_with(cx, |app, cx| {
+                            app.center_mode == CenterMode::Bots
+                                && app.bots_pane.read(cx).selected_bot_id()
+                                    == Some(bot_a_id.as_str())
+                        })
+                        .expect("read Bot A return")
+                })
+                .await;
+                settle_and_draw(cx, any_win).await;
+                let (bot_a_text, bot_a_files) = read_bots_draft(cx, &app_entity);
+                assert_eq!(bot_a_text, "봇 A 초안");
+                assert_eq!(bot_a_files, vec!["bot-a.txt".to_string()]);
+
+                app_entity
+                    .update(cx, |app, cx| {
+                        app.bots_pane.update(cx, |pane, cx| {
+                            pane.select_bot_external(bot_b_id.clone(), cx);
+                        });
+                    })
+                    .expect("bypassed select_bot_external(bot_b)");
+                settle_and_draw(cx, any_win).await;
+                let (bot_b_init_text, bot_b_init_files) = read_bots_draft(cx, &app_entity);
+                assert_eq!(bot_b_init_text, "");
+                assert!(bot_b_init_files.is_empty());
+                set_bots_draft(
+                    cx,
+                    &app_entity,
+                    "봇 B 기존 초안",
+                    Some(make_attachment(&root_flow, "bot-b.txt")),
+                );
+                settle_and_draw(cx, any_win).await;
+
+                app_entity
+                    .update(cx, |app, cx| {
+                        app.bots_pane.update(cx, |pane, cx| {
+                            pane.set_rooms(vec![room_summary.clone()], cx);
+                            pane.select_room(Some(room_id.clone()), cx);
+                        });
+                    })
+                    .expect("bypassed select_room");
+                settle_and_draw(cx, any_win).await;
+                let (room_init_text, room_init_files) = read_bots_draft(cx, &app_entity);
+                assert_eq!(room_init_text, "");
+                assert!(room_init_files.is_empty());
+                set_bots_draft(
+                    cx,
+                    &app_entity,
+                    "방 초안",
+                    Some(make_attachment(&root_flow, "room-1.txt")),
+                );
+                settle_and_draw(cx, any_win).await;
+
+                app_entity
+                    .update(cx, |app, cx| {
+                        app.bots_pane.update(cx, |pane, cx| {
+                            pane.set_rooms(Vec::new(), cx);
+                        });
+                    })
+                    .expect("bypassed set_rooms active room removal");
+                settle_and_draw(cx, any_win).await;
+                let (after_room_drop_text, after_room_drop_files) =
+                    read_bots_draft(cx, &app_entity);
+                assert_eq!(after_room_drop_text, "봇 B 기존 초안");
+                assert_eq!(after_room_drop_files, vec!["bot-b.txt".to_string()]);
+
+                app_entity
+                    .update(cx, |app, cx| {
+                        app.bots_pane.update(cx, |pane, cx| {
+                            pane.set_rooms(vec![room_summary.clone()], cx);
+                            pane.select_room(Some(room_id.clone()), cx);
+                        });
+                    })
+                    .expect("re-select room after set_rooms");
+                settle_and_draw(cx, any_win).await;
+                let (room_restored_text, room_restored_files) = read_bots_draft(cx, &app_entity);
+                assert_eq!(room_restored_text, "방 초안");
+                assert_eq!(room_restored_files, vec!["room-1.txt".to_string()]);
+
+                app_entity
+                    .update(cx, |app, cx| {
+                        app.bots_pane.update(cx, |pane, cx| {
+                            pane.select_bot_external(bot_a_id.clone(), cx);
+                        });
+                    })
+                    .expect("return to Bot A before handoff");
+                settle_and_draw(cx, any_win).await;
+                let (bot_a_pre_handoff_text, bot_a_pre_handoff_files) =
+                    read_bots_draft(cx, &app_entity);
+                assert_eq!(bot_a_pre_handoff_text, "봇 A 초안");
+                assert_eq!(bot_a_pre_handoff_files, vec!["bot-a.txt".to_string()]);
+
+                any_win
+                    .update(cx, |_, window, cx| {
+                        app_entity.update(cx, |app, cx| {
+                            app.bots_pane.update(cx, |pane, cx| {
+                                pane.handoff_to_bot(
+                                    bot_b_id.clone(),
+                                    "초안 확인 도우미",
+                                    "핵심 요약 본문",
+                                    window,
+                                    cx,
+                                );
+                            });
+                        });
+                    })
+                    .expect("bypassed handoff_to_bot");
+                settle_and_draw(cx, any_win).await;
+                let (handoff_text, handoff_files) = read_bots_draft(cx, &app_entity);
+                assert!(
+                    handoff_text.starts_with("봇 B 기존 초안"),
+                    "handoff_to_bot overwrote existing Bot B draft: {handoff_text:?}"
+                );
+                assert!(
+                    handoff_text.contains("[초안 확인 도우미 전달]")
+                        && handoff_text.contains("핵심 요약 본문"),
+                    "handoff_to_bot did not append excerpt: {handoff_text:?}"
+                );
+                assert_eq!(
+                    handoff_files,
+                    vec!["bot-b.txt".to_string()],
+                    "handoff_to_bot dropped Bot B attachment"
+                );
+
+                app_entity
+                    .update(cx, |app, cx| {
+                        app.bots_pane.update(cx, |pane, cx| {
+                            pane.select_bot_external(bot_a_id.clone(), cx);
+                        });
+                    })
+                    .expect("verify Bot A after handoff");
+                settle_and_draw(cx, any_win).await;
+                let (bot_a_final_text, bot_a_final_files) = read_bots_draft(cx, &app_entity);
+                assert_eq!(bot_a_final_text, "봇 A 초안");
+                assert_eq!(bot_a_final_files, vec!["bot-a.txt".to_string()]);
+
+                app_entity
+                    .update(cx, |app, cx| {
+                        app.bots_pane.update(cx, |pane, cx| {
+                            pane.select_room(Some(room_id.clone()), cx);
+                        });
+                    })
+                    .expect("A -> Room R");
+                settle_and_draw(cx, any_win).await;
+                let (r_text, r_files) = read_bots_draft(cx, &app_entity);
+                assert_eq!(r_text, "방 초안");
+                assert_eq!(r_files, vec!["room-1.txt".to_string()]);
+
+                app_entity
+                    .update(cx, |app, cx| {
+                        app.bots_pane.update(cx, |pane, cx| {
+                            pane.select_bot_external(bot_b_id.clone(), cx);
+                        });
+                    })
+                    .expect("Room R -> Bot B");
+                settle_and_draw(cx, any_win).await;
+                let (b_round_text, b_round_files) = read_bots_draft(cx, &app_entity);
+                assert!(b_round_text.starts_with("봇 B 기존 초안"));
+                assert_eq!(b_round_files, vec!["bot-b.txt".to_string()]);
+
+                app_entity
+                    .update(cx, |app, cx| {
+                        app.bots_pane.update(cx, |pane, cx| {
+                            pane.select_bot_external(bot_a_id.clone(), cx);
+                        });
+                    })
+                    .expect("Bot B -> Bot A round-trip");
+                settle_and_draw(cx, any_win).await;
+                let (a_round_text, a_round_files) = read_bots_draft(cx, &app_entity);
+                assert_eq!(a_round_text, "봇 A 초안");
+                assert_eq!(a_round_files, vec!["bot-a.txt".to_string()]);
+
+                let _ = ui_tx_flow.try_send(BackendMsg::SelectSession(session_b_flow.clone()));
+                wait_for_ui(cx, &app_entity, "select session B before reconnect", |cx| {
+                    app_entity
+                        .read_with(cx, |app, _| {
+                            app.center_mode == CenterMode::Project
+                                && app.active_session_id.as_deref() == Some(session_b_flow.as_str())
+                        })
+                        .expect("read session B pre-reconnect")
+                })
+                .await;
+                settle_and_draw(cx, any_win).await;
+                let (pre_recon_text, pre_recon_files) = read_thread_draft(cx, &app_entity);
+                assert_eq!(pre_recon_text, "세션 B 초안");
+                assert_eq!(pre_recon_files, vec!["task-b.txt".to_string()]);
+
+                let gen_before_reconnect = backend_flow.connection_generation();
+                app_entity
+                    .update(cx, |app, cx| {
+                        app.thread_pane.update(cx, |pane, cx| {
+                            pane.trigger_send(cx);
+                            assert!(
+                                pane.sending(),
+                                "trigger_send must start a real in-flight send request"
+                            );
+                            assert_eq!(pane.composer.text(), "");
+                            assert!(pane.pending_attachments.is_empty());
+                            pane.composer
+                                .replace_text_in_range(None, "전송 중 작성한 2차 초안");
+                            pane.pending_attachments
+                                .push(make_attachment(&root_flow, "inflight-next.txt"));
+                            cx.notify();
+                        });
+                    })
+                    .expect("real in-flight send + next draft before server response");
+                backend_flow.connect_client(client_reconnect_flow.clone());
+                wait_for_ui(cx, &app_entity, "same-server reconnect hydration", |cx| {
+                    app_entity
+                        .read_with(cx, |app, cx| {
+                            app.backend.connection_generation() > gen_before_reconnect
+                                && app.thread_pane.read(cx).send_connection()
+                                    == Some(app.backend.connection_generation())
+                                && app.has_project(&project_id_flow)
+                        })
+                        .expect("read reconnect hydration")
+                })
+                .await;
+                cx.background_executor()
+                    .timer(Duration::from_millis(120))
+                    .await;
+                settle_and_draw(cx, any_win).await;
+                let (recon_b_text, recon_b_files) = read_thread_draft(cx, &app_entity);
+                assert_eq!(
+                    recon_b_text, "전송 중 작성한 2차 초안",
+                    "in-flight send + same-server reconnect lost or overwrote next draft"
+                );
+                assert_eq!(
+                    recon_b_files,
+                    vec!["inflight-next.txt".to_string()],
+                    "in-flight send + same-server reconnect lost next draft attachment"
+                );
+                let (recon_bot_a_text, recon_bot_a_files) = read_bots_draft(cx, &app_entity);
+                assert_eq!(
+                    recon_bot_a_text, "봇 A 초안",
+                    "same-server reconnect lost Bot A draft"
+                );
+                assert_eq!(recon_bot_a_files, vec!["bot-a.txt".to_string()]);
+
+                let _ = ui_tx_flow.try_send(BackendMsg::NavigateHome);
+                wait_for_ui(cx, &app_entity, "check Home after same-server reconnect", |cx| {
+                    app_entity
+                        .read_with(cx, |app, _| app.center_mode == CenterMode::Home)
+                        .expect("read Home post-reconnect")
+                })
+                .await;
+                settle_and_draw(cx, any_win).await;
+                let (recon_home_text, recon_home_files) = read_thread_draft(cx, &app_entity);
+                assert_eq!(
+                    recon_home_text, "최초 홈 초안",
+                    "session B draft misattributed to Home after same-server reconnect"
+                );
+                assert_eq!(recon_home_files, vec!["home-first.txt".to_string()]);
+
+                let _ = ui_tx_flow.try_send(BackendMsg::SelectSession(session_b_flow.clone()));
+                wait_for_ui(cx, &app_entity, "re-enter session B before host switch", |cx| {
+                    app_entity
+                        .read_with(cx, |app, _| {
+                            app.center_mode == CenterMode::Project
+                                && app.active_session_id.as_deref() == Some(session_b_flow.as_str())
+                        })
+                        .expect("read session B pre-host-switch")
+                })
+                .await;
+                settle_and_draw(cx, any_win).await;
+
+                let gen_before_s2 = backend_flow.connection_generation();
+                backend_flow.connect_client(client_s2_flow.clone());
+                wait_for_ui(cx, &app_entity, "host switch to server 2 hydration", |cx| {
+                    app_entity
+                        .read_with(cx, |app, cx| {
+                            app.backend.connection_generation() > gen_before_s2
+                                && app.thread_pane.read(cx).send_connection()
+                                    == Some(app.backend.connection_generation())
+                                && app.has_project(&project_id_s2_flow)
+                        })
+                        .expect("read server 2 hydration")
+                })
+                .await;
+                let s2_diag = app_entity
+                    .read_with(cx, |app, cx| {
+                        (
+                            app.backend.connection_generation(),
+                            app.thread_pane.read(cx).send_connection(),
+                            app.has_project(&project_id_s2_flow),
+                            app.center_mode,
+                            app.bots_pane.read(cx).has_bot(&bot_s2_id),
+                        )
+                    })
+                    .expect("read server 2 switch diagnostics");
+                println!(
+                    "SERVER2_SWITCH_OBSERVED gen={} send_connection={:?} has_project={} center_mode={:?} has_bot_before_refresh={}",
+                    s2_diag.0, s2_diag.1, s2_diag.2, s2_diag.3, s2_diag.4
+                );
+                assert_eq!(s2_diag.3, CenterMode::WorkspaceEmpty);
+                settle_and_draw(cx, any_win).await;
+                let _ = ui_tx_flow.try_send(BackendMsg::NavigateHome);
+                wait_for_ui(cx, &app_entity, "Home on server 2", |cx| {
+                    app_entity
+                        .read_with(cx, |app, _| app.center_mode == CenterMode::Home)
+                        .expect("read server 2 Home")
+                })
+                .await;
+                settle_and_draw(cx, any_win).await;
+                let (s2_home_text, s2_home_files) = read_thread_draft(cx, &app_entity);
+                assert_eq!(
+                    s2_home_text, "",
+                    "Server 1 draft leaked into Server 2 Home: {s2_home_text:?}"
+                );
+                assert!(
+                    s2_home_files.is_empty(),
+                    "Server 1 attachment leaked into Server 2 Home: {s2_home_files:?}"
+                );
+
+                backend_flow.refresh_bots();
+                let _ = ui_tx_flow.try_send(BackendMsg::SelectBot(bot_s2_id.clone()));
+                wait_for_ui(cx, &app_entity, "select Server 2 bot", |cx| {
+                    app_entity
+                        .read_with(cx, |app, cx| {
+                            let pane = app.bots_pane.read(cx);
+                            app.center_mode == CenterMode::Bots
+                                && pane.has_bot(&bot_s2_id)
+                                && pane.selected_bot_id() == Some(bot_s2_id.as_str())
+                        })
+                        .expect("read server 2 bot")
+                })
+                .await;
+                settle_and_draw(cx, any_win).await;
+                let (s2_bot_text, s2_bot_files) = read_bots_draft(cx, &app_entity);
+                assert_eq!(
+                    s2_bot_text, "",
+                    "Server 1 bot draft leaked into Server 2 bot: {s2_bot_text:?}"
+                );
+                assert!(
+                    s2_bot_files.is_empty(),
+                    "Server 1 bot attachment leaked into Server 2 bot: {s2_bot_files:?}"
+                );
+
+                let gen_before_s1_return = backend_flow.connection_generation();
+                backend_flow.connect_client(client_flow.clone());
+                wait_for_ui(cx, &app_entity, "return to server 1 hydration", |cx| {
+                    app_entity
+                        .read_with(cx, |app, cx| {
+                            app.backend.connection_generation() > gen_before_s1_return
+                                && app.thread_pane.read(cx).send_connection()
+                                    == Some(app.backend.connection_generation())
+                                && app.has_project(&project_id_flow)
+                        })
+                        .expect("read server 1 return hydration")
+                })
+                .await;
+                settle_and_draw(cx, any_win).await;
+                let _ = ui_tx_flow.try_send(BackendMsg::SelectSession(session_b_flow.clone()));
+                wait_for_ui(cx, &app_entity, "select session B after returning to server 1", |cx| {
+                    app_entity
+                        .read_with(cx, |app, _| {
+                            app.center_mode == CenterMode::Project
+                                && app.active_session_id.as_deref() == Some(session_b_flow.as_str())
+                        })
+                        .expect("read session B on server 1 return")
+                })
+                .await;
+                settle_and_draw(cx, any_win).await;
+                let (s1_return_b_text, s1_return_b_files) = read_thread_draft(cx, &app_entity);
+                assert_eq!(
+                    s1_return_b_text, "전송 중 작성한 2차 초안",
+                    "Server 1 session B in-flight next draft not restored on exact target confirmation"
+                );
+                assert_eq!(s1_return_b_files, vec!["inflight-next.txt".to_string()]);
+
+                backend_flow.refresh_bots();
+                let _ = ui_tx_flow.try_send(BackendMsg::SelectBot(bot_a_id.clone()));
+                wait_for_ui(cx, &app_entity, "return to Server 1 Bot A before remove_bot", |cx| {
+                    app_entity
+                        .read_with(cx, |app, cx| {
+                            let pane = app.bots_pane.read(cx);
+                            app.center_mode == CenterMode::Bots
+                                && pane.has_bot(&bot_a_id)
+                                && pane.has_bot(&bot_b_id)
+                                && pane.selected_bot_id() == Some(bot_a_id.as_str())
+                        })
+                        .expect("read Bot A pre-remove")
+                })
+                .await;
+                settle_and_draw(cx, any_win).await;
+                let (bot_a_pre_rm_text, bot_a_pre_rm_files) = read_bots_draft(cx, &app_entity);
+                assert_eq!(bot_a_pre_rm_text, "봇 A 초안");
+                assert_eq!(bot_a_pre_rm_files, vec!["bot-a.txt".to_string()]);
+
+                app_entity
+                    .update(cx, |app, cx| {
+                        app.bots_pane.update(cx, |pane, cx| {
+                            assert!(pane.remove_bot(&bot_a_id, cx));
+                        });
+                    })
+                    .expect("remove_bot(bot_a)");
+                settle_and_draw(cx, any_win).await;
+                let selected_after_rm_a = app_entity
+                    .read_with(cx, |app, cx| {
+                        app.bots_pane
+                            .read(cx)
+                            .selected_bot_id()
+                            .map(str::to_string)
+                    })
+                    .expect("read selected after remove_bot(bot_a)");
+                assert_eq!(selected_after_rm_a.as_deref(), Some(bot_b_id.as_str()));
+                let (bot_b_after_rm_a_text, bot_b_after_rm_a_files) =
+                    read_bots_draft(cx, &app_entity);
+                assert!(
+                    bot_b_after_rm_a_text.starts_with("봇 B 기존 초안"),
+                    "remove_bot leaked deleted Bot A draft into Bot B: {bot_b_after_rm_a_text:?}"
+                );
+                assert_eq!(bot_b_after_rm_a_files, vec!["bot-b.txt".to_string()]);
+
+                app_entity
+                    .update(cx, |app, cx| {
+                        app.bots_pane.update(cx, |pane, cx| {
+                            assert!(pane.remove_bot(&bot_b_id, cx));
+                        });
+                    })
+                    .expect("remove_bot(bot_b) last bot -> None owner");
+                settle_and_draw(cx, any_win).await;
+                let owner_after_rm_all = app_entity
+                    .read_with(cx, |app, cx| {
+                        let pane = app.bots_pane.read(cx);
+                        (
+                            pane.selected_bot_id().map(str::to_string),
+                            pane.active_room_id().map(str::to_string),
+                        )
+                    })
+                    .expect("read empty bots owner");
+                assert_eq!(owner_after_rm_all, (None, None));
+                let (none_owner_text, none_owner_files) = read_bots_draft(cx, &app_entity);
+                assert_eq!(
+                    none_owner_text, "",
+                    "None owner left residual composer text: {none_owner_text:?}"
+                );
+                assert!(
+                    none_owner_files.is_empty(),
+                    "None owner left residual attachments: {none_owner_files:?}"
+                );
+
+                set_bots_draft(
+                    cx,
+                    &app_entity,
+                    "강제 초기화 대상 봇 초안",
+                    Some(make_attachment(&root_flow, "reset-bot.txt")),
+                );
+                app_entity
+                    .update(cx, |app, cx| {
+                        app.bots_pane.update(cx, |pane, _| {
+                            pane.reset_composer_drafts();
+                        });
+                    })
+                    .expect("reset_composer_drafts clears live composer and attachments");
+                let (after_reset_text, after_reset_files) = read_bots_draft(cx, &app_entity);
+                assert_eq!(after_reset_text, "");
+                assert!(after_reset_files.is_empty());
+
+                let _ = ui_tx_flow.try_send(BackendMsg::NavigateHome);
+                wait_for_ui(cx, &app_entity, "Home for starter & readiness tests", |cx| {
+                    app_entity
+                        .read_with(cx, |app, _| app.center_mode == CenterMode::Home)
+                        .expect("read Home for starters")
+                })
+                .await;
+                settle_and_draw(cx, any_win).await;
+
+                set_thread_draft(cx, &app_entity, "", None);
+                settle_and_draw(cx, any_win).await;
+                let starter = &home_starter_cards()[0];
+                let StarterAction::FillDraft {
+                    prompt: starter_prompt,
+                } = starter.action
+                else {
+                    panic!("expected FillDraft starter card");
+                };
+                app_entity
+                    .update(cx, |app, cx| {
+                        app.handle_project_home_starter_click(starter, cx);
+                    })
+                    .expect("starter tap on empty Home composer");
+                settle_and_draw(cx, any_win).await;
+                let (direct_starter_text, _) = read_thread_draft(cx, &app_entity);
+                assert_eq!(direct_starter_text, starter_prompt);
+                app_entity
+                    .update(cx, |app, cx| {
+                        app.undo_project_home_starter(cx);
+                    })
+                    .expect("undo direct starter apply");
+                settle_and_draw(cx, any_win).await;
+                let (undone_empty_text, _) = read_thread_draft(cx, &app_entity);
+                assert_eq!(undone_empty_text, "");
+
+                set_thread_draft(
+                    cx,
+                    &app_entity,
+                    "기존 홈 작업 메모",
+                    Some(make_attachment(&root_flow, "home-keep.txt")),
+                );
+                settle_and_draw(cx, any_win).await;
+                app_entity
+                    .update(cx, |app, cx| {
+                        app.handle_project_home_starter_click(starter, cx);
+                    })
+                    .expect("starter tap with existing draft opens protection modal");
+                settle_and_draw(cx, any_win).await;
+                let modal_open = app_entity
+                    .read_with(cx, |app, _| app.pending_starter_prompt.is_some())
+                    .expect("read pending_starter_prompt");
+                assert!(modal_open, "draft protection modal did not open");
+
+                app_entity
+                    .update(cx, |app, cx| {
+                        app.resolve_project_home_starter_modal(None, cx);
+                    })
+                    .expect("cancel draft protection modal");
+                settle_and_draw(cx, any_win).await;
+                let (cancel_text, cancel_files) = read_thread_draft(cx, &app_entity);
+                assert_eq!(cancel_text, "기존 홈 작업 메모");
+                assert_eq!(cancel_files, vec!["home-keep.txt".to_string()]);
+
+                app_entity
+                    .update(cx, |app, cx| {
+                        app.handle_project_home_starter_click(starter, cx);
+                        app.resolve_project_home_starter_modal(
+                            Some(StarterResolutionMode::Append),
+                            cx,
+                        );
+                    })
+                    .expect("append via draft protection modal");
+                settle_and_draw(cx, any_win).await;
+                let (append_text, append_files) = read_thread_draft(cx, &app_entity);
+                assert!(append_text.starts_with("기존 홈 작업 메모"));
+                assert!(append_text.contains(starter_prompt));
+                assert_eq!(append_files, vec!["home-keep.txt".to_string()]);
+                app_entity
+                    .update(cx, |app, cx| {
+                        app.undo_project_home_starter(cx);
+                    })
+                    .expect("undo append starter");
+                settle_and_draw(cx, any_win).await;
+                let (append_undo_text, append_undo_files) = read_thread_draft(cx, &app_entity);
+                assert_eq!(append_undo_text, "기존 홈 작업 메모");
+                assert_eq!(append_undo_files, vec!["home-keep.txt".to_string()]);
+
+                app_entity
+                    .update(cx, |app, cx| {
+                        app.handle_project_home_starter_click(starter, cx);
+                        app.resolve_project_home_starter_modal(
+                            Some(StarterResolutionMode::Overwrite),
+                            cx,
+                        );
+                    })
+                    .expect("overwrite via draft protection modal");
+                settle_and_draw(cx, any_win).await;
+                let (overwrite_text, overwrite_files) = read_thread_draft(cx, &app_entity);
+                assert_eq!(overwrite_text, starter_prompt);
+                assert_eq!(overwrite_files, vec!["home-keep.txt".to_string()]);
+                app_entity
+                    .update(cx, |app, cx| {
+                        app.undo_project_home_starter(cx);
+                    })
+                    .expect("undo overwrite starter");
+                settle_and_draw(cx, any_win).await;
+                let (overwrite_undo_text, overwrite_undo_files) =
+                    read_thread_draft(cx, &app_entity);
+                assert_eq!(overwrite_undo_text, "기존 홈 작업 메모");
+                assert_eq!(overwrite_undo_files, vec!["home-keep.txt".to_string()]);
+
+                let expected_block_notice = app_entity
+                    .update(cx, |app, cx| {
+                        *app.home_project_target_slot
+                            .lock()
+                            .expect("home_project_target") = Some(HomeProjectTarget {
+                            project_id: project_id_flow.clone(),
+                            project_name: "GPUI 초안 경계 프로젝트".to_string(),
+                            target_epoch: Some("stale-epoch-1242".to_string()),
+                        });
+                        app.sync_pre_send_readiness_slot();
+                        let notice = app
+                            .current_thread_pre_send_readiness()
+                            .notice_message()
+                            .expect("stale Home target must block PreSendReadiness")
+                            .to_string();
+                        app.action_notice = None;
+                        app.thread_pane.update(cx, |pane, cx| {
+                            pane.error_message = None;
+                            pane.trigger_send(cx);
+                        });
+                        notice
+                    })
+                    .expect("trigger PreSendReadiness send-block");
+                wait_for_ui(cx, &app_entity, "PreSendReadiness send-block notice", |cx| {
+                    app_entity
+                        .read_with(cx, |app, _| {
+                            app.action_notice.as_ref().is_some_and(|(msg, is_err)| {
+                                *is_err && msg == &expected_block_notice
+                            })
+                        })
+                        .expect("read send-block action_notice")
+                })
+                .await;
+                settle_and_draw(cx, any_win).await;
+                let (blocked_text, blocked_files) = read_thread_draft(cx, &app_entity);
+                assert_eq!(
+                    blocked_text, "기존 홈 작업 메모",
+                    "PreSendReadiness send-block dropped draft text"
+                );
+                assert_eq!(
+                    blocked_files,
+                    vec!["home-keep.txt".to_string()],
+                    "PreSendReadiness send-block dropped draft attachment"
+                );
+
+                let final_snapshot = runtime_flow
+                    .block_on(client_flow.get_snapshot())
+                    .expect("GET /api/snapshot final");
+                let live_project_sessions: Vec<&str> = final_snapshot
+                    .sessions
+                    .iter()
+                    .filter(|s| s.project_id.as_deref() == Some(project_id_flow.as_str()))
+                    .filter(|s| s.archived_at.is_none())
+                    .map(|s| s.id.as_str())
+                    .collect();
+                assert_eq!(live_project_sessions, vec![session_b_flow.as_str()]);
+
+                backend_flow.shutdown();
+                if let Ok(mut guard) = server_guard_exit.lock() {
+                    drop(guard.take());
+                }
+                if let Ok(mut guard) = server2_guard_exit.lock() {
+                    drop(guard.take());
+                }
+                if let Ok(mut guard) = tmp_guard_exit.lock() {
+                    drop(guard.take());
+                }
+                println!(
+                    "project_home_owner_transitions_real_server_journey: PASSED l2_late_attach=true home_bot_home=true same_project_ab=true s1_archive_bypass=true bots_panel_bypasses=true handoff_preserved=true bot_room_bot_roundtrip=true inflight_send_next_draft_reconnect=true cross_server_isolation=true remove_bot_and_none_owner=true reset_composer_drafts=true starter_protection_undo=true pre_send_readiness_block=true"
+                );
+                std::process::exit(0);
+            })
+            .detach();
+        });
+}

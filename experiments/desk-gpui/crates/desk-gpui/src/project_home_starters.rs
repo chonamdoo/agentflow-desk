@@ -1,0 +1,2645 @@
+use std::collections::HashMap;
+use std::sync::Arc;
+
+use gpui::{
+    App, Div, FocusHandle, FontWeight, Hsla, InteractiveElement, KeyDownEvent, MouseButton,
+    ParentElement, SharedString, Styled, Window, div, prelude::*, px, rgb, rgba,
+};
+
+#[cfg(feature = "test-support")]
+pub use crate::composer::{ComposerAttachment, ComposerAttachmentKind, ComposerBuffer};
+#[cfg(not(feature = "test-support"))]
+use crate::composer::{ComposerAttachment, ComposerBuffer};
+use crate::icons::{IconName, icon_svg};
+use crate::theme::{
+    StatusTone, ThemePalette, modal_layout, primary_action_style, radius, space, thread_layout,
+    type_scale,
+};
+#[cfg(feature = "test-support")]
+pub use crate::thread_pane::chat_send::{Chat, Origin};
+#[cfg(not(feature = "test-support"))]
+use crate::thread_pane::chat_send::{Chat, Origin};
+use crate::ui_components::{render_modal_scrim, render_secondary_button};
+
+pub const HOME_TITLE: &str = "무엇을 도와드릴까요?";
+pub const HOME_SUBTITLE: &str = "한 줄의 메모부터 함께 시작해요.";
+pub const STARTER_EDIT_HINT: &str = "보내기 전에 내용을 고칠 수 있어요.";
+pub const PROJECT_NEUTRAL_SUBTITLE: &str = "목표나 아이디어를 한 줄로 적어 보세요.";
+pub const PROJECT_NO_MATERIAL_NOTE: &str = "연결된 최근 자료가 없어 일반 예시를 보여드려요.";
+pub const DRAFT_PREVIEW_MAX_CHARS: usize = 140;
+
+const NARROW_STARTER_BREAKPOINT_PX: f32 = 700.0;
+const EVIDENCE_MODAL_BREAKPOINT_PX: f32 = 1080.0;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StarterGridLayout {
+    ThreeColumn,
+    SingleColumn,
+}
+
+pub fn resolve_starter_grid_layout(workspace_width: f32) -> StarterGridLayout {
+    if workspace_width < NARROW_STARTER_BREAKPOINT_PX {
+        StarterGridLayout::SingleColumn
+    } else {
+        StarterGridLayout::ThreeColumn
+    }
+}
+
+pub fn should_use_modal_evidence_fallback(workspace_width: f32) -> bool {
+    workspace_width < EVIDENCE_MODAL_BREAKPOINT_PX
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StarterAction {
+    FillDraft { prompt: &'static str },
+    OpenProjectResumePicker,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StarterCardSpec {
+    pub id: &'static str,
+    pub title: &'static str,
+    pub(crate) icon: IconName,
+    pub action: StarterAction,
+}
+
+const HOME_STARTERS: [StarterCardSpec; 3] = [
+    StarterCardSpec {
+        id: "home-starter-polish-writing",
+        title: "글 다듬기",
+        icon: IconName::Pencil,
+        action: StarterAction::FillDraft {
+            prompt: "보낼 글이나 메모를 더 읽기 쉽게 다듬어 줘.",
+        },
+    },
+    StarterCardSpec {
+        id: "home-starter-organize-todos",
+        title: "할 일 정리하기",
+        icon: IconName::Check,
+        action: StarterAction::FillDraft {
+            prompt: "다음에 할 일을 우선순위 순서대로 정리해 줘.",
+        },
+    },
+    StarterCardSpec {
+        id: "home-starter-resume-project",
+        title: "프로젝트 이어가기",
+        icon: IconName::Folder,
+        action: StarterAction::OpenProjectResumePicker,
+    },
+];
+
+const PROJECT_NEUTRAL_STARTERS: [StarterCardSpec; 3] = [
+    StarterCardSpec {
+        id: "project-starter-first-sentence",
+        title: "첫 문장 써 보기",
+        icon: IconName::Pencil,
+        action: StarterAction::FillDraft {
+            prompt: "어떤 내용부터 시작하면 좋을지 질문해 줘.",
+        },
+    },
+    StarterCardSpec {
+        id: "project-starter-prioritize",
+        title: "순서 정하기",
+        icon: IconName::Check,
+        action: StarterAction::FillDraft {
+            prompt: "다음에 할 일의 우선순위를 정할 수 있게 도와줘.",
+        },
+    },
+    StarterCardSpec {
+        id: "project-starter-collect-ideas",
+        title: "아이디어 모으기",
+        icon: IconName::Sparkles,
+        action: StarterAction::FillDraft {
+            prompt: "아이디어를 정리하려면 무엇부터 정하면 좋을까?",
+        },
+    },
+];
+
+pub fn home_starter_cards() -> &'static [StarterCardSpec; 3] {
+    &HOME_STARTERS
+}
+
+pub fn project_neutral_starter_cards() -> &'static [StarterCardSpec; 3] {
+    &PROJECT_NEUTRAL_STARTERS
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum DraftTargetKey {
+    Home,
+    Project(String),
+    Session(String),
+    Bot(String),
+    Room(String),
+}
+
+pub fn resolve_project_thread_target(
+    project_id: Option<&str>,
+    active_session_id: Option<&str>,
+    orchestrator_session_id: Option<&str>,
+    new_task_draft_mode: bool,
+) -> DraftTargetKey {
+    if !new_task_draft_mode
+        && let Some(sid) = active_session_id
+        && orchestrator_session_id != Some(sid)
+    {
+        return DraftTargetKey::Session(sid.to_string());
+    }
+    project_id
+        .map(|pid| DraftTargetKey::Project(pid.to_string()))
+        .unwrap_or(DraftTargetKey::Home)
+}
+
+pub fn resolve_thread_draft_owner(
+    project_mode: bool,
+    project_id: Option<&str>,
+    active_session_id: Option<&str>,
+    orchestrator_session_id: Option<&str>,
+    new_task_draft_mode: bool,
+) -> DraftTargetKey {
+    if !new_task_draft_mode && let Some(sid) = active_session_id {
+        return if orchestrator_session_id == Some(sid) {
+            DraftTargetKey::Home
+        } else {
+            DraftTargetKey::Session(sid.to_string())
+        };
+    }
+    if project_mode || new_task_draft_mode {
+        return resolve_project_thread_target(project_id, None, None, new_task_draft_mode);
+    }
+    DraftTargetKey::Home
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum DraftConnectionScope {
+    InitialUnbound,
+    Disconnected,
+    Bound(Arc<str>),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct ScopedDraftOwnerKey {
+    pub scope: DraftConnectionScope,
+    pub project_id: Option<String>,
+    pub target: DraftTargetKey,
+}
+
+impl ScopedDraftOwnerKey {
+    pub fn new(
+        scope: DraftConnectionScope,
+        project_id: Option<String>,
+        target: DraftTargetKey,
+    ) -> Self {
+        Self {
+            scope,
+            project_id,
+            target,
+        }
+    }
+
+    pub fn unbound(target: DraftTargetKey) -> Self {
+        let project_id = match &target {
+            DraftTargetKey::Project(project_id) => Some(project_id.clone()),
+            _ => None,
+        };
+        Self {
+            scope: DraftConnectionScope::InitialUnbound,
+            project_id,
+            target,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IsolatedComposerDraft {
+    pub text: String,
+    pub cursor_utf8: usize,
+    pub attachments: Vec<ComposerAttachment>,
+}
+
+#[derive(Debug, Clone)]
+pub struct IsolatedDraftStore {
+    drafts: HashMap<ScopedDraftOwnerKey, IsolatedComposerDraft>,
+    active_owner: Option<ScopedDraftOwnerKey>,
+    current_scope: DraftConnectionScope,
+    checkpointed: bool,
+    awaiting_scope_confirmation: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PaneDraftChange {
+    Unchanged,
+    FromDraft(Option<IsolatedComposerDraft>),
+    FromSession(Option<IsolatedComposerDraft>),
+    ServerChanged,
+}
+
+pub fn classify_pane_draft_change(
+    synced: Option<&Origin>,
+    now: Option<&Origin>,
+    outgoing: impl FnOnce(&Origin) -> Option<IsolatedComposerDraft>,
+) -> PaneDraftChange {
+    let (Some(synced), Some(now)) = (synced, now) else {
+        return PaneDraftChange::Unchanged;
+    };
+    if synced == now {
+        return PaneDraftChange::Unchanged;
+    }
+    if synced.server != now.server {
+        return PaneDraftChange::ServerChanged;
+    }
+    match synced.chat {
+        Chat::New(_) => PaneDraftChange::FromDraft(outgoing(synced)),
+        Chat::Existing(_) => PaneDraftChange::FromSession(outgoing(synced)),
+    }
+}
+
+enum OwnerSettle {
+    Keep,
+    Restore,
+    RestoreOrKeep,
+}
+
+impl Default for IsolatedDraftStore {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl IsolatedDraftStore {
+    pub fn new() -> Self {
+        Self::with_active_target(DraftTargetKey::Home)
+    }
+
+    pub fn empty() -> Self {
+        Self {
+            drafts: HashMap::new(),
+            active_owner: None,
+            current_scope: DraftConnectionScope::InitialUnbound,
+            checkpointed: false,
+            awaiting_scope_confirmation: false,
+        }
+    }
+
+    pub fn with_active_target(target: DraftTargetKey) -> Self {
+        Self {
+            drafts: HashMap::new(),
+            active_owner: Some(ScopedDraftOwnerKey::unbound(target)),
+            current_scope: DraftConnectionScope::InitialUnbound,
+            checkpointed: false,
+            awaiting_scope_confirmation: false,
+        }
+    }
+
+    pub fn current_scope(&self) -> &DraftConnectionScope {
+        &self.current_scope
+    }
+
+    pub fn is_awaiting_scope_confirmation(&self) -> bool {
+        self.awaiting_scope_confirmation
+    }
+
+    pub fn confirm_connection_scope(&mut self) {
+        self.awaiting_scope_confirmation = false;
+    }
+
+    pub fn active_owner(&self) -> Option<&ScopedDraftOwnerKey> {
+        self.active_owner.as_ref()
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn active_target(&self) -> Option<&DraftTargetKey> {
+        self.active_owner.as_ref().map(|owner| &owner.target)
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    fn scoped_key_for_current_scope(&self, target: DraftTargetKey) -> ScopedDraftOwnerKey {
+        let project_id = match &target {
+            DraftTargetKey::Project(project_id) => Some(project_id.clone()),
+            _ => None,
+        };
+        ScopedDraftOwnerKey::new(self.current_scope.clone(), project_id, target)
+    }
+
+    pub fn on_connection_scope_changed(
+        &mut self,
+        next_scope: DraftConnectionScope,
+        composer: &mut ComposerBuffer,
+        attachments: &mut Vec<ComposerAttachment>,
+    ) -> bool {
+        if self.current_scope == next_scope {
+            return false;
+        }
+        if self.current_scope == DraftConnectionScope::InitialUnbound
+            && matches!(next_scope, DraftConnectionScope::Bound(_))
+        {
+            let promoted: HashMap<ScopedDraftOwnerKey, IsolatedComposerDraft> = self
+                .drafts
+                .drain()
+                .map(|(mut key, value)| {
+                    if key.scope == DraftConnectionScope::InitialUnbound {
+                        key.scope = next_scope.clone();
+                    }
+                    (key, value)
+                })
+                .collect();
+            self.drafts = promoted;
+            if let Some(active) = self.active_owner.as_mut()
+                && active.scope == DraftConnectionScope::InitialUnbound
+            {
+                active.scope = next_scope.clone();
+            }
+            self.current_scope = next_scope;
+            return false;
+        }
+        if let Some(prev) = self.active_owner.take()
+            && matches!(prev.scope, DraftConnectionScope::Bound(_))
+        {
+            self.save_scoped_current(prev, composer, attachments);
+        }
+        composer.clear();
+        attachments.clear();
+        self.checkpointed = false;
+        self.current_scope = next_scope;
+        self.awaiting_scope_confirmation = true;
+        true
+    }
+
+    pub fn clear_active_owner(
+        &mut self,
+        composer: &mut ComposerBuffer,
+        attachments: &mut Vec<ComposerAttachment>,
+        discard_previous: bool,
+    ) {
+        if let Some(prev) = self.active_owner.take() {
+            if discard_previous {
+                self.drafts.remove(&prev);
+            } else {
+                self.save_scoped_current(prev, composer, attachments);
+            }
+        }
+        self.checkpointed = false;
+        composer.clear();
+        attachments.clear();
+    }
+
+    pub fn purge_target_in_current_scope(&mut self, target: &DraftTargetKey) {
+        self.drafts
+            .retain(|key, _| !(key.scope == self.current_scope && &key.target == target));
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn prepare_prefill_target(
+        &mut self,
+        next: DraftTargetKey,
+        composer: &ComposerBuffer,
+        attachments: &[ComposerAttachment],
+    ) -> bool {
+        if composer.is_composing() {
+            return false;
+        }
+        let next_scoped = self.scoped_key_for_current_scope(next);
+        if let Some(prev) = self.active_owner.take()
+            && prev != next_scoped
+        {
+            self.save_scoped_current(prev, composer, attachments);
+        }
+        self.drafts.remove(&next_scoped);
+        self.active_owner = Some(next_scoped);
+        true
+    }
+
+    fn save_scoped_current(
+        &mut self,
+        owner: ScopedDraftOwnerKey,
+        composer: &ComposerBuffer,
+        attachments: &[ComposerAttachment],
+    ) {
+        if composer.text().is_empty() && attachments.is_empty() {
+            self.drafts.remove(&owner);
+            return;
+        }
+        self.drafts.insert(
+            owner,
+            IsolatedComposerDraft {
+                text: composer.text().to_string(),
+                cursor_utf8: composer.cursor_utf8(),
+                attachments: attachments.to_vec(),
+            },
+        );
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn save_current(
+        &mut self,
+        target: DraftTargetKey,
+        composer: &ComposerBuffer,
+        attachments: &[ComposerAttachment],
+    ) {
+        let key = self.scoped_key_for_current_scope(target);
+        self.save_scoped_current(key, composer, attachments);
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn switch_target(
+        &mut self,
+        next: DraftTargetKey,
+        composer: &mut ComposerBuffer,
+        attachments: &mut Vec<ComposerAttachment>,
+    ) -> bool {
+        if composer.is_composing() {
+            return false;
+        }
+        let next_scoped = self.scoped_key_for_current_scope(next);
+        if self.active_owner.as_ref() == Some(&next_scoped) {
+            return true;
+        }
+        if let Some(prev) = self.active_owner.take() {
+            self.save_scoped_current(prev, composer, attachments);
+        }
+        self.restore_scoped_target(next_scoped, composer, attachments)
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn switch_target_from(
+        &mut self,
+        current_owner: Option<DraftTargetKey>,
+        next: DraftTargetKey,
+        composer: &mut ComposerBuffer,
+        attachments: &mut Vec<ComposerAttachment>,
+    ) -> bool {
+        if self.active_owner.is_none() {
+            self.active_owner = current_owner.map(|t| self.scoped_key_for_current_scope(t));
+        }
+        self.switch_target(next, composer, attachments)
+    }
+
+    pub fn is_checkpointed(&self) -> bool {
+        self.checkpointed
+    }
+
+    pub fn checkpoint(&mut self, composer: &ComposerBuffer, attachments: &[ComposerAttachment]) {
+        if composer.is_composing() {
+            return;
+        }
+        if let Some(active) = self.active_owner.clone() {
+            self.save_scoped_current(active, composer, attachments);
+            self.checkpointed = true;
+        }
+    }
+
+    pub fn transfer_scoped_owner(
+        &mut self,
+        next: ScopedDraftOwnerKey,
+        change: PaneDraftChange,
+        discard_previous: bool,
+        composer: &mut ComposerBuffer,
+        attachments: &mut Vec<ComposerAttachment>,
+    ) -> bool {
+        self.settle_scoped_owner(next, change, composer, attachments, true, discard_previous)
+    }
+
+    pub fn adopt_scoped_owner(
+        &mut self,
+        next: ScopedDraftOwnerKey,
+        change: PaneDraftChange,
+        composer: &mut ComposerBuffer,
+        attachments: &mut Vec<ComposerAttachment>,
+    ) -> bool {
+        self.settle_scoped_owner(next, change, composer, attachments, false, false)
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn transfer_owner(
+        &mut self,
+        next: DraftTargetKey,
+        change: PaneDraftChange,
+        composer: &mut ComposerBuffer,
+        attachments: &mut Vec<ComposerAttachment>,
+    ) -> bool {
+        let next_scoped = self.scoped_key_for_current_scope(next);
+        self.settle_scoped_owner(next_scoped, change, composer, attachments, true, false)
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn adopt_owner(
+        &mut self,
+        next: DraftTargetKey,
+        change: PaneDraftChange,
+        composer: &mut ComposerBuffer,
+        attachments: &mut Vec<ComposerAttachment>,
+    ) -> bool {
+        let next_scoped = self.scoped_key_for_current_scope(next);
+        self.settle_scoped_owner(next_scoped, change, composer, attachments, false, false)
+    }
+
+    fn save_draft(&mut self, owner: ScopedDraftOwnerKey, draft: Option<IsolatedComposerDraft>) {
+        match draft {
+            Some(draft) if !draft.text.is_empty() || !draft.attachments.is_empty() => {
+                self.drafts.insert(owner, draft);
+            }
+            _ => {
+                self.drafts.remove(&owner);
+            }
+        }
+    }
+
+    fn settle_scoped_owner(
+        &mut self,
+        next: ScopedDraftOwnerKey,
+        change: PaneDraftChange,
+        composer: &mut ComposerBuffer,
+        attachments: &mut Vec<ComposerAttachment>,
+        restore: bool,
+        discard_previous: bool,
+    ) -> bool {
+        if self.awaiting_scope_confirmation {
+            return false;
+        }
+        if composer.is_composing() && !discard_previous {
+            return false;
+        }
+        let prev = self.active_owner.clone();
+        let checkpointed = std::mem::take(&mut self.checkpointed);
+        let settle = match change {
+            PaneDraftChange::Unchanged => match prev {
+                Some(prev) if prev != next => {
+                    if discard_previous {
+                        self.drafts.remove(&prev);
+                    } else if restore && !checkpointed {
+                        self.save_scoped_current(prev, composer, attachments);
+                    }
+                    OwnerSettle::Restore
+                }
+                None => OwnerSettle::RestoreOrKeep,
+                Some(_) => OwnerSettle::Keep,
+            },
+            PaneDraftChange::FromDraft(outgoing) => {
+                if let Some(prev) = prev {
+                    if discard_previous {
+                        self.drafts.remove(&prev);
+                    } else {
+                        self.save_draft(prev, outgoing);
+                    }
+                }
+                OwnerSettle::RestoreOrKeep
+            }
+            PaneDraftChange::FromSession(outgoing) => match prev {
+                Some(prev) if prev != next => {
+                    if discard_previous {
+                        self.drafts.remove(&prev);
+                    } else {
+                        self.save_draft(prev, outgoing);
+                    }
+                    OwnerSettle::RestoreOrKeep
+                }
+                None => OwnerSettle::RestoreOrKeep,
+                Some(_) => OwnerSettle::Keep,
+            },
+            PaneDraftChange::ServerChanged => {
+                if let Some(prev) = prev
+                    && discard_previous
+                {
+                    self.drafts.remove(&prev);
+                }
+                OwnerSettle::Restore
+            }
+        };
+        let saved = self.drafts.remove(&next);
+        match (restore, settle, saved) {
+            (true, OwnerSettle::Restore | OwnerSettle::RestoreOrKeep, Some(saved)) => {
+                set_composer_text_exact(composer, &saved.text, saved.cursor_utf8);
+                *attachments = saved.attachments;
+            }
+            (true, OwnerSettle::Restore, None) => {
+                composer.clear();
+                attachments.clear();
+            }
+            _ => {}
+        }
+        self.active_owner = Some(next);
+        true
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    fn restore_scoped_target(
+        &mut self,
+        next: ScopedDraftOwnerKey,
+        composer: &mut ComposerBuffer,
+        attachments: &mut Vec<ComposerAttachment>,
+    ) -> bool {
+        if composer.is_composing() {
+            return false;
+        }
+        if let Some(saved) = self.drafts.remove(&next) {
+            set_composer_text_exact(composer, &saved.text, saved.cursor_utf8);
+            *attachments = saved.attachments;
+        } else {
+            composer.clear();
+            attachments.clear();
+        }
+        self.active_owner = Some(next);
+        true
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn restore_target(
+        &mut self,
+        next: DraftTargetKey,
+        composer: &mut ComposerBuffer,
+        attachments: &mut Vec<ComposerAttachment>,
+    ) -> bool {
+        let next_scoped = self.scoped_key_for_current_scope(next);
+        self.restore_scoped_target(next_scoped, composer, attachments)
+    }
+}
+
+pub fn attachment_fingerprints(attachments: &[ComposerAttachment]) -> Vec<String> {
+    attachments
+        .iter()
+        .map(|att| {
+            format!(
+                "{}:{}:{}",
+                att.path.display(),
+                att.size_bytes,
+                att.media_type
+            )
+        })
+        .collect()
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DraftUndoSnapshot {
+    pub target: DraftTargetKey,
+    pub previous_text: String,
+    pub previous_cursor_utf8: usize,
+    pub previous_attachment_count: usize,
+    pub applied_text: String,
+    pub applied_attachment_ids: Vec<String>,
+    pub applied_starter_title: &'static str,
+}
+
+impl DraftUndoSnapshot {
+    pub fn matches_current_draft(
+        &self,
+        target: &DraftTargetKey,
+        composer_text: &str,
+        attachments: &[ComposerAttachment],
+    ) -> bool {
+        &self.target == target
+            && composer_text == self.applied_text
+            && attachment_fingerprints(attachments) == self.applied_attachment_ids
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PendingStarterPrompt {
+    pub target: DraftTargetKey,
+    pub starter_title: &'static str,
+    pub prompt: &'static str,
+    pub existing_draft_preview: String,
+    pub existing_text_empty: bool,
+    pub attachment_count: usize,
+}
+
+pub fn should_show_append_action(pending: &PendingStarterPrompt) -> bool {
+    !pending.existing_text_empty
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum StarterTapOutcome {
+    BlockedByImeComposition,
+    AppliedDirectly,
+    NeedsProtectionConfirm(PendingStarterPrompt),
+    OpenProjectPicker,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StarterResolutionMode {
+    Append,
+    Overwrite,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StarterModalResolveOutcome {
+    NoPending,
+    Cancelled,
+    DiscardedTargetMismatch,
+    KeptOpenForImeComposition,
+    Applied,
+}
+
+pub fn format_draft_preview(text: &str, max_chars: usize) -> String {
+    let mut chars = text.chars();
+    let preview: String = chars.by_ref().take(max_chars).collect();
+    if chars.next().is_some() {
+        format!("{preview}…")
+    } else {
+        preview
+    }
+}
+
+pub fn compose_appended_draft(existing: &str, starter_prompt: &str) -> String {
+    if existing.is_empty() {
+        starter_prompt.to_string()
+    } else {
+        format!("{existing}\n{starter_prompt}")
+    }
+}
+
+pub fn set_composer_text_cursor_end(composer: &mut ComposerBuffer, text: &str) {
+    composer.clear();
+    if !text.is_empty() {
+        composer.replace_text_in_range(None, text);
+    }
+    composer.move_end();
+}
+
+fn set_composer_text_exact(composer: &mut ComposerBuffer, text: &str, cursor_utf8: usize) {
+    composer.clear();
+    if !text.is_empty() {
+        composer.replace_text_in_range(None, text);
+    }
+    composer.set_cursor_utf8(cursor_utf8.min(composer.text().len()));
+}
+
+pub fn handle_starter_tap(
+    target: DraftTargetKey,
+    starter: &'static StarterCardSpec,
+    composer: &mut ComposerBuffer,
+    attachments: &[ComposerAttachment],
+    undo_slot: &mut Option<DraftUndoSnapshot>,
+) -> StarterTapOutcome {
+    if composer.is_composing() {
+        return StarterTapOutcome::BlockedByImeComposition;
+    }
+    let prompt = match starter.action {
+        StarterAction::OpenProjectResumePicker => return StarterTapOutcome::OpenProjectPicker,
+        StarterAction::FillDraft { prompt } => prompt,
+    };
+    let existing = composer.text();
+    if !existing.is_empty() || !attachments.is_empty() {
+        return StarterTapOutcome::NeedsProtectionConfirm(PendingStarterPrompt {
+            target,
+            starter_title: starter.title,
+            prompt,
+            existing_draft_preview: format_draft_preview(existing, DRAFT_PREVIEW_MAX_CHARS),
+            existing_text_empty: existing.is_empty(),
+            attachment_count: attachments.len(),
+        });
+    }
+    *undo_slot = Some(DraftUndoSnapshot {
+        target,
+        previous_text: String::new(),
+        previous_cursor_utf8: 0,
+        previous_attachment_count: 0,
+        applied_text: prompt.to_string(),
+        applied_attachment_ids: attachment_fingerprints(attachments),
+        applied_starter_title: starter.title,
+    });
+    set_composer_text_cursor_end(composer, prompt);
+    StarterTapOutcome::AppliedDirectly
+}
+
+pub fn resolve_pending_starter(
+    pending: &PendingStarterPrompt,
+    mode: StarterResolutionMode,
+    composer: &mut ComposerBuffer,
+    attachments: &[ComposerAttachment],
+    undo_slot: &mut Option<DraftUndoSnapshot>,
+) -> bool {
+    if composer.is_composing() {
+        return false;
+    }
+    let previous_text = composer.text().to_string();
+    let previous_cursor_utf8 = composer.cursor_utf8();
+    let next_text = match mode {
+        StarterResolutionMode::Append => compose_appended_draft(&previous_text, pending.prompt),
+        StarterResolutionMode::Overwrite => pending.prompt.to_string(),
+    };
+    *undo_slot = Some(DraftUndoSnapshot {
+        target: pending.target.clone(),
+        previous_text,
+        previous_cursor_utf8,
+        previous_attachment_count: attachments.len(),
+        applied_text: next_text.clone(),
+        applied_attachment_ids: attachment_fingerprints(attachments),
+        applied_starter_title: pending.starter_title,
+    });
+    set_composer_text_cursor_end(composer, &next_text);
+    true
+}
+
+pub fn resolve_pending_starter_slot(
+    pending_slot: &mut Option<PendingStarterPrompt>,
+    current_target: &DraftTargetKey,
+    mode: Option<StarterResolutionMode>,
+    composer: &mut ComposerBuffer,
+    attachments: &[ComposerAttachment],
+    undo_slot: &mut Option<DraftUndoSnapshot>,
+) -> StarterModalResolveOutcome {
+    let Some(pending) = pending_slot.as_ref() else {
+        return StarterModalResolveOutcome::NoPending;
+    };
+    let Some(resolution) = mode else {
+        *pending_slot = None;
+        return StarterModalResolveOutcome::Cancelled;
+    };
+    if &pending.target != current_target {
+        *pending_slot = None;
+        return StarterModalResolveOutcome::DiscardedTargetMismatch;
+    }
+    if composer.is_composing() {
+        return StarterModalResolveOutcome::KeptOpenForImeComposition;
+    }
+    let applied = resolve_pending_starter(pending, resolution, composer, attachments, undo_slot);
+    if applied {
+        *pending_slot = None;
+        StarterModalResolveOutcome::Applied
+    } else {
+        StarterModalResolveOutcome::KeptOpenForImeComposition
+    }
+}
+
+pub fn undo_last_starter_apply(
+    target: &DraftTargetKey,
+    composer: &mut ComposerBuffer,
+    attachments: &[ComposerAttachment],
+    undo_slot: &mut Option<DraftUndoSnapshot>,
+) -> bool {
+    if composer.is_composing() {
+        return false;
+    }
+    let Some(snapshot) = undo_slot.as_ref() else {
+        return false;
+    };
+    if &snapshot.target != target {
+        return false;
+    }
+    if !snapshot.matches_current_draft(target, composer.text(), attachments) {
+        *undo_slot = None;
+        return false;
+    }
+    let Some(snapshot) = undo_slot.take() else {
+        return false;
+    };
+    set_composer_text_exact(
+        composer,
+        &snapshot.previous_text,
+        snapshot.previous_cursor_utf8,
+    );
+    true
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResumeSessionHint {
+    pub session_id: String,
+    pub title: String,
+    pub subtitle: String,
+}
+
+pub(crate) type StarterSelectAction = Arc<dyn Fn(&'static StarterCardSpec, &mut Window, &mut App)>;
+pub(crate) type ResumeSessionAction = Arc<dyn Fn(String, &mut Window, &mut App)>;
+pub(crate) type SimpleWindowAction = Arc<dyn Fn(&mut Window, &mut App)>;
+
+pub(crate) struct StarterSurfaceCallbacks {
+    pub on_select_starter: StarterSelectAction,
+    pub on_resume_session: Option<ResumeSessionAction>,
+    pub on_undo_starter: Option<SimpleWindowAction>,
+}
+
+pub(crate) struct DraftProtectionCallbacks {
+    pub on_append: SimpleWindowAction,
+    pub on_overwrite: SimpleWindowAction,
+    pub on_cancel: SimpleWindowAction,
+}
+
+fn render_starter_cards_grid(
+    cards: &'static [StarterCardSpec; 3],
+    layout: StarterGridLayout,
+    palette: &'static ThemePalette,
+    on_select: StarterSelectAction,
+) -> Div {
+    let mut grid = match layout {
+        StarterGridLayout::ThreeColumn => div().w_full().flex().flex_row().gap(px(space::S2_5U)),
+        StarterGridLayout::SingleColumn => div().w_full().flex().flex_col().gap(px(space::S2U)),
+    };
+
+    for starter in cards.iter() {
+        let on_select = on_select.clone();
+        let trailing_icon = match starter.action {
+            StarterAction::OpenProjectResumePicker => IconName::ChevronRight,
+            StarterAction::FillDraft { .. } => IconName::ArrowUp,
+        };
+        let card = match layout {
+            StarterGridLayout::ThreeColumn => div().id(starter.id).flex_1().min_w_0(),
+            StarterGridLayout::SingleColumn => div().id(starter.id).w_full(),
+        }
+        .p(px(space::S3_5U))
+        .rounded(px(radius::LG))
+        .bg(rgb(palette.s1))
+        .hover(|s| s.bg(rgb(palette.s2)))
+        .border_1()
+        .border_color(rgba(palette.line2))
+        .shadow(palette.lift_1())
+        .cursor_pointer()
+        .flex()
+        .items_center()
+        .justify_between()
+        .gap(px(space::S2_5U))
+        .on_click(move |_, window, cx| {
+            on_select(starter, window, cx);
+        })
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .flex()
+                .items_center()
+                .gap(px(space::S2_5U))
+                .child(
+                    div()
+                        .flex_shrink_0()
+                        .p(px(space::S1_5U))
+                        .rounded(px(radius::MD))
+                        .bg(rgb(palette.s2))
+                        .border_1()
+                        .border_color(rgba(palette.line))
+                        .child(icon_svg(
+                            starter.icon,
+                            type_scale::BODY,
+                            Hsla::from(rgb(palette.fg2)),
+                        )),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .text_size(px(type_scale::UI))
+                        .line_height(px(type_scale::LH_UI))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(rgb(palette.fg))
+                        .child(starter.title),
+                ),
+        )
+        .child(div().flex_shrink_0().child(icon_svg(
+            trailing_icon,
+            type_scale::UI,
+            Hsla::from(rgb(palette.fg3)),
+        )));
+
+        grid = grid.child(card);
+    }
+
+    grid
+}
+
+fn render_undo_banner(
+    snapshot: &DraftUndoSnapshot,
+    palette: &'static ThemePalette,
+    on_undo: Option<SimpleWindowAction>,
+) -> Div {
+    let attachment_note = if snapshot.previous_attachment_count > 0 {
+        format!(" · 첨부 {}개 유지됨", snapshot.previous_attachment_count)
+    } else {
+        String::new()
+    };
+    let mut row = div()
+        .w_full()
+        .px(px(space::S3U))
+        .py(px(space::S2U))
+        .rounded(px(radius::MD))
+        .bg(rgb(palette.s1))
+        .border_1()
+        .border_color(rgba(palette.line))
+        .flex()
+        .items_center()
+        .justify_between()
+        .gap(px(space::S2U))
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .text_size(px(type_scale::XS2))
+                .line_height(px(type_scale::LH_XS2))
+                .text_color(rgb(palette.fg2))
+                .child(format!(
+                    "'{}' 예시를 입력창에 넣었어요.{attachment_note}",
+                    snapshot.applied_starter_title
+                )),
+        );
+    if let Some(undo_cb) = on_undo {
+        row = row.child(
+            render_secondary_button("project-home-starter-undo", "되돌리기", palette)
+                .on_click(move |_, window, cx| undo_cb(window, cx)),
+        );
+    }
+    row
+}
+
+pub(crate) fn render_home_starter_surface(
+    workspace_width: f32,
+    resume_hint: Option<&ResumeSessionHint>,
+    undo_snapshot: Option<&DraftUndoSnapshot>,
+    palette: &'static ThemePalette,
+    callbacks: StarterSurfaceCallbacks,
+) -> Div {
+    let layout = resolve_starter_grid_layout(workspace_width);
+    let mut inner = div()
+        .w_full()
+        .max_w(px(thread_layout::READING_MAX_WIDTH_PX))
+        .flex()
+        .flex_col()
+        .items_center()
+        .gap(px(space::S3_5U))
+        .child(
+            div()
+                .w_full()
+                .flex()
+                .flex_col()
+                .items_center()
+                .gap(px(space::S1_5U))
+                .child(
+                    div()
+                        .p(px(space::S2_5U))
+                        .rounded(px(radius::LG))
+                        .bg(rgb(palette.s1))
+                        .border_1()
+                        .border_color(rgba(palette.line2))
+                        .shadow(palette.lift_1())
+                        .child(icon_svg(
+                            IconName::BrandMark,
+                            space::S5U,
+                            Hsla::from(rgb(palette.brand_amber)),
+                        )),
+                )
+                .child(
+                    div()
+                        .text_size(px(type_scale::H2))
+                        .line_height(px(type_scale::LH_H2))
+                        .font_weight(FontWeight::BOLD)
+                        .text_color(rgb(palette.fg))
+                        .child(HOME_TITLE),
+                )
+                .child(
+                    div()
+                        .text_size(px(type_scale::BODY))
+                        .line_height(px(type_scale::LH_BODY))
+                        .text_color(rgb(palette.fg3))
+                        .child(HOME_SUBTITLE),
+                ),
+        );
+
+    if let (Some(hint), Some(on_resume)) = (resume_hint, callbacks.on_resume_session) {
+        let sid = hint.session_id.clone();
+        inner = inner.child(
+            div()
+                .w_full()
+                .flex()
+                .flex_col()
+                .gap(px(space::S1_5U))
+                .child(
+                    div()
+                        .text_size(px(type_scale::XS2))
+                        .line_height(px(type_scale::LH_XS2))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(rgb(palette.fg3))
+                        .child("이어서 하기"),
+                )
+                .child(
+                    div()
+                        .id("home-starter-resume-row")
+                        .w_full()
+                        .px(px(space::S3_5U))
+                        .py(px(space::S2_5U))
+                        .rounded(px(radius::LG))
+                        .bg(rgb(palette.s1))
+                        .hover(|s| s.bg(rgb(palette.s2)))
+                        .border_1()
+                        .border_color(rgba(palette.line2))
+                        .shadow(palette.lift_1())
+                        .cursor_pointer()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(space::S2_5U))
+                        .on_click(move |_, window, cx| on_resume(sid.clone(), window, cx))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .flex()
+                                .flex_col()
+                                .gap(px(space::S0_5U))
+                                .child(
+                                    div()
+                                        .text_size(px(type_scale::UI))
+                                        .line_height(px(type_scale::LH_UI))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(rgb(palette.fg))
+                                        .truncate()
+                                        .child(SharedString::from(hint.title.clone())),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(type_scale::XS2))
+                                        .line_height(px(type_scale::LH_XS2))
+                                        .text_color(rgb(palette.fg3))
+                                        .truncate()
+                                        .child(SharedString::from(hint.subtitle.clone())),
+                                ),
+                        )
+                        .child(div().flex_shrink_0().child(icon_svg(
+                            IconName::ChevronRight,
+                            type_scale::UI,
+                            Hsla::from(rgb(palette.fg3)),
+                        ))),
+                ),
+        );
+    }
+
+    inner = inner
+        .child(render_starter_cards_grid(
+            home_starter_cards(),
+            layout,
+            palette,
+            callbacks.on_select_starter,
+        ))
+        .child(
+            div()
+                .text_size(px(type_scale::XS2))
+                .line_height(px(type_scale::LH_XS2))
+                .text_color(rgb(palette.fg3))
+                .child(STARTER_EDIT_HINT),
+        );
+
+    if let Some(snapshot) = undo_snapshot
+        && snapshot.target == DraftTargetKey::Home
+    {
+        inner = inner.child(render_undo_banner(
+            snapshot,
+            palette,
+            callbacks.on_undo_starter,
+        ));
+    }
+
+    div()
+        .w_full()
+        .flex_shrink_0()
+        .px(px(space::S6U))
+        .pt(px(space::S4U))
+        .pb(px(space::S2U))
+        .flex()
+        .justify_center()
+        .child(inner)
+}
+
+pub(crate) fn render_project_starter_surface(
+    target: &DraftTargetKey,
+    project_name: &str,
+    workspace_width: f32,
+    undo_snapshot: Option<&DraftUndoSnapshot>,
+    palette: &'static ThemePalette,
+    callbacks: StarterSurfaceCallbacks,
+) -> Div {
+    let layout = resolve_starter_grid_layout(workspace_width);
+    let mut inner = div()
+        .w_full()
+        .max_w(px(thread_layout::READING_MAX_WIDTH_PX))
+        .flex()
+        .flex_col()
+        .items_center()
+        .gap(px(space::S3_5U))
+        .child(
+            div()
+                .w_full()
+                .flex()
+                .flex_col()
+                .items_center()
+                .gap(px(space::S1_5U))
+                .child(
+                    div()
+                        .p(px(space::S2_5U))
+                        .rounded(px(radius::LG))
+                        .bg(rgb(palette.s1))
+                        .border_1()
+                        .border_color(rgba(palette.line2))
+                        .shadow(palette.lift_1())
+                        .child(icon_svg(
+                            IconName::Folder,
+                            space::S5U,
+                            Hsla::from(rgb(palette.fg2)),
+                        )),
+                )
+                .child(
+                    div()
+                        .text_size(px(type_scale::H2))
+                        .line_height(px(type_scale::LH_H2))
+                        .font_weight(FontWeight::BOLD)
+                        .text_color(rgb(palette.fg))
+                        .child(SharedString::from(project_name.to_string())),
+                )
+                .child(
+                    div()
+                        .text_size(px(type_scale::BODY))
+                        .line_height(px(type_scale::LH_BODY))
+                        .text_color(rgb(palette.fg3))
+                        .child(PROJECT_NEUTRAL_SUBTITLE),
+                )
+                .child(
+                    div()
+                        .text_size(px(type_scale::XS2))
+                        .line_height(px(type_scale::LH_XS2))
+                        .text_color(rgb(palette.fg4))
+                        .child(PROJECT_NO_MATERIAL_NOTE),
+                ),
+        )
+        .child(render_starter_cards_grid(
+            project_neutral_starter_cards(),
+            layout,
+            palette,
+            callbacks.on_select_starter,
+        ))
+        .child(
+            div()
+                .text_size(px(type_scale::XS2))
+                .line_height(px(type_scale::LH_XS2))
+                .text_color(rgb(palette.fg3))
+                .child(STARTER_EDIT_HINT),
+        );
+
+    if let Some(snapshot) = undo_snapshot
+        && &snapshot.target == target
+    {
+        inner = inner.child(render_undo_banner(
+            snapshot,
+            palette,
+            callbacks.on_undo_starter,
+        ));
+    }
+
+    div()
+        .w_full()
+        .flex_shrink_0()
+        .px(px(space::S6U))
+        .pt(px(space::S4U))
+        .pb(px(space::S2U))
+        .flex()
+        .justify_center()
+        .child(inner)
+}
+
+pub(crate) fn render_draft_protection_modal(
+    pending: &PendingStarterPrompt,
+    focus_handle: &FocusHandle,
+    palette: &'static ThemePalette,
+    callbacks: DraftProtectionCallbacks,
+) -> Div {
+    let (action_bg, action_fg) = primary_action_style(palette, true);
+    let (badge_fg, badge_bg, badge_border) = palette.badge_colors(StatusTone::Needs);
+    let cancel_on_key = callbacks.on_cancel.clone();
+    let cancel_on_click = callbacks.on_cancel;
+    let overwrite_on_click = callbacks.on_overwrite;
+    let append_on_click = callbacks.on_append;
+
+    let mut dialog = div()
+        .id("starter-draft-protection-dialog")
+        .track_focus(focus_handle)
+        .on_key_down(move |event: &KeyDownEvent, window, cx| {
+            if event.keystroke.key == "escape" {
+                cancel_on_key(window, cx);
+                cx.stop_propagation();
+            }
+        })
+        .on_mouse_down(MouseButton::Left, |_, _, cx| {
+            cx.stop_propagation();
+        })
+        .w_full()
+        .max_w(px(modal_layout::LIMIT_SWITCH_MAX_WIDTH_PX))
+        .p(px(space::S5U))
+        .rounded(px(radius::XL))
+        .bg(rgb(palette.s1))
+        .border_1()
+        .border_color(rgba(palette.line2))
+        .shadow(palette.lift_2())
+        .flex()
+        .flex_col()
+        .gap(px(space::S3U))
+        .child(
+            div()
+                .text_size(px(type_scale::TITLE))
+                .line_height(px(type_scale::LH_TITLE))
+                .font_weight(FontWeight::BOLD)
+                .text_color(rgb(palette.fg))
+                .child("작성 중인 초안을 보호할까요?"),
+        )
+        .child(
+            div()
+                .text_size(px(type_scale::UI))
+                .line_height(px(type_scale::LH_UI))
+                .text_color(rgb(palette.fg2))
+                .child(format!(
+                    "'{}' 예시를 넣기 전에 기존 입력을 어떻게 처리할지 골라 주세요. 바로 전송하지 않아요.",
+                    pending.starter_title
+                )),
+        );
+
+    if !pending.existing_text_empty {
+        dialog = dialog.child(
+            div()
+                .w_full()
+                .p(px(space::S3U))
+                .rounded(px(radius::MD))
+                .bg(rgb(palette.sunk))
+                .border_1()
+                .border_color(rgba(palette.line))
+                .flex()
+                .flex_col()
+                .gap(px(space::S1U))
+                .child(
+                    div()
+                        .text_size(px(type_scale::XS3))
+                        .line_height(px(type_scale::LH_XS3))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(rgb(palette.fg3))
+                        .child("현재 작성 중인 초안"),
+                )
+                .child(
+                    div()
+                        .w_full()
+                        .text_size(px(type_scale::XS2))
+                        .line_height(px(type_scale::LH_XS2))
+                        .text_color(rgb(palette.fg))
+                        .child(SharedString::from(pending.existing_draft_preview.clone())),
+                ),
+        );
+    }
+
+    let show_append = should_show_append_action(pending);
+    if pending.attachment_count > 0 {
+        let attachment_copy = if show_append {
+            format!(
+                "첨부 파일 {}개는 이어 붙이기·덮어쓰기·되돌리기 모두에서 그대로 유지돼요.",
+                pending.attachment_count
+            )
+        } else {
+            format!(
+                "첨부 파일 {}개는 초안 채우기·되돌리기 모두에서 그대로 유지돼요.",
+                pending.attachment_count
+            )
+        };
+        dialog = dialog.child(
+            div()
+                .w_full()
+                .px(px(space::S3U))
+                .py(px(space::S2U))
+                .rounded(px(radius::MD))
+                .bg(badge_bg)
+                .border_1()
+                .border_color(badge_border)
+                .text_size(px(type_scale::XS2))
+                .line_height(px(type_scale::LH_XS2))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(badge_fg)
+                .child(attachment_copy),
+        );
+    }
+
+    let mut actions = div()
+        .w_full()
+        .pt(px(space::S1U))
+        .flex()
+        .flex_wrap()
+        .items_center()
+        .justify_end()
+        .gap(px(space::S2U))
+        .child(
+            render_secondary_button("starter-draft-cancel", "취소", palette)
+                .on_click(move |_, window, cx| cancel_on_click(window, cx)),
+        );
+    if show_append {
+        actions = actions
+            .child(
+                render_secondary_button("starter-draft-overwrite", "덮어쓰기", palette)
+                    .on_click(move |_, window, cx| overwrite_on_click(window, cx)),
+            )
+            .child(
+                div()
+                    .id("starter-draft-append")
+                    .flex_shrink_0()
+                    .whitespace_nowrap()
+                    .px(px(space::S3_5U))
+                    .py(px(space::S1_5U))
+                    .rounded(px(radius::MD))
+                    .bg(action_bg)
+                    .text_size(px(type_scale::XS2))
+                    .line_height(px(type_scale::LH_XS2))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(action_fg)
+                    .shadow(palette.lift_1())
+                    .cursor_pointer()
+                    .on_click(move |_, window, cx| append_on_click(window, cx))
+                    .child("이어 붙이기"),
+            );
+    } else {
+        actions = actions.child(
+            div()
+                .id("starter-draft-overwrite")
+                .flex_shrink_0()
+                .whitespace_nowrap()
+                .px(px(space::S3_5U))
+                .py(px(space::S1_5U))
+                .rounded(px(radius::MD))
+                .bg(action_bg)
+                .text_size(px(type_scale::XS2))
+                .line_height(px(type_scale::LH_XS2))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(action_fg)
+                .shadow(palette.lift_1())
+                .cursor_pointer()
+                .on_click(move |_, window, cx| overwrite_on_click(window, cx))
+                .child("초안 채우기"),
+        );
+    }
+    dialog = dialog.child(actions);
+
+    render_modal_scrim(palette, dialog)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::PathBuf;
+
+    use crate::composer::{ComposerAttachment, ComposerAttachmentKind, ComposerBuffer};
+
+    use super::*;
+
+    fn sample_attachment(name: &str) -> ComposerAttachment {
+        ComposerAttachment {
+            path: PathBuf::from(format!("/tmp/{name}")),
+            name: name.to_string(),
+            size_bytes: 128,
+            kind: ComposerAttachmentKind::File,
+            media_type: "text/plain".to_string(),
+        }
+    }
+
+    #[test]
+    fn starter_tap_on_empty_composer_fills_draft_only_without_sending() {
+        let mut composer = ComposerBuffer::new();
+        let attachments: Vec<ComposerAttachment> = Vec::new();
+        let mut undo_slot = None;
+        let starter = &home_starter_cards()[0];
+
+        let outcome = handle_starter_tap(
+            DraftTargetKey::Home,
+            starter,
+            &mut composer,
+            &attachments,
+            &mut undo_slot,
+        );
+
+        assert_eq!(outcome, StarterTapOutcome::AppliedDirectly);
+        assert_eq!(
+            composer.text(),
+            "보낼 글이나 메모를 더 읽기 쉽게 다듬어 줘."
+        );
+        assert_eq!(composer.cursor_utf8(), composer.text().len());
+        assert!(undo_slot.is_some());
+    }
+
+    #[test]
+    fn project_resume_starter_opens_picker_without_mutating_draft() {
+        let mut composer = ComposerBuffer::new();
+        composer.replace_text_in_range(None, "기존 메모");
+        let attachments = vec![sample_attachment("memo.txt")];
+        let mut undo_slot = None;
+        let resume_starter = &home_starter_cards()[2];
+
+        let outcome = handle_starter_tap(
+            DraftTargetKey::Home,
+            resume_starter,
+            &mut composer,
+            &attachments,
+            &mut undo_slot,
+        );
+
+        assert_eq!(outcome, StarterTapOutcome::OpenProjectPicker);
+        assert_eq!(composer.text(), "기존 메모");
+        assert_eq!(attachments.len(), 1);
+        assert!(undo_slot.is_none());
+    }
+
+    #[test]
+    fn append_preserves_leading_trailing_whitespace_newlines_and_sets_cursor_end() {
+        let mut composer = ComposerBuffer::new();
+        let existing = "  첫 줄 메모\n둘째 줄   ";
+        composer.replace_text_in_range(None, existing);
+        composer.set_cursor_utf8(2);
+        let attachments = vec![sample_attachment("note.txt"), sample_attachment("plan.md")];
+        let mut undo_slot = None;
+        let starter = &home_starter_cards()[1];
+
+        let outcome = handle_starter_tap(
+            DraftTargetKey::Home,
+            starter,
+            &mut composer,
+            &attachments,
+            &mut undo_slot,
+        );
+        let pending = match outcome {
+            StarterTapOutcome::NeedsProtectionConfirm(p) => p,
+            other => panic!("expected protection confirm, got {other:?}"),
+        };
+        assert_eq!(pending.attachment_count, 2);
+        assert_eq!(pending.existing_draft_preview, existing);
+
+        let applied = resolve_pending_starter(
+            &pending,
+            StarterResolutionMode::Append,
+            &mut composer,
+            &attachments,
+            &mut undo_slot,
+        );
+        assert!(applied);
+        let expected = format!("{existing}\n{}", pending.prompt);
+        assert_eq!(composer.text(), expected);
+        assert_eq!(composer.cursor_utf8(), expected.len());
+        assert_eq!(attachments.len(), 2);
+
+        let undone = undo_last_starter_apply(
+            &DraftTargetKey::Home,
+            &mut composer,
+            &attachments,
+            &mut undo_slot,
+        );
+        assert!(undone);
+        assert_eq!(composer.text(), existing);
+        assert_eq!(composer.cursor_utf8(), 2);
+        assert_eq!(attachments.len(), 2);
+    }
+
+    #[test]
+    fn overwrite_and_undo_preserve_attachments_even_when_text_was_empty() {
+        let mut composer = ComposerBuffer::new();
+        let attachments = vec![sample_attachment("draft.pdf")];
+        let mut undo_slot = None;
+        let starter = &project_neutral_starter_cards()[0];
+
+        let outcome = handle_starter_tap(
+            DraftTargetKey::Project("proj-1".to_string()),
+            starter,
+            &mut composer,
+            &attachments,
+            &mut undo_slot,
+        );
+        let pending = match outcome {
+            StarterTapOutcome::NeedsProtectionConfirm(p) => p,
+            other => panic!("expected protection confirm for attachment-only draft, got {other:?}"),
+        };
+        assert!(pending.existing_text_empty);
+        assert!(!should_show_append_action(&pending));
+        assert_eq!(pending.attachment_count, 1);
+
+        let applied = resolve_pending_starter(
+            &pending,
+            StarterResolutionMode::Overwrite,
+            &mut composer,
+            &attachments,
+            &mut undo_slot,
+        );
+        assert!(applied);
+        assert_eq!(composer.text(), pending.prompt);
+        assert_eq!(composer.cursor_utf8(), pending.prompt.len());
+        assert_eq!(attachments.len(), 1);
+
+        let wrong_target_undo = undo_last_starter_apply(
+            &DraftTargetKey::Home,
+            &mut composer,
+            &attachments,
+            &mut undo_slot,
+        );
+        assert!(!wrong_target_undo);
+
+        let undone = undo_last_starter_apply(
+            &DraftTargetKey::Project("proj-1".to_string()),
+            &mut composer,
+            &attachments,
+            &mut undo_slot,
+        );
+        assert!(undone);
+        assert_eq!(composer.text(), "");
+        assert_eq!(attachments.len(), 1);
+    }
+
+    #[test]
+    fn ime_composition_blocks_starter_tap_resolve_undo_and_target_switch() {
+        let mut composer = ComposerBuffer::new();
+        composer.replace_and_mark_text_in_range(None, "한", None);
+        assert!(composer.is_composing());
+        let mut attachments = vec![sample_attachment("hangul.txt")];
+        let mut undo_slot = Some(DraftUndoSnapshot {
+            target: DraftTargetKey::Home,
+            previous_text: "이전".to_string(),
+            previous_cursor_utf8: 0,
+            previous_attachment_count: 1,
+            applied_text: "한".to_string(),
+            applied_attachment_ids: attachment_fingerprints(&attachments),
+            applied_starter_title: "글 다듬기",
+        });
+
+        let outcome = handle_starter_tap(
+            DraftTargetKey::Home,
+            &home_starter_cards()[0],
+            &mut composer,
+            &attachments,
+            &mut undo_slot,
+        );
+        assert_eq!(outcome, StarterTapOutcome::BlockedByImeComposition);
+        assert_eq!(composer.text(), "한");
+
+        let picker_outcome = handle_starter_tap(
+            DraftTargetKey::Home,
+            &home_starter_cards()[2],
+            &mut composer,
+            &attachments,
+            &mut undo_slot,
+        );
+        assert_eq!(picker_outcome, StarterTapOutcome::BlockedByImeComposition);
+
+        let pending = PendingStarterPrompt {
+            target: DraftTargetKey::Home,
+            starter_title: "글 다듬기",
+            prompt: "보낼 글이나 메모를 더 읽기 쉽게 다듬어 줘.",
+            existing_draft_preview: "한".to_string(),
+            existing_text_empty: false,
+            attachment_count: 1,
+        };
+        assert!(!resolve_pending_starter(
+            &pending,
+            StarterResolutionMode::Append,
+            &mut composer,
+            &attachments,
+            &mut undo_slot,
+        ));
+        assert!(!undo_last_starter_apply(
+            &DraftTargetKey::Home,
+            &mut composer,
+            &attachments,
+            &mut undo_slot,
+        ));
+
+        let mut store = IsolatedDraftStore::new();
+        assert!(!store.switch_target(
+            DraftTargetKey::Project("proj-2".to_string()),
+            &mut composer,
+            &mut attachments,
+        ));
+        assert_eq!(composer.text(), "한");
+        assert!(composer.is_composing());
+    }
+
+    #[test]
+    fn initial_home_draft_is_preserved_on_first_switch_without_prior_selection() {
+        let mut store = IsolatedDraftStore::new();
+        let mut composer = ComposerBuffer::new();
+        let mut attachments = vec![sample_attachment("initial.txt")];
+        composer.replace_text_in_range(None, "첫 홈 초안");
+
+        assert!(store.switch_target(
+            DraftTargetKey::Project("proj-first".to_string()),
+            &mut composer,
+            &mut attachments,
+        ));
+        assert_eq!(composer.text(), "");
+        assert!(attachments.is_empty());
+
+        assert!(store.switch_target(DraftTargetKey::Home, &mut composer, &mut attachments));
+        assert_eq!(composer.text(), "첫 홈 초안");
+        assert_eq!(attachments.len(), 1);
+        assert_eq!(attachments[0].name, "initial.txt");
+    }
+
+    #[test]
+    fn explicit_prefill_updates_active_target_without_corrupting_previous_target() {
+        let mut store = IsolatedDraftStore::new();
+        let mut composer = ComposerBuffer::new();
+        let mut attachments: Vec<ComposerAttachment> = Vec::new();
+        composer.replace_text_in_range(None, "홈 기존 초안");
+
+        assert!(store.prepare_prefill_target(
+            DraftTargetKey::Project("proj-prefill".to_string()),
+            &composer,
+            &attachments,
+        ));
+        assert_eq!(
+            store.active_target(),
+            Some(&DraftTargetKey::Project("proj-prefill".to_string()))
+        );
+        set_composer_text_cursor_end(&mut composer, "명시적 프리필 문구");
+
+        assert!(store.switch_target(DraftTargetKey::Home, &mut composer, &mut attachments));
+        assert_eq!(composer.text(), "홈 기존 초안");
+
+        assert!(store.switch_target(
+            DraftTargetKey::Project("proj-prefill".to_string()),
+            &mut composer,
+            &mut attachments,
+        ));
+        assert_eq!(composer.text(), "명시적 프리필 문구");
+    }
+
+    #[test]
+    fn pending_starter_modal_rejects_target_mismatch_and_keeps_open_during_ime() {
+        let mut composer = ComposerBuffer::new();
+        composer.replace_text_in_range(None, "기존 메모");
+        let attachments: Vec<ComposerAttachment> = Vec::new();
+        let mut undo_slot = None;
+        let starter = &home_starter_cards()[0];
+        let pending = match handle_starter_tap(
+            DraftTargetKey::Home,
+            starter,
+            &mut composer,
+            &attachments,
+            &mut undo_slot,
+        ) {
+            StarterTapOutcome::NeedsProtectionConfirm(p) => p,
+            other => panic!("expected protection confirm, got {other:?}"),
+        };
+        assert!(should_show_append_action(&pending));
+
+        let mut mismatch_slot = Some(pending.clone());
+        let mismatch = resolve_pending_starter_slot(
+            &mut mismatch_slot,
+            &DraftTargetKey::Project("proj-other".to_string()),
+            Some(StarterResolutionMode::Append),
+            &mut composer,
+            &attachments,
+            &mut undo_slot,
+        );
+        assert_eq!(
+            mismatch,
+            StarterModalResolveOutcome::DiscardedTargetMismatch
+        );
+        assert!(mismatch_slot.is_none());
+        assert_eq!(composer.text(), "기존 메모");
+        assert!(undo_slot.is_none());
+
+        composer.replace_and_mark_text_in_range(None, "가", None);
+        assert!(composer.is_composing());
+        let mut ime_slot = Some(pending);
+        let kept = resolve_pending_starter_slot(
+            &mut ime_slot,
+            &DraftTargetKey::Home,
+            Some(StarterResolutionMode::Append),
+            &mut composer,
+            &attachments,
+            &mut undo_slot,
+        );
+        assert_eq!(kept, StarterModalResolveOutcome::KeptOpenForImeComposition);
+        assert!(ime_slot.is_some());
+        assert_eq!(composer.text(), "기존 메모가");
+
+        composer.unmark_text();
+        let applied = resolve_pending_starter_slot(
+            &mut ime_slot,
+            &DraftTargetKey::Home,
+            Some(StarterResolutionMode::Append),
+            &mut composer,
+            &attachments,
+            &mut undo_slot,
+        );
+        assert_eq!(applied, StarterModalResolveOutcome::Applied);
+        assert!(ime_slot.is_none());
+        assert!(composer.text().starts_with("기존 메모가\n"));
+    }
+
+    #[test]
+    fn undo_never_clobbers_subsequent_user_text_or_attachment_edits() {
+        let mut composer = ComposerBuffer::new();
+        let mut attachments = vec![sample_attachment("a.txt")];
+        let mut undo_slot = None;
+        let starter = &home_starter_cards()[0];
+
+        let outcome = handle_starter_tap(
+            DraftTargetKey::Home,
+            starter,
+            &mut composer,
+            &attachments,
+            &mut undo_slot,
+        );
+        let pending = match outcome {
+            StarterTapOutcome::NeedsProtectionConfirm(p) => p,
+            other => panic!("expected protection confirm, got {other:?}"),
+        };
+        assert!(resolve_pending_starter(
+            &pending,
+            StarterResolutionMode::Overwrite,
+            &mut composer,
+            &attachments,
+            &mut undo_slot,
+        ));
+        let applied_text = composer.text().to_string();
+
+        composer.replace_text_in_range(None, " 추가 수정");
+        let edited_text = composer.text().to_string();
+        assert_ne!(edited_text, applied_text);
+
+        assert!(!undo_last_starter_apply(
+            &DraftTargetKey::Home,
+            &mut composer,
+            &attachments,
+            &mut undo_slot,
+        ));
+        assert_eq!(composer.text(), edited_text);
+        assert!(undo_slot.is_none());
+
+        composer.clear();
+        assert!(resolve_pending_starter(
+            &pending,
+            StarterResolutionMode::Overwrite,
+            &mut composer,
+            &attachments,
+            &mut undo_slot,
+        ));
+        attachments.push(sample_attachment("b.txt"));
+        assert!(!undo_last_starter_apply(
+            &DraftTargetKey::Home,
+            &mut composer,
+            &attachments,
+            &mut undo_slot,
+        ));
+        assert_eq!(composer.text(), pending.prompt);
+        assert!(undo_slot.is_none());
+    }
+
+    #[test]
+    fn isolated_draft_store_separates_home_projects_sessions_bots_and_rooms() {
+        let mut store = IsolatedDraftStore::new();
+        let mut composer = ComposerBuffer::new();
+        let mut attachments: Vec<ComposerAttachment> = Vec::new();
+
+        assert!(store.switch_target(DraftTargetKey::Home, &mut composer, &mut attachments));
+        composer.replace_text_in_range(None, "  홈 초안\n");
+        attachments.push(sample_attachment("home.txt"));
+
+        assert!(store.switch_target(
+            DraftTargetKey::Project("p-alpha".to_string()),
+            &mut composer,
+            &mut attachments,
+        ));
+        assert_eq!(composer.text(), "");
+        assert!(attachments.is_empty());
+        composer.replace_text_in_range(None, "프로젝트 초안");
+
+        assert!(store.switch_target(
+            DraftTargetKey::Session("sess-1".to_string()),
+            &mut composer,
+            &mut attachments,
+        ));
+        assert_eq!(composer.text(), "");
+        composer.replace_text_in_range(None, "세션 초안");
+
+        assert!(store.switch_target(
+            DraftTargetKey::Bot("bot-1".to_string()),
+            &mut composer,
+            &mut attachments,
+        ));
+        assert_eq!(composer.text(), "");
+        composer.replace_text_in_range(None, "개인 봇 초안");
+
+        assert!(store.switch_target(
+            DraftTargetKey::Room("room-1".to_string()),
+            &mut composer,
+            &mut attachments,
+        ));
+        assert_eq!(composer.text(), "");
+        composer.replace_text_in_range(None, "그룹 초안");
+
+        assert!(store.switch_target(DraftTargetKey::Home, &mut composer, &mut attachments));
+        assert_eq!(composer.text(), "  홈 초안\n");
+        assert_eq!(attachments.len(), 1);
+        assert_eq!(attachments[0].name, "home.txt");
+
+        assert!(store.switch_target(
+            DraftTargetKey::Project("p-alpha".to_string()),
+            &mut composer,
+            &mut attachments,
+        ));
+        assert_eq!(composer.text(), "프로젝트 초안");
+        assert!(attachments.is_empty());
+
+        assert!(store.switch_target(
+            DraftTargetKey::Session("sess-1".to_string()),
+            &mut composer,
+            &mut attachments,
+        ));
+        assert_eq!(composer.text(), "세션 초안");
+
+        assert!(store.switch_target(
+            DraftTargetKey::Bot("bot-1".to_string()),
+            &mut composer,
+            &mut attachments,
+        ));
+        assert_eq!(composer.text(), "개인 봇 초안");
+
+        assert!(store.switch_target(
+            DraftTargetKey::Room("room-1".to_string()),
+            &mut composer,
+            &mut attachments,
+        ));
+        assert_eq!(composer.text(), "그룹 초안");
+    }
+
+    #[test]
+    fn switching_between_two_sessions_in_same_project_preserves_each_draft() {
+        let mut store = IsolatedDraftStore::new();
+        let mut composer = ComposerBuffer::new();
+        let mut attachments: Vec<ComposerAttachment> = Vec::new();
+
+        let task_a = resolve_project_thread_target(Some("proj-same"), Some("sess-a"), None, false);
+        let task_b = resolve_project_thread_target(Some("proj-same"), Some("sess-b"), None, false);
+        let new_draft = resolve_project_thread_target(Some("proj-same"), None, None, true);
+        assert_ne!(task_a, task_b);
+        assert_ne!(task_a, new_draft);
+        assert_ne!(task_b, new_draft);
+
+        assert!(store.switch_target(task_a.clone(), &mut composer, &mut attachments));
+        composer.replace_text_in_range(None, "첫 번째 작업 초안");
+        attachments.push(sample_attachment("task-a.txt"));
+
+        assert!(store.switch_target(task_b.clone(), &mut composer, &mut attachments));
+        assert_eq!(composer.text(), "");
+        assert!(attachments.is_empty());
+        composer.replace_text_in_range(None, "두 번째 작업 초안");
+
+        assert!(store.switch_target(new_draft.clone(), &mut composer, &mut attachments));
+        assert_eq!(composer.text(), "");
+        composer.replace_text_in_range(None, "같은 프로젝트 새 작업 초안");
+
+        assert!(store.switch_target(task_a, &mut composer, &mut attachments));
+        assert_eq!(composer.text(), "첫 번째 작업 초안");
+        assert_eq!(attachments.len(), 1);
+        assert_eq!(attachments[0].name, "task-a.txt");
+
+        assert!(store.switch_target(task_b, &mut composer, &mut attachments));
+        assert_eq!(composer.text(), "두 번째 작업 초안");
+        assert!(attachments.is_empty());
+
+        assert!(store.switch_target(new_draft, &mut composer, &mut attachments));
+        assert_eq!(composer.text(), "같은 프로젝트 새 작업 초안");
+    }
+
+    #[test]
+    fn thread_draft_owner_follows_loaded_session_across_home_and_project_modes() {
+        assert_eq!(
+            resolve_thread_draft_owner(false, Some("proj-a"), None, None, false),
+            DraftTargetKey::Home
+        );
+        assert_eq!(
+            resolve_thread_draft_owner(false, None, Some("orch"), Some("orch"), false),
+            DraftTargetKey::Home
+        );
+        assert_eq!(
+            resolve_thread_draft_owner(false, Some("proj-a"), Some("sess-a"), Some("orch"), false),
+            DraftTargetKey::Session("sess-a".to_string())
+        );
+        assert_eq!(
+            resolve_thread_draft_owner(true, Some("proj-a"), Some("orch"), Some("orch"), false),
+            DraftTargetKey::Home
+        );
+        assert_eq!(
+            resolve_thread_draft_owner(true, Some("proj-a"), Some("sess-a"), Some("orch"), false),
+            DraftTargetKey::Session("sess-a".to_string())
+        );
+        assert_eq!(
+            resolve_thread_draft_owner(true, Some("proj-a"), None, Some("orch"), false),
+            DraftTargetKey::Project("proj-a".to_string())
+        );
+        assert_eq!(
+            resolve_thread_draft_owner(false, Some("proj-a"), None, Some("orch"), true),
+            DraftTargetKey::Project("proj-a".to_string())
+        );
+        assert_eq!(
+            resolve_thread_draft_owner(false, None, None, Some("orch"), true),
+            DraftTargetKey::Home
+        );
+    }
+
+    #[test]
+    fn home_shortcut_with_project_session_loaded_keeps_session_draft_out_of_home() {
+        let mut store = IsolatedDraftStore::new();
+        let mut composer = ComposerBuffer::new();
+        let mut attachments: Vec<ComposerAttachment> = Vec::new();
+
+        let session_a =
+            resolve_thread_draft_owner(true, Some("proj-a"), Some("sess-a"), Some("orch"), false);
+        assert!(store.switch_target(session_a.clone(), &mut composer, &mut attachments));
+        composer.replace_text_in_range(None, "세션 A 초안");
+        attachments.push(sample_attachment("sess-a.txt"));
+
+        let owner_after_home_shortcut =
+            resolve_thread_draft_owner(false, Some("proj-a"), Some("sess-a"), Some("orch"), false);
+        assert_eq!(owner_after_home_shortcut, session_a);
+        store.save_current(owner_after_home_shortcut, &composer, &attachments);
+
+        let home = resolve_thread_draft_owner(false, None, Some("orch"), Some("orch"), false);
+        assert!(store.restore_target(home, &mut composer, &mut attachments));
+        assert_eq!(composer.text(), "");
+        assert!(attachments.is_empty());
+
+        assert!(store.restore_target(session_a, &mut composer, &mut attachments));
+        assert_eq!(composer.text(), "세션 A 초안");
+        assert_eq!(attachments.len(), 1);
+        assert_eq!(attachments[0].name, "sess-a.txt");
+    }
+
+    #[test]
+    fn first_bot_switch_after_entering_bots_without_selection_keeps_preselected_bot_draft() {
+        let mut bots = IsolatedDraftStore::empty();
+        let mut composer = ComposerBuffer::new();
+        let mut no_attachments: Vec<ComposerAttachment> = Vec::new();
+        composer.replace_text_in_range(None, "미리 선택된 봇 초안");
+
+        assert!(bots.switch_target_from(
+            Some(DraftTargetKey::Bot("bot-x".to_string())),
+            DraftTargetKey::Bot("bot-y".to_string()),
+            &mut composer,
+            &mut no_attachments,
+        ));
+        assert_eq!(composer.text(), "");
+        composer.replace_text_in_range(None, "두 번째 봇 초안");
+
+        assert!(bots.switch_target_from(
+            Some(DraftTargetKey::Bot("bot-y".to_string())),
+            DraftTargetKey::Bot("bot-x".to_string()),
+            &mut composer,
+            &mut no_attachments,
+        ));
+        assert_eq!(composer.text(), "미리 선택된 봇 초안");
+
+        assert!(bots.switch_target_from(
+            Some(DraftTargetKey::Bot("bot-x".to_string())),
+            DraftTargetKey::Bot("bot-y".to_string()),
+            &mut composer,
+            &mut no_attachments,
+        ));
+        assert_eq!(composer.text(), "두 번째 봇 초안");
+    }
+
+    #[test]
+    fn initial_home_to_bot_to_home_keeps_thread_and_bot_drafts_in_separate_stores() {
+        let mut thread = IsolatedDraftStore::new();
+        let mut bots = IsolatedDraftStore::empty();
+        let mut thread_composer = ComposerBuffer::new();
+        let mut thread_attachments = vec![sample_attachment("home.txt")];
+        let mut bot_composer = ComposerBuffer::new();
+        let mut no_attachments: Vec<ComposerAttachment> = Vec::new();
+        thread_composer.replace_text_in_range(None, "최초 홈 초안");
+
+        let home_owner = resolve_thread_draft_owner(false, None, None, None, false);
+        thread.save_current(home_owner, &thread_composer, &thread_attachments);
+        assert!(bots.switch_target_from(
+            None,
+            DraftTargetKey::Bot("bot-x".to_string()),
+            &mut bot_composer,
+            &mut no_attachments,
+        ));
+        bot_composer.replace_text_in_range(None, "봇 초안");
+
+        let fallback = thread.active_target().cloned().expect("thread owner");
+        assert_eq!(fallback, DraftTargetKey::Home);
+        thread.save_current(fallback, &thread_composer, &thread_attachments);
+        bots.save_current(
+            DraftTargetKey::Bot("bot-x".to_string()),
+            &bot_composer,
+            &no_attachments,
+        );
+        assert!(thread.restore_target(
+            DraftTargetKey::Home,
+            &mut thread_composer,
+            &mut thread_attachments,
+        ));
+        assert_eq!(thread_composer.text(), "최초 홈 초안");
+        assert_eq!(thread_attachments.len(), 1);
+        assert_eq!(thread_attachments[0].name, "home.txt");
+        assert_eq!(bot_composer.text(), "봇 초안");
+    }
+
+    fn origin(server: &str, chat: Chat) -> Origin {
+        Origin {
+            server: Arc::from(server),
+            chat,
+        }
+    }
+
+    fn existing(sid: &str) -> Chat {
+        Chat::Existing(Arc::from(sid))
+    }
+
+    fn draft_of(text: &str, attachment: Option<&str>) -> IsolatedComposerDraft {
+        IsolatedComposerDraft {
+            text: text.to_string(),
+            cursor_utf8: text.len(),
+            attachments: attachment.map(sample_attachment).into_iter().collect(),
+        }
+    }
+
+    #[test]
+    fn classify_pane_draft_change_separates_draft_session_and_server_swaps() {
+        let fresh = origin("srv-a", Chat::New(1));
+        let sess_a = origin("srv-a", existing("sess-a"));
+        let other_server = origin("srv-b", existing("sess-a"));
+        let outgoing = |_: &Origin| Some(draft_of("나가는 초안", None));
+
+        assert_eq!(
+            classify_pane_draft_change(None, Some(&sess_a), outgoing),
+            PaneDraftChange::Unchanged
+        );
+        assert_eq!(
+            classify_pane_draft_change(Some(&sess_a), Some(&sess_a), outgoing),
+            PaneDraftChange::Unchanged
+        );
+        assert_eq!(
+            classify_pane_draft_change(Some(&fresh), Some(&sess_a), outgoing),
+            PaneDraftChange::FromDraft(Some(draft_of("나가는 초안", None)))
+        );
+        assert_eq!(
+            classify_pane_draft_change(Some(&sess_a), Some(&fresh), outgoing),
+            PaneDraftChange::FromSession(Some(draft_of("나가는 초안", None)))
+        );
+        assert_eq!(
+            classify_pane_draft_change(Some(&sess_a), Some(&other_server), outgoing),
+            PaneDraftChange::ServerChanged
+        );
+    }
+
+    #[test]
+    fn bypassed_session_change_keeps_each_session_draft_with_its_session() {
+        let mut store = IsolatedDraftStore::new();
+        let mut composer = ComposerBuffer::new();
+        let mut attachments: Vec<ComposerAttachment> = Vec::new();
+        let sess_a = DraftTargetKey::Session("sess-a".to_string());
+        let sess_n = DraftTargetKey::Session("sess-n".to_string());
+
+        assert!(store.transfer_owner(
+            sess_a.clone(),
+            PaneDraftChange::Unchanged,
+            &mut composer,
+            &mut attachments,
+        ));
+        composer.replace_text_in_range(None, "세션 A 초안");
+        attachments.push(sample_attachment("a.txt"));
+
+        composer.clear();
+        attachments.clear();
+        composer.replace_text_in_range(None, "세션 N 이전 입력");
+        assert!(store.transfer_owner(
+            sess_n.clone(),
+            PaneDraftChange::FromSession(Some(draft_of("세션 A 초안", Some("a.txt")))),
+            &mut composer,
+            &mut attachments,
+        ));
+        assert_eq!(composer.text(), "세션 N 이전 입력");
+        assert!(attachments.is_empty());
+
+        composer.clear();
+        assert!(store.transfer_owner(
+            sess_a,
+            PaneDraftChange::FromSession(Some(draft_of("세션 N 이전 입력", None))),
+            &mut composer,
+            &mut attachments,
+        ));
+        assert_eq!(composer.text(), "세션 A 초안");
+        assert_eq!(attachments.len(), 1);
+        assert_eq!(attachments[0].name, "a.txt");
+
+        assert!(store.transfer_owner(
+            sess_n,
+            PaneDraftChange::FromSession(Some(draft_of("세션 A 초안", Some("a.txt")))),
+            &mut composer,
+            &mut attachments,
+        ));
+        assert_eq!(composer.text(), "세션 N 이전 입력");
+        assert!(attachments.is_empty());
+    }
+
+    #[test]
+    fn late_orchestrator_attach_brings_home_draft_out_of_the_fresh_chat() {
+        let mut store = IsolatedDraftStore::new();
+        let mut composer = ComposerBuffer::new();
+        let mut attachments: Vec<ComposerAttachment> = Vec::new();
+
+        assert!(store.transfer_owner(
+            DraftTargetKey::Home,
+            PaneDraftChange::FromDraft(Some(draft_of("연결 전 홈 초안", Some("home.txt")))),
+            &mut composer,
+            &mut attachments,
+        ));
+        assert_eq!(composer.text(), "연결 전 홈 초안");
+        assert_eq!(attachments.len(), 1);
+        assert_eq!(attachments[0].name, "home.txt");
+        assert_eq!(store.active_target(), Some(&DraftTargetKey::Home));
+    }
+
+    #[test]
+    fn fresh_home_conversation_and_server_change_do_not_carry_drafts() {
+        let mut store = IsolatedDraftStore::new();
+        let mut composer = ComposerBuffer::new();
+        let mut attachments: Vec<ComposerAttachment> = Vec::new();
+
+        assert!(store.transfer_owner(
+            DraftTargetKey::Home,
+            PaneDraftChange::FromSession(Some(draft_of("이전 홈 대화 초안", None))),
+            &mut composer,
+            &mut attachments,
+        ));
+        assert_eq!(composer.text(), "");
+
+        let sess_a = DraftTargetKey::Session("sess-a".to_string());
+        assert!(store.transfer_owner(
+            sess_a.clone(),
+            PaneDraftChange::ServerChanged,
+            &mut composer,
+            &mut attachments,
+        ));
+        assert_eq!(composer.text(), "");
+        assert_eq!(store.active_target(), Some(&sess_a));
+
+        assert!(store.transfer_owner(
+            DraftTargetKey::Home,
+            PaneDraftChange::Unchanged,
+            &mut composer,
+            &mut attachments,
+        ));
+        assert_eq!(composer.text(), "");
+    }
+
+    #[test]
+    fn bot_panel_reselection_moves_draft_and_attachments_with_their_owner() {
+        let mut bots = IsolatedDraftStore::empty();
+        let mut composer = ComposerBuffer::new();
+        let mut attachments = vec![sample_attachment("bot-x.png")];
+        composer.replace_text_in_range(None, "선택 전 입력");
+        let bot_x = DraftTargetKey::Bot("bot-x".to_string());
+        let room = DraftTargetKey::Room("room-1".to_string());
+
+        assert!(bots.transfer_owner(
+            bot_x.clone(),
+            PaneDraftChange::Unchanged,
+            &mut composer,
+            &mut attachments,
+        ));
+        assert_eq!(composer.text(), "선택 전 입력");
+        assert_eq!(attachments.len(), 1);
+
+        assert!(bots.transfer_owner(
+            room.clone(),
+            PaneDraftChange::Unchanged,
+            &mut composer,
+            &mut attachments,
+        ));
+        assert_eq!(composer.text(), "");
+        assert!(attachments.is_empty());
+        composer.replace_text_in_range(None, "방 초안");
+
+        assert!(bots.transfer_owner(
+            bot_x,
+            PaneDraftChange::Unchanged,
+            &mut composer,
+            &mut attachments,
+        ));
+        assert_eq!(composer.text(), "선택 전 입력");
+        assert_eq!(attachments[0].name, "bot-x.png");
+
+        assert!(bots.transfer_owner(
+            room,
+            PaneDraftChange::Unchanged,
+            &mut composer,
+            &mut attachments,
+        ));
+        assert_eq!(composer.text(), "방 초안");
+        assert!(attachments.is_empty());
+    }
+
+    #[test]
+    fn checkpointed_prefill_adopt_keeps_previous_owner_draft_and_new_prefill() {
+        let mut store = IsolatedDraftStore::new();
+        let mut composer = ComposerBuffer::new();
+        let mut attachments = vec![sample_attachment("home.txt")];
+        composer.replace_text_in_range(None, "홈 작성 중");
+        let project = DraftTargetKey::Project("proj-a".to_string());
+
+        store.checkpoint(&composer, &attachments);
+        assert!(store.is_checkpointed());
+        composer.clear();
+        attachments.clear();
+        composer.replace_text_in_range(None, "시작 문구");
+        assert!(store.adopt_owner(
+            project.clone(),
+            PaneDraftChange::Unchanged,
+            &mut composer,
+            &mut attachments,
+        ));
+        assert!(!store.is_checkpointed());
+        assert_eq!(composer.text(), "시작 문구");
+
+        assert!(store.transfer_owner(
+            DraftTargetKey::Home,
+            PaneDraftChange::Unchanged,
+            &mut composer,
+            &mut attachments,
+        ));
+        assert_eq!(composer.text(), "홈 작성 중");
+        assert_eq!(attachments[0].name, "home.txt");
+
+        assert!(store.transfer_owner(
+            project,
+            PaneDraftChange::Unchanged,
+            &mut composer,
+            &mut attachments,
+        ));
+        assert_eq!(composer.text(), "시작 문구");
+    }
+
+    #[test]
+    fn owner_transfer_waits_while_ime_is_composing() {
+        let mut store = IsolatedDraftStore::new();
+        let mut composer = ComposerBuffer::new();
+        let mut attachments: Vec<ComposerAttachment> = Vec::new();
+        composer.replace_and_mark_text_in_range(None, "한", None);
+        assert!(composer.is_composing());
+
+        assert!(!store.transfer_owner(
+            DraftTargetKey::Session("sess-a".to_string()),
+            PaneDraftChange::Unchanged,
+            &mut composer,
+            &mut attachments,
+        ));
+        assert_eq!(store.active_target(), Some(&DraftTargetKey::Home));
+        assert_eq!(composer.text(), "한");
+    }
+
+    #[test]
+    fn responsive_grid_and_evidence_breakpoints_match_d_option_thresholds() {
+        assert_eq!(
+            resolve_starter_grid_layout(1440.0),
+            StarterGridLayout::ThreeColumn
+        );
+        assert_eq!(
+            resolve_starter_grid_layout(700.0),
+            StarterGridLayout::ThreeColumn
+        );
+        assert_eq!(
+            resolve_starter_grid_layout(699.0),
+            StarterGridLayout::SingleColumn
+        );
+        assert!(!should_use_modal_evidence_fallback(1440.0));
+        assert!(!should_use_modal_evidence_fallback(1080.0));
+        assert!(should_use_modal_evidence_fallback(1079.0));
+    }
+
+    #[test]
+    fn project_neutral_starters_do_not_depend_on_project_name_classification() {
+        let cards = project_neutral_starter_cards();
+        assert_eq!(cards.len(), 3);
+        for card in cards {
+            assert!(!card.title.contains("PR"));
+            assert!(!card.title.contains("코드"));
+            assert!(!card.title.contains("낭독회"));
+            assert!(!card.title.contains("산책"));
+        }
+        let preview = format_draft_preview(&"가".repeat(150), DRAFT_PREVIEW_MAX_CHARS);
+        assert_eq!(preview.chars().count(), DRAFT_PREVIEW_MAX_CHARS + 1);
+        assert!(preview.ends_with('…'));
+    }
+
+    #[test]
+    fn same_server_reconnect_preserves_session_owner_without_migrating_to_home() {
+        let s1 = DraftConnectionScope::Bound(Arc::from("server-1#acct:aaa"));
+        let mut store = IsolatedDraftStore::new();
+        let mut composer = ComposerBuffer::new();
+        let mut attachments: Vec<ComposerAttachment> = Vec::new();
+        composer.replace_text_in_range(None, "홈 초안");
+        assert!(!store.on_connection_scope_changed(s1.clone(), &mut composer, &mut attachments));
+        let sess_key = ScopedDraftOwnerKey::new(
+            s1.clone(),
+            Some("proj-1".to_string()),
+            DraftTargetKey::Session("sess-a".to_string()),
+        );
+        assert!(store.transfer_scoped_owner(
+            sess_key.clone(),
+            PaneDraftChange::Unchanged,
+            false,
+            &mut composer,
+            &mut attachments,
+        ));
+        composer.replace_text_in_range(None, "세션 A 초안");
+
+        assert!(!store.on_connection_scope_changed(s1.clone(), &mut composer, &mut attachments));
+        assert_eq!(store.active_owner(), Some(&sess_key));
+        assert_eq!(composer.text(), "세션 A 초안");
+
+        let home_key = ScopedDraftOwnerKey::new(s1, None, DraftTargetKey::Home);
+        assert!(store.transfer_scoped_owner(
+            home_key,
+            PaneDraftChange::Unchanged,
+            false,
+            &mut composer,
+            &mut attachments,
+        ));
+        assert_eq!(composer.text(), "홈 초안");
+    }
+
+    #[test]
+    fn host_switch_clears_composer_blocks_unconfirmed_restore_and_isolates_by_scope() {
+        let s1 = DraftConnectionScope::Bound(Arc::from("server-1#acct:aaa"));
+        let s2 = DraftConnectionScope::Bound(Arc::from("server-2#acct:bbb"));
+        let mut store = IsolatedDraftStore::new();
+        let mut composer = ComposerBuffer::new();
+        let mut attachments: Vec<ComposerAttachment> = Vec::new();
+        assert!(!store.on_connection_scope_changed(s1.clone(), &mut composer, &mut attachments));
+        let s1_sess = ScopedDraftOwnerKey::new(
+            s1.clone(),
+            Some("proj-1".to_string()),
+            DraftTargetKey::Session("sess-a".to_string()),
+        );
+        assert!(store.transfer_scoped_owner(
+            s1_sess.clone(),
+            PaneDraftChange::Unchanged,
+            false,
+            &mut composer,
+            &mut attachments,
+        ));
+        composer.replace_text_in_range(None, "서버 1 비밀 초안");
+        attachments.push(sample_attachment("s1.txt"));
+
+        assert!(store.on_connection_scope_changed(s2.clone(), &mut composer, &mut attachments));
+        assert_eq!(composer.text(), "");
+        assert!(attachments.is_empty());
+        assert!(store.is_awaiting_scope_confirmation());
+
+        let s2_home = ScopedDraftOwnerKey::new(s2.clone(), None, DraftTargetKey::Home);
+        assert!(!store.transfer_scoped_owner(
+            s2_home.clone(),
+            PaneDraftChange::ServerChanged,
+            false,
+            &mut composer,
+            &mut attachments,
+        ));
+        assert_eq!(composer.text(), "");
+
+        store.confirm_connection_scope();
+        assert!(store.transfer_scoped_owner(
+            s2_home,
+            PaneDraftChange::ServerChanged,
+            false,
+            &mut composer,
+            &mut attachments,
+        ));
+        assert_eq!(composer.text(), "");
+        assert!(attachments.is_empty());
+
+        assert!(store.on_connection_scope_changed(s1.clone(), &mut composer, &mut attachments));
+        store.confirm_connection_scope();
+        assert!(store.transfer_scoped_owner(
+            s1_sess,
+            PaneDraftChange::ServerChanged,
+            false,
+            &mut composer,
+            &mut attachments,
+        ));
+        assert_eq!(composer.text(), "서버 1 비밀 초안");
+        assert_eq!(attachments.len(), 1);
+    }
+
+    #[test]
+    fn clear_active_owner_and_purge_discard_deleted_bot_draft_and_attachments() {
+        let s1 = DraftConnectionScope::Bound(Arc::from("server-1#acct:aaa"));
+        let mut store = IsolatedDraftStore::empty();
+        let mut composer = ComposerBuffer::new();
+        let mut attachments: Vec<ComposerAttachment> = Vec::new();
+        assert!(!store.on_connection_scope_changed(s1.clone(), &mut composer, &mut attachments));
+        let bot_a = ScopedDraftOwnerKey::new(s1.clone(), None, DraftTargetKey::Bot("bot-a".into()));
+        let bot_b = ScopedDraftOwnerKey::new(s1, None, DraftTargetKey::Bot("bot-b".into()));
+
+        assert!(store.transfer_scoped_owner(
+            bot_a.clone(),
+            PaneDraftChange::Unchanged,
+            false,
+            &mut composer,
+            &mut attachments,
+        ));
+        composer.replace_text_in_range(None, "삭제될 봇 A 초안");
+        attachments.push(sample_attachment("bot-a.txt"));
+
+        store.purge_target_in_current_scope(&DraftTargetKey::Bot("bot-a".into()));
+        assert!(store.transfer_scoped_owner(
+            bot_b,
+            PaneDraftChange::Unchanged,
+            true,
+            &mut composer,
+            &mut attachments,
+        ));
+        assert_eq!(composer.text(), "");
+        assert!(attachments.is_empty());
+
+        composer.replace_text_in_range(None, "마지막 봇 B 초안");
+        attachments.push(sample_attachment("bot-b.txt"));
+        store.clear_active_owner(&mut composer, &mut attachments, true);
+        assert_eq!(store.active_owner(), None);
+        assert_eq!(composer.text(), "");
+        assert!(attachments.is_empty());
+
+        assert!(store.transfer_scoped_owner(
+            bot_a,
+            PaneDraftChange::Unchanged,
+            false,
+            &mut composer,
+            &mut attachments,
+        ));
+        assert_eq!(composer.text(), "");
+        assert!(attachments.is_empty());
+    }
+
+    #[test]
+    fn bot_a_to_room_to_bot_b_to_bot_a_and_inflight_next_draft_reconnect_stay_isolated() {
+        let s1 = DraftConnectionScope::Bound(Arc::from("server-1#acct:aaa"));
+        let mut store = IsolatedDraftStore::empty();
+        let mut composer = ComposerBuffer::new();
+        let mut attachments: Vec<ComposerAttachment> = Vec::new();
+        assert!(!store.on_connection_scope_changed(s1.clone(), &mut composer, &mut attachments));
+
+        let bot_a = ScopedDraftOwnerKey::new(s1.clone(), None, DraftTargetKey::Bot("bot-a".into()));
+        let bot_b = ScopedDraftOwnerKey::new(s1.clone(), None, DraftTargetKey::Bot("bot-b".into()));
+        let room_r =
+            ScopedDraftOwnerKey::new(s1.clone(), None, DraftTargetKey::Room("room-r".into()));
+
+        assert!(store.transfer_scoped_owner(
+            bot_a.clone(),
+            PaneDraftChange::Unchanged,
+            false,
+            &mut composer,
+            &mut attachments,
+        ));
+        composer.replace_text_in_range(None, "D_A");
+        attachments.push(sample_attachment("a.txt"));
+
+        assert!(store.transfer_scoped_owner(
+            room_r.clone(),
+            PaneDraftChange::Unchanged,
+            false,
+            &mut composer,
+            &mut attachments,
+        ));
+        assert_eq!(composer.text(), "");
+        assert!(attachments.is_empty());
+        composer.replace_text_in_range(None, "D_R");
+
+        assert!(store.transfer_scoped_owner(
+            bot_b.clone(),
+            PaneDraftChange::Unchanged,
+            false,
+            &mut composer,
+            &mut attachments,
+        ));
+        assert_eq!(composer.text(), "");
+        composer.replace_text_in_range(None, "D_B");
+        attachments.push(sample_attachment("b.txt"));
+
+        assert!(store.transfer_scoped_owner(
+            bot_a.clone(),
+            PaneDraftChange::Unchanged,
+            false,
+            &mut composer,
+            &mut attachments,
+        ));
+        assert_eq!(composer.text(), "D_A");
+        assert_eq!(attachments.len(), 1);
+
+        composer.clear();
+        composer.replace_text_in_range(None, "D_A_next_while_sending");
+        assert!(!store.on_connection_scope_changed(s1.clone(), &mut composer, &mut attachments));
+        assert_eq!(composer.text(), "D_A_next_while_sending");
+        assert_eq!(attachments.len(), 1);
+
+        assert!(store.transfer_scoped_owner(
+            bot_b,
+            PaneDraftChange::Unchanged,
+            false,
+            &mut composer,
+            &mut attachments,
+        ));
+        assert_eq!(composer.text(), "D_B");
+        assert_eq!(attachments.len(), 1);
+
+        assert!(store.transfer_scoped_owner(
+            room_r,
+            PaneDraftChange::Unchanged,
+            false,
+            &mut composer,
+            &mut attachments,
+        ));
+        assert_eq!(composer.text(), "D_R");
+        assert!(attachments.is_empty());
+    }
+}

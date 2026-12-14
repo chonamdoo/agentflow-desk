@@ -2403,11 +2403,47 @@ type BotFileUploadHandler = Arc<dyn Fn(String, String, String) + Send + Sync>;
 pub type RoomSendOptionsHandler = Arc<dyn Fn(String, SendRoomMessageRequest) + Send + Sync>;
 pub type RoomHaltBotHandler = Arc<dyn Fn(String, Option<String>) + Send + Sync>;
 
+mod bot_selection {
+    use super::{BotListItemView, remove_bot_from_roster};
+
+    #[derive(Debug, Default)]
+    pub(super) struct BotSelection {
+        selected_bot_id: Option<String>,
+        active_room_id: Option<String>,
+    }
+
+    impl BotSelection {
+        pub(super) fn selected_bot_id(&self) -> Option<&str> {
+            self.selected_bot_id.as_deref()
+        }
+
+        pub(super) fn selected_bot_id_owned(&self) -> Option<String> {
+            self.selected_bot_id.clone()
+        }
+
+        pub(super) fn active_room_id(&self) -> Option<&str> {
+            self.active_room_id.as_deref()
+        }
+
+        pub(super) fn set_selected_bot_id(&mut self, bot_id: Option<String>) {
+            self.selected_bot_id = bot_id;
+        }
+
+        pub(super) fn set_active_room_id(&mut self, room_id: Option<String>) {
+            self.active_room_id = room_id;
+        }
+
+        pub(super) fn remove_bot(&mut self, bots: &mut Vec<BotListItemView>, bot_id: &str) -> bool {
+            remove_bot_from_roster(bots, &mut self.selected_bot_id, bot_id)
+        }
+    }
+}
+
 pub struct BotsPane {
     pub focus_handle: FocusHandle,
     theme_mode: ThemeMode,
     bots: Vec<BotListItemView>,
-    selected_bot_id: Option<String>,
+    selection: bot_selection::BotSelection,
     active_conversation_id_by_bot: HashMap<String, String>,
     bot_request_gen_by_bot: HashMap<String, u64>,
     runs_by_bot: HashMap<String, Vec<BotRunItemView>>,
@@ -2441,7 +2477,6 @@ pub struct BotsPane {
     rooms: Vec<RoomSummary>,
     room_details: HashMap<String, RoomDetail>,
     room_progress_by_room: HashMap<String, HashMap<String, RoomLiveSpeakerState>>,
-    active_room_id: Option<String>,
     room_members_editor_open: bool,
     room_members_editor_room_id: Option<String>,
     room_members_draft_ids: Vec<String>,
@@ -2459,7 +2494,8 @@ pub struct BotsPane {
     busy: bool,
     error_message: Option<String>,
     pub(crate) composer: ComposerBuffer,
-    pending_attachments: Vec<ComposerAttachment>,
+    pub(crate) pending_attachments: Vec<ComposerAttachment>,
+    composer_drafts: crate::project_home_starters::IsolatedDraftStore,
     last_submitted_draft: Option<(String, Vec<ComposerAttachment>)>,
     last_working_attachments_by_bot: HashMap<String, Vec<ComposerAttachment>>,
     cursor_blink: CursorBlink,
@@ -2592,7 +2628,7 @@ impl BotsPane {
             focus_handle: cx.focus_handle(),
             theme_mode: ThemeMode::Dark,
             bots: Vec::new(),
-            selected_bot_id: None,
+            selection: bot_selection::BotSelection::default(),
             active_conversation_id_by_bot: HashMap::new(),
             bot_request_gen_by_bot: HashMap::new(),
             runs_by_bot: HashMap::new(),
@@ -2626,7 +2662,6 @@ impl BotsPane {
             rooms: Vec::new(),
             room_details: HashMap::new(),
             room_progress_by_room: HashMap::new(),
-            active_room_id: None,
             room_members_editor_open: false,
             room_members_editor_room_id: None,
             room_members_draft_ids: Vec::new(),
@@ -2645,6 +2680,7 @@ impl BotsPane {
             error_message: None,
             composer: ComposerBuffer::new(),
             pending_attachments: Vec::new(),
+            composer_drafts: crate::project_home_starters::IsolatedDraftStore::empty(),
             last_submitted_draft: None,
             last_working_attachments_by_bot: HashMap::new(),
             cursor_blink: CursorBlink::default(),
@@ -2878,7 +2914,7 @@ impl BotsPane {
         display_name: &str,
         cx: &mut Context<Self>,
     ) {
-        let active_id = self.selected_bot_id.clone();
+        let active_id = self.selection.selected_bot_id_owned();
         self.auto_fill.mark_manual_edit(active_id.as_deref());
         let (next_text, next_cursor) = apply_at_mention(self.composer.text(), range, display_name);
         set_composer_text(&mut self.composer, &next_text);
@@ -2896,13 +2932,13 @@ impl BotsPane {
 
     fn active_slash_skill_popup(&self) -> Option<(Range<usize>, Vec<BotSkillItem>, usize)> {
         if self.is_input_disabled()
-            || self.active_room_id.is_some()
+            || self.selection.active_room_id().is_some()
             || self.composer.is_composing()
             || self.search_focused
         {
             return None;
         }
-        let bot_id = self.selected_bot_id.as_deref()?;
+        let bot_id = self.selection.selected_bot_id()?;
         let skills = self.skills_by_bot.get(bot_id)?;
         if skills.is_empty() {
             return None;
@@ -2933,7 +2969,7 @@ impl BotsPane {
         skill_id: &str,
         cx: &mut Context<Self>,
     ) {
-        let active_id = self.selected_bot_id.clone();
+        let active_id = self.selection.selected_bot_id_owned();
         self.auto_fill.mark_manual_edit(active_id.as_deref());
         let (next_text, next_cursor) = crate::bot_genui_skills_view::apply_slash_skill_pick(
             self.composer.text(),
@@ -2949,10 +2985,10 @@ impl BotsPane {
     }
 
     fn open_slash_skill_menu(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.is_input_disabled() || self.active_room_id.is_some() {
+        if self.is_input_disabled() || self.selection.active_room_id().is_some() {
             return;
         }
-        let active_id = self.selected_bot_id.clone();
+        let active_id = self.selection.selected_bot_id_owned();
         self.auto_fill.mark_manual_edit(active_id.as_deref());
         let (next_text, next_cursor) =
             crate::bot_genui_skills_view::open_slash_skill_draft(self.composer.text());
@@ -2978,14 +3014,14 @@ impl BotsPane {
         selected_bot_id: Option<String>,
         cx: &mut Context<Self>,
     ) {
-        let prev_selected = self.selected_bot_id.clone();
+        let prev_selected = self.selection.selected_bot_id_owned();
         let next_selected = selected_bot_id
             .filter(|id| bots.iter().any(|b| &b.bot_id == id))
             .or_else(|| {
-                self.selected_bot_id
-                    .as_ref()
-                    .filter(|id| bots.iter().any(|b| &b.bot_id == *id))
-                    .cloned()
+                self.selection
+                    .selected_bot_id()
+                    .filter(|id| bots.iter().any(|b| b.bot_id.as_str() == *id))
+                    .map(str::to_string)
             })
             .or_else(|| bots.iter().find(|b| b.is_primary).map(|b| b.bot_id.clone()))
             .or_else(|| bots.first().map(|b| b.bot_id.clone()));
@@ -3009,8 +3045,20 @@ impl BotsPane {
             .filter(|prev| !bots.iter().any(|next| next.bot_id == prev.bot_id))
             .map(|prev| prev.bot_id.clone())
             .collect();
-        self.bots = bots;
-        self.selected_bot_id = next_selected;
+        let active_bot_removed = self.selection.active_room_id().is_none()
+            && prev_selected
+                .as_deref()
+                .is_some_and(|id| removed_bot_ids.iter().any(|r| r == id));
+        for removed_id in &removed_bot_ids {
+            self.composer_drafts.purge_target_in_current_scope(
+                &crate::project_home_starters::DraftTargetKey::Bot(removed_id.clone()),
+            );
+        }
+        self.composer_drafts.confirm_connection_scope();
+        self.update_selection(active_bot_removed, |sel, roster| {
+            *roster = bots;
+            sel.set_selected_bot_id(next_selected);
+        });
 
         for removed_id in &removed_bot_ids {
             self.prune_bot_caches(removed_id);
@@ -3020,18 +3068,18 @@ impl BotsPane {
             self.reset_bot_conversation_scope(&switched_bot_id);
         }
 
-        if prev_selected != self.selected_bot_id {
+        if prev_selected.as_deref() != self.selection.selected_bot_id() {
             if let Some(prev_id) = prev_selected.as_deref() {
                 self.bump_bot_request_generation(prev_id);
             }
-            if let Some(next_id) = self.selected_bot_id.clone() {
+            if let Some(next_id) = self.selection.selected_bot_id_owned() {
                 self.bump_bot_request_generation(&next_id);
             }
             self.selected_run_id = None;
             self.context_menu = None;
             self.pending_scroll_to_bottom = false;
             self.follow_submitted_scroll_bot_id = None;
-            if self.selected_bot_id.is_none() {
+            if self.selection.selected_bot_id().is_none() {
                 self.inspector_open = false;
             }
             self.text_selection.borrow_mut().clear();
@@ -3084,8 +3132,13 @@ impl BotsPane {
     }
 
     pub fn remove_bot(&mut self, bot_id: &str, cx: &mut Context<Self>) -> bool {
+        let was_active_owner = self.selection.active_room_id().is_none()
+            && self.selection.selected_bot_id() == Some(bot_id);
+        self.composer_drafts.purge_target_in_current_scope(
+            &crate::project_home_starters::DraftTargetKey::Bot(bot_id.to_string()),
+        );
         let was_selected =
-            remove_bot_from_roster(&mut self.bots, &mut self.selected_bot_id, bot_id);
+            self.update_selection(was_active_owner, |sel, bots| sel.remove_bot(bots, bot_id));
         self.prune_bot_caches(bot_id);
         if was_selected {
             self.selected_run_id = None;
@@ -3115,12 +3168,12 @@ impl BotsPane {
     }
 
     fn active_transcript_cache_key(&self) -> Option<TranscriptCacheKey> {
-        if let Some(room_id) = self.active_room_id.as_ref() {
-            Some(TranscriptCacheKey::Room(room_id.clone()))
+        if let Some(room_id) = self.selection.active_room_id() {
+            Some(TranscriptCacheKey::Room(room_id.to_string()))
         } else {
-            self.selected_bot_id
-                .as_ref()
-                .map(|bot_id| TranscriptCacheKey::Bot(bot_id.clone()))
+            self.selection
+                .selected_bot_id()
+                .map(|bot_id| TranscriptCacheKey::Bot(bot_id.to_string()))
         }
     }
 
@@ -3153,7 +3206,7 @@ impl BotsPane {
     fn scroll_chat_to_bottom(&self) {
         let max_y = self.runs_scroll.max_offset().height;
         self.runs_scroll.set_offset(gpui::point(px(0.0), -max_y));
-        if self.active_room_id.is_some() {
+        if self.selection.active_room_id().is_some() {
             let count = self.room_list_state.item_count();
             if count > 0 {
                 self.room_list_state.scroll_to_reveal_item(count - 1);
@@ -3167,7 +3220,7 @@ impl BotsPane {
     }
 
     fn request_scroll_to_bottom_if_following(&mut self, bot_id: &str) {
-        if self.selected_bot_id.as_deref() == Some(bot_id)
+        if self.selection.selected_bot_id() == Some(bot_id)
             && (self.pending_scroll_to_bottom
                 || self.follow_submitted_scroll_bot_id.as_deref() == Some(bot_id))
         {
@@ -3179,7 +3232,7 @@ impl BotsPane {
     pub fn set_runs(&mut self, bot_id: &str, runs: Vec<BotRunItemView>, cx: &mut Context<Self>) {
         self.runs_by_bot.insert(bot_id.to_string(), runs);
         self.sync_liveness_watchers(cx);
-        if self.selected_bot_id.as_deref() == Some(bot_id) {
+        if self.selection.selected_bot_id() == Some(bot_id) {
             if let Some(sel) = &self.selected_run_id
                 && !self
                     .runs_by_bot
@@ -3237,7 +3290,7 @@ impl BotsPane {
         paging.in_flight_before_seq = None;
         paging.in_flight_conversation_id = None;
         paging.paging_epoch = paging.paging_epoch.saturating_add(1);
-        if self.selected_bot_id.as_deref() == Some(bot_id) {
+        if self.selection.selected_bot_id() == Some(bot_id) {
             self.reset_bot_list_state();
         }
     }
@@ -3257,7 +3310,7 @@ impl BotsPane {
             .chain(self.active_conversation_id_by_bot.keys().cloned())
             .chain(self.bot_request_gen_by_bot.keys().cloned())
             .collect();
-        if let Some(selected) = self.selected_bot_id.clone() {
+        if let Some(selected) = self.selection.selected_bot_id_owned() {
             known_bots.insert(selected);
         }
         for bot_id in known_bots {
@@ -3288,7 +3341,7 @@ impl BotsPane {
         let current_generation = self.current_request_generation(bot_id);
         let Some(target_conv_id) = resolve_bot_message_target(
             BotMessagePageTargetState {
-                active_bot_id: self.selected_bot_id.as_deref(),
+                active_bot_id: self.selection.selected_bot_id(),
                 active_conversation_id: self.active_conversation_id(bot_id),
                 current_generation,
             },
@@ -3357,7 +3410,7 @@ impl BotsPane {
             self.finish_chat_turn(bot_id, outcome, cx);
             self.sync_liveness_watchers(cx);
         }
-        if self.selected_bot_id.as_deref() == Some(bot_id) {
+        if self.selection.selected_bot_id() == Some(bot_id) {
             self.sync_auto_fill();
             self.request_scroll_to_bottom_if_following(bot_id);
         }
@@ -3403,7 +3456,7 @@ impl BotsPane {
         let current_generation = self.current_request_generation(bot_id);
         let Some(target_conv_id) = resolve_bot_message_target(
             BotMessagePageTargetState {
-                active_bot_id: self.selected_bot_id.as_deref(),
+                active_bot_id: self.selection.selected_bot_id(),
                 active_conversation_id: self.active_conversation_id(bot_id),
                 current_generation,
             },
@@ -3543,7 +3596,9 @@ impl BotsPane {
             self.sync_liveness_watchers(cx);
         }
 
-        if self.selected_bot_id.as_deref() == Some(bot_id) && self.active_room_id.is_none() {
+        if self.selection.selected_bot_id() == Some(bot_id)
+            && self.selection.active_room_id().is_none()
+        {
             if (is_older_page && prepended_count > 0) || preamble_before != preamble_after {
                 let (_, pending_adjust) = splice_prepend_preserving_anchor(
                     &self.bot_list_state,
@@ -3785,7 +3840,7 @@ impl BotsPane {
                     }
                 }
             }
-            Err(message) if self.selected_bot_id.as_deref() == Some(bot_id) => {
+            Err(message) if self.selection.selected_bot_id() == Some(bot_id) => {
                 self.error_message = Some(message);
             }
             Err(_) => {}
@@ -4020,7 +4075,7 @@ impl BotsPane {
             }
         }
         self.finish_chat_turn(bot_id, WorkingVisualState::Done, cx);
-        if self.selected_bot_id.as_deref() == Some(bot_id) {
+        if self.selection.selected_bot_id() == Some(bot_id) {
             self.sync_auto_fill();
             self.request_scroll_to_bottom_if_following(bot_id);
         }
@@ -4056,11 +4111,13 @@ impl BotsPane {
     }
 
     pub fn select_bot_external(&mut self, bot_id: String, cx: &mut Context<Self>) {
-        let prev_selected = self.selected_bot_id.clone();
-        let changed = self.active_room_id.is_some()
-            || self.selected_bot_id.as_deref() != Some(bot_id.as_str());
-        self.active_room_id = None;
-        self.selected_bot_id = Some(bot_id.clone());
+        let prev_selected = self.selection.selected_bot_id_owned();
+        let changed = self.selection.active_room_id().is_some()
+            || self.selection.selected_bot_id() != Some(bot_id.as_str());
+        self.update_selection(false, |sel, _| {
+            sel.set_active_room_id(None);
+            sel.set_selected_bot_id(Some(bot_id.clone()));
+        });
         self.computer_action_in_flight = false;
         self.selected_run_id = None;
         self.diagnostics_open = false;
@@ -4130,10 +4187,11 @@ impl BotsPane {
         self.rooms = rooms;
         prune_room_send_modes(&mut self.room_send_mode_by_room, &self.rooms);
         prune_room_reply_targets(&mut self.room_reply_target_by_room, &self.rooms);
-        if let Some(active) = &self.active_room_id
-            && !self.rooms.iter().any(|r| &r.room_id == active)
+        self.composer_drafts.confirm_connection_scope();
+        if let Some(active) = self.selection.active_room_id().map(str::to_string)
+            && !self.rooms.iter().any(|r| r.room_id == active)
         {
-            self.active_room_id = None;
+            self.update_selection(false, |sel, _| sel.set_active_room_id(None));
             self.room_reply_picker_open = false;
             self.composer_drag.end_drag();
             self.reset_room_list_state();
@@ -4570,7 +4628,7 @@ impl BotsPane {
         self.transcript_lru
             .touch(TranscriptCacheKey::Room(rid.clone()));
         self.enforce_transcript_lru_caps();
-        if self.active_room_id.as_deref() == Some(rid.as_str())
+        if self.selection.active_room_id() == Some(rid.as_str())
             && (prepended_from_detail > 0 || preamble_before != preamble_after)
         {
             let (_, pending_adjust) = splice_prepend_preserving_anchor(
@@ -4702,7 +4760,7 @@ impl BotsPane {
             .touch(TranscriptCacheKey::Room(room_id.to_string()));
         self.enforce_transcript_lru_caps();
 
-        if self.active_room_id.as_deref() == Some(room_id)
+        if self.selection.active_room_id() == Some(room_id)
             && ((is_older_page && prepended_count > 0) || preamble_before != preamble_after)
         {
             let (_, pending_adjust) = splice_prepend_preserving_anchor(
@@ -4766,7 +4824,7 @@ impl BotsPane {
     }
 
     pub fn select_room(&mut self, room_id: Option<String>, cx: &mut Context<Self>) {
-        let changed = self.active_room_id != room_id;
+        let changed = self.selection.active_room_id() != room_id.as_deref();
         if changed {
             self.room_members_editor_open = false;
             self.room_members_editor_room_id = None;
@@ -4776,7 +4834,7 @@ impl BotsPane {
                 self.reset_bot_list_state();
             }
         }
-        self.active_room_id = room_id.clone();
+        self.update_selection(false, |sel, _| sel.set_active_room_id(room_id.clone()));
         self.context_menu = None;
         self.model_picker_open = false;
         self.room_reply_picker_open = false;
@@ -4793,7 +4851,7 @@ impl BotsPane {
             {
                 handler(rid, None, DEFAULT_TRANSCRIPT_PAGE_LIMIT);
             }
-        } else if let Some(bot_id) = self.selected_bot_id.clone() {
+        } else if let Some(bot_id) = self.selection.selected_bot_id_owned() {
             self.transcript_lru
                 .touch(TranscriptCacheKey::Bot(bot_id.clone()));
             self.enforce_transcript_lru_caps();
@@ -4817,7 +4875,80 @@ impl BotsPane {
     }
 
     pub fn active_room_id(&self) -> Option<&str> {
-        self.active_room_id.as_deref()
+        self.selection.active_room_id()
+    }
+
+    fn update_selection<R>(
+        &mut self,
+        discard_previous_draft: bool,
+        mutate: impl FnOnce(&mut bot_selection::BotSelection, &mut Vec<BotListItemView>) -> R,
+    ) -> R {
+        let out = mutate(&mut self.selection, &mut self.bots);
+        self.sync_composer_owner(discard_previous_draft);
+        out
+    }
+
+    fn composer_owner(&self) -> Option<crate::project_home_starters::ScopedDraftOwnerKey> {
+        let scope = self.composer_drafts.current_scope().clone();
+        if let Some(room_id) = self.selection.active_room_id() {
+            return Some(crate::project_home_starters::ScopedDraftOwnerKey::new(
+                scope,
+                None,
+                crate::project_home_starters::DraftTargetKey::Room(room_id.to_string()),
+            ));
+        }
+        self.selection.selected_bot_id().map(|bot_id| {
+            crate::project_home_starters::ScopedDraftOwnerKey::new(
+                scope,
+                None,
+                crate::project_home_starters::DraftTargetKey::Bot(bot_id.to_string()),
+            )
+        })
+    }
+
+    fn sync_composer_owner(&mut self, discard_previous_draft: bool) {
+        if let Some(next) = self.composer_owner() {
+            self.composer_drafts.transfer_scoped_owner(
+                next,
+                crate::project_home_starters::PaneDraftChange::Unchanged,
+                discard_previous_draft,
+                &mut self.composer,
+                &mut self.pending_attachments,
+            );
+        } else {
+            self.composer_drafts.clear_active_owner(
+                &mut self.composer,
+                &mut self.pending_attachments,
+                discard_previous_draft,
+            );
+        }
+    }
+
+    pub fn on_connection_scope_changed(
+        &mut self,
+        next_scope: crate::project_home_starters::DraftConnectionScope,
+    ) -> bool {
+        self.composer_drafts.on_connection_scope_changed(
+            next_scope,
+            &mut self.composer,
+            &mut self.pending_attachments,
+        )
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn reset_composer_drafts(&mut self) {
+        self.composer.clear();
+        self.pending_attachments.clear();
+        self.composer_drafts = crate::project_home_starters::IsolatedDraftStore::empty();
+    }
+
+    pub fn selected_bot_id(&self) -> Option<&str> {
+        self.selection.selected_bot_id()
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub(crate) fn has_bot(&self, bot_id: &str) -> bool {
+        self.bots.iter().any(|b| b.bot_id == bot_id)
     }
 
     pub fn room_summary_by_id(&self, room_id: &str) -> Option<&RoomSummary> {
@@ -5059,7 +5190,7 @@ impl BotsPane {
                 }
                 upsert_room_message(&mut detail.messages, msg);
             }
-            if self.active_room_id.as_deref() == Some(room_id.as_str()) && follow_latest {
+            if self.selection.active_room_id() == Some(room_id.as_str()) && follow_latest {
                 self.pending_scroll_to_bottom = true;
                 self.scroll_chat_to_bottom();
             }
@@ -5107,8 +5238,11 @@ impl BotsPane {
                 .remove(&TranscriptCacheKey::Room(room_id.clone()));
             self.room_progress_by_room.remove(&room_id);
             self.room_send_mode_by_room.remove(&room_id);
-            if self.active_room_id.as_deref() == Some(room_id.as_str()) {
-                self.active_room_id = None;
+            self.composer_drafts.purge_target_in_current_scope(
+                &crate::project_home_starters::DraftTargetKey::Room(room_id.clone()),
+            );
+            if self.selection.active_room_id() == Some(room_id.as_str()) {
+                self.update_selection(true, |sel, _| sel.set_active_room_id(None));
                 self.reset_room_list_state();
                 self.reset_bot_list_state();
             }
@@ -5193,7 +5327,7 @@ impl BotsPane {
     }
 
     fn active_room_and_messages_ref(&self) -> Option<(&RoomSummary, &[RoomMessage])> {
-        let rid = self.active_room_id.as_deref()?;
+        let rid = self.selection.active_room_id()?;
         if let Some(detail) = self.room_details.get(rid) {
             return Some((&detail.room, detail.messages.as_slice()));
         }
@@ -5380,7 +5514,7 @@ impl BotsPane {
         skills: Vec<BotSkillItem>,
         cx: &mut Context<Self>,
     ) {
-        if self.selected_bot_id.as_deref() == Some(bot_id)
+        if self.selection.selected_bot_id() == Some(bot_id)
             && self.skills_by_bot.get(bot_id) != Some(&skills)
         {
             self.slash_skill_active_index = 0;
@@ -6598,7 +6732,7 @@ impl BotsPane {
             return;
         }
         if let Some(text) = item.text() {
-            let active_id = self.selected_bot_id.clone();
+            let active_id = self.selection.selected_bot_id_owned();
             self.auto_fill.mark_manual_edit(active_id.as_deref());
             self.composer.replace_text_in_range(None, &text);
             CursorBlink::touch(self, |v| &mut v.cursor_blink, cx);
@@ -6710,7 +6844,7 @@ impl BotsPane {
         }
         self.context_menu = None;
         self.search_focused = false;
-        let active_id = self.selected_bot_id.clone();
+        let active_id = self.selection.selected_bot_id_owned();
         self.auto_fill.mark_manual_edit(active_id.as_deref());
         self.composer.replace_text_in_range(None, &excerpt);
         CursorBlink::touch(self, |v| &mut v.cursor_blink, cx);
@@ -6718,7 +6852,7 @@ impl BotsPane {
         cx.notify();
     }
 
-    fn handoff_to_bot(
+    pub(crate) fn handoff_to_bot(
         &mut self,
         target_bot_id: String,
         source_bot_title: &str,
@@ -6726,12 +6860,14 @@ impl BotsPane {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let changed = self.active_room_id.is_some()
-            || self.selected_bot_id.as_deref() != Some(target_bot_id.as_str());
+        let changed = self.selection.active_room_id().is_some()
+            || self.selection.selected_bot_id() != Some(target_bot_id.as_str());
         self.context_menu = None;
         self.search_focused = false;
-        self.active_room_id = None;
-        self.selected_bot_id = Some(target_bot_id.clone());
+        self.update_selection(false, |sel, _| {
+            sel.set_active_room_id(None);
+            sel.set_selected_bot_id(Some(target_bot_id.clone()));
+        });
         self.selected_run_id = None;
         self.pending_scroll_to_bottom = false;
         self.follow_submitted_scroll_bot_id = None;
@@ -6760,8 +6896,13 @@ impl BotsPane {
         let excerpt = excerpt_for_followup(text, 220);
         let prefill = format!("[{source_bot_title} 전달]\n{excerpt}");
         self.auto_fill.mark_manual_edit(Some(&target_bot_id));
-        self.composer.clear();
-        self.composer.replace_text_in_range(None, &prefill);
+        let existing = self.composer.text().trim().to_string();
+        let next_text = if existing.is_empty() {
+            prefill
+        } else {
+            format!("{existing}\n\n{prefill}")
+        };
+        set_composer_text(&mut self.composer, &next_text);
         CursorBlink::touch(self, |v| &mut v.cursor_blink, cx);
         self.focus_handle.focus(window);
         cx.notify();
@@ -6785,8 +6926,8 @@ impl BotsPane {
         if !in_search && self.is_input_disabled() {
             return;
         }
-        let active_id = self.selected_bot_id.clone();
-        let in_room = self.active_room_id.is_some();
+        let active_id = self.selection.selected_bot_id_owned();
+        let in_room = self.selection.active_room_id().is_some();
         if let Some(cut) = self.active_composer_mut().cut_selected() {
             cx.write_to_clipboard(ClipboardItem::new_string(cut));
             if !in_search {
@@ -6864,29 +7005,29 @@ impl BotsPane {
     }
 
     fn active_bot(&self) -> Option<&BotListItemView> {
-        let id = self.selected_bot_id.as_deref()?;
+        let id = self.selection.selected_bot_id()?;
         self.bots.iter().find(|b| b.bot_id == id)
     }
 
     fn active_runs(&self) -> &[BotRunItemView] {
-        self.selected_bot_id
-            .as_deref()
+        self.selection
+            .selected_bot_id()
             .and_then(|id| self.runs_by_bot.get(id))
             .map(Vec::as_slice)
             .unwrap_or(&[])
     }
 
     fn active_messages(&self) -> &[BotChatMessageView] {
-        self.selected_bot_id
-            .as_deref()
+        self.selection
+            .selected_bot_id()
             .and_then(|id| self.messages_by_bot.get(id))
             .map(Vec::as_slice)
             .unwrap_or(&[])
     }
 
     fn active_genui_blocks(&self) -> &[GenUiBlock] {
-        self.selected_bot_id
-            .as_deref()
+        self.selection
+            .selected_bot_id()
             .and_then(|id| self.genui_blocks_by_bot.get(id))
             .map(Vec::as_slice)
             .unwrap_or(&[])
@@ -6982,7 +7123,7 @@ impl BotsPane {
             return;
         }
         self.composer_drag.end_drag();
-        let active_id = self.selected_bot_id.clone();
+        let active_id = self.selection.selected_bot_id_owned();
         self.auto_fill
             .clear_prompt(&mut self.composer, active_id.as_deref());
         let removed_pending = std::mem::take(&mut self.pending_attachments);
@@ -7000,7 +7141,7 @@ impl BotsPane {
         if self.is_input_disabled() {
             return;
         }
-        let active_id = self.selected_bot_id.clone();
+        let active_id = self.selection.selected_bot_id_owned();
         self.auto_fill
             .pick_starter(&mut self.composer, active_id.as_deref(), starter);
         CursorBlink::touch(self, |v| &mut v.cursor_blink, cx);
@@ -7061,7 +7202,7 @@ impl BotsPane {
             cx.notify();
             return;
         }
-        let Some(bot_id) = self.selected_bot_id.clone() else {
+        let Some(bot_id) = self.selection.selected_bot_id_owned() else {
             return;
         };
         let raw = self.composer.take_for_send().unwrap_or_default();
@@ -7603,7 +7744,7 @@ impl BotsPane {
                 _ => {}
             }
         }
-        let active_id = self.selected_bot_id.clone();
+        let active_id = self.selection.selected_bot_id_owned();
         match ks.key.as_str() {
             "enter" => {
                 if self.composer.is_composing() {
@@ -7777,7 +7918,7 @@ impl EntityInputHandler for BotsPane {
         if self.is_input_disabled() {
             return;
         }
-        let active_id = self.selected_bot_id.clone();
+        let active_id = self.selection.selected_bot_id_owned();
         self.auto_fill.mark_manual_edit(active_id.as_deref());
         self.composer.replace_text_in_range(range_utf16, text);
         self.reset_mention_nav();
@@ -7807,7 +7948,7 @@ impl EntityInputHandler for BotsPane {
         if self.is_input_disabled() {
             return;
         }
-        let active_id = self.selected_bot_id.clone();
+        let active_id = self.selection.selected_bot_id_owned();
         self.auto_fill.mark_manual_edit(active_id.as_deref());
         self.composer
             .replace_and_mark_text_in_range(range_utf16, new_text, new_selected_range);
@@ -8334,7 +8475,7 @@ impl Render for BotsPane {
             let runs_scroll = self.runs_scroll.clone();
             let bot_list = self.bot_list_state.clone();
             let room_list = self.room_list_state.clone();
-            let in_room = self.active_room_id.is_some();
+            let in_room = self.selection.active_room_id().is_some();
             window.on_next_frame(move |_, _| {
                 let max_y = runs_scroll.max_offset().height;
                 runs_scroll.set_offset(gpui::point(px(0.0), -max_y));
@@ -8490,7 +8631,7 @@ impl Render for BotsPane {
             let msg_text = menu.message_text.clone();
             let item_id = menu.item_id.clone();
             let inspector_open = self.inspector_open;
-            let active_bot_id = self.selected_bot_id.clone();
+            let active_bot_id = self.selection.selected_bot_id_owned();
             let source_bot_title = active_bot
                 .as_ref()
                 .map(|b| display_bot_title(b).to_string())
@@ -13356,7 +13497,7 @@ impl BotsPane {
             .child(crate::ui_components::render_composer_hint_chip(
                 palette, "@ 멘션",
             ))
-            .child(if !disabled && self.active_room_id.is_none() {
+            .child(if !disabled && self.selection.active_room_id().is_none() {
                 div()
                     .id("bots-slash-skill-chip")
                     .flex_shrink_0()
