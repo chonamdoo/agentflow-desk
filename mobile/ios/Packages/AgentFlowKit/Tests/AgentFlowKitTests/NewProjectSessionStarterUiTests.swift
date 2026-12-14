@@ -1,3 +1,4 @@
+@testable import AgentFlowData
 import AgentFlowDesignSystem
 import AgentFlowDomain
 @testable import AgentFlowFeatures
@@ -7,12 +8,60 @@ import XCTest
 import AppKit
 #endif
 
+private final class StarterCreateSessionTokenStore: TokenStore, @unchecked Sendable {
+    private var tokens: [String: String] = [:]
+    func readToken(account: String) async throws -> String? { tokens[account] }
+    func saveToken(_ token: String, account: String) async throws { tokens[account] = token }
+    func deleteToken(account: String) async throws { tokens.removeValue(forKey: account) }
+}
+
+private final class StarterCreateSessionURLProtocol: URLProtocol, @unchecked Sendable {
+    nonisolated(unsafe) static var capturedBody: Data?
+    nonisolated(unsafe) static var capturedPath: String?
+    nonisolated(unsafe) static var statusCode: Int = 201
+    nonisolated(unsafe) static var responseJSON: String = """
+    {"session":{"id":"sess-wire-1","projectId":"proj-ko","title":"한글 첫 메시지 확인","status":"running","role":"worker","updatedAt":"2026-12-15T00:00:00Z"}}
+    """
+
+    override class func canInit(with request: URLRequest) -> Bool { true }
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+
+    override func startLoading() {
+        Self.capturedPath = request.url?.path
+        if let body = request.httpBody {
+            Self.capturedBody = body
+        } else if let stream = request.httpBodyStream {
+            stream.open()
+            var data = Data()
+            var buffer = [UInt8](repeating: 0, count: 4096)
+            while stream.hasBytesAvailable {
+                let count = stream.read(&buffer, maxLength: buffer.count)
+                if count > 0 { data.append(buffer, count: count) } else { break }
+            }
+            stream.close()
+            Self.capturedBody = data
+        }
+        let resp = HTTPURLResponse(
+            url: request.url ?? URL(string: "http://127.0.0.1:4100/api/sessions")!,
+            statusCode: Self.statusCode,
+            httpVersion: nil,
+            headerFields: ["Content-Type": "application/json"]
+        )!
+        client?.urlProtocol(self, didReceive: resp, cacheStoragePolicy: .notAllowed)
+        client?.urlProtocol(self, didLoad: Data(Self.responseJSON.utf8))
+        client?.urlProtocolDidFinishLoading(self)
+    }
+
+    override func stopLoading() {}
+}
+
 private actor FakeNewProjectSessionClient: NewProjectSessionClient {
     var supported = true
     var listByProject: [String: StarterIssuesListResult] = [:]
     var delayNanosByProject: [String: UInt64] = [:]
     var preSendDecision: StarterPreSendDecision?
     var createDelayNanos: UInt64 = 0
+    var createError: Error?
     private(set) var createCalls: [(projectId: String, prompt: String, attachmentCount: Int, requestId: String)] = []
     private(set) var revalidateCalls: [StarterIssueRef] = []
 
@@ -21,6 +70,7 @@ private actor FakeNewProjectSessionClient: NewProjectSessionClient {
     func setDelay(_ nanos: UInt64, for projectId: String) { delayNanosByProject[projectId] = nanos }
     func setPreSendDecision(_ decision: StarterPreSendDecision?) { preSendDecision = decision }
     func setCreateDelay(_ nanos: UInt64) { createDelayNanos = nanos }
+    func setCreateError(_ error: Error?) { createError = error }
 
     func starterIssuesSupported() async throws -> Bool {
         supported
@@ -73,6 +123,9 @@ private actor FakeNewProjectSessionClient: NewProjectSessionClient {
             try await Task.sleep(nanoseconds: createDelayNanos)
         }
         createCalls.append((projectId: projectId, prompt: prompt, attachmentCount: attachments.count, requestId: requestId))
+        if let createError {
+            throw createError
+        }
         return ProjectSessionSummary(
             id: "sess-created-\(createCalls.count)",
             projectId: projectId,
@@ -248,6 +301,83 @@ final class NewProjectSessionStarterUiTests: XCTestCase {
         XCTAssertEqual(calls.count, 1)
         XCTAssertEqual(calls.first?.projectId, "proj-a")
         XCTAssertEqual(vm.draftText, "")
+    }
+
+    @MainActor
+    func testCreateGeneralSessionFailurePreservesDraftAndAttachments() async {
+        let client = FakeNewProjectSessionClient()
+        await client.setCreateError(DomainError.serverRefused(code: "mobile_readonly", message: "읽기 전용"))
+        let vm = NewProjectSessionViewModel()
+        let attachment = ChatAttachmentDraft(
+            name: "korean-note.txt",
+            mimeType: "text/plain",
+            dataBase64: Data("첨부 본문".utf8).base64EncodedString(),
+            byteCount: 13
+        )
+        vm.draftText = "실패해도 보존될 한글 초안"
+        vm.attachments = [attachment]
+
+        let created = await vm.submitExplicitSend(
+            projectId: "proj-a",
+            hostId: "host-1",
+            canCompose: true,
+            client: client
+        )
+
+        XCTAssertNil(created)
+        XCTAssertEqual(vm.draftText, "실패해도 보존될 한글 초안")
+        XCTAssertEqual(vm.attachments.count, 1)
+        XCTAssertNotNil(vm.sendError)
+    }
+
+    func testCreateGeneralSessionEncodesInputTextAttachmentsAndClientMessageId() async throws {
+        StarterCreateSessionURLProtocol.capturedBody = nil
+        StarterCreateSessionURLProtocol.capturedPath = nil
+        StarterCreateSessionURLProtocol.statusCode = 201
+
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [StarterCreateSessionURLProtocol.self]
+        let api = AgentFlowAPIClient(session: URLSession(configuration: config))
+        let profileStore = RemoteProfileStore(tokenStore: StarterCreateSessionTokenStore(), apiClient: api)
+        let host = RemoteHostProfile(
+            id: "http://127.0.0.1:4100",
+            label: "Wire Host",
+            baseURL: URL(string: "http://127.0.0.1:4100")!,
+            environmentId: "env-wire",
+            scope: .standard
+        )
+        try await profileStore.saveProfile(host, bearerToken: "tok-wire")
+        _ = try await profileStore.selectProfile(id: host.id)
+
+        let workspace = WorkspaceClient(api: api, profiles: profileStore, host: host)
+        let attachment = ChatAttachmentDraft(
+            name: "spec.txt",
+            mimeType: "text/plain",
+            dataBase64: Data("첨부 데이터".utf8).base64EncodedString(),
+            byteCount: 16
+        )
+        let session = try await workspace.createGeneralSession(
+            projectId: "proj-ko",
+            prompt: "한글 첫 메시지 확인",
+            attachments: [attachment],
+            requestId: "req-1012-1"
+        )
+
+        XCTAssertEqual(session.id, "sess-wire-1")
+        XCTAssertEqual(StarterCreateSessionURLProtocol.capturedPath, "/api/sessions")
+        let bodyData = try XCTUnwrap(StarterCreateSessionURLProtocol.capturedBody)
+        let json = try XCTUnwrap(try JSONSerialization.jsonObject(with: bodyData) as? [String: Any])
+        XCTAssertEqual(json["projectId"] as? String, "proj-ko")
+        XCTAssertEqual(json["role"] as? String, "worker")
+        XCTAssertEqual(json["clientMessageId"] as? String, "req-1012-1")
+        XCTAssertEqual(json["requestId"] as? String, "req-1012-1")
+        XCTAssertNil(json["prompt"])
+        let input = try XCTUnwrap(json["input"] as? [String: Any])
+        XCTAssertEqual(input["text"] as? String, "한글 첫 메시지 확인")
+        let encodedAttachments = try XCTUnwrap(input["attachments"] as? [[String: Any]])
+        XCTAssertEqual(encodedAttachments.count, 1)
+        XCTAssertEqual(encodedAttachments.first?["name"] as? String, "spec.txt")
+        XCTAssertEqual(encodedAttachments.first?["mimeType"] as? String, "text/plain")
     }
 
     func testHomeRecentSessionResolverFiltersArchivedScopeAndPreservesFailureParity() {

@@ -265,9 +265,9 @@ package struct WorkspaceClient: Sendable {
     private struct CreateGeneralSessionRequest: Encodable {
         let projectId: String
         let role: String
-        let prompt: String
+        let input: SendSessionMessageRequestDTO.InputDTO
+        let clientMessageId: String
         let requestId: String
-        let attachments: [ChatAttachmentUploadDTO]?
     }
 
     private struct CreateGeneralSessionReceipt: Decodable {
@@ -288,9 +288,12 @@ package struct WorkspaceClient: Sendable {
         let requestBody = CreateGeneralSessionRequest(
             projectId: projectId,
             role: "worker",
-            prompt: trimmedPrompt,
-            requestId: requestId,
-            attachments: encodedAttachments
+            input: SendSessionMessageRequestDTO.InputDTO(
+                text: trimmedPrompt,
+                attachments: encodedAttachments
+            ),
+            clientMessageId: requestId,
+            requestId: requestId
         )
         return try await execute(write: true) { context in
             let receipt: CreateGeneralSessionReceipt = try await api.post(
