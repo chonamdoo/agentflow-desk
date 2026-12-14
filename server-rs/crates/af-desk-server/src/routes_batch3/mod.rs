@@ -1190,7 +1190,7 @@ pub async fn try_handle_batch3_with_headers(
     if let Some(resp) = studios_smalls::handle(method, trimmed, ctx) {
         return Some(resp);
     }
-    studios_workbench_factory::handle(method, trimmed, ctx).await
+    studios_workbench_factory::handle_with_headers(method, trimmed, headers, ctx).await
 }
 
 #[cfg(test)]
