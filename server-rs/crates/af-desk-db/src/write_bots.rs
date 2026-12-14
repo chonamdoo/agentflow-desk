@@ -2590,6 +2590,7 @@ impl DeskDb {
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(ToString::to_string);
+        let explicit_deep_drill = input.get("deepDrill").and_then(Value::as_bool);
         let now = now_millis();
         let step_id = new_uuid();
         self.with_conn(|conn| {
@@ -2796,6 +2797,21 @@ impl DeskDb {
                 )?;
                 append_event_on_conn(tx, None, "bot.run.created", &event_payload)?;
                 if resolved_routine_id.is_some() {
+                    if effective_state == "QUEUED" {
+                        let saved_input = json!({
+                            "prompt": prompt,
+                            "deepDrill": explicit_deep_drill,
+                            "workflowId": resolved_workflow_id,
+                            "triggerSource": trigger_source,
+                        });
+                        if let Ok(encoded) = serde_json::to_string(&saved_input) {
+                            tx.execute(
+                                "INSERT INTO desk_flags (key, value, updated_at) VALUES (?1, ?2, ?3) \
+                                 ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at",
+                                params![format!("routine_run_input:{run_id}"), encoded, now],
+                            )?;
+                        }
+                    }
                     let schedule_action = if effective_state == "QUEUED" {
                         "routine_run_queued"
                     } else {
@@ -6308,6 +6324,91 @@ impl DeskDb {
         })
     }
 
+    pub fn get_first_chat_routine_status(
+        &self,
+        bot_id: &str,
+        routine_id: &str,
+    ) -> Result<(bool, bool), DbError> {
+        let pending = self.has_pending_first_chat_trigger(bot_id, routine_id)?;
+        let triggered = self.with_conn(|conn| {
+            let Some((_, wm, _, baseline_recorded)) =
+                load_routine_cursor_meta_on_conn(conn, bot_id, routine_id)?
+            else {
+                return Ok(false);
+            };
+            Ok(baseline_recorded != 0
+                || wm.get("firstChatTriggeredAt").is_some_and(|v| !v.is_null()))
+        })?;
+        Ok((pending, triggered))
+    }
+
+    pub fn reconcile_orphaned_bot_routine_runs_on_boot(&self) -> Result<usize, DbError> {
+        let now = now_millis();
+        self.with_conn(|conn| {
+            with_write_tx(conn, |tx| {
+                let mut stmt = tx.prepare(
+                    "SELECT run_id, bot_id, routine_id FROM bot_runs \
+                     WHERE routine_id IS NOT NULL AND finished_at IS NULL \
+                       AND state IN ('RUNNING', 'WAITING_APPROVAL')",
+                )?;
+                let orphaned: Vec<(String, String, String)> = stmt
+                    .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+                    .collect::<Result<Vec<_>, _>>()?;
+                drop(stmt);
+                let mut count = 0usize;
+                for (run_id, bot_id, routine_id) in orphaned {
+                    let changed = tx.execute(
+                        "UPDATE bot_runs SET state = 'FAILED', finished_at = ?2, updated_at = ?2 \
+                         WHERE run_id = ?1 AND finished_at IS NULL",
+                        params![run_id, now],
+                    )?;
+                    if changed > 0 {
+                        count += 1;
+                        tx.execute(
+                            "UPDATE bot_approvals SET status = 'void' \
+                             WHERE bot_id = ?1 AND run_id = ?2 AND status = 'pending'",
+                            params![bot_id, run_id],
+                        )?;
+                        tx.execute(
+                            "DELETE FROM desk_flags WHERE key = ?1",
+                            params![format!("routine_run_input:{run_id}")],
+                        )?;
+                        tx.execute(
+                            "UPDATE workflow_runs SET status = 'FAILED', updated_at = ?3 \
+                             WHERE bot_id = ?1 AND json_extract(state_json, '$.botRunId') = ?2 \
+                               AND status IN ('RUNNING', 'PENDING')",
+                            params![bot_id, run_id, now],
+                        )?;
+                        append_bot_run_event_on_conn(
+                            tx,
+                            &run_id,
+                            "bot.run.failed",
+                            &json!({
+                                "runId": run_id,
+                                "botId": bot_id,
+                                "routineId": routine_id,
+                                "reason": "interrupted_by_restart"
+                            }),
+                            Some(now),
+                        )?;
+                        append_schedule_updated_on_conn(
+                            tx,
+                            &ScheduleUpdatedEvent {
+                                action: "routine_run_failed",
+                                bot_id: Some(&bot_id),
+                                routine_id: Some(&routine_id),
+                                run_id: Some(&run_id),
+                                paused: None,
+                                estop: None,
+                            },
+                        )?;
+                    }
+                }
+                Ok(count)
+            })
+        })
+    }
+
     pub fn try_promote_queued_bot_run(
         &self,
         bot_id: &str,
@@ -6328,7 +6429,8 @@ impl DeskDb {
                 else {
                     return Ok(false);
                 };
-                if watch_disabled {
+                if watch_disabled || is_trigger_routine_paused_on_conn(tx, bot_id, &canonical_rid)?
+                {
                     return Ok(false);
                 }
                 let active_exists: Option<String> = tx
@@ -6402,22 +6504,141 @@ impl DeskDb {
                     else {
                         continue;
                     };
-                    if watch_disabled {
+                    if watch_disabled
+                        || is_trigger_routine_paused_on_conn(tx, &bot_id, &canonical_rid)?
+                    {
                         continue;
                     }
                     if !promote_queued_run_on_conn(tx, &bot_id, &canonical_rid, &run_id, now)? {
                         continue;
                     }
+                    let workflow_run_id: Option<String> = tx
+                        .query_row(
+                            "SELECT workflow_run_id FROM workflow_runs \
+                             WHERE bot_id = ?1 AND json_extract(state_json, '$.botRunId') = ?2 LIMIT 1",
+                            params![bot_id, run_id],
+                            |r| r.get(0),
+                        )
+                        .optional()?;
                     let meta = wm.get("routineMeta").cloned().unwrap_or_else(|| json!({}));
                     promoted.push(json!({
                         "runId": run_id,
                         "botId": bot_id,
                         "routineId": canonical_rid,
+                        "workflowRunId": workflow_run_id,
                         "meta": meta,
                     }));
                 }
                 Ok(promoted)
             })
+        })
+    }
+
+    pub fn list_ready_queued_routine_runs_excluding(
+        &self,
+        excluded_run_ids: &HashSet<String>,
+    ) -> Result<Vec<Value>, DbError> {
+        self.with_conn(|conn| {
+            if ensure_not_estopped_on_conn(conn).is_err() {
+                return Ok(Vec::new());
+            }
+            let mut stmt = conn.prepare(
+                "SELECT r.run_id, r.bot_id, r.routine_id \
+                 FROM bot_runs r \
+                 INNER JOIN bots b ON b.bot_id = r.bot_id \
+                 WHERE r.routine_id IS NOT NULL \
+                   AND r.finished_at IS NULL \
+                   AND r.state = 'QUEUED' \
+                   AND b.state = 'active' \
+                   AND NOT EXISTS ( \
+                       SELECT 1 FROM bot_runs a \
+                       WHERE a.bot_id = r.bot_id AND a.routine_id = r.routine_id \
+                         AND a.finished_at IS NULL \
+                         AND a.state IN ('RUNNING', 'WAITING_APPROVAL') \
+                   ) \
+                 ORDER BY r.created_at ASC, r.rowid ASC",
+            )?;
+            let candidates: Vec<(String, String, String)> = stmt
+                .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+                .collect::<Result<Vec<_>, _>>()?;
+            drop(stmt);
+            let mut ready = Vec::new();
+            let mut seen_routines: HashSet<(String, String)> = HashSet::new();
+            for (run_id, bot_id, routine_id) in candidates {
+                if excluded_run_ids.contains(&run_id) {
+                    continue;
+                }
+                if !seen_routines.insert((bot_id.clone(), routine_id.clone())) {
+                    continue;
+                }
+                let Some((canonical_rid, wm, watch_disabled, _)) =
+                    load_routine_cursor_meta_on_conn(conn, &bot_id, &routine_id)?
+                else {
+                    continue;
+                };
+                if watch_disabled
+                    || is_trigger_routine_paused_on_conn(conn, &bot_id, &canonical_rid)?
+                {
+                    continue;
+                }
+                let workflow_run_id: Option<String> = conn
+                    .query_row(
+                        "SELECT workflow_run_id FROM workflow_runs \
+                         WHERE bot_id = ?1 AND json_extract(state_json, '$.botRunId') = ?2 LIMIT 1",
+                        params![bot_id, run_id],
+                        |r| r.get(0),
+                    )
+                    .optional()?;
+                let meta = wm.get("routineMeta").cloned().unwrap_or_else(|| json!({}));
+                let raw_exec_mode =
+                    crate::read_bots::bot_flag_on_conn(conn, "bot_exec_mode", &bot_id)?;
+                let bot_exec_mode = crate::read_bots::bot_execution_mode(raw_exec_mode.as_deref());
+                let fallback_deep_drill =
+                    crate::read_bots::resolve_effective_routine_deep_drill(&meta, bot_exec_mode);
+                let saved_input: Value = conn
+                    .query_row(
+                        "SELECT value FROM desk_flags WHERE key = ?1 LIMIT 1",
+                        params![format!("routine_run_input:{run_id}")],
+                        |r| r.get::<_, String>(0),
+                    )
+                    .optional()?
+                    .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
+                    .unwrap_or_else(|| json!({}));
+                let queued_prompt = saved_input
+                    .get("prompt")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToString::to_string);
+                let deep_drill = saved_input
+                    .get("deepDrill")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(fallback_deep_drill);
+                let queued_workflow_id = saved_input
+                    .get("workflowId")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToString::to_string);
+                let trigger_source = saved_input
+                    .get("triggerSource")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(ToString::to_string);
+                ready.push(json!({
+                    "runId": run_id,
+                    "botId": bot_id,
+                    "routineId": canonical_rid,
+                    "workflowRunId": workflow_run_id,
+                    "meta": meta,
+                    "deepDrill": deep_drill,
+                    "queuedPrompt": queued_prompt,
+                    "queuedWorkflowId": queued_workflow_id,
+                    "triggerSource": trigger_source,
+                }));
+            }
+            Ok(ready)
         })
     }
 
@@ -8925,6 +9146,24 @@ fn finalize_linked_workflow_runs_on_conn(
     Ok(())
 }
 
+fn is_trigger_routine_paused_on_conn(
+    conn: &Connection,
+    bot_id: &str,
+    routine_id: &str,
+) -> Result<bool, DbError> {
+    let state: Option<String> = conn
+        .query_row(
+            "SELECT state FROM trigger_routine_state \
+             WHERE routine_id = ?1 AND (bot_id = ?2 OR bot_id IS NULL) LIMIT 1",
+            params![routine_id, bot_id],
+            |r| r.get(0),
+        )
+        .optional()?;
+    Ok(state
+        .as_deref()
+        .is_some_and(|s| s.eq_ignore_ascii_case("paused")))
+}
+
 fn promote_queued_run_on_conn(
     conn: &Connection,
     bot_id: &str,
@@ -8940,6 +9179,10 @@ fn promote_queued_run_on_conn(
     if changed == 0 {
         return Ok(false);
     }
+    conn.execute(
+        "DELETE FROM desk_flags WHERE key = ?1",
+        params![format!("routine_run_input:{run_id}")],
+    )?;
     conn.execute(
         "UPDATE bot_run_steps SET state = 'gated', started_at = ?2 \
          WHERE run_id = ?1 AND state = 'planned'",

@@ -479,6 +479,7 @@ impl ServerState {
                     let _ = opened.reconcile_orphaned_rooms_on_boot()?;
                     let _ =
                         crate::room_runner::reconcile_all_unknown_room_queue_launches(&opened, dir);
+                    let _ = opened.reconcile_orphaned_bot_routine_runs_on_boot()?;
                     let _ = opened.expire_pending_session_tool_approvals(
                         false,
                         "server_restarted",

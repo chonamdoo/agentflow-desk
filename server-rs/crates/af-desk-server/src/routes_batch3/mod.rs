@@ -130,6 +130,7 @@ pub struct Batch3State {
     pub estop_sweep: EstopSweepSignal,
     pub provider_update: Arc<crate::provider_update::ProviderUpdateManager>,
     pub page_expiry_anchors: Mutex<HashMap<String, (i64, i64, std::time::Instant)>>,
+    pub active_routine_run_ids: Mutex<std::collections::HashSet<String>>,
 }
 
 impl Batch3State {
