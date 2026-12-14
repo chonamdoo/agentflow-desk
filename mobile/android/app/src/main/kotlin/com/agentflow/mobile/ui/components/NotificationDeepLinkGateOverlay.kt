@@ -26,6 +26,7 @@ import com.agentflow.mobile.core.designsystem.components.NoticeTone
 import com.agentflow.mobile.core.designsystem.components.PrimaryActionButton
 import com.agentflow.mobile.core.designsystem.components.SecondaryActionButton
 import com.agentflow.mobile.core.designsystem.icons.DsIcons
+import com.agentflow.mobile.core.designsystem.theme.AgentFlowSpacing
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowTokens
 import com.agentflow.mobile.core.model.NotificationDeepLinkGateState
 
@@ -71,7 +72,7 @@ fun NotificationDeepLinkGateOverlay(
             modifier = Modifier
                 .fillMaxSize()
                 .safeDrawingPadding()
-                .padding(20.dp)
+                .padding(AgentFlowSpacing.s5u)
                 .verticalScroll(rememberScrollState()),
             contentAlignment = Alignment.Center,
         ) {
@@ -82,7 +83,7 @@ fun NotificationDeepLinkGateOverlay(
                             .fillMaxWidth()
                             .testTag("notif-deeplink-hydrating-card"),
                     ) {
-                        Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                        Column(verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s3u)) {
                             Text(
                                 text = "연결된 호스트 자격 확인 중",
                                 style = MaterialTheme.typography.titleLarge,
@@ -110,7 +111,7 @@ fun NotificationDeepLinkGateOverlay(
                             .fillMaxWidth()
                             .testTag("notif-deeplink-locked-card"),
                     ) {
-                        Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                        Column(verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s3u)) {
                             Text(
                                 text = "알림 대상 열기 전 본인 확인",
                                 style = MaterialTheme.typography.titleLarge,
@@ -147,7 +148,7 @@ fun NotificationDeepLinkGateOverlay(
                             .fillMaxWidth()
                             .testTag("notif-deeplink-blocked-card"),
                     ) {
-                        Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                        Column(verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s3u)) {
                             NoticeBox(
                                 title = gate.reason.titleKo,
                                 body = gate.reason.detailKo,
