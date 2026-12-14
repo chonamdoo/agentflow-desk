@@ -15,6 +15,7 @@ use tokio::task::JoinHandle;
 use tokio::time::Instant;
 
 use super::LspError;
+use super::evidence::AdvertisedLspCapabilities;
 use super::path_guard::{CanonicalWorktreeRoot, path_to_file_uri};
 
 const MAX_LSP_MESSAGE_BYTES: usize = 16 * 1024 * 1024;
@@ -231,6 +232,7 @@ pub struct LspConnection {
     blocked_server_edits: Arc<AtomicU64>,
     unhealthy: Arc<AtomicBool>,
     position_encoding: PositionEncoding,
+    advertised_capabilities: AdvertisedLspCapabilities,
     reader_task: JoinHandle<()>,
 }
 
@@ -293,6 +295,7 @@ impl LspConnection {
             blocked_server_edits,
             unhealthy,
             position_encoding: PositionEncoding::Utf16,
+            advertised_capabilities: AdvertisedLspCapabilities::default(),
             reader_task,
         };
 
@@ -330,6 +333,8 @@ impl LspConnection {
         let init_result = conn
             .send_request("initialize", init_params, init_timeout)
             .await?;
+        conn.advertised_capabilities =
+            AdvertisedLspCapabilities::from_server_capabilities(&init_result);
         let negotiated = init_result
             .get("capabilities")
             .and_then(|c| c.get("positionEncoding"))
@@ -345,6 +350,14 @@ impl LspConnection {
 
     pub fn position_encoding(&self) -> PositionEncoding {
         self.position_encoding
+    }
+
+    pub fn effective_capabilities(&self) -> AdvertisedLspCapabilities {
+        let mut caps = self.advertised_capabilities;
+        if self.diagnostics_generation.load(Ordering::Acquire) > 0 {
+            caps.diagnostics = true;
+        }
+        caps
     }
 
     pub fn is_unhealthy(&self) -> bool {
