@@ -19,7 +19,7 @@ public struct CardStateBadge: View {
         let tint = palette.color(for: state.tone)
         let textColor = palette.badgeTextColor(for: state.tone, isDark: isDark)
         HStack(spacing: 5) {
-            DsGlyphView(state.glyph, size: 13, color: tint)
+            DsGlyphView(state.glyph, size: AgentFlowComponentSize.iconSm, color: tint)
             Text(rawLabel ?? state.localizedLabelKo)
                 .font(AgentFlowFont.xxs.weight(.semibold))
                 .foregroundStyle(textColor)
@@ -29,8 +29,8 @@ public struct CardStateBadge: View {
         .padding(.leading, 7)
         .padding(.trailing, 9)
         .padding(.vertical, 3)
-        .background(Capsule(style: .continuous).fill(tint.opacity(0.15)))
-        .overlay(Capsule(style: .continuous).strokeBorder(tint.opacity(0.30), lineWidth: 1))
+        .background(Capsule(style: .continuous).fill(tint.opacity(AgentFlowOpacity.tintBg)))
+        .overlay(Capsule(style: .continuous).strokeBorder(tint.opacity(AgentFlowOpacity.tintBorder), lineWidth: AgentFlowBorder.hairline))
         .accessibilityElement(children: .combine)
         .accessibilityLabel("상태 \(rawLabel ?? state.localizedLabelKo)")
     }
@@ -58,8 +58,8 @@ public struct StatusPill: View {
             .fixedSize()
             .padding(.horizontal, 9)
             .padding(.vertical, 3)
-            .background(Capsule(style: .continuous).fill(tint.opacity(0.15)))
-            .overlay(Capsule(style: .continuous).strokeBorder(tint.opacity(0.30), lineWidth: 1))
+            .background(Capsule(style: .continuous).fill(tint.opacity(AgentFlowOpacity.tintBg)))
+            .overlay(Capsule(style: .continuous).strokeBorder(tint.opacity(AgentFlowOpacity.tintBorder), lineWidth: AgentFlowBorder.hairline))
     }
 }
 
@@ -80,7 +80,7 @@ public struct WaitingKindChip: View {
         let tint = palette.color(for: kind.tone)
         let textColor = palette.badgeTextColor(for: kind.tone, isDark: isDark)
         HStack(spacing: 5) {
-            DsGlyphView(kind.glyph, size: 13, color: tint)
+            DsGlyphView(kind.glyph, size: AgentFlowComponentSize.iconSm, color: tint)
             Text(kind.labelKo)
                 .font(AgentFlowFont.xxs.weight(.semibold))
                 .foregroundStyle(textColor)
@@ -95,7 +95,7 @@ public struct WaitingKindChip: View {
         .padding(.horizontal, AgentFlowSpace.u2_5)
         .padding(.vertical, AgentFlowSpace.u1)
         .background(Capsule(style: .continuous).fill(tint.opacity(0.13)))
-        .overlay(Capsule(style: .continuous).strokeBorder(tint.opacity(0.26), lineWidth: 1))
+        .overlay(Capsule(style: .continuous).strokeBorder(tint.opacity(0.26), lineWidth: AgentFlowBorder.hairline))
         .accessibilityElement(children: .combine)
         .accessibilityLabel("대기 사유 \(kind.labelKo)")
     }
@@ -119,7 +119,7 @@ public struct KindTag: View {
             .padding(.horizontal, 9)
             .padding(.vertical, 5)
             .background(shape.fill(palette.sunk))
-            .overlay(shape.strokeBorder(palette.line, lineWidth: 1))
+            .overlay(shape.strokeBorder(palette.line, lineWidth: AgentFlowBorder.hairline))
     }
 }
 
@@ -150,7 +150,7 @@ public struct FilterChip: View {
         } label: {
             HStack(spacing: 5) {
                 if let glyph {
-                    DsGlyphView(glyph, size: 13)
+                    DsGlyphView(glyph, size: AgentFlowComponentSize.iconSm)
                 }
                 Text(count.map { "\(title) \($0)" } ?? title)
                     .font(AgentFlowFont.xxs.weight(.semibold))
@@ -164,7 +164,7 @@ public struct FilterChip: View {
                     TopHighlightOverlay(cornerRadius: AgentFlowRadius.pill, color: palette.hl)
                 }
             }
-            .overlay(Capsule(style: .continuous).strokeBorder(isSelected ? Color.clear : palette.line, lineWidth: 1))
+            .overlay(Capsule(style: .continuous).strokeBorder(isSelected ? Color.clear : palette.line, lineWidth: AgentFlowBorder.hairline))
             .frame(minHeight: 44)
             .contentShape(Rectangle())
         }
@@ -191,7 +191,7 @@ public struct ExitCodeBadge: View {
                 .foregroundStyle(tint)
                 .frame(minWidth: 26, minHeight: 22)
                 .background(Capsule(style: .continuous).fill(tint.opacity(0.16)))
-                .overlay(Capsule(style: .continuous).strokeBorder(tint.opacity(0.4), lineWidth: 1))
+                .overlay(Capsule(style: .continuous).strokeBorder(tint.opacity(0.4), lineWidth: AgentFlowBorder.hairline))
             Text(exitCode.summaryKo)
                 .font(AgentFlowFont.xxs)
                 .foregroundStyle(palette.fg2)
@@ -243,7 +243,7 @@ public struct RefusalNoticeBanner: View {
         .padding(.horizontal, 13)
         .padding(.vertical, 11)
         .background(RoundedRectangle(cornerRadius: AgentFlowRadius.md, style: .continuous).fill(palette.failed.opacity(0.11)))
-        .overlay(RoundedRectangle(cornerRadius: AgentFlowRadius.md, style: .continuous).strokeBorder(palette.failed.opacity(0.32), lineWidth: 1))
+        .overlay(RoundedRectangle(cornerRadius: AgentFlowRadius.md, style: .continuous).strokeBorder(palette.failed.opacity(0.32), lineWidth: AgentFlowBorder.hairline))
     }
 }
 
@@ -286,7 +286,7 @@ public struct InlineNotice: View {
         .padding(.vertical, 11)
         .frame(maxWidth: .infinity, alignment: .leading)
         .background(RoundedRectangle(cornerRadius: AgentFlowRadius.md, style: .continuous).fill(tint.opacity(0.11)))
-        .overlay(RoundedRectangle(cornerRadius: AgentFlowRadius.md, style: .continuous).strokeBorder(tint.opacity(0.32), lineWidth: 1))
+        .overlay(RoundedRectangle(cornerRadius: AgentFlowRadius.md, style: .continuous).strokeBorder(tint.opacity(0.32), lineWidth: AgentFlowBorder.hairline))
     }
 }
 
@@ -344,7 +344,7 @@ public struct ResultButton: View {
                     .padding(.horizontal, AgentFlowSpace.u2_5)
                     .frame(minHeight: 44)
                     .background(Capsule(style: .continuous).fill(palette.refusal.opacity(0.14)))
-                    .overlay(Capsule(style: .continuous).strokeBorder(palette.refusal.opacity(0.4), lineWidth: 1))
+                    .overlay(Capsule(style: .continuous).strokeBorder(palette.refusal.opacity(0.4), lineWidth: AgentFlowBorder.hairline))
             }
         }
     }
@@ -362,7 +362,7 @@ public struct ResultButton: View {
         }
         .frame(maxWidth: .infinity, minHeight: 44)
         .background(RoundedRectangle(cornerRadius: AgentFlowRadius.md, style: .continuous).fill(palette.s1))
-        .overlay(RoundedRectangle(cornerRadius: AgentFlowRadius.md, style: .continuous).strokeBorder(palette.line2, lineWidth: 1))
+        .overlay(RoundedRectangle(cornerRadius: AgentFlowRadius.md, style: .continuous).strokeBorder(palette.line2, lineWidth: AgentFlowBorder.hairline))
         .accessibilityElement(children: .combine)
     }
 }
@@ -402,7 +402,7 @@ public struct AgentFlowTabBar: View {
                 } label: {
                     VStack(spacing: 3) {
                         ZStack(alignment: .topTrailing) {
-                            DsGlyphView(tab.glyph, size: 20, color: selected ? palette.accentTintInk : palette.fg3)
+                            DsGlyphView(tab.glyph, size: AgentFlowComponentSize.iconLg, color: selected ? palette.accentTintInk : palette.fg3)
                             if badgeCount > 0 {
                                 Text(badgeCount > 99 ? "99+" : "\(badgeCount)")
                                     .font(.system(size: 10, weight: .bold))
@@ -440,7 +440,7 @@ public struct AgentFlowTabBar: View {
             Capsule(style: .continuous)
                 .fill(palette.s1.shadow(.drop(color: shadowColor, radius: shadowRadius, x: 0, y: shadowY)))
         )
-        .overlay(Capsule(style: .continuous).strokeBorder(palette.line, lineWidth: 1))
+        .overlay(Capsule(style: .continuous).strokeBorder(palette.line, lineWidth: AgentFlowBorder.hairline))
         .padding(.horizontal, AgentFlowLayout.tabBarHorizontalMargin)
         .padding(.top, AgentFlowLayout.tabBarTopPadding)
         .padding(.bottom, AgentFlowLayout.tabBarBottomPadding)
@@ -520,7 +520,7 @@ public struct BotToolActivityStrip: View {
                     .padding(.horizontal, AgentFlowSpace.u2)
                     .padding(.vertical, 3)
                     .background(Capsule(style: .continuous).fill(tint.opacity(0.14)))
-                    .overlay(Capsule(style: .continuous).strokeBorder(tint.opacity(0.28), lineWidth: 1))
+                    .overlay(Capsule(style: .continuous).strokeBorder(tint.opacity(0.28), lineWidth: AgentFlowBorder.hairline))
                 }
             }
         }

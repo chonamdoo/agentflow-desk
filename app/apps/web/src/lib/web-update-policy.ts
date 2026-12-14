@@ -79,7 +79,14 @@ export const useUpdateNoticeStore = create<UpdateNoticeState>()((set) => ({
   sidebarNoticeOwners: 0,
   deferVersion: (version) => set({ deferredVersion: version }),
   clearDeferral: () => set({ deferredVersion: null }),
-  recordSuccess: (entry) => set({ lastSuccess: entry, checkFailure: null }),
+  recordSuccess: (entry) =>
+    set({
+      lastSuccess: {
+        ...entry,
+        latest: entry.latest && isStrictSemver(entry.latest) ? entry.latest : null,
+      },
+      checkFailure: null,
+    }),
   recordFailure: (message, atCheckedAt) => set({ checkFailure: { message, atCheckedAt } }),
   clearFailure: () => set({ checkFailure: null }),
   registerSidebarNoticeOwner: () => {
@@ -128,6 +135,12 @@ function resolveActiveCheckError(
 
 const SEMVER_IDENT_RE = /^[A-Za-z0-9-]+$/;
 const SEMVER_DIGITS_RE = /^[0-9]+$/;
+
+function normalizeSemverForCompare(raw: string): string {
+  const trimmed = raw.trim().replace(/^[vV]/, "");
+  const plusIndex = trimmed.indexOf("+");
+  return plusIndex >= 0 ? trimmed.slice(0, plusIndex) : trimmed;
+}
 
 export function isStrictSemver(raw: string): boolean {
   const trimmed = raw.trim();
@@ -188,7 +201,11 @@ export function evaluateWebUpdate(input: WebUpdateEvaluationInput): WebUpdateEva
   const noticesEnabled =
     input.noticesEnabled ?? (status ? status.enabled && status.mode !== "off" : true);
   const validStatusLatest = status?.latest && isStrictSemver(status.latest) ? status.latest : null;
-  const lastKnownLatest = input.lastSuccess?.latest ?? validStatusLatest ?? null;
+  const validLastSuccessLatest =
+    input.lastSuccess?.latest && isStrictSemver(input.lastSuccess.latest)
+      ? input.lastSuccess.latest
+      : null;
+  const lastKnownLatest = validLastSuccessLatest ?? validStatusLatest ?? null;
   const lastCheckedAt = input.lastSuccess?.checkedAt ?? status?.checkedAt ?? null;
   const deferredVersion = input.deferredVersion ?? null;
   const activeCheckError = resolveActiveCheckError(input.checkError, input.checkFailure, status);
@@ -297,7 +314,12 @@ export function evaluateWebUpdate(input: WebUpdateEvaluationInput): WebUpdateEva
     };
   }
 
-  if (isNewerVersion(status.latest, webBundleVersion)) {
+  if (
+    isNewerVersion(
+      normalizeSemverForCompare(status.latest),
+      normalizeSemverForCompare(webBundleVersion),
+    )
+  ) {
     const targetVersion = status.latest;
     const isDeferred = deferredVersion === targetVersion;
     return {

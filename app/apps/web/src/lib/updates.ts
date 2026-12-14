@@ -3,7 +3,7 @@ import { useQuery } from "@tanstack/react-query";
 import { useEffect } from "react";
 import { create } from "zustand";
 import { useClient } from "@/lib/api";
-import { useUpdateNoticeStore } from "@/lib/web-update-policy";
+import { isStrictSemver, useUpdateNoticeStore } from "@/lib/web-update-policy";
 
 export const updatesKey = ["updates"] as const;
 
@@ -13,7 +13,7 @@ export function useUpdates() {
     queryKey: updatesKey,
     queryFn: async () => {
       const next = await client.getUpdates();
-      if (!next.error && next.latest !== null) {
+      if (!next.error && next.latest !== null && isStrictSemver(next.latest)) {
         useUpdateNoticeStore.getState().recordSuccess({
           latest: next.latest,
           checkedAt: next.checkedAt,

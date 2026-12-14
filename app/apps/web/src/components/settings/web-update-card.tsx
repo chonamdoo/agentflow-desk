@@ -15,6 +15,7 @@ import {
   evaluateWebUpdate,
   extractReleaseNoteBullets,
   fetchWebReleaseNotes,
+  isStrictSemver,
   useBrowserOnline,
   useUpdateNoticeStore,
 } from "@/lib/web-update-policy";
@@ -100,7 +101,7 @@ export function WebUpdateCard({
       const next: UpdateStatus = await client.getUpdates({ refresh: true });
       if (!coordinatorRef.current.finish(token)) return;
       queryClient.setQueryData(updatesKey, next);
-      if (!next.error && next.latest !== null) {
+      if (!next.error && next.latest !== null && isStrictSemver(next.latest)) {
         recordSuccess({
           latest: next.latest,
           checkedAt: next.checkedAt,

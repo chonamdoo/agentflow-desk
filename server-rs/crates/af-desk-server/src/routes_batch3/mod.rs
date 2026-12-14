@@ -2,6 +2,7 @@ pub mod bot_approvals;
 pub mod bot_backups_onboarding;
 pub mod bot_dashboard;
 pub mod bot_genui_skills;
+pub mod bot_result_checklists;
 pub mod bot_skills_tone;
 pub mod bot_templates;
 pub mod bot_workflows;
@@ -170,6 +171,14 @@ impl Batch3State {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         guard.get(session_id).copied().unwrap_or(0)
+    }
+
+    pub fn register_session_limit_retry_epoch(&self, session_id: &str) -> u64 {
+        let mut guard = self
+            .session_limit_retry_epochs
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        *guard.entry(session_id.to_string()).or_insert(0)
     }
 
     pub fn bump_non_af_limit_retry_epochs(&self, af_bound_ids: &std::collections::HashSet<String>) {
@@ -619,6 +628,18 @@ impl<'a> Batch3Context<'a> {
 
     pub fn as_batch1(&self) -> Batch1Context<'a> {
         self.as_batch2().as_batch1()
+    }
+
+    pub(crate) fn as_material_guard(&self) -> crate::project_materials::MaterialGuardContext<'_> {
+        crate::project_materials::MaterialGuardContext {
+            db: self.db,
+            b2: self.b2,
+            data_dir: self.data_dir,
+            actor: self.actor,
+            bearer_token: self.bearer_token,
+            csp_host: self.csp_host,
+            skip_csp: self.skip_csp,
+        }
     }
 
     pub(crate) async fn chat_models(&self, accounts: &[Value]) -> Response<Full<Bytes>> {
@@ -1190,7 +1211,7 @@ pub async fn try_handle_batch3_with_headers(
     if let Some(resp) = studios_smalls::handle(method, trimmed, ctx) {
         return Some(resp);
     }
-    studios_workbench_factory::handle(method, trimmed, ctx).await
+    studios_workbench_factory::handle_with_headers(method, trimmed, headers, ctx).await
 }
 
 #[cfg(test)]

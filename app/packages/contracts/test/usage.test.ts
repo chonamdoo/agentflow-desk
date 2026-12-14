@@ -314,4 +314,27 @@ describe("usage contracts", () => {
       }).success,
     ).toBe(false);
   });
+
+  it("validates UsageQuery optional tzOffsetMinutes within [-840, 840]", () => {
+    expect(
+      UsageQuery.parse({ from: "2026-12-15", to: "2026-12-15", tzOffsetMinutes: 540 }),
+    ).toMatchObject({ from: "2026-12-15", to: "2026-12-15", tzOffsetMinutes: 540 });
+    expect(
+      UsageQuery.parse({ from: "2026-12-15", to: "2026-12-15", tzOffsetMinutes: -840 })
+        .tzOffsetMinutes,
+    ).toBe(-840);
+    expect(
+      UsageQuery.parse({ from: "2026-12-15", to: "2026-12-15" }).tzOffsetMinutes,
+    ).toBeUndefined();
+    expect(
+      UsageQuery.safeParse({ from: "2026-12-15", to: "2026-12-15", tzOffsetMinutes: 841 }).success,
+    ).toBe(false);
+    expect(
+      UsageQuery.safeParse({ from: "2026-12-15", to: "2026-12-15", tzOffsetMinutes: -841 }).success,
+    ).toBe(false);
+    expect(
+      UsageQuery.safeParse({ from: "2026-12-15", to: "2026-12-15", tzOffsetMinutes: 540.5 })
+        .success,
+    ).toBe(false);
+  });
 });

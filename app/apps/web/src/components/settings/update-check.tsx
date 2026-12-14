@@ -6,10 +6,12 @@ import { Button } from "@/components/ui/button";
 import { useClient } from "@/lib/api";
 import { installSelfUpdate, rollbackSelfUpdate } from "@/lib/api/updates-api";
 import { isCapabilityAvailable } from "@/lib/capabilities";
+import { useI18n } from "@/lib/i18n";
 import { useSnapshotData } from "@/lib/queries";
 import { updatesKey, useUpdates } from "@/lib/updates";
 
 function UpdateInstallButton({ busy }: { busy: boolean }) {
+  const { t } = useI18n();
   const client = useClient();
   const queryClient = useQueryClient();
   const install = useMutation({
@@ -18,7 +20,7 @@ function UpdateInstallButton({ busy }: { busy: boolean }) {
   });
   return (
     <Button size="xs" onClick={() => install.mutate()} disabled={busy}>
-      Update now
+      {t("settings.updateCheck.updateNow")}
     </Button>
   );
 }
@@ -46,6 +48,7 @@ function UpdateRollbackAction({ busy, rollbackLabel }: { busy: boolean; rollback
 }
 
 export function UpdateCheck() {
+  const { t } = useI18n();
   const client = useClient();
   const queryClient = useQueryClient();
   const { data } = useUpdates();
@@ -58,23 +61,28 @@ export function UpdateCheck() {
   if (!data) return null;
   const busy = data.state === "installing" || data.state === "restarting";
   let text: string;
-  if (!data.enabled) text = "Update checks are off (Settings > General).";
-  else if (data.state === "installing") text = `Installing ${data.target}...`;
-  else if (data.state === "restarting") text = `Restarting into ${data.target}...`;
-  else if (data.state === "installed") text = `Version ${data.target} is installed.`;
-  else if (data.updateAvailable) text = `Version ${data.latest} is available.`;
-  else if (data.error) text = `Couldn't check for updates: ${data.error}`;
-  else if (data.latest) text = "You're on the latest version.";
-  else text = "Not checked yet.";
+  if (!data.enabled) text = t("settings.updateCheck.checksOff");
+  else if (data.state === "installing")
+    text = t("settings.updateCheck.installing", { version: data.target ?? "" });
+  else if (data.state === "restarting")
+    text = t("settings.updateCheck.restarting", { version: data.target ?? "" });
+  else if (data.state === "installed")
+    text = t("settings.updateCheck.installedVersion", { version: data.target ?? "" });
+  else if (data.updateAvailable)
+    text = t("settings.updateCheck.available", { version: data.latest ?? "" });
+  else if (data.error) text = t("settings.updateCheck.checkError", { error: data.error });
+  else if (data.latest) text = t("settings.updateCheck.latest");
+  else text = t("settings.updateCheck.notChecked");
   const rollbackLabel = data.rollbackTo
-    ? `Roll back to ${data.rollbackTo}`
-    : "Roll back to the previous version";
+    ? t("settings.updateCheck.rollbackTo", { version: data.rollbackTo })
+    : t("settings.updateCheck.rollbackPrevious");
   const showInstall = data.updateAvailable && canUpdate(data) && data.state === "idle";
   const bundleDiffersFromServer = data.current !== CODEDEN_VERSION;
   const triggerRefresh = () => {
     if (refresh.isPending) return;
     refresh.mutate();
   };
+  const sourceAfter = t("settings.updateCheck.sourceUpdateAfter");
 
   return (
     <div className="mt-2 space-y-1.5 text-2xs" data-testid="update-check">
@@ -92,7 +100,8 @@ export function UpdateCheck() {
                 onClick={triggerRefresh}
                 disabled={refresh.isPending}
               >
-                <RefreshCw className={refresh.isPending ? "animate-spin" : undefined} /> Check now
+                <RefreshCw className={refresh.isPending ? "animate-spin" : undefined} />{" "}
+                {t("settings.updateCheck.checkNow")}
               </Button>
             )}
           </div>
@@ -100,27 +109,35 @@ export function UpdateCheck() {
       </div>
       {bundleDiffersFromServer && (
         <p className="text-muted-foreground tabular-nums" data-testid="update-check-version-split">
-          Web bundle v{CODEDEN_VERSION} · Server v{data.current}
+          {t("settings.updateCheck.versionSplit", {
+            web: CODEDEN_VERSION,
+            server: data.current,
+          })}
         </p>
       )}
       {data.source === "source" ? (
         <p className="text-muted-foreground">
-          Update this source build with <code className="font-mono">{data.command}</code>.
+          {t("settings.updateCheck.sourceUpdateBefore")}{" "}
+          <code className="font-mono">{data.command}</code>
+          {sourceAfter === "." ? sourceAfter : ` ${sourceAfter}`}
         </p>
       ) : (
         data.installed.length > 0 && (
           <p className="text-muted-foreground" data-testid="installed-versions">
-            Installed:{" "}
+            {t("settings.updateCheck.installedPrefix")}{" "}
             {data.installed
               .map(
-                (v) => `${v.version}${v.current ? " (current)" : ""}${v.valid ? "" : " (broken)"}`,
+                (v) =>
+                  `${v.version}${v.current ? t("settings.updateCheck.currentTag") : ""}${v.valid ? "" : t("settings.updateCheck.brokenTag")}`,
               )
               .join(", ")}
           </p>
         )
       )}
       {data.state === "failed" && data.installError && (
-        <p className="text-status-failed">Last update failed: {data.installError}</p>
+        <p className="text-status-failed">
+          {t("settings.updateCheck.lastUpdateFailed", { error: data.installError })}
+        </p>
       )}
       {data.warning && <p className="text-status-failed">{data.warning}</p>}
       {selfUpdateAvailable ? (

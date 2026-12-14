@@ -6,6 +6,7 @@ import {
   type KeyboardEvent,
   type ReactNode,
   type RefObject,
+  useCallback,
   useEffect,
   useRef,
   useState,
@@ -75,6 +76,7 @@ export function ComposerBox({
   onCaret,
   onOpenSuggestions,
   textareaRef,
+  focusOnMount,
   combobox,
   shortcuts,
   menu,
@@ -91,6 +93,7 @@ export function ComposerBox({
   onCaret?: (caret: number) => void;
   onOpenSuggestions?: () => void;
   textareaRef?: RefObject<HTMLTextAreaElement | null>;
+  focusOnMount?: boolean;
   combobox?: { listId: string; open: boolean; activeId?: string };
   shortcuts?: "all" | "commands" | "mentions";
   menu?: ReactNode;
@@ -119,6 +122,34 @@ export function ComposerBox({
   });
   const ownRef = useRef<HTMLTextAreaElement>(null);
   const ref = textareaRef ?? ownRef;
+  const initialFocusDoneRef = useRef(false);
+  const composingRef = useRef(false);
+  const bindTextareaRef = useCallback(
+    (node: HTMLTextAreaElement | null) => {
+      ref.current = node;
+      if (!node || !focusOnMount || locked || initialFocusDoneRef.current) return;
+      if (
+        node.disabled ||
+        node.matches(":disabled") ||
+        node.closest('[inert], [aria-hidden="true"]')
+      ) {
+        return;
+      }
+      if (composingRef.current) return;
+      const active = document.activeElement;
+      if (active && active !== document.body && active !== document.documentElement) {
+        initialFocusDoneRef.current = true;
+        return;
+      }
+      if (document.querySelector('[role="dialog"], [role="alertdialog"], [aria-modal="true"]')) {
+        initialFocusDoneRef.current = true;
+        return;
+      }
+      initialFocusDoneRef.current = true;
+      node.focus({ preventScroll: true });
+    },
+    [focusOnMount, locked, ref],
+  );
   const fileInput = useRef<HTMLInputElement>(null);
   const box = useRef<HTMLFieldSetElement>(null);
   const [dragging, setDragging] = useState(false);
@@ -234,9 +265,15 @@ export function ComposerBox({
             </div>
           )}
           <textarea
-            ref={ref}
+            ref={bindTextareaRef}
             value={draft.text}
             rows={1}
+            onCompositionStart={() => {
+              composingRef.current = true;
+            }}
+            onCompositionEnd={() => {
+              composingRef.current = false;
+            }}
             onChange={(e) => {
               setText(draftKey, e.target.value);
               onCaret?.(e.target.selectionStart);

@@ -2,6 +2,7 @@ import type { UpdateStatus } from "@codeden/contracts";
 import { onlineManager } from "@tanstack/react-query";
 import { act, fireEvent, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { UpdateCheck } from "@/components/settings/update-check";
 import { WebRefreshGuideDialog } from "@/components/settings/web-refresh-guide-dialog";
 import { WebUpdateCard, WebUpdateSection } from "@/components/settings/web-update-card";
 import { SidebarUpdateNotice } from "@/components/shell/sidebar/sidebar-update-notice";
@@ -692,5 +693,56 @@ describe("strict SemVer validation, release URL sanitization, and offline paused
       onLineSpy.mockRestore();
       onlineManager.setOnline(true);
     }
+  });
+
+  it("ignores non-SemVer versions in recordSuccess/lastKnownLatest and aligns uppercase V/+build compareVersions", () => {
+    useUpdateNoticeStore.getState().recordSuccess({
+      latest: "dev",
+      checkedAt: "2026-12-15T00:00:00.000Z",
+      serverVersion: "0.7.14",
+    });
+    expect(useUpdateNoticeStore.getState().lastSuccess?.latest).toBeNull();
+    const res = evaluateWebUpdate({
+      webBundleVersion: "0.7.14",
+      status: makeStatus({ current: "0.7.14", latest: "dev", updateAvailable: false }),
+      lastSuccess: {
+        latest: "dev",
+        checkedAt: "2026-12-15T00:00:00.000Z",
+        serverVersion: "0.7.14",
+      },
+    });
+    expect(res.lastKnownLatest).toBeNull();
+    const sameWithMeta = evaluateWebUpdate({
+      webBundleVersion: "0.7.14",
+      status: makeStatus({ current: "0.7.14", latest: "V0.7.14+20261215", updateAvailable: false }),
+    });
+    expect(sameWithMeta.phase).toBe("current");
+    const newerUpperV = evaluateWebUpdate({
+      webBundleVersion: "0.7.14",
+      status: makeStatus({ current: "0.7.14", latest: "V0.7.15+build.1", updateAvailable: true }),
+    });
+    expect(newerUpperV.phase).toBe("available");
+    expect(newerUpperV.targetVersion).toBe("V0.7.15+build.1");
+  });
+
+  it("localizes UpdateCheck user prose in Korean while keeping CLI command verbatim", async () => {
+    const client = createMockClient();
+    vi.spyOn(client, "getUpdates").mockResolvedValue(
+      makeStatus({
+        enabled: false,
+        source: "source",
+        command: "git pull && pnpm build",
+        current: "0.7.14",
+        latest: null,
+        updateAvailable: false,
+      }),
+    );
+    renderWithClient(<UpdateCheck />, client);
+    const check = await screen.findByTestId("update-check");
+    expect(check.textContent).toContain("업데이트 확인이 꺼져 있습니다 (설정 > 일반).");
+    expect(check.textContent).toContain("소스 빌드를 업데이트하려면");
+    expect(check.textContent).toContain("git pull && pnpm build");
+    expect(check.textContent).not.toContain("Update checks are off");
+    expect(check.textContent).not.toContain("Update this source build");
   });
 });

@@ -12,7 +12,7 @@ public struct BotCharacterView: View {
     public init(
         identity: BotVisualIdentity,
         state: BotCharacterState = .working,
-        size: CGFloat = 34,
+        size: CGFloat = AgentFlowComponentSize.avatarMd,
         groundColor: Color? = nil,
         showPip: Bool = true
     ) {
@@ -26,7 +26,7 @@ public struct BotCharacterView: View {
     public init(
         seed: String,
         state: BotCharacterState = .working,
-        size: CGFloat = 34,
+        size: CGFloat = AgentFlowComponentSize.avatarMd,
         groundColor: Color? = nil,
         showPip: Bool = true
     ) {
@@ -40,7 +40,7 @@ public struct BotCharacterView: View {
     }
 
     private var isSmallOpticalMaster: Bool {
-        size <= 20
+        size <= AgentFlowComponentSize.iconLg
     }
 
     public var body: some View {

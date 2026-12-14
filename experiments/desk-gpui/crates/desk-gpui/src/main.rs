@@ -4,6 +4,7 @@ pub(crate) mod add_account_modal;
 pub(crate) mod add_bot_modal;
 pub(crate) mod add_project_modal;
 pub(crate) mod agent_config_pane;
+pub mod app_updates;
 pub(crate) mod automations_pane;
 mod backend;
 pub(crate) mod banners;
@@ -3176,6 +3177,7 @@ impl DeskApp {
         let task_schedule_tx = backend.ui_tx.clone();
         let task_health_studio_tx = backend.ui_tx.clone();
         let task_open_search_tx = backend.ui_tx.clone();
+        let task_open_update_tx = backend.ui_tx.clone();
         let task_settings_tx = backend.ui_tx.clone();
         let task_web_tx = backend.ui_tx.clone();
         let task_theme_tx = backend.ui_tx.clone();
@@ -3283,6 +3285,9 @@ impl DeskApp {
             }));
             pane.set_on_open_search(Arc::new(move || {
                 let _ = task_open_search_tx.try_send(BackendMsg::OpenGlobalSearch);
+            }));
+            pane.set_on_open_update_notice(Arc::new(move || {
+                let _ = task_open_update_tx.try_send(BackendMsg::NavigateSettingsUpdates);
             }));
             pane
         });
@@ -6488,9 +6493,10 @@ impl DeskApp {
         self.pending_settings_focus = true;
         self.settings_pane.update(cx, |pane, cx| {
             pane.active_field = None;
+            pane.app_update.close_install_guide();
             if let SettingsPage::Native(tab) = page {
                 pane.active_tab = tab;
-                pane.refresh_active_tab_data();
+                pane.refresh_active_tab_data(cx);
             }
             cx.notify();
         });
@@ -6564,6 +6570,8 @@ impl DeskApp {
         let b_af_state = backend.clone();
         let b_comp_status = backend.clone();
         let b_updates = backend.clone();
+        let b_updates_seq = backend.clone();
+        let b_update_notice_tx = backend.ui_tx.clone();
         let b_upd_notes = backend.clone();
         let settings_client_slot = backend.client_slot.clone();
         let settings_runtime = backend.runtime.clone();
@@ -6661,6 +6669,14 @@ impl DeskApp {
                 },
             );
             pane.grouped_navigation = true;
+            pane.render_inline_guide_modal = false;
+            pane.app_update.reset_for_connection(connection);
+            pane.set_on_app_update_notice_changed(Arc::new(move |version| {
+                let _ = b_update_notice_tx.try_send(BackendMsg::SyncSidebarUpdateNotice(version));
+            }));
+            pane.set_on_request_app_update_check(Arc::new(move |refresh, seq| {
+                b_updates_seq.refresh_updates_with_seq(refresh, seq);
+            }));
             pane.set_backend_context(settings_client_slot, settings_runtime);
             pane
         })
@@ -6712,8 +6728,10 @@ impl DeskApp {
                 .update(cx, |pane, cx| pane.set_capabilities(None, cx));
             self.diff_pane
                 .update(cx, |pane, cx| pane.set_capabilities(None, cx));
-            self.task_pane
-                .update(cx, |pane, cx| pane.set_capabilities(None, cx));
+            self.task_pane.update(cx, |pane, cx| {
+                pane.set_capabilities(None, cx);
+                pane.set_update_notice_version(None, cx);
+            });
             self.workflow_modal
                 .update(cx, |m, _| m.state.set_capabilities(None));
             self.af_compositions_by_project.clear();
@@ -6926,6 +6944,7 @@ impl DeskApp {
                     });
                 }
                 self.refresh_health_studio_if_open(cx);
+                self.backend.refresh_settings_document();
                 cx.notify();
             }
             BackendMsg::ServerDiscoveryFailed(err) => {
@@ -7883,6 +7902,17 @@ impl DeskApp {
             }
             BackendMsg::NavigateSettingsGeneral => {
                 self.navigate_to_settings(Some(crate::settings_pane::SettingsTab::General), cx);
+            }
+            BackendMsg::NavigateSettingsUpdates => {
+                self.navigate_to_settings(
+                    Some(crate::settings_pane::SettingsTab::UpdatesNetwork),
+                    cx,
+                );
+            }
+            BackendMsg::SyncSidebarUpdateNotice(version) => {
+                self.task_pane.update(cx, |pane, cx| {
+                    pane.set_update_notice_version(version, cx);
+                });
             }
             BackendMsg::NavigateConnections => {
                 self.center_mode = CenterMode::Connections;
@@ -11806,6 +11836,10 @@ impl DeskApp {
                     let response_style = doc.response_style.clone();
                     self.settings_pane.update(cx, |p, cx| {
                         p.apply_settings_document(*doc, from_patch, cx);
+                        p.notify_sidebar_update_notice();
+                        if !from_patch {
+                            let _ = p.maybe_trigger_initial_app_update_check(cx);
+                        }
                     });
                     self.agent_config_pane.update(cx, |p, cx| {
                         p.set_response_style(response_style, cx);
@@ -11904,11 +11938,16 @@ impl DeskApp {
             }
             BackendMsg::UpdatesStatusLoaded(res) => {
                 self.settings_pane.update(cx, |p, cx| {
-                    match res {
-                        Ok(status) => p.updates = Some(status),
-                        Err(err) => p.notice = Some((err, true)),
-                    }
-                    cx.notify();
+                    p.apply_app_update_status(generation, None, res, cx);
+                });
+            }
+            BackendMsg::UpdatesStatusLoadedWithSeq {
+                connection,
+                seq,
+                result,
+            } => {
+                self.settings_pane.update(cx, |p, cx| {
+                    p.apply_app_update_status(connection, Some(seq), result, cx);
                 });
             }
             BackendMsg::UpdateNotesLoaded(res) => {
@@ -17073,7 +17112,12 @@ impl DeskApp {
                     return;
                 }
                 if e.keystroke.key == "escape" {
-                    this.switch_session_submode(this.last_workspace_mode, window, cx);
+                    if this.settings_pane.read(cx).app_update.guide_open {
+                        this.settings_pane
+                            .update(cx, |pane, cx| pane.close_app_update_guide(cx));
+                    } else {
+                        this.switch_session_submode(this.last_workspace_mode, window, cx);
+                    }
                     cx.stop_propagation();
                 } else if e.keystroke.key == "f"
                     && crate::theme::is_primary_shortcut_modifier(&e.keystroke.modifiers)
@@ -18903,6 +18947,31 @@ impl Render for DeskApp {
 
         if let Some(modal) = self.render_limit_switch_modal(palette, window, cx) {
             root = root.child(modal);
+        }
+
+        if self.center_mode == CenterMode::Settings {
+            let guide_state = self.settings_pane.read(cx);
+            if guide_state.app_update.guide_open
+                && let Some(target_version) = guide_state.app_update.available_version()
+            {
+                let official_url = crate::app_updates::validated_official_release_url(
+                    guide_state.update_notes.as_ref(),
+                    &target_version,
+                );
+                let probe = guide_state.app_update_layout_probe.clone();
+                let settings_for_close = self.settings_pane.clone();
+                root = root.child(crate::app_updates::render_mac_manual_install_guide_modal(
+                    &target_version,
+                    official_url.as_deref(),
+                    palette,
+                    probe,
+                    Arc::new(move |app| {
+                        let _ = settings_for_close.update(app, |this, cx| {
+                            this.close_app_update_guide(cx);
+                        });
+                    }),
+                ));
+            }
         }
 
         root

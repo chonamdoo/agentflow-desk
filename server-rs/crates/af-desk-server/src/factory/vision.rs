@@ -1,8 +1,10 @@
+use std::collections::HashMap;
 use std::fs::{self, OpenOptions};
 use std::io::{ErrorKind, Read, Write};
 use std::path::{Component, Path, PathBuf};
+use std::sync::{Arc, Mutex, OnceLock};
 
-use af_desk_db::write::new_uuid;
+use af_desk_db::write::{new_uuid, sha256_lower_hex};
 use af_factory_core::checks::GateEvalInput;
 use af_factory_core::{
     FactoryLimits, GatePolicy, GateReport, ReviewManifest, VisionProtectedPathError,
@@ -22,6 +24,97 @@ pub struct VisionDocument {
     pub path: String,
     pub exists: bool,
     pub vision: String,
+    pub rev: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum VisionWriteError {
+    Error(VisionError),
+    InvalidExpectedRev(String),
+    Conflict(VisionDocument),
+}
+
+impl From<VisionError> for VisionWriteError {
+    fn from(value: VisionError) -> Self {
+        Self::Error(value)
+    }
+}
+
+struct VisionProjectState {
+    write_seq: u64,
+}
+
+fn vision_boot_id() -> &'static str {
+    static BOOT_ID: OnceLock<String> = OnceLock::new();
+    BOOT_ID.get_or_init(|| {
+        let raw = new_uuid().replace('-', "");
+        raw.chars().take(12).collect()
+    })
+}
+
+fn project_vision_lock(canonical_root: &Path) -> Arc<Mutex<VisionProjectState>> {
+    static LOCKS: OnceLock<Mutex<HashMap<PathBuf, Arc<Mutex<VisionProjectState>>>>> =
+        OnceLock::new();
+    let table = LOCKS.get_or_init(|| Mutex::new(HashMap::new()));
+    let mut guard = table
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    guard
+        .entry(canonical_root.to_path_buf())
+        .or_insert_with(|| Arc::new(Mutex::new(VisionProjectState { write_seq: 0 })))
+        .clone()
+}
+
+fn compute_vision_rev(write_seq: u64, path: &str, exists: bool, vision: &str) -> String {
+    let mut digest_input = Vec::with_capacity(path.len() + 1 + vision.len());
+    digest_input.extend_from_slice(path.as_bytes());
+    digest_input.push(0);
+    digest_input.extend_from_slice(vision.as_bytes());
+    let hash = sha256_lower_hex(&digest_input);
+    let exists_flag = if exists { '1' } else { '0' };
+    format!("v1:{}:{write_seq}:{exists_flag}:{hash}", vision_boot_id())
+}
+
+fn is_valid_rev_token(token: &str) -> bool {
+    !token.is_empty()
+        && token.len() <= 256
+        && token != "*"
+        && !token.starts_with("W/")
+        && !token.starts_with("w/")
+        && token
+            .bytes()
+            .all(|b| b.is_ascii_graphic() && b != b'"' && b != b',' && b != b'\\' && b != b'*')
+}
+
+pub fn parse_expected_rev_token(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if !is_valid_rev_token(trimmed) {
+        return Err("expectedRev must be a valid non-empty revision token".to_string());
+    }
+    Ok(trimmed.to_string())
+}
+
+pub fn parse_if_match_rev(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed == "*"
+        || trimmed.starts_with("W/")
+        || trimmed.starts_with("w/")
+    {
+        return Err("If-Match must contain a single strong vision revision token".to_string());
+    }
+    let unquoted = if trimmed.starts_with('"') || trimmed.ends_with('"') {
+        if trimmed.len() < 2 || !trimmed.starts_with('"') || !trimmed.ends_with('"') {
+            return Err("If-Match header has malformed quotes".to_string());
+        }
+        &trimmed[1..trimmed.len() - 1]
+    } else {
+        trimmed
+    };
+    if !is_valid_rev_token(unquoted) {
+        return Err("If-Match must contain a single strong vision revision token".to_string());
+    }
+    Ok(unquoted.to_string())
 }
 
 /// Errors produced when validating, reading, or writing a project vision document.
@@ -313,40 +406,67 @@ fn read_verified_file(path: &Path) -> Result<String, VisionError> {
 }
 
 /// Reads the project's vision file using configured path first, then case-insensitive root `VISION.md`.
+fn read_project_vision_locked(
+    project_root: &Path,
+    canonical_root: &Path,
+    configured_vision_path: &str,
+    write_seq: u64,
+) -> Result<VisionDocument, VisionError> {
+    let configured_rel = validate_relative_vision_path(configured_vision_path)?;
+
+    if let InspectedFile::Exists(full_path) =
+        inspect_contained_target(project_root, canonical_root, &configured_rel)?
+    {
+        let vision = read_verified_file(&full_path)?;
+        let path = rel_to_unix_string(&configured_rel);
+        let rev = compute_vision_rev(write_seq, &path, true, &vision);
+        return Ok(VisionDocument {
+            path,
+            exists: true,
+            vision,
+            rev,
+        });
+    }
+
+    if let Some((root_rel, full_path)) =
+        find_case_insensitive_root_vision(project_root, canonical_root)?
+    {
+        let vision = read_verified_file(&full_path)?;
+        let path = rel_to_unix_string(&root_rel);
+        let rev = compute_vision_rev(write_seq, &path, true, &vision);
+        return Ok(VisionDocument {
+            path,
+            exists: true,
+            vision,
+            rev,
+        });
+    }
+
+    let path = rel_to_unix_string(&configured_rel);
+    let rev = compute_vision_rev(write_seq, &path, false, "");
+    Ok(VisionDocument {
+        path,
+        exists: false,
+        vision: String::new(),
+        rev,
+    })
+}
+
 pub fn read_project_vision(
     project_root: &Path,
     configured_vision_path: &str,
 ) -> Result<VisionDocument, VisionError> {
     let canonical_root = validate_project_root(project_root)?;
-    let configured_rel = validate_relative_vision_path(configured_vision_path)?;
-
-    if let InspectedFile::Exists(full_path) =
-        inspect_contained_target(project_root, &canonical_root, &configured_rel)?
-    {
-        let vision = read_verified_file(&full_path)?;
-        return Ok(VisionDocument {
-            path: rel_to_unix_string(&configured_rel),
-            exists: true,
-            vision,
-        });
-    }
-
-    if let Some((root_rel, full_path)) =
-        find_case_insensitive_root_vision(project_root, &canonical_root)?
-    {
-        let vision = read_verified_file(&full_path)?;
-        return Ok(VisionDocument {
-            path: rel_to_unix_string(&root_rel),
-            exists: true,
-            vision,
-        });
-    }
-
-    Ok(VisionDocument {
-        path: rel_to_unix_string(&configured_rel),
-        exists: false,
-        vision: String::new(),
-    })
+    let lock = project_vision_lock(&canonical_root);
+    let state = lock
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    read_project_vision_locked(
+        project_root,
+        &canonical_root,
+        configured_vision_path,
+        state.write_seq,
+    )
 }
 
 fn ensure_contained_parent_dirs(
@@ -391,17 +511,39 @@ fn ensure_contained_parent_dirs(
     Ok(cursor)
 }
 
-/// Atomically writes the project's vision file, honoring an explicit validated vision target override or resolving configured/root `VISION.md` safely inside the project root.
-pub fn write_project_vision(
+pub fn write_project_vision_conditional(
     project_root: &Path,
     configured_vision_path: &str,
     explicit_override_path: Option<&str>,
     content: &str,
-) -> Result<VisionDocument, VisionError> {
+    expected_rev: Option<&str>,
+) -> Result<VisionDocument, VisionWriteError> {
     if content.len() as u64 > MAX_VISION_BYTES {
-        return Err(VisionError::TooLarge);
+        return Err(VisionWriteError::Error(VisionError::TooLarge));
     }
+    let normalized_expected = match expected_rev {
+        Some(raw) => {
+            Some(parse_expected_rev_token(raw).map_err(VisionWriteError::InvalidExpectedRev)?)
+        }
+        None => None,
+    };
     let canonical_root = validate_project_root(project_root)?;
+    let lock = project_vision_lock(&canonical_root);
+    let mut state = lock
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+
+    if let Some(expected) = normalized_expected.as_deref() {
+        let current = read_project_vision_locked(
+            project_root,
+            &canonical_root,
+            configured_vision_path,
+            state.write_seq,
+        )?;
+        if current.rev != expected {
+            return Err(VisionWriteError::Conflict(current));
+        }
+    }
 
     let target_rel = if let Some(raw_override) = explicit_override_path {
         let explicit_rel = validate_allowed_vision_override_path(raw_override)?;
@@ -430,42 +572,40 @@ pub fn write_project_vision(
     let existing_mode: Option<u32> = match fs::symlink_metadata(&target_path) {
         Ok(meta) => {
             if meta.file_type().is_symlink() {
-                return Err(VisionError::SymlinkRejected(
-                    target_path.display().to_string(),
-                ));
+                return Err(VisionError::SymlinkRejected(target_path.display().to_string()).into());
             }
             if !meta.is_file() {
                 return Err(VisionError::InvalidPath(format!(
                     "Vision target is not a regular file: {}",
                     target_path.display()
-                )));
+                ))
+                .into());
             }
             let _ = open_read_no_follow(&target_path)?;
             use std::os::unix::fs::PermissionsExt;
             Some(meta.permissions().mode() & 0o777)
         }
         Err(err) if err.kind() == ErrorKind::NotFound => None,
-        Err(err) => return Err(VisionError::Io(err.to_string())),
+        Err(err) => return Err(VisionError::Io(err.to_string()).into()),
     };
 
     #[cfg(not(unix))]
     match fs::symlink_metadata(&target_path) {
         Ok(meta) => {
             if meta.file_type().is_symlink() {
-                return Err(VisionError::SymlinkRejected(
-                    target_path.display().to_string(),
-                ));
+                return Err(VisionError::SymlinkRejected(target_path.display().to_string()).into());
             }
             if !meta.is_file() {
                 return Err(VisionError::InvalidPath(format!(
                     "Vision target is not a regular file: {}",
                     target_path.display()
-                )));
+                ))
+                .into());
             }
             let _ = open_read_no_follow(&target_path)?;
         }
         Err(err) if err.kind() == ErrorKind::NotFound => {}
-        Err(err) => return Err(VisionError::Io(err.to_string())),
+        Err(err) => return Err(VisionError::Io(err.to_string()).into()),
     }
 
     let tmp_path = parent_dir.join(format!(".vision.tmp-{}", new_uuid()));
@@ -491,17 +631,22 @@ pub fn write_project_vision(
         .map_err(|err| map_open_error(&tmp_path, err));
     if let Err(err) = write_res {
         let _ = fs::remove_file(&tmp_path);
-        return Err(err);
+        return Err(err.into());
     }
     if let Err(err) = fs::rename(&tmp_path, &target_path) {
         let _ = fs::remove_file(&tmp_path);
-        return Err(VisionError::Io(err.to_string()));
+        return Err(VisionError::Io(err.to_string()).into());
     }
 
+    state.write_seq = state.write_seq.saturating_add(1);
+    let path = rel_to_unix_string(&target_rel);
+    let rev = compute_vision_rev(state.write_seq, &path, true, content);
+
     Ok(VisionDocument {
-        path: rel_to_unix_string(&target_rel),
+        path,
         exists: true,
         vision: content.to_string(),
+        rev,
     })
 }
 
@@ -650,11 +795,12 @@ mod tests {
         assert_eq!(from_root.path, "vision.md");
         assert_eq!(from_root.vision, "# Root Vision");
 
-        let explicit_written = write_project_vision(
+        let explicit_written = write_project_vision_conditional(
             &root,
             DEFAULT_VISION_REL_PATH,
             Some(DEFAULT_VISION_REL_PATH),
             "# Explicit Configured",
+            None,
         )
         .expect("explicit configured write must not be overridden by root vision.md");
         assert_eq!(explicit_written.path, ".agent-flow/VISION.md");
@@ -670,8 +816,14 @@ mod tests {
         assert_eq!(from_configured.vision, "# Explicit Configured");
 
         let root_fresh = unique_dir("create");
-        let written = write_project_vision(&root_fresh, DEFAULT_VISION_REL_PATH, None, "# Created")
-            .expect("write new vision");
+        let written = write_project_vision_conditional(
+            &root_fresh,
+            DEFAULT_VISION_REL_PATH,
+            None,
+            "# Created",
+            None,
+        )
+        .expect("write new vision");
         assert!(written.exists);
         assert_eq!(written.path, ".agent-flow/VISION.md");
         assert_eq!(
@@ -732,9 +884,13 @@ mod tests {
         assert!(matches!(err, VisionError::InvalidUtf8));
 
         let huge = "a".repeat((MAX_VISION_BYTES as usize) + 1);
-        let too_big = write_project_vision(&root, DEFAULT_VISION_REL_PATH, None, &huge)
-            .expect_err("oversized write must fail");
-        assert!(matches!(too_big, VisionError::TooLarge));
+        let too_big =
+            write_project_vision_conditional(&root, DEFAULT_VISION_REL_PATH, None, &huge, None)
+                .expect_err("oversized write must fail");
+        assert!(matches!(
+            too_big,
+            VisionWriteError::Error(VisionError::TooLarge)
+        ));
 
         let _ = fs::remove_dir_all(&root);
     }
@@ -754,9 +910,18 @@ mod tests {
             .expect_err("symlinked root vision must fail");
         assert!(matches!(err, VisionError::SymlinkRejected(_)));
 
-        let err_put = write_project_vision(&root, DEFAULT_VISION_REL_PATH, None, "overwrite")
-            .expect_err("writing through symlinked root vision must fail");
-        assert!(matches!(err_put, VisionError::SymlinkRejected(_)));
+        let err_put = write_project_vision_conditional(
+            &root,
+            DEFAULT_VISION_REL_PATH,
+            None,
+            "overwrite",
+            None,
+        )
+        .expect_err("writing through symlinked root vision must fail");
+        assert!(matches!(
+            err_put,
+            VisionWriteError::Error(VisionError::SymlinkRejected(_))
+        ));
         assert_eq!(
             fs::read_to_string(&secret).expect("secret intact"),
             "SECRET"
@@ -768,9 +933,13 @@ mod tests {
             .expect_err("symlinked parent dir must fail");
         assert!(matches!(err_dir, VisionError::SymlinkRejected(_)));
 
-        let err_dir_put = write_project_vision(&root, DEFAULT_VISION_REL_PATH, None, "escape")
-            .expect_err("writing into symlinked parent dir must fail");
-        assert!(matches!(err_dir_put, VisionError::SymlinkRejected(_)));
+        let err_dir_put =
+            write_project_vision_conditional(&root, DEFAULT_VISION_REL_PATH, None, "escape", None)
+                .expect_err("writing into symlinked parent dir must fail");
+        assert!(matches!(
+            err_dir_put,
+            VisionWriteError::Error(VisionError::SymlinkRejected(_))
+        ));
 
         let _ = fs::remove_dir_all(&root);
         let _ = fs::remove_dir_all(&outside);
@@ -868,5 +1037,171 @@ mod tests {
         ));
         let _ = fs::remove_dir_all(&root);
         let _ = fs::remove_dir_all(&outside);
+    }
+
+    #[test]
+    fn conditional_write_rejects_stale_aba_and_external_disk_edits() {
+        let root = unique_dir("conditional-aba");
+        let initial = read_project_vision(&root, DEFAULT_VISION_REL_PATH).expect("initial read");
+        assert!(!initial.exists);
+        assert!(initial.rev.starts_with("v1:"));
+
+        let saved_a = write_project_vision_conditional(
+            &root,
+            DEFAULT_VISION_REL_PATH,
+            None,
+            "# Vision A\n",
+            Some(&initial.rev),
+        )
+        .expect("write A");
+        assert!(saved_a.exists);
+        assert_ne!(saved_a.rev, initial.rev);
+
+        let conflict_stale = write_project_vision_conditional(
+            &root,
+            DEFAULT_VISION_REL_PATH,
+            None,
+            "# Vision Stale\n",
+            Some(&initial.rev),
+        )
+        .expect_err("stale rev must conflict");
+        assert_eq!(conflict_stale, VisionWriteError::Conflict(saved_a.clone()));
+        assert_eq!(
+            fs::read_to_string(root.join(".agent-flow/VISION.md")).expect("disk"),
+            "# Vision A\n"
+        );
+
+        let saved_b = write_project_vision_conditional(
+            &root,
+            DEFAULT_VISION_REL_PATH,
+            None,
+            "# Vision B\n",
+            Some(&saved_a.rev),
+        )
+        .expect("write B");
+        let saved_a_again = write_project_vision_conditional(
+            &root,
+            DEFAULT_VISION_REL_PATH,
+            None,
+            "# Vision A\n",
+            Some(&saved_b.rev),
+        )
+        .expect("write A again");
+        assert_ne!(saved_a_again.rev, saved_a.rev);
+
+        let conflict_aba = write_project_vision_conditional(
+            &root,
+            DEFAULT_VISION_REL_PATH,
+            None,
+            "# Vision ABA\n",
+            Some(&saved_a.rev),
+        )
+        .expect_err("ABA must conflict");
+        assert_eq!(
+            conflict_aba,
+            VisionWriteError::Conflict(saved_a_again.clone())
+        );
+
+        fs::write(root.join(".agent-flow/VISION.md"), "# External Edit\n").expect("external");
+        let conflict_ext = write_project_vision_conditional(
+            &root,
+            DEFAULT_VISION_REL_PATH,
+            None,
+            "# Overwrite External\n",
+            Some(&saved_a_again.rev),
+        )
+        .expect_err("external edit must conflict");
+        match conflict_ext {
+            VisionWriteError::Conflict(current) => {
+                assert_eq!(current.vision, "# External Edit\n");
+                assert_ne!(current.rev, saved_a_again.rev);
+            }
+            other => panic!("expected Conflict, got {other:?}"),
+        }
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn conditional_write_accepts_exactly_one_concurrent_contender() {
+        use std::sync::{Arc, Barrier};
+        use std::thread;
+
+        let root = unique_dir("conditional-race");
+        let initial = read_project_vision(&root, DEFAULT_VISION_REL_PATH).expect("initial");
+        let base = write_project_vision_conditional(
+            &root,
+            DEFAULT_VISION_REL_PATH,
+            None,
+            "# Base\n",
+            Some(&initial.rev),
+        )
+        .expect("seed base");
+
+        let contenders = 12usize;
+        let barrier = Arc::new(Barrier::new(contenders));
+        let handles: Vec<_> = (0..contenders)
+            .map(|idx| {
+                let dir = root.clone();
+                let expected = base.rev.clone();
+                let gate = Arc::clone(&barrier);
+                thread::spawn(move || {
+                    let text = format!("# Contender {idx}\n");
+                    gate.wait();
+                    write_project_vision_conditional(
+                        &dir,
+                        DEFAULT_VISION_REL_PATH,
+                        None,
+                        &text,
+                        Some(&expected),
+                    )
+                })
+            })
+            .collect();
+
+        let mut winners = Vec::new();
+        let mut conflicts = Vec::new();
+        for handle in handles {
+            match handle.join().expect("thread join") {
+                Ok(doc) => winners.push(doc),
+                Err(VisionWriteError::Conflict(current)) => conflicts.push(current),
+                Err(other) => panic!("unexpected write error: {other:?}"),
+            }
+        }
+        assert_eq!(winners.len(), 1);
+        assert_eq!(conflicts.len(), contenders - 1);
+        let winner = &winners[0];
+        for current in &conflicts {
+            assert_eq!(current.vision, winner.vision);
+            assert_eq!(current.rev, winner.rev);
+        }
+        let final_doc = read_project_vision(&root, DEFAULT_VISION_REL_PATH).expect("final read");
+        assert_eq!(final_doc, *winner);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn parse_if_match_rev_validates_strictly() {
+        assert_eq!(
+            parse_if_match_rev("\"v1:abc:1:1:deadbeef\"").expect("quoted"),
+            "v1:abc:1:1:deadbeef"
+        );
+        assert_eq!(
+            parse_if_match_rev("v1:abc:1:1:deadbeef").expect("unquoted"),
+            "v1:abc:1:1:deadbeef"
+        );
+        for bad in [
+            "",
+            "   ",
+            "*",
+            "\"*\"",
+            "W/\"v1:a\"",
+            "\"a\", \"b\"",
+            "\"unclosed",
+        ] {
+            assert!(
+                parse_if_match_rev(bad).is_err(),
+                "expected error for {bad:?}"
+            );
+        }
     }
 }

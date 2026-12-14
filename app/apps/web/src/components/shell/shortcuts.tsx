@@ -41,6 +41,17 @@ export function useGlobalShortcuts() {
       settings: () => void navigate({ to: "/settings/$section", params: { section: "general" } }),
       orchestrator: () => void navigate({ to: "/" }),
       inbox: () => void navigate({ to: "/inbox" }),
+      filterSidebar: () => {
+        const layout = useLayoutStore.getState();
+        if (layout.sidebarCollapsed) layout.toggleSidebar();
+        requestAnimationFrame(() => {
+          const input = document.querySelector<HTMLInputElement>(
+            '[data-testid="sidebar-filter-input"]',
+          );
+          input?.focus();
+          input?.select();
+        });
+      },
       sidebar: () => useLayoutStore.getState().toggleSidebar(),
       rightPanel: () => useLayoutStore.getState().toggleRight(),
       focusComposer: () => useComposerStore.getState().focus(),

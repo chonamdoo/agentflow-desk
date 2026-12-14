@@ -402,3 +402,223 @@ async fn batch3_sessions_bots_channels_studios_factory_and_negative_guards() {
     srv.shutdown().await;
     let _ = fs::remove_dir_all(&temp);
 }
+
+#[tokio::test]
+async fn c02_3_archived_worker_rejects_writes_with_409_distinguished_from_pm_409_and_agy_503() {
+    let temp = unique_temp_dir("c02-archived-worker");
+    let lock_home = temp.join("home");
+    let data_dir = temp.join("data");
+    let work_dir = temp.join("workspace");
+    fs::create_dir_all(&lock_home).expect("lock home");
+    fs::create_dir_all(&data_dir).expect("data dir");
+    fs::create_dir_all(&work_dir).expect("work dir");
+
+    let token = "c02-archived-worker-token-0123456789abcdef";
+    let config = Config {
+        port: 0,
+        host: "127.0.0.1".to_string(),
+        token: token.to_string(),
+        allowed_origins: Vec::new(),
+        legacy_upstream: None,
+        shadow_log: None,
+        lock_home,
+        data_dir: Some(data_dir),
+        web_dir: None,
+        migrations_dir: Some(migrations_dir()),
+        version: "0.2.0-test".to_string(),
+        instance_id: "c02-archived-worker-inst".to_string(),
+        attach_port: None,
+        headless_host: true,
+        host_mode: HostMode::Normal,
+        resume_cmd: None,
+    };
+
+    let srv = spawn_server(config, None).await.expect("spawn server");
+    let base = srv.port();
+
+    for provider in ["claude", "codex", "agy"] {
+        let (st_create, created) = http_req(
+            base,
+            token,
+            Method::POST,
+            "/api/sessions",
+            Some(json!({
+                "provider": provider,
+                "role": "worker",
+                "cwd": work_dir.to_string_lossy(),
+                "title": format!("C02 worker {provider}")
+            })),
+        )
+        .await;
+        assert_eq!(st_create, StatusCode::CREATED, "{provider}: {created}");
+        let sid = created["session"]["id"]
+            .as_str()
+            .expect("worker session id")
+            .to_string();
+
+        let (st_arch, arch) = http_req(
+            base,
+            token,
+            Method::POST,
+            &format!("/api/sessions/{sid}/archive"),
+            None,
+        )
+        .await;
+        assert_eq!(st_arch, StatusCode::OK, "{provider}: {arch}");
+
+        for (path, body) in [
+            (
+                format!("/api/sessions/{sid}/messages"),
+                json!({ "text": "blocked archived worker message" }),
+            ),
+            (
+                format!("/api/sessions/{sid}/steer"),
+                json!({ "text": "blocked archived worker steer" }),
+            ),
+            (format!("/api/sessions/{sid}/compact"), json!({})),
+            (
+                format!("/api/sessions/{sid}/queue"),
+                json!({ "input": { "text": "blocked archived worker queue" } }),
+            ),
+        ] {
+            let (st_err, err_body) = http_req(base, token, Method::POST, &path, Some(body)).await;
+            assert_eq!(
+                st_err,
+                StatusCode::CONFLICT,
+                "{provider} {path}: {err_body}"
+            );
+            assert_eq!(
+                err_body["error"]["code"],
+                json!("session_archived"),
+                "{provider} {path}: {err_body}"
+            );
+        }
+
+        let (st_snap, snap) = http_req(
+            base,
+            token,
+            Method::GET,
+            &format!("/api/sessions/{sid}/snapshot"),
+            None,
+        )
+        .await;
+        assert_eq!(st_snap, StatusCode::OK, "{provider}: {snap}");
+        assert_eq!(snap["turns"].as_array().map(Vec::len), Some(0));
+        assert_eq!(snap["items"].as_array().map(Vec::len), Some(0));
+
+        let (st_int, int_body) = http_req(
+            base,
+            token,
+            Method::POST,
+            &format!("/api/sessions/{sid}/interrupt"),
+            Some(json!({})),
+        )
+        .await;
+        assert_eq!(st_int, StatusCode::OK, "{provider}: {int_body}");
+
+        let (st_stop, stop_body) = http_req(
+            base,
+            token,
+            Method::POST,
+            &format!("/api/sessions/{sid}/stop"),
+            Some(json!({})),
+        )
+        .await;
+        assert_eq!(st_stop, StatusCode::OK, "{provider}: {stop_body}");
+
+        let (st_patch, patched) = http_req(
+            base,
+            token,
+            Method::PATCH,
+            &format!("/api/sessions/{sid}"),
+            Some(json!({ "title": format!("Renamed archived {provider}") })),
+        )
+        .await;
+        assert_eq!(st_patch, StatusCode::OK, "{provider}: {patched}");
+
+        let (st_unarch, unarch) = http_req(
+            base,
+            token,
+            Method::POST,
+            &format!("/api/sessions/{sid}/unarchive"),
+            None,
+        )
+        .await;
+        assert_eq!(st_unarch, StatusCode::OK, "{provider}: {unarch}");
+
+        let (st_q_after, q_after) = http_req(
+            base,
+            token,
+            Method::POST,
+            &format!("/api/sessions/{sid}/queue"),
+            Some(json!({ "input": { "text": "allowed after unarchive" } })),
+        )
+        .await;
+        assert_eq!(st_q_after, StatusCode::CREATED, "{provider}: {q_after}");
+    }
+
+    for provider in ["claude", "codex"] {
+        let (st_pm, pm_created) = http_req(
+            base,
+            token,
+            Method::POST,
+            "/api/sessions",
+            Some(json!({
+                "provider": provider,
+                "role": "pm",
+                "cwd": work_dir.to_string_lossy(),
+                "title": format!("C02 pm {provider}")
+            })),
+        )
+        .await;
+        assert_eq!(st_pm, StatusCode::CREATED, "{provider}: {pm_created}");
+        let pm_sid = pm_created["session"]["id"]
+            .as_str()
+            .expect("pm session id")
+            .to_string();
+
+        let (st_pm_arch, _) = http_req(
+            base,
+            token,
+            Method::POST,
+            &format!("/api/sessions/{pm_sid}/archive"),
+            None,
+        )
+        .await;
+        assert_eq!(st_pm_arch, StatusCode::OK);
+
+        let (st_pm_msg, pm_err) = http_req(
+            base,
+            token,
+            Method::POST,
+            &format!("/api/sessions/{pm_sid}/messages"),
+            Some(json!({ "text": "blocked archived pm" })),
+        )
+        .await;
+        assert_eq!(st_pm_msg, StatusCode::CONFLICT, "{provider}: {pm_err}");
+        assert_eq!(pm_err["error"]["code"], json!("role_session_archived"));
+    }
+
+    let (st_agy_pm, agy_pm_err) = http_req(
+        base,
+        token,
+        Method::POST,
+        "/api/sessions",
+        Some(json!({
+            "provider": "agy",
+            "role": "pm",
+            "cwd": work_dir.to_string_lossy(),
+            "title": "C02 agy pm readonly refusal"
+        })),
+    )
+    .await;
+    assert_eq!(
+        st_agy_pm,
+        StatusCode::SERVICE_UNAVAILABLE,
+        "agy pm read-only refusal must remain 503: {agy_pm_err}"
+    );
+    assert_eq!(agy_pm_err["error"]["code"], json!("capability_unavailable"));
+
+    srv.shutdown().await;
+    let _ = fs::remove_dir_all(&temp);
+}
