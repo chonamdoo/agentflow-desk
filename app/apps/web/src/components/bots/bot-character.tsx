@@ -9,13 +9,13 @@ import {
 export { BOT_SILHOUETTE_PATHS, BOT_SILHOUETTES, type BotCharacterState, type BotSilhouette };
 
 const AGENT_HUE_TOKENS: readonly string[] = [
-  "var(--agent-1, oklch(0.78 0.095 265))",
-  "var(--agent-2, oklch(0.78 0.095 215))",
-  "var(--agent-3, oklch(0.78 0.095 330))",
-  "var(--agent-4, oklch(0.78 0.095 300))",
-  "var(--agent-5, oklch(0.78 0.095 20))",
-  "var(--agent-6, oklch(0.78 0.095 145))",
-  "var(--agent-7, oklch(0.78 0.095 85))",
+  "var(--agent-1)",
+  "var(--agent-2)",
+  "var(--agent-3)",
+  "var(--agent-4)",
+  "var(--agent-5)",
+  "var(--agent-6)",
+  "var(--agent-7)",
 ];
 
 const STATE_ARIA_LABELS: Record<BotCharacterState, string> = {

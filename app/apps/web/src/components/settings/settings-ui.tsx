@@ -7,6 +7,7 @@ import {
 import { useMutation, useQueryClient } from "@tanstack/react-query";
 import type { ReactNode } from "react";
 import { toast } from "sonner";
+import { Button } from "@/components/ui/button";
 import { useClient } from "@/lib/api";
 import { t } from "@/lib/i18n";
 import { snapshotKey, useSnapshotData } from "@/lib/queries";
@@ -113,17 +114,19 @@ export function Segmented<T extends string>({
       data-testid={testId}
     >
       {options.map((o) => (
-        <button
+        <Button
           key={o.value}
           type="button"
+          variant="unstyled"
+          size="unstyled"
           aria-pressed={value === o.value}
           disabled={o.disabled}
           title={o.title}
           onClick={() => onChange(o.value)}
-          className="ds-press hover:text-foreground disabled:cursor-not-allowed disabled:opacity-50 disabled:hover:text-muted-foreground"
+          className="ds-press hover:text-foreground disabled:cursor-not-allowed disabled:opacity-[var(--op-muted)] disabled:hover:text-muted-foreground"
         >
           {o.label}
-        </button>
+        </Button>
       ))}
     </div>
   );

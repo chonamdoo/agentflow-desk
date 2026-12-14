@@ -37,6 +37,8 @@ import {
   uniqKeys,
 } from "@/components/ui/decision-card";
 import { DsIcon } from "@/components/ui/ds-icon";
+import { Input } from "@/components/ui/input";
+import { Switch } from "@/components/ui/switch";
 
 export const GENUI_ALLOWED_KINDS = [
   "form",
@@ -784,6 +786,7 @@ function GenUiFormRenderer({
   onSubmitReview?: (submission: { blockId?: string; values: Record<string, string> }) => void;
   onA2UiAction?: (event: { readonly action: A2UiActionPayload }) => void;
 }) {
+  const formInstanceId = React.useId();
   const resolvedBlockId = block.id ?? block.blockId;
   const blockRecord = block as unknown as Record<string, unknown>;
   const decisionContainer = findGenUiDecisionContainer(blockRecord, false);
@@ -891,10 +894,14 @@ function GenUiFormRenderer({
           liveFieldOf(field.placeholderExpr, dataModel, field.placeholder) ?? field.placeholder;
         const errors = fieldErrorsByKey.get(key) ?? [];
         const showError = (touchedFields[key] || submitAttempted) && errors.length > 0;
+        const fieldId = `genui-field-${formInstanceId}-${resolvedBlockId ?? "form"}-${key}`;
         return (
-          <label key={key} className="grid gap-1.5">
-            <span className="t-3xs text-fg4">{liveLabel}</span>
-            <input
+          <div key={key} className="grid gap-[var(--s1_5u)]">
+            <label htmlFor={fieldId} className="t-3xs text-fg4">
+              {liveLabel}
+            </label>
+            <Input
+              id={fieldId}
               type="text"
               name={key}
               disabled={controlsLocked}
@@ -913,14 +920,14 @@ function GenUiFormRenderer({
                   );
                 }
               }}
-              className="in"
+              className="h-auto"
             />
             {showError && (
               <span role="alert" data-slot="genui-field-error" className="t-3xs text-failed">
                 {errors[0]}
               </span>
             )}
-          </label>
+          </div>
         );
       })}
       <div className="mt-[var(--s1u)] flex flex-wrap items-center gap-[var(--s3u)]">
@@ -1050,9 +1057,10 @@ function GenUiChoiceListRenderer({
         const hasItemClaims = !isOptionClaimsEmpty(itemClaims);
         const isRecommended = evidence.recommendation?.optionId === item.id;
         const choiceButton = (
-          <button
+          <Button
             key={hasItemClaims ? undefined : itemKeys[idx]}
             type="button"
+            variant="ghost"
             disabled={controlsLocked}
             aria-pressed={active}
             onClick={() => {
@@ -1082,7 +1090,7 @@ function GenUiChoiceListRenderer({
               }
             }}
             className={cn(
-              "flex w-full cursor-pointer items-center gap-[var(--s2_5u)] rounded-[var(--r-md)] border-0 px-[var(--s3u)] py-[var(--s2u)] text-left transition-colors disabled:cursor-default",
+              "h-auto w-full cursor-pointer justify-start gap-[var(--s2_5u)] rounded-[var(--r-md)] border-0 px-[var(--s3u)] py-[var(--s2u)] text-left font-normal whitespace-normal transition-colors disabled:cursor-default",
               active
                 ? "bg-s2 shadow-[inset_0_0_0_1px_color-mix(in_oklch,var(--genui-hue,var(--agent-2))_50%,transparent)]"
                 : "bg-transparent hover:bg-s2/60",
@@ -1094,14 +1102,14 @@ function GenUiChoiceListRenderer({
             >
               <DsIcon name={active ? "check" : "idle"} size={15} />
             </span>
-            <span className="grid min-w-0 flex-1 gap-0.5">
-              <span className="flex flex-wrap items-center gap-1.5">
+            <span className="grid min-w-0 flex-1 gap-[var(--s0_5u)]">
+              <span className="flex flex-wrap items-center gap-[var(--s1_5u)]">
                 <span className="t-2xs text-fg">{primaryLabel}</span>
                 {isRecommended && <DecisionRecommendationBadge />}
               </span>
               {detailText && <span className="t-3xs text-fg4">{detailText}</span>}
             </span>
-          </button>
+          </Button>
         );
         if (!hasItemClaims) {
           return choiceButton;
@@ -1362,16 +1370,13 @@ function GenUiToggleGroupRenderer({
               <span className="t-2xs text-fg">{item.label}</span>
               {detailText && <span className="t-3xs text-fg4">{detailText}</span>}
             </span>
-            <button
-              type="button"
-              role="switch"
+            <Switch
+              size="sm"
               disabled={readOnly}
-              aria-checked={checked}
+              checked={checked}
               aria-label={item.label}
-              className="genui-switch"
-              onClick={() => {
+              onCheckedChange={(next) => {
                 if (readOnly) return;
-                const next = !checked;
                 setStates((prev) => ({ ...prev, [item.id]: next }));
                 const nextModel = item.bindingPath
                   ? setJsonPointer(dataModel, item.bindingPath, next)
