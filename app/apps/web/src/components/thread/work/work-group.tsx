@@ -101,7 +101,7 @@ export function WorkGroup({
         variant="ghost"
         onClick={() => setOpen((v) => !v)}
         aria-expanded={open}
-        className="group/wg flex h-[26px] pointer-coarse:h-10 w-full min-w-0 justify-start gap-[var(--s2u)] rounded-[var(--r-sm)] px-[var(--s1_5u)] text-left text-[var(--t-ui)] font-normal transition-colors hover:bg-accent/50"
+        className="group/wg flex h-[var(--sz-control-sm)] pointer-coarse:h-10 w-full min-w-0 justify-start gap-[var(--s2u)] rounded-[var(--r-sm)] px-[var(--s1_5u)] text-left text-[length:var(--t-ui)] font-normal transition-colors hover:bg-accent/50"
       >
         <span className="flex size-4 shrink-0 items-center justify-center text-muted-foreground">
           <Layers className="size-3.5" />

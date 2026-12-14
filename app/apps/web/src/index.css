@@ -1331,35 +1331,6 @@
   .genui-toggle-row:last-child {
     box-shadow: none;
   }
-  .genui-switch {
-    inline-size: 40px;
-    block-size: 23px;
-    border-radius: 23px;
-    flex: none;
-    position: relative;
-    border: 0;
-    cursor: pointer;
-    background: var(--s3);
-    box-shadow: inset 0 0 0 1px var(--line-2);
-  }
-  .genui-switch::after {
-    content: "";
-    position: absolute;
-    inset-block: 3px;
-    inline-size: 17px;
-    left: 3px;
-    border-radius: 17px;
-    background: var(--fg);
-    transition: left var(--dur-1) var(--e-out);
-  }
-  .genui-switch[aria-checked="true"] {
-    background: var(--genui-hue, var(--agent-2));
-    box-shadow: none;
-  }
-  .genui-switch[aria-checked="true"]::after {
-    left: 20px;
-    background: var(--ember-ink);
-  }
   .genui-preview {
     border-radius: var(--r-md);
     overflow: hidden;

@@ -1,5 +1,6 @@
 import type { CSSProperties, ReactNode } from "react";
 import { Badge } from "@/components/ui/badge";
+import type { DsIconName } from "@/components/ui/ds-icon";
 import { cn } from "@/lib/utils";
 
 export type ToneKey =
@@ -34,13 +35,13 @@ export const AF_SURFACE_WELL = "rounded-[var(--r-lg)] border border-[var(--line)
 export const AF_SURFACE_LIST = "ds-lift-1 overflow-hidden rounded-[var(--r-lg)] bg-[var(--s1)]";
 
 export const AF_BTN_ACTION =
-  "ds-press inline-flex items-center justify-center gap-[var(--s1_5u)] rounded-[var(--r-md)] border-0 bg-[var(--action)] px-[var(--s3u)] py-[var(--s1_5u)] text-[var(--t-ui)] font-semibold text-[var(--action-ink)] shadow-[var(--lift-1)] hover:bg-[color-mix(in_oklch,var(--action)_90%,var(--bg))] hover:shadow-[var(--lift-2)] disabled:cursor-not-allowed disabled:opacity-[var(--op-disabled)]";
+  "ds-press inline-flex items-center justify-center gap-[var(--s1_5u)] rounded-[var(--r-md)] border-0 bg-[var(--action)] px-[var(--s3u)] py-[var(--s1_5u)] text-[length:var(--t-ui)] font-semibold text-[var(--action-ink)] shadow-[var(--lift-1)] hover:bg-[color-mix(in_oklch,var(--action)_90%,var(--bg))] hover:shadow-[var(--lift-2)] disabled:cursor-not-allowed disabled:opacity-[var(--op-disabled)]";
 
 export const AF_BTN_SECONDARY =
-  "ds-press inline-flex items-center justify-center gap-[var(--s1_5u)] rounded-[var(--r-md)] border border-[var(--line-2)] bg-[var(--s2)] px-[var(--s3u)] py-[var(--s1_5u)] text-[var(--t-ui)] font-semibold text-foreground shadow-[inset_0_1px_0_var(--hl),var(--lift-1)] hover:bg-[var(--s3)] hover:shadow-[inset_0_1px_0_var(--hl-2),var(--lift-2)] disabled:cursor-not-allowed disabled:opacity-[var(--op-disabled)]";
+  "ds-press inline-flex items-center justify-center gap-[var(--s1_5u)] rounded-[var(--r-md)] border border-[var(--line-2)] bg-[var(--s2)] px-[var(--s3u)] py-[var(--s1_5u)] text-[length:var(--t-ui)] font-semibold text-foreground shadow-[inset_0_1px_0_var(--hl),var(--lift-1)] hover:bg-[var(--s3)] hover:shadow-[inset_0_1px_0_var(--hl-2),var(--lift-2)] disabled:cursor-not-allowed disabled:opacity-[var(--op-disabled)]";
 
 export const AF_BTN_DANGER =
-  "ds-press inline-flex items-center justify-center gap-[var(--s1_5u)] rounded-[var(--r-md)] border border-[color-mix(in_oklch,var(--failed)_38%,transparent)] bg-[color-mix(in_oklch,var(--failed)_15%,transparent)] px-[var(--s3u)] py-[var(--s1_5u)] text-[var(--t-ui)] font-semibold text-[var(--failed)] hover:bg-[color-mix(in_oklch,var(--failed)_22%,transparent)] disabled:cursor-not-allowed disabled:opacity-[var(--op-disabled)]";
+  "ds-press inline-flex items-center justify-center gap-[var(--s1_5u)] rounded-[var(--r-md)] border border-[color-mix(in_oklch,var(--failed)_38%,transparent)] bg-[color-mix(in_oklch,var(--failed)_15%,transparent)] px-[var(--s3u)] py-[var(--s1_5u)] text-[length:var(--t-ui)] font-semibold text-[var(--failed)] hover:bg-[color-mix(in_oklch,var(--failed)_22%,transparent)] disabled:cursor-not-allowed disabled:opacity-[var(--op-disabled)]";
 
 export const AF_INPUT_CLASS =
   "rounded-[var(--r-md)] border border-[var(--line-2)] bg-[var(--sunk)] px-[var(--s2_5u)] py-[var(--s1_5u)] text-xs text-foreground placeholder:text-muted-foreground/70 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--ring)] disabled:opacity-[var(--op-muted)]";
@@ -258,6 +259,23 @@ export function toneSurfaceStyle(tone: ToneKey): CSSProperties {
   };
 }
 
+const GLYPH_TO_DS_ICON: Record<StatusGlyphKind, DsIconName> = {
+  queued: "queued",
+  working: "working",
+  needs: "needs",
+  blocked: "blocked",
+  paused: "paused",
+  done: "ready",
+  branch: "branch",
+  merged: "merged",
+  aborting: "aborting",
+  cancelled: "cancelled",
+  idle: "idle",
+  shield: "shield",
+  lock: "lock",
+  alert: "warn",
+};
+
 export function ToneBadge({
   tone,
   glyph,
@@ -276,15 +294,15 @@ export function ToneBadge({
   return (
     <Badge
       tone={tone}
+      icon={glyph ? GLYPH_TO_DS_ICON[glyph] : undefined}
       data-testid={testId}
       {...dataAttr}
       className={cn(
-        "shrink-0 gap-[var(--s1_5u)] px-[var(--s2_5u)] py-[var(--s0_5u)] text-[var(--t-2xs)] leading-[var(--lh-2xs)] font-semibold",
+        "shrink-0 gap-[var(--s1_5u)] px-[var(--s2_5u)] py-[var(--s0_5u)] text-[length:var(--t-2xs)] leading-[var(--lh-2xs)] font-semibold",
         className,
       )}
     >
-      {glyph ? <StatusGlyph kind={glyph} className="size-3 shrink-0" /> : null}
-      <span>{children}</span>
+      {children}
     </Badge>
   );
 }

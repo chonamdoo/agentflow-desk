@@ -786,6 +786,7 @@ function GenUiFormRenderer({
   onSubmitReview?: (submission: { blockId?: string; values: Record<string, string> }) => void;
   onA2UiAction?: (event: { readonly action: A2UiActionPayload }) => void;
 }) {
+  const formInstanceId = React.useId();
   const resolvedBlockId = block.id ?? block.blockId;
   const blockRecord = block as unknown as Record<string, unknown>;
   const decisionContainer = findGenUiDecisionContainer(blockRecord, false);
@@ -893,7 +894,7 @@ function GenUiFormRenderer({
           liveFieldOf(field.placeholderExpr, dataModel, field.placeholder) ?? field.placeholder;
         const errors = fieldErrorsByKey.get(key) ?? [];
         const showError = (touchedFields[key] || submitAttempted) && errors.length > 0;
-        const fieldId = `genui-field-${resolvedBlockId ?? "form"}-${key}`;
+        const fieldId = `genui-field-${formInstanceId}-${resolvedBlockId ?? "form"}-${key}`;
         return (
           <div key={key} className="grid gap-[var(--s1_5u)]">
             <label htmlFor={fieldId} className="t-3xs text-fg4">
@@ -919,7 +920,7 @@ function GenUiFormRenderer({
                   );
                 }
               }}
-              className="in h-auto"
+              className="h-auto"
             />
             {showError && (
               <span role="alert" data-slot="genui-field-error" className="t-3xs text-failed">

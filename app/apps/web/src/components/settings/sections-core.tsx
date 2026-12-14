@@ -295,7 +295,7 @@ export function GeneralSettings() {
             readOnly
             data-testid="af-state-root"
             value={afState?.state_root ?? afState?.host_state_root ?? "설정되지 않음"}
-            className="in mono h-auto min-h-[30px] w-full text-muted-foreground outline-none sm:w-80"
+            className="mono h-auto min-h-[var(--sz-control-sm)] w-full text-muted-foreground outline-none sm:w-80"
           />
         </SettingRow>
       </SettingsSection>

@@ -88,7 +88,7 @@ export function HookRow({ run, warn = false }: { run: HookRun; warn?: boolean })
         onClick={() => setOpen((v) => !v)}
         aria-expanded={open}
         title={run.source}
-        className="group/hook flex h-[26px] pointer-coarse:h-10 w-full min-w-0 justify-start gap-[var(--s2u)] rounded-[var(--r-sm)] px-[var(--s1_5u)] text-left text-[var(--t-ui)] font-normal transition-colors hover:bg-accent/50"
+        className="group/hook flex h-[var(--sz-control-sm)] pointer-coarse:h-10 w-full min-w-0 justify-start gap-[var(--s2u)] rounded-[var(--r-sm)] px-[var(--s1_5u)] text-left text-[length:var(--t-ui)] font-normal transition-colors hover:bg-accent/50"
       >
         <span
           className={cn(
@@ -157,7 +157,7 @@ export function HookBatchRow({ runs }: { runs: HookRun[] }) {
         variant="ghost"
         onClick={() => setOpen((v) => !v)}
         aria-expanded={open}
-        className="group/hooks flex h-[26px] pointer-coarse:h-10 w-full min-w-0 justify-start gap-[var(--s2u)] rounded-[var(--r-sm)] px-[var(--s1_5u)] text-left text-[var(--t-ui)] font-normal transition-colors hover:bg-accent/50"
+        className="group/hooks flex h-[var(--sz-control-sm)] pointer-coarse:h-10 w-full min-w-0 justify-start gap-[var(--s2u)] rounded-[var(--r-sm)] px-[var(--s1_5u)] text-left text-[length:var(--t-ui)] font-normal transition-colors hover:bg-accent/50"
       >
         <span className="flex size-4 shrink-0 items-center justify-center text-muted-foreground">
           <Webhook className="size-3.5" />

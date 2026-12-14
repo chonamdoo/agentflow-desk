@@ -19,6 +19,18 @@ for (const theme of ["dark", "light"] as const) {
         "Content-Type": "application/json",
       };
       await page.request.post(`${server.url}/api/setup/complete`, { headers, data: {} });
+      const botRes = await page.request.post(`${server.url}/api/bots`, {
+        headers,
+        data: {
+          displayName: "토큰 점검 봇",
+          slug: `token-check-bot-${theme}`,
+          role: "engineer",
+          agentHarness: "claude",
+          model: "offline-model",
+          writeMode: "read_only",
+        },
+      });
+      expect(botRes.status()).toBe(201);
       await page.setViewportSize({ width: 1280, height: 800 });
       await page.goto(server.launchUrl, { waitUntil: "networkidle" });
       if (theme === "light") {
@@ -42,6 +54,7 @@ for (const theme of ["dark", "light"] as const) {
           const cardCs = card ? getComputedStyle(card) : null;
           const autoBtn = document.querySelector<HTMLElement>('[data-autonomy-level="auto"]');
           const autoRect = autoBtn ? autoBtn.getBoundingClientRect() : null;
+          const autoCs = autoBtn ? getComputedStyle(autoBtn) : null;
           const autoSvg = autoBtn?.querySelector<SVGElement>("svg");
           const autoSvgColor = autoSvg ? getComputedStyle(autoSvg).color : null;
           return {
@@ -51,6 +64,8 @@ for (const theme of ["dark", "light"] as const) {
             controlSmToken: root.getPropertyValue("--sz-control-sm").trim(),
             autoSvgColor,
             autoBtnHeight: autoRect ? Math.round(autoRect.height * 10) / 10 : null,
+            pickBorderRadius: autoCs ? Number.parseFloat(autoCs.borderTopLeftRadius) : null,
+            pickBorderTopWidth: autoCs ? Number.parseFloat(autoCs.borderTopWidth) : null,
             cardBg: cardCs?.backgroundColor ?? null,
             cardPadDiffX: cardCs
               ? Math.abs(
@@ -91,6 +106,80 @@ for (const theme of ["dark", "light"] as const) {
         });
       };
 
+      const readGeneral = async () => {
+        await page.goto(`${server.url}/settings/general`, { waitUntil: "networkidle" });
+        const segBtns = page.locator(".seg > button");
+        await expect(segBtns.first()).toBeVisible({ timeout: 10000 });
+        await expect(page.getByTestId("af-state-root")).toBeVisible({ timeout: 10000 });
+        return page.evaluate(() => {
+          const vw = document.documentElement.clientWidth;
+          const overflowX = document.documentElement.scrollWidth - vw;
+          const segButtons = Array.from(
+            document.querySelectorAll<HTMLButtonElement>(".seg > button"),
+          );
+          const unselected = segButtons.find((btn) => btn.getAttribute("aria-pressed") === "false");
+          const selected = segButtons.find((btn) => btn.getAttribute("aria-pressed") === "true");
+          const unselCs = unselected ? getComputedStyle(unselected) : null;
+          const selCs = selected ? getComputedStyle(selected) : null;
+          const stateRoot = document.querySelector<HTMLInputElement>(
+            '[data-testid="af-state-root"]',
+          );
+          const stateRootCs = stateRoot ? getComputedStyle(stateRoot) : null;
+          return {
+            overflowX,
+            segCount: segButtons.length,
+            unselectedBorderRadius: unselCs ? Number.parseFloat(unselCs.borderTopLeftRadius) : null,
+            unselectedFontWeight: unselCs ? Number.parseInt(unselCs.fontWeight, 10) : null,
+            selectedBorderRadius: selCs ? Number.parseFloat(selCs.borderTopLeftRadius) : null,
+            stateRootHasLegacyInClass: stateRoot ? stateRoot.classList.contains("in") : null,
+            stateRootBorderTopWidth: stateRootCs
+              ? Number.parseFloat(stateRootCs.borderTopWidth)
+              : null,
+            stateRootBoxShadow: stateRootCs?.boxShadow ?? null,
+          };
+        });
+      };
+
+      const readBots = async () => {
+        await page.goto(`${server.url}/bots`, { waitUntil: "networkidle" });
+        const badge = page.locator('[data-testid="m4-guarantee-grade"] [data-slot="badge"]');
+        await expect(badge).toBeVisible({ timeout: 10000 });
+        return page.evaluate(() => {
+          const vw = document.documentElement.clientWidth;
+          const overflowX = document.documentElement.scrollWidth - vw;
+          const badgeEl = document.querySelector<HTMLElement>(
+            '[data-testid="m4-guarantee-grade"] [data-slot="badge"]',
+          );
+          const svg = badgeEl?.querySelector<SVGElement>(":scope > svg") ?? null;
+          const span = badgeEl?.querySelector<HTMLElement>(":scope > span") ?? null;
+          const nestedSvg = span?.querySelector("svg") ?? null;
+          const badgeRect = badgeEl?.getBoundingClientRect() ?? null;
+          const svgRect = svg?.getBoundingClientRect() ?? null;
+          const spanRect = span?.getBoundingClientRect() ?? null;
+          const iconCenterY = svgRect ? svgRect.top + svgRect.height / 2 : null;
+          const textCenterY = spanRect ? spanRect.top + spanRect.height / 2 : null;
+          const actionBtn = document.querySelector<HTMLButtonElement>(
+            '[data-testid="bot-quick-enable-draft-btn"]',
+          );
+          const actionCs = actionBtn ? getComputedStyle(actionBtn) : null;
+          return {
+            overflowX,
+            directSvgPresent: Boolean(svg),
+            nestedSvgInSpan: Boolean(nestedSvg),
+            badgeHeight: badgeRect ? Math.round(badgeRect.height * 10) / 10 : null,
+            iconTextCenterDeltaY:
+              iconCenterY !== null && textCenterY !== null
+                ? Math.round(Math.abs(iconCenterY - textCenterY) * 10) / 10
+                : null,
+            iconLeftOfText:
+              svgRect !== null && spanRect !== null ? svgRect.right <= spanRect.left + 1 : null,
+            actionBtnColor: actionCs?.color ?? null,
+            actionBtnBg: actionCs?.backgroundColor ?? null,
+            actionBtnFontSize: actionCs?.fontSize ?? null,
+          };
+        });
+      };
+
       const autonomy = await readAutonomy();
       if (outDir) {
         await page.screenshot({ path: join(outDir, `${proofMode}-${theme}-autonomy-1280.png`) });
@@ -99,13 +188,41 @@ for (const theme of ["dark", "light"] as const) {
       if (outDir) {
         await page.screenshot({ path: join(outDir, `${proofMode}-${theme}-providers-1280.png`) });
       }
+      const general = await readGeneral();
+      if (outDir) {
+        await page.screenshot({ path: join(outDir, `${proofMode}-${theme}-general-1280.png`) });
+      }
+      const bots = await readBots();
+      if (outDir) {
+        await page.screenshot({ path: join(outDir, `${proofMode}-${theme}-bots-1280.png`) });
+      }
 
       expect(autonomy.overflowX).toBeLessThanOrEqual(0);
       expect(providers.overflowX).toBeLessThanOrEqual(0);
+      expect(general.overflowX).toBeLessThanOrEqual(0);
+      expect(bots.overflowX).toBeLessThanOrEqual(0);
       expect(autonomy.cardPadDiffX).not.toBeNull();
       expect(autonomy.cardPadDiffX ?? 999).toBeLessThanOrEqual(1.5);
       expect(autonomy.autoSvgColor).not.toBeNull();
+      expect(autonomy.pickBorderRadius).toBe(12);
+      expect(autonomy.pickBorderTopWidth).toBe(0);
       expect(providers.smBtnHeight).not.toBeNull();
+      expect(general.segCount).toBeGreaterThanOrEqual(2);
+      expect(general.unselectedBorderRadius ?? 0).toBeGreaterThanOrEqual(999);
+      expect(general.selectedBorderRadius ?? 0).toBeGreaterThanOrEqual(999);
+      expect(general.unselectedFontWeight ?? 900).toBeLessThanOrEqual(550);
+      expect(general.stateRootHasLegacyInClass).toBe(false);
+      expect(general.stateRootBorderTopWidth).toBe(1);
+      expect(general.stateRootBoxShadow).toBe("none");
+      expect(bots.directSvgPresent).toBe(true);
+      expect(bots.nestedSvgInSpan).toBe(false);
+      expect(bots.badgeHeight ?? 999).toBeLessThanOrEqual(28);
+      expect(bots.iconTextCenterDeltaY ?? 999).toBeLessThanOrEqual(2.5);
+      expect(bots.iconLeftOfText).toBe(true);
+      expect(bots.actionBtnColor).not.toBeNull();
+      expect(bots.actionBtnBg).not.toBeNull();
+      expect(bots.actionBtnColor).not.toBe(bots.actionBtnBg);
+      expect(bots.actionBtnFontSize).toBe("12.5px");
 
       if (proofMode === "live") {
         expect(providers.smBtnHeight).toBe(28);
@@ -148,7 +265,11 @@ for (const theme of ["dark", "light"] as const) {
       if (outDir) {
         writeFileSync(
           join(outDir, `${proofMode}-${theme}-metrics.json`),
-          JSON.stringify({ proofMode, theme, autonomy, providers, pageErrors }, null, 2),
+          JSON.stringify(
+            { proofMode, theme, autonomy, providers, general, bots, pageErrors },
+            null,
+            2,
+          ),
         );
       }
       expect(pageErrors).toEqual([]);
