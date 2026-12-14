@@ -7,7 +7,10 @@ use std::io::BufRead;
 use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
+
+static TEMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
 use desk_gpui::project_home_confirm::{
     PreSendReadiness, build_group_room_target_summary, build_home_target_summary,
@@ -77,12 +80,13 @@ fn write_turnless_claude_stub(home: &std::path::Path, data_dir: &std::path::Path
 
 fn spawn_real_server_with_provider_stub(provider_stub: bool) -> TempServer {
     let bin = test_server_bin::af_desk_server_bin();
+    let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .expect("clock")
         .as_nanos();
     let home = std::env::temp_dir().join(format!(
-        "af-1193-gpui-journey-{}-{nanos}",
+        "af-1193-gpui-journey-{}-{seq}-{nanos}",
         std::process::id()
     ));
     let lock_dir = home.join("lock");
@@ -109,7 +113,7 @@ fn spawn_real_server_with_provider_stub(provider_stub: bool) -> TempServer {
         "migrations_dir missing: {}",
         migrations_dir.display()
     );
-    let token = format!("af-1193-gpui-token-{nanos}");
+    let token = format!("af-1193-gpui-token-{seq}-{nanos}");
     let claude_stub = if provider_stub {
         write_turnless_claude_stub(&home, &data_dir)
     } else {
