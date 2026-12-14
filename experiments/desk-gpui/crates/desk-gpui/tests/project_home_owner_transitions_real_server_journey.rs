@@ -2547,10 +2547,27 @@ pub fn run() {
                     "single submit must produce exactly 1 server turn (0 duplicates)"
                 );
 
+                wait_for_ui(cx, &narrow_app, "narrow Home idle before /pm ambiguous", |cx| {
+                    narrow_app
+                        .read_with(cx, |app, cx| {
+                            let pane = app.thread_pane.read(cx);
+                            !can_interrupt_session(&pane.session_status) && pane.can_send()
+                        })
+                        .expect("read narrow idle state")
+                })
+                .await;
+
                 narrow_app
                     .update(cx, |app, cx| {
+                        *app.home_project_target_slot
+                            .lock()
+                            .expect("home_project_target") = None;
+                        app.pending_target_suggestion = None;
+                        app.home_project_request_state.dismiss();
+                        app.sync_pre_send_readiness_slot();
                         app.thread_pane.update(cx, |pane, cx| {
                             pane.composer.clear();
+                            pane.pending_attachments.clear();
                             pane.composer
                                 .replace_text_in_range(None, "/pm ambiguous-narrow 좁은 화면 배너 검증");
                             pane.trigger_send(cx);
