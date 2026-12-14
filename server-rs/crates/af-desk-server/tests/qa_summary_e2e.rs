@@ -766,6 +766,7 @@ async fn r1_r2_r5_and_x9_x10_text_only_one_shot_and_deterministic_render() {
         binding: &binding,
         executor: &r1_exec,
         override_targets: Some(&targets),
+        uploads: Default::default(),
     })
     .expect("r1");
     let r1_text = r1["assistantMessage"]["content"].as_str().expect("txt");
@@ -788,6 +789,7 @@ async fn r1_r2_r5_and_x9_x10_text_only_one_shot_and_deterministic_render() {
         binding: &binding,
         executor: &r2_exec,
         override_targets: Some(&targets),
+        uploads: Default::default(),
     })
     .expect("r2");
     let r2_text = r2["assistantMessage"]["content"].as_str().expect("txt");

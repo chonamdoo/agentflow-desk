@@ -75,16 +75,20 @@ beforeEach(() => {
   act(() => useLocaleStore.getState().setLanguage("en"));
 });
 
-describe("G-29: Home empty-state and capability-aware suggestions", () => {
-  it("shows 0-project onboarding copy and non-project suggestions in English and Korean", async () => {
+describe("G-29: Home empty-state and D-option neutral starters", () => {
+  it("shows neutral D-option Home copy and 3 starters without dev-only bias in English and Korean", async () => {
     const client = makeHomeClient({ emptyProjects: true });
     const enView = renderWithClient(<HomePage />, client, { withRouter: true });
 
-    expect(await screen.findByText(MESSAGES.en["home.subtitleEmpty"])).toBeTruthy();
-    expect(screen.getByRole("button", { name: MESSAGES.en["home.emptySuggestion1"] })).toBeTruthy();
-    expect(screen.getByRole("button", { name: MESSAGES.en["home.emptySuggestion2"] })).toBeTruthy();
-    expect(screen.getByRole("button", { name: MESSAGES.en["home.emptySuggestion3"] })).toBeTruthy();
-    expect(screen.getByRole("button", { name: MESSAGES.en["home.emptySuggestion4"] })).toBeTruthy();
+    expect(await screen.findByTestId("home-starter-writing")).toBeTruthy();
+    expect(screen.getByText(MESSAGES.en["home.heading"])).toBeTruthy();
+    expect(screen.getByText(MESSAGES.en["home.subtitle"])).toBeTruthy();
+    expect(screen.getByText(MESSAGES.en["home.hint"])).toBeTruthy();
+    expect(screen.getByRole("button", { name: MESSAGES.en["home.starterWriting"] })).toBeTruthy();
+    expect(screen.getByRole("button", { name: MESSAGES.en["home.starterTodo"] })).toBeTruthy();
+    expect(
+      screen.getByRole("button", { name: MESSAGES.en["home.starterResumeProject"] }),
+    ).toBeTruthy();
     expect(screen.queryByText(/Run a security audit/i)).toBeNull();
     expect(screen.queryByText(/pull requests are waiting/i)).toBeNull();
     expect(screen.queryByText(/Triage the open issues/i)).toBeNull();
@@ -92,17 +96,23 @@ describe("G-29: Home empty-state and capability-aware suggestions", () => {
     const enBox = screen.getByRole("textbox", { name: "Message" }) as HTMLTextAreaElement;
     expect(enBox.placeholder).toBe(MESSAGES.en["composer.placeholder.orchestratorEmpty"]);
 
-    fireEvent.click(screen.getByRole("button", { name: MESSAGES.en["home.emptySuggestion1"] }));
-    expect(enBox.value).toBe(MESSAGES.en["home.emptySuggestion1"]);
+    fireEvent.click(screen.getByRole("button", { name: MESSAGES.en["home.starterWriting"] }));
+    expect(enBox.value).toBe(MESSAGES.en["home.starterWritingDraft"]);
     enView.unmount();
 
     useComposerStore.setState({ drafts: {} });
     act(() => useLocaleStore.getState().setLanguage("ko"));
     renderWithClient(<HomePage />, client, { withRouter: true });
 
-    expect(await screen.findByText(MESSAGES.ko["home.subtitleEmpty"])).toBeTruthy();
-    expect(screen.getByRole("button", { name: MESSAGES.ko["home.emptySuggestion1"] })).toBeTruthy();
-    expect(screen.getByRole("button", { name: MESSAGES.ko["home.emptySuggestion4"] })).toBeTruthy();
+    expect(await screen.findByTestId("home-starter-writing")).toBeTruthy();
+    expect(screen.getByText(MESSAGES.ko["home.heading"])).toBeTruthy();
+    expect(screen.getByText(MESSAGES.ko["home.subtitle"])).toBeTruthy();
+    expect(screen.getByText(MESSAGES.ko["home.hint"])).toBeTruthy();
+    expect(screen.getByRole("button", { name: MESSAGES.ko["home.starterWriting"] })).toBeTruthy();
+    expect(screen.getByRole("button", { name: MESSAGES.ko["home.starterTodo"] })).toBeTruthy();
+    expect(
+      screen.getByRole("button", { name: MESSAGES.ko["home.starterResumeProject"] }),
+    ).toBeTruthy();
     expect(screen.queryByText(/보안 감사/)).toBeNull();
     expect(screen.queryByText(/풀 리퀘스트/)).toBeNull();
 
@@ -112,22 +122,17 @@ describe("G-29: Home empty-state and capability-aware suggestions", () => {
     expect(koBox.placeholder).toBe(MESSAGES.ko["composer.placeholder.orchestratorEmpty"]);
   });
 
-  it("omits GitHub PR suggestion when github.sync is unavailable and shows it only when available", async () => {
+  it("keeps Home neutral regardless of github.sync capability and opens searchable project picker", async () => {
     const unavailableClient = makeHomeClient({
       emptyProjects: false,
       capabilities: makeCapabilities("unavailable"),
     });
     const first = renderWithClient(<HomePage />, unavailableClient, { withRouter: true });
 
-    expect(
-      await screen.findByText(
-        "Ask about project progress, unfinished work, and recent run results.",
-      ),
-    ).toBeTruthy();
-    expect(screen.getByRole("button", { name: MESSAGES.en["home.suggestion1"] })).toBeTruthy();
-    expect(screen.getByRole("button", { name: MESSAGES.en["home.suggestion2"] })).toBeTruthy();
-    expect(screen.getByRole("button", { name: MESSAGES.en["home.suggestion3"] })).toBeTruthy();
-    expect(screen.getByRole("button", { name: MESSAGES.en["home.suggestion4"] })).toBeTruthy();
+    expect(await screen.findByTestId("home-starter-writing")).toBeTruthy();
+    expect(screen.getByText(MESSAGES.en["home.subtitle"])).toBeTruthy();
+    expect(screen.getByTestId("home-starter-todo")).toBeTruthy();
+    expect(screen.getByTestId("home-starter-resume-project")).toBeTruthy();
     expect(screen.queryByText(MESSAGES.en["home.suggestion4Github"])).toBeNull();
     first.unmount();
 
@@ -136,10 +141,8 @@ describe("G-29: Home empty-state and capability-aware suggestions", () => {
       capabilities: makeCapabilities("available"),
     });
     renderWithClient(<HomePage />, availableClient, { withRouter: true });
-    expect(
-      await screen.findByRole("button", { name: MESSAGES.en["home.suggestion4Github"] }),
-    ).toBeTruthy();
-    expect(screen.queryByText(MESSAGES.en["home.suggestion4"])).toBeNull();
+    expect(await screen.findByTestId("home-starter-resume-project")).toBeTruthy();
+    expect(screen.queryByText(MESSAGES.en["home.suggestion4Github"])).toBeNull();
   });
 });
 
@@ -210,6 +213,25 @@ describe("G-58: Composer and VoiceButton i18n in Korean and English", () => {
     expect(
       screen.getByRole("button", { name: /받아쓰기 · .* · 길게 누르기 Alt\+Space/ }),
     ).toBeTruthy();
+  });
+
+  it.each([
+    ["supervised", "worker-repo"],
+    ["read_only", MESSAGES.en["role.readonly"]],
+  ] as const)("shows the worker execution location for %s autonomy", async (autonomy, label) => {
+    const client = createMockClient();
+    const base = (await client.getSnapshot()).sessions.find((s) => s.role === "agent");
+    if (!base) throw new Error("expected mock agent session");
+    const session: Session = {
+      ...base,
+      role: "worker",
+      autonomy,
+      worktreePath: "/tmp/worker-repo",
+      branch: null,
+      scope: { projectId: base.projectId },
+    };
+    renderWithClient(<SessionComposer session={session} running={false} />, client);
+    expect((await screen.findByTestId("execution-location-bar")).textContent).toBe(label);
   });
 
   it("localizes SessionComposer placeholders, steer/queue controls, and ExecutionLocationBar in Korean", async () => {

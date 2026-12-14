@@ -2,6 +2,7 @@ import {
   type AutonomyLevel,
   type ConflictRecord,
   DEFAULT_CHECK_ROUNDS,
+  type GitHubIssueRef,
   type ProviderInfo,
   type ReasoningEffort,
   type StartSessionRequestInit,
@@ -152,6 +153,7 @@ export function buildStartRequest(
   input: UserInputInit,
   resolved: ResolvedDraft,
   workKey: string,
+  issue?: GitHubIssueRef | null,
 ): StartSessionRequestInit {
   const key = workKey.trim();
   return {
@@ -160,7 +162,6 @@ export function buildStartRequest(
     input,
     autonomy: resolved.autonomy,
     ...(resolved.planMode ? { planMode: true } : {}),
-    // The server freezes the project's checks; without any it ignores these.
     ...(resolved.untilChecksPass
       ? { untilChecksPass: true, checkRounds: resolved.checkRounds }
       : {}),
@@ -169,6 +170,7 @@ export function buildStartRequest(
     ...(resolved.model ? { model: resolved.model } : {}),
     ...(resolved.effort ? { effort: resolved.effort } : {}),
     ...(key ? { workKey: key } : {}),
+    ...(issue ? { issue } : {}),
     ...(resolved.workspace === "repo_root" ? { workspace: { mode: "repo_root" as const } } : {}),
   };
 }

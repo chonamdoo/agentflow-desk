@@ -1615,15 +1615,32 @@ pub fn load_effective_instructions_with_options(
     project_dir: Option<&Path>,
     no_comment_policy: bool,
 ) -> Option<String> {
-    load_effective_instructions_inner(data_dir, project_dir, no_comment_policy, false, None)
+    load_effective_instructions_inner(data_dir, project_dir, no_comment_policy, false, true, None)
 }
 
+#[cfg(test)]
 pub fn load_effective_instructions_outside_checkout(
     data_dir: &Path,
     project_dir: Option<&Path>,
     no_comment_policy: bool,
 ) -> Option<String> {
-    load_effective_instructions_inner(data_dir, project_dir, no_comment_policy, true, None)
+    load_effective_instructions_inner(data_dir, project_dir, no_comment_policy, true, true, None)
+}
+
+pub fn load_effective_instructions_for_bot(
+    data_dir: &Path,
+    project_dir: Option<&Path>,
+    outside_checkout: bool,
+    include_response_style: bool,
+) -> Option<String> {
+    load_effective_instructions_inner(
+        data_dir,
+        project_dir,
+        false,
+        outside_checkout,
+        include_response_style,
+        None,
+    )
 }
 
 pub fn load_effective_instructions_for_session(
@@ -1639,6 +1656,7 @@ pub fn load_effective_instructions_for_session(
         project_dir,
         no_comment_policy,
         outside_checkout,
+        true,
         Some((role, project_id)),
     )
 }
@@ -1648,14 +1666,17 @@ fn load_effective_instructions_inner(
     project_dir: Option<&Path>,
     no_comment_policy: bool,
     include_repo_instruction_files: bool,
+    include_response_style: bool,
     token_saver_scope: Option<(&str, Option<&str>)>,
 ) -> Option<String> {
     let mut sections = Vec::new();
-    let (_, style_prompt) = load_active_response_style(data_dir);
-    if let Some(style) = style_prompt {
-        let trimmed = style.trim();
-        if !trimmed.is_empty() {
-            sections.push(format!("{RESPONSE_STYLE_SECTION_HEADER}\n{trimmed}"));
+    if include_response_style {
+        let (_, style_prompt) = load_active_response_style(data_dir);
+        if let Some(style) = style_prompt {
+            let trimmed = style.trim();
+            if !trimmed.is_empty() {
+                sections.push(format!("{RESPONSE_STYLE_SECTION_HEADER}\n{trimmed}"));
+            }
         }
     }
     let global_path = global_instructions_path(data_dir);
@@ -3565,23 +3586,72 @@ fn discover_loaded_mcp_entries(
     let stored_mcp = data_dir.join("agent-config-mcp.json");
     if let Some(raw) = read_regular_utf8_guarded(&stored_mcp, Some(data_dir))
         && let Ok(Value::Object(root)) = serde_json::from_str::<Value>(&raw)
-        && let Some(Value::Object(servers)) = root.get("servers")
     {
-        let fallback_provider =
-            if SupportedProvider::from_id(norm_provider) == Ok(SupportedProvider::Codex) {
-                SupportedProvider::Codex.id()
-            } else {
-                SupportedProvider::Claude.id()
-            };
-        push_mcp_map_entries(
-            servers,
-            fallback_provider,
-            "user",
-            &stored_mcp.display().to_string(),
-            None,
-            &mut seen,
-            &mut out,
-        );
+        let file_str = stored_mcp.display().to_string();
+        let mut entry_user_names = HashSet::new();
+        if let Some(Value::Array(entries)) = root.get("entries") {
+            for item in entries {
+                let Some(provider) = item.get("provider").and_then(Value::as_str) else {
+                    continue;
+                };
+                let Some(scope) = item.get("scope").and_then(Value::as_str) else {
+                    continue;
+                };
+                let Some(name) = item.get("name").and_then(Value::as_str) else {
+                    continue;
+                };
+                let Some(raw_spec) = item.get("spec") else {
+                    continue;
+                };
+                let Some(spec) = normalize_mcp_entry_spec(raw_spec) else {
+                    continue;
+                };
+                let entry_pid = item
+                    .get("projectId")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                if scope == "user" {
+                    entry_user_names.insert(name.to_string());
+                } else if clean_pid.is_none() || entry_pid != clean_pid {
+                    continue;
+                }
+                let key = (provider.to_string(), scope.to_string(), name.to_string());
+                if !seen.insert(key) {
+                    continue;
+                }
+                out.push(json!({
+                    "provider": provider,
+                    "scope": scope,
+                    "name": name,
+                    "spec": spec,
+                    "file": item.get("file").and_then(Value::as_str).unwrap_or(&file_str),
+                    "projectId": if scope == "user" { Value::Null } else { json!(entry_pid) },
+                }));
+            }
+        }
+        if let Some(Value::Object(servers)) = root.get("servers") {
+            let remaining: serde_json::Map<String, Value> = servers
+                .iter()
+                .filter(|(name, _)| !entry_user_names.contains(*name))
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect();
+            if !remaining.is_empty() {
+                let fallback_provider = match SupportedProvider::from_id(norm_provider) {
+                    Ok(p) => p.id(),
+                    Err(_) => SupportedProvider::Claude.id(),
+                };
+                push_mcp_map_entries(
+                    &remaining,
+                    fallback_provider,
+                    "user",
+                    &file_str,
+                    None,
+                    &mut seen,
+                    &mut out,
+                );
+            }
+        }
     }
 
     out.retain(|entry| {

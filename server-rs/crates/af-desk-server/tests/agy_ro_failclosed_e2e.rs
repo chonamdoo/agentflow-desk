@@ -292,18 +292,6 @@ async fn agy_read_only_and_unattended_paths_fail_closed_with_zero_spawn_and_zero
             json!({ "projectId": "proj-fc", "provider": "agy" }),
         ),
         (
-            "role explorer",
-            json!({ "role": "explorer", "provider": "agy" }),
-        ),
-        (
-            "role researcher",
-            json!({ "role": "researcher", "provider": "agy" }),
-        ),
-        (
-            "role readonly",
-            json!({ "role": "readonly", "provider": "agy" }),
-        ),
-        (
             "worker read_only autonomy",
             json!({ "role": "worker", "provider": "agy", "autonomy": "read_only" }),
         ),
@@ -328,6 +316,46 @@ async fn agy_read_only_and_unattended_paths_fail_closed_with_zero_spawn_and_zero
         let (st, resp) = fx.req(Method::POST, "/api/sessions", Some(body)).await;
         assert_agy_ro_refused(st, &resp, label);
     }
+
+    let db_before_invalid_roles = fx.db();
+    let seq_before_invalid_roles = db_before_invalid_roles.head_seq().expect("head seq");
+    for (label, body) in [
+        (
+            "role explorer",
+            json!({ "role": "explorer", "provider": "agy" }),
+        ),
+        (
+            "role researcher",
+            json!({ "role": "researcher", "provider": "agy" }),
+        ),
+        (
+            "role readonly",
+            json!({ "role": "readonly", "provider": "agy" }),
+        ),
+        (
+            "role read-only",
+            json!({ "role": "read-only", "provider": "agy" }),
+        ),
+    ] {
+        let (st, resp) = fx.req(Method::POST, "/api/sessions", Some(body)).await;
+        assert_eq!(st, StatusCode::BAD_REQUEST, "{label}: {resp}");
+        assert_eq!(
+            resp["error"]["code"], "invalid_session_role",
+            "{label}: {resp}"
+        );
+    }
+    assert_eq!(
+        db_before_invalid_roles
+            .head_seq()
+            .expect("head seq after invalid roles"),
+        seq_before_invalid_roles,
+        "non-canonical session roles must not write to DB"
+    );
+    assert_eq!(
+        fx.calls(),
+        0,
+        "non-canonical session roles must not spawn provider"
+    );
 
     let db = fx.db();
     for (idx, body) in [

@@ -1,0 +1,47 @@
+@layer components {
+  @media (pointer: coarse) {
+    [data-slot="button"],
+    button[data-variant][data-size],
+    a[data-variant][data-size],
+    [role="tab"],
+    [data-slot="select-trigger"],
+    [data-slot="dropdown-menu-item"],
+    [data-slot="context-menu-item"],
+    [data-slot="select-item"],
+    [data-slot="command-item"] {
+      min-width: calc(var(--s8u) - var(--s1u));
+    }
+
+    button:not([data-slot="switch"]):not([role="switch"]):not([data-testid="info-hint"]),
+    button.chip,
+    a.chip,
+    .seg > button,
+    .set-row,
+    a[data-touch-target="true"] {
+      min-height: calc(var(--s8u) - var(--s1u));
+      min-width: calc(var(--s8u) - var(--s1u));
+    }
+  }
+}
+
+@media (pointer: coarse) {
+  [data-slot="button"]:not([class*="min-h-"]),
+  button[data-variant][data-size]:not([class*="min-h-"]),
+  a[data-variant][data-size]:not([class*="min-h-"]),
+  [role="tab"]:not([class*="min-h-"]),
+  [data-slot="select-trigger"]:not([class*="min-h-"]),
+  [data-slot="dropdown-menu-item"]:not([class*="min-h-"]),
+  [data-slot="context-menu-item"]:not([class*="min-h-"]),
+  [data-slot="select-item"]:not([class*="min-h-"]),
+  [data-slot="command-item"]:not([class*="min-h-"]),
+  input:not([type="checkbox"]):not([type="radio"]):not([type="range"]):not([class*="min-h-"]),
+  textarea:not([class*="min-h-"]),
+  select:not([class*="min-h-"]) {
+    min-height: calc(var(--s8u) - var(--s1u));
+  }
+
+  [data-variant][data-size^="icon"]:not([class*="min-w-"]),
+  [data-slot="button"][class*="pointer-coarse:min-w-10"] {
+    min-width: calc(var(--s8u) - var(--s1u));
+  }
+}

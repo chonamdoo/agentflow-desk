@@ -1,5 +1,6 @@
-import type { Project } from "@codeden/contracts";
-import { fireEvent, screen, waitFor } from "@testing-library/react";
+import type { Project, SetAutonomyModeResponse } from "@codeden/contracts";
+import { act, fireEvent, screen, waitFor, within } from "@testing-library/react";
+import { useState } from "react";
 import { toast } from "sonner";
 import { describe, expect, it, vi } from "vitest";
 import { AutonomyDialog } from "@/components/factory/autonomy-dialog";
@@ -9,7 +10,81 @@ import { renderWithClient } from "./utils";
 
 const storefront = projects.find((p) => p.id === "p-storefront") as Project;
 
+function LiveProject({ onOpenChange }: { onOpenChange: (open: boolean) => void }) {
+  const [project, setProject] = useState<Project>({ ...storefront, autonomyMode: "assisted" });
+  return (
+    <>
+      <button type="button" onClick={() => setProject({ ...project, autonomyMode: "manual" })}>
+        Receive snapshot
+      </button>
+      <AutonomyDialog project={project} open onOpenChange={onOpenChange} initialMode="manual" />
+    </>
+  );
+}
+
 describe("factory settings in the autonomy dialog", () => {
+  it("announces the change even if a live snapshot arrives before the save response", async () => {
+    const client = createMockClient();
+    const pending = Promise.withResolvers<SetAutonomyModeResponse>();
+    const success = vi.spyOn(toast, "success").mockReturnValue("t");
+    const onOpenChange = vi.fn();
+
+    const save = vi.spyOn(client.factory, "setMode").mockReturnValue(pending.promise);
+    try {
+      renderWithClient(<LiveProject onOpenChange={onOpenChange} />, client, { withRouter: true });
+      fireEvent.click(await screen.findByRole("button", { name: "Switch to Manual" }));
+      await waitFor(() => expect(save).toHaveBeenCalledWith(storefront.id, { mode: "manual" }));
+      fireEvent.click(screen.getByText("Receive snapshot"));
+      const manual = screen.getByRole("button", { name: /^Manual/, pressed: true });
+      expect(within(manual).getByText("Current")).toBeDefined();
+      expect(success).not.toHaveBeenCalled();
+      expect(onOpenChange).not.toHaveBeenCalled();
+      await act(async () => {
+        pending.resolve({
+          projectId: storefront.id,
+          mode: "manual",
+          limits: storefront.factoryLimits,
+          experimental: false,
+        });
+        await pending.promise;
+      });
+      await waitFor(() => expect(onOpenChange).toHaveBeenCalledWith(false));
+      expect(success).toHaveBeenCalledWith(`${storefront.name} is now in Manual mode`);
+    } finally {
+      success.mockRestore();
+    }
+  });
+
+  it("keeps the dialog open with the chosen mode after a rejected switch", async () => {
+    const client = createMockClient();
+    const error = vi.spyOn(toast, "error").mockReturnValue("t");
+    const onOpenChange = vi.fn();
+    vi.spyOn(client.factory, "setMode").mockRejectedValue(new Error("Denied"));
+    try {
+      renderWithClient(
+        <AutonomyDialog
+          project={storefront}
+          open
+          onOpenChange={onOpenChange}
+          initialMode="manual"
+        />,
+        client,
+        { withRouter: true },
+      );
+      fireEvent.click(await screen.findByRole("button", { name: "Switch to Manual" }));
+      await waitFor(() =>
+        expect(error).toHaveBeenCalledWith("Couldn't change the mode", expect.anything()),
+      );
+      expect(onOpenChange).not.toHaveBeenCalled();
+      expect(screen.getByRole("button", { name: /^Manual/, pressed: true })).toBeDefined();
+      expect(
+        (screen.getByRole("button", { name: "Switch to Manual" }) as HTMLButtonElement).disabled,
+      ).toBe(false);
+    } finally {
+      error.mockRestore();
+    }
+  });
+
   it("shows the size limits, saves an empty box as no limit and keeps valid trusted authors", async () => {
     const success = vi.spyOn(toast, "success").mockImplementation(() => "t");
     const client = createMockClient();

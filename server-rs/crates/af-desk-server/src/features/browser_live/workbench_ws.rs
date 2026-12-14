@@ -37,6 +37,26 @@ struct ViewerLoopState {
     settings: ViewerSettings,
 }
 
+struct ViewerRegistrationGuard {
+    slot: Arc<WorkbenchSessionSlot>,
+    viewer_id: String,
+    armed: bool,
+}
+
+impl Drop for ViewerRegistrationGuard {
+    fn drop(&mut self) {
+        if self.armed
+            && let Ok(handle) = tokio::runtime::Handle::try_current()
+        {
+            let slot = Arc::clone(&self.slot);
+            let viewer_id = std::mem::take(&mut self.viewer_id);
+            handle.spawn(async move {
+                slot.unregister_viewer(&viewer_id).await;
+            });
+        }
+    }
+}
+
 pub async fn serve_workbench_browser_ws(
     upgraded: Upgraded,
     db: Arc<DeskDb>,
@@ -96,6 +116,11 @@ pub async fn serve_workbench_browser_ws(
     };
     let slot = manager.workbench_slot(&viewer.session_id).await;
     slot.register_viewer(&viewer.viewer_id).await;
+    let mut viewer_guard = ViewerRegistrationGuard {
+        slot: Arc::clone(&slot),
+        viewer_id: viewer.viewer_id.clone(),
+        armed: true,
+    };
     let mut rx = slot.subscribe();
 
     if open_on_connect
@@ -111,6 +136,7 @@ pub async fn serve_workbench_browser_ws(
         .await
         .is_err()
     {
+        viewer_guard.armed = false;
         slot.unregister_viewer(&viewer.viewer_id).await;
         return;
     }
@@ -153,6 +179,7 @@ pub async fn serve_workbench_browser_ws(
         }
     }
 
+    viewer_guard.armed = false;
     slot.unregister_viewer(&viewer.viewer_id).await;
 }
 

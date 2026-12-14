@@ -7,6 +7,7 @@ pub mod agy_usage_probe;
 pub mod claude;
 pub mod claude_isolation;
 pub mod codex;
+pub mod contract;
 pub mod drivers;
 pub mod live_progress;
 
@@ -57,6 +58,12 @@ macro_rules! supported_providers {
                 }
             }
 
+            pub fn skill_transport(self) -> SkillTransport {
+                match self {
+                    $(SupportedProvider::$variant => <$adapter as ProviderAdapter>::SKILL_TRANSPORT),+
+                }
+            }
+
             /// Builds a `TurnTransport` for the given normalized `TurnRequest`.
             pub fn launch(self, request: &TurnRequest<'_>) -> TurnTransport {
                 match self {
@@ -71,8 +78,7 @@ macro_rules! supported_providers {
             pub(crate) fn try_launch_in(self, data_dir: Option<&Path>, request: &TurnRequest<'_>) -> Result<TurnTransport, ProviderError> {
                 ensure_provider_supports_permission(data_dir, self, request.permission)?;
                 match self {
-                    SupportedProvider::Claude => ClaudeAdapter.try_launch(request),
-                    SupportedProvider::Codex | SupportedProvider::Agy => Ok(self.launch(request)),
+                    $(SupportedProvider::$variant => $adapter.checked_launch(request)),+
                 }
             }
 
@@ -846,7 +852,9 @@ impl InstructionPolicy {
             return ResponseStyleDelivery::CarriedByInstructions;
         }
         match (input.delivered, input.current_sha256) {
-            (DeliveredResponseStyle::Absent, None) => ResponseStyleDelivery::Omit,
+            (DeliveredResponseStyle::Absent, None) if !input.compacted => {
+                ResponseStyleDelivery::Omit
+            }
             (_, None) => ResponseStyleDelivery::Clear,
             (DeliveredResponseStyle::Sha256(prev), Some(current)) if prev == current => {
                 if self.reports_compaction && !input.compacted {
@@ -1084,6 +1092,10 @@ pub trait PermissionMapping {
 
 /// Builds the concrete process or ACP session launch plan for a turn request.
 pub trait TurnLauncher {
+    fn checked_launch(&self, request: &TurnRequest<'_>) -> Result<TurnTransport, ProviderError> {
+        Ok(self.launch(request))
+    }
+
     fn launch(&self, request: &TurnRequest<'_>) -> TurnTransport;
 }
 
@@ -1115,7 +1127,16 @@ pub trait QuotaProbe {
 pub trait ProviderAdapter:
     PermissionMapping + TurnLauncher + SetupProbe + ModelDiscoverer + QuotaProbe
 {
+    const SKILL_TRANSPORT: SkillTransport = SkillTransport::Host;
     const DESCRIPTOR: ProviderDescriptor;
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum SkillTransport {
+    Host,
+    Stdio,
+    StdioConfig,
+    SandboxedStdio,
 }
 
 /// Clamped, non-bypassable permission state resolved for a single turn.
@@ -1487,16 +1508,18 @@ impl EffectiveInstructions {
         )
     }
 
-    pub fn load_for_project_outside_checkout(
+    pub fn load_for_bot(
         data_dir: &Path,
         project_dir: Option<&Path>,
-        no_comment_policy: bool,
+        outside_checkout: bool,
+        include_response_style: bool,
     ) -> Self {
         Self(
-            crate::agent_instructions::load_effective_instructions_outside_checkout(
+            crate::agent_instructions::load_effective_instructions_for_bot(
                 data_dir,
                 project_dir,
-                no_comment_policy,
+                outside_checkout,
+                include_response_style,
             ),
         )
     }
@@ -2161,10 +2184,11 @@ mod tests {
     fn response_style_delivery_table_covers_every_provider_resume_and_style_state() {
         use DeliveredResponseStyle::{Absent, Sha256, Unknown};
         use ResponseStyleDelivery::{CarriedByInstructions, Clear, Omit, Repeat, Supersede};
-        let states: [(DeliveredResponseStyle<'_>, Option<&str>, bool); 9] = [
+        let states: [(DeliveredResponseStyle<'_>, Option<&str>, bool); 10] = [
             (Unknown, Some("a"), false),
             (Unknown, None, false),
             (Absent, None, false),
+            (Absent, None, true),
             (Absent, Some("a"), false),
             (Sha256("a"), Some("a"), false),
             (Sha256("a"), Some("a"), true),
@@ -2173,10 +2197,10 @@ mod tests {
             (Sha256("a"), None, false),
         ];
         let resumed_without_compaction_report = [
-            Supersede, Clear, Omit, Supersede, Repeat, Repeat, Supersede, Supersede, Clear,
+            Supersede, Clear, Omit, Clear, Supersede, Repeat, Repeat, Supersede, Supersede, Clear,
         ];
         let resumed_with_compaction_report = [
-            Supersede, Clear, Omit, Supersede, Omit, Repeat, Supersede, Supersede, Clear,
+            Supersede, Clear, Omit, Clear, Supersede, Omit, Repeat, Supersede, Supersede, Clear,
         ];
         for provider in SupportedProvider::ALL {
             let policy = provider.descriptor().instructions;

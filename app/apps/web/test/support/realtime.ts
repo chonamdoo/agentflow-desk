@@ -5,6 +5,33 @@ import { vi } from "vitest";
 import { ClientProvider, type CodeDenClient } from "@/lib/api";
 import { createMockClient } from "@/lib/api/mock";
 
+export function stubSnapshotFetch(snapshot: typeof fetch) {
+  vi.stubGlobal("fetch", async (url: string, init?: RequestInit) => {
+    switch (url) {
+      case "http://localhost/api/snapshot":
+        return snapshot(url, init);
+      case "http://localhost/.well-known/afdesk/environment":
+        return Response.json({ ok: true, schema: 1, environmentId: "local", instanceId: "boot" });
+      case "http://localhost/api/auth/status":
+        return Response.json({ authenticated: true, mode: "loopback" });
+      case "http://localhost/api/network":
+        return Response.json({
+          enabled: false,
+          passwordSet: false,
+          passwordSetAt: null,
+          listening: "loopback",
+          port: 4317,
+          addresses: [],
+          candidates: [],
+          devices: [],
+          remote: false,
+        });
+      default:
+        throw new Error(`Unexpected URL: ${url}`);
+    }
+  });
+}
+
 export async function liveClient() {
   const snapshot = await createMockClient().getSnapshot();
   let push: (msg: UiServerMessage) => void = () => {};

@@ -1,20 +1,21 @@
 import type { SessionUsage } from "@codeden/contracts";
 import { useQueryClient } from "@tanstack/react-query";
 import { Coins } from "lucide-react";
-import { useEffect } from "react";
+import { useEffect, useRef } from "react";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { cn } from "@/lib/utils";
 import { useTranscriptsStore } from "@/stores/transcripts";
 import { usageKeys, useSessionUsage } from "./api";
 import { money, percent, tokens, totalTokens } from "./format";
 
-/** The session's ledger figures, refreshed whenever its live usage changes. */
-function useLiveSessionUsage(sessionId: string) {
+export function useLiveSessionUsage(sessionId: string, refreshKey?: string) {
   const queryClient = useQueryClient();
   const live = useTranscriptsStore((s) => s.byId[sessionId]?.usage);
-  const marker = `${live?.inputTokens ?? 0}:${live?.outputTokens ?? 0}:${live?.costUsd ?? 0}`;
+  const marker = `${live?.inputTokens ?? ""}:${live?.outputTokens ?? ""}:${live?.costUsd ?? ""}:${live?.contextTokens ?? ""}:${live?.contextWindow ?? ""}:${refreshKey ?? ""}`;
+  const prevMarkerRef = useRef(marker);
   useEffect(() => {
-    if (marker === "0:0:0") return;
+    if (prevMarkerRef.current === marker) return;
+    prevMarkerRef.current = marker;
     void queryClient.invalidateQueries({ queryKey: usageKeys.session(sessionId) });
   }, [marker, queryClient, sessionId]);
   return useSessionUsage(sessionId);
@@ -26,7 +27,10 @@ const NOT_PRICED_TITLE =
 
 /** No turn has a reported cost or a price to estimate one from, so there is no figure. */
 function notPriced(u: SessionUsage): boolean {
-  return u.totals.turns > 0 && u.totals.unpricedTurns === u.totals.turns;
+  return (
+    u.totals.costStatus === "unknown" ||
+    (u.totals.turns > 0 && u.totals.unpricedTurns === u.totals.turns)
+  );
 }
 
 function costLabel(u: SessionUsage): string {
@@ -51,7 +55,9 @@ function costHeading(u: SessionUsage): string {
 export function SessionCostText({ sessionId }: { sessionId: string }) {
   const { data } = useLiveSessionUsage(sessionId);
   if (!data) return null;
-  if (data.totals.turns === 0) return <span>No usage yet</span>;
+  if (data.totals.turns === 0 || data.totals.usageStatus === "no_data") {
+    return <span>No usage yet</span>;
+  }
   const kind = notPriced(data)
     ? ""
     : data.billing === "subscription"
@@ -74,7 +80,7 @@ export function SessionCostChip({
   className?: string;
 }) {
   const { data } = useLiveSessionUsage(sessionId);
-  if (!data || data.totals.turns === 0) return null;
+  if (!data || data.totals.turns === 0 || data.totals.usageStatus === "no_data") return null;
   const t = data.totals;
   return (
     <Tooltip>

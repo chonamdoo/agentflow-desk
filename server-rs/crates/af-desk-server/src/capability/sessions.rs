@@ -34,4 +34,12 @@ pub(super) const ROWS: &[Row] = &[
         routes: &[],
         state: disabled,
     },
+    Row {
+        capability: Capability::SessionsStarterIssues,
+        routes: &[
+            route(Verb::Get, "/api/projects/*/starter-issues"),
+            route(Verb::Get, "/api/projects/*/starter-issues/*"),
+        ],
+        state: available,
+    },
 ];

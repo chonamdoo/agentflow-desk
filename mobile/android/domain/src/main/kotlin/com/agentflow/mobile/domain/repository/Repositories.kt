@@ -238,6 +238,12 @@ interface QuickInstructionRepository {
         text: String,
         selection: ChatModelOption? = null,
     ): Result<HomeInstructionReceipt>
+    suspend fun send(
+        sessionId: String?,
+        text: String,
+        selection: ChatModelOption? = null,
+        attachments: List<com.agentflow.mobile.core.model.ChatAttachmentDraft>,
+    ): Result<HomeInstructionReceipt> = send(sessionId, text, selection)
     suspend fun sendHomeProjectRequest(
         input: com.agentflow.mobile.core.model.HomeProjectRequestInput,
     ): Result<com.agentflow.mobile.core.model.HomeProjectRequestResult> =

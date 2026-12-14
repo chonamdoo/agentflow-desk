@@ -7,6 +7,7 @@ import com.agentflow.mobile.core.model.BriefingSummary
 import com.agentflow.mobile.core.model.CardState
 import com.agentflow.mobile.core.model.HostMode
 import com.agentflow.mobile.core.model.HostStatus
+import com.agentflow.mobile.core.model.RegisteredProject
 import com.agentflow.mobile.core.model.StatusTone
 import com.agentflow.mobile.domain.mvi.HomeContentState
 import java.time.Instant
@@ -39,6 +40,83 @@ data class HomeAttentionSectionModel(
     val pendingQaCount: Int,
 )
 
+@Immutable
+data class HomeComposerPermissionMode(
+    val label: String,
+    val detail: String,
+    val isReadOnly: Boolean,
+    val policyLabel: String,
+)
+
+enum class HomeStarterIcon {
+    EDIT,
+    CHECKLIST,
+    FOLDER,
+}
+
+sealed interface HomeStarterAction {
+    @Immutable
+    data class InsertPrompt(val prompt: String) : HomeStarterAction
+
+    @Immutable
+    data object OpenProjectPicker : HomeStarterAction
+}
+
+@Immutable
+data class HomeStarterItem(
+    val id: String,
+    val label: String,
+    val icon: HomeStarterIcon,
+    val action: HomeStarterAction,
+)
+
+fun resolveHomeComposerPermissionMode(
+    writable: Boolean,
+    selectedProject: RegisteredProject?,
+): HomeComposerPermissionMode {
+    if (!writable) {
+        return HomeComposerPermissionMode(
+            label = "읽기 전용",
+            detail = "이 기기는 읽기 전용 권한으로 연결되어 있어 파일을 바꾸지 않습니다.",
+            isReadOnly = true,
+            policyLabel = "기기 읽기 전용",
+        )
+    }
+    val projectName = selectedProject?.name ?: "선택한 프로젝트"
+    return when (val rawAutonomy = selectedProject?.autonomy?.trim()?.lowercase()) {
+        "readonly", "read_only", "read-only" -> HomeComposerPermissionMode(
+            label = "읽기 전용",
+            detail = "${projectName}는 서버 정책상 읽기 전용으로 설정되어 있습니다.",
+            isReadOnly = true,
+            policyLabel = "프로젝트 읽기 전용",
+        )
+        "supervised" -> HomeComposerPermissionMode(
+            label = "승인 후 수정",
+            detail = "파일을 바꾸기 전에 확인 탭에서 변경 내용을 먼저 검토하고 승인합니다.",
+            isReadOnly = false,
+            policyLabel = "승인 후 수정 (supervised)",
+        )
+        "auto" -> HomeComposerPermissionMode(
+            label = "자동 수정",
+            detail = "${projectName}는 작업공간 자동 수정(auto) 정책이라 별도 승인 없이 파일이 바뀔 수 있습니다.",
+            isReadOnly = false,
+            policyLabel = "자동 수정 (auto)",
+        )
+        "full" -> HomeComposerPermissionMode(
+            label = "전체 허용",
+            detail = "${projectName}는 전체 허용(full) 정책이라 별도 승인 없이 작업이 실행될 수 있습니다.",
+            isReadOnly = false,
+            policyLabel = "전체 허용 (full)",
+        )
+        else -> HomeComposerPermissionMode(
+            label = "서버 정책",
+            detail = "선택된 프로젝트와 서버 기본 자율 정책에 따라 자동 수정 또는 승인 후 수정이 적용됩니다.",
+            isReadOnly = false,
+            policyLabel = rawAutonomy?.takeIf { it.isNotBlank() } ?: "서버 기본 정책",
+        )
+    }
+}
+
 object HomeBriefingHelpers {
     fun greetingForHour(hour: Int): String = when (hour) {
         in 5..11 -> "좋은 아침이에요"
@@ -59,6 +137,21 @@ object HomeBriefingHelpers {
         if (normalized.isEmpty()) return false
         return CONNECTIVITY_ERROR_MARKERS.any { normalized.contains(it) }
     }
+
+    fun formatUserFacingError(raw: String): String {
+        val trimmed = raw.trim()
+        if (trimmed.isEmpty() || isConnectivityError(trimmed)) {
+            return NETWORK_UNREACHABLE_KO
+        }
+        return trimmed
+    }
+
+    fun homeStartItems(selectedProject: RegisteredProject?): List<HomeStarterItem> =
+        if (selectedProject == null) {
+            HOME_NEUTRAL_STARTERS
+        } else {
+            PROJECT_NEUTRAL_FALLBACK_STARTERS
+        }
 
     fun resolveTopStatusPill(
         contentState: HomeContentState,
@@ -137,10 +230,65 @@ object HomeBriefingHelpers {
         "socket closed",
         "broken pipe",
         "unexpected end of stream",
+        "end of stream",
+        "stream was reset",
+        "cleartext",
+        "eofexception",
+        "socketexception",
+        "http://127.0.0.1",
+        "https://127.0.0.1",
+        "http://localhost",
+        "https://localhost",
+        "127.0.0.1:",
         "호스트에 연결할 수 없습니다",
         "연결할 수 없습니다",
         "연결 끊김",
         "응답 없음",
+    )
+
+    private const val NETWORK_UNREACHABLE_KO =
+        "호스트에 연결할 수 없습니다. 데스크톱 상태를 확인한 뒤 다시 시도해 주세요."
+
+    private val HOME_NEUTRAL_STARTERS = listOf(
+        HomeStarterItem(
+            id = "polish-writing",
+            label = "글 다듬기",
+            icon = HomeStarterIcon.EDIT,
+            action = HomeStarterAction.InsertPrompt("아래 메모를 읽는 사람이 이해하기 쉽게 자연스럽게 다듬어 주세요."),
+        ),
+        HomeStarterItem(
+            id = "organize-todos",
+            label = "할 일 정리하기",
+            icon = HomeStarterIcon.CHECKLIST,
+            action = HomeStarterAction.InsertPrompt("해야 할 일을 우선순위와 순서대로 정리해 주세요."),
+        ),
+        HomeStarterItem(
+            id = "continue-project",
+            label = "프로젝트 이어가기",
+            icon = HomeStarterIcon.FOLDER,
+            action = HomeStarterAction.OpenProjectPicker,
+        ),
+    )
+
+    private val PROJECT_NEUTRAL_FALLBACK_STARTERS = listOf(
+        HomeStarterItem(
+            id = "neutral-first-line",
+            label = "첫 문장 써 보기",
+            icon = HomeStarterIcon.EDIT,
+            action = HomeStarterAction.InsertPrompt("어떤 내용부터 시작하면 좋을지 질문해 주세요."),
+        ),
+        HomeStarterItem(
+            id = "neutral-prioritize",
+            label = "순서 정하기",
+            icon = HomeStarterIcon.CHECKLIST,
+            action = HomeStarterAction.InsertPrompt("우선순위를 정할 수 있도록 핵심 기준을 정리해 주세요."),
+        ),
+        HomeStarterItem(
+            id = "neutral-next-steps",
+            label = "다음 할 일 정리하기",
+            icon = HomeStarterIcon.CHECKLIST,
+            action = HomeStarterAction.InsertPrompt("다음에 할 일을 순서대로 정리해 주세요."),
+        ),
     )
 
     fun buildAttentionSection(
