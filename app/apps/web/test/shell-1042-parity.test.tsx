@@ -1,17 +1,35 @@
-import { cleanup, fireEvent, screen, waitFor } from "@testing-library/react";
+import type { EventEnvelope } from "@codeden/contracts";
+import { act, cleanup, fireEvent, screen, waitFor } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { StartComposer } from "@/components/orchestration/role-chat";
 import { AmbientStatusFooter, AmbientTopBar } from "@/components/shell/ambient-bar";
 import { resolveShellRoute } from "@/components/shell/shell-routes";
 import { Sidebar } from "@/components/shell/sidebar/sidebar";
+import { mockUsageApi } from "@/components/usage/mock-data";
 import { createMockClient } from "@/lib/api/mock";
 import { SchedulesPage } from "@/routes/schedules";
 import { useConnectionStore } from "@/stores/connection";
 import { useLocaleStore } from "@/stores/locale";
 import { renderWithClient } from "./utils";
 
+const liveListeners = vi.hoisted(() => new Set<(env: EventEnvelope) => void>());
+
+vi.mock("@/lib/realtime", async () => {
+  const actual = await vi.importActual<typeof import("@/lib/realtime")>("@/lib/realtime");
+  return {
+    ...actual,
+    onLiveEvent: (listener: (env: EventEnvelope) => void) => {
+      liveListeners.add(listener);
+      return () => {
+        liveListeners.delete(listener);
+      };
+    },
+  };
+});
+
 afterEach(() => {
   cleanup();
+  liveListeners.clear();
   vi.restoreAllMocks();
   useLocaleStore.getState().setLanguage("en");
 });
@@ -54,6 +72,35 @@ describe("#1042 shared web shell parity (real routes and controls)", () => {
     expect(upcomingSpy).toHaveBeenCalledWith(undefined, 20);
   });
 
+  it("shows explicit alert + Retry on SchedulesPage query error instead of empty state", async () => {
+    const client = createMockClient();
+    const upcomingSpy = vi
+      .spyOn(client.automations, "upcoming")
+      .mockRejectedValueOnce(new Error("Scheduler offline"))
+      .mockResolvedValueOnce([
+        {
+          automationId: "auto-recovered",
+          name: "Recovered nightly audit",
+          projectId: "p-storefront",
+          at: new Date(Date.now() + 7200_000).toISOString(),
+          workKey: "task:nightly-audit",
+          skipped: false,
+        },
+      ]);
+
+    renderWithClient(<SchedulesPage />, client, { withRouter: true });
+    const alert = await screen.findByTestId("schedules-error");
+    expect(alert.getAttribute("role")).toBe("alert");
+    expect(alert.textContent).toContain("Scheduler offline");
+    expect(screen.queryByText("No upcoming scheduled runs")).toBeNull();
+    expect(screen.queryByText("0 upcoming runs")).toBeNull();
+
+    fireEvent.click(screen.getByTestId("schedules-retry"));
+    expect(await screen.findByText("Recovered nightly audit")).toBeTruthy();
+    expect(screen.queryByTestId("schedules-error")).toBeNull();
+    expect(upcomingSpy).toHaveBeenCalledTimes(2);
+  });
+
   it("opens real AmbientTopBar connection popover with network and channel links", async () => {
     renderWithClient(<AmbientTopBar enableLiveEstopStatus={false} />, createMockClient(), {
       withRouter: true,
@@ -91,10 +138,74 @@ describe("#1042 shared web shell parity (real routes and controls)", () => {
     expect(footer.getAttribute("data-idle")).toBe("true");
     const todayLink = screen.getByTestId("statusbar-today");
     expect(todayLink.getAttribute("href")).toBe("/reports");
-    expect(todayLink.textContent).toContain("$0.00");
+    expect(todayLink.getAttribute("data-state")).toBe("idle");
+    expect(todayLink.textContent).toContain("Today —");
     const confirmLink = screen.getByTestId("statusbar-needs-you");
     expect(confirmLink.getAttribute("href")).toBe("/inbox");
     expect(confirmLink.textContent).toContain("0");
+  });
+
+  it("refetches AmbientStatusFooter today usage on live turn completion and avoids false $0.00 on error", async () => {
+    const baseLimits = await mockUsageApi.limits();
+    const baseReport = await mockUsageApi.report({ from: "2026-12-14", to: "2026-12-14" });
+    vi.spyOn(mockUsageApi, "limits").mockResolvedValue({ ...baseLimits, windows: [] });
+    const reportSpy = vi
+      .spyOn(mockUsageApi, "report")
+      .mockResolvedValueOnce({
+        ...baseReport,
+        totals: { ...baseReport.totals, turns: 1, costUsd: 0.25 },
+      })
+      .mockResolvedValueOnce({
+        ...baseReport,
+        totals: { ...baseReport.totals, turns: 2, costUsd: 0.75 },
+      });
+
+    useConnectionStore.setState({ socket: "open" });
+    renderWithClient(<AmbientStatusFooter enableLiveQuota />, createMockClient(), {
+      withRouter: true,
+    });
+
+    const todayLink = await screen.findByTestId("statusbar-today");
+    await waitFor(() => {
+      expect(todayLink.getAttribute("data-state")).toBe("ready");
+      expect(todayLink.textContent).toContain("Today 1 · $0.25");
+    });
+
+    act(() => {
+      const ev: EventEnvelope = {
+        seq: 42,
+        ts: "2026-12-14T00:00:00.000Z",
+        sessionId: "sess-1",
+        type: "agent.turn.completed",
+        payload: {
+          type: "turn.completed",
+          threadId: "th-1",
+          turnId: "turn-1",
+        },
+      };
+      for (const listener of liveListeners) listener(ev);
+    });
+
+    await waitFor(() => {
+      expect(reportSpy).toHaveBeenCalledTimes(2);
+      expect(todayLink.textContent).toContain("Today 2 · $0.75");
+    });
+
+    cleanup();
+    liveListeners.clear();
+    vi.spyOn(mockUsageApi, "limits").mockResolvedValue({ ...baseLimits, windows: [] });
+    vi.spyOn(mockUsageApi, "report").mockRejectedValueOnce(new Error("Usage API unavailable"));
+
+    renderWithClient(<AmbientStatusFooter enableLiveQuota />, createMockClient(), {
+      withRouter: true,
+    });
+
+    const errorLink = await screen.findByTestId("statusbar-today");
+    await waitFor(() => {
+      expect(errorLink.getAttribute("data-state")).toBe("error");
+    });
+    expect(errorLink.textContent).toContain("Today —");
+    expect(errorLink.textContent).not.toContain("$0.00");
   });
 
   it("auto-focuses Home orchestrator StartComposer on desktop initial mount", async () => {

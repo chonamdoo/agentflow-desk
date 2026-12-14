@@ -109,6 +109,8 @@ export const koShell: Record<keyof typeof enShell, string> = {
   "ambient.needsYouCompact": "확인 필요 {count}",
   "ambient.confirmCompact": "확인 {count}",
   "ambient.todayCompact": "오늘 {count} · {cost}",
+  "ambient.todayUnavailable": "오늘 —",
+  "ambient.todayError": "오늘 사용량을 불러오지 못했습니다",
   "ambient.workingCompact": "작업 중 {count}",
   "ambient.connectionMenu": "연결 상태",
   "ambient.connectionDesc": "이 호스트에서 요청을 처리합니다.",

@@ -106,6 +106,8 @@ export const enShell = {
   "ambient.needsYouCompact": "Needs you {count}",
   "ambient.confirmCompact": "Confirm {count}",
   "ambient.todayCompact": "Today {count} · {cost}",
+  "ambient.todayUnavailable": "Today —",
+  "ambient.todayError": "Failed to load today's usage",
   "ambient.workingCompact": "Working {count}",
   "ambient.connectionMenu": "Connection status",
   "ambient.connectionDesc": "This host handles workspace requests.",

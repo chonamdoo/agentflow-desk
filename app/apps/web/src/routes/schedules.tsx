@@ -1,8 +1,9 @@
 import { useQuery } from "@tanstack/react-query";
 import { Link } from "@tanstack/react-router";
-import { Calendar, Clock, FolderKanban, SkipForward } from "lucide-react";
+import { AlertCircle, Calendar, Clock, FolderKanban, RefreshCw, SkipForward } from "lucide-react";
 import { EmptyState, SectionLabel } from "@/components/common/bits";
 import { ProjectTile } from "@/components/shell/sidebar/project-group";
+import { Button } from "@/components/ui/button";
 import { useClient } from "@/lib/api";
 import { automationKeys } from "@/lib/automations";
 import { until } from "@/lib/format";
@@ -22,15 +23,27 @@ export function SchedulesPage() {
     queryKey: automationKeys.upcoming(),
     queryFn: () => client.automations.upcoming(undefined, 20),
     staleTime: 15_000,
+    retry: false,
   });
   const upcoming = upcomingQuery.data ?? [];
+  const headerMeta = upcomingQuery.isError
+    ? isKo
+      ? "일정 불러오기 실패"
+      : "Failed to load schedules"
+    : upcomingQuery.isLoading
+      ? isKo
+        ? "일정을 불러오는 중…"
+        : "Loading schedules…"
+      : isKo
+        ? `예정된 실행 ${upcoming.length}건`
+        : `${upcoming.length} upcoming runs`;
 
   return (
     <div className="flex min-h-0 flex-1 flex-col overflow-hidden" data-testid="schedules-page">
       <PageHeader
         icon={<Calendar className="size-4 text-[var(--fg3)]" />}
         title={t("nav.schedules")}
-        meta={isKo ? `예정된 실행 ${upcoming.length}건` : `${upcoming.length} upcoming runs`}
+        meta={headerMeta}
       />
       <div className="min-h-0 flex-1 overflow-y-auto px-6 py-5">
         <div className="mx-auto flex max-w-4xl flex-col gap-6">
@@ -40,6 +53,39 @@ export function SchedulesPage() {
               <p className="text-sm text-muted-foreground">
                 {isKo ? "일정을 불러오는 중…" : "Loading schedules…"}
               </p>
+            ) : upcomingQuery.isError ? (
+              <div
+                role="alert"
+                data-testid="schedules-error"
+                className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-destructive/40 bg-destructive/5 px-4 py-3.5 text-sm"
+              >
+                <div className="flex min-w-0 items-start gap-2.5">
+                  <AlertCircle className="mt-0.5 size-4 shrink-0 text-destructive" />
+                  <div className="min-w-0">
+                    <p className="font-medium text-foreground">
+                      {isKo
+                        ? "예약 실행 일정을 불러오지 못했습니다"
+                        : "Failed to load upcoming schedules"}
+                    </p>
+                    {upcomingQuery.error instanceof Error && upcomingQuery.error.message ? (
+                      <p className="mt-0.5 truncate text-xs text-muted-foreground">
+                        {upcomingQuery.error.message}
+                      </p>
+                    ) : null}
+                  </div>
+                </div>
+                <Button
+                  type="button"
+                  size="sm"
+                  variant="outline"
+                  data-testid="schedules-retry"
+                  disabled={upcomingQuery.isFetching}
+                  onClick={() => void upcomingQuery.refetch()}
+                >
+                  <RefreshCw className="size-3.5" />
+                  {isKo ? "다시 시도" : "Retry"}
+                </Button>
+              </div>
             ) : upcoming.length === 0 ? (
               <EmptyState
                 icon={<Calendar className="size-5" />}

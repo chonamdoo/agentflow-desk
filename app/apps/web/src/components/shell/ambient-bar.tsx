@@ -1,4 +1,8 @@
-import type { ProviderFailoverPayload, RateLimitWindow } from "@codeden/contracts";
+import {
+  isAgentEnvelope,
+  type ProviderFailoverPayload,
+  type RateLimitWindow,
+} from "@codeden/contracts";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { Link, useParams } from "@tanstack/react-router";
 import {
@@ -444,6 +448,13 @@ function summarizeProviderQuotas(windows: readonly RateLimitWindow[]): QuotaSumm
   });
 }
 
+function localIsoDate(now = new Date()): string {
+  const y = now.getFullYear();
+  const m = String(now.getMonth() + 1).padStart(2, "0");
+  const d = String(now.getDate()).padStart(2, "0");
+  return `${y}-${m}-${d}`;
+}
+
 export function AmbientStatusFooter({ enableLiveQuota }: { enableLiveQuota?: boolean } = {}) {
   const socket = useConnectionStore((s) => s.socket);
   const client = useClient();
@@ -453,13 +464,41 @@ export function AmbientStatusFooter({ enableLiveQuota }: { enableLiveQuota?: boo
   const queryClient = useQueryClient();
   const [showUsed, setShowUsed] = useState(false);
   const [lastFailover, setLastFailover] = useState<ProviderFailoverPayload | null>(null);
+  const [todayIso, setTodayIso] = useState(() => localIsoDate());
 
   useEffect(() => {
-    return onLiveEvent((env) => {
-      if (env.type !== "provider.failover") return;
-      setLastFailover(env.payload);
-      void queryClient.invalidateQueries({ queryKey: usageKeys.limits });
+    const syncToday = () => {
+      const nextIso = localIsoDate();
+      setTodayIso((prev) => (prev === nextIso ? prev : nextIso));
+    };
+    const offLive = onLiveEvent((env) => {
+      if (isAgentEnvelope(env)) {
+        if (env.payload.type === "turn.completed" || env.payload.type === "usage.updated") {
+          syncToday();
+          void queryClient.invalidateQueries({ queryKey: ["usage", "report"] });
+        }
+        return;
+      }
+      if (env.type === "provider.failover") {
+        setLastFailover(env.payload);
+        void queryClient.invalidateQueries({ queryKey: usageKeys.limits });
+        return;
+      }
+      if (env.type === "session.updated" || env.type === "automation_run.updated") {
+        syncToday();
+        void queryClient.invalidateQueries({ queryKey: ["usage", "report"] });
+      }
     });
+    const onVisible = () => {
+      if (document.visibilityState === "visible") syncToday();
+    };
+    window.addEventListener("focus", syncToday);
+    document.addEventListener("visibilitychange", onVisible);
+    return () => {
+      offLive();
+      window.removeEventListener("focus", syncToday);
+      document.removeEventListener("visibilitychange", onVisible);
+    };
   }, [queryClient]);
 
   const shouldFetchQuota =
@@ -473,17 +512,21 @@ export function AmbientStatusFooter({ enableLiveQuota }: { enableLiveQuota?: boo
     retry: false,
   });
 
-  const todayIso = useMemo(() => {
-    const now = new Date();
-    const y = now.getFullYear();
-    const m = String(now.getMonth() + 1).padStart(2, "0");
-    const d = String(now.getDate()).padStart(2, "0");
-    return `${y}-${m}-${d}`;
-  }, []);
-
   const todayUsage = useUsageReport(shouldFetchQuota ? { from: todayIso, to: todayIso } : null);
-  const todayTurns = todayUsage.data?.totals.turns ?? 0;
-  const todayCostFormatted = `$${(todayUsage.data?.totals.costUsd ?? 0).toFixed(2)}`;
+  const todayState = !shouldFetchQuota
+    ? "idle"
+    : todayUsage.isError
+      ? "error"
+      : todayUsage.data
+        ? "ready"
+        : "loading";
+  const todayLabel =
+    todayState === "ready" && todayUsage.data
+      ? t("ambient.todayCompact", {
+          count: todayUsage.data.totals.turns,
+          cost: `$${todayUsage.data.totals.costUsd.toFixed(2)}`,
+        })
+      : t("ambient.todayUnavailable");
 
   const quotas = useMemo(
     () => summarizeProviderQuotas(rateLimits.data?.windows ?? []),
@@ -655,11 +698,11 @@ export function AmbientStatusFooter({ enableLiveQuota }: { enableLiveQuota?: boo
       <Link
         to="/reports"
         data-testid="statusbar-today"
+        data-state={todayState}
+        title={todayState === "error" ? t("ambient.todayError") : undefined}
         className="sb text-fg4 transition-colors hover:text-fg2"
       >
-        <span className="tabular-nums">
-          {t("ambient.todayCompact", { count: todayTurns, cost: todayCostFormatted })}
-        </span>
+        <span className="tabular-nums">{todayLabel}</span>
       </Link>
 
       <Link
