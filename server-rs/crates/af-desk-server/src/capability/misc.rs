@@ -39,6 +39,74 @@ fn providers_agy_read_only(probe: &ProbeCtx<'_>) -> State {
     })
 }
 
+pub(crate) const LSP_ENABLED_ENV: &str = "AFDESK_LSP_ENABLED";
+pub const UNSHIP_TRIGGER: &str = "Remove lsp.manager and lsp.bridge capability gates when server-rs/crates/af-desk-server/src/lsp_manager/ is unshipped under ADR-0002 §2.3.";
+
+fn parse_env_off_flag(raw: Option<&str>) -> bool {
+    raw.map(str::trim) == Some("1")
+}
+
+fn is_lsp_env_disabled() -> bool {
+    parse_env_off_flag(std::env::var("AFDESK_B_OFF").ok().as_deref())
+        || parse_env_off_flag(std::env::var("AFDESK_LSP_OFF").ok().as_deref())
+}
+
+pub(crate) fn lsp_capability_state_for(
+    opt_in: bool,
+    disabled: bool,
+    policy_disabled: bool,
+) -> State {
+    if !opt_in || disabled || policy_disabled {
+        return State::Unavailable(Reason::Disabled);
+    }
+    State::Available
+}
+
+pub(crate) fn lsp_opt_in_enabled(
+    data_dir: Option<&std::path::Path>,
+    settings: Option<&serde_json::Value>,
+) -> bool {
+    if std::env::var(LSP_ENABLED_ENV)
+        .ok()
+        .as_deref()
+        .map(str::trim)
+        == Some("1")
+    {
+        return true;
+    }
+    if let Some(s) = settings {
+        return s
+            .pointer("/lsp/enabled")
+            .and_then(serde_json::Value::as_bool)
+            == Some(true);
+    }
+    data_dir.map(af_desk_db::read_settings_json).and_then(|s| {
+        s.pointer("/lsp/enabled")
+            .and_then(serde_json::Value::as_bool)
+    }) == Some(true)
+}
+
+pub(crate) fn lsp_bridge_state_for_turn(
+    data_dir: Option<&std::path::Path>,
+    settings: Option<&serde_json::Value>,
+    runtime_disabled: bool,
+) -> State {
+    let opt_in = lsp_opt_in_enabled(data_dir, settings);
+    lsp_capability_state_for(opt_in, runtime_disabled, false)
+}
+
+fn lsp_manager_state(probe: &ProbeCtx<'_>) -> State {
+    let opt_in = lsp_opt_in_enabled(probe.data_dir, probe.settings);
+    let runtime_disabled = probe
+        .lsp_runtime_disabled
+        .unwrap_or_else(is_lsp_env_disabled);
+    lsp_capability_state_for(opt_in, runtime_disabled, false)
+}
+
+fn lsp_bridge_state(probe: &ProbeCtx<'_>) -> State {
+    lsp_manager_state(probe)
+}
+
 pub(super) const ROWS: &[Row] = &[
     Row {
         capability: Capability::FactorySetType,
@@ -146,10 +214,7 @@ pub(super) const ROWS: &[Row] = &[
     },
     Row {
         capability: Capability::ProvidersCliUpdate,
-        routes: &[
-            route(Verb::Get, "/api/providers/*/update"),
-            route(Verb::Post, "/api/providers/*/update"),
-        ],
+        routes: &[route(Verb::GetPost, "/api/providers/*/update")],
         state: available,
     },
     Row {
@@ -211,6 +276,22 @@ pub(super) const ROWS: &[Row] = &[
         capability: Capability::AfUnverifiedStartModels,
         routes: &[],
         state: disabled,
+    },
+    Row {
+        capability: Capability::LspManager,
+        routes: &[
+            route(Verb::Post, "/api/lsp/query"),
+            route(Verb::Post, "/api/lsp/rediscover"),
+            route(Verb::Post, "/api/lsp/install/preview"),
+            route(Verb::Post, "/api/lsp/install/approve"),
+            route(Verb::Post, "/api/lsp/install/cancel"),
+        ],
+        state: lsp_manager_state,
+    },
+    Row {
+        capability: Capability::LspBridge,
+        routes: &[],
+        state: lsp_bridge_state,
     },
 ];
 
@@ -303,6 +384,27 @@ mod tests {
                 AgyPmSandboxSupport::Unsupported(AgyPmSandboxUnsupportedReason::SandboxExecMissing)
             )),
             State::Unavailable(Reason::MissingDependency)
+        );
+    }
+
+    #[test]
+    fn lsp_capabilities_default_disabled_and_respect_class_b_off_and_opt_in() {
+        assert!(!UNSHIP_TRIGGER.is_empty());
+        assert_eq!(
+            lsp_capability_state_for(false, false, false),
+            State::Unavailable(Reason::Disabled)
+        );
+        assert_eq!(
+            lsp_capability_state_for(true, true, false),
+            State::Unavailable(Reason::Disabled)
+        );
+        assert_eq!(
+            lsp_capability_state_for(true, false, true),
+            State::Unavailable(Reason::Disabled)
+        );
+        assert_eq!(
+            lsp_capability_state_for(true, false, false),
+            State::Available
         );
     }
 }

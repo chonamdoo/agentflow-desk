@@ -73,8 +73,10 @@ export function SortableProjectGroup({
   sessions,
   label,
   fixedOrder = false,
+  visible,
 }: {
   projects: Project[];
+  visible?: (project: Project, index: number) => boolean;
   sessions: Session[];
   /** Group name for screen reader announcements. */
   label: string;
@@ -101,8 +103,9 @@ export function SortableProjectGroup({
   };
 
   const onDragEnd = ({ active, over }: DragEndEvent) => {
-    if (!over || active.id === over.id) return;
-    void actions.moveTo(String(active.id), ids.indexOf(String(over.id)));
+    if (fixedOrder || !over || active.id === over.id || !ids.includes(String(active.id))) return;
+    const target = ids.indexOf(String(over.id));
+    if (target >= 0) void actions.moveTo(String(active.id), target);
   };
 
   return (
@@ -114,15 +117,18 @@ export function SortableProjectGroup({
       accessibility={{ announcements, screenReaderInstructions }}
     >
       <SortableContext items={ids} strategy={verticalListSortingStrategy}>
-        {projects.map((project, index) => (
-          <SortableProject
-            key={project.id}
-            project={project}
-            sessions={sessions.filter((s) => s.projectId === project.id)}
-            position={{ index, count: projects.length }}
-            fixedOrder={fixedOrder}
-          />
-        ))}
+        {projects.map((project, index) => {
+          if (visible && !visible(project, index)) return null;
+          return (
+            <SortableProject
+              key={project.id}
+              project={project}
+              sessions={sessions.filter((s) => s.projectId === project.id)}
+              position={{ index, count: projects.length }}
+              fixedOrder={fixedOrder}
+            />
+          );
+        })}
       </SortableContext>
     </DndContext>
   );

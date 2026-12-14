@@ -95,7 +95,14 @@ fn respond(catalog: &SkillCatalog, request: &Value) -> Result<Value, RpcErr> {
     let params = &request["params"];
     match request["method"].as_str().unwrap_or_default() {
         "initialize" => {
-            Ok(json!({"protocolVersion":"2026-07-28","serverInfo":{"name":"af-skill-mcp"}}))
+            let version = if params["protocolVersion"] == "2025-11-25" {
+                "2025-11-25"
+            } else {
+                "2026-07-28"
+            };
+            Ok(
+                json!({"protocolVersion":version,"capabilities":{"tools":{}},"serverInfo":{"name":"af-skill-mcp"}}),
+            )
         }
         "tools/list" => Ok(
             json!({"tools":[{"name":"skills_list"},{"name":"skills_get"},{"name":"search_skills"}]}),
@@ -163,6 +170,9 @@ fn serve(path: &str) -> Result<(), Box<dyn std::error::Error>> {
             continue;
         }
         let request: Value = serde_json::from_str(&line)?;
+        if request.get("id").is_none() {
+            continue;
+        }
         let mut reply = json!({"jsonrpc":"2.0","id":request["id"]});
         match respond(&catalog, &request) {
             Ok(result) => reply["result"] = result,

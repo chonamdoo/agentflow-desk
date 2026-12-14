@@ -58,6 +58,7 @@ fn claude_launch_args(
         routing: None,
         readonly_mcp: None,
         session_work_items_mcp: None,
+        lsp_bridge_mcp: None,
         skill_mcp: None,
         external_mcp: None,
         attachments: &[],
@@ -1434,4 +1435,49 @@ fn priority_eviction_order_drops_earlier_summary_and_assistant_notes_before_cons
 
     let legacy_redacted = RedactedText::redact(&rendered);
     assert!(inspect_text_clean(legacy_redacted.as_str()).is_ok());
+}
+
+#[test]
+fn clipped_json_does_not_erase_prior_goal_across_compaction() {
+    let goal = "업무 메일을 다듬어 줘. 우편함 분류는 AF-CHECK-31로 유지하고 내일 오전 10시를 반드시 지켜 줘.";
+    let first = CompactionMessage {
+        seq: 1,
+        role: "user".into(),
+        content: goal.into(),
+        tool_events: vec![],
+    };
+    let initial =
+        compact_structured_checkpoint(None, &[first], None, CONVERSATION_SUMMARY_MAX_BYTES)
+            .render_bounded(CONVERSATION_SUMMARY_MAX_BYTES);
+    for (role, content) in [
+        ("assistant", json!({"result": "가".repeat(300)}).to_string()),
+        ("user", json!({"result": "나".repeat(300)}).to_string()),
+        (
+            "assistant",
+            format!("결과 {}", json!({"result": "다".repeat(300)})),
+        ),
+        (
+            "assistant",
+            json!({"data": "x".repeat(250), "password": "private-sample-value"}).to_string(),
+        ),
+    ] {
+        let msg = CompactionMessage {
+            seq: 2,
+            role: role.into(),
+            content,
+            tool_events: vec![],
+        };
+        let cp = compact_structured_checkpoint(
+            Some(&initial),
+            &[msg],
+            None,
+            CONVERSATION_SUMMARY_MAX_BYTES,
+        );
+        assert_eq!(cp.watermark_seq, 2);
+        let body = cp.render_bounded(CONVERSATION_SUMMARY_MAX_BYTES);
+        let summary = render_handoff_summary_block(&[], &body);
+        assert!(summary.contains(goal));
+        assert!(!summary.contains("private-sample-value"));
+        assert!(body.len() <= CONVERSATION_SUMMARY_MAX_BYTES);
+    }
 }

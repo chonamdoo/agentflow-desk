@@ -7,6 +7,7 @@ import {
   GitPullRequest,
   Globe,
   Info,
+  ListChecks,
   type LucideIcon,
   MessageSquareText,
   X,
@@ -25,6 +26,8 @@ import { ChildThreadPanel } from "./child-thread-panel";
 import { DetailsPanel } from "./details-panel";
 import { GitHubPanel } from "./github-panel";
 import { SideChatPanel } from "./side-chat-panel";
+import { listSessionWorkItems, sessionWorkItemsKey } from "./work-items-api";
+import { WorkItemsPanel } from "./work-items-panel";
 
 const SESSION_DIFF_SCOPE: DiffScope = { kind: "session" };
 
@@ -85,7 +88,22 @@ export function RightPanel({ sessionId, width }: { sessionId: string; width: num
   const hasWorkbench = hasRightPanel(session);
   const showChild = Boolean(child && child.sessionId === sessionId);
   const showSideChat = Boolean(sideChat && sideChat.parentSessionId === sessionId);
+  const client = useClient();
   const modifiedCount = useRightPanelAutoOpen(sessionId, hasWorkbench);
+  const workItemsQuery = useQuery({
+    queryKey: sessionWorkItemsKey(sessionId),
+    queryFn: () => listSessionWorkItems(sessionId),
+    enabled: Boolean(sessionId && hasWorkbench && client.kind === "http"),
+    staleTime: 10_000,
+    retry: false,
+  });
+  const openWorkItemsCount = useMemo(
+    () =>
+      (workItemsQuery.data?.workItems ?? []).filter(
+        (item) => item.status !== "verified_done" && item.status !== "dropped_by_user",
+      ).length,
+    [workItemsQuery.data?.workItems],
+  );
 
   const tabs: { id: RightTab; label: string; icon: LucideIcon; count?: string }[] = [
     {
@@ -95,6 +113,12 @@ export function RightPanel({ sessionId, width }: { sessionId: string; width: num
       ...(modifiedCount > 0 ? { count: formatTabCount(modifiedCount) } : {}),
     },
     { id: "files", label: lang === "ko" ? "폴더" : "Files", icon: Files },
+    {
+      id: "work-items",
+      label: lang === "ko" ? "작업 항목" : "Work Items",
+      icon: ListChecks,
+      ...(openWorkItemsCount > 0 ? { count: formatTabCount(openWorkItemsCount) } : {}),
+    },
     { id: "browser", label: lang === "ko" ? "브라우저" : "Browser", icon: Globe },
     { id: "github", label: lang === "ko" ? "이슈 · PR" : "Issue / PR", icon: GitPullRequest },
     { id: "details", label: lang === "ko" ? "세부 정보" : "Details", icon: Info },
@@ -164,6 +188,9 @@ export function RightPanel({ sessionId, width }: { sessionId: string; width: num
       <div className="relative min-h-0 flex-1">
         {active === "diff" && hasWorkbench && <DiffPanel sessionId={sessionId} />}
         {active === "files" && hasWorkbench && <FilesPanel sessionId={sessionId} />}
+        {active === "work-items" && hasWorkbench && (
+          <WorkItemsPanel key={sessionId} sessionId={sessionId} />
+        )}
         {active === "browser" && hasWorkbench && <BrowserPanel sessionId={sessionId} />}
         {active === "github" && hasWorkbench && <GitHubPanel sessionId={sessionId} />}
         {active === "details" && session && <DetailsPanel session={session} />}
@@ -190,6 +217,22 @@ export function RightPanel({ sessionId, width }: { sessionId: string; width: num
   );
 }
 
+function keepTabVisible(button: HTMLButtonElement | null) {
+  const list = button?.parentElement;
+  if (!button || !list) return;
+
+  const observer = new ResizeObserver(() => {
+    if (list.scrollWidth <= list.clientWidth) return;
+    const bounds = list.getBoundingClientRect();
+    const tab = button.getBoundingClientRect();
+    if (tab.left < bounds.left) list.scrollLeft += Math.floor(tab.left - bounds.left);
+    else if (tab.right > bounds.right) list.scrollLeft += Math.ceil(tab.right - bounds.right);
+  });
+  observer.observe(list);
+  for (const tab of list.children) observer.observe(tab);
+  return () => observer.disconnect();
+}
+
 function TabButton({
   active,
   onClick,
@@ -211,6 +254,7 @@ function TabButton({
     <button
       type="button"
       role="tab"
+      ref={active ? keepTabVisible : undefined}
       aria-selected={active}
       aria-label={label}
       title={label}

@@ -1,0 +1,387 @@
+use std::env;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use std::time::Duration;
+
+use http::StatusCode;
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use tokio::process::{Child, ChildStdin, ChildStdout, Command};
+
+use super::LspError;
+use super::path_guard::CanonicalWorktreeRoot;
+use crate::providers::drivers::{is_safe_child_pgid, reap_child_process_group};
+
+const EXIT_WAIT_TIMEOUT: Duration = Duration::from_secs(2);
+const REAP_GRACE_TIMEOUT: Duration = Duration::from_millis(500);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EnforcementGrade {
+    LinuxCgroupHardCap,
+    LinuxProcBestEffort,
+    MacOsBestEffortPgid,
+    UnsupportedPlatform,
+}
+
+impl EnforcementGrade {
+    pub fn detect() -> Self {
+        #[cfg(target_os = "linux")]
+        {
+            Self::LinuxProcBestEffort
+        }
+        #[cfg(target_os = "macos")]
+        {
+            Self::MacOsBestEffortPgid
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        {
+            Self::UnsupportedPlatform
+        }
+    }
+
+    pub fn supports_hard_memory_cap(self) -> bool {
+        matches!(self, Self::LinuxCgroupHardCap)
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MemoryEnforcementPolicy {
+    BestEffort,
+    RequireHardCap,
+}
+
+pub trait RssSampler: Send + Sync {
+    fn sample_rss_bytes(&self, pid: u32, pgid: Option<u32>) -> Option<u64>;
+
+    fn sample_rss_bytes_async<'a>(
+        &'a self,
+        pid: u32,
+        pgid: Option<u32>,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Option<u64>> + Send + 'a>> {
+        let sampled = self.sample_rss_bytes(pid, pgid);
+        Box::pin(async move { sampled })
+    }
+}
+
+pub struct SystemRssSampler;
+
+impl RssSampler for SystemRssSampler {
+    fn sample_rss_bytes(&self, pid: u32, pgid: Option<u32>) -> Option<u64> {
+        sample_system_rss_blocking(pid, pgid)
+    }
+
+    fn sample_rss_bytes_async<'a>(
+        &'a self,
+        pid: u32,
+        pgid: Option<u32>,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Option<u64>> + Send + 'a>> {
+        Box::pin(async move {
+            tokio::task::spawn_blocking(move || sample_system_rss_blocking(pid, pgid))
+                .await
+                .ok()
+                .flatten()
+        })
+    }
+}
+
+fn sample_system_rss_blocking(pid: u32, pgid: Option<u32>) -> Option<u64> {
+    #[cfg(target_os = "linux")]
+    {
+        sample_linux_proc_rss_bytes(pid, pgid)
+    }
+    #[cfg(target_os = "macos")]
+    {
+        sample_macos_ps_rss_bytes(pid, pgid)
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    {
+        let _ = (pid, pgid);
+        None
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn sample_linux_proc_rss_bytes(pid: u32, pgid: Option<u32>) -> Option<u64> {
+    if let Some(target_pgid) = pgid
+        && is_safe_child_pgid(target_pgid)
+        && let Ok(entries) = fs::read_dir("/proc")
+    {
+        let mut total = 0u64;
+        let mut found = false;
+        for entry in entries.flatten() {
+            let Some(name) = entry.file_name().to_str().map(ToOwned::to_owned) else {
+                continue;
+            };
+            let Ok(candidate_pid) = name.parse::<u32>() else {
+                continue;
+            };
+            if read_linux_pgrp(candidate_pid) == Some(target_pgid)
+                && let Some(rss) = read_linux_single_pid_rss(candidate_pid)
+            {
+                total = total.saturating_add(rss);
+                found = true;
+            }
+        }
+        if found {
+            return Some(total);
+        }
+    }
+    read_linux_single_pid_rss(pid)
+}
+
+#[cfg(target_os = "linux")]
+fn read_linux_pgrp(pid: u32) -> Option<u32> {
+    let stat = fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    let after_comm = stat.rsplit_once(')')?.1;
+    let mut fields = after_comm.split_whitespace();
+    let _state = fields.next()?;
+    let _ppid = fields.next()?;
+    fields.next()?.parse::<u32>().ok()
+}
+
+#[cfg(target_os = "linux")]
+fn read_linux_single_pid_rss(pid: u32) -> Option<u64> {
+    let status = fs::read_to_string(format!("/proc/{pid}/status")).ok()?;
+    for line in status.lines() {
+        if let Some(rest) = line.strip_prefix("VmRSS:") {
+            let kib = rest.split_whitespace().next()?.parse::<u64>().ok()?;
+            return kib.checked_mul(1024);
+        }
+    }
+    None
+}
+
+#[cfg(target_os = "macos")]
+fn sample_macos_ps_rss_bytes(pid: u32, pgid: Option<u32>) -> Option<u64> {
+    if let Some(group) = pgid
+        && is_safe_child_pgid(group)
+        && let Some(bytes) = run_ps_rss(&["-o", "rss=", "-g", &group.to_string()])
+    {
+        return Some(bytes);
+    }
+    run_ps_rss(&["-o", "rss=", "-p", &pid.to_string()])
+}
+
+#[cfg(target_os = "macos")]
+fn run_ps_rss(args: &[&str]) -> Option<u64> {
+    let out = std::process::Command::new("/bin/ps")
+        .args(args)
+        .env("LC_ALL", "C")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    let mut total_kib = 0u64;
+    let mut saw_any = false;
+    for token in text.split_whitespace() {
+        if let Ok(kib) = token.parse::<u64>() {
+            total_kib = total_kib.saturating_add(kib);
+            saw_any = true;
+        }
+    }
+    saw_any.then(|| total_kib.saturating_mul(1024))
+}
+
+pub(crate) const SAFE_LSP_CHILD_ENV_KEYS: [&str; 9] = [
+    "PATH",
+    "HOME",
+    "USER",
+    "LANG",
+    "RUSTUP_HOME",
+    "CARGO_HOME",
+    "JAVA_HOME",
+    "NODE_PATH",
+    "DEVELOPER_DIR",
+];
+
+pub(crate) fn apply_safe_std_child_env(
+    cmd: &mut std::process::Command,
+    path_override: Option<&std::ffi::OsString>,
+) {
+    cmd.env_clear().env("LC_ALL", "C");
+    for inherited in SAFE_LSP_CHILD_ENV_KEYS {
+        if inherited == "PATH"
+            && let Some(override_path) = path_override
+        {
+            cmd.env("PATH", override_path);
+            continue;
+        }
+        if let Some(val) = env::var_os(inherited) {
+            cmd.env(inherited, val);
+        }
+    }
+}
+
+pub(crate) fn apply_safe_tokio_child_env(cmd: &mut Command) {
+    cmd.env_clear().env("LC_ALL", "C");
+    for inherited in SAFE_LSP_CHILD_ENV_KEYS {
+        if let Some(val) = env::var_os(inherited) {
+            cmd.env(inherited, val);
+        }
+    }
+}
+
+pub struct LspChildProcess {
+    child: Child,
+    pid: u32,
+    pgid: Option<u32>,
+    cache_dir: PathBuf,
+}
+
+impl LspChildProcess {
+    pub fn spawn(
+        binary: &Path,
+        args: &[String],
+        worktree_root: &CanonicalWorktreeRoot,
+        data_dir: &Path,
+        language_tag: &str,
+    ) -> Result<(Self, ChildStdin, ChildStdout), LspError> {
+        let cache_dir = prepare_isolated_cache_dir(data_dir, language_tag, worktree_root.path())?;
+        let tmp_dir = cache_dir.join("tmp");
+        create_private_dir(&tmp_dir).map_err(|_| {
+            LspError::new(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "lsp_cache_dir_failed",
+                "Could not prepare isolated LSP temporary directory",
+            )
+        })?;
+
+        let mut cmd = Command::new(binary);
+        cmd.args(args).current_dir(worktree_root.path());
+        apply_safe_tokio_child_env(&mut cmd);
+        cmd.env("XDG_CACHE_HOME", &cache_dir)
+            .env("TMPDIR", &tmp_dir);
+
+        #[cfg(unix)]
+        cmd.process_group(0);
+
+        let mut child = cmd
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .kill_on_drop(true)
+            .spawn()
+            .map_err(|err| {
+                LspError::new(
+                    StatusCode::BAD_GATEWAY,
+                    "lsp_spawn_failed",
+                    format!(
+                        "Failed to launch language server `{}`: {err}",
+                        binary.display()
+                    ),
+                )
+            })?;
+
+        let pid = child.id().unwrap_or(0);
+        let pgid = (pid > 0 && is_safe_child_pgid(pid)).then_some(pid);
+        let stdin = child.stdin.take().ok_or_else(|| {
+            LspError::new(
+                StatusCode::BAD_GATEWAY,
+                "lsp_stdio_unavailable",
+                "Language server stdin pipe unavailable",
+            )
+        })?;
+        let stdout = child.stdout.take().ok_or_else(|| {
+            LspError::new(
+                StatusCode::BAD_GATEWAY,
+                "lsp_stdio_unavailable",
+                "Language server stdout pipe unavailable",
+            )
+        })?;
+
+        Ok((
+            Self {
+                child,
+                pid,
+                pgid,
+                cache_dir,
+            },
+            stdin,
+            stdout,
+        ))
+    }
+
+    pub fn pid(&self) -> u32 {
+        self.pid
+    }
+
+    pub fn pgid(&self) -> Option<u32> {
+        self.pgid
+    }
+
+    pub fn cache_dir(&self) -> &Path {
+        &self.cache_dir
+    }
+
+    pub fn is_exited(&mut self) -> bool {
+        matches!(self.child.try_wait(), Ok(Some(_)) | Err(_))
+    }
+
+    pub async fn wait_or_reap(mut self) {
+        if !matches!(
+            tokio::time::timeout(EXIT_WAIT_TIMEOUT, self.child.wait()).await,
+            Ok(Ok(_))
+        ) {
+            reap_child_process_group(self.pgid, REAP_GRACE_TIMEOUT).await;
+            let _ = self.child.kill().await;
+            let _ = tokio::time::timeout(REAP_GRACE_TIMEOUT, self.child.wait()).await;
+        }
+    }
+
+    pub async fn force_reap(mut self) {
+        reap_child_process_group(self.pgid, REAP_GRACE_TIMEOUT).await;
+        let _ = self.child.kill().await;
+        let _ = tokio::time::timeout(REAP_GRACE_TIMEOUT, self.child.wait()).await;
+    }
+}
+
+fn prepare_isolated_cache_dir(
+    data_dir: &Path,
+    language_tag: &str,
+    worktree_root: &Path,
+) -> Result<PathBuf, LspError> {
+    let mut hasher = Sha256::new();
+    hasher.update(language_tag.as_bytes());
+    hasher.update(b"\0");
+    hasher.update(worktree_root.as_os_str().as_encoded_bytes());
+    let digest = hasher.finalize();
+    let mut key = String::with_capacity(16);
+    for b in &digest[..8] {
+        key.push_str(&format!("{b:02x}"));
+    }
+    let root = data_dir.join("lsp-cache");
+    create_private_dir(&root).map_err(|_| {
+        LspError::new(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "lsp_cache_dir_failed",
+            "Could not create root LSP cache directory",
+        )
+    })?;
+    let isolated = root.join(format!("{language_tag}-{key}"));
+    create_private_dir(&isolated).map_err(|_| {
+        LspError::new(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "lsp_cache_dir_failed",
+            "Could not create isolated worktree LSP cache directory",
+        )
+    })?;
+    Ok(isolated)
+}
+
+fn create_private_dir(path: &Path) -> std::io::Result<()> {
+    fs::create_dir_all(path)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(path, fs::Permissions::from_mode(0o700))?;
+    }
+    Ok(())
+}

@@ -46,6 +46,7 @@ import com.agentflow.mobile.core.designsystem.components.ScreenTitle
 import com.agentflow.mobile.core.designsystem.components.StatusPill
 import com.agentflow.mobile.core.designsystem.components.innerTopHighlight
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowRadius
+import com.agentflow.mobile.core.designsystem.theme.AgentFlowSpacing
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowTokens
 import com.agentflow.mobile.core.model.BotChatRole
 import com.agentflow.mobile.core.model.ChatAttachmentDraft
@@ -56,11 +57,48 @@ import com.agentflow.mobile.core.model.GenUiAllowedKind
 import com.agentflow.mobile.core.model.MobileScope
 import com.agentflow.mobile.core.model.ProjectSessionMessage
 import com.agentflow.mobile.core.model.StatusTone
+import com.agentflow.mobile.domain.mvi.formatUserFacingNetworkError
 import com.agentflow.mobile.ui.components.ChatAttachmentSheet
 import com.agentflow.mobile.ui.components.ChatScreenList
 import com.agentflow.mobile.ui.components.UnifiedChatComposer
 import com.agentflow.mobile.ui.components.rememberChatAttachmentPicker
 import com.agentflow.mobile.viewmodel.ProjectSessionUiState
+
+internal enum class ProjectSessionComposerLockReason {
+    ESTOP,
+    HOST_MAINTENANCE,
+    AUTH_EXPIRED,
+    OFFLINE,
+    SYNCING,
+    READ_ONLY,
+}
+
+internal fun resolveProjectSessionComposerLockReason(
+    scope: String,
+    estopActive: Boolean,
+    hostMode: HostMode,
+    authExpired: Boolean = false,
+    isOffline: Boolean = false,
+    sessionSynced: Boolean = true,
+): ProjectSessionComposerLockReason? = when {
+    estopActive -> ProjectSessionComposerLockReason.ESTOP
+    hostMode == HostMode.QUARANTINE || hostMode == HostMode.ADOPTING ->
+        ProjectSessionComposerLockReason.HOST_MAINTENANCE
+    authExpired -> ProjectSessionComposerLockReason.AUTH_EXPIRED
+    isOffline -> ProjectSessionComposerLockReason.OFFLINE
+    !sessionSynced -> ProjectSessionComposerLockReason.SYNCING
+    !MobileScope.isMobileOwner(scope) -> ProjectSessionComposerLockReason.READ_ONLY
+    else -> null
+}
+
+internal fun projectSessionLockNoticeText(reason: ProjectSessionComposerLockReason): String = when (reason) {
+    ProjectSessionComposerLockReason.ESTOP -> "전체 정지 중에는 메시지를 보낼 수 없습니다."
+    ProjectSessionComposerLockReason.HOST_MAINTENANCE -> "호스트 점검 중에는 메시지를 보낼 수 없습니다."
+    ProjectSessionComposerLockReason.AUTH_EXPIRED -> "기기 인증이 만료됐거나 해제됐습니다. 기기를 다시 연결해 주세요."
+    ProjectSessionComposerLockReason.OFFLINE -> "오프라인 상태에서는 메시지를 보낼 수 없습니다. 연결 후 다시 시도해 주세요."
+    ProjectSessionComposerLockReason.SYNCING -> "대화 상태를 확인하고 있습니다…"
+    ProjectSessionComposerLockReason.READ_ONLY -> "보기만 권한에서는 메시지를 보낼 수 없습니다."
+}
 
 @Composable
 fun ProjectSessionScreen(
@@ -68,6 +106,9 @@ fun ProjectSessionScreen(
     scope: String,
     estopActive: Boolean,
     hostMode: HostMode,
+    authExpired: Boolean = false,
+    isOffline: Boolean = false,
+    sessionSynced: Boolean = true,
     onEditInput: (String) -> Unit,
     onAddAttachment: (ChatAttachmentDraft) -> Unit = {},
     onRemoveAttachment: (String) -> Unit = {},
@@ -83,10 +124,18 @@ fun ProjectSessionScreen(
 ) {
     val tokens = AgentFlowTokens.colors
     val session = state.session
-    val canSendRole = MobileScope.isMobileOwner(scope) &&
-        !estopActive &&
-        hostMode != HostMode.QUARANTINE &&
-        hostMode != HostMode.ADOPTING
+    val effectiveOffline = isOffline ||
+        state.isConnectionLost ||
+        (!authExpired && HomeBriefingHelpers.isConnectivityError(state.errorMessage))
+    val lockReason = resolveProjectSessionComposerLockReason(
+        scope = scope,
+        estopActive = estopActive,
+        hostMode = hostMode,
+        authExpired = authExpired,
+        isOffline = effectiveOffline,
+        sessionSynced = sessionSynced,
+    )
+    val canSendRole = lockReason == null
     val isTurnActive = !state.isSending &&
         (session?.isActiveTurn == true || !state.liveProgressLabel.isNullOrBlank())
 
@@ -106,12 +155,12 @@ fun ProjectSessionScreen(
                 BackHeader(onBack = onBack, label = "프로젝트")
             }
             item {
-                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Column(verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u)) {
                     ScreenTitle(
                         text = session?.title ?: "프로젝트 대화",
                         subtitle = state.projectName.takeIf { it.isNotBlank() },
                     )
-                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+                    Row(horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u), verticalAlignment = Alignment.CenterVertically) {
                         StatusPill(
                             text = session?.statusLabelKo ?: "대기",
                             tone = session?.statusTone ?: StatusTone.IDLE,
@@ -126,7 +175,7 @@ fun ProjectSessionScreen(
                 item {
                     NoticeBox(
                         title = "대화를 불러오지 못했습니다",
-                        body = state.errorMessage,
+                        body = formatUserFacingNetworkError(state.errorMessage),
                         tone = NoticeTone.DANGER,
                     )
                 }
@@ -239,7 +288,7 @@ fun ProjectSessionScreen(
                 }
             }
         }
-        if (!canSendRole) {
+        if (lockReason != null) {
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -247,17 +296,11 @@ fun ProjectSessionScreen(
                     .navigationBarsPadding(),
             ) {
                 HorizontalDivider(thickness = 1.dp, color = tokens.line)
-                val noticeText = when {
-                    estopActive -> "전체 정지 중에는 메시지를 보낼 수 없습니다."
-                    hostMode == HostMode.QUARANTINE || hostMode == HostMode.ADOPTING ->
-                        "호스트 점검 중에는 메시지를 보낼 수 없습니다."
-                    else -> "보기만 권한에서는 메시지를 보낼 수 없습니다."
-                }
                 Text(
-                    text = noticeText,
+                    text = projectSessionLockNoticeText(lockReason),
                     style = MaterialTheme.typography.bodySmall,
                     color = tokens.fg3,
-                    modifier = Modifier.padding(horizontal = 16.dp, vertical = 12.dp),
+                    modifier = Modifier.padding(horizontal = AgentFlowSpacing.s4u, vertical = AgentFlowSpacing.s3u),
                 )
             }
         } else {

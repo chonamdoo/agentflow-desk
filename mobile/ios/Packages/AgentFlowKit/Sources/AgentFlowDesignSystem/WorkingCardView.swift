@@ -493,7 +493,7 @@ public struct WorkingCardView: View {
         .background(palette.s1)
         .clipShape(shape)
         .overlay(TopHighlightOverlay(cornerRadius: AgentFlowRadius.lg, color: palette.hl))
-        .overlay(shape.strokeBorder(palette.line, lineWidth: 1))
+        .overlay(shape.strokeBorder(palette.line, lineWidth: AgentFlowBorder.hairline))
         .opacity(model.state == .waiting ? 0.62 : 1.0)
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier("working-card-\(model.id)")
@@ -560,12 +560,12 @@ public struct WorkingCardView: View {
             headerActionButton(palette: palette)
         }
         .padding(.horizontal, 15)
-        .padding(.vertical, 6)
+        .padding(.vertical, AgentFlowSpace.u1_5)
         .frame(minHeight: 52)
         .background(headerBg)
         .overlay(alignment: .bottom) {
             if let bottomLine {
-                Rectangle().fill(bottomLine).frame(height: 1)
+                Rectangle().fill(bottomLine).frame(height: AgentFlowBorder.hairline)
             }
         }
     }
@@ -633,19 +633,19 @@ public struct WorkingCardView: View {
         VStack(alignment: .leading, spacing: 0) {
             ForEach(Array(model.steps.enumerated()), id: \.element.id) { index, step in
                 if index > 0 {
-                    Rectangle().fill(palette.line).frame(height: 1)
+                    Rectangle().fill(palette.line).frame(height: AgentFlowBorder.hairline)
                 }
                 stepRow(step, palette: palette)
             }
         }
         .overlay(alignment: .top) {
-            Rectangle().fill(palette.line).frame(height: 1)
+            Rectangle().fill(palette.line).frame(height: AgentFlowBorder.hairline)
         }
     }
 
     @ViewBuilder
     private func stepRow(_ step: WorkingStep, palette: AgentFlowPalette) -> some View {
-        HStack(spacing: 10) {
+        HStack(spacing: AgentFlowSpace.u2_5) {
             if step.status == .running {
                 DsGlyphView(.working, size: 15, color: palette.running)
             } else {
@@ -674,7 +674,7 @@ public struct WorkingCardView: View {
             }
         }
         .padding(.horizontal, 15)
-        .padding(.vertical, 10)
+        .padding(.vertical, AgentFlowSpace.u2_5)
         .opacity(step.status == .skipped ? 0.5 : 1.0)
     }
 
@@ -688,13 +688,13 @@ public struct WorkingCardView: View {
             .padding(.horizontal, 15)
             .padding(.vertical, 13)
             .overlay(alignment: .top) {
-                Rectangle().fill(palette.line).frame(height: 1)
+                Rectangle().fill(palette.line).frame(height: AgentFlowBorder.hairline)
             }
     }
 
     @ViewBuilder
     private func liveHeartbeatSection(palette: AgentFlowPalette) -> some View {
-        HStack(spacing: 10) {
+        HStack(spacing: AgentFlowSpace.u2_5) {
             WorkingSpinnerRing(color: palette.running, size: 14)
             Text(model.effectiveLiveHeartbeatLabel)
                 .font(AgentFlowFont.xxs)
@@ -706,14 +706,14 @@ public struct WorkingCardView: View {
         .padding(.horizontal, 15)
         .padding(.vertical, 11)
         .overlay(alignment: .top) {
-            Rectangle().fill(palette.line).frame(height: 1)
+            Rectangle().fill(palette.line).frame(height: AgentFlowBorder.hairline)
         }
         .accessibilityIdentifier("working-card-live-heartbeat")
     }
 
     @ViewBuilder
     private func noteSection(_ note: WorkingNote, palette: AgentFlowPalette) -> some View {
-        HStack(alignment: .top, spacing: 10) {
+        HStack(alignment: .top, spacing: AgentFlowSpace.u2_5) {
             DsGlyphView(note.kind.glyph, size: 15, color: noteIconColor(note.kind, palette: palette))
                 .padding(.top, 1)
 
@@ -723,9 +723,9 @@ public struct WorkingCardView: View {
                 .frame(maxWidth: .infinity, alignment: .leading)
         }
         .padding(.horizontal, 15)
-        .padding(.vertical, 12)
+        .padding(.vertical, AgentFlowSpace.u3)
         .overlay(alignment: .top) {
-            Rectangle().fill(palette.line).frame(height: 1)
+            Rectangle().fill(palette.line).frame(height: AgentFlowBorder.hairline)
         }
         .accessibilityIdentifier("working-card-note-\(note.kind.rawValue)")
     }
@@ -752,7 +752,7 @@ public struct WorkingCardView: View {
                         .tracking(0.8)
                         .foregroundStyle(palette.fg4)
 
-                    HStack(alignment: .top, spacing: 10) {
+                    HStack(alignment: .top, spacing: AgentFlowSpace.u2_5) {
                         Text(verbatim: UnicodeSafeText.preserveTranscriptBlock(command))
                             .font(AgentFlowFont.monoXxs)
                             .foregroundStyle(palette.fg2)
@@ -778,7 +778,7 @@ public struct WorkingCardView: View {
                     .padding(.horizontal, 13)
                     .padding(.vertical, 11)
                     .background(RoundedRectangle(cornerRadius: AgentFlowRadius.md, style: .continuous).fill(palette.sunk))
-                    .overlay(RoundedRectangle(cornerRadius: AgentFlowRadius.md, style: .continuous).strokeBorder(palette.line, lineWidth: 1))
+                    .overlay(RoundedRectangle(cornerRadius: AgentFlowRadius.md, style: .continuous).strokeBorder(palette.line, lineWidth: AgentFlowBorder.hairline))
                 }
             }
 
@@ -789,7 +789,7 @@ public struct WorkingCardView: View {
                         .tracking(0.8)
                         .foregroundStyle(palette.fg4)
 
-                    VStack(alignment: .leading, spacing: 6) {
+                    VStack(alignment: .leading, spacing: AgentFlowSpace.u1_5) {
                         ForEach(details.readFiles) { file in
                             HStack(spacing: 9) {
                                 DsGlyphView(.workingFolder, size: 14, color: palette.fg4)
@@ -798,7 +798,7 @@ public struct WorkingCardView: View {
                                     .foregroundStyle(palette.fg3)
                                     .lineLimit(1)
                                     .truncationMode(.middle)
-                                Spacer(minLength: 8)
+                                Spacer(minLength: AgentFlowSpace.u2)
                                 Text(file.lineCountLabelKo)
                                     .font(AgentFlowFont.monoXxs)
                                     .foregroundStyle(palette.fg4)
@@ -817,7 +817,7 @@ public struct WorkingCardView: View {
 
                     WorkingTimeSplitBar(breakdown: breakdown, palette: palette)
 
-                    AgentFlowWrapLayout(spacing: 14) {
+                    AgentFlowWrapLayout(spacing: AgentFlowSpace.u3_5) {
                         legendItem(
                             color: palette.agentColor(index: 2),
                             label: WorkingCopyCatalog.thinkingLegendLabel,
@@ -837,21 +837,21 @@ public struct WorkingCardView: View {
                             palette: palette
                         )
                     }
-                    .padding(.top, 2)
+                    .padding(.top, AgentFlowSpace.u0_5)
                 }
             }
         }
         .padding(.horizontal, 15)
         .padding(.vertical, 13)
         .overlay(alignment: .top) {
-            Rectangle().fill(palette.line).frame(height: 1)
+            Rectangle().fill(palette.line).frame(height: AgentFlowBorder.hairline)
         }
         .accessibilityIdentifier("working-card-details")
     }
 
     @ViewBuilder
     private func legendItem(color: Color, label: String, seconds: Double, palette: AgentFlowPalette) -> some View {
-        HStack(spacing: 6) {
+        HStack(spacing: AgentFlowSpace.u1_5) {
             Circle()
                 .fill(color)
                 .frame(width: 8, height: 8)
@@ -947,7 +947,7 @@ public struct WorkingRoomStackView: View {
         let shape = RoundedRectangle(cornerRadius: AgentFlowRadius.xl, style: .continuous)
 
         VStack(alignment: .leading, spacing: 0) {
-            HStack(spacing: 10) {
+            HStack(spacing: AgentFlowSpace.u2_5) {
                 Text(roomName)
                     .font(AgentFlowFont.xxs.weight(.semibold))
                     .foregroundStyle(palette.fg)
@@ -962,13 +962,13 @@ public struct WorkingRoomStackView: View {
                             .foregroundStyle(palette.badgeTextColor(for: .running, isDark: isDark))
                             .lineLimit(1)
                     }
-                    .padding(.horizontal, 10)
+                    .padding(.horizontal, AgentFlowSpace.u2_5)
                     .padding(.vertical, 3)
                     .background(Capsule(style: .continuous).fill(palette.running.opacity(0.13)))
-                    .overlay(Capsule(style: .continuous).strokeBorder(palette.running.opacity(0.38), lineWidth: 1))
+                    .overlay(Capsule(style: .continuous).strokeBorder(palette.running.opacity(0.38), lineWidth: AgentFlowBorder.hairline))
                 }
 
-                Spacer(minLength: 4)
+                Spacer(minLength: AgentFlowSpace.u1)
 
                 if activeCount > 0, let onStopAll {
                     WorkingCompactButton(
@@ -980,15 +980,15 @@ public struct WorkingRoomStackView: View {
                     .accessibilityIdentifier("working-room-stop-all")
                 }
             }
-            .padding(.horizontal, 16)
-            .padding(.vertical, 6)
+            .padding(.horizontal, AgentFlowSpace.u4)
+            .padding(.vertical, AgentFlowSpace.u1_5)
             .frame(minHeight: 50)
             .background(palette.s1)
             .overlay(alignment: .bottom) {
-                Rectangle().fill(palette.line).frame(height: 1)
+                Rectangle().fill(palette.line).frame(height: AgentFlowBorder.hairline)
             }
 
-            VStack(alignment: .leading, spacing: 14) {
+            VStack(alignment: .leading, spacing: AgentFlowSpace.u3_5) {
                 ForEach(entries) { entry in
                     WorkingCardView(
                         model: entry,
@@ -999,11 +999,11 @@ public struct WorkingRoomStackView: View {
                     )
                 }
             }
-            .padding(16)
+            .padding(AgentFlowSpace.u4)
         }
         .background(palette.sunk)
         .clipShape(shape)
-        .overlay(shape.strokeBorder(palette.line, lineWidth: 1))
+        .overlay(shape.strokeBorder(palette.line, lineWidth: AgentFlowBorder.hairline))
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier("working-room-stack")
     }
@@ -1025,14 +1025,14 @@ private struct WorkingCompactButton: View {
 
         Button(action: action) {
             HStack(spacing: 5) {
-                DsGlyphView(glyph, size: 13, color: foreground)
+                DsGlyphView(glyph, size: AgentFlowComponentSize.iconSm, color: foreground)
                 Text(title)
                     .font(AgentFlowFont.xxs.weight(.semibold))
                     .foregroundStyle(foreground)
                     .lineLimit(1)
                     .fixedSize()
             }
-            .padding(.horizontal, 10)
+            .padding(.horizontal, AgentFlowSpace.u2_5)
             .frame(minHeight: 28)
             .background(shape.fill(fill))
             .overlay {
@@ -1040,7 +1040,7 @@ private struct WorkingCompactButton: View {
                     TopHighlightOverlay(cornerRadius: AgentFlowRadius.md, color: palette.hl)
                 }
             }
-            .overlay(shape.strokeBorder(border, lineWidth: 1))
+            .overlay(shape.strokeBorder(border, lineWidth: AgentFlowBorder.hairline))
             .frame(minHeight: 44)
             .contentShape(Rectangle())
         }

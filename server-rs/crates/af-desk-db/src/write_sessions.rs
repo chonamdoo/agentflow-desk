@@ -1,16 +1,53 @@
 use std::path::{Path, PathBuf};
 
 use rusqlite::{Connection, OptionalExtension, params};
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::migrate::{DbError, DeskDb};
-use crate::models::{InboxItemRecord, QueuedMessageRecord, SessionRecord};
+use crate::models::{
+    InboxItemRecord, QueuedMessageRecord, SessionRecord, serialize_session_record_value,
+};
 use crate::read::{
     extract_item_search_text, extract_item_search_text_from_raw, get_inbox_item_on_conn,
     get_session_on_conn,
 };
 use crate::settings::{is_known_provider_id, normalize_provider_id};
 use crate::write::{append_event_on_conn, new_uuid, now_iso, with_write_tx};
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionCompactionCounts {
+    #[serde(default)]
+    pub auto_compact_count: u64,
+    #[serde(default)]
+    pub manual_compact_count: u64,
+    #[serde(default)]
+    pub last_reason: Option<String>,
+    #[serde(default)]
+    pub last_threshold_owner: Option<String>,
+    #[serde(default)]
+    pub last_threshold_tokens: Option<i64>,
+    #[serde(default)]
+    pub last_context_tokens: Option<i64>,
+}
+
+pub(crate) fn read_session_compaction_counts_on_conn(
+    conn: &Connection,
+    session_id: &str,
+) -> Result<SessionCompactionCounts, DbError> {
+    let key = format!("session_compact_counts:{}", session_id.trim());
+    let raw: Option<String> = conn
+        .query_row(
+            "SELECT value FROM desk_flags WHERE key = ?1 LIMIT 1",
+            [key],
+            |r| r.get(0),
+        )
+        .optional()?;
+    Ok(raw
+        .and_then(|s| serde_json::from_str::<SessionCompactionCounts>(&s).ok())
+        .unwrap_or_default())
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SessionModeKind {
@@ -686,6 +723,20 @@ pub struct PriorFlagNarrow<'a> {
     pub narrow: &'a dyn Fn(&str) -> Option<String>,
 }
 
+pub type SessionTurnPublishHook<'a> = &'a mut dyn FnMut() -> std::io::Result<()>;
+
+pub type SessionTurnNarrowContext<'a, 'b, 'c, 'd> = (
+    Option<&'a crate::pm_swarm::RoleTurnGuard>,
+    &'b PriorFlagNarrow<'c>,
+    Option<SessionTurnPublishHook<'d>>,
+);
+
+type SessionTurnInnerContext<'a, 'b, 'c, 'd> = (
+    Option<&'a crate::pm_swarm::RoleTurnGuard>,
+    Option<&'b PriorFlagNarrow<'c>>,
+    Option<SessionTurnPublishHook<'d>>,
+);
+
 fn narrow_prior_flag_on_tx(tx: &Connection, prior: &PriorFlagNarrow<'_>) -> Result<(), DbError> {
     let previous: Option<String> = tx
         .query_row(
@@ -912,6 +963,7 @@ fn ensure_session_mutable(
             message: format!("Session {session_id} not found"),
         });
     };
+    crate::models::validate_session_role(&session.role)?;
     if session.archived_at.is_some() && matches!(session.role.as_str(), "orchestrator" | "pm") {
         return Err(DbError::Conflict {
             code: "role_session_archived",
@@ -1046,12 +1098,14 @@ pub fn repair_duplicate_empty_role_sessions_on_conn(
             let changed = update_stmt.execute(params![dup_id, now])?;
             if changed > 0 {
                 archived_count += changed;
-                if let Ok(updated) = get_session_on_conn(conn, &dup_id) {
+                if let Ok(updated) = get_session_on_conn(conn, &dup_id)
+                    && let Ok(updated_val) = serialize_session_record_value(&updated)
+                {
                     let _ = append_event_on_conn(
                         conn,
                         Some(&dup_id),
                         "session.updated",
-                        &json!({ "session": updated, "archived": true }),
+                        &json!({ "session": updated_val, "archived": true }),
                     );
                 }
             }
@@ -1142,13 +1196,21 @@ fn extract_client_message_id(body: &Value) -> Result<Option<String>, DbError> {
     }
 }
 
+struct ExistingClientMessageTurn {
+    item_id: String,
+    thread_id: String,
+    turn_id: String,
+    status: String,
+    data_raw: String,
+}
+
 fn find_turn_by_client_message_id_on_conn(
     tx: &Connection,
     session_id: &str,
     client_message_id: &str,
-) -> Result<Option<(String, String, String, String)>, DbError> {
+) -> Result<Option<ExistingClientMessageTurn>, DbError> {
     tx.query_row(
-        "SELECT i.id, i.thread_id, i.turn_id, COALESCE(t.status, 'completed') \
+        "SELECT i.id, i.thread_id, i.turn_id, COALESCE(t.status, 'completed'), i.data \
          FROM items i \
          LEFT JOIN turns t ON t.session_id = i.session_id AND t.id = i.turn_id \
          WHERE i.session_id = ?1 \
@@ -1157,10 +1219,280 @@ fn find_turn_by_client_message_id_on_conn(
          ORDER BY i.position ASC, i.rowid ASC \
          LIMIT 1",
         params![session_id, client_message_id],
-        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+        |r| {
+            Ok(ExistingClientMessageTurn {
+                item_id: r.get(0)?,
+                thread_id: r.get(1)?,
+                turn_id: r.get(2)?,
+                status: r.get(3)?,
+                data_raw: r.get(4)?,
+            })
+        },
     )
     .optional()
     .map_err(DbError::from)
+}
+
+fn canonical_started_by_kind(raw: &str) -> &'static str {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.eq_ignore_ascii_case("human")
+        || trimmed.eq_ignore_ascii_case("user")
+    {
+        "user"
+    } else if trimmed.eq_ignore_ascii_case("orchestrator") {
+        "orchestrator"
+    } else if trimmed.eq_ignore_ascii_case("pm") {
+        "pm"
+    } else {
+        "automation"
+    }
+}
+
+pub(crate) fn normalize_started_by_value(raw: &Value) -> Value {
+    match raw {
+        Value::Object(obj) => {
+            let mut normalized = obj.clone();
+            let raw_kind = obj
+                .get("kind")
+                .or_else(|| obj.get("type"))
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            let kind = canonical_started_by_kind(raw_kind);
+            if !obj.contains_key("kind") {
+                normalized.remove("type");
+            }
+            normalized.insert("kind".to_string(), Value::String(kind.to_string()));
+            Value::Object(normalized)
+        }
+        Value::String(s) => json!({ "kind": canonical_started_by_kind(s) }),
+        _ => json!({ "kind": "user" }),
+    }
+}
+
+pub(crate) fn normalize_forked_from_value(raw: &Value) -> Option<Value> {
+    match raw {
+        Value::Null => None,
+        Value::String(s) => {
+            let trimmed = s.trim();
+            (!trimmed.is_empty()).then(|| {
+                json!({
+                    "sessionId": trimmed,
+                    "checkpoint": Value::Null,
+                    "kind": "fork",
+                })
+            })
+        }
+        Value::Object(obj) => {
+            let session_id = obj
+                .get("sessionId")
+                .or_else(|| obj.get("session_id"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())?
+                .to_string();
+            let mut normalized = obj.clone();
+            normalized.insert("sessionId".to_string(), Value::String(session_id));
+            normalized.remove("session_id");
+            if !normalized.contains_key("checkpoint") {
+                normalized.insert("checkpoint".to_string(), Value::Null);
+            }
+            if let Some(started_by) = normalized.get("startedBy").cloned() {
+                if started_by.is_null() {
+                    normalized.remove("startedBy");
+                } else {
+                    normalized.insert(
+                        "startedBy".to_string(),
+                        normalize_started_by_value(&started_by),
+                    );
+                }
+            }
+            Some(Value::Object(normalized))
+        }
+        _ => None,
+    }
+}
+
+fn apply_session_compaction_fields(
+    map: &mut serde_json::Map<String, Value>,
+    input: &Value,
+) -> Result<(), DbError> {
+    let raw_threshold = input
+        .get("autoCompactThresholdPercent")
+        .or_else(|| input.get("compactionThresholdPercent"));
+    let raw_mode = input.get("autoCompactMode");
+    let validated_threshold: Option<Option<u8>> = if let Some(val) = raw_threshold {
+        if val.is_null() {
+            Some(None)
+        } else {
+            let Some(pct) = val.as_i64().filter(|v| (1..=100).contains(v)) else {
+                return Err(DbError::InvalidInput {
+                    code: "invalid_compaction_threshold",
+                    message:
+                        "autoCompactThresholdPercent must be an integer between 1 and 100 or null"
+                            .to_string(),
+                });
+            };
+            Some(Some(pct as u8))
+        }
+    } else {
+        None
+    };
+    let validated_mode: Option<Option<&'static str>> = if let Some(val) = raw_mode {
+        if val.is_null() {
+            Some(None)
+        } else {
+            match val.as_str().map(str::trim) {
+                Some("inherit") => Some(Some("inherit")),
+                Some("provider") => Some(Some("provider")),
+                Some("custom") => Some(Some("custom")),
+                _ => {
+                    return Err(DbError::InvalidInput {
+                        code: "invalid_compaction_threshold",
+                        message:
+                            "autoCompactMode must be one of inherit, provider, custom, or null"
+                                .to_string(),
+                    });
+                }
+            }
+        }
+    } else {
+        None
+    };
+    if matches!(
+        validated_mode,
+        Some(Some("provider") | Some("inherit") | None)
+    ) && matches!(validated_threshold, Some(Some(_)))
+    {
+        return Err(DbError::InvalidInput {
+            code: "invalid_compaction_threshold",
+            message: "autoCompactThresholdPercent cannot be set unless autoCompactMode is custom or omitted".to_string(),
+        });
+    }
+    if matches!(validated_mode, Some(Some("custom"))) && matches!(validated_threshold, Some(None)) {
+        return Err(DbError::InvalidInput {
+            code: "invalid_compaction_threshold",
+            message:
+                "autoCompactMode \"custom\" requires autoCompactThresholdPercent between 1 and 100"
+                    .to_string(),
+        });
+    }
+    if let Some(mode_opt) = validated_mode {
+        match mode_opt {
+            Some("provider") => {
+                map.insert(
+                    "autoCompactMode".to_string(),
+                    Value::String("provider".to_string()),
+                );
+                map.remove("autoCompactThresholdPercent");
+            }
+            Some("inherit") | None => {
+                map.remove("autoCompactMode");
+                map.remove("autoCompactThresholdPercent");
+            }
+            Some("custom") => {
+                map.insert(
+                    "autoCompactMode".to_string(),
+                    Value::String("custom".to_string()),
+                );
+            }
+            _ => {}
+        }
+    }
+    if let Some(pct_opt) = validated_threshold {
+        match pct_opt {
+            Some(pct) => {
+                map.insert(
+                    "autoCompactMode".to_string(),
+                    Value::String("custom".to_string()),
+                );
+                map.insert("autoCompactThresholdPercent".to_string(), json!(pct));
+            }
+            None => {
+                map.remove("autoCompactThresholdPercent");
+                if map.get("autoCompactMode").and_then(Value::as_str) != Some("provider") {
+                    map.remove("autoCompactMode");
+                }
+            }
+        }
+    }
+    if map.get("autoCompactMode").and_then(Value::as_str) == Some("custom") {
+        let has_valid_pct = map
+            .get("autoCompactThresholdPercent")
+            .and_then(Value::as_i64)
+            .is_some_and(|v| (1..=100).contains(&v));
+        if !has_valid_pct {
+            return Err(DbError::InvalidInput {
+                code: "invalid_compaction_threshold",
+                message:
+                    "autoCompactMode \"custom\" requires autoCompactThresholdPercent between 1 and 100"
+                        .to_string(),
+            });
+        }
+    }
+    Ok(())
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct SessionGitRefs<'a> {
+    pub branch: Option<&'a str>,
+    pub base_branch: Option<&'a str>,
+}
+
+fn normalize_git_ref_field(raw: Option<&str>) -> Option<String> {
+    raw.map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string)
+}
+
+fn has_git_dir_ancestor(dir: &Path) -> bool {
+    dir.ancestors()
+        .any(|ancestor| ancestor.join(".git").exists())
+}
+
+const GIT_ENV_STRIP_KEYS: [&str; 7] = [
+    "GIT_DIR",
+    "GIT_WORK_TREE",
+    "GIT_INDEX_FILE",
+    "GIT_COMMON_DIR",
+    "GIT_OBJECT_DIRECTORY",
+    "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+    "GIT_PREFIX",
+];
+
+fn run_isolated_git_stdout(dir: &Path, args: &[&str]) -> Option<String> {
+    let mut cmd = std::process::Command::new("git");
+    cmd.current_dir(dir)
+        .stdin(std::process::Stdio::null())
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_TERMINAL_PROMPT", "0");
+    for key in GIT_ENV_STRIP_KEYS {
+        cmd.env_remove(key);
+    }
+    let out = cmd
+        .arg("-c")
+        .arg("core.fsmonitor=false")
+        .args(args)
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    (!text.is_empty()).then_some(text)
+}
+
+fn inspect_git_branch_or_head(dir: &Path) -> Option<String> {
+    if !dir.is_dir() || !has_git_dir_ancestor(dir) {
+        return None;
+    }
+    if let Some(branch) = run_isolated_git_stdout(dir, &["rev-parse", "--abbrev-ref", "HEAD"])
+        && branch != "HEAD"
+    {
+        return Some(branch);
+    }
+    run_isolated_git_stdout(dir, &["rev-parse", "--verify", "--quiet", "HEAD^{commit}"])
 }
 
 pub(crate) fn create_session_on_conn(
@@ -1174,6 +1506,15 @@ pub(crate) fn create_session_on_conn_with_data_dir(
     tx: &Connection,
     input: &Value,
     data_dir: Option<&Path>,
+) -> Result<(SessionRecord, i64), DbError> {
+    create_session_on_conn_with_git_refs(tx, input, data_dir, &SessionGitRefs::default())
+}
+
+fn create_session_on_conn_with_git_refs(
+    tx: &Connection,
+    input: &Value,
+    data_dir: Option<&Path>,
+    git_refs: &SessionGitRefs<'_>,
 ) -> Result<(SessionRecord, i64), DbError> {
     let id = input
         .get("id")
@@ -1228,7 +1569,8 @@ pub(crate) fn create_session_on_conn_with_data_dir(
             } else if is_everyday {
                 "agent".to_string()
             } else {
-                trimmed.to_string()
+                let wire = crate::models::validate_session_role(trimmed)?;
+                wire.as_str().to_string()
             }
         }
         Some(_) if is_everyday => {
@@ -1237,17 +1579,20 @@ pub(crate) fn create_session_on_conn_with_data_dir(
                 message: "Everyday session modes are only supported for agent sessions".to_string(),
             });
         }
-        Some(_) => default_role.to_string(),
+        Some(_) => {
+            return Err(DbError::InvalidInput {
+                code: "invalid_session_role",
+                message: "Unsupported session role".to_string(),
+            });
+        }
     };
     let parent_session_id = input
         .get("parentSessionId")
         .and_then(Value::as_str)
         .map(ToString::to_string);
-    let started_by = match input.get("startedBy") {
-        Some(Value::String(s)) => serde_json::to_string(&Value::String(s.clone()))?,
-        Some(v) if !v.is_null() => serde_json::to_string(v)?,
-        _ => serde_json::to_string(&json!({ "kind": "user" }))?,
-    };
+    let started_by = serde_json::to_string(&normalize_started_by_value(
+        input.get("startedBy").unwrap_or(&Value::Null),
+    ))?;
     let purpose = input
         .get("purpose")
         .or_else(|| input.get("prompt"))
@@ -1352,6 +1697,33 @@ pub(crate) fn create_session_on_conn_with_data_dir(
         }
         start_meta_val = (!map.is_empty()).then_some(Value::Object(map));
     }
+    let start_meta_has_compaction = start_meta_val
+        .as_ref()
+        .and_then(Value::as_object)
+        .is_some_and(|m| {
+            m.contains_key("autoCompactThresholdPercent")
+                || m.contains_key("compactionThresholdPercent")
+                || m.contains_key("autoCompactMode")
+        });
+    let input_has_compaction = input.get("autoCompactThresholdPercent").is_some()
+        || input.get("compactionThresholdPercent").is_some()
+        || input.get("autoCompactMode").is_some();
+    if start_meta_has_compaction || input_has_compaction {
+        let mut map = start_meta_val
+            .and_then(|v| v.as_object().cloned())
+            .unwrap_or_default();
+        if start_meta_has_compaction {
+            let meta_snapshot = Value::Object(map.clone());
+            map.remove("autoCompactThresholdPercent");
+            map.remove("compactionThresholdPercent");
+            map.remove("autoCompactMode");
+            apply_session_compaction_fields(&mut map, &meta_snapshot)?;
+        }
+        if input_has_compaction {
+            apply_session_compaction_fields(&mut map, input)?;
+        }
+        start_meta_val = (!map.is_empty()).then_some(Value::Object(map));
+    }
     let start_meta_json = start_meta_val
         .as_ref()
         .map(serde_json::to_string)
@@ -1440,12 +1812,10 @@ pub(crate) fn create_session_on_conn_with_data_dir(
         .get("planMode")
         .and_then(Value::as_bool)
         .unwrap_or(false);
-    let forked_from = input.get("forkedFrom").and_then(|v| match v {
-        Value::Null => None,
-        Value::String(s) if s.trim().is_empty() => None,
-        Value::String(s) => Some(s.clone()),
-        other => json_text(Some(other)),
-    });
+    let forked_from = input
+        .get("forkedFrom")
+        .and_then(normalize_forked_from_value)
+        .and_then(|v| json_text(Some(&v)));
     let account_id = input
         .get("accountId")
         .or_else(|| input.get("account_id"))
@@ -1460,13 +1830,23 @@ pub(crate) fn create_session_on_conn_with_data_dir(
         .and_then(Value::as_str)
         .map(ToString::to_string)
         .unwrap_or_else(new_uuid);
+    let branch = if is_everyday || is_pm_role || role.eq_ignore_ascii_case("orchestrator") {
+        None
+    } else {
+        normalize_git_ref_field(git_refs.branch)
+    };
+    let base_branch = if is_everyday || is_pm_role || role.eq_ignore_ascii_case("orchestrator") {
+        None
+    } else {
+        normalize_git_ref_field(git_refs.base_branch)
+    };
     let now = now_iso();
 
     tx.execute(
         "INSERT INTO sessions (id, project_id, role, parent_session_id, started_by, \
          purpose, work_key, scope, title, provider, model, effort, autonomy, status, \
-         cwd, worktree_path, root_thread_id, created_at, updated_at, plan_mode, forked_from, account_id, issue, start_meta) \
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?18, ?19, ?20, ?21, ?22, ?23)",
+         cwd, worktree_path, branch, base_branch, root_thread_id, created_at, updated_at, plan_mode, forked_from, account_id, issue, start_meta) \
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?20, ?21, ?22, ?23, ?24, ?25)",
         params![
             id,
             project_id,
@@ -1484,6 +1864,8 @@ pub(crate) fn create_session_on_conn_with_data_dir(
             status,
             cwd,
             requested_worktree,
+            branch,
+            base_branch,
             root_thread_id,
             now,
             i64::from(plan_mode),
@@ -1498,11 +1880,12 @@ pub(crate) fn create_session_on_conn_with_data_dir(
         params![id, root_thread_id, now],
     )?;
     let created = get_session_on_conn(tx, &id)?;
+    let created_val = serialize_session_record_value(&created)?;
     let seq = append_event_on_conn(
         tx,
         Some(&id),
         "session.created",
-        &json!({ "session": created }),
+        &json!({ "session": created_val }),
     )?;
     Ok((created, seq))
 }
@@ -1511,6 +1894,7 @@ fn append_session_archived_on_conn(
     tx: &Connection,
     session: &SessionRecord,
 ) -> Result<i64, DbError> {
+    let session_val = serialize_session_record_value(session)?;
     append_event_on_conn(
         tx,
         Some(&session.id),
@@ -1518,7 +1902,7 @@ fn append_session_archived_on_conn(
         &json!({
             "sessionId": session.id,
             "projectId": session.project_id,
-            "session": session,
+            "session": session_val,
         }),
     )
 }
@@ -1530,11 +1914,113 @@ pub struct SessionPolicyMetaPatch {
 }
 
 impl DeskDb {
+    fn resolve_public_session_git_branch(&self, input: &Value) -> Result<Option<String>, DbError> {
+        let raw_start_meta = input.get("startMeta").or_else(|| input.get("start_meta"));
+        let is_everyday = parse_create_session_mode(input, raw_start_meta)?
+            .is_some_and(SessionModeKind::is_everyday);
+        if is_everyday {
+            return Ok(None);
+        }
+        let project_id = input
+            .get("projectId")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let raw_role = input
+            .get("role")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let effective_role = match raw_role {
+            Some(r) => r,
+            None if project_id.is_some() => "pm",
+            None => "worker",
+        };
+        if effective_role.eq_ignore_ascii_case("pm")
+            || effective_role.eq_ignore_ascii_case("orchestrator")
+        {
+            return Ok(None);
+        }
+        let requested_worktree = input
+            .get("worktreePath")
+            .or_else(|| input.get("worktree_path"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let requested_cwd = input.get("cwd").and_then(Value::as_str).unwrap_or("");
+        let project_path = if requested_worktree.is_none()
+            && is_placeholder_session_cwd(requested_cwd)
+            && let Some(pid) = project_id
+        {
+            let pid_owned = pid.to_string();
+            self.with_conn(|conn| {
+                conn.query_row(
+                    "SELECT path FROM projects WHERE id = ?1 AND archived_at IS NULL",
+                    params![pid_owned],
+                    |r| r.get::<_, String>(0),
+                )
+                .optional()
+                .map_err(DbError::from)
+            })?
+        } else {
+            None
+        };
+        let effective_cwd = resolve_session_cwd_from_project(
+            requested_worktree,
+            requested_cwd,
+            project_path.as_deref(),
+        );
+        if is_placeholder_session_cwd(&effective_cwd) {
+            return Ok(None);
+        }
+        Ok(inspect_git_branch_or_head(Path::new(&effective_cwd)))
+    }
+
     pub fn create_session(&self, input: &Value) -> Result<(SessionRecord, i64), DbError> {
         let data_dir = self.data_dir().map(Path::to_path_buf);
+        let detected_branch = self.resolve_public_session_git_branch(input)?;
+        let git_refs = SessionGitRefs {
+            branch: detected_branch.as_deref(),
+            base_branch: None,
+        };
         self.with_conn(|conn| {
             with_write_tx(conn, |tx| {
-                create_session_on_conn_with_data_dir(tx, input, data_dir.as_deref())
+                create_session_on_conn_with_git_refs(tx, input, data_dir.as_deref(), &git_refs)
+            })
+        })
+    }
+
+    pub fn create_derived_session(
+        &self,
+        input: &Value,
+        branch: Option<&str>,
+        base_branch: Option<&str>,
+    ) -> Result<(SessionRecord, i64), DbError> {
+        let data_dir = self.data_dir().map(Path::to_path_buf);
+        let git_refs = SessionGitRefs {
+            branch,
+            base_branch,
+        };
+        self.with_conn(|conn| {
+            with_write_tx(conn, |tx| {
+                create_session_on_conn_with_git_refs(tx, input, data_dir.as_deref(), &git_refs)
+            })
+        })
+    }
+
+    pub fn sync_session_branch(&self, id: &str, branch: &str) -> Result<(), DbError> {
+        let Some(clean) = normalize_git_ref_field(Some(branch)) else {
+            return Ok(());
+        };
+        let sid = id.to_string();
+        let now = now_iso();
+        self.with_conn(|conn| {
+            with_write_tx(conn, |tx| {
+                tx.execute(
+                    "UPDATE sessions SET branch = ?2, updated_at = ?3 WHERE id = ?1",
+                    params![sid, clean, now],
+                )?;
+                Ok(())
             })
         })
     }
@@ -1556,6 +2042,18 @@ impl DeskDb {
         let seq = self.with_conn(|conn| {
             with_write_tx(conn, |tx| {
                 let current = ensure_session_mutable(tx, &sid)?;
+                match patch_clone.get("role") {
+                    None | Some(Value::Null) => {}
+                    Some(Value::String(raw)) if !raw.trim().is_empty() => {
+                        crate::models::validate_session_role(raw)?;
+                    }
+                    Some(_) => {
+                        return Err(DbError::InvalidInput {
+                            code: "invalid_session_role",
+                            message: "Unsupported session role".to_string(),
+                        });
+                    }
+                }
                 let title = patch_clone
                     .get("title")
                     .and_then(Value::as_str)
@@ -1614,10 +2112,14 @@ impl DeskDb {
                     .as_ref()
                     .and_then(|pm| pm.blackbox)
                     .filter(|bb| *bb);
+                let compact_patch_present = patch_clone.get("autoCompactThresholdPercent").is_some()
+                    || patch_clone.get("compactionThresholdPercent").is_some()
+                    || patch_clone.get("autoCompactMode").is_some();
                 let start_meta = if patched_autonomy.is_some()
                     || patched_model_selection
                     || patch_start_meta_grant.is_some()
                     || patch_start_meta_blackbox.is_some()
+                    || compact_patch_present
                 {
                     let mut meta = current
                         .start_meta
@@ -1635,7 +2137,10 @@ impl DeskDb {
                             true,
                         ));
                     }
-                    if patch_start_meta_grant.is_some() || patch_start_meta_blackbox.is_some() {
+                    if patch_start_meta_grant.is_some()
+                        || patch_start_meta_blackbox.is_some()
+                        || compact_patch_present
+                    {
                         let mut map = meta
                             .and_then(|v| v.as_object().cloned())
                             .unwrap_or_default();
@@ -1647,6 +2152,9 @@ impl DeskDb {
                         }
                         if patch_start_meta_blackbox == Some(true) {
                             map.insert("blackbox".to_string(), Value::Bool(true));
+                        }
+                        if compact_patch_present {
+                            apply_session_compaction_fields(&mut map, &patch_clone)?;
                         }
                         meta = Some(Value::Object(map));
                     }
@@ -1701,15 +2209,53 @@ impl DeskDb {
                     )?;
                 }
                 let updated = get_session_on_conn(tx, &sid)?;
+                let updated_val = serialize_session_record_value(&updated)?;
                 append_event_on_conn(
                     tx,
                     Some(&sid),
                     "session.updated",
-                    &json!({ "session": updated }),
+                    &json!({ "session": updated_val }),
                 )
             })
         })?;
         Ok((self.get_session(id)?, seq))
+    }
+
+    pub fn record_session_compaction_event(
+        &self,
+        session_id: &str,
+        is_manual: bool,
+        reason: &str,
+        threshold_owner: &str,
+        threshold_tokens: Option<i64>,
+        context_tokens: Option<i64>,
+    ) -> Result<SessionCompactionCounts, DbError> {
+        let sid = session_id.trim().to_string();
+        let reason_str = reason.trim().to_string();
+        let owner_str = threshold_owner.trim().to_string();
+        let now_ms = chrono::Utc::now().timestamp_millis();
+        self.with_conn(|conn| {
+            with_write_tx(conn, |tx| {
+                let mut counts = read_session_compaction_counts_on_conn(tx, &sid)?;
+                if is_manual {
+                    counts.manual_compact_count = counts.manual_compact_count.saturating_add(1);
+                } else {
+                    counts.auto_compact_count = counts.auto_compact_count.saturating_add(1);
+                }
+                counts.last_reason = (!reason_str.is_empty()).then_some(reason_str.clone());
+                counts.last_threshold_owner = (!owner_str.is_empty()).then_some(owner_str.clone());
+                counts.last_threshold_tokens = threshold_tokens;
+                counts.last_context_tokens = context_tokens;
+                let key = format!("session_compact_counts:{sid}");
+                let encoded = serde_json::to_string(&counts)?;
+                tx.execute(
+                    "INSERT INTO desk_flags (key, value, updated_at) VALUES (?1, ?2, ?3)
+                     ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at",
+                    params![key, encoded, now_ms],
+                )?;
+                Ok(counts)
+            })
+        })
     }
 
     pub fn set_session_archived(
@@ -1721,17 +2267,8 @@ impl DeskDb {
         let now = now_iso();
         let seq = self.with_conn(|conn| {
             with_write_tx(conn, |tx| {
-                let exists: Option<String> = tx
-                    .query_row("SELECT id FROM sessions WHERE id = ?1", [&sid], |r| {
-                        r.get(0)
-                    })
-                    .optional()?;
-                if exists.is_none() {
-                    return Err(DbError::NotFound {
-                        code: "session_not_found",
-                        message: format!("Session {sid} not found"),
-                    });
-                }
+                let current = get_session_on_conn(tx, &sid)?;
+                current.validate_wire_role()?;
                 let archived_val = archived.then(|| now.clone());
                 let ended_val = archived.then(|| now.clone());
                 let status = if archived { "archived" } else { "idle" };
@@ -1741,11 +2278,12 @@ impl DeskDb {
                     params![sid, archived_val, ended_val, status, now],
                 )?;
                 let updated = get_session_on_conn(tx, &sid)?;
+                let updated_val = serialize_session_record_value(&updated)?;
                 let seq = append_event_on_conn(
                     tx,
                     Some(&sid),
                     "session.updated",
-                    &json!({ "session": updated, "archived": archived }),
+                    &json!({ "session": updated_val, "archived": archived }),
                 )?;
                 if archived {
                     return append_session_archived_on_conn(tx, &updated);
@@ -1806,23 +2344,20 @@ impl DeskDb {
         let now = now_iso();
         self.with_conn(|conn| {
             with_write_tx(conn, |tx| {
-                let changed = tx.execute(
+                let current = get_session_on_conn(tx, &sid)?;
+                current.validate_wire_role()?;
+                tx.execute(
                     "UPDATE sessions SET worktree_removed_at = COALESCE(worktree_removed_at, ?2), \
                      updated_at = ?2 WHERE id = ?1",
                     params![sid, now],
                 )?;
-                if changed == 0 {
-                    return Err(DbError::NotFound {
-                        code: "session_not_found",
-                        message: format!("Session {sid} not found"),
-                    });
-                }
                 let updated = get_session_on_conn(tx, &sid)?;
+                let updated_val = serialize_session_record_value(&updated)?;
                 append_event_on_conn(
                     tx,
                     Some(&sid),
                     "session.updated",
-                    &json!({ "session": updated }),
+                    &json!({ "session": updated_val }),
                 )?;
                 Ok(updated)
             })
@@ -1898,17 +2433,13 @@ impl DeskDb {
         let now = now_iso();
         self.with_conn(|conn| {
             with_write_tx(conn, |tx| {
-                let changed = tx.execute(
+                let current = get_session_on_conn(tx, &sid)?;
+                current.validate_wire_role()?;
+                tx.execute(
                     "UPDATE sessions SET worktree_removed_at = COALESCE(worktree_removed_at, ?2), \
                      updated_at = ?2 WHERE id = ?1",
                     params![sid, now],
                 )?;
-                if changed == 0 {
-                    return Err(DbError::NotFound {
-                        code: "session_not_found",
-                        message: format!("Session {sid} not found"),
-                    });
-                }
                 let mut peer_ids: Vec<String> = Vec::new();
                 for pid in &pre_resolved {
                     if pid != &sid && !peer_ids.contains(pid) {
@@ -1953,20 +2484,24 @@ impl DeskDb {
                     )?;
                     if updated_peer > 0 {
                         let peer_updated = get_session_on_conn(tx, &peer_id)?;
-                        append_event_on_conn(
-                            tx,
-                            Some(&peer_id),
-                            "session.updated",
-                            &json!({ "session": peer_updated }),
-                        )?;
+                        if peer_updated.validate_wire_role().is_ok() {
+                            let peer_updated_val = serialize_session_record_value(&peer_updated)?;
+                            append_event_on_conn(
+                                tx,
+                                Some(&peer_id),
+                                "session.updated",
+                                &json!({ "session": peer_updated_val }),
+                            )?;
+                        }
                     }
                 }
                 let updated = get_session_on_conn(tx, &sid)?;
+                let updated_val = serialize_session_record_value(&updated)?;
                 append_event_on_conn(
                     tx,
                     Some(&sid),
                     "session.updated",
-                    &json!({ "session": updated }),
+                    &json!({ "session": updated_val }),
                 )?;
                 Ok(updated)
             })
@@ -2127,11 +2662,7 @@ impl DeskDb {
         action: &str,
         body: &Value,
         models: (Option<&ChatTurnModel>, &TurnEffortPatch),
-        (role_guard, prior, publish): (
-            Option<&crate::pm_swarm::RoleTurnGuard>,
-            &PriorFlagNarrow<'_>,
-            Option<&mut dyn FnMut() -> std::io::Result<()>>,
-        ),
+        (role_guard, prior, publish): SessionTurnNarrowContext<'_, '_, '_, '_>,
         origin: TurnOrigin,
     ) -> Result<Value, DbError> {
         self.append_session_turn_inner(
@@ -2150,11 +2681,7 @@ impl DeskDb {
         action: &str,
         body: &Value,
         (selection, effort_patch): (Option<&ChatTurnModel>, &TurnEffortPatch),
-        (role_guard, prior, publish): (
-            Option<&crate::pm_swarm::RoleTurnGuard>,
-            Option<&PriorFlagNarrow<'_>>,
-            Option<&mut dyn FnMut() -> std::io::Result<()>>,
-        ),
+        (role_guard, prior, publish): SessionTurnInnerContext<'_, '_, '_, '_>,
         origin: TurnOrigin,
     ) -> Result<Value, DbError> {
         Self::validate_session_turn_action(action)?;
@@ -2165,6 +2692,14 @@ impl DeskDb {
         self.with_conn(|conn| {
             with_write_tx(conn, |tx| {
                 let session = ensure_session_mutable(tx, &sid)?;
+                if !matches!(act.as_str(), "interrupt" | "stop")
+                    && (session.archived_at.is_some() || session.status == "archived")
+                {
+                    return Err(DbError::Conflict {
+                        code: "session_archived",
+                        message: format!("Session {sid} is archived"),
+                    });
+                }
                 if !matches!(act.as_str(), "interrupt" | "stop" | "compact") {
                     crate::pm_swarm::guard_role_turn_on_conn(tx, &sid, &session.role, role_guard)?;
                 }
@@ -2267,11 +2802,12 @@ impl DeskDb {
                         "agent.turn.completed",
                         &completed_payload,
                     )?;
+                    let updated_val = serialize_session_record_value(&updated)?;
                     let seq = append_event_on_conn(
                         tx,
                         Some(&sid),
                         "session.updated",
-                        &json!({ "session": updated }),
+                        &json!({ "session": updated_val }),
                     )?;
                     return Ok(json!({
                         "ok": true,
@@ -2340,11 +2876,12 @@ impl DeskDb {
                         )?;
                     }
                     let updated = get_session_on_conn(tx, &sid)?;
+                    let updated_val = serialize_session_record_value(&updated)?;
                     let seq = append_event_on_conn(
                         tx,
                         Some(&sid),
                         "session.updated",
-                        &json!({ "session": updated }),
+                        &json!({ "session": updated_val }),
                     )?;
                     return Ok(json!({
                         "ok": true,
@@ -2367,9 +2904,15 @@ impl DeskDb {
                 }
                 let client_message_id = extract_client_message_id(&payload)?;
                 if let Some(cmid) = client_message_id.as_deref()
-                    && let Some((existing_item_id, existing_thread_id, existing_turn_id, existing_status)) =
+                    && let Some(existing) =
                         find_turn_by_client_message_id_on_conn(tx, &sid, cmid)?
                 {
+                    let existing_applied_quotes =
+                        crate::conversation_recall::check_client_message_idempotency(
+                            &existing.data_raw,
+                            &text,
+                            &payload,
+                        )?;
                     let last_seq: i64 = tx.query_row(
                         "SELECT MAX(seq) FROM (
                              SELECT COALESCE(MAX(seq), 0) AS seq FROM events WHERE session_id = ?1
@@ -2379,17 +2922,21 @@ impl DeskDb {
                         [&sid],
                         |r| r.get(0),
                     )?;
-                    return Ok(json!({
+                    let mut dup_resp = json!({
                         "ok": true,
                         "duplicate": true,
                         "seq": last_seq,
                         "sessionId": sid,
-                        "threadId": existing_thread_id,
-                        "turnId": existing_turn_id,
-                        "itemId": existing_item_id,
+                        "threadId": existing.thread_id,
+                        "turnId": existing.turn_id,
+                        "itemId": existing.item_id,
                         "clientMessageId": cmid,
-                        "status": existing_status
-                    }));
+                        "status": existing.status
+                    });
+                    if let Some(applied) = existing_applied_quotes {
+                        dup_resp["appliedQuotes"] = applied;
+                    }
+                    return Ok(dup_resp);
                 }
 
                 let (should_queue, interrupt_queued) = match act.as_str() {
@@ -2483,6 +3030,28 @@ impl DeskDb {
                 if let Some(cmid) = client_message_id.as_deref() {
                     item_json["clientMessageId"] = Value::String(cmid.to_string());
                 }
+                if let Some(quote_refs) = payload.get("quoteRefs").and_then(Value::as_array)
+                    && !quote_refs.is_empty()
+                {
+                    let validated_refs =
+                        crate::conversation_recall::parse_and_validate_quote_refs(
+                            &Value::Array(quote_refs.clone()),
+                        )?;
+                    let canonical_refs =
+                        crate::conversation_recall::canonicalize_quote_refs(validated_refs);
+                    let applied_quotes: Vec<crate::conversation_recall::AppliedQuoteRecord> =
+                        canonical_refs
+                            .iter()
+                            .map(|r| crate::conversation_recall::AppliedQuoteRecord {
+                                session_id: r.session_id.clone(),
+                                item_id: r.item_id.clone(),
+                                content_revision: r.content_revision,
+                                promoted_to_memory: false,
+                            })
+                            .collect();
+                    item_json["quoteRefs"] = serde_json::to_value(&canonical_refs)?;
+                    item_json["appliedQuotes"] = serde_json::to_value(&applied_quotes)?;
+                }
                 if let Some(selected) = selection {
                     item_json["subscriptionModel"] = serde_json::to_value(selected)?;
                     if !should_queue {
@@ -2562,11 +3131,12 @@ impl DeskDb {
                         "item": item_json
                     }),
                 )?;
+                let updated_val = serialize_session_record_value(&updated)?;
                 let seq = append_event_on_conn(
                     tx,
                     Some(&sid),
                     "session.updated",
-                    &json!({ "session": updated }),
+                    &json!({ "session": updated_val }),
                 )?;
                 let mut response = json!({
                     "ok": true,
@@ -2579,6 +3149,11 @@ impl DeskDb {
                 });
                 if let Some(cmid) = client_message_id {
                     response["clientMessageId"] = Value::String(cmid);
+                }
+                if let Some(applied_quotes) = item_json.get("appliedQuotes").and_then(Value::as_array)
+                    && !applied_quotes.is_empty()
+                {
+                    response["appliedQuotes"] = Value::Array(applied_quotes.clone());
                 }
                 if let Some(publish) = publish {
                     publish()?;
@@ -2803,11 +3378,12 @@ impl DeskDb {
                         }
                     }),
                 )?;
+                let updated_val = serialize_session_record_value(&updated)?;
                 append_event_on_conn(
                     tx,
                     Some(&sid),
                     "session.updated",
-                    &json!({ "session": updated }),
+                    &json!({ "session": updated_val }),
                 )?;
                 Ok(true)
             })
@@ -2993,11 +3569,12 @@ impl DeskDb {
                         }
                     }),
                 )?;
+                let updated_val = serialize_session_record_value(&updated)?;
                 let seq = append_event_on_conn(
                     tx,
                     Some(&sid),
                     "session.updated",
-                    &json!({ "session": updated }),
+                    &json!({ "session": updated_val }),
                 )?;
                 Ok(json!({
                     "ok": true,
@@ -3174,11 +3751,12 @@ impl DeskDb {
                         "error": error_val
                     }),
                 )?;
+                let updated_val = serialize_session_record_value(&updated)?;
                 let seq = append_event_on_conn(
                     tx,
                     Some(&sid),
                     "session.updated",
-                    &json!({ "session": updated }),
+                    &json!({ "session": updated_val }),
                 )?;
                 Ok(json!({
                     "ok": true,
@@ -3212,11 +3790,12 @@ impl DeskDb {
                 )?;
                 if changed > 0 {
                     let updated = get_session_on_conn(tx, &sid)?;
+                    let updated_val = serialize_session_record_value(&updated)?;
                     append_event_on_conn(
                         tx,
                         Some(&sid),
                         "session.updated",
-                        &json!({ "session": updated }),
+                        &json!({ "session": updated_val }),
                     )?;
                 }
                 Ok(changed > 0)
@@ -3489,6 +4068,7 @@ impl DeskDb {
         self.with_conn(|conn| {
             with_write_tx(conn, |tx| {
                 let session = get_session_on_conn(tx, &sid)?;
+                session.validate_wire_role()?;
                 if session.archived_at.is_some() || session.status == "archived" {
                     return Err(DbError::Conflict {
                         code: "session_archived",
@@ -3620,11 +4200,24 @@ impl DeskDb {
         } else {
             source.cwd.clone()
         };
+        let turn_id = body
+            .get("turnId")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let mut forked_from = json!({
+            "sessionId": source.id,
+            "checkpoint": Value::Null,
+            "kind": "fork",
+        });
+        if let Some(tid) = turn_id {
+            forked_from["turnId"] = Value::String(tid.to_string());
+        }
         let input = json!({
             "projectId": source.project_id,
             "role": source.role,
             "parentSessionId": source.id,
-            "startedBy": "human",
+            "startedBy": { "kind": "user" },
             "purpose": body.get("purpose").and_then(Value::as_str).unwrap_or(&source.purpose),
             "scope": source.scope,
             "title": title,
@@ -3636,7 +4229,7 @@ impl DeskDb {
             "status": "idle",
             "cwd": propagated_cwd,
             "worktreePath": propagated_worktree,
-            "forkedFrom": source_id,
+            "forkedFrom": forked_from,
             "accountId": source.account_id
         });
         self.create_session(&input)
@@ -3648,6 +4241,7 @@ impl DeskDb {
         body: &Value,
     ) -> Result<(SessionRecord, i64), DbError> {
         let source = self.get_session(source_id)?;
+        source.validate_wire_role()?;
         if source.archived_at.is_some() || source.status == "archived" {
             return Err(DbError::Conflict {
                 code: "session_archived",
@@ -3765,7 +4359,13 @@ impl DeskDb {
         let now = now_iso();
         self.with_conn(|conn| {
             with_write_tx(conn, |tx| {
-                let _ = ensure_session_mutable(tx, &sid)?;
+                let session = ensure_session_mutable(tx, &sid)?;
+                if session.archived_at.is_some() || session.status == "archived" {
+                    return Err(DbError::Conflict {
+                        code: "session_archived",
+                        message: format!("Session {sid} is archived"),
+                    });
+                }
                 if let Some(cmid) = client_message_id.as_deref() {
                     let existing_id: Option<String> = tx
                         .query_row(
@@ -4099,11 +4699,12 @@ impl DeskDb {
                         params![sid, now],
                     )?;
                     let updated = get_session_on_conn(tx, &sid)?;
+                    let updated_val = serialize_session_record_value(&updated)?;
                     append_event_on_conn(
                         tx,
                         Some(&sid),
                         "session.updated",
-                        &json!({ "session": updated, "archived": true }),
+                        &json!({ "session": updated_val, "archived": true }),
                     )?;
                     append_session_archived_on_conn(tx, &updated)?;
                 }
@@ -6265,5 +6866,468 @@ mod tests {
         ] {
             assert!(super::is_retryable_failure_code(code), "{code}");
         }
+    }
+
+    #[test]
+    fn legacy_unknown_role_is_isolated_on_read_and_rejected_before_write_without_mutation() {
+        let db = DeskDb::open_in_memory(Some(&crate::test_support::migrations_dir())).unwrap();
+        let seq0 = db.head_seq().unwrap();
+        for invalid in [
+            json!("unknown"),
+            json!(" worker2 "),
+            json!("coder"),
+            json!("explorer"),
+            json!("researcher"),
+            json!("readonly"),
+            json!("read-only"),
+            json!(42),
+            json!({}),
+        ] {
+            let err = db.create_session(&json!({ "role": invalid })).unwrap_err();
+            assert!(
+                matches!(
+                    err,
+                    crate::DbError::InvalidInput {
+                        code: "invalid_session_role",
+                        ..
+                    }
+                ),
+                "unexpected err for {invalid}: {err:?}"
+            );
+        }
+        assert_eq!(db.head_seq().unwrap(), seq0);
+
+        let (agent, _) = db
+            .create_session(&json!({ "role": "agent", "title": "Web Session" }))
+            .unwrap();
+        let (worker, worker_seq) = db
+            .create_session(&json!({ "role": " worker ", "title": "Auto Worker" }))
+            .unwrap();
+        assert_eq!(worker.role, "worker");
+        let worker_events = db.list_events_after(worker_seq - 1, 1).unwrap();
+        assert_eq!(worker_events[0].payload["session"]["role"], "worker");
+
+        let (legacy, _) = db
+            .create_session(&json!({ "role": "worker", "title": "Keep Title" }))
+            .unwrap();
+        let (legacy_alias, _) = db
+            .create_session(&json!({ "role": "worker", "title": "Keep Alias Title" }))
+            .unwrap();
+        db.with_conn(|conn| {
+            conn.execute(
+                "UPDATE sessions SET role = 'legacy-custom', title = 'Keep Title', status = 'interrupted' WHERE id = ?1",
+                [&legacy.id],
+            )?;
+            conn.execute(
+                "UPDATE sessions SET role = 'explorer', title = 'Keep Alias Title', status = 'interrupted' WHERE id = ?1",
+                [&legacy_alias.id],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+        let head_before = db.head_seq().unwrap();
+
+        for target_id in [&legacy.id, &legacy_alias.id] {
+            let rename_err = db
+                .update_session(target_id, &json!({ "title": "Mutated Title" }))
+                .unwrap_err();
+            assert!(matches!(
+                rename_err,
+                crate::DbError::InvalidInput {
+                    code: "invalid_session_role",
+                    ..
+                }
+            ));
+            let archive_err = db.set_session_archived(target_id, true).unwrap_err();
+            assert!(matches!(
+                archive_err,
+                crate::DbError::InvalidInput {
+                    code: "invalid_session_role",
+                    ..
+                }
+            ));
+            let fork_err = db.fork_session(target_id, &json!({})).unwrap_err();
+            assert!(matches!(
+                fork_err,
+                crate::DbError::InvalidInput {
+                    code: "invalid_session_role",
+                    ..
+                }
+            ));
+            let side_chat_err = db
+                .create_side_chat_session(target_id, &json!({}))
+                .unwrap_err();
+            assert!(matches!(
+                side_chat_err,
+                crate::DbError::InvalidInput {
+                    code: "invalid_session_role",
+                    ..
+                }
+            ));
+            let recovery_err = db.resume_session_recovery(target_id).unwrap_err();
+            assert!(matches!(
+                recovery_err,
+                crate::DbError::InvalidInput {
+                    code: "invalid_session_role",
+                    ..
+                }
+            ));
+            let queue_err = db
+                .enqueue_session_message(target_id, &json!({ "text": "hello" }), None, None)
+                .unwrap_err();
+            assert!(matches!(
+                queue_err,
+                crate::DbError::InvalidInput {
+                    code: "invalid_session_role",
+                    ..
+                }
+            ));
+        }
+        let patch_unknown_role_err = db
+            .update_session(
+                &agent.id,
+                &json!({ "role": "unknown", "title": "No Write" }),
+            )
+            .unwrap_err();
+        assert!(matches!(
+            patch_unknown_role_err,
+            crate::DbError::InvalidInput {
+                code: "invalid_session_role",
+                ..
+            }
+        ));
+
+        assert_eq!(db.head_seq().unwrap(), head_before);
+        let stored_legacy = db.get_session(&legacy.id).unwrap();
+        assert_eq!(stored_legacy.role, "legacy-custom");
+        assert_eq!(stored_legacy.title.as_deref(), Some("Keep Title"));
+        assert_eq!(stored_legacy.archived_at, None);
+        assert!(serde_json::to_value(&stored_legacy).is_err());
+        let stored_alias = db.get_session(&legacy_alias.id).unwrap();
+        assert_eq!(stored_alias.role, "explorer");
+        assert_eq!(stored_alias.title.as_deref(), Some("Keep Alias Title"));
+        assert!(serde_json::to_value(&stored_alias).is_err());
+        assert_eq!(
+            db.get_session(&agent.id).unwrap().title.as_deref(),
+            Some("Web Session")
+        );
+
+        let snap_sessions = db.snapshot_sessions().unwrap();
+        assert!(
+            snap_sessions
+                .iter()
+                .all(|s| s.id != legacy.id && s.id != legacy_alias.id)
+        );
+        assert!(snap_sessions.iter().any(|s| s.id == agent.id));
+        assert!(snap_sessions.iter().any(|s| s.id == worker.id));
+        let snap_json = json!(snap_sessions);
+        assert!(snap_json.as_array().unwrap().iter().all(|s| matches!(
+            s["role"].as_str(),
+            Some("agent" | "worker" | "pm" | "orchestrator")
+        )));
+        for target_id in [&legacy.id, &legacy_alias.id] {
+            assert!(matches!(
+                db.session_snapshot(target_id, None),
+                Err(crate::DbError::InvalidInput {
+                    code: "invalid_session_role",
+                    ..
+                })
+            ));
+        }
+        let resumable = db.list_resumable_sessions().unwrap();
+        assert!(
+            resumable
+                .iter()
+                .all(|s| s.id != legacy.id && s.id != legacy_alias.id)
+        );
+    }
+
+    #[test]
+    fn fork_session_writes_canonical_started_by_and_forked_from_and_read_normalizes_legacy_rows() {
+        let db = DeskDb::open_in_memory(Some(&crate::test_support::migrations_dir())).unwrap();
+        let (proj, _) = db
+            .create_project(&json!({ "name": "ForkContract", "path": "/tmp/fork-contract" }))
+            .unwrap();
+        let (source, _) = db
+            .create_session(&json!({
+                "projectId": proj.id,
+                "role": "agent",
+                "provider": "claude",
+                "title": "Source session",
+                "cwd": "/tmp/fork-contract"
+            }))
+            .unwrap();
+        let (forked, _) = db
+            .fork_session(&source.id, &json!({ "turnId": "turn-42" }))
+            .unwrap();
+        assert_eq!(forked.started_by, json!({ "kind": "user" }));
+        assert_eq!(
+            forked.forked_from,
+            Some(json!({
+                "sessionId": source.id,
+                "checkpoint": null,
+                "kind": "fork",
+                "turnId": "turn-42"
+            }))
+        );
+
+        let (legacy_input_sess, _) = db
+            .create_session(&json!({
+                "projectId": proj.id,
+                "role": "agent",
+                "provider": "codex",
+                "startedBy": "human",
+                "forkedFrom": source.id,
+                "cwd": "/tmp/fork-contract"
+            }))
+            .unwrap();
+        assert_eq!(legacy_input_sess.started_by, json!({ "kind": "user" }));
+        assert_eq!(
+            legacy_input_sess.forked_from,
+            Some(json!({
+                "sessionId": source.id,
+                "checkpoint": null,
+                "kind": "fork"
+            }))
+        );
+
+        for (raw_started_by, raw_forked_from, expected_started_by, expected_forked_from) in [
+            (
+                r#""human""#,
+                Some(source.id.as_str()),
+                json!({ "kind": "user" }),
+                Some(json!({
+                    "sessionId": source.id,
+                    "checkpoint": null,
+                    "kind": "fork"
+                })),
+            ),
+            (
+                "human",
+                Some(r#"{"sessionId":"legacy-src","kind":"handoff"}"#),
+                json!({ "kind": "user" }),
+                Some(json!({
+                    "sessionId": "legacy-src",
+                    "checkpoint": null,
+                    "kind": "handoff"
+                })),
+            ),
+            (
+                r#"{"kind":"human"}"#,
+                Some(
+                    r#"{"sessionId":"legacy-src","checkpoint":2,"kind":"review","reviewedSha":"abc123"}"#,
+                ),
+                json!({ "kind": "user" }),
+                Some(json!({
+                    "sessionId": "legacy-src",
+                    "checkpoint": 2,
+                    "kind": "review",
+                    "reviewedSha": "abc123"
+                })),
+            ),
+            (r#""schedule""#, None, json!({ "kind": "automation" }), None),
+        ] {
+            db.with_conn(|conn| {
+                conn.execute(
+                    "UPDATE sessions SET started_by = ?1, forked_from = ?2 WHERE id = ?3",
+                    rusqlite::params![raw_started_by, raw_forked_from, legacy_input_sess.id],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+            let loaded = db.get_session(&legacy_input_sess.id).unwrap();
+            assert_eq!(loaded.started_by, expected_started_by);
+            assert_eq!(loaded.forked_from, expected_forked_from);
+        }
+    }
+
+    #[test]
+    fn create_session_derives_git_branch_and_detached_head_sha_while_ignoring_forged_client_branch()
+    {
+        let root =
+            std::env::temp_dir().join(format!("af-db-branch-802-{}", crate::write::new_uuid()));
+        let git_repo = root.join("git-repo");
+        let non_git_dir = root.join("non-git");
+        std::fs::create_dir_all(&git_repo).unwrap();
+        std::fs::create_dir_all(&non_git_dir).unwrap();
+
+        let run_git = |args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .current_dir(&git_repo)
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .env("GIT_AUTHOR_NAME", "Tester")
+                .env("GIT_AUTHOR_EMAIL", "tester@example.com")
+                .env("GIT_COMMITTER_NAME", "Tester")
+                .env("GIT_COMMITTER_EMAIL", "tester@example.com")
+                .args(args)
+                .output()
+                .expect("run git");
+            assert!(
+                out.status.success(),
+                "git {:?} failed: {}",
+                args,
+                String::from_utf8_lossy(&out.stderr)
+            );
+            String::from_utf8_lossy(&out.stdout).trim().to_string()
+        };
+
+        run_git(&["init", "-b", "feat/c04-real"]);
+        std::fs::write(git_repo.join("README.md"), "hello\n").unwrap();
+        run_git(&["add", "README.md"]);
+        run_git(&["commit", "-m", "initial"]);
+        let head_sha = run_git(&["rev-parse", "HEAD"]);
+
+        let db = DeskDb::open_in_memory(Some(&migrations_dir())).unwrap();
+
+        let (git_sess, _) = db
+            .create_session(&json!({
+                "provider": "claude",
+                "role": "agent",
+                "cwd": git_repo.to_string_lossy(),
+                "branch": "forged/evil-branch",
+                "baseBranch": "forged/evil-base"
+            }))
+            .expect("create git session");
+        assert_eq!(git_sess.branch.as_deref(), Some("feat/c04-real"));
+        assert_eq!(git_sess.base_branch, None);
+
+        let (non_git_sess, _) = db
+            .create_session(&json!({
+                "provider": "claude",
+                "role": "agent",
+                "cwd": non_git_dir.to_string_lossy(),
+                "branch": "forged/non-git",
+                "baseBranch": "forged/base"
+            }))
+            .expect("create non-git session");
+        assert_eq!(non_git_sess.branch, None);
+        assert_eq!(non_git_sess.base_branch, None);
+
+        run_git(&["checkout", "--detach", "HEAD"]);
+        let (detached_sess, _) = db
+            .create_session(&json!({
+                "provider": "claude",
+                "role": "agent",
+                "cwd": git_repo.to_string_lossy(),
+                "branch": "forged/detached"
+            }))
+            .expect("create detached head session");
+        assert_eq!(detached_sess.branch.as_deref(), Some(head_sha.as_str()));
+        assert_eq!(detached_sess.base_branch, None);
+
+        let (derived_sess, _) = db
+            .create_derived_session(
+                &json!({
+                    "provider": "codex",
+                    "role": "agent",
+                    "cwd": non_git_dir.to_string_lossy()
+                }),
+                Some("af/review/c04-child"),
+                Some("feat/c04-real"),
+            )
+            .expect("create derived session");
+        assert_eq!(derived_sess.branch.as_deref(), Some("af/review/c04-child"));
+        assert_eq!(derived_sess.base_branch.as_deref(), Some("feat/c04-real"));
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn archived_worker_and_agent_reject_turn_and_queue_writes_while_preserving_stop_patch_and_pm_code()
+     {
+        let db = DeskDb::open_in_memory(Some(&migrations_dir())).unwrap();
+        for role in ["worker", "agent"] {
+            let (sess, _) = db
+                .create_session(&json!({
+                    "provider": "claude",
+                    "role": role,
+                    "cwd": "/tmp"
+                }))
+                .expect("create session");
+            db.set_session_archived(&sess.id, true).expect("archive");
+
+            for action in ["messages", "steer", "compact"] {
+                let err = db
+                    .append_session_turn_message(
+                        &sess.id,
+                        action,
+                        &json!({ "text": "blocked while archived" }),
+                        TurnOrigin::Owner,
+                    )
+                    .expect_err("archived non-role session must reject non-stop writes");
+                assert!(
+                    matches!(
+                        err,
+                        crate::DbError::Conflict {
+                            code: "session_archived",
+                            ..
+                        }
+                    ),
+                    "{role}/{action}: {err:?}"
+                );
+            }
+
+            let queue_err = db
+                .enqueue_session_message(&sess.id, &json!({ "text": "blocked queue" }), None, None)
+                .expect_err("archived non-role session must reject queue enqueue");
+            assert!(matches!(
+                queue_err,
+                crate::DbError::Conflict {
+                    code: "session_archived",
+                    ..
+                }
+            ));
+
+            let int_ok = db
+                .append_session_turn_message(&sess.id, "interrupt", &json!({}), TurnOrigin::Owner)
+                .expect("interrupt must stay allowed for termination");
+            assert_eq!(int_ok["ok"], json!(true));
+            let stop_ok = db
+                .append_session_turn_message(&sess.id, "stop", &json!({}), TurnOrigin::Owner)
+                .expect("stop must stay allowed for termination");
+            assert_eq!(stop_ok["ok"], json!(true));
+
+            let (patched, _) = db
+                .update_session(&sess.id, &json!({ "title": "Renamed while archived" }))
+                .expect("metadata patch on archived worker/agent remains allowed");
+            assert_eq!(patched.title.as_deref(), Some("Renamed while archived"));
+
+            db.set_session_archived(&sess.id, false).expect("unarchive");
+            let restored_ok = db
+                .append_session_turn_message(
+                    &sess.id,
+                    "messages",
+                    &json!({ "text": "allowed after restore" }),
+                    TurnOrigin::Owner,
+                )
+                .expect("writes succeed after unarchive");
+            assert_eq!(restored_ok["ok"], json!(true));
+        }
+
+        let (pm_sess, _) = db
+            .create_session(&json!({
+                "provider": "claude",
+                "role": "pm",
+                "cwd": "/tmp"
+            }))
+            .expect("create pm");
+        db.set_session_archived(&pm_sess.id, true)
+            .expect("archive pm");
+        let pm_err = db
+            .append_session_turn_message(
+                &pm_sess.id,
+                "messages",
+                &json!({ "text": "blocked pm" }),
+                TurnOrigin::Owner,
+            )
+            .expect_err("archived pm must keep role_session_archived");
+        assert!(matches!(
+            pm_err,
+            crate::DbError::Conflict {
+                code: "role_session_archived",
+                ..
+            }
+        ));
     }
 }

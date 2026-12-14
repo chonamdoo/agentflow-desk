@@ -7,7 +7,9 @@ pub mod agy_usage_probe;
 pub mod claude;
 pub mod claude_isolation;
 pub mod codex;
+pub mod contract;
 pub mod drivers;
+pub mod live_progress;
 
 use std::collections::BTreeMap;
 use std::future::Future;
@@ -30,6 +32,7 @@ use crate::setup_status::{SetupCheck, SetupProbeEnv};
 use self::agy::AgyAdapter;
 use self::claude::ClaudeAdapter;
 use self::codex::CodexAdapter;
+pub use self::live_progress::StructuredProgressSupport;
 
 macro_rules! supported_providers {
     ($($variant:ident => $adapter:ident),+ $(,)?) => {
@@ -55,6 +58,12 @@ macro_rules! supported_providers {
                 }
             }
 
+            pub fn skill_transport(self) -> SkillTransport {
+                match self {
+                    $(SupportedProvider::$variant => <$adapter as ProviderAdapter>::SKILL_TRANSPORT),+
+                }
+            }
+
             /// Builds a `TurnTransport` for the given normalized `TurnRequest`.
             pub fn launch(self, request: &TurnRequest<'_>) -> TurnTransport {
                 match self {
@@ -69,8 +78,7 @@ macro_rules! supported_providers {
             pub(crate) fn try_launch_in(self, data_dir: Option<&Path>, request: &TurnRequest<'_>) -> Result<TurnTransport, ProviderError> {
                 ensure_provider_supports_permission(data_dir, self, request.permission)?;
                 match self {
-                    SupportedProvider::Claude => ClaudeAdapter.try_launch(request),
-                    SupportedProvider::Codex | SupportedProvider::Agy => Ok(self.launch(request)),
+                    $(SupportedProvider::$variant => $adapter.checked_launch(request)),+
                 }
             }
 
@@ -746,6 +754,8 @@ impl ProviderDescriptor {
                 auto_fallback: self.capabilities.auto_fallback,
                 af_coding_delegation: self.capabilities.af_coding_delegation,
                 read_only: read_only_supported_for_lock(lock),
+                live_todo_stream: self.capabilities.live_todo_stream.is_supported(),
+                live_subagent_stream: self.capabilities.live_subagent_stream.is_supported(),
             },
             cli_sync_supported: self.cli_sync.is_some(),
             cli_sync_path: self
@@ -842,7 +852,9 @@ impl InstructionPolicy {
             return ResponseStyleDelivery::CarriedByInstructions;
         }
         match (input.delivered, input.current_sha256) {
-            (DeliveredResponseStyle::Absent, None) => ResponseStyleDelivery::Omit,
+            (DeliveredResponseStyle::Absent, None) if !input.compacted => {
+                ResponseStyleDelivery::Omit
+            }
             (_, None) => ResponseStyleDelivery::Clear,
             (DeliveredResponseStyle::Sha256(prev), Some(current)) if prev == current => {
                 if self.reports_compaction && !input.compacted {
@@ -1002,6 +1014,8 @@ pub struct Capabilities {
     pub supports_isolated_bot_resume: bool,
     pub read_only: ReadOnlySupport,
     pub usage_mode: UsageMode,
+    pub live_todo_stream: StructuredProgressSupport,
+    pub live_subagent_stream: StructuredProgressSupport,
 }
 
 /// Bot/room routing communication mechanism used by a provider.
@@ -1048,6 +1062,8 @@ pub struct ProviderCapabilitiesDto {
     pub auto_fallback: bool,
     pub af_coding_delegation: bool,
     pub read_only: bool,
+    pub live_todo_stream: bool,
+    pub live_subagent_stream: bool,
 }
 
 /// Returns the ordered wire DTO list for all supported providers using the current disabled list.
@@ -1076,6 +1092,10 @@ pub trait PermissionMapping {
 
 /// Builds the concrete process or ACP session launch plan for a turn request.
 pub trait TurnLauncher {
+    fn checked_launch(&self, request: &TurnRequest<'_>) -> Result<TurnTransport, ProviderError> {
+        Ok(self.launch(request))
+    }
+
     fn launch(&self, request: &TurnRequest<'_>) -> TurnTransport;
 }
 
@@ -1107,7 +1127,16 @@ pub trait QuotaProbe {
 pub trait ProviderAdapter:
     PermissionMapping + TurnLauncher + SetupProbe + ModelDiscoverer + QuotaProbe
 {
+    const SKILL_TRANSPORT: SkillTransport = SkillTransport::Host;
     const DESCRIPTOR: ProviderDescriptor;
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum SkillTransport {
+    Host,
+    Stdio,
+    StdioConfig,
+    SandboxedStdio,
 }
 
 /// Clamped, non-bypassable permission state resolved for a single turn.
@@ -1391,6 +1420,17 @@ impl ResolvedPermission {
             && !self.unattended_non_full
     }
 
+    pub const fn allows_lsp_bridge(self, isolation: IsolationScope) -> bool {
+        match isolation {
+            IsolationScope::AfWorker | IsolationScope::Bot => false,
+            IsolationScope::Session => {
+                !matches!(self.profile, ToolProfile::NoTools)
+                    && !matches!(self.policy, TurnPermissionPolicy::UnattendedReject)
+                    && !self.unattended_non_full
+            }
+        }
+    }
+
     /// Returns `true` when this permission and isolation scope allow attaching read-only `af skill mcp`.
     pub const fn allows_skill_mcp(self, isolation: IsolationScope) -> bool {
         match isolation {
@@ -1455,12 +1495,13 @@ impl ResolvedPermission {
     }
 }
 
-/// Shared global + project `INSTRUCTIONS.md` loaded from disk (or built-in 10+8 baseline).
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct EffectiveInstructions(Option<String>);
+pub struct EffectiveInstructions {
+    rendered: Option<String>,
+    prior_units: Vec<af_desk_db::memory_scope::PriorInstructionUnit>,
+}
 
 impl EffectiveInstructions {
-    /// Loads effective instructions with symlink guards and 10+8 baseline fallback.
     pub fn load(data_dir: &Path, project_dir: Option<&Path>) -> Self {
         Self::load_for_project(data_dir, project_dir, false)
     }
@@ -1470,27 +1511,52 @@ impl EffectiveInstructions {
         project_dir: Option<&Path>,
         no_comment_policy: bool,
     ) -> Self {
-        Self(
-            crate::agent_instructions::load_effective_instructions_with_options(
-                data_dir,
-                project_dir,
-                no_comment_policy,
-            ),
+        let loaded = crate::agent_instructions::load_effective_instructions_structured_with_options(
+            data_dir,
+            project_dir,
+            None,
+            no_comment_policy,
+            false,
+        );
+        Self {
+            rendered: loaded.rendered,
+            prior_units: loaded.prior_units,
+        }
+    }
+
+    pub fn load_for_bot(
+        data_dir: &Path,
+        project_dir: Option<&Path>,
+        outside_checkout: bool,
+        include_response_style: bool,
+    ) -> Self {
+        Self::load_for_bot_project(
+            data_dir,
+            project_dir,
+            None,
+            outside_checkout,
+            include_response_style,
         )
     }
 
-    pub fn load_for_project_outside_checkout(
+    pub fn load_for_bot_project(
         data_dir: &Path,
         project_dir: Option<&Path>,
-        no_comment_policy: bool,
+        project_id: Option<&str>,
+        outside_checkout: bool,
+        include_response_style: bool,
     ) -> Self {
-        Self(
-            crate::agent_instructions::load_effective_instructions_outside_checkout(
-                data_dir,
-                project_dir,
-                no_comment_policy,
-            ),
-        )
+        let loaded = crate::agent_instructions::load_effective_instructions_structured_for_bot(
+            data_dir,
+            project_dir,
+            project_id,
+            outside_checkout,
+            include_response_style,
+        );
+        Self {
+            rendered: loaded.rendered,
+            prior_units: loaded.prior_units,
+        }
     }
 
     pub fn load_for_session(
@@ -1501,38 +1567,45 @@ impl EffectiveInstructions {
         role: &str,
         project_id: Option<&str>,
     ) -> Self {
-        Self(
-            crate::agent_instructions::load_effective_instructions_for_session(
-                data_dir,
-                project_dir,
-                no_comment_policy,
-                outside_checkout,
-                role,
-                project_id,
-            ),
-        )
+        let loaded = crate::agent_instructions::load_effective_instructions_structured_for_session(
+            data_dir,
+            project_dir,
+            no_comment_policy,
+            outside_checkout,
+            role,
+            project_id,
+        );
+        Self {
+            rendered: loaded.rendered,
+            prior_units: loaded.prior_units,
+        }
     }
 
     pub(crate) fn empty_for_compat() -> Self {
-        Self(None)
+        Self {
+            rendered: None,
+            prior_units: Vec::new(),
+        }
     }
 
     pub fn as_deref(&self) -> Option<&str> {
-        self.0.as_deref()
+        self.rendered.as_deref()
+    }
+
+    pub fn prior_units(&self) -> &[af_desk_db::memory_scope::PriorInstructionUnit] {
+        &self.prior_units
     }
 }
 
-/// Combined role prompt and shared `INSTRUCTIONS.md` text carried into `TurnRequest`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TurnInstructions {
     role_and_shared: Option<String>,
 }
 
 impl TurnInstructions {
-    /// Combines optional role prompt and loaded shared instructions without mutating DB content.
     pub fn compose(role_prompt: Option<String>, shared: EffectiveInstructions) -> Self {
         let role = role_prompt.filter(|s| !s.trim().is_empty());
-        let inst = shared.0.filter(|s| !s.trim().is_empty());
+        let inst = shared.rendered.filter(|s| !s.trim().is_empty());
         let combined = match (role, inst) {
             (Some(r), Some(i)) => Some(format!("{r}\n\n{i}")),
             (Some(r), None) => Some(r),
@@ -1995,6 +2068,7 @@ pub struct TurnRequest<'a> {
     pub routing: Option<RoutingToolset>,
     pub readonly_mcp: Option<ReadOnlyMcpAttachment>,
     pub session_work_items_mcp: Option<SessionWorkItemsMcpAttachment>,
+    pub lsp_bridge_mcp: Option<crate::lsp_manager::bridge::LspBridgeMcpAttachment>,
     pub skill_mcp: Option<SkillMcpAttachment>,
     pub external_mcp: Option<ExternalMcpAttachment>,
     pub attachments: &'a [SavedChatAttachment],
@@ -2091,6 +2165,14 @@ impl SupportedProvider {
         self.descriptor().capabilities.supports_isolated_bot_resume
     }
 
+    pub const fn live_todo_stream_support(self) -> StructuredProgressSupport {
+        self.descriptor().capabilities.live_todo_stream
+    }
+
+    pub const fn live_subagent_stream_support(self) -> StructuredProgressSupport {
+        self.descriptor().capabilities.live_subagent_stream
+    }
+
     /// Resolves a provider id or official alias, failing fast for unsupported or legacy identifiers.
     pub fn from_id(raw: &str) -> Result<Self, ProviderError> {
         let key = raw.trim();
@@ -2145,10 +2227,11 @@ mod tests {
     fn response_style_delivery_table_covers_every_provider_resume_and_style_state() {
         use DeliveredResponseStyle::{Absent, Sha256, Unknown};
         use ResponseStyleDelivery::{CarriedByInstructions, Clear, Omit, Repeat, Supersede};
-        let states: [(DeliveredResponseStyle<'_>, Option<&str>, bool); 9] = [
+        let states: [(DeliveredResponseStyle<'_>, Option<&str>, bool); 10] = [
             (Unknown, Some("a"), false),
             (Unknown, None, false),
             (Absent, None, false),
+            (Absent, None, true),
             (Absent, Some("a"), false),
             (Sha256("a"), Some("a"), false),
             (Sha256("a"), Some("a"), true),
@@ -2157,10 +2240,10 @@ mod tests {
             (Sha256("a"), None, false),
         ];
         let resumed_without_compaction_report = [
-            Supersede, Clear, Omit, Supersede, Repeat, Repeat, Supersede, Supersede, Clear,
+            Supersede, Clear, Omit, Clear, Supersede, Repeat, Repeat, Supersede, Supersede, Clear,
         ];
         let resumed_with_compaction_report = [
-            Supersede, Clear, Omit, Supersede, Omit, Repeat, Supersede, Supersede, Clear,
+            Supersede, Clear, Omit, Clear, Supersede, Omit, Repeat, Supersede, Supersede, Clear,
         ];
         for provider in SupportedProvider::ALL {
             let policy = provider.descriptor().instructions;
@@ -2276,6 +2359,43 @@ mod tests {
             )
             .allows_session_work_items_mcp()
         );
+    }
+
+    #[test]
+    fn resolved_permission_gates_lsp_bridge_strictly_to_allowed_sessions() {
+        let writable = ResolvedPermission::from_parts(
+            ToolProfile::WriteWorker,
+            TurnPermissionPolicy::WorkspaceAutoEdit,
+            false,
+        );
+        let readonly = ResolvedPermission::from_parts(
+            ToolProfile::ReadOnlyExplorer,
+            TurnPermissionPolicy::ReadOnly,
+            false,
+        );
+        let no_tools = ResolvedPermission::from_parts(
+            ToolProfile::NoTools,
+            TurnPermissionPolicy::ReadOnly,
+            false,
+        );
+        let unattended_reject = ResolvedPermission::from_parts(
+            ToolProfile::WriteWorker,
+            TurnPermissionPolicy::UnattendedReject,
+            false,
+        );
+        let unattended_non_full = ResolvedPermission::from_parts(
+            ToolProfile::ReadOnlyExplorer,
+            TurnPermissionPolicy::ReadOnly,
+            true,
+        );
+
+        assert!(writable.allows_lsp_bridge(IsolationScope::Session));
+        assert!(readonly.allows_lsp_bridge(IsolationScope::Session));
+        assert!(!writable.allows_lsp_bridge(IsolationScope::AfWorker));
+        assert!(!writable.allows_lsp_bridge(IsolationScope::Bot));
+        assert!(!no_tools.allows_lsp_bridge(IsolationScope::Session));
+        assert!(!unattended_reject.allows_lsp_bridge(IsolationScope::Session));
+        assert!(!unattended_non_full.allows_lsp_bridge(IsolationScope::Session));
     }
 
     #[test]

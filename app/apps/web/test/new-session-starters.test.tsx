@@ -1,4 +1,9 @@
-import type { UserInputInit } from "@codeden/contracts";
+import type {
+  StarterIssueItem,
+  StarterIssueRevalidationResponse,
+  StarterIssuesListResponse,
+  UserInputInit,
+} from "@codeden/contracts";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import {
   createMemoryHistory,
@@ -18,11 +23,18 @@ import { createMockClient } from "@/lib/api/mock";
 import {
   canApplyUndoDraft,
   getStarterCopy,
+  hasLatestTurnFailed,
   resolveStarterBlockKind,
   resolveStarterIssueNoticeKind,
+  selectProjectFailedSession,
 } from "@/lib/new-session-starters";
 import { NewSessionPage } from "@/routes/new-session";
-import { getDraft, newSessionDraftKey, useComposerStore } from "@/stores/composer";
+import {
+  getDraft,
+  newSessionDraftKey,
+  purgePersistedComposerDrafts,
+  useComposerStore,
+} from "@/stores/composer";
 import { useConnectionStore } from "@/stores/connection";
 import { useLocaleStore } from "@/stores/locale";
 import { useNewSessionStore } from "@/stores/new-session";
@@ -78,6 +90,46 @@ function createSpiedClient(overrides?: Partial<CodeDenClient>) {
   return { client, startSession, githubIssues, githubIssue, githubSync };
 }
 
+function createIssueClient() {
+  const item: StarterIssueItem = {
+    repo: "acme/storefront",
+    number: 918,
+    title: "알림 중복 발송 확인",
+    state: "open",
+    reasonKind: "failed_work",
+    lastActivityAt: "2026-12-14T00:00:00.000Z",
+    latestSessionId: "s-918",
+    latestSessionTitle: "알림 점검",
+    linkedSessionCount: 1,
+    linkSource: "session",
+  };
+  const listResult: StarterIssuesListResponse = {
+    status: "ok",
+    repo: item.repo,
+    syncedAt: item.lastActivityAt,
+    staleAfterSec: 900,
+    items: [item],
+  };
+  const detailResult: StarterIssueRevalidationResponse = {
+    valid: true,
+    status: "ok",
+    repo: item.repo,
+    number: item.number,
+    syncedAt: item.lastActivityAt,
+    staleAfterSec: 900,
+    item,
+  };
+  const list = vi.fn(async () => listResult);
+  const revalidate = vi.fn(async () => detailResult);
+  return {
+    ...createSpiedClient({ starterIssues: { list, revalidate } }),
+    list,
+    revalidate,
+    listResult,
+    detailResult,
+  };
+}
+
 async function openInRouter(client: CodeDenClient, initialProjectId = GITHUB_PROJECT) {
   const root = createRootRoute({ component: Outlet });
   const projectRoute = createRoute({
@@ -123,6 +175,7 @@ beforeEach(() => {
   useConnectionStore.setState({
     disconnected: false,
     auth: "ok",
+    checkingDrafts: false,
     hostMode: "normal",
   });
   Object.defineProperty(window.navigator, "onLine", {
@@ -191,6 +244,7 @@ describe("new-session-starters pure helpers", () => {
       previousText: "old",
       appliedText: "old\n\nnew",
       appliedAttachmentIds: ["a1"],
+      appliedStarterIssue: null,
       generation: 3,
     };
     const matchingDraft = {
@@ -204,45 +258,30 @@ describe("new-session-starters pure helpers", () => {
         },
       ],
     };
+    const matching = {
+      undo,
+      liveDraft: matchingDraft,
+      liveStarterIssue: null,
+      isComposing: false,
+      projectId: LOCAL_PROJECT,
+      currentGeneration: 3,
+    };
+    expect(canApplyUndoDraft(matching)).toBe(true);
     expect(
       canApplyUndoDraft({
-        undo,
-        liveDraft: matchingDraft,
-        isComposing: false,
-        projectId: LOCAL_PROJECT,
-        currentGeneration: 3,
-      }),
-    ).toBe(true);
-    expect(
-      canApplyUndoDraft({
-        undo,
+        ...matching,
         liveDraft: { ...matchingDraft, text: "old\n\nnew edited" },
-        isComposing: false,
-        projectId: LOCAL_PROJECT,
-        currentGeneration: 3,
       }),
     ).toBe(false);
-    expect(
-      canApplyUndoDraft({
-        undo,
-        liveDraft: matchingDraft,
-        isComposing: true,
-        projectId: LOCAL_PROJECT,
-        currentGeneration: 3,
-      }),
-    ).toBe(false);
-    expect(
-      canApplyUndoDraft({
-        undo,
-        liveDraft: matchingDraft,
-        isComposing: false,
-        projectId: LOCAL_PROJECT,
-        currentGeneration: 4,
-      }),
-    ).toBe(false);
+    expect(canApplyUndoDraft({ ...matching, isComposing: true })).toBe(false);
+    expect(canApplyUndoDraft({ ...matching, currentGeneration: 4 })).toBe(false);
+    const issue = { repo: "acme/storefront", number: 918, title: "알림", syncedAt: null };
+    expect(canApplyUndoDraft({ ...matching, undo: { ...undo, appliedStarterIssue: issue } })).toBe(
+      false,
+    );
   });
 
-  it("separates SC1 pending notice from offline and permission block notices", async () => {
+  it("separates starter-issue capability, offline, and permission block notices", async () => {
     const snap = await createMockClient().getSnapshot();
     const ghProject = snap.projects.find((p) => p.id === GITHUB_PROJECT);
     const localProject = snap.projects.find((p) => p.id === LOCAL_PROJECT);
@@ -250,22 +289,65 @@ describe("new-session-starters pure helpers", () => {
     expect(localProject).toBeTruthy();
     if (!ghProject || !localProject) return;
 
-    expect(resolveStarterIssueNoticeKind(ghProject, false, null)).toBe("sc1_pending");
-    expect(resolveStarterIssueNoticeKind(ghProject, true, null)).toBe("offline");
-    expect(resolveStarterIssueNoticeKind(ghProject, false, "policy_blocked")).toBe("none");
-    expect(resolveStarterIssueNoticeKind(localProject, false, null)).toBe("none");
+    expect(
+      resolveStarterIssueNoticeKind({
+        project: ghProject,
+        offline: false,
+        blockKind: null,
+        capabilityAvailable: false,
+        loading: false,
+        queryError: false,
+        responseStatus: null,
+        itemCount: 0,
+      }),
+    ).toBe("unsupported");
+    expect(
+      resolveStarterIssueNoticeKind({
+        project: ghProject,
+        offline: true,
+        blockKind: null,
+        capabilityAvailable: true,
+        loading: false,
+        queryError: false,
+        responseStatus: null,
+        itemCount: 0,
+      }),
+    ).toBe("offline");
+    expect(
+      resolveStarterIssueNoticeKind({
+        project: ghProject,
+        offline: false,
+        blockKind: "policy_blocked",
+        capabilityAvailable: true,
+        loading: false,
+        queryError: false,
+        responseStatus: null,
+        itemCount: 0,
+      }),
+    ).toBe("none");
+    expect(
+      resolveStarterIssueNoticeKind({
+        project: localProject,
+        offline: false,
+        blockKind: null,
+        capabilityAvailable: true,
+        loading: false,
+        queryError: false,
+        responseStatus: null,
+        itemCount: 0,
+      }),
+    ).toBe("none");
   });
 });
 
 describe("NewSessionPage SC2 starters, guide, draft protection, and lifecycle guards", () => {
-  it("never calls GitHub issues/issue/sync APIs before SC1 (#1008) is wired and shows pending notice", async () => {
+  it("never calls legacy GitHub issues/issue/sync APIs and gates starter-issues by capability", async () => {
     const { client, startSession, githubIssues, githubIssue, githubSync } = createSpiedClient();
     renderWithClient(<NewSessionPage projectId={GITHUB_PROJECT} />, client, { withRouter: true });
     await screen.findByTestId("new-session");
 
     const status = await screen.findByTestId("starter-issue-status");
-    expect(status.getAttribute("data-issue-status")).toBe("sc1_pending");
-    expect(status.textContent).toContain("서버 최소 조회 기능");
+    expect(status.getAttribute("data-issue-status")).toBe("never_synced");
     expect(githubIssues).not.toHaveBeenCalled();
     expect(githubIssue).not.toHaveBeenCalled();
     expect(githubSync).not.toHaveBeenCalled();
@@ -329,7 +411,7 @@ describe("NewSessionPage SC2 starters, guide, draft protection, and lifecycle gu
     fireEvent.click(within(dialog2).getByTestId("starter-overwrite-append"));
 
     const planPrompt = getStarterCopy("ko").examples[1]?.prompt ?? "";
-    expect(box.value).toBe(`기존 사용자 메모\n\n${planPrompt}`);
+    expect(box.value).toBe(`기존 사용자 메모\n${planPrompt}`);
     expect(
       getDraft(useComposerStore.getState(), newSessionDraftKey(LOCAL_PROJECT)).attachments,
     ).toHaveLength(1);
@@ -395,19 +477,150 @@ describe("NewSessionPage SC2 starters, guide, draft protection, and lifecycle gu
     });
     fireEvent.click(replaceBtn);
 
-    expect(box.value).toBe("보존할 초안");
+    expect(box.value).toBe("");
     expect(screen.queryByTestId("starter-overwrite-dialog")).toBeNull();
     expect(startSession).not.toHaveBeenCalled();
 
     act(() => {
-      useConnectionStore.setState({ auth: "ok", hostMode: "boot-hold" });
+      useConnectionStore.setState({ auth: "ok" });
     });
+    expect(box.value).toBe("");
+    fireEvent.change(box, { target: { value: "보존할 초안" } });
+    act(() => {
+      useConnectionStore.setState({ hostMode: "boot-hold" });
+    });
+    expect(box.value).toBe("보존할 초안");
+    expect(startSession).not.toHaveBeenCalled();
     const note = await screen.findByTestId("starter-blocked-note");
     expect(note.getAttribute("data-block-kind")).toBe("stopped_or_paused");
     expect((screen.getByTestId("starter-card-run_project") as HTMLButtonElement).disabled).toBe(
       true,
     );
     expect((screen.getByTestId("starter-card-guide") as HTMLButtonElement).disabled).toBe(false);
+  });
+
+  it.each(["quarantine", "adopting"] as const)(
+    "disables starters and send in %s until normal host operation resumes",
+    async (hostMode) => {
+      const { client, startSession, list } = createIssueClient();
+      useConnectionStore.setState({ hostMode });
+      useComposerStore.getState().setText(newSessionDraftKey(GITHUB_PROJECT), "보존할 초안");
+      renderWithClient(<NewSessionPage projectId={GITHUB_PROJECT} />, client, { withRouter: true });
+      fireEvent.click(await screen.findByTestId("starter-reopen"));
+      const note = screen.getByTestId("starter-blocked-note");
+      expect(note.getAttribute("data-block-kind")).toBe("stopped_or_paused");
+      const card = screen.getByTestId("starter-card-run_project") as HTMLButtonElement;
+      const send = screen.getByRole("button", { name: "전송" }) as HTMLButtonElement;
+      expect(card.disabled).toBe(true);
+      expect(send.disabled).toBe(true);
+      expect(list).not.toHaveBeenCalled();
+      fireEvent.keyDown(screen.getByRole("combobox", { name: "메시지" }), { key: "Enter" });
+      expect(startSession).not.toHaveBeenCalled();
+
+      act(() => useConnectionStore.setState({ hostMode: "normal" }));
+      expect(screen.queryByTestId("starter-blocked-note")).toBeNull();
+      expect(card.disabled).toBe(false);
+      expect(send.disabled).toBe(false);
+      expect(await screen.findByTestId("starter-issue-card-918")).toBeTruthy();
+    },
+  );
+
+  it("defers issue reads while checking drafts and releases stale detail requests on recovery", async () => {
+    const { client, list, revalidate, detailResult } = createIssueClient();
+    const pending = Promise.withResolvers<StarterIssueRevalidationResponse>();
+    revalidate.mockReturnValueOnce(pending.promise);
+    useConnectionStore.setState({ checkingDrafts: true });
+    renderWithClient(<NewSessionPage projectId={GITHUB_PROJECT} />, client, { withRouter: true });
+    const note = await screen.findByTestId("starter-blocked-note");
+    expect(note.getAttribute("data-block-kind")).toBe("auth_locked");
+    expect(list).not.toHaveBeenCalled();
+
+    act(() => useConnectionStore.setState({ checkingDrafts: false }));
+    fireEvent.click(await screen.findByTestId("starter-issue-view-918"));
+    expect(revalidate).toHaveBeenCalledTimes(1);
+    act(() => useConnectionStore.setState({ checkingDrafts: true }));
+    expect(screen.queryByTestId("starter-issues-section")).toBeNull();
+    act(() => useConnectionStore.setState({ checkingDrafts: false }));
+    const view = (await screen.findByTestId("starter-issue-view-918")) as HTMLButtonElement;
+    expect(view.disabled).toBe(false);
+    await act(async () => pending.resolve(detailResult));
+    expect(screen.queryByTestId("starter-issue-detail")).toBeNull();
+    fireEvent.click(view);
+    expect(await screen.findByTestId("starter-issue-detail")).toBeTruthy();
+  });
+
+  it("drops issue details and overwrite previews when the draft identity changes without a logout", async () => {
+    const { client, revalidate } = createIssueClient();
+    renderWithClient(<NewSessionPage projectId={GITHUB_PROJECT} />, client, { withRouter: true });
+    const box = (await screen.findByRole("combobox", { name: "메시지" })) as HTMLTextAreaElement;
+    fireEvent.change(box, { target: { value: "비공개 초안" } });
+    fireEvent.click(screen.getByTestId("starter-reopen"));
+    fireEvent.click(await screen.findByTestId("starter-issue-view-918"));
+    fireEvent.click(await screen.findByTestId("starter-issue-draft-from-detail"));
+    expect((await screen.findByTestId("starter-overwrite-dialog")).textContent).toContain(
+      "비공개 초안",
+    );
+
+    act(() => purgePersistedComposerDrafts());
+    const view = await screen.findByTestId("starter-issue-view-918");
+    expect(screen.queryByTestId("starter-overwrite-dialog")).toBeNull();
+    expect(screen.queryByTestId("starter-issue-detail")).toBeNull();
+    expect(box.value).toBe("");
+
+    const pending = Promise.withResolvers<StarterIssueRevalidationResponse>();
+    revalidate.mockReturnValueOnce(pending.promise);
+    fireEvent.click(view);
+    act(() => purgePersistedComposerDrafts());
+    await screen.findByTestId("starter-issue-view-918");
+    await act(async () => pending.reject(new Error("Previous identity")));
+    expect(screen.queryByTestId("starter-issue-detail-blocked")).toBeNull();
+  });
+
+  it("isolates in-flight issue lists across a route remount in a new draft identity", async () => {
+    const { client, list, listResult } = createIssueClient();
+    const pending = Promise.withResolvers<StarterIssuesListResponse>();
+    list.mockReturnValueOnce(pending.promise);
+    const { router } = await openInRouter(client, LOCAL_PROJECT);
+    const githubRoute = {
+      to: "/projects/$projectId/new",
+      params: { projectId: GITHUB_PROJECT },
+    } as const;
+    await act(async () => {
+      await router.navigate({ to: "/" });
+    });
+    await screen.findByTestId("home-route");
+    await act(async () => {
+      await router.navigate(githubRoute);
+    });
+    await waitFor(() => expect(list).toHaveBeenCalledTimes(1));
+    await act(async () => {
+      await router.navigate({ to: "/" });
+    });
+    await screen.findByTestId("home-route");
+    purgePersistedComposerDrafts();
+    await act(async () => {
+      await router.navigate(githubRoute);
+    });
+    await screen.findByTestId("starter-issue-card-918");
+    await act(async () => pending.resolve({ ...listResult, items: [] }));
+    expect(screen.getByTestId("starter-issue-card-918")).toBeTruthy();
+  });
+
+  it("does not restore an explicitly unlinked issue when undoing an appended example", async () => {
+    const { client } = createIssueClient();
+    renderWithClient(<NewSessionPage projectId={GITHUB_PROJECT} />, client, { withRouter: true });
+    fireEvent.click(await screen.findByTestId("starter-issue-draft-918"));
+    fireEvent.click(screen.getByTestId("starter-reopen"));
+    fireEvent.click(screen.getByTestId("starter-card-run_project"));
+    fireEvent.click(await screen.findByTestId("starter-overwrite-append"));
+    const undo = screen.getByTestId("starter-undo-replace");
+    const box = screen.getByRole("combobox", { name: "메시지" }) as HTMLTextAreaElement;
+    const appended = box.value;
+    fireEvent.click(screen.getByTestId("starter-issue-unlink"));
+    expect(screen.queryByTestId("starter-undo-replace")).toBeNull();
+    fireEvent.click(undo);
+    expect(screen.queryByTestId("starter-issue-draft-pill")).toBeNull();
+    expect(box.value).toBe(appended);
   });
 
   it("cancels pending guide focus restoration after unmount or project switch", async () => {
@@ -608,5 +821,489 @@ describe("NewSessionPage SC2 starters, guide, draft protection, and lifecycle gu
       getDraft(useComposerStore.getState(), newSessionDraftKey(LOCAL_PROJECT)).attachments,
     ).toHaveLength(1);
     expect(startSession).not.toHaveBeenCalled();
+  });
+
+  it("selects only the latest unarchived failed agent session for the active project and clears on locks or archive", async () => {
+    const baseClient = createMockClient();
+    const snap = await baseClient.getSnapshot();
+    const projectA = snap.projects[0];
+    if (!projectA) throw new Error("expected mock project");
+    const templateSession = snap.sessions[0];
+    if (!templateSession) throw new Error("expected mock session");
+
+    const failedOld = {
+      ...templateSession,
+      id: "sess-a-failed-old",
+      projectId: projectA.id,
+      role: "agent" as const,
+      status: "failed" as const,
+      archivedAt: null,
+      title: "이전 실패 1",
+      updatedAt: "2026-12-14T10:00:00.000Z",
+    };
+    const failedNew = {
+      ...failedOld,
+      id: "sess-a-failed-new",
+      title: "가장 최근 실패",
+      updatedAt: "2026-12-14T12:00:00.000Z",
+    };
+    const otherProjectFailed = {
+      ...failedOld,
+      id: "sess-b-failed",
+      projectId: "other-project-id",
+      title: "다른 프로젝트 실패",
+      updatedAt: "2026-12-14T15:00:00.000Z",
+    };
+    const archivedFailed = {
+      ...failedOld,
+      id: "sess-a-archived",
+      archivedAt: "2026-12-14T16:00:00.000Z",
+      updatedAt: "2026-12-14T16:00:00.000Z",
+    };
+    const newerIdle = {
+      ...failedOld,
+      id: "sess-a-idle",
+      status: "idle" as const,
+      updatedAt: "2026-12-14T13:00:00.000Z",
+    };
+
+    const openGuard = {
+      draftsLocked: false,
+      hostHeld: false,
+      draftAccessAllowed: true,
+      blockKind: null,
+    } as const;
+
+    expect(
+      selectProjectFailedSession(
+        [failedOld, failedNew, otherProjectFailed, archivedFailed],
+        projectA,
+        openGuard,
+      )?.id,
+    ).toBe("sess-a-failed-new");
+
+    expect(selectProjectFailedSession([failedNew, newerIdle], projectA, openGuard)).toBeNull();
+
+    expect(selectProjectFailedSession([otherProjectFailed], projectA, openGuard)).toBeNull();
+
+    expect(
+      selectProjectFailedSession(
+        [failedNew],
+        { ...projectA, archivedAt: "2026-12-14T18:00:00.000Z" },
+        openGuard,
+      ),
+    ).toBeNull();
+
+    expect(
+      selectProjectFailedSession([failedNew], projectA, { ...openGuard, draftsLocked: true }),
+    ).toBeNull();
+
+    expect(
+      selectProjectFailedSession([failedNew], projectA, { ...openGuard, hostHeld: true }),
+    ).toBeNull();
+
+    expect(
+      selectProjectFailedSession([failedNew], projectA, {
+        ...openGuard,
+        blockKind: "auth_locked",
+      }),
+    ).toBeNull();
+
+    expect(
+      selectProjectFailedSession([failedNew], projectA, {
+        ...openGuard,
+        blockKind: "policy_blocked",
+      }),
+    ).toBeNull();
+  });
+
+  it("renders failed-session link separately from #1006 starter issues, preserves draft and attachment with 0 POSTs, and clears on logout or project switch", async () => {
+    const { client, startSession } = createSpiedClient();
+    const baseSnap = await client.getSnapshot();
+    const templateSession = baseSnap.sessions[0];
+    if (!templateSession) throw new Error("expected mock session");
+
+    const failedSession = {
+      ...templateSession,
+      id: "sess-local-failed-1",
+      projectId: LOCAL_PROJECT,
+      role: "agent" as const,
+      status: "failed" as const,
+      archivedAt: null,
+      title: "결제 테스트 실패 세션",
+      updatedAt: "2026-12-14T14:00:00.000Z",
+    };
+    const otherProjectFailedSession = {
+      ...failedSession,
+      id: "sess-other-failed-9",
+      projectId: OTHER_PROJECT,
+      title: "다른 프로젝트 실패 세션",
+      updatedAt: "2026-12-14T15:00:00.000Z",
+    };
+
+    const baseGetSnapshot = client.getSnapshot.bind(client);
+    vi.spyOn(client, "getSnapshot").mockImplementation(async () => {
+      const snap = await baseGetSnapshot();
+      return {
+        ...snap,
+        sessions: [...snap.sessions, failedSession, otherProjectFailedSession],
+      };
+    });
+
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    const rootRoute = createRootRoute({ component: () => <Outlet /> });
+    const newSessionRoute = createRoute({
+      getParentRoute: () => rootRoute,
+      path: "/projects/$projectId/new",
+      component: () => {
+        const { projectId } = newSessionRoute.useParams();
+        return <NewSessionPage projectId={projectId} />;
+      },
+    });
+    const sessionDetailRoute = createRoute({
+      getParentRoute: () => rootRoute,
+      path: "/sessions/$sessionId",
+      component: () => {
+        const { sessionId } = sessionDetailRoute.useParams();
+        return <div data-testid="navigated-session-view">{sessionId}</div>;
+      },
+    });
+    const router = createRouter({
+      routeTree: rootRoute.addChildren([newSessionRoute, sessionDetailRoute]),
+      history: createMemoryHistory({ initialEntries: [`/projects/${LOCAL_PROJECT}/new`] }),
+    });
+
+    render(
+      <QueryClientProvider client={queryClient}>
+        <ClientProvider client={client}>
+          <TooltipProvider>
+            <RouterProvider router={router} />
+          </TooltipProvider>
+        </ClientProvider>
+      </QueryClientProvider>,
+    );
+
+    const failureLink = await screen.findByTestId("starter-last-failure-link");
+    expect(failureLink.getAttribute("data-session-id")).toBe("sess-local-failed-1");
+    expect(failureLink.getAttribute("data-project-id")).toBe(LOCAL_PROJECT);
+    expect(failureLink.textContent).toContain("결제 테스트 실패 세션");
+    expect(failureLink.textContent).not.toContain("다른 프로젝트 실패 세션");
+    expect(screen.queryByTestId("starter-issues-section")).toBeNull();
+
+    const box = screen.getByRole("combobox", { name: "메시지" }) as HTMLTextAreaElement;
+    fireEvent.change(box, { target: { value: "이동 전 초안 유지 확인" } });
+    pasteImage(box);
+    await screen.findByRole("button", { name: "Remove image.png" });
+    expect(screen.getByTestId("starter-last-failure-link")).toBeTruthy();
+
+    fireEvent.click(screen.getByTestId("starter-last-failure-link"));
+    const sessionView = await screen.findByTestId("navigated-session-view");
+    expect(sessionView.textContent).toBe("sess-local-failed-1");
+    expect(startSession).not.toHaveBeenCalled();
+
+    const preserved = getDraft(useComposerStore.getState(), newSessionDraftKey(LOCAL_PROJECT));
+    expect(preserved.text).toBe("이동 전 초안 유지 확인");
+    expect(preserved.attachments).toHaveLength(1);
+
+    await act(async () => {
+      await router.navigate({
+        to: "/projects/$projectId/new",
+        params: { projectId: GITHUB_PROJECT },
+      });
+    });
+    await waitFor(() =>
+      expect(screen.getByTestId("new-session").getAttribute("data-project-id")).toBe(
+        GITHUB_PROJECT,
+      ),
+    );
+    expect(screen.queryByTestId("starter-last-failure-link")).toBeNull();
+
+    await act(async () => {
+      await router.navigate({
+        to: "/projects/$projectId/new",
+        params: { projectId: LOCAL_PROJECT },
+      });
+    });
+    await screen.findByTestId("starter-last-failure-link");
+
+    act(() => {
+      useConnectionStore.setState({ auth: "unauthorized" });
+    });
+    await waitFor(() => expect(screen.queryByTestId("starter-last-failure-link")).toBeNull());
+  });
+
+  it("detects failed latest turn on an idle real-server session via read-only snapshot probe and hides once a newer turn completes", async () => {
+    const { client, startSession } = createSpiedClient();
+    const baseSnap = await client.getSnapshot();
+    const templateSession = baseSnap.sessions[0];
+    if (!templateSession) throw new Error("expected mock session");
+
+    const idleAfterFailedTurn = {
+      ...templateSession,
+      id: "sess-local-idle-failed-turn",
+      projectId: LOCAL_PROJECT,
+      role: "agent" as const,
+      status: "idle" as const,
+      archivedAt: null,
+      title: "실서버 턴 실패 세션",
+      updatedAt: "2026-12-14T16:00:00.000Z",
+    };
+
+    const baseGetSnapshot = client.getSnapshot.bind(client);
+    vi.spyOn(client, "getSnapshot").mockImplementation(async () => {
+      const snap = await baseGetSnapshot();
+      return {
+        ...snap,
+        sessions: [...snap.sessions, idleAfterFailedTurn],
+      };
+    });
+
+    const baseGetSessionSnapshot = client.getSessionSnapshot.bind(client);
+    const snapshotSpy = vi
+      .spyOn(client, "getSessionSnapshot")
+      .mockImplementation(async (sessionId, query) => {
+        if (sessionId === idleAfterFailedTurn.id) {
+          return {
+            session: { ...idleAfterFailedTurn, rootThreadId: "thread-1" },
+            threads: [
+              {
+                id: "thread-1",
+                sessionId: idleAfterFailedTurn.id,
+                parentThreadId: null,
+                parentItemId: null,
+                title: null,
+                agentType: null,
+                createdAt: "2026-12-14T15:58:00.000Z",
+              },
+              {
+                id: "thread-sub-1",
+                sessionId: idleAfterFailedTurn.id,
+                parentThreadId: "thread-1",
+                parentItemId: "item-sub-1",
+                title: null,
+                agentType: "subagent",
+                createdAt: "2026-12-14T15:59:30.000Z",
+              },
+            ],
+            turns: [
+              {
+                id: "turn-fail-1",
+                threadId: "thread-1",
+                sessionId: idleAfterFailedTurn.id,
+                status: "failed",
+                startedAt: "2026-12-14T15:59:00.000Z",
+                completedAt: "2026-12-14T16:00:00.000Z",
+                error: { code: "provider_error", message: "simulated fail" },
+                rowId: 1,
+              },
+              {
+                id: "turn-subagent-ok",
+                threadId: "thread-sub-1",
+                sessionId: idleAfterFailedTurn.id,
+                status: "completed",
+                startedAt: "2026-12-14T16:00:01.000Z",
+                completedAt: "2026-12-14T16:00:02.000Z",
+                error: null,
+                rowId: 2,
+              },
+            ],
+            items: [],
+            earlierTurns: 0,
+            seq: 1,
+          };
+        }
+        return baseGetSessionSnapshot(sessionId, query);
+      });
+
+    expect(
+      hasLatestTurnFailed([
+        {
+          id: "t1",
+          threadId: "th1",
+          sessionId: "s1",
+          status: "failed",
+          startedAt: "2026-12-14T15:00:00.000Z",
+          completedAt: "2026-12-14T15:01:00.000Z",
+          error: null,
+          rowId: 1,
+        },
+        {
+          id: "t2",
+          threadId: "th1",
+          sessionId: "s1",
+          status: "completed",
+          startedAt: "2026-12-14T15:02:00.000Z",
+          completedAt: "2026-12-14T15:03:00.000Z",
+          error: null,
+          rowId: 2,
+        },
+      ]),
+    ).toBe(false);
+
+    expect(
+      hasLatestTurnFailed(
+        [
+          {
+            id: "root-fail",
+            threadId: "th-root",
+            sessionId: "s1",
+            status: "failed",
+            startedAt: "2026-12-14T15:00:00.000Z",
+            completedAt: "2026-12-14T15:01:00.000Z",
+            error: null,
+            rowId: 1,
+          },
+          {
+            id: "subagent-ok",
+            threadId: "th-sub-1",
+            sessionId: "s1",
+            status: "completed",
+            startedAt: "2026-12-14T15:02:00.000Z",
+            completedAt: "2026-12-14T15:03:00.000Z",
+            error: null,
+            rowId: 2,
+          },
+        ],
+        "th-root",
+      ),
+    ).toBe(true);
+
+    expect(
+      hasLatestTurnFailed(
+        [
+          {
+            id: "root-ok",
+            threadId: "th-root",
+            sessionId: "s1",
+            status: "completed",
+            startedAt: "2026-12-14T15:00:00.000Z",
+            completedAt: "2026-12-14T15:01:00.000Z",
+            error: null,
+            rowId: 1,
+          },
+          {
+            id: "subagent-fail",
+            threadId: "th-sub-1",
+            sessionId: "s1",
+            status: "failed",
+            startedAt: "2026-12-14T15:02:00.000Z",
+            completedAt: "2026-12-14T15:03:00.000Z",
+            error: null,
+            rowId: 2,
+          },
+        ],
+        "th-root",
+      ),
+    ).toBe(false);
+
+    renderWithClient(<NewSessionPage projectId={LOCAL_PROJECT} />, client, { withRouter: true });
+    const link = await screen.findByTestId("starter-last-failure-link");
+    expect(link.getAttribute("data-session-id")).toBe("sess-local-idle-failed-turn");
+    expect(link.textContent).toContain("실서버 턴 실패 세션");
+    expect(snapshotSpy).toHaveBeenCalledWith("sess-local-idle-failed-turn", {
+      turns: 1,
+      countEarlier: false,
+    });
+    expect(startSession).not.toHaveBeenCalled();
+  });
+
+  it("discards delayed out-of-order snapshot responses after switching projects", async () => {
+    const { client } = createSpiedClient();
+    const baseSnap = await client.getSnapshot();
+    const templateSession = baseSnap.sessions[0];
+    if (!templateSession) throw new Error("expected mock session");
+
+    const localIdleSession = {
+      ...templateSession,
+      id: "sess-delayed-local",
+      projectId: LOCAL_PROJECT,
+      role: "agent" as const,
+      status: "idle" as const,
+      archivedAt: null,
+      title: "지연 응답 실패 세션",
+      updatedAt: "2026-12-14T16:10:00.000Z",
+    };
+
+    const baseGetSnapshot = client.getSnapshot.bind(client);
+    vi.spyOn(client, "getSnapshot").mockImplementation(async () => {
+      const snap = await baseGetSnapshot();
+      return { ...snap, sessions: [...snap.sessions, localIdleSession] };
+    });
+
+    let resolveDelayed:
+      | ((value: Awaited<ReturnType<CodeDenClient["getSessionSnapshot"]>>) => void)
+      | null = null;
+    const baseGetSessionSnapshot = client.getSessionSnapshot.bind(client);
+    vi.spyOn(client, "getSessionSnapshot").mockImplementation((sessionId, query) => {
+      if (sessionId === localIdleSession.id) {
+        return new Promise((resolve) => {
+          resolveDelayed = resolve;
+        });
+      }
+      return baseGetSessionSnapshot(sessionId, query);
+    });
+
+    const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const rootRoute = createRootRoute({ component: () => <Outlet /> });
+    const newSessionRoute = createRoute({
+      getParentRoute: () => rootRoute,
+      path: "/projects/$projectId/new",
+      component: () => {
+        const { projectId } = newSessionRoute.useParams();
+        return <NewSessionPage projectId={projectId} />;
+      },
+    });
+    const router = createRouter({
+      routeTree: rootRoute.addChildren([newSessionRoute]),
+      history: createMemoryHistory({ initialEntries: [`/projects/${LOCAL_PROJECT}/new`] }),
+    });
+
+    render(
+      <QueryClientProvider client={queryClient}>
+        <ClientProvider client={client}>
+          <TooltipProvider>
+            <RouterProvider router={router} />
+          </TooltipProvider>
+        </ClientProvider>
+      </QueryClientProvider>,
+    );
+
+    await screen.findByTestId("new-session");
+    await waitFor(() => expect(resolveDelayed).not.toBeNull());
+
+    await act(async () => {
+      await router.navigate({
+        to: "/projects/$projectId/new",
+        params: { projectId: OTHER_PROJECT },
+      });
+    });
+    await waitFor(() =>
+      expect(screen.getByTestId("new-session").getAttribute("data-project-id")).toBe(OTHER_PROJECT),
+    );
+
+    await act(async () => {
+      resolveDelayed?.({
+        session: localIdleSession,
+        threads: [],
+        turns: [
+          {
+            id: "turn-delayed-fail",
+            threadId: "th-delayed",
+            sessionId: localIdleSession.id,
+            status: "failed",
+            startedAt: "2026-12-14T16:09:00.000Z",
+            completedAt: "2026-12-14T16:10:00.000Z",
+            error: { code: "provider_error", message: "late fail" },
+          },
+        ],
+        items: [],
+        earlierTurns: 0,
+        seq: 2,
+      });
+    });
+
+    expect(screen.queryByTestId("starter-last-failure-link")).toBeNull();
   });
 });

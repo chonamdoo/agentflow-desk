@@ -66,82 +66,9 @@ fn test_config(data_dir: &Path, lock_dir: &Path) -> Config {
     }
 }
 
-fn install_fake_af(
-    bin_dir: &Path,
-    data_dir: &Path,
-    state_root: &Path,
-    board_file: &Path,
-    watch_trigger: Option<&Path>,
-) -> PathBuf {
-    fs::create_dir_all(bin_dir).expect("mkdir bin_dir");
-    fs::create_dir_all(state_root).expect("mkdir state_root");
-    let af_bin = bin_dir.join("af");
-    let trigger_line = watch_trigger
-        .map(|p| p.display().to_string())
-        .unwrap_or_default();
-    let script = format!(
-        r#"#!/bin/sh
-set -eu
-BOARD_FILE="{board}"
-STATE_ROOT="{state_root}"
-WATCH_TRIGGER="{trigger}"
-
-if [ "${{1:-}}" = "state-root" ]; then
-  printf '{{"resolved":"%s"}}\n' "$STATE_ROOT"
-  exit 0
-fi
-
-if [ "${{1:-}}" = "status" ]; then
-  has_board=0
-  has_watch=0
-  for arg in "$@"; do
-    if [ "$arg" = "--board" ]; then has_board=1; fi
-    if [ "$arg" = "--watch" ]; then has_watch=1; fi
-  done
-  if [ "$has_board" = "1" ]; then
-    cat "$BOARD_FILE"
-    printf '\n'
-    exit 0
-  fi
-  if [ "$has_watch" = "1" ]; then
-    if [ -n "$WATCH_TRIGGER" ]; then
-      i=0
-      while [ "$i" -lt 200 ]; do
-        if [ -f "$WATCH_TRIGGER" ]; then
-          cat "$WATCH_TRIGGER"
-          printf '\n'
-          rm -f "$WATCH_TRIGGER"
-          exit 0
-        fi
-        sleep 0.05
-        i=$((i + 1))
-      done
-    else
-      sleep 5
-    fi
-    exit 0
-  fi
-fi
-
-printf '{{"ok":true}}\n'
-"#,
-        board = board_file.display(),
-        state_root = state_root.display(),
-        trigger = trigger_line,
-    );
-    fs::write(&af_bin, script).expect("write fake af");
-    fs::set_permissions(&af_bin, fs::Permissions::from_mode(0o755)).expect("chmod fake af");
-    fs::write(
-        data_dir.join("tools.lock.json"),
-        json!({
-            "schema": 1,
-            "af": { "path": af_bin.display().to_string() }
-        })
-        .to_string(),
-    )
-    .expect("write tools.lock.json");
-    af_bin
-}
+#[path = "common/af_board.rs"]
+mod af_board;
+use af_board::install_fake_af;
 
 fn write_credential_file(path: &Path, content: &str, mode: u32) -> PathBuf {
     if let Some(parent) = path.parent() {
@@ -1396,6 +1323,276 @@ async fn post_af_cost_does_not_trigger_projector_refresh() {
     assert!(
         cost_logged,
         "af-calls.jsonl must log read-only af cost call"
+    );
+    srv.shutdown().await;
+}
+
+#[tokio::test]
+async fn af_act_board_revalidation_and_computed_inbox_e2e() {
+    let guard = TempGuard::new("af-act-e2e");
+    let root = guard.path().to_path_buf();
+    let data_dir = root.join("data");
+    let lock_dir = root.join("lock");
+    let state_root = root.join("state");
+    let repo_dir = root.join("act-repo");
+    for d in [&data_dir, &lock_dir, &state_root, &repo_dir] {
+        fs::create_dir_all(d).expect("mkdir");
+    }
+
+    let approve_argv = json!(["continue", "--run", "run-act-e2e", "--approve", "tok-e2e"]);
+    let approve_action = json!({
+        "op": "approve",
+        "label": "Approve E2E",
+        "approval_id": "tok-e2e",
+        "question": "Approve this run",
+        "argv": approve_argv
+    });
+    let approve_key =
+        af_desk_server::features::af_cli::attach_inbox::af_action_key(&approve_action)
+            .expect("action key");
+
+    let decide_choice_argv = json!([
+        "decision",
+        "answer",
+        "--worktree",
+        "int-run-act-e2e",
+        "--run",
+        "run-act-e2e",
+        "--option",
+        "1",
+        "--if-unanswered",
+        "--",
+        "dec-e2e-1"
+    ]);
+    let decide_choice = json!({
+        "label": "Safe path",
+        "argv": decide_choice_argv
+    });
+    let decide_choice_key =
+        af_desk_server::features::af_cli::attach_inbox::af_action_choice_key(&decide_choice)
+            .expect("choice key");
+    let decide_action = json!({
+        "op": "decide",
+        "label": "Choose rollout",
+        "decision": "dec-e2e-1",
+        "question": "Which rollout?",
+        "choices": [decide_choice]
+    });
+    let decide_key = af_desk_server::features::af_cli::attach_inbox::af_action_key(&decide_action)
+        .expect("decide key");
+
+    let board_file = root.join("board.json");
+    let board_json = json!({
+        "schema": "af-board/1",
+        "state_root": state_root.display().to_string(),
+        "global": { "hold": null, "roles": [] },
+        "self": { "version": "0.1.0" },
+        "projects": [{
+            "id": "proj-act-e2e",
+            "path": repo_dir.display().to_string(),
+            "kit": { "version": "2.0.0-alpha.2" },
+            "board": {
+                "schema": "af-board/1",
+                "runs": [{
+                    "run": "run-act-e2e",
+                    "origin": "card:act-1",
+                    "desired": "live",
+                    "card_state": "NEEDS_YOU",
+                    "actions": [approve_action, decide_action]
+                }],
+                "requests": [],
+                "cards": [{
+                    "key": "act-1",
+                    "origin": "card:act-1",
+                    "title": "Act Card",
+                    "provider": "claude",
+                    "host": "host-1",
+                    "request_id": "req-act-1",
+                    "run": "run-act-e2e",
+                    "card_state": "NEEDS_YOU"
+                }],
+                "prs": [],
+                "roles": [],
+                "scope": null,
+                "control": { "hold": null },
+                "project": { "id": "proj-act-e2e" },
+                "capacity": { "max_live_runs": 2, "counted": 1 }
+            }
+        }]
+    });
+    fs::write(&board_file, board_json.to_string()).expect("write board");
+    install_fake_af(&root.join("bin"), &data_dir, &state_root, &board_file, None);
+
+    let srv = spawn_server(test_config(&data_dir, &lock_dir), None)
+        .await
+        .expect("spawn server");
+    let port = srv.port();
+
+    wait_until_async(
+        "computed af approval inbox item appears from live projection",
+        Duration::from_secs(5),
+        || async {
+            let (st, inbox) = http_req(port, Method::GET, "/api/inbox", None).await;
+            st == StatusCode::OK
+                && inbox.as_array().is_some_and(|items| {
+                    items
+                        .iter()
+                        .any(|i| i["id"] == "af:proj-act-e2e:act-1:approval:0")
+                })
+        },
+    )
+    .await;
+
+    let (st, stale) = http_req(
+        port,
+        Method::POST,
+        "/api/af/act",
+        Some(json!({
+            "project": "proj-act-e2e",
+            "run": "run-act-e2e",
+            "op": "approve",
+            "index": 0,
+            "action_key": "stale-key"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CONFLICT, "{stale}");
+    assert_eq!(stale["error"]["code"], "action_unavailable");
+
+    let (st, ok_act) = http_req(
+        port,
+        Method::POST,
+        "/api/af/act",
+        Some(json!({
+            "project": "proj-act-e2e",
+            "run": "run-act-e2e",
+            "op": "approve",
+            "index": 0,
+            "action_key": approve_key
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{ok_act}");
+
+    let (st, ok_decide) = http_req(
+        port,
+        Method::POST,
+        "/api/af/act",
+        Some(json!({
+            "project": "proj-act-e2e",
+            "run": "run-act-e2e",
+            "op": "decide",
+            "index": 1,
+            "action_key": decide_key,
+            "choice": "Safe path",
+            "choice_key": decide_choice_key
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{ok_decide}");
+
+    let calls = fs::read_to_string(data_dir.join("af-calls.jsonl")).expect("af-calls.jsonl");
+    let count_writes = |raw: &str| {
+        raw.lines()
+            .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+            .filter(|v| v["kind"] == "write")
+            .count()
+    };
+    let matched_approve = calls
+        .lines()
+        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+        .any(|v| v["kind"] == "write" && v["human"] == true && v["argv"] == approve_argv);
+    assert!(
+        matched_approve,
+        "af-calls.jsonl must log original approve argv with human:true"
+    );
+    let matched_decide = calls
+        .lines()
+        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+        .any(|v| v["kind"] == "write" && v["human"] == true && v["argv"] == decide_choice_argv);
+    assert!(
+        matched_decide,
+        "af-calls.jsonl must log original decide argv with human:true"
+    );
+    let writes_after_ok = count_writes(&calls);
+
+    fs::remove_file(&board_file).expect("break live board refresh");
+    let (st, refresh_fail_resp) = http_req(
+        port,
+        Method::POST,
+        "/api/af/act",
+        Some(json!({
+            "project": "proj-act-e2e",
+            "run": "run-act-e2e",
+            "op": "approve",
+            "index": 0,
+            "action_key": approve_key
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CONFLICT, "{refresh_fail_resp}");
+    assert_eq!(refresh_fail_resp["error"]["code"], "action_unavailable");
+
+    let revoked_board = json!({
+        "schema": "af-board/1",
+        "state_root": state_root.display().to_string(),
+        "global": { "hold": null, "roles": [] },
+        "self": { "version": "0.1.0" },
+        "projects": [{
+            "id": "proj-act-e2e",
+            "path": repo_dir.display().to_string(),
+            "kit": { "version": "2.0.0-alpha.2" },
+            "board": {
+                "schema": "af-board/1",
+                "runs": [{
+                    "run": "run-act-e2e",
+                    "origin": "card:act-1",
+                    "desired": "live",
+                    "card_state": "NEEDS_YOU",
+                    "actions": [approve_action]
+                }],
+                "requests": [],
+                "cards": [{
+                    "key": "act-1",
+                    "origin": "card:act-1",
+                    "title": "Act Card",
+                    "provider": "claude",
+                    "host": "host-1",
+                    "request_id": "req-act-1",
+                    "run": "run-act-e2e",
+                    "card_state": "WORKING"
+                }],
+                "prs": [],
+                "roles": [],
+                "scope": null,
+                "control": { "hold": null },
+                "project": { "id": "proj-act-e2e" },
+                "capacity": { "max_live_runs": 2, "counted": 1 }
+            }
+        }]
+    });
+    fs::write(&board_file, revoked_board.to_string()).expect("write revoked board");
+    let (st, revoked_resp) = http_req(
+        port,
+        Method::POST,
+        "/api/af/act",
+        Some(json!({
+            "project": "proj-act-e2e",
+            "run": "run-act-e2e",
+            "op": "approve",
+            "index": 0,
+            "action_key": approve_key
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CONFLICT, "{revoked_resp}");
+    assert_eq!(revoked_resp["error"]["code"], "action_unavailable");
+
+    let calls_after = fs::read_to_string(data_dir.join("af-calls.jsonl")).expect("af-calls.jsonl");
+    assert_eq!(
+        count_writes(&calls_after),
+        writes_after_ok,
+        "revoked live card and failed live refresh must produce 0 write CLI calls"
     );
     srv.shutdown().await;
 }

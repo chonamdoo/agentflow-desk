@@ -11,6 +11,7 @@ import type {
   ArchivedSessionsPage,
   ArchivedSessionsQueryInit,
   ArchiveSessionResponse,
+  BotResultChecklistResponse,
   ClaudeSdkStatus,
   CloneProjectRequest,
   CloneProjectResponse,
@@ -41,8 +42,12 @@ import type {
   InboxItem,
   LoginCommandResponse,
   LoginToolId,
+  MaterialRef,
+  PatchBotResultChecklistItemRequest,
   Project,
   ProjectCheck,
+  ProjectMaterialPreviewResponse,
+  ProjectMaterialsListResponse,
   PromoteSessionRequestInit,
   PromoteSessionResponse,
   ProviderCliUpdateStatus,
@@ -57,7 +62,6 @@ import type {
   RestoreInboxResponse,
   ReviewSessionRequest,
   ReviewSessionResponse,
-  Role,
   RuntimeResponse,
   Session,
   SessionDetail,
@@ -72,12 +76,15 @@ import type {
   SlashCommand,
   Snapshot,
   SpeechSummaryResponse,
+  StarterIssueRevalidationResponse,
+  StarterIssuesListResponse,
   StartSessionRequestInit,
   StartSessionResponse,
   StartSideChatRequest,
   StartSideChatResponse,
   ToolOutputResponse,
   TranscriptSearchResponse,
+  TranscriptSearchRole,
   UiServerMessage,
   UpdateProjectRequest,
   UpdateSessionRequest,
@@ -86,6 +93,7 @@ import type {
 } from "@codeden/contracts";
 import type { ProviderBinding } from "@codeden/contracts/bots";
 import type { CommentPolicyReport } from "@/components/ui/decision-card";
+import type { DraftScope } from "@/stores/connection";
 import type { AutomationsApi } from "./automations-api";
 import type { FactoryApi } from "./factory-api";
 import type {
@@ -127,7 +135,7 @@ export interface TranscriptSearchRequest {
   q: string;
   projectId?: string;
   /** Only sessions with this role. */
-  role?: Role;
+  role?: TranscriptSearchRole;
   /** False leaves out archived sessions (they are included by default). */
   includeArchived?: boolean;
   /** The previous page's `nextCursor`. */
@@ -188,6 +196,13 @@ export interface SetBotRouteStepsBody {
  */
 export interface CodeDenClient extends AfCompositionsApi {
   readonly kind: "http" | "mock";
+  readonly draftIdentity?: {
+    readonly origin: string;
+    read(
+      signal: AbortSignal,
+      onUnauthorized: () => void,
+    ): Promise<{ scope: DraftScope; instanceId: string } | null>;
+  };
 
   // Realtime (§6): snapshot, then subscribe from its seq.
   getSnapshot(): Promise<Snapshot>;
@@ -225,7 +240,12 @@ export interface CodeDenClient extends AfCompositionsApi {
    * (`output.truncated`): large outputs are fetched on demand, not pushed (§6).
    */
   getToolOutput(sessionId: string, itemId: string): Promise<ToolOutputResponse>;
-  sendMessage(sessionId: string, input: UserInputInit, mode: SendMode): Promise<void>;
+  sendMessage(
+    sessionId: string,
+    input: UserInputInit,
+    mode: SendMode,
+    opts?: { materialRef?: MaterialRef },
+  ): Promise<void>;
   interrupt(sessionId: string): Promise<void>;
   /**
    * "Compact now": the provider compacts the conversation as a turn of its own
@@ -238,10 +258,38 @@ export interface CodeDenClient extends AfCompositionsApi {
     evaluate(
       input: Pick<
         StartSessionRequestInit,
-        "projectId" | "provider" | "model" | "accountId" | "autonomy" | "planMode"
+        "projectId" | "role" | "provider" | "model" | "accountId" | "autonomy" | "planMode"
       >,
     ): Promise<ExecutionDecision>;
     candidates(): Promise<{ provider: string; model: string; account: string }[]>;
+  };
+  starterIssues?: {
+    list(projectId: string, opts?: { limit?: number }): Promise<StarterIssuesListResponse>;
+    revalidate(
+      projectId: string,
+      issueNumber: number,
+      opts?: { repo?: string; forSend?: boolean },
+    ): Promise<StarterIssueRevalidationResponse>;
+  };
+  projectMaterials?: {
+    list(
+      projectId: string,
+      opts?: { limit?: number; q?: string },
+    ): Promise<ProjectMaterialsListResponse>;
+    preview(
+      projectId: string,
+      materialId: string,
+      opts?: { forSend?: boolean },
+    ): Promise<ProjectMaterialPreviewResponse>;
+  };
+  botResultChecklists?: {
+    get(botId: string, blockId: string): Promise<BotResultChecklistResponse>;
+    patchItem(
+      botId: string,
+      blockId: string,
+      itemId: string,
+      body: PatchBotResultChecklistItemRequest,
+    ): Promise<BotResultChecklistResponse>;
   };
   stopSession(sessionId: string): Promise<"pending" | undefined>;
   /**

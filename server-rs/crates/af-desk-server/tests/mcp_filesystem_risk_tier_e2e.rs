@@ -152,7 +152,7 @@ fn narrowed_supervised_permission(db: &DeskDb) -> ResolvedPermission {
     let (session, _) = db
         .create_session(&json!({
             "provider": "claude",
-            "role": "developer",
+            "role": "worker",
             "autonomy": "supervised"
         }))
         .expect("create developer session");
@@ -187,7 +187,7 @@ fn owner_interactive_supervised_permission(db: &DeskDb) -> ResolvedPermission {
     let (session, _) = db
         .create_session(&json!({
             "provider": "codex",
-            "role": "developer",
+            "role": "worker",
             "autonomy": "supervised"
         }))
         .expect("create codex session");
@@ -304,6 +304,7 @@ fn assert_launch_excludes_filesystem(
         routing: None,
         readonly_mcp: None,
         session_work_items_mcp: None,
+        lsp_bridge_mcp: None,
         skill_mcp: None,
         external_mcp: Some(attachment),
         attachments: &[],

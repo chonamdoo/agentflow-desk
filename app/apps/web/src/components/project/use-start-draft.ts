@@ -1,6 +1,7 @@
 import type {
   ConflictDecision,
   ConflictRecord,
+  GitHubIssueRef,
   Snapshot,
   StartSessionRequestInit,
   StartSessionResponse,
@@ -15,10 +16,11 @@ import {
   useQueryClient,
 } from "@tanstack/react-query";
 import { useNavigate } from "@tanstack/react-router";
-import { useLayoutEffect, useRef } from "react";
+import { useCallback, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { toast } from "sonner";
 import { canSendDraft, draftInput } from "@/components/composer/composer-box";
-import { type CodeDenClient, useClient } from "@/lib/api";
+import { ApiRequestError, type CodeDenClient, useClient } from "@/lib/api";
+import { isCapabilityAvailable } from "@/lib/capabilities";
 import {
   buildStartRequest,
   draftPurpose,
@@ -26,41 +28,82 @@ import {
   localConflict,
   type ResolvedDraft,
 } from "@/lib/new-session";
-import { snapshotKey } from "@/lib/queries";
-import { getDraft, newSessionDraftKey, useComposerStore } from "@/stores/composer";
-import { getNewSessionDraft, useNewSessionStore } from "@/stores/new-session";
+import {
+  getStarterCopy,
+  resolveStarterBlockKind,
+  type StarterIssueSendBlockReason,
+  starterIssueFailure,
+  toGitHubIssueRef,
+} from "@/lib/new-session-starters";
+import {
+  createOfflineApiError,
+  isClientDisconnected,
+  offlineActionErrorMessage,
+} from "@/lib/offline-guard";
+import {
+  type BlockedMaterialSend,
+  classifyMaterialApiError,
+  toMaterialDraftRef,
+  toWireMaterialRef,
+} from "@/lib/project-materials";
+import { snapshotKey, useSnapshot } from "@/lib/queries";
+import {
+  captureNewSessionDraft,
+  completeNewSessionDraft,
+  draftActionAllowed,
+  getDraft,
+  type NewSessionSubmission,
+  newSessionDraftKey,
+  useComposerStore,
+} from "@/stores/composer";
+import {
+  getComposerDraftAuthEpoch,
+  useComposerDraftAuthEpoch,
+} from "@/stores/composer-draft-storage";
+import { useConnectionStore } from "@/stores/connection";
+import { useLocaleStore } from "@/stores/locale";
+import {
+  getNewSessionDraft,
+  type StarterIssueDraftRef,
+  useNewSessionStore,
+} from "@/stores/new-session";
 import type { ConflictOutcome } from "./conflict-card";
 
-/**
- * Put a session that was just started into the snapshot if the realtime event hasn't brought it
- * yet, so its view opens on it rather than on "Session not found".
- */
-async function ensureInSnapshot(client: CodeDenClient, queryClient: QueryClient, id: string) {
+export interface BlockedStarterIssueSend {
+  readonly projectId: string;
+  readonly reason: StarterIssueSendBlockReason;
+  readonly issue: StarterIssueDraftRef;
+}
+
+function lockIfUnauthorized(error: unknown, epoch: number) {
+  if (!(error instanceof ApiRequestError) || error.status !== 401) return false;
+  if (epoch === getComposerDraftAuthEpoch()) useConnectionStore.getState().setAuth("unauthorized");
+  return true;
+}
+
+async function ensureInSnapshot(
+  client: CodeDenClient,
+  queryClient: QueryClient,
+  id: string,
+  epoch: number,
+) {
+  if (!draftActionAllowed(epoch) || isClientDisconnected()) return;
   const has = (s: Snapshot | undefined) => Boolean(s?.sessions.some((x) => x.id === id));
   if (has(queryClient.getQueryData<Snapshot>(snapshotKey))) return;
   try {
     const { session } = await client.getSessionDetail(id);
+    if (!draftActionAllowed(epoch)) return;
     queryClient.setQueryData<Snapshot>(snapshotKey, (s) =>
       s && !has(s) ? { ...s, sessions: [...s.sessions, session] } : s,
     );
-  } catch {
-    // The realtime event brings it; the view shows the first message meanwhile.
+  } catch (error) {
+    if (lockIfUnauthorized(error, epoch) || !draftActionAllowed(epoch)) return;
+    console.debug("ensureInSnapshot deferred to realtime event", error);
   }
 }
 
-/** A conflict the server persisted (an inbox item), as opposed to one shown from the reply. */
 const isPersisted = (record: ConflictRecord) => !record.id.startsWith(LOCAL_CONFLICT_PREFIX);
 
-/**
- * The New session draft's first send: `POST /api/sessions` with the draft's options. On a start
- * the draft becomes the session (its first message shows at once, the URL moves to the session);
- * on a duplicate-work conflict the card shows above the composer; on a failure the draft stays.
- *
- * The composer stays usable under the card, so the card follows the draft: Wait, Join and Force
- * start the draft as it is when clicked, under the conflict's work key, and wait while it is
- * empty or its typed work key changed (`startBlocked`). Sending again checks the new draft; the
- * server closes the conflict it replaces (`replacesConflict`).
- */
 export function useStartDraft(
   projectId: string,
   resolved: ResolvedDraft,
@@ -70,182 +113,526 @@ export function useStartDraft(
   const client = useClient();
   const queryClient = useQueryClient();
   const navigate = useNavigate();
+  const { data: snapshot } = useSnapshot();
+  const project = snapshot?.projects.find((item) => item.id === projectId);
+  const starterIssuesSupported =
+    !!client.starterIssues &&
+    isCapabilityAvailable(snapshot?.capabilities, "sessions.starter_issues");
   const draftKey = newSessionDraftKey(projectId);
   const draft = useComposerStore((s) => getDraft(s, draftKey));
+  const options = useNewSessionStore((s) => getNewSessionDraft(s, projectId));
+  const epoch = useComposerDraftAuthEpoch();
+  const auth = useConnectionStore((s) => s.auth);
+  const checkingDrafts = useConnectionStore((s) => s.checkingDrafts);
+  const scope = useConnectionStore((s) => s.draftScope);
+  const hostMode = useConnectionStore((s) => s.hostMode);
+  const hostInstanceId = useConnectionStore((s) => s.hostInstanceId);
+  const disconnected = useConnectionStore((s) => s.disconnected);
+  const language = useLocaleStore((s) => s.language);
+  const blockKind = resolveStarterBlockKind({
+    policyMessage: policy.message,
+    authLocked: auth === "unauthorized" || checkingDrafts,
+    killSwitch: !project || !!project.killSwitch,
+    archived: !!project?.archivedAt,
+    hostHeld: hostMode !== "normal",
+    hasProvider: !!resolved.provider,
+  });
+  const blocked = blockKind !== null;
+  const visit = useMemo(
+    () => ({
+      projectId,
+      createdAt: project?.createdAt,
+      epoch,
+      auth,
+      checkingDrafts,
+      scope,
+      hostMode,
+      hostInstanceId,
+      disconnected,
+      blocked,
+      starterIssuesSupported,
+      provider: resolved.provider?.id,
+      model: resolved.model,
+      accountId: resolved.accountId,
+      autonomy: resolved.autonomy,
+      planMode: resolved.planMode,
+      effort: resolved.effort,
+    }),
+    [
+      projectId,
+      project?.createdAt,
+      epoch,
+      auth,
+      checkingDrafts,
+      scope,
+      hostMode,
+      hostInstanceId,
+      disconnected,
+      blocked,
+      starterIssuesSupported,
+      resolved.provider?.id,
+      resolved.model,
+      resolved.accountId,
+      resolved.autonomy,
+      resolved.planMode,
+      resolved.effort,
+    ],
+  );
+  const active = useRef<typeof visit | null>(null);
+  useLayoutEffect(() => {
+    active.current = visit;
+    return () => {
+      active.current = null;
+    };
+  }, [visit]);
+
+  type Attempt = { submitted: NewSessionSubmission; origin: typeof visit };
+  const isCurrent = useCallback((origin: typeof visit) => {
+    const connection = useConnectionStore.getState();
+    return (
+      active.current === origin &&
+      draftActionAllowed(origin.epoch) &&
+      connection.auth === origin.auth &&
+      connection.draftScope === origin.scope &&
+      connection.hostInstanceId === origin.hostInstanceId
+    );
+  }, []);
+  const stillAllowed = ({ origin, submitted }: Attempt) => {
+    if (!isCurrent(origin) || origin.blocked) return false;
+    const live = queryClient.getQueryData<Snapshot>(snapshotKey);
+    const target = live?.projects.find((item) => item.id === submitted.projectId);
+    return (
+      !!target &&
+      target.createdAt === origin.createdAt &&
+      !target.archivedAt &&
+      !target.killSwitch &&
+      getNewSessionDraft(useNewSessionStore.getState(), submitted.projectId) ===
+        submitted.options &&
+      (!submitted.options.starterIssue ||
+        origin.starterIssuesSupported ===
+          (!!client.starterIssues &&
+            isCapabilityAvailable(live?.capabilities, "sessions.starter_issues")))
+    );
+  };
+
+  const [rawIssueBlocked, setRawIssueBlocked] = useState<
+    (BlockedStarterIssueSend & { origin: typeof visit }) | null
+  >(null);
+  const [rawMaterialBlocked, setRawMaterialBlocked] = useState<
+    (BlockedMaterialSend & { origin: typeof visit }) | null
+  >(null);
+  const [refreshingMaterial, setRefreshingMaterial] = useState(false);
+  const materialRefreshSeqRef = useRef(0);
+  const issueBlocked =
+    rawIssueBlocked?.origin === visit && rawIssueBlocked.issue === options.starterIssue
+      ? rawIssueBlocked
+      : null;
+  const materialBlocked =
+    rawMaterialBlocked?.origin === visit && rawMaterialBlocked.material === options.materialRef
+      ? rawMaterialBlocked
+      : null;
+  const clearIssueBlocked = useCallback(() => {
+    if (active.current === visit && draftActionAllowed(visit.epoch)) setRawIssueBlocked(null);
+  }, [visit]);
+  const clearMaterialBlocked = useCallback(() => {
+    if (active.current === visit && draftActionAllowed(visit.epoch)) setRawMaterialBlocked(null);
+  }, [visit]);
+  const unlinkStarterIssue = () => {
+    if (!isCurrent(visit) || !options.starterIssue) return;
+    const sessions = useNewSessionStore.getState();
+    if (getNewSessionDraft(sessions, projectId).starterIssue !== options.starterIssue) return;
+    sessions.setStarterIssue(projectId, null);
+    setRawIssueBlocked(null);
+  };
+  const unlinkMaterial = useCallback(() => {
+    if (!isCurrent(visit) || !options.materialRef) return;
+    const sessions = useNewSessionStore.getState();
+    if (getNewSessionDraft(sessions, projectId).materialRef !== options.materialRef) return;
+    materialRefreshSeqRef.current += 1;
+    sessions.setMaterialRef(projectId, null);
+    setRawMaterialBlocked(null);
+    setRefreshingMaterial(false);
+  }, [isCurrent, options.materialRef, projectId, visit]);
+  const refreshMaterial = useCallback(async () => {
+    const linked = getNewSessionDraft(useNewSessionStore.getState(), projectId).materialRef ?? null;
+    if (!linked || !client.projectMaterials || !isCurrent(visit)) return;
+    const origin = visit;
+    const refreshSeq = ++materialRefreshSeqRef.current;
+    setRefreshingMaterial(true);
+    try {
+      const fresh = await client.projectMaterials.preview(projectId, linked.id, { forSend: false });
+      const liveMaterial =
+        getNewSessionDraft(useNewSessionStore.getState(), projectId).materialRef ?? null;
+      if (
+        !isCurrent(origin) ||
+        materialRefreshSeqRef.current !== refreshSeq ||
+        liveMaterial !== linked
+      ) {
+        return;
+      }
+      useNewSessionStore.getState().setMaterialRef(projectId, toMaterialDraftRef(fresh));
+      setRawMaterialBlocked(null);
+    } catch (error) {
+      const liveMaterial =
+        getNewSessionDraft(useNewSessionStore.getState(), projectId).materialRef ?? null;
+      if (
+        lockIfUnauthorized(error, origin.epoch) ||
+        !isCurrent(origin) ||
+        materialRefreshSeqRef.current !== refreshSeq ||
+        liveMaterial !== linked
+      ) {
+        return;
+      }
+      const reason = classifyMaterialApiError(error) ?? "request_failed";
+      setRawMaterialBlocked({
+        projectId,
+        reason,
+        material: linked,
+        serverMessage: error instanceof Error ? error.message : undefined,
+        origin,
+      });
+    } finally {
+      if (active.current === origin && materialRefreshSeqRef.current === refreshSeq) {
+        setRefreshingMaterial(false);
+      }
+    }
+  }, [client.projectMaterials, isCurrent, projectId, visit]);
+  const showIssueBlocked = (issue: StarterIssueDraftRef, reason: StarterIssueSendBlockReason) => {
+    setRawIssueBlocked({ projectId, reason, issue, origin: visit });
+    if (reason !== "offline" && reason !== "unsupported") {
+      void queryClient.invalidateQueries({ queryKey: ["starter-issues", projectId] });
+    }
+  };
   type PendingConflict = { record: ConflictRecord; request: StartSessionRequestInit };
-  const conflictKey = ["draft-conflict", projectId];
+  const conflictKey = ["draft-conflict", projectId, epoch];
   const { data: conflict } = useQuery<PendingConflict | null>({
     queryKey: conflictKey,
     queryFn: skipToken,
   });
   const setConflict = (value: PendingConflict | null) =>
     queryClient.setQueryData(conflictKey, value);
-  const active = useRef<string | null>(null);
-  useLayoutEffect(() => {
-    active.current = projectId;
-    return () => {
-      active.current = null;
-    };
-  }, [projectId]);
-  /** The input the conflict's decision started with: the session's first message. */
-  const decidedInput = useRef<UserInputInit | undefined>(undefined);
   const mutationKey = ["new-session", projectId];
   const sending = useIsMutating({ mutationKey }) > 0;
-  const capture = () => ({
-    draft: getDraft(useComposerStore.getState(), draftKey),
-    options: getNewSessionDraft(useNewSessionStore.getState(), projectId),
-  });
-  const decided = useRef<ReturnType<typeof capture> | null>(null);
-  const complete = (submitted: ReturnType<typeof capture>, sessionId: string) => {
-    const current = capture();
-    const unchanged = current.draft === submitted.draft && current.options === submitted.options;
-    if (unchanged) {
-      useComposerStore.getState().clear(draftKey);
-      useNewSessionStore.getState().reset(projectId);
-    }
+  const sendInFlight = useRef<NewSessionSubmission | null>(null);
+  const [decisions] = useState(
+    () => new WeakMap<ConflictOutcome, Attempt & { input: UserInputInit | undefined }>(),
+  );
+  const complete = ({ submitted, origin }: Attempt, sessionId: string, input?: UserInputInit) => {
+    if (submitted.epoch !== getComposerDraftAuthEpoch()) return;
+    const unchanged = completeNewSessionDraft(submitted, sessionId, input);
     setConflict(null);
-    const open = () => void navigate({ to: "/sessions/$sessionId", params: { sessionId } });
-    if (active.current !== projectId || !unchanged) {
+    if (!draftActionAllowed(submitted.epoch)) return;
+    if (!unchanged || !isCurrent(origin) || isClientDisconnected()) {
+      const open = () => {
+        if (!draftActionAllowed(submitted.epoch)) return;
+        void navigate({ to: "/sessions/$sessionId", params: { sessionId } });
+      };
       toast.success("Session created", { action: { label: "Open", onClick: open } });
       return;
     }
     void navigate({ to: "/sessions/$sessionId", params: { sessionId }, replace: true });
   };
-  const toProject = () => void navigate({ to: "/projects/$projectId", params: { projectId } });
+  const skipped = ({ submitted, origin }: Attempt) => {
+    setConflict(null);
+    if (
+      isCurrent(origin) &&
+      !isClientDisconnected() &&
+      getDraft(useComposerStore.getState(), draftKey) === submitted.draft &&
+      getNewSessionDraft(useNewSessionStore.getState(), projectId) === submitted.options
+    ) {
+      void navigate({ to: "/projects/$projectId", params: { projectId } });
+    }
+  };
 
-  /** The start request for the draft as it is now. An empty draft starts nothing. */
-  const currentRequest = (): StartSessionRequestInit => {
-    const now = getDraft(useComposerStore.getState(), draftKey);
-    if (!canSendDraft(now)) throw new Error("Write the task in the composer first");
-    return buildStartRequest(projectId, draftInput(now), resolved, workKey);
+  const revalidateStarterIssueForSend = async (
+    linkedIssue: StarterIssueDraftRef,
+  ): Promise<
+    | { readonly ok: true; readonly issue: GitHubIssueRef }
+    | { readonly ok: false; readonly reason: StarterIssueSendBlockReason }
+  > => {
+    if (isClientDisconnected()) return { ok: false, reason: "offline" };
+    if (!starterIssuesSupported || !client.starterIssues) {
+      return { ok: false, reason: "unsupported" };
+    }
+    try {
+      const reval = await client.starterIssues.revalidate(projectId, linkedIssue.number, {
+        repo: linkedIssue.repo,
+        forSend: true,
+      });
+      const reason = starterIssueFailure(linkedIssue, reval);
+      if (reason) return { ok: false, reason };
+      const verifiedRepo = reval.item?.repo ?? reval.repo ?? linkedIssue.repo;
+      const verifiedTitle = reval.item?.title ?? linkedIssue.title;
+      return {
+        ok: true,
+        issue: toGitHubIssueRef({
+          repo: verifiedRepo,
+          number: reval.number,
+          title: verifiedTitle,
+          syncedAt: reval.syncedAt ?? linkedIssue.syncedAt,
+        }),
+      };
+    } catch (error) {
+      if (lockIfUnauthorized(error, epoch)) return { ok: false, reason: "permission_denied" };
+      if (error instanceof ApiRequestError) {
+        if (error.status === 403) return { ok: false, reason: "permission_denied" };
+        if (
+          error.status === 404 ||
+          error.status === 501 ||
+          error.code === "capability_unavailable"
+        ) {
+          return { ok: false, reason: "unsupported" };
+        }
+        if (error.status === 0) return { ok: false, reason: "offline" };
+      }
+      return { ok: false, reason: "request_failed" };
+    }
   };
 
   const start = useMutation({
     mutationKey,
-    mutationFn: async ({
-      input,
-    }: {
-      input: UserInputInit;
-      submitted: ReturnType<typeof capture>;
-    }) => {
-      // Sent again while the card is up: the server closes the conflict this replaces.
+    networkMode: "always",
+    retry: false,
+    mutationFn: async (attempt: Attempt & { input: UserInputInit }) => {
+      if (!stillAllowed(attempt)) return { kind: "aborted" as const };
+      const { input, submitted } = attempt;
+      const linkedIssue = submitted.options.starterIssue;
+      let verifiedIssue: GitHubIssueRef | null = null;
+      if (linkedIssue) {
+        const checked = await revalidateStarterIssueForSend(linkedIssue);
+        if (!stillAllowed(attempt)) return { kind: "aborted" as const };
+        if (!checked.ok) {
+          return { kind: "issue_blocked" as const, issue: linkedIssue, reason: checked.reason };
+        }
+        verifiedIssue = checked.issue;
+      }
+      if (isClientDisconnected()) throw createOfflineApiError();
       const replaced = conflict && isPersisted(conflict.record) ? conflict.record.id : undefined;
-      const request = buildStartRequest(projectId, input, resolved, workKey);
+      const linkedMaterial = submitted.options.materialRef ?? null;
+      const request = buildStartRequest(
+        projectId,
+        input,
+        resolved,
+        workKey,
+        verifiedIssue,
+        linkedMaterial ? toWireMaterialRef(linkedMaterial) : null,
+      );
       const result = await client.startSession(
         replaced ? { ...request, replacesConflict: replaced } : request,
       );
+      if (submitted.epoch !== getComposerDraftAuthEpoch()) return { kind: "aborted" as const };
       if (result.status === "conflict") {
-        // The server persisted the conflict (409 with `conflictId`); show that record.
-        const persisted = result.conflictId
-          ? (await client.listConflicts({ projectId })).find((c) => c.id === result.conflictId)
-          : undefined;
-        return { request, result, record: persisted ?? localConflict(request, result) };
+        const canFetch = draftActionAllowed(submitted.epoch) && !isClientDisconnected();
+        const persisted =
+          result.conflictId && canFetch
+            ? (await client.listConflicts({ projectId })).find((c) => c.id === result.conflictId)
+            : undefined;
+        const record = persisted ?? localConflict(request, result);
+        if (!canFetch && result.conflictId) record.id = result.conflictId;
+        return { kind: "started" as const, request, result, record };
       }
       if (result.status === "started" || result.status === "queued") {
-        await ensureInSnapshot(client, queryClient, result.sessionId);
+        await ensureInSnapshot(client, queryClient, result.sessionId, submitted.epoch);
       }
-      return { request, result, record: null };
+      return { kind: "started" as const, request, result, record: null };
     },
-    onSuccess: ({ request, result, record }, { submitted }) => {
-      void queryClient.invalidateQueries({ queryKey: ["conflicts"] });
+    onSuccess: (outcome, attempt) => {
+      const { submitted, origin } = attempt;
+      if (submitted.epoch !== getComposerDraftAuthEpoch() || outcome.kind === "aborted") return;
+      if (outcome.kind === "issue_blocked") {
+        if (stillAllowed(attempt)) showIssueBlocked(outcome.issue, outcome.reason);
+        return;
+      }
+      setRawIssueBlocked(null);
+      setRawMaterialBlocked(null);
+      const { request, result, record } = outcome;
+      if (draftActionAllowed(submitted.epoch) && !isClientDisconnected()) {
+        void queryClient.invalidateQueries({ queryKey: ["conflicts"] });
+      }
       switch (result.status) {
         case "conflict":
           setConflict(record ? { record, request } : null);
           return;
         case "skipped":
-          if (active.current === projectId) toProject();
+          skipped(attempt);
           return;
         case "queued":
         case "started":
         case "joined":
-          if (result.status !== "joined" && request.input)
-            useNewSessionStore.getState().setFirstMessage(result.sessionId, request.input);
-          if (result.status === "queued") toast("Queued behind running work");
-          complete(submitted, result.sessionId);
+          if (result.status === "queued" && isCurrent(origin)) toast("Queued behind running work");
+          complete(
+            attempt,
+            result.sessionId,
+            result.status === "joined" ? undefined : request.input,
+          );
           return;
       }
     },
-    onError: (e) => {
-      policy.refresh();
-      toast.error("Couldn't start the session", { description: e.message });
+    onError: (error, { submitted, origin }) => {
+      if (lockIfUnauthorized(error, submitted.epoch) || !isCurrent(origin)) return;
+      const linkedMaterial = submitted.options.materialRef ?? null;
+      const materialReason = linkedMaterial ? classifyMaterialApiError(error) : null;
+      if (linkedMaterial && materialReason) {
+        setRawMaterialBlocked({
+          projectId,
+          reason: materialReason,
+          material: linkedMaterial,
+          serverMessage: error.message,
+          origin,
+        });
+        return;
+      }
+      if (!isClientDisconnected() && !(error instanceof ApiRequestError && error.status === 0)) {
+        policy.refresh();
+      }
+      toast.error("Couldn't start the session", { description: error.message });
+    },
+    onSettled: (_result, _error, { submitted }) => {
+      if (sendInFlight.current === submitted) sendInFlight.current = null;
     },
   });
 
-  /**
-   * The work key field changed since the send that conflicted: the decision was about other
-   * work, so the draft has to be sent again to check the new key.
-   */
   const keyChanged = Boolean(conflict) && (conflict?.request.workKey ?? "") !== workKey.trim();
 
-  /**
-   * The card's decision, applied to the draft as it is now, under the work key that conflicted
-   * (edited text without a typed key would derive another one): a persisted conflict is resolved
-   * with that request in place of the saved one, a local one retries the start with it.
-   */
   const decide = async (decision: ConflictDecision): Promise<StartSessionResponse> => {
     if (!conflict) throw new Error("No conflict to resolve");
+    if (!isCurrent(visit) || isClientDisconnected()) throw createOfflineApiError();
     const { record } = conflict;
     const skip = decision.resolution === "skip";
-    if (!skip && keyChanged) throw new Error("The work key changed: send the draft again");
-    if (!skip && policy.message) throw new Error(policy.message);
-    // Skip starts nothing, so the saved request is all it needs.
-    const request = skip
-      ? conflict.request
-      : { ...currentRequest(), workKey: record.request.workKey };
-    decided.current = capture();
-    decidedInput.current = request.input;
+    const submitted = captureNewSessionDraft(projectId);
+    const attempt = { submitted, origin: visit };
+    let request = conflict.request;
+    if (!skip) {
+      if (keyChanged) throw new Error("The work key changed: send the draft again");
+      if (policy.message) throw new Error(policy.message);
+      if (!canSendDraft(submitted.draft)) throw new Error("Write the task in the composer first");
+      if (!stillAllowed(attempt) || submitted.options !== options) {
+        throw new Error("stale_request_aborted");
+      }
+      let verifiedIssue: GitHubIssueRef | null = null;
+      const linkedIssue = submitted.options.starterIssue;
+      if (linkedIssue) {
+        const checked = await revalidateStarterIssueForSend(linkedIssue);
+        if (
+          !stillAllowed(attempt) ||
+          getDraft(useComposerStore.getState(), draftKey) !== submitted.draft
+        ) {
+          throw new Error("stale_request_aborted");
+        }
+        if (!checked.ok) {
+          showIssueBlocked(linkedIssue, checked.reason);
+          throw new Error(checked.reason);
+        }
+        setRawIssueBlocked(null);
+        verifiedIssue = checked.issue;
+      }
+      request = buildStartRequest(
+        projectId,
+        draftInput(submitted.draft),
+        resolved,
+        record.request.workKey,
+        verifiedIssue,
+      );
+    }
+    if (isClientDisconnected()) throw createOfflineApiError();
     try {
-      if (!isPersisted(record))
-        return await client.startSession({ ...request, conflict: decision });
-      const replacement = skip ? {} : { start: request };
-      return (await client.resolveConflict(record.id, { ...decision, ...replacement })).result;
+      const result = isPersisted(record)
+        ? (
+            await client.resolveConflict(record.id, {
+              ...decision,
+              ...(skip ? {} : { start: request }),
+            })
+          ).result
+        : await client.startSession({ ...request, conflict: decision });
+      decisions.set(result, { ...attempt, input: request.input });
+      return result;
     } catch (error) {
-      if (!skip) policy.refresh();
+      if (
+        !lockIfUnauthorized(error, submitted.epoch) &&
+        !skip &&
+        isCurrent(visit) &&
+        !isClientDisconnected() &&
+        !(error instanceof ApiRequestError && error.status === 0)
+      ) {
+        policy.refresh();
+      }
       throw error;
     }
   };
 
   const onConflictResolved = (outcome: ConflictOutcome) => {
-    const input = decidedInput.current;
+    const attempt = decisions.get(outcome);
+    if (!attempt) return;
+    decisions.delete(outcome);
+    if (attempt.submitted.epoch !== getComposerDraftAuthEpoch()) return;
     if (outcome.sessionId && ["started", "queued", "joined"].includes(outcome.status)) {
       const startedHere = outcome.status !== "joined";
-      if (startedHere) void ensureInSnapshot(client, queryClient, outcome.sessionId);
-      if (startedHere && input)
-        useNewSessionStore.getState().setFirstMessage(outcome.sessionId, input);
-      if (decided.current) complete(decided.current, outcome.sessionId);
+      if (startedHere) {
+        void ensureInSnapshot(client, queryClient, outcome.sessionId, attempt.submitted.epoch);
+      }
+      complete(attempt, outcome.sessionId, startedHere ? attempt.input : undefined);
       return;
     }
-    setConflict(null);
-    if (outcome.status === "skipped" && active.current === projectId) toProject();
+    if (outcome.status === "skipped") skipped(attempt);
+    else setConflict(null);
   };
 
-  // The card names what Wait or Force would start: the draft as it is now (the server's purpose
-  // for a draft with only attachments). An empty draft starts nothing until it has a task again.
   const canStart = canSendDraft(draft);
-  const shown = conflict && {
-    ...conflict.record,
-    request: {
-      ...conflict.record.request,
-      purpose: canStart
-        ? (draftPurpose(draft.text) ?? "New session")
-        : conflict.record.request.purpose,
-    },
-  };
+  const shown = conflict &&
+    !checkingDrafts &&
+    auth !== "unauthorized" && {
+      ...conflict.record,
+      request: {
+        ...conflict.record.request,
+        purpose: canStart
+          ? (draftPurpose(draft.text) ?? "New session")
+          : conflict.record.request.purpose,
+      },
+    };
 
   return {
     send: (input: UserInputInit) => {
-      if (policy.message || queryClient.isMutating({ mutationKey })) return;
-      start.mutate({ input, submitted: capture() });
+      if (
+        !isCurrent(visit) ||
+        blocked ||
+        !canStart ||
+        sendInFlight.current?.projectId === projectId ||
+        queryClient.isMutating({ mutationKey })
+      ) {
+        return;
+      }
+      if (isClientDisconnected()) {
+        toast.error("Couldn't start the session", { description: offlineActionErrorMessage() });
+        return;
+      }
+      const submitted = captureNewSessionDraft(projectId);
+      if (submitted.draft !== draft || submitted.options !== options) return;
+      setRawIssueBlocked(null);
+      setRawMaterialBlocked(null);
+      sendInFlight.current = submitted;
+      start.mutate({ input, submitted, origin: visit });
     },
     sending,
     conflict: shown,
+    issueBlocked,
+    clearIssueBlocked,
+    unlinkStarterIssue,
+    materialBlocked,
+    refreshingMaterial,
+    clearMaterialBlocked,
+    refreshMaterial,
+    unlinkMaterial,
     startBlocked:
       policy.message ??
-      (!canStart
-        ? "The composer is empty: write the task to start it, or skip"
-        : keyChanged
-          ? "The work key changed: send the draft again to check it"
-          : null),
+      (disconnected
+        ? offlineActionErrorMessage(language)
+        : blockKind
+          ? getStarterCopy(language).blockNotices[blockKind]
+          : !canStart
+            ? "The composer is empty: write the task to start it, or skip"
+            : keyChanged
+              ? "The work key changed: send the draft again to check it"
+              : null),
     decide,
     onConflictResolved,
   };

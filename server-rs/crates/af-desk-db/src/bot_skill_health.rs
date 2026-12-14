@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::migrate::{DbError, DeskDb};
 use crate::read::{
-    TurnCostInput, load_price_overrides, parse_ledger_ts_utc, resolve_turn_cost_usd,
+    TurnCostInput, load_price_overrides, parse_ledger_ts_utc, resolve_turn_cost_details,
     uncached_ledger_input,
 };
 
@@ -44,6 +44,12 @@ pub struct BotHealthEntry {
     pub cache_write_tokens: i64,
     pub cache_hit_ratio: Option<f64>,
     pub estimated_cost_usd: f64,
+    #[serde(default)]
+    pub resolved_cost_usd: Option<f64>,
+    #[serde(default)]
+    pub unpriced_turns: u64,
+    #[serde(default)]
+    pub cost_status: String,
     pub health_status: BotHealthStatus,
 }
 
@@ -167,6 +173,8 @@ struct BotMessageCounts {
 #[derive(Default)]
 struct BotUsageTotals {
     usage_turns: u64,
+    unpriced_turns: u64,
+    has_estimated: bool,
     input_tokens: i64,
     cache_read_tokens: i64,
     cache_write_tokens: i64,
@@ -349,7 +357,7 @@ impl DeskDb {
                 .max(0);
                 let cache_read = row.cache_read_tokens.max(0);
                 let cache_write = row.cache_write_tokens.max(0);
-                let cost_usd = resolve_turn_cost_usd(
+                let (cost_usd, cost_source) = resolve_turn_cost_details(
                     &TurnCostInput {
                         provider: &row.provider,
                         model: &row.model,
@@ -370,7 +378,17 @@ impl DeskDb {
                 totals.input_tokens = totals.input_tokens.saturating_add(uncached_in);
                 totals.cache_read_tokens = totals.cache_read_tokens.saturating_add(cache_read);
                 totals.cache_write_tokens = totals.cache_write_tokens.saturating_add(cache_write);
-                totals.estimated_cost_usd += cost_usd.unwrap_or_default();
+                match cost_usd {
+                    Some(usd) => {
+                        totals.estimated_cost_usd += usd;
+                        if cost_source == "estimated" {
+                            totals.has_estimated = true;
+                        }
+                    }
+                    None => {
+                        totals.unpriced_turns = totals.unpriced_turns.saturating_add(1);
+                    }
+                }
             }
 
             let mut bots = Vec::with_capacity(bot_rows.len());
@@ -412,8 +430,21 @@ impl DeskDb {
                 let cache_write_tokens = usage.map(|u| u.cache_write_tokens).unwrap_or(0);
                 let cache_hit_ratio =
                     compute_cache_hit_ratio(input_tokens, cache_read_tokens, cache_write_tokens);
+                let unpriced_turns = usage.map(|u| u.unpriced_turns).unwrap_or(0);
+                let has_estimated = usage.is_some_and(|u| u.has_estimated);
                 let estimated_cost_usd =
                     round_usd(usage.map(|u| u.estimated_cost_usd).unwrap_or(0.0));
+                let (resolved_cost_usd, cost_status) = if usage_turns == 0 {
+                    (None, "no_data".to_string())
+                } else if unpriced_turns >= usage_turns {
+                    (None, "unknown".to_string())
+                } else if unpriced_turns > 0 {
+                    (None, "partial".to_string())
+                } else if has_estimated {
+                    (Some(estimated_cost_usd), "estimated".to_string())
+                } else {
+                    (Some(estimated_cost_usd), "reported".to_string())
+                };
                 let health_status =
                     classify_bot_health(done_count, failed_count, open_count, usage_turns);
 
@@ -449,6 +480,9 @@ impl DeskDb {
                     cache_write_tokens,
                     cache_hit_ratio,
                     estimated_cost_usd,
+                    resolved_cost_usd,
+                    unpriced_turns,
+                    cost_status,
                     health_status,
                 });
             }

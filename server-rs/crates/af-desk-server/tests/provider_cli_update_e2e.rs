@@ -1111,8 +1111,10 @@ async fn estop_and_timeout_terminate_process_group_and_failed_update_leaves_turn
         .await;
     assert_eq!(st, StatusCode::OK);
 
-    fx.server()
-        .set_test_provider_update_timeout(Some(Duration::from_millis(350)));
+    af_desk_server::test_support::set_test_provider_update_timeout(
+        fx.server(),
+        Some(Duration::from_millis(350)),
+    );
     fs::write(&codex.gate_file, "hold").expect("gate codex");
     fs::write(&codex.spawn_child_file, "1").expect("spawn codex child");
     let (st, _) = fx
@@ -1130,7 +1132,7 @@ async fn estop_and_timeout_terminate_process_group_and_failed_update_leaves_turn
     assert!(timeout_done["lastUpdate"]["exitCode"].is_null());
     let _ = fs::remove_file(&codex.gate_file);
     let _ = fs::remove_file(&codex.spawn_child_file);
-    fx.server().set_test_provider_update_timeout(None);
+    af_desk_server::test_support::set_test_provider_update_timeout(fx.server(), None);
 
     fs::write(&claude.exit_code_file, "1\n").expect("fail exit 1");
     let (st, _) = fx
@@ -1391,6 +1393,7 @@ fn auto_update_disable_env_comes_from_descriptor_table_for_agy_only() {
         routing: None,
         readonly_mcp: None,
         session_work_items_mcp: None,
+        lsp_bridge_mcp: None,
         skill_mcp: None,
         external_mcp: None,
         attachments: &[],

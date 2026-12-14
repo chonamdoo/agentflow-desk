@@ -1,7 +1,9 @@
 import { execFileSync } from "node:child_process";
-import { mkdirSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { expect, type Page, test } from "@playwright/test";
+import { makeTempRepo, startE2eServer } from "./support/server";
 
 const env = (name: string) => {
   const value = process.env[name];
@@ -281,16 +283,22 @@ test("local project desktop wide web (1440x900): starters, guide, draft/undo pro
     await input.fill("Run explicit starter send check");
     await input.press("Enter");
     await expect(page).toHaveURL(/\/sessions\//);
-    expect(sessionPosts).toHaveLength(1);
+    const sessionPath = `/api${new URL(page.url()).pathname}`;
+    expect(
+      sessionPosts
+        .map((url) => new URL(url).pathname)
+        .filter((path) => path !== `${sessionPath}/diff`),
+    ).toEqual(["/api/sessions"]);
     expect(githubIssueCalls).toEqual([]);
   } finally {
     await context.close();
   }
 });
 
-test("github-kind project with an explicitly issue-linked session: zero unapproved GitHub issue API calls before SC1 (#1008) and clean project teardown", async ({
+test("github-kind project reads only starter issues before sync and never posts on suggestion selection", async ({
   browser,
 }, testInfo) => {
+  const starterIssueCalls: string[] = [];
   const repoDir = makeTempGithubRemoteRepo(testInfo.outputPath("sc2-gh-repo"));
   const context = await browser.newContext({
     viewport: { width: 1440, height: 900 },
@@ -343,6 +351,9 @@ test("github-kind project with an explicitly issue-linked session: zero unapprov
 
     page.on("request", (req) => {
       const url = req.url();
+      if (/\/api\/projects\/[^/]+\/starter-issues/.test(url)) {
+        starterIssueCalls.push(req.method());
+      }
       if (/\/api\/projects\/[^/]+\/github\/(issues|issue|sync)/.test(url)) {
         githubIssueCalls.push(`${req.method()} ${url}`);
       }
@@ -355,7 +366,8 @@ test("github-kind project with an explicitly issue-linked session: zero unapprov
     await expect(page.getByTestId("new-session")).toBeVisible();
     const status = page.getByTestId("starter-issue-status");
     await expect(status).toBeVisible();
-    await expect(status).toHaveAttribute("data-issue-status", "sc1_pending");
+    await expect(status).toHaveAttribute("data-issue-status", "never_synced");
+    expect([...new Set(starterIssueCalls)]).toEqual(["GET"]);
 
     await page.getByTestId("starter-card-guide").click();
     await expect(page.getByTestId("new-session-guide")).toBeVisible();
@@ -450,5 +462,250 @@ test("local project touch web (390x844, hasTouch: true): compact priority view, 
     expect(githubIssueCalls).toEqual([]);
   } finally {
     await context.close();
+  }
+});
+
+test("project failed-session link (#1009/#1193): scopes to active project, preserves draft & attachment with 0 POSTs, clears on switch/401, and holds 360px/1280px dark/light bounds", async ({
+  browser,
+}) => {
+  test.setTimeout(90_000);
+  const stubRoot = mkdtempSync(join(tmpdir(), "af-1009-fail-stub-"));
+  const fakeBin = join(stubRoot, "bin");
+  mkdirSync(fakeBin, { recursive: true });
+  const stubScript = join(stubRoot, "claude-fail-stub.mjs");
+  const stubModePath = join(stubRoot, "stub-mode.txt");
+  writeFileSync(stubModePath, "fail", "utf8");
+  writeFileSync(
+    stubScript,
+    `import { readFileSync } from "node:fs";
+const args = process.argv.slice(2);
+if (args[0] === "--version") { console.log("2.1.300 (Claude Code)"); process.exit(0); }
+if (args[0] === "auth") { console.log(JSON.stringify({ loggedIn: true, authMethod: "oauth", email: "qa-stub@example.invalid" })); process.exit(0); }
+const mode = readFileSync(${JSON.stringify(stubModePath)}, "utf8").trim();
+if (mode === "ok") {
+  console.log(JSON.stringify({ type: "assistant", message: { id: "msg-ok-1", role: "assistant", content: [{ type: "text", text: "recovered ok" }] }, session_id: "stub-ok-1" }));
+  console.log(JSON.stringify({ type: "result", subtype: "success", is_error: false, result: "recovered ok", session_id: "stub-ok-1" }));
+  process.exit(0);
+}
+console.log(JSON.stringify({ type: "result", subtype: "error_during_execution", is_error: true, result: "Simulated failure for #1009 link verification", session_id: "stub-fail-1" }));
+process.exit(1);
+`,
+    "utf8",
+  );
+  const claudeBin = join(fakeBin, "claude");
+  writeFileSync(
+    claudeBin,
+    `#!/bin/sh\nexec '${process.execPath.replaceAll("'", "'\\''")}' '${stubScript.replaceAll("'", "'\\''")}' "$@"\n`,
+    "utf8",
+  );
+  chmodSync(claudeBin, 0o755);
+
+  const otherRepoDir = join(stubRoot, "other-repo");
+  mkdirSync(otherRepoDir, { recursive: true });
+  const otherRepo = makeTempRepo(otherRepoDir);
+
+  const server = await startE2eServer({
+    env: (_base, baseEnv) => ({
+      ...baseEnv,
+      AFDESK_TEST_PROVIDER_BIN: claudeBin,
+      AFDESK_DISABLE_LIVE_MODEL_DISCOVERY: "1",
+    }),
+  });
+
+  const evidenceDir = process.env.AF_1009_EVIDENCE_DIR ?? "";
+  if (evidenceDir) mkdirSync(evidenceDir, { recursive: true });
+
+  const srvApi = async <T>(method: string, path: string, body?: unknown): Promise<T> => {
+    const headers: Record<string, string> = { authorization: `Bearer ${server.token}` };
+    if (body !== undefined) headers["content-type"] = "application/json";
+    const res = await fetch(`${server.url}/api${path}`, {
+      method,
+      headers,
+      body: body !== undefined ? JSON.stringify(body) : undefined,
+    });
+    expect(res.ok, `${method} ${path} -> ${res.status}`).toBe(true);
+    return (await res.json()) as T;
+  };
+
+  try {
+    await srvApi("POST", "/setup/complete", {});
+    const { project: projectA } = await srvApi<{ project: { id: string } }>("POST", "/projects", {
+      source: { type: "local", path: server.repo },
+    });
+    const { project: projectB } = await srvApi<{ project: { id: string } }>("POST", "/projects", {
+      source: { type: "local", path: otherRepo },
+    });
+
+    const created = await srvApi<{ session?: { id: string }; sessionId?: string }>(
+      "POST",
+      "/sessions",
+      {
+        projectId: projectA.id,
+        role: "agent",
+        provider: "claude",
+        purpose: "결제 회귀 실패 작업",
+        workKey: "task:fail-link-1009",
+      },
+    );
+    const failedSessionId = created.session?.id ?? created.sessionId ?? "";
+    expect(failedSessionId).toBeTruthy();
+
+    await srvApi("POST", `/sessions/${failedSessionId}/messages`, {
+      text: "trigger deterministic failure",
+    });
+
+    await expect
+      .poll(
+        async () => {
+          const detail = await srvApi<{ turns: { status: string }[] }>(
+            "GET",
+            `/sessions/${failedSessionId}/snapshot?turns=1`,
+          );
+          return detail.turns.at(-1)?.status;
+        },
+        { timeout: 15_000 },
+      )
+      .toBe("failed");
+
+    const measurements: Record<string, unknown> = {};
+    for (const theme of ["dark", "light"] as const) {
+      await srvApi("PATCH", "/settings", { appearance: { theme, language: "ko" } });
+      for (const vp of [
+        { name: "1280x800", width: 1280, height: 800, hasTouch: false },
+        { name: "360x740", width: 360, height: 740, hasTouch: true },
+      ]) {
+        const ctx = await browser.newContext({
+          viewport: { width: vp.width, height: vp.height },
+          hasTouch: vp.hasTouch,
+          colorScheme: theme,
+          locale: "ko-KR",
+        });
+        const page = await ctx.newPage();
+        try {
+          await page.goto(server.launchUrl, { waitUntil: "domcontentloaded" });
+          await page.goto(`${server.url}/projects/${projectA.id}/new`, {
+            waitUntil: "networkidle",
+          });
+          const link = page.getByTestId("starter-last-failure-link");
+          await expect(link).toBeVisible();
+          await expect(link).toHaveAttribute("data-session-id", failedSessionId);
+          await expect(link).toHaveAttribute("data-project-id", projectA.id);
+          await expect(page.getByTestId("starter-issues-section")).toHaveCount(0);
+          await expectNoHorizontalScroll(page, `${theme} ${vp.name}`);
+          await expectSymmetricPadding(page, "starter-last-failure-link");
+          const box = await link.boundingBox();
+          expect(box?.height ?? 0, `${theme} ${vp.name} min height`).toBeGreaterThanOrEqual(43.5);
+          measurements[`${theme}-${vp.name}`] = {
+            overflowX: await page.evaluate(
+              () => document.documentElement.scrollWidth - window.innerWidth,
+            ),
+            rect: box,
+          };
+          if (evidenceDir) {
+            await link.scrollIntoViewIfNeeded();
+            await page.screenshot({
+              path: join(evidenceDir, `failed-link-${theme}-${vp.name}.png`),
+              animations: "disabled",
+            });
+          }
+
+          if (theme === "dark" && vp.name === "1280x800") {
+            const sessionPosts: string[] = [];
+            page.on("request", (req) => {
+              if (req.method() === "POST" && /\/api\/sessions(\b|\/)/.test(req.url())) {
+                sessionPosts.push(req.url());
+              }
+            });
+            const ta = page.locator("textarea").first();
+            await ta.fill("실패 대화 이동 전 유지 초안");
+            await page
+              .locator('input[type="file"]')
+              .first()
+              .setInputFiles({
+                name: "draft-keep.txt",
+                mimeType: "text/plain",
+                buffer: Buffer.from("keep-before-nav-1009", "utf8"),
+              });
+            await expect(page.getByRole("button", { name: "Remove draft-keep.txt" })).toBeVisible();
+            await expect(link).toBeVisible();
+
+            await link.click();
+            await page.waitForURL(new RegExp(`/sessions/${failedSessionId}`), { timeout: 10_000 });
+            expect(sessionPosts).toEqual([]);
+
+            await page.goto(`${server.url}/projects/${projectA.id}/new`, {
+              waitUntil: "networkidle",
+            });
+            await expect(page.locator("textarea").first()).toHaveValue(
+              "실패 대화 이동 전 유지 초안",
+            );
+            await expect(page.getByRole("button", { name: "Remove draft-keep.txt" })).toBeVisible();
+
+            await page.goto(`${server.url}/projects/${projectB.id}/new`, {
+              waitUntil: "networkidle",
+            });
+            await expect(page.getByTestId("new-session")).toHaveAttribute(
+              "data-project-id",
+              projectB.id,
+            );
+            await expect(page.getByTestId("starter-last-failure-link")).toHaveCount(0);
+
+            await page.goto(`${server.url}/projects/${projectA.id}/new`, {
+              waitUntil: "networkidle",
+            });
+            await expect(page.getByTestId("starter-last-failure-link")).toBeVisible();
+            await ctx.clearCookies();
+            await page.reload({ waitUntil: "domcontentloaded" });
+            await expect(page.getByTestId("starter-last-failure-link")).toHaveCount(0);
+          }
+        } finally {
+          await ctx.close();
+        }
+      }
+    }
+    writeFileSync(stubModePath, "ok", "utf8");
+    await srvApi("POST", `/sessions/${failedSessionId}/messages`, {
+      text: "succeed on subsequent turn",
+    });
+    await expect
+      .poll(
+        async () => {
+          const detail = await srvApi<{ turns: { status: string }[] }>(
+            "GET",
+            `/sessions/${failedSessionId}/snapshot?turns=1`,
+          );
+          return detail.turns.at(-1)?.status;
+        },
+        { timeout: 15_000 },
+      )
+      .toBe("completed");
+
+    const recoverCtx = await browser.newContext({
+      viewport: { width: 1280, height: 800 },
+      colorScheme: "dark",
+      locale: "ko-KR",
+    });
+    try {
+      const recoverPage = await recoverCtx.newPage();
+      await recoverPage.goto(server.launchUrl, { waitUntil: "domcontentloaded" });
+      await recoverPage.goto(`${server.url}/projects/${projectA.id}/new`, {
+        waitUntil: "networkidle",
+      });
+      await expect(recoverPage.getByTestId("new-session-starters-panel")).toBeVisible();
+      await expect(recoverPage.getByTestId("starter-last-failure-link")).toHaveCount(0);
+    } finally {
+      await recoverCtx.close();
+    }
+
+    if (evidenceDir) {
+      writeFileSync(
+        join(evidenceDir, "measurements.json"),
+        `${JSON.stringify(measurements, null, 2)}\n`,
+        "utf8",
+      );
+    }
+  } finally {
+    await server.stop();
+    rmSync(stubRoot, { recursive: true, force: true });
   }
 });

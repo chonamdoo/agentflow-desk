@@ -1,12 +1,21 @@
-import type { ProviderFailoverPayload, RateLimitWindow } from "@codeden/contracts";
+import {
+  isAgentEnvelope,
+  type ProviderFailoverPayload,
+  type RateLimitWindow,
+  type UsageCostStatus,
+  type UsageTotals,
+} from "@codeden/contracts";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
-import { Link, useRouterState } from "@tanstack/react-router";
+import { Link, useParams } from "@tanstack/react-router";
 import {
   Activity,
   AlertCircle,
   AlertTriangle,
   ArrowUpDown,
+  ChevronDown,
+  Ellipsis,
   Lock,
+  Monitor,
   Search,
   Shield,
   Square,
@@ -26,17 +35,19 @@ import {
   DialogTitle,
 } from "@/components/ui/dialog";
 import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
-import { usageKeys, useUsageApi } from "@/components/usage/api";
-import { PROVIDER_NAMES } from "@/components/usage/format";
+import { usageKeys, useUsageApi, useUsageReport } from "@/components/usage/api";
+import { money, PROVIDER_NAMES } from "@/components/usage/format";
 import { isMockMode, serverOrigin, useClient } from "@/lib/api";
 import { statusTone, until } from "@/lib/format";
 import { useI18n } from "@/lib/i18n";
-import { useSnapshot } from "@/lib/queries";
+import { useProject, useSession, useSnapshot } from "@/lib/queries";
 import { onLiveEvent } from "@/lib/realtime";
+import { runnerStatusText } from "@/lib/runner-status";
 import { formatCombo, shortcut } from "@/lib/shortcuts";
 import { cn } from "@/lib/utils";
 import { useConnectionStore } from "@/stores/connection";
 import { useUiStore } from "@/stores/ui";
+import { resolveShellRouteTitle, useShellRoute } from "./shell-routes";
 
 const BOTS_STATUS_KEY = ["shell", "bots-status"] as const;
 const REMAINING_WARN_THRESHOLD = 20;
@@ -56,14 +67,24 @@ export function AmbientTopBar({
 }: {
   enableLiveEstopStatus?: boolean;
 }) {
+  const params = useParams({ strict: false }) as { sessionId?: string; projectId?: string };
+  const project = useProject(params.projectId);
+  const routeSession = useSession(params.sessionId);
+  const shellRoute = useShellRoute(routeSession);
   const { data: snapshot } = useSnapshot();
+  const socket = useConnectionStore((s) => s.socket);
+  const runner = useConnectionStore((s) => s.runner);
   const { t } = useI18n();
   const queryClient = useQueryClient();
   const openPalette = useUiStore((s) => s.setPaletteOpen);
+  const [connectionOpen, setConnectionOpen] = useState(false);
+  const [actionsOpen, setActionsOpen] = useState(false);
   const [estopDialogOpen, setEstopDialogOpen] = useState(false);
   const [releaseConfirmed, setReleaseConfirmed] = useState(false);
   const [estopBusy, setEstopBusy] = useState(false);
   const [localEstopOverride, setLocalEstopOverride] = useState<boolean | null>(null);
+
+  const routeTitle = resolveShellRouteTitle(shellRoute, t);
 
   const botsStatus = useQuery({
     queryKey: BOTS_STATUS_KEY,
@@ -87,6 +108,7 @@ export function AmbientTopBar({
   const limitedGrade = scopeGrades.find((g) => g === "C" || g === "D") ?? null;
 
   const openEstopDialog = () => {
+    setActionsOpen(false);
     setReleaseConfirmed(false);
     setEstopDialogOpen(true);
   };
@@ -122,52 +144,114 @@ export function AmbientTopBar({
         data-testid="ambient-bar"
         data-estop={estopActive ? "active" : "idle"}
         className={cn(
-          "hidden shrink-0 items-center gap-2.5 border-b px-4 text-xs sm:flex sm:h-10",
+          "hidden shrink-0 items-center gap-[var(--s2u)] border-b pr-[var(--s5u)] pl-[var(--s4u)] text-[length:var(--t-body)] md:flex md:h-14",
           estopActive
-            ? "border-[color-mix(in_oklch,var(--failed,var(--status-failed))_44%,transparent)] bg-[color-mix(in_oklch,var(--failed,var(--status-failed))_10%,var(--s1,var(--card)))]"
-            : "border-[var(--line,var(--border))] bg-[var(--s1,var(--card))]",
+            ? "border-[var(--halt-line)] bg-[var(--halt-bg)]"
+            : "border-[var(--line)] bg-[var(--bg)]",
         )}
       >
-        <div className="flex min-w-0 flex-1 items-center gap-2 overflow-hidden">
+        <div className="flex min-w-0 flex-1 items-center gap-[var(--s3u)] overflow-hidden">
+          <span
+            data-testid="ambient-route-title"
+            className="min-w-0 truncate text-[length:var(--t-title)] font-bold tracking-[-0.02em] text-[var(--fg)]"
+            title={project && !routeSession ? project.name : routeTitle}
+          >
+            {project && !routeSession ? (
+              <Link
+                to="/projects/$projectId"
+                params={{ projectId: project.id }}
+                title={project.name}
+                className="hover:underline"
+              >
+                {project.name}
+              </Link>
+            ) : (
+              routeTitle
+            )}
+          </span>
           {estopActive ? (
             <span
               data-testid="ambient-estop-latched"
-              className="inline-flex items-center gap-1.5 rounded-full bg-[color-mix(in_oklch,var(--failed,var(--status-failed))_14%,transparent)] px-2.5 py-0.5 text-2xs font-semibold text-[var(--failed,var(--status-failed))] shadow-[inset_0_0_0_1px_color-mix(in_oklch,var(--failed,var(--status-failed))_36%,transparent)]"
+              className="inline-flex shrink-0 items-center gap-[var(--s1_5u)] rounded-[var(--r-pill)] border border-[var(--halt-line)] bg-[var(--halt-bg)] px-[var(--s2_5u)] py-[var(--s0_5u)] text-[length:var(--t-2xs)] font-semibold text-[var(--halt-ink)]"
             >
-              <AlertTriangle className="size-3 shrink-0" />
+              <AlertTriangle className="size-3.5 shrink-0" />
               <span>{t("ambient.estopLatched")}</span>
             </span>
           ) : (
-            <span className="inline-flex items-center gap-1.5 text-2xs text-muted-foreground tabular-nums">
-              <span
-                className="size-1.5 rounded-full"
-                style={{
-                  background:
-                    runningCount > 0
-                      ? "var(--running, var(--status-running))"
-                      : "var(--done, var(--status-done))",
-                }}
-              />
-              <span>
-                {runningCount > 0
-                  ? t("ambient.workingCount", { count: runningCount })
-                  : t("ambient.ready")}
-              </span>
-            </span>
+            <Popover open={connectionOpen} onOpenChange={setConnectionOpen}>
+              <PopoverTrigger asChild>
+                <button
+                  type="button"
+                  data-testid="ambient-connection-menu"
+                  aria-label={t("ambient.connectionMenu")}
+                  className="inline-flex h-[var(--sz-control-md)] pointer-coarse:h-[var(--sz-control-lg)] shrink-0 items-center gap-[var(--s1_5u)] rounded-[var(--r-md)] px-[var(--s2u)] text-[length:var(--t-ui)] font-medium text-[var(--fg3)] tabular-nums transition-colors hover:bg-[var(--s2)] hover:text-[var(--fg)]"
+                >
+                  <span
+                    className="size-[calc(var(--s2u)-var(--shell-stroke))] rounded-[var(--r-pill)]"
+                    style={{
+                      background:
+                        socket === "closed"
+                          ? "var(--failed)"
+                          : socket === "connecting"
+                            ? "var(--needs)"
+                            : runningCount > 0
+                              ? "var(--running)"
+                              : "var(--done)",
+                    }}
+                  />
+                  <span>
+                    {socket === "closed"
+                      ? t("ambient.offline")
+                      : socket === "connecting"
+                        ? t("ambient.connecting")
+                        : runningCount > 0
+                          ? t("ambient.workingCount", { count: runningCount })
+                          : t("ambient.ready")}
+                  </span>
+                  <ChevronDown className="size-3.5 opacity-70" />
+                </button>
+              </PopoverTrigger>
+              <PopoverContent
+                align="start"
+                data-testid="ambient-connection-popover"
+                className="w-72 space-y-[var(--s3u)] p-[var(--s3_5u)] text-[length:var(--t-2xs)]"
+              >
+                <div className="flex items-center justify-between gap-[var(--s2u)]">
+                  <div className="flex items-center gap-[var(--s2u)] font-semibold text-foreground">
+                    <Monitor className="size-4 text-muted-foreground" />
+                    <span>{t("ambient.connectionMenu")}</span>
+                  </div>
+                  <span className="rounded-[var(--r-pill)] bg-[var(--wash)] px-[var(--s2u)] py-[var(--s0_5u)] text-[length:var(--t-3xs)] font-medium text-[var(--on-wash)]">
+                    {runnerStatusText(socket, runner).label}
+                  </span>
+                </div>
+                <p className="text-muted-foreground">{t("ambient.connectionDesc")}</p>
+                <div className="flex flex-col gap-[var(--s1u)] pt-[var(--s0_5u)]">
+                  <Link
+                    to="/settings/$section"
+                    params={{ section: "network" }}
+                    onClick={() => setConnectionOpen(false)}
+                    className="rounded-[var(--r-md)] px-[var(--s2_5u)] py-[var(--s2u)] text-left text-[length:var(--t-ui)] font-medium text-foreground transition-colors hover:bg-[var(--s2)]"
+                  >
+                    {t("ambient.deviceSettings")}
+                  </Link>
+                  <Link
+                    to="/channels"
+                    onClick={() => setConnectionOpen(false)}
+                    className="rounded-[var(--r-md)] px-[var(--s2_5u)] py-[var(--s2u)] text-left text-[length:var(--t-ui)] font-medium text-foreground transition-colors hover:bg-[var(--s2)]"
+                  >
+                    {t("ambient.channelSettings")}
+                  </Link>
+                </div>
+              </PopoverContent>
+            </Popover>
           )}
 
           {openInbox.length > 0 && (
             <Link
               to="/inbox"
               data-testid="ambient-needs-you"
-              className="ds-press inline-flex items-center gap-1.5 rounded-full px-2.5 py-0.5 text-2xs font-semibold tabular-nums"
-              style={{
-                color: "var(--needs, var(--status-waiting))",
-                background:
-                  "color-mix(in oklch, var(--needs, var(--status-waiting)) 15%, transparent)",
-                boxShadow:
-                  "inset 0 0 0 1px color-mix(in oklch, var(--needs, var(--status-waiting)) 30%, transparent)",
-              }}
+              className="ds-press inline-flex shrink-0 items-center gap-[var(--s1_5u)] rounded-[var(--r-pill)] border border-[var(--warn-line)] bg-[var(--warn-bg)] px-[var(--s2_5u)] py-[var(--s0_5u)] text-[length:var(--t-2xs)] font-semibold text-[var(--warn)] tabular-nums"
             >
               <AlertCircle className="size-3 shrink-0" />
               <span>{t("ambient.needsYou", { count: openInbox.length })}</span>
@@ -177,14 +261,7 @@ export function AmbientTopBar({
           {afHold && (
             <span
               data-testid="ambient-hold-chip"
-              className="inline-flex items-center gap-1 rounded-full px-2 py-0.5 font-mono text-3xs font-medium"
-              style={{
-                color: "var(--needs, var(--status-waiting))",
-                background:
-                  "color-mix(in oklch, var(--needs, var(--status-waiting)) 12%, transparent)",
-                boxShadow:
-                  "inset 0 0 0 1px color-mix(in oklch, var(--needs, var(--status-waiting)) 28%, transparent)",
-              }}
+              className="inline-flex shrink-0 items-center gap-[var(--s1u)] rounded-[var(--r-pill)] border border-[var(--warn-line)] bg-[var(--warn-bg)] px-[var(--s2_5u)] py-[var(--s0_5u)] font-mono text-[length:var(--t-2xs)] font-medium text-[var(--warn)]"
             >
               {t("ambient.hold", { mode: afHold.mode })}
             </span>
@@ -194,14 +271,7 @@ export function AmbientTopBar({
             <span
               data-testid="ambient-scope-grade"
               title="이 환경에서는 취소 뒤에 남는 프로세스가 없다는 것을 보증하지 않습니다. 취소는 접수되고, 새 실행은 막히고, 알려진 프로세스는 끝냅니다."
-              className="hidden items-center gap-1 rounded-full px-2 py-0.5 font-mono text-3xs lg:inline-flex"
-              style={{
-                color: "var(--refusal, var(--muted-foreground))",
-                background:
-                  "color-mix(in oklch, var(--refusal, var(--muted-foreground)) 12%, transparent)",
-                boxShadow:
-                  "inset 0 0 0 1px color-mix(in oklch, var(--refusal, var(--muted-foreground)) 26%, transparent)",
-              }}
+              className="hidden shrink-0 items-center gap-[var(--s1u)] rounded-[var(--r-pill)] border border-[var(--line)] bg-[var(--s2)] px-[var(--s2_5u)] py-[var(--s0_5u)] font-mono text-[length:var(--t-2xs)] text-[var(--fg3)] lg:inline-flex"
             >
               <Shield className="size-3 shrink-0" />
               <span>{t("ambient.grade", { grade: limitedGrade })}</span>
@@ -209,32 +279,45 @@ export function AmbientTopBar({
           )}
         </div>
 
-        <div className="flex shrink-0 items-center gap-1.5">
+        <div className="flex shrink-0 items-center gap-2">
           <button
             type="button"
             data-testid="ambient-palette-trigger"
-            onClick={() => openPalette(true)}
-            className="ds-press inline-flex h-7 items-center gap-1.5 rounded-md bg-[var(--s2,var(--secondary))] px-2.5 text-2xs font-medium text-foreground shadow-[inset_0_1px_0_var(--hl,oklch(1_0_0/7%)),inset_0_0_0_1px_var(--line-2,var(--border)),var(--lift-1)] hover:bg-[var(--s3,var(--accent))] hover:shadow-[inset_0_1px_0_var(--hl-2,oklch(1_0_0/10%)),inset_0_0_0_1px_var(--line-2,var(--border)),var(--lift-2)]"
+            onClick={(event) => openPalette(true, event.currentTarget)}
+            className="ds-press inline-flex h-[var(--sz-control-md)] pointer-coarse:h-[var(--sz-control-lg)] items-center gap-[var(--s1_5u)] rounded-[var(--r-md)] border border-[var(--line)] bg-transparent px-[var(--s2_5u)] text-[length:var(--t-2xs)] font-medium text-[var(--fg3)] transition-colors hover:bg-[var(--s2)] hover:text-[var(--fg)]"
           >
-            <Search className="size-3 text-muted-foreground" />
+            <Search className="size-3.5 text-[var(--fg3)]" />
+            <span>{t("nav.search")}</span>
             <Hotkey keys={formatCombo(shortcut("palette").combo)} />
           </button>
 
-          <button
-            type="button"
-            data-testid="ambient-estop-btn"
-            onClick={openEstopDialog}
-            disabled={estopBusy}
-            className={cn(
-              "ds-press inline-flex h-7 items-center gap-1.5 rounded-md px-2.5 text-2xs font-semibold",
-              estopActive
-                ? "bg-[var(--failed,var(--status-failed))] text-white shadow-[var(--lift-1)] hover:opacity-90"
-                : "bg-[color-mix(in_oklch,var(--failed,var(--status-failed))_15%,transparent)] text-[var(--failed,var(--status-failed))] shadow-[inset_0_0_0_1px_color-mix(in_oklch,var(--failed,var(--status-failed))_30%,transparent)] hover:bg-[color-mix(in_oklch,var(--failed,var(--status-failed))_22%,transparent)]",
-            )}
-          >
-            <Square className="size-2.5 fill-current" />
-            <span>{estopActive ? t("ambient.releaseEstop") : t("ambient.estop")}</span>
-          </button>
+          <Popover open={actionsOpen} onOpenChange={setActionsOpen}>
+            <PopoverTrigger asChild>
+              <Button
+                type="button"
+                data-testid="ambient-actions"
+                aria-label={t("ambient.actions")}
+                className="pointer-coarse:size-11"
+                variant="ghost"
+                size="icon"
+              >
+                <Ellipsis />
+              </Button>
+            </PopoverTrigger>
+            <PopoverContent align="end" className="w-fit">
+              <Button
+                type="button"
+                variant="ghost"
+                data-testid="ambient-estop-btn"
+                onClick={openEstopDialog}
+                disabled={estopBusy}
+                className="text-[var(--halt-ink)] pointer-coarse:min-h-11"
+              >
+                <Square className="size-3 fill-current" />
+                {estopActive ? t("ambient.releaseEstop") : t("ambient.estop")}
+              </Button>
+            </PopoverContent>
+          </Popover>
         </div>
       </div>
 
@@ -369,15 +452,63 @@ function summarizeProviderQuotas(windows: readonly RateLimitWindow[]): QuotaSumm
   });
 }
 
-function footerHintKey(pathname: string) {
-  if (pathname === "/") return "ambient.hintHome" as const;
-  if (pathname.startsWith("/search")) return "ambient.hintSearch" as const;
-  if (pathname.endsWith("/new")) return "ambient.hintNew" as const;
-  return "ambient.hintDefault" as const;
+function localIsoDate(now = new Date()): string {
+  const y = now.getFullYear();
+  const m = String(now.getMonth() + 1).padStart(2, "0");
+  const d = String(now.getDate()).padStart(2, "0");
+  return `${y}-${m}-${d}`;
+}
+
+export function localTzOffsetMinutes(now = new Date()): number {
+  const offset = -now.getTimezoneOffset();
+  if (!Number.isFinite(offset)) return 0;
+  return Math.max(-840, Math.min(840, Math.trunc(offset)));
+}
+
+export function resolveTodayCostStatus(totals: UsageTotals): UsageCostStatus {
+  if (totals.costStatus) return totals.costStatus;
+  if (totals.usageStatus === "no_data" || totals.turns <= 0) return "no_data";
+  if (totals.unpricedTurns >= totals.turns) return "unknown";
+  if (totals.unpricedTurns > 0) return "partial";
+  if (totals.estimatedCostUsd > 0) return "estimated";
+  return "reported";
+}
+
+export function formatTodayUsageCost(
+  totals: UsageTotals,
+  t: (
+    key: "ambient.todayNoData" | "ambient.todayCostUnknown" | "ambient.todayCostPartial",
+    vars?: Record<string, string | number>,
+  ) => string,
+): { readonly costText: string; readonly costStatus: UsageCostStatus } {
+  const costStatus = resolveTodayCostStatus(totals);
+  if (costStatus === "no_data") {
+    return { costText: t("ambient.todayNoData"), costStatus };
+  }
+  if (costStatus === "unknown") {
+    return { costText: t("ambient.todayCostUnknown"), costStatus };
+  }
+  const amount = totals.resolvedCostUsd ?? totals.costUsd;
+  if (costStatus === "partial") {
+    const formatted =
+      totals.estimatedCostUsd > 0 ? `≈ ${money(amount, false)}` : money(amount, false);
+    return {
+      costText: t("ambient.todayCostPartial", { cost: formatted }),
+      costStatus,
+    };
+  }
+  if (costStatus === "estimated") {
+    return { costText: `≈ ${money(amount, false)}`, costStatus };
+  }
+  return { costText: money(amount, false), costStatus };
+}
+
+export function msUntilNextLocalMidnight(now: Date = new Date()): number {
+  const nextMidnight = new Date(now.getFullYear(), now.getMonth(), now.getDate() + 1, 0, 0, 0, 0);
+  return Math.max(50, nextMidnight.getTime() - now.getTime() + 50);
 }
 
 export function AmbientStatusFooter({ enableLiveQuota }: { enableLiveQuota?: boolean } = {}) {
-  const pathname = useRouterState({ select: (s) => s.location.pathname });
   const socket = useConnectionStore((s) => s.socket);
   const client = useClient();
   const usageApi = useUsageApi();
@@ -386,13 +517,81 @@ export function AmbientStatusFooter({ enableLiveQuota }: { enableLiveQuota?: boo
   const queryClient = useQueryClient();
   const [showUsed, setShowUsed] = useState(false);
   const [lastFailover, setLastFailover] = useState<ProviderFailoverPayload | null>(null);
+  const [todayWindow, setTodayWindow] = useState(() => {
+    const now = new Date();
+    return { day: localIsoDate(now), tzOffsetMinutes: localTzOffsetMinutes(now) };
+  });
 
   useEffect(() => {
-    return onLiveEvent((env) => {
-      if (env.type !== "provider.failover") return;
-      setLastFailover(env.payload);
-      void queryClient.invalidateQueries({ queryKey: usageKeys.limits });
+    let cancelled = false;
+    let midnightTimer: ReturnType<typeof setTimeout> | null = null;
+
+    const clearMidnightTimer = () => {
+      if (midnightTimer !== null) {
+        clearTimeout(midnightTimer);
+        midnightTimer = null;
+      }
+    };
+
+    const updateTodayWindow = () => {
+      const now = new Date();
+      const nextDay = localIsoDate(now);
+      const nextOffset = localTzOffsetMinutes(now);
+      setTodayWindow((prev) =>
+        prev.day === nextDay && prev.tzOffsetMinutes === nextOffset
+          ? prev
+          : { day: nextDay, tzOffsetMinutes: nextOffset },
+      );
+    };
+
+    const scheduleNextMidnight = () => {
+      clearMidnightTimer();
+      if (cancelled) return;
+      midnightTimer = setTimeout(() => {
+        midnightTimer = null;
+        if (cancelled) return;
+        updateTodayWindow();
+        scheduleNextMidnight();
+      }, msUntilNextLocalMidnight());
+    };
+
+    const syncToday = () => {
+      updateTodayWindow();
+      scheduleNextMidnight();
+    };
+
+    scheduleNextMidnight();
+
+    const offLive = onLiveEvent((env) => {
+      if (isAgentEnvelope(env)) {
+        if (env.payload.type === "turn.completed" || env.payload.type === "usage.updated") {
+          syncToday();
+          void queryClient.invalidateQueries({ queryKey: ["usage", "report"] });
+        }
+        return;
+      }
+      if (env.type === "provider.failover") {
+        setLastFailover(env.payload);
+        void queryClient.invalidateQueries({ queryKey: usageKeys.limits });
+        return;
+      }
+      if (env.type === "session.updated" || env.type === "automation_run.updated") {
+        syncToday();
+        void queryClient.invalidateQueries({ queryKey: ["usage", "report"] });
+      }
     });
+    const onVisible = () => {
+      if (document.visibilityState === "visible") syncToday();
+    };
+    window.addEventListener("focus", syncToday);
+    document.addEventListener("visibilitychange", onVisible);
+    return () => {
+      cancelled = true;
+      clearMidnightTimer();
+      offLive();
+      window.removeEventListener("focus", syncToday);
+      document.removeEventListener("visibilitychange", onVisible);
+    };
   }, [queryClient]);
 
   const shouldFetchQuota =
@@ -405,6 +604,34 @@ export function AmbientStatusFooter({ enableLiveQuota }: { enableLiveQuota?: boo
     staleTime: 60_000,
     retry: false,
   });
+
+  const todayUsage = useUsageReport(
+    shouldFetchQuota
+      ? {
+          from: todayWindow.day,
+          to: todayWindow.day,
+          tzOffsetMinutes: todayWindow.tzOffsetMinutes,
+        }
+      : null,
+  );
+  const todayState = !shouldFetchQuota
+    ? "idle"
+    : todayUsage.isError
+      ? "error"
+      : todayUsage.data
+        ? "ready"
+        : "loading";
+  const todayFormatted =
+    todayState === "ready" && todayUsage.data
+      ? formatTodayUsageCost(todayUsage.data.totals, t)
+      : null;
+  const todayLabel =
+    todayFormatted && todayUsage.data
+      ? t("ambient.todayCompact", {
+          count: todayUsage.data.totals.turns,
+          cost: todayFormatted.costText,
+        })
+      : t("ambient.todayUnavailable");
 
   const quotas = useMemo(
     () => summarizeProviderQuotas(rateLimits.data?.windows ?? []),
@@ -437,10 +664,20 @@ export function AmbientStatusFooter({ enableLiveQuota }: { enableLiveQuota?: boo
         ? t("ambient.connecting")
         : t("ambient.offline");
 
+  const hasActionableStatus =
+    socket !== "open" ||
+    Boolean(limitedGrade) ||
+    quotas.length > 0 ||
+    Boolean(lastFailover?.to) ||
+    openInboxCount > 0 ||
+    activeRuns > 0 ||
+    Boolean(snapshot?.af?.hold);
+
   return (
     <footer
       data-testid="ambient-footer"
-      className="statusbar hidden h-[30px] shrink-0 font-mono sm:flex"
+      data-idle={hasActionableStatus ? undefined : "true"}
+      className="statusbar hidden h-[30px] shrink-0 tabular-nums md:flex"
     >
       <span className="sb" data-testid="statusbar-connection">
         <span className="dot" style={{ background: dotColor }} />
@@ -561,30 +798,39 @@ export function AmbientStatusFooter({ enableLiveQuota }: { enableLiveQuota?: boo
         </>
       )}
 
-      <span className="hidden min-w-0 flex-1 truncate text-center text-fg4/80 xl:inline">
-        {t(footerHintKey(pathname))}
-      </span>
-      <span className="flex-1 xl:hidden" />
+      <span className="flex-1" />
 
-      {openInboxCount > 0 && (
-        <Link
-          to="/inbox"
-          data-testid="statusbar-needs-you"
-          className="sb transition-opacity hover:opacity-90"
-          style={{ color: "var(--needs)" }}
-        >
-          <AlertCircle className="size-3 shrink-0" />
-          <span className="tabular-nums">
-            {t("ambient.needsYouCompact", { count: openInboxCount })}
-          </span>
-        </Link>
-      )}
+      <Link
+        to="/reports"
+        data-testid="statusbar-today"
+        data-state={todayState}
+        data-cost-status={todayFormatted?.costStatus}
+        title={todayState === "error" ? t("ambient.todayError") : undefined}
+        className="sb text-fg4 transition-colors hover:text-fg2"
+      >
+        <span className="tabular-nums">{todayLabel}</span>
+      </Link>
+
+      <Link
+        to="/inbox"
+        data-testid="statusbar-needs-you"
+        className={cn(
+          "sb transition-opacity hover:opacity-90",
+          openInboxCount === 0 && "text-fg4 hover:text-fg2",
+        )}
+        style={openInboxCount > 0 ? { color: "var(--needs)" } : undefined}
+      >
+        {openInboxCount > 0 && <AlertCircle className="size-3 shrink-0" />}
+        <span className="tabular-nums">
+          {t("ambient.confirmCompact", { count: openInboxCount })}
+        </span>
+      </Link>
 
       <span
         data-testid="statusbar-working-count"
         className={cn("sb tabular-nums", activeRuns > 0 ? "text-fg2" : "text-fg4")}
       >
-        <Activity className="size-3 shrink-0" />
+        {activeRuns > 0 && <Activity className="size-3 shrink-0" />}
         <span>{t("ambient.workingCompact", { count: activeRuns })}</span>
       </span>
 

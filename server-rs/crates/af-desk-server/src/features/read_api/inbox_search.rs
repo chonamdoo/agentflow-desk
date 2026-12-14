@@ -3,6 +3,7 @@ use http::StatusCode;
 use http_body_util::Full;
 use hyper::Response;
 
+use super::registry::Registry;
 use crate::auth::try_decode_uri_component;
 use crate::routes_batch1::{
     AF_INBOX_ID_PREFIX, Batch1Context, db_error_response, parse_query_map, run_db,
@@ -23,7 +24,18 @@ pub async fn handle(path: &str, ctx: &Batch1Context<'_>) -> Option<Response<Full
             _ => Vec::new(),
         };
         let res = run_db(ctx.db, move |db| {
-            db.list_inbox(status.as_deref(), project_id.as_deref(), limit)
+            let registry = Registry::aliases(db)?;
+            let mut project_id = project_id;
+            if let Some(id) = &mut project_id {
+                registry.storage_id(id);
+            }
+            let mut items = db.list_inbox(status.as_deref(), project_id.as_deref(), limit)?;
+            for item in &mut items {
+                if let Some(id) = &mut item.project_id {
+                    registry.public_id(id);
+                }
+            }
+            Ok(items)
         })
         .await;
         return Some(match res {
@@ -84,7 +96,14 @@ pub async fn handle(path: &str, ctx: &Batch1Context<'_>) -> Option<Response<Full
             });
         }
         let item_id = id.to_string();
-        let res = run_db(ctx.db, move |db| db.get_inbox_item(&item_id)).await;
+        let res = run_db(ctx.db, move |db| {
+            let mut item = db.get_inbox_item(&item_id)?;
+            if let Some(id) = &mut item.project_id {
+                Registry::aliases(db)?.public_id(id);
+            }
+            Ok(item)
+        })
+        .await;
         return Some(match res {
             Ok(item) => json_response_opts(StatusCode::OK, &item, ctx.csp_host, ctx.skip_csp),
             Err(err) => db_error_response(err, ctx),
@@ -128,6 +147,21 @@ pub async fn handle(path: &str, ctx: &Batch1Context<'_>) -> Option<Response<Full
         ) {
             return bad_request("Invalid role");
         }
+        let has_speaker = q.contains_key("speaker");
+        if has_speaker
+            && let crate::capability::State::Unavailable(reason) =
+                crate::capability::conversation_quote_state(&ctx.capability_probe)
+        {
+            return Some(crate::capability::unavailable_response(
+                crate::capability::Capability::SessionsConversationQuote,
+                reason,
+                ctx.csp_host,
+                ctx.skip_csp,
+            ));
+        }
+        if !matches!(q.get("speaker").map(String::as_str), None | Some("owner")) {
+            return bad_request("Invalid speaker");
+        }
         let exclude_archived = match q.get("includeArchived").map(String::as_str) {
             None | Some("true") => false,
             Some("false") => true,
@@ -149,7 +183,27 @@ pub async fn handle(path: &str, ctx: &Batch1Context<'_>) -> Option<Response<Full
             }
             _ => return bad_request("Invalid search cursor"),
         };
+        if q.get("speaker").map(String::as_str) == Some("owner") {
+            return Some(
+                crate::conversation_recall::handle_owner_transcript_search(
+                    ctx,
+                    crate::conversation_recall::OwnerTranscriptSearchRequest {
+                        query_text,
+                        project_id: q.remove("projectId"),
+                        session_id: q.remove("sessionId"),
+                        role: q.remove("role"),
+                        exclude_archived,
+                        limit,
+                        cursor,
+                    },
+                )
+                .await,
+            );
+        }
         let res = run_db(ctx.db, move |db| {
+            if let Some(id) = q.get_mut("projectId") {
+                Registry::aliases(db)?.storage_id(id);
+            }
             let scope = af_desk_db::TranscriptSearchScope {
                 project_id: q.get("projectId").map(String::as_str),
                 session_id: q.get("sessionId").map(String::as_str),

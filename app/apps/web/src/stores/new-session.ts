@@ -1,29 +1,35 @@
 import type { UserInputInit } from "@codeden/contracts";
 import { create } from "zustand";
-import { persist } from "zustand/middleware";
 import { type DraftChoice, emptyChoice } from "@/lib/new-session";
+import type { MaterialDraftRef } from "@/lib/project-materials";
+import { draftsLocked, useConnectionStore } from "./connection";
 
-/** A project's New session draft besides its text: the options picked and the work key. */
-export interface NewSessionDraft {
-  choice: DraftChoice;
-  /** Optional §8.4 work key; sessions with the same key are flagged as duplicates. */
-  workKey: string;
+export interface StarterIssueDraftRef {
+  readonly repo: string;
+  readonly number: number;
+  readonly title: string;
+  readonly syncedAt: string | null;
 }
 
-export const emptyNewSessionDraft: NewSessionDraft = { choice: emptyChoice, workKey: "" };
+export interface NewSessionDraft {
+  choice: DraftChoice;
+  workKey: string;
+  starterIssue?: StarterIssueDraftRef | null;
+  materialRef?: MaterialDraftRef | null;
+}
+
+export const emptyNewSessionDraft: NewSessionDraft = {
+  choice: emptyChoice,
+  workKey: "",
+};
 
 interface NewSessionState {
-  /** By project id. Kept in the browser (localStorage), never on the server. */
   drafts: Record<string, NewSessionDraft>;
-  /**
-   * The first message of a session started from a draft, by session id, until its transcript
-   * shows it: the session view shows it straight away while the worktree is prepared. In memory
-   * only.
-   */
   firstMessages: Record<string, UserInputInit>;
   setChoice: (projectId: string, choice: Partial<DraftChoice>) => void;
   setWorkKey: (projectId: string, workKey: string) => void;
-  /** Forget a project's draft options and work key (after its session started). */
+  setStarterIssue: (projectId: string, starterIssue: StarterIssueDraftRef | null) => void;
+  setMaterialRef: (projectId: string, materialRef: MaterialDraftRef | null) => void;
   reset: (projectId: string) => void;
   setFirstMessage: (sessionId: string, input: UserInputInit) => void;
 }
@@ -35,31 +41,50 @@ export function getNewSessionDraft(
   return state.drafts[projectId] ?? emptyNewSessionDraft;
 }
 
-/** The New session drafts' options and work keys, and the first messages they sent. */
-export const useNewSessionStore = create<NewSessionState>()(
-  persist(
-    (set) => ({
-      drafts: {},
-      firstMessages: {},
-      setChoice: (projectId, choice) =>
-        set((s) => {
-          const d = getNewSessionDraft(s, projectId);
-          return {
-            drafts: { ...s.drafts, [projectId]: { ...d, choice: { ...d.choice, ...choice } } },
-          };
-        }),
-      setWorkKey: (projectId, workKey) =>
-        set((s) => ({
-          drafts: { ...s.drafts, [projectId]: { ...getNewSessionDraft(s, projectId), workKey } },
-        })),
-      reset: (projectId) =>
-        set((s) => {
-          const { [projectId]: _gone, ...rest } = s.drafts;
-          return { drafts: rest };
-        }),
-      setFirstMessage: (sessionId, input) =>
-        set((s) => ({ firstMessages: { ...s.firstMessages, [sessionId]: input } })),
-    }),
-    { name: "codeden.new-session", partialize: ({ drafts }) => ({ drafts }) },
-  ),
-);
+export const useNewSessionStore = create<NewSessionState>()((set) => {
+  const update = (change: (state: NewSessionState) => Partial<NewSessionState>) => {
+    if (!draftsLocked(useConnectionStore.getState())) set(change);
+  };
+  return {
+    drafts: {},
+    firstMessages: {},
+    setChoice: (projectId, choice) =>
+      update((s) => {
+        const d = getNewSessionDraft(s, projectId);
+        return {
+          drafts: { ...s.drafts, [projectId]: { ...d, choice: { ...d.choice, ...choice } } },
+        };
+      }),
+    setWorkKey: (projectId, workKey) =>
+      update((s) => ({
+        drafts: { ...s.drafts, [projectId]: { ...getNewSessionDraft(s, projectId), workKey } },
+      })),
+    setStarterIssue: (projectId, starterIssue) =>
+      update((s) => {
+        const { starterIssue: _prev, ...rest } = getNewSessionDraft(s, projectId);
+        return {
+          drafts: {
+            ...s.drafts,
+            [projectId]: starterIssue ? { ...rest, starterIssue } : rest,
+          },
+        };
+      }),
+    setMaterialRef: (projectId, materialRef) =>
+      update((s) => {
+        const { materialRef: _prev, ...rest } = getNewSessionDraft(s, projectId);
+        return {
+          drafts: {
+            ...s.drafts,
+            [projectId]: materialRef ? { ...rest, materialRef } : rest,
+          },
+        };
+      }),
+    reset: (projectId) =>
+      update((s) => {
+        const { [projectId]: _gone, ...rest } = s.drafts;
+        return { drafts: rest };
+      }),
+    setFirstMessage: (sessionId, input) =>
+      update((s) => ({ firstMessages: { ...s.firstMessages, [sessionId]: input } })),
+  };
+});

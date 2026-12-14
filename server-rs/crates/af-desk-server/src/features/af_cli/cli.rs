@@ -7,11 +7,11 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use af_desk_db::bot_policy::AutonomyLevel;
-use af_desk_db::write::{new_uuid, now_iso, write_json_atomic};
+use af_desk_db::write::{new_uuid, now_iso};
 use af_desk_db::{DeskDb, ProjectionReader, normalize_autonomy_level};
 use af_redact::{
     SecretVerdict, inspect_text_for_persistence, is_sensitive_json_key,
-    redact_text_secrets_untruncated_json, redacted_marker,
+    redact_sensitive_text_untruncated, redact_text_secrets_untruncated_json, redacted_marker,
 };
 use bytes::Bytes;
 use http::{Method, StatusCode};
@@ -28,11 +28,12 @@ use super::grade_d_model_preset::{
 use super::start_model::{
     StartModelArgs, codex_managed_start_refusal, requested_start_model, select_start_model,
 };
+use crate::features::read_api::registry::Registry;
 use crate::providers::SupportedProvider;
 use crate::publish_credential::{
     PublishCredentialHandle, strip_publish_credential_env_with_isolation,
 };
-use crate::routes_batch1::run_db;
+use crate::routes_batch1::{db_error_response, run_db};
 use crate::routes_batch2::{Batch2Context, parse_json_body, parse_json_body_or_empty_obj};
 use crate::routes_wave0::{json_error_opts, json_response_opts};
 
@@ -48,7 +49,6 @@ struct AfAuditLogState {
 }
 
 static AF_CALLS_LOG_STATE: OnceLock<Mutex<HashMap<PathBuf, AfAuditLogState>>> = OnceLock::new();
-static AF_INCIDENTS_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
 static DESK_HOST_IDS: OnceLock<Mutex<HashMap<(PathBuf, PathBuf), String>>> = OnceLock::new();
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -155,9 +155,14 @@ pub async fn handle(
 ) -> Option<Response<Full<Bytes>>> {
     if path == "/af/diagnostics" && *method == Method::GET {
         let payload = if let Ok(guard) = ctx.state.diagnostics.lock() {
+            let traces: Vec<Value> = guard
+                .traces
+                .iter()
+                .map(|trace| sanitize_diagnostic_trace_for_output(trace, ctx.install_token))
+                .collect();
             json!({
                 "enabled": guard.enabled,
-                "traces": guard.traces,
+                "traces": traces,
             })
         } else {
             json!({ "enabled": false, "traces": [] })
@@ -195,10 +200,11 @@ pub async fn handle(
             Ok(v) => v,
             Err(r) => return Some(*r),
         };
+        let sanitized_body = sanitize_diagnostic_json(&body, ctx.install_token);
         let trace = json!({
             "id": new_uuid(),
             "ts": now_iso(),
-            "payload": body,
+            "payload": sanitized_body,
         });
         if let Ok(mut guard) = ctx.state.diagnostics.lock() {
             if guard.traces.len() >= 200 {
@@ -249,30 +255,13 @@ pub async fn handle(
     }
 
     if path == "/af/incidents" && *method == Method::GET {
-        let store = read_incidents_store(ctx.data_dir);
-        return Some(json_response_opts(
-            StatusCode::OK,
-            &store,
-            ctx.csp_host,
-            ctx.skip_csp,
-        ));
+        return Some(super::incidents::handle_get_incidents(ctx));
     }
 
     if let Some(draft_id) = path.strip_prefix("/af/incidents/drafts/")
         && *method == Method::GET
     {
-        let store = read_incidents_store(ctx.data_dir);
-        let found = store.get("drafts").and_then(|d| d.get(draft_id)).cloned();
-        return Some(match found {
-            Some(v) => json_response_opts(StatusCode::OK, &v, ctx.csp_host, ctx.skip_csp),
-            None => json_error_opts(
-                StatusCode::NOT_FOUND,
-                "draft_not_found",
-                "Incident draft not found",
-                ctx.csp_host,
-                ctx.skip_csp,
-            ),
-        });
+        return Some(super::incidents::handle_get_draft(ctx, draft_id));
     }
 
     if let Some(action) = path.strip_prefix("/af/incidents/")
@@ -296,12 +285,8 @@ pub async fn handle(
             Ok(v) => v,
             Err(r) => return Some(*r),
         };
-        let (id, record) = record_incident_action(ctx.data_dir, action, &body);
-        return Some(json_response_opts(
-            StatusCode::OK,
-            &json!({ "ok": true, "id": id, "record": record }),
-            ctx.csp_host,
-            ctx.skip_csp,
+        return Some(super::incidents::handle_post_incident_action(
+            ctx, action, &body,
         ));
     }
 
@@ -318,6 +303,9 @@ pub async fn handle(
             Ok(v) => v,
             Err(r) => return Some(*r),
         };
+        if op == "act" {
+            return Some(handle_af_act(ctx, &body).await);
+        }
         let discovery = ctx.model_discovery.cloned();
         let data_dir = ctx.data_dir.to_path_buf();
         let resolve = move |provider: SupportedProvider, id: &str| {
@@ -348,10 +336,17 @@ pub async fn handle(
         };
         let cwd = if needs_project {
             let pid = body.get("project").and_then(Value::as_str).unwrap_or("");
-            match resolve_af_project_cwd(ctx.data_dir, pid) {
-                Some(p) => p,
-                None if !pid.is_empty() => PathBuf::from(pid),
-                None => ctx.data_dir.to_path_buf(),
+            if op == "start" && !pid.is_empty() {
+                match super::review::resolve_start_project(pid.trim(), ctx).await {
+                    Ok((_, root)) => root,
+                    Err(resp) => return Some(resp),
+                }
+            } else {
+                match resolve_af_project_cwd(ctx.data_dir, pid) {
+                    Some(p) => p,
+                    None if !pid.is_empty() && Path::new(pid).is_dir() => PathBuf::from(pid),
+                    None => ctx.data_dir.to_path_buf(),
+                }
             }
         } else {
             ctx.data_dir.to_path_buf()
@@ -406,7 +401,7 @@ pub async fn handle(
             };
             started_host_id = Some(host_id);
         }
-        if op == "install" && !argv.iter().any(|a| a == "--root") {
+        if op == "install" && !argv.iter().any(|a| a == "--root" || a == "--project") {
             argv.push("--root".to_string());
             argv.push(cwd.display().to_string());
             if body
@@ -423,9 +418,7 @@ pub async fn handle(
         } else {
             AfCallKind::Write
         };
-        let human = op != "cost"
-            && (matches!(op, "start" | "abort" | "abort-run" | "claim" | "close")
-                || body.get("human").and_then(Value::as_bool).unwrap_or(false));
+        let human = kind == AfCallKind::Write;
         let force_cleanup = body.get("forceCleanup").and_then(Value::as_bool);
         if op == "start" || op == "pm-start" {
             let start_host_mode = ctx.host_state.current_mode();
@@ -512,6 +505,16 @@ pub async fn handle(
                 );
             });
         }
+        let removal_id = if op == "project-remove"
+            && let Some(target) = non_empty_body_str(&body, &["id", "project"]).map(str::to_owned)
+        {
+            match run_db(ctx.db, move |db| Registry::removal_id(db, target)).await {
+                Ok(id) => id,
+                Err(err) => return Some(db_error_response(err, &ctx.as_batch1())),
+            }
+        } else {
+            None
+        };
         let mut res = invoke_af_with_options(AfInvokeOptions {
             home_dir: ctx.data_dir,
             cwd: &cwd,
@@ -528,11 +531,13 @@ pub async fn handle(
             && let Ok(out) = &res
             && !out.timed_out
             && out.code == Some(0)
-            && let Some(root) = crate::policy_shadow::extract_explicit_flag_value(&argv, "--root")
         {
+            let root = crate::policy_shadow::extract_explicit_flag_value(&argv, "--root")
+                .map(ToString::to_string)
+                .unwrap_or_else(|| cwd.display().to_string());
             ctx.state
                 .provider_update
-                .record_af_install_success(ctx.data_dir, root);
+                .record_af_install_success(ctx.data_dir, &root);
         }
         if op == "start"
             && let Ok(ref out) = res
@@ -573,55 +578,770 @@ pub async fn handle(
             })
             .await;
         }
-        if op == "project-remove"
-            && let Ok(ref out) = res
-            && !out.timed_out
-            && out.code == Some(0)
-            && let Some(remove_target) =
-                non_empty_body_str(&body, &["id", "project"]).map(ToString::to_string)
-        {
-            let _ = run_db(ctx.db, move |db| {
-                if db.archive_project(&remove_target).is_err()
-                    && let Ok(projects) = db.list_projects(false)
-                    && let Some(matched) = projects.into_iter().find(|p| p.path == remove_target)
+        let mutated = kind == AfCallKind::Write
+            && res
+                .as_ref()
+                .is_ok_and(|out| !out.timed_out && out.code == Some(0));
+        let response = match (op, res) {
+            ("project-add", result) => project_add_result_response(result, ctx).await,
+            ("project-remove", Ok(out)) => {
+                if mutated
+                    && let Some(id) = removal_id
+                    && let Err(err) = run_db(ctx.db, move |db| db.archive_project(&id)).await
                 {
-                    let _ = db.archive_project(&matched.id);
+                    db_error_response(err, &ctx.as_batch1())
+                } else {
+                    project_remove_result_response(&out, ctx)
                 }
-                Ok(())
-            })
-            .await;
+            }
+            ("start", Ok(out)) => af_start_result_response(&out, ctx),
+            (_, result) => af_result_response(result, ctx),
+        };
+        if mutated
+            && let Some(state) = &ctx.server_state
+            && let Some(projector) = &state.af_projector
+        {
+            projector.notify_refresh();
         }
-        if op == "project-remove" {
-            return Some(match res {
-                Ok(out) => project_remove_result_response(&out, ctx),
-                Err(err) => json_error_opts(
-                    StatusCode::BAD_GATEWAY,
-                    err.code,
-                    &err.message,
-                    ctx.csp_host,
-                    ctx.skip_csp,
-                ),
-            });
-        }
-        if op == "project-add" {
-            return Some(project_add_result_response(res, ctx).await);
-        }
-        if op == "start" {
-            return Some(match res {
-                Ok(out) => af_start_result_response(&out, ctx),
-                Err(err) => json_error_opts(
-                    StatusCode::BAD_GATEWAY,
-                    err.code,
-                    &err.message,
-                    ctx.csp_host,
-                    ctx.skip_csp,
-                ),
-            });
-        }
-        return Some(af_result_response(res, ctx));
+        return Some(response);
     }
 
     None
+}
+
+fn parse_safe_action_argv(val: Option<&Value>) -> Option<Vec<String>> {
+    let items = val?.as_array()?;
+    if items.is_empty() {
+        return None;
+    }
+    let mut out = Vec::with_capacity(items.len());
+    for item in items {
+        let s = item.as_str()?;
+        if s.is_empty() || s.contains('\0') {
+            return None;
+        }
+        out.push(s.to_string());
+    }
+    Some(out)
+}
+
+fn worktree_matches_run(candidate: &str, run_id: &str, run_json: &Value) -> bool {
+    if candidate.is_empty() {
+        return false;
+    }
+    let expected_int = format!("int-{run_id}");
+    match run_json
+        .get("worktree")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+    {
+        Some(wt) => candidate == wt || candidate == expected_int,
+        None => candidate == expected_int,
+    }
+}
+
+fn json_field_as_string(val: Option<&Value>) -> Option<String> {
+    match val {
+        Some(Value::String(s)) if !s.is_empty() => Some(s.clone()),
+        Some(Value::Number(n)) => Some(n.to_string()),
+        _ => None,
+    }
+}
+
+fn is_valid_approve_argv(argv: &[String], run_id: &str, action: &Value, run_json: &Value) -> bool {
+    if argv.first().map(String::as_str) != Some("continue") {
+        return false;
+    }
+    let mut run_count = 0usize;
+    let mut approve_token: Option<&str> = None;
+    let mut approve_count = 0usize;
+    let mut worktree_count = 0usize;
+    let mut i = 1usize;
+    while i < argv.len() {
+        match argv[i].as_str() {
+            "--run" => {
+                let Some(val) = argv.get(i + 1) else {
+                    return false;
+                };
+                if val != run_id {
+                    return false;
+                }
+                run_count += 1;
+                i += 2;
+            }
+            "--approve" => {
+                let Some(val) = argv.get(i + 1) else {
+                    return false;
+                };
+                if val.is_empty() {
+                    return false;
+                }
+                approve_token = Some(val.as_str());
+                approve_count += 1;
+                i += 2;
+            }
+            "--worktree" => {
+                let Some(val) = argv.get(i + 1) else {
+                    return false;
+                };
+                if !worktree_matches_run(val, run_id, run_json) {
+                    return false;
+                }
+                worktree_count += 1;
+                i += 2;
+            }
+            _ => return false,
+        }
+    }
+    if run_count != 1 || approve_count != 1 || worktree_count > 1 {
+        return false;
+    }
+    let Some(token) = approve_token else {
+        return false;
+    };
+    if let Some(expected) = action
+        .get("approval_id")
+        .or_else(|| action.get("token"))
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        && token != expected
+    {
+        return false;
+    }
+    true
+}
+
+fn is_valid_spec_confirm_argv(
+    argv: &[String],
+    run_id: &str,
+    action: &Value,
+    run_json: &Value,
+) -> bool {
+    if argv.first().map(String::as_str) != Some("spec")
+        || argv.get(1).map(String::as_str) != Some("confirm")
+    {
+        return false;
+    }
+    let mut worktree_count = 0usize;
+    let mut run_count = 0usize;
+    let mut rev_val: Option<&str> = None;
+    let mut rev_count = 0usize;
+    let mut delta_val: Option<&str> = None;
+    let mut delta_count = 0usize;
+    let mut i = 2usize;
+    while i < argv.len() {
+        match argv[i].as_str() {
+            "--worktree" => {
+                let Some(val) = argv.get(i + 1) else {
+                    return false;
+                };
+                if !worktree_matches_run(val, run_id, run_json) {
+                    return false;
+                }
+                worktree_count += 1;
+                i += 2;
+            }
+            "--run" => {
+                let Some(val) = argv.get(i + 1) else {
+                    return false;
+                };
+                if val != run_id {
+                    return false;
+                }
+                run_count += 1;
+                i += 2;
+            }
+            "--spec-rev" => {
+                let Some(val) = argv.get(i + 1) else {
+                    return false;
+                };
+                if val.is_empty() || !val.bytes().all(|b| b.is_ascii_digit()) {
+                    return false;
+                }
+                rev_val = Some(val.as_str());
+                rev_count += 1;
+                i += 2;
+            }
+            "--delta" => {
+                let Some(val) = argv.get(i + 1) else {
+                    return false;
+                };
+                if val.is_empty() {
+                    return false;
+                }
+                delta_val = Some(val.as_str());
+                delta_count += 1;
+                i += 2;
+            }
+            _ => return false,
+        }
+    }
+    if worktree_count != 1 || run_count > 1 || rev_count != 1 || delta_count != 1 {
+        return false;
+    }
+    if let Some(expected_rev) = json_field_as_string(action.get("spec_rev"))
+        && rev_val != Some(expected_rev.as_str())
+    {
+        return false;
+    }
+    if let Some(expected_delta) = action
+        .get("delta")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        && delta_val != Some(expected_delta)
+    {
+        return false;
+    }
+    true
+}
+
+fn is_valid_spec_approve_argv(
+    argv: &[String],
+    run_id: &str,
+    action: &Value,
+    run_json: &Value,
+) -> bool {
+    if argv.first().map(String::as_str) != Some("spec")
+        || argv.get(1).map(String::as_str) != Some("approve")
+    {
+        return false;
+    }
+    let mut worktree_count = 0usize;
+    let mut run_count = 0usize;
+    let mut rev_val: Option<&str> = None;
+    let mut rev_count = 0usize;
+    let mut spec_id: Option<&str> = None;
+    let mut i = 2usize;
+    while i < argv.len() {
+        match argv[i].as_str() {
+            "--worktree" => {
+                let Some(val) = argv.get(i + 1) else {
+                    return false;
+                };
+                if !worktree_matches_run(val, run_id, run_json) {
+                    return false;
+                }
+                worktree_count += 1;
+                i += 2;
+            }
+            "--run" => {
+                let Some(val) = argv.get(i + 1) else {
+                    return false;
+                };
+                if val != run_id {
+                    return false;
+                }
+                run_count += 1;
+                i += 2;
+            }
+            "--spec-rev" => {
+                let Some(val) = argv.get(i + 1) else {
+                    return false;
+                };
+                if val.is_empty() || !val.bytes().all(|b| b.is_ascii_digit()) {
+                    return false;
+                }
+                rev_val = Some(val.as_str());
+                rev_count += 1;
+                i += 2;
+            }
+            "--" => {
+                if spec_id.is_some() || i + 2 != argv.len() || argv[i + 1].is_empty() {
+                    return false;
+                }
+                spec_id = Some(argv[i + 1].as_str());
+                i += 2;
+            }
+            raw if !raw.starts_with('-') => {
+                if spec_id.is_some() || raw.is_empty() {
+                    return false;
+                }
+                spec_id = Some(raw);
+                i += 1;
+            }
+            _ => return false,
+        }
+    }
+    if worktree_count != 1 || run_count > 1 || rev_count != 1 {
+        return false;
+    }
+    let Some(id) = spec_id else {
+        return false;
+    };
+    if let Some(expected_id) = action
+        .get("spec_id")
+        .or_else(|| action.get("spec"))
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        && id != expected_id
+    {
+        return false;
+    }
+    if let Some(expected_rev) = json_field_as_string(action.get("spec_rev"))
+        && rev_val != Some(expected_rev.as_str())
+    {
+        return false;
+    }
+    true
+}
+
+fn extract_live_needs_you_run(
+    snapshot: &Value,
+    project_id: &str,
+    run_id: &str,
+    machine_state_root: Option<&str>,
+) -> Option<Value> {
+    let top_state_root = snapshot.get("state_root").and_then(Value::as_str);
+    let projects = snapshot.get("projects").and_then(Value::as_array)?;
+    let proj = projects.iter().find(|entry| {
+        let board = entry
+            .get("board")
+            .filter(|v| v.is_object())
+            .unwrap_or(entry);
+        entry.get("id").and_then(Value::as_str) == Some(project_id)
+            || board
+                .get("project")
+                .and_then(|p| p.get("id"))
+                .and_then(Value::as_str)
+                == Some(project_id)
+    })?;
+    let board = proj.get("board").filter(|v| v.is_object()).unwrap_or(proj);
+    let proj_state_root = board
+        .get("project")
+        .and_then(|p| p.get("state_root"))
+        .and_then(Value::as_str)
+        .or(top_state_root);
+    if af_desk_db::state_roots_differ(proj_state_root, machine_state_root) {
+        return None;
+    }
+    let cards = board.get("cards").and_then(Value::as_array)?;
+    let has_needs_you_card = cards.iter().any(|card| {
+        card.get("run").and_then(Value::as_str) == Some(run_id)
+            && card.get("card_state").and_then(Value::as_str) == Some("NEEDS_YOU")
+    });
+    if !has_needs_you_card {
+        return None;
+    }
+    let runs = board.get("runs").and_then(Value::as_array)?;
+    let run_val = runs.iter().find(|run| {
+        run.get("run").and_then(Value::as_str) == Some(run_id)
+            && run.get("card_state").and_then(Value::as_str) == Some("NEEDS_YOU")
+    })?;
+    Some(run_val.clone())
+}
+
+fn resolve_validated_act_command(
+    run_id: &str,
+    op: &str,
+    index: usize,
+    action_key: &str,
+    body: &Value,
+    run_json: &Value,
+) -> Result<(Vec<String>, Option<String>), (StatusCode, &'static str, &'static str)> {
+    if run_json.get("card_state").and_then(Value::as_str) != Some("NEEDS_YOU") {
+        return Err((
+            StatusCode::CONFLICT,
+            "action_unavailable",
+            "Run is no longer waiting for human action.",
+        ));
+    }
+    let Some(actions) = run_json.get("actions").and_then(Value::as_array) else {
+        return Err((
+            StatusCode::CONFLICT,
+            "action_unavailable",
+            "Latest board has no executable actions for this run.",
+        ));
+    };
+    let matches: Vec<(usize, &Value)> = actions
+        .iter()
+        .enumerate()
+        .filter(|(_, item)| {
+            item.get("op").and_then(Value::as_str) == Some(op)
+                && super::attach_inbox::af_action_key(item).as_deref() == Some(action_key)
+        })
+        .collect();
+    if matches.len() != 1 || matches[0].0 != index {
+        return Err((
+            StatusCode::CONFLICT,
+            "action_unavailable",
+            "Requested action is missing, stale, or ambiguous on the latest board.",
+        ));
+    }
+    let action = matches[0].1;
+    match op {
+        "approve" => {
+            let Some(argv) = parse_safe_action_argv(action.get("argv")) else {
+                return Err((
+                    StatusCode::CONFLICT,
+                    "action_unavailable",
+                    "Approval action has invalid argv on the latest board.",
+                ));
+            };
+            if !is_valid_approve_argv(&argv, run_id, action, run_json) {
+                return Err((
+                    StatusCode::CONFLICT,
+                    "action_unavailable",
+                    "Approval action argv does not match the allowed continue --approve contract.",
+                ));
+            }
+            Ok((argv, None))
+        }
+        "spec_approve" => {
+            let Some(argv) = parse_safe_action_argv(action.get("argv")) else {
+                return Err((
+                    StatusCode::CONFLICT,
+                    "action_unavailable",
+                    "Spec action has invalid argv on the latest board.",
+                ));
+            };
+            if !is_valid_spec_approve_argv(&argv, run_id, action, run_json) {
+                return Err((
+                    StatusCode::CONFLICT,
+                    "action_unavailable",
+                    "Spec action argv does not match the allowed spec approve contract.",
+                ));
+            }
+            Ok((argv, None))
+        }
+        "spec_confirm" => {
+            let Some(argv) = parse_safe_action_argv(action.get("argv")) else {
+                return Err((
+                    StatusCode::CONFLICT,
+                    "action_unavailable",
+                    "Spec action has invalid argv on the latest board.",
+                ));
+            };
+            if !is_valid_spec_confirm_argv(&argv, run_id, action, run_json) {
+                return Err((
+                    StatusCode::CONFLICT,
+                    "action_unavailable",
+                    "Spec action argv does not match the allowed spec confirm contract.",
+                ));
+            }
+            Ok((argv, None))
+        }
+        "decide" => {
+            let Some(decision_id) = action
+                .get("decision")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+            else {
+                return Err((
+                    StatusCode::CONFLICT,
+                    "action_unavailable",
+                    "Decision action is missing decision identifier.",
+                ));
+            };
+            if action.get("input").and_then(Value::as_str) == Some("text") {
+                let Some(text) = body
+                    .get("text")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.trim().is_empty())
+                else {
+                    return Err((
+                        StatusCode::BAD_REQUEST,
+                        "invalid_request",
+                        "Non-empty text answer is required for text decision actions.",
+                    ));
+                };
+                let Some(argv) = parse_safe_action_argv(action.get("argv")) else {
+                    return Err((
+                        StatusCode::CONFLICT,
+                        "action_unavailable",
+                        "Text decision action has invalid argv on the latest board.",
+                    ));
+                };
+                if !super::attach_inbox::is_valid_text_decision_argv(&argv)
+                    || !worktree_matches_run(&argv[3], run_id, run_json)
+                    || argv[5] != run_id
+                    || argv[7] != decision_id
+                {
+                    return Err((
+                        StatusCode::CONFLICT,
+                        "action_unavailable",
+                        "Text decision argv failed contract validation.",
+                    ));
+                }
+                return Ok((argv, Some(text.to_string())));
+            }
+            let Some(choices) = action.get("choices").and_then(Value::as_array) else {
+                return Err((
+                    StatusCode::CONFLICT,
+                    "action_unavailable",
+                    "Decision action has no choices on the latest board.",
+                ));
+            };
+            let req_choice = body
+                .get("choice")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty());
+            let req_choice_key = body
+                .get("choice_key")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty());
+            if req_choice.is_none() && req_choice_key.is_none() {
+                return Err((
+                    StatusCode::BAD_REQUEST,
+                    "invalid_request",
+                    "Decision choice or choice_key is required.",
+                ));
+            }
+            let matched_choices: Vec<&Value> = choices
+                .iter()
+                .filter(|choice| {
+                    let key_ok = req_choice_key.is_none_or(|want| {
+                        super::attach_inbox::af_action_choice_key(choice).as_deref() == Some(want)
+                    });
+                    let label_ok = req_choice.is_none_or(|want| {
+                        choice.get("label").and_then(Value::as_str) == Some(want)
+                    });
+                    key_ok && label_ok
+                })
+                .collect();
+            if matched_choices.len() != 1 {
+                return Err((
+                    StatusCode::CONFLICT,
+                    "action_unavailable",
+                    "Decision choice is missing, stale, or ambiguous on the latest board.",
+                ));
+            }
+            let Some(argv) = parse_safe_action_argv(matched_choices[0].get("argv")) else {
+                return Err((
+                    StatusCode::CONFLICT,
+                    "action_unavailable",
+                    "Decision choice has invalid argv on the latest board.",
+                ));
+            };
+            if !super::attach_inbox::is_valid_conditional_choice_argv(&argv)
+                || !worktree_matches_run(&argv[3], run_id, run_json)
+                || argv[5] != run_id
+                || argv[10] != decision_id
+            {
+                return Err((
+                    StatusCode::CONFLICT,
+                    "action_unavailable",
+                    "Decision choice argv is unavailable or missing --if-unanswered guard.",
+                ));
+            }
+            Ok((argv, None))
+        }
+        _ => Err((
+            StatusCode::BAD_REQUEST,
+            "invalid_request",
+            "Unsupported board action op.",
+        )),
+    }
+}
+
+async fn handle_af_act(ctx: &Batch2Context<'_>, body: &Value) -> Response<Full<Bytes>> {
+    if !crate::oncall_repro::is_owner_approval_actor(ctx.actor) {
+        return json_error_opts(
+            StatusCode::FORBIDDEN,
+            "owner_approval_required",
+            "Only an owner session may execute board approval, decision, or spec actions.",
+            ctx.csp_host,
+            ctx.skip_csp,
+        );
+    }
+    if body.get("argv").is_some() {
+        return json_error_opts(
+            StatusCode::BAD_REQUEST,
+            "invalid_request",
+            "Client-supplied argv is forbidden for /api/af/act.",
+            ctx.csp_host,
+            ctx.skip_csp,
+        );
+    }
+    let Some(project) = non_empty_body_str(body, &["project"]) else {
+        return json_error_opts(
+            StatusCode::BAD_REQUEST,
+            "invalid_request",
+            "Project is required.",
+            ctx.csp_host,
+            ctx.skip_csp,
+        );
+    };
+    let Some(run_id) = non_empty_body_str(body, &["run"]) else {
+        return json_error_opts(
+            StatusCode::BAD_REQUEST,
+            "invalid_request",
+            "Run is required.",
+            ctx.csp_host,
+            ctx.skip_csp,
+        );
+    };
+    let Some(op) = non_empty_body_str(body, &["op"]) else {
+        return json_error_opts(
+            StatusCode::BAD_REQUEST,
+            "invalid_request",
+            "Action op is required.",
+            ctx.csp_host,
+            ctx.skip_csp,
+        );
+    };
+    if !matches!(op, "approve" | "spec_approve" | "spec_confirm" | "decide") {
+        return json_error_opts(
+            StatusCode::BAD_REQUEST,
+            "invalid_request",
+            "Action op must be approve, spec_approve, spec_confirm, or decide.",
+            ctx.csp_host,
+            ctx.skip_csp,
+        );
+    }
+    let Some(index) = body
+        .get("index")
+        .and_then(Value::as_u64)
+        .and_then(|v| usize::try_from(v).ok())
+    else {
+        return json_error_opts(
+            StatusCode::BAD_REQUEST,
+            "invalid_request",
+            "Action index is required.",
+            ctx.csp_host,
+            ctx.skip_csp,
+        );
+    };
+    let Some(action_key) = non_empty_body_str(body, &["action_key"]) else {
+        return json_error_opts(
+            StatusCode::BAD_REQUEST,
+            "invalid_request",
+            "action_key is required.",
+            ctx.csp_host,
+            ctx.skip_csp,
+        );
+    };
+    let Some(cwd) = resolve_af_project_cwd(ctx.data_dir, project) else {
+        return json_error_opts(
+            StatusCode::CONFLICT,
+            "action_unavailable",
+            "Project is not registered in the latest board projection.",
+            ctx.csp_host,
+            ctx.skip_csp,
+        );
+    };
+    let machine_state_root = std::env::var("AGENT_FLOW_STATE_ROOT")
+        .ok()
+        .filter(|s| !s.trim().is_empty());
+    let reader = ProjectionReader::for_data_dir(ctx.data_dir);
+    let Some(run_json) =
+        reader.lookup_run_board_json(project, run_id, machine_state_root.as_deref())
+    else {
+        return json_error_opts(
+            StatusCode::CONFLICT,
+            "action_unavailable",
+            "Run is not present on the latest board projection.",
+            ctx.csp_host,
+            ctx.skip_csp,
+        );
+    };
+    let (argv, stdin_text) =
+        match resolve_validated_act_command(run_id, op, index, action_key, body, &run_json) {
+            Ok(v) => v,
+            Err((status, code, msg)) => {
+                return json_error_opts(status, code, msg, ctx.csp_host, ctx.skip_csp);
+            }
+        };
+    let publish_cred = ctx_publish_credential(ctx);
+    let board_argv = vec![
+        "status".to_string(),
+        "--all".to_string(),
+        "--board".to_string(),
+    ];
+    let live_board = invoke_af_with_options(AfInvokeOptions {
+        home_dir: ctx.data_dir,
+        cwd: &cwd,
+        argv: &board_argv,
+        kind: AfCallKind::Read,
+        human: false,
+        timeout_override: None,
+        kill_grace_override: None,
+        state_root_override: None,
+        publish_credential: publish_cred,
+    })
+    .await;
+    let Ok(board_out) = live_board else {
+        return json_error_opts(
+            StatusCode::CONFLICT,
+            "action_unavailable",
+            "Live board revalidation failed before executing action.",
+            ctx.csp_host,
+            ctx.skip_csp,
+        );
+    };
+    if board_out.timed_out || board_out.code != Some(0) {
+        return json_error_opts(
+            StatusCode::CONFLICT,
+            "action_unavailable",
+            "Live board refresh failed before executing action.",
+            ctx.csp_host,
+            ctx.skip_csp,
+        );
+    }
+    let Ok(live_snapshot) = serde_json::from_str::<Value>(board_out.stdout.trim()) else {
+        return json_error_opts(
+            StatusCode::CONFLICT,
+            "action_unavailable",
+            "Live board snapshot was not valid JSON.",
+            ctx.csp_host,
+            ctx.skip_csp,
+        );
+    };
+    let Some(live_run_json) = extract_live_needs_you_run(
+        &live_snapshot,
+        project,
+        run_id,
+        machine_state_root.as_deref(),
+    ) else {
+        return json_error_opts(
+            StatusCode::CONFLICT,
+            "action_unavailable",
+            "Run is no longer waiting for human action on the live board.",
+            ctx.csp_host,
+            ctx.skip_csp,
+        );
+    };
+    let (live_argv, live_stdin) =
+        match resolve_validated_act_command(run_id, op, index, action_key, body, &live_run_json) {
+            Ok(v) => v,
+            Err((status, code, msg)) => {
+                return json_error_opts(status, code, msg, ctx.csp_host, ctx.skip_csp);
+            }
+        };
+    if live_argv != argv || live_stdin != stdin_text {
+        return json_error_opts(
+            StatusCode::CONFLICT,
+            "action_unavailable",
+            "Action changed on the live board before execution.",
+            ctx.csp_host,
+            ctx.skip_csp,
+        );
+    }
+    let res = invoke_af_with_options_and_stdin(
+        AfInvokeOptions {
+            home_dir: ctx.data_dir,
+            cwd: &cwd,
+            argv: &live_argv,
+            kind: AfCallKind::Write,
+            human: true,
+            timeout_override: None,
+            kill_grace_override: None,
+            state_root_override: None,
+            publish_credential: publish_cred,
+        },
+        live_stdin.as_deref().map(str::as_bytes),
+    )
+    .await;
+    let mutated = res
+        .as_ref()
+        .is_ok_and(|out| !out.timed_out && out.code == Some(0));
+    let response = af_result_response(res, ctx);
+    if mutated
+        && let Some(state) = &ctx.server_state
+        && let Some(projector) = &state.af_projector
+    {
+        projector.notify_refresh();
+    }
+    response
 }
 
 fn should_reconcile_project_remove(out: &AfInvokeResult, force_cleanup: Option<bool>) -> bool {
@@ -992,6 +1712,21 @@ fn build_af_op_argv_with_mode(
                     path.to_string(),
                     "--remove-v1-registrations".to_string(),
                 ]
+            } else if let Some(project) = non_empty_body_str(body, &["project"]) {
+                let mut out = vec![
+                    "install".to_string(),
+                    "--project".to_string(),
+                    project.to_string(),
+                ];
+                if body
+                    .get("removeV1Registrations")
+                    .or_else(|| body.get("remove_v1_registrations"))
+                    .and_then(Value::as_bool)
+                    == Some(true)
+                {
+                    out.push("--remove-v1-registrations".to_string());
+                }
+                out
             } else {
                 vec!["install".to_string()]
             }
@@ -1170,8 +1905,9 @@ fn build_af_op_argv_with_mode(
                 true,
             )));
         }
-        "publish" | "pause" | "resume" | "unhold" | "approve" | "decide" | "act" | "merge"
-        | "retro" => vec![op.to_string()],
+        "publish" | "pause" | "resume" | "unhold" | "approve" | "decide" | "merge" | "retro" => {
+            vec![op.to_string()]
+        }
         _ => return Ok(None),
     };
     if let Some(run) = body.get("run").and_then(Value::as_str) {
@@ -3037,27 +3773,9 @@ async fn project_add_result_response(
                 && out.code == Some(0)
                 && let Some(reg) = parse_project_add_registration(&out.stdout)
             {
-                if let (Some(reg_id), Some(reg_path)) = (
-                    reg.get("project")
-                        .and_then(|p| p.get("id"))
-                        .and_then(Value::as_str)
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                        .map(ToString::to_string),
-                    reg.get("project")
-                        .and_then(|p| p.get("path"))
-                        .and_then(Value::as_str)
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                        .map(ToString::to_string),
-                ) {
-                    let _ = run_db(ctx.db, move |db| {
-                        if db.get_project(&reg_id).is_err() {
-                            let _ = db.create_project(&json!({ "id": reg_id, "path": reg_path }));
-                        }
-                        Ok(())
-                    })
-                    .await;
+                let project = reg["project"].clone();
+                if let Err(err) = run_db(ctx.db, move |db| Registry::register(db, &project)).await {
+                    return db_error_response(err, &ctx.as_batch1());
                 }
                 return af_result_response_with_extra(&out, Some(&reg), ctx);
             }
@@ -3102,230 +3820,113 @@ pub(crate) fn resolve_af_project_cwd(data_dir: &Path, project_id: &str) -> Optio
     path.map(PathBuf::from).filter(|p| p.is_dir())
 }
 
-fn read_json_object(path: &Path) -> Value {
-    if let Ok(raw) = fs::read_to_string(path)
-        && let Ok(val) = serde_json::from_str::<Value>(&raw)
-        && val.is_object()
-    {
-        return val;
-    }
-    json!({})
+pub(super) fn is_diagnostic_user_input_key(key: &str) -> bool {
+    matches!(
+        key.trim().to_ascii_lowercase().as_str(),
+        "userinput"
+            | "user_input"
+            | "usermessage"
+            | "user_message"
+            | "prompt"
+            | "rawprompt"
+            | "raw_prompt"
+            | "rawinput"
+            | "raw_input"
+    )
 }
 
-fn non_empty_json_str(val: Option<&Value>) -> Option<&str> {
-    val.and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-}
-
-fn incident_entry_id(val: &Value) -> Option<&str> {
-    non_empty_json_str(val.get("id"))
-        .or_else(|| non_empty_json_str(val.get("draftId")))
-        .or_else(|| non_empty_json_str(val.get("draft_id")))
-}
-
-fn merge_incident_data(existing_record: Option<&Value>, body: &Value) -> Value {
-    let mut merged = serde_json::Map::new();
-    if let Some(existing_data) = existing_record
-        .and_then(|r| r.get("data"))
-        .and_then(Value::as_object)
-    {
-        for (k, v) in existing_data {
-            merged.insert(k.clone(), v.clone());
-        }
-    }
-    if let Some(rec) = existing_record.and_then(Value::as_object) {
-        for key in [
-            "summary",
-            "title",
-            "description",
-            "body",
-            "target",
-            "projectId",
-        ] {
-            if non_empty_json_str(merged.get(key)).is_none()
-                && let Some(val) = non_empty_json_str(rec.get(key))
-            {
-                merged.insert(key.to_string(), json!(val));
-            }
-        }
-    }
-    if let Some(incoming) = body.as_object() {
-        for (k, v) in incoming {
-            if v.is_null() && merged.contains_key(k) {
-                continue;
-            }
-            if matches!(
-                k.as_str(),
-                "summary" | "title" | "description" | "body" | "target"
-            ) && v.as_str().is_some_and(|s| s.trim().is_empty())
-                && non_empty_json_str(merged.get(k)).is_some()
-            {
-                continue;
-            }
-            merged.insert(k.clone(), v.clone());
-        }
-    }
-    Value::Object(merged)
-}
-
-fn build_incident_record(
-    id: &str,
-    action: &str,
-    body: &Value,
-    existing_record: Option<&Value>,
-    now: &str,
-) -> Value {
-    let data = merge_incident_data(existing_record, body);
-    let created_at = existing_record
-        .and_then(|r| {
-            non_empty_json_str(r.get("createdAt"))
-                .or_else(|| non_empty_json_str(r.get("updatedAt")))
-        })
-        .unwrap_or(now)
-        .to_string();
-    let mut history = existing_record
-        .and_then(|r| r.get("history"))
-        .and_then(Value::as_array)
-        .cloned()
-        .unwrap_or_else(|| {
-            let mut seeded = Vec::new();
-            if let Some(prev) = existing_record
-                && let Some(prev_action) = non_empty_json_str(prev.get("action"))
-            {
-                seeded.push(json!({
-                    "action": prev_action,
-                    "updatedAt": non_empty_json_str(prev.get("updatedAt")).unwrap_or(now),
-                    "data": prev.get("data").cloned().unwrap_or_else(|| json!({})),
-                }));
-            }
-            seeded
-        });
-    history.push(json!({
-        "action": action,
-        "updatedAt": now,
-        "data": body,
-    }));
-    if history.len() > 64 {
-        let excess = history.len() - 64;
-        history.drain(..excess);
-    }
-
-    let mut obj = serde_json::Map::new();
-    obj.insert("id".to_string(), json!(id));
-    obj.insert("action".to_string(), json!(action));
-    obj.insert("createdAt".to_string(), json!(created_at));
-    obj.insert("updatedAt".to_string(), json!(now));
-    if let Some(summary) = non_empty_json_str(data.get("summary")) {
-        obj.insert("summary".to_string(), json!(summary));
-    }
-    if let Some(title) = non_empty_json_str(data.get("title")) {
-        obj.insert("title".to_string(), json!(title));
-    }
-    obj.insert("data".to_string(), data);
-    obj.insert("history".to_string(), Value::Array(history));
-    Value::Object(obj)
-}
-
-fn upsert_incident_list_entry(incidents: &mut Vec<Value>, id: &str, record: &Value) {
-    if let Some(pos) = incidents
-        .iter()
-        .position(|item| incident_entry_id(item) == Some(id))
-    {
-        incidents[pos] = record.clone();
+pub(super) fn sanitize_diagnostic_str(raw: &str, install_token: &str) -> String {
+    let scrubbed = if !install_token.is_empty() && raw.contains(install_token) {
+        raw.replace(install_token, "[REDACTED]")
     } else {
-        incidents.push(record.clone());
-    }
+        raw.to_string()
+    };
+    redact_sensitive_text_untruncated(&scrubbed)
 }
 
-fn normalize_incidents_store(mut val: Value) -> Value {
-    let Some(obj) = val.as_object_mut() else {
-        return json!({ "incidents": [], "drafts": {} });
-    };
-    if !obj.get("drafts").is_some_and(Value::is_object) {
-        obj.insert("drafts".to_string(), json!({}));
-    }
-    if !obj.get("incidents").is_some_and(Value::is_array) {
-        obj.insert("incidents".to_string(), json!([]));
-    }
-    let draft_entries: Vec<(String, Value)> = obj
-        .get("drafts")
-        .and_then(Value::as_object)
-        .map(|drafts| drafts.iter().map(|(k, v)| (k.clone(), v.clone())).collect())
-        .unwrap_or_default();
-    if let Some(incidents) = obj.get_mut("incidents").and_then(Value::as_array_mut) {
-        for (draft_id, draft_val) in draft_entries {
-            if !incidents
+fn sanitize_diagnostic_json(value: &Value, install_token: &str) -> Value {
+    match value {
+        Value::String(s) => Value::String(sanitize_diagnostic_str(s, install_token)),
+        Value::Array(items) => Value::Array(
+            items
                 .iter()
-                .any(|item| incident_entry_id(item) == Some(draft_id.as_str()))
-            {
-                incidents.push(draft_val);
+                .map(|v| sanitize_diagnostic_json(v, install_token))
+                .collect(),
+        ),
+        Value::Object(map) => {
+            let mut out = serde_json::Map::with_capacity(map.len());
+            for (k, v) in map {
+                if is_sensitive_json_key(k) {
+                    out.insert(k.clone(), Value::String("[REDACTED]".to_string()));
+                } else if is_diagnostic_user_input_key(k) {
+                    out.insert(k.clone(), Value::String("[OMITTED_USER_INPUT]".to_string()));
+                } else {
+                    out.insert(k.clone(), sanitize_diagnostic_json(v, install_token));
+                }
             }
+            Value::Object(out)
         }
+        other => other.clone(),
     }
-    val
 }
 
-fn record_incident_action(data_dir: &Path, action: &str, body: &Value) -> (String, Value) {
-    let _guard = AF_INCIDENTS_LOCK
-        .get_or_init(|| Mutex::new(()))
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-    let mut store = read_incidents_store(data_dir);
-    let id = incident_entry_id(body)
-        .map(ToString::to_string)
-        .unwrap_or_else(new_uuid);
-    let existing_from_drafts = store.get("drafts").and_then(|d| d.get(&id)).cloned();
-    let existing_from_incidents =
-        store
-            .get("incidents")
-            .and_then(Value::as_array)
-            .and_then(|items| {
-                items
-                    .iter()
-                    .find(|item| incident_entry_id(item) == Some(id.as_str()))
-                    .cloned()
-            });
-    let mut tracking = if action == "tracking" {
-        Some(read_json_object(
-            &data_dir.join("af-incidents-tracking.json"),
-        ))
-    } else {
-        None
-    };
-    let existing_from_tracking = tracking.as_ref().and_then(|t| t.get(&id)).cloned();
-    let existing = existing_from_drafts
-        .or(existing_from_incidents)
-        .or(existing_from_tracking);
-    let now = now_iso();
-    let record = build_incident_record(&id, action, body, existing.as_ref(), &now);
-    if let Some(ref mut trk) = tracking {
-        if let Some(obj) = trk.as_object_mut() {
-            obj.insert(id.clone(), record.clone());
-        }
-        let _ = write_json_atomic(&data_dir.join("af-incidents-tracking.json"), trk);
+pub(super) fn is_canonical_uuid_str(raw: &str) -> bool {
+    let bytes = raw.as_bytes();
+    if bytes.len() != 36 {
+        return false;
     }
-    if let Some(drafts) = store.get_mut("drafts").and_then(Value::as_object_mut) {
-        drafts.insert(id.clone(), record.clone());
-    }
-    if let Some(incidents) = store.get_mut("incidents").and_then(Value::as_array_mut) {
-        upsert_incident_list_entry(incidents, &id, &record);
-    }
-    let _ = write_json_atomic(&data_dir.join("af-incidents.json"), &store);
-    (id, record)
+    bytes.iter().enumerate().all(|(idx, ch)| match idx {
+        8 | 13 | 18 | 23 => *ch == b'-',
+        _ => ch.is_ascii_hexdigit(),
+    })
 }
 
-fn read_incidents_store(data_dir: &Path) -> Value {
-    let path = data_dir.join("af-incidents.json");
-    if let Ok(raw) = fs::read_to_string(path)
-        && let Ok(val) = serde_json::from_str::<Value>(&raw)
-        && val.is_object()
+fn parse_canonical_incident_id(raw: &str, install_token: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed == "[REDACTED]" {
+        return None;
+    }
+    if !install_token.is_empty() && (trimmed == install_token || trimmed.contains(install_token)) {
+        return None;
+    }
+    if is_canonical_uuid_str(trimmed) {
+        return Some(trimmed.to_ascii_lowercase());
+    }
+    if trimmed.len() <= 32
+        && trimmed.as_bytes()[0].is_ascii_alphabetic()
+        && !trimmed.bytes().all(|b| b.is_ascii_hexdigit())
+        && trimmed
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+        && inspect_text_for_persistence(trimmed) == SecretVerdict::Clean
+        && sanitize_diagnostic_str(trimmed, install_token) == trimmed
     {
-        return normalize_incidents_store(val);
+        return Some(trimmed.to_string());
     }
-    json!({ "incidents": [], "drafts": {} })
+    None
 }
 
+fn sanitize_diagnostic_trace_for_output(trace: &Value, install_token: &str) -> Value {
+    let Some(map) = trace.as_object() else {
+        return sanitize_diagnostic_json(trace, install_token);
+    };
+    let mut out = serde_json::Map::with_capacity(map.len());
+    for (k, v) in map {
+        if k == "id"
+            && let Some(raw_id) = v.as_str()
+            && let Some(valid_id) = parse_canonical_incident_id(raw_id, install_token)
+        {
+            out.insert(k.clone(), Value::String(valid_id));
+        } else if is_sensitive_json_key(k) {
+            out.insert(k.clone(), Value::String("[REDACTED]".to_string()));
+        } else if is_diagnostic_user_input_key(k) {
+            out.insert(k.clone(), Value::String("[OMITTED_USER_INPUT]".to_string()));
+        } else {
+            out.insert(k.clone(), sanitize_diagnostic_json(v, install_token));
+        }
+    }
+    Value::Object(out)
+}
 #[cfg(test)]
 mod tests {
     use serde_json::json;
@@ -4463,9 +5064,13 @@ mod tests {
             super::new_uuid()
         ));
         std::fs::create_dir_all(&dir).expect("create temp dir");
+        let owner = "desktop_owner:local";
+        let mode = crate::config::HostMode::Normal;
 
-        let (id, report_rec) = super::record_incident_action(
+        let (_, report_payload) = crate::features::af_cli::incidents::execute_incident_action(
             &dir,
+            owner,
+            mode,
             "report",
             &json!({
                 "summary": "Worker stall during merge",
@@ -4473,11 +5078,29 @@ mod tests {
                 "projectId": "p1",
                 "severity": "high"
             }),
+        )
+        .expect("report incident");
+        let id = report_payload["id"]
+            .as_str()
+            .expect("incident id")
+            .to_string();
+        assert_eq!(report_payload["record"]["action"], "report");
+        assert_eq!(
+            report_payload["record"]["data"]["summary"],
+            "Worker stall during merge"
         );
-        assert_eq!(report_rec["action"], "report");
-        assert_eq!(report_rec["data"]["summary"], "Worker stall during merge");
 
-        let followup_actions = [
+        let blocked_publish = crate::features::af_cli::incidents::execute_incident_action(
+            &dir,
+            owner,
+            mode,
+            "publish",
+            &json!({ "id": id }),
+        )
+        .expect_err("unconfigured unapproved publish must be blocked");
+        assert_eq!(blocked_publish.code, "publish_disabled");
+
+        let pre_publish_actions = [
             ("forward-diagnostic", json!({ "id": id, "projectId": "p1" })),
             (
                 "reassign",
@@ -4489,19 +5112,36 @@ mod tests {
                 json!({ "id": id, "splitReason": "separate root cause" }),
             ),
             ("link", json!({ "id": id, "linkedIssue": "desk/repo#77" })),
-            ("publish-config", json!({ "id": id, "summary": null })),
-            ("approve", json!({ "id": id, "draftId": id })),
             (
-                "publish",
-                json!({ "id": id, "publishedUrl": "https://example.invalid/77" }),
+                "publish-config",
+                json!({
+                    "id": id,
+                    "targetRepo": "chonamdoo/agentflow-desk",
+                    "writerId": "desk-local-writer",
+                    "enable": true,
+                    "summary": null
+                }),
             ),
-            ("evaluate-reopen", json!({ "id": id, "reopen": false })),
-            ("tracking", json!({ "id": id, "assigned": true })),
+            (
+                "approve",
+                json!({
+                    "id": id,
+                    "draftId": id,
+                    "targetRepo": "chonamdoo/agentflow-desk",
+                    "action": "update",
+                    "issueNumber": 77
+                }),
+            ),
         ];
 
-        for (step, (action, body)) in followup_actions.iter().enumerate() {
-            let (returned_id, rec) = super::record_incident_action(&dir, action, body);
-            assert_eq!(returned_id, id, "{action}");
+        let mut approval_id = String::new();
+        for (step, (action, body)) in pre_publish_actions.iter().enumerate() {
+            let (_, payload) = crate::features::af_cli::incidents::execute_incident_action(
+                &dir, owner, mode, action, body,
+            )
+            .unwrap_or_else(|err| panic!("{action} failed: {err:?}"));
+            assert_eq!(payload["id"], id, "{action}");
+            let rec = &payload["record"];
             assert_eq!(rec["action"], *action, "{action}");
             assert_eq!(
                 rec["data"]["summary"], "Worker stall during merge",
@@ -4518,23 +5158,69 @@ mod tests {
                     "{action} wiped prior target"
                 );
             }
+            if *action == "approve" {
+                approval_id = payload["approvalId"]
+                    .as_str()
+                    .expect("approvalId")
+                    .to_string();
+            }
+        }
+
+        let err = crate::features::af_cli::incidents::execute_incident_action(
+            &dir,
+            owner,
+            mode,
+            "publish",
+            &json!({
+                "id": id, "draftId": id, "targetRepo": "chonamdoo/agentflow-desk",
+                "action": "update", "issueNumber": 77, "approvalId": approval_id,
+                "publishedUrl": "https://example.invalid/77"
+            }),
+        )
+        .unwrap_err();
+        assert_eq!(err.code, "publish_unsupported");
+        assert_eq!(err.extra.unwrap()["external_requests_sent"], 0);
+
+        let post_approval_actions = [
+            (
+                "evaluate-reopen",
+                json!({ "id": id, "binaryVersion": "0.2.0", "provenanceVerified": true, "binaryFixIncluded": false }),
+            ),
+            ("tracking", json!({ "id": id, "assigned": true })),
+        ];
+
+        for (offset, (action, body)) in post_approval_actions.iter().enumerate() {
+            let (_, payload) = crate::features::af_cli::incidents::execute_incident_action(
+                &dir, owner, mode, action, body,
+            )
+            .unwrap_or_else(|err| panic!("{action} failed: {err:?}"));
+            let rec = &payload["record"];
+            assert_eq!(rec["action"], *action, "{action}");
+            assert_eq!(
+                rec["data"]["summary"], "Worker stall during merge",
+                "{action} wiped summary"
+            );
             assert_eq!(
                 rec["history"].as_array().map(Vec::len),
-                Some(step + 2),
+                Some(pre_publish_actions.len() + offset + 2),
                 "{action} history length"
             );
         }
 
-        let store = super::read_incidents_store(&dir);
+        let store = crate::features::af_cli::incidents::read_incidents_store(&dir);
         let draft = &store["drafts"][&id];
         assert_eq!(draft["action"], "tracking");
         assert_eq!(draft["data"]["summary"], "Worker stall during merge");
         assert_eq!(draft["data"]["target"], "desk/repo#77");
         let incidents = store["incidents"].as_array().expect("incidents array");
-        assert_eq!(incidents.len(), 1);
-        assert_eq!(incidents[0]["id"], id);
-        assert_eq!(incidents[0]["action"], "tracking");
-        assert_eq!(incidents[0]["data"]["summary"], "Worker stall during merge");
+        assert_eq!(incidents.len(), 2);
+        let main_inc = incidents
+            .iter()
+            .find(|item| item["id"] == id)
+            .expect("main incident in list");
+        assert_eq!(main_inc["action"], "tracking");
+        assert_eq!(main_inc["data"]["summary"], "Worker stall during merge");
+        assert!(store["drafts"].get(format!("{id}-split")).is_some());
 
         let tracking_raw =
             std::fs::read_to_string(dir.join("af-incidents-tracking.json")).expect("read tracking");
@@ -4561,13 +5247,222 @@ mod tests {
             .expect("serialize legacy store"),
         )
         .expect("write legacy store");
-        let legacy_store = super::read_incidents_store(&dir);
+        let legacy_store = crate::features::af_cli::incidents::read_incidents_store(&dir);
         let legacy_incidents = legacy_store["incidents"]
             .as_array()
             .expect("legacy incidents projected");
         assert_eq!(legacy_incidents.len(), 1);
         assert_eq!(legacy_incidents[0]["id"], "legacy-1");
         assert_eq!(legacy_incidents[0]["data"]["summary"], "Legacy draft only");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn incidents_store_separates_distinct_uuid_incidents_without_redacted_key_collision() {
+        let dir = std::env::temp_dir().join(format!(
+            "af-cli-incidents-sep-{}-{}",
+            std::process::id(),
+            super::new_uuid()
+        ));
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+
+        let owner = "desktop_owner:test";
+        let mode = crate::config::HostMode::Normal;
+        let run_action = |action: &str, body: &serde_json::Value, tok: &str| {
+            let (_, payload) =
+                crate::features::af_cli::incidents::execute_incident_action_with_token(
+                    &dir, owner, mode, action, body, tok,
+                )
+                .unwrap_or_else(|err| panic!("{action} failed: {err:?}"));
+            (
+                payload["id"].as_str().expect("id").to_string(),
+                payload["record"].clone(),
+            )
+        };
+
+        let (id_a, _) = run_action(
+            "report",
+            &json!({ "summary": "Incident Alpha summary", "title": "Alpha" }),
+            "install-secret-token-xyz",
+        );
+        let (id_b, _) = run_action(
+            "report",
+            &json!({ "summary": "Incident Beta summary", "title": "Beta" }),
+            "install-secret-token-xyz",
+        );
+        assert_ne!(id_a, id_b);
+        assert_ne!(id_a, "[REDACTED]");
+        assert_ne!(id_b, "[REDACTED]");
+
+        let (ret_a, rec_a) = run_action(
+            "forward-diagnostic",
+            &json!({ "id": id_a, "projectId": "proj-a" }),
+            "install-secret-token-xyz",
+        );
+        let (ret_b, rec_b) = run_action(
+            "reassign",
+            &json!({ "id": id_b, "draftId": id_b, "target": "desk/repo#99" }),
+            "install-secret-token-xyz",
+        );
+        assert_eq!(ret_a, id_a);
+        assert_eq!(ret_b, id_b);
+        assert_eq!(rec_a["data"]["summary"], "Incident Alpha summary");
+        assert_eq!(rec_b["data"]["summary"], "Incident Beta summary");
+        assert_eq!(rec_b["data"]["target"], "desk/repo#99");
+        assert!(rec_a["data"].get("target").is_none());
+
+        let (ret_a_draft_unshadowed, rec_a_draft_unshadowed) = run_action(
+            "approve",
+            &json!({ "id": "[REDACTED]", "draftId": id_a }),
+            "install-secret-token-xyz",
+        );
+        assert_eq!(ret_a_draft_unshadowed, id_a);
+        assert_eq!(rec_a_draft_unshadowed["id"], id_a);
+        assert_eq!(rec_a_draft_unshadowed["data"]["draftId"], id_a);
+        assert_eq!(
+            rec_a_draft_unshadowed["data"]["summary"],
+            "Incident Alpha summary"
+        );
+
+        let secret_shadow = format!("{}{}", "sk-ant-api03-", "shadow_secret_9876543210123456");
+        let (ret_b_incident_id, rec_b_incident_id) = run_action(
+            "tracking",
+            &json!({ "id": secret_shadow, "incidentId": id_b, "assigned": true }),
+            "install-secret-token-xyz",
+        );
+        assert_eq!(ret_b_incident_id, id_b);
+        assert_eq!(rec_b_incident_id["id"], id_b);
+        assert_eq!(rec_b_incident_id["data"]["incidentId"], id_b);
+        assert_eq!(rec_b_incident_id["data"]["id"], "[REDACTED]");
+        assert!(
+            !serde_json::to_string(&rec_b_incident_id)
+                .expect("serialize")
+                .contains(&secret_shadow)
+        );
+
+        let store = crate::features::af_cli::incidents::read_incidents_store(&dir);
+        let drafts = store["drafts"].as_object().expect("drafts map");
+        assert_eq!(drafts.len(), 2);
+        assert!(drafts.get("[REDACTED]").is_none());
+        assert_eq!(drafts[&id_a]["id"], id_a);
+        assert_eq!(drafts[&id_a]["data"]["draftId"], id_a);
+        assert_eq!(drafts[&id_b]["id"], id_b);
+        assert_eq!(drafts[&id_b]["data"]["incidentId"], id_b);
+        let incidents = store["incidents"].as_array().expect("incidents list");
+        assert_eq!(incidents.len(), 2);
+        assert!(incidents.iter().any(|item| item["id"] == id_a));
+        assert!(incidents.iter().any(|item| item["id"] == id_b));
+
+        let trace_id_a = super::new_uuid();
+        let trace_id_b = super::new_uuid();
+        assert_ne!(trace_id_a, trace_id_b);
+        let trace_a = super::sanitize_diagnostic_trace_for_output(
+            &json!({
+                "id": trace_id_a,
+                "ts": "2026-12-13T19:00:00Z",
+                "payload": {
+                    "nested": {
+                        "id": format!("{}{}", "sk-ant-api03-", "nested_secret_value_1234567890"),
+                        "userInput": "PRIVATE_NESTED_PROMPT"
+                    }
+                }
+            }),
+            "install-secret-token-xyz",
+        );
+        let trace_b = super::sanitize_diagnostic_trace_for_output(
+            &json!({
+                "id": trace_id_b,
+                "ts": "2026-12-13T19:00:01Z",
+                "payload": { "incidentId": id_b }
+            }),
+            "install-secret-token-xyz",
+        );
+        assert_eq!(trace_a["id"], trace_id_a);
+        assert_eq!(trace_b["id"], trace_id_b);
+        assert_ne!(trace_a["id"], trace_b["id"]);
+        let trace_text = serde_json::to_string(&trace_a).expect("serialize trace");
+        assert!(!trace_text.contains("nested_secret_value_1234567890"));
+        assert!(!trace_text.contains("PRIVATE_NESTED_PROMPT"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn incidents_and_diagnostics_redact_token_shaped_ids_nested_ids_and_user_input() {
+        let dir = std::env::temp_dir().join(format!(
+            "af-cli-incidents-redact-{}-{}",
+            std::process::id(),
+            super::new_uuid()
+        ));
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+
+        let install_tok = "99999999-8888-4777-8666-555555555555";
+        let anthropic_tok = format!("{}{}", "sk-ant-api03-", "secret_cli_token_0987654321");
+        let github_tok = format!("{}{}", "ghp_", "abcdef0123456789abcdef0123456789abcd");
+        let bearer_tok = format!("Authorization: Bearer {anthropic_tok}");
+        let hex_secret = "a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4";
+        let b64_secret = "dG9rZW4tc2VjcmV0LXZhbHVlLTIwMjYtMTItMTM=";
+        let user_prose = "please fix my secret account password right now";
+
+        for bad_id in [
+            install_tok,
+            anthropic_tok.as_str(),
+            github_tok.as_str(),
+            bearer_tok.as_str(),
+            hex_secret,
+            b64_secret,
+            user_prose,
+            "[REDACTED]",
+        ] {
+            let (_, payload) =
+                crate::features::af_cli::incidents::execute_incident_action_with_token(
+                    &dir,
+                    "desktop_owner:test",
+                    crate::config::HostMode::Normal,
+                    "report",
+                    &json!({
+                        "id": bad_id,
+                        "draftId": bad_id,
+                        "summary": format!("diag with {github_tok} and {bearer_tok}"),
+                        "userInput": user_prose,
+                        "nested": {
+                            "id": anthropic_tok,
+                            "tokenId": github_tok,
+                            "nestedHex": { "id": hex_secret },
+                            "nestedB64": { "id": b64_secret },
+                            "nestedUser": { "id": user_prose },
+                            "installRef": install_tok
+                        }
+                    }),
+                    install_tok,
+                )
+                .expect("report succeeds with safe generated id");
+            let assigned_id = payload["id"].as_str().expect("id").to_string();
+            let rec = payload["record"].clone();
+            assert_ne!(
+                assigned_id, bad_id,
+                "secret/prose must not become record id"
+            );
+            assert_ne!(assigned_id, "[REDACTED]");
+            assert!(super::is_canonical_uuid_str(&assigned_id));
+            let rec_text = serde_json::to_string(&rec).expect("serialize rec");
+            assert!(!rec_text.contains(install_tok));
+            assert!(!rec_text.contains(&anthropic_tok));
+            assert!(!rec_text.contains(&github_tok));
+            assert!(!rec_text.contains(hex_secret));
+            assert!(!rec_text.contains(b64_secret));
+            assert!(!rec_text.contains(user_prose));
+        }
+
+        let disk_raw =
+            std::fs::read_to_string(dir.join("af-incidents.json")).expect("read disk store");
+        assert!(!disk_raw.contains(install_tok));
+        assert!(!disk_raw.contains(&anthropic_tok));
+        assert!(!disk_raw.contains(&github_tok));
+        assert!(!disk_raw.contains(hex_secret));
+        assert!(!disk_raw.contains(b64_secret));
+        assert!(!disk_raw.contains(user_prose));
 
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -4829,6 +5724,165 @@ mod tests {
             build_af_op_argv("unknown-op-700", &json!({ "project": "/tmp/demo" }))
                 .expect("unknown op returns None"),
             None
+        );
+    }
+
+    #[test]
+    fn act_validation_enforces_strict_card_state_spec_binding_and_live_snapshot_guards() {
+        let approve_action = json!({
+            "op": "approve",
+            "approval_id": "tok-1",
+            "argv": ["continue", "--run", "run-1", "--approve", "tok-1"]
+        });
+        let approve_key = super::super::attach_inbox::af_action_key(&approve_action).unwrap();
+
+        for bad_run in [
+            json!({ "actions": [approve_action.clone()] }),
+            json!({ "card_state": null, "actions": [approve_action.clone()] }),
+            json!({ "card_state": 42, "actions": [approve_action.clone()] }),
+            json!({ "card_state": "WORKING", "actions": [approve_action.clone()] }),
+        ] {
+            let err = super::resolve_validated_act_command(
+                "run-1",
+                "approve",
+                0,
+                &approve_key,
+                &json!({}),
+                &bad_run,
+            )
+            .expect_err("missing or non-NEEDS_YOU card_state must fail closed");
+            assert_eq!(err.1, "action_unavailable");
+        }
+
+        let dup_run_action = json!({
+            "op": "approve",
+            "approval_id": "tok-1",
+            "argv": ["continue", "--run", "run-1", "--run", "run-other", "--approve", "tok-1"]
+        });
+        let dup_key = super::super::attach_inbox::af_action_key(&dup_run_action).unwrap();
+        let err = super::resolve_validated_act_command(
+            "run-1",
+            "approve",
+            0,
+            &dup_key,
+            &json!({}),
+            &json!({ "card_state": "NEEDS_YOU", "actions": [dup_run_action] }),
+        )
+        .expect_err("duplicate --run must be rejected");
+        assert_eq!(err.1, "action_unavailable");
+
+        let wrong_tok_action = json!({
+            "op": "approve",
+            "approval_id": "tok-expected",
+            "argv": ["continue", "--run", "run-1", "--approve", "tok-other"]
+        });
+        let wrong_tok_key = super::super::attach_inbox::af_action_key(&wrong_tok_action).unwrap();
+        let err = super::resolve_validated_act_command(
+            "run-1",
+            "approve",
+            0,
+            &wrong_tok_key,
+            &json!({}),
+            &json!({ "card_state": "NEEDS_YOU", "actions": [wrong_tok_action] }),
+        )
+        .expect_err("mismatched approval_id token must be rejected");
+        assert_eq!(err.1, "action_unavailable");
+
+        let spec_approve_ok = json!({
+            "op": "spec_approve",
+            "spec_id": "spec-1",
+            "spec_rev": 2,
+            "argv": ["spec", "approve", "spec-1", "--worktree", "/tmp/wt-1", "--run", "run-1", "--spec-rev", "2"]
+        });
+        let spec_approve_key = super::super::attach_inbox::af_action_key(&spec_approve_ok).unwrap();
+        let (argv, stdin) = super::resolve_validated_act_command(
+            "run-1",
+            "spec_approve",
+            0,
+            &spec_approve_key,
+            &json!({}),
+            &json!({
+                "card_state": "NEEDS_YOU",
+                "worktree": "/tmp/wt-1",
+                "actions": [spec_approve_ok]
+            }),
+        )
+        .expect("strict spec_approve should pass");
+        assert_eq!(argv[0], "spec");
+        assert_eq!(argv[1], "approve");
+        assert!(stdin.is_none());
+
+        let cross_spec = json!({
+            "op": "spec_approve",
+            "spec_rev": 2,
+            "delta": "abc",
+            "argv": ["spec", "confirm", "--worktree", "/tmp/wt-1", "--run", "run-1", "--spec-rev", "2", "--delta", "abc"]
+        });
+        let cross_key = super::super::attach_inbox::af_action_key(&cross_spec).unwrap();
+        let err = super::resolve_validated_act_command(
+            "run-1",
+            "spec_approve",
+            0,
+            &cross_key,
+            &json!({}),
+            &json!({
+                "card_state": "NEEDS_YOU",
+                "worktree": "/tmp/wt-1",
+                "actions": [cross_spec]
+            }),
+        )
+        .expect_err("spec_approve must not execute spec confirm");
+        assert_eq!(err.1, "action_unavailable");
+
+        let wrong_wt_confirm = json!({
+            "op": "spec_confirm",
+            "spec_rev": 2,
+            "delta": "abc",
+            "argv": ["spec", "confirm", "--worktree", "/tmp/wt-evil", "--run", "run-1", "--spec-rev", "2", "--delta", "abc"]
+        });
+        let wrong_wt_key = super::super::attach_inbox::af_action_key(&wrong_wt_confirm).unwrap();
+        let err = super::resolve_validated_act_command(
+            "run-1",
+            "spec_confirm",
+            0,
+            &wrong_wt_key,
+            &json!({}),
+            &json!({
+                "card_state": "NEEDS_YOU",
+                "worktree": "/tmp/wt-1",
+                "actions": [wrong_wt_confirm]
+            }),
+        )
+        .expect_err("spec_confirm must reject mismatched worktree");
+        assert_eq!(err.1, "action_unavailable");
+
+        let revoked_snapshot = json!({
+            "state_root": "/tmp/state",
+            "projects": [{
+                "id": "p1",
+                "board": {
+                    "cards": [{ "run": "run-1", "card_state": "WORKING" }],
+                    "runs": [{ "run": "run-1", "card_state": "NEEDS_YOU", "actions": [approve_action] }]
+                }
+            }]
+        });
+        assert!(
+            super::extract_live_needs_you_run(&revoked_snapshot, "p1", "run-1", Some("/tmp/state"))
+                .is_none()
+        );
+        let mismatched_root = json!({
+            "state_root": "/tmp/other-state",
+            "projects": [{
+                "id": "p1",
+                "board": {
+                    "cards": [{ "run": "run-1", "card_state": "NEEDS_YOU" }],
+                    "runs": [{ "run": "run-1", "card_state": "NEEDS_YOU", "actions": [] }]
+                }
+            }]
+        });
+        assert!(
+            super::extract_live_needs_you_run(&mismatched_root, "p1", "run-1", Some("/tmp/state"))
+                .is_none()
         );
     }
 }

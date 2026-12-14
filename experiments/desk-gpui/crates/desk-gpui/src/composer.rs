@@ -1898,7 +1898,7 @@ pub fn render_attachment_chips(
     }
     let mut strip = div()
         .w_full()
-        .px(px(space::S3U))
+        .px(px(space::S3_5U))
         .pt(px(space::S2_5U))
         .pb(px(space::S0_5U))
         .flex()

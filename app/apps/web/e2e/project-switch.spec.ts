@@ -96,7 +96,7 @@ fi
         const detail = await api("GET", `/sessions/${id}`);
         expect(detail.session).toMatchObject({
           projectId: p.id,
-          role: "pm",
+          role: "agent",
           provider: "codex",
           model: p.model,
         });
@@ -164,7 +164,7 @@ fi
       }
       expect(starts).toEqual(expected.map((p) => [p.id, "codex", p.model, text]));
       expect(readFileSync(calls, "utf8").trim().split("\n").sort()).toEqual(
-        expected.map((p) => `${server.home}-workspaces/leaders/${p.id}:${p.model}`).sort(),
+        expected.map((p) => `${p.path}:${p.model}`).sort(),
       );
     } finally {
       release.resolve();

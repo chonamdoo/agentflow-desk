@@ -6,6 +6,9 @@ use core::fmt;
 use serde::{Deserialize, Serialize};
 
 use crate::normalize_provider_key;
+pub use crate::review_entitlement::*;
+pub use crate::review_quota::*;
+pub use crate::review_round::*;
 
 pub const AFDESK_REVIEW_CAPABILITY: &str = "afdesk/6";
 pub const AFDESK_AGY_REVIEW_CAPABILITY: &str = "afdesk/8";
@@ -603,7 +606,7 @@ fn validate_model_and_effort(
     Ok((normalized_model, normalized_effort))
 }
 
-fn validate_candidate(
+pub(crate) fn validate_candidate(
     candidate: &ReviewCandidate,
     slot_id: &str,
     catalog: &ReviewSupportCatalog,

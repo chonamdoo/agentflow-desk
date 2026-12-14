@@ -31,6 +31,7 @@ export default defineConfig({
     strictPort: true,
     proxy: {
       "/api": { target: serverUrl, changeOrigin: true, configure: withToken },
+      "/.well-known/afdesk/environment": { target: serverUrl, changeOrigin: true },
       "/ws": { target: serverUrl, ws: true, changeOrigin: true, configure: withToken },
     },
   },

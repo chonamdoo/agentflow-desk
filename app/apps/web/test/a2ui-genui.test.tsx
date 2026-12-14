@@ -1,7 +1,9 @@
 import { compileGenUiBlockToA2UiSurface } from "@codeden/contracts";
 import { cleanup, fireEvent, render, screen } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { type BotCardItem, type BotCardKind, BotCardView } from "@/components/bots/bot-cards";
+import { ToneBadge } from "@/components/bots/bot-design-tokens";
 import { GenUiSurface, normalizeServerGenUiBlock } from "@/components/ui/genui";
 
 afterEach(cleanup);
@@ -392,5 +394,114 @@ describe("Web GenUiSurface A2UI v1.0 composition, JSON Pointer binding, and reje
     });
     render(<GenUiSurface agentName="봇" block={block} />);
     expect(screen.getByRole("button", { name: "txt.exe" }).textContent).toBe("txt.exe");
+  });
+
+  it("isolates DOM ids, label focus, rerenders, and submissions across two mounted forms with identical block id and field key", async () => {
+    const user = userEvent.setup();
+    const compiled = compileGenUiBlockToA2UiSurface("surf_dup_form", {
+      kind: "form",
+      title: "가게 정보",
+      submitLabel: "보내기",
+      fields: [{ id: "shop", label: "가게 이름", value: "초기 가게", required: true }],
+    });
+    const lockedBlock = normalizeServerGenUiBlock(compiled.messages, "surf_dup_form");
+    const editableBlock = normalizeServerGenUiBlock(compiled.messages, "surf_dup_form");
+    const onSubmitLocked = vi.fn();
+    const onSubmitEditable = vi.fn();
+
+    const renderPair = (note: string) => (
+      <div>
+        <div data-testid="form-locked">
+          <GenUiSurface
+            agentName="Bot A"
+            block={lockedBlock}
+            readOnly
+            submitNote={note}
+            onSubmitReview={onSubmitLocked}
+          />
+        </div>
+        <div data-testid="form-editable">
+          <GenUiSurface
+            agentName="Bot B"
+            block={editableBlock}
+            submitNote={note}
+            onSubmitReview={onSubmitEditable}
+          />
+        </div>
+      </div>
+    );
+
+    const { rerender } = render(renderPair("note-1"));
+
+    const lockedWrap = screen.getByTestId("form-locked");
+    const editableWrap = screen.getByTestId("form-editable");
+    const lockedLabel = lockedWrap.querySelector("label") as HTMLLabelElement;
+    const editableLabel = editableWrap.querySelector("label") as HTMLLabelElement;
+    const lockedInput = lockedWrap.querySelector("input") as HTMLInputElement;
+    const editableInput = editableWrap.querySelector("input") as HTMLInputElement;
+
+    expect(lockedInput.disabled).toBe(true);
+    expect(editableInput.disabled).toBe(false);
+    expect(lockedLabel.htmlFor).toBe(lockedInput.id);
+    expect(editableLabel.htmlFor).toBe(editableInput.id);
+    expect(lockedInput.id).not.toBe(editableInput.id);
+
+    const initialLockedId = lockedInput.id;
+    const initialEditableId = editableInput.id;
+
+    await user.click(editableLabel);
+    expect(document.activeElement).toBe(editableInput);
+
+    rerender(renderPair("note-2"));
+
+    expect(lockedInput.id).toBe(initialLockedId);
+    expect(editableInput.id).toBe(initialEditableId);
+    expect(editableLabel.htmlFor).toBe(initialEditableId);
+
+    editableInput.blur();
+    await user.click(editableLabel);
+    expect(document.activeElement).toBe(editableInput);
+
+    await user.clear(editableInput);
+    await user.type(editableInput, "두번째 가게");
+    expect(lockedInput.value).toBe("초기 가게");
+    expect(editableInput.value).toBe("두번째 가게");
+
+    const submitButtons = screen.getAllByRole("button", { name: "보내기" });
+    await user.click(submitButtons[1] as HTMLButtonElement);
+
+    expect(onSubmitLocked).not.toHaveBeenCalled();
+    expect(onSubmitEditable).toHaveBeenCalledTimes(1);
+    expect(onSubmitEditable).toHaveBeenCalledWith({
+      blockId: "surf_dup_form",
+      values: { shop: "두번째 가게" },
+    });
+  });
+
+  it("renders ToneBadge glyph as a direct DsIcon sibling of the text span inside Badge", () => {
+    render(
+      <div>
+        <ToneBadge tone="done" glyph="done" testId="tb-done">
+          완료
+        </ToneBadge>
+        <ToneBadge tone="needs" glyph="alert" testId="tb-alert">
+          주의
+        </ToneBadge>
+      </div>,
+    );
+
+    for (const [testId, expectedText] of [
+      ["tb-done", "완료"],
+      ["tb-alert", "주의"],
+    ] as const) {
+      const badge = screen.getByTestId(testId);
+      expect(badge.getAttribute("data-slot")).toBe("badge");
+      const children = Array.from(badge.children);
+      expect(children).toHaveLength(2);
+      expect(children[0]?.tagName.toLowerCase()).toBe("svg");
+      expect(children[1]?.tagName.toLowerCase()).toBe("span");
+      expect(children[1]?.textContent).toBe(expectedText);
+      expect(children[1]?.querySelector("svg")).toBeNull();
+    }
   });
 });

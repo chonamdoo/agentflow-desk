@@ -1038,6 +1038,96 @@ fn measure_room_reply_picker_popover_overflow(
     }
 }
 
+fn verify_reply_composer_alignment_and_draft(
+    window: &mut Window,
+    cx: &mut App,
+    failures: &mut Vec<String>,
+) {
+    use crate::composer::{ComposerAttachment, ComposerAttachmentKind};
+    use crate::thread_pane::PickerScope;
+    use std::path::PathBuf;
+
+    for theme in [ThemeMode::Dark, ThemeMode::Light] {
+        let theme_tag = match theme {
+            ThemeMode::Dark => "dark",
+            ThemeMode::Light => "light",
+        };
+        for with_attachment in [false, true] {
+            let probe: LayoutProbe = Arc::new(Mutex::new(BTreeMap::new()));
+            let pane = cx.new(|cx| {
+                let mut tp =
+                    ThreadPane::new(cx, Arc::new(|_| {}), Arc::new(|| {}), Arc::new(|| {}));
+                tp.theme_mode = theme;
+                tp.begin_session_load("sess-reply-check");
+                tp.set_items("sess-reply-check".into(), Vec::new());
+                tp.displayed_session_id = Some("sess-reply-check".into());
+                tp.session_status = "idle".into();
+                tp.set_model_picker_state(
+                    PickerScope::Session("sess-reply-check".to_string()),
+                    Some(sample_picker_providers()),
+                    None,
+                    false,
+                    cx,
+                );
+                tp.composer
+                    .replace_text_in_range(None, "첫 줄 답장\n둘째 줄 답장");
+                if with_attachment {
+                    tp.pending_attachments.push(ComposerAttachment {
+                        path: PathBuf::from("/tmp/app-login.ts"),
+                        name: "app-login.ts".to_string(),
+                        size_bytes: 1024,
+                        kind: ComposerAttachmentKind::File,
+                        media_type: "text/typescript".to_string(),
+                    });
+                }
+                tp.layout_probe = Some(Arc::clone(&probe));
+                tp
+            });
+            prepaint_sized(pane.clone().into_any_element(), 1180.0, 840.0, window, cx);
+            let map = probe.lock().expect("thread composer probe").clone();
+            let input_b = map
+                .get("thread-composer-input")
+                .copied()
+                .unwrap_or_default();
+            let hints_b = map
+                .get("thread-composer-hints")
+                .copied()
+                .unwrap_or_default();
+            let card_b = map.get("thread-composer-card").copied().unwrap_or_default();
+            let actions_b = map
+                .get("thread-composer-actions")
+                .copied()
+                .unwrap_or_default();
+            let send_b = map.get("thread-send-btn").copied().unwrap_or_default();
+            let left_diff = (px_f(input_b.origin.x) - px_f(hints_b.origin.x)).abs();
+            println!(
+                "GPUI_MEASURE|1440-{theme_tag}-reply-att={with_attachment}|card=({:.2},{:.2},{:.2},{:.2})|input_x={:.2}|hints_x={:.2}|left_diff={:.2}|actions_h={:.2}|send_h={:.2}",
+                px_f(card_b.origin.x),
+                px_f(card_b.origin.y),
+                px_f(card_b.size.width),
+                px_f(card_b.size.height),
+                px_f(input_b.origin.x),
+                px_f(hints_b.origin.x),
+                left_diff,
+                px_f(actions_b.size.height),
+                px_f(send_b.size.height),
+            );
+            if left_diff > EPS {
+                failures.push(format!(
+                    "reply_composer({theme_tag}, att={with_attachment}): input_x {:.1} != hints_x {:.1}",
+                    px_f(input_b.origin.x),
+                    px_f(hints_b.origin.x),
+                ));
+            }
+            if pane.read(cx).composer.text() != "첫 줄 답장\n둘째 줄 답장" {
+                failures.push(format!(
+                    "reply_composer({theme_tag}, att={with_attachment}): draft text was not preserved"
+                ));
+            }
+        }
+    }
+}
+
 struct RoomComposerAuditRoot;
 
 impl Render for RoomComposerAuditRoot {
@@ -1051,6 +1141,7 @@ impl Render for RoomComposerAuditRoot {
                     verify_stop_unification_callbacks(cx, &mut failures);
                     measure_running_room_composer_stop_and_send_matrix(window, cx, &mut failures);
                     measure_room_reply_picker_popover_overflow(window, cx, &mut failures);
+                    verify_reply_composer_alignment_and_draft(window, cx, &mut failures);
                 }));
                 if outcome.is_err() {
                     eprintln!("FAIL: panic during room_composer_layout measurement");

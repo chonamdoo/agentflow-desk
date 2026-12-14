@@ -64,12 +64,14 @@ const EMBER_TINT: React.CSSProperties = {
   background: "color-mix(in oklch, var(--ember) 10%, transparent)",
   borderColor: "color-mix(in oklch, var(--ember) 30%, transparent)",
 };
-const WELL_ROW = "well flex flex-wrap items-center gap-1.5 rounded-[var(--r-sm)] px-2 py-1";
-const SUB_BOX = "flex flex-col gap-1 rounded-[var(--r-sm)] border border-line bg-s1 p-2";
+const WELL_ROW =
+  "well flex flex-wrap items-center gap-1.5 rounded-[var(--r-sm)] px-[var(--s2u)] py-[var(--s1u)]";
+const SUB_BOX =
+  "flex flex-col gap-[var(--s1u)] rounded-[var(--r-sm)] border border-line bg-s1 p-[var(--s2u)]";
 const DASHED_PILL =
-  "inline-flex w-fit items-center gap-1 rounded-[var(--r-pill)] border border-dashed border-line-2 px-2 py-0.5 t-2xs font-semibold";
+  "inline-flex w-fit items-center gap-[var(--s1u)] rounded-[var(--r-pill)] border border-dashed border-line-2 px-[var(--s2u)] py-0.5 t-2xs font-semibold";
 const EMBER_PILL =
-  "inline-flex shrink-0 items-center rounded-[var(--r-pill)] border px-2 py-0.5 t-3xs font-semibold text-fg";
+  "inline-flex shrink-0 items-center rounded-[var(--r-pill)] border px-[var(--s2u)] py-0.5 t-3xs font-semibold text-fg";
 const MONO_FG2 = "mono min-w-0 break-all t-2xs text-fg2";
 const ROW = "flex flex-wrap items-center gap-1.5";
 const LIST = "m-0 flex list-none flex-col gap-1.5 p-0";
@@ -827,7 +829,7 @@ export function DecisionEvidenceItemView({ item }: { readonly item: EvidenceItem
     const lines = cleanText(item.output, true).split("\n");
     const out = lines.length <= 6 ? lines.join("\n") : `${lines.slice(0, 6).join("\n")}\n…`;
     return (
-      <div className="well flex flex-col gap-1 rounded-[var(--r-sm)] px-2 py-1">
+      <div className="well flex flex-col gap-[var(--s1u)] rounded-[var(--r-sm)] px-[var(--s2u)] py-[var(--s1u)]">
         <div className={ROW}>
           <Chip>명령</Chip>
           {cmd && <span className={MONO_FG2}>{`$ ${cmd}`}</span>}
@@ -902,7 +904,7 @@ export function EvidenceList(p: {
     p.items.map((i) => `${i.kind}:${i.path ?? i.command ?? i.metric ?? i.url ?? i.quote ?? ""}`),
   );
   return (
-    <div className={cn("flex flex-col gap-1", p.className)}>
+    <div className={cn("flex flex-col gap-[var(--s1u)]", p.className)}>
       {p.items.map((item, i) => (
         <DecisionEvidenceItemView key={keys[i]} item={item} />
       ))}
@@ -925,16 +927,16 @@ export function DecisionOptionClaimsSection(p: {
     ["cons", "단점", "−", "text-diff-del", p.claims.cons],
   ] as const;
   return (
-    <div className={cn("flex flex-col gap-1.5 pl-3", p.className)}>
+    <div className={cn("flex flex-col gap-1.5 pl-[var(--s3u)]", p.className)}>
       {groups.map(([key, label, glyph, cls, entries]) => {
         if (!entries.length) return null;
         const keys = uniqKeys(entries.map((e) => cleanText(e.text)));
         return (
-          <div key={key} className="flex flex-col gap-1">
+          <div key={key} className="flex flex-col gap-[var(--s1u)]">
             <span className="t-2xs font-medium text-fg3">{label}</span>
             <ul className={LIST}>
               {entries.map((c, idx) => (
-                <li key={keys[idx]} className="flex flex-col gap-1">
+                <li key={keys[idx]} className="flex flex-col gap-[var(--s1u)]">
                   <div className="flex items-start gap-1.5">
                     <span aria-hidden="true" className={cn("shrink-0 t-ui font-semibold", cls)}>
                       {glyph}
@@ -943,7 +945,7 @@ export function DecisionOptionClaimsSection(p: {
                       {cleanText(c.text)}
                     </span>
                   </div>
-                  <EvidenceList items={c.evidence} className="pl-3" />
+                  <EvidenceList items={c.evidence} className="pl-[var(--s3u)]" />
                 </li>
               ))}
             </ul>
@@ -1024,7 +1026,7 @@ export function DecisionTriangulationSummary(p: {
                 </div>
                 {reason && <p className="m-0 break-words t-2xs text-fg2">{reason}</p>}
                 {cleanRefs.length > 0 && (
-                  <div className="flex flex-wrap items-center gap-1">
+                  <div className="flex flex-wrap items-center gap-[var(--s1u)]">
                     {cleanRefs.map((ref, rIdx) => {
                       const diff = diffRefs.has(ref);
                       return (
@@ -1046,11 +1048,11 @@ export function DecisionTriangulationSummary(p: {
         </ul>
       )}
       {checks.length > 0 && (
-        <div className="flex flex-col gap-1 border-t border-line pt-1.5">
+        <div className="flex flex-col gap-[var(--s1u)] border-t border-line pt-1.5">
           {checks.map(([key, tone, label, refs]) => {
             const rKeys = uniqKeys(refs);
             return (
-              <div key={key} className="flex flex-wrap items-center gap-1">
+              <div key={key} className="flex flex-wrap items-center gap-[var(--s1u)]">
                 <Chip tone={tone}>{`${label} ${refs.length}건`}</Chip>
                 {refs.map((ref, i) => (
                   <span key={rKeys[i]} className="mono break-all t-3xs text-fg3">
@@ -1078,7 +1080,7 @@ export function DecisionUnverifiedSection(p: {
   return (
     <div
       data-slot="decision-unverified"
-      className="flex flex-col gap-1.5 border-t border-line pt-2"
+      className="flex flex-col gap-1.5 border-t border-line pt-[var(--s2u)]"
     >
       {heading && (
         <span className={cn(DASHED_PILL, "text-fg3")}>
@@ -1191,7 +1193,10 @@ export function DecisionRoomCardEvidence({
   const claimed = decision.options.filter((o) => !isOptionClaimsEmpty(o.claims));
   const claimedKeys = uniqKeys(claimed.map((o) => cleanText(o.optionId)));
   return (
-    <div data-testid={`room-owner-card-evidence-${cardId}`} className="mt-2 flex flex-col gap-2">
+    <div
+      data-testid={`room-owner-card-evidence-${cardId}`}
+      className="mt-[var(--s2u)] flex flex-col gap-[var(--s2u)]"
+    >
       <DecisionCardHeader evidence={evidence} optionLabelsById={labels} showProvenance />
       {claimed.map((opt, idx) => (
         <div key={claimedKeys[idx]} className={SUB_BOX}>
@@ -1239,7 +1244,7 @@ export function CommentPolicyCard({
   );
   return (
     <section data-testid="comment-policy-card" aria-label="주석 규칙 확인 결과" className={cls}>
-      <div className="flex flex-wrap items-center gap-2">
+      <div className="flex flex-wrap items-center gap-[var(--s2u)]">
         {total > 0 ? (
           <Badge tone="needs" icon="warn">{`주석 규칙 확인 ${total}건`}</Badge>
         ) : (
@@ -1252,7 +1257,7 @@ export function CommentPolicyCard({
         </span>
       </div>
       {report.violations.length > 0 && (
-        <ul className="m-0 flex list-none flex-col gap-1 p-0">
+        <ul className="m-0 flex list-none flex-col gap-[var(--s1u)] p-0">
           {report.violations.map((v, idx) => (
             <li key={keys[idx]} className={WELL_ROW}>
               <span className={MONO_FG2}>{`${cleanText(v.file)}:${v.line}`}</span>

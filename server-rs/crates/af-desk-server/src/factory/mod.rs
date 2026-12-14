@@ -4,10 +4,12 @@ pub mod github_gh;
 pub mod loop_task;
 pub mod ports;
 pub mod vision;
+#[cfg(test)]
+mod vision_http_tests;
 
 use std::collections::BTreeMap;
 use std::io::ErrorKind;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::Duration;
 
@@ -24,7 +26,8 @@ use af_factory_core::{
 };
 use bytes::Bytes;
 use chrono::DateTime;
-use http::{Method, StatusCode};
+use http::header::{CACHE_CONTROL, ETAG, HeaderValue, IF_MATCH};
+use http::{HeaderMap, Method, StatusCode};
 use http_body_util::Full;
 use hyper::Response;
 use serde_json::{Value, json};
@@ -33,8 +36,10 @@ use crate::boot_hold::{boot_hold_response, is_boot_hold_blocked_autonomy_mode};
 use crate::config::HostMode;
 use crate::factory::ports::RepoRef;
 use crate::factory::vision::{
-    VisionPolicyError, read_project_vision, resolve_project_effective_limits, write_project_vision,
+    VisionPolicyError, VisionWriteError, parse_expected_rev_token, parse_if_match_rev,
+    read_project_vision, resolve_project_effective_limits, write_project_vision_conditional,
 };
+use crate::features::read_api::registry::Registry;
 use crate::publish_credential::strip_publish_credential_env;
 use crate::routes_batch1::{db_error_response, parse_query_map, run_db};
 use crate::routes_batch3::Batch3Context;
@@ -134,10 +139,40 @@ fn limit_validation_error_response(
     ctx.err(status, err.code(), message)
 }
 
+fn public_id(aliases: &Registry, value: &mut Value, pointer: &str) {
+    if let Some(Value::String(id)) = value.pointer_mut(pointer) {
+        aliases.public_id(id);
+    }
+}
+
+fn project_response(
+    aliases: &Registry,
+    ctx: &Batch3Context<'_>,
+    status: StatusCode,
+    mut value: Value,
+) -> Response<Full<Bytes>> {
+    if value.get("projectId").is_some() {
+        public_id(aliases, &mut value, "/projectId");
+        public_id(aliases, &mut value, "/project/id");
+    } else {
+        public_id(aliases, &mut value, "/item/projectId");
+    }
+    json_response_opts(status, &value, ctx.csp_host, ctx.skip_csp)
+}
+
 /// Handles Dark Factory global and project-scoped API routes.
 pub async fn handle(
     method: &Method,
     path: &str,
+    ctx: &Batch3Context<'_>,
+) -> Option<Response<Full<Bytes>>> {
+    handle_with_headers(method, path, None, ctx).await
+}
+
+pub async fn handle_with_headers(
+    method: &Method,
+    path: &str,
+    headers: Option<&HeaderMap>,
     ctx: &Batch3Context<'_>,
 ) -> Option<Response<Full<Bytes>>> {
     let b1 = ctx.as_batch1();
@@ -158,7 +193,18 @@ pub async fn handle(
 
     let rest = path.strip_prefix("/projects/")?;
     let (pid, tail) = rest.split_once('/')?;
-    let project_id = pid.to_string();
+    if !matches!(tail, "factory" | "autonomy" | "kill-switch" | "vision")
+        && !tail.starts_with("factory/")
+    {
+        return None;
+    }
+    let aliases = match run_db(ctx.db, Registry::aliases).await {
+        Ok(aliases) => aliases,
+        Err(err) => return Some(db_error_response(err, &b1)),
+    };
+    let aliases = &aliases;
+    let mut project_id = pid.to_string();
+    aliases.storage_id(&mut project_id);
 
     match (method, tail) {
         (&Method::GET, "factory") => {
@@ -166,6 +212,12 @@ pub async fn handle(
             let res = run_db(ctx.db, move |db| db.get_factory_project_state(&pid_read)).await;
             Some(match res {
                 Ok(mut v) => {
+                    public_id(aliases, &mut v, "/loop/projectId");
+                    if let Some(digests) = v.get_mut("digests").and_then(Value::as_array_mut) {
+                        for digest in digests {
+                            public_id(aliases, digest, "/digest/projectId");
+                        }
+                    }
                     let start_throttle = v
                         .pointer("/loop/loop/startThrottle")
                         .cloned()
@@ -187,34 +239,42 @@ pub async fn handle(
                             }
                         }
                     }
-                    json_response_opts(StatusCode::OK, &v, ctx.csp_host, ctx.skip_csp)
+                    project_response(aliases, ctx, StatusCode::OK, v)
                 }
                 Err(err) => db_error_response(err, &b1),
             })
         }
-        (&Method::PUT, "autonomy") => Some(handle_project_autonomy_put(project_id, ctx).await),
-        (&Method::POST, "kill-switch") => {
-            Some(handle_project_kill_switch_post(project_id, ctx).await)
+        (&Method::PUT, "autonomy") => {
+            Some(handle_project_autonomy_put(project_id, aliases, ctx).await)
         }
-        (&Method::POST, "factory/resume") => Some(handle_project_resume(project_id, ctx).await),
+        (&Method::POST, "kill-switch") => {
+            Some(handle_project_kill_switch_post(project_id, aliases, ctx).await)
+        }
+        (&Method::POST, "factory/resume") => {
+            Some(handle_project_resume(project_id, aliases, ctx).await)
+        }
         (&Method::POST, "factory/tick") => {
-            Some(handle_project_tick_or_scout(project_id, "tick", ctx).await)
+            Some(handle_project_tick_or_scout(project_id, "tick", aliases, ctx).await)
         }
         (&Method::POST, "factory/scout") => {
-            Some(handle_project_tick_or_scout(project_id, "scout", ctx).await)
+            Some(handle_project_tick_or_scout(project_id, "scout", aliases, ctx).await)
         }
-        (&Method::GET, "vision") => Some(handle_vision_get(project_id, ctx).await),
-        (&Method::PUT, "vision") => Some(handle_vision_put(project_id, ctx).await),
-        (&Method::POST, "factory/admit") => Some(handle_project_admit(project_id, ctx).await),
+        (&Method::GET, "vision") => Some(handle_vision_get(project_id, aliases, ctx).await),
+        (&Method::PUT, "vision") => {
+            Some(handle_vision_put(project_id, aliases, headers, ctx).await)
+        }
+        (&Method::POST, "factory/admit") => {
+            Some(handle_project_admit(project_id, aliases, ctx).await)
+        }
         (&Method::POST, "factory/set-type") => {
-            Some(follow_ups::handle_set_type(project_id, ctx).await)
+            Some(follow_ups::handle_set_type(project_id, aliases, ctx).await)
         }
         (&Method::GET, "factory/scorecard") => {
             let days = q
                 .get("days")
                 .and_then(|s| s.parse::<i64>().ok())
                 .unwrap_or(30);
-            Some(handle_project_scorecard_get(project_id, days, ctx).await)
+            Some(handle_project_scorecard_get(project_id, days, aliases, ctx).await)
         }
         (&Method::POST, "factory/digest") => {
             let body = match ctx.parse_json_or_empty() {
@@ -226,7 +286,10 @@ pub async fn handle(
             })
             .await;
             Some(match res {
-                Ok(v) => json_response_opts(StatusCode::CREATED, &v, ctx.csp_host, ctx.skip_csp),
+                Ok(mut v) => {
+                    public_id(aliases, &mut v, "/digest/projectId");
+                    project_response(aliases, ctx, StatusCode::CREATED, v)
+                }
                 Err(err) => db_error_response(err, &b1),
             })
         }
@@ -257,12 +320,13 @@ pub async fn handle(
                     let res =
                         run_db(ctx.db, move |db| db.get_factory_item(&project_id, &item_id)).await;
                     return Some(match res {
-                        Ok(v) => json_response_opts(StatusCode::OK, &v, ctx.csp_host, ctx.skip_csp),
+                        Ok(v) => project_response(aliases, ctx, StatusCode::OK, v),
                         Err(err) => db_error_response(err, &b1),
                     });
                 }
                 if *method == Method::POST {
-                    return handle_factory_item_action(project_id, item_id, action?, ctx).await;
+                    return handle_factory_item_action(project_id, item_id, action?, aliases, ctx)
+                        .await;
                 }
             }
             None
@@ -339,6 +403,7 @@ async fn handle_global_kill_switch_post(ctx: &Batch3Context<'_>) -> Response<Ful
 
 async fn handle_project_autonomy_put(
     project_id: String,
+    aliases: &Registry,
     ctx: &Batch3Context<'_>,
 ) -> Response<Full<Bytes>> {
     let b1 = ctx.as_batch1();
@@ -458,7 +523,7 @@ async fn handle_project_autonomy_put(
                     sup.stop_project_task(&pid_notify);
                 }
             }
-            json_response_opts(StatusCode::OK, &v, ctx.csp_host, ctx.skip_csp)
+            project_response(aliases, ctx, StatusCode::OK, v)
         }
         Err(err) => db_error_response(err, &b1),
     }
@@ -466,6 +531,7 @@ async fn handle_project_autonomy_put(
 
 async fn handle_project_kill_switch_post(
     project_id: String,
+    aliases: &Registry,
     ctx: &Batch3Context<'_>,
 ) -> Response<Full<Bytes>> {
     let b1 = ctx.as_batch1();
@@ -497,7 +563,7 @@ async fn handle_project_kill_switch_post(
             if let Some(sup) = ctx.state.factory_supervisor() {
                 sup.set_project_kill_switch(&pid_notify, true);
             }
-            json_response_opts(StatusCode::OK, &v, ctx.csp_host, ctx.skip_csp)
+            project_response(aliases, ctx, StatusCode::OK, v)
         }
         Err(err) => db_error_response(err, &b1),
     }
@@ -505,9 +571,20 @@ async fn handle_project_kill_switch_post(
 
 async fn handle_project_resume(
     project_id: String,
+    aliases: &Registry,
     ctx: &Batch3Context<'_>,
 ) -> Response<Full<Bytes>> {
     let b1 = ctx.as_batch1();
+    let host_mode = ctx.host_state.current_mode();
+    let stop_check = run_db(ctx.db, move |db| {
+        Ok(crate::policy_shadow::enforce_stop_policy(
+            db, host_mode, false, false,
+        ))
+    })
+    .await;
+    if let Err(stop_err) = crate::policy_shadow::enforce_stop_run_db_result(stop_check) {
+        return stop_err.http_response(ctx.csp_host, ctx.skip_csp);
+    }
     let flags = match read_global_factory_flags(ctx.data_dir) {
         Ok(flags) => flags,
         Err(err) => return db_error_response(err, &b1),
@@ -540,7 +617,7 @@ async fn handle_project_resume(
                     sup.notify_project(&pid_notify);
                 }
             }
-            json_response_opts(StatusCode::OK, &v, ctx.csp_host, ctx.skip_csp)
+            project_response(aliases, ctx, StatusCode::OK, v)
         }
         Err(err) => db_error_response(err, &b1),
     }
@@ -549,9 +626,20 @@ async fn handle_project_resume(
 async fn handle_project_tick_or_scout(
     project_id: String,
     action: &'static str,
+    aliases: &Registry,
     ctx: &Batch3Context<'_>,
 ) -> Response<Full<Bytes>> {
     let b1 = ctx.as_batch1();
+    let host_mode = ctx.host_state.current_mode();
+    let stop_check = run_db(ctx.db, move |db| {
+        Ok(crate::policy_shadow::enforce_stop_policy(
+            db, host_mode, false, false,
+        ))
+    })
+    .await;
+    if let Err(stop_err) = crate::policy_shadow::enforce_stop_run_db_result(stop_check) {
+        return stop_err.http_response(ctx.csp_host, ctx.skip_csp);
+    }
     let flags = match read_global_factory_flags(ctx.data_dir) {
         Ok(flags) => flags,
         Err(err) => return db_error_response(err, &b1),
@@ -640,7 +728,7 @@ async fn handle_project_tick_or_scout(
         })
         .await;
         return match res {
-            Ok(v) => json_response_opts(StatusCode::OK, &v, ctx.csp_host, ctx.skip_csp),
+            Ok(v) => project_response(aliases, ctx, StatusCode::OK, v),
             Err(err) => db_error_response(err, &b1),
         };
     }
@@ -649,16 +737,27 @@ async fn handle_project_tick_or_scout(
     })
     .await;
     match res {
-        Ok(v) => json_response_opts(StatusCode::OK, &v, ctx.csp_host, ctx.skip_csp),
+        Ok(v) => project_response(aliases, ctx, StatusCode::OK, v),
         Err(err) => db_error_response(err, &b1),
     }
 }
 
 async fn handle_project_admit(
     project_id: String,
+    aliases: &Registry,
     ctx: &Batch3Context<'_>,
 ) -> Response<Full<Bytes>> {
     let b1 = ctx.as_batch1();
+    let host_mode = ctx.host_state.current_mode();
+    let stop_check = run_db(ctx.db, move |db| {
+        Ok(crate::policy_shadow::enforce_stop_policy(
+            db, host_mode, false, false,
+        ))
+    })
+    .await;
+    if let Err(stop_err) = crate::policy_shadow::enforce_stop_run_db_result(stop_check) {
+        return stop_err.http_response(ctx.csp_host, ctx.skip_csp);
+    }
     let flags = match read_global_factory_flags(ctx.data_dir) {
         Ok(flags) => flags,
         Err(err) => return db_error_response(err, &b1),
@@ -873,7 +972,7 @@ async fn handle_project_admit(
                         sup.notify_project_if_tracked(&pid_notify);
                     }
                 }
-                json_response_opts(StatusCode::OK, &v, ctx.csp_host, ctx.skip_csp)
+                project_response(aliases, ctx, StatusCode::OK, v)
             }
             Err(err) => db_error_response(err, &b1),
         };
@@ -945,36 +1044,110 @@ async fn handle_project_admit(
                     sup.notify_project_if_tracked(&pid_notify);
                 }
             }
-            json_response_opts(StatusCode::CREATED, &v, ctx.csp_host, ctx.skip_csp)
+            project_response(aliases, ctx, StatusCode::CREATED, v)
         }
         Err(err) => db_error_response(err, &b1),
     }
 }
 
-async fn handle_vision_get(project_id: String, ctx: &Batch3Context<'_>) -> Response<Full<Bytes>> {
+fn attach_vision_headers(resp: &mut Response<Full<Bytes>>, rev: &str) {
+    if let Ok(etag) = HeaderValue::from_str(&format!("\"{rev}\"")) {
+        resp.headers_mut().insert(ETAG, etag);
+    }
+    resp.headers_mut()
+        .insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
+}
+
+fn extract_expected_vision_rev(
+    headers: Option<&HeaderMap>,
+    body: &Value,
+) -> Result<Option<String>, String> {
+    let header_rev = if let Some(map) = headers {
+        let mut iter = map.get_all(IF_MATCH).iter();
+        match (iter.next(), iter.next()) {
+            (None, _) => None,
+            (Some(_), Some(_)) => {
+                return Err("Multiple If-Match headers are not supported".to_string());
+            }
+            (Some(val), None) => {
+                let raw = val
+                    .to_str()
+                    .map_err(|_| "If-Match header must be valid ASCII".to_string())?;
+                Some(parse_if_match_rev(raw)?)
+            }
+        }
+    } else {
+        None
+    };
+
+    let body_rev = match body.get("expectedRev") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(s)) => Some(parse_expected_rev_token(s)?),
+        Some(_) => {
+            return Err("Field 'expectedRev' must be a revision string".to_string());
+        }
+    };
+
+    match (header_rev, body_rev) {
+        (Some(from_header), Some(from_body)) if from_header != from_body => {
+            Err("If-Match header does not match expectedRev field".to_string())
+        }
+        (Some(from_header), _) => Ok(Some(from_header)),
+        (None, Some(from_body)) => Ok(Some(from_body)),
+        (None, None) => Ok(None),
+    }
+}
+
+async fn handle_vision_get(
+    mut project_id: String,
+    aliases: &Registry,
+    ctx: &Batch3Context<'_>,
+) -> Response<Full<Bytes>> {
     let b1 = ctx.as_batch1();
     let pid_lookup = project_id.clone();
+    aliases.public_id(&mut project_id);
     let project = match run_db(ctx.db, move |db| db.get_project(&pid_lookup)).await {
         Ok(proj) => proj,
         Err(err) => return db_error_response(err, &b1),
     };
-    match read_project_vision(Path::new(&project.path), &project.vision_path) {
-        Ok(doc) => json_response_opts(
-            StatusCode::OK,
-            &json!({
-                "projectId": project_id,
-                "path": doc.path,
-                "exists": doc.exists,
-                "vision": doc.vision
-            }),
-            ctx.csp_host,
-            ctx.skip_csp,
+    let project_path = PathBuf::from(&project.path);
+    let configured_vision_path = project.vision_path.clone();
+    let read_result = tokio::task::spawn_blocking(move || {
+        read_project_vision(&project_path, &configured_vision_path)
+    })
+    .await;
+    match read_result {
+        Ok(Ok(doc)) => {
+            let mut resp = json_response_opts(
+                StatusCode::OK,
+                &json!({
+                    "projectId": project_id,
+                    "path": doc.path,
+                    "exists": doc.exists,
+                    "vision": doc.vision,
+                    "rev": doc.rev
+                }),
+                ctx.csp_host,
+                ctx.skip_csp,
+            );
+            attach_vision_headers(&mut resp, &doc.rev);
+            resp
+        }
+        Ok(Err(err)) => vision_error_response(err, ctx),
+        Err(err) => ctx.err(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "io_error",
+            &format!("Failed to read vision document: {err}"),
         ),
-        Err(err) => vision_error_response(err, ctx),
     }
 }
 
-async fn handle_vision_put(project_id: String, ctx: &Batch3Context<'_>) -> Response<Full<Bytes>> {
+async fn handle_vision_put(
+    mut project_id: String,
+    aliases: &Registry,
+    headers: Option<&HeaderMap>,
+    ctx: &Batch3Context<'_>,
+) -> Response<Full<Bytes>> {
     let b1 = ctx.as_batch1();
     let body = match ctx.parse_json_or_empty() {
         Ok(v) => v,
@@ -987,9 +1160,15 @@ async fn handle_vision_put(project_id: String, ctx: &Batch3Context<'_>) -> Respo
             "Expected vision string in request body",
         );
     };
+    let expected_rev = match extract_expected_vision_rev(headers, &body) {
+        Ok(rev) => rev,
+        Err(msg) => {
+            return ctx.err(StatusCode::BAD_REQUEST, "invalid_expected_rev", &msg);
+        }
+    };
     let override_path = match body.get("path") {
         None | Some(Value::Null) => None,
-        Some(Value::String(s)) => Some(s.as_str()),
+        Some(Value::String(s)) => Some(s.to_string()),
         Some(_) => {
             return ctx.err(
                 StatusCode::BAD_REQUEST,
@@ -1011,14 +1190,54 @@ async fn handle_vision_put(project_id: String, ctx: &Batch3Context<'_>) -> Respo
     {
         return vision_policy_error_response(VisionPolicyError::VisionRequired, ctx);
     }
-    let doc = match write_project_vision(
-        Path::new(&project.path),
-        &project.vision_path,
-        override_path,
-        content,
-    ) {
-        Ok(doc) => doc,
-        Err(err) => return vision_error_response(err, ctx),
+    let project_path = PathBuf::from(&project.path);
+    let configured_vision_path = project.vision_path.clone();
+    let override_path_for_write = override_path.clone();
+    let content_owned = content.to_string();
+    let write_result = tokio::task::spawn_blocking(move || {
+        write_project_vision_conditional(
+            &project_path,
+            &configured_vision_path,
+            override_path_for_write.as_deref(),
+            &content_owned,
+            expected_rev.as_deref(),
+        )
+    })
+    .await;
+    let doc = match write_result {
+        Ok(Ok(doc)) => doc,
+        Ok(Err(VisionWriteError::Conflict(current))) => {
+            aliases.public_id(&mut project_id);
+            let mut resp = json_response_opts(
+                StatusCode::CONFLICT,
+                &json!({
+                    "error": {
+                        "code": "vision_conflict",
+                        "message": "Vision changed since it was loaded; review the latest version before saving."
+                    },
+                    "projectId": project_id,
+                    "path": current.path,
+                    "exists": current.exists,
+                    "vision": current.vision,
+                    "rev": current.rev
+                }),
+                ctx.csp_host,
+                ctx.skip_csp,
+            );
+            attach_vision_headers(&mut resp, &current.rev);
+            return resp;
+        }
+        Ok(Err(VisionWriteError::InvalidExpectedRev(msg))) => {
+            return ctx.err(StatusCode::BAD_REQUEST, "invalid_expected_rev", &msg);
+        }
+        Ok(Err(VisionWriteError::Error(err))) => return vision_error_response(err, ctx),
+        Err(err) => {
+            return ctx.err(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "io_error",
+                &format!("Failed to write vision document: {err}"),
+            );
+        }
     };
     if override_path.is_some() && project.vision_path != doc.path {
         let pid_update = project_id.clone();
@@ -1031,18 +1250,22 @@ async fn handle_vision_put(project_id: String, ctx: &Batch3Context<'_>) -> Respo
             return db_error_response(err, &b1);
         }
     }
-    json_response_opts(
+    aliases.public_id(&mut project_id);
+    let mut resp = json_response_opts(
         StatusCode::OK,
         &json!({
             "ok": true,
             "projectId": project_id,
             "path": doc.path,
             "exists": doc.exists,
-            "vision": doc.vision
+            "vision": doc.vision,
+            "rev": doc.rev
         }),
         ctx.csp_host,
         ctx.skip_csp,
-    )
+    );
+    attach_vision_headers(&mut resp, &doc.rev);
+    resp
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1102,6 +1325,7 @@ async fn handle_factory_item_action(
     project_id: String,
     item_id: String,
     action: &str,
+    aliases: &Registry,
     ctx: &Batch3Context<'_>,
 ) -> Option<Response<Full<Bytes>>> {
     let b1 = ctx.as_batch1();
@@ -1203,7 +1427,7 @@ async fn handle_factory_item_action(
                     if let Some(sup) = ctx.state.factory_supervisor() {
                         sup.notify_project_if_tracked(&pid_notify);
                     }
-                    json_response_opts(StatusCode::OK, &v, ctx.csp_host, ctx.skip_csp)
+                    project_response(aliases, ctx, StatusCode::OK, v)
                 }
                 Err(err) => db_error_response(err, &b1),
             })
@@ -1243,7 +1467,7 @@ async fn handle_factory_item_action(
                     if let Some(sup) = ctx.state.factory_supervisor() {
                         sup.notify_project_if_tracked(&pid_notify);
                     }
-                    json_response_opts(StatusCode::OK, &v, ctx.csp_host, ctx.skip_csp)
+                    project_response(aliases, ctx, StatusCode::OK, v)
                 }
                 Err(err) => db_error_response(err, &b1),
             })
@@ -1354,7 +1578,7 @@ async fn handle_factory_item_action(
                     if let Some(sup) = ctx.state.factory_supervisor() {
                         sup.notify_project_if_tracked(&pid_notify);
                     }
-                    json_response_opts(StatusCode::OK, &v, ctx.csp_host, ctx.skip_csp)
+                    project_response(aliases, ctx, StatusCode::OK, v)
                 }
                 Err(err) => db_error_response(err, &b1),
             })
@@ -1403,18 +1627,18 @@ async fn handle_factory_item_action(
             })
             .await;
             Some(match res {
-                Ok(v) => json_response_opts(StatusCode::OK, &v, ctx.csp_host, ctx.skip_csp),
+                Ok(v) => project_response(aliases, ctx, StatusCode::OK, v),
                 Err(err) => db_error_response(err, &b1),
             })
         }
         "follow-ups/file" => {
-            Some(follow_ups::handle_follow_up_file(project_id, item_id, ctx).await)
+            Some(follow_ups::handle_follow_up_file(project_id, item_id, aliases, ctx).await)
         }
         "follow-ups/dismiss" => {
-            Some(follow_ups::handle_follow_up_dismiss(project_id, item_id, ctx).await)
+            Some(follow_ups::handle_follow_up_dismiss(project_id, item_id, aliases, ctx).await)
         }
         "spot-check/file-issue" => {
-            Some(follow_ups::handle_spot_check_file_issue(project_id, item_id, ctx).await)
+            Some(follow_ups::handle_spot_check_file_issue(project_id, item_id, aliases, ctx).await)
         }
         _ => None,
     }
@@ -1706,6 +1930,7 @@ const SCORECARD_GIT_LOG_LIMIT: usize = 5000;
 async fn handle_project_scorecard_get(
     project_id: String,
     days: i64,
+    aliases: &Registry,
     ctx: &Batch3Context<'_>,
 ) -> Response<Full<Bytes>> {
     let b1 = ctx.as_batch1();
@@ -1744,7 +1969,7 @@ async fn handle_project_scorecard_get(
     })
     .await;
     match res {
-        Ok(v) => json_response_opts(StatusCode::OK, &v, ctx.csp_host, ctx.skip_csp),
+        Ok(v) => project_response(aliases, ctx, StatusCode::OK, v),
         Err(err) => db_error_response(err, &b1),
     }
 }

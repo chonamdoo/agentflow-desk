@@ -3,6 +3,8 @@ package com.agentflow.mobile.viewmodel
 import androidx.compose.runtime.Immutable
 import androidx.compose.runtime.Stable
 import androidx.lifecycle.ViewModel
+import com.agentflow.mobile.NoOpPendingPairingDraftStore
+import com.agentflow.mobile.PendingPairingDraftStore
 import com.agentflow.mobile.core.model.AccountFailoverProjection
 import com.agentflow.mobile.core.model.AccountFailoverProvider
 import com.agentflow.mobile.core.model.AccountFailoverSnapshot
@@ -35,8 +37,11 @@ import kotlinx.collections.immutable.toImmutableSet
 import android.os.Build
 import com.agentflow.mobile.core.model.ApprovalAlertPolicy
 import com.agentflow.mobile.core.model.BotApprovalItem
+import com.agentflow.mobile.core.model.GenUiAlreadySubmittedException
 import com.agentflow.mobile.core.model.GenUiGateResult
 import com.agentflow.mobile.domain.mvi.FormSubmitState
+import com.agentflow.mobile.domain.repository.HostNotConnectedException
+import kotlinx.coroutines.CancellationException
 import com.agentflow.mobile.domain.repository.BiometricKeyRepository
 import com.agentflow.mobile.domain.repository.DeviceRepository
 import com.agentflow.mobile.domain.repository.EvidenceImageRepository
@@ -55,9 +60,12 @@ import com.agentflow.mobile.core.model.AfActionRef
 import com.agentflow.mobile.core.model.BoardFilter
 import com.agentflow.mobile.core.model.ConfirmHomeProjectRequestInput
 import com.agentflow.mobile.core.model.EvidenceDetail
+import com.agentflow.mobile.core.model.ChatAttachmentDraft
 import com.agentflow.mobile.core.model.EvidenceTarget
 import com.agentflow.mobile.core.model.HomeProjectCandidate
 import com.agentflow.mobile.core.model.HomeProjectRequestInput
+import com.agentflow.mobile.ui.screens.HomeBriefingHelpers
+import java.io.IOException
 import com.agentflow.mobile.core.model.HomeProjectRequestResult
 import com.agentflow.mobile.core.model.HomeProjectRequestUiState
 import com.agentflow.mobile.core.model.IncidentOverview
@@ -70,10 +78,14 @@ import com.agentflow.mobile.domain.mvi.ActionButtonReducer
 import com.agentflow.mobile.domain.mvi.ActionButtonState
 import com.agentflow.mobile.domain.mvi.BriefingReducer
 import com.agentflow.mobile.domain.mvi.BriefingUiState
+import com.agentflow.mobile.domain.mvi.ComposerDraftSnapshot
 import com.agentflow.mobile.domain.mvi.DiffMode
+import com.agentflow.mobile.domain.mvi.HomeDraftTargetKey
 import com.agentflow.mobile.domain.mvi.Loadable
 import com.agentflow.mobile.domain.mvi.NotificationsUiState
 import com.agentflow.mobile.domain.mvi.PairingFailure
+import com.agentflow.mobile.domain.mvi.StarterDraftApplyMode
+import kotlinx.collections.immutable.toPersistentMap
 import com.agentflow.mobile.domain.repository.AfActionRepository
 import com.agentflow.mobile.domain.repository.EvidenceRepository
 import com.agentflow.mobile.domain.repository.IncidentRepository
@@ -96,7 +108,12 @@ import com.agentflow.mobile.core.agui.AgUiEventParser
 import com.agentflow.mobile.core.agui.AgUiStreamSignal
 import com.agentflow.mobile.core.agui.AgUiStreamState
 import com.agentflow.mobile.core.model.ApprovalDecision
+import com.agentflow.mobile.core.model.ApprovalFeedState
+import com.agentflow.mobile.core.model.ApprovalLifecycleState
 import com.agentflow.mobile.core.model.ApprovalScopeChoice
+import com.agentflow.mobile.core.model.ApprovalScreenReadState
+import com.agentflow.mobile.domain.approval.ApprovalDispatchLedger
+import com.agentflow.mobile.domain.approval.ApprovalFeedStateStore
 import com.agentflow.mobile.core.model.BotChatRole
 import com.agentflow.mobile.core.model.BotMessagePhase
 import com.agentflow.mobile.core.model.BotSummary
@@ -134,6 +151,8 @@ import com.agentflow.mobile.domain.mvi.InboxUiEffect
 import com.agentflow.mobile.domain.mvi.InboxUiIntent
 import com.agentflow.mobile.domain.mvi.InboxUiState
 import com.agentflow.mobile.core.model.HostProfile
+import com.agentflow.mobile.core.model.HostSessionKey
+import com.agentflow.mobile.core.model.toSessionKey
 import com.agentflow.mobile.domain.repository.BotChatRepository
 import com.agentflow.mobile.domain.repository.DeskRealtimeRepository
 import com.agentflow.mobile.domain.repository.HostConnectionRepository
@@ -163,6 +182,8 @@ class HomeViewModel internal constructor(
     private val onClearAlerts: () -> Unit,
     private val onSyncPush: suspend () -> Unit,
     private val pollIntervalMs: Long = POLL_INTERVAL_MS,
+    private val onSyncHostDevice: suspend (HostProfile) -> Unit = {},
+    private val onReachabilityChanged: (HostProfile?, Boolean) -> Unit = { _, _ -> },
 ) : ViewModel() {
 
     @Inject
@@ -174,6 +195,8 @@ class HomeViewModel internal constructor(
         approvalNotifier: ApprovalNotifier,
         devicePrefs: DevicePrefs,
         pushRegistrar: PushRegistrar,
+        deviceRepository: com.agentflow.mobile.domain.repository.DeviceRepository,
+        deviceIdentityStore: com.agentflow.mobile.notification.ActiveDeviceIdentityStore,
     ) : this(
         loadHomeDashboard = loadHomeDashboard,
         hostRepository = hostRepository,
@@ -182,12 +205,45 @@ class HomeViewModel internal constructor(
             val prefs = devicePrefs.state.value
             val quiet = prefs.isQuietNow(LocalTime.now())
             val allowAlerts = prefs.notificationsEnabled && !quiet
+            val activeHost = hostRepository.activeProfile.value
+            if (activeHost != null) {
+                deviceIdentityStore.updateReachability(activeHost.id, true)
+            }
             if (allowAlerts) notifier.update(snapshot.boardCards) else notifier.clear()
-            alertNewApprovals(snapshot.approvals, allowAlerts, devicePrefs, approvalNotifier)
+            if (snapshot.isApprovalFeedAuthoritative) {
+                alertNewApprovals(
+                    approvals = snapshot.approvals,
+                    allowAlerts = allowAlerts,
+                    devicePrefs = devicePrefs,
+                    approvalNotifier = approvalNotifier,
+                    hostId = activeHost?.id,
+                    environmentId = activeHost?.environmentId,
+                    deviceId = deviceIdentityStore.deviceIdFor(activeHost?.id),
+                )
+            }
         },
-        onClearAlerts = notifier::clear,
+        onClearAlerts = {
+            notifier.clear()
+            approvalNotifier.clearDeferred()
+            deviceIdentityStore.clear()
+        },
         onSyncPush = { pushRegistrar.sync() },
         pollIntervalMs = POLL_INTERVAL_MS,
+        onSyncHostDevice = { host ->
+            deviceRepository.load().onSuccess { overview ->
+                if (hostRepository.activeProfile.value?.id != host.id) return@onSuccess
+                val currentDeviceId = overview.devices.firstOrNull { it.isCurrent }?.id
+                deviceIdentityStore.updateDeviceId(host.id, currentDeviceId)
+                deviceIdentityStore.updateReachability(host.id, true)
+            }
+        },
+        onReachabilityChanged = { host, reachable ->
+            if (host != null) {
+                deviceIdentityStore.updateReachability(host.id, reachable)
+            } else {
+                deviceIdentityStore.clear()
+            }
+        },
     )
 
     private val mutableState = MutableStateFlow(HomeUiState())
@@ -198,6 +254,7 @@ class HomeViewModel internal constructor(
 
     private val isForeground = MutableStateFlow(true)
     private var pollJob: Job? = null
+    private var deviceSyncJob: Job? = null
     private var lastSyncedHost: HostProfile? = null
 
     init {
@@ -210,22 +267,28 @@ class HomeViewModel internal constructor(
             ) { host, vpn, foreground, epochs ->
                 PollingInputs(host, vpn, foreground, host != null && epochs[host.id] == host.pairedAtEpochMs)
             }.collect { (host, vpn, foreground, halted) ->
-                val hostChanged = host != lastSyncedHost
+                val previousHost = lastSyncedHost
+                val hostChanged = host != previousHost
                 lastSyncedHost = host
                 dispatch(HomeUiIntent.HostChanged(host, vpn))
                 pollJob?.cancel()
                 pollJob = null
                 if (host == null) {
+                    deviceSyncJob?.cancel()
+                    deviceSyncJob = null
                     mutableState.value = mutableState.value.copy(
                         snapshot = null,
                         isLoading = false,
                         errorMessage = null,
                         authExpired = false,
+                        connectionLost = false,
                     )
                     onClearAlerts()
                     return@collect
                 }
                 if (halted) {
+                    deviceSyncJob?.cancel()
+                    deviceSyncJob = null
                     if (!mutableState.value.authExpired) {
                         onClearAlerts()
                         dispatch(HomeUiIntent.LoadFailed(UnauthorizedSessionException().message.orEmpty(), authExpired = true))
@@ -233,7 +296,12 @@ class HomeViewModel internal constructor(
                     return@collect
                 }
                 if (hostChanged) {
+                    if (previousHost != null) {
+                        onClearAlerts()
+                    }
+                    deviceSyncJob?.cancel()
                     viewModelScope.launch { onSyncPush() }
+                    deviceSyncJob = viewModelScope.launch { onSyncHostDevice(host) }
                 }
                 if (!foreground) return@collect
                 pollJob = viewModelScope.launch {
@@ -294,6 +362,7 @@ class HomeViewModel internal constructor(
                 onSnapshotAlerts(snapshot)
             }
             .onFailure { error ->
+                onReachabilityChanged(host, false)
                 dispatch(HomeUiIntent.LoadFailed(error.message ?: "상태를 불러오지 못했습니다"))
             }
     }
@@ -305,15 +374,17 @@ class HomeViewModel internal constructor(
         val halted: Boolean,
     )
 
-    private companion object {
+    internal companion object {
         const val POLL_INTERVAL_MS = 15_000L
 
-        /** Alerts once per approval that starts waiting; ids that are no longer pending are forgotten and their alert removed. */
-        fun alertNewApprovals(
+        internal fun alertNewApprovals(
             approvals: List<BotApprovalItem>,
             allowAlerts: Boolean,
             devicePrefs: DevicePrefs,
             approvalNotifier: ApprovalNotifier,
+            hostId: String? = null,
+            environmentId: String? = null,
+            deviceId: String? = null,
         ) {
             val notified = devicePrefs.notifiedApprovalIds()
             val stillPending = ApprovalAlertPolicy.retain(approvals, notified)
@@ -322,9 +393,21 @@ class HomeViewModel internal constructor(
                 devicePrefs.setNotifiedApprovalIds(stillPending)
                 return
             }
-            val fresh = ApprovalAlertPolicy.newApprovals(approvals, stillPending)
-            fresh.forEach(approvalNotifier::post)
-            devicePrefs.setNotifiedApprovalIds(stillPending + fresh.map { it.approvalId })
+            val reconciled = approvalNotifier.reconcileAfterPermissionGrant(
+                pendingApprovals = approvals,
+                hostId = hostId,
+                environmentId = environmentId,
+                deviceId = deviceId,
+            )
+            val fresh = ApprovalAlertPolicy.newApprovals(approvals, stillPending + reconciled)
+            val postedFresh = fresh.mapNotNull { item ->
+                if (approvalNotifier.post(item = item, hostId = hostId, environmentId = environmentId, deviceId = deviceId)) {
+                    item.approvalId
+                } else {
+                    null
+                }
+            }
+            devicePrefs.setNotifiedApprovalIds(stillPending + reconciled + postedFresh)
         }
     }
 }
@@ -332,13 +415,65 @@ class HomeViewModel internal constructor(
 @HiltViewModel
 class InboxViewModel @Inject constructor(
     private val resolveApproval: ResolveApprovalUseCase,
+    private val approvalFeedStore: ApprovalFeedStateStore,
+    private val dispatchLedger: ApprovalDispatchLedger,
+    private val hostRepository: HostConnectionRepository,
+    private val sessionExpiry: SessionExpiry,
 ) : ViewModel() {
 
-    private val mutableState = MutableStateFlow(InboxUiState())
+    private val mutableState = MutableStateFlow(
+        InboxUiState(readState = ApprovalScreenReadState.Loading),
+    )
     val state: StateFlow<InboxUiState> = mutableState.asStateFlow()
 
     private val effectChannel = Channel<InboxUiEffect>(Channel.BUFFERED)
     val effects: Flow<InboxUiEffect> = effectChannel.receiveAsFlow()
+
+    private var lastSessionKey: HostSessionKey? = null
+
+    init {
+        viewModelScope.launch {
+            combine(
+                hostRepository.activeProfile,
+                sessionExpiry.epochs,
+                approvalFeedStore.state,
+            ) { host, epochs, storedEntry ->
+                Triple(host, epochs, storedEntry)
+            }.collect { (host, epochs, storedEntry) ->
+                val currentKey = host?.toSessionKey()
+                val sessionChanged = lastSessionKey != null && currentKey != lastSessionKey
+                lastSessionKey = currentKey
+                val matchedFeed = storedEntry
+                    ?.takeIf { currentKey != null && it.sessionKey == currentKey }
+                    ?.feedState
+                val nextReadState = when {
+                    host == null -> ApprovalScreenReadState.Disconnected
+                    epochs[host.id] == host.pairedAtEpochMs -> ApprovalScreenReadState.AuthExpired
+                    matchedFeed == null -> ApprovalScreenReadState.Loading
+                    matchedFeed is ApprovalFeedState.Error -> ApprovalScreenReadState.Error(
+                        kind = matchedFeed.kind,
+                        message = matchedFeed.message,
+                        httpStatus = matchedFeed.httpStatus,
+                    )
+                    else -> ApprovalScreenReadState.Authoritative
+                }
+                if (sessionChanged) {
+                    dispatchLedger.reset()
+                    dispatch(InboxUiIntent.HostSessionReset(nextReadState))
+                } else {
+                    dispatch(InboxUiIntent.FeedReadStateChanged(nextReadState))
+                }
+            }
+        }
+        viewModelScope.launch {
+            dispatchLedger.state.collect { snapshot ->
+                val terminalIds = snapshot.states
+                    .filterValues { it == ApprovalLifecycleState.TERMINAL_CONFLICT }
+                    .keys
+                dispatch(InboxUiIntent.DispatchMetricsChanged(snapshot.metrics, terminalIds))
+            }
+        }
+    }
 
     fun dispatch(intent: InboxUiIntent) {
         val reduction = InboxReducer.reduce(mutableState.value, intent)
@@ -424,6 +559,11 @@ class BotLiveViewModel @Inject constructor(
     private val deletedChannel = Channel<String>(Channel.BUFFERED)
     val deletedBots: Flow<String> = deletedChannel.receiveAsFlow()
 
+    private val formsByBot = mutableMapOf<String, MutableMap<String, FormSubmitState>>()
+    private var activeFormBotId: String? = null
+    private var connectionGeneration = 0L
+    private val botSubmitEpoch = mutableMapOf<String, Long>()
+    private val formSubmitJobsByBot = mutableMapOf<String, MutableSet<Job>>()
     private val mutableForms = MutableStateFlow<ImmutableMap<String, FormSubmitState>>(persistentMapOf())
     val formStates: StateFlow<ImmutableMap<String, FormSubmitState>> = mutableForms.asStateFlow()
 
@@ -432,24 +572,96 @@ class BotLiveViewModel @Inject constructor(
     val browserScreenshots: StateFlow<ImmutableMap<String, EvidenceViewModel.ImageState>> =
         mutableBrowserScreenshots.asStateFlow()
 
-    /** Submits the filled form to the host. 접수 is reported only after the host created the approval. */
+    private fun updateFormState(
+        targetBotId: String,
+        blockId: String,
+        state: FormSubmitState,
+        createIfMissing: Boolean = false,
+    ) {
+        val botForms = if (createIfMissing) {
+            formsByBot.getOrPut(targetBotId) { mutableMapOf() }
+        } else {
+            formsByBot[targetBotId] ?: return
+        }
+        botForms[blockId] = state
+        if (activeFormBotId == targetBotId) {
+            mutableForms.value = botForms.toImmutableMap()
+        }
+    }
+
     fun submitForm(botId: String, block: GenUiGateResult.Allowed, values: Map<String, String>) {
-        if (mutableForms.value[block.id] is FormSubmitState.Submitting) return
-        mutableForms.value = (mutableForms.value + (block.id to FormSubmitState.Submitting)).toImmutableMap()
+        val current = formsByBot[botId]?.get(block.id)
+        if (
+            block.isSubmitted ||
+            current is FormSubmitState.Submitting ||
+            current is FormSubmitState.Accepted ||
+            current is FormSubmitState.AlreadySubmitted
+        ) {
+            return
+        }
+        val generation = botGeneration
+        val connGeneration = connectionGeneration
+        val targetBotEpoch = botSubmitEpoch[botId] ?: 0L
+        if (activeFormBotId == null) {
+            activeFormBotId = botId
+        }
+        updateFormState(botId, block.id, FormSubmitState.Submitting, createIfMissing = true)
         val submitted = block.payload.fields.associate { field -> field.id to (values[field.id] ?: field.value).trim() }
             .filterValues { it.isNotEmpty() }
-        viewModelScope.launch {
+        lateinit var submitJob: Job
+        submitJob = viewModelScope.launch {
             genUi.submit(botId, block.blockId, submitted)
                 .onSuccess {
-                    mutableForms.value = (mutableForms.value + (block.id to FormSubmitState.Accepted(it.approvalId))).toImmutableMap()
+                    if (connGeneration != connectionGeneration || targetBotEpoch != (botSubmitEpoch[botId] ?: 0L)) return@onSuccess
+                    updateFormState(botId, block.id, FormSubmitState.Accepted(it.approvalId))
                     submittedChannel.trySend(it.approvalId)
-                    effectChannel.trySend("접수했습니다 · 승인 카드로 올라갔습니다")
+                    if (generation == botGeneration && activeFormBotId == botId) {
+                        effectChannel.trySend("접수했습니다 · 승인 카드로 올라갔습니다")
+                    }
                 }
-                .onFailure {
-                    val message = it.message ?: "봇에 보내지 못했습니다"
-                    mutableForms.value = (mutableForms.value + (block.id to FormSubmitState.Failed(message))).toImmutableMap()
-                    effectChannel.trySend(message)
+                .onFailure { error ->
+                    if (error is CancellationException) throw error
+                    if (connGeneration != connectionGeneration || targetBotEpoch != (botSubmitEpoch[botId] ?: 0L)) return@onFailure
+                    when (error) {
+                        is GenUiAlreadySubmittedException -> {
+                            val message = error.message ?: "이미 보낸 폼입니다"
+                            updateFormState(botId, block.id, FormSubmitState.AlreadySubmitted(message))
+                            submittedChannel.trySend(block.blockId)
+                            if (generation == botGeneration && activeFormBotId == botId) {
+                                effectChannel.trySend("$message · 확인 대기 승인 카드를 확인하세요")
+                            }
+                        }
+                        is UnauthorizedSessionException -> {
+                            val message = "연결이 만료됐습니다. 기기를 다시 연결하세요."
+                            updateFormState(botId, block.id, FormSubmitState.Failed(message))
+                            if (generation == botGeneration && activeFormBotId == botId) {
+                                effectChannel.trySend(message)
+                            }
+                        }
+                        is HostNotConnectedException, is IOException -> {
+                            val message = "호스트 연결을 확인한 뒤 다시 시도하세요."
+                            updateFormState(botId, block.id, FormSubmitState.Failed(message))
+                            if (generation == botGeneration && activeFormBotId == botId) {
+                                effectChannel.trySend(message)
+                            }
+                        }
+                        else -> {
+                            val message = error.message ?: "봇에 보내지 못했습니다"
+                            updateFormState(botId, block.id, FormSubmitState.Failed(message))
+                            if (generation == botGeneration && activeFormBotId == botId) {
+                                effectChannel.trySend(message)
+                            }
+                        }
+                    }
                 }
+        }
+        val jobsForBot = formSubmitJobsByBot.getOrPut(botId) { mutableSetOf() }
+        jobsForBot.add(submitJob)
+        submitJob.invokeOnCompletion {
+            formSubmitJobsByBot[botId]?.let { set ->
+                set.remove(submitJob)
+                if (set.isEmpty()) formSubmitJobsByBot.remove(botId)
+            }
         }
     }
 
@@ -464,6 +676,7 @@ class BotLiveViewModel @Inject constructor(
     private var historyJob: Job? = null
     private var historySyncJob: Job? = null
     private var pendingReplyPollJob: Job? = null
+    private var deleteBotJob: Job? = null
     private var attachedRunId: String? = null
     private var isThreadVisible: Boolean = true
     private var botGeneration = 0L
@@ -484,6 +697,56 @@ class BotLiveViewModel @Inject constructor(
     private var replyRefreshJob: Job? = null
     private val screenshotLoadSemaphore = Semaphore(BoundedPaging.MAX_CONCURRENT_MEDIA_LOADS)
     private val stagedHandoffDrafts = mutableMapOf<String, String>()
+    private val draftsByBotId = mutableMapOf<String, ComposerDraftSnapshot>()
+
+    fun resetConnection() {
+        isThreadVisible = false
+        attachedRunId = null
+        botGeneration++
+        connectionGeneration++
+        loadHistoryGeneration++
+        botSubmitEpoch.clear()
+        formSubmitJobsByBot.values.flatten().forEach { it.cancel() }
+        formSubmitJobsByBot.clear()
+        deleteBotJob?.cancel()
+        deleteBotJob = null
+        streamJob?.cancel()
+        streamJob = null
+        realtimeJob?.cancel()
+        realtimeJob = null
+        historyJob?.cancel()
+        historyJob = null
+        historySyncJob?.cancel()
+        historySyncJob = null
+        pendingReplyPollJob?.cancel()
+        pendingReplyPollJob = null
+        replyRefreshJob?.cancel()
+        replyRefreshJob = null
+        refreshedReplies.clear()
+        pendingReplies.clear()
+        stagedHandoffDrafts.clear()
+        draftsByBotId.clear()
+        formsByBot.clear()
+        activeFormBotId = null
+        mutableForms.value = persistentMapOf()
+        while (submittedChannel.tryReceive().isSuccess) {}
+        while (deletedChannel.tryReceive().isSuccess) {}
+        while (effectChannel.tryReceive().isSuccess) {}
+        mutableBrowserScreenshots.value = persistentMapOf()
+        mutableState.value = BotLiveUiState()
+        mutableComposerState.value = BotChatComposerState()
+    }
+
+    private fun saveCurrentBotDraft() {
+        val currentBotId = mutableState.value.bot?.botId?.trim()?.takeIf { it.isNotEmpty() } ?: return
+        val composer = mutableComposerState.value
+        val snapshot = ComposerDraftSnapshot(text = composer.input, attachments = composer.attachments)
+        if (snapshot.hasContent) {
+            draftsByBotId[currentBotId] = snapshot
+        } else {
+            draftsByBotId.remove(currentBotId)
+        }
+    }
 
     fun stageHandoffDraft(botId: String, prompt: String?) {
         val normalizedBotId = botId.trim()
@@ -522,7 +785,10 @@ class BotLiveViewModel @Inject constructor(
 
         attachedRunId = bot.activeRunId
         if (!sameBot) {
+            saveCurrentBotDraft()
             botGeneration++
+            activeFormBotId = bot.botId
+            mutableForms.value = formsByBot[bot.botId]?.toImmutableMap() ?: persistentMapOf()
             loadHistoryGeneration++
             refreshedReplies.clear()
             replyRefreshJob?.cancel()
@@ -536,8 +802,15 @@ class BotLiveViewModel @Inject constructor(
             val initialDeepDrill = bot.slug.trim().lowercase().let { slug ->
                 slug == "deep-drill" || slug.startsWith("deep-drill-")
             }
+            val restoredDraft = draftsByBotId[bot.botId] ?: ComposerDraftSnapshot()
+            val restoredInput = when {
+                restoredDraft.text.isNotEmpty() -> restoredDraft.text
+                !stagedPrompt.isNullOrBlank() -> stagedPrompt
+                else -> ""
+            }
             mutableComposerState.value = BotChatComposerState(
-                input = stagedPrompt.orEmpty(),
+                input = restoredInput,
+                attachments = restoredDraft.attachments,
                 deepDrill = initialDeepDrill,
             )
             historyJob?.cancel()
@@ -1034,14 +1307,17 @@ class BotLiveViewModel @Inject constructor(
 
     fun editChatInput(text: String) {
         mutableComposerState.value = BotChatComposerReducer.edit(mutableComposerState.value, text)
+        saveCurrentBotDraft()
     }
 
-    fun addChatAttachment(attachment: com.agentflow.mobile.core.model.ChatAttachmentDraft) {
+    fun addChatAttachment(attachment: ChatAttachmentDraft) {
         mutableComposerState.value = BotChatComposerReducer.addAttachment(mutableComposerState.value, attachment)
+        saveCurrentBotDraft()
     }
 
     fun removeChatAttachment(attachmentId: String) {
         mutableComposerState.value = BotChatComposerReducer.removeAttachment(mutableComposerState.value, attachmentId)
+        saveCurrentBotDraft()
     }
 
     fun reportChatAttachmentError(message: String) {
@@ -1088,6 +1364,7 @@ class BotLiveViewModel @Inject constructor(
                         sentInput = trimmed,
                         sentAttachmentIds = sentAttachmentIds,
                     )
+                    saveCurrentBotDraft()
                     val assistantMessage = result.assistantMessage
                     val expectsPendingReply = assistantMessage == null || !assistantMessage.phase.isFinal
                     syncPendingReplyPolling(botId, forceStart = expectsPendingReply)
@@ -1388,14 +1665,24 @@ class BotLiveViewModel @Inject constructor(
 
     fun deleteBot(botId: String) {
         if (mutableState.value.isDeletingBot) return
+        val connGeneration = connectionGeneration
         mutableState.value = BotLiveReducer.reduce(
             mutableState.value,
             BotLiveUiIntent.BotDeleteStarted,
         ).state
-        viewModelScope.launch {
+        deleteBotJob?.cancel()
+        deleteBotJob = viewModelScope.launch {
             botOperations.deleteBot(botId)
                 .onSuccess {
+                    if (connGeneration != connectionGeneration) return@onSuccess
                     botGeneration++
+                    botSubmitEpoch[botId] = (botSubmitEpoch[botId] ?: 0L) + 1L
+                    formSubmitJobsByBot.remove(botId)?.toList()?.forEach { it.cancel() }
+                    formsByBot.remove(botId)
+                    if (activeFormBotId == botId) {
+                        activeFormBotId = null
+                        mutableForms.value = persistentMapOf()
+                    }
                     replyRefreshJob?.cancel()
                     historyJob?.cancel()
                     historySyncJob?.cancel()
@@ -1410,6 +1697,8 @@ class BotLiveViewModel @Inject constructor(
                     effectChannel.trySend("봇을 삭제했습니다")
                 }
                 .onFailure { error ->
+                    if (error is CancellationException) throw error
+                    if (connGeneration != connectionGeneration) return@onFailure
                     val msg = error.message ?: "봇을 삭제하지 못했습니다"
                     mutableState.value = BotLiveReducer.reduce(
                         mutableState.value,
@@ -1433,6 +1722,10 @@ class BotLiveViewModel @Inject constructor(
     }
 
     override fun onCleared() {
+        formSubmitJobsByBot.values.flatten().forEach { it.cancel() }
+        formSubmitJobsByBot.clear()
+        deleteBotJob?.cancel()
+        deleteBotJob = null
         replyRefreshJob?.cancel()
         historyJob?.cancel()
         historySyncJob?.cancel()
@@ -1480,7 +1773,13 @@ class BotLiveViewModel @Inject constructor(
 class ConnectionViewModel @Inject constructor(
     private val hostRepository: HostConnectionRepository,
     private val connectRemoteHost: ConnectRemoteHostUseCase,
+    private val pendingPairingDraftStore: PendingPairingDraftStore,
 ) : ViewModel() {
+
+    internal constructor(
+        hostRepository: HostConnectionRepository,
+        connectRemoteHost: ConnectRemoteHostUseCase,
+    ) : this(hostRepository, connectRemoteHost, NoOpPendingPairingDraftStore)
 
     private val mutableState = MutableStateFlow(ConnectionUiState())
     val state: StateFlow<ConnectionUiState> = mutableState.asStateFlow()
@@ -1489,8 +1788,12 @@ class ConnectionViewModel @Inject constructor(
     val effects: Flow<ConnectionUiEffect> = effectChannel.receiveAsFlow()
 
     private var lastAutoProbedHostUrl: String? = null
+    private var previewJob: Job? = null
 
     init {
+        pendingPairingDraftStore.readValid()?.let { savedPayload ->
+            dispatch(ConnectionUiIntent.IncomingPairingDeepLink(savedPayload))
+        }
         viewModelScope.launch {
             combine(
                 hostRepository.profiles,
@@ -1515,12 +1818,23 @@ class ConnectionViewModel @Inject constructor(
         val previousUrl = mutableState.value.pendingPairingConfirmation?.payload?.primaryBaseUrl
         val reduction = ConnectionReducer.reduce(mutableState.value, intent)
         mutableState.value = reduction.state
+        syncPendingPairingDraftStore()
         reduction.effects.forEach { effectChannel.trySend(it) }
         val url = reduction.state.pendingPairingConfirmation?.payload?.primaryBaseUrl
-        if (url != null && url != previousUrl) {
-            viewModelScope.launch {
+        if (url == null) {
+            previewJob?.cancel()
+            previewJob = null
+            return
+        }
+        val shouldLoadPreview = intent !is ConnectionUiIntent.HostPreviewLoaded &&
+            (url != previousUrl || intent is ConnectionUiIntent.IncomingPairingDeepLink)
+        if (shouldLoadPreview) {
+            previewJob?.cancel()
+            previewJob = viewModelScope.launch {
                 val preview = hostRepository.previewHost(url)
-                dispatch(ConnectionUiIntent.HostPreviewLoaded(preview))
+                if (mutableState.value.pendingPairingConfirmation?.payload?.primaryBaseUrl == url) {
+                    dispatch(ConnectionUiIntent.HostPreviewLoaded(preview))
+                }
             }
         }
     }
@@ -1581,11 +1895,25 @@ class ConnectionViewModel @Inject constructor(
     private fun applyPairingReduction(intent: ConnectionUiIntent, deviceLabel: String) {
         val reduction = ConnectionReducer.reduce(mutableState.value, intent)
         mutableState.value = reduction.state
+        syncPendingPairingDraftStore()
         reduction.effects.forEach { effect ->
             when (effect) {
                 is ConnectionUiEffect.ExecutePairing -> executePairing(effect.payload, deviceLabel)
                 is ConnectionUiEffect.Notify -> effectChannel.trySend(effect)
             }
+        }
+    }
+
+    private fun syncPendingPairingDraftStore() {
+        val pending = mutableState.value.pendingPairingConfirmation
+        val rawPayload = pending?.rawPayload?.takeIf { it.isNotBlank() }
+        if (rawPayload != null) {
+            pendingPairingDraftStore.save(
+                rawPayload = rawPayload,
+                payloadExpiresAtEpochMs = pending.payload.expiresAtEpochMs,
+            )
+        } else {
+            pendingPairingDraftStore.clear()
         }
     }
 
@@ -1962,6 +2290,20 @@ class BriefingViewModel internal constructor(
         }
     }
 
+    fun resetConnection() {
+        isConnected = false
+        loadJob?.cancel()
+        loadJob = null
+        pollJob?.cancel()
+        pollJob = null
+        pollJobIsActiveMode = false
+        activeSendId = null
+        preSendMessageCount = 0
+        lastSessionIsActiveTurn = false
+        loadGeneration += 1L
+        mutableState.value = BriefingUiState()
+    }
+
     fun syncSession(connected: Boolean, snapshotSessionId: String?) {
         isConnected = connected
         if (!connected) {
@@ -2022,10 +2364,14 @@ class BriefingViewModel internal constructor(
         val selected = mutableState.value.selectedProjectId ?: return
         val current = mutableState.value
         if (projects.none { it.projectId == selected } && !current.isSending) {
-            mutableState.value = if (current.input.isBlank()) current.copy(selectedProjectId = null) else current.copy(
-                resultIsError = true,
-                resultMessage = "선택한 프로젝트가 목록에 없습니다. 받는 곳을 다시 선택하세요.",
-            )
+            mutableState.value = if (current.input.isBlank() && current.attachments.isEmpty()) {
+                BriefingReducer.selectProjectTarget(current, null)
+            } else {
+                current.copy(
+                    resultIsError = true,
+                    resultMessage = "선택한 프로젝트가 목록에 없습니다. 받는 곳을 다시 선택하세요.",
+                )
+            }
         }
     }
 
@@ -2037,6 +2383,84 @@ class BriefingViewModel internal constructor(
         mutableState.value = BriefingReducer.edit(mutableState.value, text)
     }
 
+    fun addAttachment(attachment: ChatAttachmentDraft) {
+        mutableState.value = BriefingReducer.addAttachment(mutableState.value, attachment)
+    }
+
+    fun removeAttachment(attachmentId: String) {
+        mutableState.value = BriefingReducer.removeAttachment(mutableState.value, attachmentId)
+    }
+
+    fun reportAttachmentError(message: String) {
+        mutableState.value = mutableState.value.copy(
+            resultMessage = message,
+            resultIsError = true,
+        )
+    }
+
+    fun applyStarter(prompt: String, mode: StarterDraftApplyMode) {
+        if (mutableState.value.isSending) return
+        mutableState.value = BriefingReducer.applyStarter(mutableState.value, prompt, mode)
+    }
+
+    fun undoStarter() {
+        if (mutableState.value.isSending) return
+        mutableState.value = BriefingReducer.undoStarter(mutableState.value)
+    }
+
+    fun dismissUndo() {
+        mutableState.value = BriefingReducer.dismissUndo(mutableState.value)
+    }
+
+    fun submitChoice(sessionId: String?, choiceText: String) {
+        val current = mutableState.value
+        val targetSessionId = current.sessionId ?: sessionId ?: return
+        val trimmedChoice = choiceText.trim()
+        val lastMessageId = current.messages.lastOrNull()?.id ?: return
+        if (trimmedChoice.isEmpty() || !current.canSubmitChoice) return
+        val sendId = ++nextSendId
+        activeSendId = sendId
+        isConnected = true
+        preSendMessageCount = current.messages.size
+        mutableState.value = current.copy(
+            isSending = true,
+            pendingPrompt = trimmedChoice,
+            resultMessage = null,
+            resultIsError = false,
+        )
+        viewModelScope.launch {
+            quickInstruction.send(targetSessionId, trimmedChoice, current.selectedModel)
+                .onSuccess { receipt ->
+                    val latest = mutableState.value
+                    if (activeSendId != sendId) return@onSuccess
+                    activeSendId = null
+                    val resolvedSessionId = receipt.sessionId?.takeIf { it.isNotBlank() } ?: targetSessionId
+                    mutableState.value = latest.copy(
+                        sessionId = resolvedSessionId,
+                        isSending = false,
+                        isAwaitingReply = true,
+                        pendingPrompt = trimmedChoice,
+                        submittedChoiceMessageId = lastMessageId,
+                        resultMessage = null,
+                        resultIsError = false,
+                        connectionLost = false,
+                    )
+                    lastSessionIsActiveTurn = true
+                    if (isVisible) {
+                        loadSessionInternal(resolvedSessionId, forcePoll = true)
+                    }
+                }
+                .onFailure { error ->
+                    val latest = mutableState.value
+                    if (activeSendId != sendId) return@onFailure
+                    activeSendId = null
+                    val message = error.message ?: "선택을 전달하지 못했습니다"
+                    val isOfflineError = error is IOException || HomeBriefingHelpers.isConnectivityError(error.message)
+                    mutableState.value = BriefingReducer.failed(latest, message, connectionLost = isOfflineError)
+                }
+        }
+    }
+
     fun send(sessionId: String?, projects: List<RegisteredProject> = emptyList()) {
         val current = mutableState.value
         val targetSessionId = current.sessionId ?: sessionId
@@ -2045,6 +2469,13 @@ class BriefingViewModel internal constructor(
         val explicitProjectId = current.selectedProjectId?.trim()?.takeIf { it.isNotEmpty() }
         val directive = if (explicitProjectId == null) parseHomeProjectDirective(trimmedInput) else null
         if (explicitProjectId != null || directive != null) {
+            if (current.attachments.isNotEmpty()) {
+                mutableState.value = current.copy(
+                    resultMessage = "프로젝트 담당자에게는 첨부 파일을 함께 보낼 수 없어요. 첨부를 빼거나 홈에서 먼저 보내 주세요.",
+                    resultIsError = true,
+                )
+                return
+            }
             val content = if (explicitProjectId != null) trimmedInput else directive!!.content
             val matchedProject = explicitProjectId?.let { id -> projects.firstOrNull { it.projectId == id } }
             if (explicitProjectId != null && matchedProject == null) {
@@ -2056,6 +2487,7 @@ class BriefingViewModel internal constructor(
             } else {
                 directive!!.projectName
             }
+            val sentTargetKey = HomeDraftTargetKey.forProject(explicitProjectId)
             val projectIdLookup = projects.associate { it.projectId to it.name }
             val request = if (explicitProjectId != null) {
                 HomeProjectRequestInput(
@@ -2088,7 +2520,23 @@ class BriefingViewModel internal constructor(
                         val latest = mutableState.value
                         if (activeSendId != sendId) return@onSuccess
                         activeSendId = null
-                        val preservedInput = if (latest.input.trim() != trimmedInput) latest.input else ""
+                        val sameTarget = latest.activeDraftTargetKey == sentTargetKey
+                        val shouldClearInput = sameTarget && latest.input.trim() == trimmedInput
+                        val nextDrafts = if (shouldClearInput) {
+                            (latest.draftsByTarget - sentTargetKey).toPersistentMap()
+                        } else {
+                            latest.draftsByTarget
+                        }
+                        val nextUndo = if (shouldClearInput) {
+                            (latest.undoByTarget - sentTargetKey).toPersistentMap()
+                        } else {
+                            latest.undoByTarget
+                        }
+                        val nextUndoExpected = if (shouldClearInput) {
+                            (latest.undoExpectedTextByTarget - sentTargetKey).toPersistentMap()
+                        } else {
+                            latest.undoExpectedTextByTarget
+                        }
                         val nextCard = when (result) {
                             is HomeProjectRequestResult.Delivered -> HomeProjectRequestUiState.Delivered(
                                 bindingId = result.bindingId,
@@ -2107,7 +2555,10 @@ class BriefingViewModel internal constructor(
                             )
                         }
                         mutableState.value = latest.copy(
-                            input = preservedInput,
+                            input = if (shouldClearInput) "" else latest.input,
+                            draftsByTarget = nextDrafts,
+                            undoByTarget = nextUndo,
+                            undoExpectedTextByTarget = nextUndoExpected,
                             isSending = false,
                             resultMessage = null,
                             resultIsError = false,
@@ -2131,20 +2582,75 @@ class BriefingViewModel internal constructor(
             return
         }
         val sentText = trimmedInput
+        val sentAttachments = current.attachments
+        val sentAttachmentIds = sentAttachments.mapTo(mutableSetOf()) { it.id }
+        val sentTargetKey = current.activeDraftTargetKey
         val sendId = ++nextSendId
         activeSendId = sendId
         isConnected = true
         preSendMessageCount = current.messages.size
         mutableState.value = BriefingReducer.sending(current)
         viewModelScope.launch {
-            quickInstruction.send(targetSessionId, sentText, current.selectedModel)
+            val sendResult = if (sentAttachments.isEmpty()) {
+                quickInstruction.send(targetSessionId, sentText, current.selectedModel)
+            } else {
+                quickInstruction.send(targetSessionId, sentText, current.selectedModel, sentAttachments)
+            }
+            sendResult
                 .onSuccess { receipt ->
                     val latest = mutableState.value
                     if (activeSendId != sendId) return@onSuccess
                     activeSendId = null
                     val resolvedSessionId = receipt.sessionId?.takeIf { it.isNotBlank() } ?: targetSessionId
-                    val nextState = BriefingReducer.sent(latest, receipt.status, resolvedSessionId).let { sentState ->
-                        if (latest.input.trim() != sentText) sentState.copy(input = latest.input) else sentState
+                    val nextState = if (latest.activeDraftTargetKey == sentTargetKey) {
+                        BriefingReducer.sent(latest, receipt.status, resolvedSessionId).let { sentState ->
+                            val preservedInput = if (latest.input.trim() != sentText) latest.input else ""
+                            val remainingAttachments = latest.attachments.filterNot { it.id in sentAttachmentIds }
+                            if (preservedInput.isNotEmpty() || remainingAttachments.isNotEmpty()) {
+                                val remainingDraft = ComposerDraftSnapshot(
+                                    text = preservedInput,
+                                    attachments = persistentListOf(*remainingAttachments.toTypedArray()),
+                                )
+                                sentState.copy(
+                                    input = preservedInput,
+                                    attachments = remainingDraft.attachments,
+                                    draftsByTarget = (sentState.draftsByTarget + (sentTargetKey to remainingDraft)).toPersistentMap(),
+                                )
+                            } else {
+                                sentState
+                            }
+                        }
+                    } else {
+                        val saved = latest.draftsByTarget[sentTargetKey]
+                        val nextDrafts = if (saved != null) {
+                            val remainingText = if (saved.text.trim() == sentText) "" else saved.text
+                            val remainingAttachments = saved.attachments
+                                .filterNot { it.id in sentAttachmentIds }
+                                .toImmutableList()
+                            val reconciled = ComposerDraftSnapshot(
+                                text = remainingText,
+                                attachments = remainingAttachments,
+                            )
+                            if (reconciled.hasContent) {
+                                (latest.draftsByTarget + (sentTargetKey to reconciled)).toPersistentMap()
+                            } else {
+                                (latest.draftsByTarget - sentTargetKey).toPersistentMap()
+                            }
+                        } else {
+                            latest.draftsByTarget
+                        }
+                        latest.copy(
+                            sessionId = resolvedSessionId ?: latest.sessionId,
+                            draftsByTarget = nextDrafts,
+                            undoByTarget = (latest.undoByTarget - sentTargetKey).toPersistentMap(),
+                            undoExpectedTextByTarget = (latest.undoExpectedTextByTarget - sentTargetKey).toPersistentMap(),
+                            isSending = false,
+                            isAwaitingReply = true,
+                            pendingPrompt = sentText.takeIf { it.isNotEmpty() },
+                            resultMessage = null,
+                            resultIsError = false,
+                            connectionLost = false,
+                        )
                     }
                     mutableState.value = nextState
                     lastSessionIsActiveTurn = true
@@ -2156,7 +2662,9 @@ class BriefingViewModel internal constructor(
                     val latest = mutableState.value
                     if (activeSendId != sendId) return@onFailure
                     activeSendId = null
-                    mutableState.value = BriefingReducer.failed(latest, error.message ?: "지시 전송 실패")
+                    val message = error.message ?: "지시 전송 실패"
+                    val isOfflineError = error is IOException || HomeBriefingHelpers.isConnectivityError(error.message)
+                    mutableState.value = BriefingReducer.failed(latest, message, connectionLost = isOfflineError)
                 }
         }
     }
@@ -2233,10 +2741,13 @@ class BriefingViewModel internal constructor(
                     loadSessionInternal(session.sessionId, forcePoll = session.isActiveTurn)
                 }
                 .onFailure { error ->
+                    if (error is kotlinx.coroutines.CancellationException) throw error
                     if (!isVisible || !isConnected) return@onFailure
+                    val isOfflineError = error is IOException || HomeBriefingHelpers.isConnectivityError(error.message)
                     mutableState.value = BriefingReducer.failed(
                         mutableState.value,
                         error.message ?: "홈 대화를 불러오지 못했습니다",
+                        connectionLost = isOfflineError,
                     )
                 }
         }
@@ -2264,10 +2775,12 @@ class BriefingViewModel internal constructor(
                 .onFailure { error ->
                     if (error is kotlinx.coroutines.CancellationException) throw error
                     if (requestGeneration != loadGeneration || !isVisible || !isConnected) return@onFailure
+                    val isOfflineError = error is IOException || HomeBriefingHelpers.isConnectivityError(error.message)
                     mutableState.value = mutableState.value.copy(
                         isLoading = false,
                         resultMessage = error.message ?: "홈 대화를 불러오지 못했습니다",
                         resultIsError = true,
+                        connectionLost = isOfflineError,
                     )
                     ensurePolling(sessionId, forceActive = forcePoll)
                 }

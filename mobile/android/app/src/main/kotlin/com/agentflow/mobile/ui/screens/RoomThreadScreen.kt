@@ -51,6 +51,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
@@ -128,6 +129,7 @@ import com.agentflow.mobile.core.model.StatusTone
 import com.agentflow.mobile.core.model.formatProviderModelBadge
 import com.agentflow.mobile.domain.mvi.RoomThreadReducer
 import com.agentflow.mobile.domain.mvi.RoomThreadUiState
+import com.agentflow.mobile.domain.mvi.formatUserFacingNetworkError
 import com.agentflow.mobile.domain.repository.PendingRoomDelivery
 import com.agentflow.mobile.ui.components.BotAvatar
 import com.agentflow.mobile.ui.components.ChatScreenList
@@ -313,7 +315,7 @@ fun RoomThreadScreen(
             conversationKey = room?.roomId ?: state.roomId,
             hasMessages = room != null && (room.messages.isNotEmpty() || workingCard != null || state.isSending),
             modifier = Modifier.weight(1f),
-            bottomPadding = 20.dp,
+            bottomPadding = AgentFlowSpacing.s5u,
         ) {
             item(key = "back", contentType = "back") {
                 BackHeader(
@@ -322,7 +324,7 @@ fun RoomThreadScreen(
                     trailing = if (room != null && canMutate) {
                         {
                             Row(
-                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u),
                                 verticalAlignment = Alignment.CenterVertically,
                             ) {
                                 TextAction(
@@ -347,7 +349,8 @@ fun RoomThreadScreen(
                     } else {
                         EmptyStateCard(
                             title = "그룹 대화를 찾을 수 없습니다",
-                            body = state.errorMessage ?: "다시 시도하거나 목록으로 돌아가세요.",
+                            body = state.errorMessage?.let(::formatUserFacingNetworkError)
+                                ?: "다시 시도하거나 목록으로 돌아가세요.",
                             actionLabel = "다시 시도",
                             onAction = onRetry,
                         )
@@ -368,7 +371,7 @@ fun RoomThreadScreen(
             }
             if (!haltReason.isNullOrBlank()) {
                 item(key = "room-halt-reason", contentType = "notice") {
-                    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Column(verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u)) {
                         NoticeBox(
                             title = if (room.isHaltedBudget) {
                                 "토큰 예산 한도로 멈췄습니다"
@@ -439,11 +442,19 @@ fun RoomThreadScreen(
             val roomErrorMessage = state.errorMessage
             if (roomErrorMessage != null) {
                 item(key = "room-error", contentType = "notice") {
-                    NoticeBox(
-                        title = "그룹 대화 알림",
-                        body = roomErrorMessage,
-                        tone = NoticeTone.DANGER,
-                    )
+                    Column(verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u)) {
+                        NoticeBox(
+                            title = "그룹 대화 알림",
+                            body = formatUserFacingNetworkError(roomErrorMessage),
+                            tone = NoticeTone.DANGER,
+                        )
+                        SecondaryActionButton(
+                            label = if (state.isLoading) "다시 시도하는 중…" else "다시 시도",
+                            onClick = onRetry,
+                            enabled = !state.isLoading,
+                            modifier = Modifier.fillMaxWidth(),
+                        )
+                    }
                 }
             }
             if (room.messages.isEmpty()) {
@@ -722,7 +733,7 @@ private fun RoomHeaderSection(
     Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
         Column(
             modifier = Modifier.fillMaxWidth(),
-            verticalArrangement = Arrangement.spacedBy(4.dp),
+            verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s1u),
         ) {
             ScreenTitle(room.name)
             Text(
@@ -732,7 +743,7 @@ private fun RoomHeaderSection(
             )
         }
         FlowRow(
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u),
             verticalArrangement = Arrangement.spacedBy(6.dp),
         ) {
             StatusPill(room.stateLabelKo, room.stateTone)
@@ -754,7 +765,7 @@ private fun RoomHeaderSection(
         }
         if (participants.isNotEmpty()) {
             FlowRow(
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u),
                 verticalArrangement = Arrangement.spacedBy(6.dp),
             ) {
                 participants.forEach { member ->
@@ -768,7 +779,7 @@ private fun RoomHeaderSection(
                                 if (isSpeaking) tokens.running else tokens.line,
                                 pillShape,
                             )
-                            .padding(horizontal = 8.dp, vertical = 4.dp),
+                            .padding(horizontal = AgentFlowSpacing.s2u, vertical = AgentFlowSpacing.s1u),
                         horizontalArrangement = Arrangement.spacedBy(6.dp),
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
@@ -826,7 +837,7 @@ private fun RoomCommitHandoffCard(
     }
     val copyableText = prefill?.task ?: prefill?.starterPrompt ?: prefill?.summary
     DsCard(borderColorOverride = tokens.needs.copy(alpha = 0.45f)) {
-        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        Column(verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u)) {
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.SpaceBetween,
@@ -904,10 +915,10 @@ internal fun RoomOwnerCardView(
     val actionOptions = remember(card.options) { card.options.filter { it.actionKind != RoomCardActionKind.DISMISS }.toImmutableList() }
 
     DsCard(modifier = modifier, borderColorOverride = borderOverride) {
-        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        Column(verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u)) {
             FlowRow(
                 modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u),
                 verticalArrangement = Arrangement.spacedBy(6.dp),
                 itemVerticalAlignment = Alignment.CenterVertically,
             ) {
@@ -1157,11 +1168,11 @@ private fun RoomMessageRow(
                     )
                     Column(
                         modifier = Modifier.weight(1f),
-                        verticalArrangement = Arrangement.spacedBy(4.dp),
+                        verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s1u),
                     ) {
                         FlowRow(
                             horizontalArrangement = Arrangement.spacedBy(6.dp),
-                            verticalArrangement = Arrangement.spacedBy(4.dp),
+                            verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s1u),
                             itemVerticalAlignment = Alignment.CenterVertically,
                         ) {
                             Text(
@@ -1254,7 +1265,7 @@ private fun RoomQuickReplyButton(
             modifier = Modifier
                 .background(tokens.s2, chipShape)
                 .border(1.dp, tokens.line, chipShape)
-                .padding(horizontal = 8.dp, vertical = 4.dp),
+                .padding(horizontal = AgentFlowSpacing.s2u, vertical = AgentFlowSpacing.s1u),
             contentAlignment = Alignment.Center,
         ) {
             Text(
@@ -1314,7 +1325,7 @@ private fun RoomReplyTargetPicker(
                         shape = pillShape,
                     )
                     .padding(horizontal = 10.dp, vertical = 6.dp),
-                horizontalArrangement = Arrangement.spacedBy(4.dp),
+                horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s1u),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 Text(
@@ -1433,22 +1444,81 @@ private fun RoomReplyTargetPicker(
     }
 }
 
+private val INTERNAL_ROOM_ID_REGEX = Regex(
+    "^(?:room[_-]?)?[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$|^room[_-][0-9a-f]{16,}$",
+    RegexOption.IGNORE_CASE,
+)
+
+private val SANITIZED_HEX_SUFFIX_REGEX = Regex("^[0-9a-f]{8}$", RegexOption.IGNORE_CASE)
+
+private fun isSanitizedRoomIdSegment(candidate: String, roomId: String): Boolean {
+    val cleaned = roomId
+        .filter { it in 'a'..'z' || it in 'A'..'Z' || it in '0'..'9' || it == '-' || it == '_' }
+        .take(48)
+    if (cleaned.isEmpty()) {
+        return candidate.equals("default", ignoreCase = true)
+    }
+    if (cleaned.equals(roomId, ignoreCase = true)) {
+        return candidate.equals(cleaned, ignoreCase = true)
+    }
+    val prefix = "$cleaned-"
+    if (!candidate.startsWith(prefix, ignoreCase = true)) {
+        return false
+    }
+    return SANITIZED_HEX_SUFFIX_REGEX.matches(candidate.substring(prefix.length))
+}
+
+internal fun resolveUserFacingRoomWorkspaceLabel(
+    workspaceLabel: String?,
+    roomId: String? = null,
+): String? {
+    val trimmed = workspaceLabel?.trim()?.takeIf { it.isNotEmpty() } ?: return null
+    val normalizedRoomId = roomId?.trim()?.takeIf { it.isNotEmpty() }
+    if (normalizedRoomId != null && (
+            trimmed.equals(normalizedRoomId, ignoreCase = true) ||
+                isSanitizedRoomIdSegment(trimmed, normalizedRoomId)
+        )
+    ) {
+        return null
+    }
+    if (INTERNAL_ROOM_ID_REGEX.matches(trimmed)) {
+        return null
+    }
+    return trimmed
+}
+
 @Composable
-private fun RoomWorkspaceFooter(
+internal fun RoomWorkspaceFooter(
     workspaceLabel: String,
+    modifier: Modifier = Modifier,
 ) {
     val tokens = AgentFlowTokens.colors
-    Text(
-        text = "📁 $workspaceLabel",
-        style = MaterialTheme.typography.labelSmall,
-        color = tokens.fg3,
-        maxLines = 1,
-        softWrap = false,
-        overflow = TextOverflow.Ellipsis,
-        modifier = Modifier
+    Row(
+        modifier = modifier
             .fillMaxWidth()
-            .padding(horizontal = 6.dp),
-    )
+            .semantics(mergeDescendants = true) {
+                contentDescription = "작업 공간: $workspaceLabel"
+            }
+            .padding(horizontal = AgentFlowSpacing.s2u),
+        horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s1u),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Icon(
+            imageVector = DsIcons.Folder,
+            contentDescription = null,
+            tint = tokens.fg3,
+            modifier = Modifier.size(14.dp),
+        )
+        Text(
+            text = workspaceLabel,
+            style = MaterialTheme.typography.labelSmall,
+            color = tokens.fg3,
+            maxLines = 1,
+            softWrap = false,
+            overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.weight(1f),
+        )
+    }
 }
 
 @Composable
@@ -1507,8 +1577,8 @@ private fun RoomComposerBar(
                 modifier = Modifier
                     .fillMaxWidth()
                     .horizontalScroll(rememberScrollState())
-                    .padding(horizontal = 12.dp, vertical = 6.dp),
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    .padding(horizontal = AgentFlowSpacing.s3u, vertical = AgentFlowSpacing.s1_5u),
+                horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 RoomSendMode.entries.forEach { mode ->
@@ -1524,8 +1594,8 @@ private fun RoomComposerBar(
             modifier = Modifier
                 .fillMaxWidth()
                 .horizontalScroll(rememberScrollState())
-                .padding(horizontal = 12.dp, vertical = 6.dp),
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                .padding(horizontal = AgentFlowSpacing.s3u, vertical = AgentFlowSpacing.s1_5u),
+            horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u),
             verticalAlignment = Alignment.CenterVertically,
         ) {
             FilterPill(
@@ -1541,7 +1611,12 @@ private fun RoomComposerBar(
                 )
             }
         }
-        val cleanWorkspaceLabel = workspaceLabel?.trim()?.takeIf { it.isNotEmpty() }
+        val cleanWorkspaceLabel = remember(workspaceLabel, roomKey) {
+            resolveUserFacingRoomWorkspaceLabel(
+                workspaceLabel = workspaceLabel,
+                roomId = roomKey,
+            )
+        }
         UnifiedChatComposer(
             value = input,
             placeholder = when {
@@ -1574,7 +1649,12 @@ private fun RoomComposerBar(
                 )
             },
             footerSlot = cleanWorkspaceLabel?.let { label ->
-                { RoomWorkspaceFooter(workspaceLabel = label) }
+                {
+                    RoomWorkspaceFooter(
+                        workspaceLabel = label,
+                        modifier = Modifier.testTag("room-workspace-footer"),
+                    )
+                }
             },
         )
         if (showAttachmentSheet) {
@@ -1729,9 +1809,9 @@ private fun RoomEditorSheetBody(
             .verticalScroll(rememberScrollState())
             .navigationBarsPadding()
             .imePadding()
-            .padding(horizontal = 20.dp)
-            .padding(bottom = 32.dp),
-        verticalArrangement = Arrangement.spacedBy(12.dp),
+            .padding(horizontal = AgentFlowSpacing.s5u)
+            .padding(bottom = AgentFlowSpacing.s7u),
+        verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s3u),
     ) {
         ScreenTitle(title, subtitle = subtitle)
         if (showRecommendedPresets) {
@@ -1740,7 +1820,7 @@ private fun RoomEditorSheetBody(
                 modifier = Modifier
                     .fillMaxWidth()
                     .horizontalScroll(rememberScrollState()),
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u),
             ) {
                 RECOMMENDED_ROOM_PRESETS.forEach { preset ->
                     FilterPill(
@@ -1759,7 +1839,7 @@ private fun RoomEditorSheetBody(
                 .clip(inputShape)
                 .background(tokens.sunk, inputShape)
                 .border(1.dp, tokens.line2, inputShape)
-                .padding(horizontal = 14.dp, vertical = 12.dp),
+                .padding(horizontal = AgentFlowSpacing.s3_5u, vertical = AgentFlowSpacing.s3u),
             contentAlignment = Alignment.CenterStart,
         ) {
             if (roomName.isEmpty()) {
@@ -1783,7 +1863,7 @@ private fun RoomEditorSheetBody(
             modifier = Modifier
                 .fillMaxWidth()
                 .horizontalScroll(rememberScrollState()),
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u),
         ) {
             CANONICAL_ROOM_MODE_OPTIONS.forEach { (modeKey, modeLabel) ->
                 FilterPill(
@@ -1810,7 +1890,7 @@ private fun RoomEditorSheetBody(
                 ) {
                     Row(
                         modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(12.dp),
+                        horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s3u),
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
                         BotAvatar(seed = bot.identitySeed, state = bot.characterState, size = 34.dp)

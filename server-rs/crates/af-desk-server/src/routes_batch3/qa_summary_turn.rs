@@ -220,6 +220,7 @@ pub struct QaSummaryTurnParams<'a> {
     pub binding: &'a SkillReleaseBinding,
     pub executor: &'a dyn TextOnlyModelExecutor,
     pub override_targets: Option<&'a [TextOnlyProviderTarget]>,
+    pub uploads: crate::chat_attachments::PendingUploads,
 }
 
 /// Runs the host-controlled QA summary turn (`§5.7`): max 1 text-only call, gate check, scoped read, deterministic render.
@@ -233,6 +234,7 @@ pub fn execute_qa_summary_turn(params: QaSummaryTurnParams<'_>) -> Result<Value,
         binding,
         executor,
         override_targets,
+        mut uploads,
     } = params;
     let client_msg_id = body
         .get("clientMessageId")
@@ -265,11 +267,16 @@ pub fn execute_qa_summary_turn(params: QaSummaryTurnParams<'_>) -> Result<Value,
         .get("state")
         .and_then(Value::as_str)
         .unwrap_or("active");
-    if bot_state == "estopped" {
-        return Err(DbError::Forbidden {
-            code: "estop_active",
-            message: format!("Bot {canonical_bot_id} is estopped"),
-        });
+    let global_estop = crate::policy_shadow::read_estop_fail_closed(db);
+    if let Err(reason) =
+        crate::policy_shadow::enforce_stop_with_input(af_protocol::policy::StopInput {
+            host_mode: af_protocol::host_mode::HostMode::Normal,
+            estop: global_estop || bot_state == "estopped",
+            scope_paused: bot_state == "paused",
+            project_paused: false,
+        })
+    {
+        return Err(crate::policy_shadow::stop_deny_db_error(reason));
     }
 
     let conv_id = body
@@ -480,15 +487,22 @@ pub fn execute_qa_summary_turn(params: QaSummaryTurnParams<'_>) -> Result<Value,
     };
 
     let rendered_content = render_qa_summary(&render_outcome);
-    let mut persisted = db.persist_host_controlled_chat_turn(HostChatTurnInput {
-        bot_id: &canonical_bot_id,
-        conversation_id: &conv_id,
-        client_message_id: client_msg_id,
-        title,
-        user_content: content,
-        assistant_content: &rendered_content,
-        tool_events: &tool_events,
-    })?;
+    let mut persisted = db.persist_host_controlled_chat_turn_with_hook(
+        HostChatTurnInput {
+            bot_id: &canonical_bot_id,
+            conversation_id: &conv_id,
+            client_message_id: client_msg_id,
+            title,
+            user_content: content,
+            assistant_content: &rendered_content,
+            tool_events: &tool_events,
+        },
+        |tx, owner| uploads.stage_bot_tx(tx, owner),
+    )?;
+    if persisted.get("duplicate").and_then(Value::as_bool) != Some(true) {
+        uploads.mark_committed();
+        let _ = uploads.publish_committed()?;
+    }
 
     if let Some(obj) = persisted.as_object_mut() {
         obj.insert("qaSummaryRendered".to_string(), Value::Bool(true));

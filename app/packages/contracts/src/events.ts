@@ -42,6 +42,11 @@ import { QaResultEvent } from "./qa";
 import { PtyId } from "./runner/commands";
 import { RunnerDeletedPayload, RunnerRecordRef, RunnerRegisteredPayload } from "./runners";
 import { Settings } from "./settings";
+import {
+  SessionToolApprovalRequestedPayload,
+  SessionToolApprovalResolvedPayload,
+} from "./tool-approvals";
+import { SessionWorkItemsUpdatedPayload } from "./work-items";
 import { Checkpoint, QueuedMessage, SetupStep } from "./workbench";
 
 export const BotUpdatedPayload = z
@@ -258,6 +263,35 @@ export const BotChatMessageEnvelope = z.object({
 });
 export type BotChatMessageEnvelope = z.infer<typeof BotChatMessageEnvelope>;
 
+export const BotChatProgressPayload = z.object({
+  botId: z.string().min(1).max(128),
+  conversationId: z.string().max(128).optional().default(""),
+  messageId: z.string().min(1).max(128),
+  phase: z.string().min(1).max(64).optional().default("working"),
+  label: z.string().max(512).optional().default(""),
+  heartbeat: z.boolean().optional().default(false),
+  hasOutput: z.boolean().optional().default(false),
+  invocationId: z.string().nullable().optional().default(null),
+  parentInvocationId: z.string().nullable().optional().default(null),
+});
+export type BotChatProgressPayload = z.infer<typeof BotChatProgressPayload>;
+
+export const BotChatProgressEvent = z.object({
+  type: z.literal("bot.chat.progress"),
+  payload: BotChatProgressPayload,
+  ts: Timestamp,
+});
+export type BotChatProgressEvent = z.infer<typeof BotChatProgressEvent>;
+
+export const BotChatProgressEnvelope = z.object({
+  seq: z.int().nonnegative(),
+  sessionId: Id.nullable(),
+  type: z.literal("bot.chat.progress"),
+  payload: BotChatProgressPayload,
+  ts: Timestamp,
+});
+export type BotChatProgressEnvelope = z.infer<typeof BotChatProgressEnvelope>;
+
 export const BotChatMessageDto = z.object({
   messageId: z.string().min(1).max(128),
   conversationId: z.string(),
@@ -437,15 +471,18 @@ export type BotRealtimeEvent = z.infer<typeof BotRealtimeEvent>;
  * Untyped row of the append-only `events` table (§6): `seq, session_id, type, payload, ts`.
  * Use `EventEnvelope` to parse it into the typed union.
  */
-export const RawEventEnvelope = z.object({
-  /** Global, monotonically increasing sequence number assigned by the server. */
-  seq: z.int().positive(),
-  /** Session the event belongs to; null for global events (projects, settings, runner). */
-  sessionId: Id.nullable(),
-  type: z.string(),
-  payload: z.unknown(),
-  ts: Timestamp,
-});
+export const RawEventEnvelope = z
+  .object({
+    seq: z.int().nonnegative(),
+    sessionId: Id.nullable(),
+    type: z.string(),
+    payload: z.unknown(),
+    ts: Timestamp,
+  })
+  .refine((env) => env.seq > 0 || env.type === "bot.chat.progress", {
+    message: "Only ephemeral bot.chat.progress events may carry seq 0",
+    path: ["seq"],
+  });
 export type RawEventEnvelope = z.infer<typeof RawEventEnvelope>;
 
 const base = { seq: z.int().positive(), sessionId: Id.nullable(), ts: Timestamp };
@@ -658,6 +695,19 @@ const EventEnvelopeUnion = z.discriminatedUnion("type", [
     "automation.updated",
     z.object({ automationId: Id.nullable(), projectId: Id.nullable() }),
   ),
+  globalEvent(
+    "schedule.updated",
+    z.object({
+      action: z.string().optional(),
+      automationId: Id.nullable().optional(),
+      projectId: Id.nullable().optional(),
+      botId: Id.nullable().optional(),
+      routineId: Id.nullable().optional(),
+      runId: Id.nullable().optional(),
+      paused: z.boolean().nullable().optional(),
+      estop: z.boolean().nullable().optional(),
+    }),
+  ),
   globalEvent("artifact.created", z.object({ artifact: Artifact })),
   globalEvent("settings.updated", z.object({ settings: Settings })),
   /**
@@ -753,6 +803,9 @@ const EventEnvelopeUnion = z.discriminatedUnion("type", [
   globalEvent("host.mode_changed", HostModeChangedPayload),
   globalEvent("qa.result", QaResultEvent),
   globalEvent("provider.failover", ProviderFailoverPayload),
+  globalEvent("session.work_items.updated", SessionWorkItemsUpdatedPayload),
+  globalEvent("session.tool_approval.requested", SessionToolApprovalRequestedPayload),
+  globalEvent("session.tool_approval.resolved", SessionToolApprovalResolvedPayload),
 ]);
 export const EventEnvelope = z.preprocess(normalizeLegacyEventEnvelope, EventEnvelopeUnion);
 export type EventEnvelope = z.infer<typeof EventEnvelope>;

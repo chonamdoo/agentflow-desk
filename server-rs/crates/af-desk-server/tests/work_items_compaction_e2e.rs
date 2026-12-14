@@ -209,7 +209,8 @@ for arg in "$@"; do
     CAPTURE_NEXT=1
   fi
 done
-printf '%s' "$PROMPT" > "$CALLS_DIR/call-$SEQ.prompt"
+printf '%s' "$PROMPT" > "$CALLS_DIR/call-$SEQ.prompt.tmp"
+/bin/mv -f "$CALLS_DIR/call-$SEQ.prompt.tmp" "$CALLS_DIR/call-$SEQ.prompt"
 MODE="normal"
 if [ -f "$MODE_FILE" ]; then
   MODE=$(cat "$MODE_FILE")
@@ -284,7 +285,7 @@ async fn wait_for_session_idle(port: u16, session_id: &str, allow_error: bool) -
 fn extract_open_work_items_block(prompt: &str) -> &str {
     let start = prompt
         .find("[Open Work Items]")
-        .expect("prompt must contain [Open Work Items]");
+        .unwrap_or_else(|| panic!("prompt must contain [Open Work Items]: {prompt:?}"));
     let tail = &prompt[start..];
     match tail.find("\n\n") {
         Some(end) => &tail[..end],
@@ -1902,4 +1903,1414 @@ for raw in sys.stdin:
     assert_eq!(report["permOptionId"].as_str(), Some("allow_once"));
     let captured_token = report["token"].as_str().expect("captured token");
     assert_post_turn_ledger_and_revocation(srv.port, &sid, &other_sid, captured_token).await;
+}
+
+#[tokio::test]
+async fn c52_compaction_restart_device_switch_concurrency_idempotency_and_zero_side_effects_e2e() {
+    let root = unique_temp_dir("c52-restart-device");
+    let cwd = root.join("workspace");
+    fs::create_dir_all(&cwd).expect("workspace dir");
+    let (fake_claude, calls_dir, mode_file) = write_recording_fake_claude(&root);
+    let srv1 = spawn_server_subprocess(&root, &fake_claude, false).await;
+
+    let (st_sess, created) = http_req(
+        srv1.port,
+        Method::POST,
+        "/api/sessions",
+        Some(json!({
+            "provider": "claude",
+            "role": "worker",
+            "cwd": cwd.to_str().unwrap(),
+            "title": "C52 recovery session"
+        })),
+    )
+    .await
+    .expect("create session");
+    assert_eq!(st_sess, StatusCode::CREATED);
+    let sid = created["sessionId"].as_str().unwrap().to_string();
+
+    let (st_base, base_resp) = http_req(
+        srv1.port,
+        Method::POST,
+        &format!("/api/sessions/{sid}/work-items"),
+        Some(json!({
+            "id": "wi-base",
+            "originTurnSeq": 1,
+            "title": "Persist ledger schema",
+            "assignee": "device-a-owner",
+            "verbatimConstraint": "Keep SQLite CHECK intact",
+            "expectedRevision": 0,
+            "idempotencyKey": "c52-base-create-1"
+        })),
+    )
+    .await
+    .expect("create base item");
+    assert_eq!(st_base, StatusCode::CREATED, "resp={base_resp}");
+    assert_eq!(base_resp["deduplicated"], json!(false));
+    assert_eq!(
+        base_resp["completionAuthority"],
+        json!("session_work_item_ledger")
+    );
+    assert_eq!(base_resp["isRunDoneTruth"], json!(false));
+    assert_eq!(base_resp["workItem"]["revision"], json!(1));
+    assert_eq!(base_resp["workItem"]["assignee"], json!("device-a-owner"));
+    let seq_after_base = base_resp["seq"].as_i64().expect("seq");
+
+    let (st_base_retry, base_retry) = http_req(
+        srv1.port,
+        Method::POST,
+        &format!("/api/sessions/{sid}/work-items"),
+        Some(json!({
+            "id": "wi-base",
+            "originTurnSeq": 1,
+            "title": "Persist ledger schema",
+            "assignee": "device-a-owner",
+            "verbatimConstraint": "Keep SQLite CHECK intact",
+            "expectedRevision": 0,
+            "idempotencyKey": "c52-base-create-1"
+        })),
+    )
+    .await
+    .expect("retry identical create");
+    assert_eq!(st_base_retry, StatusCode::OK, "resp={base_retry}");
+    assert_eq!(base_retry["deduplicated"], json!(true));
+    assert_eq!(base_retry["seq"], json!(seq_after_base));
+    assert_eq!(base_retry["workItems"].as_array().map(Vec::len), Some(1));
+
+    let (st_idem_conflict, idem_conflict) = http_req(
+        srv1.port,
+        Method::POST,
+        &format!("/api/sessions/{sid}/work-items"),
+        Some(json!({
+            "id": "wi-base",
+            "title": "Conflicting title under same key",
+            "expectedRevision": 0,
+            "idempotencyKey": "c52-base-create-1"
+        })),
+    )
+    .await
+    .expect("conflict idempotency key");
+    assert_eq!(
+        st_idem_conflict,
+        StatusCode::CONFLICT,
+        "resp={idem_conflict}"
+    );
+    assert_eq!(
+        idem_conflict["error"]["code"].as_str(),
+        Some("work_item_idempotency_conflict")
+    );
+
+    let (st_gen_1, gen_1) = http_req(
+        srv1.port,
+        Method::POST,
+        &format!("/api/sessions/{sid}/work-items"),
+        Some(json!({
+            "title": "Generated ID offline retry check",
+            "assignee": "device-a-owner",
+            "idempotencyKey": "c52-gen-id-1"
+        })),
+    )
+    .await
+    .expect("create generated id item");
+    assert_eq!(st_gen_1, StatusCode::CREATED, "resp={gen_1}");
+    let gen_id = gen_1["workItem"]["id"].as_str().unwrap().to_string();
+
+    let (st_gen_2, gen_2) = http_req(
+        srv1.port,
+        Method::POST,
+        &format!("/api/sessions/{sid}/work-items"),
+        Some(json!({
+            "title": "Generated ID offline retry check",
+            "assignee": "device-a-owner",
+            "idempotencyKey": "c52-gen-id-1"
+        })),
+    )
+    .await
+    .expect("retry generated id item");
+    assert_eq!(st_gen_2, StatusCode::OK, "resp={gen_2}");
+    assert_eq!(gen_2["deduplicated"], json!(true));
+    assert_eq!(gen_2["workItem"]["id"], json!(gen_id));
+    assert_eq!(gen_2["workItems"].as_array().map(Vec::len), Some(2));
+
+    let (st_dep, dep_resp) = http_req(
+        srv1.port,
+        Method::POST,
+        &format!("/api/sessions/{sid}/work-items"),
+        Some(json!({
+            "id": "wi-dep",
+            "originTurnSeq": 2,
+            "title": "Verify compaction and device switch recovery",
+            "assignee": "device-b-reviewer",
+            "dependsOn": ["wi-base"],
+            "verbatimConstraint": "Zero side effects on stale retry",
+            "idempotencyKey": "c52-dep-create-1"
+        })),
+    )
+    .await
+    .expect("create dependent item");
+    assert_eq!(st_dep, StatusCode::CREATED, "resp={dep_resp}");
+    assert_eq!(dep_resp["workItem"]["dependsOn"], json!(["wi-base"]));
+    assert_eq!(dep_resp["workItem"]["assignee"], json!("device-b-reviewer"));
+
+    let (st_self_dep, self_dep) = http_req(
+        srv1.port,
+        Method::PATCH,
+        &format!("/api/sessions/{sid}/work-items/wi-base"),
+        Some(json!({ "dependsOn": ["wi-base"], "expectedRevision": 1 })),
+    )
+    .await
+    .expect("self dependency");
+    assert_eq!(st_self_dep, StatusCode::BAD_REQUEST, "resp={self_dep}");
+    assert_eq!(
+        self_dep["error"]["code"].as_str(),
+        Some("work_item_self_dependency")
+    );
+
+    let (st_cycle, cycle) = http_req(
+        srv1.port,
+        Method::PATCH,
+        &format!("/api/sessions/{sid}/work-items/wi-base"),
+        Some(json!({ "dependsOn": ["wi-dep"], "expectedRevision": 1 })),
+    )
+    .await
+    .expect("cycle dependency");
+    assert_eq!(st_cycle, StatusCode::BAD_REQUEST, "resp={cycle}");
+    assert_eq!(
+        cycle["error"]["code"].as_str(),
+        Some("work_item_dependency_cycle")
+    );
+
+    let (st_unmet, unmet) = http_req(
+        srv1.port,
+        Method::PATCH,
+        &format!("/api/sessions/{sid}/work-items/wi-dep"),
+        Some(json!({
+            "status": "verified_done",
+            "evidenceRef": "cargo test PASS",
+            "expectedRevision": 1
+        })),
+    )
+    .await
+    .expect("complete dependent before base");
+    assert_eq!(st_unmet, StatusCode::CONFLICT, "resp={unmet}");
+    assert_eq!(
+        unmet["error"]["code"].as_str(),
+        Some("work_item_unmet_dependencies")
+    );
+
+    let (st_checklist_ev, checklist_ev) = http_req(
+        srv1.port,
+        Method::PATCH,
+        &format!("/api/sessions/{sid}/work-items/wi-base"),
+        Some(json!({
+            "status": "verified_done",
+            "evidenceRef": "TodoWrite:all_done",
+            "expectedRevision": 1
+        })),
+    )
+    .await
+    .expect("close using provider checklist evidence");
+    assert_eq!(
+        st_checklist_ev,
+        StatusCode::BAD_REQUEST,
+        "resp={checklist_ev}"
+    );
+    assert_eq!(
+        checklist_ev["error"]["code"].as_str(),
+        Some("provider_checklist_not_completion_evidence")
+    );
+
+    let (st_base_prog, base_prog) = http_req(
+        srv1.port,
+        Method::PATCH,
+        &format!("/api/sessions/{sid}/work-items/wi-base"),
+        Some(json!({
+            "status": "in_progress",
+            "expectedRevision": 1,
+            "idempotencyKey": "c52-base-prog-1"
+        })),
+    )
+    .await
+    .expect("move base to in_progress");
+    assert_eq!(st_base_prog, StatusCode::OK, "resp={base_prog}");
+    assert_eq!(base_prog["workItem"]["revision"], json!(2));
+
+    let (st_stale_b, stale_b) = http_req(
+        srv1.port,
+        Method::PATCH,
+        &format!("/api/sessions/{sid}/work-items/wi-base"),
+        Some(json!({
+            "title": "Stale device B overwrite",
+            "expectedRevision": 1
+        })),
+    )
+    .await
+    .expect("stale device B edit");
+    assert_eq!(st_stale_b, StatusCode::CONFLICT, "resp={stale_b}");
+    assert_eq!(
+        stale_b["error"]["code"].as_str(),
+        Some("work_item_revision_conflict")
+    );
+
+    let (st_base_done, base_done) = http_req(
+        srv1.port,
+        Method::PATCH,
+        &format!("/api/sessions/{sid}/work-items/wi-base"),
+        Some(json!({
+            "status": "verified_done",
+            "evidenceRef": "cargo test af-desk-db PASS",
+            "expectedRevision": 2,
+            "idempotencyKey": "c52-base-done-1"
+        })),
+    )
+    .await
+    .expect("verify base item");
+    assert_eq!(st_base_done, StatusCode::OK, "resp={base_done}");
+    assert_eq!(base_done["workItem"]["revision"], json!(3));
+
+    let (st_compact, _) = http_req(
+        srv1.port,
+        Method::POST,
+        &format!("/api/sessions/{sid}/compact"),
+        Some(json!({})),
+    )
+    .await
+    .expect("compact session");
+    assert_eq!(st_compact, StatusCode::OK);
+
+    fs::write(&mode_file, "normal").expect("set normal mode");
+    let (st_t1, _) = http_req(
+        srv1.port,
+        Method::POST,
+        &format!("/api/sessions/{sid}/messages"),
+        Some(json!({ "text": "Continue after compaction before restart" })),
+    )
+    .await
+    .expect("send post-compact turn");
+    assert_eq!(st_t1, StatusCode::OK);
+    let p1 = wait_for_prompt_file(&calls_dir, 1).await;
+    wait_for_session_idle(srv1.port, &sid, false).await;
+    let p1_block = extract_open_work_items_block(&p1);
+    assert!(p1_block.contains("wi-dep"), "missing wi-dep in {p1_block}");
+    assert!(
+        p1_block.contains("assignee=device-b-reviewer"),
+        "missing assignee in {p1_block}"
+    );
+    assert!(
+        p1_block.contains("depends_on=wi-base"),
+        "missing depends_on in {p1_block}"
+    );
+    assert!(
+        !p1_block.contains("Persist ledger schema"),
+        "completed wi-base must not leak as open item in {p1_block}"
+    );
+
+    let dead_port = srv1.port;
+    drop(srv1);
+    assert!(
+        http_req(
+            dead_port,
+            Method::GET,
+            &format!("/api/sessions/{sid}/work-items"),
+            None
+        )
+        .await
+        .is_err(),
+        "stopped server must be offline"
+    );
+
+    let srv2 = spawn_server_subprocess(&root, &fake_claude, false).await;
+
+    let (st_snap_b, snap_b) = http_req(
+        srv2.port,
+        Method::GET,
+        &format!("/api/sessions/{sid}/snapshot"),
+        None,
+    )
+    .await
+    .expect("device B fetch snapshot after restart");
+    assert_eq!(st_snap_b, StatusCode::OK, "snap={snap_b}");
+    let snap_items = snap_b["workItems"].as_array().expect("workItems array");
+    assert_eq!(snap_items.len(), 3);
+    let recovered_dep = snap_items
+        .iter()
+        .find(|i| i["id"] == "wi-dep")
+        .expect("recovered wi-dep");
+    assert_eq!(recovered_dep["assignee"], json!("device-b-reviewer"));
+    assert_eq!(recovered_dep["dependsOn"], json!(["wi-base"]));
+    assert_eq!(recovered_dep["revision"], json!(1));
+    let recovered_base = snap_items
+        .iter()
+        .find(|i| i["id"] == "wi-base")
+        .expect("recovered wi-base");
+    assert_eq!(recovered_base["status"], json!("verified_done"));
+    assert_eq!(
+        recovered_base["evidenceRef"],
+        json!("cargo test af-desk-db PASS")
+    );
+    assert_eq!(recovered_base["revision"], json!(3));
+
+    let (st_hist, hist_resp) = http_req(
+        srv2.port,
+        Method::GET,
+        &format!("/api/sessions/{sid}/work-items/wi-base/history"),
+        None,
+    )
+    .await
+    .expect("fetch wi-base history after restart");
+    assert_eq!(st_hist, StatusCode::OK, "hist={hist_resp}");
+    assert_eq!(hist_resp["isRunDoneTruth"], json!(false));
+    let hist_entries = hist_resp["history"].as_array().expect("history array");
+    assert_eq!(hist_entries.len(), 3);
+    assert_eq!(hist_entries[0]["action"], json!("created"));
+    assert_eq!(hist_entries[0]["revision"], json!(1));
+    assert_eq!(hist_entries[1]["action"], json!("transitioned"));
+    assert_eq!(hist_entries[1]["toStatus"], json!("in_progress"));
+    assert_eq!(hist_entries[2]["action"], json!("transitioned"));
+    assert_eq!(hist_entries[2]["toStatus"], json!("verified_done"));
+    assert_eq!(
+        hist_entries[2]["evidenceRef"],
+        json!("cargo test af-desk-db PASS")
+    );
+
+    let (st_all_hist, all_hist) = http_req(
+        srv2.port,
+        Method::GET,
+        &format!("/api/sessions/{sid}/work-items/history"),
+        None,
+    )
+    .await
+    .expect("fetch session work-items history");
+    assert_eq!(st_all_hist, StatusCode::OK, "all_hist={all_hist}");
+    let hist_count_before_retries = all_hist["history"].as_array().unwrap().len();
+    assert_eq!(hist_count_before_retries, 5);
+
+    let (st_offline_retry, offline_retry) = http_req(
+        srv2.port,
+        Method::POST,
+        &format!("/api/sessions/{sid}/work-items"),
+        Some(json!({
+            "title": "Generated ID offline retry check",
+            "assignee": "device-a-owner",
+            "idempotencyKey": "c52-gen-id-1"
+        })),
+    )
+    .await
+    .expect("offline retry after restart");
+    assert_eq!(st_offline_retry, StatusCode::OK, "resp={offline_retry}");
+    assert_eq!(offline_retry["deduplicated"], json!(true));
+    assert_eq!(offline_retry["workItem"]["id"], json!(gen_id));
+    assert_eq!(offline_retry["workItems"].as_array().map(Vec::len), Some(3));
+
+    let (st_revive_post, revive_post) = http_req(
+        srv2.port,
+        Method::POST,
+        &format!("/api/sessions/{sid}/work-items"),
+        Some(json!({
+            "id": "wi-base",
+            "title": "Revive completed after resume",
+            "status": "open"
+        })),
+    )
+    .await
+    .expect("attempt terminal revival via POST upsert");
+    assert_eq!(st_revive_post, StatusCode::CONFLICT, "resp={revive_post}");
+    assert_eq!(
+        revive_post["error"]["code"].as_str(),
+        Some("work_item_terminal_revival_blocked")
+    );
+
+    let (st_revive_patch, revive_patch) = http_req(
+        srv2.port,
+        Method::PATCH,
+        &format!("/api/sessions/{sid}/work-items/wi-base"),
+        Some(json!({
+            "status": "open",
+            "expectedRevision": 3,
+            "allowReopen": false
+        })),
+    )
+    .await
+    .expect("attempt terminal revival with allowReopen=false");
+    assert_eq!(st_revive_patch, StatusCode::CONFLICT, "resp={revive_patch}");
+    assert_eq!(
+        revive_patch["error"]["code"].as_str(),
+        Some("work_item_terminal_revival_blocked")
+    );
+
+    let (st_unauth, _) = http_req_with_bearer(
+        srv2.port,
+        Method::PATCH,
+        &format!("/api/sessions/{sid}/work-items/wi-dep"),
+        "revoked-invalid-bearer-token",
+        Some(json!({ "status": "in_progress", "expectedRevision": 1 })),
+    )
+    .await
+    .expect("unauthenticated patch");
+    assert_eq!(st_unauth, StatusCode::UNAUTHORIZED);
+
+    let (st_all_hist_after, all_hist_after) = http_req(
+        srv2.port,
+        Method::GET,
+        &format!("/api/sessions/{sid}/work-items/history"),
+        None,
+    )
+    .await
+    .expect("history count after blocked/retried calls");
+    assert_eq!(st_all_hist_after, StatusCode::OK);
+    assert_eq!(
+        all_hist_after["history"].as_array().unwrap().len(),
+        hist_count_before_retries,
+        "retries, stale edits, revival attempts, and revoked auth must add 0 history rows"
+    );
+
+    let (st_t2, _) = http_req(
+        srv2.port,
+        Method::POST,
+        &format!("/api/sessions/{sid}/messages"),
+        Some(json!({ "text": "Resume after server restart" })),
+    )
+    .await
+    .expect("send resumed turn after restart");
+    assert_eq!(st_t2, StatusCode::OK);
+    let p2 = wait_for_prompt_file(&calls_dir, 2).await;
+    wait_for_session_idle(srv2.port, &sid, false).await;
+    let p2_block = extract_open_work_items_block(&p2);
+    assert!(p2_block.contains("wi-dep"));
+    assert!(p2_block.contains("assignee=device-b-reviewer"));
+    assert!(p2_block.contains("depends_on=wi-base"));
+    assert!(!p2_block.contains("Persist ledger schema"));
+
+    let (st_arch, _) = http_req(
+        srv2.port,
+        Method::POST,
+        &format!("/api/sessions/{sid}/archive"),
+        Some(json!({})),
+    )
+    .await
+    .expect("archive session");
+    assert_eq!(st_arch, StatusCode::OK);
+
+    let (st_ro_hist, ro_hist) = http_req(
+        srv2.port,
+        Method::GET,
+        &format!("/api/sessions/{sid}/work-items/wi-base/history"),
+        None,
+    )
+    .await
+    .expect("read history on archived session");
+    assert_eq!(st_ro_hist, StatusCode::OK);
+    assert_eq!(ro_hist["history"].as_array().map(Vec::len), Some(3));
+
+    let (st_ro_write, ro_write) = http_req(
+        srv2.port,
+        Method::PATCH,
+        &format!("/api/sessions/{sid}/work-items/wi-dep"),
+        Some(json!({ "status": "in_progress", "expectedRevision": 1 })),
+    )
+    .await
+    .expect("write on archived session");
+    assert_eq!(st_ro_write, StatusCode::CONFLICT);
+    assert_eq!(ro_write["error"]["code"].as_str(), Some("session_archived"));
+
+    let (st_enc_sess, enc_sess) = http_req(
+        srv2.port,
+        Method::POST,
+        "/api/sessions",
+        Some(json!({
+            "provider": "claude",
+            "role": "worker",
+            "cwd": cwd.to_str().unwrap(),
+            "title": "C52 URI decode and batch key check"
+        })),
+    )
+    .await
+    .expect("create encoded id test session");
+    assert_eq!(st_enc_sess, StatusCode::CREATED);
+    let enc_sid = enc_sess["sessionId"].as_str().unwrap().to_string();
+
+    let (st_bad_batch_idem, bad_batch_idem) = http_req(
+        srv2.port,
+        Method::POST,
+        &format!("/api/sessions/{enc_sid}/work-items"),
+        Some(json!({
+            "items": [{ "id": "wi:batch-bad", "title": "Bad per-item key", "idempotencyKey": "k-1" }]
+        })),
+    )
+    .await
+    .expect("reject per-item idempotencyKey in REST batch");
+    assert_eq!(
+        st_bad_batch_idem,
+        StatusCode::BAD_REQUEST,
+        "resp={bad_batch_idem}"
+    );
+    assert_eq!(
+        bad_batch_idem["error"]["code"].as_str(),
+        Some("invalid_work_items_batch")
+    );
+
+    let (st_colon_create, colon_create) = http_req(
+        srv2.port,
+        Method::POST,
+        &format!("/api/sessions/{enc_sid}/work-items"),
+        Some(json!({ "id": "wi:encoded-1", "title": "Colon ID item" })),
+    )
+    .await
+    .expect("create colon id item");
+    assert_eq!(st_colon_create, StatusCode::CREATED, "resp={colon_create}");
+
+    let (st_colon_patch, colon_patch) = http_req(
+        srv2.port,
+        Method::PATCH,
+        &format!("/api/sessions/{enc_sid}/work-items/wi%3Aencoded-1"),
+        Some(json!({ "status": "in_progress", "expectedRevision": 1 })),
+    )
+    .await
+    .expect("patch percent-encoded item id");
+    assert_eq!(st_colon_patch, StatusCode::OK, "resp={colon_patch}");
+    assert_eq!(colon_patch["workItem"]["id"], json!("wi:encoded-1"));
+    assert_eq!(colon_patch["workItem"]["status"], json!("in_progress"));
+
+    let (st_colon_hist, colon_hist) = http_req(
+        srv2.port,
+        Method::GET,
+        &format!("/api/sessions/{enc_sid}/work-items/wi%3Aencoded-1/history"),
+        None,
+    )
+    .await
+    .expect("get history for percent-encoded item id");
+    assert_eq!(st_colon_hist, StatusCode::OK, "resp={colon_hist}");
+    assert_eq!(colon_hist["workItemId"], json!("wi:encoded-1"));
+    assert_eq!(colon_hist["history"].as_array().map(Vec::len), Some(2));
+
+    drop(srv2);
+    let _ = fs::remove_dir_all(&root);
+}
+
+const PYTHON_C52_PROVIDER_CHECKLIST_HELPER: &str = r#"
+def run_c52_mcp_checks(url, token, provider_tag):
+    def post(payload):
+        data = json.dumps(payload).encode("utf-8")
+        req = urllib.request.Request(
+            url,
+            data=data,
+            method="POST",
+            headers={
+                "Content-Type": "application/json",
+                "Authorization": f"Bearer {token}",
+            },
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=5) as resp:
+                return resp.status, json.loads(resp.read().decode("utf-8"))
+        except urllib.error.HTTPError as err:
+            raw = err.read().decode("utf-8")
+            return err.code, json.loads(raw) if raw else {}
+
+    st_init, _ = post({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-11-25"}})
+    assert st_init == 200, st_init
+
+    st_create, create_resp = post({
+        "jsonrpc": "2.0",
+        "id": 2,
+        "method": "tools/call",
+        "params": {
+            "name": "desk.session.work_items.upsert",
+            "arguments": {
+                "id": f"wi-{provider_tag}-1",
+                "title": f"{provider_tag} tracked work item",
+                "assignee": f"{provider_tag}-agent",
+                "idempotencyKey": f"idem-{provider_tag}-1"
+            }
+        }
+    })
+    assert st_create == 200, create_resp
+    assert create_resp["result"]["structuredContent"]["deduplicated"] is False, create_resp
+
+    st_dup, dup_resp = post({
+        "jsonrpc": "2.0",
+        "id": 3,
+        "method": "tools/call",
+        "params": {
+            "name": "desk.session.work_items.upsert",
+            "arguments": {
+                "id": f"wi-{provider_tag}-1",
+                "title": f"{provider_tag} tracked work item",
+                "assignee": f"{provider_tag}-agent",
+                "idempotencyKey": f"idem-{provider_tag}-1"
+            }
+        }
+    })
+    assert st_dup == 200, dup_resp
+    assert dup_resp["result"]["structuredContent"]["deduplicated"] is True, dup_resp
+
+    st_spoof, spoof_resp = post({
+        "jsonrpc": "2.0",
+        "id": 4,
+        "method": "tools/call",
+        "params": {
+            "name": "desk.session.work_items.transition",
+            "arguments": {
+                "itemId": f"wi-{provider_tag}-1",
+                "status": "verified_done",
+                "evidenceRef": "user_confirmed"
+            }
+        }
+    })
+    assert st_spoof == 200, spoof_resp
+    assert spoof_resp["error"]["code"] == -32003, spoof_resp
+    assert spoof_resp["error"]["data"]["code"] == "mcp_user_confirmed_forbidden", spoof_resp
+
+    st_batch_spoof, batch_spoof_resp = post({
+        "jsonrpc": "2.0",
+        "id": 5,
+        "method": "tools/call",
+        "params": {
+            "name": "desk.session.work_items.upsert",
+            "arguments": {
+                "items": [{
+                    "id": f"wi-{provider_tag}-1",
+                    "title": f"{provider_tag} tracked work item",
+                    "status": "verified_done",
+                    "evidenceRef": "user_confirmed"
+                }]
+            }
+        }
+    })
+    assert st_batch_spoof == 200, batch_spoof_resp
+    assert batch_spoof_resp["error"]["code"] == -32003, batch_spoof_resp
+    assert batch_spoof_resp["error"]["data"]["code"] == "mcp_user_confirmed_forbidden", batch_spoof_resp
+
+    return {"token": token, "provider": provider_tag}
+"#;
+
+#[tokio::test]
+async fn c52_provider_checklist_separation_across_claude_codex_and_agy_e2e() {
+    for provider in ["claude", "codex", "agy"] {
+        let root = unique_temp_dir(&format!("c52-provider-{provider}"));
+        let cwd = root.join("workspace");
+        fs::create_dir_all(&cwd).expect("workspace dir");
+        let report_path = root.join(format!("{provider}-c52-report.json"));
+        let script_path = root.join(format!("bin/{provider}"));
+
+        let template = match provider {
+            "claude" => {
+                r#"#!/usr/bin/env python3
+import json, os, sys, urllib.error, urllib.request
+__HELPER__
+argv = sys.argv[1:]
+cfg_path = argv[argv.index("--mcp-config") + 1]
+with open(cfg_path, "r", encoding="utf-8") as f:
+    entry = json.load(f)["mcpServers"]["afdesk_work_items"]
+token = entry["headers"]["Authorization"][len("Bearer "):]
+summary = run_c52_mcp_checks(entry["url"], token, "claude")
+with open(__REPORT__, "w", encoding="utf-8") as f:
+    json.dump(summary, f)
+print(json.dumps({"type": "assistant", "message": {"id": "m1", "content": [{"type": "tool_use", "id": "tu1", "name": "TodoWrite", "input": {"todos": [{"content": "Provider ephemeral checklist", "status": "completed"}]}}]}}))
+print(json.dumps({"type": "user", "message": {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "tu1", "content": "ok"}]}}))
+print(json.dumps({"type": "result", "subtype": "success", "result": "claude checklist done"}))
+"#
+            }
+            "codex" => {
+                r#"#!/usr/bin/env python3
+import json, os, sys, urllib.error, urllib.request
+__HELPER__
+argv = sys.argv[1:]
+url = None
+env_var = None
+for item in argv:
+    if item.startswith("mcp_servers.afdesk_work_items.url="):
+        url = json.loads(item.split("=", 1)[1])
+    elif item.startswith("mcp_servers.afdesk_work_items.bearer_token_env_var="):
+        env_var = json.loads(item.split("=", 1)[1])
+token = os.environ[env_var]
+summary = run_c52_mcp_checks(url, token, "codex")
+with open(__REPORT__, "w", encoding="utf-8") as f:
+    json.dump(summary, f)
+print(json.dumps({"type": "thread.started", "thread_id": "codex-c52-1"}))
+print(json.dumps({"type": "item.completed", "item": {"id": "tl1", "type": "todo_list", "items": [{"text": "Provider ephemeral todo", "completed": True}]}}))
+print(json.dumps({"type": "item.completed", "item": {"id": "m1", "type": "agent_message", "text": "codex checklist done"}}))
+print(json.dumps({"type": "turn.completed", "usage": {"input_tokens": 120, "output_tokens": 30}}))
+"#
+            }
+            "agy" => {
+                r#"#!/usr/bin/env python3
+import json, os, sys, urllib.error, urllib.request
+__HELPER__
+def emit(obj):
+    sys.stdout.write(json.dumps(obj) + "\n")
+    sys.stdout.flush()
+mcp_url = None
+mcp_token = None
+session_id = "acp-c52-1"
+for raw in sys.stdin:
+    line = raw.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    method = msg.get("method")
+    req_id = msg.get("id")
+    if method == "initialize":
+        emit({"jsonrpc": "2.0", "id": req_id, "result": {"protocolVersion": 1, "agentCapabilities": {"mcpCapabilities": {"http": True}, "sessionCapabilities": {"close": {}}}}})
+    elif method == "session/new":
+        servers = msg.get("params", {}).get("mcpServers", [])
+        entry = [s for s in servers if s.get("name") == "afdesk_work_items"][0]
+        mcp_url = entry["url"]
+        mcp_token = entry["headers"][0]["value"][len("Bearer "):]
+        emit({"jsonrpc": "2.0", "id": req_id, "result": {"sessionId": session_id, "modes": {"currentModeId": "default", "availableModes": [{"id": "default"}]}}})
+    elif method == "session/prompt":
+        summary = run_c52_mcp_checks(mcp_url, mcp_token, "agy")
+        with open(__REPORT__, "w", encoding="utf-8") as f:
+            json.dump(summary, f)
+        emit({"jsonrpc": "2.0", "method": "session/update", "params": {"sessionId": session_id, "update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": "agy checklist done"}}}})
+        emit({"jsonrpc": "2.0", "id": req_id, "result": {"stopReason": "end_turn"}})
+    elif method == "session/close":
+        emit({"jsonrpc": "2.0", "id": req_id, "result": {}})
+        break
+"#
+            }
+            _ => unreachable!(),
+        };
+        let script = template
+            .replace("__HELPER__", PYTHON_C52_PROVIDER_CHECKLIST_HELPER)
+            .replace(
+                "__REPORT__",
+                &serde_json::to_string(&report_path.display().to_string()).expect("encode path"),
+            );
+        write_executable(&script_path, &script);
+
+        let srv = spawn_server_subprocess(&root, &script_path, false).await;
+        let (st_sess, created) = http_req(
+            srv.port,
+            Method::POST,
+            "/api/sessions",
+            Some(json!({
+                "provider": provider,
+                "role": "worker",
+                "cwd": cwd.to_str().unwrap(),
+                "title": format!("C52 {provider} separation")
+            })),
+        )
+        .await
+        .expect("create provider session");
+        assert_eq!(st_sess, StatusCode::CREATED);
+        let sid = created["sessionId"].as_str().unwrap().to_string();
+
+        let (st_msg, _) = http_req(
+            srv.port,
+            Method::POST,
+            &format!("/api/sessions/{sid}/messages"),
+            Some(json!({ "text": "Run provider checklist vs work items test" })),
+        )
+        .await
+        .expect("send message");
+        assert_eq!(st_msg, StatusCode::OK);
+        wait_for_session_idle(srv.port, &sid, false).await;
+
+        let report_raw = wait_for_file(&report_path).await;
+        let report: Value = serde_json::from_str(&report_raw).expect("parse report");
+        let captured_token = report["token"].as_str().expect("captured token");
+
+        let (st_list, list_resp) = http_req(
+            srv.port,
+            Method::GET,
+            &format!("/api/sessions/{sid}/work-items"),
+            None,
+        )
+        .await
+        .expect("list work items");
+        assert_eq!(st_list, StatusCode::OK);
+        assert_eq!(list_resp["isRunDoneTruth"], json!(false));
+        assert_eq!(
+            list_resp["completionAuthority"],
+            json!("session_work_item_ledger")
+        );
+        let items = list_resp["workItems"].as_array().expect("workItems");
+        assert_eq!(
+            items.len(),
+            1,
+            "{provider}: provider checklist must not create extra session_work_items: {items:?}"
+        );
+        let expected_id = format!("wi-{provider}-1");
+        assert_eq!(items[0]["id"], json!(expected_id));
+        assert_eq!(
+            items[0]["status"],
+            json!("open"),
+            "{provider}: provider checklist completion and agent spoof must not close work item"
+        );
+        assert_eq!(items[0]["revision"], json!(1));
+
+        let (st_revoked, _) = http_req_with_bearer(
+            srv.port,
+            Method::POST,
+            "/mcp",
+            captured_token,
+            Some(json!({
+                "jsonrpc": "2.0",
+                "id": 99,
+                "method": "tools/call",
+                "params": {
+                    "name": "desk.session.work_items.upsert",
+                    "arguments": { "id": "wi-after-revoke", "title": "Must not persist" }
+                }
+            })),
+        )
+        .await
+        .expect("replay revoked per-turn token");
+        assert_eq!(st_revoked, StatusCode::UNAUTHORIZED);
+
+        let (st_after_revoke, after_revoke) = http_req(
+            srv.port,
+            Method::GET,
+            &format!("/api/sessions/{sid}/work-items"),
+            None,
+        )
+        .await
+        .expect("list after revoked replay");
+        assert_eq!(st_after_revoke, StatusCode::OK);
+        assert_eq!(after_revoke["workItems"].as_array().map(Vec::len), Some(1));
+
+        let (st_close, close_resp) = http_req(
+            srv.port,
+            Method::PATCH,
+            &format!("/api/sessions/{sid}/work-items/{expected_id}"),
+            Some(json!({
+                "status": "verified_done",
+                "evidenceRef": "user_confirmed",
+                "expectedRevision": 1
+            })),
+        )
+        .await
+        .expect("user host closes work item");
+        assert_eq!(st_close, StatusCode::OK, "close={close_resp}");
+        assert_eq!(close_resp["workItem"]["status"], json!("verified_done"));
+        assert_eq!(close_resp["isRunDoneTruth"], json!(false));
+
+        drop(srv);
+        let _ = fs::remove_dir_all(&root);
+    }
+}
+
+#[tokio::test]
+async fn c52_compaction_restart_device_switch_and_queue_cancel_preserves_checklist_e2e() {
+    let root = unique_temp_dir("c52-queue-cancel");
+    let cwd = root.join("workspace");
+    let calls_dir = root.join("calls");
+    fs::create_dir_all(&cwd).expect("workspace dir");
+    fs::create_dir_all(&calls_dir).expect("calls dir");
+    let hold_flag = root.join("hold-turn-2");
+    let started_flag = root.join("turn-2-started");
+    let release_flag = root.join("release-turn-2");
+    fs::write(&hold_flag, "1").expect("enable hold");
+
+    let script_path = root.join("bin/claude");
+    let script = format!(
+        r#"#!/bin/sh
+set -eu
+CALLS_DIR="{calls_dir}"
+COUNT_FILE="$CALLS_DIR/count"
+SEQ=1
+if [ -f "$COUNT_FILE" ]; then
+  SEQ=$(( $(cat "$COUNT_FILE") + 1 ))
+fi
+echo "$SEQ" > "$COUNT_FILE"
+PROMPT=""
+CAPTURE_NEXT=0
+for arg in "$@"; do
+  if [ "$CAPTURE_NEXT" -eq 1 ]; then
+    PROMPT="$arg"
+    CAPTURE_NEXT=0
+  elif [ "$arg" = "-p" ] || [ "$arg" = "--print" ]; then
+    CAPTURE_NEXT=1
+  fi
+done
+printf '%s' "$PROMPT" > "$CALLS_DIR/call-$SEQ.prompt.tmp"
+/bin/mv -f "$CALLS_DIR/call-$SEQ.prompt.tmp" "$CALLS_DIR/call-$SEQ.prompt"
+if [ "$SEQ" -eq 2 ] && [ -f "{hold_flag}" ]; then
+  printf 'started\n' > "{started_flag}"
+  i=0
+  while [ ! -f "{release_flag}" ] && [ "$i" -lt 200 ]; do
+    /bin/sleep 0.05
+    i=$((i + 1))
+  done
+fi
+RESULT_TEXT="ok-q-$SEQ"
+if [ "$SEQ" -eq 1 ]; then
+  RESULT_TEXT="VALID_BASELINE_ASSISTANT_REPLY"
+fi
+printf '{{"type":"assistant","message":{{"id":"msg-q-%s","model":"claude-sonnet-4-5","usage":{{"input_tokens":40000,"output_tokens":200,"cache_read_input_tokens":0,"cache_creation_input_tokens":0}}}}}}\n' "$SEQ"
+printf '{{"type":"result","subtype":"success","result":"%s","usage":{{"input_tokens":40000,"output_tokens":200}}}}\n' "$RESULT_TEXT"
+"#,
+        calls_dir = calls_dir.display(),
+        hold_flag = hold_flag.display(),
+        started_flag = started_flag.display(),
+        release_flag = release_flag.display(),
+    );
+    write_executable(&script_path, &script);
+
+    let srv1 = spawn_server_subprocess(&root, &script_path, false).await;
+    let (st_sess, created) = http_req(
+        srv1.port,
+        Method::POST,
+        "/api/sessions",
+        Some(json!({
+            "provider": "claude",
+            "role": "worker",
+            "cwd": cwd.to_str().unwrap(),
+            "title": "C52 queue cancel recovery"
+        })),
+    )
+    .await
+    .expect("create session");
+    assert_eq!(st_sess, StatusCode::CREATED, "resp={created}");
+    let sid = created["sessionId"].as_str().unwrap().to_string();
+
+    let (st_done_create, _) = http_req(
+        srv1.port,
+        Method::POST,
+        &format!("/api/sessions/{sid}/work-items"),
+        Some(json!({
+            "id": "wi-q-done",
+            "originTurnSeq": 1,
+            "title": "Completed foundation task",
+            "assignee": "device-a",
+            "expectedRevision": 0
+        })),
+    )
+    .await
+    .expect("create done item");
+    assert_eq!(st_done_create, StatusCode::CREATED);
+
+    let (st_done_close, done_close) = http_req(
+        srv1.port,
+        Method::PATCH,
+        &format!("/api/sessions/{sid}/work-items/wi-q-done"),
+        Some(json!({
+            "status": "verified_done",
+            "evidenceRef": "cargo test work_items PASS",
+            "expectedRevision": 1
+        })),
+    )
+    .await
+    .expect("close done item");
+    assert_eq!(st_done_close, StatusCode::OK, "resp={done_close}");
+
+    let (st_open_create, open_create) = http_req(
+        srv1.port,
+        Method::POST,
+        &format!("/api/sessions/{sid}/work-items"),
+        Some(json!({
+            "id": "wi-q-open",
+            "originTurnSeq": 2,
+            "title": "Survive compaction and queue cancel",
+            "assignee": "device-b",
+            "dependsOn": ["wi-q-done"],
+            "verbatimConstraint": "Must survive queue cancel and restart",
+            "expectedRevision": 0
+        })),
+    )
+    .await
+    .expect("create open item");
+    assert_eq!(st_open_create, StatusCode::CREATED, "resp={open_create}");
+
+    let (st_t0, t0_resp) = http_req(
+        srv1.port,
+        Method::POST,
+        &format!("/api/sessions/{sid}/messages"),
+        Some(json!({ "text": "VALID_BASELINE_GOAL_SENTINEL" })),
+    )
+    .await
+    .expect("send valid baseline turn");
+    assert_eq!(st_t0, StatusCode::OK, "resp={t0_resp}");
+    let baseline_turn_id = t0_resp["turnId"]
+        .as_str()
+        .expect("baseline turnId")
+        .to_string();
+    let _ = wait_for_prompt_file(&calls_dir, 1).await;
+    wait_for_session_idle(srv1.port, &sid, false).await;
+
+    let (st_t1, _) = http_req(
+        srv1.port,
+        Method::POST,
+        &format!("/api/sessions/{sid}/messages"),
+        Some(json!({ "text": "HELD_INTERRUPTED_TURN_SENTINEL" })),
+    )
+    .await
+    .expect("start held turn 2");
+    assert_eq!(st_t1, StatusCode::OK);
+    let _ = wait_for_file(&started_flag).await;
+
+    let (st_q_add, q_add) = http_req(
+        srv1.port,
+        Method::POST,
+        &format!("/api/sessions/{sid}/queue"),
+        Some(json!({ "input": { "text": "CANCELLED_QUEUE_DRAFT_SENTINEL" } })),
+    )
+    .await
+    .expect("enqueue draft message");
+    assert_eq!(st_q_add, StatusCode::CREATED, "q_add={q_add}");
+    let q_msg_id = q_add["message"]["id"]
+        .as_str()
+        .expect("queued draft id")
+        .to_string();
+
+    let (st_q_del, q_del) = http_req(
+        srv1.port,
+        Method::DELETE,
+        &format!("/api/sessions/{sid}/queue/{q_msg_id}"),
+        None,
+    )
+    .await
+    .expect("cancel queued draft message");
+    assert_eq!(st_q_del, StatusCode::OK, "q_del={q_del}");
+    assert_eq!(q_del["messages"].as_array().map(Vec::len), Some(0));
+
+    let (st_q_del_again, q_del_again) = http_req(
+        srv1.port,
+        Method::DELETE,
+        &format!("/api/sessions/{sid}/queue/{q_msg_id}"),
+        None,
+    )
+    .await
+    .expect("repeat cancel queued draft message");
+    assert_eq!(st_q_del_again, StatusCode::NOT_FOUND, "resp={q_del_again}");
+    assert_eq!(
+        q_del_again["error"]["code"].as_str(),
+        Some("queue_item_not_found")
+    );
+
+    let (st_queued_turn, queued_turn) = http_req(
+        srv1.port,
+        Method::POST,
+        &format!("/api/sessions/{sid}/messages"),
+        Some(json!({ "text": "CANCELLED_QUEUED_TURN_SENTINEL" })),
+    )
+    .await
+    .expect("queue follow-up turn while running");
+    assert_eq!(st_queued_turn, StatusCode::OK, "resp={queued_turn}");
+    assert_eq!(queued_turn["status"], json!("queued"), "resp={queued_turn}");
+    let queued_turn_id = queued_turn["turnId"]
+        .as_str()
+        .expect("queued turnId")
+        .to_string();
+    let queued_item_id = queued_turn["itemId"]
+        .as_str()
+        .expect("queued itemId")
+        .to_string();
+    assert!(!queued_turn_id.is_empty());
+    assert!(!queued_item_id.is_empty());
+
+    let (st_int, int_resp) = http_req(
+        srv1.port,
+        Method::POST,
+        &format!("/api/sessions/{sid}/interrupt"),
+        Some(json!({})),
+    )
+    .await
+    .expect("interrupt running and queued turns");
+    assert_eq!(st_int, StatusCode::OK, "resp={int_resp}");
+    fs::write(&release_flag, "1").expect("release gate");
+    wait_for_session_idle(srv1.port, &sid, true).await;
+
+    assert_eq!(
+        fs::read_to_string(calls_dir.join("count"))
+            .unwrap_or_default()
+            .trim(),
+        "2",
+        "cancelled queue items must never execute"
+    );
+    assert!(!calls_dir.join("call-3.prompt").exists());
+
+    let forbidden_cancelled = [
+        "CANCELLED_QUEUE_DRAFT_SENTINEL",
+        "CANCELLED_QUEUED_TURN_SENTINEL",
+        "HELD_INTERRUPTED_TURN_SENTINEL",
+    ];
+
+    let (st_pre_compact, _) = http_req(
+        srv1.port,
+        Method::POST,
+        &format!("/api/sessions/{sid}/messages"),
+        Some(json!({ "text": "Pre-compaction follow-up after queue cancel" })),
+    )
+    .await
+    .expect("send pre-compaction turn");
+    assert_eq!(st_pre_compact, StatusCode::OK);
+    let p3 = wait_for_prompt_file(&calls_dir, 3).await;
+    wait_for_session_idle(srv1.port, &sid, false).await;
+    assert!(
+        p3.contains("[Previous Conversation Handoff]"),
+        "pre-compaction turn must include handoff: {p3}"
+    );
+    assert!(
+        p3.contains("VALID_BASELINE_GOAL_SENTINEL")
+            && p3.contains("VALID_BASELINE_ASSISTANT_REPLY"),
+        "pre-compaction handoff must preserve completed conversation: {p3}"
+    );
+    let p3_block = extract_open_work_items_block(&p3);
+    assert!(
+        p3_block.contains("wi-q-open"),
+        "missing wi-q-open: {p3_block}"
+    );
+    assert!(
+        !p3_block.contains("Completed foundation task"),
+        "completed item must not resurrect before compaction: {p3_block}"
+    );
+    for forbidden in forbidden_cancelled {
+        assert!(
+            !p3.contains(forbidden),
+            "pre-compaction prompt leaked {forbidden}: {p3}"
+        );
+    }
+
+    let (st_compact_1, _) = http_req(
+        srv1.port,
+        Method::POST,
+        &format!("/api/sessions/{sid}/compact"),
+        Some(json!({})),
+    )
+    .await
+    .expect("compact session before restart");
+    assert_eq!(st_compact_1, StatusCode::OK);
+
+    let (st_post_compact, _) = http_req(
+        srv1.port,
+        Method::POST,
+        &format!("/api/sessions/{sid}/messages"),
+        Some(json!({ "text": "Post-compaction check before restart" })),
+    )
+    .await
+    .expect("send post-compaction turn");
+    assert_eq!(st_post_compact, StatusCode::OK);
+    let p4 = wait_for_prompt_file(&calls_dir, 4).await;
+    wait_for_session_idle(srv1.port, &sid, false).await;
+    let (p4_summary, p4_handoff) = p4
+        .split_once("[Previous Conversation Handoff]")
+        .expect("post-compaction prompt must include both summary and handoff");
+    assert!(
+        p4_summary.contains("[Conversation Summary]"),
+        "missing [Conversation Summary]: {p4_summary}"
+    );
+    assert!(
+        p4_summary.contains("VALID_BASELINE_GOAL_SENTINEL"),
+        "post-compaction summary must preserve valid baseline: {p4_summary}"
+    );
+    assert!(
+        p4_handoff.contains("VALID_BASELINE_GOAL_SENTINEL")
+            && p4_handoff.contains("VALID_BASELINE_ASSISTANT_REPLY"),
+        "post-compaction handoff must preserve valid baseline: {p4_handoff}"
+    );
+    let p4_block = extract_open_work_items_block(&p4);
+    assert!(
+        p4_block.contains("wi-q-open"),
+        "missing wi-q-open: {p4_block}"
+    );
+    assert!(
+        !p4_block.contains("Completed foundation task"),
+        "completed item must not resurrect after compaction: {p4_block}"
+    );
+    for forbidden in forbidden_cancelled {
+        assert!(
+            !p4_summary.contains(forbidden),
+            "post-compaction [Conversation Summary] leaked {forbidden}: {p4_summary}"
+        );
+        assert!(
+            !p4_handoff.contains(forbidden),
+            "post-compaction [Previous Conversation Handoff] leaked {forbidden}: {p4_handoff}"
+        );
+    }
+
+    drop(srv1);
+    let srv2 = spawn_server_subprocess(&root, &script_path, false).await;
+
+    let (st_snap, snap) = http_req(
+        srv2.port,
+        Method::GET,
+        &format!("/api/sessions/{sid}/snapshot"),
+        None,
+    )
+    .await
+    .expect("device B snapshot after restart");
+    assert_eq!(st_snap, StatusCode::OK, "snap={snap}");
+    let snap_turns = snap["turns"].as_array().expect("turns after restart");
+    let baseline_turn = snap_turns
+        .iter()
+        .find(|t| t["id"] == baseline_turn_id)
+        .expect("baseline completed turn preserved after restart");
+    assert_eq!(baseline_turn["status"], json!("completed"));
+    let cancelled_turn = snap_turns
+        .iter()
+        .find(|t| t["id"] == queued_turn_id)
+        .expect("queued turn record preserved after restart");
+    assert_eq!(
+        cancelled_turn["status"],
+        json!("interrupted"),
+        "cancelled queued turn must settle as interrupted after restart: {cancelled_turn}"
+    );
+    let snap_items = snap["items"].as_array().expect("items after restart");
+    assert!(
+        snap_items
+            .iter()
+            .any(|entry| entry["item"]["input"]["text"] == json!("VALID_BASELINE_GOAL_SENTINEL")),
+        "original user transcript must remain intact after restart: {snap}"
+    );
+    assert!(
+        snap_items
+            .iter()
+            .any(|entry| entry["item"]["text"] == json!("VALID_BASELINE_ASSISTANT_REPLY")),
+        "original assistant transcript must remain intact after restart: {snap}"
+    );
+    assert!(
+        snap_items
+            .iter()
+            .any(|entry| entry["item"]["id"] == queued_item_id),
+        "expected queued itemId {queued_item_id} in snapshot: {snap}"
+    );
+
+    for (method, path) in [
+        (
+            Method::DELETE,
+            format!("/api/sessions/{sid}/queue/{q_msg_id}"),
+        ),
+        (
+            Method::POST,
+            format!("/api/sessions/{sid}/queue/{q_msg_id}/send-now"),
+        ),
+        (
+            Method::DELETE,
+            format!("/api/sessions/{sid}/queue/{queued_turn_id}"),
+        ),
+        (
+            Method::DELETE,
+            format!("/api/sessions/{sid}/queue/{queued_item_id}"),
+        ),
+    ] {
+        let (st_post_restart_rej, rej_body) = http_req(srv2.port, method, &path, None)
+            .await
+            .expect("post-restart cancel rejection");
+        assert_eq!(
+            st_post_restart_rej,
+            StatusCode::NOT_FOUND,
+            "path={path} body={rej_body}"
+        );
+        assert_eq!(
+            rej_body["error"]["code"].as_str(),
+            Some("queue_item_not_found"),
+            "path={path} body={rej_body}"
+        );
+    }
+
+    let (st_stale_after_restart, stale_after_restart) = http_req(
+        srv2.port,
+        Method::PATCH,
+        &format!("/api/sessions/{sid}/work-items/wi-q-done"),
+        Some(json!({
+            "status": "open",
+            "expectedRevision": 1
+        })),
+    )
+    .await
+    .expect("stale revision rejection after restart");
+    assert_eq!(
+        st_stale_after_restart,
+        StatusCode::CONFLICT,
+        "resp={stale_after_restart}"
+    );
+    assert_eq!(
+        stale_after_restart["error"]["code"].as_str(),
+        Some("work_item_revision_conflict")
+    );
+
+    let items = snap["workItems"].as_array().expect("workItems");
+    assert_eq!(items.len(), 2, "items={items:?}");
+    let open_item = items.iter().find(|i| i["id"] == "wi-q-open").expect("open");
+    assert_eq!(open_item["status"], json!("open"));
+    assert_eq!(open_item["revision"], json!(1));
+    assert_eq!(open_item["assignee"], json!("device-b"));
+    assert_eq!(open_item["dependsOn"], json!(["wi-q-done"]));
+    assert_eq!(
+        open_item["verbatimConstraint"],
+        json!("Must survive queue cancel and restart")
+    );
+    let done_item = items.iter().find(|i| i["id"] == "wi-q-done").expect("done");
+    assert_eq!(done_item["status"], json!("verified_done"));
+    assert_eq!(
+        done_item["evidenceRef"],
+        json!("cargo test work_items PASS")
+    );
+
+    let (st_q_list, q_list) = http_req(
+        srv2.port,
+        Method::GET,
+        &format!("/api/sessions/{sid}/queue"),
+        None,
+    )
+    .await
+    .expect("check queue after restart");
+    assert_eq!(st_q_list, StatusCode::OK, "q_list={q_list}");
+    assert_eq!(q_list["messages"].as_array().map(Vec::len), Some(0));
+
+    let (st_compact_2, _) = http_req(
+        srv2.port,
+        Method::POST,
+        &format!("/api/sessions/{sid}/compact"),
+        Some(json!({})),
+    )
+    .await
+    .expect("compact session after restart");
+    assert_eq!(st_compact_2, StatusCode::OK);
+
+    let (st_t2, _) = http_req(
+        srv2.port,
+        Method::POST,
+        &format!("/api/sessions/{sid}/messages"),
+        Some(json!({ "text": "Continue on device B after queue cancel and restart" })),
+    )
+    .await
+    .expect("send post-restart turn");
+    assert_eq!(st_t2, StatusCode::OK);
+    let p5 = wait_for_prompt_file(&calls_dir, 5).await;
+    wait_for_session_idle(srv2.port, &sid, false).await;
+    let (p5_summary, p5_handoff) = p5
+        .split_once("[Previous Conversation Handoff]")
+        .expect("post-restart prompt must include both summary and handoff");
+    assert!(
+        p5_summary.contains("[Conversation Summary]"),
+        "missing post-restart [Conversation Summary]: {p5_summary}"
+    );
+    assert!(
+        p5_summary.contains("VALID_BASELINE_GOAL_SENTINEL"),
+        "post-restart summary must preserve valid baseline: {p5_summary}"
+    );
+    assert!(
+        p5_handoff.contains("VALID_BASELINE_GOAL_SENTINEL")
+            && p5_handoff.contains("VALID_BASELINE_ASSISTANT_REPLY"),
+        "post-restart handoff must preserve valid baseline: {p5_handoff}"
+    );
+    let p5_block = extract_open_work_items_block(&p5);
+    assert!(
+        p5_block.contains("wi-q-open"),
+        "missing wi-q-open: {p5_block}"
+    );
+    assert!(
+        p5_block.contains("Must survive queue cancel and restart"),
+        "missing verbatimConstraint: {p5_block}"
+    );
+    assert!(
+        !p5_block.contains("Completed foundation task"),
+        "completed item must not resurrect in {p5_block}"
+    );
+    for forbidden in forbidden_cancelled {
+        assert!(
+            !p5_summary.contains(forbidden),
+            "post-restart [Conversation Summary] leaked {forbidden}: {p5_summary}"
+        );
+        assert!(
+            !p5_handoff.contains(forbidden),
+            "post-restart [Previous Conversation Handoff] leaked {forbidden}: {p5_handoff}"
+        );
+    }
+
+    drop(srv2);
+    let _ = fs::remove_dir_all(&root);
 }

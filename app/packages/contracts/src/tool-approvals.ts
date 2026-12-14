@@ -1,0 +1,103 @@
+import { z } from "zod";
+import { Id, Timestamp } from "./common";
+
+export const ToolApprovalRiskLevelSchema = z.enum(["low", "medium", "high", "critical"]);
+export type ToolApprovalRiskLevel = z.infer<typeof ToolApprovalRiskLevelSchema>;
+
+export const ToolApprovalStatusSchema = z.enum([
+  "pending",
+  "approved",
+  "denied",
+  "expired",
+  "consumed",
+]);
+export type ToolApprovalStatus = z.infer<typeof ToolApprovalStatusSchema>;
+
+export const ToolApprovalDecisionSchema = z.enum(["approve", "deny"]);
+export type ToolApprovalDecision = z.infer<typeof ToolApprovalDecisionSchema>;
+
+export const SessionToolApprovalRecordSchema = z.object({
+  approvalId: Id,
+  sessionId: Id,
+  turnId: z.string().min(1),
+  provider: z.string().min(1),
+  requestId: z.string().min(1),
+  toolName: z.string().min(1),
+  toolInput: z.unknown(),
+  riskLevel: ToolApprovalRiskLevelSchema,
+  mobileApprovable: z.boolean(),
+  actionHash: z.string().regex(/^[0-9a-f]{64}$/i),
+  status: ToolApprovalStatusSchema,
+  decision: ToolApprovalDecisionSchema.nullable().optional(),
+  decisionReason: z.string().nullable().optional(),
+  decidedBy: z.string().nullable().optional(),
+  createdAt: Timestamp,
+  expiresAt: Timestamp,
+  decidedAt: Timestamp.nullable().optional(),
+  consumedAt: Timestamp.nullable().optional(),
+});
+export type SessionToolApprovalRecord = z.infer<typeof SessionToolApprovalRecordSchema>;
+
+export const SessionToolApprovalsListResponseSchema = z.object({
+  approvals: z.array(SessionToolApprovalRecordSchema),
+  items: z.array(SessionToolApprovalRecordSchema).optional(),
+});
+export type SessionToolApprovalsListResponse = z.infer<
+  typeof SessionToolApprovalsListResponseSchema
+>;
+
+export const DecideSessionToolApprovalRequestSchema = z.object({
+  decision: ToolApprovalDecisionSchema,
+  actionHash: z.string().regex(/^[0-9a-f]{64}$/i),
+  reason: z.string().min(1).optional(),
+});
+export type DecideSessionToolApprovalRequest = z.infer<
+  typeof DecideSessionToolApprovalRequestSchema
+>;
+
+export const DecideSessionToolApprovalResponseSchema = z.object({
+  approval: SessionToolApprovalRecordSchema,
+});
+export type DecideSessionToolApprovalResponse = z.infer<
+  typeof DecideSessionToolApprovalResponseSchema
+>;
+
+export const SessionToolApprovalRequestedPayload = z.object({
+  approvalId: Id,
+  sessionId: Id,
+  turnId: z.string().min(1),
+  provider: z.string().min(1),
+  requestId: z.string().min(1),
+  toolName: z.string().min(1),
+  toolInput: z.unknown().optional(),
+  riskLevel: ToolApprovalRiskLevelSchema,
+  mobileApprovable: z.boolean(),
+  actionHash: z.string().regex(/^[0-9a-f]{64}$/i),
+  status: ToolApprovalStatusSchema,
+  createdAt: Timestamp,
+  expiresAt: Timestamp,
+});
+export type SessionToolApprovalRequestedPayload = z.infer<
+  typeof SessionToolApprovalRequestedPayload
+>;
+
+export const SessionToolApprovalResolvedPayload = z.object({
+  approvalId: Id,
+  sessionId: Id,
+  turnId: z.string().min(1).optional(),
+  provider: z.string().min(1).optional(),
+  requestId: z.string().min(1).optional(),
+  toolName: z.string().min(1).optional(),
+  riskLevel: ToolApprovalRiskLevelSchema.optional(),
+  mobileApprovable: z.boolean().optional(),
+  actionHash: z
+    .string()
+    .regex(/^[0-9a-f]{64}$/i)
+    .optional(),
+  status: ToolApprovalStatusSchema,
+  decision: ToolApprovalDecisionSchema.nullable().optional(),
+  reason: z.string().nullable().optional(),
+  decidedBy: z.string().nullable().optional(),
+  decidedAt: Timestamp.nullable().optional(),
+});
+export type SessionToolApprovalResolvedPayload = z.infer<typeof SessionToolApprovalResolvedPayload>;

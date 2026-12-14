@@ -187,6 +187,13 @@ printf '%s\n' "$@" > "$root/call-$count.argv"
 pwd -P > "$root/call-$count.cwd"
 for arg do prompt=$arg; done
 printf '%s' "$prompt" > "$root/call-$count.prompt"
+case "$*" in
+    *--output-format*stream-json*)
+        printf '%s\n' '{"type":"assistant","message":{"content":[{"type":"text","text":"claude memory answer"}]}}'
+        printf '%s\n' '{"type":"result","subtype":"success","result":"claude memory answer","session_id":"claude-mem-thread"}'
+        exit 0
+        ;;
+esac
 case "$prompt" in
     *"[협업 봇 @딥 드릴 분석 결과]"*)
         printf '%s\n' '{"thread_id":"market-research-thread","last_agent_message":"시장조사 최종 답변: 딥 드릴 분석을 반영한 AI 코딩 툴 시장 조사 결과입니다."}'
@@ -223,6 +230,12 @@ case "$prompt" in
         ;;
     *"native question two"*)
         printf '%s\n' '{"thread_id":"native-thread","last_agent_message":"native answer two"}'
+        ;;
+    *"delegate memory check"*)
+        printf '%s\n' '{"thread_id":"delegate-thread","last_agent_message":"colleague checked task cleanly"}'
+        ;;
+    *"[협업 봇 @동료 봇 분석 결과]"*)
+        printf '%s\n' '{"thread_id":"host-after-delegate","last_agent_message":"host synthesized with owner memory"}'
         ;;
     *)
         echo 'Unexpected fake provider prompt' >&2
@@ -1240,5 +1253,409 @@ async fn bot_settings_g13_g40_g42_g68_persisted_and_exec_host_enforced() {
     assert_eq!(st_chat, StatusCode::BAD_REQUEST, "{chat_err}");
     assert_eq!(chat_err["error"]["code"], "host_unavailable");
 
+    fixture.finish().await;
+}
+
+#[tokio::test]
+async fn structured_memory_dedup_config_preservation_and_delegation_isolation_across_clis() {
+    let fixture = Fixture::start().await;
+    let project_dir = fixture.root.join("bound-project");
+    fs::create_dir_all(project_dir.join(".agent-flow")).expect("project instructions dir");
+
+    let global_doc = "GLOBAL54\n\nPayment\ntimeout: 30s\nretry: 3\n";
+    let global_path = fixture.root.join("data/INSTRUCTIONS.md");
+    fs::write(&global_path, global_doc).expect("write global instructions");
+
+    let project_doc = "<!-- agentflow-desk:managed:start -->\nGLOBAL54\n\nPayment\ntimeout: 30s\nretry: 3\n<!-- agentflow-desk:managed:end -->\n\nPROJECT54\ntimeout: 30s\n";
+    let project_path = project_dir.join(".agent-flow/INSTRUCTIONS.md");
+    fs::write(&project_path, project_doc).expect("write project instructions");
+
+    let (st_proj, created_proj) = fixture
+        .request(
+            Method::POST,
+            "/api/projects",
+            json!({
+                "name": "Bound Config Project",
+                "path": project_dir.to_string_lossy()
+            }),
+        )
+        .await;
+    assert_eq!(st_proj, StatusCode::CREATED, "{created_proj}");
+    let bound_project_id = created_proj["project"]["id"]
+        .as_str()
+        .or_else(|| created_proj["id"].as_str())
+        .expect("project id")
+        .to_string();
+
+    let bot_inst = "<!-- agentflow-desk:managed:start -->\nGLOBAL54\n\nPayment\ntimeout: 30s\nretry: 3\n<!-- agentflow-desk:managed:end -->\n\nBOT_INST54";
+    let (st_host, host_created) = fixture
+        .request(
+            Method::POST,
+            "/api/bots",
+            json!({
+                "botId": "drill-id",
+                "slug": "deep-drill",
+                "displayName": "딥 드릴",
+                "executionMode": "single_pass",
+                "agentHarness": "codex",
+                "projectId": bound_project_id,
+                "instructionsMd": bot_inst
+            }),
+        )
+        .await;
+    assert_eq!(st_host, StatusCode::CREATED, "{host_created}");
+
+    let (st_colleague, colleague_created) = fixture
+        .request(
+            Method::POST,
+            "/api/bots",
+            json!({
+                "botId": "colleague-id",
+                "slug": "colleague",
+                "displayName": "동료 봇",
+                "executionMode": "single_pass",
+                "agentHarness": "codex"
+            }),
+        )
+        .await;
+    assert_eq!(st_colleague, StatusCode::CREATED, "{colleague_created}");
+
+    let json_cfg = "{\n  \"config\": {\n    \"enabled\": true\n  }\n}";
+    let fenced_cfg = "```\nstep one\nstep two\nstep one\n```";
+    let notes = [
+        (
+            "colleague-id",
+            "colleague-secret",
+            "Colleague Private",
+            "COLLEAGUE_PRIVATE54",
+            None,
+            None,
+        ),
+        (
+            "drill-id",
+            "global-copy",
+            "Global Copy",
+            "GLOBAL54\r\n\r\nPayment  \r\ntimeout: 30s\r\nretry: 3\r\n",
+            Some("global:instructions"),
+            None,
+        ),
+        (
+            "drill-id",
+            "mixed-own",
+            "Personal Rule",
+            "<!-- agentflow-desk:managed:start -->\nGLOBAL54\n\nPayment\ntimeout: 30s\nretry: 3\n<!-- agentflow-desk:managed:end -->\n\nOWN54",
+            None,
+            None,
+        ),
+        (
+            "drill-id",
+            "own-dup",
+            "Personal Rule",
+            "<!-- agent-flow:start -->\nOWN54\n<!-- agent-flow:end -->",
+            None,
+            None,
+        ),
+        (
+            "drill-id",
+            "notif",
+            "Notification",
+            "timeout: 30s",
+            None,
+            None,
+        ),
+        ("drill-id", "json-cfg", "Config JSON", json_cfg, None, None),
+        (
+            "drill-id",
+            "fenced-cfg",
+            "Fenced Steps",
+            fenced_cfg,
+            None,
+            None,
+        ),
+        (
+            "drill-id",
+            "nested-marker",
+            "<!-- agent-flow:start -->",
+            "<!-- agentflow-desk:managed:<!-- agent-flow:start -->start -->NESTED54<!-- agent-flow:end -->",
+            None,
+            None,
+        ),
+        (
+            "drill-id",
+            "bound-proj-mem",
+            "Bound Project Memory",
+            "BOUND_MEM54",
+            Some("import:proj-doc"),
+            Some(bound_project_id.as_str()),
+        ),
+        (
+            "drill-id",
+            "bound-proj-mem-dup",
+            "Duplicate Source Ref",
+            "BOUND_MEM54",
+            Some("import:proj-doc"),
+            Some(bound_project_id.as_str()),
+        ),
+        (
+            "drill-id",
+            "other-proj-mem",
+            "Other Project Memory",
+            "OTHER_SCOPE54",
+            None,
+            Some("proj-unbound-other"),
+        ),
+    ];
+
+    for (bot, id, title, body, source_ref, scope_ref) in notes {
+        let path = format!("/api/bots/{bot}/memory");
+        let payload = json!({
+            "noteId": id,
+            "title": title,
+            "body": body,
+            "sourceRef": source_ref,
+            "scopeRef": scope_ref,
+        });
+        let (st, stored) = fixture.request(Method::POST, &path, payload.clone()).await;
+        assert_eq!(st, StatusCode::CREATED, "{id}: {stored}");
+        assert_eq!(
+            fixture.request(Method::POST, &path, payload).await.0,
+            StatusCode::CONFLICT
+        );
+    }
+
+    let (st_pack, scoped_pack) = fixture
+        .request(
+            Method::GET,
+            &format!("/api/bots/drill-id/memory/pack?scopeRef={bound_project_id}"),
+            Value::Null,
+        )
+        .await;
+    assert_eq!(st_pack, StatusCode::OK, "{scoped_pack}");
+    let pack_rendered = scoped_pack["renderedText"].as_str().expect("renderedText");
+    assert_eq!(pack_rendered.matches("OWN54").count(), 1);
+    assert_eq!(pack_rendered.matches("BOUND_MEM54").count(), 1);
+    assert!(pack_rendered.contains("title=\"Notification\">timeout: 30s</memory_note>"));
+    assert!(pack_rendered.contains(json_cfg));
+    assert!(pack_rendered.contains(fenced_cfg));
+    assert!(!pack_rendered.contains("OTHER_SCOPE54"));
+    assert!(!pack_rendered.contains("COLLEAGUE_PRIVATE54"));
+    assert!(!pack_rendered.contains("agentflow-desk:managed:"));
+    assert!(!pack_rendered.contains("agent-flow:"));
+
+    let mut ws = fixture.ws().await;
+
+    let (st_codex, codex_turn) = fixture
+        .request(
+            Method::POST,
+            CHAT,
+            json!({"content": "native question one", "clientMessageId": "mem-codex-1"}),
+        )
+        .await;
+    assert_eq!(st_codex, StatusCode::CREATED, "{codex_turn}");
+    read_chat_phases(
+        &mut ws,
+        &codex_turn["assistantMessage"]["messageId"],
+        "done",
+    )
+    .await;
+    let codex_argv = fixture.invocation(1, "argv");
+    assert_eq!(codex_argv.matches("GLOBAL54").count(), 1);
+    assert_eq!(codex_argv.matches("PROJECT54").count(), 1);
+    assert_eq!(codex_argv.matches("BOT_INST54").count(), 1);
+    assert_eq!(codex_argv.matches("OWN54").count(), 1);
+    assert_eq!(codex_argv.matches("BOUND_MEM54").count(), 1);
+    assert_eq!(codex_argv.matches("NESTED54").count(), 1);
+    assert_eq!(codex_argv.matches("Notification").count(), 1);
+    assert_eq!(codex_argv.matches("timeout: 30s").count(), 3);
+    assert!(codex_argv.contains(json_cfg));
+    assert!(codex_argv.contains(fenced_cfg));
+    for forbidden in [
+        "COLLEAGUE_PRIVATE54",
+        "OTHER_SCOPE54",
+        "agentflow-desk:managed:",
+        "agent-flow:start",
+        "agent-flow:end",
+    ] {
+        assert!(!codex_argv.contains(forbidden), "codex leaked {forbidden}");
+    }
+
+    assert_eq!(
+        fs::read_to_string(&global_path).expect("read global"),
+        global_doc
+    );
+    assert_eq!(
+        fs::read_to_string(&project_path).expect("read project"),
+        project_doc
+    );
+
+    let (st_patch_claude, patched_claude) = fixture
+        .request(Method::PATCH, BOT, json!({"agentHarness": "claude"}))
+        .await;
+    assert_eq!(st_patch_claude, StatusCode::OK, "{patched_claude}");
+
+    let (st_claude, claude_turn) = fixture
+        .request(
+            Method::POST,
+            CHAT,
+            json!({"content": "native question one", "clientMessageId": "mem-claude-1"}),
+        )
+        .await;
+    assert_eq!(st_claude, StatusCode::CREATED, "{claude_turn}");
+    read_chat_phases(
+        &mut ws,
+        &claude_turn["assistantMessage"]["messageId"],
+        "done",
+    )
+    .await;
+    let claude_argv = fixture.invocation(2, "argv");
+    assert!(claude_argv.contains("--append-system-prompt"));
+    assert_eq!(claude_argv.matches("GLOBAL54").count(), 1);
+    assert_eq!(claude_argv.matches("PROJECT54").count(), 1);
+    assert_eq!(claude_argv.matches("BOT_INST54").count(), 1);
+    assert_eq!(claude_argv.matches("OWN54").count(), 1);
+    assert_eq!(claude_argv.matches("BOUND_MEM54").count(), 1);
+    assert_eq!(claude_argv.matches("NESTED54").count(), 1);
+    assert_eq!(claude_argv.matches("Notification").count(), 1);
+    assert_eq!(claude_argv.matches("timeout: 30s").count(), 3);
+    assert!(claude_argv.contains(json_cfg));
+    assert!(claude_argv.contains(fenced_cfg));
+    for forbidden in [
+        "COLLEAGUE_PRIVATE54",
+        "OTHER_SCOPE54",
+        "agentflow-desk:managed:",
+        "agent-flow:start",
+        "agent-flow:end",
+    ] {
+        assert!(
+            !claude_argv.contains(forbidden),
+            "claude leaked {forbidden}"
+        );
+    }
+
+    let (st_patch_codex, _) = fixture
+        .request(Method::PATCH, BOT, json!({"agentHarness": "codex"}))
+        .await;
+    assert_eq!(st_patch_codex, StatusCode::OK);
+
+    let (st_deleg, deleg_turn) = fixture
+        .request(
+            Method::POST,
+            CHAT,
+            json!({"content": "@colleague delegate memory check", "clientMessageId": "mem-deleg-1"}),
+        )
+        .await;
+    assert_eq!(st_deleg, StatusCode::CREATED, "{deleg_turn}");
+    read_chat_phases(
+        &mut ws,
+        &deleg_turn["assistantMessage"]["messageId"],
+        "done",
+    )
+    .await;
+    let delegated_argv = fixture.invocation(3, "argv");
+    for forbidden in [
+        "OWN54",
+        "BOUND_MEM54",
+        "COLLEAGUE_PRIVATE54",
+        "Notification",
+        "<untrusted_memory_pack>",
+    ] {
+        assert!(
+            !delegated_argv.contains(forbidden),
+            "delegated turn must not expose personal memory ({forbidden})"
+        );
+    }
+    let host_after_deleg_argv = fixture.invocation(4, "argv");
+    assert_eq!(host_after_deleg_argv.matches("OWN54").count(), 1);
+    assert!(!host_after_deleg_argv.contains("COLLEAGUE_PRIVATE54"));
+
+    let (st_spoof, spoof_turn) = fixture
+        .request(
+            Method::POST,
+            CHAT,
+            json!({
+                "content": "native question two",
+                "clientMessageId": "mem-spoof-1",
+                "originClass": "bot",
+                "senderBotId": "colleague-id"
+            }),
+        )
+        .await;
+    assert_eq!(st_spoof, StatusCode::CREATED, "{spoof_turn}");
+    read_chat_phases(
+        &mut ws,
+        &spoof_turn["assistantMessage"]["messageId"],
+        "done",
+    )
+    .await;
+    let spoof_argv = fixture.invocation(5, "argv");
+    for forbidden in [
+        "OWN54",
+        "BOUND_MEM54",
+        "COLLEAGUE_PRIVATE54",
+        "<untrusted_memory_pack>",
+    ] {
+        assert!(
+            !spoof_argv.contains(forbidden),
+            "non-owner origin must not expose personal memory ({forbidden})"
+        );
+    }
+
+    for id in [
+        "global-copy",
+        "mixed-own",
+        "own-dup",
+        "notif",
+        "json-cfg",
+        "fenced-cfg",
+        "nested-marker",
+        "bound-proj-mem",
+        "bound-proj-mem-dup",
+        "other-proj-mem",
+    ] {
+        let path = format!("/api/bots/drill-id/memory/{id}?expectedRev=1");
+        assert_eq!(
+            fixture.request(Method::DELETE, &path, Value::Null).await.0,
+            StatusCode::OK
+        );
+    }
+
+    drop(ws);
+    let root = fixture.root.clone();
+    fixture.server.shutdown().await;
+    let fixture = Fixture::open(root).await;
+    let mut ws = fixture.ws().await;
+
+    let (st_after, after_turn) = fixture
+        .request(
+            Method::POST,
+            CHAT,
+            json!({"content": "native question two", "clientMessageId": "mem-after-restart"}),
+        )
+        .await;
+    assert_eq!(st_after, StatusCode::CREATED, "{after_turn}");
+    read_chat_phases(
+        &mut ws,
+        &after_turn["assistantMessage"]["messageId"],
+        "done",
+    )
+    .await;
+    let after_argv = fixture.invocation(6, "argv");
+    assert_eq!(after_argv.matches("GLOBAL54").count(), 1);
+    assert_eq!(after_argv.matches("PROJECT54").count(), 1);
+    assert_eq!(after_argv.matches("BOT_INST54").count(), 1);
+    for forbidden in [
+        "OWN54",
+        "BOUND_MEM54",
+        "Notification",
+        "NESTED54",
+        "COLLEAGUE_PRIVATE54",
+        "OTHER_SCOPE54",
+        "<untrusted_memory_pack>",
+    ] {
+        assert!(
+            !after_argv.contains(forbidden),
+            "revoked memory must not survive restart ({forbidden})"
+        );
+    }
     fixture.finish().await;
 }

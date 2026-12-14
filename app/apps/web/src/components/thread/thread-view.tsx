@@ -1,8 +1,9 @@
-import type { FollowupSuggestion, ItemOf, UserInputInit } from "@codeden/contracts";
+import type { FollowupSuggestion, ItemOf, MaterialRef, UserInputInit } from "@codeden/contracts";
 import { useMutation } from "@tanstack/react-query";
 import { useNavigate } from "@tanstack/react-router";
 import { MessageCircleQuestion, Sparkles, X } from "lucide-react";
-import { useMemo, useState } from "react";
+import { useMemo, useRef, useState } from "react";
+import { toast } from "sonner";
 import { EmptyState } from "@/components/common/bits";
 import { SessionComposer } from "@/components/composer/composer";
 import type { HomeProjectInterceptDecision } from "@/components/orchestration/home-project-request-controller";
@@ -10,6 +11,12 @@ import { ArchivedRoleNotice, isArchivedRole } from "@/components/orchestration/s
 import { Button } from "@/components/ui/button";
 import { Skeleton } from "@/components/ui/skeleton";
 import { useClient } from "@/lib/api";
+import { useI18n } from "@/lib/i18n";
+import {
+  createOfflineApiError,
+  isClientDisconnected,
+  offlineActionErrorMessage,
+} from "@/lib/offline-guard";
 import {
   useEarlierTurns,
   useProjectArchived,
@@ -20,6 +27,7 @@ import {
 import { checksRunning } from "@/lib/transcript/checks";
 import { activeTurn, hasLoadedRootTurn } from "@/lib/transcript/reducer";
 import { latestFollowups } from "@/lib/transcript/timeline";
+import { cn } from "@/lib/utils";
 import { useComposerStore } from "@/stores/composer";
 import { useLayoutStore } from "@/stores/layout";
 import { useNewSessionStore } from "@/stores/new-session";
@@ -27,6 +35,7 @@ import { useTranscriptsStore } from "@/stores/transcripts";
 import { FirstMessage } from "./first-message";
 import { McpNotice } from "./mcp-notice";
 import { QueuedMessages } from "./queued-messages";
+import { SessionToolApprovalsList } from "./session-tool-approvals";
 import { ThreadHeader } from "./thread-header";
 import { Transcript } from "./transcript";
 
@@ -41,11 +50,24 @@ function FollowupChips({
   onSent?: () => void;
 }) {
   const client = useClient();
+  const { lang, t } = useI18n();
   const sendOnClick = useSnapshotData((s) => s.settings.followups.sendOnClick, false);
   const setText = useComposerStore((s) => s.setText);
   const focus = useComposerStore((s) => s.focus);
+  const sendInFlightRef = useRef(false);
   const send = useMutation({
-    mutationFn: (prompt: string) => client.sendMessage(sessionId, { text: prompt }, "send"),
+    networkMode: "always",
+    retry: false,
+    mutationFn: (prompt: string) => {
+      if (isClientDisconnected()) {
+        return Promise.reject(createOfflineApiError(lang));
+      }
+      return client.sendMessage(sessionId, { text: prompt }, "send");
+    },
+    onError: (e) => toast.error(t("role.sendError"), { description: e.message }),
+    onSettled: () => {
+      sendInFlightRef.current = false;
+    },
   });
   return (
     <div className="mx-auto flex w-full max-w-[46rem] flex-wrap items-center gap-1.5 px-6 pb-2">
@@ -55,8 +77,15 @@ function FollowupChips({
           key={s.prompt}
           type="button"
           title={s.prompt}
+          disabled={sendOnClick && send.isPending}
           onClick={() => {
             if (sendOnClick) {
+              if (sendInFlightRef.current || send.isPending) return;
+              if (isClientDisconnected()) {
+                toast.error(t("role.sendError"), { description: offlineActionErrorMessage(lang) });
+                return;
+              }
+              sendInFlightRef.current = true;
               onSent?.();
               send.mutate(s.prompt);
             } else {
@@ -94,20 +123,32 @@ export function ThreadView({
   focusItemId,
   aboveComposer,
   composerExtraOptions,
+  pinnedBanner,
+  beforeSend,
+  onSendSuccess,
+  onSendError,
+  materialRef,
   checkInterceptSend,
   onInterceptBlocked,
   onInterceptSend,
   interceptSending,
+  deferClearOnIntercept,
 }: {
   sessionId: string;
   empty?: React.ReactNode;
   focusItemId?: string;
   aboveComposer?: React.ReactNode;
   composerExtraOptions?: React.ReactNode;
+  pinnedBanner?: React.ReactNode;
+  beforeSend?: (input: UserInputInit) => Promise<boolean>;
+  onSendSuccess?: (projectId: string | null) => void;
+  onSendError?: (error: unknown) => void;
+  materialRef?: MaterialRef | null;
   checkInterceptSend?: (input: UserInputInit) => HomeProjectInterceptDecision;
   onInterceptBlocked?: (targetLabel: string, content: string, message: string) => void;
   onInterceptSend?: (input: UserInputInit) => Promise<unknown>;
   interceptSending?: boolean;
+  deferClearOnIntercept?: boolean;
 }) {
   const navigate = useNavigate();
   // An older archived session isn't in the snapshot: it is fetched by id.
@@ -200,7 +241,8 @@ export function ThreadView({
 
   return (
     <div
-      className="flex min-h-0 flex-1 flex-col"
+      className="flex min-h-0 flex-1 flex-col overflow-y-auto scroll-thin"
+      data-composer-surface={session.role === "orchestrator" ? "home" : "session"}
       data-retained-transcripts={retainedTranscriptCount}
     >
       <ThreadHeader session={session} running={running} />
@@ -228,15 +270,30 @@ export function ThreadView({
           showTimestamps={session.role === "pm" || session.role === "orchestrator"}
           scrollToBottomSignal={history ? undefined : scrollSignal}
           contentClassName="pb-12"
+          footer={history ? undefined : <SessionToolApprovalsList sessionId={sessionId} />}
         />
       ) : firstMessage ? (
-        <FirstMessage input={firstMessage} status={session.status} />
+        <div className="flex min-h-0 flex-1 flex-col overflow-y-auto scroll-thin">
+          <FirstMessage input={firstMessage} status={session.status} />
+          {!history ? (
+            <div className="mx-auto w-full max-w-[808px] px-[var(--s6u)] pb-[var(--s6u)]">
+              <SessionToolApprovalsList sessionId={sessionId} />
+            </div>
+          ) : null}
+        </div>
       ) : isLoading || !transcript || !threadId ? (
         <div className="flex-1">
           <TranscriptSkeleton />
         </div>
       ) : (
-        <div className="flex min-h-0 flex-1 flex-col">{empty}</div>
+        <div className="flex min-h-28 flex-1 flex-col overflow-y-auto scroll-pb-10 scroll-thin">
+          {empty}
+          {!history ? (
+            <div className="mx-auto w-full max-w-[808px] px-[var(--s6u)] pb-[var(--s6u)]">
+              <SessionToolApprovalsList sessionId={sessionId} />
+            </div>
+          ) : null}
+        </div>
       )}
       {!history &&
         (isArchivedRole(session) ? (
@@ -281,33 +338,47 @@ export function ThreadView({
                 running={running}
                 checking={checking}
                 extraOptions={composerExtraOptions}
+                beforeSend={beforeSend}
+                onSendSuccess={onSendSuccess}
+                onSendError={onSendError}
+                materialRef={materialRef}
                 checkInterceptSend={checkInterceptSend}
                 onInterceptBlocked={onInterceptBlocked}
                 onInterceptSend={onInterceptSend}
                 interceptSending={interceptSending}
+                deferClearOnIntercept={deferClearOnIntercept}
                 onMessageSent={() => setScrollSignal((n) => n + 1)}
                 pinnedBanner={
-                  pinnedQuestion ? (
-                    <div
-                      className="flex items-center gap-2 rounded-t-[16px] border border-[color-mix(in_oklch,var(--needs,var(--status-waiting))_38%,transparent)] bg-[color-mix(in_oklch,var(--needs,var(--status-waiting))_9%,var(--s1,var(--card)))] px-3.5 py-2 text-xs"
-                      data-testid="pinned-question-strip"
-                    >
-                      <MessageCircleQuestion className="size-3.5 shrink-0 text-[var(--needs,var(--status-waiting))]" />
-                      <span className="shrink-0 font-semibold text-[var(--needs,var(--status-waiting))]">
-                        Replying to:
-                      </span>
-                      <span className="min-w-0 flex-1 truncate text-[var(--fg,var(--foreground))]">
-                        {pinnedQuestion.questions[0]?.question}
-                      </span>
-                      <button
-                        type="button"
-                        aria-label="Dismiss pinned question"
-                        onClick={() => setDismissedRequestId(pinnedQuestion.requestId)}
-                        className="inline-flex size-5 shrink-0 items-center justify-center rounded-md text-[var(--fg3,var(--muted-foreground))] transition-colors hover:bg-[var(--s2,var(--accent))] hover:text-[var(--fg,var(--foreground))]"
-                      >
-                        <X className="size-3" />
-                      </button>
-                    </div>
+                  pinnedQuestion || pinnedBanner ? (
+                    <>
+                      {pinnedQuestion ? (
+                        <div
+                          className={cn(
+                            "flex items-center gap-[var(--s2u)] bg-[color-mix(in_oklch,var(--needs,var(--status-waiting))_9%,var(--s1,var(--card)))] px-[var(--s3_5u)] py-[var(--s2u)] text-xs",
+                            pinnedBanner &&
+                              "border-b border-[color-mix(in_oklch,var(--needs,var(--status-waiting))_38%,transparent)]",
+                          )}
+                          data-testid="pinned-question-strip"
+                        >
+                          <MessageCircleQuestion className="size-3.5 shrink-0 text-[var(--needs,var(--status-waiting))]" />
+                          <span className="shrink-0 font-semibold text-[var(--needs,var(--status-waiting))]">
+                            Replying to:
+                          </span>
+                          <span className="min-w-0 flex-1 truncate text-[var(--fg,var(--foreground))]">
+                            {pinnedQuestion.questions[0]?.question}
+                          </span>
+                          <button
+                            type="button"
+                            aria-label="Dismiss pinned question"
+                            onClick={() => setDismissedRequestId(pinnedQuestion.requestId)}
+                            className="inline-flex size-5 shrink-0 items-center justify-center rounded-md text-[var(--fg3,var(--muted-foreground))] transition-colors hover:bg-[var(--s2,var(--accent))] hover:text-[var(--fg,var(--foreground))]"
+                          >
+                            <X className="size-3" />
+                          </button>
+                        </div>
+                      ) : null}
+                      {pinnedBanner}
+                    </>
                   ) : undefined
                 }
               />

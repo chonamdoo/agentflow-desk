@@ -166,8 +166,11 @@ fn build_chain_summary_payload(
 async fn handle_get_summary(ctx: &Batch3Context<'_>, room_id: &str) -> Response<Full<Bytes>> {
     let b1 = ctx.as_batch1();
     let rid = room_id.to_string();
+    let data_dir = ctx.data_dir.to_path_buf();
     let token = ctx.install_token.to_string();
     let res = run_db(ctx.db, move |db| {
+        let (_, reconciled) =
+            crate::room_runner::reconcile_room_unknown_queue_launches(db, &data_dir, &rid);
         let room = db.get_p4_room(&rid)?;
         let cp = room
             .get("activeChainId")
@@ -189,24 +192,32 @@ async fn handle_get_summary(ctx: &Batch3Context<'_>, room_id: &str) -> Response<
             .and_then(Value::as_array)
             .map(Vec::len)
             .unwrap_or(0);
-        Ok(json!({
-            "roomId": rid,
-            "name": room.get("name"),
-            "mode": mode,
-            "state": room.get("state"),
-            "activeChainId": room.get("activeChainId"),
-            "summary": summary_text,
-            "messageCount": msg_count,
-            "passCount": room.get("passCount").and_then(Value::as_u64).unwrap_or(0),
-            "queuedCount": room.get("queuedCount").and_then(Value::as_u64).unwrap_or(0),
-            "queuedMessages": room.get("queuedMessages").cloned().unwrap_or_else(|| json!([])),
-            "isEmpty": msg_count == 0,
-            "starterSuggestions": starter_suggestions_for_room(mode, member_count),
-        }))
+        Ok((
+            json!({
+                "roomId": rid,
+                "name": room.get("name"),
+                "mode": mode,
+                "state": room.get("state"),
+                "activeChainId": room.get("activeChainId"),
+                "summary": summary_text,
+                "messageCount": msg_count,
+                "passCount": room.get("passCount").and_then(Value::as_u64).unwrap_or(0),
+                "queuedCount": room.get("queuedCount").and_then(Value::as_u64).unwrap_or(0),
+                "queuedMessages": room.get("queuedMessages").cloned().unwrap_or_else(|| json!([])),
+                "isEmpty": msg_count == 0,
+                "starterSuggestions": starter_suggestions_for_room(mode, member_count),
+            }),
+            reconciled,
+        ))
     })
     .await;
     match res {
-        Ok(payload) => json_response_opts(StatusCode::OK, &payload, ctx.csp_host, ctx.skip_csp),
+        Ok((payload, reconciled)) => {
+            if reconciled {
+                sync_db_events_and_notify(ctx.db, ctx.realtime).await;
+            }
+            json_response_opts(StatusCode::OK, &payload, ctx.csp_host, ctx.skip_csp)
+        }
         Err(err) => db_error_response(err, &b1),
     }
 }
@@ -237,6 +248,19 @@ async fn handle_summarize_new_chain(
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(ToString::to_string);
+
+    if starter_prompt.is_some() {
+        let host_mode = ctx.host_state.current_mode();
+        let stop_check = run_db(ctx.db, move |db| {
+            Ok(crate::policy_shadow::enforce_stop_policy(
+                db, host_mode, false, false,
+            ))
+        })
+        .await;
+        if let Err(stop_err) = crate::policy_shadow::enforce_stop_run_db_result(stop_check) {
+            return stop_err.http_response(ctx.csp_host, ctx.skip_csp);
+        }
+    }
 
     if !stop_active && has_blocking_active_room_run(ctx.db, ctx.state, room_id).await {
         return ctx.err(
@@ -328,17 +352,42 @@ async fn handle_room_queue(
     match (method, queue_id) {
         (&Method::GET, None) => {
             let rid = room_id.to_string();
+            let data_dir = ctx.data_dir.to_path_buf();
             let res = run_db(ctx.db, move |db| {
+                let (launch_states, reconciled) =
+                    crate::room_runner::reconcile_room_unknown_queue_launches(db, &data_dir, &rid);
                 let queue = db.list_p4_room_queue(&rid)?;
-                Ok(json!({ "roomId": rid, "queue": queue }))
+                Ok((
+                    json!({
+                        "roomId": rid,
+                        "queue": queue,
+                        "launchStates": launch_states,
+                    }),
+                    reconciled,
+                ))
             })
             .await;
             Some(match res {
-                Ok(v) => json_response_opts(StatusCode::OK, &v, ctx.csp_host, ctx.skip_csp),
+                Ok((v, reconciled)) => {
+                    if reconciled {
+                        sync_db_events_and_notify(ctx.db, ctx.realtime).await;
+                    }
+                    json_response_opts(StatusCode::OK, &v, ctx.csp_host, ctx.skip_csp)
+                }
                 Err(err) => db_error_response(err, &b1),
             })
         }
         (&Method::POST, None) => {
+            let host_mode = ctx.host_state.current_mode();
+            let stop_check = run_db(ctx.db, move |db| {
+                Ok(crate::policy_shadow::enforce_stop_policy(
+                    db, host_mode, false, false,
+                ))
+            })
+            .await;
+            if let Err(stop_err) = crate::policy_shadow::enforce_stop_run_db_result(stop_check) {
+                return Some(stop_err.http_response(ctx.csp_host, ctx.skip_csp));
+            }
             let body = match ctx.parse_json() {
                 Ok(v) => v,
                 Err(r) => return Some(*r),

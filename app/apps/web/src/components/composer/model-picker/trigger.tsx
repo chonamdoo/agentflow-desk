@@ -3,14 +3,14 @@ import { ChevronDown, Sparkles } from "lucide-react";
 import type { ComponentProps } from "react";
 import { ProviderMark } from "@/components/common/bits";
 import { Button } from "@/components/ui/button";
+import { useI18n } from "@/lib/i18n";
 import { cn } from "@/lib/utils";
 import { EffortGlyph } from "./effort-glyph";
-import { DEFAULT_MODEL_ID, EFFORT_NAME, modelName, type ResolvedModel, triggerText } from "./logic";
+import { DEFAULT_MODEL_ID, modelName, type ResolvedModel, triggerText } from "./logic";
 
 export const TRIGGER_CLASS =
   "h-7 gap-1.5 px-2 text-xs font-normal text-muted-foreground hover:text-foreground data-[state=open]:bg-accent data-[state=open]:text-foreground";
 
-/** The picker's button: provider mark, model, and the effort as bars plus its name. */
 export function PickerTrigger({
   providerId,
   accountLabel,
@@ -28,36 +28,57 @@ export function PickerTrigger({
   accountLabel?: string | null;
   provider: ProviderInfo | undefined;
   resolved: ResolvedModel;
-  /** Shown when the provider (and so the model) isn't known to the runner. */
   modelId: string | null;
   effort: ReasoningEffort | null;
   levels: ReasoningEffort[];
   placeholder: string;
   ready: boolean;
 }) {
-  // Without the provider's list (runner offline) the stored id is all there is to show.
+  const { lang, t } = useI18n();
+  const localizeModelLabel = (raw: string): string => {
+    if (lang !== "ko") return raw;
+    if (raw === "Default (recommended)") return t("composer.model.defaultRecommended");
+    if (raw === "Default") return t("composer.model.defaultShort");
+    if (raw.startsWith("Default (") && raw.endsWith(")")) {
+      return t("composer.model.defaultWithName", { name: raw.slice("Default (".length, -1) });
+    }
+    return raw;
+  };
   const unlisted =
-    modelId === null || modelId === DEFAULT_MODEL_ID ? `${providerId} · Default` : modelId;
-  const text = providerId ? (provider ? triggerText(provider, resolved) : unlisted) : placeholder;
-  const name = providerId
+    modelId === null || modelId === DEFAULT_MODEL_ID
+      ? `${providerId} · ${t("composer.defaultModel")}`
+      : modelId;
+  const resolvedModelName = modelName(resolved);
+  const localizedModelName = resolvedModelName ? localizeModelLabel(resolvedModelName) : null;
+  const text = providerId
     ? provider
-      ? [provider.displayName, modelName(resolved)].filter(Boolean).join(" ")
+      ? localizedModelName
+        ? provider.models.length <= 1 && !resolved.missing
+          ? `${provider.displayName} · ${localizedModelName}`
+          : localizedModelName
+        : triggerText(provider, resolved)
       : unlisted
     : placeholder;
-  const label = [
-    `Provider and model: ${name}`,
-    effort ? `${EFFORT_NAME[effort]} effort` : null,
-    ready ? null : "provider not ready",
+  const name = providerId
+    ? provider
+      ? [provider.displayName, localizedModelName].filter(Boolean).join(" ")
+      : unlisted
+    : placeholder;
+  const effortName = effort && t(`composer.effort.${effort}`);
+  const title = [
+    name,
+    effortName && t("composer.effortLabel", { level: effortName }),
+    !ready && t("composer.notReady"),
   ]
     .filter(Boolean)
     .join(", ");
   return (
     <Button
+      data-composer-picker="model"
       variant="ghost"
       size="sm"
-      aria-label={label}
-      title={label.replace("Provider and model: ", "")}
-      // Shrinks in a narrow composer: the model name truncates before anything overflows.
+      aria-label={t("composer.modelLabel", { name: title })}
+      title={title}
       className={cn(TRIGGER_CLASS, "min-w-0 shrink", className)}
       {...props}
     >
@@ -80,10 +101,10 @@ export function PickerTrigger({
           {accountLabel}
         </span>
       )}
-      {effort && (
+      {effort && effortName && (
         <span className="flex shrink-0 items-center gap-1.5 pl-0.5">
           <EffortGlyph level={levels.indexOf(effort) + 1} of={levels.length} />
-          {EFFORT_NAME[effort]}
+          {effortName}
         </span>
       )}
       <ChevronDown className="size-3 shrink-0 opacity-50" aria-hidden />

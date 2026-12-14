@@ -1,7 +1,20 @@
 #![forbid(unsafe_code)]
 
+#[cfg(unix)]
+use std::collections::BTreeMap;
 use std::fs;
+#[cfg(unix)]
+use std::io::{BufRead, BufReader};
+#[cfg(unix)]
+use std::os::unix::fs::{PermissionsExt, symlink};
+#[cfg(unix)]
+use std::path::Path;
 use std::path::PathBuf;
+#[cfg(unix)]
+use std::process::{Child, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
+#[cfg(unix)]
+use std::time::{Duration, Instant};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use af_desk_server::config::{Config, HostMode};
@@ -12,12 +25,28 @@ use hyper_util::rt::TokioIo;
 use serde_json::{Value, json};
 use tokio::net::TcpStream;
 
+static TEMP_SEQ: AtomicU64 = AtomicU64::new(1);
+
+#[cfg(unix)]
+const POSIX_UTILITY_ALLOWLIST: &str =
+    "sh cat sed sleep env mkdir rmdir rm dirname basename kill printf tr mv";
+#[cfg(unix)]
+const ALLOWED_PASSTHROUGH_ENV_KEYS: [&str; 3] = ["TMPDIR", "LANG", "LC_ALL"];
+#[cfg(unix)]
+const FIXED_SERVER_ENV: &str = "AFDESK_TEST=1 AFDESK_DISABLE_LIVE_MODEL_DISCOVERY=1 AFDESK_DISABLE_ROUTINE_SCHEDULER=1 AFDESK_DISABLE_STORAGE_MAINTENANCE=1 NO_PROXY=127.0.0.1,localhost,::1 no_proxy=127.0.0.1,localhost,::1";
+#[cfg(unix)]
+const PROXY_KEYS: &str = "HTTP_PROXY HTTPS_PROXY ALL_PROXY http_proxy https_proxy all_proxy";
+
 fn unique_temp_dir(label: &str) -> PathBuf {
+    let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_nanos();
-    let dir = std::env::temp_dir().join(format!("af-desk-think-{label}-{nanos}"));
+    let dir = std::env::temp_dir().join(format!(
+        "af-desk-think-{label}-{}-{seq}-{nanos}",
+        std::process::id()
+    ));
     fs::create_dir_all(&dir).expect("create temp dir");
     dir
 }
@@ -266,4 +295,458 @@ async fn post_sessions_persists_and_round_trips_think_mode_and_lens_and_rejects_
 
     srv.shutdown().await;
     let _ = fs::remove_dir_all(&temp);
+}
+
+#[cfg(unix)]
+struct RealServerGuard {
+    child: Child,
+    root: PathBuf,
+}
+
+#[cfg(unix)]
+impl Drop for RealServerGuard {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+        let _ = fs::remove_dir_all(&self.root);
+    }
+}
+
+#[cfg(unix)]
+async fn wait_session_idle_with_turns(
+    port: u16,
+    token: &str,
+    sid: &str,
+    min_turns: usize,
+) -> Value {
+    tokio::time::timeout(Duration::from_secs(15), async {
+        loop {
+            let (st, detail) = http_req(
+                port,
+                token,
+                Method::GET,
+                &format!("/api/sessions/{sid}"),
+                None,
+            )
+            .await;
+            assert_eq!(st, StatusCode::OK, "detail={detail}");
+            let status = detail["session"]["status"].as_str().unwrap_or("");
+            let turns = detail["turns"].as_array().map_or(0, Vec::len);
+            if turns >= min_turns && status != "running" {
+                return detail;
+            }
+            tokio::time::sleep(Duration::from_millis(30)).await;
+        }
+    })
+    .await
+    .expect("session turn terminal")
+}
+
+#[cfg(unix)]
+fn build_sanitized_server_env(root: &Path, migrations_dir: &Path) -> BTreeMap<String, String> {
+    let mut env = BTreeMap::new();
+    for (k, v) in std::env::vars() {
+        if ALLOWED_PASSTHROUGH_ENV_KEYS.contains(&k.as_str()) {
+            env.insert(k, v);
+        }
+    }
+    let r = root.display();
+    for (k, v) in [
+        ("PATH", format!("{r}/bin")),
+        ("HOME", format!("{r}/home")),
+        ("AFDESK_HOME", format!("{r}/afdesk-home")),
+        ("AFDESK_DATA_DIR", format!("{r}/data")),
+        ("AFDESK_LOCK_HOME", format!("{r}/lock")),
+        ("AFDESK_ISOLATED_BIN_DIR", format!("{r}/bin")),
+        (
+            "AFDESK_MIGRATIONS_DIR",
+            migrations_dir.display().to_string(),
+        ),
+        ("XDG_CONFIG_HOME", format!("{r}/home/.config")),
+        ("XDG_CACHE_HOME", format!("{r}/home/.cache")),
+        ("XDG_DATA_HOME", format!("{r}/home/.local/share")),
+    ] {
+        env.insert(k.to_string(), v);
+    }
+    for pair in FIXED_SERVER_ENV.split_ascii_whitespace() {
+        if let Some((k, v)) = pair.split_once('=') {
+            env.insert(k.to_string(), v.to_string());
+        }
+    }
+    for k in PROXY_KEYS.split_ascii_whitespace() {
+        env.insert(k.to_string(), "http://127.0.0.1:1".to_string());
+    }
+    env
+}
+
+#[cfg(unix)]
+fn read_call_log(logs_dir: &Path, stderr_path: &Path, call_index: usize, snap: &Value) -> String {
+    let path = logs_dir.join(format!("call-{call_index}.txt"));
+    let deadline = Instant::now() + Duration::from_secs(3);
+    while !path.exists() {
+        if Instant::now() >= deadline {
+            let mut entries: Vec<String> = fs::read_dir(logs_dir)
+                .ok()
+                .into_iter()
+                .flatten()
+                .flatten()
+                .map(|e| e.file_name().to_string_lossy().into_owned())
+                .collect();
+            entries.sort();
+            let stderr_text = fs::read_to_string(stderr_path).unwrap_or_default();
+            panic!(
+                "missing fake-claude call log {}: logs_dir={entries:?}\nsnap={snap}\nserver.stderr:\n{stderr_text}",
+                path.display()
+            );
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    fs::read_to_string(&path).expect("read fake-claude call log")
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn real_server_isolates_think_primary_and_failover_from_external_qa_mcp_while_coding_keeps_it()
+ {
+    let root = unique_temp_dir("mcp-isolation-real");
+    for sub in [
+        "afdesk-home",
+        "bin",
+        "home/.config",
+        "home/.cache",
+        "home/.local/share",
+        "lock",
+        "data",
+        "proj",
+        "logs",
+    ] {
+        fs::create_dir_all(root.join(sub)).expect("mkdir");
+    }
+    let bin_dir = root.join("bin");
+    for util in POSIX_UTILITY_ALLOWLIST.split_ascii_whitespace() {
+        let src = ["/bin", "/usr/bin"]
+            .into_iter()
+            .map(|d| Path::new(d).join(util))
+            .find(|p| p.is_file())
+            .unwrap_or_else(|| panic!("missing POSIX utility '{util}'"));
+        symlink(src, bin_dir.join(util)).expect("symlink POSIX utility");
+    }
+
+    let token = "think-mcp-isolation-token-0123456789";
+    let token_path = root.join("token.txt");
+    fs::write(&token_path, format!("{token}\n")).expect("write token");
+    fs::set_permissions(&token_path, fs::Permissions::from_mode(0o600)).expect("chmod token");
+
+    let limit_flag = root.join("limit-t1.flag");
+    let count_file = root.join("logs/call-count.txt");
+    let count_lock = root.join("logs/call-count.lock");
+    let logs_dir = root.join("logs");
+    let fake_claude = bin_dir.join("claude");
+    let script = format!(
+        "#!/bin/sh\n\
+         set -eu\n\
+         case \"${{1:-}}\" in\n\
+           --version|-v)\n\
+             printf 'claude 2.0.0-test\\n'\n\
+             exit 0\n\
+             ;;\n\
+           --help|-h)\n\
+             printf 'claude test help\\n'\n\
+             exit 0\n\
+             ;;\n\
+           auth)\n\
+             printf '{{\"loggedIn\":true,\"authMethod\":\"claude.ai\",\"subscriptionType\":\"max\"}}\\n'\n\
+             exit 0\n\
+             ;;\n\
+         esac\n\
+         acct=$(basename \"${{CLAUDE_CONFIG_DIR:-default}}\")\n\
+         mcp_seen=0\n\
+         strict_mcp=0\n\
+         mcp_cfg=\"\"\n\
+         prev=\"\"\n\
+         for arg in \"$@\"; do\n\
+           if [ \"$prev\" = \"--mcp-config\" ]; then mcp_cfg=\"$arg\"; fi\n\
+           if [ \"$arg\" = \"--mcp-config\" ]; then mcp_seen=1; fi\n\
+           if [ \"$arg\" = \"--strict-mcp-config\" ]; then strict_mcp=1; fi\n\
+           prev=\"$arg\"\n\
+         done\n\
+         trap 'rmdir \"{lock}\" 2>/dev/null || true' EXIT\n\
+         while ! mkdir \"{lock}\" 2>/dev/null; do\n\
+           sleep 0.01\n\
+         done\n\
+         n=0\n\
+         if [ -f \"{count}\" ]; then\n\
+           n=$(cat \"{count}\")\n\
+         fi\n\
+         n=$((n + 1))\n\
+         printf '%s' \"$n\" > \"{count}\"\n\
+         {{\n\
+           printf 'ACCT=%s\\n' \"$acct\"\n\
+           printf 'MCP_SEEN=%s\\n' \"$mcp_seen\"\n\
+           printf 'STRICT_MCP=%s\\n' \"$strict_mcp\"\n\
+           if [ -n \"$mcp_cfg\" ] && [ -f \"$mcp_cfg\" ]; then\n\
+             printf 'MCP_JSON=%s\\n' \"$(tr '\\n' ' ' < \"$mcp_cfg\")\"\n\
+           fi\n\
+         }} > \"{logs}/call-$n.txt.tmp\"\n\
+         mv \"{logs}/call-$n.txt.tmp\" \"{logs}/call-$n.txt\"\n\
+         rmdir \"{lock}\" 2>/dev/null || true\n\
+         if [ \"$acct\" = \"acc-t1\" ] && [ -f \"{lim}\" ]; then\n\
+           printf '%s\\n' '{{\"type\":\"result\",\"is_error\":true,\"result\":\"You'\\''ve hit your limit · resets 2099-01-01T00:00:00Z\"}}'\n\
+           exit 0\n\
+         fi\n\
+         printf '{{\"type\":\"system\",\"subtype\":\"init\",\"session_id\":\"s-%s-%s\"}}\\n' \"$acct\" \"$n\"\n\
+         printf '{{\"type\":\"result\",\"subtype\":\"success\",\"is_error\":false,\"result\":\"ok-%s-%s\",\"session_id\":\"s-%s-%s\"}}\\n' \"$acct\" \"$n\" \"$acct\" \"$n\"\n",
+        lock = count_lock.display(),
+        count = count_file.display(),
+        logs = logs_dir.display(),
+        lim = limit_flag.display(),
+    );
+    fs::write(&fake_claude, script).expect("write fake claude");
+    fs::set_permissions(&fake_claude, fs::Permissions::from_mode(0o755))
+        .expect("chmod fake claude");
+
+    let migrations_dir = af_desk_db::test_support::migrations_dir();
+    let sanitized_env = build_sanitized_server_env(&root, &migrations_dir);
+    let stderr_path = root.join("server.stderr");
+    let stderr = fs::File::create(&stderr_path).expect("stderr");
+    let mut cmd =
+        af_desk_server::git_env::command_std_without_git_env(env!("CARGO_BIN_EXE_af-desk-server"));
+    cmd.env_clear().envs(&sanitized_env);
+
+    let mut child = cmd
+        .args(["--host", "127.0.0.1", "--port", "0"])
+        .args(["--token-file", token_path.to_str().expect("token path")])
+        .args([
+            "--lock-home",
+            root.join("lock").to_str().expect("lock path"),
+        ])
+        .args(["--data-dir", root.join("data").to_str().expect("data path")])
+        .args([
+            "--migrations-dir",
+            migrations_dir.to_str().expect("migrations path"),
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::from(stderr))
+        .spawn()
+        .expect("spawn real af-desk-server");
+
+    let mut reader = BufReader::new(child.stdout.take().expect("stdout"));
+    let port = loop {
+        let mut line = String::new();
+        let n = reader.read_line(&mut line).expect("ready line");
+        if n == 0 {
+            let err_log = fs::read_to_string(&stderr_path).unwrap_or_default();
+            panic!("af-desk-server exited before ready:\n{err_log}");
+        }
+        if let Ok(v) = serde_json::from_str::<Value>(line.trim())
+            && v["ready"] == true
+            && let Some(p) = v["port"].as_u64().and_then(|num| u16::try_from(num).ok())
+            && p > 0
+        {
+            break p;
+        }
+    };
+    std::thread::spawn(move || {
+        let _ = std::io::Read::read_to_end(&mut reader, &mut Vec::new());
+    });
+    let _guard = RealServerGuard {
+        child,
+        root: root.clone(),
+    };
+
+    tokio::time::timeout(Duration::from_secs(15), async {
+        loop {
+            if let Ok(stream) = TcpStream::connect(("127.0.0.1", port)).await {
+                drop(stream);
+                let (st, _) = http_req(port, token, Method::GET, "/api/health", None).await;
+                if st == StatusCode::OK {
+                    return;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(30)).await;
+        }
+    })
+    .await
+    .expect("real server healthy");
+
+    for (acct_id, label) in [
+        ("acc-t1", "think-primary"),
+        ("acc-t2", "think-backup"),
+        ("acc-c1", "code-primary"),
+    ] {
+        fs::create_dir_all(root.join("data/profiles").join(acct_id)).expect("profile dir");
+        let (st, out) = http_req(
+            port,
+            token,
+            Method::POST,
+            "/api/provider-accounts",
+            Some(json!({
+                "id": acct_id,
+                "providerKind": "claude",
+                "label": label,
+                "authMode": "subscription_cli",
+                "profileIsolation": "isolated_dir",
+                "profileDir": format!("profiles/{acct_id}")
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CREATED, "account {acct_id}: {out}");
+    }
+
+    let (st, failover_cfg) = http_req(
+        port,
+        token,
+        Method::PATCH,
+        "/api/settings",
+        Some(json!({
+            "providers": {
+                "accountFailover": {
+                    "claude": {
+                        "autoSwitchOnLimit": true,
+                        "backupAccountIds": ["acc-t2"]
+                    }
+                }
+            }
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "settings={failover_cfg}");
+
+    let (st, think_created) = http_req(
+        port,
+        token,
+        Method::POST,
+        "/api/sessions",
+        Some(json!({
+            "projectId": null,
+            "role": "agent",
+            "provider": "claude",
+            "accountId": "acc-t1",
+            "sessionMode": "ideation",
+            "lens": "decision_2x2"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "think={think_created}");
+    let think_sid = think_created["sessionId"]
+        .as_str()
+        .expect("think_sid")
+        .to_string();
+
+    let (st, _) = http_req(
+        port,
+        token,
+        Method::POST,
+        &format!("/api/sessions/{think_sid}/messages"),
+        Some(json!({ "text": "Primary think turn must have zero MCP." })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let snap_t1 = wait_session_idle_with_turns(port, token, &think_sid, 1).await;
+    assert_eq!(snap_t1["turns"][0]["status"], "completed", "{snap_t1}");
+    assert!(
+        snap_t1["items"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .any(|r| r["item"]["text"] == "ok-acc-t1-1"),
+        "{snap_t1}"
+    );
+    let call1 = read_call_log(&logs_dir, &stderr_path, 1, &snap_t1);
+    assert!(call1.contains("ACCT=acc-t1"), "{call1}");
+    assert!(call1.contains("MCP_SEEN=0"), "{call1}");
+    assert!(call1.contains("STRICT_MCP=1"), "{call1}");
+
+    fs::write(&limit_flag, "1").expect("set limit flag");
+    let (st, _) = http_req(
+        port,
+        token,
+        Method::POST,
+        &format!("/api/sessions/{think_sid}/messages"),
+        Some(json!({ "text": "Failover think turn must also have zero MCP." })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let snap_t2 = wait_session_idle_with_turns(port, token, &think_sid, 2).await;
+    assert_eq!(snap_t2["turns"][1]["status"], "completed", "{snap_t2}");
+    assert_eq!(snap_t2["session"]["accountId"], "acc-t2", "{snap_t2}");
+    assert!(
+        snap_t2["items"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .any(|r| r["item"]["text"] == "ok-acc-t2-3"),
+        "{snap_t2}"
+    );
+    let call2 = read_call_log(&logs_dir, &stderr_path, 2, &snap_t2);
+    let call3 = read_call_log(&logs_dir, &stderr_path, 3, &snap_t2);
+    assert!(call2.contains("ACCT=acc-t1"), "{call2}");
+    assert!(call2.contains("MCP_SEEN=0"), "{call2}");
+    assert!(call2.contains("STRICT_MCP=1"), "{call2}");
+    assert!(call3.contains("ACCT=acc-t2"), "{call3}");
+    assert!(call3.contains("MCP_SEEN=0"), "{call3}");
+    assert!(call3.contains("STRICT_MCP=1"), "{call3}");
+
+    let (st, proj_created) = http_req(
+        port,
+        token,
+        Method::POST,
+        "/api/projects",
+        Some(json!({
+            "name": "coding-control",
+            "path": root.join("proj").to_string_lossy()
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "proj={proj_created}");
+    let proj_id = proj_created["project"]["id"]
+        .as_str()
+        .expect("proj id")
+        .to_string();
+
+    let (st, code_created) = http_req(
+        port,
+        token,
+        Method::POST,
+        "/api/sessions",
+        Some(json!({
+            "projectId": proj_id,
+            "role": "agent",
+            "provider": "claude",
+            "accountId": "acc-c1",
+            "sessionMode": "code"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "code={code_created}");
+    let code_sid = code_created["sessionId"]
+        .as_str()
+        .expect("code_sid")
+        .to_string();
+
+    let (st, _) = http_req(
+        port,
+        token,
+        Method::POST,
+        &format!("/api/sessions/{code_sid}/messages"),
+        Some(json!({ "text": "Coding session control must keep external QA MCP." })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let snap_code = wait_session_idle_with_turns(port, token, &code_sid, 1).await;
+    assert_eq!(snap_code["turns"][0]["status"], "completed", "{snap_code}");
+    assert!(
+        snap_code["items"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .any(|r| r["item"]["text"] == "ok-acc-c1-4"),
+        "{snap_code}"
+    );
+    let call4 = read_call_log(&logs_dir, &stderr_path, 4, &snap_code);
+    assert!(call4.contains("ACCT=acc-c1"), "{call4}");
+    assert!(call4.contains("MCP_SEEN=1"), "{call4}");
+    assert!(call4.contains("STRICT_MCP=1"), "{call4}");
+    assert!(call4.contains("afdesk_qa"), "{call4}");
 }

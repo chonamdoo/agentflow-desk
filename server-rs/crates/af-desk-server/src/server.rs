@@ -63,6 +63,10 @@ use crate::http1::{
     is_valid_http_host, parse_content_length_header, payload_too_large_response, read_bounded_body,
 };
 use crate::lock::DeskServerLock;
+use crate::lsp_manager::{
+    LspManager,
+    routes::{LspRouteContext, try_handle_lsp},
+};
 use crate::model_discovery::{ModelDiscoveryCache, ProvidersUpdatedNotifier};
 use crate::oncall_repro::{OncallReproContext, is_oncall_repro_disabled, try_handle_oncall_repro};
 use crate::proxy::{
@@ -170,6 +174,7 @@ pub struct ServerState {
     pub factory_supervisor: Option<Arc<FactorySupervisor>>,
     pub power_gate: Arc<crate::power_gate::PowerGate>,
     pub provider_update: Arc<crate::provider_update::ProviderUpdateManager>,
+    pub lsp_manager: Arc<LspManager>,
     qa_browser: Option<Arc<QaBrowserManager>>,
     live_browser: Option<Arc<LiveBrowserManager>>,
     pub executed_startup_steps: Vec<StartupStep>,
@@ -191,7 +196,10 @@ impl ServerState {
     }
 
     pub fn af_attach_read_view(&self) -> Arc<dyn AfAttachReadView> {
-        Arc::new(AfAttachRead::new(self.af_attach.clone()))
+        Arc::new(AfAttachRead::new(
+            self.af_attach.clone(),
+            self.data_dir.clone(),
+        ))
     }
 
     pub async fn set_test_live_browser_bin(&self, bin: Option<PathBuf>) {
@@ -393,6 +401,7 @@ impl ServerState {
         if let Some(db) = self.db.clone() {
             spawn_af_inbox_broadcaster(
                 &supervisor,
+                dir.clone(),
                 db,
                 Arc::clone(&self.batch4_state),
                 self.shutdown_tx.subscribe(),
@@ -467,14 +476,26 @@ impl ServerState {
                 let opened = DeskDb::open(&db_path, migrations_dir.as_deref())?;
                 if config.legacy_upstream.is_none() {
                     opened.recover_pm_swarm_slices_on_restart()?;
+                    if config.host_mode == HostMode::Normal {
+                        crate::chat_attachments::recover_bot_uploads_on_boot(&opened, dir)?;
+                    }
                     let _ = opened.reconcile_orphaned_bot_messages_on_boot()?;
                     let _ = opened.reconcile_orphaned_rooms_on_boot()?;
+                    let _ =
+                        crate::room_runner::reconcile_all_unknown_room_queue_launches(&opened, dir);
+                    let _ = opened.reconcile_orphaned_bot_routine_runs_on_boot()?;
+                    let _ = opened.expire_pending_session_tool_approvals(
+                        false,
+                        "server_restarted",
+                        &chrono::Utc::now().to_rfc3339(),
+                    )?;
                     let _ = opened.revoke_all_session_work_items_tokens()?;
                     crate::policy_shadow::log_provider_policy_seed(
                         "boot",
                         opened.seed_initial_provider_policy_before_clients(dir),
                     );
                     crate::work_items::cleanup_stale_session_work_items_mcp_files(dir);
+                    crate::lsp_manager::bridge::cleanup_stale_lsp_bridge_mcp_files(dir);
                     crate::mcp_marketplace_runtime::cleanup_stale_external_mcp_files(dir);
                     if config.host_mode == HostMode::Normal
                         && let Err(err) =
@@ -600,6 +621,15 @@ impl ServerState {
             None
         };
         let provider_update = Arc::new(crate::provider_update::ProviderUpdateManager::new());
+        let lsp_manager = LspManager::start(
+            data_dir
+                .as_deref()
+                .unwrap_or(&config.lock_home)
+                .to_path_buf(),
+            config.instance_id.clone(),
+            shutdown_tx.subscribe(),
+            db.clone(),
+        );
         if config.legacy_upstream.is_none()
             && let Some(dir) = &data_dir
         {
@@ -626,6 +656,7 @@ impl ServerState {
         batch2_state.set_power_gate(Some(Arc::clone(&power_gate)));
         batch3_state.set_power_gate(Some(Arc::clone(&power_gate)));
         batch3_state.set_live_browser(live_browser.clone());
+        batch3_state.set_lsp_manager(Some(Arc::clone(&lsp_manager)));
         if config.legacy_upstream.is_none() {
             power_gate.refresh().await;
             power_gate.spawn_poller(shutdown_tx.subscribe());
@@ -690,6 +721,11 @@ impl ServerState {
         if config.legacy_upstream.is_none()
             && let Some(notify_db) = &db
         {
+            crate::orchestration::fleet_runtime::sync_global_hold_with_estop(
+                notify_db,
+                &batch3_state.orchestration().fleet,
+            )
+            .await;
             model_discovery.set_on_updated(Some(build_providers_updated_notifier(
                 Arc::clone(notify_db),
                 Arc::clone(&batch4_state),
@@ -857,12 +893,13 @@ impl ServerState {
         batch3_state.set_vault(Some(Arc::clone(&vault)));
         let af_projector = if config.legacy_upstream.is_none()
             && config.host_mode == HostMode::Normal
-            && let Some(ref dir) = data_dir
+            && let (Some(dir), Some(db)) = (&data_dir, &db)
         {
-            Some(AfProjector::new(
+            Some(AfProjector::new_with_realtime(
                 dir.clone(),
                 publish_credential.clone(),
                 shutdown_tx.subscribe(),
+                Some((Arc::clone(db), Arc::clone(&batch4_state))),
             ))
         } else {
             None
@@ -895,6 +932,7 @@ impl ServerState {
             factory_supervisor: None,
             power_gate,
             provider_update,
+            lsp_manager,
             qa_browser,
             live_browser,
             executed_startup_steps,
@@ -1402,8 +1440,16 @@ impl RunningServer {
             .configure_for_test(env, ttl);
     }
 
-    pub fn set_test_provider_update_timeout(&self, timeout: Option<Duration>) {
+    #[cfg(any(test, feature = "test-support"))]
+    pub(crate) fn set_test_provider_update_timeout(&self, timeout: Option<Duration>) {
         self.state.provider_update.set_timeout_override(timeout);
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub(crate) fn set_test_material_ref_guard_disabled(&self, disabled: bool) {
+        self.state
+            .batch2_state
+            .set_test_material_ref_guard_disabled(disabled);
     }
 
     /// Returns the number of currently active turns tracked by the server.
@@ -1616,6 +1662,26 @@ pub async fn spawn_server_without_af_projector(
         default_trust_anchors(),
         SpawnServerExtras {
             af_attach_config: Some(AfAttachConfig::default()),
+            disable_af_projector: true,
+            ..SpawnServerExtras::default()
+        },
+    )
+    .await
+}
+
+#[cfg(any(test, feature = "test-support"))]
+pub async fn spawn_server_isolated(
+    config: Config,
+    home: PathBuf,
+    bin_dir: PathBuf,
+) -> Result<RunningServer, Box<dyn std::error::Error + Send + Sync>> {
+    spawn_server_inner(
+        config,
+        None,
+        default_trust_anchors(),
+        SpawnServerExtras {
+            isolated_discovery: Some((home, bin_dir, true)),
+            af_attach_config: None,
             disable_af_projector: true,
             ..SpawnServerExtras::default()
         },
@@ -1838,6 +1904,7 @@ where
     if let Some(manager) = &state.live_browser {
         manager.shutdown().await;
     }
+    state.lsp_manager.shutdown().await;
     state.batch4_state.pty_sessions.shutdown_all().await;
     state.computer_use.terminate_all_helpers().await;
     state.provider_update.shutdown().await;
@@ -2441,12 +2508,6 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send + 'static> AsyncWrite for ProxyStr
     }
 }
 
-struct AttachWsWatch {
-    session_id: String,
-    expires_at: Instant,
-    revoke_rx: tokio::sync::broadcast::Receiver<String>,
-}
-
 struct LifecycleCall {
     parts: http::request::Parts,
     body: Incoming,
@@ -2533,7 +2594,7 @@ struct ConnCtx {
     framing_active: Arc<AtomicBool>,
     pre_response_1xx: PreResponse1xx,
     ws_tunnel_tx: mpsc::UnboundedSender<WsTunnel>,
-    native_ws_tx: mpsc::UnboundedSender<(NativeWsFuture, Option<AttachWsWatch>)>,
+    native_ws_tx: mpsc::UnboundedSender<NativeWsFuture>,
     body_drain_tx: mpsc::UnboundedSender<(Incoming, usize)>,
     lifecycle_tx: mpsc::UnboundedSender<LifecycleCall>,
     req_seq: Arc<AtomicU64>,
@@ -2683,43 +2744,12 @@ pub async fn handle_connection_with_mode<S: AsyncRead + AsyncWrite + Unpin + Sen
             _ = tunnel.run() => {}
             _ = wait_for_shutdown_signal(&mut shutdown_rx) => {}
         }
-    } else if let Ok((ws_fut, mut attach_ws_watch)) = native_ws_rx.try_recv()
+    } else if let Ok(ws_fut) = native_ws_rx.try_recv()
         && !*shutdown_rx.borrow()
     {
         tokio::select! {
             _ = ws_fut => {}
             _ = wait_for_shutdown_signal(&mut shutdown_rx) => {}
-            _ = async {
-                match attach_ws_watch.as_mut() {
-                    Some(watch) => {
-                        let deadline = tokio::time::Instant::from_std(watch.expires_at);
-                        tokio::select! {
-                            _ = tokio::time::sleep_until(deadline) => {}
-                            _ = async {
-                                loop {
-                                    match watch.revoke_rx.recv().await {
-                                        Ok(revoked_id)
-                                            if revoked_id == "*" || revoked_id == watch.session_id =>
-                                        {
-                                            break;
-                                        }
-                                        Ok(_) => {}
-                                        Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
-                                            if !state.ssh_attach.is_session_active(&watch.session_id) {
-                                                break;
-                                            }
-                                        }
-                                        Err(tokio::sync::broadcast::error::RecvError::Closed) => {
-                                            break;
-                                        }
-                                    }
-                                }
-                            } => {}
-                        }
-                    }
-                    None => std::future::pending::<()>().await,
-                }
-            } => {}
         }
     }
 }
@@ -2956,12 +2986,23 @@ async fn handle_http_request(
 
     let ingress_mode = ctx.ingress_mode;
     let ticket_subscription = std::sync::OnceLock::new();
-    let ticket_check = |ticket: &str| {
-        state.batch2_state.take_ws_ticket(ticket)
-            || state
-                .batch2_state
-                .take_mobile_ws_ticket(ticket)
-                .is_some_and(|subscription| ticket_subscription.set(subscription).is_ok())
+    let ticket_check = |ticket: &str| match &ingress_mode {
+        IngressMode::TailscaleServe { host } => state
+            .batch2_state
+            .take_mobile_ws_ticket_for_host(ticket, host)
+            .is_some_and(|subscription| ticket_subscription.set(subscription).is_ok()),
+        IngressMode::Local => {
+            state.batch2_state.take_ws_ticket(ticket)
+                || raw_host
+                    .as_deref()
+                    .and_then(|host| {
+                        state
+                            .batch2_state
+                            .take_mobile_ws_ticket_for_host(ticket, host)
+                    })
+                    .is_some_and(|subscription| ticket_subscription.set(subscription).is_ok())
+        }
+        IngressMode::SshAttach { .. } => false,
     };
     let cds_check = |token: &str, host: &str| -> Option<String> {
         state.batch2_state.verify_cds_token_for_host(token, host)
@@ -3293,22 +3334,23 @@ async fn handle_http_request(
             return Ok(resp);
         }
         let mobile_bearer = auth_parts.actor.starts_with("mobile:");
-        let mobile = if mobile_bearer {
-            bearer_token(&parts).and_then(|token| state.batch2_state.mobile_subscription(token))
-        } else {
-            ticket_subscription.into_inner()
-        };
-        if (mobile_bearer && mobile.is_none())
-            || mobile.as_ref().is_some_and(|session| !session.is_active())
-        {
-            return Ok(ws_rejected_response(
-                empty_status_response(StatusCode::UNAUTHORIZED),
-                is_head,
-            ));
-        }
-        let pre_ws_watch = if let Some(attach_sess) = auth_parts.attach_session.as_ref() {
-            let revoke_rx = state.ssh_attach.subscribe_revocations();
-            if !state.ssh_attach.is_session_active(&attach_sess.session_id) {
+        let ws_subscription = if mobile_bearer {
+            let Some(session) = bearer_token(&parts)
+                .and_then(|token| state.batch2_state.mobile_subscription(token))
+                .filter(crate::auth::SessionSubscription::is_active)
+            else {
+                return Ok(ws_rejected_response(
+                    empty_status_response(StatusCode::UNAUTHORIZED),
+                    is_head,
+                ));
+            };
+            Some(session)
+        } else if let Some(attach_sess) = auth_parts.attach_session.as_ref() {
+            let Some(session) = state
+                .ssh_attach
+                .session_subscription(&attach_sess.session_id)
+                .filter(crate::auth::SessionSubscription::is_active)
+            else {
                 let resp = boxed_response(json_error_opts(
                     StatusCode::UNAUTHORIZED,
                     "sign_in_required",
@@ -3317,14 +3359,19 @@ async fn handle_http_request(
                     skip_csp,
                 ));
                 return Ok(ws_rejected_response(resp, is_head));
-            }
-            Some(AttachWsWatch {
-                session_id: attach_sess.session_id.clone(),
-                expires_at: attach_sess.expires_at,
-                revoke_rx,
-            })
+            };
+            Some(session)
         } else {
-            None
+            match ticket_subscription.into_inner() {
+                Some(session) if session.is_active() => Some(session),
+                Some(_) => {
+                    return Ok(ws_rejected_response(
+                        empty_status_response(StatusCode::UNAUTHORIZED),
+                        is_head,
+                    ));
+                }
+                None => None,
+            }
         };
         if !auth_parts.proxy_only
             && state.db.is_some()
@@ -3355,7 +3402,7 @@ async fn handle_http_request(
             })
         {
             if let Some(fut) = fut_opt {
-                let fut: NativeWsFuture = match mobile {
+                let fut: NativeWsFuture = match ws_subscription {
                     Some(session) => Box::pin(async move {
                         let guarded = session.guard(fut.into_stream());
                         tokio::pin!(guarded);
@@ -3363,7 +3410,7 @@ async fn handle_http_request(
                     }),
                     None => fut,
                 };
-                let _ = ctx.native_ws_tx.send((fut, pre_ws_watch));
+                let _ = ctx.native_ws_tx.send(fut);
                 return Ok(resp);
             }
             return Ok(ws_capability_rejected_response(resp, is_head));
@@ -3476,6 +3523,9 @@ fn capability_probe(state: &ServerState) -> ProbeCtx<'_> {
         .with_data_dir(state.data_dir.as_deref())
         .with_qa_browser(state.qa_browser.as_deref())
         .with_live_browser(state.live_browser.as_deref())
+        .with_lsp_runtime_disabled(
+            state.lsp_manager.is_disabled() || state.lsp_manager.is_policy_disabled(),
+        )
 }
 
 fn is_bot_workflow_run_path(method: &Method, decoded_path: &str) -> bool {
@@ -3700,6 +3750,27 @@ async fn dispatch_authenticated(
         }
     }
 
+    if !proxy_only
+        && let Some(resp) = try_handle_lsp(
+            &parts.method,
+            &decoded_path,
+            &LspRouteContext {
+                manager: &state.lsp_manager,
+                host_mode: state.host_state.current_mode(),
+                actor: &actor,
+                body: &body_bytes,
+                csp_host: csp_host_ref,
+                skip_csp,
+            },
+        )
+        .await
+    {
+        return Ok(finalize_local_response(
+            attach_cookie(resp, set_cookie),
+            parts.method == Method::HEAD,
+        ));
+    }
+
     if !proxy_only && let (Some(db), Some(data_dir)) = (state.db.as_ref(), state.data_dir.as_ref())
     {
         if state.upstream.is_none() {
@@ -3727,17 +3798,31 @@ async fn dispatch_authenticated(
                         ));
                     }
                     Batch4HttpOutcome::Streaming(resp) => {
-                        let resp = if actor.starts_with("mobile:") {
-                            let Some(session) = bearer_token(&parts)
+                        let subscription = if actor.starts_with("mobile:") {
+                            match bearer_token(&parts)
                                 .and_then(|token| state.batch2_state.mobile_subscription(token))
-                            else {
-                                return Ok(empty_status_response(StatusCode::UNAUTHORIZED));
-                            };
-                            resp.map(|body| {
-                                BoxBody::new(StreamBody::new(session.guard(BodyStream::new(body))))
-                            })
+                                .filter(crate::auth::SessionSubscription::is_active)
+                            {
+                                Some(session) => Some(session),
+                                None => return Ok(empty_status_response(StatusCode::UNAUTHORIZED)),
+                            }
+                        } else if let Some(attach_sess) = attach_session.as_ref() {
+                            match state
+                                .ssh_attach
+                                .session_subscription(&attach_sess.session_id)
+                                .filter(crate::auth::SessionSubscription::is_active)
+                            {
+                                Some(session) => Some(session),
+                                None => return Ok(empty_status_response(StatusCode::UNAUTHORIZED)),
+                            }
                         } else {
-                            resp
+                            None
+                        };
+                        let resp = match subscription {
+                            Some(session) => resp.map(|body| {
+                                BoxBody::new(StreamBody::new(session.guard(BodyStream::new(body))))
+                            }),
+                            None => resp,
                         };
                         return Ok(attach_cookie(resp, set_cookie));
                     }
@@ -3746,6 +3831,7 @@ async fn dispatch_authenticated(
         }
         let batch1_ctx = Batch1Context {
             grant: crate::policy_shadow::elevation_grant_for_actor(&actor),
+            actor: &actor,
             db,
             af_attach: Some(state.af_attach_read_view()),
             data_dir,
@@ -3808,11 +3894,9 @@ async fn dispatch_authenticated(
             ) && resp.status().is_success()
             {
                 sync_db_events_and_notify(db, &state.batch4_state).await;
-                if decoded_path.starts_with("/api/af/")
-                    && !matches!(
-                        decoded_path.as_str(),
-                        "/api/af/cost" | "/api/af/board" | "/api/af/doctor"
-                    )
+                if (decoded_path.starts_with("/api/af/review/")
+                    || (matches!(parts.method, Method::PUT | Method::DELETE)
+                        && decoded_path.starts_with("/api/af/compositions/")))
                     && let Some(projector) = &state.af_projector
                 {
                     projector.notify_refresh();
@@ -3856,15 +3940,6 @@ async fn dispatch_authenticated(
             ) && resp.status().is_success()
             {
                 sync_db_events_and_notify(db, &state.batch4_state).await;
-                if decoded_path.starts_with("/api/af/")
-                    && !matches!(
-                        decoded_path.as_str(),
-                        "/api/af/cost" | "/api/af/board" | "/api/af/doctor"
-                    )
-                    && let Some(projector) = &state.af_projector
-                {
-                    projector.notify_refresh();
-                }
             }
             return Ok(finalize_local_response(
                 attach_cookie(resp, set_cookie),

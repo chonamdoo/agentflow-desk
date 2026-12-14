@@ -1,8 +1,9 @@
 import { isBotEnvelope } from "@codeden/contracts";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
-import { Link, useNavigate } from "@tanstack/react-router";
+import { Link, useNavigate, useParams } from "@tanstack/react-router";
 import {
   Activity,
+  Calendar,
   CheckCircle2,
   ChevronDown,
   ChevronRight,
@@ -10,6 +11,7 @@ import {
   FolderPlus,
   GitBranch,
   Home,
+  Link2,
   MessageSquare,
   PanelLeftClose,
   Pause,
@@ -42,6 +44,7 @@ import { Logo } from "../logo";
 import { NavRow, rowBase } from "./nav-row";
 import { SortableProjectGroup } from "./project-list";
 import { SidebarFooter } from "./sidebar-footer";
+import { SidebarUpdateNotice } from "./sidebar-update-notice";
 
 const SIDEBAR_BOTS_QUERY_KEY = ["shell", "sidebar-bots"] as const;
 const NON_ACTIONABLE_INBOX_KINDS = new Set(["message", "automation_result"]);
@@ -218,6 +221,9 @@ export function Sidebar({
   const openPalette = useUiStore((s) => s.setPaletteOpen);
   const openAddProject = useUiStore((s) => s.setAddProjectOpen);
   const attemptedPmEnsureRef = useRef<Set<string>>(new Set());
+  const { projectId, sessionId } = useParams({ strict: false });
+  const [filter, setFilter] = useState("");
+  const [showProjects, setShowProjects] = useState(false);
   const [botsCollapsed, setBotsCollapsed] = useState(false);
   const [roomsCollapsed, setRoomsCollapsed] = useState(false);
   const [botCtxMenu, setBotCtxMenu] = useState<{
@@ -291,10 +297,19 @@ export function Sidebar({
     data?.inbox.filter((i) => i.status === "open" && !NON_ACTIONABLE_INBOX_KINDS.has(i.kind)) ?? [];
   const totalConfirmCount = actionableInbox.length + (botsQuery.data?.pendingApprovals ?? 0);
   const fixedOrder = Boolean(data?.af?.projects.length);
-  const projects = data?.projects ?? [];
+  const term = filter.trim().toLowerCase();
+  const allProjects = data?.projects ?? [];
+  const projects = term
+    ? allProjects.filter((project) => project.name.toLowerCase().includes(term))
+    : allProjects;
   const { pinned, others } = fixedOrder ? { pinned: [], others: projects } : splitPinned(projects);
   const bots = botsQuery.data?.bots ?? [];
   const rooms = botsQuery.data?.rooms ?? [];
+  const compact = others.length > 5 && !term;
+  const folded = compact && !showProjects;
+  const selectedProjectId =
+    projectId ??
+    (sessionId && data?.sessions.find((session) => session.id === sessionId)?.projectId);
 
   return (
     <aside
@@ -302,16 +317,16 @@ export function Sidebar({
       data-testid="app-sidebar"
       className="flex h-full shrink-0 flex-col overflow-hidden bg-[var(--sunk,var(--sidebar))] text-sidebar-foreground"
     >
-      <div className="flex h-12 shrink-0 items-center gap-2.5 border-b border-[var(--line,var(--sidebar-border))] pr-2 pl-4">
-        <Logo className="size-6 shrink-0" />
-        <span className="min-w-0 truncate text-[14px] font-bold tracking-tight text-foreground">
+      <div className="flex h-14 shrink-0 items-center gap-2 border-b border-line pr-2.5 pl-5">
+        <Logo tile className="size-[var(--sz-avatar-sm)]" />
+        <span className="min-w-0 truncate text-[length:var(--t-h2)] font-bold tracking-[-0.04em] text-foreground">
           AgentFlow
         </span>
         {onClose ? (
           <Button
             variant="ghost"
             size="icon-sm"
-            className="ml-auto shrink-0 text-muted-foreground"
+            className="ml-auto size-[var(--sz-control-lg)] shrink-0 text-muted-foreground"
             onClick={onClose}
             aria-label={t("nav.closeMenu")}
           >
@@ -337,7 +352,32 @@ export function Sidebar({
         )}
       </div>
 
-      <nav className="flex flex-col gap-0.5 px-3 pt-2.5" data-testid="sidebar-tree-root">
+      <div className="mx-2.5 mt-3 flex shrink-0 items-center rounded-xl border border-line bg-[var(--s1)] focus-within:ring-2 focus-within:ring-[var(--ring)]">
+        <button
+          type="button"
+          data-testid="sidebar-search-btn"
+          onClick={(event) => openPalette(true, event.currentTarget)}
+          className="grid size-9 shrink-0 place-items-center rounded-[var(--r-sm)] outline-none focus-visible:bg-[var(--s2)] max-md:size-11 pointer-coarse:size-11"
+          aria-label={t("nav.search")}
+          title={t("nav.searchTip", { shortcut: formatCombo(shortcut("palette").combo) })}
+        >
+          <Search className="size-4" />
+        </button>
+        <input
+          type="search"
+          data-testid="sidebar-filter-input"
+          className="h-[var(--sz-control-lg)] min-w-0 flex-1 bg-transparent pr-[var(--s2u)] text-[length:var(--t-ui)] outline-none"
+          aria-label={t("nav.filterProjects")}
+          placeholder={t("nav.filterProjects")}
+          value={filter}
+          onChange={(event) => setFilter(event.target.value)}
+        />
+        <Hotkey
+          keys={formatCombo(shortcut("filterSidebar").combo)}
+          className="mr-[var(--s2_5u)] shrink-0"
+        />
+      </div>
+      <nav className="flex flex-col px-2.5 pt-3" data-testid="sidebar-tree-root">
         <NavRow href="/" link={{ to: "/" }}>
           <Home className="size-4 shrink-0 text-muted-foreground" data-testid="sidebar-home" />
           <span className="min-w-0 flex-1 truncate font-medium">{t("nav.home")}</span>
@@ -357,12 +397,23 @@ export function Sidebar({
             </span>
           )}
         </NavRow>
+        <NavRow href="/channels" link={{ to: "/channels" }}>
+          <Link2 className="size-4 shrink-0" />
+          <span className="min-w-0 flex-1 truncate">{t("nav.channels")}</span>
+        </NavRow>
         <NavRow href="/settings#af-workflow" link={{ to: "/settings", hash: "af-workflow" }}>
           <GitBranch
             className="size-4 shrink-0 text-muted-foreground"
             data-testid="sidebar-workflows"
           />
           <span className="min-w-0 flex-1 truncate font-medium">작업 흐름</span>
+        </NavRow>
+        <NavRow href="/schedules" link={{ to: "/schedules" }}>
+          <Calendar
+            className="size-4 shrink-0 text-muted-foreground"
+            data-testid="sidebar-schedules"
+          />
+          <span className="min-w-0 flex-1 truncate font-medium">{t("nav.schedules")}</span>
         </NavRow>
         <NavRow href="/health-studio" link={{ to: "/health-studio" }}>
           <Activity
@@ -371,13 +422,17 @@ export function Sidebar({
           />
           <span className="min-w-0 flex-1 truncate font-medium">{t("nav.healthStudio")}</span>
         </NavRow>
+        <NavRow href="/bots" link={{ to: "/bots" }}>
+          <Users className="size-4 shrink-0" />
+          <span className="min-w-0 flex-1 truncate">{t("nav.botsAndRooms")}</span>
+        </NavRow>
       </nav>
 
       <ScrollArea
         data-testid="sidebar-projects"
         className="mt-2 min-h-0 flex-1 [&_[data-slot=scroll-area-viewport]]:scroll-pb-10 [&_[data-slot=scroll-area-viewport]>div]:block!"
       >
-        <div className="flex min-w-0 flex-col gap-3 px-3 pb-10">
+        <div className="flex min-w-0 flex-col gap-3 px-2.5 pb-[calc(var(--s7u)+var(--s2u))]">
           {pinned.length > 0 && (
             <section aria-label={t("nav.pinnedProjects")} className="flex flex-col gap-0.5">
               <div className="flex h-7 items-center gap-1.5 pt-1 pl-2">
@@ -388,13 +443,16 @@ export function Sidebar({
                 projects={pinned}
                 sessions={data?.sessions ?? []}
                 label={t("nav.pinned")}
+                fixedOrder={Boolean(term)}
               />
             </section>
           )}
 
           <section aria-label={t("nav.projects")} className="flex flex-col gap-0.5">
             <div className="flex h-7 items-center pl-2">
-              <SectionLabel>{t("nav.projects")}</SectionLabel>
+              <SectionLabel>
+                <span>{t("nav.projects")}</span> · {others.length}
+              </SectionLabel>
               <Tooltip>
                 <TooltipTrigger asChild>
                   <Button
@@ -414,8 +472,26 @@ export function Sidebar({
               projects={others}
               sessions={data?.sessions ?? []}
               label={t("nav.projects")}
-              fixedOrder={fixedOrder}
+              fixedOrder={fixedOrder || Boolean(term) || folded}
+              visible={
+                folded
+                  ? (project, index) => index < 4 || project.id === selectedProjectId
+                  : undefined
+              }
             />
+            {compact && (
+              <button
+                type="button"
+                className={cn(rowBase, "text-[length:var(--t-ui)] text-[var(--e810-accent)]")}
+                aria-expanded={showProjects}
+                onClick={() => setShowProjects((open) => !open)}
+              >
+                <ChevronDown className={cn("size-4", showProjects && "rotate-180")} />
+                {showProjects
+                  ? t("nav.foldProjects")
+                  : t("nav.showProjects", { count: others.length })}
+              </button>
+            )}
             {data && data.projects.length === 0 && (
               <button
                 type="button"
@@ -572,17 +648,9 @@ export function Sidebar({
         </div>
       </ScrollArea>
 
-      <div className="flex flex-col gap-0.5 border-t border-[var(--line,var(--sidebar-border))] px-3 py-2">
-        <button
-          type="button"
-          data-testid="sidebar-search-btn"
-          onClick={() => openPalette(true)}
-          className={cn(rowBase, "text-muted-foreground")}
-        >
-          <Search className="size-4 shrink-0" />
-          <span className="min-w-0 flex-1 truncate text-left">{t("nav.search")}</span>
-          <Hotkey keys={formatCombo(shortcut("palette").combo)} className="ml-auto shrink-0" />
-        </button>
+      <SidebarUpdateNotice />
+
+      <div className="flex flex-col gap-[var(--s0_5u)] border-t border-[var(--line,var(--sidebar-border))] px-[var(--s3u)] py-[var(--s2u)]">
         <NavRow
           href="/settings"
           exact={false}

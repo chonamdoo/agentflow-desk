@@ -5,6 +5,13 @@ import type { HostMode, HostStatusResponse } from "@/generated/contracts";
 export type SocketState = "connecting" | "open" | "closed";
 export type AuthState = "unknown" | "ok" | "unauthorized";
 
+export interface DraftScope {
+  readonly origin: string;
+  readonly hostEnvironmentId: string;
+  readonly accountScope: string | null;
+  readonly deviceId: string | null;
+}
+
 interface ConnectionState {
   socket: SocketState;
   auth: AuthState;
@@ -19,8 +26,12 @@ interface ConnectionState {
   hostCanResume: boolean;
   headlessHost: boolean;
   hostInstanceId: string | null;
+  draftScope: DraftScope | null;
+  checkingDrafts: boolean;
+  accountScope: string | null;
   setSocket: (socket: SocketState) => void;
   setAuth: (auth: AuthState) => void;
+  setAccountScope: (accountScope: string | null) => void;
   setSeq: (seq: number) => void;
   setRunner: (runner: RunnerConnectionStatus, runners?: RunnerRecord[]) => void;
   markHealthy: (timestampMs: number, health?: Partial<HealthResponse>) => void;
@@ -29,6 +40,10 @@ interface ConnectionState {
   setHostMode: (mode: HostMode, instanceId?: string) => void;
   setHostStatus: (status: HostStatusResponse) => void;
   resetHostConnection: () => void;
+}
+
+export function draftsLocked(state: ConnectionState): boolean {
+  return state.auth === "unauthorized" || state.checkingDrafts;
 }
 
 export const useConnectionStore = create<ConnectionState>()((set) => ({
@@ -45,8 +60,22 @@ export const useConnectionStore = create<ConnectionState>()((set) => ({
   hostCanResume: false,
   headlessHost: false,
   hostInstanceId: null,
+  draftScope: null,
+  checkingDrafts: false,
+  accountScope: null,
   setSocket: (socket) => set({ socket }),
-  setAuth: (auth) => set({ auth }),
+  setAuth: (auth) =>
+    set((state) => ({
+      auth,
+      ...(auth === "ok"
+        ? { accountScope: state.accountScope }
+        : {
+            draftScope: null,
+            checkingDrafts: false,
+            accountScope: auth === "unauthorized" ? null : state.accountScope,
+          }),
+    })),
+  setAccountScope: (accountScope) => set({ accountScope }),
   setSeq: (seq) => set({ seq }),
   setRunner: (runner, runners) => set(runners ? { runner, runners } : { runner }),
   markHealthy: (timestampMs, health) =>
@@ -104,5 +133,8 @@ export const useConnectionStore = create<ConnectionState>()((set) => ({
       hostCanResume: false,
       headlessHost: false,
       hostInstanceId: null,
+      draftScope: null,
+      checkingDrafts: false,
+      accountScope: null,
     }),
 }));

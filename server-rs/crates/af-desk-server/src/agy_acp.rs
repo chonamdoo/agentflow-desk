@@ -133,13 +133,14 @@ pub struct AcpTurnPlan {
     pub routing: Option<RoutingToolset>,
     pub readonly_mcp: Option<Box<ReadOnlyMcpAttachment>>,
     pub session_work_items_mcp: Option<Box<SessionWorkItemsMcpAttachment>>,
+    pub lsp_bridge_mcp: Option<Box<crate::lsp_manager::bridge::LspBridgeMcpAttachment>>,
     pub skill_mcp: Option<Box<SkillMcpAttachment>>,
     pub external_mcp: Option<Box<ExternalMcpAttachment>>,
     pub attachments: Vec<SavedChatAttachment>,
     pub extra_readable_dirs: Vec<PathBuf>,
 }
 
-pub(crate) struct AcpTurnRequest<'a> {
+pub(crate) struct AcpTurnRequest<'a, 'g> {
     pub(crate) plan: &'a AcpTurnPlan,
     pub(crate) cwd: &'a Path,
     pub(crate) heartbeat_interval: Duration,
@@ -147,6 +148,7 @@ pub(crate) struct AcpTurnRequest<'a> {
     pub(crate) file_sink: Option<FileEvidenceSink>,
     pub(crate) evidence_sink: Option<TurnExecutionEvidenceSink>,
     pub(crate) cancel_rx: Option<tokio::sync::oneshot::Receiver<()>>,
+    pub(crate) launch_gate: Option<&'g crate::providers::drivers::LaunchGate<'g>>,
     pub(crate) tool_approval: Option<crate::tool_approvals::TurnToolApprovalContext>,
     pub(crate) sandbox_host:
         Option<&'a crate::providers::agy_sandbox_profile::AgyPmSandboxHostContext>,
@@ -1662,6 +1664,14 @@ fn json_i64_field(obj: &Value, key: &str) -> i64 {
         .max(0)
 }
 
+fn json_i64_field_opt(obj: &Value, keys: &[&str]) -> Option<i64> {
+    keys.iter().find_map(|key| {
+        obj.get(*key)
+            .and_then(|value| value.as_i64().or_else(|| value.as_f64().map(|f| f as i64)))
+            .map(|n| n.max(0))
+    })
+}
+
 #[derive(Debug, Clone, Copy, Default)]
 struct AgentCapabilities {
     can_load: bool,
@@ -1739,6 +1749,7 @@ struct TurnState<F> {
     routing: Option<RoutingAttachment>,
     readonly_mcp: Option<ReadOnlyMcpAttachment>,
     session_work_items_mcp: Option<SessionWorkItemsMcpAttachment>,
+    lsp_bridge_mcp: Option<crate::lsp_manager::bridge::LspBridgeMcpAttachment>,
     tool_approval: Option<crate::tool_approvals::TurnToolApprovalContext>,
     skill_mcp: Option<SkillMcpAttachment>,
     external_mcp: Option<ExternalMcpAttachment>,
@@ -1794,6 +1805,7 @@ impl<F: FnMut(CliProgressSignal)> TurnState<F> {
             routing: None,
             readonly_mcp: None,
             session_work_items_mcp: None,
+            lsp_bridge_mcp: None,
             tool_approval: None,
             skill_mcp: None,
             external_mcp: None,
@@ -1995,6 +2007,17 @@ impl<F: FnMut(CliProgressSignal)> TurnState<F> {
         })
     }
 
+    fn is_lsp_bridge_mcp_permission(&self, params: &Value) -> bool {
+        if self.tool_profile == ToolProfile::NoTools
+            || self.permission_policy == TurnPermissionPolicy::UnattendedReject
+        {
+            return false;
+        }
+        self.lsp_bridge_mcp.as_ref().is_some_and(|lsp| {
+            self.matches_allowed_mcp_tool(params, &lsp.server_name, &lsp.allowed_tool_names)
+        })
+    }
+
     fn is_skill_mcp_permission(&self, params: &Value) -> bool {
         if self.tool_profile == ToolProfile::NoTools
             || self.permission_policy == TurnPermissionPolicy::UnattendedReject
@@ -2117,6 +2140,14 @@ impl<F: FnMut(CliProgressSignal)> TurnState<F> {
             servers.push(wi.acp_server_entry());
             eager.push(Value::String(wi.server_name.clone()));
         }
+        if let Some(lsp) = &self.lsp_bridge_mcp
+            && http_supported
+            && self.tool_profile != ToolProfile::NoTools
+            && self.permission_policy != TurnPermissionPolicy::UnattendedReject
+        {
+            servers.push(lsp.acp_server_entry());
+            eager.push(Value::String(lsp.server_name.clone()));
+        }
         if let Some(sm) = &self.skill_mcp
             && self.tool_profile != ToolProfile::NoTools
             && self.permission_policy != TurnPermissionPolicy::UnattendedReject
@@ -2230,6 +2261,7 @@ impl<F: FnMut(CliProgressSignal)> TurnState<F> {
             && !self.is_routing_permission(params)
             && !self.is_role_or_brief_mcp_permission(params)
             && !self.is_session_work_items_mcp_permission(params)
+            && !self.is_lsp_bridge_mcp_permission(params)
             && !self.is_skill_mcp_permission(params)
             && !self.is_readable_dir_read_permission(params)
         {
@@ -2303,6 +2335,7 @@ impl<F: FnMut(CliProgressSignal)> TurnState<F> {
                 } else if self.is_routing_permission(params)
                     || self.is_role_or_brief_mcp_permission(params)
                     || self.is_session_work_items_mcp_permission(params)
+                    || self.is_lsp_bridge_mcp_permission(params)
                     || self.is_skill_mcp_permission(params)
                     || self.is_external_readonly_bot_mcp_permission(params)
                     || self.is_readable_dir_read_permission(params)
@@ -2514,11 +2547,24 @@ impl<F: FnMut(CliProgressSignal)> TurnState<F> {
         let Some(usage) = result.get("usage").filter(|usage| usage.is_object()) else {
             return;
         };
-        self.usage.input_tokens = json_i64_field(usage, "inputTokens");
-        self.usage.output_tokens = json_i64_field(usage, "outputTokens");
-        self.usage.reasoning_tokens = json_i64_field(usage, "thoughtTokens");
-        self.usage.cache_read_tokens = json_i64_field(usage, "cachedReadTokens");
-        self.usage.cache_write_tokens = json_i64_field(usage, "cachedWriteTokens");
+        let inp_opt = json_i64_field_opt(usage, &["inputTokens", "input_tokens"]);
+        let out_opt = json_i64_field_opt(usage, &["outputTokens", "output_tokens"]);
+        let reas_opt = json_i64_field_opt(usage, &["thoughtTokens", "reasoning_tokens"]);
+        let cr_opt = json_i64_field_opt(usage, &["cachedReadTokens", "cache_read_tokens"]);
+        let cw_opt = json_i64_field_opt(usage, &["cachedWriteTokens", "cache_write_tokens"]);
+        if inp_opt.is_some()
+            || out_opt.is_some()
+            || reas_opt.is_some()
+            || cr_opt.is_some()
+            || cw_opt.is_some()
+        {
+            self.usage.usage_observed = true;
+        }
+        self.usage.input_tokens = inp_opt.unwrap_or(0);
+        self.usage.output_tokens = out_opt.unwrap_or(0);
+        self.usage.reasoning_tokens = reas_opt.unwrap_or(0);
+        self.usage.cache_read_tokens = cr_opt.unwrap_or(0);
+        self.usage.cache_write_tokens = cw_opt.unwrap_or(0);
         self.usage.acp_session_id = self.session_id.clone();
         self.usage.acp_is_resumed = self.resumed_session;
         self.record_evidence(|ev| ev.absorb_usage(&self.usage));
@@ -3673,6 +3719,7 @@ pub async fn run_agy_pm_turn_with_sandbox_config(
             usage_sink: None,
             file_sink: None,
             evidence_sink: None,
+            launch_gate: None,
             cancel_rx: None,
             tool_approval: None,
             sandbox_host: None,
@@ -3706,6 +3753,7 @@ pub async fn run_agy_pm_turn_with_default_sandbox_and_host(
             usage_sink: None,
             file_sink: None,
             evidence_sink: None,
+            launch_gate: None,
             cancel_rx: None,
             tool_approval: None,
             sandbox_host: host,
@@ -3866,7 +3914,7 @@ pub async fn probe_sandboxed_agy_acp_session_new(
 
 pub(crate) async fn run_agy_acp_turn<F>(
     command: Command,
-    request: AcpTurnRequest<'_>,
+    request: AcpTurnRequest<'_, '_>,
     on_progress: F,
 ) -> Result<ProviderCliOutput, CliTurnError>
 where
@@ -3898,9 +3946,27 @@ fn filter_sandbox_work_items_mcp(
     }
 }
 
+fn filter_sandbox_lsp_bridge_mcp(
+    lsp_bridge: Option<&crate::lsp_manager::bridge::LspBridgeMcpAttachment>,
+    sandbox_session: Option<&crate::providers::agy_sandbox_profile::AgyPmSandboxSession>,
+) -> Option<crate::lsp_manager::bridge::LspBridgeMcpAttachment> {
+    let attachment = lsp_bridge?;
+    let Some(session) = sandbox_session else {
+        return Some(attachment.clone());
+    };
+    let port_allowed =
+        crate::providers::agy_sandbox_profile::extract_loopback_http_port(&attachment.url)
+            .is_some_and(|port| session.allows_loopback_port(port));
+    if port_allowed {
+        Some(attachment.clone())
+    } else {
+        None
+    }
+}
+
 async fn run_agy_acp_turn_with_sandbox<F>(
     mut command: Command,
-    mut request: AcpTurnRequest<'_>,
+    mut request: AcpTurnRequest<'_, '_>,
     explicit_sandbox_config: Option<&crate::providers::agy_sandbox_profile::AgyPmSandboxConfig>,
     sandbox_support: crate::providers::agy_sandbox_profile::AgyPmSandboxSupport,
     on_progress: F,
@@ -3944,6 +4010,14 @@ where
                     && request.plan.permission_policy != TurnPermissionPolicy::UnattendedReject))
             && let Some(port) =
                 crate::providers::agy_sandbox_profile::extract_loopback_http_port(&wi.url)
+        {
+            allowed_loopback_ports.push(port);
+        }
+        if let Some(lsp) = request.plan.lsp_bridge_mcp.as_deref()
+            && request.plan.tool_profile != ToolProfile::NoTools
+            && request.plan.permission_policy != TurnPermissionPolicy::UnattendedReject
+            && let Some(port) =
+                crate::providers::agy_sandbox_profile::extract_loopback_http_port(&lsp.url)
         {
             allowed_loopback_ports.push(port);
         }
@@ -4001,12 +4075,15 @@ where
     {
         command.process_group(0);
     }
-    let mut child = command.spawn().map_err(|err| {
-        CliTurnError::new(
-            "cli_spawn_failed",
-            format!("Failed to start agy acp: {err}"),
-        )
-    })?;
+    let mut child = match request.launch_gate {
+        Some(launch) => launch(command).await?,
+        None => command.spawn().map_err(|err| {
+            CliTurnError::new(
+                "cli_spawn_failed",
+                format!("Failed to start agy acp: {err}"),
+            )
+        })?,
+    };
     let child_pgid = child.id();
     let reap_grace = pgid_reap_grace_duration();
     let mut pgid_guard = ProcessGroupGuard::new(child_pgid, reap_grace);
@@ -4058,6 +4135,10 @@ where
     }
     state.session_work_items_mcp = filter_sandbox_work_items_mcp(
         request.plan.session_work_items_mcp.as_deref(),
+        sandbox_session.as_ref(),
+    );
+    state.lsp_bridge_mcp = filter_sandbox_lsp_bridge_mcp(
+        request.plan.lsp_bridge_mcp.as_deref(),
         sandbox_session.as_ref(),
     );
     state.tool_approval = request.tool_approval.clone();
@@ -4189,6 +4270,7 @@ mod tests {
             routing: None,
             readonly_mcp: None,
             session_work_items_mcp: None,
+            lsp_bridge_mcp: None,
             skill_mcp: None,
             external_mcp: None,
             attachments,
@@ -4216,6 +4298,7 @@ mod tests {
             routing: None,
             readonly_mcp: None,
             session_work_items_mcp: None,
+            lsp_bridge_mcp: None,
             skill_mcp: None,
             external_mcp: None,
             attachments: Vec::new(),
@@ -4864,6 +4947,7 @@ mod tests {
             routing: None,
             readonly_mcp: None,
             session_work_items_mcp: None,
+            lsp_bridge_mcp: None,
             skill_mcp: None,
             external_mcp: None,
             attachments: Vec::new(),
@@ -5630,6 +5714,7 @@ done
                 usage_sink: None,
                 file_sink: None,
                 evidence_sink: None,
+                launch_gate: None,
                 cancel_rx: Some(cancel_rx),
                 tool_approval: None,
                 sandbox_host: None,
@@ -7327,6 +7412,7 @@ done
                 usage_sink: None,
                 file_sink: None,
                 evidence_sink: None,
+                launch_gate: None,
                 cancel_rx: None,
                 tool_approval: None,
                 sandbox_host: None,
@@ -9804,6 +9890,7 @@ done
                     usage_sink: None,
                     file_sink: None,
                     evidence_sink: None,
+                    launch_gate: None,
                     cancel_rx: None,
                     tool_approval: None,
                     sandbox_host: None,

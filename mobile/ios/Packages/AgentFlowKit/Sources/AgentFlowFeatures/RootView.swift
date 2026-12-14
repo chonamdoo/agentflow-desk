@@ -33,6 +33,7 @@ public struct RootView: View {
                             connection: stores.connection,
                             projects: stores.projects,
                             modelRepository: stores.composerModelRepository,
+                            appUpdates: stores.appUpdates,
                             unreadCount: stores.notifications.state.unreadCount,
                             qaPendingCount: stores.qa.state.awaitingApprovalCount,
                             estopActive: stores.halt.state.estop.active,
@@ -54,6 +55,7 @@ public struct RootView: View {
                             onOpenNotifications: { router.push(.notifications) },
                             onOpenHalt: { router.push(.halt) },
                             onOpenSettings: { router.push(.settings) },
+                            onOpenAppUpdates: { router.push(.appUpdates) },
                             onPair: { router.isPairingPresented = true }
                         )
                         .navigationDestination(for: AppRoute.self, destination: destination)
@@ -87,6 +89,14 @@ public struct RootView: View {
                                         sessionId: session.id,
                                         projectName: project.name,
                                         initialTitle: session.title
+                                    )
+                                )
+                            },
+                            onNewSession: { project in
+                                router.push(
+                                    .newProjectSession(
+                                        projectId: project.id,
+                                        projectName: project.name
                                     )
                                 )
                             },
@@ -213,15 +223,25 @@ public struct RootView: View {
         .onChange(of: stores.connection.state.activeProfile?.scope) { _, _ in
             stores.syncSessionScope()
         }
+        .onChange(of: stores.connection.state.pairedGeneration) { _, _ in
+            stores.resetRoomConnection()
+        }
+        .onChange(of: stores.connection.state.activeProfile) { old, new in
+            if old?.id != new?.id || old?.baseURL != new?.baseURL || old?.environmentId != new?.environmentId {
+                stores.resetRoomConnection()
+            }
+        }
         .onChange(of: stores.connection.state.activeProfile?.id) { _, nextProfileId in
             stores.projects.send(.loaded([]))
             if nextProfileId != nil { stores.projects.send(.load) }
-            stores.orchestrator.send(.resetForConnectionChange)
-            stores.healthStudio.send(.resetForConnectionChange)
-            stores.accountFailover.send(.resetForConnectionChange)
+            stores.syncConnectionBoundary()
             if nextProfileId != nil {
                 stores.orchestrator.send(.load)
+                stores.bots.send(.load)
             }
+        }
+        .onChange(of: stores.connection.state.requiresRepair) { _, _ in
+            stores.syncConnectionBoundary()
         }
         .task(id: stores.connection.state.activeProfile?.id) {
             guard stores.connection.state.activeProfile != nil else { return }
@@ -317,6 +337,38 @@ public struct RootView: View {
                 estopActive: stores.halt.state.estop.active,
                 hostMode: stores.hostMode.state.status?.mode
             )
+        case .newProjectSession(let projectId, let projectName):
+            NewProjectSessionView(
+                projectId: projectId,
+                projectName: projectName,
+                connection: stores.connection,
+                estopActive: stores.halt.state.estop.active,
+                hostMode: stores.hostMode.state.status?.mode,
+                onCreatedSession: { created in
+                    stores.projects.send(.load)
+                    if router.projectsPath.last == .newProjectSession(projectId: projectId, projectName: projectName) {
+                        router.projectsPath.removeLast()
+                    }
+                    router.push(
+                        .projectSession(
+                            sessionId: created.id,
+                            projectName: projectName,
+                            initialTitle: created.title
+                        )
+                    )
+                },
+                onOpenExistingSession: { existingProjectId, existingProjectName, sessionId, fallbackTitle in
+                    let project = stores.projects.state.projects.first { $0.id == existingProjectId }
+                    let session = project?.sessions.first { $0.id == sessionId }
+                    router.push(
+                        .projectSession(
+                            sessionId: sessionId,
+                            projectName: existingProjectName,
+                            initialTitle: session?.title ?? fallbackTitle ?? existingProjectName
+                        )
+                    )
+                }
+            )
         case .botThread(let botId, let botName, let runId):
             let sessionScope = stores.connection.state.activeProfile?.scope
             let bot = stores.bots.state.bots.first { $0.id == botId }
@@ -333,6 +385,10 @@ public struct RootView: View {
                 initialDraft: stores.bots.state.handoffDraftsByBotId[botId],
                 onConsumeInitialDraft: {
                     stores.bots.send(.consumeHandoffDraft(botId: botId))
+                },
+                storedDraft: stores.bots.state.draftsByBotId[botId] ?? .empty,
+                onUpdateDraft: { updated in
+                    stores.bots.send(.updateBotDraft(botId: botId, draft: updated))
                 },
                 botSummary: bot,
                 activeConversationId: stores.bots.state.chatConversationIdByBotId[botId],
@@ -447,7 +503,7 @@ public struct RootView: View {
                     router.selectedTab = .confirmations
                 }
             )
-            .id(botId)
+            .id("\(stores.connection.state.activeProfile?.id ?? "")-\(botId)")
         case .roomDetail(let roomId, let roomName):
             RoomDetailView(
                 roomId: roomId,
@@ -465,6 +521,9 @@ public struct RootView: View {
                     }
                     stores.bots.send(.selectBot(handoff.botId))
                     router.push(.botThread(botId: handoff.botId, botName: resolvedName, runId: matchedBot?.activeRunId))
+                },
+                onOpenConnection: {
+                    router.push(.settings)
                 }
             )
         case .botCatalog:
@@ -560,6 +619,19 @@ public struct RootView: View {
             )
             SettingsHub(settings: settings, router: router)
                 .onAppear { stores.bots.send(.loadConnectors) }
+        case .appUpdates:
+            AppUpdateView(
+                store: stores.appUpdates,
+                isOnline: stores.networkReachability.isOnline,
+                onDismissAfterDefer: {
+                    switch router.selectedTab {
+                    case .home: if !router.homePath.isEmpty { router.homePath.removeLast() }
+                    case .confirmations: if !router.confirmationsPath.isEmpty { router.confirmationsPath.removeLast() }
+                    case .projects: if !router.projectsPath.isEmpty { router.projectsPath.removeLast() }
+                    case .bots: if !router.botsPath.isEmpty { router.botsPath.removeLast() }
+                    }
+                }
+            )
         case .designReference(let reference):
             switch reference {
             case .statusBadges: StatusBadgesReferenceView()

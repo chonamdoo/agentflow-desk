@@ -103,6 +103,7 @@ public struct NotificationsView: View {
         .toolbar {
             ToolbarItem(placement: .primaryAction) {
                 Button("모두 읽음") { store.send(.markAllRead) }
+                    .foregroundStyle(state.unreadCount == 0 ? palette.fg3 : palette.accent)
                     .disabled(state.unreadCount == 0)
             }
         }

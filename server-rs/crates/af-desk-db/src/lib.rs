@@ -4,9 +4,11 @@ pub mod af_delegations;
 pub mod automations_schedule;
 pub mod bot_approvals;
 pub mod bot_browser_db;
+pub mod bot_dashboard;
 pub mod bot_genui;
 pub mod bot_home_skills;
 pub mod bot_policy;
+pub mod bot_result_checklists;
 pub mod bot_skill_health;
 pub mod bot_skills_tone;
 pub mod bot_templates;
@@ -16,12 +18,15 @@ pub mod channel_pairings;
 pub mod channel_tickets;
 pub mod connectors;
 pub mod conversation_quotes;
+pub mod conversation_recall;
 pub mod decision_metrics;
 pub mod derived_sessions;
 pub mod doctor_probe;
 pub mod factory;
 pub mod factory_duration;
 pub mod history_paging;
+pub mod lsp_install_intents;
+pub mod memory_scope;
 pub mod migrate;
 pub mod mobile_push;
 pub mod models;
@@ -41,6 +46,7 @@ pub mod session_lifecycle;
 pub mod session_tool_approvals;
 pub mod settings;
 pub mod skill_release;
+pub mod starter_issues;
 pub mod storage_maintenance;
 #[cfg(any(test, feature = "test-support"))]
 pub mod test_support;
@@ -64,6 +70,12 @@ pub use af_delegations::{
 };
 pub use bot_approvals::{
     AttachPendingApprovalMetaInput, BotApprovalCardsResult, DenyBotApprovalInput,
+};
+pub use bot_result_checklists::{
+    BotResultChecklistItemRecord, BotResultChecklistResponse,
+    ERR_CHECKLIST_APPROVAL_BLOCK_CONFLICT, ERR_CHECKLIST_CONVERSATION_MISMATCH,
+    ERR_INVALID_CHECKLIST_INPUT, MAX_CHECKLIST_ID_LEN, MAX_CHECKLIST_ITEMS_PER_BLOCK,
+    UpsertBotResultChecklistItemInput, is_valid_checklist_id,
 };
 pub use bot_skill_health::{
     BOT_SKILL_HEALTH_SCHEMA_VERSION, BotHealthEntry, BotHealthStatus, BotSkillHealthSummary,
@@ -92,21 +104,29 @@ pub use connectors::{
     is_valid_connector_id, is_valid_connector_kind, millis_to_iso_utc,
     normalize_connector_allowlist, scrub_secret_keys_from_value,
 };
-pub use doctor_probe::{DbProbeReport, DoctorStorageStats, DoctorTableCounts, probe_readonly};
+pub use doctor_probe::{
+    DbProbeReport, DoctorObservedTableCounts, DoctorStorageStats, DoctorTableCounts, probe_readonly,
+};
 pub use factory::{
     FACTORY_AUTONOMY_MODES, is_factory_autonomy_mode, normalize_factory_autonomy_mode,
+};
+pub use lsp_install_intents::{
+    ConsumeLspInstallCasInput, LspInstallCasOutcome, StoredLspInstallIntent,
 };
 pub use migrate::{DbError, DeskDb};
 pub use models::*;
 pub use pm_swarm::{
     BindingStatus, ConsumedHomeBinding, HomeTargetBinding, NewHomeTargetBinding, NewPmSwarmSlice,
     PmSwarmNote, PmSwarmPlan, PmSwarmSlice, RoleTurnGuard, SliceMode, SliceProvenance, SliceState,
+    plan_slice_request_id, slice_attempt_for_plan, slice_ref_for_plan,
 };
 pub use project_brief_read::{
     ProjectQaReadAccess, ScopedOpenInboxItem, ScopedProjectQaBrief, ScopedProjectQaOutcome,
     SealedAfRunReceiptInfo, resolve_bot_project_readable_ids,
 };
-pub use projection::{ProjectionPrShaLookup, ProjectionReader};
+pub use projection::{
+    ProjectedNeedsYouRun, ProjectionPrShaLookup, ProjectionReader, state_roots_differ,
+};
 pub use projection_writer::{ProjectionApplyReport, ProjectionWriter};
 pub use read::DEFAULT_USAGE_PRICES_AS_OF;
 pub use rusqlite;
@@ -121,19 +141,29 @@ pub use settings::{
     ACCOUNT_FAILOVER_MAX_BACKUPS, ACCOUNT_FAILOVER_PROVIDERS, AccountFailoverSettingsData,
     CLI_DEFAULT_MODEL_TOKEN, DefaultProviderKind, KNOWN_PROVIDER_IDS,
     PROVIDER_ALLOWLIST_MAX_ENTRIES, ProviderAccountFailoverPolicy, ProviderAllowlistEntry,
-    ProviderAllowlistTruncation, ProviderPolicySeed, SELF_IMPROVEMENT_PROPOSAL_MODE_DRAFT_ONLY,
-    SETTINGS_SCHEMA_VERSION, SelfImprovementSettingsData, SessionsSettingsData, SettingsData,
+    ProviderAllowlistTruncation, ProviderPolicySeed, ResolvedCompactionThreshold,
+    SELF_IMPROVEMENT_PROPOSAL_MODE_DRAFT_ONLY, SETTINGS_SCHEMA_VERSION,
+    SelfImprovementSettingsData, SessionAutoCompactOverride, SessionsSettingsData, SettingsData,
     TokenSaverLevel, WorktreesSettingsData, check_endpoint_url_against_hosts,
     fair_share_provider_allowlist, is_known_provider_id, is_provider_disabled, is_setup_completed,
     is_valid_http_endpoint_host, normalize_autonomy_level, normalize_provider_id,
-    read_account_failover_settings, read_account_failover_settings_from_dir,
-    read_automations_enabled, read_blackbox_models, read_disabled_providers,
-    read_http_endpoint_hosts, read_owner_autonomy_cap, read_project_settings_entry,
-    read_provider_allowlist, read_provider_default_model, read_provider_default_models,
-    read_self_improvement_settings, read_sessions_settings, read_settings_json,
-    read_settings_schema_version, read_theme_mode, read_token_saver_level, read_ui_locale,
-    read_unattended_autonomy_cap, read_worktrees_settings, resolve_default_provider_for_kind,
-    resolve_enabled_provider, resolve_session_body_with_enabled_provider,
+    parse_session_auto_compact_override, read_account_failover_settings,
+    read_account_failover_settings_from_dir, read_automations_enabled, read_blackbox_models,
+    read_disabled_providers, read_global_auto_compact_threshold_percent, read_http_endpoint_hosts,
+    read_owner_autonomy_cap, read_project_settings_entry, read_provider_allowlist,
+    read_provider_default_model, read_provider_default_models, read_self_improvement_settings,
+    read_sessions_settings, read_settings_json, read_settings_schema_version, read_theme_mode,
+    read_token_saver_level, read_ui_locale, read_unattended_autonomy_cap, read_worktrees_settings,
+    resolve_default_provider_for_kind, resolve_effective_compaction_threshold,
+    resolve_enabled_provider, resolve_known_model_context_window,
+    resolve_session_body_with_enabled_provider,
+};
+pub use starter_issues::{
+    DEFAULT_STARTER_ISSUES_LIMIT, DEFAULT_STARTER_ISSUES_STALE_AFTER_SEC,
+    MAX_STARTER_ISSUE_TITLE_CHARS, MAX_STARTER_ISSUES_LIMIT, StarterAfFailureSignal,
+    StarterIssueItem, StarterIssueLinkSource, StarterIssueReasonKind,
+    StarterIssueRevalidationResponse, StarterIssueRevalidationStatus, StarterIssuesListResponse,
+    StarterIssuesStatus, sanitize_plain_text_title,
 };
 pub use types::{BotConversationResumeLease, BotMessagePhase, BotResumeRotation};
 pub use validation::{
@@ -154,8 +184,8 @@ pub use work_items::{
 };
 pub use write::CreateQaRequestOutcome;
 pub use write_sessions::{
-    is_placeholder_session_cwd, is_resume_poisoning_failure_code, is_retryable_failure_code,
-    resolve_leader_project_workspace_path, resolve_session_cwd_from_project,
-    worktree_path_covers_cwd,
+    SessionCompactionCounts, is_placeholder_session_cwd, is_resume_poisoning_failure_code,
+    is_retryable_failure_code, resolve_leader_project_workspace_path,
+    resolve_session_cwd_from_project, worktree_path_covers_cwd,
 };
 pub use write_usage::{RecordRateLimitWindowInput, RecordTurnUsageInput, SessionUsageAttribution};

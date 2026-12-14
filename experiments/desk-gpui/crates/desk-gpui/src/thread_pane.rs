@@ -42,7 +42,8 @@ use crate::composer::{
 use crate::genui_view::{
     CoreInlineBlock, GenUiCallbacks, GenUiChoiceHandler, GenUiClickProbe, GenUiFormSubmitHandler,
     GenUiLayoutProbe, GenUiRenderContext, GenUiToggleHandler, ResolvedInlineA2UiBlock,
-    clear_form_draft_values, inline_a2ui_block_id, render_genui_block, resolve_inline_a2ui_block,
+    clear_form_draft_values, inline_a2ui_block_id, render_genui_block,
+    resolve_host_inline_a2ui_block, resolve_inline_a2ui_block,
 };
 use crate::icons::{IconName, icon_svg};
 use crate::inbox_pane::{ApproveHandler, InboxItemView};
@@ -89,11 +90,11 @@ use slash_commands::{
 };
 
 pub use crate::theme::thread_layout::READING_MAX_WIDTH_PX as THREAD_READING_MAX_WIDTH_PX;
-const THREAD_COMPOSER_FONT_SIZE_PX: f32 = 14.0;
-const THREAD_COMPOSER_LINE_HEIGHT_PX: f32 = 22.0;
+const THREAD_COMPOSER_FONT_SIZE_PX: f32 = type_scale::BODY;
+const THREAD_COMPOSER_LINE_HEIGHT_PX: f32 = type_scale::LH_BODY;
 const THREAD_COMPOSER_PAD_X_PX: f32 = 0.0;
-const THREAD_COMPOSER_PAD_Y_PX: f32 = 6.0;
-const THREAD_COMPOSER_MIN_HEIGHT_PX: f32 = 40.0;
+const THREAD_COMPOSER_PAD_Y_PX: f32 = space::S1_5U;
+const THREAD_COMPOSER_MIN_HEIGHT_PX: f32 = space::S8U - space::S2U;
 
 actions!(
     desk_thread,
@@ -194,6 +195,10 @@ pub(crate) enum MessageBlock {
     Code {
         lang: Option<String>,
         content: String,
+        closed: bool,
+    },
+    A2UiSentinel {
+        raw: String,
         closed: bool,
     },
 }
@@ -5581,7 +5586,140 @@ pub(crate) fn choice_submit_label(
         .unwrap_or_else(|| option_id.to_string())
 }
 
-pub(crate) fn parse_message_blocks(text: &str) -> Vec<MessageBlock> {
+const A2UI_MAX_SENTINEL_BLOCKS: usize = 8;
+const A2UI_EXPRESS_OPEN: &str = "<a2ui>";
+const A2UI_EXPRESS_CLOSE: &str = "</a2ui>";
+const A2UI_DIRECT_JSON_OPEN: &str = "<a2ui-json>";
+const A2UI_DIRECT_JSON_CLOSE: &str = "</a2ui-json>";
+
+fn find_next_a2ui_sentinel_open(slice: &str) -> Option<(usize, &'static str, &'static str)> {
+    let next_express = slice.find(A2UI_EXPRESS_OPEN);
+    let next_direct = slice.find(A2UI_DIRECT_JSON_OPEN);
+    match (next_express, next_direct) {
+        (Some(a), Some(b)) => {
+            if a <= b {
+                Some((a, A2UI_EXPRESS_OPEN, A2UI_EXPRESS_CLOSE))
+            } else {
+                Some((b, A2UI_DIRECT_JSON_OPEN, A2UI_DIRECT_JSON_CLOSE))
+            }
+        }
+        (Some(a), None) => Some((a, A2UI_EXPRESS_OPEN, A2UI_EXPRESS_CLOSE)),
+        (None, Some(b)) => Some((b, A2UI_DIRECT_JSON_OPEN, A2UI_DIRECT_JSON_CLOSE)),
+        (None, None) => None,
+    }
+}
+
+fn collect_markdown_fence_byte_ranges(text: &str) -> Vec<(usize, usize)> {
+    let bytes = text.as_bytes();
+    let mut ranges = Vec::new();
+    let mut open: Option<(char, usize, usize)> = None;
+    let mut line_start = 0usize;
+
+    while line_start < bytes.len() {
+        let rel_nl = bytes[line_start..].iter().position(|&b| b == b'\n');
+        let (line_end_no_nl, line_end_with_nl) = match rel_nl {
+            Some(off) => (line_start + off, line_start + off + 1),
+            None => (bytes.len(), bytes.len()),
+        };
+        let raw_line = &text[line_start..line_end_no_nl];
+        let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
+        let trimmed = line.trim_start();
+        match open {
+            None => {
+                if let Some((fc, flen, _)) = parse_fence_open(trimmed) {
+                    open = Some((fc, flen, line_start));
+                }
+            }
+            Some((fc, flen, start)) => {
+                if is_fence_close(trimmed, fc, flen) {
+                    ranges.push((start, line_end_with_nl));
+                    open = None;
+                }
+            }
+        }
+        line_start = line_end_with_nl;
+    }
+    if let Some((_, _, start)) = open {
+        ranges.push((start, bytes.len()));
+    }
+    ranges
+}
+
+fn enclosing_fence_end(pos: usize, fence_ranges: &[(usize, usize)]) -> Option<usize> {
+    fence_ranges
+        .iter()
+        .find(|&&(start, end)| pos >= start && pos < end)
+        .map(|&(_, end)| end)
+}
+
+fn span_overlaps_fence(start: usize, end: usize, fence_ranges: &[(usize, usize)]) -> bool {
+    fence_ranges
+        .iter()
+        .any(|&(f_start, f_end)| start < f_end && f_start < end)
+}
+
+fn scan_completed_a2ui_sentinel_spans(text: &str) -> Option<Vec<(usize, usize)>> {
+    if !text.contains(A2UI_EXPRESS_OPEN) && !text.contains(A2UI_DIRECT_JSON_OPEN) {
+        return Some(Vec::new());
+    }
+    let fence_ranges = collect_markdown_fence_byte_ranges(text);
+    let mut spans = Vec::new();
+    let mut cursor = 0usize;
+
+    while cursor < text.len() {
+        let Some((rel_pos, open_tag, close_tag)) = find_next_a2ui_sentinel_open(&text[cursor..])
+        else {
+            break;
+        };
+        let tag_start = cursor + rel_pos;
+        if let Some(fence_end) = enclosing_fence_end(tag_start, &fence_ranges) {
+            cursor = fence_end;
+            continue;
+        }
+        let body_start = tag_start + open_tag.len();
+        let rel_end = text[body_start..].find(close_tag)?;
+        let tag_end = body_start + rel_end + close_tag.len();
+        if span_overlaps_fence(tag_start, tag_end, &fence_ranges) {
+            return None;
+        }
+        if spans.len() >= A2UI_MAX_SENTINEL_BLOCKS {
+            return None;
+        }
+        spans.push((tag_start, tag_end));
+        cursor = tag_end;
+    }
+
+    Some(spans)
+}
+
+fn trim_sentinel_boundary_slice(
+    slice: &str,
+    trim_leading_nl: bool,
+    trim_trailing_nl: bool,
+) -> &str {
+    let mut s = slice;
+    if trim_leading_nl {
+        if let Some(rest) = s.strip_prefix("\r\n") {
+            s = rest;
+        } else if let Some(rest) = s.strip_prefix('\n') {
+            s = rest;
+        } else {
+            s = s.trim_start_matches([' ', '\t']);
+        }
+    }
+    if trim_trailing_nl {
+        if let Some(rest) = s.strip_suffix("\r\n") {
+            s = rest;
+        } else if let Some(rest) = s.strip_suffix('\n') {
+            s = rest;
+        } else {
+            s = s.trim_end_matches([' ', '\t']);
+        }
+    }
+    s
+}
+
+fn parse_markdown_blocks_only(text: &str) -> Vec<MessageBlock> {
     let mut lines: Vec<&str> = text.lines().collect();
     if text.ends_with('\n') {
         lines.push("");
@@ -5683,9 +5821,97 @@ pub(crate) fn parse_message_blocks(text: &str) -> Vec<MessageBlock> {
     blocks
 }
 
+pub(crate) fn parse_message_blocks(text: &str) -> Vec<MessageBlock> {
+    let Some(spans) = scan_completed_a2ui_sentinel_spans(text) else {
+        return parse_markdown_blocks_only(text);
+    };
+    if spans.is_empty() {
+        return parse_markdown_blocks_only(text);
+    }
+
+    let mut blocks = Vec::new();
+    let mut cursor = 0usize;
+    for (idx, &(start, end)) in spans.iter().enumerate() {
+        let before = trim_sentinel_boundary_slice(&text[cursor..start], idx > 0, true);
+        if !before.trim().is_empty() {
+            blocks.extend(parse_markdown_blocks_only(before));
+        }
+        blocks.push(MessageBlock::A2UiSentinel {
+            raw: text[start..end].to_string(),
+            closed: true,
+        });
+        cursor = end;
+    }
+    let after = trim_sentinel_boundary_slice(&text[cursor..], true, false);
+    if !after.trim().is_empty() {
+        blocks.extend(parse_markdown_blocks_only(after));
+    }
+    blocks
+}
+
+fn find_unclosed_streaming_sentinel_start(tail: &str) -> Option<usize> {
+    if !tail.contains(A2UI_EXPRESS_OPEN) && !tail.contains(A2UI_DIRECT_JSON_OPEN) {
+        return None;
+    }
+    let fence_ranges = collect_markdown_fence_byte_ranges(tail);
+    let mut cursor = 0usize;
+    while cursor < tail.len() {
+        let Some((rel_pos, open_tag, close_tag)) = find_next_a2ui_sentinel_open(&tail[cursor..])
+        else {
+            break;
+        };
+        let tag_start = cursor + rel_pos;
+        if let Some(fence_end) = enclosing_fence_end(tag_start, &fence_ranges) {
+            cursor = fence_end;
+            continue;
+        }
+        let body_start = tag_start + open_tag.len();
+        if let Some(rel_end) = tail[body_start..].find(close_tag) {
+            let tag_end = body_start + rel_end + close_tag.len();
+            if span_overlaps_fence(tag_start, tag_end, &fence_ranges) {
+                return None;
+            }
+            cursor = tag_end;
+        } else {
+            return Some(tag_start);
+        }
+    }
+    None
+}
+
+fn parse_streaming_tail_blocks(tail: &str) -> Vec<MessageBlock> {
+    if let Some(unclosed_start) = find_unclosed_streaming_sentinel_start(tail) {
+        let prefix = trim_sentinel_boundary_slice(&tail[..unclosed_start], false, true);
+        let mut blocks = if prefix.trim().is_empty() {
+            Vec::new()
+        } else {
+            let (stabilized_prefix, had_unclosed_fence) = stabilize_streaming_markdown_tail(prefix);
+            let mut prefix_blocks = parse_message_blocks(&stabilized_prefix);
+            if had_unclosed_fence
+                && let Some(MessageBlock::Code { closed, .. }) = prefix_blocks.last_mut()
+            {
+                *closed = false;
+            }
+            prefix_blocks
+        };
+        blocks.push(MessageBlock::A2UiSentinel {
+            raw: tail[unclosed_start..].to_string(),
+            closed: false,
+        });
+        return blocks;
+    }
+    let (stabilized_tail, had_unclosed_fence) = stabilize_streaming_markdown_tail(tail);
+    let mut tail_blocks = parse_message_blocks(&stabilized_tail);
+    if had_unclosed_fence && let Some(MessageBlock::Code { closed, .. }) = tail_blocks.last_mut() {
+        *closed = false;
+    }
+    tail_blocks
+}
+
 pub(crate) fn split_streaming_markdown_head_tail(text: &str) -> (&str, &str) {
     let bytes = text.as_bytes();
     let mut in_fence: Option<(char, usize)> = None;
+    let mut in_sentinel: Option<&'static str> = None;
     let mut last_stable_byte = 0usize;
     let mut line_start = 0usize;
 
@@ -5699,6 +5925,28 @@ pub(crate) fn split_streaming_markdown_head_tail(text: &str) -> (&str, &str) {
         let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
         let trimmed = line.trim_start();
 
+        if let Some(close_tag) = in_sentinel {
+            if let Some(rel_end) = line.find(close_tag) {
+                let remainder = &line[rel_end + close_tag.len()..];
+                in_sentinel = None;
+                let mut rest = remainder;
+                while let Some((pos, open_tag, next_close)) = find_next_a2ui_sentinel_open(rest) {
+                    let body_start = pos + open_tag.len();
+                    if let Some(next_end) = rest[body_start..].find(next_close) {
+                        rest = &rest[body_start + next_end + next_close.len()..];
+                    } else {
+                        in_sentinel = Some(next_close);
+                        break;
+                    }
+                }
+                if in_sentinel.is_none() && ends_with_nl {
+                    last_stable_byte = line_end_with_nl;
+                }
+            }
+            line_start = line_end_with_nl;
+            continue;
+        }
+
         match in_fence {
             None => {
                 if let Some((fc, flen, _)) = parse_fence_open(trimmed) {
@@ -5706,6 +5954,21 @@ pub(crate) fn split_streaming_markdown_head_tail(text: &str) -> (&str, &str) {
                         last_stable_byte = line_start;
                     }
                     in_fence = Some((fc, flen));
+                } else if line.contains("<a2ui") && find_next_a2ui_sentinel_open(line).is_some() {
+                    if line_start > last_stable_byte {
+                        last_stable_byte = line_start;
+                    }
+                    let mut rest = line;
+                    while let Some((pos, open_tag, next_close)) = find_next_a2ui_sentinel_open(rest)
+                    {
+                        let body_start = pos + open_tag.len();
+                        if let Some(next_end) = rest[body_start..].find(next_close) {
+                            rest = &rest[body_start + next_end + next_close.len()..];
+                        } else {
+                            in_sentinel = Some(next_close);
+                            break;
+                        }
+                    }
                 } else if line.is_empty() && ends_with_nl {
                     last_stable_byte = line_end_with_nl;
                 }
@@ -5924,14 +6187,7 @@ impl StreamingMarkdownCache {
         };
 
         if !tail.is_empty() {
-            let (stabilized_tail, had_unclosed_fence) = stabilize_streaming_markdown_tail(tail);
-            let mut tail_blocks = parse_message_blocks(&stabilized_tail);
-            if had_unclosed_fence
-                && let Some(MessageBlock::Code { closed, .. }) = tail_blocks.last_mut()
-            {
-                *closed = false;
-            }
-            blocks.extend(tail_blocks);
+            blocks.extend(parse_streaming_tail_blocks(tail));
         }
         blocks
     }
@@ -6787,7 +7043,7 @@ impl Render for ThreadPane {
             .bg(rgb(palette.s1))
             .border_1()
             .border_color(if composer_focused {
-                palette.active_border()
+                rgb(palette.merged).into()
             } else {
                 rgba(palette.line2)
             })
@@ -6839,6 +7095,7 @@ impl Render for ThreadPane {
                 div()
                     .w_full()
                     .min_w_0()
+                    .border_0()
                     .px(px(space::S3_5U))
                     .pt(px(space::S3U))
                     .pb(px(space::S1U))
@@ -6887,10 +7144,10 @@ impl Render for ThreadPane {
                     .flex_wrap()
                     .items_center()
                     .justify_between()
-                    .gap_2()
-                    .px_3p5()
-                    .pt_1p5()
-                    .pb_3()
+                    .gap(px(space::S2_5U))
+                    .px(px(space::S3_5U))
+                    .pt(px(space::S1_5U))
+                    .pb(px(space::S3U))
                     .when_some(self.layout_probe.clone(), |el, probe| {
                         el.on_children_prepainted(move |children, _, _| {
                             if let Ok(mut map) = probe.lock() {
@@ -6936,7 +7193,7 @@ impl Render for ThreadPane {
                             .flex()
                             .flex_wrap()
                             .items_center()
-                            .gap(px(8.0))
+                            .gap(px(space::S2_5U))
                             .when_some(self.layout_probe.clone(), |el, probe| {
                                 el.on_children_prepainted(move |children, _, _| {
                                     if let Ok(mut map) = probe.lock()
@@ -7831,6 +8088,45 @@ fn render_user_message(
     .into_any_element()
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SentinelCardMode {
+    Interactive { allow_toggle: bool },
+    ReadOnly,
+}
+
+fn count_legacy_a2ui_fences(blocks: &[MessageBlock]) -> usize {
+    blocks
+        .iter()
+        .filter(|block| {
+            matches!(
+                block,
+                MessageBlock::Code { lang: Some(lang), .. } if is_target_fence_info(lang)
+            )
+        })
+        .count()
+}
+
+fn resolve_session_sentinel_card<'a>(
+    closed: bool,
+    core_blocks: &'a [CoreInlineBlock],
+    fence_index: usize,
+    can_answer: bool,
+    can_toggle: bool,
+) -> Option<(ResolvedInlineA2UiBlock<'a>, SentinelCardMode)> {
+    if !closed {
+        return None;
+    }
+    let resolved = resolve_host_inline_a2ui_block(core_blocks, fence_index)?;
+    let mode = if can_answer {
+        SentinelCardMode::Interactive {
+            allow_toggle: can_toggle,
+        }
+    } else {
+        SentinelCardMode::ReadOnly
+    };
+    Some((resolved, mode))
+}
+
 #[allow(clippy::too_many_arguments)]
 fn render_assistant_message(
     ix: usize,
@@ -7892,7 +8188,9 @@ fn render_assistant_message(
         .as_deref()
         .map(Vec::as_slice)
         .unwrap_or(&[]);
+    let legacy_fence_count = count_legacy_a2ui_fences(&blocks);
     let mut a2ui_fence_seen = 0usize;
+    let mut a2ui_sentinel_seen = 0usize;
     for (b_ix, block) in blocks.into_iter().enumerate() {
         match block {
             MessageBlock::Prose(prose) => {
@@ -8206,6 +8504,211 @@ fn render_assistant_message(
                     ));
 
                 content = content.child(code_box.child(code_lines));
+            }
+            MessageBlock::A2UiSentinel { raw, closed } => {
+                let fence_index = legacy_fence_count + a2ui_sentinel_seen;
+                a2ui_sentinel_seen += 1;
+                let block_id = inline_a2ui_block_id(&item.id, fence_index);
+                if is_streaming_item && !closed {
+                    content = content.child(
+                        div()
+                            .w_full()
+                            .px(px(space::S3_5U))
+                            .py(px(space::S2_5U))
+                            .rounded(px(radius::LG))
+                            .bg(rgb(palette.s1))
+                            .border_1()
+                            .border_color(rgba(palette.line))
+                            .text_size(px(type_scale::legacy::T12))
+                            .text_color(rgb(palette.fg3))
+                            .child("선택 카드 준비 중…"),
+                    );
+                    continue;
+                }
+                if let Some((resolved, mode)) = resolve_session_sentinel_card(
+                    closed,
+                    core_genui_blocks,
+                    fence_index,
+                    a2ui_ctx.can_answer(),
+                    a2ui_ctx.can_toggle,
+                ) {
+                    if a2ui_ctx.pending_block_id.as_deref() == Some(block_id.as_str()) {
+                        content = content.child(
+                            div()
+                                .w_full()
+                                .px(px(space::S3U))
+                                .py(px(space::S2U))
+                                .rounded(px(radius::LG))
+                                .bg(rgb(palette.s1))
+                                .border_1()
+                                .border_color(rgba(palette.line))
+                                .text_size(px(type_scale::legacy::T12))
+                                .text_color(rgb(palette.fg3))
+                                .child("전송 중"),
+                        );
+                        continue;
+                    }
+                    if let Some(status_label) = a2ui_ctx.submitted_labels.get(&block_id) {
+                        content = content.child(
+                            div()
+                                .w_full()
+                                .px(px(space::S3_5U))
+                                .py(px(space::S2_5U))
+                                .rounded(px(radius::LG))
+                                .bg(rgb(palette.s1))
+                                .border_1()
+                                .border_color(rgba(palette.line))
+                                .flex()
+                                .items_center()
+                                .gap(px(space::S2U))
+                                .text_size(px(type_scale::legacy::T12))
+                                .child(
+                                    div()
+                                        .font_weight(FontWeight::BOLD)
+                                        .text_color(rgb(palette.done))
+                                        .child("✓"),
+                                )
+                                .child(
+                                    div()
+                                        .text_color(rgb(palette.fg2))
+                                        .child(status_label.clone()),
+                                ),
+                        );
+                        continue;
+                    }
+                    let ResolvedInlineA2UiBlock {
+                        block: a2ui_block,
+                        choice_surface,
+                        provenance,
+                    } = resolved;
+                    let a2ui_block = a2ui_block.as_ref();
+                    let (on_submit_form, on_select_choice, on_toggle) = match mode {
+                        SentinelCardMode::Interactive { allow_toggle } => {
+                            let on_toggle = if allow_toggle {
+                                let toggle_tx = a2ui_ctx.tx.clone();
+                                let toggle_session_id = a2ui_ctx.session_id.clone();
+                                Some(Arc::new(
+                                    move |bid: String, toggle_id: String, enabled: bool| {
+                                        let _ = toggle_tx.try_send(A2UiThreadAction::Toggle {
+                                            session_id: toggle_session_id.clone(),
+                                            block_id: bid,
+                                            toggle_id,
+                                            enabled,
+                                        });
+                                    },
+                                ) as GenUiToggleHandler)
+                            } else {
+                                None
+                            };
+                            let form_tx = a2ui_ctx.tx.clone();
+                            let form_session_id = a2ui_ctx.session_id.clone();
+                            let form_title = a2ui_block.title.clone();
+                            let form_fields = a2ui_block.fields();
+                            let on_submit_form: GenUiFormSubmitHandler =
+                                Arc::new(move |bid: String, values: HashMap<String, String>| {
+                                    let _ = form_tx.try_send(A2UiThreadAction::SubmitForm {
+                                        session_id: form_session_id.clone(),
+                                        block_id: bid,
+                                        title: form_title.clone(),
+                                        fields: form_fields.clone(),
+                                        values,
+                                    });
+                                });
+                            let choice_tx = a2ui_ctx.tx.clone();
+                            let choice_session_id = a2ui_ctx.session_id.clone();
+                            let choice_options = a2ui_block.options();
+                            let on_select_choice: GenUiChoiceHandler =
+                                Arc::new(move |bid: String, option_id: String| {
+                                    let label = choice_submit_label(&choice_options, &option_id);
+                                    let _ = choice_tx.try_send(A2UiThreadAction::SelectChoice {
+                                        session_id: choice_session_id.clone(),
+                                        block_id: bid,
+                                        label,
+                                    });
+                                });
+                            (Some(on_submit_form), Some(on_select_choice), on_toggle)
+                        }
+                        SentinelCardMode::ReadOnly => (None, None, None),
+                    };
+                    let callbacks = GenUiCallbacks {
+                        on_submit_form,
+                        on_select_choice,
+                        on_toggle,
+                    };
+                    let mut ctx = GenUiRenderContext::new("AgentFlow", palette, &callbacks);
+                    ctx.scope_key = Some(&a2ui_ctx.scope_key);
+                    ctx.core_choice_surface = choice_surface;
+                    ctx.provenance = provenance;
+                    ctx.confirm_choice = true;
+                    ctx.banner_override = Some(match a2ui_block.kind {
+                        GenUiKind::Form => {
+                            "모델이 제안한 입력 카드 · 보내면 대화 메시지로 전송됩니다"
+                        }
+                        GenUiKind::ToggleGroup => {
+                            "모델이 제안한 설정 카드 · 누르면 바로 전환됩니다"
+                        }
+                        GenUiKind::ChoiceList => {
+                            "모델이 제안한 선택 카드 · 고른 뒤 선택을 누르면 대화 메시지로 전송됩니다"
+                        }
+                        _ => "모델이 제안한 요약 카드",
+                    });
+                    ctx.toggle_overrides = a2ui_ctx.toggle_overrides.get(&block_id);
+                    if matches!(mode, SentinelCardMode::Interactive { .. }) {
+                        let err_tx = a2ui_ctx.tx.clone();
+                        let err_session_id = a2ui_ctx.session_id.clone();
+                        ctx.on_form_validation_error = Some(Arc::new(move |message: String| {
+                            let _ = err_tx.try_send(A2UiThreadAction::ValidationError {
+                                session_id: err_session_id.clone(),
+                                message,
+                            });
+                        }));
+                    }
+                    ctx.layout_probe = a2ui_ctx.layout_probe.clone();
+                    ctx.click_probe = a2ui_ctx.click_probe.clone();
+                    content = content.child(render_genui_block(a2ui_block, &ctx));
+                    continue;
+                }
+                if is_streaming_item {
+                    content = content.child(
+                        div()
+                            .w_full()
+                            .px(px(space::S3_5U))
+                            .py(px(space::S2_5U))
+                            .rounded(px(radius::LG))
+                            .bg(rgb(palette.s1))
+                            .border_1()
+                            .border_color(rgba(palette.line))
+                            .text_size(px(type_scale::legacy::T12))
+                            .text_color(rgb(palette.fg3))
+                            .child("선택 카드 준비 중…"),
+                    );
+                    continue;
+                }
+                let (styled, links) = render_inline_markdown_with_links(
+                    &raw,
+                    palette,
+                    rgb(palette.fg),
+                    md_style.code_bg,
+                );
+                content = content.child(
+                    div()
+                        .w_full()
+                        .min_w_0()
+                        .max_w_full()
+                        .text_size(px(md_style.text_size_px))
+                        .line_height(px(md_style.line_height_px))
+                        .text_color(rgb(palette.fg))
+                        .child(
+                            SelectableText::new(
+                                md_ctx.next_block_id(),
+                                styled,
+                                selection.clone(),
+                                focus_handle.clone(),
+                                palette.mode,
+                            )
+                            .with_links(links, Some(on_click_link.clone())),
+                        ),
+                );
             }
         }
     }
@@ -12740,5 +13243,428 @@ mod tests {
         let note = card.note.expect("failed note present");
         assert_eq!(note.lead.as_deref(), Some("명령이 실패했습니다."));
         assert!(note.body.contains("pre-turn hook blocked"));
+    }
+
+    #[test]
+    fn express_sentinel_resolves_verified_card_once_with_zero_raw_dsl_prose() {
+        let body = concat!(
+            "후보를 정리했습니다.\n",
+            "<a2ui>\n",
+            "$/selected = \"\"\n",
+            "root = Card(Column([\n",
+            "  Text(\"배포 방식\", \"h2\"),\n",
+            "  ChoicePicker([{ id: \"canary\", label: \"카나리\" }, { id: \"blue\", label: \"블루그린\" }], $/selected)\n",
+            "]))\n",
+            "</a2ui>\n",
+            "선택 후 진행합니다."
+        );
+        let blocks = parse_message_blocks(body);
+        assert_eq!(count_legacy_a2ui_fences(&blocks), 0);
+        assert_eq!(
+            blocks
+                .iter()
+                .filter(|b| matches!(b, MessageBlock::A2UiSentinel { closed: true, .. }))
+                .count(),
+            1
+        );
+        for block in &blocks {
+            if let MessageBlock::Prose(prose) = block {
+                assert!(!prose.contains("<a2ui>"), "{prose}");
+                assert!(!prose.contains("ChoicePicker"), "{prose}");
+            }
+        }
+
+        let entry: desk_protocol::InlineGenUiBlock = serde_json::from_value(serde_json::json!({
+            "blockId": "item-1:0",
+            "fenceIndex": 0,
+            "a2ui": {
+                "version": "1.0",
+                "surfaceId": "item-1:0",
+                "catalogId": "agentflow.a2ui.v1",
+                "root": "root",
+                "components": [
+                    { "id": "root", "component": "Card", "child": "col" },
+                    { "id": "col", "component": "Column", "children": ["t0", "cp0"] },
+                    { "id": "t0", "component": "Text", "text": "배포 방식" },
+                    {
+                        "id": "cp0",
+                        "component": "ChoicePicker",
+                        "options": [
+                            { "id": "canary", "label": "카나리" },
+                            { "id": "blue", "label": "블루그린" }
+                        ],
+                        "value": { "@path": "/selected" }
+                    }
+                ],
+                "dataModel": { "selected": "" }
+            },
+            "block": {
+                "version": "1.0",
+                "surfaceId": "item-1:0",
+                "catalogId": "agentflow.a2ui.v1",
+                "root": "root",
+                "components": [
+                    { "id": "root", "component": "Card", "child": "col" },
+                    { "id": "col", "component": "Column", "children": ["t0", "cp0"] },
+                    { "id": "t0", "component": "Text", "text": "배포 방식" },
+                    {
+                        "id": "cp0",
+                        "component": "ChoicePicker",
+                        "options": [
+                            { "id": "canary", "label": "카나리" },
+                            { "id": "blue", "label": "블루그린" }
+                        ],
+                        "value": { "@path": "/selected" }
+                    }
+                ],
+                "dataModel": { "selected": "" }
+            }
+        }))
+        .expect("inline entry");
+        let core = vec![CoreInlineBlock::resolve("item-1", &entry)];
+        let (resolved, mode) =
+            resolve_session_sentinel_card(true, &core, 0, true, false).expect("verified card");
+        assert_eq!(resolved.block.kind, GenUiKind::ChoiceList);
+        assert_eq!(resolved.block.title, "배포 방식");
+        assert_eq!(resolved.block.options().len(), 2);
+        assert!(resolved.choice_surface.is_none());
+        assert_eq!(
+            mode,
+            SentinelCardMode::Interactive {
+                allow_toggle: false
+            }
+        );
+    }
+
+    #[test]
+    fn unclosed_a2ui_prose_preserves_subsequent_legacy_card_and_markdown_blocks() {
+        let body = concat!(
+            "Use <a2ui> for cards when you need interactive options.\n\n",
+            "## 다음 단계\n\n",
+            "```a2ui\n",
+            "{\"kind\":\"choice_list\",\"title\":\"레거시 카드\",\"content\":{\"options\":[{\"id\":\"a\",\"title\":\"안 A\"}]}}\n",
+            "```\n\n",
+            "```rust\n",
+            "let ok = \"</a2ui>\";\n",
+            "```\n\n",
+            "- 첫 번째 항목\n",
+            "- 두 번째 항목\n\n",
+            "| 항목 | 상태 |\n",
+            "| --- | --- |\n",
+            "| 검증 | 통과 |\n"
+        );
+        let blocks = parse_message_blocks(body);
+        assert_eq!(
+            blocks
+                .iter()
+                .filter(|b| matches!(b, MessageBlock::A2UiSentinel { .. }))
+                .count(),
+            0
+        );
+        assert_eq!(count_legacy_a2ui_fences(&blocks), 1);
+        assert!(blocks.iter().any(|b| matches!(
+            b,
+            MessageBlock::Prose(p) if p.contains("Use <a2ui> for cards")
+        )));
+        assert!(blocks.iter().any(|b| matches!(
+            b,
+            MessageBlock::Heading { level: 2, text } if text == "다음 단계"
+        )));
+        assert!(blocks.iter().any(|b| matches!(
+            b,
+            MessageBlock::Code { lang: Some(lang), content, closed: true }
+                if lang == "a2ui" && content.contains("레거시 카드")
+        )));
+        assert!(blocks.iter().any(|b| matches!(
+            b,
+            MessageBlock::Code { lang: Some(lang), content, closed: true }
+                if lang == "rust" && content.contains("</a2ui>")
+        )));
+        assert!(blocks.iter().any(|b| matches!(
+            b,
+            MessageBlock::BulletList { ordered: false, items }
+                if items == &["첫 번째 항목".to_string(), "두 번째 항목".to_string()]
+        )));
+        assert!(blocks.iter().any(|b| matches!(
+            b,
+            MessageBlock::Table { headers, rows }
+                if headers == &["항목".to_string(), "상태".to_string()] && rows.len() == 1
+        )));
+
+        let over_limit = format!(
+            "{}\n```a2ui\n{{\"kind\":\"choice_list\",\"title\":\"유지\",\"content\":{{\"options\":[{{\"id\":\"a\",\"title\":\"A\"}}]}}}}\n```",
+            vec!["<a2ui>root = Card(Text(\"x\"))</a2ui>"; 9].join("\n")
+        );
+        let over_blocks = parse_message_blocks(&over_limit);
+        assert_eq!(
+            over_blocks
+                .iter()
+                .filter(|b| matches!(b, MessageBlock::A2UiSentinel { .. }))
+                .count(),
+            0
+        );
+        assert_eq!(count_legacy_a2ui_fences(&over_blocks), 1);
+    }
+
+    #[test]
+    fn streaming_tail_emits_unclosed_sentinel_only_while_in_flight() {
+        let in_flight = "안내 문장\n\n<a2ui>\nroot = Card(Text(\"작성 중";
+        let streaming_blocks = parse_streaming_message_blocks(in_flight);
+        assert!(
+            streaming_blocks
+                .iter()
+                .any(|b| matches!(b, MessageBlock::A2UiSentinel { closed: false, .. }))
+        );
+        let completed_blocks = parse_message_blocks(in_flight);
+        assert_eq!(
+            completed_blocks
+                .iter()
+                .filter(|b| matches!(b, MessageBlock::A2UiSentinel { .. }))
+                .count(),
+            0
+        );
+    }
+
+    #[test]
+    fn sentinel_inside_markdown_code_fence_stays_code_and_mixed_indices_align() {
+        let sentinel_before_legacy = concat!(
+            "```rust\n",
+            "let example = \"<a2ui>root = Card(Text(\\\"no\\\"))</a2ui>\";\n",
+            "```\n",
+            "<a2ui>\n",
+            "root = Card(Text(\"요약 카드\"))\n",
+            "</a2ui>\n",
+            "```a2ui\n",
+            "{\"kind\":\"choice_list\",\"title\":\"레거시\",\"content\":{\"options\":[{\"id\":\"a\",\"title\":\"안 A\"}]}}\n",
+            "```"
+        );
+        let legacy_before_sentinel = concat!(
+            "```a2ui\n",
+            "{\"kind\":\"choice_list\",\"title\":\"레거시\",\"content\":{\"options\":[{\"id\":\"a\",\"title\":\"안 A\"}]}}\n",
+            "```\n",
+            "```rust\n",
+            "let example = \"<a2ui>root = Card(Text(\\\"no\\\"))</a2ui>\";\n",
+            "```\n",
+            "<a2ui>\n",
+            "root = Card(Text(\"요약 카드\"))\n",
+            "</a2ui>"
+        );
+
+        let summary_entry: desk_protocol::InlineGenUiBlock =
+            serde_json::from_value(serde_json::json!({
+                "blockId": "item-2:1",
+                "fenceIndex": 1,
+                "a2ui": {
+                    "version": "1.0",
+                    "surfaceId": "item-2:1",
+                    "catalogId": "agentflow.a2ui.v1",
+                    "root": "root",
+                    "components": [
+                        { "id": "root", "component": "Card", "child": "t0" },
+                        { "id": "t0", "component": "Text", "text": "요약 카드" }
+                    ],
+                    "dataModel": {}
+                },
+                "block": {
+                    "version": "1.0",
+                    "surfaceId": "item-2:1",
+                    "catalogId": "agentflow.a2ui.v1",
+                    "root": "root",
+                    "components": [
+                        { "id": "root", "component": "Card", "child": "t0" },
+                        { "id": "t0", "component": "Text", "text": "요약 카드" }
+                    ],
+                    "dataModel": {}
+                }
+            }))
+            .expect("summary entry");
+        let core = vec![CoreInlineBlock::resolve("item-2", &summary_entry)];
+
+        for body in [sentinel_before_legacy, legacy_before_sentinel] {
+            let blocks = parse_message_blocks(body);
+            assert_eq!(count_legacy_a2ui_fences(&blocks), 1);
+            assert_eq!(
+                blocks
+                    .iter()
+                    .filter(|b| matches!(b, MessageBlock::A2UiSentinel { closed: true, .. }))
+                    .count(),
+                1
+            );
+            assert!(blocks.iter().any(|b| matches!(
+                b,
+                MessageBlock::Code {
+                    lang: Some(lang),
+                    content,
+                    closed: true
+                } if lang == "rust" && content.contains("<a2ui>")
+            )));
+            for block in &blocks {
+                if let MessageBlock::Prose(prose) = block {
+                    assert!(!prose.contains("<a2ui>"), "{prose}");
+                }
+            }
+
+            let sentinel_index = count_legacy_a2ui_fences(&blocks);
+            assert_eq!(sentinel_index, 1);
+            let (resolved, _) =
+                resolve_session_sentinel_card(true, &core, sentinel_index, true, false)
+                    .expect("summary resolves at legacy_fence_count + 0");
+            assert_eq!(resolved.block.kind, GenUiKind::PreviewCard);
+            assert_eq!(resolved.block.title, "요약 카드");
+        }
+    }
+
+    #[test]
+    fn rejected_express_and_direct_json_sentinels_fail_closed_with_zero_cards() {
+        let rejected_doc = concat!(
+            "<a2ui>\nroot = Card(Modal(Text(\"blocked\")))\n</a2ui>\n",
+            "<a2ui-json>\n{\"kind\":\"toggle_group\",\"title\":\"spoof\",\"toggles\":[{\"id\":\"t1\",\"label\":\"x\",\"enabled\":true}]}\n</a2ui-json>"
+        );
+        let blocks = parse_message_blocks(rejected_doc);
+        assert_eq!(
+            blocks
+                .iter()
+                .filter(|b| matches!(b, MessageBlock::A2UiSentinel { closed: true, .. }))
+                .count(),
+            2
+        );
+        let empty_core: Vec<CoreInlineBlock> = Vec::new();
+        assert!(resolve_session_sentinel_card(true, &empty_core, 0, true, true).is_none());
+        assert!(resolve_session_sentinel_card(true, &empty_core, 1, true, true).is_none());
+        assert!(resolve_session_sentinel_card(false, &empty_core, 0, true, true).is_none());
+    }
+
+    #[test]
+    fn express_sentinel_replays_read_only_on_reconnect_or_historical_turn() {
+        let entry: desk_protocol::InlineGenUiBlock = serde_json::from_value(serde_json::json!({
+            "blockId": "item-3:0",
+            "fenceIndex": 0,
+            "a2ui": {
+                "version": "1.0",
+                "surfaceId": "item-3:0",
+                "catalogId": "agentflow.a2ui.v1",
+                "root": "root",
+                "components": [
+                    { "id": "root", "component": "Card", "child": "col" },
+                    { "id": "col", "component": "Column", "children": ["t0", "tf0", "btn0"] },
+                    { "id": "t0", "component": "Text", "text": "배포 정보" },
+                    { "id": "tf0", "component": "TextField", "label": "환경", "value": { "@path": "/env" } },
+                    { "id": "btn0", "component": "Button", "child": "btn0_t", "action": { "event": { "name": "form.submit" } } },
+                    { "id": "btn0_t", "component": "Text", "text": "보내기" }
+                ],
+                "dataModel": { "env": "" }
+            },
+            "block": {
+                "version": "1.0",
+                "surfaceId": "item-3:0",
+                "catalogId": "agentflow.a2ui.v1",
+                "root": "root",
+                "components": [
+                    { "id": "root", "component": "Card", "child": "col" },
+                    { "id": "col", "component": "Column", "children": ["t0", "tf0", "btn0"] },
+                    { "id": "t0", "component": "Text", "text": "배포 정보" },
+                    { "id": "tf0", "component": "TextField", "label": "환경", "value": { "@path": "/env" } },
+                    { "id": "btn0", "component": "Button", "child": "btn0_t", "action": { "event": { "name": "form.submit" } } },
+                    { "id": "btn0_t", "component": "Text", "text": "보내기" }
+                ],
+                "dataModel": { "env": "" }
+            }
+        }))
+        .expect("form entry");
+        let core = vec![CoreInlineBlock::resolve("item-3", &entry)];
+        let (resolved, mode) =
+            resolve_session_sentinel_card(true, &core, 0, false, true).expect("read-only replay");
+        assert_eq!(resolved.block.kind, GenUiKind::Form);
+        assert_eq!(mode, SentinelCardMode::ReadOnly);
+    }
+
+    #[test]
+    fn express_choice_sentinel_preserves_multi_text_notes_and_renders_active_and_readonly() {
+        let surface = serde_json::json!({
+            "version": "1.0",
+            "surfaceId": "item-4:0",
+            "catalogId": "agentflow.a2ui.v1",
+            "root": "root",
+            "components": [
+                { "id": "root", "component": "Card", "child": "col" },
+                { "id": "col", "component": "Column", "children": ["t0", "t1", "t2", "cp0", "btn0"] },
+                { "id": "t0", "component": "Text", "text": "배포 전략 선택", "variant": "h2" },
+                { "id": "t1", "component": "Text", "text": "주의: 프로덕션 트래픽에 즉시 반영됩니다." },
+                {
+                    "id": "t2",
+                    "component": "Text",
+                    "text": {
+                        "@call": "formatString",
+                        "args": { "value": "대상: ${/target} / 선택: ${/selected}" }
+                    }
+                },
+                {
+                    "id": "cp0",
+                    "component": "ChoicePicker",
+                    "options": [
+                        { "id": "canary", "label": "카나리 배포" },
+                        { "id": "bluegreen", "label": "블루그린 배포" }
+                    ],
+                    "value": { "@path": "/selected" }
+                },
+                {
+                    "id": "btn0",
+                    "component": "Button",
+                    "child": "btn0_t",
+                    "action": { "event": { "name": "choice.submit" } }
+                },
+                { "id": "btn0_t", "component": "Text", "text": "계속" }
+            ],
+            "dataModel": { "target": "prod-kr", "selected": "canary" }
+        });
+        let entry: desk_protocol::InlineGenUiBlock = serde_json::from_value(serde_json::json!({
+            "blockId": "item-4:0",
+            "fenceIndex": 0,
+            "a2ui": surface,
+            "block": surface
+        }))
+        .expect("multi-text choice entry");
+        let core = vec![CoreInlineBlock::resolve("item-4", &entry)];
+
+        let (active, active_mode) =
+            resolve_session_sentinel_card(true, &core, 0, true, false).expect("active card");
+        assert_eq!(active.block.kind, GenUiKind::ChoiceList);
+        assert_eq!(active.block.title, "배포 전략 선택");
+        assert_eq!(
+            active.block.subtitle.as_deref(),
+            Some("주의: 프로덕션 트래픽에 즉시 반영됩니다.\n대상: prod-kr / 선택: canary")
+        );
+        assert_eq!(active.block.a2ui_subtitle_items().len(), 2);
+        assert_eq!(
+            active_mode,
+            SentinelCardMode::Interactive {
+                allow_toggle: false
+            }
+        );
+
+        let (readonly, readonly_mode) =
+            resolve_session_sentinel_card(true, &core, 0, false, true).expect("readonly card");
+        assert_eq!(readonly.block.kind, GenUiKind::ChoiceList);
+        assert_eq!(readonly.block.title, "배포 전략 선택");
+        assert_eq!(
+            readonly.block.subtitle.as_deref(),
+            Some("주의: 프로덕션 트래픽에 즉시 반영됩니다.\n대상: prod-kr / 선택: canary")
+        );
+        assert_eq!(readonly_mode, SentinelCardMode::ReadOnly);
+
+        let callbacks = crate::genui_view::GenUiCallbacks::default();
+        let active_ctx = crate::genui_view::GenUiRenderContext::new(
+            "AgentFlow",
+            &crate::theme::DARK_PALETTE,
+            &callbacks,
+        );
+        let _ = crate::genui_view::render_genui_block(&active.block, &active_ctx);
+        let mut readonly_ctx = crate::genui_view::GenUiRenderContext::new(
+            "AgentFlow",
+            &crate::theme::DARK_PALETTE,
+            &callbacks,
+        );
+        readonly_ctx.selected_choice_id = Some("bluegreen");
+        let _ = crate::genui_view::render_genui_block(&readonly.block, &readonly_ctx);
     }
 }

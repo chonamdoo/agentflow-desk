@@ -766,6 +766,7 @@ pub use auto_mode_fallback::{
 pub struct ClaudeAdapter;
 
 impl ProviderAdapter for ClaudeAdapter {
+    const SKILL_TRANSPORT: super::SkillTransport = super::SkillTransport::StdioConfig;
     const DESCRIPTOR: ProviderDescriptor = ProviderDescriptor {
         id: "claude",
         aliases: &["claude-code"],
@@ -831,6 +832,8 @@ impl ProviderAdapter for ClaudeAdapter {
             supports_isolated_bot_resume: false,
             read_only: crate::providers::ReadOnlySupport::Native,
             usage_mode: UsageMode::PerTurnDelta,
+            live_todo_stream: crate::providers::StructuredProgressSupport::Supported,
+            live_subagent_stream: crate::providers::StructuredProgressSupport::Supported,
         },
         cli_update: CliUpdateSpec {
             update_argv: &["update"],
@@ -1287,6 +1290,19 @@ impl ClaudeAdapter {
                         &wi.allowed_tool_names,
                     );
                 }
+                if request
+                    .permission
+                    .allows_lsp_bridge(IsolationScope::Session)
+                    && let Some(lsp) = &request.lsp_bridge_mcp
+                    && let Some(config_path) = &lsp.mcp_config_path
+                {
+                    append_claude_mcp_attachment(
+                        &mut args,
+                        config_path,
+                        &lsp.server_name,
+                        &lsp.allowed_tool_names,
+                    );
+                }
                 if let Some(ro) = &request.readonly_mcp
                     && let Some(config_path) = &ro.mcp_config_path
                 {
@@ -1421,6 +1437,10 @@ impl ClaudeAdapter {
 }
 
 impl TurnLauncher for ClaudeAdapter {
+    fn checked_launch(&self, request: &TurnRequest<'_>) -> Result<TurnTransport, ProviderError> {
+        self.try_launch(request)
+    }
+
     fn launch(&self, request: &TurnRequest<'_>) -> TurnTransport {
         self.try_launch(request)
             .unwrap_or_else(|err| panic!("claude isolation check failed closed: {err}"))
@@ -1562,33 +1582,44 @@ fn apply_claude_model_usage(model_usage: &Value, snapshot: &mut CliUsageSnapshot
     let mut reasoning = 0i64;
     let mut sum_cost = 0.0f64;
     let mut any_cost = false;
+    let mut any_tokens_field = false;
 
     for (model_name, entry) in map {
-        let e_in = json_i64(entry, &["inputTokens", "input_tokens"]).unwrap_or(0);
-        let e_out = json_i64(entry, &["outputTokens", "output_tokens"]).unwrap_or(0);
-        let e_cr = json_i64(
+        let e_in_opt = json_i64(entry, &["inputTokens", "input_tokens"]);
+        let e_out_opt = json_i64(entry, &["outputTokens", "output_tokens"]);
+        let e_cr_opt = json_i64(
             entry,
             &[
                 "cacheReadInputTokens",
                 "cache_read_input_tokens",
                 "cacheReadTokens",
             ],
-        )
-        .unwrap_or(0);
-        let e_cw = json_i64(
+        );
+        let e_cw_opt = json_i64(
             entry,
             &[
                 "cacheCreationInputTokens",
                 "cache_creation_input_tokens",
                 "cacheWriteTokens",
             ],
-        )
-        .unwrap_or(0);
-        let e_reas = json_i64(
+        );
+        let e_reas_opt = json_i64(
             entry,
             &["thinkingTokens", "thinking_tokens", "reasoningTokens"],
-        )
-        .unwrap_or(0);
+        );
+        if e_in_opt.is_some()
+            || e_out_opt.is_some()
+            || e_cr_opt.is_some()
+            || e_cw_opt.is_some()
+            || e_reas_opt.is_some()
+        {
+            any_tokens_field = true;
+        }
+        let e_in = e_in_opt.unwrap_or(0);
+        let e_out = e_out_opt.unwrap_or(0);
+        let e_cr = e_cr_opt.unwrap_or(0);
+        let e_cw = e_cw_opt.unwrap_or(0);
+        let e_reas = e_reas_opt.unwrap_or(0);
         input += e_in;
         output += e_out;
         cache_read += e_cr;
@@ -1621,6 +1652,9 @@ fn apply_claude_model_usage(model_usage: &Value, snapshot: &mut CliUsageSnapshot
         snapshot.cache_read_tokens = cache_read;
         snapshot.cache_write_tokens = cache_write;
         snapshot.reasoning_tokens = reasoning;
+    }
+    if any_tokens_field {
+        snapshot.usage_observed = true;
     }
     if snapshot.reported_cost_usd.is_none() && any_cost {
         snapshot.reported_cost_usd = Some(sum_cost);
@@ -1747,9 +1781,9 @@ fn apply_claude_result_object(res: &Value, snapshot: &mut CliUsageSnapshot) {
         snapshot.reported_cost_usd = Some(cost);
     }
     if let Some(usage) = res.get("usage").filter(|u| u.is_object()) {
-        snapshot.input_tokens = json_i64(usage, &["input_tokens", "inputTokens"]).unwrap_or(0);
-        snapshot.output_tokens = json_i64(usage, &["output_tokens", "outputTokens"]).unwrap_or(0);
-        snapshot.cache_read_tokens = json_i64(
+        let inp_opt = json_i64(usage, &["input_tokens", "inputTokens"]);
+        let out_opt = json_i64(usage, &["output_tokens", "outputTokens"]);
+        let cr_opt = json_i64(
             usage,
             &[
                 "cache_read_input_tokens",
@@ -1757,18 +1791,16 @@ fn apply_claude_result_object(res: &Value, snapshot: &mut CliUsageSnapshot) {
                 "cache_read_tokens",
                 "cached_input_tokens",
             ],
-        )
-        .unwrap_or(0);
-        snapshot.cache_write_tokens = json_i64(
+        );
+        let cw_opt = json_i64(
             usage,
             &[
                 "cache_creation_input_tokens",
                 "cacheCreationInputTokens",
                 "cache_write_tokens",
             ],
-        )
-        .unwrap_or(0);
-        snapshot.reasoning_tokens = json_i64(
+        );
+        let reas_opt = json_i64(
             usage,
             &[
                 "thinking_tokens",
@@ -1776,8 +1808,20 @@ fn apply_claude_result_object(res: &Value, snapshot: &mut CliUsageSnapshot) {
                 "reasoning_tokens",
                 "reasoningTokens",
             ],
-        )
-        .unwrap_or(0);
+        );
+        if inp_opt.is_some()
+            || out_opt.is_some()
+            || cr_opt.is_some()
+            || cw_opt.is_some()
+            || reas_opt.is_some()
+        {
+            snapshot.usage_observed = true;
+        }
+        snapshot.input_tokens = inp_opt.unwrap_or(0);
+        snapshot.output_tokens = out_opt.unwrap_or(0);
+        snapshot.cache_read_tokens = cr_opt.unwrap_or(0);
+        snapshot.cache_write_tokens = cw_opt.unwrap_or(0);
+        snapshot.reasoning_tokens = reas_opt.unwrap_or(0);
         let (w5m, w1h, has_granular) =
             extract_claude_cache_creation_split(usage, snapshot.cache_write_tokens);
         if has_granular {
@@ -2501,6 +2545,7 @@ mod tests {
             routing: None,
             readonly_mcp: None,
             session_work_items_mcp: None,
+            lsp_bridge_mcp: None,
             skill_mcp: None,
             external_mcp: None,
             attachments: &[],
@@ -2540,6 +2585,7 @@ mod tests {
             routing: None,
             readonly_mcp: None,
             session_work_items_mcp: None,
+            lsp_bridge_mcp: None,
             skill_mcp: None,
             external_mcp: None,
             attachments: &[],
@@ -2582,6 +2628,7 @@ mod tests {
                 routing: None,
                 readonly_mcp: None,
                 session_work_items_mcp: None,
+                lsp_bridge_mcp: None,
                 skill_mcp: None,
                 external_mcp: None,
                 attachments: &[],
@@ -2692,6 +2739,7 @@ mod tests {
             routing: None,
             readonly_mcp: None,
             session_work_items_mcp: None,
+            lsp_bridge_mcp: None,
             skill_mcp: None,
             external_mcp: None,
             attachments: &[],
@@ -2776,6 +2824,7 @@ mod tests {
             routing: None,
             readonly_mcp: None,
             session_work_items_mcp: None,
+            lsp_bridge_mcp: None,
             skill_mcp: None,
             external_mcp: None,
             attachments: &[],
@@ -2828,6 +2877,7 @@ mod tests {
                 routing: None,
                 readonly_mcp: None,
                 session_work_items_mcp: None,
+                lsp_bridge_mcp: None,
                 skill_mcp: None,
                 external_mcp: None,
                 attachments: &[],

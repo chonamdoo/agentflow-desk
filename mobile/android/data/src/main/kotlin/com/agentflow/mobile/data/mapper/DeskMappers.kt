@@ -138,6 +138,7 @@ import com.agentflow.mobile.core.network.dto.WorkflowHandoffDto
 import com.agentflow.mobile.core.network.dto.WorkflowRunDto
 import java.time.Instant
 import java.time.LocalDate
+import java.time.OffsetDateTime
 import java.time.ZoneId
 import java.time.format.DateTimeFormatter
 import java.util.Locale
@@ -178,7 +179,8 @@ object DeskMappers {
     }
 
     fun mapApproval(dto: BotApprovalDto, matchingCard: NeedsYouCardDto?): BotApprovalItem {
-        val actionClass = ActionClass.fromWire(matchingCard?.descriptor?.actionClass ?: dto.actionClass)
+        val descriptorDto = matchingCard?.descriptor ?: dto.descriptor
+        val actionClass = ActionClass.fromWire(descriptorDto?.actionClass ?: dto.actionClass)
         val summary = (dto.summary ?: matchingCard?.summary)?.let(::mapSummary)
         val sendPreview = (dto.sendPreview ?: matchingCard?.sendPreview)?.let(::mapOutboundSendPreview)
         return BotApprovalItem(
@@ -188,11 +190,11 @@ object DeskMappers {
             runId = dto.runId,
             actionId = dto.actionId,
             descriptor = ActionDescriptor(
-                toolName = firstNonBlank(summary?.tool, matchingCard?.descriptor?.tool, dto.actionId),
+                toolName = firstNonBlank(summary?.tool, descriptorDto?.tool, dto.actionId),
                 actionClass = actionClass,
                 target = firstNonBlank(
                     summary?.target,
-                    matchingCard?.descriptor?.target,
+                    descriptorDto?.target,
                     sendPreview?.recipientsOrTarget?.joinToString(", "),
                     dto.runId,
                 ),
@@ -202,8 +204,10 @@ object DeskMappers {
                 tainted = dto.tainted,
             ),
             botProseNote = "",
-            createdAtEpochMs = parseInstantMs(dto.createdAt) ?: summary?.createdAtEpochMs ?: 0L,
-            expiresAtEpochMs = dto.expiresAtMs,
+            createdAtEpochMs = parseWireTimestampMs(dto.createdAt) ?: summary?.createdAtEpochMs ?: 0L,
+            expiresAtEpochMs = parseWireTimestampMs(dto.expiresAt)
+                ?: dto.expiresAtMs.takeIf { it > 0L }?.let(::normalizeEpochMs)
+                ?: 0L,
             cardId = matchingCard?.cardId?.ifBlank { dto.cardId } ?: dto.cardId,
             summary = summary,
             sendPreview = sendPreview,
@@ -433,6 +437,7 @@ object DeskMappers {
         approvals: List<BotApprovalItem>,
         nowMs: Long,
         zone: ZoneId = ZoneId.systemDefault(),
+        parallelReviewAvailable: Boolean = false,
     ): List<BoardCard> {
         val cards = mutableListOf<BoardCard>()
         approvals.forEach { item ->
@@ -473,6 +478,7 @@ object DeskMappers {
                         run.attempt?.takeIf { it.n > 0 }?.let { append(" · ").append(it.task).append(" #").append(it.n) }
                     }
                 }
+                val headSha = project.prs.firstOrNull { it.run == run.run }?.sha?.takeIf { it.isNotBlank() }
                 cards += BoardCard(
                     id = "run:${project.id}:${run.run}",
                     title = title,
@@ -485,6 +491,13 @@ object DeskMappers {
                     projectId = project.id,
                     runId = run.run,
                     avatarSeed = "${project.id}/${run.run}",
+                    parallelReview = ParallelReviewMapper.mapRunReview(
+                        runId = run.run,
+                        projectId = project.id,
+                        headSha = headSha,
+                        dto = run.review,
+                        parallelReviewAvailable = parallelReviewAvailable,
+                    ),
                 )
             }
             project.cards.filter { it.run == null }.forEach { card ->
@@ -892,18 +905,23 @@ object DeskMappers {
         )
     }
 
-    fun mapEvidenceTargets(af: AfStateDto?, sessions: List<SessionDto>): List<EvidenceTarget> {
+    fun mapEvidenceTargets(
+        af: AfStateDto?,
+        sessions: List<SessionDto>,
+        parallelReviewAvailable: Boolean = false,
+    ): List<EvidenceTarget> {
         val out = mutableListOf<EvidenceTarget>()
         af?.projects.orEmpty().forEach { project ->
             val titlesByRun = project.cards.mapNotNull { card -> card.run?.let { it to card } }.toMap()
             project.runs.forEach { run ->
+                val headSha = project.prs.firstOrNull { it.run == run.run }?.sha?.takeIf { it.isNotBlank() }
                 out += EvidenceTarget(
                     runId = run.run,
                     projectId = project.id,
                     title = titlesByRun[run.run]?.title?.takeIf { it.isNotBlank() } ?: run.run,
                     cardState = mapCardState(run.cardState),
                     sessionId = sessions.firstOrNull { (it.afRun ?: it.afRunCamel) == run.run }?.id,
-                    headSha = project.prs.firstOrNull { it.run == run.run }?.sha?.takeIf { it.isNotBlank() },
+                    headSha = headSha,
                     actions = run.actions.mapIndexedNotNull { index, action ->
                         if (action.op.isBlank()) {
                             null
@@ -911,6 +929,13 @@ object DeskMappers {
                             AfActionRef(index, action.op, PrimaryUiLabels.actionOpLabelKo(action.op, action.label ?: action.decision))
                         }
                     },
+                    parallelReview = ParallelReviewMapper.mapRunReview(
+                        runId = run.run,
+                        projectId = project.id,
+                        headSha = headSha,
+                        dto = run.review,
+                        parallelReviewAvailable = parallelReviewAvailable,
+                    ),
                 )
             }
         }
@@ -1342,9 +1367,18 @@ object DeskMappers {
         IncidentOverviewParser.parse(dto)
 
     fun parseInstantMs(raw: String?): Long? =
-        raw?.takeIf { it.isNotBlank() }?.let { runCatching { Instant.parse(it).toEpochMilli() }.getOrNull() }
+        raw?.trim()?.takeIf { it.isNotEmpty() }?.let { text ->
+            runCatching { OffsetDateTime.parse(text).toInstant().toEpochMilli() }.getOrNull()
+                ?: runCatching { Instant.parse(text).toEpochMilli() }.getOrNull()
+        }
 
-    /** The projection reports epoch milliseconds; tolerate seconds so a unit mismatch never shows 1970. */
+    fun parseWireTimestampMs(raw: JsonPrimitive?): Long? {
+        if (raw == null || raw is JsonNull) return null
+        val text = raw.contentOrNull?.trim()?.takeIf { it.isNotEmpty() } ?: return null
+        text.toLongOrNull()?.takeIf { it > 0L }?.let { return normalizeEpochMs(it) }
+        return parseInstantMs(text)
+    }
+
     fun normalizeEpochMs(value: Long): Long = if (value in 1..99_999_999_999L) value * 1000L else value
 
     private fun formatClock(epochMs: Long, zone: ZoneId): String =

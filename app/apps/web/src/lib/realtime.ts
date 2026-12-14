@@ -2,6 +2,9 @@ import {
   BotChatMessageEnvelope as BotChatMessageEnvelopeSchema,
   type BotChatMessageEvent,
   BotChatMessageEvent as BotChatMessageEventSchema,
+  BotChatProgressEnvelope as BotChatProgressEnvelopeSchema,
+  type BotChatProgressEvent,
+  BotChatProgressEvent as BotChatProgressEventSchema,
   type BotRealtimeEvent,
   BotRealtimeEvent as BotRealtimeEventSchema,
   type EventEnvelope,
@@ -12,7 +15,20 @@ import {
   type Snapshot,
 } from "@codeden/contracts";
 import type { QueryClient } from "@tanstack/react-query";
+import {
+  recordBotChatProgress,
+  recordBotChatTerminal,
+  resetBotChatProgressStore,
+} from "@/components/bots/bot-chat-progress";
+import { isBotChatRowTerminal } from "@/components/bots/bot-chat-state";
+import { sessionToolApprovalsKey } from "@/components/thread/session-tool-approvals";
 import { usageKeys } from "@/components/usage/api";
+import {
+  sessionWorkItemsHistoryKey,
+  sessionWorkItemsKey,
+} from "@/components/workbench/work-items-api";
+import { purgePersistedComposerDrafts } from "@/stores/composer";
+import { getComposerDraftAuthEpoch } from "@/stores/composer-draft-storage";
 import { useConnectionStore } from "@/stores/connection";
 import { useTranscriptsStore } from "@/stores/transcripts";
 import { recordAfSnapshotCards } from "./af-diagnostics";
@@ -38,10 +54,12 @@ import { updatesKey } from "./updates";
 type EnvelopeListener = (env: EventEnvelope) => void;
 type BotEventListener = (event: BotRealtimeEvent) => void;
 type BotChatMessageListener = (event: BotChatMessageEvent) => void;
+type BotChatProgressListener = (event: BotChatProgressEvent) => void;
 const GITHUB_EVENTS = new Set<string>(GITHUB_EVENT_TYPES);
 const listeners = new Set<EnvelopeListener>();
 const botListeners = new Set<BotEventListener>();
 const botChatMessageListeners = new Set<BotChatMessageListener>();
+const botChatProgressListeners = new Set<BotChatProgressListener>();
 
 /** Subscribe to every parsed live event (toasts, notifications, cache invalidation). */
 export function onLiveEvent(listener: EnvelopeListener): () => void {
@@ -59,16 +77,48 @@ export function onBotChatMessageEvent(listener: BotChatMessageListener): () => v
   return () => botChatMessageListeners.delete(listener);
 }
 
+export function onBotChatProgressEvent(listener: BotChatProgressListener): () => void {
+  botChatProgressListeners.add(listener);
+  return () => botChatProgressListeners.delete(listener);
+}
+
 export function dispatchBotEvent(event: BotRealtimeEvent): void {
   const parsed = BotRealtimeEventSchema.safeParse(event);
   if (!parsed.success) return;
+  if (parsed.data.type === "bot.chat.done") {
+    recordBotChatTerminal(
+      parsed.data.payload.botId,
+      parsed.data.payload.messageId,
+      parsed.data.payload.conversationId ?? "",
+    );
+  }
   for (const listener of botListeners) listener(parsed.data);
 }
 
 export function dispatchBotChatMessageEvent(event: BotChatMessageEvent): void {
   const parsed = BotChatMessageEventSchema.safeParse(event);
   if (!parsed.success) return;
+  if (
+    isBotChatRowTerminal({
+      phase: parsed.data.payload.phase,
+      statusCode: parsed.data.payload.statusCode,
+      isFinal: parsed.data.payload.isFinal,
+    })
+  ) {
+    recordBotChatTerminal(
+      parsed.data.payload.botId,
+      parsed.data.payload.messageId,
+      parsed.data.payload.conversationId,
+    );
+  }
   for (const listener of botChatMessageListeners) listener(parsed.data);
+}
+
+export function dispatchBotChatProgressEvent(event: BotChatProgressEvent): void {
+  const parsed = BotChatProgressEventSchema.safeParse(event);
+  if (!parsed.success) return;
+  recordBotChatProgress(parsed.data);
+  for (const listener of botChatProgressListeners) listener(parsed.data);
 }
 
 /** Queries that depend on a session's working tree, refreshed when it changes. */
@@ -97,6 +147,22 @@ function invalidateWorkbench(queryClient: QueryClient, env: EventEnvelope): void
       env.type === "message.queued" ? env.payload.message.sessionId : env.payload.sessionId;
     void queryClient.invalidateQueries({ queryKey: ["session-detail", id] });
   }
+  if (env.type === "session.work_items.updated") {
+    const id = env.payload.sessionId || env.sessionId;
+    if (id) {
+      void queryClient.invalidateQueries({ queryKey: sessionWorkItemsKey(id) });
+      void queryClient.invalidateQueries({ queryKey: sessionWorkItemsHistoryKey(id) });
+    }
+  }
+  if (
+    env.type === "session.tool_approval.requested" ||
+    env.type === "session.tool_approval.resolved"
+  ) {
+    const id = env.payload.sessionId || env.sessionId;
+    if (id) {
+      void queryClient.invalidateQueries({ queryKey: sessionToolApprovalsKey(id) });
+    }
+  }
 }
 
 /**
@@ -119,6 +185,85 @@ export function startRealtime(client: CodeDenClient, queryClient: QueryClient): 
   let projectionRetryTimer: ReturnType<typeof setTimeout> | undefined;
   let projectionRetryDelay = 500;
 
+  const identity = client.draftIdentity;
+  let identityRequest: AbortController | undefined;
+  let retryIdentity = false;
+
+  const suspendDrafts = () => {
+    identityRequest?.abort();
+    retryIdentity = false;
+    useConnectionStore.setState({ draftScope: null, checkingDrafts: true });
+  };
+
+  const verifyDrafts = async (expectedInstance?: string) => {
+    if (!identity || stopped || restartInProgress || conn().auth !== "ok") return;
+    suspendDrafts();
+    const request = new AbortController();
+    identityRequest = request;
+    const epoch = getComposerDraftAuthEpoch();
+    const current = () =>
+      !stopped &&
+      !request.signal.aborted &&
+      conn().auth === "ok" &&
+      conn().draftScope === null &&
+      getComposerDraftAuthEpoch() === epoch;
+    const timeout = setTimeout(() => {
+      if (!current()) return;
+      request.abort();
+      retryIdentity = true;
+    }, 8_000);
+    try {
+      const verified = await identity.read(request.signal, () => {
+        if (current()) conn().setAuth("unauthorized");
+      });
+      if (!current()) return;
+      if (expectedInstance && verified && verified.instanceId !== expectedInstance) {
+        retryIdentity = true;
+        return;
+      }
+      if (!verified || verified.scope.origin !== identity.origin) {
+        purgePersistedComposerDrafts();
+        useConnectionStore.setState({ checkingDrafts: false });
+        return;
+      }
+      useConnectionStore.setState({
+        draftScope: verified.scope,
+        hostInstanceId: verified.instanceId,
+        checkingDrafts: false,
+      });
+    } catch (error) {
+      if (!current()) return;
+      if (error instanceof ApiRequestError && error.status === 401) {
+        conn().setAuth("unauthorized");
+      } else {
+        retryIdentity = true;
+      }
+    } finally {
+      clearTimeout(timeout);
+    }
+  };
+
+  if (identity) {
+    if (conn().draftScope && conn().draftScope?.origin !== identity.origin) {
+      purgePersistedComposerDrafts();
+    }
+    useConnectionStore.setState({ auth: "unknown", draftScope: null, checkingDrafts: true });
+  }
+  const offIdentity = useConnectionStore.subscribe((next, prev) => {
+    if (!identity || stopped) return;
+    if (next.auth !== "ok") {
+      identityRequest?.abort();
+      return;
+    }
+    if (restartInProgress) return;
+    const hostChanged = next.hostInstanceId !== prev.hostInstanceId && next.hostInstanceId !== null;
+    const recovered =
+      next.lastHealthyAt !== prev.lastHealthyAt && (prev.disconnected || retryIdentity);
+    if ((hostChanged && next.draftScope === prev.draftScope) || recovered) {
+      void verifyDrafts(next.hostInstanceId ?? undefined);
+    }
+  });
+
   let previousSocketState: string = "connecting";
   let hasOpenedOnce = false;
   conn().setSocket("connecting");
@@ -128,6 +273,8 @@ export function startRealtime(client: CodeDenClient, queryClient: QueryClient): 
     previousSocketState = state;
     conn().setSocket(state);
     if (reconnected && !stopped) {
+      resetBotChatProgressStore();
+      void verifyDrafts();
       invalidateOtherQueries();
     }
   });
@@ -141,6 +288,17 @@ export function startRealtime(client: CodeDenClient, queryClient: QueryClient): 
       }
       return;
     }
+    const botChatProgress = BotChatProgressEnvelopeSchema.safeParse(raw);
+    if (botChatProgress.success) {
+      const event: BotChatProgressEvent = {
+        type: botChatProgress.data.type,
+        payload: botChatProgress.data.payload,
+        ts: botChatProgress.data.ts,
+      };
+      recordBotChatProgress(event);
+      for (const listener of botChatProgressListeners) listener(event);
+      return;
+    }
     const botChatMessage = BotChatMessageEnvelopeSchema.safeParse(raw);
     if (botChatMessage.success) {
       const env = botChatMessage.data;
@@ -150,12 +308,32 @@ export function startRealtime(client: CodeDenClient, queryClient: QueryClient): 
         payload: env.payload,
         ts: env.ts,
       };
+      if (
+        isBotChatRowTerminal({
+          phase: event.payload.phase,
+          statusCode: event.payload.statusCode,
+          isFinal: event.payload.isFinal,
+        })
+      ) {
+        recordBotChatTerminal(
+          event.payload.botId,
+          event.payload.messageId,
+          event.payload.conversationId,
+        );
+      }
       for (const listener of botChatMessageListeners) listener(event);
       return;
     }
     const parsed = EventEnvelopeSchema.safeParse(raw);
-    if (!parsed.success) return; // Unknown event types are skipped (newer server).
+    if (!parsed.success) return;
     const env = parsed.data;
+    if (env.type === "bot.chat.done") {
+      recordBotChatTerminal(
+        env.payload.botId,
+        env.payload.messageId,
+        env.payload.conversationId ?? "",
+      );
+    }
     if (isAgentEnvelope(env)) {
       useTranscriptsStore.getState().apply(env.sessionId, env.payload, env.seq, env.ts);
       if (env.payload.type === "session.updated" && env.payload.commands !== undefined) {
@@ -232,11 +410,13 @@ export function startRealtime(client: CodeDenClient, queryClient: QueryClient): 
   };
 
   const recoverRestart = async () => {
+    const epoch = getComposerDraftAuthEpoch();
     const read = snapshotReadGuard(queryClient);
     try {
       const snap = await client.getSnapshot();
       recordAfSnapshotCards(snap.af, { fromLiveUpdate: true });
-      if (stopped) return;
+      if (stopped || epoch !== getComposerDraftAuthEpoch() || conn().auth === "unauthorized")
+        return;
       const next = mergeGuardedSnapshot(
         queryClient.getQueryData<Snapshot>(snapshotKey),
         snap,
@@ -247,13 +427,18 @@ export function startRealtime(client: CodeDenClient, queryClient: QueryClient): 
       advanceSnapshotEpoch(queryClient);
       queryClient.setQueryData(snapshotKey, next);
       restartInProgress = false;
+      void verifyDrafts();
       retryDelay = 500;
       conn().setSeq(next.seq);
       conn().setRunner(next.runner, next.runners);
       invalidateOtherQueries();
       connect(next.seq);
-    } catch {
-      if (stopped) return;
+    } catch (error) {
+      if (stopped || epoch !== getComposerDraftAuthEpoch()) return;
+      if (error instanceof ApiRequestError && error.status === 401) {
+        conn().setAuth("unauthorized");
+        return;
+      }
       retryTimer = setTimeout(() => void recoverRestart(), retryDelay);
       retryDelay = Math.min(retryDelay * 2, 10_000);
     }
@@ -348,10 +533,11 @@ export function startRealtime(client: CodeDenClient, queryClient: QueryClient): 
           if (!restartInProgress) for (const e of msg.events) apply(e);
           break;
         case "resync":
-          // The server can't replay the gap: reload everything and resubscribe.
+          resetBotChatProgressStore();
           if (msg.reason === "server_restarted") {
             if (!restartInProgress) {
               restartInProgress = true;
+              if (identity) suspendDrafts();
               generation += 1;
               inFlight = undefined;
               projectionPending = false;
@@ -370,11 +556,14 @@ export function startRealtime(client: CodeDenClient, queryClient: QueryClient): 
   };
 
   const start = async () => {
+    const epoch = getComposerDraftAuthEpoch();
     try {
       const snap = await loadInitial();
-      if (stopped) return;
+      if (stopped || epoch !== getComposerDraftAuthEpoch() || conn().auth === "unauthorized")
+        return;
       startupRetryDelay = 1000;
       conn().setAuth("ok");
+      void verifyDrafts();
       conn().setSeq(snap.seq);
       conn().setRunner(snap.runner, snap.runners);
       if (snap.hostMode) {
@@ -382,6 +571,10 @@ export function startRealtime(client: CodeDenClient, queryClient: QueryClient): 
       }
       connect(snap.seq);
     } catch (error) {
+      if (stopped || epoch !== getComposerDraftAuthEpoch()) return;
+      if (error instanceof ApiRequestError && error.status === 401) {
+        conn().setAuth("unauthorized");
+      }
       retrySnapshot(error, () => void start());
     }
   };
@@ -389,11 +582,14 @@ export function startRealtime(client: CodeDenClient, queryClient: QueryClient): 
 
   return () => {
     stopped = true;
+    identityRequest?.abort();
+    offIdentity();
     clearTimeout(snapshotRetry);
     clearTimeout(retryTimer);
     resetProjectionRetry();
     stopHeartbeat();
     offState();
     unsubscribe?.();
+    resetBotChatProgressStore();
   };
 }

@@ -67,8 +67,8 @@
           "afRun": "run-r10-1",
           "cardKey": "card:r10-1",
           "commitSha": "1234567890abcdef1234567890abcdef12345678",
-          "suiteId": "r10-smoke",
-          "suiteVersion": "1.0",
+          "suiteId": "smoke",
+          "suiteVersion": "1",
           "requiredPlatforms": [
             "android"
           ]
@@ -182,6 +182,12 @@
         "body": {
           "nodeId": "node-r10-1",
           "sessionId": "sess-r10-1",
+          "simulators": [
+            {
+              "platform": "android",
+              "udidOrAvd": "registered-device"
+            }
+          ],
           "platforms": [
             "android"
           ],
@@ -364,6 +370,7 @@
         "body": {
           "leaseId": "$VAR_LEASE_2",
           "nodeId": "node-r10-1",
+          "deviceId": "registered-device",
           "verdict": "PASS",
           "builtCommitSha": "1234567890abcdef1234567890abcdef12345678",
           "checkoutSha": "1234567890abcdef1234567890abcdef12345678",
@@ -405,6 +412,9 @@
         "method": "POST",
         "path": "/api/qa-node/claim",
         "expectStatus": 200,
+        "expectJson": {
+          "/job/requiredTestIds/0": "smoke.launch"
+        },
         "body": {
           "nodeId": "node-r10-1",
           "platforms": [
@@ -428,9 +438,69 @@
         "expectStatus": 200,
         "body": {
           "leaseId": "$VAR_LEASE_3",
-          "nodeId": "node-r10-1"
+          "nodeId": "node-r10-1",
+          "deviceId": "registered-device"
         }
       }
+    },
+    {
+      "id": "r10-reject-foreign-and-null-platform-device",
+      "tier": "T0",
+      "actor": "clientA",
+      "intent": "A 임대에 B 기기나 platform: null을 섞은 보고는 409 report_target_mismatch로 거부되고 임대가 유지된다",
+      "api": {
+        "method": "POST",
+        "path": "/api/qa-node/jobs/$VAR_QA_REQ_1/android/3/report",
+        "expectStatus": 409,
+        "expectJson": {
+          "/error/code": "report_target_mismatch"
+        },
+        "body": {
+          "leaseId": "$VAR_LEASE_3",
+          "nodeId": "node-r10-1",
+          "afRun": "run-r10-1",
+          "deviceId": "registered-device",
+          "devices": [
+            {
+              "id": "registered-device",
+              "platform": "android"
+            },
+            {
+              "id": "foreign-device",
+              "platform": null
+            }
+          ],
+          "verdict": "PASS",
+          "builtCommitSha": "1234567890abcdef1234567890abcdef12345678",
+          "checkoutSha": "1234567890abcdef1234567890abcdef12345678",
+          "artifactSha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "installedSha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+          "appQaRunId": "dq-req-r10-1-android-3",
+          "requiredTestIds": [
+            "smoke.launch"
+          ],
+          "tests": [
+            {
+              "id": "smoke.launch",
+              "status": "PASS",
+              "deviceId": "registered-device"
+            }
+          ]
+        }
+      },
+      "dbAssert": [
+        {
+          "table": "qa_attempts",
+          "where": {
+            "request_id": "req-r10-1",
+            "platform": "android",
+            "attempt": 3,
+            "state": "running"
+          },
+          "minRows": 1,
+          "maxRows": 1
+        }
+      ]
     },
     {
       "id": "r10-full-binding-chain-pass",
@@ -445,11 +515,20 @@
           "/state": "reported",
           "/verdict": "PASS",
           "/bindingChain/matched": true,
+          "/result/deviceId": "registered-device",
           "/isAfRunDone": false
         },
         "body": {
           "leaseId": "$VAR_LEASE_3",
           "nodeId": "node-r10-1",
+          "afRun": "run-r10-1",
+          "deviceId": "registered-device",
+          "devices": [
+            {
+              "id": "registered-device",
+              "platform": "android"
+            }
+          ],
           "verdict": "PASS",
           "builtCommitSha": "1234567890abcdef1234567890abcdef12345678",
           "checkoutSha": "1234567890abcdef1234567890abcdef12345678",
@@ -462,7 +541,8 @@
           "tests": [
             {
               "id": "smoke.launch",
-              "status": "PASS"
+              "status": "PASS",
+              "deviceId": "registered-device"
             }
           ]
         }
@@ -497,6 +577,8 @@
         "body": {
           "leaseId": "$VAR_LEASE_3",
           "nodeId": "node-r10-1",
+          "afRun": "run-r10-1",
+          "deviceId": "registered-device",
           "verdict": "FAIL",
           "builtCommitSha": "1234567890abcdef1234567890abcdef12345678",
           "checkoutSha": "1234567890abcdef1234567890abcdef12345678",
@@ -543,8 +625,8 @@
           "afRun": "run-r10-2",
           "cardKey": "card:r10-2",
           "commitSha": "1234567890abcdef1234567890abcdef12345678",
-          "suiteId": "r10-smoke",
-          "suiteVersion": "1.0",
+          "suiteId": "smoke",
+          "suiteVersion": "1",
           "requiredPlatforms": [
             "android"
           ]

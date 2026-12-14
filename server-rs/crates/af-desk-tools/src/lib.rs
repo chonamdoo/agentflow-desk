@@ -2,6 +2,7 @@
 
 pub mod completion_report;
 pub mod contract_parity_gate;
+pub mod design_tokens;
 pub mod eval_golden;
 pub mod feature_map;
 pub mod feature_map_ledger;
@@ -16,6 +17,7 @@ pub mod settings_effect_gate;
 pub mod size_speed_gate;
 pub mod skill_eval;
 pub mod skills_ci;
+pub mod spacing_tokens;
 pub mod third_party_notices;
 pub mod token_codemod;
 pub mod ts_contracts;

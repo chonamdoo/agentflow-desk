@@ -8,6 +8,7 @@ import {
   Webhook,
 } from "lucide-react";
 import { useState } from "react";
+import { Button } from "@/components/ui/button";
 import { duration } from "@/lib/format";
 import { type HookRun, hooksRan } from "@/lib/transcript/timeline";
 import { cn } from "@/lib/utils";
@@ -37,7 +38,7 @@ function exitText(run: HookRun): string | undefined {
 
 function Output({ run }: { run: HookRun }) {
   return (
-    <div className="mt-1 mb-2 ml-6 space-y-1 rounded-lg border border-border bg-surface p-2.5 font-mono text-[11.5px] wrap-anywhere text-muted-foreground">
+    <div className="mt-[var(--s1u)] mb-[var(--s2u)] ml-[var(--s6u)] space-y-[var(--s1u)] rounded-lg border border-border bg-surface p-2.5 font-mono text-[11.5px] wrap-anywhere text-muted-foreground">
       {run.source && (
         <p className="truncate text-3xs" title={run.source}>
           {run.source}
@@ -77,15 +78,17 @@ export function HookRow({ run, warn = false }: { run: HookRun; warn?: boolean })
   return (
     <div
       className={cn(
-        warn && "rounded-lg border border-status-waiting/25 bg-status-waiting/[0.06] px-1",
+        warn &&
+          "rounded-lg border border-status-waiting/25 bg-status-waiting/[0.06] px-[var(--s1u)]",
       )}
     >
-      <button
+      <Button
         type="button"
+        variant="ghost"
         onClick={() => setOpen((v) => !v)}
         aria-expanded={open}
         title={run.source}
-        className="group/hook flex h-[26px] pointer-coarse:h-10 w-full min-w-0 items-center gap-2 rounded-md px-1.5 text-left text-[13px] transition-colors hover:bg-accent/50"
+        className="group/hook flex h-[var(--sz-control-sm)] pointer-coarse:h-10 w-full min-w-0 justify-start gap-[var(--s2u)] rounded-[var(--r-sm)] px-[var(--s1_5u)] text-left text-[length:var(--t-ui)] font-normal transition-colors hover:bg-accent/50"
       >
         <span
           className={cn(
@@ -123,7 +126,7 @@ export function HookRow({ run, warn = false }: { run: HookRun; warn?: boolean })
             {reason}
           </span>
         )}
-        <span className="ml-auto flex shrink-0 items-center gap-1.5 pl-2">
+        <span className="ml-auto flex shrink-0 items-center gap-1.5 pl-[var(--s2u)]">
           {run.durationMs !== undefined && !running && (
             <span className="text-3xs text-muted-foreground/60 tabular-nums">
               {duration(run.durationMs)}
@@ -136,7 +139,7 @@ export function HookRow({ run, warn = false }: { run: HookRun; warn?: boolean })
             )}
           />
         </span>
-      </button>
+      </Button>
       {open && <Output run={run} />}
     </div>
   );
@@ -149,18 +152,19 @@ export function HookBatchRow({ runs }: { runs: HookRun[] }) {
   const events = [...new Set(runs.map((r) => r.event))].join(", ");
   return (
     <div>
-      <button
+      <Button
         type="button"
+        variant="ghost"
         onClick={() => setOpen((v) => !v)}
         aria-expanded={open}
-        className="group/hooks flex h-[26px] pointer-coarse:h-10 w-full min-w-0 items-center gap-2 rounded-md px-1.5 text-left text-[13px] transition-colors hover:bg-accent/50"
+        className="group/hooks flex h-[var(--sz-control-sm)] pointer-coarse:h-10 w-full min-w-0 justify-start gap-[var(--s2u)] rounded-[var(--r-sm)] px-[var(--s1_5u)] text-left text-[length:var(--t-ui)] font-normal transition-colors hover:bg-accent/50"
       >
         <span className="flex size-4 shrink-0 items-center justify-center text-muted-foreground">
           <Webhook className="size-3.5" />
         </span>
         <span className="shrink-0 text-muted-foreground">{hooksRan(runs.length)}</span>
         <span className="min-w-0 truncate text-2xs text-muted-foreground/70">{events}</span>
-        <span className="ml-auto flex shrink-0 items-center gap-1.5 pl-2">
+        <span className="ml-auto flex shrink-0 items-center gap-1.5 pl-[var(--s2u)]">
           {ms > 0 && (
             <span className="text-3xs text-muted-foreground/60 tabular-nums">{duration(ms)}</span>
           )}
@@ -171,7 +175,7 @@ export function HookBatchRow({ runs }: { runs: HookRun[] }) {
             )}
           />
         </span>
-      </button>
+      </Button>
       {open && (
         <div className="relative mt-0.5 ml-[13px] border-l border-border pl-2.5">
           {runs.map((run) => (

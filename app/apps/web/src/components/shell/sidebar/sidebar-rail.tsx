@@ -12,6 +12,7 @@ import { Logo } from "../logo";
 import { useIsActive } from "./nav-row";
 import { ProjectTile } from "./project-group";
 import { SidebarFooter } from "./sidebar-footer";
+import { SidebarUpdateNotice } from "./sidebar-update-notice";
 
 const NON_ACTIONABLE_INBOX_KINDS = new Set(["message", "automation_result"]);
 
@@ -74,7 +75,11 @@ export function SidebarRail({ onExpand }: { onExpand?: () => void } = {}) {
           </button>
         </RailItem>
         <RailItem label={t("nav.searchTip", { shortcut: formatCombo(shortcut("palette").combo) })}>
-          <button type="button" onClick={() => openPalette(true)} aria-label={t("nav.search")}>
+          <button
+            type="button"
+            onClick={(event) => openPalette(true, event.currentTarget)}
+            aria-label={t("nav.search")}
+          >
             <Search className="size-4" />
           </button>
         </RailItem>
@@ -124,6 +129,7 @@ export function SidebarRail({ onExpand }: { onExpand?: () => void } = {}) {
           );
         })}
       </div>
+      <SidebarUpdateNotice compact />
       <SidebarFooter compact />
     </aside>
   );

@@ -201,6 +201,28 @@ enum Committed<T> {
     Refused(DbError),
 }
 
+pub fn plan_slice_request_id(plan_id: &str, slice_ref: &str, attempt: u32) -> String {
+    format!("{plan_id}:attempt-{attempt}:{slice_ref}")
+}
+
+pub fn slice_attempt_for_plan<'a>(plan_id: &str, request_id: &'a str) -> Option<(&'a str, u32)> {
+    let tail = request_id.strip_prefix(plan_id)?.strip_prefix(':')?;
+    if let Some(after_prefix) = tail.strip_prefix("attempt-")
+        && let Some((num, rest)) = after_prefix.split_once(':')
+        && !rest.is_empty()
+        && !num.is_empty()
+        && num.bytes().all(|b| b.is_ascii_digit())
+        && let Ok(attempt) = num.parse::<u32>()
+    {
+        return Some((rest, attempt));
+    }
+    (!tail.is_empty()).then_some((tail, 0))
+}
+
+pub fn slice_ref_for_plan<'a>(plan_id: &str, request_id: &'a str) -> Option<&'a str> {
+    slice_attempt_for_plan(plan_id, request_id).map(|(slice_ref, _)| slice_ref)
+}
+
 fn finish<T>(outcome: Result<Committed<T>, DbError>) -> Result<T, DbError> {
     match outcome? {
         Committed::Done(value) => Ok(value),
@@ -691,13 +713,22 @@ impl DeskDb {
         self.with_conn(|conn| {
             let sql = format!(
                 "{PROJECT_SELECT} WHERE archived_at IS NULL \
-                 AND (lower(trim(name)) = ?1 OR lower(trim(slug)) = ?1) ORDER BY id ASC"
+                 AND (lower(trim(name)) = ?1 OR lower(trim(slug)) = ?1 \
+                      OR slug GLOB '*[^a-z0-9-]*' OR instr(slug, char(0)) > 0 \
+                      OR (?2 AND (length(CAST(slug AS BLOB)) > {} \
+                          OR slug NOT GLOB '[a-z0-9]*'))) \
+                 ORDER BY id ASC",
+                crate::models::PROJECT_SLUG_LIMIT
             );
             let mut stmt = conn.prepare(&sql)?;
-            let rows = stmt.query_map([&needle], row_to_project)?;
+            let alias = ProjectRecord::is_slug_alias(&needle);
+            let rows = stmt.query_map(params![needle, alias], row_to_project)?;
             let mut out = Vec::new();
             for row in rows {
-                out.push(row?);
+                let project = row?;
+                if project.matches_normalized_target(&needle) {
+                    out.push(project);
+                }
             }
             Ok(out)
         })
@@ -1010,7 +1041,7 @@ impl DeskDb {
                 return Err(conflict("plan_already_consumed", "PM plan was consumed"));
             }
             let mut stmt = conn.prepare(&format!(
-                "SELECT {SLICE_COLUMNS} FROM pm_swarm_slices WHERE project_id = ?1 ORDER BY slice_id"
+                "SELECT {SLICE_COLUMNS} FROM pm_swarm_slices WHERE project_id = ?1 ORDER BY rowid ASC"
             ))?;
             let project = stmt.query_map([project_id], row_to_slice)?.collect::<Result<Vec<_>, _>>()?;
             let batch: Vec<_> = project.iter().filter(|s| s.plan_id.as_deref() == Some(plan_id)).collect();
@@ -1104,12 +1135,166 @@ impl DeskDb {
         self.with_conn(|conn| {
             let mut stmt = conn.prepare(&format!(
                 "SELECT {SLICE_COLUMNS} FROM pm_swarm_slices WHERE project_id = ?1 \
-                 ORDER BY created_at ASC, slice_id ASC"
+                 ORDER BY created_at ASC, rowid ASC"
             ))?;
             let rows = stmt.query_map([project_id], row_to_slice)?;
             let mut out = Vec::new();
             for row in rows {
                 out.push(row?);
+            }
+            Ok(out)
+        })
+    }
+
+    pub fn list_pm_plan_slices(
+        &self,
+        project_id: &str,
+        plan_id: &str,
+    ) -> Result<Vec<PmSwarmSlice>, DbError> {
+        self.with_conn(|conn| {
+            let mut stmt = conn.prepare(&format!(
+                "SELECT {SLICE_COLUMNS} FROM pm_swarm_slices \
+                 WHERE project_id = ?1 AND plan_id = ?2 \
+                 ORDER BY rowid ASC"
+            ))?;
+            let rows = stmt.query_map(params![project_id, plan_id], row_to_slice)?;
+            let mut out = Vec::new();
+            for row in rows {
+                out.push(row?);
+            }
+            Ok(out)
+        })
+    }
+
+    pub fn record_pm_swarm_slice_model_observation(
+        &self,
+        slice_id: &str,
+        status: &str,
+    ) -> Result<PmSwarmSlice, DbError> {
+        if !matches!(status, "none" | "match" | "mismatch" | "flagged") {
+            return Err(DbError::InvalidInput {
+                code: "invalid_observation_status",
+                message: "model observation status must be none, match, mismatch, or flagged"
+                    .to_string(),
+            });
+        }
+        self.with_write_tx(|conn| {
+            let _ = require_slice(conn, slice_id)?;
+            conn.execute(
+                "UPDATE pm_swarm_slices SET model_observation_status = ?2, updated_at = ?3 \
+                 WHERE slice_id = ?1",
+                params![slice_id, status, now_iso()],
+            )?;
+            require_slice(conn, slice_id)
+        })
+    }
+
+    pub fn prepare_pm_batch_retry(
+        &self,
+        project_id: &str,
+        plan_id: &str,
+        plan_sha: &str,
+        expected_latest_by_ref: &[(String, String)],
+        new_slices: Vec<NewPmSwarmSlice>,
+        validate: impl FnOnce(&[PmSwarmSlice], bool) -> Result<(), DbError>,
+    ) -> Result<Vec<PmSwarmSlice>, DbError> {
+        if new_slices.is_empty() {
+            return Err(conflict(
+                "nothing_to_retry",
+                "no failed slices selected for retry",
+            ));
+        }
+        for slice in &new_slices {
+            validate_new_slice(slice)?;
+            if slice.project_id != project_id
+                || slice.mode != SliceMode::Plan
+                || slice.plan_id.as_deref() != Some(plan_id)
+                || slice.plan_sha.as_deref() != Some(plan_sha)
+                || slice.provenance != SliceProvenance::User
+            {
+                return Err(conflict(
+                    "batch_plan_mismatch",
+                    "retry slice does not match approved batch",
+                ));
+            }
+        }
+        self.with_write_tx(|conn| {
+            let plan = require_plan(conn, plan_id)?;
+            if plan.project_id != project_id {
+                return Err(conflict("plan_not_found", "PM plan not found"));
+            }
+            if plan.plan_sha != plan_sha {
+                return Err(conflict("plan_sha_mismatch", "Plan hash differs"));
+            }
+            if plan.consumed_at.is_none() {
+                return Err(conflict(
+                    "batch_not_consumed",
+                    "Batch has not been approved yet",
+                ));
+            }
+            let Some(approved_epoch) = plan
+                .approved_estop_epoch
+                .filter(|_| plan.approved_at.is_some())
+            else {
+                return Err(conflict(
+                    "batch_rejected",
+                    "Rejected batch cannot be retried",
+                ));
+            };
+            let estop = is_estop_on_conn(conn)?;
+            if estop {
+                return Err(DbError::Forbidden {
+                    code: "estop_active",
+                    message: "Desk emergency stop is active".to_string(),
+                });
+            }
+            let epoch = estop_epoch_on_conn(conn)?;
+            if approved_epoch != epoch {
+                return Err(conflict(
+                    "estop_epoch_changed",
+                    "Emergency stop epoch changed since batch approval",
+                ));
+            }
+            let mut stmt = conn.prepare(&format!(
+                "SELECT {SLICE_COLUMNS} FROM pm_swarm_slices WHERE project_id = ?1 ORDER BY rowid ASC"
+            ))?;
+            let project = stmt
+                .query_map([project_id], row_to_slice)?
+                .collect::<Result<Vec<_>, _>>()?;
+            for (slice_ref, expected_id) in expected_latest_by_ref {
+                let latest = project
+                    .iter()
+                    .rev()
+                    .find(|s| {
+                        s.plan_id.as_deref() == Some(plan_id)
+                            && slice_ref_for_plan(plan_id, &s.request_id)
+                                == Some(slice_ref.as_str())
+                    })
+                    .map(|s| s.slice_id.as_str());
+                if latest != Some(expected_id.as_str()) {
+                    return Err(conflict(
+                        "retry_already_in_progress",
+                        "Slice state changed; retry is already in progress or completed",
+                    ));
+                }
+            }
+            validate(&project, estop)?;
+            let mut out = Vec::with_capacity(new_slices.len());
+            for mut input in new_slices {
+                input.authorized_estop_epoch = epoch;
+                let created = insert_slice_on_conn(conn, &input)?;
+                let _ = transition_slice_on_conn(
+                    conn,
+                    &created.slice_id,
+                    SliceState::Draft,
+                    SliceState::Scoped,
+                )?;
+                out.push(transition_slice_on_conn(
+                    conn,
+                    &created.slice_id,
+                    SliceState::Scoped,
+                    SliceState::Approved,
+                )?);
             }
             Ok(out)
         })

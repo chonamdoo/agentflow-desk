@@ -1,14 +1,21 @@
 import {
   AuthStatus,
+  DeskEnvironment,
+  DeskSessionIdentity,
   type NetworkAddress,
   NetworkStatus,
   passwordProblem,
+  RevokeAllDevicesResponse,
+  RevokeDeviceResponse,
   SetNetworkPasswordResponse,
   type TailscaleEnableRequest,
   type TailscalePairRequest,
   TailscalePairResponse,
   TailscaleStatus,
 } from "@codeden/contracts";
+import { getComposerDraftAuthEpoch } from "@/stores/composer-draft-storage";
+import { useConnectionStore } from "@/stores/connection";
+import type { CodeDenClient } from "./client";
 import { ApiRequestError, type Fetcher } from "./http";
 
 export interface TailscaleNetworkApi {
@@ -27,15 +34,83 @@ export interface NetworkApi {
   setPassword(
     input: { password: string } | { generate: true },
   ): Promise<SetNetworkPasswordResponse>;
-  signOutDevice(id: string): Promise<NetworkStatus>;
-  signOutAll(): Promise<NetworkStatus>;
+  signOutDevice(id: string, options?: { isCurrent?: boolean }): Promise<RevokeDeviceResponse>;
+  signOutAll(options?: { includesCurrent?: boolean }): Promise<RevokeAllDevicesResponse>;
   readonly tailscale: TailscaleNetworkApi;
 }
 
-/** Auth status and sign-out for remote devices. These calls never trigger the "signed out" screen. */
 export interface AuthApi {
   status(): Promise<AuthStatus>;
   signOut(): Promise<void>;
+}
+
+function revokeCurrentSession(epoch: number) {
+  if (epoch === getComposerDraftAuthEpoch()) {
+    useConnectionStore.getState().setAuth("unauthorized");
+  }
+}
+
+export function httpDraftIdentity(origin: string): NonNullable<CodeDenClient["draftIdentity"]> {
+  return {
+    origin,
+    async read(signal, onUnauthorized) {
+      const read = async (path: string) => {
+        const res = await fetch(`${origin}${path}`, {
+          credentials: "include",
+          cache: "no-store",
+          redirect: "error",
+          signal,
+        });
+        if (res.status === 401) onUnauthorized();
+        if (!res.ok) throw new ApiRequestError(res.status, "identity", res.statusText);
+        return res.json();
+      };
+      const readOptionalNetwork = async () => {
+        try {
+          return NetworkStatus.parse(await read("/api/network"));
+        } catch (error) {
+          if (error instanceof ApiRequestError && error.status === 403) return null;
+          throw error;
+        }
+      };
+      const [environment, session, network] = await Promise.all([
+        read("/.well-known/afdesk/environment").then(DeskEnvironment.parse),
+        read("/api/auth/status").then((value) => {
+          const status = DeskSessionIdentity.parse(value);
+          if (status.signedIn === false || status.authenticated === false) {
+            onUnauthorized();
+            throw new ApiRequestError(401, "unauthorized", "Signed out");
+          }
+          return status;
+        }),
+        readOptionalNetwork(),
+      ]);
+      if (!network) return null;
+      const remote = session.remote ?? session.mode !== "loopback";
+      if (
+        remote !== network.remote ||
+        (session.mode !== undefined && remote === (session.mode === "loopback"))
+      ) {
+        return null;
+      }
+      const current = network.devices.filter((device) => device.current);
+      const deviceId = current[0]?.id ?? null;
+      if (current.length > 1 || (deviceId === null ? remote : !deviceId.trim())) return null;
+      if (session.deviceId !== undefined && session.deviceId !== deviceId) return null;
+      return {
+        instanceId: environment.instanceId,
+        scope: {
+          origin,
+          hostEnvironmentId: environment.environmentId,
+          accountScope:
+            session.userId || session.accountId
+              ? JSON.stringify([session.userId, session.accountId])
+              : null,
+          deviceId,
+        },
+      };
+    },
+  };
 }
 
 export function httpNetworkApi(http: Fetcher): NetworkApi {
@@ -46,9 +121,29 @@ export function httpNetworkApi(http: Fetcher): NetworkApi {
     setEnabled: (enabled) => http.call("PUT", "/network", { enabled }, parse),
     setPassword: (input) =>
       http.post("/network/password", input, (v) => SetNetworkPasswordResponse.parse(v)),
-    signOutDevice: (id) =>
-      http.call("DELETE", `/network/devices/${encodeURIComponent(id)}`, undefined, parse),
-    signOutAll: () => http.call("DELETE", "/network/devices", undefined, parse),
+    signOutDevice: async (id, options) => {
+      const epoch = getComposerDraftAuthEpoch();
+      const current = useConnectionStore.getState().draftScope?.deviceId;
+      const res = await http.call(
+        "DELETE",
+        `/network/devices/${encodeURIComponent(id)}`,
+        undefined,
+        (v) => RevokeDeviceResponse.parse(v),
+      );
+      if ((current ? current === id : options?.isCurrent) && res.revoked && res.id === id) {
+        revokeCurrentSession(epoch);
+      }
+      return res;
+    },
+    signOutAll: async (options) => {
+      const epoch = getComposerDraftAuthEpoch();
+      const current = useConnectionStore.getState().draftScope?.deviceId;
+      const res = await http.call("DELETE", "/network/devices", undefined, (v) =>
+        RevokeAllDevicesResponse.parse(v),
+      );
+      if (current || options?.includesCurrent) revokeCurrentSession(epoch);
+      return res;
+    },
     tailscale: {
       status: () => http.get("/network/tailscale", parseTailscale),
       enable: (input) => http.post("/network/tailscale/enable", input ?? {}, parseTailscale),
@@ -63,11 +158,18 @@ export function httpAuthApi(origin: string): AuthApi {
   const base = `${origin}/api/auth`;
   return {
     async status() {
+      const epoch = getComposerDraftAuthEpoch();
       const res = await fetch(`${base}/status`, { credentials: "include" });
-      return AuthStatus.parse(await res.json());
+      if (res.status === 401) revokeCurrentSession(epoch);
+      if (!res.ok) throw new ApiRequestError(res.status, "auth_status", res.statusText);
+      const status = AuthStatus.parse(await res.json());
+      if (!status.signedIn) revokeCurrentSession(epoch);
+      return status;
     },
     async signOut() {
-      await fetch(`${base}/sign-out`, { method: "POST", credentials: "include" });
+      const epoch = getComposerDraftAuthEpoch();
+      const res = await fetch(`${base}/sign-out`, { method: "POST", credentials: "include" });
+      if (res.ok || res.status === 401) revokeCurrentSession(epoch);
     },
   };
 }
@@ -174,8 +276,23 @@ export function mockNetworkApi(): NetworkApi {
       const next = set({ passwordSet: true, passwordSetAt: new Date().toISOString(), devices: [] });
       return { status: next, generated };
     },
-    signOutDevice: async (id) => set({ devices: status.devices.filter((d) => d.id !== id) }),
-    signOutAll: async () => set({ devices: [] }),
+    signOutDevice: async (id, options) => {
+      const existed = status.devices.some((d) => d.id === id);
+      set({ devices: status.devices.filter((d) => d.id !== id) });
+      const res = { ok: true as const, revoked: existed, id };
+      if (options?.isCurrent && res.ok && res.revoked && res.id === id) {
+        useConnectionStore.getState().setAuth("unauthorized");
+      }
+      return res;
+    },
+    signOutAll: async (options) => {
+      set({ devices: [] });
+      const res = { ok: true as const };
+      if (options?.includesCurrent && res.ok) {
+        useConnectionStore.getState().setAuth("unauthorized");
+      }
+      return res;
+    },
     tailscale: {
       status: async () => {
         syncTailscaleCount();
@@ -256,6 +373,6 @@ export function mockNetworkApi(): NetworkApi {
 export function mockAuthApi(): AuthApi {
   return {
     status: async () => ({ remote: false, signedIn: true, networkEnabled: false }),
-    signOut: async () => {},
+    signOut: async () => useConnectionStore.getState().setAuth("unauthorized"),
   };
 }

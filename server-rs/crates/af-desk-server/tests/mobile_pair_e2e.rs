@@ -9,7 +9,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use af_desk_server::config::{Config, HostMode};
 use af_desk_server::providers::SupportedProvider;
 use af_desk_server::routes_batch2::pair_verification_code;
-use af_desk_server::server::{RunningServer, spawn_server};
+use af_desk_server::server::{RunningServer, spawn_server_isolated};
 use af_journey_runner::sandbox::{
     OutOfProcessSandbox, RunnerPaths, SANDBOX_TOKEN, SandboxLaunchConfig,
 };
@@ -349,6 +349,16 @@ async fn shutdown_server(srv: RunningServer) {
     srv.shutdown().await;
 }
 
+async fn spawn_isolated_pair_server(root: &Path, cfg: Config) -> RunningServer {
+    let home = root.join("home");
+    let bin = root.join("bin");
+    fs::create_dir_all(&home).expect("mkdir home");
+    fs::create_dir_all(&bin).expect("mkdir bin");
+    spawn_server_isolated(cfg, home, bin)
+        .await
+        .expect("spawn isolated server")
+}
+
 #[tokio::test]
 async fn mobile_pair_e2e_flow_and_revocation() {
     let root = temp_dir("flow");
@@ -357,9 +367,8 @@ async fn mobile_pair_e2e_flow_and_revocation() {
     fs::create_dir_all(&data_dir).expect("mkdir data");
     fs::create_dir_all(&lock_dir).expect("mkdir lock");
 
-    let srv: RunningServer = spawn_server(test_config(&data_dir, &lock_dir), None)
-        .await
-        .expect("spawn server");
+    let srv: RunningServer =
+        spawn_isolated_pair_server(&root, test_config(&data_dir, &lock_dir)).await;
     let port = srv.port();
 
     let (st, env_json) = send_http(
@@ -717,6 +726,34 @@ async fn mobile_pair_e2e_flow_and_revocation() {
             .expect_err("cds_unverified must fail ws upgrade");
     assert_eq!(ws_unverified_status, StatusCode::UNAUTHORIZED);
 
+    let (older, newer) = {
+        let state = srv.state();
+        let db = state.db.as_ref().expect("database");
+        let seed = |name: &str| {
+            let (s, _) = db
+                .create_session(&json!({"provider":"claude", "cwd":root}))
+                .unwrap();
+            db.append_session_turn_message(
+                &s.id,
+                "messages",
+                &json!({"text":format!("project-notes {name}")}),
+                af_desk_db::write_sessions::TurnOrigin::Host,
+            )
+            .unwrap();
+            s.id
+        };
+        (seed("old"), seed("new"))
+    };
+    let first = "/api/search/transcripts?q=project-notes&includeArchived=false&limit=1";
+    let (st, page) = send_http(port, "GET", first, None, Some(&session_token), None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(page["hits"][0]["sessionId"], newer);
+    let next = format!("{first}&cursor={}", page["nextCursor"].as_str().unwrap());
+    let search = next.as_str();
+    let (st, page) = send_http(port, "GET", search, None, Some(&session_token), None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(page["hits"][0]["sessionId"], older);
+
     let (st, ticket_resp) = send_http(
         port,
         "POST",
@@ -764,34 +801,6 @@ async fn mobile_pair_e2e_flow_and_revocation() {
         serde_json::from_str(direct_hello.to_text().expect("text")).expect("json");
     assert_eq!(direct_json["type"], "hello");
 
-    let (older, newer) = {
-        let state = srv.state();
-        let db = state.db.as_ref().expect("database");
-        let seed = |name: &str| {
-            let (s, _) = db
-                .create_session(&json!({"provider":"claude", "cwd":root}))
-                .unwrap();
-            db.append_session_turn_message(
-                &s.id,
-                "messages",
-                &json!({"text":format!("project-notes {name}")}),
-                af_desk_db::write_sessions::TurnOrigin::Host,
-            )
-            .unwrap();
-            s.id
-        };
-        (seed("old"), seed("new"))
-    };
-    let first = "/api/search/transcripts?q=project-notes&includeArchived=false&limit=1";
-    let (st, page) = send_http(port, "GET", first, None, Some(&session_token), None).await;
-    assert_eq!(st, StatusCode::OK);
-    assert_eq!(page["hits"][0]["sessionId"], newer);
-    let next = format!("{first}&cursor={}", page["nextCursor"].as_str().unwrap());
-    let search = next.as_str();
-    let (st, page) = send_http(port, "GET", search, None, Some(&session_token), None).await;
-    assert_eq!(st, StatusCode::OK);
-    assert_eq!(page["hits"][0]["sessionId"], older);
-
     let (st, del_resp) = send_http(
         port,
         "DELETE",
@@ -804,6 +813,27 @@ async fn mobile_pair_e2e_flow_and_revocation() {
     assert_eq!(st, StatusCode::OK);
     assert_eq!(del_resp["ok"], true);
     assert_eq!(del_resp["revoked"], true);
+    let (st, post_revoke_bot) = send_http(
+        port,
+        "POST",
+        "/api/bots",
+        None,
+        Some(TEST_TOKEN),
+        Some(&json!({
+            "botId": "bot-post-revoke-flow",
+            "slug": "bot-post-revoke-flow",
+            "displayName": "Post Revoke Flow Probe",
+            "kind": "specialist",
+            "role": "upstream_radar",
+            "provider": "claude"
+        })),
+    )
+    .await;
+    assert_eq!(
+        st,
+        StatusCode::CREATED,
+        "post revoke bot: {post_revoke_bot}"
+    );
     assert_revoked(&mut ws).await;
     assert_revoked(&mut ws_direct).await;
 
@@ -1048,9 +1078,7 @@ async fn mobile_pair_e2e_flow_and_revocation() {
     let mut restarted_cfg = test_config(&data_dir, &lock_dir);
     restarted_cfg.port = port;
     restarted_cfg.instance_id = "inst-pair-restarted".to_string();
-    let srv_restarted = spawn_server(restarted_cfg, None)
-        .await
-        .expect("respawn server");
+    let srv_restarted = spawn_isolated_pair_server(&root, restarted_cfg).await;
     let restarted_port = srv_restarted.port();
     assert_eq!(restarted_port, port);
 
@@ -1138,9 +1166,8 @@ async fn network_status_listening_addresses_candidates_and_allow_loopback_valida
     fs::create_dir_all(&data_dir).expect("mkdir data");
     fs::create_dir_all(&lock_dir).expect("mkdir lock");
 
-    let srv: RunningServer = spawn_server(test_config(&data_dir, &lock_dir), None)
-        .await
-        .expect("spawn server");
+    let srv: RunningServer =
+        spawn_isolated_pair_server(&root, test_config(&data_dir, &lock_dir)).await;
     let port = srv.port();
 
     let (st, initial_net) =
@@ -1239,6 +1266,938 @@ async fn network_status_listening_addresses_candidates_and_allow_loopback_valida
     assert_eq!(
         bad_loopback_get["error"]["code"],
         "invalid_mobile_pair_payload"
+    );
+
+    shutdown_server(srv).await;
+    let _ = fs::remove_dir_all(&root);
+}
+
+async fn assert_revoked_with_pre_revoke_cutoff(
+    ws: &mut Socket,
+    pre_revoke_head_seq: i64,
+    pre_revoke_inbox_version_max: u64,
+    forbidden_markers: &[&str],
+) {
+    use tokio_tungstenite::tungstenite::{Error, error::ProtocolError};
+
+    tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            match ws.next().await {
+                None | Some(Ok(Message::Close(_)) | Err(Error::ConnectionClosed)) => return,
+                Some(Err(Error::Protocol(ProtocolError::ResetWithoutClosingHandshake))) => return,
+                Some(Err(Error::Io(err))) if err.kind() == std::io::ErrorKind::ConnectionReset => {
+                    return;
+                }
+                Some(Err(err)) => panic!("unexpected websocket error: {err}"),
+                Some(Ok(Message::Text(txt))) => {
+                    for marker in forbidden_markers {
+                        assert!(
+                            !txt.contains(marker),
+                            "revoked socket leaked post-revoke payload ({marker}): {txt}"
+                        );
+                    }
+                    let frame: Value = serde_json::from_str(&txt).expect("valid json frame");
+                    match frame["type"].as_str() {
+                        Some("events") => {
+                            let events = frame["events"].as_array().expect("events array");
+                            assert!(!events.is_empty(), "empty events frame on revoked socket");
+                            for ev in events {
+                                let seq = ev["seq"].as_i64().expect("event seq");
+                                assert!(
+                                    seq <= pre_revoke_head_seq,
+                                    "revoked socket received post-revoke seq {seq} > {pre_revoke_head_seq}: {ev}"
+                                );
+                            }
+                        }
+                        Some("inbox") => {
+                            let ver = frame["afInboxVersion"].as_u64().expect("afInboxVersion");
+                            assert!(
+                                ver <= pre_revoke_inbox_version_max,
+                                "revoked socket received post-revoke inbox version {ver} > {pre_revoke_inbox_version_max}: {frame}"
+                            );
+                        }
+                        _ => panic!("revoked socket received unexpected frame: {frame}"),
+                    }
+                }
+                Some(Ok(other)) => panic!("revoked socket received unexpected frame: {other:?}"),
+            }
+        }
+    })
+    .await
+    .expect("revoked socket still open");
+}
+
+async fn wait_post_event_and_inbox(
+    socket: &mut Socket,
+    pre_revoke_head_seq: i64,
+    bot_marker: &str,
+    inbox_marker: &str,
+) {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let mut saw_bot = false;
+        let mut saw_inbox = false;
+        while !(saw_bot && saw_inbox) {
+            let frame = read_frame(socket).await;
+            if frame["events"].as_array().into_iter().flatten().any(|ev| {
+                ev["seq"].as_i64().unwrap_or(0) > pre_revoke_head_seq
+                    && ev["payload"]["botId"].as_str() == Some(bot_marker)
+            }) {
+                saw_bot = true;
+            }
+            if frame["type"] == "inbox"
+                && frame["items"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .any(|item| item["id"].as_str() == Some(inbox_marker))
+            {
+                saw_inbox = true;
+            }
+        }
+    })
+    .await
+    .expect("live socket must receive post-revoke event and inbox frame");
+}
+
+async fn drain_pre_revoke_markers(
+    socket: &mut Socket,
+    pre_revoke_head_seq: i64,
+    pre_inbox_marker: &str,
+) {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let mut saw_seq = false;
+        let mut saw_inbox = false;
+        while !(saw_seq && saw_inbox) {
+            let frame = read_frame(socket).await;
+            if frame["events"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .any(|ev| ev["seq"].as_i64().unwrap_or(0) >= pre_revoke_head_seq)
+            {
+                saw_seq = true;
+            }
+            if frame["type"] == "inbox"
+                && frame["items"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .any(|item| item["id"].as_str() == Some(pre_inbox_marker))
+            {
+                saw_inbox = true;
+            }
+        }
+    })
+    .await
+    .expect("pre-revoke markers must arrive before revoke");
+}
+
+#[tokio::test]
+async fn revoked_ws_separates_pre_revoke_queue_and_blocks_post_revoke_frames() {
+    let root = temp_dir("revoke-race-stress");
+    let data_dir = root.join("data");
+    let lock_dir = root.join("lock");
+    fs::create_dir_all(&data_dir).expect("mkdir data");
+    fs::create_dir_all(&lock_dir).expect("mkdir lock");
+
+    let srv = spawn_isolated_pair_server(&root, test_config(&data_dir, &lock_dir)).await;
+    srv.set_ws_reconcile_interval(Some(Duration::from_millis(10)));
+    let port = srv.port();
+    let ws_url = format!("ws://127.0.0.1:{port}/ws");
+
+    let pair_mobile = |name: String, scope: &'static str| async move {
+        let (st, issued) = send_http(
+            port,
+            "POST",
+            "/api/network/mobile-pair",
+            None,
+            Some(TEST_TOKEN),
+            Some(&json!({ "allowLoopback": true, "scope": scope })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        let code = issued["code"].as_str().expect("pair code");
+        let (st, exchanged) = send_http(
+            port,
+            "POST",
+            "/api/auth/pair/exchange",
+            None,
+            None,
+            Some(&json!({
+                "code": code,
+                "deviceName": name,
+                "platform": "android",
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        (
+            exchanged["sessionId"]
+                .as_str()
+                .expect("sessionId")
+                .to_string(),
+            exchanged["sessionToken"]
+                .as_str()
+                .expect("sessionToken")
+                .to_string(),
+        )
+    };
+
+    let (_other_id, other_token) =
+        pair_mobile("Observer Phone".to_string(), "mobile:readonly").await;
+    let mut ws_other = connect_ws(&ws_url, Some(&other_token))
+        .await
+        .expect("observer ws");
+    let mut ws_owner = connect_ws(&ws_url, Some(TEST_TOKEN))
+        .await
+        .expect("owner ws");
+    assert_eq!(read_frame(&mut ws_other).await["type"], "hello");
+    assert_eq!(read_frame(&mut ws_owner).await["type"], "hello");
+
+    for round in 0u64..12 {
+        let (device_id, token) =
+            pair_mobile(format!("Race Phone {round}"), "mobile:standard").await;
+        let (st, t_resp) = send_http(
+            port,
+            "POST",
+            "/api/auth/ws-ticket",
+            None,
+            Some(&token),
+            Some(&json!({})),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        let ticket = t_resp["ticket"].as_str().expect("ws ticket").to_string();
+
+        let (st, unused_resp) = send_http(
+            port,
+            "POST",
+            "/api/auth/ws-ticket",
+            None,
+            Some(&token),
+            Some(&json!({})),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        let unused_ticket = unused_resp["ticket"]
+            .as_str()
+            .expect("unused ticket")
+            .to_string();
+
+        let mut ws_direct = connect_ws(&ws_url, Some(&token)).await.expect("direct ws");
+        let mut ws_ticket = connect_ws(&format!("{ws_url}?ticket={ticket}"), None)
+            .await
+            .expect("ticket ws");
+        assert_eq!(read_frame(&mut ws_direct).await["type"], "hello");
+        assert_eq!(read_frame(&mut ws_ticket).await["type"], "hello");
+
+        let pre_revoke_head_seq = {
+            let state = srv.state();
+            let db = state.db.as_ref().expect("db");
+            let (s, _) = db
+                .create_session(&json!({"provider":"claude", "cwd":root}))
+                .expect("seed pre-revoke session");
+            db.append_session_turn_message(
+                &s.id,
+                "messages",
+                &json!({"text":format!("pre-revoke-backlog-{round}")}),
+                af_desk_db::write_sessions::TurnOrigin::Host,
+            )
+            .expect("seed pre-revoke msg");
+            db.head_seq().expect("head seq before revoke")
+        };
+        let pre_inbox_version = round + 1;
+        let pre_inbox_marker = format!("pre-inbox-{round}");
+        srv.publish_frame(json!({
+            "type": "inbox",
+            "items": [{ "id": pre_inbox_marker }],
+            "afInboxVersion": pre_inbox_version,
+        }));
+
+        let drained_before_revoke = round % 2 == 0;
+        if drained_before_revoke {
+            drain_pre_revoke_markers(&mut ws_direct, pre_revoke_head_seq, &pre_inbox_marker).await;
+            drain_pre_revoke_markers(&mut ws_ticket, pre_revoke_head_seq, &pre_inbox_marker).await;
+        } else {
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+
+        let (st, del_resp) = send_http(
+            port,
+            "DELETE",
+            &format!("/api/network/devices/{device_id}"),
+            None,
+            Some(TEST_TOKEN),
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(del_resp["revoked"], true);
+
+        let post_marker = format!("post-revoke-bot-{round}");
+        let (st, created) = send_http(
+            port,
+            "POST",
+            "/api/bots",
+            None,
+            Some(TEST_TOKEN),
+            Some(&json!({
+                "botId": post_marker,
+                "slug": post_marker,
+                "displayName": format!("Post Revoke {round}"),
+                "kind": "specialist",
+                "role": "upstream_radar",
+                "provider": "claude"
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CREATED, "post revoke bot: {created}");
+        let post_inbox_marker = format!("post-inbox-{round}");
+        srv.publish_frame(json!({
+            "type": "inbox",
+            "items": [{ "id": post_inbox_marker }],
+            "afInboxVersion": round + 1000,
+        }));
+
+        let _ = ws_direct
+            .send(Message::text(
+                json!({"type":"subscribe","fromSeq":0}).to_string(),
+            ))
+            .await;
+        let _ = ws_ticket
+            .send(Message::text(
+                json!({"type":"ping","id":"after-revoke"}).to_string(),
+            ))
+            .await;
+
+        if drained_before_revoke {
+            assert_revoked(&mut ws_direct).await;
+            assert_revoked(&mut ws_ticket).await;
+        } else {
+            let forbidden = [post_marker.as_str(), post_inbox_marker.as_str()];
+            assert_revoked_with_pre_revoke_cutoff(
+                &mut ws_direct,
+                pre_revoke_head_seq,
+                pre_inbox_version,
+                &forbidden,
+            )
+            .await;
+            assert_revoked_with_pre_revoke_cutoff(
+                &mut ws_ticket,
+                pre_revoke_head_seq,
+                pre_inbox_version,
+                &forbidden,
+            )
+            .await;
+        }
+
+        wait_post_event_and_inbox(
+            &mut ws_other,
+            pre_revoke_head_seq,
+            &post_marker,
+            &post_inbox_marker,
+        )
+        .await;
+        wait_post_event_and_inbox(
+            &mut ws_owner,
+            pre_revoke_head_seq,
+            &post_marker,
+            &post_inbox_marker,
+        )
+        .await;
+
+        assert_eq!(
+            connect_ws(&ws_url, Some(&token)).await.err(),
+            Some(StatusCode::UNAUTHORIZED)
+        );
+        assert_eq!(
+            connect_ws(&format!("{ws_url}?ticket={unused_ticket}"), None)
+                .await
+                .err(),
+            Some(StatusCode::UNAUTHORIZED)
+        );
+    }
+
+    expect_pong(&mut ws_other).await;
+    expect_pong(&mut ws_owner).await;
+    shutdown_server(srv).await;
+    let _ = fs::remove_dir_all(&root);
+}
+
+async fn open_sse(port: u16, path: &str, bearer: &str) -> (StatusCode, hyper::body::Incoming) {
+    let stream = TcpStream::connect(("127.0.0.1", port))
+        .await
+        .expect("connect sse");
+    let (mut sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(stream))
+        .await
+        .expect("sse handshake");
+    tokio::spawn(async move {
+        let _ = conn.await;
+    });
+    let req = Request::builder()
+        .method(Method::GET)
+        .uri(path)
+        .header(HOST, format!("127.0.0.1:{port}"))
+        .header(AUTHORIZATION, format!("Bearer {bearer}"))
+        .body(Full::new(bytes::Bytes::new()))
+        .expect("sse request");
+    let resp = sender.send_request(req).await.expect("send sse request");
+    (resp.status(), resp.into_body())
+}
+
+async fn read_sse_until(body: &mut hyper::body::Incoming, needle: &str) -> String {
+    let mut buf = String::new();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while let Some(frame) = body.frame().await {
+            let chunk = frame
+                .expect("sse frame")
+                .into_data()
+                .expect("sse data chunk");
+            buf.push_str(&String::from_utf8_lossy(&chunk));
+            if buf.contains(needle) {
+                return;
+            }
+        }
+        panic!("sse stream closed before seeing {needle:?}: {buf}");
+    })
+    .await
+    .expect("sse timeout");
+    buf
+}
+
+async fn assert_sse_closed_without_data(body: &mut hyper::body::Incoming) {
+    let mut trailing = String::new();
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while let Some(frame) = body.frame().await {
+            match frame {
+                Ok(frame) => {
+                    if let Ok(data) = frame.into_data() {
+                        trailing.push_str(&String::from_utf8_lossy(&data));
+                    }
+                }
+                Err(_) => break,
+            }
+        }
+    })
+    .await
+    .expect("revoked SSE stream still open");
+    assert!(
+        trailing.is_empty(),
+        "revoked SSE stream delivered trailing data: {trailing:?}"
+    );
+}
+
+#[tokio::test]
+async fn mobile_sign_out_terminates_live_ws_and_sse_subscriptions() {
+    let root = temp_dir("sign-out-live");
+    let data_dir = root.join("data");
+    let lock_dir = root.join("lock");
+    fs::create_dir_all(&data_dir).expect("mkdir data");
+    fs::create_dir_all(&lock_dir).expect("mkdir lock");
+
+    let srv = spawn_isolated_pair_server(&root, test_config(&data_dir, &lock_dir)).await;
+    let port = srv.port();
+
+    let (st, created_bot) = send_http(
+        port,
+        "POST",
+        "/api/bots",
+        None,
+        Some(TEST_TOKEN),
+        Some(&json!({
+            "botId": "bot-signout-c49",
+            "slug": "bot-signout-c49",
+            "displayName": "Sign-Out Test Bot",
+            "kind": "specialist",
+            "role": "upstream_radar",
+            "provider": "claude"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "create bot: {created_bot}");
+
+    let pair_device = |name: &'static str, scope: &'static str| async move {
+        let (st, issued) = send_http(
+            port,
+            "POST",
+            "/api/network/mobile-pair",
+            None,
+            Some(TEST_TOKEN),
+            Some(&json!({ "allowLoopback": true, "scope": scope })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        let code = issued["code"].as_str().expect("pair code");
+        let (st, exchanged) = send_http(
+            port,
+            "POST",
+            "/api/auth/pair/exchange",
+            None,
+            None,
+            Some(&json!({
+                "code": code,
+                "deviceName": name,
+                "platform": "android",
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        (
+            exchanged["sessionId"]
+                .as_str()
+                .expect("sessionId")
+                .to_string(),
+            exchanged["sessionToken"]
+                .as_str()
+                .expect("sessionToken")
+                .to_string(),
+        )
+    };
+
+    let (device_a_id, token_a) = pair_device("Phone A", "mobile:standard").await;
+    let (_device_b_id, token_b) = pair_device("Phone B", "mobile:readonly").await;
+
+    let (st, push_reg) = send_http(
+        port,
+        "POST",
+        "/api/mobile/push-token",
+        None,
+        Some(&token_a),
+        Some(&json!({ "platform": "fcm", "token": "fcm-signout-token-1" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "register push token: {push_reg}");
+
+    let (st, t1_resp) = send_http(
+        port,
+        "POST",
+        "/api/auth/ws-ticket",
+        None,
+        Some(&token_a),
+        Some(&json!({})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let ticket_used = t1_resp["ticket"].as_str().expect("ticket 1").to_string();
+
+    let (st, t2_resp) = send_http(
+        port,
+        "POST",
+        "/api/auth/ws-ticket",
+        None,
+        Some(&token_a),
+        Some(&json!({})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let ticket_unused = t2_resp["ticket"].as_str().expect("ticket 2").to_string();
+
+    let ws_url = format!("ws://127.0.0.1:{port}/ws");
+    let mut ws_a_direct = connect_ws(&ws_url, Some(&token_a))
+        .await
+        .expect("device A direct ws");
+    let mut ws_a_ticket = connect_ws(&format!("{ws_url}?ticket={ticket_used}"), None)
+        .await
+        .expect("device A ticket ws");
+    let mut ws_b = connect_ws(&ws_url, Some(&token_b))
+        .await
+        .expect("device B ws");
+    let mut ws_owner = connect_ws(&ws_url, Some(TEST_TOKEN))
+        .await
+        .expect("owner ws");
+    for socket in [&mut ws_a_direct, &mut ws_a_ticket, &mut ws_b, &mut ws_owner] {
+        assert_eq!(read_frame(socket).await["type"], "hello");
+        expect_pong(socket).await;
+    }
+
+    let (st, mut sse_a_agui) =
+        open_sse(port, "/api/ag-ui/bots/bot-signout-c49/stream", &token_a).await;
+    assert_eq!(st, StatusCode::OK);
+    read_sse_until(&mut sse_a_agui, "bot.created").await;
+
+    let (st, mut sse_a_comp) =
+        open_sse(port, "/api/bots/bot-signout-c49/computer/stream", &token_a).await;
+    assert_eq!(st, StatusCode::OK);
+    read_sse_until(&mut sse_a_comp, "id: g:").await;
+
+    let (st, mut sse_b_agui) =
+        open_sse(port, "/api/ag-ui/bots/bot-signout-c49/stream", &token_b).await;
+    assert_eq!(st, StatusCode::OK);
+    read_sse_until(&mut sse_b_agui, "bot.created").await;
+
+    let (st, sign_out_resp) = send_http(
+        port,
+        "POST",
+        "/api/auth/sign-out",
+        Some(&format!("10.0.2.2:{port}")),
+        Some(&token_a),
+        Some(&json!({})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "sign-out: {sign_out_resp}");
+    assert_eq!(sign_out_resp["ok"], true);
+
+    let (st, patched) = send_http(
+        port,
+        "PATCH",
+        "/api/bots/bot-signout-c49",
+        None,
+        Some(TEST_TOKEN),
+        Some(&json!({ "displayName": "After Sign-Out Update" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "patch bot: {patched}");
+
+    assert_revoked(&mut ws_a_direct).await;
+    assert_revoked(&mut ws_a_ticket).await;
+    assert_sse_closed_without_data(&mut sse_a_agui).await;
+    assert_sse_closed_without_data(&mut sse_a_comp).await;
+
+    let b_sse_chunk = read_sse_until(&mut sse_b_agui, "bot.updated").await;
+    assert!(b_sse_chunk.contains("bot-signout-c49"));
+    expect_pong(&mut ws_b).await;
+    expect_pong(&mut ws_owner).await;
+
+    let (st, _) = send_http(port, "GET", "/api/snapshot", None, Some(&token_a), None).await;
+    assert_eq!(st, StatusCode::UNAUTHORIZED);
+    assert_eq!(
+        connect_ws(&ws_url, Some(&token_a)).await.err(),
+        Some(StatusCode::UNAUTHORIZED)
+    );
+    assert_eq!(
+        connect_ws(&format!("{ws_url}?ticket={ticket_unused}"), None)
+            .await
+            .err(),
+        Some(StatusCode::UNAUTHORIZED)
+    );
+    let (st, _) = open_sse(port, "/api/ag-ui/bots/bot-signout-c49/stream", &token_a).await;
+    assert_eq!(st, StatusCode::UNAUTHORIZED);
+
+    let push_tokens = srv
+        .state()
+        .db
+        .as_ref()
+        .expect("db")
+        .list_mobile_push_tokens()
+        .expect("list push tokens");
+    assert!(
+        push_tokens.iter().all(|t| t.device_id != device_a_id),
+        "signed-out mobile push token must be removed"
+    );
+
+    shutdown_server(srv).await;
+    let _ = fs::remove_dir_all(&root);
+}
+
+async fn send_raw_ws_upgrade_full(
+    port: u16,
+    method: &str,
+    path: &str,
+    bearer: &str,
+) -> (u16, String, String) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let mut stream = TcpStream::connect(("127.0.0.1", port))
+        .await
+        .expect("connect raw ws");
+    let req = format!(
+        "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nAuthorization: Bearer {bearer}\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n"
+    );
+    stream.write_all(req.as_bytes()).await.expect("write ws");
+    stream.flush().await.expect("flush ws");
+    let mut buf = Vec::new();
+    stream.read_to_end(&mut buf).await.expect("read ws");
+    let text = String::from_utf8_lossy(&buf).into_owned();
+    let (head, body) = text
+        .split_once("\r\n\r\n")
+        .unwrap_or_else(|| panic!("missing HTTP separator in response: {text:?}"));
+    let status = head
+        .lines()
+        .next()
+        .and_then(|line| line.split_whitespace().nth(1))
+        .and_then(|code| code.parse::<u16>().ok())
+        .unwrap_or_else(|| panic!("invalid status line: {head:?}"));
+    (status, head.to_string(), body.to_string())
+}
+
+async fn send_raw_ws_upgrade_head(
+    port: u16,
+    method: &str,
+    path: &str,
+    bearer: Option<&str>,
+) -> (u16, String, TcpStream) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let mut stream = TcpStream::connect(("127.0.0.1", port))
+        .await
+        .expect("connect raw ws");
+    let auth_line = bearer
+        .map(|tok| format!("Authorization: Bearer {tok}\r\n"))
+        .unwrap_or_default();
+    let req = format!(
+        "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n{auth_line}Connection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n"
+    );
+    stream.write_all(req.as_bytes()).await.expect("write ws");
+    stream.flush().await.expect("flush ws");
+    let mut buf = Vec::new();
+    let mut chunk = [0u8; 1024];
+    let sep_pos = loop {
+        let n = stream.read(&mut chunk).await.expect("read ws head");
+        assert!(n > 0, "unexpected EOF before HTTP header end");
+        buf.extend_from_slice(&chunk[..n]);
+        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+            break pos;
+        }
+    };
+    let head = String::from_utf8_lossy(&buf[..sep_pos]).into_owned();
+    let status = head
+        .lines()
+        .next()
+        .and_then(|line| line.split_whitespace().nth(1))
+        .and_then(|code| code.parse::<u16>().ok())
+        .unwrap_or_else(|| panic!("invalid status line: {head:?}"));
+    (status, head, stream)
+}
+
+#[tokio::test]
+async fn c35_mobile_ws_pty_runner_mcp_and_ticket_scope_boundaries_enforce_403_without_side_effects()
+{
+    use std::os::unix::fs::PermissionsExt;
+
+    let root = temp_dir("c35-ws-scope-403");
+    let data_dir = root.join("data");
+    let lock_dir = root.join("lock");
+    fs::create_dir_all(&data_dir).expect("mkdir data");
+    fs::create_dir_all(&lock_dir).expect("mkdir lock");
+    let srv = spawn_isolated_pair_server(&root, test_config(&data_dir, &lock_dir)).await;
+    let port = srv.port();
+
+    let pair_token = |scope: String, device_id: String, is_qa_node: bool| async move {
+        let mut req_body = json!({ "allowLoopback": true, "scope": scope });
+        if is_qa_node {
+            req_body["nodeId"] = json!(device_id);
+            req_body["projectIds"] = json!(["proj-qa-ws"]);
+        }
+        let (st, issued) = send_http(
+            port,
+            "POST",
+            "/api/network/mobile-pair",
+            None,
+            Some(TEST_TOKEN),
+            Some(&req_body),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "issue pair code failed: {issued}");
+        let mut ex_body = json!({
+            "code": issued["code"],
+            "env": issued["environmentId"],
+            "deviceId": device_id,
+            "deviceName": device_id,
+            "platform": if is_qa_node { "macos" } else { "ios" },
+        });
+        if is_qa_node {
+            ex_body["scope"] = json!("qa:node");
+        }
+        let (st, exchanged) = send_http(
+            port,
+            "POST",
+            "/api/auth/pair/exchange",
+            None,
+            None,
+            Some(&ex_body),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "pair exchange failed: {exchanged}");
+        exchanged["sessionToken"]
+            .as_str()
+            .expect("sessionToken")
+            .to_string()
+    };
+
+    let readonly_tok = pair_token(
+        "mobile:readonly".to_string(),
+        "dev-ro-pty".to_string(),
+        false,
+    )
+    .await;
+    let standard_tok = pair_token(
+        "mobile:standard".to_string(),
+        "dev-std-pty".to_string(),
+        false,
+    )
+    .await;
+    let qa_node_tok = pair_token("qa:node".to_string(), "qa-node-pty".to_string(), true).await;
+
+    let marker_path = root.join("pty-spawn-marker");
+    let marker_bin = root.join("mark-pty.sh");
+    fs::write(
+        &marker_bin,
+        format!(
+            "#!/bin/sh\nprintf 'spawned' > '{}'\n",
+            marker_path.display()
+        ),
+    )
+    .expect("write marker script");
+    fs::set_permissions(&marker_bin, fs::Permissions::from_mode(0o755)).expect("chmod script");
+    let pty_path = format!("/ws/pty?command={}&cols=80&rows=24", marker_bin.display());
+
+    let (st_tkt, tkt_body) = send_http(
+        port,
+        "POST",
+        "/api/auth/ws-ticket",
+        None,
+        Some(&readonly_tok),
+        Some(&json!({})),
+    )
+    .await;
+    assert_eq!(st_tkt, StatusCode::OK, "readonly ws-ticket: {tkt_body}");
+    let ro_ticket = tkt_body["ticket"]
+        .as_str()
+        .expect("readonly ws ticket")
+        .to_string();
+    let pty_with_ticket = format!("{pty_path}&ticket={ro_ticket}");
+
+    for (path, token, label) in [
+        (pty_path.as_str(), readonly_tok.as_str(), "readonly /ws/pty"),
+        (
+            pty_with_ticket.as_str(),
+            readonly_tok.as_str(),
+            "readonly /ws/pty?ticket",
+        ),
+        ("/runner", readonly_tok.as_str(), "readonly /runner"),
+        ("/ws/browser", readonly_tok.as_str(), "readonly /ws/browser"),
+        (
+            "/ws/browser-host",
+            readonly_tok.as_str(),
+            "readonly /ws/browser-host",
+        ),
+        ("/runner", standard_tok.as_str(), "standard /runner"),
+        (
+            "/ws/browser-host",
+            standard_tok.as_str(),
+            "standard /ws/browser-host",
+        ),
+        (pty_path.as_str(), qa_node_tok.as_str(), "qa:node /ws/pty"),
+        ("/ws", qa_node_tok.as_str(), "qa:node /ws"),
+        ("/ws/browser", qa_node_tok.as_str(), "qa:node /ws/browser"),
+        ("/runner", qa_node_tok.as_str(), "qa:node /runner"),
+    ] {
+        let (status, head, raw_body) = send_raw_ws_upgrade_full(port, "GET", path, token).await;
+        assert_eq!(status, 403, "{label}: {head}\n{raw_body}");
+        let parsed: Value = serde_json::from_str(&raw_body)
+            .unwrap_or_else(|err| panic!("{label}: invalid JSON body {raw_body:?}: {err}"));
+        assert_eq!(parsed["error"]["code"], "forbidden", "{label}: {parsed}");
+    }
+
+    let (head_pty_st, head_pty_hdrs, head_pty_body) =
+        send_raw_ws_upgrade_full(port, "HEAD", "/ws/pty", &readonly_tok).await;
+    assert_eq!(head_pty_st, 403, "HEAD /ws/pty: {head_pty_hdrs}");
+    assert!(head_pty_body.is_empty());
+
+    let (ticket_only_st, ticket_only_head, ticket_only_stream) =
+        send_raw_ws_upgrade_head(port, "GET", &pty_with_ticket, None).await;
+    drop(ticket_only_stream);
+    assert_eq!(
+        ticket_only_st, 401,
+        "ticket-only /ws/pty must be rejected before upgrade: {ticket_only_head}"
+    );
+
+    for (token, label) in [
+        (readonly_tok.as_str(), "readonly"),
+        (standard_tok.as_str(), "standard"),
+        (qa_node_tok.as_str(), "qa:node"),
+    ] {
+        let (st_rs, rs_body) =
+            send_http(port, "GET", "/runner/status", None, Some(token), None).await;
+        assert_eq!(
+            st_rs,
+            StatusCode::FORBIDDEN,
+            "{label} /runner/status: {rs_body}"
+        );
+        assert_eq!(rs_body["error"]["code"], "forbidden");
+
+        let (st_mcp, mcp_body) = send_http(
+            port,
+            "POST",
+            "/mcp",
+            None,
+            Some(token),
+            Some(&json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/list" })),
+        )
+        .await;
+        assert_eq!(st_mcp, StatusCode::UNAUTHORIZED, "{label} /mcp: {mcp_body}");
+        assert_eq!(
+            mcp_body["error"]["code"], -32001,
+            "{label} /mcp: {mcp_body}"
+        );
+    }
+
+    assert!(
+        !marker_path.exists(),
+        "denied scopes must not spawn any PTY process"
+    );
+
+    let (st_ro_snap, _) = send_http(
+        port,
+        "GET",
+        "/api/snapshot",
+        None,
+        Some(&readonly_tok),
+        None,
+    )
+    .await;
+    assert_eq!(st_ro_snap, StatusCode::OK);
+
+    let (ro_ws_st, ro_ws_head, ro_ws_stream) =
+        send_raw_ws_upgrade_head(port, "GET", "/ws", Some(&readonly_tok)).await;
+    drop(ro_ws_stream);
+    assert_eq!(
+        ro_ws_st, 101,
+        "readonly /ws must stay allowed: {ro_ws_head}"
+    );
+
+    let (ro_tkt_ws_st, ro_tkt_ws_head, ro_tkt_ws_stream) =
+        send_raw_ws_upgrade_head(port, "GET", &format!("/ws?ticket={ro_ticket}"), None).await;
+    drop(ro_tkt_ws_stream);
+    assert_eq!(
+        ro_tkt_ws_st, 101,
+        "readonly ws-ticket on /ws must stay allowed: {ro_tkt_ws_head}"
+    );
+
+    let (st_qa_health, _) =
+        send_http(port, "GET", "/api/health", None, Some(&qa_node_tok), None).await;
+    assert_eq!(st_qa_health, StatusCode::OK);
+
+    let noop_bin = root.join("noop-pty.sh");
+    fs::write(&noop_bin, "#!/bin/sh\nexit 0\n").expect("write noop script");
+    fs::set_permissions(&noop_bin, fs::Permissions::from_mode(0o755)).expect("chmod noop");
+    let (std_pty_st, std_pty_head, std_pty_stream) = send_raw_ws_upgrade_head(
+        port,
+        "GET",
+        &format!("/ws/pty?command={}&cols=80&rows=24", noop_bin.display()),
+        Some(&standard_tok),
+    )
+    .await;
+    drop(std_pty_stream);
+    assert_eq!(
+        std_pty_st, 101,
+        "mobile:standard /ws/pty must stay allowed per canonical scope contract: {std_pty_head}"
+    );
+
+    let (owner_pty_st, owner_pty_head, owner_pty_stream) =
+        send_raw_ws_upgrade_head(port, "GET", &pty_path, Some(TEST_TOKEN)).await;
+    assert_eq!(
+        owner_pty_st, 101,
+        "desktop:owner /ws/pty positive control must upgrade: {owner_pty_head}"
+    );
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while !marker_path.exists() && tokio::time::Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    drop(owner_pty_stream);
+    assert!(
+        marker_path.exists(),
+        "desktop:owner /ws/pty positive control must execute marker script"
     );
 
     shutdown_server(srv).await;

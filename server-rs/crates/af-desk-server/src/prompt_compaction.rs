@@ -1024,6 +1024,11 @@ fn ingest_message_into_checkpoint(
         ASSISTANT_NOTE_MAX_BYTES
     };
     let clipped = sanitize_inline_text(&clean, max_entry_bytes);
+    let clipped = if clean.len() > max_entry_bytes {
+        RedactedText::redact(&clipped).into_inner()
+    } else {
+        clipped
+    };
     if clipped.is_empty() {
         return;
     }

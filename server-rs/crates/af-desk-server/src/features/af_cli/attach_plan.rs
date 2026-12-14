@@ -61,6 +61,8 @@ pub struct BoardRun {
     pub desired: Option<String>,
     pub card_state: Option<String>,
     pub provider: Option<String>,
+    pub model_observed: Option<String>,
+    pub completed_at: Option<String>,
     pub worktree: Option<String>,
     pub attempt_task: Option<String>,
     pub attempt_n: u64,
@@ -68,11 +70,79 @@ pub struct BoardRun {
     pub exec_args: Option<Vec<String>>,
 }
 
+impl BoardRun {
+    pub fn is_aborted(&self) -> bool {
+        self.desired
+            .as_deref()
+            .is_some_and(|d| d.eq_ignore_ascii_case("aborted"))
+            || self.card_state.as_deref().is_some_and(|s| {
+                s.eq_ignore_ascii_case("cancelled")
+                    || s.eq_ignore_ascii_case("canceled")
+                    || s.eq_ignore_ascii_case("aborted")
+            })
+    }
+
+    pub fn is_merged(&self) -> bool {
+        self.card_state
+            .as_deref()
+            .is_some_and(|s| s.eq_ignore_ascii_case("merged"))
+    }
+
+    pub fn is_done(&self) -> bool {
+        !self.is_aborted()
+            && (self
+                .desired
+                .as_deref()
+                .is_some_and(|d| d.eq_ignore_ascii_case("done"))
+                || self
+                    .card_state
+                    .as_deref()
+                    .is_some_and(|s| s.eq_ignore_ascii_case("done")))
+    }
+
+    pub fn is_failed(&self) -> bool {
+        !self.is_aborted()
+            && self.card_state.as_deref().is_some_and(|s| {
+                s.eq_ignore_ascii_case("failed") || s.eq_ignore_ascii_case("error")
+            })
+    }
+
+    pub fn releases_lease(&self) -> bool {
+        self.is_aborted() || self.is_merged() || self.is_failed()
+    }
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct BoardRequest {
     pub request_id: Option<String>,
+    pub origin: Option<String>,
     pub run: Option<String>,
+    pub state: Option<String>,
+    pub refused: Option<String>,
     pub exec_args: Option<Vec<String>>,
+}
+
+impl BoardRequest {
+    pub fn is_active_queued(&self) -> bool {
+        if self.run.is_some() || self.refused.is_some() {
+            return false;
+        }
+        !self.state.as_deref().is_some_and(|s| {
+            s.eq_ignore_ascii_case("cancelled")
+                || s.eq_ignore_ascii_case("canceled")
+                || s.eq_ignore_ascii_case("aborted")
+                || s.eq_ignore_ascii_case("refused")
+                || s.eq_ignore_ascii_case("failed")
+        })
+    }
+
+    pub fn is_cancelled(&self) -> bool {
+        self.state.as_deref().is_some_and(|s| {
+            s.eq_ignore_ascii_case("cancelled")
+                || s.eq_ignore_ascii_case("canceled")
+                || s.eq_ignore_ascii_case("aborted")
+        })
+    }
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -243,6 +313,11 @@ fn parse_run(val: &Value) -> Option<BoardRun> {
         desired: non_empty_str(val, "desired"),
         card_state: non_empty_str(val, "card_state"),
         provider: non_empty_str(val, "provider"),
+        model_observed: non_empty_str(val, "model_observed")
+            .or_else(|| non_empty_str(val, "model")),
+        completed_at: non_empty_str(val, "completed_at")
+            .or_else(|| non_empty_str(val, "finished_at"))
+            .or_else(|| non_empty_str(val, "ended_at")),
         worktree: non_empty_str(val, "worktree"),
         attempt_task,
         attempt_n,
@@ -254,7 +329,10 @@ fn parse_run(val: &Value) -> Option<BoardRun> {
 fn parse_request(val: &Value) -> BoardRequest {
     BoardRequest {
         request_id: non_empty_str(val, "request_id").or_else(|| non_empty_str(val, "id")),
+        origin: non_empty_str(val, "origin"),
         run: non_empty_str(val, "run"),
+        state: non_empty_str(val, "state"),
+        refused: non_empty_str(val, "refused"),
         exec_args: string_vec_field(val, "exec_args"),
     }
 }
@@ -694,6 +772,7 @@ mod tests {
             } else {
                 Some(exec_args.iter().map(ToString::to_string).collect())
             },
+            ..BoardRun::default()
         }
     }
 

@@ -1,4 +1,5 @@
 import { act, fireEvent, screen, waitFor } from "@testing-library/react";
+import { toast } from "sonner";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   formatHomeProjectRequestError,
@@ -16,10 +17,11 @@ import type {
   HomeProjectRequestInput,
   HomeProjectRequestResult,
 } from "@/lib/api/feature-apis";
-import { createFetcher } from "@/lib/api/http";
+import { ApiRequestError, createFetcher } from "@/lib/api/http";
 import { httpOrchestrationApi } from "@/lib/api/http-orchestration";
 import { createMockClient } from "@/lib/api/mock";
 import { getDraft, useComposerStore } from "@/stores/composer";
+import { useConnectionStore } from "@/stores/connection";
 import { renderWithClient } from "./utils";
 
 beforeEach(() => {
@@ -27,7 +29,7 @@ beforeEach(() => {
 });
 
 function StaleConfirmHarness() {
-  const ctrl = useHomeProjectRequestController();
+  const ctrl = useHomeProjectRequestController(roleDraftKey("orchestrator", null));
   return (
     <div>
       <span data-testid="phase">
@@ -60,6 +62,7 @@ function StaleConfirmHarness() {
 
 afterEach(() => {
   vi.unstubAllGlobals();
+  useConnectionStore.getState().resetHostConnection();
 });
 
 describe("httpOrchestrationApi home project request", () => {
@@ -533,6 +536,52 @@ describe("HomeProjectRequestCard and RoleChat Home wiring", () => {
     expect(keptDraft.attachments).toHaveLength(1);
   });
 
+  it("keeps the chosen project with the draft across navigation and rejects a reused id", async () => {
+    const base = createMockClient();
+    const send = vi.fn(base.orchestration.send);
+    const sendHomeProjectRequest = vi.fn(base.orchestration.sendHomeProjectRequest);
+    const client = {
+      ...base,
+      orchestration: { ...base.orchestration, send, sendHomeProjectRequest },
+      getSnapshot: async () => {
+        const snapshot = await base.getSnapshot();
+        return {
+          ...snapshot,
+          sessions: snapshot.sessions.filter((item) => item.role === "agent"),
+          roleSessions: { orchestrator: null, pms: {} },
+        };
+      },
+    };
+    const view = <RoleChat kind="orchestrator" projectId={null} empty={() => null} />;
+    const first = renderWithClient(view, client);
+    const picker = await screen.findByTestId("home-project-target-select");
+    fireEvent.change(picker, { target: { value: "p-storefront" } });
+    fireEvent.change(screen.getByRole("textbox", { name: "Message" }), {
+      target: { value: "Check this release" },
+    });
+    first.unmount();
+    renderWithClient(view, {
+      ...client,
+      getSnapshot: async () => {
+        const snapshot = await client.getSnapshot();
+        return {
+          ...snapshot,
+          projects: snapshot.projects.map((item) =>
+            item.id === "p-storefront" ? { ...item, createdAt: "2026-12-13T00:00:00Z" } : item,
+          ),
+        };
+      },
+    });
+    const input = await screen.findByRole("textbox", { name: "Message" });
+    fireEvent.keyDown(input, { key: "Enter" });
+    expect((await screen.findByTestId("home-project-request-error")).textContent).toContain(
+      "대상을 다시 선택",
+    );
+    expect(send).not.toHaveBeenCalled();
+    expect(sendHomeProjectRequest).not.toHaveBeenCalled();
+    expect((input as HTMLTextAreaElement).value).toBe("Check this release");
+  });
+
   it("disables project target selector while confirm is in flight and re-enables for subsequent requests", async () => {
     const baseClient = createMockClient();
     const confirmDeferred = Promise.withResolvers<HomeProjectRequestResult>();
@@ -748,5 +797,705 @@ describe("HomeProjectRequestCard and RoleChat Home wiring", () => {
     });
 
     expect(screen.getByTestId("phase").textContent).toBe("hb-new");
+  });
+
+  it("isolates identical questions across two projects, renders provenance and clickable evidence links, and preserves in-flight target across picker switch (#831)", async () => {
+    const baseClient = createMockClient();
+    const firstDeferred = Promise.withResolvers<HomeProjectRequestResult>();
+    const sendHomeProjectRequest = vi
+      .fn<(req: HomeProjectRequestInput) => Promise<HomeProjectRequestResult>>()
+      .mockImplementationOnce(() => firstDeferred.promise)
+      .mockImplementationOnce(async (req) => ({
+        kind: "delivered",
+        bindingId: "hb-billing-2",
+        homeMessageId: "hm-billing-2",
+        projectId: req.targetProjectId ?? "p-billing",
+        sessionId: "sess-pm-billing-2",
+        wake: { provenance: "user", role: "pm", projectId: "p-billing" },
+      }));
+
+    const client = {
+      ...baseClient,
+      getSnapshot: async () => {
+        const s = await baseClient.getSnapshot();
+        return {
+          ...s,
+          sessions: s.sessions.filter((x) => x.role === "agent"),
+          roleSessions: { orchestrator: null, pms: {} },
+        };
+      },
+      orchestration: {
+        ...baseClient.orchestration,
+        sendHomeProjectRequest,
+      },
+    };
+
+    renderWithClient(
+      <RoleChat kind="orchestrator" projectId={null} empty={() => <div>Home empty</div>} />,
+      client,
+    );
+
+    const select = (await screen.findByTestId("home-project-target-select")) as HTMLSelectElement;
+    const box = screen.getByRole("textbox", { name: "Message" });
+    const sameQuestion = "현재 상태 브리핑해줘";
+    fireEvent.change(select, { target: { value: "p-storefront" } });
+    fireEvent.change(box, { target: { value: sameQuestion } });
+    fireEvent.keyDown(box, { key: "Enter" });
+
+    await waitFor(() => expect(sendHomeProjectRequest).toHaveBeenCalledTimes(1));
+    expect(sendHomeProjectRequest.mock.calls[0]?.[0]).toMatchObject({
+      targetProjectId: "p-storefront",
+      content: sameQuestion,
+    });
+
+    fireEvent.change(select, { target: { value: "p-billing" } });
+    firstDeferred.resolve({
+      kind: "delivered",
+      bindingId: "hb-storefront-1",
+      homeMessageId: "hm-storefront-1",
+      projectId: "p-storefront",
+      sessionId: "sess-pm-storefront-1",
+      wake: { provenance: "user", role: "pm", projectId: "p-storefront" },
+    });
+
+    const deliveredA = await screen.findByTestId("home-project-request-delivered");
+    expect(deliveredA.getAttribute("data-project-id")).toBe("p-storefront");
+    expect(deliveredA.getAttribute("data-session-id")).toBe("sess-pm-storefront-1");
+    expect(deliveredA.getAttribute("data-provenance")).toBe("user");
+    expect(screen.getByTestId("home-project-delivered-provenance").textContent).toContain(
+      "사용자 (홈 직접 요청)",
+    );
+    const linkA = screen.getByTestId("home-project-evidence-link") as HTMLAnchorElement;
+    expect(linkA.getAttribute("href")).toBe("/sessions/sess-pm-storefront-1");
+    expect(
+      (screen.getByTestId("home-project-delivered-project") as HTMLAnchorElement).getAttribute(
+        "href",
+      ),
+    ).toBe("/projects/p-storefront/pm");
+
+    fireEvent.change(box, { target: { value: sameQuestion } });
+    fireEvent.keyDown(box, { key: "Enter" });
+
+    await waitFor(() => expect(sendHomeProjectRequest).toHaveBeenCalledTimes(2));
+    expect(sendHomeProjectRequest.mock.calls[1]?.[0]).toMatchObject({
+      targetProjectId: "p-billing",
+      content: sameQuestion,
+    });
+    expect(sendHomeProjectRequest.mock.calls[1]?.[0]?.requestId).not.toBe(
+      sendHomeProjectRequest.mock.calls[0]?.[0]?.requestId,
+    );
+
+    await waitFor(() => {
+      expect(
+        screen.getByTestId("home-project-request-delivered").getAttribute("data-project-id"),
+      ).toBe("p-billing");
+    });
+    const linkB = screen.getByTestId("home-project-evidence-link") as HTMLAnchorElement;
+    expect(linkB.getAttribute("href")).toBe("/sessions/sess-pm-billing-2");
+  });
+
+  it("shows unknown provenance without faking user when server omits wake.provenance (#831)", () => {
+    renderWithClient(
+      <HomeProjectRequestCard
+        state={{
+          phase: "delivered",
+          bindingId: "hb-no-prov",
+          projectId: "p-a",
+          projectName: "Alpha",
+          sessionId: "sess-a",
+          provenance: null,
+          content: "Check status",
+        }}
+        onConfirmCandidate={vi.fn(async () => {})}
+        onDismiss={vi.fn()}
+      />,
+    );
+
+    expect(
+      screen.getByTestId("home-project-delivered-provenance").getAttribute("data-provenance"),
+    ).toBe("unknown");
+    expect(screen.getByTestId("home-project-delivered-provenance").textContent).toContain("미확인");
+  });
+
+  it("records failedAt timestamp, blocks offline/readonly/403/401 with zero side effects, and reuses requestId on transient retry (#831)", async () => {
+    const baseClient = createMockClient();
+    const sendHomeProjectRequest = vi
+      .fn<(req: HomeProjectRequestInput) => Promise<HomeProjectRequestResult>>()
+      .mockRejectedValueOnce(new ApiRequestError(503, "server_unavailable", "Temporary outage"))
+      .mockResolvedValueOnce({
+        kind: "delivered",
+        bindingId: "hb-retry-1",
+        homeMessageId: "hm-retry-1",
+        projectId: "p-storefront",
+        sessionId: "sess-pm-retry-1",
+        wake: { provenance: "user" },
+      })
+      .mockRejectedValueOnce(new ApiRequestError(403, "forbidden", "Read-only session"));
+
+    const client = {
+      ...baseClient,
+      getSnapshot: async () => {
+        const s = await baseClient.getSnapshot();
+        return {
+          ...s,
+          sessions: s.sessions.filter((x) => x.role === "agent"),
+          roleSessions: { orchestrator: null, pms: {} },
+        };
+      },
+      orchestration: {
+        ...baseClient.orchestration,
+        sendHomeProjectRequest,
+      },
+    };
+
+    renderWithClient(
+      <RoleChat kind="orchestrator" projectId={null} empty={() => <div>Home empty</div>} />,
+      client,
+    );
+
+    const select = (await screen.findByTestId("home-project-target-select")) as HTMLSelectElement;
+    const box = screen.getByRole("textbox", { name: "Message" });
+    fireEvent.change(select, { target: { value: "p-storefront" } });
+
+    useConnectionStore.setState({ disconnected: true });
+    fireEvent.change(box, { target: { value: "오프라인 테스트" } });
+    fireEvent.keyDown(box, { key: "Enter" });
+
+    const offlineErr = await screen.findByTestId("home-project-request-error");
+    expect(offlineErr.getAttribute("data-error-code")).toBe("offline");
+    expect(screen.getByTestId("home-project-error-time").getAttribute("datetime")).toMatch(
+      /^\d{4}-\d{2}-\d{2}T/,
+    );
+    expect(sendHomeProjectRequest).toHaveBeenCalledTimes(0);
+    expect(getDraft(useComposerStore.getState(), roleDraftKey("orchestrator", null)).text).toBe(
+      "오프라인 테스트",
+    );
+
+    useConnectionStore.setState({ disconnected: false });
+    fireEvent.keyDown(box, { key: "Enter" });
+
+    await waitFor(() => expect(sendHomeProjectRequest).toHaveBeenCalledTimes(1));
+    const transientErr = await screen.findByTestId("home-project-request-error");
+    expect(transientErr.getAttribute("data-error-code")).toBe("server_unavailable");
+    expect(screen.getByTestId("home-project-error-time").getAttribute("datetime")).toMatch(
+      /^\d{4}-\d{2}-\d{2}T/,
+    );
+    const firstReqId = sendHomeProjectRequest.mock.calls[0]?.[0]?.requestId;
+    const firstHomeMsgId = sendHomeProjectRequest.mock.calls[0]?.[0]?.homeMessageId;
+    expect(firstReqId).toBeTruthy();
+    expect(firstHomeMsgId).toBeTruthy();
+
+    fireEvent.keyDown(box, { key: "Enter" });
+    await waitFor(() => expect(sendHomeProjectRequest).toHaveBeenCalledTimes(2));
+    expect(sendHomeProjectRequest.mock.calls[1]?.[0]?.requestId).toBe(firstReqId);
+    expect(sendHomeProjectRequest.mock.calls[1]?.[0]?.homeMessageId).toBe(firstHomeMsgId);
+    expect(await screen.findByTestId("home-project-request-delivered")).toBeTruthy();
+
+    fireEvent.change(box, { target: { value: "읽기 전용 테스트" } });
+    fireEvent.keyDown(box, { key: "Enter" });
+    await waitFor(() => expect(sendHomeProjectRequest).toHaveBeenCalledTimes(3));
+    const readonlyErr = await screen.findByTestId("home-project-request-error");
+    expect(readonlyErr.getAttribute("data-error-code")).toBe("forbidden");
+    expect(readonlyErr.textContent).toContain("읽기 전용 권한");
+    expect(screen.getByTestId("home-project-error-time")).toBeTruthy();
+
+    fireEvent.keyDown(box, { key: "Enter" });
+    expect(sendHomeProjectRequest).toHaveBeenCalledTimes(3);
+  });
+
+  it("blocks confirmCandidate offline with timestamp and zero side effects (#831)", async () => {
+    const baseClient = createMockClient();
+    const sendHomeProjectRequest = vi.fn(
+      async (): Promise<HomeProjectRequestResult> => ({
+        kind: "ambiguous_project_target",
+        bindingId: "hb-off-ambig",
+        homeMessageId: "hm-off-ambig",
+        reason: "multiple_matches",
+        candidates: [
+          { projectId: "p-storefront", projectName: "Storefront", targetEpoch: "ep-1" },
+          { projectId: "p-billing", projectName: "Billing", targetEpoch: "ep-2" },
+        ],
+        wakes: 0,
+      }),
+    );
+    const confirmHomeProjectRequest = vi.fn(
+      async (): Promise<HomeProjectRequestResult> => ({
+        kind: "delivered",
+        bindingId: "hb-off-ambig",
+        homeMessageId: "hm-off-ambig",
+        projectId: "p-storefront",
+        sessionId: "sess-pm-1",
+      }),
+    );
+    const client = {
+      ...baseClient,
+      getSnapshot: async () => {
+        const s = await baseClient.getSnapshot();
+        return {
+          ...s,
+          sessions: s.sessions.filter((x) => x.role === "agent"),
+          roleSessions: { orchestrator: null, pms: {} },
+        };
+      },
+      orchestration: {
+        ...baseClient.orchestration,
+        sendHomeProjectRequest,
+        confirmHomeProjectRequest,
+      },
+    };
+
+    renderWithClient(
+      <RoleChat kind="orchestrator" projectId={null} empty={() => <div>Home empty</div>} />,
+      client,
+    );
+
+    const box = await screen.findByRole("textbox", { name: "Message" });
+    fireEvent.change(box, { target: { value: "/pm dup 상태 확인" } });
+    fireEvent.keyDown(box, { key: "Enter" });
+    expect(await screen.findByTestId("home-project-ambiguity-card")).toBeTruthy();
+
+    useConnectionStore.setState({ disconnected: true });
+    fireEvent.click(screen.getByTestId("home-project-candidate-p-storefront"));
+
+    const err = await screen.findByTestId("home-project-ambiguity-error");
+    expect(err.textContent?.toLowerCase()).toMatch(/offline|오프라인/);
+    expect(
+      screen.getByTestId("home-project-ambiguity-error-time").getAttribute("datetime"),
+    ).toMatch(/^\d{4}-\d{2}-\d{2}T/);
+    expect(confirmHomeProjectRequest).not.toHaveBeenCalled();
+  });
+
+  it("does not latch readOnlyDenied on 403 estop_active, protected_path, or forbidden_origin and allows subsequent retry (#831)", async () => {
+    const baseClient = createMockClient();
+    const sendHomeProjectRequest = vi
+      .fn<(req: HomeProjectRequestInput) => Promise<HomeProjectRequestResult>>()
+      .mockRejectedValueOnce(new ApiRequestError(403, "estop_active", "Emergency stop is active"))
+      .mockRejectedValueOnce(
+        new ApiRequestError(403, "protected_path", "Path is protected by policy"),
+      )
+      .mockRejectedValueOnce(new ApiRequestError(403, "forbidden_origin", "Origin rejected"))
+      .mockResolvedValueOnce({
+        kind: "delivered",
+        bindingId: "hb-after-estop",
+        homeMessageId: "hm-after-estop",
+        projectId: "p-storefront",
+        sessionId: "sess-pm-after-estop",
+        wake: { provenance: "user" },
+      });
+
+    const client = {
+      ...baseClient,
+      getSnapshot: async () => {
+        const s = await baseClient.getSnapshot();
+        return {
+          ...s,
+          sessions: s.sessions.filter((x) => x.role === "agent"),
+          roleSessions: { orchestrator: null, pms: {} },
+        };
+      },
+      orchestration: {
+        ...baseClient.orchestration,
+        sendHomeProjectRequest,
+      },
+    };
+
+    renderWithClient(
+      <RoleChat kind="orchestrator" projectId={null} empty={() => <div>Home empty</div>} />,
+      client,
+    );
+
+    const select = (await screen.findByTestId("home-project-target-select")) as HTMLSelectElement;
+    const box = screen.getByRole("textbox", { name: "Message" });
+    fireEvent.change(select, { target: { value: "p-storefront" } });
+    fireEvent.change(box, { target: { value: "정지 해제 후 실행 요청" } });
+    fireEvent.keyDown(box, { key: "Enter" });
+
+    await waitFor(() => expect(sendHomeProjectRequest).toHaveBeenCalledTimes(1));
+    const estopErr = await screen.findByTestId("home-project-request-error");
+    expect(estopErr.getAttribute("data-error-code")).toBe("estop_active");
+    expect(estopErr.textContent).toContain("전체 정지가 켜져 있어");
+    expect(estopErr.textContent).not.toContain("읽기 전용 권한");
+
+    fireEvent.keyDown(box, { key: "Enter" });
+    await waitFor(() => expect(sendHomeProjectRequest).toHaveBeenCalledTimes(2));
+    const protectedErr = await screen.findByTestId("home-project-request-error");
+    expect(protectedErr.getAttribute("data-error-code")).toBe("protected_path");
+    expect(protectedErr.textContent).toContain("보호된 경로 정책");
+
+    fireEvent.keyDown(box, { key: "Enter" });
+    await waitFor(() => expect(sendHomeProjectRequest).toHaveBeenCalledTimes(3));
+    const originErr = await screen.findByTestId("home-project-request-error");
+    expect(originErr.getAttribute("data-error-code")).toBe("forbidden_origin");
+    expect(originErr.textContent).toContain("허용되지 않은 출처");
+
+    fireEvent.keyDown(box, { key: "Enter" });
+    await waitFor(() => expect(sendHomeProjectRequest).toHaveBeenCalledTimes(4));
+    expect(await screen.findByTestId("home-project-request-delivered")).toBeTruthy();
+  });
+
+  it("handles 401 unauthorized with failedAt without latching readOnlyDenied (#831)", async () => {
+    const baseClient = createMockClient();
+    const sendHomeProjectRequest = vi
+      .fn<(req: HomeProjectRequestInput) => Promise<HomeProjectRequestResult>>()
+      .mockRejectedValueOnce(new ApiRequestError(401, "unauthorized", "Session token revoked"))
+      .mockResolvedValueOnce({
+        kind: "delivered",
+        bindingId: "hb-after-auth",
+        homeMessageId: "hm-after-auth",
+        projectId: "p-storefront",
+        sessionId: "sess-pm-after-auth",
+        wake: { provenance: "user" },
+      });
+
+    const client = {
+      ...baseClient,
+      getSnapshot: async () => {
+        const s = await baseClient.getSnapshot();
+        return {
+          ...s,
+          sessions: s.sessions.filter((x) => x.role === "agent"),
+          roleSessions: { orchestrator: null, pms: {} },
+        };
+      },
+      orchestration: {
+        ...baseClient.orchestration,
+        sendHomeProjectRequest,
+      },
+    };
+
+    renderWithClient(
+      <RoleChat kind="orchestrator" projectId={null} empty={() => <div>Home empty</div>} />,
+      client,
+    );
+
+    const select = (await screen.findByTestId("home-project-target-select")) as HTMLSelectElement;
+    const box = screen.getByRole("textbox", { name: "Message" });
+    fireEvent.change(select, { target: { value: "p-storefront" } });
+    fireEvent.change(box, { target: { value: "인증 만료 확인" } });
+    fireEvent.keyDown(box, { key: "Enter" });
+
+    await waitFor(() => expect(sendHomeProjectRequest).toHaveBeenCalledTimes(1));
+    const authErr = await screen.findByTestId("home-project-request-error");
+    expect(authErr.getAttribute("data-error-code")).toBe("unauthorized");
+    expect(authErr.textContent).toContain("인증이 만료되거나 철회되어");
+    expect(screen.getByTestId("home-project-error-time").getAttribute("datetime")).toMatch(
+      /^\d{4}-\d{2}-\d{2}T/,
+    );
+
+    fireEvent.change(select, { target: { value: "p-storefront" } });
+    fireEvent.change(box, { target: { value: "재인증 후 확인" } });
+    fireEvent.keyDown(box, { key: "Enter" });
+    await waitFor(() => expect(sendHomeProjectRequest).toHaveBeenCalledTimes(2));
+    expect(await screen.findByTestId("home-project-request-delivered")).toBeTruthy();
+  });
+
+  it("clears retry state and invalidates snapshot on 409 binding_already_consumed after idempotent retry (#831)", async () => {
+    const baseClient = createMockClient();
+    const sendHomeProjectRequest = vi
+      .fn<(req: HomeProjectRequestInput) => Promise<HomeProjectRequestResult>>()
+      .mockRejectedValueOnce(new ApiRequestError(503, "server_unavailable", "Temporary timeout"))
+      .mockRejectedValueOnce(
+        new ApiRequestError(409, "binding_already_consumed", "Binding already consumed"),
+      )
+      .mockResolvedValueOnce({
+        kind: "delivered",
+        bindingId: "hb-fresh",
+        homeMessageId: "hm-fresh",
+        projectId: "p-storefront",
+        sessionId: "sess-pm-fresh",
+        wake: { provenance: "user" },
+      });
+
+    const client = {
+      ...baseClient,
+      getSnapshot: async () => {
+        const s = await baseClient.getSnapshot();
+        return {
+          ...s,
+          sessions: s.sessions.filter((x) => x.role === "agent"),
+          roleSessions: { orchestrator: null, pms: {} },
+        };
+      },
+      orchestration: {
+        ...baseClient.orchestration,
+        sendHomeProjectRequest,
+      },
+    };
+
+    const { queryClient } = renderWithClient(
+      <RoleChat kind="orchestrator" projectId={null} empty={() => <div>Home empty</div>} />,
+      client,
+    );
+    const invalidateSpy = vi.spyOn(queryClient, "invalidateQueries");
+
+    const select = (await screen.findByTestId("home-project-target-select")) as HTMLSelectElement;
+    const box = screen.getByRole("textbox", { name: "Message" });
+    fireEvent.change(select, { target: { value: "p-storefront" } });
+    fireEvent.change(box, { target: { value: "멱등성 재시도 확인" } });
+    fireEvent.keyDown(box, { key: "Enter" });
+
+    await waitFor(() => expect(sendHomeProjectRequest).toHaveBeenCalledTimes(1));
+    const call0 = sendHomeProjectRequest.mock.calls[0]?.[0];
+    expect(call0?.requestId).toBeTruthy();
+    expect(call0?.homeMessageId).toBeTruthy();
+
+    fireEvent.keyDown(box, { key: "Enter" });
+    await waitFor(() => expect(sendHomeProjectRequest).toHaveBeenCalledTimes(2));
+    const call1 = sendHomeProjectRequest.mock.calls[1]?.[0];
+    expect(call1?.requestId).toBe(call0?.requestId);
+    expect(call1?.homeMessageId).toBe(call0?.homeMessageId);
+
+    const conflictErr = await screen.findByTestId("home-project-request-error");
+    expect(conflictErr.getAttribute("data-error-code")).toBe("binding_already_consumed");
+    expect(invalidateSpy).toHaveBeenCalledWith({ queryKey: ["snapshot"] });
+
+    fireEvent.keyDown(box, { key: "Enter" });
+    await waitFor(() => expect(sendHomeProjectRequest).toHaveBeenCalledTimes(3));
+    const call2 = sendHomeProjectRequest.mock.calls[2]?.[0];
+    expect(call2?.requestId).not.toBe(call0?.requestId);
+    expect(call2?.homeMessageId).not.toBe(call0?.homeMessageId);
+  });
+
+  it("maps server WakeProvenance variants, guards dot-segment IDs, and uses SPA router navigation (#831)", async () => {
+    const { rerender, unmount } = renderWithClient(
+      <HomeProjectRequestCard
+        state={{
+          phase: "delivered",
+          bindingId: "hb-prov-1",
+          projectId: "p-a",
+          projectName: "Alpha",
+          sessionId: "sess-a",
+          provenance: "transition_notice",
+          content: "Transition check",
+        }}
+        onConfirmCandidate={vi.fn(async () => {})}
+        onDismiss={vi.fn()}
+      />,
+    );
+    expect(screen.getByTestId("home-project-delivered-provenance").textContent).toContain(
+      "작업 상태 전환 알림",
+    );
+
+    rerender(
+      <HomeProjectRequestCard
+        state={{
+          phase: "delivered",
+          bindingId: "hb-prov-2",
+          projectId: "..",
+          projectName: "Unsafe",
+          sessionId: ".",
+          provenance: "relay",
+          content: "Relay check",
+        }}
+        onConfirmCandidate={vi.fn(async () => {})}
+        onDismiss={vi.fn()}
+      />,
+    );
+    expect(screen.getByTestId("home-project-delivered-provenance").textContent).toContain(
+      "홈에서 전달",
+    );
+    const unsafeProject = screen.getByTestId("home-project-delivered-project");
+    expect(unsafeProject.tagName).toBe("SPAN");
+    expect(unsafeProject.getAttribute("href")).toBeNull();
+    expect(screen.queryByTestId("home-project-evidence-link")).toBeNull();
+    unmount();
+
+    renderWithClient(
+      <HomeProjectRequestCard
+        state={{
+          phase: "delivered",
+          bindingId: "hb-spa",
+          projectId: "p-spa",
+          projectName: "SpaProject",
+          sessionId: "sess-spa",
+          provenance: "system",
+          content: "SPA nav check",
+        }}
+        onConfirmCandidate={vi.fn(async () => {})}
+        onDismiss={vi.fn()}
+      />,
+      createMockClient(),
+      { withRouter: true },
+    );
+
+    const spaEvidenceLink = await screen.findByTestId("home-project-evidence-link");
+    expect(spaEvidenceLink.getAttribute("href")).toBe("/sessions/sess-spa");
+    expect(spaEvidenceLink.textContent).toContain("담당자 대화 보기");
+    const clickEvent = new MouseEvent("click", { bubbles: true, cancelable: true, button: 0 });
+    spaEvidenceLink.dispatchEvent(clickEvent);
+    expect(clickEvent.defaultPrevented).toBe(true);
+  });
+
+  it("uses user-facing D-plan role labels across delivered, readonly, and locked states while keeping server values and normal home routing (#1193)", async () => {
+    const { rerender, unmount } = renderWithClient(
+      <HomeProjectRequestCard
+        state={{
+          phase: "delivered",
+          bindingId: "hb-d-1",
+          projectId: "p-alpha",
+          projectName: "Alpha",
+          sessionId: "sess-alpha",
+          provenance: "orchestrator",
+          content: "상태 정리해 줘",
+        }}
+        onConfirmCandidate={vi.fn(async () => {})}
+        onDismiss={vi.fn()}
+      />,
+    );
+
+    const deliveredCard = screen.getByTestId("home-project-request-delivered");
+    expect(deliveredCard.getAttribute("data-provenance")).toBe("orchestrator");
+    expect(deliveredCard.textContent).toContain("Alpha 프로젝트 담당자에게 요청을 전달했어요");
+    expect(screen.getByTestId("home-project-delivered-project").textContent).toContain(
+      "수신: Alpha 프로젝트 담당자",
+    );
+    expect(screen.getByTestId("home-project-delivered-provenance").textContent).toContain(
+      "발신: 홈에서 전달",
+    );
+    expect(screen.getByTestId("home-project-evidence-link").textContent).toContain(
+      "담당자 대화 보기",
+    );
+    expect(deliveredCard.textContent).not.toMatch(/오케스트레이터|\bPM\b/);
+
+    rerender(
+      <HomeProjectRequestCard
+        state={{
+          phase: "delivered",
+          bindingId: "hb-d-2",
+          projectId: "p-alpha",
+          projectName: "Alpha",
+          sessionId: "sess-alpha",
+          provenance: "pm",
+          content: "담당자 확인",
+        }}
+        onConfirmCandidate={vi.fn(async () => {})}
+        onDismiss={vi.fn()}
+      />,
+    );
+    expect(
+      screen.getByTestId("home-project-delivered-provenance").getAttribute("data-provenance"),
+    ).toBe("pm");
+    expect(screen.getByTestId("home-project-delivered-provenance").textContent).toContain(
+      "발신: 프로젝트 담당자",
+    );
+
+    rerender(
+      <HomeProjectRequestCard
+        state={{
+          phase: "error",
+          targetLabel: "Alpha",
+          content: "읽기 전용 확인",
+          message: "읽기 전용 권한에서는 프로젝트 담당자 요청을 보낼 수 없어요.",
+          errorCode: "forbidden",
+        }}
+        onConfirmCandidate={vi.fn(async () => {})}
+        onDismiss={vi.fn()}
+      />,
+    );
+    const readonlyCard = screen.getByTestId("home-project-request-error");
+    expect(readonlyCard.textContent).toContain("Alpha 프로젝트 담당자 요청을 전달하지 못했어요");
+    expect(readonlyCard.textContent).toContain(
+      "읽기 전용 권한에서는 프로젝트 담당자 요청을 보낼 수 없어요.",
+    );
+    expect(readonlyCard.textContent).not.toMatch(/오케스트레이터|\bPM\b/);
+
+    rerender(
+      <HomeProjectRequestCard
+        state={{
+          phase: "error",
+          targetLabel: "프로젝트 담당자",
+          content: "잠금 확인",
+          message: "읽기 전용 또는 잠금 상태에서는 프로젝트 담당자 요청을 보낼 수 없어요.",
+          errorCode: "host_locked",
+        }}
+        onConfirmCandidate={vi.fn(async () => {})}
+        onDismiss={vi.fn()}
+      />,
+    );
+    const lockedCard = screen.getByTestId("home-project-request-error");
+    expect(lockedCard.textContent).toContain("프로젝트 담당자 요청을 전달하지 못했어요");
+    expect(lockedCard.textContent).not.toContain("프로젝트 담당자 프로젝트 담당자");
+    expect(lockedCard.textContent).not.toMatch(/오케스트레이터|\bPM\b/);
+    unmount();
+
+    const baseClient = createMockClient();
+    const sendRoleMessage = vi.fn(async () => ({
+      sessionId: "orch-normal-1",
+      status: "sent" as const,
+    }));
+    const sendHomeProjectRequest = vi.fn();
+    const client = {
+      ...baseClient,
+      getSnapshot: async () => {
+        const s = await baseClient.getSnapshot();
+        return {
+          ...s,
+          sessions: s.sessions.filter((x) => x.role === "agent"),
+          roleSessions: { orchestrator: null, pms: {} },
+        };
+      },
+      orchestration: {
+        ...baseClient.orchestration,
+        send: sendRoleMessage,
+        sendHomeProjectRequest,
+      },
+    };
+    renderWithClient(
+      <RoleChat kind="orchestrator" projectId={null} empty={() => <div>Home empty</div>} />,
+      client,
+    );
+    const select = (await screen.findByTestId("home-project-target-select")) as HTMLSelectElement;
+    expect(
+      Array.from(select.options).some((opt) => opt.textContent?.includes("프로젝트 담당자")),
+    ).toBe(true);
+    expect(Array.from(select.options).some((opt) => /\bPM\b/.test(opt.textContent ?? ""))).toBe(
+      false,
+    );
+    const box = screen.getByRole("textbox", { name: "Message" });
+    fireEvent.change(box, { target: { value: "일반 홈 질문" } });
+    fireEvent.keyDown(box, { key: "Enter" });
+    await waitFor(() => expect(sendRoleMessage).toHaveBeenCalledTimes(1));
+    expect(sendHomeProjectRequest).not.toHaveBeenCalled();
+  });
+
+  it("suppresses duplicate error toast when inline home-project-request-error renders and avoids duplicate header read-only-badge (#1118)", async () => {
+    const toastErrorSpy = vi.spyOn(toast, "error").mockImplementation(() => "");
+    const baseClient = createMockClient();
+    const sendHomeProjectRequest = vi
+      .fn<(req: HomeProjectRequestInput) => Promise<HomeProjectRequestResult>>()
+      .mockRejectedValueOnce(new ApiRequestError(403, "forbidden", "Read-only mobile scope"));
+    const client = {
+      ...baseClient,
+      getSnapshot: async () => {
+        const s = await baseClient.getSnapshot();
+        return {
+          ...s,
+          sessions: s.sessions.filter((x) => x.role === "agent"),
+          roleSessions: { orchestrator: null, pms: {} },
+        };
+      },
+      orchestration: {
+        ...baseClient.orchestration,
+        sendHomeProjectRequest,
+      },
+    };
+
+    renderWithClient(
+      <RoleChat kind="orchestrator" projectId={null} empty={() => <div>Home empty</div>} />,
+      client,
+    );
+
+    const select = (await screen.findByTestId("home-project-target-select")) as HTMLSelectElement;
+    expect(screen.queryByTestId("read-only-badge")).toBeNull();
+    expect(screen.getAllByTestId("execution-location-bar")).toHaveLength(1);
+
+    const box = screen.getByRole("textbox", { name: "Message" });
+    fireEvent.change(select, { target: { value: "p-storefront" } });
+    fireEvent.change(box, { target: { value: "읽기 전용 중복 토스트 점검" } });
+    fireEvent.keyDown(box, { key: "Enter" });
+
+    const errCard = await screen.findByTestId("home-project-request-error");
+    expect(errCard.getAttribute("data-error-code")).toBe("forbidden");
+    expect(toastErrorSpy).not.toHaveBeenCalled();
   });
 });

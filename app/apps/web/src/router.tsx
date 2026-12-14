@@ -1,4 +1,4 @@
-import { Role } from "@codeden/contracts";
+import { TranscriptSearchRole } from "@codeden/contracts";
 import {
   type AsyncRouteComponent,
   createRootRoute,
@@ -56,6 +56,7 @@ const IncidentsPage = lazyRouteComponent(() => import("@/routes/incidents"), "In
 const NewSessionPage = lazyRouteComponent(() => import("@/routes/new-session"), "NewSessionPage");
 const ProjectPage = lazyRouteComponent(() => import("@/routes/project"), "ProjectPage");
 const ReportsPage = lazyRouteComponent(() => import("@/routes/reports"), "ReportsPage");
+const SchedulesPage = lazyRouteComponent(() => import("@/routes/schedules"), "SchedulesPage");
 const SearchPage = lazyRouteComponent(() => import("@/routes/search"), "SearchPage");
 const SessionPage = lazyRouteComponent(() => import("@/routes/session"), "SessionPage");
 const SettingsPage = lazyRouteComponent(() => import("@/routes/settings"), "SettingsPage");
@@ -131,8 +132,8 @@ const searchRoute = createRoute({
   // `archived=false` leaves out archived sessions (they are included by default).
   validateSearch: (
     s: Record<string, unknown>,
-  ): { q?: string; project?: string; role?: Role; archived?: false } => {
-    const role = Role.safeParse(s.role);
+  ): { q?: string; project?: string; role?: TranscriptSearchRole; archived?: false } => {
+    const role = TranscriptSearchRole.safeParse(s.role);
     return {
       ...(text(s.q) ? { q: text(s.q) } : {}),
       ...(text(s.project) ? { project: text(s.project) } : {}),
@@ -278,7 +279,7 @@ const visionRoute = createRoute({
   path: "/projects/$projectId/vision",
   component: withPage(VisionPage, function Vision() {
     const { projectId } = visionRoute.useParams();
-    return <VisionPage projectId={projectId} />;
+    return <VisionPage key={projectId} projectId={projectId} />;
   }),
 });
 
@@ -392,6 +393,7 @@ const routeTree = rootRoute.addChildren([
     botDetailRoute,
     healthStudioRoute,
     createRoute({ getParentRoute: () => shell, path: "/channels", component: ChannelsPage }),
+    createRoute({ getParentRoute: () => shell, path: "/schedules", component: SchedulesPage }),
     createRoute({
       getParentRoute: () => shell,
       path: "/settings/connections",

@@ -84,6 +84,14 @@ define_capability_ids!(
     ChannelsWebhookBotWake => "channels.webhook_bot_wake",
     AfUnverifiedStartModels => "af.unverified_start_models",
     ProvidersCliUpdate => "providers.cli_update",
+    SessionsConversationQuote => "sessions.conversation_quote",
+    SessionsApprovedRecall => "sessions.approved_recall",
+    SessionsStarterIssues => "sessions.starter_issues",
+    ProjectsMaterials => "projects.materials",
+    SessionsMaterialRefGuard => "sessions.material_ref_guard",
+    BotsResultChecklists => "bots.result_checklists",
+    LspManager => "lsp.manager",
+    LspBridge => "lsp.bridge",
 );
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

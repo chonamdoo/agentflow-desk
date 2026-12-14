@@ -11,11 +11,12 @@ use af_desk_db::bot_skill_health::{
 };
 use af_desk_db::history_paging::{parse_decimal_cursor, parse_history_page_limit};
 use af_desk_db::rooms::attach_room_workspace_fields;
-use af_desk_db::write::{new_uuid, now_millis, write_json_atomic};
+use af_desk_db::write::{new_uuid, now_millis, sha256_lower_hex};
 use af_desk_db::write_bots::{
     AppendMemoryNoteInput, ApproveMemoryProposalInput, ConsumeBotApprovalInput,
     CreateBotApprovalBoundInput, PinBotSkillInput, ProposeBotToolInput, ProposeMemoryNoteInput,
-    RecordToolReceiptInput, UpdateMemoryNoteInput,
+    RecordToolReceiptInput, UpdateMemoryNoteInput, compute_bot_page_hashes_from_stored_bundle,
+    legacy_bot_page_metadata_sha256, validate_stored_bot_page_bundle_for_legacy_upgrade,
 };
 use af_redact::{
     SecretVerdict, inspect_chat_markdown_for_persistence, redact_sensitive_text_untruncated,
@@ -33,10 +34,11 @@ use crate::agy_routing::ALLOWED_ACTION_KINDS;
 use crate::artifact_security::with_sandboxed_artifact_headers;
 use crate::chat_attachments::{
     format_attachments_prompt_block, format_attachments_summary, prepare_room_uploads,
-    register_saved_attachments_as_artifacts,
 };
 
-use crate::bot_chat_runner::{BotChatRuntime, prepare_direct_chat_turn, spawn_bot_chat_turn};
+use crate::bot_chat_runner::{
+    BotChatRuntime, apply_direct_turn_options, prepare_direct_chat_turn, spawn_bot_chat_turn,
+};
 use crate::event_hub::sync_db_events_and_notify;
 use crate::features::af_cli::delegation::{
     AfDelegationApprovalBinding, AfDelegationOutcome, AfDelegationParams, DelegationOrigin,
@@ -58,6 +60,8 @@ const MULTI_PLATFORM_UI_DESIGN_SKILL_ID: &str = "multi-platform-ui-design";
 const MULTI_PLATFORM_UI_DESIGN_SKILL_VERSION: &str = "1.0.1";
 const CODEBASE_GARDENER_SKILL_ID: &str = "codebase-gardener";
 const CODEBASE_GARDENER_SKILL_VERSION: &str = "1.0.0";
+const WRITING_EDITOR_SKILL_ID: &str = "write-for-work";
+const WRITING_EDITOR_SKILL_VERSION: &str = "1.0.0";
 
 pub fn is_market_research_bot(slug: &str, origin_template_id: Option<&str>) -> bool {
     let template_match = origin_template_id
@@ -90,21 +94,45 @@ pub fn is_codebase_gardener_bot(slug: &str, origin_template_id: Option<&str>) ->
         || normalized_slug.starts_with("codebase-gardener-")
 }
 
-fn default_skill_spec_for_bot(
-    slug: &str,
-    origin_template_id: Option<&str>,
-) -> Option<(&'static str, &'static str)> {
-    if is_market_research_bot(slug, origin_template_id) {
-        Some((DEEP_RESEARCH_SKILL_ID, DEEP_RESEARCH_SKILL_VERSION))
+fn is_writing_editor_bot(slug: &str, origin_template_id: Option<&str>) -> bool {
+    match origin_template_id
+        .map(str::trim)
+        .filter(|id| !id.is_empty())
+    {
+        Some(id) => matches!(id, "writing-editor" | "writing_editor"),
+        None => {
+            let slug = slug.trim();
+            slug == "writing-editor"
+                || slug.strip_prefix("writing-editor-").is_some_and(|suffix| {
+                    !suffix.is_empty() && suffix.bytes().all(|b| b.is_ascii_digit())
+                })
+        }
+    }
+}
+
+type SkillSpec = (&'static str, &'static str);
+
+pub(super) fn default_template_skills(id: &str) -> &'static [SkillSpec] {
+    default_skills_for_bot("", Some(id))
+}
+
+fn default_skills_for_bot(slug: &str, origin_template_id: Option<&str>) -> &'static [SkillSpec] {
+    if is_writing_editor_bot(slug, origin_template_id) {
+        &[
+            (WRITING_EDITOR_SKILL_ID, WRITING_EDITOR_SKILL_VERSION),
+            ("edit-manuscript", "1.0.0"),
+        ]
+    } else if is_market_research_bot(slug, origin_template_id) {
+        &[(DEEP_RESEARCH_SKILL_ID, DEEP_RESEARCH_SKILL_VERSION)]
     } else if is_ui_design_bot(slug, origin_template_id) {
-        Some((
+        &[(
             MULTI_PLATFORM_UI_DESIGN_SKILL_ID,
             MULTI_PLATFORM_UI_DESIGN_SKILL_VERSION,
-        ))
+        )]
     } else if is_codebase_gardener_bot(slug, origin_template_id) {
-        Some((CODEBASE_GARDENER_SKILL_ID, CODEBASE_GARDENER_SKILL_VERSION))
+        &[(CODEBASE_GARDENER_SKILL_ID, CODEBASE_GARDENER_SKILL_VERSION)]
     } else {
-        None
+        &[]
     }
 }
 
@@ -115,10 +143,20 @@ pub fn ensure_default_skills_for_bot(
     slug: &str,
     origin_template_id: Option<&str>,
 ) -> Result<bool, String> {
-    let Some((skill_id, skill_version)) = default_skill_spec_for_bot(slug, origin_template_id)
-    else {
-        return Ok(false);
-    };
+    let mut installed = false;
+    for &(skill_id, skill_version) in default_skills_for_bot(slug, origin_template_id) {
+        installed |= ensure_default_skill(db, bots_root, bot_id, skill_id, skill_version)?;
+    }
+    Ok(installed)
+}
+
+fn ensure_default_skill(
+    db: &af_desk_db::DeskDb,
+    bots_root: &Path,
+    bot_id: &str,
+    skill_id: &str,
+    skill_version: &str,
+) -> Result<bool, String> {
     let releases = af_skill_bundle::registry::reviewed_releases().map_err(|e| e.to_string())?;
     let existing = db.list_bot_skills(bot_id).map_err(|e| e.to_string())?;
     let installed_tree = existing
@@ -525,6 +563,12 @@ fn check_existing_dir_no_symlink(path: &Path) -> Result<bool, PathGuardError> {
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(false),
         Err(err) => Err((StatusCode::BAD_REQUEST, "invalid_path", err.to_string())),
     }
+}
+
+pub(super) fn default_bots_root(ctx: &Batch3Context<'_>) -> PathBuf {
+    desk_storage_root(ctx)
+        .map(|(_, canon)| canon.join("bots"))
+        .unwrap_or_else(|_| ctx.db.data_dir().unwrap_or(ctx.data_dir).join("bots"))
 }
 
 fn desk_storage_root(ctx: &Batch3Context<'_>) -> Result<(PathBuf, PathBuf), PathGuardError> {
@@ -1679,65 +1723,6 @@ async fn handle_post_hill_climb_runs(ctx: &Batch3Context<'_>) -> Response<Full<B
 
 const MAX_RETAINED_BACKUPS: usize = 10;
 
-async fn register_saved_attachments_as_temp_blobs(
-    db: &Arc<af_desk_db::DeskDb>,
-    data_dir: &std::path::Path,
-    attachments: &[crate::chat_attachments::SavedChatAttachment],
-) {
-    if attachments.is_empty() {
-        return;
-    }
-    let expires_ms = chrono::Utc::now().timestamp_millis()
-        + af_desk_db::storage_maintenance::TEMP_ATTACHMENT_TTL_MS;
-    let canon_data_dir = fs::canonicalize(data_dir).ok();
-    let items: Vec<(String, String)> = attachments
-        .iter()
-        .filter_map(|att| {
-            let rel = att.path.strip_prefix(data_dir).ok().or_else(|| {
-                canon_data_dir
-                    .as_deref()
-                    .and_then(|c| att.path.strip_prefix(c).ok())
-            })?;
-            let rel_str = rel.to_string_lossy().replace('\\', "/");
-            if rel_str.is_empty() {
-                None
-            } else {
-                Some((att.id.clone(), rel_str))
-            }
-        })
-        .collect();
-    if items.is_empty() {
-        return;
-    }
-    let _ = run_db(db, move |d| {
-        for (id, relpath) in items {
-            let _ = d.register_temp_blob(&id, &relpath, "chat_attachment", expires_ms);
-        }
-        Ok(())
-    })
-    .await;
-}
-
-async fn pin_saved_attachments(
-    db: &Arc<af_desk_db::DeskDb>,
-    owner_id: &str,
-    attachments: &[crate::chat_attachments::SavedChatAttachment],
-) {
-    let trimmed_owner = owner_id.trim();
-    if trimmed_owner.is_empty() || attachments.is_empty() {
-        return;
-    }
-    let ids: Vec<String> = attachments.iter().map(|att| att.id.clone()).collect();
-    let pin_owner = trimmed_owner.to_string();
-    let _ = run_db(db, move |d| {
-        for id in ids {
-            let _ = d.pin_temp_blob(&id, "chat_message", &pin_owner);
-        }
-        Ok(())
-    })
-    .await;
-}
-
 fn prune_old_backup_files(backups_dir: &std::path::Path, keep_latest: usize) {
     let Ok(entries) = fs::read_dir(backups_dir) else {
         return;
@@ -2346,6 +2331,52 @@ fn room_sender(ctx: &Batch3Context<'_>, room: &str) -> Option<RoomSender> {
     })
 }
 
+fn room_send_error_response(
+    err: af_desk_db::DbError,
+    ctx: &Batch3Context<'_>,
+    b1: &crate::routes_batch1::Batch1Context<'_>,
+) -> Response<Full<Bytes>> {
+    match err {
+        af_desk_db::DbError::Conflict { code, message }
+            if code == crate::providers::CAPABILITY_UNAVAILABLE_CODE =>
+        {
+            crate::providers::agy_read_only_unavailable_response_with_message(
+                Some(ctx.data_dir),
+                &message,
+                ctx.csp_host,
+                ctx.skip_csp,
+            )
+        }
+        af_desk_db::DbError::Conflict { code, message }
+            if matches!(
+                code,
+                "room_queue_launch_uncertain" | "room_queue_launch_reserved"
+            ) =>
+        {
+            let launch_state = if code == "room_queue_launch_uncertain" {
+                "unknown"
+            } else {
+                "reserved"
+            };
+            json_response_opts(
+                StatusCode::CONFLICT,
+                &json!({
+                    "error": {
+                        "code": code,
+                        "message": message,
+                        "state": launch_state,
+                    },
+                    "state": launch_state,
+                    "launchState": launch_state,
+                }),
+                ctx.csp_host,
+                ctx.skip_csp,
+            )
+        }
+        other => db_error_response(other, b1),
+    }
+}
+
 async fn handle_rooms_route(
     method: &Method,
     sub: &str,
@@ -2475,9 +2506,19 @@ async fn handle_rooms_route(
         let rid = rest.to_string();
         return match *method {
             Method::GET => {
-                let res = run_db(ctx.db, move |db| db.get_p4_room(&rid)).await;
+                let data_dir = ctx.data_dir.to_path_buf();
+                let res = run_db(ctx.db, move |db| {
+                    let (_, reconciled) = crate::room_runner::reconcile_room_unknown_queue_launches(
+                        db, &data_dir, &rid,
+                    );
+                    Ok((db.get_p4_room(&rid)?, reconciled))
+                })
+                .await;
                 Some(match res {
-                    Ok(mut v) => {
+                    Ok((mut v, reconciled)) => {
+                        if reconciled {
+                            sync_db_events_and_notify(ctx.db, ctx.realtime).await;
+                        }
                         if let Some(sender) = room_sender(ctx, rest) {
                             v["roomSendScope"] = Value::String(sender.scope);
                         }
@@ -2588,6 +2629,18 @@ async fn handle_rooms_route(
     let room_id = rid.to_string();
     match action {
         "messages" => {
+            if let Some(resp) = crate::conversation_recall::maybe_reject_room_quote_promotion(
+                ctx.db,
+                ctx.actor,
+                &room_id,
+                &body,
+                ctx.csp_host,
+                ctx.skip_csp,
+            )
+            .await
+            {
+                return Some(resp);
+            }
             let mut body = body;
             let Some(sender) = room_sender(ctx, &room_id) else {
                 return Some(ctx.err(
@@ -2604,6 +2657,46 @@ async fn handle_rooms_route(
                     "room_sender_changed",
                     "Room sender changed",
                 ));
+            }
+            let guard_ctx = ctx.as_material_guard();
+            let deep_drill = body
+                .get("deepDrill")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let reply_target_bot_id = body
+                .get("replyTarget")
+                .and_then(Value::as_object)
+                .filter(|rt| rt.get("mode").and_then(Value::as_str) == Some("bot"))
+                .and_then(|rt| rt.get("botId"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let explicit_target_bot_id = body
+                .get("handoffToBotId")
+                .or_else(|| body.get("toBotId"))
+                .or_else(|| body.get("targetBotId"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let body_project_id = body
+                .get("projectId")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            if let Err(resp) = crate::project_materials::verify_material_ref_for_send(
+                &guard_ctx,
+                &body,
+                crate::project_materials::MaterialSendTarget::RoomMessage {
+                    room_id: &room_id,
+                    reply_target_bot_id,
+                    explicit_target_bot_id,
+                    deep_drill,
+                    body_project_id,
+                },
+            )
+            .await
+            {
+                return Some(*resp);
             }
             let key =
                 match af_desk_db::rooms::RoomSendKey::from_request(&sender.principal, &mut body) {
@@ -2627,7 +2720,7 @@ async fn handle_rooms_route(
                         ));
                     }
                     Ok((None, key)) => Some(key),
-                    Err(err) => return Some(db_error_response(err, &b1)),
+                    Err(err) => return Some(room_send_error_response(err, ctx, &b1)),
                 }
             } else {
                 None
@@ -2807,17 +2900,7 @@ async fn handle_rooms_route(
             .unwrap_or_else(|err| Err(af_desk_db::DbError::Io(std::io::Error::other(err))));
             Some(match res {
                 Ok(v) => json_response_opts(StatusCode::OK, &v, ctx.csp_host, ctx.skip_csp),
-                Err(af_desk_db::DbError::Conflict { code, message })
-                    if code == crate::providers::CAPABILITY_UNAVAILABLE_CODE =>
-                {
-                    crate::providers::agy_read_only_unavailable_response_with_message(
-                        Some(ctx.data_dir),
-                        &message,
-                        ctx.csp_host,
-                        ctx.skip_csp,
-                    )
-                }
-                Err(err) => db_error_response(err, &b1),
+                Err(err) => room_send_error_response(err, ctx, &b1),
             })
         }
         "advance" => {
@@ -3943,8 +4026,15 @@ pub async fn handle(
 
     if sub.is_empty() || sub == "/" {
         if *method == Method::GET {
-            let res = run_db(ctx.db, |db| {
-                crate::bot_write_scope::with_effective_write_scopes(db, db.list_bots()?)
+            let include_archived = q
+                .get("includeArchived")
+                .or_else(|| q.get("include_archived"))
+                .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
+            let res = run_db(ctx.db, move |db| {
+                crate::bot_write_scope::with_effective_write_scopes(
+                    db,
+                    db.list_bots_with_archived(include_archived)?,
+                )
             })
             .await;
             return Some(match res {
@@ -3962,9 +4052,7 @@ pub async fn handle(
                 Ok(v) => v,
                 Err(r) => return Some(*r),
             };
-            let bots_root = desk_storage_root(ctx)
-                .map(|(_, canon)| canon.join("bots"))
-                .unwrap_or_else(|_| ctx.db.data_dir().unwrap_or(ctx.data_dir).join("bots"));
+            let bots_root = default_bots_root(ctx);
             let create_actor = ctx.actor.to_string();
             let res = run_db(ctx.db, move |db| {
                 let bot = db.create_bot_with_actor(&body, &create_actor)?;
@@ -4530,12 +4618,15 @@ pub async fn handle(
             })
             .await;
             return Some(match res {
-                Ok(bot) => json_response_opts(
-                    StatusCode::OK,
-                    &json!({ "bot": bot }),
-                    ctx.csp_host,
-                    ctx.skip_csp,
-                ),
+                Ok(bot) => {
+                    sync_db_events_and_notify(ctx.db, ctx.realtime).await;
+                    json_response_opts(
+                        StatusCode::OK,
+                        &json!({ "bot": bot }),
+                        ctx.csp_host,
+                        ctx.skip_csp,
+                    )
+                }
                 Err(err) => db_error_response(err, &b1),
             });
         }
@@ -4545,12 +4636,15 @@ pub async fn handle(
             })
             .await;
             return Some(match res {
-                Ok(bot) => json_response_opts(
-                    StatusCode::OK,
-                    &json!({ "ok": true, "bot": bot }),
-                    ctx.csp_host,
-                    ctx.skip_csp,
-                ),
+                Ok(bot) => {
+                    sync_db_events_and_notify(ctx.db, ctx.realtime).await;
+                    json_response_opts(
+                        StatusCode::OK,
+                        &json!({ "ok": true, "bot": bot }),
+                        ctx.csp_host,
+                        ctx.skip_csp,
+                    )
+                }
                 Err(err) => db_error_response(err, &b1),
             });
         }
@@ -4649,7 +4743,7 @@ async fn handle_bot_subroute(
                         model_selection: None,
                         effort_override: None,
                         attachment_context: None,
-                        saved_attachments: &[],
+                        uploads: &mut Default::default(),
                     },
                     ctx,
                 )
@@ -4830,11 +4924,17 @@ async fn handle_bot_subroute(
             Ok(v) => v,
             Err(r) => return Some(*r),
         };
-        let decision = body
-            .get("decision")
-            .and_then(Value::as_str)
-            .unwrap_or("approve")
-            .to_string();
+        let decision = match body.get("decision") {
+            None => "approve".to_string(),
+            Some(Value::String(s)) if matches!(s.as_str(), "approve" | "deny") => s.clone(),
+            Some(_) => {
+                return Some(ctx.err(
+                    StatusCode::BAD_REQUEST,
+                    "invalid_decision",
+                    "decision must be 'approve' or 'deny'",
+                ));
+            }
+        };
         let run_id = body
             .get("runId")
             .and_then(Value::as_str)
@@ -4854,6 +4954,11 @@ async fn handle_bot_subroute(
             .map(ToString::to_string);
         let expected_epoch = body.get("expectedPolicyEpoch").and_then(Value::as_i64);
         let approval_id = aid.to_string();
+        let actor = if ctx.actor.trim().is_empty() {
+            "local-human".to_string()
+        } else {
+            ctx.actor.to_string()
+        };
         let bid_for_genui = bot_id.clone();
         let aid_for_genui = aid.to_string();
         let decision_for_genui = decision.clone();
@@ -4867,7 +4972,7 @@ async fn handle_bot_subroute(
                 expected_payload_sha256: expected_sha.as_deref(),
                 expected_policy_epoch: expected_epoch,
                 channel: channel.as_deref(),
-                actor: "local-human",
+                actor: &actor,
             })
         })
         .await;
@@ -5194,6 +5299,25 @@ async fn handle_bot_subroute(
                 Ok(v) => v,
                 Err(r) => return Some(*r),
             };
+            let guard_ctx = ctx.as_material_guard();
+            let body_project_id = raw_body
+                .get("projectId")
+                .or_else(|| raw_body.get("linkedProjectId"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            if let Err(resp) = crate::project_materials::verify_material_ref_for_send(
+                &guard_ctx,
+                &raw_body,
+                crate::project_materials::MaterialSendTarget::BotMessage {
+                    bot_id: &bot_id,
+                    body_project_id,
+                },
+            )
+            .await
+            {
+                return Some(*resp);
+            }
             let data_dir_for_att = ctx.data_dir.to_path_buf();
             let bid_lookup = bot_id.clone();
             let canonical_bid = match run_db(ctx.db, move |db| {
@@ -5214,7 +5338,7 @@ async fn handle_bot_subroute(
                 .unwrap_or_else(|| format!("conv-{canonical_bid}"));
             let bid_for_att = canonical_bid.clone();
             let ingest_res = tokio::task::spawn_blocking(move || {
-                crate::chat_attachments::ingest_bot_conversation_chat_attachments(
+                crate::chat_attachments::stage_bot_uploads(
                     &data_dir_for_att,
                     &bid_for_att,
                     &conv_id_for_att,
@@ -5222,7 +5346,7 @@ async fn handle_bot_subroute(
                 )
             })
             .await;
-            let (mut body, saved_attachments) = match ingest_res {
+            let (mut body, mut uploads) = match ingest_res {
                 Ok(Ok(pair)) => pair,
                 Ok(Err(err)) => return Some(ctx.err(err.status, err.code, &err.message)),
                 Err(err) => {
@@ -5233,17 +5357,7 @@ async fn handle_bot_subroute(
                     ));
                 }
             };
-            register_saved_attachments_as_temp_blobs(ctx.db, ctx.data_dir, &saved_attachments)
-                .await;
-            register_saved_attachments_as_artifacts(
-                ctx.db,
-                ctx.data_dir,
-                None,
-                None,
-                &saved_attachments,
-            )
-            .await;
-            if let Some(summary) = format_attachments_summary(&saved_attachments)
+            if let Some(summary) = format_attachments_summary(uploads.files())
                 && let Some(obj) = body.as_object_mut()
             {
                 let existing = obj
@@ -5260,7 +5374,7 @@ async fn handle_bot_subroute(
                 };
                 obj.insert("content".to_string(), Value::String(combined));
             }
-            let attachment_context = format_attachments_prompt_block(&saved_attachments);
+            let attachment_context = format_attachments_prompt_block(uploads.files());
             let selection = match ctx.chat_model_selection(&body).await {
                 Ok(selection) => selection,
                 Err(err) => return Some(db_error_response(err, &b1)),
@@ -5347,7 +5461,7 @@ async fn handle_bot_subroute(
                         model_selection: selection.clone(),
                         effort_override: effort_override.clone(),
                         attachment_context: attachment_context.clone(),
-                        saved_attachments: &saved_attachments,
+                        uploads: &mut uploads,
                     },
                     ctx,
                 )
@@ -5381,33 +5495,22 @@ async fn handle_bot_subroute(
                     ));
                 }
             }
-            let attachments_for_turn = saved_attachments.clone();
             let actor_grant = crate::policy_shadow::elevation_grant_for_actor(ctx.actor);
             let res = run_db(ctx.db, move |db| {
-                let (payload, mut turn) = prepare_direct_chat_turn(
-                    db,
-                    &bot_id,
-                    &body,
-                    &attachments_for_turn,
-                    actor_grant,
-                )?;
-                if let Some(turn) = turn.as_mut() {
-                    turn.model_selection = selection;
-                    turn.effort_override = effort_override;
-                    turn.attachment_context = attachment_context;
-                    turn.attachments = attachments_for_turn;
-                }
+                let (payload, mut turn) =
+                    prepare_direct_chat_turn(db, &bot_id, &body, uploads, actor_grant)?;
+                apply_direct_turn_options(
+                    turn.as_mut(),
+                    selection,
+                    effort_override,
+                    attachment_context,
+                    None,
+                );
                 Ok((payload, turn))
             })
             .await;
             return Some(match res {
                 Ok((payload, Some(turn))) => {
-                    let is_dup = payload.get("duplicate").and_then(Value::as_bool) == Some(true);
-                    if !is_dup
-                        && let Some(conv_id) = payload.get("conversationId").and_then(Value::as_str)
-                    {
-                        pin_saved_attachments(ctx.db, conv_id, &saved_attachments).await;
-                    }
                     sync_db_events_and_notify(ctx.db, ctx.realtime).await;
                     spawn_bot_chat_turn(
                         BotChatRuntime {
@@ -5421,17 +5524,23 @@ async fn handle_bot_subroute(
                     json_response_opts(StatusCode::CREATED, &payload, ctx.csp_host, ctx.skip_csp)
                 }
                 Ok((payload, None)) => {
-                    let is_dup = payload.get("duplicate").and_then(Value::as_bool) == Some(true);
-                    if !is_dup
-                        && let Some(conv_id) = payload.get("conversationId").and_then(Value::as_str)
-                    {
-                        pin_saved_attachments(ctx.db, conv_id, &saved_attachments).await;
-                    }
                     json_response_opts(StatusCode::OK, &payload, ctx.csp_host, ctx.skip_csp)
                 }
                 Err(err) => direct_chat_error(err, ctx),
             });
         }
+    }
+
+    if (tail == "dashboard" || tail.starts_with("dashboard/"))
+        && let Some(resp) = crate::routes_batch3::bot_dashboard::handle_bot_dashboard_route(
+            bot_id.clone(),
+            tail,
+            method,
+            ctx,
+        )
+        .await
+    {
+        return Some(resp);
     }
 
     if tail == "pages" {
@@ -5453,28 +5562,111 @@ async fn handle_bot_subroute(
                 Ok(v) => v,
                 Err(r) => return Some(*r),
             };
-            let body_for_bundle = body.clone();
-            let res = run_db(ctx.db, move |db| db.upsert_bot_page(&bot_id, &body)).await;
+            let bid_prepare = bot_id.clone();
+            let prepared = match run_db(ctx.db, move |db| {
+                db.prepare_bot_page_upsert(&bid_prepare, &body)
+            })
+            .await
+            {
+                Ok(p) => p,
+                Err(err) => return Some(db_error_response(err, &b1)),
+            };
+            let rel = format!("pages/{}/bundle.json", prepared.page_id);
+            let bundle_path = match resolve_contained_path(ctx.data_dir, &rel) {
+                Ok(p) => p,
+                Err((code, msg)) => {
+                    return Some(json_error_opts(
+                        StatusCode::BAD_REQUEST,
+                        code,
+                        &msg,
+                        ctx.csp_host,
+                        ctx.skip_csp,
+                    ));
+                }
+            };
+            let Some(bundle_dir) = bundle_path.parent() else {
+                return Some(json_error_opts(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "page_bundle_write_failed",
+                    "Invalid page bundle target directory",
+                    ctx.csp_host,
+                    ctx.skip_csp,
+                ));
+            };
+            if bundle_path.is_dir() {
+                return Some(json_error_opts(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "page_bundle_write_failed",
+                    "Page bundle target path is a directory",
+                    ctx.csp_host,
+                    ctx.skip_csp,
+                ));
+            }
+            if let Err(err) = fs::create_dir_all(bundle_dir) {
+                return Some(json_error_opts(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "page_bundle_write_failed",
+                    &format!("Failed to prepare page bundle directory: {err}"),
+                    ctx.csp_host,
+                    ctx.skip_csp,
+                ));
+            }
+            let tmp_path = bundle_dir.join(format!(".bundle.{}.tmp", new_uuid()));
+            let stage_result = (|| -> std::io::Result<()> {
+                use std::io::Write;
+                let mut file = fs::File::create_new(&tmp_path)?;
+                file.write_all(&prepared.bundle_bytes)?;
+                file.sync_all()?;
+                Ok(())
+            })();
+            if let Err(err) = stage_result {
+                let _ = fs::remove_file(&tmp_path);
+                return Some(json_error_opts(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "page_bundle_write_failed",
+                    &format!("Failed to write page bundle: {err}"),
+                    ctx.csp_host,
+                    ctx.skip_csp,
+                ));
+            }
+            let tmp_for_publish = tmp_path.clone();
+            let bundle_for_publish = bundle_path.clone();
+            let res = run_db(ctx.db, move |db| {
+                db.commit_bot_page_upsert_with_publish(&prepared, move || {
+                    fs::rename(&tmp_for_publish, &bundle_for_publish)?;
+                    Ok(())
+                })
+            })
+            .await;
             return Some(match res {
                 Ok(v) => {
-                    if let Some(pid) = v.get("pageId").and_then(Value::as_str) {
-                        let rel = format!("pages/{pid}/bundle.json");
-                        let _ = fs::create_dir_all(ctx.data_dir.join("pages"));
-                        if let Ok(bundle_path) = resolve_contained_path(ctx.data_dir, &rel) {
-                            let bundle = json!({
-                                "pageId": pid,
-                                "title": v.get("title").cloned().unwrap_or(Value::Null),
-                                "sourceKind": v.get("sourceKind").cloned().unwrap_or(Value::Null),
-                                "content": body_for_bundle.get("content").cloned().unwrap_or(Value::Null),
-                                "blocks": body_for_bundle.get("blocks").cloned().unwrap_or_else(|| json!([])),
-                                "cspHeader": "default-src 'none'; sandbox"
-                            });
-                            let _ = write_json_atomic(&bundle_path, &bundle);
-                        }
+                    if let Some(pid) = v.get("pageId").and_then(Value::as_str)
+                        && let Some(exp_ms) = v.get("expiresAt").and_then(Value::as_i64)
+                    {
+                        let anchor_wall = v
+                            .get("updatedAt")
+                            .and_then(Value::as_i64)
+                            .unwrap_or_else(now_millis);
+                        ctx.state
+                            .record_page_expiry_anchor(pid, anchor_wall, exp_ms);
                     }
+                    sync_db_events_and_notify(ctx.db, ctx.realtime).await;
                     json_response_opts(StatusCode::CREATED, &v, ctx.csp_host, ctx.skip_csp)
                 }
-                Err(err) => db_error_response(err, &b1),
+                Err(af_desk_db::DbError::Io(err)) => {
+                    let _ = fs::remove_file(&tmp_path);
+                    json_error_opts(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        "page_bundle_write_failed",
+                        &format!("Failed to publish page bundle: {err}"),
+                        ctx.csp_host,
+                        ctx.skip_csp,
+                    )
+                }
+                Err(err) => {
+                    let _ = fs::remove_file(&tmp_path);
+                    db_error_response(err, &b1)
+                }
             });
         }
     }
@@ -5507,7 +5699,9 @@ async fn handle_bot_subroute(
                 ));
             }
             if let Some(expires_at) = page.get("expiresAt").and_then(Value::as_i64)
-                && now_millis() >= expires_at
+                && ctx
+                    .state
+                    .is_page_expired_with_monotonic(page_id, expires_at, now_millis())
             {
                 return Some(json_response_opts(
                     StatusCode::GONE,
@@ -5523,24 +5717,131 @@ async fn handle_bot_subroute(
                 ));
             }
             let bundle_rel = page.get("bundlePath").and_then(Value::as_str).unwrap_or("");
-            let disk_bundle = if !bundle_rel.is_empty() {
-                let candidate_rel = format!("{bundle_rel}/bundle.json");
-                resolve_contained_path(ctx.data_dir, &candidate_rel)
-                    .ok()
-                    .and_then(|p| fs::read_to_string(p).ok())
-                    .and_then(|s| serde_json::from_str::<Value>(&s).ok())
-            } else {
-                None
+            if bundle_rel.is_empty() {
+                return Some(json_error_opts(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "page_bundle_missing",
+                    "Page bundle path is missing",
+                    ctx.csp_host,
+                    ctx.skip_csp,
+                ));
+            }
+            let candidate_rel = format!("{bundle_rel}/bundle.json");
+            let bundle_path = match resolve_contained_path(ctx.data_dir, &candidate_rel) {
+                Ok(p) => p,
+                Err(_) => {
+                    return Some(json_error_opts(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        "page_bundle_missing",
+                        "Page bundle path is outside data directory",
+                        ctx.csp_host,
+                        ctx.skip_csp,
+                    ));
+                }
             };
-            let bundle = disk_bundle.unwrap_or_else(|| {
-                json!({
-                    "pageId": page.get("pageId").cloned().unwrap_or(Value::Null),
-                    "title": page.get("title").cloned().unwrap_or(Value::Null),
-                    "sourceKind": page.get("sourceKind").cloned().unwrap_or(Value::Null),
-                    "compiledSha256": page.get("compiledSha256").cloned().unwrap_or(Value::Null),
-                    "cspHeader": "default-src 'none'; sandbox"
+            let raw_bytes = match fs::read(&bundle_path) {
+                Ok(b) => b,
+                Err(_) => {
+                    return Some(json_error_opts(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        "page_bundle_missing",
+                        "Persisted page bundle file is missing",
+                        ctx.csp_host,
+                        ctx.skip_csp,
+                    ));
+                }
+            };
+            let expected_sha = page
+                .get("compiledSha256")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            let observed_sha = sha256_lower_hex(&raw_bytes);
+            let bundle = match serde_json::from_slice::<Value>(&raw_bytes) {
+                Ok(v) if v.is_object() => v,
+                _ => {
+                    return Some(json_error_opts(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        "page_bundle_corrupt",
+                        "Persisted page bundle is not valid JSON",
+                        ctx.csp_host,
+                        ctx.skip_csp,
+                    ));
+                }
+            };
+            let page = if !expected_sha.is_empty() && observed_sha == expected_sha {
+                if bundle.get("pageId") != page.get("pageId")
+                    || bundle.get("title") != page.get("title")
+                    || bundle.get("sourceKind") != page.get("sourceKind")
+                {
+                    return Some(json_error_opts(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        "page_bundle_integrity_mismatch",
+                        "Persisted page bundle metadata does not match database record",
+                        ctx.csp_host,
+                        ctx.skip_csp,
+                    ));
+                }
+                page
+            } else {
+                let is_v1 = page.get("compilerVersion").and_then(Value::as_str) == Some("v1");
+                let page_bot_id = page.get("botId").and_then(Value::as_str).unwrap_or("");
+                let page_pid = page.get("pageId").and_then(Value::as_str).unwrap_or("");
+                let page_title = page.get("title").and_then(Value::as_str).unwrap_or("");
+                let page_kind = page.get("sourceKind").and_then(Value::as_str).unwrap_or("");
+                let legacy_sha =
+                    legacy_bot_page_metadata_sha256(page_bot_id, page_pid, page_title, page_kind);
+                let is_legacy_meta_row = is_v1
+                    && expected_sha == legacy_sha
+                    && page.get("sourceSha256").and_then(Value::as_str)
+                        == Some(legacy_sha.as_str())
+                    && page.get("dataSnapshotSha256").and_then(Value::as_str)
+                        == Some(legacy_sha.as_str())
+                    && page.get("assetsSha256").and_then(Value::as_str)
+                        == Some(legacy_sha.as_str())
+                    && page.get("styleSha256").and_then(Value::as_str) == Some(legacy_sha.as_str());
+                if !is_legacy_meta_row
+                    || !validate_stored_bot_page_bundle_for_legacy_upgrade(
+                        &bundle, page_pid, page_title, page_kind,
+                    )
+                {
+                    return Some(json_error_opts(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        "page_bundle_integrity_mismatch",
+                        "Persisted page bundle digest does not match metadata",
+                        ctx.csp_host,
+                        ctx.skip_csp,
+                    ));
+                }
+                let upgraded_hashes =
+                    compute_bot_page_hashes_from_stored_bundle(&raw_bytes, &bundle, None);
+                let bid_up = page_bot_id.to_string();
+                let pid_up = page_pid.to_string();
+                let upgraded_page = match run_db(ctx.db, move |db| {
+                    db.backfill_legacy_bot_page_hashes(
+                        &bid_up,
+                        &pid_up,
+                        &legacy_sha,
+                        &upgraded_hashes,
+                    )
                 })
-            });
+                .await
+                {
+                    Ok(p) => p,
+                    Err(err) => return Some(db_error_response(err, &b1)),
+                };
+                if upgraded_page.get("compiledSha256").and_then(Value::as_str)
+                    != Some(observed_sha.as_str())
+                {
+                    return Some(json_error_opts(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        "page_bundle_integrity_mismatch",
+                        "Persisted page bundle changed during legacy hash upgrade",
+                        ctx.csp_host,
+                        ctx.skip_csp,
+                    ));
+                }
+                upgraded_page
+            };
             return Some(with_sandboxed_artifact_headers(json_response_opts(
                 StatusCode::OK,
                 &json!({ "page": page, "bundle": bundle }),
@@ -5556,7 +5857,10 @@ async fn handle_bot_subroute(
             let pid = page_id.to_string();
             let res = run_db(ctx.db, move |db| db.revoke_bot_page(&bot_id, &pid)).await;
             return Some(match res {
-                Ok(v) => json_response_opts(StatusCode::OK, &v, ctx.csp_host, ctx.skip_csp),
+                Ok(v) => {
+                    sync_db_events_and_notify(ctx.db, ctx.realtime).await;
+                    json_response_opts(StatusCode::OK, &v, ctx.csp_host, ctx.skip_csp)
+                }
                 Err(err) => db_error_response(err, &b1),
             });
         }
@@ -5644,10 +5948,27 @@ async fn handle_bot_subroute(
                 .is_some_and(|v| v == "1" || v == "true");
             let as_pack = q.get("pack").is_some_and(|v| v == "1" || v == "true");
             let token_cap = q.get("tokenCap").and_then(|v| v.parse::<i64>().ok());
+            let scope_filter = q
+                .get("scopeRef")
+                .map(|v| v.trim().to_string())
+                .filter(|v| !v.is_empty());
             let bid = bot_id.clone();
             if as_pack {
+                let data_dir = ctx.data_dir.to_path_buf();
                 let res = run_db(ctx.db, move |db| {
-                    db.build_bot_memory_pack(&bid, None, token_cap)
+                    let allowed = scope_filter.map(|s| {
+                        let mut set = std::collections::HashSet::new();
+                        set.insert(s);
+                        set
+                    });
+                    let prior_units = load_bot_memory_pack_prior_units(&data_dir, db, &bid)?;
+                    db.build_bot_memory_pack_scoped(
+                        &bid,
+                        None,
+                        token_cap,
+                        allowed.as_ref(),
+                        &prior_units,
+                    )
                 })
                 .await;
                 return Some(match res {
@@ -5695,21 +6016,28 @@ async fn handle_bot_subroute(
             let pinned = body.get("pinned").and_then(Value::as_bool).unwrap_or(false);
             let priority = body.get("priority").and_then(Value::as_i64).unwrap_or(0);
             let expires_at = body.get("expiresAt").and_then(Value::as_i64);
+            let source_ref = body
+                .get("sourceRef")
+                .and_then(Value::as_str)
+                .map(ToString::to_string);
             let scope_ref = body
                 .get("scopeRef")
                 .and_then(Value::as_str)
                 .map(ToString::to_string);
             let res = run_db(ctx.db, move |db| {
-                db.append_bot_memory_note(AppendMemoryNoteInput {
-                    bot_id: &bot_id,
-                    note_id: &note_id,
-                    title: &title,
-                    body: &note_body,
-                    pinned,
-                    priority,
-                    expires_at,
-                    scope_ref: scope_ref.as_deref(),
-                })
+                db.append_bot_memory_note_with_source(
+                    AppendMemoryNoteInput {
+                        bot_id: &bot_id,
+                        note_id: &note_id,
+                        title: &title,
+                        body: &note_body,
+                        pinned,
+                        priority,
+                        expires_at,
+                        scope_ref: scope_ref.as_deref(),
+                    },
+                    source_ref.as_deref(),
+                )
             })
             .await;
             return Some(match res {
@@ -5721,9 +6049,20 @@ async fn handle_bot_subroute(
 
     if tail == "memory/pack" && *method == Method::GET {
         let token_cap = q.get("tokenCap").and_then(|v| v.parse::<i64>().ok());
+        let scope_filter = q
+            .get("scopeRef")
+            .map(|v| v.trim().to_string())
+            .filter(|v| !v.is_empty());
         let bid = bot_id.clone();
+        let data_dir = ctx.data_dir.to_path_buf();
         let res = run_db(ctx.db, move |db| {
-            db.build_bot_memory_pack(&bid, None, token_cap)
+            let allowed = scope_filter.map(|s| {
+                let mut set = std::collections::HashSet::new();
+                set.insert(s);
+                set
+            });
+            let prior_units = load_bot_memory_pack_prior_units(&data_dir, db, &bid)?;
+            db.build_bot_memory_pack_scoped(&bid, None, token_cap, allowed.as_ref(), &prior_units)
         })
         .await;
         return Some(match res {
@@ -5871,22 +6210,29 @@ async fn handle_bot_subroute(
                 let pinned = body.get("pinned").and_then(Value::as_bool).unwrap_or(false);
                 let priority = body.get("priority").and_then(Value::as_i64).unwrap_or(0);
                 let expires_at = body.get("expiresAt").and_then(Value::as_i64);
+                let source_ref = body
+                    .get("sourceRef")
+                    .and_then(Value::as_str)
+                    .map(ToString::to_string);
                 let scope_ref = body
                     .get("scopeRef")
                     .and_then(Value::as_str)
                     .map(ToString::to_string);
                 let res = run_db(ctx.db, move |db| {
-                    db.update_bot_memory_note(UpdateMemoryNoteInput {
-                        bot_id: &bot_id,
-                        note_id: &nid,
-                        expected_rev,
-                        title: &title,
-                        body: &note_body,
-                        pinned,
-                        priority,
-                        expires_at,
-                        scope_ref: scope_ref.as_deref(),
-                    })
+                    db.update_bot_memory_note_with_source(
+                        UpdateMemoryNoteInput {
+                            bot_id: &bot_id,
+                            note_id: &nid,
+                            expected_rev,
+                            title: &title,
+                            body: &note_body,
+                            pinned,
+                            priority,
+                            expires_at,
+                            scope_ref: scope_ref.as_deref(),
+                        },
+                        source_ref.as_deref(),
+                    )
                 })
                 .await;
                 return Some(match res {
@@ -6452,6 +6798,18 @@ async fn handle_bot_subroute(
         });
     }
 
+    if let Some(resp) =
+        crate::routes_batch3::bot_result_checklists::handle_bot_result_checklist_route(
+            bot_id.clone(),
+            tail,
+            method,
+            ctx,
+        )
+        .await
+    {
+        return Some(resp);
+    }
+
     if let Some(resp) = crate::routes_batch3::bot_genui_skills::handle_bot_genui_route(
         bot_id.clone(),
         tail,
@@ -6949,6 +7307,7 @@ async fn handle_bot_subroute(
             }
         }
 
+        let _exclusive = ctx.state.storage_gate.lock_exclusive().await;
         let res = run_db(ctx.db, move |db| {
             db.materialize_bot_home_views(
                 &bot_id,
@@ -7011,6 +7370,39 @@ fn decode_routine_path_id(raw: &str) -> Result<String, &'static str> {
         return Err("Invalid routine id");
     }
     Ok(decoded)
+}
+
+fn load_bot_memory_pack_prior_units(
+    data_dir: &Path,
+    db: &af_desk_db::DeskDb,
+    bot_id: &str,
+) -> Result<Vec<af_desk_db::memory_scope::PriorInstructionUnit>, af_desk_db::DbError> {
+    let bot = db.get_bot(bot_id)?;
+    let canonical_id = bot["botId"].as_str().unwrap_or(bot_id);
+    let project_id = bot
+        .get("projectId")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let project_dir = db.resolve_bot_project_dir(canonical_id)?;
+    let include_response_style = db.get_bot_tone_file(canonical_id)?.is_none();
+    let shared = crate::providers::EffectiveInstructions::load_for_bot_project(
+        data_dir,
+        project_dir.as_deref(),
+        project_id,
+        false,
+        include_response_style,
+    );
+    let mut deduper = af_desk_db::memory_scope::StructuredMemoryDeduper::new(shared.prior_units());
+    if let Some(raw_inst) = db.get_bot_effective_instructions_md(canonical_id)? {
+        let _ = deduper.dedup_instruction_document(
+            &raw_inst,
+            af_desk_db::memory_scope::MemorySourceKind::BotInstructions,
+            af_desk_db::memory_scope::MemorySubject::Bot(canonical_id.to_string()),
+            None,
+        );
+    }
+    Ok(deduper.prior_units().to_vec())
 }
 
 #[cfg(test)]

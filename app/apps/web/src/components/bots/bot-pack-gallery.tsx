@@ -40,7 +40,7 @@ export interface BotPackGalleryProps {
   readonly initialTemplatesData?: BotTemplatesResponse | null;
 }
 
-const DEFAULT_BUILTIN_TEMPLATE_COUNT = 35;
+const DEFAULT_BUILTIN_TEMPLATE_COUNT = 36;
 
 export function BotPackGallery({
   packs,
@@ -195,7 +195,7 @@ export function BotPackGallery({
               <article
                 key={pack.packId}
                 data-testid={`scenario-pack-card-${pack.packId}`}
-                className="flex flex-col justify-between gap-3 rounded-[12px] border border-[var(--line,var(--border))] bg-[var(--s2,var(--secondary))] p-3.5 shadow-[inset_0_1px_0_var(--hl,oklch(1_0_0/7%))]"
+                className="flex flex-col justify-between gap-[var(--s3u)] rounded-[var(--r-lg)] border border-[var(--line)] bg-[var(--s2)] p-[var(--s3_5u)] shadow-[inset_0_1px_0_var(--hl)]"
               >
                 <div className="flex flex-col gap-1.5">
                   <div className="flex items-center gap-2">
