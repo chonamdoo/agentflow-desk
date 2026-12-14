@@ -2125,15 +2125,34 @@ class BriefingViewModel internal constructor(
         inspectRecentJob?.cancel()
         inspectRecentJob = viewModelScope.launch {
             quickInstruction.loadSession(sessionId).onSuccess { detail ->
-                val lastIsError = detail.messages.lastOrNull()?.isError == true
-                val current = mutableState.value
-                val nextIds = if (lastIsError) {
-                    current.recentErrorSessionIds + sessionId
+                val lastMessage = detail.messages.lastOrNull()
+                val failureKind = if (lastMessage?.isError == true) {
+                    val lower = lastMessage.content.lowercase()
+                    val authExpired = listOf(
+                        "인증이 필요합니다",
+                        "auth expired",
+                        "auth_required",
+                        "login required",
+                        "not logged in",
+                        "token expired",
+                        "로그인",
+                    ).any { it in lower }
+                    if (authExpired) {
+                        com.agentflow.mobile.domain.mvi.RecentSessionFailureKind.AUTH_EXPIRED
+                    } else {
+                        com.agentflow.mobile.domain.mvi.RecentSessionFailureKind.ERROR
+                    }
                 } else {
-                    current.recentErrorSessionIds - sessionId
+                    null
                 }
-                if (nextIds != current.recentErrorSessionIds) {
-                    mutableState.value = current.copy(recentErrorSessionIds = nextIds)
+                val current = mutableState.value
+                val nextFailures = if (failureKind != null) {
+                    current.recentSessionFailures + (sessionId to failureKind)
+                } else {
+                    current.recentSessionFailures - sessionId
+                }
+                if (nextFailures != current.recentSessionFailures) {
+                    mutableState.value = current.copy(recentSessionFailures = nextFailures)
                 }
             }
         }

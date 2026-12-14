@@ -102,6 +102,7 @@ import com.agentflow.mobile.domain.mvi.HomeChatMessage
 import com.agentflow.mobile.domain.mvi.HomeChatRole
 import com.agentflow.mobile.domain.mvi.HomeContentState
 import com.agentflow.mobile.domain.mvi.HomeUiState
+import com.agentflow.mobile.domain.mvi.RecentSessionFailureKind
 import com.agentflow.mobile.ui.components.ChatScreenList
 import com.agentflow.mobile.ui.components.UnifiedChatComposer
 import com.agentflow.mobile.ui.components.rememberVoiceInputController
@@ -240,7 +241,7 @@ fun BriefingScreen(
                                 hostName = home.activeHost?.displayName.orEmpty(),
                                 projects = projects,
                                 projectId = state.selectedProjectId,
-                                recentErrorSessionIds = state.recentErrorSessionIds,
+                                recentSessionFailures = state.recentSessionFailures,
                                 showExamples = showFollowUps && state.input.isEmpty() && !state.isSending,
                                 onOpenSearch = onOpenSearch,
                                 onOpenSession = onOpenProjectSession,
@@ -712,7 +713,7 @@ private fun HomeRequestGuide(
     hostName: String,
     projects: List<RegisteredProject>,
     projectId: String?,
-    recentErrorSessionIds: Set<String> = emptySet(),
+    recentSessionFailures: Map<String, RecentSessionFailureKind> = emptyMap(),
     showExamples: Boolean,
     onOpenSearch: () -> Unit,
     onOpenSession: (String, String, String) -> Unit,
@@ -727,7 +728,8 @@ private fun HomeRequestGuide(
             .filterNot { it.isArchived }
             .maxByOrNull { it.updatedAtEpochMs }
     }
-    val failed = recent != null && (recent.statusTone == StatusTone.FAILED || recent.sessionId in recentErrorSessionIds)
+    val failureKind = recent?.let { recentSessionFailures[it.sessionId] }
+    val failed = recent != null && (recent.statusTone == StatusTone.FAILED || failureKind != null)
     val heading = MaterialTheme.typography.titleMedium.copy(fontSize = 17.sp, lineHeight = 25.sp, fontWeight = FontWeight.SemiBold)
     Column(modifier = modifier, verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u)) {
         Column(verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s1u)) {
@@ -785,11 +787,30 @@ private fun HomeRequestGuide(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s3u),
             ) {
-                Icon(if (failed) DsIcons.Warning else DsIcons.TabThreads, null, tint = if (failed) tokens.needs else tokens.accent)
+                val isAuthExpired = failureKind == RecentSessionFailureKind.AUTH_EXPIRED
+                val leadingIcon = when {
+                    isAuthExpired -> DsIcons.Lock
+                    failed -> DsIcons.Warning
+                    else -> DsIcons.TabThreads
+                }
+                val leadingTint = if (failed) tokens.needs else tokens.accent
+                Box(
+                    modifier = Modifier
+                        .size(36.dp)
+                        .clip(RoundedCornerShape(AgentFlowRadius.md))
+                        .background(leadingTint.copy(alpha = 0.14f)),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Icon(leadingIcon, null, tint = leadingTint, modifier = Modifier.size(18.dp))
+                }
                 Column(Modifier.weight(1f)) {
                     Text(recent.title, color = tokens.fg, fontSize = 15.sp, fontWeight = FontWeight.SemiBold, maxLines = 2, overflow = TextOverflow.Ellipsis)
-                    val statusLabel = if (failed && recent.statusTone != StatusTone.FAILED) "오류" else recent.statusLabelKo
-                    Text("${project.name} · $statusLabel · 이전 대화 열기", color = tokens.fg3, fontSize = 13.sp)
+                    val subtitle = when {
+                        isAuthExpired -> "로그인 만료로 중단 · 이전 대화 열기"
+                        failed && recent.statusTone != StatusTone.FAILED -> "${project.name} · 오류 · 이전 대화 열기"
+                        else -> "${project.name} · ${recent.statusLabelKo} · 이전 대화 열기"
+                    }
+                    Text(subtitle, color = tokens.fg3, fontSize = 13.sp)
                 }
                 Icon(DsIcons.Chevron, null, Modifier.size(15.dp), tint = tokens.fg3)
             }
@@ -1393,21 +1414,39 @@ private fun resolveHomeComposerPermissionMode(
             policyLabel = "기기 읽기 전용",
         )
     }
-    val rawAutonomy = selectedProject?.autonomy?.trim()?.lowercase()
-    if (rawAutonomy in setOf("readonly", "read_only", "read-only")) {
-        return HomeComposerPermissionMode(
+    val projectName = selectedProject?.name ?: "선택한 프로젝트"
+    return when (val rawAutonomy = selectedProject?.autonomy?.trim()?.lowercase()) {
+        "readonly", "read_only", "read-only" -> HomeComposerPermissionMode(
             label = "읽기 전용",
-            detail = "${selectedProject?.name ?: "선택한 프로젝트"}는 서버 정책상 읽기 전용으로 설정되어 있습니다.",
+            detail = "${projectName}는 서버 정책상 읽기 전용으로 설정되어 있습니다.",
             isReadOnly = true,
             policyLabel = "프로젝트 읽기 전용",
         )
+        "supervised" -> HomeComposerPermissionMode(
+            label = "승인 후 수정",
+            detail = "파일을 바꾸기 전에 확인 탭에서 변경 내용을 먼저 검토하고 승인합니다.",
+            isReadOnly = false,
+            policyLabel = "승인 후 수정 (supervised)",
+        )
+        "auto" -> HomeComposerPermissionMode(
+            label = "자동 수정",
+            detail = "${projectName}는 작업공간 자동 수정(auto) 정책이라 별도 승인 없이 파일이 바뀔 수 있습니다.",
+            isReadOnly = false,
+            policyLabel = "자동 수정 (auto)",
+        )
+        "full" -> HomeComposerPermissionMode(
+            label = "전체 허용",
+            detail = "${projectName}는 전체 허용(full) 정책이라 별도 승인 없이 작업이 실행될 수 있습니다.",
+            isReadOnly = false,
+            policyLabel = "전체 허용 (full)",
+        )
+        else -> HomeComposerPermissionMode(
+            label = "서버 정책",
+            detail = "선택된 프로젝트와 서버 기본 자율 정책에 따라 자동 수정 또는 승인 후 수정이 적용됩니다.",
+            isReadOnly = false,
+            policyLabel = rawAutonomy?.takeIf { it.isNotBlank() } ?: "서버 기본 정책",
+        )
     }
-    return HomeComposerPermissionMode(
-        label = "승인 후 수정",
-        detail = "파일을 바꾸기 전에 확인 탭에서 변경 내용을 먼저 검토하고 승인합니다.",
-        isReadOnly = false,
-        policyLabel = selectedProject?.autonomy?.takeIf { it.isNotBlank() } ?: "승인 후 수정",
-    )
 }
 
 @OptIn(ExperimentalMaterial3Api::class)

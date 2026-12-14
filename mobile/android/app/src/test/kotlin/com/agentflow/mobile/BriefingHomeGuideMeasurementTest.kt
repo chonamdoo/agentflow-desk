@@ -32,6 +32,7 @@ import com.agentflow.mobile.core.model.RegisteredProject
 import com.agentflow.mobile.core.model.TailscaleTransportKind
 import com.agentflow.mobile.domain.mvi.BriefingUiState
 import com.agentflow.mobile.domain.mvi.HomeUiState
+import com.agentflow.mobile.domain.mvi.RecentSessionFailureKind
 import com.agentflow.mobile.ui.screens.BriefingScreen
 import kotlinx.collections.immutable.persistentListOf
 import org.junit.Assert.assertEquals
@@ -245,12 +246,31 @@ class BriefingHomeGuideMeasurementTest {
             RegisteredProject(
                 projectId = "proj-ro",
                 name = "agentflow-desk",
-                autonomy = "readonly",
+                autonomy = "read_only",
+                sessions = persistentListOf(
+                    ProjectSessionSummary(
+                        sessionId = "sess-auth-1",
+                        projectId = "proj-ro",
+                        title = "로그인 오류 확인",
+                        status = "idle",
+                        updatedAtEpochMs = 3_000L,
+                    ),
+                ),
             ),
             RegisteredProject(
-                projectId = "proj-rw",
+                projectId = "proj-supervised",
                 name = "atlas-api",
-                autonomy = "approve_first",
+                autonomy = "supervised",
+            ),
+            RegisteredProject(
+                projectId = "proj-auto",
+                name = "auto-service",
+                autonomy = "auto",
+            ),
+            RegisteredProject(
+                projectId = "proj-full",
+                name = "full-service",
+                autonomy = "full",
             ),
         )
 
@@ -259,7 +279,10 @@ class BriefingHomeGuideMeasurementTest {
                 Box(modifier = Modifier.width(360.dp).height(740.dp)) {
                     BriefingScreen(
                         home = loadedHome(),
-                        state = BriefingUiState(selectedProjectId = selectedProjectId),
+                        state = BriefingUiState(
+                            selectedProjectId = selectedProjectId,
+                            recentSessionFailures = mapOf("sess-auth-1" to RecentSessionFailureKind.AUTH_EXPIRED),
+                        ),
                         unreadCount = 0,
                         pendingConfirmCount = 0,
                         estopActive = false,
@@ -301,9 +324,24 @@ class BriefingHomeGuideMeasurementTest {
         composeRule.onNodeWithContentDescription("빠른 메뉴 열기").assertIsDisplayed()
 
         composeRule.onNodeWithText("읽기 전용").assertIsDisplayed()
-        selectedProjectId = "proj-rw"
+        composeRule.onNodeWithText("이어서 확인할 일").assertIsDisplayed()
+        composeRule.onNodeWithText("로그인 만료로 중단 · 이전 대화 열기").assertIsDisplayed()
+
+        selectedProjectId = "proj-supervised"
         composeRule.waitForIdle()
         composeRule.onNodeWithText("승인 후 수정").assertIsDisplayed()
+
+        selectedProjectId = "proj-auto"
+        composeRule.waitForIdle()
+        composeRule.onNodeWithText("자동 수정").assertIsDisplayed()
+
+        selectedProjectId = "proj-full"
+        composeRule.waitForIdle()
+        composeRule.onNodeWithText("전체 허용").assertIsDisplayed()
+
+        selectedProjectId = null
+        composeRule.waitForIdle()
+        composeRule.onNodeWithText("서버 정책").assertIsDisplayed()
 
         activeScope = "mobile:readonly"
         composeRule.waitForIdle()

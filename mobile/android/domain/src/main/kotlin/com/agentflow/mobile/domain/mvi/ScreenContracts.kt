@@ -153,6 +153,8 @@ data class HomeChatMessage(
     val isError: Boolean = false,
 )
 
+enum class RecentSessionFailureKind { AUTH_EXPIRED, ERROR }
+
 @Immutable
 data class BriefingUiState(
     val sessionId: String? = null,
@@ -169,7 +171,7 @@ data class BriefingUiState(
     val resultIsError: Boolean = false,
     val connectionLost: Boolean = false,
     val messages: List<HomeChatMessage> = emptyList(),
-    val recentErrorSessionIds: Set<String> = emptySet(),
+    val recentSessionFailures: Map<String, RecentSessionFailureKind> = emptyMap(),
 )
 
 object BriefingReducer {

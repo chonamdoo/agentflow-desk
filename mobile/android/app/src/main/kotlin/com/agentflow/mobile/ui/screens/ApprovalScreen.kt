@@ -47,6 +47,7 @@ import com.agentflow.mobile.core.designsystem.components.StatusPill
 import com.agentflow.mobile.core.designsystem.icons.DsIcons
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowMotion
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowRadius
+import com.agentflow.mobile.core.designsystem.theme.AgentFlowSpacing
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowTokens
 import com.agentflow.mobile.core.model.ActionClass
 import com.agentflow.mobile.core.model.AfExitCode
@@ -308,6 +309,39 @@ internal fun HomeUiState.approvalReadState(): ApprovalScreenReadState {
     }
 }
 
+internal fun resolveApprovalDetailReadState(
+    inboxReadState: ApprovalScreenReadState,
+    homeState: HomeUiState,
+): ApprovalScreenReadState = when {
+    inboxReadState is ApprovalScreenReadState.Error -> inboxReadState
+    inboxReadState == ApprovalScreenReadState.Disconnected -> inboxReadState
+    inboxReadState == ApprovalScreenReadState.AuthExpired -> inboxReadState
+    homeState.authExpired -> ApprovalScreenReadState.AuthExpired
+    homeState.activeHost == null -> ApprovalScreenReadState.Disconnected
+    homeState.errorMessage != null -> homeState.approvalReadState()
+    inboxReadState == ApprovalScreenReadState.Loading && homeState.snapshot != null -> homeState.approvalReadState()
+    else -> inboxReadState
+}
+
+internal fun formatApprovalReadErrorBody(error: ApprovalScreenReadState.Error): String = when (error.kind) {
+    ApprovalReadFailureKind.MALFORMED_RESPONSE -> {
+        val raw = error.message.trim()
+        val hasParserTrace = raw.isBlank() ||
+            raw.contains("Unexpected JSON", ignoreCase = true) ||
+            raw.contains("SerializationException", ignoreCase = true) ||
+            raw.contains("JsonDecodingException", ignoreCase = true) ||
+            raw.contains("kotlinx.serialization", ignoreCase = true) ||
+            raw.contains("Expected start of", ignoreCase = true) ||
+            raw.contains("Illegal input", ignoreCase = true)
+        if (hasParserTrace) "스냅샷 응답 형식을 해석하지 못했습니다. 잠시 후 다시 시도하세요." else raw
+    }
+    ApprovalReadFailureKind.FORBIDDEN ->
+        error.message.trim().ifBlank { "이 기기에는 승인 요청을 조회할 권한이 없습니다." }
+    ApprovalReadFailureKind.SERVER_ERROR,
+    ApprovalReadFailureKind.OFFLINE,
+    -> formatUserFacingNetworkError(error.message)
+}
+
 internal fun ApprovalReadFailureKind.titleKo(): String = when (this) {
     ApprovalReadFailureKind.FORBIDDEN -> "승인 요청 권한이 없습니다"
     ApprovalReadFailureKind.OFFLINE -> "승인 서버에 연결할 수 없습니다"
@@ -363,7 +397,7 @@ fun ApprovalScreen(
                 return@ScreenList
             }
             is ApprovalScreenReadState.Error -> {
-                val localizedError = formatUserFacingNetworkError(effectiveReadState.message)
+                val localizedError = formatApprovalReadErrorBody(effectiveReadState)
                 item {
                     if (onRetry != null) {
                         EmptyStateCard(
@@ -394,8 +428,16 @@ fun ApprovalScreen(
             return@ScreenList
         }
         item {
-            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                ScreenTitle("확인 요청", subtitle = "${item.botDisplayName} 봇 · ${item.descriptor.actionClass.kindLabelKo}")
+            val isLocalFileEdit = item.descriptor.actionClass == ActionClass.WRITE_LOCAL && item.sendPreview == null
+            Column(verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u)) {
+                ScreenTitle(
+                    text = if (isLocalFileEdit) "파일 변경 승인 대기" else "확인 요청",
+                    subtitle = if (isLocalFileEdit) {
+                        "${item.botDisplayName} · ${item.descriptor.target}"
+                    } else {
+                        "${item.botDisplayName} 봇 · ${item.descriptor.actionClass.kindLabelKo}"
+                    },
+                )
                 CardStateBadge(item.cardState)
             }
         }

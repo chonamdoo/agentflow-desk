@@ -79,13 +79,14 @@ class ShellAndApprovalsRealServerE2eTest {
                     waitForNode("봇", 20_000L),
             )
             assertTrue(
-                "Home screen must show live connected status, canonical title, auth-expired prior work, 2 starter cards, and integrated composer controls",
+                "Home screen must show live connected status, canonical title, auth-expired lock/reason, 2 starter cards, and integrated composer controls",
                 waitForCondition(25_000L) {
                     hasAnyNodeWithText("연결됨") &&
                         !hasAnyNodeWithText("재연결 필요") &&
                         !hasAnyNodeWithText("기기 다시 연결") &&
                         hasAnyNodeWithText("무엇을 맡길까요?") &&
                         hasAnyNodeWithText("이어서 확인할 일") &&
+                        hasAnyNodeWithText("로그인 만료로 중단 · 이전 대화 열기") &&
                         hasAnyNodeWithText("주요 폴더와 처음 읽을 파일을 알려 줘") &&
                         hasAnyNodeWithText("최근 변경에서 주의할 부분을 짚어 줘") &&
                         hasAnyNodeWithText("로그인 화면에서 세션이 풀리는 원인을 확인해 줘.") &&
@@ -95,8 +96,7 @@ class ShellAndApprovalsRealServerE2eTest {
                 },
             )
             composeRule.onNode(hasText("홈").and(isSelectable())).assertIsSelected()
-            Thread.sleep(600L)
-            postControl(ctrlUrl, "/__test_ctrl/capture?name=360-dark-home")
+            assertTrue("Default Home composer must show 서버 정책 before selecting read-only project", waitForNode("서버 정책", 10_000L))
 
             composeRule.onNodeWithTag("home-project-target-picker").assertIsDisplayed().performClick()
             composeRule.waitForIdle()
@@ -104,14 +104,18 @@ class ShellAndApprovalsRealServerE2eTest {
             composeRule.onAllNodesWithText("agentflow-desk").onFirst().performClick()
             composeRule.waitForIdle()
             assertTrue(
-                "Selecting agentflow-desk must show clear target button inside composer",
+                "Selecting read-only agentflow-desk must show 읽기 전용 and clear button inside composer",
                 waitForCondition(10_000L) {
-                    composeRule.onAllNodesWithTag("home-project-target-clear").fetchSemanticsNodes().isNotEmpty()
+                    hasAnyNodeWithText("읽기 전용") &&
+                        composeRule.onAllNodesWithTag("home-project-target-clear").fetchSemanticsNodes().isNotEmpty()
                 },
             )
+            Thread.sleep(600L)
+            postControl(ctrlUrl, "/__test_ctrl/capture?name=360-dark-home")
+
             composeRule.onNodeWithTag("home-project-target-clear").assertIsDisplayed().performClick()
             composeRule.waitForIdle()
-            assertTrue("Clearing project target must return to 홈 전체", waitForNode("홈 전체", 10_000L))
+            assertTrue("Clearing project target must return to 홈 전체 and 서버 정책", waitForCondition(10_000L) { hasAnyNodeWithText("홈 전체") && hasAnyNodeWithText("서버 정책") })
 
             composeRule.onNodeWithTag("home-composer-permission-mode").assertIsDisplayed().performClick()
             composeRule.waitForIdle()
@@ -271,13 +275,13 @@ class ShellAndApprovalsRealServerE2eTest {
 
             scrollToAndClickSubstring("docs.reject")
             assertTrue(
-                "Approval detail must display confirm title and reject button",
+                "External-send approval detail must preserve 확인 요청, 외부 전송 verification summary, and reject button",
                 waitForCondition(15_000L) {
-                    hasAnyNodeWithText("확인 요청") && hasAnyNodeWithText("거절")
+                    hasAnyNodeWithText("확인 요청") && hasSubstringNode("외부 전송") && hasAnyNodeWithText("거절")
                 },
             )
             Thread.sleep(400L)
-            postControl(ctrlUrl, "/__test_ctrl/capture?name=360-dark-approval-detail")
+            postControl(ctrlUrl, "/__test_ctrl/capture?name=360-dark-external-approval-detail")
 
             scrollToAndClick("거절")
             assertTrue(
@@ -299,9 +303,9 @@ class ShellAndApprovalsRealServerE2eTest {
             Espresso.pressBack()
             composeRule.waitForIdle()
             assertTrue(
-                "After rejecting 1 of 2 approvals, count must drop to 확인 1",
+                "After rejecting 1 of 2 approvals, count must drop to 확인 1 with local file.edit remaining",
                 waitForCondition(25_000L) {
-                    hasAnyNodeWithText("확인 1") && hasSubstringNode("docs.approve")
+                    hasAnyNodeWithText("확인 1") && hasSubstringNode("file.edit")
                 },
             )
             clickTab("홈")
@@ -311,9 +315,23 @@ class ShellAndApprovalsRealServerE2eTest {
             )
             clickTab("확인")
             assertTrue(
-                "Returning to Confirm tab must still show docs.approve",
-                waitForCondition(15_000L) { hasAnyNodeWithText("확인 1") && hasSubstringNode("docs.approve") },
+                "Returning to Confirm tab must still show file.edit",
+                waitForCondition(15_000L) { hasAnyNodeWithText("확인 1") && hasSubstringNode("file.edit") },
             )
+
+            scrollToAndClickSubstring("file.edit")
+            assertTrue(
+                "Dark local file-change approval detail must show 파일 변경 승인 대기, README.md, and 승인 button",
+                waitForCondition(15_000L) {
+                    hasAnyNodeWithText("파일 변경 승인 대기") &&
+                        hasSubstringNode("README.md") &&
+                        hasAnyNodeWithText("승인")
+                },
+            )
+            Thread.sleep(500L)
+            postControl(ctrlUrl, "/__test_ctrl/capture?name=360-dark-approval-detail")
+            Espresso.pressBack()
+            composeRule.waitForIdle()
 
             postControl(ctrlUrl, "/__test_ctrl/theme?mode=light")
             assertTrue("Bottom tabs must remain ready after light theme switch", waitForNode("홈", 20_000L))
@@ -321,16 +339,20 @@ class ShellAndApprovalsRealServerE2eTest {
             composeRule.waitForIdle()
             clickTab("확인")
             assertTrue(
-                "Light theme 확인 tab must still show remaining docs.approve pending approval",
+                "Light theme 확인 tab must still show remaining file.edit pending approval",
                 waitForCondition(20_000L) {
-                    hasAnyNodeWithText("확인 1") && hasSubstringNode("docs.approve")
+                    hasAnyNodeWithText("확인 1") && hasSubstringNode("file.edit")
                 },
             )
 
-            scrollToAndClickSubstring("docs.approve")
+            scrollToAndClickSubstring("file.edit")
             assertTrue(
-                "Light approval detail must display confirm title and 승인 button",
-                waitForCondition(15_000L) { hasAnyNodeWithText("확인 요청") && hasAnyNodeWithText("승인") },
+                "Light local file-change approval detail must display 파일 변경 승인 대기, README.md, and 승인 button",
+                waitForCondition(15_000L) {
+                    hasAnyNodeWithText("파일 변경 승인 대기") &&
+                        hasSubstringNode("README.md") &&
+                        hasAnyNodeWithText("승인")
+                },
             )
             Thread.sleep(500L)
             postControl(ctrlUrl, "/__test_ctrl/capture?name=360-light-approval-detail")
@@ -387,7 +409,7 @@ class ShellAndApprovalsRealServerE2eTest {
 
             clickTab("홈")
             assertTrue(
-                "Light Home screen must show live connected status, auth-expired prior work, 2 starter cards, and zero transient snackbar",
+                "Light Home screen must show live connected status, auth-expired lock/reason, 2 starter cards, and zero transient snackbar",
                 waitForCondition(25_000L) {
                     hasAnyNodeWithText("연결됨") &&
                         !hasAnyNodeWithText("재연결 필요") &&
@@ -395,10 +417,17 @@ class ShellAndApprovalsRealServerE2eTest {
                         !hasSubstringNode("접수했습니다") &&
                         hasAnyNodeWithText("무엇을 맡길까요?") &&
                         hasAnyNodeWithText("이어서 확인할 일") &&
+                        hasAnyNodeWithText("로그인 만료로 중단 · 이전 대화 열기") &&
                         hasAnyNodeWithText("주요 폴더와 처음 읽을 파일을 알려 줘") &&
                         hasAnyNodeWithText("최근 변경에서 주의할 부분을 짚어 줘")
                 },
             )
+            composeRule.onNodeWithTag("home-project-target-picker").assertIsDisplayed().performClick()
+            composeRule.waitForIdle()
+            assertTrue("Light project target sheet must show agentflow-desk", waitForNode("agentflow-desk", 10_000L))
+            composeRule.onAllNodesWithText("agentflow-desk").onFirst().performClick()
+            composeRule.waitForIdle()
+            assertTrue("Light Home composer must show 읽기 전용 for agentflow-desk", waitForNode("읽기 전용", 10_000L))
             Thread.sleep(600L)
             postControl(ctrlUrl, "/__test_ctrl/capture?name=360-light-home")
 
