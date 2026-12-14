@@ -37,8 +37,11 @@ import kotlinx.collections.immutable.toImmutableSet
 import android.os.Build
 import com.agentflow.mobile.core.model.ApprovalAlertPolicy
 import com.agentflow.mobile.core.model.BotApprovalItem
+import com.agentflow.mobile.core.model.GenUiAlreadySubmittedException
 import com.agentflow.mobile.core.model.GenUiGateResult
 import com.agentflow.mobile.domain.mvi.FormSubmitState
+import com.agentflow.mobile.domain.repository.HostNotConnectedException
+import kotlinx.coroutines.CancellationException
 import com.agentflow.mobile.domain.repository.BiometricKeyRepository
 import com.agentflow.mobile.domain.repository.DeviceRepository
 import com.agentflow.mobile.domain.repository.EvidenceImageRepository
@@ -552,6 +555,11 @@ class BotLiveViewModel @Inject constructor(
     private val deletedChannel = Channel<String>(Channel.BUFFERED)
     val deletedBots: Flow<String> = deletedChannel.receiveAsFlow()
 
+    private val formsByBot = mutableMapOf<String, MutableMap<String, FormSubmitState>>()
+    private var activeFormBotId: String? = null
+    private var connectionGeneration = 0L
+    private val botSubmitEpoch = mutableMapOf<String, Long>()
+    private val formSubmitJobsByBot = mutableMapOf<String, MutableSet<Job>>()
     private val mutableForms = MutableStateFlow<ImmutableMap<String, FormSubmitState>>(persistentMapOf())
     val formStates: StateFlow<ImmutableMap<String, FormSubmitState>> = mutableForms.asStateFlow()
 
@@ -560,24 +568,96 @@ class BotLiveViewModel @Inject constructor(
     val browserScreenshots: StateFlow<ImmutableMap<String, EvidenceViewModel.ImageState>> =
         mutableBrowserScreenshots.asStateFlow()
 
-    /** Submits the filled form to the host. 접수 is reported only after the host created the approval. */
+    private fun updateFormState(
+        targetBotId: String,
+        blockId: String,
+        state: FormSubmitState,
+        createIfMissing: Boolean = false,
+    ) {
+        val botForms = if (createIfMissing) {
+            formsByBot.getOrPut(targetBotId) { mutableMapOf() }
+        } else {
+            formsByBot[targetBotId] ?: return
+        }
+        botForms[blockId] = state
+        if (activeFormBotId == targetBotId) {
+            mutableForms.value = botForms.toImmutableMap()
+        }
+    }
+
     fun submitForm(botId: String, block: GenUiGateResult.Allowed, values: Map<String, String>) {
-        if (mutableForms.value[block.id] is FormSubmitState.Submitting) return
-        mutableForms.value = (mutableForms.value + (block.id to FormSubmitState.Submitting)).toImmutableMap()
+        val current = formsByBot[botId]?.get(block.id)
+        if (
+            block.isSubmitted ||
+            current is FormSubmitState.Submitting ||
+            current is FormSubmitState.Accepted ||
+            current is FormSubmitState.AlreadySubmitted
+        ) {
+            return
+        }
+        val generation = botGeneration
+        val connGeneration = connectionGeneration
+        val targetBotEpoch = botSubmitEpoch[botId] ?: 0L
+        if (activeFormBotId == null) {
+            activeFormBotId = botId
+        }
+        updateFormState(botId, block.id, FormSubmitState.Submitting, createIfMissing = true)
         val submitted = block.payload.fields.associate { field -> field.id to (values[field.id] ?: field.value).trim() }
             .filterValues { it.isNotEmpty() }
-        viewModelScope.launch {
+        lateinit var submitJob: Job
+        submitJob = viewModelScope.launch {
             genUi.submit(botId, block.blockId, submitted)
                 .onSuccess {
-                    mutableForms.value = (mutableForms.value + (block.id to FormSubmitState.Accepted(it.approvalId))).toImmutableMap()
+                    if (connGeneration != connectionGeneration || targetBotEpoch != (botSubmitEpoch[botId] ?: 0L)) return@onSuccess
+                    updateFormState(botId, block.id, FormSubmitState.Accepted(it.approvalId))
                     submittedChannel.trySend(it.approvalId)
-                    effectChannel.trySend("접수했습니다 · 승인 카드로 올라갔습니다")
+                    if (generation == botGeneration && activeFormBotId == botId) {
+                        effectChannel.trySend("접수했습니다 · 승인 카드로 올라갔습니다")
+                    }
                 }
-                .onFailure {
-                    val message = it.message ?: "봇에 보내지 못했습니다"
-                    mutableForms.value = (mutableForms.value + (block.id to FormSubmitState.Failed(message))).toImmutableMap()
-                    effectChannel.trySend(message)
+                .onFailure { error ->
+                    if (error is CancellationException) throw error
+                    if (connGeneration != connectionGeneration || targetBotEpoch != (botSubmitEpoch[botId] ?: 0L)) return@onFailure
+                    when (error) {
+                        is GenUiAlreadySubmittedException -> {
+                            val message = error.message ?: "이미 보낸 폼입니다"
+                            updateFormState(botId, block.id, FormSubmitState.AlreadySubmitted(message))
+                            submittedChannel.trySend(block.blockId)
+                            if (generation == botGeneration && activeFormBotId == botId) {
+                                effectChannel.trySend("$message · 확인 대기 승인 카드를 확인하세요")
+                            }
+                        }
+                        is UnauthorizedSessionException -> {
+                            val message = "연결이 만료됐습니다. 기기를 다시 연결하세요."
+                            updateFormState(botId, block.id, FormSubmitState.Failed(message))
+                            if (generation == botGeneration && activeFormBotId == botId) {
+                                effectChannel.trySend(message)
+                            }
+                        }
+                        is HostNotConnectedException, is IOException -> {
+                            val message = "호스트 연결을 확인한 뒤 다시 시도하세요."
+                            updateFormState(botId, block.id, FormSubmitState.Failed(message))
+                            if (generation == botGeneration && activeFormBotId == botId) {
+                                effectChannel.trySend(message)
+                            }
+                        }
+                        else -> {
+                            val message = error.message ?: "봇에 보내지 못했습니다"
+                            updateFormState(botId, block.id, FormSubmitState.Failed(message))
+                            if (generation == botGeneration && activeFormBotId == botId) {
+                                effectChannel.trySend(message)
+                            }
+                        }
+                    }
                 }
+        }
+        val jobsForBot = formSubmitJobsByBot.getOrPut(botId) { mutableSetOf() }
+        jobsForBot.add(submitJob)
+        submitJob.invokeOnCompletion {
+            formSubmitJobsByBot[botId]?.let { set ->
+                set.remove(submitJob)
+                if (set.isEmpty()) formSubmitJobsByBot.remove(botId)
+            }
         }
     }
 
@@ -592,6 +672,7 @@ class BotLiveViewModel @Inject constructor(
     private var historyJob: Job? = null
     private var historySyncJob: Job? = null
     private var pendingReplyPollJob: Job? = null
+    private var deleteBotJob: Job? = null
     private var attachedRunId: String? = null
     private var isThreadVisible: Boolean = true
     private var botGeneration = 0L
@@ -618,7 +699,13 @@ class BotLiveViewModel @Inject constructor(
         isThreadVisible = false
         attachedRunId = null
         botGeneration++
+        connectionGeneration++
         loadHistoryGeneration++
+        botSubmitEpoch.clear()
+        formSubmitJobsByBot.values.flatten().forEach { it.cancel() }
+        formSubmitJobsByBot.clear()
+        deleteBotJob?.cancel()
+        deleteBotJob = null
         streamJob?.cancel()
         streamJob = null
         realtimeJob?.cancel()
@@ -635,7 +722,12 @@ class BotLiveViewModel @Inject constructor(
         pendingReplies.clear()
         stagedHandoffDrafts.clear()
         draftsByBotId.clear()
+        formsByBot.clear()
+        activeFormBotId = null
         mutableForms.value = persistentMapOf()
+        while (submittedChannel.tryReceive().isSuccess) {}
+        while (deletedChannel.tryReceive().isSuccess) {}
+        while (effectChannel.tryReceive().isSuccess) {}
         mutableBrowserScreenshots.value = persistentMapOf()
         mutableState.value = BotLiveUiState()
         mutableComposerState.value = BotChatComposerState()
@@ -691,6 +783,8 @@ class BotLiveViewModel @Inject constructor(
         if (!sameBot) {
             saveCurrentBotDraft()
             botGeneration++
+            activeFormBotId = bot.botId
+            mutableForms.value = formsByBot[bot.botId]?.toImmutableMap() ?: persistentMapOf()
             loadHistoryGeneration++
             refreshedReplies.clear()
             replyRefreshJob?.cancel()
@@ -1567,14 +1661,24 @@ class BotLiveViewModel @Inject constructor(
 
     fun deleteBot(botId: String) {
         if (mutableState.value.isDeletingBot) return
+        val connGeneration = connectionGeneration
         mutableState.value = BotLiveReducer.reduce(
             mutableState.value,
             BotLiveUiIntent.BotDeleteStarted,
         ).state
-        viewModelScope.launch {
+        deleteBotJob?.cancel()
+        deleteBotJob = viewModelScope.launch {
             botOperations.deleteBot(botId)
                 .onSuccess {
+                    if (connGeneration != connectionGeneration) return@onSuccess
                     botGeneration++
+                    botSubmitEpoch[botId] = (botSubmitEpoch[botId] ?: 0L) + 1L
+                    formSubmitJobsByBot.remove(botId)?.toList()?.forEach { it.cancel() }
+                    formsByBot.remove(botId)
+                    if (activeFormBotId == botId) {
+                        activeFormBotId = null
+                        mutableForms.value = persistentMapOf()
+                    }
                     replyRefreshJob?.cancel()
                     historyJob?.cancel()
                     historySyncJob?.cancel()
@@ -1589,6 +1693,8 @@ class BotLiveViewModel @Inject constructor(
                     effectChannel.trySend("봇을 삭제했습니다")
                 }
                 .onFailure { error ->
+                    if (error is CancellationException) throw error
+                    if (connGeneration != connectionGeneration) return@onFailure
                     val msg = error.message ?: "봇을 삭제하지 못했습니다"
                     mutableState.value = BotLiveReducer.reduce(
                         mutableState.value,
@@ -1612,6 +1718,10 @@ class BotLiveViewModel @Inject constructor(
     }
 
     override fun onCleared() {
+        formSubmitJobsByBot.values.flatten().forEach { it.cancel() }
+        formSubmitJobsByBot.clear()
+        deleteBotJob?.cancel()
+        deleteBotJob = null
         replyRefreshJob?.cancel()
         historyJob?.cancel()
         historySyncJob?.cancel()
