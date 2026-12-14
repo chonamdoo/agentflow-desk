@@ -41,7 +41,12 @@ import {
 import { isClientDisconnected } from "@/lib/offline-guard";
 import { useSnapshotData } from "@/lib/queries";
 import { cn } from "@/lib/utils";
-import { getDraft, newSessionDraftKey, useComposerStore } from "@/stores/composer";
+import {
+  draftActionAllowed,
+  getDraft,
+  newSessionDraftKey,
+  useComposerStore,
+} from "@/stores/composer";
 import { useConnectionStore } from "@/stores/connection";
 import {
   getNewSessionDraft,
@@ -103,6 +108,8 @@ export function NewSessionStarters({
   hasConflict,
   sending,
   blockKind,
+  draftEpoch,
+  liveStarterIssue,
   permissionGeneration,
   onDraftIssueChanged,
 }: {
@@ -113,6 +120,8 @@ export function NewSessionStarters({
   hasConflict: boolean;
   sending: boolean;
   blockKind: StarterBlockKind | null;
+  draftEpoch: number;
+  liveStarterIssue: StarterIssueDraftRef | null;
   permissionGeneration: number;
   onDraftIssueChanged?: () => void;
 }) {
@@ -127,6 +136,7 @@ export function NewSessionStarters({
   const draftKey = newSessionDraftKey(project.id);
   const draft = useComposerStore((s) => getDraft(s, draftKey));
   const disconnected = useConnectionStore((s) => s.disconnected);
+  const hostHeld = useConnectionStore((s) => s.hostMode !== "normal");
   const browserOnline = useBrowserOnline();
   const offline = !browserOnline || disconnected;
 
@@ -136,7 +146,10 @@ export function NewSessionStarters({
   const [selectedIssueNumber, setSelectedIssueNumber] = useState<number | null>(null);
   const [validatedDetail, setValidatedDetail] = useState<ValidatedIssueDetail | null>(null);
   const [detailBlocked, setDetailBlocked] = useState<DetailBlockedState | null>(null);
-  const [detailValidatingNumber, setDetailValidatingNumber] = useState<number | null>(null);
+  const [validatingDetail, setValidatingDetail] = useState<{
+    number: number;
+    generation: number;
+  } | null>(null);
   const [mobileExpanded, setMobileExpanded] = useState(false);
   const [pendingChoice, setPendingChoice] = useState<PendingDraftChoice | null>(null);
   const [undoDraft, setUndoDraft] = useState<StarterUndoSnapshot | null>(null);
@@ -165,16 +178,18 @@ export function NewSessionStarters({
   hasConflictRef.current = hasConflict;
   permissionGenerationRef.current = permissionGeneration;
 
+  const hasDraftAccessNow = () => draftActionAllowed(draftEpoch);
   const shouldQueryStarterIssues =
     project.kind === "github" &&
     starterIssuesSupported &&
     !offline &&
-    blockKind !== "auth_locked" &&
-    Boolean(client.starterIssues);
+    !hostHeld &&
+    blockKind !== "auth_locked";
 
+  const starterIssuesKey = ["starter-issues", project.id, draftEpoch, permissionGeneration];
   const starterIssuesQuery = useQuery({
-    queryKey: ["starter-issues", project.id, permissionGeneration],
-    enabled: shouldQueryStarterIssues,
+    queryKey: starterIssuesKey,
+    enabled: () => shouldQueryStarterIssues && hasDraftAccessNow(),
     staleTime: 0,
     gcTime: 0,
     retry: false,
@@ -200,14 +215,17 @@ export function NewSessionStarters({
     validatedDetail.projectId !== project.id ||
     validatedDetail.generation !== permissionGeneration ||
     validatedDetail.item.number !== selectedIssueNumber ||
-    !starterIssuesItems.some((item) => item.number === selectedIssueNumber)
+    !starterIssuesItems.some(
+      (item) => item.number === selectedIssueNumber && item.repo === validatedDetail.item.repo,
+    )
       ? null
       : validatedDetail.item;
 
   if (
-    (selectedIssueNumber !== null || validatedDetail !== null) &&
+    (selectedIssueNumber !== null || validatedDetail !== null || validatingDetail !== null) &&
     (starterIssuesQuery.isError ||
       !shouldQueryStarterIssues ||
+      (validatingDetail !== null && validatingDetail.generation !== permissionGeneration) ||
       (validatedDetail !== null &&
         (validatedDetail.projectId !== project.id ||
           validatedDetail.generation !== permissionGeneration)))
@@ -215,7 +233,7 @@ export function NewSessionStarters({
     detailRequestSeqRef.current += 1;
     setSelectedIssueNumber(null);
     setValidatedDetail(null);
-    setDetailValidatingNumber(null);
+    setValidatingDetail(null);
   }
 
   const visibleDetailBlocked =
@@ -238,6 +256,14 @@ export function NewSessionStarters({
     setPendingChoice(null);
   }
 
+  if (
+    undoDraft !== null &&
+    (undoDraft.generation !== permissionGeneration ||
+      undoDraft.appliedStarterIssue !== liveStarterIssue)
+  ) {
+    setUndoDraft(null);
+  }
+
   const mountRef = useCallback((node: HTMLElement | null) => {
     mountedRef.current = node !== null;
     return () => {
@@ -251,15 +277,22 @@ export function NewSessionStarters({
 
   const canFillDraft = blockKind === null && !sending && !hasConflict;
 
+  const isCurrentPermission = (
+    expectedProjectId: string,
+    expectedGeneration: number,
+    detailRequest?: number,
+  ) =>
+    mountedRef.current &&
+    activeProjectIdRef.current === expectedProjectId &&
+    permissionGenerationRef.current === expectedGeneration &&
+    (detailRequest === undefined || detailRequestSeqRef.current === detailRequest) &&
+    hasDraftAccessNow();
+
   const isActionAllowedNow = (expectedProjectId: string, expectedGeneration: number): boolean => {
-    if (!mountedRef.current) return false;
-    if (activeProjectIdRef.current !== expectedProjectId) return false;
-    if (permissionGenerationRef.current !== expectedGeneration) return false;
+    if (!isCurrentPermission(expectedProjectId, expectedGeneration)) return false;
     if (isComposingRef.current) return false;
     if (blockKindRef.current !== null) return false;
     if (sendingRef.current || hasConflictRef.current) return false;
-    const connection = useConnectionStore.getState();
-    if (connection.auth === "unauthorized" || connection.hostMode === "boot-hold") return false;
     if (project.killSwitch || project.archivedAt !== null) return false;
     return true;
   };
@@ -291,6 +324,7 @@ export function NewSessionStarters({
     canApplyUndoDraft({
       undo: undoDraft,
       liveDraft: draft,
+      liveStarterIssue,
       isComposing,
       projectId: project.id,
       currentGeneration: permissionGeneration,
@@ -360,7 +394,7 @@ export function NewSessionStarters({
     triggerEl: HTMLButtonElement | null = null,
   ) => {
     const capturedProjectId = project.id;
-    const capturedGeneration = permissionGenerationRef.current;
+    const capturedGeneration = permissionGeneration;
     if (!isActionAllowedNow(capturedProjectId, capturedGeneration)) return;
     const store = useComposerStore.getState();
     const liveDraft = getDraft(store, draftKey);
@@ -415,7 +449,7 @@ export function NewSessionStarters({
     if (closeReasonRef.current !== null) return;
     closeReasonRef.current = "cancel";
     const capturedProjectId = project.id;
-    const capturedGeneration = permissionGenerationRef.current;
+    const capturedGeneration = permissionGeneration;
     const triggerEl = visiblePendingChoice?.triggerEl ?? null;
     setPendingChoice(null);
     if (triggerEl) {
@@ -428,18 +462,21 @@ export function NewSessionStarters({
   const handleUndoReplace = () => {
     const snapshot = undoDraft;
     const capturedProjectId = project.id;
-    const capturedGeneration = permissionGenerationRef.current;
+    const capturedGeneration = permissionGeneration;
     if (!snapshot) return;
     if (!isActionAllowedNow(capturedProjectId, capturedGeneration)) {
       setUndoDraft(null);
       return;
     }
     const store = useComposerStore.getState();
+    const newSessionStore = useNewSessionStore.getState();
     const liveDraft = getDraft(store, draftKey);
     if (
       !canApplyUndoDraft({
         undo: snapshot,
         liveDraft,
+        liveStarterIssue:
+          getNewSessionDraft(newSessionStore, capturedProjectId).starterIssue ?? null,
         isComposing: isComposingRef.current,
         projectId: capturedProjectId,
         currentGeneration: capturedGeneration,
@@ -449,9 +486,7 @@ export function NewSessionStarters({
       return;
     }
     store.setText(draftKey, snapshot.previousText);
-    useNewSessionStore
-      .getState()
-      .setStarterIssue(capturedProjectId, snapshot.previousStarterIssue ?? null);
+    newSessionStore.setStarterIssue(capturedProjectId, snapshot.previousStarterIssue ?? null);
     onDraftIssueChanged?.();
     store.focus();
     setUndoDraft(null);
@@ -459,18 +494,18 @@ export function NewSessionStarters({
 
   const handleCloseGuide = () => {
     const capturedProjectId = project.id;
-    const capturedGeneration = permissionGenerationRef.current;
+    const capturedGeneration = permissionGeneration;
     setGuideOpen(false);
     restoreTriggerFocus(guideTriggerRef.current, capturedProjectId, capturedGeneration);
   };
 
   const handleCloseIssueDetail = (issueNumber: number) => {
     const capturedProjectId = project.id;
-    const capturedGeneration = permissionGenerationRef.current;
+    const capturedGeneration = permissionGeneration;
     detailRequestSeqRef.current += 1;
     setSelectedIssueNumber(null);
     setValidatedDetail(null);
-    setDetailValidatingNumber(null);
+    setValidatingDetail(null);
     restoreTriggerFocus(
       issueTriggerRefs.current[issueNumber] ?? null,
       capturedProjectId,
@@ -479,19 +514,20 @@ export function NewSessionStarters({
   };
 
   const handleToggleIssueDetail = async (item: StarterIssueItem) => {
+    if (!isCurrentPermission(project.id, permissionGeneration)) return;
     if (selectedIssue?.number === item.number) {
       handleCloseIssueDetail(item.number);
       return;
     }
     const capturedProjectId = project.id;
-    const capturedGeneration = permissionGenerationRef.current;
+    const capturedGeneration = permissionGeneration;
     const reqSeq = ++detailRequestSeqRef.current;
     setDetailBlocked(null);
 
     if (offline || isClientDisconnected()) {
       setSelectedIssueNumber(null);
       setValidatedDetail(null);
-      setDetailValidatingNumber(null);
+      setValidatingDetail(null);
       setDetailBlocked({
         projectId: capturedProjectId,
         generation: capturedGeneration,
@@ -503,7 +539,7 @@ export function NewSessionStarters({
     if (!starterIssuesSupported || !client.starterIssues) {
       setSelectedIssueNumber(null);
       setValidatedDetail(null);
-      setDetailValidatingNumber(null);
+      setValidatingDetail(null);
       setDetailBlocked({
         projectId: capturedProjectId,
         generation: capturedGeneration,
@@ -512,32 +548,15 @@ export function NewSessionStarters({
       });
       return;
     }
-    const isAuthLockedNow = () =>
-      useConnectionStore.getState().auth === "unauthorized" ||
-      blockKindRef.current === "auth_locked";
-    if (isAuthLockedNow()) {
-      setSelectedIssueNumber(null);
-      setValidatedDetail(null);
-      setDetailValidatingNumber(null);
-      return;
-    }
 
-    setDetailValidatingNumber(item.number);
+    setValidatingDetail({ number: item.number, generation: capturedGeneration });
     try {
       const reval = await client.starterIssues.revalidate(capturedProjectId, item.number, {
         repo: item.repo,
         forSend: false,
       });
-      if (
-        !mountedRef.current ||
-        detailRequestSeqRef.current !== reqSeq ||
-        activeProjectIdRef.current !== capturedProjectId ||
-        permissionGenerationRef.current !== capturedGeneration ||
-        isAuthLockedNow()
-      ) {
-        return;
-      }
-      setDetailValidatingNumber(null);
+      if (!isCurrentPermission(capturedProjectId, capturedGeneration, reqSeq)) return;
+      setValidatingDetail(null);
       const reason = starterIssueFailure(item, reval);
       if (reason) {
         setSelectedIssueNumber(null);
@@ -548,7 +567,7 @@ export function NewSessionStarters({
           number: item.number,
           reason,
         });
-        void queryClient.invalidateQueries({ queryKey: ["starter-issues", capturedProjectId] });
+        void queryClient.invalidateQueries({ queryKey: starterIssuesKey });
         return;
       }
       setDetailBlocked(null);
@@ -559,15 +578,8 @@ export function NewSessionStarters({
       });
       setSelectedIssueNumber(item.number);
     } catch (error) {
-      if (
-        !mountedRef.current ||
-        detailRequestSeqRef.current !== reqSeq ||
-        activeProjectIdRef.current !== capturedProjectId ||
-        permissionGenerationRef.current !== capturedGeneration
-      ) {
-        return;
-      }
-      setDetailValidatingNumber(null);
+      if (!isCurrentPermission(capturedProjectId, capturedGeneration, reqSeq)) return;
+      setValidatingDetail(null);
       setSelectedIssueNumber(null);
       setValidatedDetail(null);
       let reason: StarterIssueSendBlockReason = "request_failed";
@@ -582,13 +594,12 @@ export function NewSessionStarters({
         number: item.number,
         reason,
       });
-      void queryClient.invalidateQueries({ queryKey: ["starter-issues", capturedProjectId] });
+      void queryClient.invalidateQueries({ queryKey: starterIssuesKey });
     }
   };
 
   const handleOpenLinkedSession = (sessionId: string) => {
-    const capturedProjectId = project.id;
-    if (!mountedRef.current || activeProjectIdRef.current !== capturedProjectId) return;
+    if (!isCurrentPermission(project.id, permissionGeneration)) return;
     void navigate({ to: "/sessions/$sessionId", params: { sessionId } });
   };
 
@@ -790,7 +801,7 @@ export function NewSessionStarters({
                           size="sm"
                           data-testid={`starter-issue-view-${item.number}`}
                           aria-expanded={isSelected}
-                          disabled={detailValidatingNumber === item.number}
+                          disabled={validatingDetail?.number === item.number}
                           className="h-11 min-h-11 flex-1 justify-center text-xs"
                           onClick={() => void handleToggleIssueDetail(item)}
                         >
@@ -1063,7 +1074,7 @@ export function NewSessionStarters({
         onCloseAutoFocus={(event) => {
           if (closeReasonRef.current === "confirm") {
             event.preventDefault();
-            useComposerStore.getState().focus();
+            if (hasDraftAccessNow()) useComposerStore.getState().focus();
           }
           closeReasonRef.current = null;
         }}

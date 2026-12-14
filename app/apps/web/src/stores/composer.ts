@@ -294,9 +294,7 @@ export function restoreFailedDraft(key: string, submitted: Draft): void {
 
 export function draftActionAllowed(epoch: number): boolean {
   const conn = useConnectionStore.getState();
-  return (
-    epoch === getComposerDraftAuthEpoch() && !draftsLocked(conn) && conn.hostMode !== "boot-hold"
-  );
+  return epoch === getComposerDraftAuthEpoch() && !draftsLocked(conn) && conn.hostMode === "normal";
 }
 
 clearLegacyComposerLocalStorage();

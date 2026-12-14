@@ -101,6 +101,117 @@ beforeEach(() => {
   act(() => useLocaleStore.getState().setLanguage("ko"));
 });
 
+describe("Starter identity boundaries", () => {
+  const scope = {
+    origin: "https://desk.test",
+    hostEnvironmentId: "host",
+    accountScope: "first",
+    deviceId: "device",
+  };
+
+  it("waits for draft identity before reading project starter issues", async () => {
+    const base = createMockClient();
+    const list = vi.fn(async () => ({
+      status: "ok" as const,
+      repo: SAMPLE_ISSUE.repo,
+      syncedAt: "2026-12-14T00:05:00.000Z",
+      staleAfterSec: 900,
+      items: [SAMPLE_ISSUE],
+    }));
+    useConnectionStore.setState({ checkingDrafts: true, draftScope: null });
+    const view = renderWithClient(
+      <PmPage projectId="p-storefront" />,
+      {
+        ...base,
+        starterIssues: { list, revalidate: vi.fn() },
+        getSnapshot: async () => ({
+          ...(await base.getSnapshot()),
+          capabilities: makeCapabilities(true),
+          sessions: [],
+          roleSessions: { orchestrator: null, pms: {} },
+        }),
+      },
+      { withRouter: true },
+    );
+    try {
+      await screen.findByTestId("role-chat-start");
+      expect(list).not.toHaveBeenCalled();
+      act(() => useConnectionStore.setState({ checkingDrafts: false, draftScope: scope }));
+      expect(await screen.findByTestId("pm-starter-issue-card-918")).toBeTruthy();
+      expect(list).toHaveBeenCalledTimes(1);
+    } finally {
+      view.unmount();
+      useConnectionStore.getState().setAuth("unauthorized");
+      useConnectionStore.getState().setAuth("ok");
+    }
+  });
+
+  it.each([
+    ["home-starter-todo", <HomePage />, "starter-undo-replace"],
+    ["pm-starter-writing", <PmPage projectId="p-storefront" />, "starter-undo-replace"],
+    ["pm-starter-issue-draft-918", <PmPage projectId="p-storefront" />, "pm-starter-undo-replace"],
+    ["starter-card-plan_change", <NewSessionPage projectId="p-notes" />, "starter-undo-replace"],
+  ] as const)(
+    "drops %s previews on suspension and undo on identity change",
+    async (id, page, undo) => {
+      const base = createMockClient();
+      const client: CodeDenClient = {
+        ...base,
+        starterIssues: {
+          list: async () => ({
+            status: "ok",
+            repo: SAMPLE_ISSUE.repo,
+            syncedAt: "2026-12-14T00:05:00.000Z",
+            staleAfterSec: 900,
+            items: [SAMPLE_ISSUE],
+          }),
+          revalidate: vi.fn(),
+        },
+        getSnapshot: async () => ({
+          ...(await base.getSnapshot()),
+          capabilities: makeCapabilities(true),
+          sessions: [],
+          roleSessions: { orchestrator: null, pms: {} },
+        }),
+      };
+      useConnectionStore.setState({ draftScope: scope });
+      const view = renderWithClient(page, client, { withRouter: true });
+      try {
+        const isNew = id === "starter-card-plan_change";
+        const box = (await screen.findByRole(isNew ? "combobox" : "textbox", {
+          name: MESSAGES.ko["composer.messageAria"],
+        })) as HTMLTextAreaElement;
+        const open = async () => {
+          fireEvent.click(await screen.findByTestId(id));
+          return screen.findByTestId("starter-overwrite-dialog");
+        };
+        fireEvent.change(box, { target: { value: "비공개 초안" } });
+        if (isNew) fireEvent.click(await screen.findByTestId("starter-reopen"));
+        expect((await open()).textContent).toContain("비공개 초안");
+        act(() => useConnectionStore.setState({ draftScope: null, checkingDrafts: true }));
+        expect(screen.queryByTestId("starter-overwrite-dialog")).toBeNull();
+        expect(box.value).toBe("");
+        act(() => useConnectionStore.setState({ draftScope: scope, checkingDrafts: false }));
+        expect(box.value).toBe("비공개 초안");
+        expect(screen.queryByTestId("starter-overwrite-dialog")).toBeNull();
+        fireEvent.click(within(await open()).getByTestId("starter-overwrite-replace"));
+        const applied = box.value;
+        expect(screen.getByTestId(undo)).toBeTruthy();
+        act(() =>
+          useConnectionStore.setState({ draftScope: { ...scope, accountScope: "second" } }),
+        );
+        expect(box.value).toBe("");
+        fireEvent.change(box, { target: { value: applied } });
+        expect(screen.queryByTestId(undo)).toBeNull();
+      } finally {
+        view.unmount();
+        useConnectionStore.getState().setAuth("unauthorized");
+        useConnectionStore.getState().setAuth("ok");
+      }
+    },
+  );
+});
+
 describe("Issue #1193 Phase A Web: D-option neutral Home and searchable 24+ project picker", () => {
   it("renders D-option Home copy, 3 starters, 0 sends/writes on click, and searchable 25-project resume modal", async () => {
     const base = createMockClient();
@@ -386,7 +497,9 @@ describe("Issue #1193 Phase A Web: Project Start (PM + NewSession) & GitHub star
     expect(screen.queryByTestId("pm-starter-issue-draft-pill")).toBeNull();
     fireEvent.click(screen.getByTestId("pm-starter-issue-draft-918"));
     fireEvent.click(screen.getByTestId("starter-overwrite-append"));
+    expect(screen.getByTestId("pm-starter-undo-replace")).toBeTruthy();
     fireEvent.click(screen.getByTestId("pm-starter-issue-unlink"));
+    expect(screen.queryByTestId("pm-starter-undo-replace")).toBeNull();
     expect(box.value).toContain("보존할 메모");
     expect(box.value).toContain("#918");
     expect(screen.getByRole("button", { name: "Remove memo.png" })).toBeTruthy();
@@ -437,7 +550,9 @@ describe("Issue #1193 Phase A Web: Project Start (PM + NewSession) & GitHub star
     expect(screen.getByRole("heading", { level: 1 }).textContent).toBe("새 작업 시작");
     expect(screen.queryByText("New session")).toBeNull();
     expect(screen.queryByText("Not started")).toBeNull();
-    expect(screen.getByRole("button", { name: "작업 공간" }).textContent).toContain("프로젝트 폴더");
+    expect(screen.getByRole("button", { name: "작업 공간" }).textContent).toContain(
+      "프로젝트 폴더",
+    );
     expect(screen.getByRole("button", { name: "계획 모드" }).textContent).toContain("계획");
     const permission = screen.getByRole("button", { name: "권한" });
     expect(permission.textContent).toBe(
@@ -603,7 +718,10 @@ describe("Issue #1193 Phase A Web: Project Start (PM + NewSession) & GitHub star
     const direct = screen.getByRole("combobox", { name: "메시지" }) as HTMLTextAreaElement;
     fireEvent.keyDown(direct, { key: "Enter" });
     expect(direct.value).toContain("#918");
-    expect((screen.getByRole("button", { name: MESSAGES.ko["role.send"] }) as HTMLButtonElement).disabled).toBe(true);
+    expect(
+      (screen.getByRole("button", { name: MESSAGES.ko["role.send"] }) as HTMLButtonElement)
+        .disabled,
+    ).toBe(true);
     expect(sendMessage).not.toHaveBeenCalled();
   });
 
@@ -650,7 +768,9 @@ describe("Issue #1193 Phase A Web: Project Start (PM + NewSession) & GitHub star
       },
     };
 
-    const initial = renderWithClient(<PmPage projectId="p-storefront" />, client, { withRouter: true });
+    const initial = renderWithClient(<PmPage projectId="p-storefront" />, client, {
+      withRouter: true,
+    });
     expect(await screen.findByTestId("pm-starter-issue-card-918")).toBeTruthy();
 
     fireEvent.click(screen.getByTestId("pm-starter-issue-draft-918"));
@@ -877,6 +997,13 @@ describe("Issue #1193 Phase A Web: Project Start (PM + NewSession) & GitHub star
     fireEvent.click(screen.getByTestId("starter-undo-replace"));
     expect(box.value).toBe(issueDraftText);
     expect(screen.getByTestId("pm-starter-issue-draft-pill")).toBeTruthy();
+
+    fireEvent.click(screen.getByTestId("pm-starter-todo"));
+    fireEvent.click(screen.getByTestId("starter-overwrite-append"));
+    expect(screen.getByTestId("starter-undo-replace")).toBeTruthy();
+    fireEvent.click(screen.getByTestId("pm-starter-issue-unlink"));
+    expect(screen.queryByTestId("starter-undo-replace")).toBeNull();
+    expect(box.value).toBe(`${issueDraftText}\n${MESSAGES.ko["pm.suggestion2Draft"]}`);
   });
 
   it("blocks SuggestionGrid onAction during IME composition and renders starter arrow indicator and localized room audience label", async () => {

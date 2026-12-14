@@ -22,6 +22,7 @@ import {
   useMemo,
   useRef,
   useState,
+  useSyncExternalStore,
 } from "react";
 import { toast } from "sonner";
 import { StarterOverwriteDialog } from "@/components/starter-overwrite-dialog";
@@ -58,7 +59,11 @@ import { isClientDisconnected, offlineActionErrorMessage } from "@/lib/offline-g
 import { useOptionalSnapshotData } from "@/lib/queries";
 import { onBotEvent, onLiveEvent } from "@/lib/realtime";
 import { type ComposerAttachment, newSessionDraftKey, useComposerStore } from "@/stores/composer";
-import { useConnectionStore } from "@/stores/connection";
+import {
+  getComposerDraftAuthEpoch,
+  useComposerDraftAuthEpoch,
+} from "@/stores/composer-draft-storage";
+import { draftsLocked, useConnectionStore } from "@/stores/connection";
 import { useNewSessionStore } from "@/stores/new-session";
 import { BotConnectorBindings } from "../channels/bot-connector-bindings";
 import { type ExternalConnectorStatus, fetchUnifiedConnectors } from "../channels/channels-api";
@@ -525,6 +530,21 @@ const BOT_WORKSPACE_COMMANDS: ReadonlyArray<BotSlashEntry> = [
     kind: "command",
   },
 ];
+
+function subscribeBotConnectivity(notify: () => void) {
+  const unsubscribe = useConnectionStore.subscribe(notify);
+  window.addEventListener("online", notify);
+  window.addEventListener("offline", notify);
+  return () => {
+    unsubscribe();
+    window.removeEventListener("online", notify);
+    window.removeEventListener("offline", notify);
+  };
+}
+
+function canEditBotPrompt(epoch: number) {
+  return epoch === getComposerDraftAuthEpoch() && !draftsLocked(useConnectionStore.getState());
+}
 
 function isPausedAllowedLocalCommand(prompt: string): boolean {
   const token = prompt.trim().split(/\s+/, 1)[0]?.toLowerCase() ?? "";
@@ -1096,13 +1116,20 @@ export function BotWorkspace({
   const storeHostMode = useConnectionStore((s) => s.hostMode);
   const bootHold = snapshotHostMode === "boot-hold" || storeHostMode === "boot-hold";
   const [liveComputerOpen, setLiveComputerOpen] = useState(false);
+  const draftEpoch = useComposerDraftAuthEpoch();
+  const authLocked = useConnectionStore(draftsLocked);
+  const botSendLocked = authLocked || storeHostMode !== "normal" || snapshotHostMode !== "normal";
+  const disconnected = useSyncExternalStore(
+    subscribeBotConnectivity,
+    isClientDisconnected,
+    isClientDisconnected,
+  );
+  const [promptEpoch, setPromptEpoch] = useState(draftEpoch);
+  const promptLocked = authLocked || promptEpoch !== draftEpoch;
   const [runPromptByBotId, setRunPromptByBotId] = useState<Record<string, string>>({});
   const [pendingStarter, setPendingStarter] = useState<string | null>(null);
   const [starterUndo, setStarterUndo] = useState<{ before: string; after: string } | null>(null);
   const composingPrompt = useRef(false);
-  const botSendLocked = useConnectionStore((s) =>
-    s.auth === "unauthorized" || s.hostMode !== "normal",
-  ) || snapshotHostMode !== "normal";
   const [runPromptCaret, setRunPromptCaret] = useState(0);
   const [slashDismissedAt, setSlashDismissedAt] = useState<number | null>(null);
   const [slashActive, setSlashActive] = useState(0);
@@ -1183,13 +1210,13 @@ export function BotWorkspace({
     [orderedBots, effectiveBotId],
   );
   const activeBotId = activeBot?.botId ?? null;
-  const runPrompt = activeBotId ? (runPromptByBotId[activeBotId] ?? "") : "";
+  const runPrompt = activeBotId && !promptLocked ? (runPromptByBotId[activeBotId] ?? "") : "";
   const setRunPrompt = useCallback(
     (value: string) => {
-      if (!activeBotId) return;
+      if (!activeBotId || !canEditBotPrompt(draftEpoch)) return;
       setRunPromptByBotId((prev) => ({ ...prev, [activeBotId]: value }));
     },
-    [activeBotId],
+    [activeBotId, draftEpoch],
   );
 
   const effectiveRoomId = controlledRoomId ?? internalSelectedRoomId;
@@ -1222,17 +1249,30 @@ export function BotWorkspace({
 
   const selectedView: "bot" | "room" | "empty" = activeRoom ? "room" : activeBot ? "bot" : "empty";
   useLayoutEffect(() => {
-    setPendingStarter(null);
+    if (promptEpoch !== draftEpoch) {
+      setPromptEpoch(draftEpoch);
+      setRunPromptByBotId({});
+    }
     setStarterUndo(null);
+  }, [activeBotId, selectedView, draftEpoch, promptEpoch]);
+
+  useLayoutEffect(() => {
+    setPendingStarter(null);
     composingPrompt.current = false;
-  }, [activeBotId, selectedView]);
+  }, [activeBotId, selectedView, promptLocked]);
 
   const activeBotPackCopy = useMemo(
     () => (activeBot ? resolveLocalizedPackCopy(activeBot, lang) : null),
     [activeBot, lang],
   );
 
-  const runPromptInputDisabled = estopActive || runBusy;
+  const runPromptInputDisabled = promptLocked || estopActive || runBusy;
+  const directSendDisabled =
+    botSendLocked ||
+    disconnected ||
+    estopActive ||
+    runBusy ||
+    Boolean(controlledBotId && controlledBotId !== activeBotId);
 
   useEffect(() => {
     void focusBotTrigger;
@@ -1605,7 +1645,9 @@ export function BotWorkspace({
   const roomTarget = useRef({ activeRoom, activeRoomMembers, estopActive, botSendLocked });
   useLayoutEffect(() => {
     roomTarget.current = { activeRoom, activeRoomMembers, estopActive, botSendLocked };
-    return () => { roomTarget.current.activeRoom = null; };
+    return () => {
+      roomTarget.current.activeRoom = null;
+    };
   }, [activeRoom, activeRoomMembers, estopActive, botSendLocked]);
 
   const handleRoomReplyToBot = (roomId: string, botId: string) => {
@@ -1688,11 +1730,8 @@ export function BotWorkspace({
     room: BotRoomSummary,
     action: PostBotRoomMessagePayload["sendMode"] | "resume" = "steer",
   ) => {
-    if (
-      roomOutbox.restoring ||
-      botSendLocked ||
-      (!room.roomSendScope && !onSendRoomMessage)
-    ) return;
+    if (roomOutbox.restoring || botSendLocked || (!room.roomSendScope && !onSendRoomMessage))
+      return;
     const draftKey = room.roomSendScope ?? room.roomId;
     const pending = roomOutbox.getPending(draftKey);
     if (pending && pending.deliveryState !== "retryable") return;
@@ -1751,7 +1790,7 @@ export function BotWorkspace({
         roomComposerMode(live) === "blocked" ||
         current.estopActive ||
         current.botSendLocked ||
-        connection.auth === "unauthorized" ||
+        draftsLocked(connection) ||
         connection.hostMode !== "normal" ||
         (replyTarget && !reconcileRoomReplyTarget(replyTarget, current.activeRoomMembers))
       ) {
@@ -1866,6 +1905,7 @@ export function BotWorkspace({
     }
   };
 
+  const cardDraftEpochs = useRef<Record<string, number>>({});
   const commitRoomCardMutation = useCommitRoomCardMutation({
     commitFn: (roomId, cardId, payload) =>
       onCommitRoomCard
@@ -1926,6 +1966,7 @@ export function BotWorkspace({
       }
 
       if (resolvedAction === "continue_with_bot") {
+        if (cardDraftEpochs.current[card.cardId] !== getComposerDraftAuthEpoch()) return;
         const paramBotId =
           typeof payload.params?.botId === "string" ? payload.params.botId.trim() : "";
         const targetBotId = result.prefill?.botId?.trim() || paramBotId || card.botId?.trim() || "";
@@ -2087,6 +2128,7 @@ export function BotWorkspace({
       onRefreshWorkspace?.();
     },
     onReleased: (cardId) => {
+      delete cardDraftEpochs.current[cardId];
       setCommittingCardById((prev) => {
         const next = { ...prev };
         delete next[cardId];
@@ -2109,7 +2151,9 @@ export function BotWorkspace({
       delete next[card.cardId];
       return next;
     });
-    if (!commitRoomCardMutation.commit({ roomId: room.roomId, card, payload })) {
+    if (commitRoomCardMutation.commit({ roomId: room.roomId, card, payload })) {
+      cardDraftEpochs.current[card.cardId] = draftEpoch;
+    } else {
       setCommittingCardById((prev) => {
         const next = { ...prev };
         delete next[card.cardId];
@@ -2445,7 +2489,14 @@ export function BotWorkspace({
   }, [botFeedVersion, scrollBotChatToBottom]);
 
   const submitDirectRun = useCallback(() => {
-    if (!activeBot || estopActive || runBusy) {
+    if (
+      !activeBot ||
+      directSendDisabled ||
+      composingPrompt.current ||
+      !canEditBotPrompt(draftEpoch) ||
+      useConnectionStore.getState().hostMode !== "normal" ||
+      isClientDisconnected()
+    ) {
       return;
     }
     const trimmed = runPrompt.trim();
@@ -2475,8 +2526,7 @@ export function BotWorkspace({
       clearRunPromptInput();
       return;
     }
-    if (activeBot.status === "paused" || !onRunBot || botSendLocked || isClientDisconnected() ||
-        composingPrompt.current || (controlledBotId && controlledBotId !== activeBot.botId)) {
+    if (activeBot.status === "paused" || !onRunBot) {
       return;
     }
     botScrollStickRef.current = true;
@@ -2484,11 +2534,14 @@ export function BotWorkspace({
     requestAnimationFrame(scrollBotChatToBottom);
     const submittedBotId = activeBot.botId;
     const submittedDraft = runPrompt;
-    setRunPromptByBotId((prev) => ({ ...prev, [submittedBotId]: "" }));
-    setRunPromptCaret(0);
-    setSlashDismissedAt(null);
+    clearRunPromptInput();
     const restoreSubmittedDraft = () => {
-      if (useConnectionStore.getState().auth === "unauthorized") return;
+      if (
+        draftEpoch !== getComposerDraftAuthEpoch() ||
+        useConnectionStore.getState().auth === "unauthorized"
+      ) {
+        return;
+      }
       setRunPromptByBotId((prev) =>
         prev[submittedBotId] ? prev : { ...prev, [submittedBotId]: submittedDraft },
       );
@@ -2510,13 +2563,11 @@ export function BotWorkspace({
     }
   }, [
     activeBot,
-    botSendLocked,
-    controlledBotId,
     clearRunPromptInput,
-    estopActive,
+    directSendDisabled,
+    draftEpoch,
     onRunBot,
     onToggleBotState,
-    runBusy,
     runPrompt,
     scrollBotChatToBottom,
   ]);
@@ -2593,7 +2644,7 @@ export function BotWorkspace({
   };
 
   const applyBotStarter = (starter: string, mode: "fill" | "append" | "replace") => {
-    if (runPromptInputDisabled || composingPrompt.current) return;
+    if (runPromptInputDisabled || composingPrompt.current || !canEditBotPrompt(draftEpoch)) return;
     const after = applySuggestionDraftText(runPrompt, starter, mode);
     setStarterUndo(runPrompt ? { before: runPrompt, after } : null);
     setRunPrompt(after);
@@ -3451,7 +3502,7 @@ export function BotWorkspace({
                   </ToneBadge>
                 ) : null}
               </div>
-              {pendingStarter && (
+              {pendingStarter && !promptLocked && (
                 <StarterOverwriteDialog
                   open
                   lang={lang}
@@ -3459,7 +3510,9 @@ export function BotWorkspace({
                   hasText={runPrompt.length > 0}
                   existingText={runPrompt}
                   attachmentCount={0}
-                  onOpenChange={(open) => { if (!open) setPendingStarter(null); }}
+                  onOpenChange={(open) => {
+                    if (!open) setPendingStarter(null);
+                  }}
                   onAppend={() => applyBotStarter(pendingStarter, "append")}
                   onReplace={() => applyBotStarter(pendingStarter, "replace")}
                   onKeep={() => setPendingStarter(null)}
@@ -3561,8 +3614,12 @@ export function BotWorkspace({
                     }
                     rows={4}
                     value={runPrompt}
-                    onCompositionStart={() => { composingPrompt.current = true; }}
-                    onCompositionEnd={() => { composingPrompt.current = false; }}
+                    onCompositionStart={() => {
+                      composingPrompt.current = true;
+                    }}
+                    onCompositionEnd={() => {
+                      composingPrompt.current = false;
+                    }}
                     onChange={(event) => {
                       setStarterUndo(null);
                       if (selectionRafRef.current !== null) {
@@ -3612,10 +3669,7 @@ export function BotWorkspace({
                     type="submit"
                     data-testid="bot-run-submit-btn"
                     disabled={
-                      estopActive ||
-                      botSendLocked ||
-                      Boolean(controlledBotId && controlledBotId !== activeBot.botId) ||
-                      runBusy ||
+                      directSendDisabled ||
                       !runPrompt.trim() ||
                       (activeBot.status === "paused" && !isPausedAllowedLocalCommand(runPrompt))
                     }
@@ -3736,9 +3790,10 @@ export function BotWorkspace({
               const activeRoomPrompt = roomPromptByRoomId[draftKey] ?? "";
               const activeRoomAttachments = roomAttachmentsByRoomId[draftKey] ?? [];
               const selectedTarget = roomReplyTargetByRoomId[draftKey] ?? null;
-              const activeRoomReplyTarget = selectedTarget === "reselect"
-                ? null
-                : reconcileRoomReplyTarget(selectedTarget, activeRoomMembers);
+              const activeRoomReplyTarget =
+                selectedTarget === "reselect"
+                  ? null
+                  : reconcileRoomReplyTarget(selectedTarget, activeRoomMembers);
               const staleTarget = Boolean(selectedTarget && !activeRoomReplyTarget);
               const activeRoomMemberIds = new Set(activeRoomMembers.map((m) => m.botId));
               const activeRoomSendBusy = Boolean(roomSendBusyByRoomId[draftKey]);

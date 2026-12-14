@@ -1,7 +1,7 @@
 import type { Session, UserInputInit } from "@codeden/contracts";
 import { useMutation } from "@tanstack/react-query";
 import { ArrowUp, Lock } from "lucide-react";
-import { type KeyboardEvent, type ReactNode, useId, useRef, useState } from "react";
+import { Fragment, type KeyboardEvent, type ReactNode, useId, useRef, useState } from "react";
 import { toast } from "sonner";
 import { toInputAttachments } from "@/components/composer/attachments";
 import {
@@ -261,8 +261,7 @@ export function StartComposer({
       const isMounted = Boolean(ref.current?.isConnected);
       const isSameTarget =
         activeProjectIdRef.current === capturedProjectId && activeRoleRef.current === capturedRole;
-      const isAuthLocked =
-        !draftActionAllowed(epoch) || useConnectionStore.getState().hostMode !== "normal";
+      const isAuthLocked = !draftActionAllowed(epoch);
       const isOnline = !isClientDisconnected();
       if (!allowed || !isMounted || !isSameTarget || isAuthLocked || !isOnline) {
         inFlightDraftKeysRef.current.delete(targetDraftKey);
@@ -498,6 +497,11 @@ export function RoleChat({
     readonly active: boolean;
   }>({ key: activeDraftKey, active: false });
   const composing = composingState.key === activeDraftKey && composingState.active;
+  const epoch = useComposerDraftAuthEpoch();
+  const locked = useConnectionStore((s) => draftsLocked(s) || s.hostMode !== "normal");
+  const starters = locked ? null : (
+    <Fragment key={`${epoch}:${activeDraftKey}`}>{empty(activeDraftKey, composing)}</Fragment>
+  );
   const isHome = role === "orchestrator";
   const showHeader = !hideHeader && (!hideDesktopHeader || drawerNav);
   if (session) {
@@ -509,7 +513,7 @@ export function RoleChat({
       >
         <ThreadView
           sessionId={session.id}
-          empty={empty(session.id, composing)}
+          empty={starters}
           pinnedBanner={pinnedBanner}
           beforeSend={beforeSend}
           onSendSuccess={onSendSuccess}
@@ -565,7 +569,7 @@ export function RoleChat({
         </header>
       )}
       <div className="flex min-h-28 flex-1 flex-col overflow-y-auto scroll-pb-10 scroll-thin">
-        {empty(roleDraftKey(role, projectId), composing)}
+        {starters}
       </div>
       <StartComposer
         kind={role}

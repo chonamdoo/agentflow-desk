@@ -188,7 +188,6 @@ export function useStartDraft(
       draftActionAllowed(origin.epoch) &&
       connection.auth === origin.auth &&
       connection.draftScope === origin.scope &&
-      connection.hostMode === "normal" &&
       connection.hostInstanceId === origin.hostInstanceId
     );
   };

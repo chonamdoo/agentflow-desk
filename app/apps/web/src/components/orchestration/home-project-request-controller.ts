@@ -339,11 +339,7 @@ export function useHomeProjectRequestController(
     if (isClientDisconnected()) return offlineActionErrorMessage();
     if (readOnlyDenied) return HOME_PROJECT_READONLY_BLOCKED_MESSAGE;
     const hostMode = queryClient.getQueryData<Snapshot>(snapshotKey)?.hostMode;
-    if (
-      !draftActionAllowed(epoch) ||
-      useConnectionStore.getState().hostMode !== "normal" ||
-      (hostMode && hostMode !== "normal")
-    ) {
+    if (!draftActionAllowed(epoch) || (hostMode && hostMode !== "normal")) {
       return HOME_PROJECT_LOCKED_BLOCKED_MESSAGE;
     }
     return null;

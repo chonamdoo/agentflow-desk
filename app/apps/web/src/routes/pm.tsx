@@ -43,8 +43,14 @@ import {
 import { isClientDisconnected } from "@/lib/offline-guard";
 import { useProject, useSnapshotData } from "@/lib/queries";
 import { cn } from "@/lib/utils";
-import { clearDeliveredIssue, getDraft, useComposerStore } from "@/stores/composer";
-import { useConnectionStore } from "@/stores/connection";
+import {
+  clearDeliveredIssue,
+  draftActionAllowed,
+  getDraft,
+  useComposerStore,
+} from "@/stores/composer";
+import { useComposerDraftAuthEpoch } from "@/stores/composer-draft-storage";
+import { draftsLocked, useConnectionStore } from "@/stores/connection";
 import type { StarterIssueDraftRef } from "@/stores/new-session";
 import { SuggestionGrid, type SuggestionItem } from "./home";
 
@@ -72,6 +78,7 @@ interface PmIssueUndoSnapshot {
   readonly appliedText: string;
   readonly appliedAttachmentIds: readonly string[];
   readonly previousIssue: StarterIssueDraftRef | null;
+  readonly appliedIssue: StarterIssueDraftRef;
 }
 
 function isUnsupportedStarterIssuesError(error: unknown): boolean {
@@ -116,7 +123,7 @@ function PmGitHubStarterIssues({
   const router = useRouter({ warn: false });
   const capabilities = useSnapshotData((s) => s.capabilities, undefined);
   const disconnected = useConnectionStore((s) => s.disconnected);
-  const auth = useConnectionStore((s) => s.auth);
+  const locked = useConnectionStore(draftsLocked);
   const browserOnline = useBrowserOnline();
   const offline = !browserOnline || disconnected;
   const starterIssuesSupported =
@@ -160,11 +167,12 @@ function PmGitHubStarterIssues({
     !project.killSwitch &&
     starterIssuesSupported &&
     !offline &&
-    auth !== "unauthorized" &&
+    !locked &&
     Boolean(client.starterIssues);
 
+  const epoch = useComposerDraftAuthEpoch();
   const starterIssuesQuery = useQuery({
-    queryKey: ["pm-starter-issues", project.id],
+    queryKey: ["pm-starter-issues", project.id, epoch],
     enabled: shouldQuery,
     staleTime: 0,
     gcTime: 0,
@@ -209,7 +217,7 @@ function PmGitHubStarterIssues({
   const noticeKind = resolveStarterIssueNoticeKind({
     project,
     offline,
-    blockKind: auth === "unauthorized" ? "auth_locked" : null,
+    blockKind: locked ? "auth_locked" : null,
     capabilityAvailable: starterIssuesSupported,
     loading: shouldQuery && starterIssuesQuery.isPending,
     queryError: shouldQuery && starterIssuesQuery.isError,
@@ -218,6 +226,9 @@ function PmGitHubStarterIssues({
     itemCount: items.length,
   });
 
+  if (undoSnapshot && draft.pmIssue !== undoSnapshot.appliedIssue) {
+    setUndoSnapshot(null);
+  }
   const canUndo =
     !isComposing &&
     undoSnapshot !== null &&
@@ -235,6 +246,7 @@ function PmGitHubStarterIssues({
   ) => {
     if (
       isComposing ||
+      !draftActionAllowed(epoch) ||
       expectedProjectId !== project.id ||
       expectedDraftKey !== draftKey ||
       !matchesIssue(issue)
@@ -251,6 +263,7 @@ function PmGitHubStarterIssues({
         appliedText: nextText,
         appliedAttachmentIds: attachmentIdsOf(liveDraft),
         previousIssue: selectedIssueRef,
+        appliedIssue: issue,
       });
     } else {
       setUndoSnapshot(null);
@@ -261,7 +274,7 @@ function PmGitHubStarterIssues({
   };
 
   const requestIssueDraft = (item: StarterIssueItem, triggerEl: HTMLButtonElement | null) => {
-    if (isComposing) return;
+    if (isComposing || !draftActionAllowed(epoch)) return;
     const prompt = buildStarterIssueDraftPrompt(lang, item.number);
     const issue: StarterIssueDraftRef = {
       repo: item.repo,
@@ -312,8 +325,7 @@ function PmGitHubStarterIssues({
       });
       return;
     }
-    const isAuthLockedNow = () => useConnectionStore.getState().auth === "unauthorized";
-    if (isAuthLockedNow()) {
+    if (!draftActionAllowed(epoch)) {
       setDetailIssue(null);
       setValidatingState((prev) => (prev?.projectId === capturedProjectId ? null : prev));
       return;
@@ -328,7 +340,7 @@ function PmGitHubStarterIssues({
         !mountedRef.current ||
         reqSeqRef.current !== seq ||
         activeProjectIdRef.current !== capturedProjectId ||
-        isAuthLockedNow()
+        !draftActionAllowed(epoch)
       ) {
         return;
       }
@@ -349,7 +361,7 @@ function PmGitHubStarterIssues({
         !mountedRef.current ||
         reqSeqRef.current !== seq ||
         activeProjectIdRef.current !== capturedProjectId ||
-        isAuthLockedNow()
+        !draftActionAllowed(epoch)
       ) {
         return;
       }
@@ -389,12 +401,13 @@ function PmGitHubStarterIssues({
             data-testid="pm-starter-undo-replace"
             className="h-11 min-h-11"
             onClick={() => {
-              if (!undoSnapshot || isComposing) return;
+              if (!undoSnapshot || isComposing || !draftActionAllowed(epoch)) return;
               const store = useComposerStore.getState();
               const liveDraft = getDraft(store, draftKey);
               if (
                 undoSnapshot.projectId === project.id &&
                 undoSnapshot.draftKey === draftKey &&
+                liveDraft.pmIssue === undoSnapshot.appliedIssue &&
                 liveDraft.text === undoSnapshot.appliedText &&
                 sameAttachmentIds(liveDraft.attachments, undoSnapshot.appliedAttachmentIds)
               ) {
@@ -636,6 +649,7 @@ export function PmPage({ projectId, embedded = false }: { projectId: string; emb
   const starterCopy = useMemo(() => getStarterCopy(lang), [lang]);
   const session = useRoleSession("pm", projectId);
   const key = session?.id ?? roleDraftKey("pm", projectId);
+  const epoch = useComposerDraftAuthEpoch();
   const [blockedSend, setBlockedSend] = useState<PmBlockedIssueSend | null>(null);
 
   const selectedIssue = useComposerStore((s) => getDraft(s, key).pmIssue ?? null);
@@ -645,7 +659,7 @@ export function PmPage({ projectId, embedded = false }: { projectId: string; emb
       : null;
   const starterIssuesSupported =
     Boolean(client.starterIssues) && isCapabilityAvailable(capabilities, "sessions.starter_issues");
-  const locked = useConnectionStore((s) => s.auth === "unauthorized" || s.hostMode !== "normal");
+  const locked = useConnectionStore((s) => draftsLocked(s) || s.hostMode !== "normal");
   const blocked = locked || !project || Boolean(project.archivedAt || project.killSwitch);
   const visit = useRef(0);
   useLayoutEffect(() => {
@@ -653,7 +667,7 @@ export function PmPage({ projectId, embedded = false }: { projectId: string; emb
     return () => {
       visit.current += 1;
     };
-  }, [projectId, key, selectedIssue, blocked, starterIssuesSupported]);
+  }, [projectId, key, selectedIssue, blocked, starterIssuesSupported, epoch]);
 
   const setProjectIssue = useCallback(
     (issue: StarterIssueDraftRef | null) => {
@@ -678,11 +692,8 @@ export function PmPage({ projectId, embedded = false }: { projectId: string; emb
     const capturedProjectId = projectId;
     const capturedIssue = selectedIssue;
     const generation = visit.current;
-    if (blocked) return false;
+    if (blocked || !draftActionAllowed(epoch)) return false;
     if (!capturedIssue) return true;
-    if (useConnectionStore.getState().auth === "unauthorized") {
-      return false;
-    }
     if (
       isClientDisconnected() ||
       (typeof navigator !== "undefined" && navigator.onLine === false)
@@ -699,7 +710,7 @@ export function PmPage({ projectId, embedded = false }: { projectId: string; emb
         repo: capturedIssue.repo,
         forSend: true,
       });
-      if (generation !== visit.current || useConnectionStore.getState().auth === "unauthorized") {
+      if (generation !== visit.current || !draftActionAllowed(epoch)) {
         return false;
       }
       const reason = starterIssueFailure(capturedIssue, reval);
@@ -714,7 +725,7 @@ export function PmPage({ projectId, embedded = false }: { projectId: string; emb
       setBlockedSend((prev) => (prev?.projectId === capturedProjectId ? null : prev));
       return true;
     } catch (error) {
-      if (generation !== visit.current || useConnectionStore.getState().auth === "unauthorized") {
+      if (generation !== visit.current || !draftActionAllowed(epoch)) {
         return false;
       }
       let reason: StarterIssueSendBlockReason = "request_failed";
@@ -726,7 +737,7 @@ export function PmPage({ projectId, embedded = false }: { projectId: string; emb
       setBlockedSend({ projectId: capturedProjectId, reason, issue: capturedIssue });
       return false;
     }
-  }, [blocked, client.starterIssues, projectId, selectedIssue, starterIssuesSupported]);
+  }, [blocked, client.starterIssues, projectId, selectedIssue, starterIssuesSupported, epoch]);
 
   if (!project) return null;
 

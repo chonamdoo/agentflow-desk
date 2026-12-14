@@ -21,7 +21,13 @@ import {
   useSnapshot,
   useSnapshotData,
 } from "@/lib/queries";
-import { getDraft, newSessionDraftKey, useComposerStore } from "@/stores/composer";
+import {
+  draftActionAllowed,
+  getDraft,
+  newSessionDraftKey,
+  useComposerStore,
+} from "@/stores/composer";
+import { useComposerDraftAuthEpoch } from "@/stores/composer-draft-storage";
 import { useConnectionStore } from "@/stores/connection";
 import { getNewSessionDraft, useNewSessionStore } from "@/stores/new-session";
 
@@ -39,6 +45,7 @@ export function NewSessionPage({ projectId }: { projectId: string }) {
   const draftKey = newSessionDraftKey(projectId);
   const auth = useConnectionStore((s) => s.auth);
   const checkingDrafts = useConnectionStore((s) => s.checkingDrafts);
+  const draftEpoch = useComposerDraftAuthEpoch();
   const hostMode = useConnectionStore((s) => s.hostMode);
   const defaultAutonomy = useSnapshotData<AutonomyLevel>(
     (s) => s.settings.autonomy.default,
@@ -83,18 +90,20 @@ export function NewSessionPage({ projectId }: { projectId: string }) {
   const blockKind = project
     ? resolveStarterBlockKind({
         policyMessage: policy.message,
-        authLocked: auth === "unauthorized",
+        authLocked: auth === "unauthorized" || checkingDrafts,
         killSwitch: project.killSwitch,
         archived: project.archivedAt !== null,
-        hostHeld: hostMode === "boot-hold",
+        hostHeld: hostMode !== "normal",
         hasProvider: resolved.provider !== null,
       })
     : null;
 
   const permissionSig = [
     projectId,
+    draftEpoch,
     blockKind ?? "ok",
     auth,
+    checkingDrafts,
     hostMode,
     project?.killSwitch ? "1" : "0",
     project?.archivedAt ?? "",
@@ -135,8 +144,7 @@ export function NewSessionPage({ projectId }: { projectId: string }) {
     if (permissionGenerationRef.current !== capturedGeneration) return;
     if (composingProjectIdRef.current === projectId) return;
     if (blockKindRef.current !== null) return;
-    const connection = useConnectionStore.getState();
-    if (connection.auth === "unauthorized" || connection.hostMode === "boot-hold") return;
+    if (!draftActionAllowed(draftEpoch)) return;
     if (!project || project.archivedAt !== null || project.killSwitch) return;
     const liveDraft = getDraft(useComposerStore.getState(), draftKey);
     if (!canSendDraft(liveDraft)) return;
@@ -240,6 +248,8 @@ export function NewSessionPage({ projectId }: { projectId: string }) {
             hasConflict={Boolean(start.conflict)}
             sending={start.sending}
             blockKind={blockKind}
+            draftEpoch={draftEpoch}
+            liveStarterIssue={draft.starterIssue ?? null}
             permissionGeneration={capturedGeneration}
             onDraftIssueChanged={start.clearIssueBlocked}
           />

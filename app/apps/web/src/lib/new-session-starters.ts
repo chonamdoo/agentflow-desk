@@ -66,7 +66,7 @@ export interface StarterUndoSnapshot {
   readonly appliedText: string;
   readonly appliedAttachmentIds: readonly string[];
   readonly previousStarterIssue?: StarterIssueDraftRef | null;
-  readonly appliedStarterIssue?: StarterIssueDraftRef | null;
+  readonly appliedStarterIssue: StarterIssueDraftRef | null;
   readonly generation: number;
 }
 
@@ -507,6 +507,7 @@ export function sameAttachmentIds(
 export function canApplyUndoDraft(params: {
   readonly undo: StarterUndoSnapshot | null;
   readonly liveDraft: Draft;
+  readonly liveStarterIssue: StarterIssueDraftRef | null;
   readonly isComposing: boolean;
   readonly projectId: string;
   readonly currentGeneration: number;
@@ -516,6 +517,7 @@ export function canApplyUndoDraft(params: {
   if (isComposing) return false;
   if (undo.projectId !== projectId) return false;
   if (undo.generation !== currentGeneration) return false;
+  if (undo.appliedStarterIssue !== params.liveStarterIssue) return false;
   if (liveDraft.text !== undo.appliedText) return false;
   return sameAttachmentIds(liveDraft.attachments, undo.appliedAttachmentIds);
 }

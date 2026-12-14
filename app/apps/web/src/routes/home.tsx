@@ -34,7 +34,8 @@ import {
   sameAttachmentIds,
 } from "@/lib/new-session-starters";
 import { useSnapshot } from "@/lib/queries";
-import { getDraft, useComposerStore } from "@/stores/composer";
+import { type Draft, draftActionAllowed, getDraft, useComposerStore } from "@/stores/composer";
+import { useComposerDraftAuthEpoch } from "@/stores/composer-draft-storage";
 import { useUiStore } from "@/stores/ui";
 
 export interface SuggestionItem {
@@ -60,6 +61,7 @@ interface SuggestionUndoSnapshot {
   readonly previousText: string;
   readonly appliedText: string;
   readonly appliedAttachmentIds: readonly string[];
+  readonly appliedIssue: Draft["pmIssue"];
   readonly restore?: () => void;
 }
 
@@ -76,6 +78,7 @@ export function SuggestionGrid({
 }) {
   const { lang } = useI18n();
   const copy = getStarterCopy(lang);
+  const epoch = useComposerDraftAuthEpoch();
   const [pendingChoice, setPendingChoice] = useState<PendingSuggestionChoice | null>(null);
   const [undoSnapshot, setUndoSnapshot] = useState<SuggestionUndoSnapshot | null>(null);
   const closeReasonRef = useRef<"confirm" | "cancel" | null>(null);
@@ -85,6 +88,9 @@ export function SuggestionGrid({
       ? pendingChoice
       : null;
 
+  if (undoSnapshot && draft.pmIssue !== undoSnapshot.appliedIssue) {
+    setUndoSnapshot(null);
+  }
   const canUndo =
     !isComposing &&
     undoSnapshot !== null &&
@@ -104,7 +110,7 @@ export function SuggestionGrid({
     mode: "fill" | "append" | "replace",
     expectedDraftKey: string,
   ) => {
-    if (isComposing || expectedDraftKey !== draftKey) return;
+    if (isComposing || expectedDraftKey !== draftKey || !draftActionAllowed(epoch)) return;
     const store = useComposerStore.getState();
     const liveDraft = getDraft(store, draftKey);
     const nextText = applySuggestionDraftText(liveDraft.text, prompt, mode);
@@ -116,6 +122,7 @@ export function SuggestionGrid({
         previousText: liveDraft.text,
         appliedText: nextText,
         appliedAttachmentIds: attachmentIdsOf(liveDraft),
+        appliedIssue: getDraft(useComposerStore.getState(), draftKey).pmIssue,
         restore: typeof restoreAfterApply === "function" ? restoreAfterApply : undefined,
       });
     } else {
@@ -125,7 +132,7 @@ export function SuggestionGrid({
   };
 
   const handleSelect = (item: SuggestionItem, triggerEl: HTMLButtonElement | null) => {
-    if (isComposing) return;
+    if (isComposing || !draftActionAllowed(epoch)) return;
     if (item.onAction) {
       item.onAction(triggerEl);
       return;
@@ -165,11 +172,12 @@ export function SuggestionGrid({
   };
 
   const handleUndo = () => {
-    if (!undoSnapshot || isComposing) return;
+    if (!undoSnapshot || isComposing || !draftActionAllowed(epoch)) return;
     const store = useComposerStore.getState();
     const liveDraft = getDraft(store, draftKey);
     if (
       undoSnapshot.draftKey !== draftKey ||
+      liveDraft.pmIssue !== undoSnapshot.appliedIssue ||
       liveDraft.text !== undoSnapshot.appliedText ||
       !sameAttachmentIds(liveDraft.attachments, undoSnapshot.appliedAttachmentIds)
     ) {

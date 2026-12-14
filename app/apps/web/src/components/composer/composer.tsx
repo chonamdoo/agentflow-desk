@@ -601,8 +601,7 @@ export function SessionComposer({
       const isSameTarget =
         activeSessionIdRef.current === targetSessionId &&
         activeProjectIdRef.current === targetProjectId;
-      const isAuthLocked =
-        !draftActionAllowed(epoch) || useConnectionStore.getState().hostMode !== "normal";
+      const isAuthLocked = !draftActionAllowed(epoch);
       const isOnline = !isClientDisconnected();
       if (!allowed || !isMounted || !isSameTarget || isAuthLocked || !isOnline) {
         inFlightSendSessionsRef.current.delete(targetSessionId);
