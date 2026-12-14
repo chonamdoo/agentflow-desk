@@ -1359,6 +1359,8 @@ async fn run_handoff_or_review(
     });
 
     let brief_clone = brief.clone();
+    let new_branch_for_db = new_branch.clone();
+    let base_branch_for_db = base_branch.clone();
     let data_dir_derived = ctx.data_dir.to_path_buf();
     let source_id_for_cap = source.id.clone();
     let provider_update_derived = std::sync::Arc::clone(&ctx.state.provider_update);
@@ -1468,7 +1470,11 @@ async fn run_handoff_or_review(
                 );
             }
         }
-        let (created, _) = db.create_session(&create_input)?;
+        let (created, _) = db.create_derived_session(
+            &create_input,
+            Some(&new_branch_for_db),
+            Some(&base_branch_for_db),
+        )?;
         let turn_info = db.append_session_turn_message(
             &created.id,
             "messages",
