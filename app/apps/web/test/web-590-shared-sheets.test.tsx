@@ -365,7 +365,9 @@ describe("Shared 590px ActionSheetDialog migration & scrim separation", () => {
 
   it("keeps newly created room selected and loads its detail across concurrent triggerRefresh rooms reload", async () => {
     let roomsGetCount = 0;
+    let trackPostSubmitDetails = false;
     const roomDetailCalls: string[] = [];
+    const postSubmitDetailCalls: string[] = [];
     vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
       const url = typeof input === "string" ? input : input.toString();
       const method = (init?.method ?? "GET").toUpperCase();
@@ -385,6 +387,9 @@ describe("Shared 590px ActionSheetDialog migration & scrim separation", () => {
       if (/\/api\/bots\/rooms\/[^/?]+$/.test(url) && method === "GET") {
         const roomId = url.split("/").pop() ?? "";
         roomDetailCalls.push(roomId);
+        if (trackPostSubmitDetails) {
+          postSubmitDetailCalls.push(roomId);
+        }
         return jsonResponse({
           room: {
             roomId,
@@ -476,7 +481,12 @@ describe("Shared 590px ActionSheetDialog migration & scrim separation", () => {
       return jsonResponse({});
     });
 
-    renderWithClient(<BotsPage />);
+    renderWithClient(<BotsPage routeRoomId="room-old-1" />);
+    const initialThreadView = await screen.findByTestId("room-thread-view");
+    await waitFor(() => {
+      expect(within(initialThreadView).getByRole("heading", { name: "기존 방" })).toBeTruthy();
+    });
+
     const trigger = await screen.findByTestId("open-create-room-btn");
     await waitFor(() => {
       expect((trigger as HTMLButtonElement).disabled).toBe(false);
@@ -487,14 +497,19 @@ describe("Shared 590px ActionSheetDialog migration & scrim separation", () => {
     fireEvent.change(within(modal).getByTestId("room-create-name-input"), {
       target: { value: "새 점검 방" },
     });
+    trackPostSubmitDetails = true;
     fireEvent.click(within(modal).getByTestId("room-create-submit-btn"));
 
     await waitFor(() => {
       expect(screen.queryByTestId("room-create-modal")).toBeNull();
       expect(roomsGetCount).toBeGreaterThanOrEqual(2);
-      expect(roomDetailCalls).toContain("room-new-race-1");
+      expect(postSubmitDetailCalls).toContain("room-new-race-1");
+      expect(
+        within(screen.getByTestId("room-thread-view")).getByRole("heading", { name: "새 점검 방" }),
+      ).toBeTruthy();
     });
-    expect(screen.getAllByText("새 점검 방").length).toBeGreaterThan(0);
-    expect(roomDetailCalls.at(-1)).toBe("room-new-race-1");
+    expect(roomDetailCalls).toContain("room-old-1");
+    expect(postSubmitDetailCalls).not.toContain("room-old-1");
+    expect(postSubmitDetailCalls.at(-1)).toBe("room-new-race-1");
   });
 });

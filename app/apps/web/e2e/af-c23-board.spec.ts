@@ -147,14 +147,29 @@ test.describe("C23 web board against real af-desk-server with external af-stub e
     });
     expect(autoProjPatch.ok(), await autoProjPatch.text()).toBe(true);
 
-    const rawSnapshotRes = await page.request.get(`${server.url}/api/snapshot`, { headers });
-    expect(rawSnapshotRes.ok(), await rawSnapshotRes.text()).toBe(true);
-    const parsedLiveSnapshot = Snapshot.parse(await rawSnapshotRes.json());
-    expect(parsedLiveSnapshot.projects.some((p) => p.id === afProjectId)).toBe(true);
-    expect(Array.isArray(parsedLiveSnapshot.providers)).toBe(true);
-    const liveAgyDescriptor = parsedLiveSnapshot.providers?.find((p) => p.id === "agy");
-    const liveClaudeDescriptor = parsedLiveSnapshot.providers?.find((p) => p.id === "claude");
-    const liveCodexDescriptor = parsedLiveSnapshot.providers?.find((p) => p.id === "codex");
+    const snapshotHolder: { value: ReturnType<typeof Snapshot.parse> | null } = { value: null };
+    await expect
+      .poll(
+        async () => {
+          const rawSnapshotRes = await page.request.get(`${server.url}/api/snapshot`, { headers });
+          if (!rawSnapshotRes.ok()) return false;
+          const parsed = Snapshot.parse(await rawSnapshotRes.json());
+          if (!parsed.projects.some((p) => p.id === afProjectId)) return false;
+          snapshotHolder.value = parsed;
+          return true;
+        },
+        { timeout: 10000 },
+      )
+      .toBe(true);
+    const liveSnapshot = snapshotHolder.value;
+    expect(liveSnapshot).not.toBeNull();
+    if (!liveSnapshot) {
+      throw new Error(`Expected snapshot to contain ${afProjectId}`);
+    }
+    expect(Array.isArray(liveSnapshot.providers)).toBe(true);
+    const liveAgyDescriptor = liveSnapshot.providers?.find((p) => p.id === "agy");
+    const liveClaudeDescriptor = liveSnapshot.providers?.find((p) => p.id === "claude");
+    const liveCodexDescriptor = liveSnapshot.providers?.find((p) => p.id === "codex");
     expect(liveAgyDescriptor?.enabled).toBe(true);
     expect(liveAgyDescriptor?.capabilities?.afCodingDelegation).toBe(false);
     expect(liveClaudeDescriptor?.enabled).toBe(false);
