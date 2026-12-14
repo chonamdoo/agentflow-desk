@@ -1,0 +1,32 @@
+<!doctype html>
+<html lang="ko">
+  <meta charset="utf-8" /><meta
+    name="viewport"
+    content="width=device-width, initial-scale=1, viewport-fit=cover, interactive-widget=resizes-content"
+  />
+  <title>AgentFlow · 변경 검토 · 오프라인 시안</title>
+  <link rel="stylesheet" href="review.css" />
+  <body>
+    <div class="desk">
+      <aside id="rail"></aside>
+      <aside id="queue"></aside>
+      <div id="workspace">
+        <div id="app">
+          <header></header>
+          <main></main>
+          <footer></footer>
+          <div class="overlay" hidden>
+            <section
+              class="sheet"
+              role="dialog"
+              aria-modal="true"
+              aria-labelledby="dialog"
+            ></section>
+          </div>
+          <div class="sr" role="status" id="status"></div>
+        </div>
+      </div>
+    </div>
+    <script src="review.js"></script>
+  </body>
+</html>

@@ -105,7 +105,7 @@ export function SessionsList({ sessions }: { sessions: Session[] }) {
             <span className="hidden items-center gap-1.5 text-2xs text-[var(--fg4)] md:flex">
               <ProviderMark provider={s.provider} /> {startedBy[s.startedBy.kind]}
             </span>
-            {s.archivedAt && s.role !== "agent" ? (
+            {s.archivedAt && (s.role === "orchestrator" || s.role === "pm") ? (
               <span className="text-right text-2xs text-[var(--fg4)]">Read-only</span>
             ) : s.archivedAt ? (
               <UnarchiveButton session={s} />

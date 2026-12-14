@@ -102,7 +102,7 @@ fn open_test_db_with_session(
     let (session, _) = db
         .create_session(&json!({
             "projectId": project.id,
-            "role": "coding",
+            "role": "worker",
             "title": "skill-mcp test",
             "provider": provider,
             "permissionMode": "supervised",
@@ -207,13 +207,31 @@ async fn fake_af_stdio_mcp_e2e_serves_verified_pinned_skills_and_companions() {
             .contains(&format!("### Skill: {non_mandatory_name}@"))
     );
 
+    assert_skill_rpc(
+        active,
+        non_mandatory_name,
+        non_mandatory["sha256"].as_str().expect("expected sha"),
+    );
+
+    drop(prepared);
+    assert!(
+        !manifest_dir.exists(),
+        "dropping ActiveSkillMcpSession must remove temporary pin manifest dir"
+    );
+}
+
+fn assert_skill_rpc(
+    active: &af_desk_server::skill_mcp::ActiveSkillMcpSession,
+    name: &str,
+    expected_sha: &str,
+) {
     let mut child = Command::new(&active.attachment.command)
         .args(&active.attachment.args)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
-        .expect("spawn fake af skill mcp");
+        .expect("spawn af skill mcp");
     let mut stdin = child.stdin.take().expect("stdin");
     let mut reader = BufReader::new(child.stdout.take().expect("stdout"));
 
@@ -225,7 +243,9 @@ async fn fake_af_stdio_mcp_e2e_serves_verified_pinned_skills_and_companions() {
         serde_json::from_str(&line).expect("parse rpc")
     };
 
-    let init = rpc(json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}));
+    let init = rpc(
+        json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2026-07-28"}}),
+    );
     assert_eq!(init["result"]["protocolVersion"], json!("2026-07-28"));
 
     let listed = rpc(json!({
@@ -249,25 +269,16 @@ async fn fake_af_stdio_mcp_e2e_serves_verified_pinned_skills_and_companions() {
         "jsonrpc":"2.0",
         "id":3,
         "method":"tools/call",
-        "params":{"name":"skills_get","arguments":{"name":non_mandatory_name}}
+        "params":{"name":"skills_get","arguments":{"name":name}}
     }));
     let fetched_text = fetched["result"]["content"][0]["text"]
         .as_str()
         .expect("fetched text");
-    assert_eq!(
-        sha256_lower_hex(fetched_text.as_bytes()),
-        non_mandatory["sha256"].as_str().expect("expected sha")
-    );
+    assert_eq!(sha256_lower_hex(fetched_text.as_bytes()), expected_sha);
 
     drop(stdin);
     let status = child.wait().expect("wait child");
     assert!(status.success());
-
-    drop(prepared);
-    assert!(
-        !manifest_dir.exists(),
-        "dropping ActiveSkillMcpSession must remove temporary pin manifest dir"
-    );
 }
 
 #[tokio::test]
@@ -781,6 +792,181 @@ fn provider_adapters_attach_stdio_skill_mcp_for_session_and_bot_and_block_af_wor
     assert!(agy_worker.skill_mcp.is_none());
 }
 
+fn assert_bot_skill_transport(
+    provider: SupportedProvider,
+    active: &af_desk_server::skill_mcp::ActiveSkillMcpSession,
+    cwd: &Path,
+    prompt: &str,
+) {
+    let env = AccountRuntimeEnv {
+        env: BTreeMap::new(),
+        env_remove: Vec::new(),
+    };
+    let instructions = TurnInstructions::empty().with_section(&active.compact_index_section);
+    let transport = provider.try_launch(&TurnRequest {
+        prompt,
+        resume_token: None,
+        model: None,
+        effort: None,
+        instructions: &instructions,
+        handoff_context: None,
+        permission: ResolvedPermission::for_bot(ToolProfile::ReadOnlyExplorer),
+        isolation: IsolationScope::Bot,
+        account_env: &env,
+        routing: None,
+        readonly_mcp: None,
+        session_work_items_mcp: None,
+        skill_mcp: Some(active.attachment.clone()),
+        external_mcp: None,
+        attachments: &[],
+        extra_readable_dirs: &[],
+        cwd: Some(cwd),
+    });
+    if provider == SupportedProvider::Agy
+        && !af_desk_server::providers::agy_sandbox_profile::agy_pm_sandbox_support_for_desk(None)
+            .is_supported()
+    {
+        let Err(err) = transport else {
+            panic!("unsandboxed read-only bot")
+        };
+        assert_eq!(
+            err.capability(),
+            Some(af_protocol::capabilities::CapabilityId::ProvidersAgyReadOnly)
+        );
+        return;
+    }
+    let transport = transport.expect("bot skill transport");
+    let expected = ["skills_list", "skills_get"];
+    let attachment = &active.attachment;
+    assert_eq!(attachment.allowed_tool_names, expected);
+    match provider {
+        SupportedProvider::Claude => {
+            let TurnTransport::OneShotCli { spawn, .. } = transport else {
+                panic!("expected CLI")
+            };
+            let config = attachment.mcp_config_path.as_ref().expect("Claude config");
+            assert!(
+                spawn
+                    .args
+                    .windows(2)
+                    .any(|a| a[0] == "--mcp-config" && a[1] == config.to_string_lossy())
+            );
+            let value: Value = serde_json::from_slice(&fs::read(config).unwrap()).unwrap();
+            let server = &value["mcpServers"][SKILL_MCP_SERVER_NAME];
+            assert_eq!(server["command"], json!(attachment.command));
+            assert_eq!(server["args"], json!(attachment.args));
+            for tool in expected {
+                assert!(
+                    spawn
+                        .args
+                        .iter()
+                        .any(|a| a.contains(&format!("mcp__af_skills__{tool}")))
+                );
+            }
+        }
+        SupportedProvider::Codex => {
+            let TurnTransport::OneShotCli { spawn, .. } = transport else {
+                panic!("expected CLI")
+            };
+            let args = &spawn.args[..spawn
+                .args
+                .iter()
+                .position(|a| a == "--")
+                .expect("prompt separator")];
+            for (key, expected_value) in [
+                ("command", json!(attachment.command)),
+                ("args", json!(attachment.args)),
+                ("enabled_tools", json!(expected)),
+            ] {
+                let prefix = format!("mcp_servers.af_skills.{key}=");
+                let value = args
+                    .iter()
+                    .find_map(|a| a.strip_prefix(&prefix))
+                    .expect("Codex MCP config");
+                assert_eq!(
+                    serde_json::from_str::<Value>(value).unwrap(),
+                    expected_value
+                );
+            }
+        }
+        SupportedProvider::Agy => {
+            let TurnTransport::AcpSession { plan, .. } = transport else {
+                panic!("expected ACP")
+            };
+            let server = plan.skill_mcp.expect("Agy skill MCP");
+            assert_eq!(server.allowed_tool_names, expected);
+            let entry = server.acp_server_entry();
+            assert_eq!(entry["name"], json!(SKILL_MCP_SERVER_NAME));
+            assert_eq!(entry["command"], json!(attachment.command));
+            assert_eq!(entry["args"], json!(attachment.args));
+        }
+    }
+}
+
+#[tokio::test]
+async fn writing_editor_backfills_once_and_serves_the_reviewed_skill_over_mcp() {
+    use af_desk_server::routes_batch3::bots_platform::backfill_default_bot_skills_on_boot;
+
+    let tmp = TempDirGuard::new("af-skill-mcp-writing-editor");
+    let data_dir = tmp.root.join("data");
+    fs::create_dir_all(&data_dir).expect("data dir");
+    let db = Arc::new(DeskDb::open(&data_dir.join("desk.db"), None).expect("open db"));
+    let bot = db
+        .create_bot(&json!({
+            "slug": "my-editor",
+            "displayName": "내 편집자",
+            "role": "원고 분석과 퇴고",
+            "originTemplateId": "writing-editor",
+            "instructionsMd": "내 말투 유지",
+            "writeMode": "read_only",
+            "autonomyLevel": 0
+        }))
+        .expect("create writing bot");
+    let id = bot["botId"].as_str().expect("bot id");
+    assert_eq!(
+        backfill_default_bot_skills_on_boot(&db, &data_dir).unwrap(),
+        1
+    );
+    assert_eq!(
+        backfill_default_bot_skills_on_boot(&db, &data_dir).unwrap(),
+        0
+    );
+    assert_eq!(
+        db.get_bot_instructions_md(id).unwrap().as_deref(),
+        Some("내 말투 유지")
+    );
+
+    for provider in SupportedProvider::ALL {
+        let active = maybe_prepare_bot_skill_mcp_with_af_bin(
+            Arc::clone(&db),
+            data_dir.clone(),
+            id,
+            PathBuf::from(env!("CARGO_BIN_EXE_fake_af_skill_mcp")),
+            provider,
+            false,
+        )
+        .await
+        .expect("writing skill MCP");
+        assert_bot_skill_transport(provider, &active, &data_dir, "회고록의 흐름을 검토해 줘");
+        assert_eq!(active.skill_count, 2);
+        assert_eq!(active.mandatory_count, 0);
+        for name in ["write-for-work", "edit-manuscript"] {
+            let release = find_reviewed_release(name, "1.0.0").unwrap().unwrap();
+            assert!(
+                active
+                    .compact_index_section
+                    .contains(&format!("<<<skill-mcp {name} "))
+            );
+            assert!(
+                !active
+                    .compact_index_section
+                    .contains(&release.parsed.instructions_md)
+            );
+            assert_skill_rpc(&active, name, &sha256_lower_hex(release.raw_skill_md));
+        }
+    }
+}
+
 #[tokio::test]
 async fn bot_pinned_skills_attach_verified_skill_mcp_and_fail_closed_on_tamper() {
     let tmp = TempDirGuard::new("af-skill-mcp-bot");
@@ -808,31 +994,40 @@ async fn bot_pinned_skills_attach_verified_skill_mcp_and_fail_closed_on_tamper()
     db.install_bot_skill_release(bot_id, &bots_root, "tdd", "1.0.0", &rel.release.tree.sha256)
         .expect("install tdd release");
 
-    let active = maybe_prepare_bot_skill_mcp_with_af_bin(
-        Arc::clone(&db),
-        data_dir.clone(),
-        bot_id,
-        fake_af.clone(),
-        SupportedProvider::Claude,
-        false,
-    )
-    .await
-    .expect("bot skill_mcp must attach for verified pinned release");
-    assert_eq!(active.skill_count, 1);
-    assert!(active.compact_index_section.contains("<<<skill-mcp tdd "));
-    assert!(active.compact_index_section.contains(SKILL_MCP_INDEX_RULE));
+    for provider in SupportedProvider::ALL {
+        let active = maybe_prepare_bot_skill_mcp_with_af_bin(
+            Arc::clone(&db),
+            data_dir.clone(),
+            bot_id,
+            fake_af.clone(),
+            provider,
+            false,
+        )
+        .await
+        .expect("bot skill_mcp must attach for verified pinned release");
+        assert_eq!(active.skill_count, 1);
+        assert_bot_skill_transport(provider, &active, &data_dir, "tdd 스킬 적용해 줘");
+        assert!(
+            !active
+                .compact_index_section
+                .contains(&rel.parsed.instructions_md)
+        );
+        assert_skill_rpc(&active, "tdd", &sha256_lower_hex(rel.raw_skill_md));
+        assert!(active.compact_index_section.contains("<<<skill-mcp tdd "));
+        assert!(active.compact_index_section.contains(SKILL_MCP_INDEX_RULE));
 
-    let manifest: Value =
-        serde_json::from_slice(&fs::read(&active.manifest_path).expect("read manifest"))
-            .expect("parse manifest");
-    assert_eq!(manifest["skills"][0]["name"], json!("tdd"));
-    assert!(
-        !manifest["skills"][0]["files"]
-            .as_array()
-            .expect("companion files")
-            .is_empty(),
-        "multi-file reviewed release tdd@1.0.0 must expose verified companions"
-    );
+        let manifest: Value =
+            serde_json::from_slice(&fs::read(&active.manifest_path).expect("read manifest"))
+                .expect("parse manifest");
+        assert_eq!(manifest["skills"][0]["name"], json!("tdd"));
+        assert!(
+            !manifest["skills"][0]["files"]
+                .as_array()
+                .expect("companion files")
+                .is_empty(),
+            "multi-file reviewed release tdd@1.0.0 must expose verified companions"
+        );
+    }
 
     let disabled = maybe_prepare_bot_skill_mcp_with_af_bin(
         Arc::clone(&db),
@@ -1373,7 +1568,13 @@ fn rust_fixture_verifies_raw_body_and_resource_bytes_before_serving() {
         .spawn()
         .unwrap();
     let mut input = child.stdin.take().unwrap();
-    for (method, params) in [
+    writeln!(
+        input,
+        "{}",
+        json!({"jsonrpc":"2.0","method":"notifications/initialized"})
+    )
+    .unwrap();
+    for (id, (method, params)) in [
         (
             "tools/call",
             json!({"name":"skills_get","arguments":{"name":"tdd"}}),
@@ -1390,8 +1591,16 @@ fn rust_fixture_verifies_raw_body_and_resource_bytes_before_serving() {
         ("unknown", json!({})),
         ("resources/read", json!({"uri":"skill://tdd/absent"})),
         ("resources/read", json!({"uri":"skill://tdd"})),
-    ] {
-        writeln!(input, "{}", json!({"method":method,"params":params})).unwrap();
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        writeln!(
+            input,
+            "{}",
+            json!({"jsonrpc":"2.0","id":id,"method":method,"params":params})
+        )
+        .unwrap();
     }
     drop(input);
     let output = child.wait_with_output().unwrap();
@@ -1400,7 +1609,10 @@ fn rust_fixture_verifies_raw_body_and_resource_bytes_before_serving() {
         .into_iter()
         .collect::<Result<_, _>>()
         .unwrap();
-    assert!(replies.iter().all(|r| r.get("id") == Some(&Value::Null)));
+    assert_eq!(replies.len(), 7);
+    for (id, reply) in replies.iter().enumerate() {
+        assert_eq!(reply["id"], id);
+    }
     assert_eq!(replies[0]["result"]["content"][0]["text"], text);
     assert_eq!(replies[1]["result"]["contents"][0]["text"], text);
     assert_eq!(

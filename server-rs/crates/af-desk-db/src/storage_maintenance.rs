@@ -1974,9 +1974,29 @@ impl DeskDb {
         }))
     }
 
-    /// Registers a temporary managed file (`chat_attachment`, `upload_part`, or `bot_screenshot`) for TTL reclamation.
-    pub fn register_temp_blob(
-        &self,
+    pub fn register_chat_attachment_tx(
+        tx: &Connection,
+        owner_id: &str,
+        attachment: &crate::write_sessions::RegisterArtifactParams<'_>,
+    ) -> Result<(), DbError> {
+        Self::register_temp_blob_tx(
+            tx,
+            attachment.id,
+            attachment.rel_path,
+            "chat_attachment",
+            now_millis() + TEMP_ATTACHMENT_TTL_MS,
+        )?;
+        if !Self::pin_temp_blob_tx(tx, attachment.id, "chat_message", owner_id)? {
+            return Err(DbError::Conflict {
+                code: "blob_unavailable",
+                message: "Cannot pin a missing or expiring file".to_owned(),
+            });
+        }
+        crate::write_sessions::register_artifact_on_conn(tx, attachment)
+    }
+
+    pub fn register_temp_blob_tx(
+        tx: &Connection,
         id: &str,
         relpath: &str,
         kind: &str,
@@ -1988,47 +2008,67 @@ impl DeskDb {
                 message: format!("Unsupported temp_blob kind: {kind}"),
             });
         }
-        let now = now_millis();
+        tx.execute(
+            "INSERT INTO temp_blob (id, relpath, kind, expires_ms, phase, created_at)
+             VALUES (?1, ?2, ?3, ?4, 'live', ?5)
+             ON CONFLICT(relpath) DO UPDATE SET
+                expires_ms = excluded.expires_ms",
+            params![id, relpath, kind, expires_ms, now_millis()],
+        )?;
+        Ok(())
+    }
+
+    pub fn pin_temp_blob_tx(
+        tx: &Connection,
+        blob_id: &str,
+        kind: &str,
+        owner_id: &str,
+    ) -> Result<bool, DbError> {
+        let phase: Option<String> = tx
+            .query_row(
+                "SELECT phase FROM temp_blob WHERE id = ?1 LIMIT 1",
+                [blob_id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if phase.as_deref() != Some("live") {
+            return Ok(false);
+        }
+        tx.execute(
+            "INSERT OR IGNORE INTO blob_pin (blob_id, kind, owner_id, created_at)
+             VALUES (?1, ?2, ?3, ?4)",
+            params![blob_id, kind, owner_id, now_millis()],
+        )?;
+        Ok(true)
+    }
+
+    /// Registers a temporary managed file (`chat_attachment`, `upload_part`, or `bot_screenshot`) for TTL reclamation.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn register_temp_blob(
+        &self,
+        id: &str,
+        relpath: &str,
+        kind: &str,
+        expires_ms: i64,
+    ) -> Result<(), DbError> {
         self.with_conn(|conn| {
             with_write_tx(conn, |tx| {
-                tx.execute(
-                    "INSERT INTO temp_blob (id, relpath, kind, expires_ms, phase, created_at)
-                     VALUES (?1, ?2, ?3, ?4, 'live', ?5)
-                     ON CONFLICT(relpath) DO UPDATE SET
-                        expires_ms = excluded.expires_ms",
-                    params![id, relpath, kind, expires_ms, now],
-                )?;
-                Ok(())
+                Self::register_temp_blob_tx(tx, id, relpath, kind, expires_ms)
             })
         })
     }
 
     /// Pins a managed temporary file (e.g., to a message or `deliverable.sealed`) refusing pins once deletion started.
+    #[cfg(any(test, feature = "test-support"))]
     pub fn pin_temp_blob(
         &self,
         blob_id: &str,
         kind: &str,
         owner_id: &str,
     ) -> Result<bool, DbError> {
-        let now = now_millis();
         self.with_conn(|conn| {
             with_write_tx(conn, |tx| {
-                let phase: Option<String> = tx
-                    .query_row(
-                        "SELECT phase FROM temp_blob WHERE id = ?1 LIMIT 1",
-                        [blob_id],
-                        |r| r.get(0),
-                    )
-                    .optional()?;
-                if phase.as_deref() != Some("live") {
-                    return Ok(false);
-                }
-                tx.execute(
-                    "INSERT OR IGNORE INTO blob_pin (blob_id, kind, owner_id, created_at)
-                     VALUES (?1, ?2, ?3, ?4)",
-                    params![blob_id, kind, owner_id, now],
-                )?;
-                Ok(true)
+                Self::pin_temp_blob_tx(tx, blob_id, kind, owner_id)
             })
         })
     }

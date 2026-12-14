@@ -1,6 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::path::Path;
 
+use af_redact::redact_sensitive_text_untruncated;
 use chrono::{DateTime, Datelike, Duration, FixedOffset, NaiveDate, NaiveDateTime, TimeZone, Utc};
 use rusqlite::{
     Connection, OptionalExtension, Row, params, params_from_iter, types::Value as SqlValue,
@@ -13,19 +14,27 @@ use crate::models::{
     ArchivedSessionsPage, ArtifactRecord, AutomationRecord, AutomationRunRecord,
     AutomationSpendRecord, EventRecord, InboxCounts, InboxItemRecord, ItemRecord, ProjectExecution,
     ProjectRecord, QueuedMessageRecord, RateLimitWindowRecord, RateLimitsResponse,
-    ResumableSessionItem, RunnerRecord, SessionRecord, SessionSnapshotResponse, ThreadItemsPage,
-    ThreadRecord, TokenCountsSummary, TranscriptPage, TranscriptSearchHit,
-    TranscriptSearchResponse, TurnRecord, UsageAutomationsSummary, UsageAveragesSummary,
-    UsageBucket, UsageBudgetsResponse, UsageProjectSummary, UsageQueryEcho, UsageReportResponse,
-    UsageSeriesRecord, UsageSessionRowRecord, UsageSessionSummary, UsageSettingsResponse,
+    ResumableSessionItem, RunnerRecord, SessionCompactionPolicySummary, SessionContextUsageSummary,
+    SessionRecord, SessionSnapshotResponse, ThreadItemsPage, ThreadRecord, TokenCountsSummary,
+    TranscriptPage, TranscriptSearchHit, TranscriptSearchResponse, TurnRecord,
+    UsageAutomationsSummary, UsageAveragesSummary, UsageBucket, UsageBudgetsResponse,
+    UsageProjectSummary, UsageQueryEcho, UsageReportResponse, UsageSeriesRecord,
+    UsageSessionRowRecord, UsageSessionSummary, UsageSettingsResponse,
 };
-use crate::settings::{normalize_provider_id, read_usage_settings_json};
+use crate::settings::{
+    normalize_provider_id, parse_session_auto_compact_override,
+    read_global_auto_compact_threshold_percent, read_usage_settings_json,
+    resolve_effective_compaction_threshold, resolve_known_model_context_window,
+};
+use crate::write_sessions::read_session_compaction_counts_on_conn;
 
 pub const DEFAULT_USAGE_PRICES_AS_OF: &str = "2026-11-26";
 const SNAPSHOT_ARCHIVED_DAYS: i64 = 7;
 const SNAPSHOT_ARCHIVED_MAX: i64 = 100;
 const HISTORY_FILES_MAX: usize = 64;
 const HISTORY_PATCH_BYTES_MAX: usize = 16_384;
+const CANONICAL_WIRE_ROLE_SQL: &str = "TRIM(role) IN ('orchestrator', 'pm', 'agent', 'worker')";
+const PROJECT_ARCHIVED_WIRE_ROLE_SQL: &str = "TRIM(role) IN ('agent', 'pm', 'worker')";
 
 pub(crate) const PROJECT_SELECT: &str = "SELECT id, kind, name, slug, path, is_git_repo, default_branch, default_provider, default_model, default_effort, autonomy, autonomy_mode, vision_path, factory_limits, kill_switch, timezone, agent_ci_env, execution_backend, pinned, sort_order, github, remote_warning, created_at, updated_at, archived_at, no_comment_policy FROM projects";
 
@@ -384,29 +393,7 @@ impl DeskDb {
         after_seq: i64,
         limit: usize,
     ) -> Result<Vec<EventRecord>, DbError> {
-        let cap = limit.clamp(1, 2000) as i64;
-        self.with_conn(|conn| {
-            let mut stmt = conn.prepare(
-                "SELECT seq, session_id, type, payload, ts FROM events
-                 WHERE seq > ?1 ORDER BY seq ASC LIMIT ?2",
-            )?;
-            let rows = stmt.query_map(params![after_seq, cap], |row| {
-                let raw_payload: String = row.get(3)?;
-                let payload = parse_json_req(raw_payload, json!({}));
-                Ok(EventRecord {
-                    seq: row.get(0)?,
-                    session_id: row.get(1)?,
-                    event_type: row.get(2)?,
-                    payload,
-                    ts: row.get(4)?,
-                })
-            })?;
-            let mut out = Vec::new();
-            for row in rows {
-                out.push(row?);
-            }
-            Ok(out)
-        })
+        self.list_events_in_range(after_seq, i64::MAX, limit)
     }
 
     pub fn list_projects(&self, include_archived: bool) -> Result<Vec<ProjectRecord>, DbError> {
@@ -479,6 +466,28 @@ impl DeskDb {
         })
     }
 
+    pub fn list_visible_sessions(
+        &self,
+        project_id: Option<&str>,
+        role: Option<&str>,
+        status: Option<&str>,
+        include_archived: bool,
+    ) -> Result<Vec<SessionRecord>, DbError> {
+        let expected_role = match role.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(raw) => Some(crate::models::validate_session_role(raw)?),
+            None => None,
+        };
+        let sessions = self.list_sessions(project_id, None, status, include_archived)?;
+        Ok(sessions
+            .into_iter()
+            .filter(|session| {
+                session
+                    .wire_role()
+                    .is_some_and(|wire| expected_role.is_none_or(|want| wire == want))
+            })
+            .collect())
+    }
+
     pub fn get_session(&self, id: &str) -> Result<SessionRecord, DbError> {
         self.with_conn(|conn| get_session_on_conn(conn, id))
     }
@@ -491,7 +500,7 @@ impl DeskDb {
                  WHERE archived_at IS NULL
                     OR id IN (
                       SELECT id FROM sessions
-                      WHERE archived_at IS NOT NULL AND archived_at >= ?1
+                      WHERE archived_at IS NOT NULL AND archived_at >= ?1 AND {CANONICAL_WIRE_ROLE_SQL}
                       ORDER BY archived_at DESC LIMIT ?2
                     )
                  ORDER BY created_at ASC"
@@ -500,7 +509,10 @@ impl DeskDb {
             let rows = stmt.query_map(params![since, SNAPSHOT_ARCHIVED_MAX], row_to_session)?;
             let mut out = Vec::new();
             for row in rows {
-                out.push(row?);
+                let session = row?;
+                if session.validate_wire_role().is_ok() {
+                    out.push(session);
+                }
             }
             Ok(out)
         })
@@ -508,11 +520,12 @@ impl DeskDb {
 
     pub fn archived_session_counts(&self) -> Result<BTreeMap<String, i64>, DbError> {
         self.with_conn(|conn| {
-            let mut stmt = conn.prepare(
+            let sql = format!(
                 "SELECT project_id, COUNT(*) FROM sessions
-                 WHERE role IN ('agent', 'pm') AND archived_at IS NOT NULL AND project_id IS NOT NULL
-                 GROUP BY project_id",
-            )?;
+                 WHERE {PROJECT_ARCHIVED_WIRE_ROLE_SQL} AND archived_at IS NOT NULL AND project_id IS NOT NULL
+                 GROUP BY project_id"
+            );
+            let mut stmt = conn.prepare(&sql)?;
             let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))?;
             let mut out = BTreeMap::new();
             for row in rows {
@@ -565,14 +578,17 @@ impl DeskDb {
             let limit_param = args.len();
             let sql = format!(
                 "{SESSION_SELECT}
-                 WHERE project_id = ?1 AND role IN ('agent', 'pm') AND archived_at IS NOT NULL{cursor_clause}
+                 WHERE project_id = ?1 AND {PROJECT_ARCHIVED_WIRE_ROLE_SQL} AND archived_at IS NOT NULL{cursor_clause}
                  ORDER BY archived_at DESC, id DESC LIMIT ?{limit_param}"
             );
             let mut stmt = conn.prepare(&sql)?;
             let rows = stmt.query_map(params_from_iter(args), row_to_session)?;
             let mut all = Vec::new();
             for row in rows {
-                all.push(row?);
+                let session = row?;
+                if session.validate_wire_role().is_ok() {
+                    all.push(session);
+                }
             }
             let has_more = all.len() > clamped;
             if has_more {
@@ -593,11 +609,12 @@ impl DeskDb {
 
     pub fn list_resumable_sessions(&self) -> Result<Vec<ResumableSessionItem>, DbError> {
         self.with_conn(|conn| {
-            let mut stmt = conn.prepare(
+            let sql = format!(
                 "SELECT id, project_id, title, role, status, provider, account_id, updated_at
                  FROM sessions
                  WHERE archived_at IS NULL
                    AND status != 'archived'
+                   AND {CANONICAL_WIRE_ROLE_SQL}
                    AND (
                        status IN ('interrupted', 'stalled')
                        OR (
@@ -610,8 +627,9 @@ impl DeskDb {
                        )
                    )
                  ORDER BY updated_at DESC, created_at DESC
-                 LIMIT 200",
-            )?;
+                 LIMIT 200"
+            );
+            let mut stmt = conn.prepare(&sql)?;
             let rows = stmt.query_map([], |r| {
                 let status: String = r.get(4)?;
                 let reason = if status == "interrupted" {
@@ -633,7 +651,10 @@ impl DeskDb {
             })?;
             let mut out = Vec::new();
             for row in rows {
-                out.push(row?);
+                let item = row?;
+                if item.validate_wire_role().is_ok() {
+                    out.push(item);
+                }
             }
             Ok(out)
         })
@@ -798,6 +819,7 @@ impl DeskDb {
             let seq: i64 =
                 conn.query_row("SELECT COALESCE(MAX(seq), 0) FROM events", [], |r| r.get(0))?;
             let session = get_session_on_conn(conn, session_id)?;
+            session.validate_wire_role()?;
             let project_archived = match session
                 .project_id
                 .as_deref()
@@ -1077,6 +1099,69 @@ impl DeskDb {
         self.query_automation_runs("ORDER BY started_at DESC LIMIT ?1", [clamped])
     }
 
+    pub fn list_scheduled_runs_filtered(
+        &self,
+        project_id: Option<&str>,
+        automation_id: Option<&str>,
+        status: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<AutomationRunRecord>, DbError> {
+        let clamped = crate::validation::clamp_page_limit(limit) as i64;
+        self.with_conn(|conn| {
+            let mut clauses = Vec::new();
+            let mut args: Vec<SqlValue> = Vec::new();
+            if let Some(pid) = project_id {
+                args.push(SqlValue::Text(pid.to_string()));
+                clauses.push(format!("project_id = ?{}", args.len()));
+            }
+            if let Some(aid) = automation_id {
+                args.push(SqlValue::Text(aid.to_string()));
+                clauses.push(format!("automation_id = ?{}", args.len()));
+            }
+            if let Some(st) = status {
+                args.push(SqlValue::Text(st.to_string()));
+                clauses.push(format!("status = ?{}", args.len()));
+            }
+            args.push(SqlValue::Integer(clamped));
+            let limit_param = args.len();
+            let where_sql = if clauses.is_empty() {
+                String::new()
+            } else {
+                format!(" WHERE {}", clauses.join(" AND "))
+            };
+            let sql = format!(
+                "SELECT id, automation_id, project_id, status, triggered_by, started_by, purpose, work_key, scope, progress, skip_reason, session_id, issue_number, started_at, finished_at, error
+                 FROM automation_runs{where_sql} ORDER BY started_at DESC LIMIT ?{limit_param}"
+            );
+            let mut stmt = conn.prepare(&sql)?;
+            let rows = stmt.query_map(params_from_iter(args), |r| {
+                Ok(AutomationRunRecord {
+                    id: r.get(0)?,
+                    automation_id: r.get(1)?,
+                    project_id: r.get(2)?,
+                    status: r.get(3)?,
+                    triggered_by: r.get(4)?,
+                    started_by: parse_started_by(r.get(5)?),
+                    purpose: r.get(6)?,
+                    work_key: r.get(7)?,
+                    scope: parse_json_req(r.get(8)?, json!({})),
+                    progress: parse_json_opt(r.get(9)?),
+                    skip_reason: r.get(10)?,
+                    session_id: r.get(11)?,
+                    issue_number: r.get(12)?,
+                    started_at: r.get(13)?,
+                    finished_at: r.get(14)?,
+                    error: parse_json_opt(r.get(15)?),
+                })
+            })?;
+            let mut out = Vec::new();
+            for row in rows {
+                out.push(row?);
+            }
+            Ok(out)
+        })
+    }
+
     pub(crate) fn query_automation_runs(
         &self,
         clause: &'static str,
@@ -1274,7 +1359,8 @@ impl DeskDb {
         }
 
         self.with_conn(|conn| {
-            let mut clauses = Vec::new();
+            let mut clauses =
+                vec!["TRIM(s.role) IN ('orchestrator', 'pm', 'agent', 'worker')".to_string()];
             let mut args: Vec<SqlValue> = Vec::new();
             if scope.exclude_archived {
                 clauses.push("s.archived_at IS NULL".to_string());
@@ -1487,10 +1573,11 @@ impl DeskDb {
             let mut series_source: HashMap<String, SeriesAccumulator> = HashMap::new();
 
             let mut session_acc: HashMap<String, SessionRowAccumulator> = HashMap::new();
-            let mut manual_cost_usd = 0.0f64;
-            let mut automation_cost_usd = 0.0f64;
-            let mut factory_cost_usd = 0.0f64;
-            let mut automation_acc: HashMap<String, (f64, HashSet<String>)> = HashMap::new();
+            let mut manual_acc = CostBucketAcc::default();
+            let mut automation_total_acc = CostBucketAcc::default();
+            let mut factory_acc = CostBucketAcc::default();
+            let mut automation_acc: HashMap<String, (CostBucketAcc, HashSet<String>)> =
+                HashMap::new();
 
             for row in rows {
                 let Some(dt_utc) = parse_ledger_ts_utc(&row.ts) else {
@@ -1599,6 +1686,8 @@ impl DeskDb {
                 let series_input = SeriesSampleInput {
                     cost_usd: known_cost,
                     estimated_cost_usd: est_cost,
+                    unpriced: turn_cost.is_none(),
+                    cost_source,
                     tokens: row_tokens,
                     session_id: &row.session_id,
                     day_idx: d_idx,
@@ -1631,7 +1720,7 @@ impl DeskDb {
 
                 match norm_source {
                     "automation" => {
-                        automation_cost_usd += known_cost;
+                        automation_total_acc.record(turn_cost, cost_source);
                         if let Some(aid) = row
                             .automation_id
                             .as_deref()
@@ -1640,13 +1729,13 @@ impl DeskDb {
                         {
                             let entry = automation_acc
                                 .entry(aid.to_string())
-                                .or_insert_with(|| (0.0, HashSet::new()));
-                            entry.0 += known_cost;
+                                .or_insert_with(|| (CostBucketAcc::default(), HashSet::new()));
+                            entry.0.record(turn_cost, cost_source);
                             entry.1.insert(row.session_id.clone());
                         }
                     }
-                    "factory" => factory_cost_usd += known_cost,
-                    _ => manual_cost_usd += known_cost,
+                    "factory" => factory_acc.record(turn_cost, cost_source),
+                    _ => manual_acc.record(turn_cost, cost_source),
                 }
 
                 let sess = session_acc
@@ -1660,12 +1749,15 @@ impl DeskDb {
                         cost_usd: 0.0,
                         has_estimated: false,
                         has_reported: false,
+                        unpriced_turns: 0,
                         tokens: 0,
                         turns: 0,
                         last_at: dt_utc,
                     });
                 sess.cost_usd += known_cost;
-                if cost_source == "estimated" {
+                if turn_cost.is_none() {
+                    sess.unpriced_turns += 1;
+                } else if cost_source == "estimated" {
                     sess.has_estimated = true;
                 } else if cost_source == "reported" {
                     sess.has_reported = true;
@@ -1704,6 +1796,8 @@ impl DeskDb {
             let session_meta = load_session_report_metadata(conn)?;
             let mut merged_prs = 0i64;
             let mut merged_pr_cost_usd = 0.0f64;
+            let mut merged_pr_turns = 0i64;
+            let mut merged_pr_unpriced_turns = 0i64;
             let mut top_sessions: Vec<UsageSessionRowRecord> = session_acc
                 .into_iter()
                 .map(|(session_id, acc)| {
@@ -1720,11 +1814,19 @@ impl DeskDb {
                     {
                         merged_prs += 1;
                         merged_pr_cost_usd += acc.cost_usd;
+                        merged_pr_turns += acc.turns;
+                        merged_pr_unpriced_turns += acc.unpriced_turns;
                     }
                     let project_name = acc
                         .project_id
                         .as_deref()
                         .and_then(|pid| project_names.get(pid).cloned());
+                    let (resolved_cost_usd, cost_status) = classify_cost_state(
+                        acc.turns,
+                        acc.unpriced_turns,
+                        acc.has_estimated,
+                        acc.cost_usd,
+                    );
                     UsageSessionRowRecord {
                         session_id,
                         title,
@@ -1735,6 +1837,9 @@ impl DeskDb {
                         role: acc.role,
                         source: acc.source,
                         cost_usd: round_usd(acc.cost_usd),
+                        resolved_cost_usd,
+                        cost_status,
+                        unpriced_turns: acc.unpriced_turns,
                         estimated: acc.has_estimated && !acc.has_reported,
                         tokens: acc.tokens.max(0),
                         turns: acc.turns.max(0),
@@ -1755,15 +1860,19 @@ impl DeskDb {
             let automation_names = load_automation_names(conn)?;
             let mut by_automation: Vec<AutomationSpendRecord> = automation_acc
                 .into_iter()
-                .map(|(automation_id, (cost_usd, sessions))| {
+                .map(|(automation_id, (acc, sessions))| {
                     let name = automation_names
                         .get(&automation_id)
                         .cloned()
                         .unwrap_or_else(|| automation_id.clone());
+                    let (resolved_cost_usd, cost_status) = acc.classify();
                     AutomationSpendRecord {
                         automation_id,
                         name,
-                        cost_usd: round_usd(cost_usd),
+                        cost_usd: round_usd(acc.known_cost_usd),
+                        resolved_cost_usd,
+                        cost_status,
+                        unpriced_turns: acc.unpriced_turns,
                         sessions: sessions.len() as i64,
                     }
                 })
@@ -1774,16 +1883,22 @@ impl DeskDb {
                     .then_with(|| a.automation_id.cmp(&b.automation_id))
             });
 
-            let per_session_usd = if totals.sessions > 0 {
-                Some(round_usd(totals.cost_usd / totals.sessions as f64))
-            } else {
-                None
-            };
-            let per_merged_pr_usd = if merged_prs > 0 {
-                Some(round_usd(merged_pr_cost_usd / merged_prs as f64))
-            } else {
-                None
-            };
+            let per_session_usd =
+                if totals.sessions > 0 && totals.turns > 0 && totals.unpriced_turns == 0 {
+                    Some(round_usd(totals.cost_usd / totals.sessions as f64))
+                } else {
+                    None
+                };
+            let per_merged_pr_usd =
+                if merged_prs > 0 && merged_pr_turns > 0 && merged_pr_unpriced_turns == 0 {
+                    Some(round_usd(merged_pr_cost_usd / merged_prs as f64))
+                } else {
+                    None
+                };
+
+            let (manual_resolved_cost_usd, _) = manual_acc.classify();
+            let (automation_resolved_cost_usd, _) = automation_total_acc.classify();
+            let (factory_resolved_cost_usd, _) = factory_acc.classify();
 
             let query = UsageQueryEcho {
                 from: from_date.format("%Y-%m-%d").to_string(),
@@ -1801,20 +1916,28 @@ impl DeskDb {
                 query,
                 timezone,
                 days,
-                totals,
+                totals: totals.clone(),
                 previous_totals,
                 series,
                 top_sessions,
                 automations: UsageAutomationsSummary {
-                    manual_cost_usd: round_usd(manual_cost_usd),
-                    automation_cost_usd: round_usd(automation_cost_usd),
-                    factory_cost_usd: round_usd(factory_cost_usd),
+                    manual_cost_usd: round_usd(manual_acc.known_cost_usd),
+                    manual_resolved_cost_usd,
+                    manual_unpriced_turns: manual_acc.unpriced_turns,
+                    automation_cost_usd: round_usd(automation_total_acc.known_cost_usd),
+                    automation_resolved_cost_usd,
+                    automation_unpriced_turns: automation_total_acc.unpriced_turns,
+                    factory_cost_usd: round_usd(factory_acc.known_cost_usd),
+                    factory_resolved_cost_usd,
+                    factory_unpriced_turns: factory_acc.unpriced_turns,
                     by_automation,
                 },
                 averages: UsageAveragesSummary {
                     per_session_usd,
                     per_merged_pr_usd,
                     merged_prs,
+                    unpriced_turns: totals.unpriced_turns,
+                    cost_status: totals.cost_status,
                 },
                 billing,
                 by_day,
@@ -2037,7 +2160,7 @@ impl DeskDb {
                     let completed = proj.is_some_and(|p| p.completed);
                     let run_state = proj.and_then(|p| p.state.clone());
                     let known_cost_usd = acc.totals.cost_usd;
-                    let cost_usd = if acc.totals.unpriced_turns > 0 {
+                    let cost_usd = if acc.totals.turns == 0 || acc.totals.unpriced_turns > 0 {
                         None
                     } else {
                         Some(known_cost_usd)
@@ -2065,6 +2188,7 @@ impl DeskDb {
                         total_tokens: acc.totals.total_tokens,
                         cost_usd,
                         known_cost_usd,
+                        cost_status: acc.totals.cost_status,
                         estimated_cost_usd: acc.totals.estimated_cost_usd,
                         unpriced_turns: acc.totals.unpriced_turns,
                         turns: acc.totals.turns,
@@ -2094,7 +2218,7 @@ impl DeskDb {
                         .copied()
                         .unwrap_or(false);
                     let known_cost_usd = acc.totals.cost_usd;
-                    let cost_usd = if acc.totals.unpriced_turns > 0 {
+                    let cost_usd = if acc.totals.turns == 0 || acc.totals.unpriced_turns > 0 {
                         None
                     } else {
                         Some(known_cost_usd)
@@ -2120,6 +2244,7 @@ impl DeskDb {
                         total_tokens: acc.totals.total_tokens,
                         cost_usd,
                         known_cost_usd,
+                        cost_status: acc.totals.cost_status,
                         estimated_cost_usd: acc.totals.estimated_cost_usd,
                         unpriced_turns: acc.totals.unpriced_turns,
                         turns: acc.totals.turns,
@@ -2156,7 +2281,7 @@ impl DeskDb {
             let tokens_per_completed_task = (completed_tasks > 0)
                 .then(|| round_two_decimals(completed_task_tokens as f64 / completed_tasks as f64));
             let known_cost_usd = summary_totals.cost_usd;
-            let cost_usd = if summary_totals.unpriced_turns > 0 {
+            let cost_usd = if summary_totals.turns == 0 || summary_totals.unpriced_turns > 0 {
                 None
             } else {
                 Some(known_cost_usd)
@@ -2177,6 +2302,7 @@ impl DeskDb {
                     tokens_per_completed_task,
                     cost_usd,
                     known_cost_usd,
+                    cost_status: summary_totals.cost_status,
                     estimated_cost_usd: summary_totals.estimated_cost_usd,
                     unpriced_turns: summary_totals.unpriced_turns,
                     turns: summary_totals.turns,
@@ -2295,13 +2421,15 @@ impl DeskDb {
                 );
                 let line = format!(
                     "{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{},{}\n",
-                    csv_cell(&row.ts),
-                    csv_cell(&row.session_id),
-                    csv_cell(&row.turn_id),
-                    csv_cell(row.project_id.as_deref().unwrap_or("")),
-                    csv_cell(&row.provider),
-                    csv_cell(&row.model),
-                    csv_cell(&row.role),
+                    csv_cell(&redact_sensitive_text_untruncated(&row.ts)),
+                    csv_cell(&redact_sensitive_text_untruncated(&row.session_id)),
+                    csv_cell(&redact_sensitive_text_untruncated(&row.turn_id)),
+                    csv_cell(&redact_sensitive_text_untruncated(
+                        row.project_id.as_deref().unwrap_or("")
+                    )),
+                    csv_cell(&redact_sensitive_text_untruncated(&row.provider)),
+                    csv_cell(&redact_sensitive_text_untruncated(&row.model)),
+                    csv_cell(&redact_sensitive_text_untruncated(&row.role)),
                     inp,
                     row.output_tokens,
                     row.cache_read_tokens,
@@ -2314,15 +2442,17 @@ impl DeskDb {
                         .map(|c| format!("{c:.6}"))
                         .unwrap_or_default(),
                     cost_source,
-                    csv_cell(&row.source),
-                    csv_cell(&row.thread_id),
-                    csv_cell(&row.turn_kind),
+                    csv_cell(&redact_sensitive_text_untruncated(&row.source)),
+                    csv_cell(&redact_sensitive_text_untruncated(&row.thread_id)),
+                    csv_cell(&redact_sensitive_text_untruncated(&row.turn_kind)),
                     row.api_request_count,
                     row.last_context_tokens,
                     row.cache_write_5m_tokens,
                     row.cache_write_1h_tokens,
                     row.idle_gap_ms.map(|v| v.to_string()).unwrap_or_default(),
-                    csv_cell(row.prefix_sha256.as_deref().unwrap_or("")),
+                    csv_cell(&redact_sensitive_text_untruncated(
+                        row.prefix_sha256.as_deref().unwrap_or("")
+                    )),
                     row.peak_context_tokens
                         .map(|v| v.to_string())
                         .unwrap_or_default(),
@@ -2349,68 +2479,107 @@ impl DeskDb {
             resolve_usage_date_range(from.unwrap_or(""), to.unwrap_or(""), tz_offset_minutes)?;
         self.with_conn(|conn| {
             let overrides = load_price_overrides(self.data_dir());
+            struct SessionUsageRow {
+                provider: String,
+                model: String,
+                inp: i64,
+                outp: i64,
+                cr: i64,
+                cw: i64,
+                reas: i64,
+                cost: Option<f64>,
+                ts: String,
+                cw5m: i64,
+                cw1h: i64,
+                last_ctx: i64,
+                tokens_observed: bool,
+            }
             let mut totals = empty_totals();
             let mut latest_turn_context_tokens: Option<u64> = None;
+            let mut latest_turn_used_tokens: Option<i64> = None;
+            let mut checked_latest_turn = false;
+            let mut latest_turn_model: Option<String> = None;
+            let mut latest_turn_provider: Option<String> = None;
             let mut stmt = conn.prepare(
-                "SELECT provider, model, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, reasoning_tokens, reported_cost_usd, ts, cache_write_5m_tokens, cache_write_1h_tokens, COALESCE(last_context_tokens, 0)
+                "SELECT provider, model, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, reasoning_tokens, reported_cost_usd, ts, cache_write_5m_tokens, cache_write_1h_tokens, COALESCE(last_context_tokens, 0), COALESCE(tokens_observed, 1)
                  FROM usage_ledger WHERE session_id = ?1
                  ORDER BY updated_at DESC, ts DESC, rowid DESC",
             )?;
             let rows = stmt.query_map([session_id], |r| {
-                Ok((
-                    r.get::<_, String>(0)?,
-                    r.get::<_, String>(1)?,
-                    r.get::<_, i64>(2)?,
-                    r.get::<_, i64>(3)?,
-                    r.get::<_, i64>(4)?,
-                    r.get::<_, i64>(5)?,
-                    r.get::<_, i64>(6)?,
-                    r.get::<_, Option<f64>>(7)?,
-                    r.get::<_, String>(8)?,
-                    r.get::<_, i64>(9)?,
-                    r.get::<_, i64>(10)?,
-                    r.get::<_, i64>(11)?,
-                ))
+                Ok(SessionUsageRow {
+                    provider: r.get(0)?,
+                    model: r.get(1)?,
+                    inp: r.get(2)?,
+                    outp: r.get(3)?,
+                    cr: r.get(4)?,
+                    cw: r.get(5)?,
+                    reas: r.get(6)?,
+                    cost: r.get(7)?,
+                    ts: r.get(8)?,
+                    cw5m: r.get(9)?,
+                    cw1h: r.get(10)?,
+                    last_ctx: r.get(11)?,
+                    tokens_observed: r.get::<_, i64>(12)? != 0,
+                })
             })?;
             for row in rows {
-                let (provider, model, inp, outp, cr, cw, reas, cost, ts, cw5m, cw1h, last_ctx) =
-                    row?;
+                let row = row?;
                 if range.has_bounds() {
-                    let Some(dt_utc) = parse_ledger_ts_utc(&ts) else {
+                    let Some(dt_utc) = parse_ledger_ts_utc(&row.ts) else {
                         continue;
                     };
                     if !range.contains(dt_utc) {
                         continue;
                     }
                 }
-                if latest_turn_context_tokens.is_none() && last_ctx > 0 {
-                    latest_turn_context_tokens = Some(last_ctx as u64);
+                if latest_turn_context_tokens.is_none() && row.tokens_observed && row.last_ctx > 0 {
+                    latest_turn_context_tokens = Some(row.last_ctx as u64);
                 }
-                let inp = uncached_ledger_input(&provider, inp, cw);
+                let inp = uncached_ledger_input(&row.provider, row.inp, row.cw);
+                if latest_turn_provider.is_none() {
+                    latest_turn_provider = Some(row.provider.clone());
+                }
+                if latest_turn_model.is_none() {
+                    let trimmed_model = row.model.trim();
+                    if !trimmed_model.is_empty() && !trimmed_model.eq_ignore_ascii_case("default") {
+                        latest_turn_model = Some(trimmed_model.to_string());
+                    }
+                }
+                if !checked_latest_turn {
+                    checked_latest_turn = true;
+                    if row.tokens_observed {
+                        let turn_ctx = if row.last_ctx > 0 {
+                            row.last_ctx
+                        } else {
+                            inp.saturating_add(row.cr).saturating_add(row.cw).max(0)
+                        };
+                        latest_turn_used_tokens = Some(turn_ctx);
+                    }
+                }
                 let (cost_val, cost_source) = resolve_turn_cost_details(
                     &TurnCostInput {
-                        provider: &provider,
-                        model: &model,
+                        provider: &row.provider,
+                        model: &row.model,
                         input_tokens: inp,
-                        output_tokens: outp,
-                        cache_read_tokens: cr,
-                        cache_write_tokens: cw,
-                        cache_write_5m_tokens: cw5m,
-                        cache_write_1h_tokens: cw1h,
-                        reasoning_tokens: reas,
-                        reported_cost_usd: cost,
+                        output_tokens: row.outp,
+                        cache_read_tokens: row.cr,
+                        cache_write_tokens: row.cw,
+                        cache_write_5m_tokens: row.cw5m,
+                        cache_write_1h_tokens: row.cw1h,
+                        reasoning_tokens: row.reas,
+                        reported_cost_usd: row.cost,
                     },
                     &overrides,
                 );
                 add_usage(
                     &mut totals,
                     &UsageSample {
-                        provider: &provider,
+                        provider: &row.provider,
                         inp,
-                        outp,
-                        cr,
-                        cw,
-                        reas,
+                        outp: row.outp,
+                        cr: row.cr,
+                        cw: row.cw,
+                        reas: row.reas,
                         cost: cost_val,
                         cost_source,
                     },
@@ -2418,11 +2587,84 @@ impl DeskDb {
             }
             let turns = totals.turns;
             finalize_summary(&mut totals, usize::from(turns > 0));
+            let session_meta: Option<(String, Option<String>, String, Option<String>)> = conn
+                .query_row(
+                    "SELECT provider, model, role, start_meta FROM sessions WHERE id = ?1 LIMIT 1",
+                    [session_id],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+                )
+                .optional()?;
+            let (eff_provider, session_model, eff_role, start_meta) = session_meta
+                .unwrap_or_else(|| {
+                    (
+                        latest_turn_provider.unwrap_or_default(),
+                        None,
+                        "worker".to_string(),
+                        None,
+                    )
+                });
+            let eff_model = session_model
+                .as_deref()
+                .map(str::trim)
+                .filter(|m| !m.is_empty() && !m.eq_ignore_ascii_case("default"))
+                .map(ToString::to_string)
+                .or(latest_turn_model);
+            let context_window_tokens =
+                resolve_known_model_context_window(&eff_provider, eff_model.as_deref());
+            let remaining_tokens = match (context_window_tokens, latest_turn_used_tokens) {
+                (Some(window), Some(used)) => Some((window - used).max(0)),
+                _ => None,
+            };
+            let used_percent = match (context_window_tokens, latest_turn_used_tokens) {
+                (Some(window), Some(used)) if window > 0 => {
+                    Some((((used as f64) / (window as f64)) * 100.0 * 100.0).round() / 100.0)
+                }
+                _ => None,
+            };
+            let session_override = parse_session_auto_compact_override(start_meta.as_deref());
+            let global_pct = read_global_auto_compact_threshold_percent(self.data_dir());
+            let resolved = resolve_effective_compaction_threshold(
+                &eff_role,
+                context_window_tokens,
+                session_override,
+                global_pct,
+            );
+            let would_trigger = match (resolved.threshold_tokens, latest_turn_used_tokens) {
+                (Some(limit), Some(used)) if limit > 0 => Some(used >= limit),
+                _ => None,
+            };
+            let counts = read_session_compaction_counts_on_conn(conn, session_id)?;
+            let context_usage = SessionContextUsageSummary {
+                model: eff_model,
+                usage_status: if latest_turn_used_tokens.is_some() {
+                    "observed".to_string()
+                } else {
+                    "unknown".to_string()
+                },
+                used_tokens: latest_turn_used_tokens,
+                remaining_tokens,
+                context_window_tokens,
+                used_percent,
+                compaction: SessionCompactionPolicySummary {
+                    owner: resolved.owner.to_string(),
+                    source: resolved.source.to_string(),
+                    inherited_from: resolved.inherited_from.map(ToString::to_string),
+                    threshold_percent: resolved.threshold_percent,
+                    threshold_tokens: resolved.threshold_tokens,
+                    would_trigger,
+                    auto_compact_count: counts.auto_compact_count,
+                    manual_compact_count: counts.manual_compact_count,
+                    total_compact_count: counts
+                        .auto_compact_count
+                        .saturating_add(counts.manual_compact_count),
+                },
+            };
             Ok(UsageSessionSummary {
                 session_id: session_id.to_string(),
                 totals,
                 turns,
                 latest_turn_context_tokens,
+                context_usage: Some(context_usage),
             })
         })
     }
@@ -2640,10 +2882,10 @@ impl DeskDb {
                     ))
                 })?;
 
-                let mut daily_all = 0.0f64;
-                let mut monthly_all = 0.0f64;
-                let mut daily_by_proj: HashMap<String, f64> = HashMap::new();
-                let mut monthly_by_proj: HashMap<String, f64> = HashMap::new();
+                let mut daily_all = CostBucketAcc::default();
+                let mut monthly_all = CostBucketAcc::default();
+                let mut daily_by_proj: HashMap<String, CostBucketAcc> = HashMap::new();
+                let mut monthly_by_proj: HashMap<String, CostBucketAcc> = HashMap::new();
 
                 for row in rows {
                     let (pid, provider, model, inp, outp, cr, cw, reas, cost, ts, cw5m, cw1h) = row?;
@@ -2654,7 +2896,7 @@ impl DeskDb {
                         continue;
                     }
                     let inp = uncached_ledger_input(&provider, inp, cw);
-                    let known_cost = resolve_turn_cost_usd(
+                    let (turn_cost, cost_source) = resolve_turn_cost_details(
                         &TurnCostInput {
                             provider: &provider,
                             model: &model,
@@ -2668,21 +2910,26 @@ impl DeskDb {
                             reported_cost_usd: cost,
                         },
                         &overrides,
-                    )
-                    .unwrap_or_default();
-                    monthly_all += known_cost;
+                    );
+                    monthly_all.record(turn_cost, cost_source);
                     let clean_pid = pid
                         .as_deref()
                         .map(str::trim)
                         .filter(|s| !s.is_empty())
                         .map(ToString::to_string);
                     if let Some(ref p) = clean_pid {
-                        *monthly_by_proj.entry(p.clone()).or_insert(0.0) += known_cost;
+                        monthly_by_proj
+                            .entry(p.clone())
+                            .or_default()
+                            .record(turn_cost, cost_source);
                     }
                     if dt_utc >= daily_start_utc {
-                        daily_all += known_cost;
+                        daily_all.record(turn_cost, cost_source);
                         if let Some(p) = clean_pid {
-                            *daily_by_proj.entry(p).or_insert(0.0) += known_cost;
+                            daily_by_proj
+                                .entry(p)
+                                .or_default()
+                                .record(turn_cost, cost_source);
                         }
                     }
                 }
@@ -2719,24 +2966,31 @@ impl DeskDb {
                     .get("enabled")
                     .and_then(Value::as_bool)
                     .unwrap_or(true);
-                let (period_start, raw_spent) = if period == "monthly" {
-                    let spent = match project_id.as_deref() {
-                        Some(pid) => monthly_by_proj.get(pid).copied().unwrap_or(0.0),
-                        None => monthly_all,
+                let (period_start, window_acc) = if period == "monthly" {
+                    let acc = match project_id.as_deref() {
+                        Some(pid) => monthly_by_proj.get(pid).cloned().unwrap_or_default(),
+                        None => monthly_all.clone(),
                     };
-                    (monthly_start_str.clone(), spent)
+                    (monthly_start_str.clone(), acc)
                 } else {
-                    let spent = match project_id.as_deref() {
-                        Some(pid) => daily_by_proj.get(pid).copied().unwrap_or(0.0),
-                        None => daily_all,
+                    let acc = match project_id.as_deref() {
+                        Some(pid) => daily_by_proj.get(pid).cloned().unwrap_or_default(),
+                        None => daily_all.clone(),
                     };
-                    (daily_start_str.clone(), spent)
+                    (daily_start_str.clone(), acc)
                 };
-                let spent_usd = (raw_spent * 1e6).round() / 1e6;
+                let spent_usd = (window_acc.known_cost_usd * 1e6).round() / 1e6;
+                let (resolved_spent_raw, cost_status) = window_acc.classify();
+                let resolved_spent_usd = resolved_spent_raw.map(|v| (v * 1e6).round() / 1e6);
                 let percent = if limit_usd > 0.0 {
                     ((spent_usd / limit_usd) * 1000.0).round() / 10.0
                 } else {
                     0.0
+                };
+                let resolved_percent = if limit_usd > 0.0 {
+                    resolved_spent_usd.map(|s| ((s / limit_usd) * 1000.0).round() / 10.0)
+                } else {
+                    None
                 };
                 let state = if !enabled {
                     "ok"
@@ -2747,14 +3001,36 @@ impl DeskDb {
                 } else {
                     "ok"
                 };
+                let evaluation_status = if !enabled {
+                    "disabled"
+                } else if limit_usd <= 0.0 {
+                    "invalid_limit"
+                } else if window_acc.turns == 0 {
+                    "no_usage"
+                } else if window_acc.unpriced_turns >= window_acc.turns {
+                    "unknown_unpriced"
+                } else if window_acc.unpriced_turns > 0 {
+                    "partial_unpriced"
+                } else {
+                    "evaluated"
+                };
+                let priced_turns = window_acc.turns.saturating_sub(window_acc.unpriced_turns);
                 budget_obj.insert("enabled".to_string(), Value::Bool(enabled));
                 budget_obj.insert("spentUsd".to_string(), json!(spent_usd));
                 Some(json!({
                     "budget": Value::Object(budget_obj),
                     "periodStart": period_start,
                     "spentUsd": spent_usd,
+                    "knownSpentUsd": spent_usd,
+                    "resolvedSpentUsd": resolved_spent_usd,
                     "percent": percent,
+                    "resolvedPercent": resolved_percent,
                     "state": state,
+                    "turns": window_acc.turns,
+                    "pricedTurns": priced_turns,
+                    "unpricedTurns": window_acc.unpriced_turns,
+                    "costStatus": cost_status,
+                    "evaluationStatus": evaluation_status,
                 }))
             })
             .collect();
@@ -3654,20 +3930,82 @@ struct LedgerReportRow {
     cache_write_1h_tokens: i64,
 }
 
+#[derive(Debug, Clone, Default)]
+struct CostBucketAcc {
+    known_cost_usd: f64,
+    turns: i64,
+    unpriced_turns: i64,
+    has_estimated: bool,
+}
+
+impl CostBucketAcc {
+    fn record(&mut self, turn_cost: Option<f64>, cost_source: &'static str) {
+        self.turns += 1;
+        match turn_cost {
+            Some(cost) => {
+                self.known_cost_usd += cost;
+                if cost_source == "estimated" {
+                    self.has_estimated = true;
+                }
+            }
+            None => self.unpriced_turns += 1,
+        }
+    }
+
+    fn classify(&self) -> (Option<f64>, String) {
+        classify_cost_state(
+            self.turns,
+            self.unpriced_turns,
+            self.has_estimated,
+            self.known_cost_usd,
+        )
+    }
+}
+
+fn classify_cost_state(
+    turns: i64,
+    unpriced_turns: i64,
+    has_estimated: bool,
+    known_cost_usd: f64,
+) -> (Option<f64>, String) {
+    if turns <= 0 {
+        return (None, "no_data".to_string());
+    }
+    if unpriced_turns >= turns {
+        return (None, "unknown".to_string());
+    }
+    if unpriced_turns > 0 {
+        return (None, "partial".to_string());
+    }
+    let resolved = Some(round_usd(known_cost_usd));
+    let status = if has_estimated {
+        "estimated"
+    } else {
+        "reported"
+    };
+    (resolved, status.to_string())
+}
+
 struct SeriesAccumulator {
     label: String,
     cost_usd: f64,
     estimated_cost_usd: f64,
+    has_estimated: bool,
+    unpriced_turns: i64,
     tokens: i64,
     turns: i64,
     sessions: HashSet<String>,
     daily_cost_usd: Vec<f64>,
+    daily_turns: Vec<i64>,
+    daily_unpriced_turns: Vec<i64>,
     daily_tokens: Vec<i64>,
 }
 
 struct SeriesSampleInput<'a> {
     cost_usd: f64,
     estimated_cost_usd: f64,
+    unpriced: bool,
+    cost_source: &'static str,
     tokens: i64,
     session_id: &'a str,
     day_idx: Option<usize>,
@@ -3683,6 +4021,7 @@ struct SessionRowAccumulator {
     cost_usd: f64,
     has_estimated: bool,
     has_reported: bool,
+    unpriced_turns: i64,
     tokens: i64,
     turns: i64,
     last_at: DateTime<Utc>,
@@ -3702,6 +4041,9 @@ fn empty_totals() -> TokenCountsSummary {
         reasoning_tokens: 0,
         total_tokens: 0,
         cost_usd: 0.0,
+        resolved_cost_usd: None,
+        cost_status: "no_data".to_string(),
+        usage_status: "no_data".to_string(),
         estimated_cost_usd: 0.0,
         unpriced_turns: 0,
         turns: 0,
@@ -3756,6 +4098,7 @@ fn add_usage(target: &mut TokenCountsSummary, sample: &UsageSample<'_>) {
             target.cost_usd += cost;
             if sample.cost_source == "estimated" {
                 target.estimated_cost_usd += cost;
+                target.cost_status = "estimated".to_string();
             }
         }
         None => target.unpriced_turns += 1,
@@ -3783,6 +4126,20 @@ fn round_usd(value: f64) -> f64 {
 fn finalize_summary(totals: &mut TokenCountsSummary, session_count: usize) {
     totals.cost_usd = round_usd(totals.cost_usd);
     totals.estimated_cost_usd = round_usd(totals.estimated_cost_usd);
+    let has_estimated = totals.cost_status == "estimated" || totals.estimated_cost_usd > 0.0;
+    let (resolved_cost_usd, cost_status) = classify_cost_state(
+        totals.turns,
+        totals.unpriced_turns,
+        has_estimated,
+        totals.cost_usd,
+    );
+    totals.resolved_cost_usd = resolved_cost_usd;
+    totals.cost_status = cost_status;
+    totals.usage_status = if totals.turns > 0 {
+        "observed".to_string()
+    } else {
+        "no_data".to_string()
+    };
     totals.sessions = session_count as i64;
     let denom = totals
         .cache_read_tokens
@@ -3988,14 +4345,23 @@ fn record_series_sample(
             label: label.to_string(),
             cost_usd: 0.0,
             estimated_cost_usd: 0.0,
+            has_estimated: false,
+            unpriced_turns: 0,
             tokens: 0,
             turns: 0,
             sessions: HashSet::new(),
             daily_cost_usd: vec![0.0; sample.day_len],
+            daily_turns: vec![0; sample.day_len],
+            daily_unpriced_turns: vec![0; sample.day_len],
             daily_tokens: vec![0; sample.day_len],
         });
     entry.cost_usd += sample.cost_usd;
     entry.estimated_cost_usd += sample.estimated_cost_usd;
+    if sample.unpriced {
+        entry.unpriced_turns += 1;
+    } else if sample.cost_source == "estimated" {
+        entry.has_estimated = true;
+    }
     entry.tokens += sample.tokens;
     entry.turns += 1;
     entry.sessions.insert(sample.session_id.to_string());
@@ -4003,6 +4369,10 @@ fn record_series_sample(
         && idx < entry.daily_cost_usd.len()
     {
         entry.daily_cost_usd[idx] += sample.cost_usd;
+        entry.daily_turns[idx] += 1;
+        if sample.unpriced {
+            entry.daily_unpriced_turns[idx] += 1;
+        }
         entry.daily_tokens[idx] += sample.tokens;
     }
 }
@@ -4010,16 +4380,42 @@ fn record_series_sample(
 fn finalize_series(map: HashMap<String, SeriesAccumulator>) -> Vec<UsageSeriesRecord> {
     let mut out: Vec<UsageSeriesRecord> = map
         .into_iter()
-        .map(|(key, acc)| UsageSeriesRecord {
-            key,
-            label: acc.label,
-            cost_usd: round_usd(acc.cost_usd),
-            estimated_cost_usd: round_usd(acc.estimated_cost_usd),
-            tokens: acc.tokens.max(0),
-            turns: acc.turns.max(0),
-            sessions: acc.sessions.len() as i64,
-            daily_cost_usd: acc.daily_cost_usd.into_iter().map(round_usd).collect(),
-            daily_tokens: acc.daily_tokens.into_iter().map(|t| t.max(0)).collect(),
+        .map(|(key, acc)| {
+            let (resolved_cost_usd, cost_status) = classify_cost_state(
+                acc.turns,
+                acc.unpriced_turns,
+                acc.has_estimated,
+                acc.cost_usd,
+            );
+            let daily_resolved_cost_usd = acc
+                .daily_cost_usd
+                .iter()
+                .enumerate()
+                .map(|(idx, &cost)| {
+                    let turns = acc.daily_turns.get(idx).copied().unwrap_or(0);
+                    let unpriced = acc.daily_unpriced_turns.get(idx).copied().unwrap_or(0);
+                    if turns == 0 || unpriced > 0 {
+                        None
+                    } else {
+                        Some(round_usd(cost))
+                    }
+                })
+                .collect();
+            UsageSeriesRecord {
+                key,
+                label: acc.label,
+                cost_usd: round_usd(acc.cost_usd),
+                resolved_cost_usd,
+                cost_status,
+                estimated_cost_usd: round_usd(acc.estimated_cost_usd),
+                unpriced_turns: acc.unpriced_turns,
+                tokens: acc.tokens.max(0),
+                turns: acc.turns.max(0),
+                sessions: acc.sessions.len() as i64,
+                daily_cost_usd: acc.daily_cost_usd.into_iter().map(round_usd).collect(),
+                daily_resolved_cost_usd,
+                daily_tokens: acc.daily_tokens.into_iter().map(|t| t.max(0)).collect(),
+            }
         })
         .collect();
     out.sort_by(|a, b| {
@@ -5099,7 +5495,7 @@ pub(crate) struct TurnCostInput<'a> {
     pub(crate) reported_cost_usd: Option<f64>,
 }
 
-fn resolve_turn_cost_details(
+pub(crate) fn resolve_turn_cost_details(
     input: &TurnCostInput<'_>,
     overrides: &[ModelPriceRate],
 ) -> (Option<f64>, &'static str) {
@@ -5144,13 +5540,6 @@ fn resolve_turn_cost_details(
         + cache_write_cost)
         / 1_000_000.0;
     (Some((usd * 1e9).round() / 1e9), "estimated")
-}
-
-pub(crate) fn resolve_turn_cost_usd(
-    input: &TurnCostInput<'_>,
-    overrides: &[ModelPriceRate],
-) -> Option<f64> {
-    resolve_turn_cost_details(input, overrides).0
 }
 
 pub(crate) struct SessionKeyCost {

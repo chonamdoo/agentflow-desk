@@ -2176,7 +2176,7 @@ private fun BotIntegrationRowCard(
     integration: BotIntegrationSummary,
 ) {
     val tokens = AgentFlowTokens.colors
-    DsCard(contentPadding = 12) {
+    DsCard(modifier = Modifier.testTag("bot-integration-row"), contentPadding = 12) {
         Row(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.spacedBy(10.dp),

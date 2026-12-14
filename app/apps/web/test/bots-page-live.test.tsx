@@ -142,6 +142,29 @@ function makeSampleBundle(): CompiledPageBundle {
   };
 }
 
+function pageResponse(bundle: CompiledPageBundle, expiresAt: number | null = null) {
+  const response = jsonResponse({
+    page: {
+      ...bundle,
+      currentVersion: bundle.version,
+      ownerId: "local-human",
+      approvedVersion: null,
+      visibility: "private",
+      allowedReaders: [],
+      shareApprovalId: null,
+      shareApprovalDigest: null,
+      bundlePath: `pages/${bundle.pageId}`,
+      expiresAt,
+      revokedAt: null,
+      createdAt: 1,
+      updatedAt: 1,
+    },
+    bundle,
+  });
+  response.headers.set("date", new Date(123000).toUTCString());
+  return response;
+}
+
 function makeSampleCards(): BotCardItem[] {
   return [
     {
@@ -445,7 +468,7 @@ describe("Track 2A BotsPage Live Hydration, Tickets, Callbacks, E-Stop, Packs & 
         return jsonResponse({ worktrees: [] });
       }
       if (method === "GET" && path === "/api/bots/bot-chief/pages/page-daily-1/bundle") {
-        return jsonResponse({ page: { pageId: "page-daily-1" }, bundle: sampleBundle });
+        return pageResponse(sampleBundle, 183000);
       }
       if (method === "POST" && path === "/api/bots/tickets/issue") {
         const body = parsedBody as {
@@ -707,11 +730,61 @@ describe("Track 2A BotsPage Live Hydration, Tickets, Callbacks, E-Stop, Packs & 
 
     expect(screen.queryByTestId("walkthrough-svg")).toBeNull();
     expect(calls.some((c) => c.path.endsWith("/walkthrough"))).toBe(false);
-    fireEvent.click(screen.getByText("Daily Ops Report"));
-    await waitFor(() => {
+    vi.useFakeTimers({ toFake: ["Date", "performance", "setTimeout", "clearTimeout"] });
+    try {
+      const bundleFetches = () =>
+        calls.filter((c) => c.path === "/api/bots/bot-chief/pages/page-daily-1/bundle").length;
+      await act(async () => {
+        fireEvent.click(screen.getByText("Daily Ops Report"));
+        await vi.advanceTimersByTimeAsync(100);
+      });
       expect(screen.getByTestId("bot-pages-viewer")).toBeTruthy();
       expect(screen.getByTestId("sandboxed-page-iframe").getAttribute("sandbox")).toBe("");
-    });
+      const fetchesAfterOpen = bundleFetches();
+      const beforeSleepMono = performance.now();
+      await act(async () => {
+        vi.setSystemTime(Date.now() + 120000);
+        await vi.advanceTimersByTimeAsync(15000);
+      });
+      expect(performance.now() - beforeSleepMono).toBe(15000);
+      expect(screen.queryByTestId("bot-pages-viewer")).toBeNull();
+      expect(bundleFetches()).toBe(fetchesAfterOpen);
+
+      await act(async () => {
+        fireEvent.click(screen.getByText("Daily Ops Report"));
+        await vi.advanceTimersByTimeAsync(100);
+      });
+      expect(screen.getByTestId("bot-pages-viewer")).toBeTruthy();
+      const fetchesAfterReopen = bundleFetches();
+      Object.defineProperty(document, "visibilityState", {
+        configurable: true,
+        get: () => "hidden",
+      });
+      await act(async () => {
+        document.dispatchEvent(new Event("visibilitychange"));
+      });
+      expect(vi.getTimerCount()).toBe(0);
+      await act(async () => {
+        vi.setSystemTime(Date.now() + 120000);
+        Object.defineProperty(document, "visibilityState", {
+          configurable: true,
+          get: () => "visible",
+        });
+        document.dispatchEvent(new Event("visibilitychange"));
+      });
+      expect(screen.queryByTestId("bot-pages-viewer")).toBeNull();
+      expect(bundleFetches()).toBe(fetchesAfterReopen);
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(0);
+      });
+      expect(vi.getTimerCount()).toBe(0);
+    } finally {
+      Object.defineProperty(document, "visibilityState", {
+        configurable: true,
+        get: () => "visible",
+      });
+      vi.useRealTimers();
+    }
 
     fireEvent.click(screen.getByTestId("estop-toggle-btn"));
     await waitFor(() => {
@@ -857,7 +930,7 @@ describe("Track 2A BotsPage Live Hydration, Tickets, Callbacks, E-Stop, Packs & 
         return jsonResponse({ worktrees: [] });
       }
       if (path === "/api/bots/bot-chief/pages/page-daily-1/bundle") {
-        return jsonResponse({ page: { pageId: "page-daily-1" }, bundle: makeSampleBundle() });
+        return pageResponse(makeSampleBundle());
       }
       return jsonResponse({});
     });

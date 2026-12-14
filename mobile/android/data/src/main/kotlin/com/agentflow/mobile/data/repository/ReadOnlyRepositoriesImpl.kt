@@ -206,8 +206,15 @@ class QuickInstructionRepositoryImpl @Inject constructor(
         sessionId: String?,
         text: String,
         selection: ChatModelOption?,
+    ): Result<HomeInstructionReceipt> = send(sessionId, text, selection, emptyList())
+
+    override suspend fun send(
+        sessionId: String?,
+        text: String,
+        selection: ChatModelOption?,
+        attachments: List<com.agentflow.mobile.core.model.ChatAttachmentDraft>,
     ): Result<HomeInstructionReceipt> = runSuspendCatching {
-        val body = dispatchSessionTurn(hostRepository, text, selection) { request ->
+        val body = dispatchSessionTurn(hostRepository, text, selection, attachments) { request ->
             api.sendOrchestratorMessage(request)
         }
         HomeInstructionReceipt(

@@ -188,7 +188,7 @@ internal fun ChatModelPicker(
                     .clip(pillShape)
                     .background(tokens.sunk, pillShape)
                     .border(1.dp, if (chipEnabled) tokens.line2 else tokens.line, pillShape)
-                    .padding(horizontal = AgentFlowSpacing.s3u, vertical = 6.dp),
+                    .padding(horizontal = AgentFlowSpacing.s3u, vertical = AgentFlowSpacing.s1_5u),
                 horizontalArrangement = Arrangement.spacedBy(5.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
@@ -379,7 +379,7 @@ internal fun ChatModelPicker(
                                         modifier = Modifier
                                             .clip(RoundedCornerShape(AgentFlowRadius.md))
                                             .clickable(role = Role.Button) { reloadNonce += 1 }
-                                            .padding(horizontal = AgentFlowSpacing.s2u, vertical = 6.dp),
+                                            .padding(horizontal = AgentFlowSpacing.s2u, vertical = AgentFlowSpacing.s1_5u),
                                     )
                                 }
                             }
@@ -390,7 +390,7 @@ internal fun ChatModelPicker(
                                     text = "선택할 수 있는 구독 모델이 없습니다",
                                     style = MaterialTheme.typography.bodyMedium,
                                     color = tokens.fg3,
-                                    modifier = Modifier.padding(horizontal = AgentFlowSpacing.s1u, vertical = 6.dp),
+                                    modifier = Modifier.padding(horizontal = AgentFlowSpacing.s1u, vertical = AgentFlowSpacing.s1_5u),
                                 )
                             }
                         }
@@ -534,7 +534,7 @@ private fun ProviderSectionHeader(
     Row(
         modifier = Modifier
             .fillMaxWidth()
-            .padding(top = AgentFlowSpacing.s2u, bottom = 2.dp, start = AgentFlowSpacing.s1u, end = AgentFlowSpacing.s1u),
+            .padding(top = AgentFlowSpacing.s2u, bottom = AgentFlowSpacing.s0_5u, start = AgentFlowSpacing.s1u, end = AgentFlowSpacing.s1u),
         horizontalArrangement = Arrangement.SpaceBetween,
         verticalAlignment = Alignment.CenterVertically,
     ) {
@@ -566,7 +566,7 @@ private fun EffortSelectorSection(
             .clip(cardShape)
             .background(tokens.s1, cardShape)
             .border(1.dp, tokens.line, cardShape)
-            .padding(horizontal = 14.dp, vertical = AgentFlowSpacing.s3u),
+            .padding(horizontal = AgentFlowSpacing.s3_5u, vertical = AgentFlowSpacing.s3u),
         verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u),
     ) {
         Text(
@@ -609,7 +609,7 @@ private fun EffortSelectorSection(
                                 if (isSelected) tokens.action else tokens.line2,
                                 pillShape,
                             )
-                            .padding(horizontal = AgentFlowSpacing.s3u, vertical = 6.dp),
+                            .padding(horizontal = AgentFlowSpacing.s3u, vertical = AgentFlowSpacing.s1_5u),
                         contentAlignment = Alignment.Center,
                     ) {
                         Text(

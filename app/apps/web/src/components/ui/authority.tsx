@@ -74,7 +74,7 @@ export function ReadOnlyDelegationLink({
   className,
 }: ReadOnlyDelegationLinkProps) {
   return (
-    <div data-slot="readonly-delegation-link" className={cn("mt-4", className)}>
+    <div data-slot="readonly-delegation-link" className={cn("mt-[var(--s4u)]", className)}>
       {href ? (
         <a
           href={href}

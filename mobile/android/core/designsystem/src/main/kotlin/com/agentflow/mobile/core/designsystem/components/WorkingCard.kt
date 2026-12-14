@@ -562,7 +562,7 @@ fun WorkingRoomStack(
             modifier = Modifier
                 .fillMaxWidth()
                 .background(tokens.s1)
-                .padding(horizontal = AgentFlowSpacing.s4u, vertical = 10.dp),
+                .padding(horizontal = AgentFlowSpacing.s4u, vertical = AgentFlowSpacing.s2_5u),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(10.dp),
         ) {
@@ -699,7 +699,7 @@ private fun WorkingCompactButton(
                         base.innerTopHighlight(highlightColor = tokens.hl, shape = pillShape, borderColor = borderColor)
                     }
                 }
-                .padding(horizontal = 10.dp, vertical = AgentFlowSpacing.s1u),
+                .padding(horizontal = AgentFlowSpacing.s2_5u, vertical = AgentFlowSpacing.s1u),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(5.dp),
         ) {
@@ -846,7 +846,7 @@ private fun WorkingNoteRow(note: WorkingNote) {
     Row(
         modifier = Modifier
             .fillMaxWidth()
-            .padding(horizontal = 15.dp, vertical = AgentFlowSpacing.s3u),
+            .padding(horizontal = AgentFlowSpacing.s4u, vertical = AgentFlowSpacing.s3u),
         verticalAlignment = Alignment.Top,
         horizontalArrangement = Arrangement.spacedBy(10.dp),
     ) {

@@ -1,4 +1,4 @@
-import { type Role, searchTerms, type TranscriptSearchHit } from "@codeden/contracts";
+import { searchTerms, type TranscriptSearchHit, type TranscriptSearchRole } from "@codeden/contracts";
 import { Link, useNavigate } from "@tanstack/react-router";
 import { Loader2, SearchX, TextSearch } from "lucide-react";
 import type * as React from "react";
@@ -35,7 +35,7 @@ import { PageHeader } from "./page-header";
 
 const PAGE = 50;
 const ALL = "all";
-const ROLES: { value: Role; labelKey: MessageKey }[] = [
+const ROLES: { value: TranscriptSearchRole; labelKey: MessageKey }[] = [
   { value: "agent", labelKey: "search.roleAgents" },
   { value: "pm", labelKey: "search.rolePms" },
   { value: "orchestrator", labelKey: "search.roleOrchestrator" },
@@ -263,7 +263,9 @@ function Filters({
       </Select>
       <Select
         value={filters.role ?? ALL}
-        onValueChange={(v) => onChange({ ...filters, role: v === ALL ? undefined : (v as Role) })}
+        onValueChange={(v) =>
+          onChange({ ...filters, role: v === ALL ? undefined : (v as TranscriptSearchRole) })
+        }
       >
         <SelectTrigger size="sm" className="w-36" aria-label={t("search.roleAria")}>
           <SelectValue />

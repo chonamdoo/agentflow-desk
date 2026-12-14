@@ -284,7 +284,7 @@ private fun AllowedBody(
                     modifier = Modifier
                         .fillMaxWidth()
                         .background(tokens.sunk, RoundedCornerShape(8.dp))
-                        .padding(horizontal = 10.dp, vertical = AgentFlowSpacing.s2u),
+                        .padding(horizontal = AgentFlowSpacing.s2_5u, vertical = AgentFlowSpacing.s2u),
                 ) {
                     row.forEach { cell ->
                         Text(cell, style = MaterialTheme.typography.bodyMedium, color = tokens.fg, modifier = Modifier.weight(1f))

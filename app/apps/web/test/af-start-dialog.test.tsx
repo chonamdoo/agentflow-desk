@@ -125,7 +125,7 @@ describe("AfStartDialog custom workflows, model/effort, and structured refusals"
       target: { value: "Execute custom workflow" },
     });
 
-    const effortSelect = screen.getByTestId<HTMLSelectElement>("af-task-effort-select");
+    const effortSelect = await screen.findByTestId<HTMLSelectElement>("af-task-effort-select");
     expect(effortSelect.disabled).toBe(true);
 
     const modelSelect = screen.getByTestId<HTMLSelectElement>("af-task-model-select");
@@ -213,7 +213,7 @@ describe("AfStartDialog custom workflows, model/effort, and structured refusals"
       const submit = screen.getByTestId<HTMLButtonElement>("af-start-dialog-submit");
       expect(submit.disabled).toBe(true);
       fireEvent.change(choices, { target: { value: builtin.selector } });
-      expect(submit.disabled).toBe(false);
+      await waitFor(() => expect(submit.disabled).toBe(false));
     },
   );
 
@@ -295,6 +295,9 @@ describe("AfStartDialog custom workflows, model/effort, and structured refusals"
     fireEvent.click(await screen.findByTestId("af-action-new-task"));
     fireEvent.change(screen.getByTestId("af-task-title-input"), { target: { value: "Task 1" } });
     fireEvent.change(screen.getByTestId("af-task-desc-input"), { target: { value: "Desc 1" } });
+    await waitFor(() =>
+      expect(screen.getByTestId<HTMLButtonElement>("af-start-dialog-submit").disabled).toBe(false),
+    );
     fireEvent.click(screen.getByTestId("af-start-dialog-submit"));
 
     const refusal422 = await screen.findByTestId("af-start-refusal-notice");

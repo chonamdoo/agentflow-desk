@@ -298,7 +298,7 @@ pub(crate) async fn handle_usage_breakdown(
 }
 
 fn breakdown_totals_json(totals: &TokenCountsSummary) -> Value {
-    let cost_usd = if totals.unpriced_turns > 0 {
+    let cost_usd = if totals.turns == 0 || totals.unpriced_turns > 0 {
         None
     } else {
         Some(totals.cost_usd)
@@ -312,12 +312,36 @@ fn breakdown_totals_json(totals: &TokenCountsSummary) -> Value {
         "totalTokens": totals.total_tokens,
         "costUsd": cost_usd,
         "knownCostUsd": totals.cost_usd,
+        "resolvedCostUsd": totals.resolved_cost_usd,
+        "costStatus": totals.cost_status,
+        "usageStatus": totals.usage_status,
         "estimatedCostUsd": totals.estimated_cost_usd,
         "unpricedTurns": totals.unpriced_turns,
         "turns": totals.turns,
         "sessions": totals.sessions,
         "cacheHitRate": totals.cache_hit_rate,
     })
+}
+
+fn af_row_cost_status(
+    cost_status: &str,
+    turns: i64,
+    unpriced_turns: i64,
+    estimated_cost_usd: f64,
+) -> &str {
+    if !cost_status.is_empty() {
+        cost_status
+    } else if turns <= 0 {
+        "no_data"
+    } else if unpriced_turns >= turns {
+        "unknown"
+    } else if unpriced_turns > 0 {
+        "partial"
+    } else if estimated_cost_usd > 0.0 {
+        "estimated"
+    } else {
+        "reported"
+    }
 }
 
 fn breakdown_bucket_json(bucket: &UsageBucket) -> Value {
@@ -356,6 +380,7 @@ fn af_run_bucket_json(row: &AfRunUsageRow) -> Value {
             "totalTokens": row.total_tokens,
             "costUsd": row.cost_usd,
             "knownCostUsd": row.known_cost_usd,
+            "costStatus": af_row_cost_status(&row.cost_status, row.turns, row.unpriced_turns, row.estimated_cost_usd),
             "estimatedCostUsd": row.estimated_cost_usd,
             "unpricedTurns": row.unpriced_turns,
             "turns": row.turns,
@@ -390,6 +415,7 @@ fn af_task_bucket_json(row: &AfTaskUsageRow) -> Value {
             "totalTokens": row.total_tokens,
             "costUsd": row.cost_usd,
             "knownCostUsd": row.known_cost_usd,
+            "costStatus": af_row_cost_status(&row.cost_status, row.turns, row.unpriced_turns, row.estimated_cost_usd),
             "estimatedCostUsd": row.estimated_cost_usd,
             "unpricedTurns": row.unpriced_turns,
             "turns": row.turns,
