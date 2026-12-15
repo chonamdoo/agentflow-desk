@@ -32,6 +32,7 @@ import {
   type FormattedReviewPolicyError,
   formatReviewPolicyError,
   formatSubscriptionTier,
+  getDraftAccountBlockers,
   getEffortsForModel,
   getModelsForProvider,
   getUnitAccountOptions,
@@ -177,6 +178,7 @@ function CodeReviewSettingsContent() {
 
   const handleSavePolicy = async () => {
     if (!activeProjectId || !status || !draft || !status.supportsPolicyConfig) return;
+    if (getDraftAccountBlockers(draft, status).length > 0) return;
     const targetProjectId = activeProjectId;
     const savedDraftSnapshot = draft;
     const seq = ++mutationSeqRef.current;
@@ -248,12 +250,17 @@ function CodeReviewSettingsContent() {
   const usableAccountTotal = status
     ? status.units
         .filter((u) => u.usable)
-        .reduce((sum, u) => sum + Math.max(u.accountCount, u.accountIds?.length ?? 0, 1), 0)
+        .reduce(
+          (sum, u) =>
+            sum + (u.accountIds !== undefined ? u.accountIds.length : Math.max(u.accountCount, 1)),
+          0,
+        )
     : 0;
   const subTier = formatSubscriptionTier(usableAccountTotal);
   const lockReasons = status ? formatLockReasons(status) : [];
   const supportsPolicy = Boolean(status?.supportsPolicyConfig);
   const policyEditable = supportsPolicy && !saving;
+  const accountBlockers = draft && status ? getDraftAccountBlockers(draft, status) : [];
   const dirty = Boolean(draft && baselineDraft && isPolicyDraftDirty(draft, baselineDraft));
   const serverEffectiveParallel = status?.effectiveMaxParallel ?? 1;
   const serverRunnerCap = status?.runnerMaxParallelCap ?? status?.maxParallelCap ?? 1;
@@ -566,7 +573,9 @@ function CodeReviewSettingsContent() {
                       <div className="flex flex-wrap items-center gap-[var(--s2u)]">
                         <span className="t-ui font-medium text-foreground">{unit.provider}</span>
                         <span className="t-2xs ink3">
-                          계정 {accountOpts.map((a) => a.label).join(", ")}
+                          {accountOpts.length > 0
+                            ? `계정 ${accountOpts.map((a) => a.label).join(", ")}`
+                            : "허용된 계정 없음"}
                         </span>
                       </div>
                       <div className="flex flex-wrap items-center gap-[var(--s1_5u)]">
@@ -687,7 +696,10 @@ function CodeReviewSettingsContent() {
                         <select
                           aria-label={`${slot.id} 계정`}
                           value={slot.primary.account_id}
-                          disabled={!policyEditable}
+                          disabled={
+                            !policyEditable ||
+                            (primaryAccounts.length === 0 && !slot.primary.account_id)
+                          }
                           onChange={(e) =>
                             updateDraft((prev) =>
                               updateSlotPrimary(
@@ -701,6 +713,9 @@ function CodeReviewSettingsContent() {
                           }
                           className={SELECT_CLS}
                         >
+                          {primaryAccounts.length === 0 && !slot.primary.account_id && (
+                            <option value="">허용된 계정 없음</option>
+                          )}
                           {slot.primary.account_id &&
                             !primaryAccounts.some((acc) => acc.id === slot.primary.account_id) && (
                               <option value={slot.primary.account_id}>
@@ -908,7 +923,10 @@ function CodeReviewSettingsContent() {
                                 <select
                                   aria-label={`${slot.id} 대체 ${backupIdx + 1} 계정`}
                                   value={backup.account_id}
-                                  disabled={!policyEditable}
+                                  disabled={
+                                    !policyEditable ||
+                                    (bAccounts.length === 0 && !backup.account_id)
+                                  }
                                   onChange={(e) =>
                                     updateDraft((prev) =>
                                       updateSlotBackup(
@@ -923,6 +941,9 @@ function CodeReviewSettingsContent() {
                                   }
                                   className={SELECT_CLS}
                                 >
+                                  {bAccounts.length === 0 && !backup.account_id && (
+                                    <option value="">허용된 계정 없음</option>
+                                  )}
                                   {backup.account_id &&
                                     !bAccounts.some((acc) => acc.id === backup.account_id) && (
                                       <option value={backup.account_id}>{backup.account_id}</option>
@@ -1003,6 +1024,17 @@ function CodeReviewSettingsContent() {
                 })}
               </div>
 
+              {accountBlockers.length > 0 && (
+                <div
+                  role="status"
+                  data-testid="code-review-account-blocked-banner"
+                  className="rounded-[var(--r-md)] border border-[var(--status-needs-line)] bg-[var(--status-needs-bg)] px-[var(--s3u)] py-[var(--s2_5u)] t-2xs text-foreground"
+                >
+                  허용된 계정이 없는 프로바이더가 포함되어 있어 저장할 수 없습니다:{" "}
+                  {accountBlockers.join(", ")}
+                </div>
+              )}
+
               <div className="flex flex-wrap items-center justify-end gap-[var(--s2u)] border-t border-[var(--line)] pt-[var(--s3u)]">
                 <Button
                   type="button"
@@ -1021,7 +1053,12 @@ function CodeReviewSettingsContent() {
                 <Button
                   type="button"
                   size="sm"
-                  disabled={!supportsPolicy || saving || (!dirty && !status.stackConflict)}
+                  disabled={
+                    !supportsPolicy ||
+                    saving ||
+                    accountBlockers.length > 0 ||
+                    (!dirty && !status.stackConflict)
+                  }
                   data-testid="code-review-save-btn"
                   onClick={() => void handleSavePolicy()}
                 >

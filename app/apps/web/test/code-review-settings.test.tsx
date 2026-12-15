@@ -8,7 +8,10 @@ import { fireEvent, screen, waitFor } from "@testing-library/react";
 import { describe, expect, it, vi } from "vitest";
 import {
   classifyUnitLifecycleBadges,
+  getEffortsForModel,
+  getUnitAccountOptions,
   moveSlotBackup,
+  updateSlotPrimary,
 } from "@/components/settings/code-review-policy-state";
 import { CodeReviewSettings } from "@/components/settings/code-review-settings";
 import { createMockClient } from "@/lib/api/mock";
@@ -835,5 +838,150 @@ describe("CodeReviewSettings (#960 RP5)", () => {
     expect((screen.getByLabelText("slot-1 대체 1 추론 강도") as HTMLSelectElement).value).toBe(
       "extreme",
     );
+  });
+
+  it("preserves explicitly empty accountIds allowlists without falling back to DB accounts and blocks save", async () => {
+    const dbAccounts = [
+      makeAccount("acct-db-1", "claude", "DB Claude"),
+      makeAccount("acct-db-2", "codex", "DB Codex"),
+    ];
+    const baseStatus = makePolicyStatus();
+    const claudeUnit = baseStatus.units[0];
+    if (!claudeUnit) throw new Error("expected claude unit");
+
+    expect(
+      getUnitAccountOptions({ ...claudeUnit, accountIds: [], accountCount: 0 }, dbAccounts),
+    ).toEqual([]);
+    expect(
+      getUnitAccountOptions({ ...claudeUnit, accountIds: undefined, accountCount: 0 }, dbAccounts),
+    ).toEqual([{ id: "acct-db-1", label: "DB Claude" }]);
+
+    const { client, snapshot } = await createReviewClient(true);
+    const updateSpy = vi.fn();
+    client.providerAccounts.list = vi
+      .fn()
+      .mockResolvedValue({ accounts: dbAccounts, isBOff: false });
+    client.getAfReviewStatus = vi.fn().mockResolvedValue(
+      makePolicyStatus({
+        units: [
+          {
+            ...claudeUnit,
+            usable: true,
+            accountCount: 0,
+            accountLabels: [],
+            accountIds: [],
+          },
+        ],
+        policy: {
+          revision: "rev-1",
+          parallel: false,
+          max_rounds: 2,
+          slots: [
+            {
+              id: "slot-1",
+              primary: { provider: "claude", account_id: "acct-stale" },
+              backups: [],
+            },
+          ],
+        },
+      }),
+    );
+    client.updateAfReviewConfig = updateSpy;
+
+    renderReviewUi(<CodeReviewSettings />, client, snapshot);
+
+    await waitFor(() => {
+      expect(screen.getByTestId("code-review-account-blocked-banner")).toBeTruthy();
+    });
+    expect(screen.getByTestId("code-review-lifecycle-section").textContent).toContain(
+      "허용된 계정 없음",
+    );
+    const acctSelect = screen.getByLabelText("slot-1 계정") as HTMLSelectElement;
+    expect(Array.from(acctSelect.options).map((o) => o.value)).not.toContain("acct-db-1");
+    expect((screen.getByTestId("code-review-save-btn") as HTMLButtonElement).disabled).toBe(true);
+    expect(updateSpy).not.toHaveBeenCalled();
+  });
+
+  it("honors models with explicit empty efforts and clears incompatible effort on model switch", async () => {
+    const statusWithHaiku = makePolicyStatus({
+      availableModels: {
+        claude: [
+          {
+            id: "claude-opus-4-6",
+            label: "Claude Opus 4.6",
+            efforts: ["low", "medium", "high"],
+            defaultEffort: "high",
+          },
+          {
+            id: "claude-haiku-4-5",
+            label: "Claude Haiku 4.5",
+            efforts: [],
+            defaultEffort: null,
+          },
+        ],
+        codex: [{ id: "gpt-5.4", label: "GPT-5.4", efforts: ["low", "medium", "high"] }],
+      },
+      supportsEffort: { claude: true, codex: true },
+    });
+
+    expect(getEffortsForModel(statusWithHaiku, "claude", "claude-haiku-4-5")).toEqual([]);
+    expect(getEffortsForModel(statusWithHaiku, "claude", "claude-opus-4-6")).toEqual([
+      "low",
+      "medium",
+      "high",
+    ]);
+
+    const nextDraft = updateSlotPrimary(
+      {
+        revision: "rev-1",
+        parallel: false,
+        maxRounds: 2,
+        slots: [
+          {
+            id: "slot-1",
+            primary: {
+              provider: "claude",
+              account_id: "acct-claude-1",
+              model: "claude-opus-4-6",
+              effort: "high",
+            },
+            backups: [],
+          },
+        ],
+      },
+      0,
+      { model: "claude-haiku-4-5" },
+      statusWithHaiku,
+      [],
+    );
+    expect(nextDraft.slots[0]?.primary.model).toBe("claude-haiku-4-5");
+    expect(nextDraft.slots[0]?.primary.effort).toBeUndefined();
+
+    const { client, snapshot } = await createReviewClient(true);
+    const updateSpy = vi.fn().mockResolvedValue({ ok: true, status: statusWithHaiku });
+    client.getAfReviewStatus = vi.fn().mockResolvedValue(statusWithHaiku);
+    client.updateAfReviewConfig = updateSpy;
+
+    renderReviewUi(<CodeReviewSettings />, client, snapshot);
+
+    await waitFor(() => {
+      expect((screen.getByLabelText("slot-1 추론 강도") as HTMLSelectElement).value).toBe("high");
+    });
+    fireEvent.change(screen.getByLabelText("slot-1 모델"), {
+      target: { value: "claude-haiku-4-5" },
+    });
+    const effortSelect = screen.getByLabelText("slot-1 추론 강도") as HTMLSelectElement;
+    expect(effortSelect.value).toBe("");
+    expect(effortSelect.disabled).toBe(true);
+
+    fireEvent.click(screen.getByTestId("code-review-save-btn"));
+    await waitFor(() => {
+      expect(updateSpy).toHaveBeenCalledTimes(1);
+    });
+    const sent = updateSpy.mock.calls[0]?.[0] as {
+      policy: { slots: Array<{ primary: { model?: string; effort?: string } }> };
+    };
+    expect(sent.policy.slots[0]?.primary.model).toBe("claude-haiku-4-5");
+    expect(sent.policy.slots[0]?.primary.effort).toBeUndefined();
   });
 });

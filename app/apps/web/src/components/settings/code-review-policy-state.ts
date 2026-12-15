@@ -69,9 +69,8 @@ export function getUnitAccountOptions(
     if (!item.account.enabled || item.account.archivedAt !== null) continue;
     labelById.set(item.account.id, item.account.label);
   }
-  const ids = unit.accountIds && unit.accountIds.length > 0 ? unit.accountIds : [];
-  if (ids.length > 0) {
-    return ids.map((id, idx) => ({
+  if (unit.accountIds !== undefined) {
+    return unit.accountIds.map((id, idx) => ({
       id,
       label: labelById.get(id) ?? unit.accountLabels[idx] ?? id,
     }));
@@ -100,7 +99,7 @@ export function getEffortsForModel(
   if (!supportsEffort) return [];
   const models = getModelsForProvider(status, key);
   const found = modelId ? models.find((m) => m.id === modelId) : models[0];
-  if (found && found.efforts.length > 0) return found.efforts;
+  if (found) return found.efforts;
   return ["low", "medium", "high"];
 }
 
@@ -114,10 +113,11 @@ function defaultCandidateForProvider(
     (u) => normalizeProvider(u.provider) === normalizeProvider(provider),
   );
   const accountOptions = getUnitAccountOptions(unit, dbAccounts);
+  const hasExplicitEmptyAllowlist = unit?.accountIds !== undefined && unit.accountIds.length === 0;
   const accountId =
     preferredAccountId && accountOptions.some((a) => a.id === preferredAccountId)
       ? preferredAccountId
-      : (accountOptions[0]?.id ?? "default");
+      : (accountOptions[0]?.id ?? (hasExplicitEmptyAllowlist ? "" : "default"));
   const models = getModelsForProvider(status, provider);
   const firstModel = models[0];
   const efforts = getEffortsForModel(status, provider, firstModel?.id);
@@ -216,10 +216,36 @@ function cleanCandidate(candidate: AfReviewPolicyCandidate): AfReviewPolicyCandi
   const effort = candidate.effort?.trim() || undefined;
   return {
     provider: candidate.provider.trim(),
-    account_id: candidate.account_id.trim() || "default",
+    account_id: candidate.account_id.trim(),
     ...(model ? { model } : {}),
     ...(effort ? { effort } : {}),
   };
+}
+
+export function getDraftAccountBlockers(
+  draft: CodeReviewPolicyDraft,
+  status: AfReviewStatusResponse,
+): string[] {
+  const blockers: string[] = [];
+  const checkCandidate = (label: string, candidate: AfReviewPolicyCandidate) => {
+    const unit = status.units.find(
+      (u) => normalizeProvider(u.provider) === normalizeProvider(candidate.provider),
+    );
+    const explicitlyEmpty = unit?.accountIds !== undefined && unit.accountIds.length === 0;
+    if (explicitlyEmpty || !candidate.account_id.trim()) {
+      blockers.push(`${label} (${candidate.provider})`);
+    }
+  };
+  for (const slot of draft.slots) {
+    checkCandidate(slot.id, slot.primary);
+    for (let i = 0; i < slot.backups.length; i += 1) {
+      const backup = slot.backups[i];
+      if (backup) {
+        checkCandidate(`${slot.id} 대체 #${i + 1}`, backup);
+      }
+    }
+  }
+  return blockers;
 }
 
 export function buildUpdatePolicyPayload(
