@@ -14,7 +14,7 @@ use std::sync::{
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use desk_protocol::{
-    DeskClient, DeskConfig, FactoryAdmitRequest, FactoryAutonomyMode, FactoryItemRecord,
+    DeskClient, DeskConfig, DeskError, FactoryAdmitRequest, FactoryAutonomyMode, FactoryItemRecord,
     FactoryLoopRecord, FactoryProjectState, FactoryScorecard, IncidentRecordEntry,
     IncidentsStoreResponse, KillSwitchResponse, ScorecardParticipantRow,
 };
@@ -2020,7 +2020,7 @@ pub fn run() {
         .expect("created project id")
         .to_string();
 
-    runtime.block_on(async {
+    let (pane_inc_id, split_id) = runtime.block_on(async {
         let health = DeskClient::probe_health(&base_url)
             .await
             .expect("probe_health");
@@ -2082,6 +2082,7 @@ pub fn run() {
         let inc_id = reported.id.clone();
         assert!(!inc_id.is_empty(), "report must return incident id");
 
+        let mut split_id = None;
         for (ix, action) in [
             "forward-diagnostic",
             "reassign",
@@ -2090,7 +2091,6 @@ pub fn run() {
             "link",
             "publish-config",
             "approve",
-            "publish",
             "evaluate-reopen",
             "tracking",
         ]
@@ -2114,6 +2114,17 @@ pub fn run() {
                 .get_incidents_store()
                 .await
                 .expect("get_incidents_store");
+            if action == "split" {
+                assert_eq!(store.drafts.len(), 2);
+                let split = store
+                    .drafts
+                    .values()
+                    .find(|d| d.id != inc_id)
+                    .expect("split draft");
+                assert!(!split.id.is_empty());
+                assert_eq!(split.action, "split");
+                split_id = Some(split.id.clone());
+            }
             let draft = store
                 .drafts
                 .get(&inc_id)
@@ -2154,7 +2165,26 @@ pub fn run() {
                 Some("실서버 장애 초안 요약 보존 점검"),
                 "{action}: single draft lost summary"
             );
+            if action == "approve" {
+                let error = client
+                    .post_incident_action("publish", &payload)
+                    .await
+                    .expect_err("publishing without an enabled target must fail");
+                let DeskError::HttpStatus { status, message } = error else {
+                    panic!("expected HTTP conflict, got {error}");
+                };
+                assert_eq!(status, 409, "{message}");
+                let body: Value = serde_json::from_str(&message).expect("publish error JSON");
+                assert_eq!(body["error"]["code"], "publish_disabled");
+                assert_eq!(body["external_requests_sent"], 0);
+                assert_eq!(
+                    client.get_incident_draft(&inc_id).await.expect("get draft"),
+                    single,
+                    "rejected publish changed the approved draft"
+                );
+            }
         }
+        (inc_id, split_id.expect("split must create a second draft"))
     });
 
     Application::new().run(move |cx: &mut App| {
@@ -2387,23 +2417,22 @@ pub fn run() {
                 );
                 assert!(!p.is_daily_budget_exceeded());
                 let entries = p.incident_entries();
-                assert_eq!(entries.len(), 1);
-                assert_eq!(entries[0].action, "tracking");
+                assert_eq!(entries.len(), 2);
+                assert!(entries.iter().any(|e| e.id == split_id && e.action == "split"));
+                let original = entries.iter().find(|e| e.id == pane_inc_id).expect("original draft");
+                assert_eq!(original.action, "tracking");
                 assert_eq!(
-                    entries[0].resolved_summary(),
+                    original.resolved_summary(),
                     Some("실서버 장애 초안 요약 보존 점검")
                 );
-                assert_eq!(entries[0].resolved_target(), Some("owner/repo#42"));
+                assert_eq!(original.resolved_target(), Some("owner/repo#42"));
                 assert_eq!(
-                    FactoryIncidentsPane::incident_row_summary_text(&entries[0]),
+                    FactoryIncidentsPane::incident_row_summary_text(original),
                     "실서버 장애 초안 요약 보존 점검 · owner/repo#42"
                 );
             })
             .expect("assert cleared spendToday=24.0 / 40.0 and preserved incident summary");
 
-            let pane_inc_id = pane
-                .read_with(cx, |p, _| p.incident_entries()[0].id.clone())
-                .expect("read incident id");
             pane.update(cx, |p, cx| {
                 p.set_tab(FactoryIncidentsTab::Incidents, cx);
                 p.submit_incident_action("approve", Some(pane_inc_id.clone()), cx);
@@ -2414,13 +2443,16 @@ pub fn run() {
             loop {
                 let approved = pane
                     .read_with(cx, |p, _| {
-                        p.incident_entries().first().is_some_and(|e| {
-                            e.id == pane_inc_id
-                                && e.action == "approve"
-                                && e.resolved_summary()
-                                    == Some("실서버 장애 초안 요약 보존 점검")
-                                && e.resolved_target() == Some("owner/repo#42")
-                        })
+                        let entries = p.incident_entries();
+                        entries.len() == 2
+                            && entries.iter().any(|e| e.id == split_id && e.action == "split")
+                            && entries.iter().any(|e| {
+                                e.id == pane_inc_id
+                                    && e.action == "approve"
+                                    && e.resolved_summary()
+                                        == Some("실서버 장애 초안 요약 보존 점검")
+                                    && e.resolved_target() == Some("owner/repo#42")
+                            })
                     })
                     .expect("poll pane incident approve update");
                 if approved {
