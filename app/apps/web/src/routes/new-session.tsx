@@ -10,6 +10,7 @@ import { ConflictCard } from "@/components/project/conflict-card";
 import { NewSessionHeader } from "@/components/project/new-session-header";
 import { useDraftPolicy } from "@/components/project/use-draft-policy";
 import { useStartDraft } from "@/components/project/use-start-draft";
+import { MaterialDraftBanner, ProjectMaterialsPanel } from "@/components/project-materials-panel";
 import { ProjectTile } from "@/components/shell/sidebar/project-group";
 import { useI18n } from "@/lib/i18n";
 import { resolveDraftChoice } from "@/lib/new-session";
@@ -54,7 +55,7 @@ export function NewSessionPage({ projectId }: { projectId: string }) {
   // Settings → Providers → Agent sessions: provider, model and effort.
   const agent = useSnapshotData((s) => s.settings.providers.agent, null);
   const draft = useNewSessionStore((s) => getNewSessionDraft(s, projectId));
-  const { setChoice, setWorkKey } = useNewSessionStore.getState();
+  const { setChoice, setMaterialRef, setWorkKey } = useNewSessionStore.getState();
   const resolved = useMemo(
     () =>
       resolveDraftChoice(draft.choice, {
@@ -208,7 +209,7 @@ export function NewSessionPage({ projectId }: { projectId: string }) {
             </span>
             <span className="chip t-3xs font-mono" data-preflight="model">
               {resolved.provider
-                ? `${resolved.model ?? resolved.provider.displayName}${resolved.effort ? ` · ${t(`composer.effort.${resolved.effort}`)}` : ""}`
+                ? `${resolved.model === "default" ? t("composer.model.defaultShort") : (resolved.model ?? resolved.provider.displayName)}${resolved.effort ? ` · ${t(`composer.effort.${resolved.effort}`)}` : ""}`
                 : t("newSession.noProvider")}
             </span>
             <span className="chip t-3xs font-mono" data-preflight="permission">
@@ -253,6 +254,20 @@ export function NewSessionPage({ projectId }: { projectId: string }) {
             permissionGeneration={capturedGeneration}
             onDraftIssueChanged={start.clearIssueBlocked}
           />
+          <ProjectMaterialsPanel
+            key={`materials-${project.id}`}
+            project={project}
+            draftKey={draftKey}
+            lang={lang}
+            isComposing={activeComposing}
+            disabled={blockKind !== null || start.sending || Boolean(start.conflict)}
+            selectedMaterial={draft.materialRef ?? null}
+            onSelectMaterial={(material) => {
+              setMaterialRef(projectId, material);
+              start.clearMaterialBlocked();
+            }}
+            testIdPrefix="new-session-materials"
+          />
         </div>
       </div>
       {start.conflict && (
@@ -282,13 +297,17 @@ export function NewSessionPage({ projectId }: { projectId: string }) {
           />
         }
         pinnedBanner={
-          policy.message || start.issueBlocked || draft.starterIssue ? (
+          policy.message ||
+          start.issueBlocked ||
+          draft.starterIssue ||
+          start.materialBlocked ||
+          draft.materialRef ? (
             <div className="flex flex-col divide-y divide-[var(--line)]">
               {policy.message && (
                 <div
                   role="status"
                   data-testid="draft-policy"
-                  className="flex max-h-32 flex-wrap items-center gap-2 overflow-y-auto px-3 py-2 text-sm"
+                  className="flex max-h-32 flex-wrap items-center gap-[var(--s2u)] overflow-y-auto px-[var(--s3u)] py-[var(--s2u)] text-sm"
                 >
                   <span>{policy.message}</span>
                   {policy.candidates.map(({ provider, model, account }) => (
@@ -325,7 +344,7 @@ export function NewSessionPage({ projectId }: { projectId: string }) {
                   role="status"
                   data-testid="starter-issue-send-blocked"
                   data-revalidation-status={start.issueBlocked.reason}
-                  className="flex flex-wrap items-center justify-between gap-2 px-3 py-2 text-xs text-[var(--fg)]"
+                  className="flex flex-wrap items-center justify-between gap-[var(--s2u)] px-[var(--s3u)] py-[var(--s2u)] text-xs text-[var(--fg)]"
                 >
                   <div className="min-w-0 flex-1">
                     <p className="font-medium text-[var(--needs)]">
@@ -353,7 +372,7 @@ export function NewSessionPage({ projectId }: { projectId: string }) {
                   role="status"
                   data-testid="starter-issue-draft-pill"
                   data-issue-number={draft.starterIssue.number}
-                  className="flex flex-wrap items-center justify-between gap-2 px-3 py-2 text-xs text-[var(--fg2)]"
+                  className="flex flex-wrap items-center justify-between gap-[var(--s2u)] px-[var(--s3u)] py-[var(--s2u)] text-xs text-[var(--fg2)]"
                 >
                   <span className="min-w-0 flex-1">
                     {starterCopy.issueDraftBanner(draft.starterIssue.number)}
@@ -369,6 +388,16 @@ export function NewSessionPage({ projectId }: { projectId: string }) {
                   </button>
                 </div>
               )}
+              <MaterialDraftBanner
+                lang={lang}
+                material={draft.materialRef ?? null}
+                blocked={start.materialBlocked}
+                busy={start.sending}
+                refreshing={start.refreshingMaterial}
+                onUnlink={start.unlinkMaterial}
+                onRefresh={() => void start.refreshMaterial()}
+                testIdPrefix="new-session-material"
+              />
             </div>
           ) : null
         }

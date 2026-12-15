@@ -16,6 +16,7 @@ public struct EvidenceListView: View {
     private let onOpen: (BoardCard) -> Void
     private let onOpenSession: ((ProjectSessionSummary, ProjectSummary) -> Void)?
     private let onAttachMaterialToHome: ((ProjectSummary, AttachedMaterialDraft) -> Void)?
+    private let onNewSession: ((ProjectSummary) -> Void)?
     private let onOpenQa: (() -> Void)?
     private let onPair: () -> Void
     @State private var selectedProjectId: String?
@@ -33,6 +34,7 @@ public struct EvidenceListView: View {
         onOpen: @escaping (BoardCard) -> Void,
         onOpenSession: ((ProjectSessionSummary, ProjectSummary) -> Void)? = nil,
         onAttachMaterialToHome: ((ProjectSummary, AttachedMaterialDraft) -> Void)? = nil,
+        onNewSession: ((ProjectSummary) -> Void)? = nil,
         onOpenQa: (() -> Void)? = nil,
         onPair: @escaping () -> Void
     ) {
@@ -43,6 +45,7 @@ public struct EvidenceListView: View {
         self.onOpen = onOpen
         self.onOpenSession = onOpenSession
         self.onAttachMaterialToHome = onAttachMaterialToHome
+        self.onNewSession = onNewSession
         self.onOpenQa = onOpenQa
         self.onPair = onPair
     }
@@ -229,6 +232,7 @@ public struct EvidenceListView: View {
                                         connection: connection,
                                         open: onOpenSession,
                                         onAttachMaterialToHome: onAttachMaterialToHome,
+                                        onNewSession: onNewSession,
                                         page: $page
                                     )
                                 }

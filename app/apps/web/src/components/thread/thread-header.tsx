@@ -198,7 +198,6 @@ export function ThreadHeader({ session, running }: { session: Session; running: 
         {session.forkedFrom && (
           <ForkedFromChip origin={session.forkedFrom} className="hidden @[48rem]:inline-flex" />
         )}
-        <SessionCostChip sessionId={session.id} className="hidden @[40rem]:inline-flex" />
         {/* Agents show their model and permissions under the message box; the PM and the
             orchestrator have no permission picker there, so their read-only badge stays. */}
         {(session.role === "orchestrator" || session.role === "pm") && <ReadOnlyBadge />}
@@ -206,6 +205,7 @@ export function ThreadHeader({ session, running }: { session: Session; running: 
       </div>
 
       <div className="ml-auto flex shrink-0 items-center gap-0.5">
+        <SessionCostChip sessionId={session.id} className="mr-(--s1u) shrink-0 px-(--s2u)" />
         {everyday && <EverydayPromoteMenu session={session} />}
         {(hasRightPanel(session) || layout.sideChat?.parentSessionId === session.id) && (
           <Tooltip>

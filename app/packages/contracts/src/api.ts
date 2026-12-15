@@ -27,6 +27,7 @@ import {
 import { ProjectExecutionBackend } from "./execution";
 import { UserInput } from "./input";
 import { FollowupsItem } from "./items";
+import { MaterialRef } from "./project-materials";
 import { AfScope, BrokenExecutable, ProviderInfo, RuntimeResponse } from "./provider";
 import { ProviderAccountId } from "./provider-accounts";
 import { ConflictDecision, StartedBy, StartWorkResult, WorkKey } from "./work";
@@ -320,6 +321,7 @@ export const StartSessionRequest = z.object({
   replacesConflict: Id.optional(),
   af_run: z.string().optional(),
   afScope: AfScope.optional(),
+  materialRef: MaterialRef.optional(),
 });
 export type StartSessionRequest = z.infer<typeof StartSessionRequest>;
 export type StartSessionRequestInit = z.input<typeof StartSessionRequest>;
@@ -580,8 +582,8 @@ export type SessionDetail = z.infer<typeof SessionDetail>;
 /** `POST /api/sessions/:id/messages`. */
 export const SendMessageRequest = z.object({
   input: UserInput,
-  /** What to do while a turn is running: queue (default), steer into it, or reject. */
   whenBusy: z.enum(["queue", "steer", "reject"]).default("queue"),
+  materialRef: MaterialRef.optional(),
 });
 export type SendMessageRequest = z.infer<typeof SendMessageRequest>;
 export type SendMessageRequestInit = z.input<typeof SendMessageRequest>;

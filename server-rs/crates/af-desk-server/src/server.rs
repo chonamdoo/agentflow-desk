@@ -63,6 +63,10 @@ use crate::http1::{
     is_valid_http_host, parse_content_length_header, payload_too_large_response, read_bounded_body,
 };
 use crate::lock::DeskServerLock;
+use crate::lsp_manager::{
+    LspManager,
+    routes::{LspRouteContext, try_handle_lsp},
+};
 use crate::model_discovery::{ModelDiscoveryCache, ProvidersUpdatedNotifier};
 use crate::oncall_repro::{OncallReproContext, is_oncall_repro_disabled, try_handle_oncall_repro};
 use crate::proxy::{
@@ -170,6 +174,7 @@ pub struct ServerState {
     pub factory_supervisor: Option<Arc<FactorySupervisor>>,
     pub power_gate: Arc<crate::power_gate::PowerGate>,
     pub provider_update: Arc<crate::provider_update::ProviderUpdateManager>,
+    pub lsp_manager: Arc<LspManager>,
     qa_browser: Option<Arc<QaBrowserManager>>,
     live_browser: Option<Arc<LiveBrowserManager>>,
     pub executed_startup_steps: Vec<StartupStep>,
@@ -191,7 +196,10 @@ impl ServerState {
     }
 
     pub fn af_attach_read_view(&self) -> Arc<dyn AfAttachReadView> {
-        Arc::new(AfAttachRead::new(self.af_attach.clone()))
+        Arc::new(AfAttachRead::new(
+            self.af_attach.clone(),
+            self.data_dir.clone(),
+        ))
     }
 
     pub async fn set_test_live_browser_bin(&self, bin: Option<PathBuf>) {
@@ -393,6 +401,7 @@ impl ServerState {
         if let Some(db) = self.db.clone() {
             spawn_af_inbox_broadcaster(
                 &supervisor,
+                dir.clone(),
                 db,
                 Arc::clone(&self.batch4_state),
                 self.shutdown_tx.subscribe(),
@@ -474,12 +483,19 @@ impl ServerState {
                     let _ = opened.reconcile_orphaned_rooms_on_boot()?;
                     let _ =
                         crate::room_runner::reconcile_all_unknown_room_queue_launches(&opened, dir);
+                    let _ = opened.reconcile_orphaned_bot_routine_runs_on_boot()?;
+                    let _ = opened.expire_pending_session_tool_approvals(
+                        false,
+                        "server_restarted",
+                        &chrono::Utc::now().to_rfc3339(),
+                    )?;
                     let _ = opened.revoke_all_session_work_items_tokens()?;
                     crate::policy_shadow::log_provider_policy_seed(
                         "boot",
                         opened.seed_initial_provider_policy_before_clients(dir),
                     );
                     crate::work_items::cleanup_stale_session_work_items_mcp_files(dir);
+                    crate::lsp_manager::bridge::cleanup_stale_lsp_bridge_mcp_files(dir);
                     crate::mcp_marketplace_runtime::cleanup_stale_external_mcp_files(dir);
                     if config.host_mode == HostMode::Normal
                         && let Err(err) =
@@ -605,6 +621,15 @@ impl ServerState {
             None
         };
         let provider_update = Arc::new(crate::provider_update::ProviderUpdateManager::new());
+        let lsp_manager = LspManager::start(
+            data_dir
+                .as_deref()
+                .unwrap_or(&config.lock_home)
+                .to_path_buf(),
+            config.instance_id.clone(),
+            shutdown_tx.subscribe(),
+            db.clone(),
+        );
         if config.legacy_upstream.is_none()
             && let Some(dir) = &data_dir
         {
@@ -631,6 +656,7 @@ impl ServerState {
         batch2_state.set_power_gate(Some(Arc::clone(&power_gate)));
         batch3_state.set_power_gate(Some(Arc::clone(&power_gate)));
         batch3_state.set_live_browser(live_browser.clone());
+        batch3_state.set_lsp_manager(Some(Arc::clone(&lsp_manager)));
         if config.legacy_upstream.is_none() {
             power_gate.refresh().await;
             power_gate.spawn_poller(shutdown_tx.subscribe());
@@ -695,6 +721,11 @@ impl ServerState {
         if config.legacy_upstream.is_none()
             && let Some(notify_db) = &db
         {
+            crate::orchestration::fleet_runtime::sync_global_hold_with_estop(
+                notify_db,
+                &batch3_state.orchestration().fleet,
+            )
+            .await;
             model_discovery.set_on_updated(Some(build_providers_updated_notifier(
                 Arc::clone(notify_db),
                 Arc::clone(&batch4_state),
@@ -901,6 +932,7 @@ impl ServerState {
             factory_supervisor: None,
             power_gate,
             provider_update,
+            lsp_manager,
             qa_browser,
             live_browser,
             executed_startup_steps,
@@ -1413,6 +1445,13 @@ impl RunningServer {
         self.state.provider_update.set_timeout_override(timeout);
     }
 
+    #[cfg(any(test, feature = "test-support"))]
+    pub(crate) fn set_test_material_ref_guard_disabled(&self, disabled: bool) {
+        self.state
+            .batch2_state
+            .set_test_material_ref_guard_disabled(disabled);
+    }
+
     /// Returns the number of currently active turns tracked by the server.
     pub fn active_turn_count(&self) -> usize {
         self.state
@@ -1865,6 +1904,7 @@ where
     if let Some(manager) = &state.live_browser {
         manager.shutdown().await;
     }
+    state.lsp_manager.shutdown().await;
     state.batch4_state.pty_sessions.shutdown_all().await;
     state.computer_use.terminate_all_helpers().await;
     state.provider_update.shutdown().await;
@@ -3483,6 +3523,9 @@ fn capability_probe(state: &ServerState) -> ProbeCtx<'_> {
         .with_data_dir(state.data_dir.as_deref())
         .with_qa_browser(state.qa_browser.as_deref())
         .with_live_browser(state.live_browser.as_deref())
+        .with_lsp_runtime_disabled(
+            state.lsp_manager.is_disabled() || state.lsp_manager.is_policy_disabled(),
+        )
 }
 
 fn is_bot_workflow_run_path(method: &Method, decoded_path: &str) -> bool {
@@ -3707,6 +3750,27 @@ async fn dispatch_authenticated(
         }
     }
 
+    if !proxy_only
+        && let Some(resp) = try_handle_lsp(
+            &parts.method,
+            &decoded_path,
+            &LspRouteContext {
+                manager: &state.lsp_manager,
+                host_mode: state.host_state.current_mode(),
+                actor: &actor,
+                body: &body_bytes,
+                csp_host: csp_host_ref,
+                skip_csp,
+            },
+        )
+        .await
+    {
+        return Ok(finalize_local_response(
+            attach_cookie(resp, set_cookie),
+            parts.method == Method::HEAD,
+        ));
+    }
+
     if !proxy_only && let (Some(db), Some(data_dir)) = (state.db.as_ref(), state.data_dir.as_ref())
     {
         if state.upstream.is_none() {
@@ -3767,6 +3831,7 @@ async fn dispatch_authenticated(
         }
         let batch1_ctx = Batch1Context {
             grant: crate::policy_shadow::elevation_grant_for_actor(&actor),
+            actor: &actor,
             db,
             af_attach: Some(state.af_attach_read_view()),
             data_dir,

@@ -2097,6 +2097,7 @@ async fn run_room_cli_pass(
                     .as_ref()
                     .map(|session| session.attachment.clone()),
                 session_work_items_mcp: None,
+                lsp_bridge_mcp: None,
                 skill_mcp: skill_context.attachment(),
                 external_mcp: external_mcp_session
                     .as_ref()
@@ -4537,6 +4538,27 @@ async fn execute_room_chain(
                 match outcome.next_bot_id {
                     Some(next_id) => current_bot_id = next_id,
                     None => {
+                        if cancel_rx.try_recv().is_ok() {
+                            return;
+                        }
+                        let followup_host_mode = runtime.state.current_host_mode();
+                        let followup_blocked = run_db(&runtime.db, move |db| {
+                            let (estop_now, _, current_epoch) = db.get_estop_state()?;
+                            Ok(crate::policy_shadow::enforce_stop_with_input(
+                                af_protocol::policy::StopInput {
+                                    host_mode: followup_host_mode,
+                                    estop: estop_now || current_epoch != estop_epoch,
+                                    scope_paused: false,
+                                    project_paused: false,
+                                },
+                            )
+                            .is_err())
+                        })
+                        .await
+                        .unwrap_or(true);
+                        if followup_blocked {
+                            return;
+                        }
                         if outcome.room["state"].as_str() == Some("COMPLETED")
                             && let Some((steered_msg_id, steered_content, steered_reply_target_val)) =
                                 latest_unhandled_steer_after_seq(

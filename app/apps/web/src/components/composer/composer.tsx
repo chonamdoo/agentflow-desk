@@ -1,6 +1,7 @@
 import {
   isEverydaySession,
   isSideChatSession,
+  type MaterialRef,
   type Session,
   type UserInputInit,
 } from "@codeden/contracts";
@@ -29,6 +30,7 @@ import { toast } from "sonner";
 import {
   formatHomeProjectRequestError,
   type HomeProjectInterceptDecision,
+  wasHomeProjectErrorShownInline,
 } from "@/components/orchestration/home-project-request-controller";
 import { Button } from "@/components/ui/button";
 import { type SendMode, useClient } from "@/lib/api";
@@ -49,7 +51,6 @@ import {
   useComposerDraftAuthEpoch,
 } from "@/stores/composer-draft-storage";
 import { draftsLocked, useConnectionStore } from "@/stores/connection";
-import { clearSubmittedDraft } from "./submitted-draft";
 import { useLayoutStore } from "@/stores/layout";
 import { useTranscriptsStore } from "@/stores/transcripts";
 import {
@@ -62,6 +63,7 @@ import {
 import { useAccountRecovery } from "./session-account";
 import { SessionOptions } from "./session-options";
 import { hasCompletedAssistantReply, parseSideChatDraft } from "./side-chat-command";
+import { clearSubmittedDraft } from "./submitted-draft";
 import { SuggestionMenu, suggestionOptionId, suggestionStatus } from "./suggestion-menu";
 import { applyTrigger } from "./trigger";
 import { type SuggestionSource, useSuggestions } from "./use-suggestions";
@@ -144,6 +146,11 @@ export function Composer({
   const onKeyDown = (e: KeyboardEvent<HTMLTextAreaElement>) => {
     if (e.nativeEvent.isComposing || e.keyCode === 229) return;
     const unmodified = !e.shiftKey && !e.ctrlKey && !e.metaKey && !e.altKey;
+    if (suggestions.open && e.key === "Escape") {
+      e.preventDefault();
+      suggestions.dismiss();
+      return;
+    }
     if (suggestions.open && suggestions.items.length > 0) {
       const n = suggestions.items.length;
       if (e.key === "ArrowDown") {
@@ -160,11 +167,6 @@ export function Composer({
         e.preventDefault();
         const s = suggestions.items[suggestions.active];
         if (s && !s.disabledReason) pick(s.insert);
-        return;
-      }
-      if (e.key === "Escape") {
-        e.preventDefault();
-        suggestions.dismiss();
         return;
       }
     }
@@ -185,7 +187,15 @@ export function Composer({
       placeholder={placeholder}
       onKeyDown={onKeyDown}
       onCaret={setCaret}
+      onOpenSuggestions={suggestions.reopen}
       textareaRef={ref}
+      shortcuts={
+        source.kind === "project" && !source.provider
+          ? "mentions"
+          : source.kind === "role" && !source.projectId
+            ? "commands"
+            : "all"
+      }
       combobox={{
         listId,
         open: suggestions.open,
@@ -260,6 +270,7 @@ export function Composer({
         <Button
           size="icon-sm"
           className="rounded-full bg-[var(--action,var(--foreground))] text-[var(--action-ink,var(--background))] transition-transform hover:scale-105 hover:bg-[var(--action-hover,var(--foreground))]/90"
+          data-composer-submit=""
           onClick={() => submit()}
           disabled={!canSend || sending}
           aria-label={
@@ -270,6 +281,7 @@ export function Composer({
               : t("role.send")
           }
         >
+          {!running && <span className="message-submit-label">{t("role.send")}</span>}
           {running ? mode === "steer" && canSteer ? <Zap /> : <ListPlus /> : <ArrowUp />}
         </Button>
       )}
@@ -343,10 +355,13 @@ export function SessionComposer({
   onMessageSent,
   beforeSend,
   onSendSuccess,
+  onSendError,
+  materialRef,
   checkInterceptSend,
   onInterceptBlocked,
   onInterceptSend,
   interceptSending = false,
+  deferClearOnIntercept = false,
 }: {
   session: Session;
   running: boolean;
@@ -358,10 +373,13 @@ export function SessionComposer({
   onMessageSent?: () => void;
   beforeSend?: (input: UserInputInit) => Promise<boolean>;
   onSendSuccess?: (projectId: string | null) => void;
+  onSendError?: (error: unknown) => void;
+  materialRef?: MaterialRef | null;
   checkInterceptSend?: (input: UserInputInit) => HomeProjectInterceptDecision;
   onInterceptBlocked?: (targetLabel: string, content: string, message: string) => void;
   onInterceptSend?: (input: UserInputInit) => Promise<unknown>;
   interceptSending?: boolean;
+  deferClearOnIntercept?: boolean;
 }) {
   const client = useClient();
   const { lang, t } = useI18n();
@@ -402,6 +420,8 @@ export function SessionComposer({
   activeSessionIdRef.current = session.id;
   const activeProjectIdRef = useRef(session.projectId);
   activeProjectIdRef.current = session.projectId;
+  const onSendErrorRef = useRef(onSendError);
+  onSendErrorRef.current = onSendError;
   const inFlightSendSessionsRef = useRef<Set<string>>(new Set());
   const inFlightStopSessionsRef = useRef<Set<string>>(new Set());
   const provider = providers.find((p) => p.id === session.provider);
@@ -422,6 +442,7 @@ export function SessionComposer({
       sendMode,
       input,
       targetSession,
+      attachedMaterialRef,
     }: {
       sendMode: SendMode;
       input: UserInputInit;
@@ -431,22 +452,45 @@ export function SessionComposer({
       targetSession: Session;
       epoch: number;
       submittedDraft: Draft;
+      attachedMaterialRef?: MaterialRef | null;
+      deferClear: boolean;
     }) => {
       if (!draftActionAllowed(epoch) || isClientDisconnected()) {
         return Promise.reject(createOfflineApiError(lang));
       }
-      return sendToSession(client, targetSession, input, sendMode);
+      return sendToSession(
+        client,
+        targetSession,
+        input,
+        sendMode,
+        attachedMaterialRef ? { materialRef: attachedMaterialRef } : undefined,
+      );
     },
-    onMutate: ({ sessionId: targetSessionId, submittedDraft, epoch }) =>
-      clearSubmittedDraft(targetSessionId, submittedDraft, epoch),
-    onSuccess: (_d, { sendMode, targetProjectId, delivered, epoch }) => {
+    onMutate: ({ sessionId: targetSessionId, submittedDraft, epoch, deferClear }) =>
+      deferClear ? undefined : clearSubmittedDraft(targetSessionId, submittedDraft, epoch),
+    onSuccess: (
+      _d,
+      {
+        sendMode,
+        targetProjectId,
+        sessionId: targetSessionId,
+        submittedDraft,
+        delivered,
+        epoch,
+        deferClear,
+      },
+    ) => {
       if (epoch !== getComposerDraftAuthEpoch()) return;
+      if (deferClear) {
+        clearSubmittedDraft(targetSessionId, submittedDraft, epoch);
+      }
       if (sendMode === "steer") toast(t("composer.sentToRunningTurn"));
       delivered?.(targetProjectId);
     },
-    onError: (e, { epoch }, restore) => {
+    onError: (e, { epoch, deferClear }, restore) => {
       if (epoch !== getComposerDraftAuthEpoch()) return;
-      restore?.(e);
+      if (!deferClear) restore?.(e);
+      onSendErrorRef.current?.(e);
       toast.error(t("role.sendError"), { description: e.message });
     },
     onSettled: (_d, _e, { sessionId: targetSessionId }) => {
@@ -468,6 +512,7 @@ export function SessionComposer({
       delivered: typeof onSendSuccess;
       epoch: number;
       submittedDraft: Draft;
+      deferClear: boolean;
     }) => {
       if (!draftActionAllowed(epoch) || isClientDisconnected()) {
         return Promise.reject(createOfflineApiError(lang));
@@ -477,16 +522,25 @@ export function SessionComposer({
         return result;
       });
     },
-    onMutate: ({ sessionId: targetSessionId, submittedDraft, epoch }) =>
-      clearSubmittedDraft(targetSessionId, submittedDraft, epoch),
-    onSuccess: (_d, { targetProjectId, delivered, epoch }) => {
+    onMutate: ({ sessionId: targetSessionId, submittedDraft, epoch, deferClear }) =>
+      deferClear ? undefined : clearSubmittedDraft(targetSessionId, submittedDraft, epoch),
+    onSuccess: (
+      _d,
+      { targetProjectId, sessionId: targetSessionId, submittedDraft, delivered, epoch, deferClear },
+    ) => {
       if (epoch !== getComposerDraftAuthEpoch()) return;
+      if (deferClear) {
+        clearSubmittedDraft(targetSessionId, submittedDraft, epoch);
+      }
       delivered?.(targetProjectId);
     },
-    onError: (e, { epoch }, restore) => {
+    onError: (e, { epoch, deferClear }, restore) => {
       if (epoch !== getComposerDraftAuthEpoch()) return;
-      restore?.(e);
-      toast.error(t("role.sendError"), { description: formatHomeProjectRequestError(e) });
+      if (!deferClear) restore?.(e);
+      onSendErrorRef.current?.(e);
+      if (!wasHomeProjectErrorShownInline(e)) {
+        toast.error(t("role.sendError"), { description: formatHomeProjectRequestError(e) });
+      }
     },
     onSettled: (_d, _e, { sessionId: targetSessionId }) => {
       inFlightSendSessionsRef.current.delete(targetSessionId);
@@ -620,6 +674,7 @@ export function SessionComposer({
         delivered: onSendSuccess,
         epoch,
         submittedDraft,
+        deferClear: deferClearOnIntercept,
       });
       return;
     }
@@ -633,6 +688,8 @@ export function SessionComposer({
       targetSession,
       epoch,
       submittedDraft,
+      attachedMaterialRef: materialRef ?? null,
+      deferClear: Boolean(materialRef),
     });
   };
 
@@ -692,13 +749,16 @@ export function SessionComposer({
         }
         pinnedBanner={
           missingContext ? (
-            <div role="alert" className="text-sm">
+            <div role="alert" className="px-[var(--s3u)] py-[var(--s2u)] text-sm">
               {t(missingContext)}
             </div>
           ) : recovery.data ? (
             <>
               {pinnedBanner}
-              <div role="alert" className="flex items-center justify-between gap-2 text-sm">
+              <div
+                role="alert"
+                className="flex items-center justify-between gap-[var(--s2u)] px-[var(--s3u)] py-[var(--s2u)] text-sm"
+              >
                 전송 전에 서버에서 계정을 확인해 주세요.
                 <Button
                   type="button"

@@ -1,8 +1,9 @@
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use af_desk_db::write::{new_uuid, now_iso};
-use af_desk_db::{DeskDb, InboxItemRecord};
-use serde_json::{Value, json};
+use af_desk_db::{DeskDb, InboxItemRecord, ProjectedNeedsYouRun, ProjectionReader};
+use serde_json::{Map, Value, json};
 use tokio::sync::watch;
 
 use crate::event_hub::Batch4State;
@@ -45,12 +46,13 @@ impl AfInboxVersion {
 
 static AF_INBOX_VERSION: OnceLock<AfInboxVersion> = OnceLock::new();
 
-pub fn versioned_af_inbox(
+pub fn versioned_af_inbox_with_dir(
+    data_dir: Option<&Path>,
     supervisor: Option<&AfAttachSupervisor>,
 ) -> (Vec<InboxItemRecord>, Value) {
     AF_INBOX_VERSION
         .get_or_init(AfInboxVersion::new)
-        .versioned(|| computed_af_inbox(supervisor))
+        .versioned(|| computed_af_inbox_with_dir(data_dir, supervisor))
 }
 
 pub fn is_af_inbox_id(id: &str) -> bool {
@@ -148,27 +150,373 @@ fn computed_item(card: &AttachBlockedCard) -> Option<InboxItemRecord> {
     })
 }
 
-pub fn computed_af_inbox(supervisor: Option<&AfAttachSupervisor>) -> Vec<InboxItemRecord> {
-    let Some(supervisor) = supervisor else {
-        return Vec::new();
+pub fn is_valid_text_decision_argv(argv: &[String]) -> bool {
+    argv.len() == 9
+        && argv[0] == "decision"
+        && argv[1] == "answer"
+        && argv[2] == "--worktree"
+        && !argv[3].is_empty()
+        && argv[4] == "--run"
+        && !argv[5].is_empty()
+        && argv[6] == "--id"
+        && !argv[7].is_empty()
+        && argv[8] == "--text-stdin"
+}
+
+pub fn is_valid_conditional_choice_argv(argv: &[String]) -> bool {
+    argv.len() == 11
+        && argv[0] == "decision"
+        && argv[1] == "answer"
+        && argv[2] == "--worktree"
+        && !argv[3].is_empty()
+        && argv[4] == "--run"
+        && !argv[5].is_empty()
+        && argv[6] == "--option"
+        && !argv[7].is_empty()
+        && !argv[7].starts_with('0')
+        && argv[7].bytes().all(|b| b.is_ascii_digit())
+        && argv[8] == "--if-unanswered"
+        && argv[9] == "--"
+        && !argv[10].is_empty()
+}
+
+fn parse_non_empty_argv(val: Option<&Value>) -> Option<Vec<String>> {
+    let items = val?.as_array()?;
+    if items.is_empty() {
+        return None;
+    }
+    let mut out = Vec::with_capacity(items.len());
+    for item in items {
+        let s = item.as_str()?;
+        if s.is_empty() {
+            return None;
+        }
+        out.push(s.to_string());
+    }
+    Some(out)
+}
+
+pub fn af_action_key(action: &Value) -> Option<String> {
+    let obj = action.as_object()?;
+    let op = obj.get("op").and_then(Value::as_str)?;
+    if !matches!(op, "approve" | "spec_approve" | "spec_confirm" | "decide") {
+        return None;
+    }
+    let approval_id = match obj.get("approval_id") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(s)) => Some(s.as_str()),
+        Some(_) => return None,
     };
-    let mut items: Vec<InboxItemRecord> = supervisor
-        .attach_report()
-        .blocked
-        .iter()
-        .filter_map(computed_item)
-        .collect();
+    let token = match obj.get("token") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(s)) => Some(s.as_str()),
+        Some(_) => return None,
+    };
+    let rev = match obj.get("rev") {
+        None | Some(Value::Null) => None,
+        Some(Value::Number(n)) => Some(n.clone()),
+        Some(_) => return None,
+    };
+    let decision = match obj.get("decision") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(s)) if !s.is_empty() => Some(s.as_str()),
+        Some(_) => return None,
+    };
+    let argv = match obj.get("argv") {
+        None | Some(Value::Null) => None,
+        Some(v) => Some(parse_non_empty_argv(Some(v))?),
+    };
+    let input = match obj.get("input") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(s)) if s == "text" => Some("text"),
+        Some(_) => return None,
+    };
+    if op == "decide" {
+        decision?;
+    } else {
+        argv.as_ref()?;
+    }
+    if input == Some("text") {
+        if op != "decide" || !argv.as_deref().is_some_and(is_valid_text_decision_argv) {
+            return None;
+        }
+        return serde_json::to_string(&json!([
+            op,
+            approval_id,
+            token,
+            rev,
+            decision,
+            argv,
+            "text"
+        ]))
+        .ok();
+    }
+    serde_json::to_string(&json!([op, approval_id, token, rev, decision, argv])).ok()
+}
+
+pub fn af_action_choice_key(choice: &Value) -> Option<String> {
+    let obj = choice.as_object()?;
+    let label = obj.get("label").and_then(Value::as_str)?;
+    if label.is_empty() {
+        return None;
+    }
+    let value = match obj.get("value") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(s)) => Some(s.as_str()),
+        Some(_) => return None,
+    };
+    let argv = parse_non_empty_argv(obj.get("argv"))?;
+    serde_json::to_string(&json!([label, value, argv])).ok()
+}
+
+fn map_board_action_kind(op: &str) -> Option<&'static str> {
+    match op {
+        "approve" => Some("approval"),
+        "decide" => Some("question"),
+        "spec_approve" | "spec_confirm" => Some("spec_approval"),
+        _ => None,
+    }
+}
+
+fn build_board_action_resolution(
+    entry: &ProjectedNeedsYouRun,
+    action: &Value,
+    idx: usize,
+) -> Value {
+    let mut payload_action = Map::new();
+    let op = action.get("op").and_then(Value::as_str).unwrap_or("");
+    payload_action.insert("op".to_string(), Value::String(op.to_string()));
+    for key in [
+        "label",
+        "decision",
+        "question",
+        "delta",
+        "approval_id",
+        "token",
+    ] {
+        if let Some(s) = action.get(key).and_then(Value::as_str) {
+            payload_action.insert(key.to_string(), Value::String(s.to_string()));
+        }
+    }
+    if let Some(input) = action.get("input").and_then(Value::as_str)
+        && input == "text"
+    {
+        payload_action.insert("input".to_string(), Value::String("text".to_string()));
+    }
+    if let Some(rev) = action.get("rev").and_then(Value::as_number) {
+        payload_action.insert("rev".to_string(), Value::Number(rev.clone()));
+    }
+    if let Some(argv) = action.get("argv").filter(|v| v.is_array()) {
+        payload_action.insert("argv".to_string(), argv.clone());
+    }
+    if let Some(choices) = action.get("choices").filter(|v| v.is_array()) {
+        payload_action.insert("choices".to_string(), choices.clone());
+    }
+
+    let action_key = af_action_key(action);
+    let body = match (entry.run.as_deref(), action_key) {
+        (Some(run), Some(key)) => json!({
+            "project": entry.project,
+            "run": run,
+            "op": op,
+            "index": idx,
+            "action_key": key,
+        }),
+        _ => Value::Null,
+    };
+
+    let mut af = Map::new();
+    af.insert("op".to_string(), Value::String("act".to_string()));
+    af.insert(
+        "endpoint".to_string(),
+        Value::String("/api/af/act".to_string()),
+    );
+    af.insert("body".to_string(), body);
+    af.insert("project".to_string(), Value::String(entry.project.clone()));
+    af.insert("cardKey".to_string(), Value::String(entry.card_key.clone()));
+    af.insert("action".to_string(), Value::Object(payload_action));
+    if let Some(run) = &entry.run {
+        af.insert("run".to_string(), Value::String(run.clone()));
+    }
+    if let Some(argv) = action.get("argv").filter(|v| v.is_array()) {
+        af.insert("argv".to_string(), argv.clone());
+    }
+    json!({ "af": Value::Object(af) })
+}
+
+fn deterministic_board_entry_timestamp(entry: &ProjectedNeedsYouRun) -> String {
+    entry
+        .row_json
+        .as_ref()
+        .and_then(|row| {
+            row.get("waiting")
+                .and_then(|w| w.get("since"))
+                .and_then(Value::as_str)
+                .or_else(|| row.get("updated_at").and_then(Value::as_str))
+                .or_else(|| row.get("created_at").and_then(Value::as_str))
+        })
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string)
+        .unwrap_or_else(|| "1970-01-01T00:00:00Z".to_string())
+}
+
+fn computed_board_inbox(data_dir: &Path) -> Vec<InboxItemRecord> {
+    let entries = ProjectionReader::for_data_dir(data_dir).list_needs_you_board_entries();
+    let mut items = Vec::new();
+    for entry in entries {
+        let timestamp = deterministic_board_entry_timestamp(&entry);
+        let actions = entry
+            .row_json
+            .as_ref()
+            .and_then(|row| row.get("actions"))
+            .and_then(Value::as_array);
+        let mut emitted = false;
+        if let Some(actions) = actions {
+            for (idx, action) in actions.iter().enumerate() {
+                let Some(op) = action.get("op").and_then(Value::as_str) else {
+                    continue;
+                };
+                let Some(kind) = map_board_action_kind(op) else {
+                    continue;
+                };
+                emitted = true;
+                let title = action
+                    .get("label")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                    .map(ToString::to_string)
+                    .unwrap_or_else(|| match entry.title.as_deref() {
+                        Some(t) if !t.is_empty() => format!("Action needed: {t}"),
+                        _ => format!("Action needed: {}", entry.card_key),
+                    });
+                let body = action
+                    .get("question")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                    .or_else(|| {
+                        action
+                            .get("delta")
+                            .and_then(Value::as_str)
+                            .filter(|s| !s.is_empty())
+                    })
+                    .map(ToString::to_string)
+                    .or_else(|| {
+                        entry
+                            .title
+                            .as_deref()
+                            .filter(|t| !t.is_empty())
+                            .map(|t| format!("Action required for {t}"))
+                    });
+                let id = format!("af:{}:{}:{kind}:{idx}", entry.project, entry.card_key);
+                let resolution = build_board_action_resolution(&entry, action, idx);
+                items.push(InboxItemRecord {
+                    id,
+                    kind: kind.to_string(),
+                    status: "open".to_string(),
+                    priority: "high".to_string(),
+                    notify: "needs_you".to_string(),
+                    title,
+                    body,
+                    project_id: Some(entry.project.clone()),
+                    session_id: None,
+                    thread_id: None,
+                    item_id: None,
+                    request_id: entry.request_id.clone(),
+                    issue: None,
+                    pr: None,
+                    automation_run_id: None,
+                    attempts: 1,
+                    created_at: timestamp.clone(),
+                    updated_at: timestamp.clone(),
+                    resolved_at: None,
+                    resolution: Some(resolution),
+                });
+            }
+        }
+        if !emitted {
+            let waiting_human = entry
+                .row_json
+                .as_ref()
+                .and_then(|row| row.get("waiting"))
+                .and_then(|w| w.get("kind"))
+                .and_then(Value::as_str)
+                == Some("human");
+            if waiting_human {
+                let id = format!("af:{}:{}:approval", entry.project, entry.card_key);
+                let title = match entry.title.as_deref() {
+                    Some(t) if !t.is_empty() => format!("Action needed: {t}"),
+                    _ => format!("Action needed: {}", entry.card_key),
+                };
+                items.push(InboxItemRecord {
+                    id,
+                    kind: "approval".to_string(),
+                    status: "open".to_string(),
+                    priority: "high".to_string(),
+                    notify: "needs_you".to_string(),
+                    title,
+                    body: None,
+                    project_id: Some(entry.project.clone()),
+                    session_id: None,
+                    thread_id: None,
+                    item_id: None,
+                    request_id: entry.request_id.clone(),
+                    issue: None,
+                    pr: None,
+                    automation_run_id: None,
+                    attempts: 1,
+                    created_at: timestamp.clone(),
+                    updated_at: timestamp.clone(),
+                    resolved_at: None,
+                    resolution: Some(json!({
+                        "af": {
+                            "op": "act",
+                            "endpoint": "/api/af/act",
+                            "body": Value::Null,
+                            "project": entry.project,
+                            "cardKey": entry.card_key,
+                            "run": entry.run,
+                        }
+                    })),
+                });
+            }
+        }
+    }
+    items
+}
+
+pub fn computed_af_inbox_with_dir(
+    data_dir: Option<&Path>,
+    supervisor: Option<&AfAttachSupervisor>,
+) -> Vec<InboxItemRecord> {
+    let mut items = Vec::new();
+    if let Some(dir) = data_dir {
+        items.extend(computed_board_inbox(dir));
+    }
+    if let Some(supervisor) = supervisor {
+        items.extend(
+            supervisor
+                .attach_report()
+                .blocked
+                .iter()
+                .filter_map(computed_item),
+        );
+    }
     items.sort_by(|a, b| a.id.cmp(&b.id));
     items
 }
 
 pub struct AfAttachRead {
     supervisor: Option<Arc<AfAttachSupervisor>>,
+    data_dir: Option<PathBuf>,
 }
 
 impl AfAttachRead {
-    pub fn new(supervisor: Option<Arc<AfAttachSupervisor>>) -> Self {
-        Self { supervisor }
+    pub fn new(supervisor: Option<Arc<AfAttachSupervisor>>, data_dir: Option<PathBuf>) -> Self {
+        Self {
+            supervisor,
+            data_dir,
+        }
     }
 }
 
@@ -178,19 +526,20 @@ impl AfAttachReadView for AfAttachRead {
     }
 
     fn computed_inbox(&self, project_id: Option<&str>) -> Vec<InboxItemRecord> {
-        computed_af_inbox(self.supervisor.as_deref())
+        computed_af_inbox_with_dir(self.data_dir.as_deref(), self.supervisor.as_deref())
             .into_iter()
             .filter(|item| project_id.is_none_or(|pid| item.project_id.as_deref() == Some(pid)))
             .collect()
     }
 
     fn versioned_inbox(&self) -> (Vec<InboxItemRecord>, Value) {
-        versioned_af_inbox(self.supervisor.as_deref())
+        versioned_af_inbox_with_dir(self.data_dir.as_deref(), self.supervisor.as_deref())
     }
 }
 
 pub fn spawn_af_inbox_broadcaster(
     supervisor: &Arc<AfAttachSupervisor>,
+    data_dir: PathBuf,
     db: Arc<DeskDb>,
     realtime: Arc<Batch4State>,
     mut shutdown_rx: watch::Receiver<bool>,
@@ -211,8 +560,11 @@ pub fn spawn_af_inbox_broadcaster(
             let Some(supervisor) = weak.upgrade() else {
                 break;
             };
-            let peek =
-                serde_json::to_value(computed_af_inbox(Some(&supervisor))).unwrap_or(Value::Null);
+            let peek = serde_json::to_value(computed_af_inbox_with_dir(
+                Some(&data_dir),
+                Some(&supervisor),
+            ))
+            .unwrap_or(Value::Null);
             drop(supervisor);
             if peek == last_sent {
                 continue;
@@ -238,7 +590,8 @@ pub fn spawn_af_inbox_broadcaster(
             let Some(supervisor) = weak.upgrade() else {
                 break;
             };
-            let (computed, version) = versioned_af_inbox(Some(&supervisor));
+            let (computed, version) =
+                versioned_af_inbox_with_dir(Some(&data_dir), Some(&supervisor));
             drop(supervisor);
             last_sent = serde_json::to_value(&computed).unwrap_or(Value::Null);
             items.extend(computed);
@@ -293,5 +646,69 @@ mod tests {
         assert_eq!(slow_version["serverId"], fast_version["serverId"]);
         assert_eq!(slow_version["revision"], 1);
         assert_eq!(fast_version["revision"], 2);
+    }
+
+    #[test]
+    fn computed_board_inbox_is_deterministic_across_repeated_polls() {
+        let dir =
+            std::env::temp_dir().join(format!("af-computed-inbox-stable-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let snapshot = json!({
+            "schema": "af-board/1",
+            "state_root": "/tmp/state",
+            "global": { "hold": null, "roles": [] },
+            "self": { "version": "2.0.0-alpha.2" },
+            "projects": [{
+                "id": "proj-det",
+                "path": "/tmp/proj-det",
+                "kit": { "version": "2.0.0-alpha.2" },
+                "board": {
+                    "schema": "af-board/1",
+                    "runs": [{
+                        "run": "run-det-1",
+                        "origin": "card:det-1",
+                        "desired": "live",
+                        "card_state": "NEEDS_YOU",
+                        "waiting": { "kind": "human", "since": "2026-12-15T01:02:03Z" },
+                        "actions": [{
+                            "op": "approve",
+                            "label": "Approve deterministic",
+                            "approval_id": "tok-det",
+                            "argv": ["continue", "--run", "run-det-1", "--approve", "tok-det"]
+                        }]
+                    }],
+                    "requests": [],
+                    "cards": [{
+                        "key": "det-1",
+                        "origin": "card:det-1",
+                        "title": "Det Card",
+                        "provider": "claude",
+                        "host": "host-1",
+                        "request_id": "req-det-1",
+                        "run": "run-det-1",
+                        "card_state": "NEEDS_YOU"
+                    }],
+                    "prs": [],
+                    "roles": [],
+                    "scope": null,
+                    "control": { "hold": null },
+                    "project": { "id": "proj-det" },
+                    "capacity": { "max_live_runs": 2, "counted": 1 }
+                }
+            }]
+        });
+        assert!(
+            af_desk_db::ProjectionWriter::for_data_dir(&dir)
+                .apply_snapshot_json(&snapshot.to_string())
+                .expect("apply snapshot")
+                .is_complete()
+        );
+        let first = serde_json::to_value(computed_board_inbox(&dir)).expect("first");
+        std::thread::sleep(Duration::from_millis(15));
+        let second = serde_json::to_value(computed_board_inbox(&dir)).expect("second");
+        assert_eq!(first, second);
+        assert_eq!(first[0]["createdAt"], "2026-12-15T01:02:03Z");
+        assert_eq!(first[0]["updatedAt"], "2026-12-15T01:02:03Z");
+        std::fs::remove_dir_all(&dir).expect("cleanup");
     }
 }

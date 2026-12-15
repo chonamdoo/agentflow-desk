@@ -1420,6 +1420,17 @@ impl ResolvedPermission {
             && !self.unattended_non_full
     }
 
+    pub const fn allows_lsp_bridge(self, isolation: IsolationScope) -> bool {
+        match isolation {
+            IsolationScope::AfWorker | IsolationScope::Bot => false,
+            IsolationScope::Session => {
+                !matches!(self.profile, ToolProfile::NoTools)
+                    && !matches!(self.policy, TurnPermissionPolicy::UnattendedReject)
+                    && !self.unattended_non_full
+            }
+        }
+    }
+
     /// Returns `true` when this permission and isolation scope allow attaching read-only `af skill mcp`.
     pub const fn allows_skill_mcp(self, isolation: IsolationScope) -> bool {
         match isolation {
@@ -2057,6 +2068,7 @@ pub struct TurnRequest<'a> {
     pub routing: Option<RoutingToolset>,
     pub readonly_mcp: Option<ReadOnlyMcpAttachment>,
     pub session_work_items_mcp: Option<SessionWorkItemsMcpAttachment>,
+    pub lsp_bridge_mcp: Option<crate::lsp_manager::bridge::LspBridgeMcpAttachment>,
     pub skill_mcp: Option<SkillMcpAttachment>,
     pub external_mcp: Option<ExternalMcpAttachment>,
     pub attachments: &'a [SavedChatAttachment],
@@ -2347,6 +2359,43 @@ mod tests {
             )
             .allows_session_work_items_mcp()
         );
+    }
+
+    #[test]
+    fn resolved_permission_gates_lsp_bridge_strictly_to_allowed_sessions() {
+        let writable = ResolvedPermission::from_parts(
+            ToolProfile::WriteWorker,
+            TurnPermissionPolicy::WorkspaceAutoEdit,
+            false,
+        );
+        let readonly = ResolvedPermission::from_parts(
+            ToolProfile::ReadOnlyExplorer,
+            TurnPermissionPolicy::ReadOnly,
+            false,
+        );
+        let no_tools = ResolvedPermission::from_parts(
+            ToolProfile::NoTools,
+            TurnPermissionPolicy::ReadOnly,
+            false,
+        );
+        let unattended_reject = ResolvedPermission::from_parts(
+            ToolProfile::WriteWorker,
+            TurnPermissionPolicy::UnattendedReject,
+            false,
+        );
+        let unattended_non_full = ResolvedPermission::from_parts(
+            ToolProfile::ReadOnlyExplorer,
+            TurnPermissionPolicy::ReadOnly,
+            true,
+        );
+
+        assert!(writable.allows_lsp_bridge(IsolationScope::Session));
+        assert!(readonly.allows_lsp_bridge(IsolationScope::Session));
+        assert!(!writable.allows_lsp_bridge(IsolationScope::AfWorker));
+        assert!(!writable.allows_lsp_bridge(IsolationScope::Bot));
+        assert!(!no_tools.allows_lsp_bridge(IsolationScope::Session));
+        assert!(!unattended_reject.allows_lsp_bridge(IsolationScope::Session));
+        assert!(!unattended_non_full.allows_lsp_bridge(IsolationScope::Session));
     }
 
     #[test]

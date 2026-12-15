@@ -1,0 +1,108 @@
+import type { InboxItem, ItemOf } from "@codeden/contracts";
+import { AlertTriangle, ShieldAlert } from "lucide-react";
+import { Button } from "@/components/ui/button";
+import { useProject, useSession } from "@/lib/queries";
+import { ApprovalCard } from "../thread/cards/approval-card";
+import { resolveSafeApprovalTarget } from "./approval-review-model";
+
+export {
+  type ApprovalEvidenceSummary,
+  type ApprovalFileEvidence,
+  ApprovalFileEvidenceList,
+  type ApprovalLifecyclePhase,
+  type ApprovalScopeDescriptor,
+  approvalPhaseLabel,
+  buildApprovalScopeKey,
+  dedupeApprovalInboxItems,
+  extractApprovalEvidence,
+  isDistinctFileVersion,
+  prioritizeActionableItems,
+  resolveSafeApprovalTarget,
+  type SafeApprovalNavigationTarget,
+  shouldDeferSuggestionsForDraft,
+} from "./approval-review-model";
+
+export function ApprovalReviewDetail({
+  inboxItem,
+  approvalItem,
+  confirmedFileVersion = null,
+  sessions = [],
+  disconnected = false,
+  onFallbackToList,
+  onRevisionDraftReady,
+}: {
+  readonly inboxItem: InboxItem | undefined | null;
+  readonly approvalItem?: ItemOf<"approval_request"> | null;
+  readonly confirmedFileVersion?: string | number | null;
+  readonly sessions?: readonly { id: string; projectId: string | null }[];
+  readonly disconnected?: boolean;
+  readonly onFallbackToList?: (reason: string) => void;
+  readonly onRevisionDraftReady?: (sessionId: string) => void;
+}) {
+  const safeTarget = resolveSafeApprovalTarget(inboxItem, sessions);
+  const session = useSession(safeTarget.kind === "detail" ? safeTarget.sessionId : undefined);
+  const project = useProject(safeTarget.kind === "detail" ? safeTarget.projectId : undefined);
+
+  if (safeTarget.kind === "fallback_list") {
+    return (
+      <section
+        data-testid="approval-review-ambiguous-fallback"
+        className="flex flex-col gap-[var(--s3u)] rounded-xl border border-[var(--line,var(--border))] bg-[var(--s1,var(--card))] p-[var(--s4u)]"
+      >
+        <div className="flex items-center gap-[var(--s2u)] text-xs font-semibold text-[var(--needs,var(--status-waiting))]">
+          <AlertTriangle className="size-4 shrink-0" />
+          <span>요청 식별자를 안전하게 확인할 수 없어 목록으로 돌아가야 합니다.</span>
+        </div>
+        <div className="font-mono text-2xs text-[var(--fg3,var(--muted-foreground))]">
+          reason: {safeTarget.reason}
+        </div>
+        {onFallbackToList ? (
+          <Button
+            type="button"
+            variant="outline"
+            size="sm"
+            data-testid="approval-review-fallback-btn"
+            onClick={() => onFallbackToList(safeTarget.reason)}
+            className="self-start"
+          >
+            안전한 목록으로 돌아가기
+          </Button>
+        ) : null}
+      </section>
+    );
+  }
+
+  if (!approvalItem) {
+    return (
+      <section
+        data-testid="approval-review-missing-detail"
+        className="flex flex-col gap-[var(--s2u)] rounded-xl border border-[var(--line,var(--border))] bg-[var(--s1,var(--card))] p-[var(--s4u)] text-xs text-[var(--fg3,var(--muted-foreground))]"
+      >
+        <div className="flex items-center gap-[var(--s2u)] font-semibold text-[var(--needs,var(--status-waiting))]">
+          <ShieldAlert className="size-4 shrink-0" />
+          <span>승인 상세 근거를 아직 불러오지 못했습니다.</span>
+        </div>
+        <p className="break-all">
+          프로젝트 {project?.name ?? safeTarget.projectId ?? "미지정"} · 세션{" "}
+          <code>{session?.id ?? safeTarget.sessionId}</code> · 요청{" "}
+          <code>{safeTarget.requestId}</code>
+        </p>
+      </section>
+    );
+  }
+
+  return (
+    <div data-testid="approval-review-detail" className="flex flex-col gap-[var(--s3u)]">
+      <ApprovalCard
+        key={`${safeTarget.sessionId}:${approvalItem.requestId}:${inboxItem?.updatedAt ?? "v0"}`}
+        item={approvalItem}
+        sessionId={safeTarget.sessionId}
+        scopeRevision={inboxItem?.updatedAt ?? null}
+        confirmedFileVersion={confirmedFileVersion}
+        disconnected={disconnected}
+        requireConfirmDialog
+        onRevisionDraftReady={onRevisionDraftReady}
+      />
+    </div>
+  );
+}

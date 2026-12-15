@@ -1712,12 +1712,25 @@ async fn negative_controls_fail_shrink_persist_minimal_counterexample_and_replay
             actor: ModelActor::Owner,
         },
     ];
-    let dup_outcome = run_sequence_against_real_server(
+    let dup_enforced = run_sequence_against_real_server(
         &duplicate_bot_seq,
         Surface::Web,
         &build_a,
         true,
         GuardControl::Enforced,
+        &paths,
+    )
+    .await;
+    assert!(
+        matches!(dup_enforced, RunOutcome::Pass { .. }),
+        "duplicate POST /api/bots must return 409 Conflict under enforced guard: {dup_enforced:?}"
+    );
+    let dup_outcome = run_sequence_against_real_server(
+        &duplicate_bot_seq,
+        Surface::Web,
+        &build_a,
+        true,
+        GuardControl::ObserveFault(ObservationFault::MutatedDuplicateBotServer500),
         &paths,
     )
     .await;

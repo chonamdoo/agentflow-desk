@@ -76,7 +76,7 @@ export function BotLibraryPanel({ entries, onSelectEntry }: BotLibraryPanelProps
                 onClick={() => setCategory(tab)}
                 className={`rounded-full px-3 py-1 text-[11px] font-semibold transition-colors ${
                   active
-                    ? "bg-[var(--s2,var(--secondary))] text-foreground shadow-[inset_0_1px_0_var(--hl,oklch(1_0_0/7%)),inset_0_0_0_1px_var(--line,var(--border))]"
+                    ? "bg-[var(--s2)] text-foreground shadow-[inset_0_1px_0_var(--hl),inset_0_0_0_1px_var(--line)]"
                     : "text-muted-foreground hover:text-foreground"
                 }`}
               >

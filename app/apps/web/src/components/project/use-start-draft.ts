@@ -31,8 +31,8 @@ import {
 import {
   getStarterCopy,
   resolveStarterBlockKind,
-  starterIssueFailure,
   type StarterIssueSendBlockReason,
+  starterIssueFailure,
   toGitHubIssueRef,
 } from "@/lib/new-session-starters";
 import {
@@ -40,14 +40,20 @@ import {
   isClientDisconnected,
   offlineActionErrorMessage,
 } from "@/lib/offline-guard";
+import {
+  type BlockedMaterialSend,
+  classifyMaterialApiError,
+  toMaterialDraftRef,
+  toWireMaterialRef,
+} from "@/lib/project-materials";
 import { snapshotKey, useSnapshot } from "@/lib/queries";
 import {
   captureNewSessionDraft,
   completeNewSessionDraft,
   draftActionAllowed,
   getDraft,
-  newSessionDraftKey,
   type NewSessionSubmission,
+  newSessionDraftKey,
   useComposerStore,
 } from "@/stores/composer";
 import {
@@ -181,7 +187,7 @@ export function useStartDraft(
   }, [visit]);
 
   type Attempt = { submitted: NewSessionSubmission; origin: typeof visit };
-  const isCurrent = (origin: typeof visit) => {
+  const isCurrent = useCallback((origin: typeof visit) => {
     const connection = useConnectionStore.getState();
     return (
       active.current === origin &&
@@ -190,7 +196,7 @@ export function useStartDraft(
       connection.draftScope === origin.scope &&
       connection.hostInstanceId === origin.hostInstanceId
     );
-  };
+  }, []);
   const stillAllowed = ({ origin, submitted }: Attempt) => {
     if (!isCurrent(origin) || origin.blocked) return false;
     const live = queryClient.getQueryData<Snapshot>(snapshotKey);
@@ -212,12 +218,24 @@ export function useStartDraft(
   const [rawIssueBlocked, setRawIssueBlocked] = useState<
     (BlockedStarterIssueSend & { origin: typeof visit }) | null
   >(null);
+  const [rawMaterialBlocked, setRawMaterialBlocked] = useState<
+    (BlockedMaterialSend & { origin: typeof visit }) | null
+  >(null);
+  const [refreshingMaterial, setRefreshingMaterial] = useState(false);
+  const materialRefreshSeqRef = useRef(0);
   const issueBlocked =
     rawIssueBlocked?.origin === visit && rawIssueBlocked.issue === options.starterIssue
       ? rawIssueBlocked
       : null;
+  const materialBlocked =
+    rawMaterialBlocked?.origin === visit && rawMaterialBlocked.material === options.materialRef
+      ? rawMaterialBlocked
+      : null;
   const clearIssueBlocked = useCallback(() => {
     if (active.current === visit && draftActionAllowed(visit.epoch)) setRawIssueBlocked(null);
+  }, [visit]);
+  const clearMaterialBlocked = useCallback(() => {
+    if (active.current === visit && draftActionAllowed(visit.epoch)) setRawMaterialBlocked(null);
   }, [visit]);
   const unlinkStarterIssue = () => {
     if (!isCurrent(visit) || !options.starterIssue) return;
@@ -226,13 +244,65 @@ export function useStartDraft(
     sessions.setStarterIssue(projectId, null);
     setRawIssueBlocked(null);
   };
+  const unlinkMaterial = useCallback(() => {
+    if (!isCurrent(visit) || !options.materialRef) return;
+    const sessions = useNewSessionStore.getState();
+    if (getNewSessionDraft(sessions, projectId).materialRef !== options.materialRef) return;
+    materialRefreshSeqRef.current += 1;
+    sessions.setMaterialRef(projectId, null);
+    setRawMaterialBlocked(null);
+    setRefreshingMaterial(false);
+  }, [isCurrent, options.materialRef, projectId, visit]);
+  const refreshMaterial = useCallback(async () => {
+    const linked = getNewSessionDraft(useNewSessionStore.getState(), projectId).materialRef ?? null;
+    if (!linked || !client.projectMaterials || !isCurrent(visit)) return;
+    const origin = visit;
+    const refreshSeq = ++materialRefreshSeqRef.current;
+    setRefreshingMaterial(true);
+    try {
+      const fresh = await client.projectMaterials.preview(projectId, linked.id, { forSend: false });
+      const liveMaterial =
+        getNewSessionDraft(useNewSessionStore.getState(), projectId).materialRef ?? null;
+      if (
+        !isCurrent(origin) ||
+        materialRefreshSeqRef.current !== refreshSeq ||
+        liveMaterial !== linked
+      ) {
+        return;
+      }
+      useNewSessionStore.getState().setMaterialRef(projectId, toMaterialDraftRef(fresh));
+      setRawMaterialBlocked(null);
+    } catch (error) {
+      const liveMaterial =
+        getNewSessionDraft(useNewSessionStore.getState(), projectId).materialRef ?? null;
+      if (
+        lockIfUnauthorized(error, origin.epoch) ||
+        !isCurrent(origin) ||
+        materialRefreshSeqRef.current !== refreshSeq ||
+        liveMaterial !== linked
+      ) {
+        return;
+      }
+      const reason = classifyMaterialApiError(error) ?? "request_failed";
+      setRawMaterialBlocked({
+        projectId,
+        reason,
+        material: linked,
+        serverMessage: error instanceof Error ? error.message : undefined,
+        origin,
+      });
+    } finally {
+      if (active.current === origin && materialRefreshSeqRef.current === refreshSeq) {
+        setRefreshingMaterial(false);
+      }
+    }
+  }, [client.projectMaterials, isCurrent, projectId, visit]);
   const showIssueBlocked = (issue: StarterIssueDraftRef, reason: StarterIssueSendBlockReason) => {
     setRawIssueBlocked({ projectId, reason, issue, origin: visit });
     if (reason !== "offline" && reason !== "unsupported") {
       void queryClient.invalidateQueries({ queryKey: ["starter-issues", projectId] });
     }
   };
-
   type PendingConflict = { record: ConflictRecord; request: StartSessionRequestInit };
   const conflictKey = ["draft-conflict", projectId, epoch];
   const { data: conflict } = useQuery<PendingConflict | null>({
@@ -338,7 +408,15 @@ export function useStartDraft(
       }
       if (isClientDisconnected()) throw createOfflineApiError();
       const replaced = conflict && isPersisted(conflict.record) ? conflict.record.id : undefined;
-      const request = buildStartRequest(projectId, input, resolved, workKey, verifiedIssue);
+      const linkedMaterial = submitted.options.materialRef ?? null;
+      const request = buildStartRequest(
+        projectId,
+        input,
+        resolved,
+        workKey,
+        verifiedIssue,
+        linkedMaterial ? toWireMaterialRef(linkedMaterial) : null,
+      );
       const result = await client.startSession(
         replaced ? { ...request, replacesConflict: replaced } : request,
       );
@@ -365,6 +443,8 @@ export function useStartDraft(
         if (stillAllowed(attempt)) showIssueBlocked(outcome.issue, outcome.reason);
         return;
       }
+      setRawIssueBlocked(null);
+      setRawMaterialBlocked(null);
       const { request, result, record } = outcome;
       if (draftActionAllowed(submitted.epoch) && !isClientDisconnected()) {
         void queryClient.invalidateQueries({ queryKey: ["conflicts"] });
@@ -390,6 +470,18 @@ export function useStartDraft(
     },
     onError: (error, { submitted, origin }) => {
       if (lockIfUnauthorized(error, submitted.epoch) || !isCurrent(origin)) return;
+      const linkedMaterial = submitted.options.materialRef ?? null;
+      const materialReason = linkedMaterial ? classifyMaterialApiError(error) : null;
+      if (linkedMaterial && materialReason) {
+        setRawMaterialBlocked({
+          projectId,
+          reason: materialReason,
+          material: linkedMaterial,
+          serverMessage: error.message,
+          origin,
+        });
+        return;
+      }
       if (!isClientDisconnected() && !(error instanceof ApiRequestError && error.status === 0)) {
         policy.refresh();
       }
@@ -516,6 +608,7 @@ export function useStartDraft(
       const submitted = captureNewSessionDraft(projectId);
       if (submitted.draft !== draft || submitted.options !== options) return;
       setRawIssueBlocked(null);
+      setRawMaterialBlocked(null);
       sendInFlight.current = submitted;
       start.mutate({ input, submitted, origin: visit });
     },
@@ -524,6 +617,11 @@ export function useStartDraft(
     issueBlocked,
     clearIssueBlocked,
     unlinkStarterIssue,
+    materialBlocked,
+    refreshingMaterial,
+    clearMaterialBlocked,
+    refreshMaterial,
+    unlinkMaterial,
     startBlocked:
       policy.message ??
       (disconnected

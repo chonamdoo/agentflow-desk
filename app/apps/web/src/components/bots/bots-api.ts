@@ -1,6 +1,9 @@
 import {
   type Attachment,
+  BotResultChecklistResponse,
+  type MaterialRef,
   type ParsedBotMessagePhase,
+  PatchBotResultChecklistItemRequest,
   parseBotMessagePhase,
   type StopReason,
   type VerifiedScopeReceipt,
@@ -125,6 +128,7 @@ export interface PostBotRoomMessagePayload {
   readonly resume?: boolean;
   readonly turnSeq?: number;
   readonly attachments?: readonly Attachment[];
+  readonly materialRef?: MaterialRef;
 }
 
 export type PostBotRoomMessageResult =
@@ -174,6 +178,42 @@ export interface BotApiSummaryRow {
   readonly execHostId?: string;
   readonly originTemplateId?: string | null;
   readonly avatarSeed?: string;
+}
+
+export interface BotMemoryNoteApiRow {
+  readonly noteId: string;
+  readonly title: string;
+  readonly provenance: string;
+  readonly status: string;
+  readonly expiresAt?: string | number | null;
+}
+
+function normalizeBotMemoryProvenance(provenance: string): "owner" | "bot_proposed" | "external" {
+  if (provenance === "owner") return "owner";
+  if (provenance === "bot_proposed" || provenance === "proposed") return "bot_proposed";
+  return "external";
+}
+
+function normalizeBotMemoryStatus(status: string): "active" | "pending" | "quarantined" {
+  if (status === "quarantined" || status === "rejected") return "quarantined";
+  if (status === "pending") return "pending";
+  return "active";
+}
+
+function normalizeBotMemoryNote(note: BotMemoryNoteApiRow): {
+  readonly noteId: string;
+  readonly title: string;
+  readonly provenance: "owner" | "bot_proposed" | "external";
+  readonly status: "active" | "pending" | "quarantined";
+  readonly expiresAt?: string | number | null;
+} {
+  return {
+    noteId: note.noteId,
+    title: note.title,
+    provenance: normalizeBotMemoryProvenance(note.provenance),
+    status: normalizeBotMemoryStatus(note.status),
+    ...(note.expiresAt !== undefined ? { expiresAt: note.expiresAt } : {}),
+  };
 }
 
 export interface BotDetailPayload {
@@ -397,8 +437,8 @@ export function filterActiveApiBots(rows: readonly BotApiSummaryRow[]): BotApiSu
   return rows.filter((row) => !isArchivedBotState(row.state));
 }
 
-export function mapBotStateToStatus(state: string): BotRosterItem["status"] {
-  const normalized = state.trim().toLowerCase();
+export function mapBotStateToStatus(state: string | null | undefined): BotRosterItem["status"] {
+  const normalized = typeof state === "string" ? state.trim().toLowerCase() : "";
   if (normalized === "paused" || normalized === "estopped") {
     return "paused";
   }
@@ -438,7 +478,7 @@ export function mapApiBotToRosterItem(row: BotApiSummaryRow): BotRosterItem {
     ),
     soulSha256: row.soulSha256 ?? "",
     modelLabel: "default",
-    harnessLabel: `tier-${row.execTier}`,
+    harnessLabel: `tier-${row.execTier ?? 0}`,
     currentRunId: null,
     ephemeralSessions: [],
     computerState: "idle",
@@ -496,20 +536,23 @@ export function mergeBotDetailIntoRosterItem(
       sessionId: sess.botId,
       title: sess.displayName,
     })),
-    memoryNotes: (detail.memoryNotes ?? []).map((note) => ({
-      noteId: note.noteId,
-      title: note.title,
-      provenance: note.provenance,
-      status: note.status,
-      ...(note.expiresAt !== null && note.expiresAt !== undefined
-        ? {
-            expiresAt:
-              typeof note.expiresAt === "number"
-                ? new Date(note.expiresAt).toISOString()
-                : note.expiresAt,
-          }
-        : {}),
-    })),
+    memoryNotes: (detail.memoryNotes ?? []).map((note) => {
+      const normalized = normalizeBotMemoryNote(note);
+      return {
+        noteId: normalized.noteId,
+        title: normalized.title,
+        provenance: normalized.provenance,
+        status: normalized.status,
+        ...(normalized.expiresAt !== null && normalized.expiresAt !== undefined
+          ? {
+              expiresAt:
+                typeof normalized.expiresAt === "number"
+                  ? new Date(normalized.expiresAt).toISOString()
+                  : normalized.expiresAt,
+            }
+          : {}),
+      };
+    }),
     guards: (detail.guards ?? []).map((g) => ({
       actionClass: g.guard,
       mode: g.mode,
@@ -746,14 +789,29 @@ export async function fetchBotScopedData(
   readonly library: BotLibraryEntry[] | null;
 }> {
   const encodedId = encodeURIComponent(botId);
-  const [detail, libraryRes] = await Promise.all([
+  const [detail, libraryRes, memoryRes] = await Promise.all([
     fetchJsonOptional<BotDetailPayload>(`/api/bots/${encodedId}`, signal),
     fetchJsonOptional<{ entries?: BotLibraryEntry[] }>(`/api/bots/${encodedId}/library`, signal),
+    fetchJsonOptional<{ notes?: BotMemoryNoteApiRow[]; items?: BotMemoryNoteApiRow[] }>(
+      `/api/bots/${encodedId}/memory`,
+      signal,
+    ),
   ]);
+
+  const rawMemoryNotes = Array.isArray(memoryRes?.notes)
+    ? memoryRes.notes
+    : Array.isArray(memoryRes?.items)
+      ? memoryRes.items
+      : null;
 
   const activeDetail =
     detail && typeof detail.bot?.botId === "string" && !isArchivedBotState(detail.bot.state)
-      ? detail
+      ? detail.memoryNotes === undefined && rawMemoryNotes !== null
+        ? {
+            ...detail,
+            memoryNotes: rawMemoryNotes.map(normalizeBotMemoryNote),
+          }
+        : detail
       : null;
 
   return {
@@ -965,8 +1023,18 @@ export async function postBotMessage(
     readonly conversationId?: string;
     readonly clientMessageId: string;
     readonly projectId?: string;
+    readonly materialRef?: MaterialRef;
   },
-): Promise<BotSendMessageResult | { ok: false; error: string; fallbackToRuns?: boolean }> {
+): Promise<
+  | BotSendMessageResult
+  | {
+      ok: false;
+      error: string;
+      statusCode?: number;
+      code?: string;
+      fallbackToRuns?: boolean;
+    }
+> {
   try {
     const res = await fetch(`${serverOrigin}/api/bots/${encodeURIComponent(botId)}/messages`, {
       method: "POST",
@@ -978,17 +1046,27 @@ export async function postBotMessage(
         clientMessageId: payload.clientMessageId,
         ...(payload.conversationId ? { conversationId: payload.conversationId } : {}),
         ...(payload.projectId ? { projectId: payload.projectId } : {}),
+        ...(payload.materialRef ? { materialRef: payload.materialRef } : {}),
       }),
     });
     if (res.status === 404 || res.status === 405) {
+      const parsedErr = await readApiErrorDetails(res, "Bot chat route unavailable");
       return {
         ok: false,
-        error: await readApiErrorMessage(res, "Bot chat route unavailable"),
+        error: parsedErr.message,
+        statusCode: res.status,
+        ...(parsedErr.code ? { code: parsedErr.code } : {}),
         fallbackToRuns: true,
       };
     }
     if (!res.ok) {
-      return { ok: false, error: await readApiErrorMessage(res, "Send bot message failed") };
+      const parsedErr = await readApiErrorDetails(res, "Send bot message failed");
+      return {
+        ok: false,
+        error: parsedErr.message,
+        statusCode: res.status,
+        ...(parsedErr.code ? { code: parsedErr.code } : {}),
+      };
     }
     const body = (await res.json().catch(() => null)) as {
       conversationId?: string;
@@ -1112,6 +1190,87 @@ export async function submitBotGenUiForm(
     }
     const body = (await res.json()) as { approvalId?: string };
     return { ok: true, approvalId: body.approvalId ?? "" };
+  } catch {
+    return { ok: false, error: SERVER_UNREACHABLE_MESSAGE };
+  }
+}
+
+export type BotResultChecklistResult =
+  | { readonly ok: true; readonly checklist: BotResultChecklistResponse }
+  | {
+      readonly ok: false;
+      readonly error: string;
+      readonly statusCode?: number;
+      readonly code?: string;
+    };
+
+export async function fetchBotResultChecklist(
+  botId: string,
+  blockId: string,
+  signal?: AbortSignal,
+): Promise<BotResultChecklistResult> {
+  try {
+    const res = await fetch(
+      `${serverOrigin}/api/bots/${encodeURIComponent(botId)}/result-checklists/${encodeURIComponent(blockId)}`,
+      {
+        method: "GET",
+        credentials: "include",
+        headers: { accept: "application/json" },
+        signal,
+      },
+    );
+    if (!res.ok) {
+      const parsedErr = await readApiErrorDetails(res, "Failed to load checklist");
+      return {
+        ok: false,
+        error: parsedErr.message,
+        statusCode: res.status,
+        ...(parsedErr.code ? { code: parsedErr.code } : {}),
+      };
+    }
+    const raw: unknown = await res.json().catch(() => null);
+    const parsed = BotResultChecklistResponse.safeParse(raw);
+    if (!parsed.success) {
+      return { ok: false, error: "Invalid checklist response" };
+    }
+    return { ok: true, checklist: parsed.data };
+  } catch {
+    return { ok: false, error: SERVER_UNREACHABLE_MESSAGE };
+  }
+}
+
+export async function patchBotResultChecklistItem(
+  botId: string,
+  blockId: string,
+  itemId: string,
+  body: PatchBotResultChecklistItemRequest,
+): Promise<BotResultChecklistResult> {
+  const validated = PatchBotResultChecklistItemRequest.parse(body);
+  try {
+    const res = await fetch(
+      `${serverOrigin}/api/bots/${encodeURIComponent(botId)}/result-checklists/${encodeURIComponent(blockId)}/items/${encodeURIComponent(itemId)}`,
+      {
+        method: "PATCH",
+        credentials: "include",
+        headers: { "content-type": "application/json", accept: "application/json" },
+        body: JSON.stringify(validated),
+      },
+    );
+    if (!res.ok) {
+      const parsedErr = await readApiErrorDetails(res, "Failed to save checklist item");
+      return {
+        ok: false,
+        error: parsedErr.message,
+        statusCode: res.status,
+        ...(parsedErr.code ? { code: parsedErr.code } : {}),
+      };
+    }
+    const raw: unknown = await res.json().catch(() => null);
+    const parsed = BotResultChecklistResponse.safeParse(raw);
+    if (!parsed.success) {
+      return { ok: false, error: "Invalid checklist response" };
+    }
+    return { ok: true, checklist: parsed.data };
   } catch {
     return { ok: false, error: SERVER_UNREACHABLE_MESSAGE };
   }
@@ -1748,6 +1907,7 @@ export async function postBotRoomMessage(
           ...(payload.attachments && payload.attachments.length > 0
             ? { attachments: payload.attachments }
             : {}),
+          ...(payload.materialRef ? { materialRef: payload.materialRef } : {}),
         }),
       },
     );
@@ -1770,6 +1930,58 @@ export async function postBotRoomMessage(
       return { ok: false, error: "전송 결과를 확인하지 못했어요." };
     }
     return { ok: true, room, message, queued: body?.queued === true };
+  } catch {
+    return { ok: false, error: SERVER_UNREACHABLE_MESSAGE };
+  }
+}
+
+export interface CreateBotRoomPayload {
+  readonly name: string;
+  readonly memberBotIds: readonly string[];
+  readonly mode?: "pipeline" | "round_robin" | "broadcast";
+  readonly autoRun?: boolean;
+}
+
+export type CreateBotRoomResult =
+  | { readonly ok: true; readonly room: BotRoomSummary }
+  | {
+      readonly ok: false;
+      readonly error: string;
+      readonly statusCode?: number;
+      readonly code?: string;
+    };
+
+export async function postCreateBotRoom(
+  payload: CreateBotRoomPayload,
+): Promise<CreateBotRoomResult> {
+  try {
+    const res = await fetch(`${serverOrigin}/api/bots/rooms`, {
+      method: "POST",
+      credentials: "include",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        name: payload.name.trim(),
+        memberBotIds: payload.memberBotIds,
+        mode: payload.mode ?? "pipeline",
+        autoRun: payload.autoRun ?? false,
+      }),
+    });
+    if (!res.ok) {
+      const parsedErr = await readApiErrorDetails(res, "그룹을 만들지 못했습니다.");
+      return {
+        ok: false,
+        error: parsedErr.message,
+        statusCode: res.status,
+        ...(parsedErr.code ? { code: parsedErr.code } : {}),
+      };
+    }
+    const body = readRecord(await res.json().catch(() => null));
+    const roomSource = readRecord(body?.room) ?? (body?.roomId ? body : null);
+    const room = roomSource ? normalizeRoomSummary(roomSource) : null;
+    if (!room?.roomId) {
+      return { ok: false, error: "그룹 응답 형식이 올바르지 않습니다." };
+    }
+    return { ok: true, room };
   } catch {
     return { ok: false, error: SERVER_UNREACHABLE_MESSAGE };
   }

@@ -182,6 +182,9 @@ data class IssueBotTicketRequestDto(
 data class ApiErrorDetailDto(
     val code: String? = null,
     val message: String? = null,
+    val capability: String? = null,
+    val reason: String? = null,
+    val deferReason: String? = null,
 )
 
 @Serializable
@@ -982,11 +985,11 @@ data class GenUiSubmitResponseDto(
     val blockId: String = "",
     val approvalId: String = "",
     val cardId: String = "",
-    val runId: String = "",
+    val runId: String? = null,
     val actionClass: String = "",
     val payloadSha256: String = "",
-    val policyEpoch: Int = 0,
-    val expiresAt: String = "",
+    val policyEpoch: Long = 0L,
+    val expiresAt: JsonPrimitive? = null,
 )
 
 @Serializable

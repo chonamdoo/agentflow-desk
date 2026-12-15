@@ -262,6 +262,8 @@ pub enum BackendMsg {
     NavigateConfirm,
     NavigateSettings,
     NavigateSettingsGeneral,
+    NavigateSettingsUpdates,
+    SyncSidebarUpdateNotice(Option<String>),
     NavigateConnections,
     NavigateAutomations,
     SelectSchedule,
@@ -778,6 +780,11 @@ pub enum BackendMsg {
     BotComputerActionDone(Result<String, String>),
     BotComputerStreamUpdate(ActiveComputerSessionDto),
     UpdatesStatusLoaded(Result<UpdateStatusResponse, String>),
+    UpdatesStatusLoadedWithSeq {
+        connection: u64,
+        seq: u64,
+        result: Result<UpdateStatusResponse, String>,
+    },
     UpdateNotesLoaded(Result<UpdateNotesResponse, String>),
     UpdateActionDone(Result<String, String>),
     ImageEnginesLoaded(Result<ImageEnginesResponse, String>),
@@ -4499,13 +4506,29 @@ impl BackendController {
     }
 
     pub fn refresh_updates(&self, refresh: bool) {
+        self.refresh_updates_with_seq(refresh, 0);
+    }
+
+    pub fn refresh_updates_with_seq(&self, refresh: bool, seq: u64) {
+        let connection = self.connection_generation();
+        let tx = self.ui_tx.clone();
         let Some(client) = self.current_desk_client() else {
+            let _ = tx.try_send(BackendMsg::UpdatesStatusLoadedWithSeq {
+                connection,
+                seq,
+                result: Err("서버에 연결되지 않았습니다.".to_string()),
+            });
             return;
         };
-        let tx = self.ui_tx.clone();
         self.runtime.spawn(async move {
             let res = client.get_updates(refresh).await.map_err(|e| e.to_string());
-            let _ = tx.send(BackendMsg::UpdatesStatusLoaded(res)).await;
+            let _ = tx
+                .send(BackendMsg::UpdatesStatusLoadedWithSeq {
+                    connection,
+                    seq,
+                    result: res,
+                })
+                .await;
         });
     }
 

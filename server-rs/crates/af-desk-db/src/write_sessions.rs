@@ -1196,13 +1196,21 @@ fn extract_client_message_id(body: &Value) -> Result<Option<String>, DbError> {
     }
 }
 
+struct ExistingClientMessageTurn {
+    item_id: String,
+    thread_id: String,
+    turn_id: String,
+    status: String,
+    data_raw: String,
+}
+
 fn find_turn_by_client_message_id_on_conn(
     tx: &Connection,
     session_id: &str,
     client_message_id: &str,
-) -> Result<Option<(String, String, String, String)>, DbError> {
+) -> Result<Option<ExistingClientMessageTurn>, DbError> {
     tx.query_row(
-        "SELECT i.id, i.thread_id, i.turn_id, COALESCE(t.status, 'completed') \
+        "SELECT i.id, i.thread_id, i.turn_id, COALESCE(t.status, 'completed'), i.data \
          FROM items i \
          LEFT JOIN turns t ON t.session_id = i.session_id AND t.id = i.turn_id \
          WHERE i.session_id = ?1 \
@@ -1211,7 +1219,15 @@ fn find_turn_by_client_message_id_on_conn(
          ORDER BY i.position ASC, i.rowid ASC \
          LIMIT 1",
         params![session_id, client_message_id],
-        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+        |r| {
+            Ok(ExistingClientMessageTurn {
+                item_id: r.get(0)?,
+                thread_id: r.get(1)?,
+                turn_id: r.get(2)?,
+                status: r.get(3)?,
+                data_raw: r.get(4)?,
+            })
+        },
     )
     .optional()
     .map_err(DbError::from)
@@ -1417,6 +1433,68 @@ fn apply_session_compaction_fields(
     Ok(())
 }
 
+#[derive(Debug, Clone, Default)]
+pub struct SessionGitRefs<'a> {
+    pub branch: Option<&'a str>,
+    pub base_branch: Option<&'a str>,
+}
+
+fn normalize_git_ref_field(raw: Option<&str>) -> Option<String> {
+    raw.map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string)
+}
+
+fn has_git_dir_ancestor(dir: &Path) -> bool {
+    dir.ancestors()
+        .any(|ancestor| ancestor.join(".git").exists())
+}
+
+const GIT_ENV_STRIP_KEYS: [&str; 7] = [
+    "GIT_DIR",
+    "GIT_WORK_TREE",
+    "GIT_INDEX_FILE",
+    "GIT_COMMON_DIR",
+    "GIT_OBJECT_DIRECTORY",
+    "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+    "GIT_PREFIX",
+];
+
+fn run_isolated_git_stdout(dir: &Path, args: &[&str]) -> Option<String> {
+    let mut cmd = std::process::Command::new("git");
+    cmd.current_dir(dir)
+        .stdin(std::process::Stdio::null())
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_TERMINAL_PROMPT", "0");
+    for key in GIT_ENV_STRIP_KEYS {
+        cmd.env_remove(key);
+    }
+    let out = cmd
+        .arg("-c")
+        .arg("core.fsmonitor=false")
+        .args(args)
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    (!text.is_empty()).then_some(text)
+}
+
+fn inspect_git_branch_or_head(dir: &Path) -> Option<String> {
+    if !dir.is_dir() || !has_git_dir_ancestor(dir) {
+        return None;
+    }
+    if let Some(branch) = run_isolated_git_stdout(dir, &["rev-parse", "--abbrev-ref", "HEAD"])
+        && branch != "HEAD"
+    {
+        return Some(branch);
+    }
+    run_isolated_git_stdout(dir, &["rev-parse", "--verify", "--quiet", "HEAD^{commit}"])
+}
+
 pub(crate) fn create_session_on_conn(
     tx: &Connection,
     input: &Value,
@@ -1428,6 +1506,15 @@ pub(crate) fn create_session_on_conn_with_data_dir(
     tx: &Connection,
     input: &Value,
     data_dir: Option<&Path>,
+) -> Result<(SessionRecord, i64), DbError> {
+    create_session_on_conn_with_git_refs(tx, input, data_dir, &SessionGitRefs::default())
+}
+
+fn create_session_on_conn_with_git_refs(
+    tx: &Connection,
+    input: &Value,
+    data_dir: Option<&Path>,
+    git_refs: &SessionGitRefs<'_>,
 ) -> Result<(SessionRecord, i64), DbError> {
     let id = input
         .get("id")
@@ -1743,13 +1830,23 @@ pub(crate) fn create_session_on_conn_with_data_dir(
         .and_then(Value::as_str)
         .map(ToString::to_string)
         .unwrap_or_else(new_uuid);
+    let branch = if is_everyday || is_pm_role || role.eq_ignore_ascii_case("orchestrator") {
+        None
+    } else {
+        normalize_git_ref_field(git_refs.branch)
+    };
+    let base_branch = if is_everyday || is_pm_role || role.eq_ignore_ascii_case("orchestrator") {
+        None
+    } else {
+        normalize_git_ref_field(git_refs.base_branch)
+    };
     let now = now_iso();
 
     tx.execute(
         "INSERT INTO sessions (id, project_id, role, parent_session_id, started_by, \
          purpose, work_key, scope, title, provider, model, effort, autonomy, status, \
-         cwd, worktree_path, root_thread_id, created_at, updated_at, plan_mode, forked_from, account_id, issue, start_meta) \
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?18, ?19, ?20, ?21, ?22, ?23)",
+         cwd, worktree_path, branch, base_branch, root_thread_id, created_at, updated_at, plan_mode, forked_from, account_id, issue, start_meta) \
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?20, ?21, ?22, ?23, ?24, ?25)",
         params![
             id,
             project_id,
@@ -1767,6 +1864,8 @@ pub(crate) fn create_session_on_conn_with_data_dir(
             status,
             cwd,
             requested_worktree,
+            branch,
+            base_branch,
             root_thread_id,
             now,
             i64::from(plan_mode),
@@ -1815,11 +1914,113 @@ pub struct SessionPolicyMetaPatch {
 }
 
 impl DeskDb {
+    fn resolve_public_session_git_branch(&self, input: &Value) -> Result<Option<String>, DbError> {
+        let raw_start_meta = input.get("startMeta").or_else(|| input.get("start_meta"));
+        let is_everyday = parse_create_session_mode(input, raw_start_meta)?
+            .is_some_and(SessionModeKind::is_everyday);
+        if is_everyday {
+            return Ok(None);
+        }
+        let project_id = input
+            .get("projectId")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let raw_role = input
+            .get("role")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let effective_role = match raw_role {
+            Some(r) => r,
+            None if project_id.is_some() => "pm",
+            None => "worker",
+        };
+        if effective_role.eq_ignore_ascii_case("pm")
+            || effective_role.eq_ignore_ascii_case("orchestrator")
+        {
+            return Ok(None);
+        }
+        let requested_worktree = input
+            .get("worktreePath")
+            .or_else(|| input.get("worktree_path"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let requested_cwd = input.get("cwd").and_then(Value::as_str).unwrap_or("");
+        let project_path = if requested_worktree.is_none()
+            && is_placeholder_session_cwd(requested_cwd)
+            && let Some(pid) = project_id
+        {
+            let pid_owned = pid.to_string();
+            self.with_conn(|conn| {
+                conn.query_row(
+                    "SELECT path FROM projects WHERE id = ?1 AND archived_at IS NULL",
+                    params![pid_owned],
+                    |r| r.get::<_, String>(0),
+                )
+                .optional()
+                .map_err(DbError::from)
+            })?
+        } else {
+            None
+        };
+        let effective_cwd = resolve_session_cwd_from_project(
+            requested_worktree,
+            requested_cwd,
+            project_path.as_deref(),
+        );
+        if is_placeholder_session_cwd(&effective_cwd) {
+            return Ok(None);
+        }
+        Ok(inspect_git_branch_or_head(Path::new(&effective_cwd)))
+    }
+
     pub fn create_session(&self, input: &Value) -> Result<(SessionRecord, i64), DbError> {
         let data_dir = self.data_dir().map(Path::to_path_buf);
+        let detected_branch = self.resolve_public_session_git_branch(input)?;
+        let git_refs = SessionGitRefs {
+            branch: detected_branch.as_deref(),
+            base_branch: None,
+        };
         self.with_conn(|conn| {
             with_write_tx(conn, |tx| {
-                create_session_on_conn_with_data_dir(tx, input, data_dir.as_deref())
+                create_session_on_conn_with_git_refs(tx, input, data_dir.as_deref(), &git_refs)
+            })
+        })
+    }
+
+    pub fn create_derived_session(
+        &self,
+        input: &Value,
+        branch: Option<&str>,
+        base_branch: Option<&str>,
+    ) -> Result<(SessionRecord, i64), DbError> {
+        let data_dir = self.data_dir().map(Path::to_path_buf);
+        let git_refs = SessionGitRefs {
+            branch,
+            base_branch,
+        };
+        self.with_conn(|conn| {
+            with_write_tx(conn, |tx| {
+                create_session_on_conn_with_git_refs(tx, input, data_dir.as_deref(), &git_refs)
+            })
+        })
+    }
+
+    pub fn sync_session_branch(&self, id: &str, branch: &str) -> Result<(), DbError> {
+        let Some(clean) = normalize_git_ref_field(Some(branch)) else {
+            return Ok(());
+        };
+        let sid = id.to_string();
+        let now = now_iso();
+        self.with_conn(|conn| {
+            with_write_tx(conn, |tx| {
+                tx.execute(
+                    "UPDATE sessions SET branch = ?2, updated_at = ?3 WHERE id = ?1",
+                    params![sid, clean, now],
+                )?;
+                Ok(())
             })
         })
     }
@@ -2491,6 +2692,14 @@ impl DeskDb {
         self.with_conn(|conn| {
             with_write_tx(conn, |tx| {
                 let session = ensure_session_mutable(tx, &sid)?;
+                if !matches!(act.as_str(), "interrupt" | "stop")
+                    && (session.archived_at.is_some() || session.status == "archived")
+                {
+                    return Err(DbError::Conflict {
+                        code: "session_archived",
+                        message: format!("Session {sid} is archived"),
+                    });
+                }
                 if !matches!(act.as_str(), "interrupt" | "stop" | "compact") {
                     crate::pm_swarm::guard_role_turn_on_conn(tx, &sid, &session.role, role_guard)?;
                 }
@@ -2695,9 +2904,15 @@ impl DeskDb {
                 }
                 let client_message_id = extract_client_message_id(&payload)?;
                 if let Some(cmid) = client_message_id.as_deref()
-                    && let Some((existing_item_id, existing_thread_id, existing_turn_id, existing_status)) =
+                    && let Some(existing) =
                         find_turn_by_client_message_id_on_conn(tx, &sid, cmid)?
                 {
+                    let existing_applied_quotes =
+                        crate::conversation_recall::check_client_message_idempotency(
+                            &existing.data_raw,
+                            &text,
+                            &payload,
+                        )?;
                     let last_seq: i64 = tx.query_row(
                         "SELECT MAX(seq) FROM (
                              SELECT COALESCE(MAX(seq), 0) AS seq FROM events WHERE session_id = ?1
@@ -2707,17 +2922,21 @@ impl DeskDb {
                         [&sid],
                         |r| r.get(0),
                     )?;
-                    return Ok(json!({
+                    let mut dup_resp = json!({
                         "ok": true,
                         "duplicate": true,
                         "seq": last_seq,
                         "sessionId": sid,
-                        "threadId": existing_thread_id,
-                        "turnId": existing_turn_id,
-                        "itemId": existing_item_id,
+                        "threadId": existing.thread_id,
+                        "turnId": existing.turn_id,
+                        "itemId": existing.item_id,
                         "clientMessageId": cmid,
-                        "status": existing_status
-                    }));
+                        "status": existing.status
+                    });
+                    if let Some(applied) = existing_applied_quotes {
+                        dup_resp["appliedQuotes"] = applied;
+                    }
+                    return Ok(dup_resp);
                 }
 
                 let (should_queue, interrupt_queued) = match act.as_str() {
@@ -2810,6 +3029,28 @@ impl DeskDb {
                 }
                 if let Some(cmid) = client_message_id.as_deref() {
                     item_json["clientMessageId"] = Value::String(cmid.to_string());
+                }
+                if let Some(quote_refs) = payload.get("quoteRefs").and_then(Value::as_array)
+                    && !quote_refs.is_empty()
+                {
+                    let validated_refs =
+                        crate::conversation_recall::parse_and_validate_quote_refs(
+                            &Value::Array(quote_refs.clone()),
+                        )?;
+                    let canonical_refs =
+                        crate::conversation_recall::canonicalize_quote_refs(validated_refs);
+                    let applied_quotes: Vec<crate::conversation_recall::AppliedQuoteRecord> =
+                        canonical_refs
+                            .iter()
+                            .map(|r| crate::conversation_recall::AppliedQuoteRecord {
+                                session_id: r.session_id.clone(),
+                                item_id: r.item_id.clone(),
+                                content_revision: r.content_revision,
+                                promoted_to_memory: false,
+                            })
+                            .collect();
+                    item_json["quoteRefs"] = serde_json::to_value(&canonical_refs)?;
+                    item_json["appliedQuotes"] = serde_json::to_value(&applied_quotes)?;
                 }
                 if let Some(selected) = selection {
                     item_json["subscriptionModel"] = serde_json::to_value(selected)?;
@@ -2908,6 +3149,11 @@ impl DeskDb {
                 });
                 if let Some(cmid) = client_message_id {
                     response["clientMessageId"] = Value::String(cmid);
+                }
+                if let Some(applied_quotes) = item_json.get("appliedQuotes").and_then(Value::as_array)
+                    && !applied_quotes.is_empty()
+                {
+                    response["appliedQuotes"] = Value::Array(applied_quotes.clone());
                 }
                 if let Some(publish) = publish {
                     publish()?;
@@ -4113,7 +4359,13 @@ impl DeskDb {
         let now = now_iso();
         self.with_conn(|conn| {
             with_write_tx(conn, |tx| {
-                let _ = ensure_session_mutable(tx, &sid)?;
+                let session = ensure_session_mutable(tx, &sid)?;
+                if session.archived_at.is_some() || session.status == "archived" {
+                    return Err(DbError::Conflict {
+                        code: "session_archived",
+                        message: format!("Session {sid} is archived"),
+                    });
+                }
                 if let Some(cmid) = client_message_id.as_deref() {
                     let existing_id: Option<String> = tx
                         .query_row(
@@ -6887,5 +7139,195 @@ mod tests {
             assert_eq!(loaded.started_by, expected_started_by);
             assert_eq!(loaded.forked_from, expected_forked_from);
         }
+    }
+
+    #[test]
+    fn create_session_derives_git_branch_and_detached_head_sha_while_ignoring_forged_client_branch()
+    {
+        let root =
+            std::env::temp_dir().join(format!("af-db-branch-802-{}", crate::write::new_uuid()));
+        let git_repo = root.join("git-repo");
+        let non_git_dir = root.join("non-git");
+        std::fs::create_dir_all(&git_repo).unwrap();
+        std::fs::create_dir_all(&non_git_dir).unwrap();
+
+        let run_git = |args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .current_dir(&git_repo)
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .env("GIT_AUTHOR_NAME", "Tester")
+                .env("GIT_AUTHOR_EMAIL", "tester@example.com")
+                .env("GIT_COMMITTER_NAME", "Tester")
+                .env("GIT_COMMITTER_EMAIL", "tester@example.com")
+                .args(args)
+                .output()
+                .expect("run git");
+            assert!(
+                out.status.success(),
+                "git {:?} failed: {}",
+                args,
+                String::from_utf8_lossy(&out.stderr)
+            );
+            String::from_utf8_lossy(&out.stdout).trim().to_string()
+        };
+
+        run_git(&["init", "-b", "feat/c04-real"]);
+        std::fs::write(git_repo.join("README.md"), "hello\n").unwrap();
+        run_git(&["add", "README.md"]);
+        run_git(&["commit", "-m", "initial"]);
+        let head_sha = run_git(&["rev-parse", "HEAD"]);
+
+        let db = DeskDb::open_in_memory(Some(&migrations_dir())).unwrap();
+
+        let (git_sess, _) = db
+            .create_session(&json!({
+                "provider": "claude",
+                "role": "agent",
+                "cwd": git_repo.to_string_lossy(),
+                "branch": "forged/evil-branch",
+                "baseBranch": "forged/evil-base"
+            }))
+            .expect("create git session");
+        assert_eq!(git_sess.branch.as_deref(), Some("feat/c04-real"));
+        assert_eq!(git_sess.base_branch, None);
+
+        let (non_git_sess, _) = db
+            .create_session(&json!({
+                "provider": "claude",
+                "role": "agent",
+                "cwd": non_git_dir.to_string_lossy(),
+                "branch": "forged/non-git",
+                "baseBranch": "forged/base"
+            }))
+            .expect("create non-git session");
+        assert_eq!(non_git_sess.branch, None);
+        assert_eq!(non_git_sess.base_branch, None);
+
+        run_git(&["checkout", "--detach", "HEAD"]);
+        let (detached_sess, _) = db
+            .create_session(&json!({
+                "provider": "claude",
+                "role": "agent",
+                "cwd": git_repo.to_string_lossy(),
+                "branch": "forged/detached"
+            }))
+            .expect("create detached head session");
+        assert_eq!(detached_sess.branch.as_deref(), Some(head_sha.as_str()));
+        assert_eq!(detached_sess.base_branch, None);
+
+        let (derived_sess, _) = db
+            .create_derived_session(
+                &json!({
+                    "provider": "codex",
+                    "role": "agent",
+                    "cwd": non_git_dir.to_string_lossy()
+                }),
+                Some("af/review/c04-child"),
+                Some("feat/c04-real"),
+            )
+            .expect("create derived session");
+        assert_eq!(derived_sess.branch.as_deref(), Some("af/review/c04-child"));
+        assert_eq!(derived_sess.base_branch.as_deref(), Some("feat/c04-real"));
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn archived_worker_and_agent_reject_turn_and_queue_writes_while_preserving_stop_patch_and_pm_code()
+     {
+        let db = DeskDb::open_in_memory(Some(&migrations_dir())).unwrap();
+        for role in ["worker", "agent"] {
+            let (sess, _) = db
+                .create_session(&json!({
+                    "provider": "claude",
+                    "role": role,
+                    "cwd": "/tmp"
+                }))
+                .expect("create session");
+            db.set_session_archived(&sess.id, true).expect("archive");
+
+            for action in ["messages", "steer", "compact"] {
+                let err = db
+                    .append_session_turn_message(
+                        &sess.id,
+                        action,
+                        &json!({ "text": "blocked while archived" }),
+                        TurnOrigin::Owner,
+                    )
+                    .expect_err("archived non-role session must reject non-stop writes");
+                assert!(
+                    matches!(
+                        err,
+                        crate::DbError::Conflict {
+                            code: "session_archived",
+                            ..
+                        }
+                    ),
+                    "{role}/{action}: {err:?}"
+                );
+            }
+
+            let queue_err = db
+                .enqueue_session_message(&sess.id, &json!({ "text": "blocked queue" }), None, None)
+                .expect_err("archived non-role session must reject queue enqueue");
+            assert!(matches!(
+                queue_err,
+                crate::DbError::Conflict {
+                    code: "session_archived",
+                    ..
+                }
+            ));
+
+            let int_ok = db
+                .append_session_turn_message(&sess.id, "interrupt", &json!({}), TurnOrigin::Owner)
+                .expect("interrupt must stay allowed for termination");
+            assert_eq!(int_ok["ok"], json!(true));
+            let stop_ok = db
+                .append_session_turn_message(&sess.id, "stop", &json!({}), TurnOrigin::Owner)
+                .expect("stop must stay allowed for termination");
+            assert_eq!(stop_ok["ok"], json!(true));
+
+            let (patched, _) = db
+                .update_session(&sess.id, &json!({ "title": "Renamed while archived" }))
+                .expect("metadata patch on archived worker/agent remains allowed");
+            assert_eq!(patched.title.as_deref(), Some("Renamed while archived"));
+
+            db.set_session_archived(&sess.id, false).expect("unarchive");
+            let restored_ok = db
+                .append_session_turn_message(
+                    &sess.id,
+                    "messages",
+                    &json!({ "text": "allowed after restore" }),
+                    TurnOrigin::Owner,
+                )
+                .expect("writes succeed after unarchive");
+            assert_eq!(restored_ok["ok"], json!(true));
+        }
+
+        let (pm_sess, _) = db
+            .create_session(&json!({
+                "provider": "claude",
+                "role": "pm",
+                "cwd": "/tmp"
+            }))
+            .expect("create pm");
+        db.set_session_archived(&pm_sess.id, true)
+            .expect("archive pm");
+        let pm_err = db
+            .append_session_turn_message(
+                &pm_sess.id,
+                "messages",
+                &json!({ "text": "blocked pm" }),
+                TurnOrigin::Owner,
+            )
+            .expect_err("archived pm must keep role_session_archived");
+        assert!(matches!(
+            pm_err,
+            crate::DbError::Conflict {
+                code: "role_session_archived",
+                ..
+            }
+        ));
     }
 }

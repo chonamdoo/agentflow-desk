@@ -1,5 +1,6 @@
+import type { Snapshot } from "@codeden/contracts";
 import { File as FileView } from "@pierre/diffs/react";
-import { useQuery } from "@tanstack/react-query";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
 import {
   ChevronRight,
   File,
@@ -8,11 +9,14 @@ import {
   FolderGit2,
   FolderOpen,
   GitBranch,
+  Paperclip,
   Search,
   X,
 } from "lucide-react";
 import { useEffect, useMemo, useRef, useState } from "react";
+import { toast } from "sonner";
 import { EmptyState } from "@/components/common/bits";
+import { filesToAttachments } from "@/components/composer/attachments";
 import { Markdown } from "@/components/thread/markdown";
 import { Badge, Button, Card, Chip, FilterChip } from "@/components/ui/design-system";
 import { Input } from "@/components/ui/input";
@@ -20,9 +24,10 @@ import { Skeleton } from "@/components/ui/skeleton";
 import { useClient } from "@/lib/api";
 import type { FileNode } from "@/lib/api/types";
 import { buildFileTree } from "@/lib/file-tree";
-import { useProject, useSession } from "@/lib/queries";
+import { snapshotKey, useProject, useProjectArchived, useSession } from "@/lib/queries";
 import { isNotGitRepo } from "@/lib/session-workspace";
 import { cn } from "@/lib/utils";
+import { getDraft, useComposerStore } from "@/stores/composer";
 import { useLayoutStore } from "@/stores/layout";
 import { useResolvedTheme } from "@/stores/theme";
 
@@ -32,11 +37,83 @@ function formatBadgeCount(count: number): string {
   return count > 99 ? "99+" : String(count);
 }
 
-function splitFilePath(path: string): { name: string; dir: string } {
-  const normalized = path.replace(/\\/g, "/");
-  const idx = normalized.lastIndexOf("/");
-  if (idx === -1) return { name: normalized, dir: "" };
-  return { name: normalized.slice(idx + 1), dir: normalized.slice(0, idx) };
+const GIT_C_ESCAPES: Record<string, number> = {
+  '"': 34,
+  "\\": 92,
+  a: 7,
+  b: 8,
+  t: 9,
+  n: 10,
+  v: 11,
+  f: 12,
+  r: 13,
+};
+
+function decodeGitQuotedPath(raw: string): string {
+  if (raw.length < 2 || !raw.startsWith('"') || !raw.endsWith('"')) {
+    return raw;
+  }
+  const inner = raw.slice(1, -1);
+  const bytes: number[] = [];
+  const encoder = new TextEncoder();
+  for (let i = 0; i < inner.length; i++) {
+    const ch = inner[i] ?? "";
+    if (ch === "\\" && i + 1 < inner.length) {
+      const oct = inner.slice(i + 1, i + 4);
+      if (/^[0-3][0-7]{2}$/.test(oct)) {
+        bytes.push(Number.parseInt(oct, 8));
+        i += 3;
+        continue;
+      }
+      const next = inner[i + 1] ?? "";
+      const escapedByte = GIT_C_ESCAPES[next];
+      if (escapedByte !== undefined) {
+        bytes.push(escapedByte);
+        i += 1;
+        continue;
+      }
+    }
+    const cp = inner.codePointAt(i);
+    if (cp === undefined) continue;
+    for (const b of encoder.encode(String.fromCodePoint(cp))) {
+      bytes.push(b);
+    }
+    if (cp > 0xffff) i += 1;
+  }
+  return new TextDecoder("utf-8", { fatal: false }).decode(new Uint8Array(bytes));
+}
+
+function parseGitStatusPath(raw: string): {
+  name: string;
+  dir: string;
+  isDir: boolean;
+  normalizedPath: string;
+} {
+  const decoded = decodeGitQuotedPath(raw);
+  const normalized = decoded.replace(/\\/g, "/");
+  const isDir = normalized.endsWith("/");
+  const stripped = normalized.replace(/\/+$/, "");
+  const idx = stripped.lastIndexOf("/");
+  if (idx === -1) {
+    return {
+      name: isDir ? `${stripped}/` : stripped,
+      dir: "",
+      isDir,
+      normalizedPath: stripped,
+    };
+  }
+  const base = stripped.slice(idx + 1);
+  return {
+    name: isDir ? `${base}/` : base,
+    dir: stripped.slice(0, idx),
+    isDir,
+    normalizedPath: stripped,
+  };
+}
+
+function literalBasename(path: string): string {
+  const idx = Math.max(path.lastIndexOf("/"), path.lastIndexOf("\\"));
+  return idx === -1 ? path : path.slice(idx + 1);
 }
 
 function gitChangeMeta(rawStatus: string): {
@@ -114,6 +191,7 @@ function TreeNode({
   node,
   depth,
   selected,
+  revealedDir,
   dirtyDirs,
   gitMetaByPath,
   forceExpand,
@@ -122,6 +200,7 @@ function TreeNode({
   node: FileNode;
   depth: number;
   selected: string | null;
+  revealedDir: { path: string; seq: number } | null;
   dirtyDirs: Set<string>;
   gitMetaByPath: Map<string, { letter: GitChangeLetter; colorClass: string }>;
   forceExpand: boolean;
@@ -147,10 +226,16 @@ function TreeNode({
   }, [forceExpand, isDir]);
 
   useEffect(() => {
-    if (!isDir || !selected) return;
+    if (!isDir) return;
     const prefix = `${node.path}/`;
-    if (selected.startsWith(prefix)) setOpen(true);
-  }, [isDir, node.path, selected]);
+    const revealedPath = revealedDir?.path ?? null;
+    if (
+      selected?.startsWith(prefix) ||
+      (revealedPath !== null && (node.path === revealedPath || revealedPath.startsWith(prefix)))
+    ) {
+      setOpen(true);
+    }
+  }, [isDir, node.path, selected, revealedDir]);
 
   return (
     <>
@@ -205,6 +290,7 @@ function TreeNode({
             node={c}
             depth={depth + 1}
             selected={selected}
+            revealedDir={revealedDir}
             dirtyDirs={dirtyDirs}
             gitMetaByPath={gitMetaByPath}
             forceExpand={forceExpand}
@@ -215,14 +301,47 @@ function TreeNode({
   );
 }
 
+function matchingLines(content: string, query: string) {
+  const lines: { number: number; excerpt: string }[] = [];
+  if (!query) return lines;
+  let number = 1;
+  let start = 0;
+  const literal = new RegExp(query.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"), "giu");
+  while (start < content.length) {
+    literal.lastIndex = start;
+    const match = literal.exec(content);
+    if (!match) break;
+    const index = match.index;
+    for (let cursor = start; cursor < index; cursor++) {
+      if (content[cursor] === "\n") number++;
+    }
+    const end = content.indexOf("\n", index);
+    const left = Math.max(content.lastIndexOf("\n", index) + 1, index - 24);
+    const right = Math.min(end < 0 ? content.length : end, index + query.length + 40);
+    lines.push({ number, excerpt: content.slice(left, right) });
+    if (end === -1 || lines.length > 10) break;
+    start = end + 1;
+    number++;
+  }
+  return lines;
+}
+
 export function FilesPanel({ sessionId }: { sessionId: string }) {
   const client = useClient();
   const theme = useResolvedTheme();
   const session = useSession(sessionId);
   const project = useProject(session?.projectId);
+  const queryClient = useQueryClient();
+  const archived = useProjectArchived(session?.projectId);
+  const canAttach = session?.role === "agent" && !archived;
   const [selected, setSelected] = useState<string | null>(null);
+  const [revealedDir, setRevealedDir] = useState<{ path: string; seq: number } | null>(null);
+  const revealDir = (path: string) => {
+    setRevealedDir((prev) => ({ path, seq: (prev?.seq ?? 0) + 1 }));
+  };
   const [searchQuery, setSearchQuery] = useState("");
   const [changedOnly, setChangedOnly] = useState(false);
+  const [attaching, setAttaching] = useState(false);
   const [followChanges, setFollowChanges] = useState(true);
   const [mdMode, setMdMode] = useState<"preview" | "code">("preview");
 
@@ -240,30 +359,45 @@ export function FilesPanel({ sessionId }: { sessionId: string }) {
 
   const prevSessionRef = useRef(sessionId);
   const seenChangedRef = useRef<Set<string> | null>(null);
+  const attachAttemptRef = useRef(0);
+  const activeAttachTargetRef = useRef({ sessionId, selected });
+  activeAttachTargetRef.current.sessionId = sessionId;
+  activeAttachTargetRef.current.selected = selected;
 
   useEffect(() => {
     if (prevSessionRef.current !== sessionId) {
       prevSessionRef.current = sessionId;
       seenChangedRef.current = null;
+      attachAttemptRef.current += 1;
       setSelected(null);
+      setRevealedDir(null);
       setSearchQuery("");
       setChangedOnly(false);
+      setAttaching(false);
       setMdMode("preview");
     }
+    return () => {
+      attachAttemptRef.current += 1;
+    };
   }, [sessionId]);
 
   useEffect(() => {
     if (!git.data) return;
-    const currentPaths = git.data.files.map((f) => f.path);
+    const normalizedEntries = git.data.files.map((f) => parseGitStatusPath(f.path));
+    const currentKeys = normalizedEntries
+      .map((p) => (p.isDir ? `${p.normalizedPath}/` : p.normalizedPath))
+      .filter(Boolean);
     if (seenChangedRef.current === null) {
-      seenChangedRef.current = new Set(currentPaths);
+      seenChangedRef.current = new Set(currentKeys);
       return;
     }
     const prev = seenChangedRef.current;
-    const added = currentPaths.filter((p) => !prev.has(p));
-    seenChangedRef.current = new Set(currentPaths);
-    if (followChanges && added.length > 0) {
-      const nextPath = added[added.length - 1];
+    const addedFiles = normalizedEntries
+      .filter((p) => !p.isDir && Boolean(p.normalizedPath) && !prev.has(p.normalizedPath))
+      .map((p) => p.normalizedPath);
+    seenChangedRef.current = new Set(currentKeys);
+    if (followChanges && addedFiles.length > 0) {
+      const nextPath = addedFiles[addedFiles.length - 1];
       if (nextPath) {
         setSelected(nextPath);
         setMdMode("preview");
@@ -272,17 +406,29 @@ export function FilesPanel({ sessionId }: { sessionId: string }) {
   }, [git.data, followChanges]);
 
   const changedFiles = git.data?.files ?? [];
+  const decodedGitFiles = useMemo(
+    () =>
+      git.data?.files.flatMap((f) => {
+        const parsed = parseGitStatusPath(f.path);
+        if (parsed.isDir || !parsed.normalizedPath) return [];
+        return [{ ...f, path: parsed.normalizedPath }];
+      }),
+    [git.data?.files],
+  );
   const gitMetaByPath = useMemo(() => {
     const map = new Map<string, { letter: GitChangeLetter; colorClass: string }>();
     for (const f of changedFiles) {
-      map.set(f.path.replace(/\\/g, "/"), gitChangeMeta(f.status));
+      const parsed = parseGitStatusPath(f.path);
+      if (parsed.normalizedPath) {
+        map.set(parsed.normalizedPath, gitChangeMeta(f.status));
+      }
     }
     return map;
   }, [changedFiles]);
 
   const tree = useMemo(
-    () => (list.data ? buildFileTree(list.data.entries, git.data?.files) : []),
-    [list.data, git.data?.files],
+    () => (list.data ? buildFileTree(list.data.entries, decodedGitFiles) : []),
+    [list.data, decodedGitFiles],
   );
   const dirtyDirs = useMemo(() => collectDirtyDirs(tree), [tree]);
   const filteredTree = useMemo(
@@ -298,7 +444,77 @@ export function FilesPanel({ sessionId }: { sessionId: string }) {
     retry: false,
   });
 
+  const preview =
+    !file.error && file.data?.path === selected && !file.data.binary ? file.data : null;
+  const needle = searchQuery.trim();
+  const matches = useMemo(
+    () => (preview && needle ? matchingLines(preview.content, needle) : null),
+    [preview, needle],
+  );
+  const attachPreview = async () => {
+    if (!canAttach || !preview || attaching || preview.truncated) return;
+    const targetSessionId = sessionId;
+    const targetPath = preview.path;
+    const name = literalBasename(targetPath);
+    const source = new window.File([preview.content], name);
+    if (source.size !== preview.sizeBytes || preview.content.includes("\uFFFD")) {
+      toast.error("원본 텍스트를 확인할 수 없어 첨부하지 않았습니다.");
+      return;
+    }
+    const existing = getDraft(useComposerStore.getState(), targetSessionId).attachments;
+    const attemptId = ++attachAttemptRef.current;
+    setAttaching(true);
+    try {
+      const { attachments, errors } = await filesToAttachments([source], existing);
+      if (
+        attachAttemptRef.current !== attemptId ||
+        activeAttachTargetRef.current.sessionId !== targetSessionId ||
+        activeAttachTargetRef.current.selected !== targetPath
+      ) {
+        return;
+      }
+      if (errors.length) {
+        toast.error(errors[0]);
+        return;
+      }
+      const snapshot = queryClient.getQueryData<Snapshot>(snapshotKey);
+      if (session.projectId && !snapshot?.projects.some((item) => item.id === session.projectId)) {
+        return;
+      }
+      const store = useComposerStore.getState();
+      if (getDraft(store, targetSessionId).attachments !== existing) {
+        toast.error("첨부 목록이 바뀌었습니다. 다시 시도해 주세요.");
+        return;
+      }
+      const nextAttachments = attachments.map((item) =>
+        item.type === "file" ? { ...item, path: targetPath } : item,
+      );
+      const firstAttachment = nextAttachments[0];
+      if (
+        firstAttachment &&
+        existing.some((item) =>
+          item.type === "file" && firstAttachment.type === "file"
+            ? item.path === firstAttachment.path && item.data === firstAttachment.data
+            : item.name === firstAttachment.name && item.data === firstAttachment.data,
+        )
+      ) {
+        toast.info("같은 파일이 이미 첨부되어 있습니다.");
+        return;
+      }
+      store.addAttachments(targetSessionId, nextAttachments);
+    } finally {
+      if (attachAttemptRef.current === attemptId) {
+        setAttaching(false);
+      }
+    }
+  };
+
   const selectFile = (path: string) => {
+    if (path.endsWith("/")) {
+      const dirPath = path.replace(/\/+$/, "");
+      if (dirPath) revealDir(dirPath);
+      return;
+    }
     setSelected(path);
     setMdMode("preview");
   };
@@ -347,8 +563,9 @@ export function FilesPanel({ sessionId }: { sessionId: string }) {
           <Input
             value={searchQuery}
             onChange={(e) => setSearchQuery(e.target.value)}
-            placeholder="파일 찾기"
+            placeholder={preview ? "이름 · 열린 파일 내용" : "파일 찾기"}
             aria-label="파일 찾기"
+            title="파일 이름과 열린 파일의 표시된 내용에서 찾기"
             className="h-7 bg-[var(--sunk,var(--muted))] pr-6 pl-7 text-xs"
           />
           {searchQuery && (
@@ -393,16 +610,26 @@ export function FilesPanel({ sessionId }: { sessionId: string }) {
             </div>
             <div className="space-y-0.5">
               {topChanged.map((item) => {
-                const { name, dir } = splitFilePath(item.path);
+                const { name, dir, isDir, normalizedPath } = parseGitStatusPath(item.path);
                 const meta = gitChangeMeta(item.status);
+                const displayName = name || normalizedPath || item.path;
                 return (
                   <button
                     key={item.path}
                     type="button"
-                    onClick={() => selectFile(item.path)}
+                    data-changed-kind={isDir ? "dir" : "file"}
+                    data-changed-path={isDir ? `${normalizedPath}/` : normalizedPath || item.path}
+                    onClick={() =>
+                      isDir
+                        ? normalizedPath && revealDir(normalizedPath)
+                        : selectFile(normalizedPath || item.path)
+                    }
                     className={cn(
                       "flex w-full items-center gap-1.5 rounded-[var(--r-sm)] px-1.5 py-1 text-left text-xs hover:bg-[var(--s3,var(--accent))]",
-                      selected === item.path && "bg-[var(--s3,var(--accent))]",
+                      (isDir
+                        ? revealedDir?.path === normalizedPath
+                        : selected === (normalizedPath || item.path)) &&
+                        "bg-[var(--s3,var(--accent))]",
                     )}
                   >
                     <span
@@ -413,8 +640,14 @@ export function FilesPanel({ sessionId }: { sessionId: string }) {
                     >
                       {meta.letter}
                     </span>
+                    {isDir && (
+                      <Folder
+                        className="size-3 shrink-0 text-[var(--fg3,var(--primary))]"
+                        aria-hidden="true"
+                      />
+                    )}
                     <span className="min-w-0 truncate font-medium text-[var(--fg,var(--foreground))]">
-                      {name}
+                      {displayName}
                     </span>
                     {dir && (
                       <span className="ml-auto min-w-0 truncate font-mono text-3xs text-[var(--fg4,var(--muted-foreground))]">
@@ -451,7 +684,11 @@ export function FilesPanel({ sessionId }: { sessionId: string }) {
           </div>
         ) : filteredTree.length === 0 ? (
           <div className="px-2 py-4 text-center text-2xs text-[var(--fg3,var(--muted-foreground))]">
-            {changedOnly ? "변경된 파일이 없습니다" : "일치하는 파일이 없습니다"}
+            {needle
+              ? "일치하는 파일 이름이 없습니다"
+              : changedOnly
+                ? "변경된 파일이 없습니다"
+                : "작업 공간에 파일이 없습니다"}
           </div>
         ) : (
           <div data-testid="files-tree">
@@ -461,6 +698,7 @@ export function FilesPanel({ sessionId }: { sessionId: string }) {
                 node={n}
                 depth={0}
                 selected={selected}
+                revealedDir={revealedDir}
                 dirtyDirs={dirtyDirs}
                 gitMetaByPath={gitMetaByPath}
                 forceExpand={isFiltering}
@@ -480,6 +718,20 @@ export function FilesPanel({ sessionId }: { sessionId: string }) {
             >
               {selected}
             </span>
+            {canAttach && preview && !preview.truncated && preview.sizeBytes > 0 && (
+              <Button
+                type="button"
+                variant="ghost"
+                size="xs"
+                className="shrink-0"
+                disabled={attaching}
+                onClick={attachPreview}
+                aria-label={`${selected} 첨부`}
+              >
+                <Paperclip className="size-3.5" />
+                첨부
+              </Button>
+            )}
             {isMarkdownPath(selected) && (
               <fieldset
                 aria-label="마크다운 보기 전환"
@@ -517,6 +769,25 @@ export function FilesPanel({ sessionId }: { sessionId: string }) {
         )}
 
         <div className="min-h-0 flex-1 overflow-auto pb-8 scroll-pb-8 scroll-thin">
+          {matches && (
+            <div
+              data-testid="files-content-matches"
+              className="border-b border-[var(--line,var(--border))] px-[var(--s3u)] py-[var(--s2u)] text-xs text-[var(--fg,var(--foreground))]"
+            >
+              <div role="status" className="text-[var(--fg3,var(--muted-foreground))]">
+                {preview?.truncated ? "열린 파일 미리보기" : "열린 파일 내용"} ·{" "}
+                {matches.length > 10 ? "처음 10줄 표시" : `${matches.length}줄 일치`}
+              </div>
+              {matches.slice(0, 10).map(({ number, excerpt }) => (
+                <div key={number} className="mt-[var(--s1u)] break-all font-mono">
+                  <span className="mr-[var(--s2u)] text-[var(--fg3,var(--muted-foreground))]">
+                    {number}행
+                  </span>
+                  {excerpt}
+                </div>
+              ))}
+            </div>
+          )}
           {!selected ? (
             <EmptyState icon={<Files />} title="파일을 선택하세요" className="h-full">
               작업 폴더의 파일을 탐색하거나 검색하세요.

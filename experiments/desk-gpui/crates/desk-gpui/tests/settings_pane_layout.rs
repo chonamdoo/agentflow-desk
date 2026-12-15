@@ -1010,6 +1010,278 @@ fn verify_adr35_pr10_reconnect_capability_lifecycle(
     Ok(())
 }
 
+fn verify_mac_app_update_layout_and_flows(window: &mut Window, cx: &mut App) -> Result<(), String> {
+    use crate::app_updates::{
+        AppUpdateLayoutProbe, InstalledBuildSource, InstalledMacAppBuild, MacAppUpdatePhase,
+    };
+    use crate::task_pane::{SidebarCallbacks, TaskListPane};
+    use crate::thread_pane::ThreadPane;
+    use desk_protocol::{UpdateNotesResponse, UpdateStatusResponse};
+
+    let installed = |ver: &str| InstalledMacAppBuild {
+        version: ver.to_string(),
+        build_number: Some("20261213".to_string()),
+        source: InstalledBuildSource::MacAppBundle,
+    };
+    let desktop_status = |latest: &str, avail: bool| UpdateStatusResponse {
+        current: Some("1.0.0".to_string()),
+        latest: Some(latest.to_string()),
+        update_available: Some(avail),
+        enabled: Some(true),
+        checked_at: Some("2026-12-13T03:00:00Z".to_string()),
+        source: Some("desktop".to_string()),
+        ..Default::default()
+    };
+
+    for theme in [ThemeMode::Dark, ThemeMode::Light] {
+        let theme_tag = match theme {
+            ThemeMode::Dark => "dark",
+            ThemeMode::Light => "light",
+        };
+        let sidebar_probe: AppUpdateLayoutProbe = Arc::new(Mutex::new(BTreeMap::new()));
+        let sidebar = cx.new(|cx| {
+            let mut pane = TaskListPane::new(
+                cx,
+                SidebarCallbacks {
+                    on_select_session: Arc::new(|_| {}),
+                    on_new_session: Arc::new(|| {}),
+                    on_select_project: Arc::new(|_| {}),
+                    on_select_project_task: Arc::new(|_, _| {}),
+                    on_new_task_for_project: Arc::new(|_| {}),
+                    on_delete_project: Arc::new(|_| {}),
+                    on_delete_project_task: Arc::new(|_, _| {}),
+                    on_discard_draft: Arc::new(|_| {}),
+                    on_add_project: Arc::new(|| {}),
+                    on_select_bot: Arc::new(|_| {}),
+                    on_delete_bot: Arc::new(|_| {}),
+                    on_select_room: Arc::new(|_| {}),
+                    on_create_room: Arc::new(|| {}),
+                    on_add_bot: Arc::new(|| {}),
+                    on_select_home: Arc::new(|| {}),
+                    on_select_confirm: Arc::new(|| {}),
+                    on_select_connections: Arc::new(|| {}),
+                    on_open_workflows: Arc::new(|| {}),
+                    on_select_schedule: Arc::new(|| {}),
+                    on_select_settings: Arc::new(|| {}),
+                    on_open_web: Arc::new(|| {}),
+                    on_toggle_theme: Arc::new(|| {}),
+                    on_open_task_qa: Arc::new(|_| {}),
+                },
+            );
+            pane.theme_mode = theme;
+            pane.update_notice_version = Some("1.1.0".to_string());
+            pane.layout_probe = Some(Arc::clone(&sidebar_probe));
+            pane
+        });
+        let mut sidebar_el = div()
+            .w(px(crate::SIDEBAR_WIDTH_PX))
+            .h(px(900.0))
+            .child(sidebar.clone())
+            .into_any_element();
+        sidebar_el.prepaint_as_root(
+            point(px(0.0), px(0.0)),
+            size(
+                AvailableSpace::Definite(px(crate::SIDEBAR_WIDTH_PX)),
+                AvailableSpace::Definite(px(900.0)),
+            ),
+            window,
+            cx,
+        );
+        let notice_bounds = sidebar_probe
+            .lock()
+            .expect("sidebar probe")
+            .get("sidebar-update-notice")
+            .copied()
+            .ok_or_else(|| {
+                format!("1440-{theme_tag}-notice: sidebar-update-notice not measured")
+            })?;
+        let nh = f32::from(notice_bounds.size.height);
+        let nw = f32::from(notice_bounds.size.width);
+        println!(
+            "GPUI_MEASURE|1440-{theme_tag}-notice|sidebar-update-notice|x={:.2}|y={:.2}|w={:.2}|h={:.2}",
+            f32::from(notice_bounds.origin.x),
+            f32::from(notice_bounds.origin.y),
+            nw,
+            nh
+        );
+        if nh < 44.0 - 0.5 {
+            return Err(format!(
+                "1440-{theme_tag}-notice: sidebar-update-notice height {nh:.1} < 44.0"
+            ));
+        }
+
+        let cases = ["updates", "release", "install", "current", "updateerror"];
+        for state_name in cases {
+            let probe: AppUpdateLayoutProbe = Arc::new(Mutex::new(BTreeMap::new()));
+            let factory_stop = cx.new(|_| FactoryStopControl::new(|_| false));
+            let pane = cx.new(|cx| {
+                let mut pane =
+                    SettingsPane::new(cx, factory_stop, SettingsPaneCallbacks::default());
+                pane.theme_mode = theme;
+                pane.active_tab = SettingsTab::UpdatesNetwork;
+                pane.grouped_navigation = true;
+                pane.render_inline_guide_modal = true;
+                pane.app_update_layout_probe = Some(Arc::clone(&probe));
+                pane.sync_from_snapshot(
+                    &json!({ "updates": { "mode": "notify" } }),
+                    &[],
+                    &[],
+                    None,
+                    "1.0.0",
+                    cx,
+                );
+                match state_name {
+                    "updates" | "release" | "install" => {
+                        pane.app_update.reverify_installed_build(installed("1.0.0"));
+                        let seq = pane.app_update.begin_check(0).expect("seq");
+                        pane.app_update.apply_status_response(
+                            0,
+                            Some(seq),
+                            Ok(desktop_status("1.1.0", true)),
+                        );
+                        pane.updates = Some(desktop_status("1.1.0", true));
+                        if state_name == "release" {
+                            pane.app_update.notes_expanded = true;
+                            pane.update_notes = Some(UpdateNotesResponse {
+                                version: Some("1.1.0".to_string()),
+                                body: Some("- 답장 입력창 바깥 테두리만 강조\n- 사이드바 업데이트 알림 추가".to_string()),
+                                url: Some("https://github.com/chonamdoo/agentflow-desk/releases/tag/v1.1.0".to_string()),
+                                notes: Vec::new(),
+                            });
+                        }
+                        if state_name == "install" {
+                            pane.app_update.guide_open = true;
+                            pane.update_notes = Some(UpdateNotesResponse {
+                                version: Some("1.1.0".to_string()),
+                                body: None,
+                                url: Some("https://github.com/chonamdoo/agentflow-desk/releases/tag/v1.1.0".to_string()),
+                                notes: Vec::new(),
+                            });
+                        }
+                    }
+                    "current" => {
+                        pane.app_update.reverify_installed_build(installed("1.1.0"));
+                        let seq = pane.app_update.begin_check(0).expect("seq");
+                        pane.app_update.apply_status_response(
+                            0,
+                            Some(seq),
+                            Ok(desktop_status("1.1.0", false)),
+                        );
+                        pane.updates = Some(desktop_status("1.1.0", false));
+                    }
+                    "updateerror" => {
+                        pane.app_update.reverify_installed_build(installed("1.0.0"));
+                        let seq = pane.app_update.begin_check(0).expect("seq");
+                        pane.app_update.apply_status_response(
+                            0,
+                            Some(seq),
+                            Err("연결을 확인하고 다시 시도하세요.".to_string()),
+                        );
+                    }
+                    _ => {}
+                }
+                pane
+            });
+
+            let mut root_el = div()
+                .w(px(1440.0))
+                .h(px(900.0))
+                .flex()
+                .justify_center()
+                .child(pane.clone())
+                .into_any_element();
+            root_el.prepaint_as_root(
+                point(px(0.0), px(0.0)),
+                size(
+                    AvailableSpace::Definite(px(1440.0)),
+                    AvailableSpace::Definite(px(900.0)),
+                ),
+                window,
+                cx,
+            );
+            let map = probe.lock().expect("app update probe").clone();
+            for (k, b) in &map {
+                println!(
+                    "GPUI_MEASURE|1440-{theme_tag}-{state_name}|{k}|x={:.2}|y={:.2}|w={:.2}|h={:.2}",
+                    f32::from(b.origin.x),
+                    f32::from(b.origin.y),
+                    f32::from(b.size.width),
+                    f32::from(b.size.height)
+                );
+            }
+            let mark = map
+                .get("mac-update-mark")
+                .copied()
+                .ok_or_else(|| format!("1440-{theme_tag}-{state_name}: mac-update-mark missing"))?;
+            if (f32::from(mark.size.width) - 46.0).abs() > 0.5
+                || (f32::from(mark.size.height) - 46.0).abs() > 0.5
+            {
+                return Err(format!(
+                    "1440-{theme_tag}-{state_name}: mac-update-mark {:?} != 46x46",
+                    mark.size
+                ));
+            }
+            let primary = map
+                .get("mac-update-primary-btn")
+                .copied()
+                .ok_or_else(|| format!("1440-{theme_tag}-{state_name}: primary btn missing"))?;
+            if f32::from(primary.size.height) < 44.0 - 0.5 {
+                return Err(format!(
+                    "1440-{theme_tag}-{state_name}: primary btn height {:.1} < 44",
+                    f32::from(primary.size.height)
+                ));
+            }
+            if state_name == "current" && map.contains_key("mac-update-secondary-btn") {
+                return Err(format!(
+                    "1440-{theme_tag}-current: unexpected secondary/apply button in current state"
+                ));
+            }
+            if state_name == "install" {
+                let modal = map
+                    .get("mac-update-guide-modal")
+                    .copied()
+                    .ok_or_else(|| format!("1440-{theme_tag}-install: guide modal missing"))?;
+                if (f32::from(modal.size.width) - 590.0).abs() > 1.0 {
+                    return Err(format!(
+                        "1440-{theme_tag}-install: guide modal width {:.1} != 590.0",
+                        f32::from(modal.size.width)
+                    ));
+                }
+            }
+        }
+    }
+
+    let thread =
+        cx.new(|cx| ThreadPane::new(cx, Arc::new(|_| {}), Arc::new(|| {}), Arc::new(|| {})));
+    thread.update(cx, |tp, _| {
+        tp.composer
+            .replace_text_in_range(None, "업데이트 확인 전 작성 초안");
+    });
+    let factory_stop = cx.new(|_| FactoryStopControl::new(|_| false));
+    let pane = cx.new(|cx| {
+        let mut p = SettingsPane::new(cx, factory_stop, SettingsPaneCallbacks::default());
+        p.app_update.reverify_installed_build(installed("1.0.0"));
+        p
+    });
+    pane.update(cx, |p, cx| {
+        assert!(p.trigger_app_update_check(true, cx));
+        assert!(!p.trigger_app_update_check(true, cx));
+        assert!(matches!(p.app_update.phase(), MacAppUpdatePhase::Checking));
+        p.apply_app_update_status(0, Some(1), Ok(desktop_status("1.1.0", true)), cx);
+        assert_eq!(p.current_sidebar_update_notice().as_deref(), Some("1.1.0"));
+        assert!(p.app_update.toggle_defer_notice());
+        assert_eq!(p.current_sidebar_update_notice(), None);
+        assert!(!p.app_update.toggle_defer_notice());
+        assert_eq!(p.current_sidebar_update_notice().as_deref(), Some("1.1.0"));
+    });
+    assert_eq!(
+        thread.read(cx).composer.text(),
+        "업데이트 확인 전 작성 초안"
+    );
+    println!("verify_mac_app_update_layout_and_flows: PASSED (12 states x dark/light + checks)");
+    Ok(())
+}
+
 struct ProbeRoot;
 
 impl Render for ProbeRoot {
@@ -1018,6 +1290,7 @@ impl Render for ProbeRoot {
             move |_, window, cx| {
                 let outcome = catch_unwind(AssertUnwindSafe(|| {
                     measure_factory_stop_row(window, cx)?;
+                    verify_mac_app_update_layout_and_flows(window, cx)?;
                     let rows = measure_settings_pane_layout_in_window(window, cx)?;
                     verify_account_failover_real_server_e2e(window, cx)?;
                     verify_adr35_pr10_reconnect_capability_lifecycle(window, cx)?;

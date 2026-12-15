@@ -38,10 +38,10 @@ use crate::evidence_decision_card::{
 };
 
 use crate::theme::{
-    MONO_FONT_FAMILY, StatusTone, ThemePalette, border, genui, is_primary_shortcut_modifier,
-    primary_action_style, radius, space, status_pill, type_scale,
+    MONO_FONT_FAMILY, StatusTone, ThemePalette, border, card_surface, genui,
+    is_primary_shortcut_modifier, primary_action_style, radius, space, status_pill, type_scale,
 };
-use crate::ui_components::render_secondary_button;
+use crate::ui_components::{render_mono_tag_chip, render_secondary_button};
 
 const FALLBACK_HEADING: &str = "지원하지 않거나 제한된 화면 요소";
 const SUPPRESSED_EARLY_NOTICE: &str = "도구 실행 완료 후 표시됩니다";
@@ -3472,18 +3472,7 @@ fn render_preview_card_body(
         .map(str::trim)
         .filter(|s| !s.is_empty())
     {
-        header_row = header_row.child(
-            div()
-                .flex_shrink_0()
-                .px(px(space::S2U))
-                .py(px(space::S0_5U))
-                .rounded(px(radius::XS))
-                .bg(rgb(palette.s2))
-                .font_family(MONO_FONT_FAMILY)
-                .text_size(px(type_scale::XS3))
-                .text_color(rgb(palette.fg4))
-                .child(lang.to_string()),
-        );
+        header_row = header_row.child(render_mono_tag_chip(lang.to_string(), palette));
     }
     if preview.live {
         header_row = header_row.child(status_pill(palette, "•", "공개 중", StatusTone::Done));
@@ -3541,15 +3530,11 @@ fn render_preview_card_body(
         .as_deref()
         .is_some_and(|s| !s.trim().is_empty());
 
-    let mut card = div()
+    let mut card = card_surface(palette)
         .flex()
         .flex_col()
         .rounded(px(radius::LG))
-        .overflow_hidden()
-        .bg(rgb(palette.s1))
-        .border_1()
-        .border_color(rgba(palette.line))
-        .shadow(palette.lift_1());
+        .overflow_hidden();
 
     if !has_code && !has_markdown {
         card = card.child(

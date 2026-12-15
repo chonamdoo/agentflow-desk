@@ -182,14 +182,32 @@ pub fn can_submit_search_query(query: &str) -> bool {
 }
 
 /// Filters hits by active provider and location kind without mutating the underlying results.
+#[cfg(test)]
 pub fn filter_search_hits<'a>(
     hits: &'a [ServerTranscriptSearchHit],
     sessions: &HashMap<String, SearchSessionMeta>,
     provider_filter: Option<&str>,
     kind_filter: Option<&str>,
 ) -> Vec<&'a ServerTranscriptSearchHit> {
+    filter_search_hits_with_archived(hits, sessions, provider_filter, kind_filter, true)
+}
+
+pub fn filter_search_hits_with_archived<'a>(
+    hits: &'a [ServerTranscriptSearchHit],
+    sessions: &HashMap<String, SearchSessionMeta>,
+    provider_filter: Option<&str>,
+    kind_filter: Option<&str>,
+    include_archived: bool,
+) -> Vec<&'a ServerTranscriptSearchHit> {
     hits.iter()
         .filter(|hit| {
+            if !include_archived
+                && sessions
+                    .get(&hit.session_id)
+                    .is_some_and(|session| session.archived)
+            {
+                return false;
+            }
             if let Some(provider) = provider_filter
                 && !provider.is_empty()
             {
@@ -212,21 +230,279 @@ pub fn filter_search_hits<'a>(
         .collect()
 }
 
-/// Counts visible location categories across hits matching the current provider filter.
+#[cfg(test)]
 pub fn collect_location_counts(
     hits: &[ServerTranscriptSearchHit],
     sessions: &HashMap<String, SearchSessionMeta>,
     provider_filter: Option<&str>,
 ) -> Vec<(&'static str, usize)> {
+    collect_location_counts_with_archived(hits, sessions, provider_filter, true)
+}
+
+pub fn collect_location_counts_with_archived(
+    hits: &[ServerTranscriptSearchHit],
+    sessions: &HashMap<String, SearchSessionMeta>,
+    provider_filter: Option<&str>,
+    include_archived: bool,
+) -> Vec<(&'static str, usize)> {
     let mut counts: BTreeMap<&'static str, usize> = BTreeMap::new();
-    for hit in filter_search_hits(hits, sessions, provider_filter, None) {
+    for hit in
+        filter_search_hits_with_archived(hits, sessions, provider_filter, None, include_archived)
+    {
         let label = hit_kind_label_ko(&hit.kind, hit.tool_kind.as_deref());
         *counts.entry(label).or_insert(0) += 1;
     }
     counts.into_iter().collect()
 }
 
-/// Determines whether a search response matches the latest issued request generation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SearchErrorKind {
+    AuthRevoked,
+    Offline,
+    Other,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SearchAuthState {
+    Valid,
+    Revoked { at_gen: u64 },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SearchResponseDecision {
+    AdoptQueryOk,
+    AdoptQueryError(SearchErrorKind),
+    ApplyAuthRevokedOnly,
+    RecordAuthOkOnly { recovered_from_revoked: bool },
+    Ignore,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SearchGenState {
+    auth_epoch: u64,
+    epoch_min_gen: u64,
+    last_issued_gen: u64,
+    active_query_gen: Option<u64>,
+    active_cursor: Option<String>,
+    highest_auth_ok_gen: u64,
+    auth_state: SearchAuthState,
+}
+
+impl Default for SearchGenState {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl SearchGenState {
+    pub fn new() -> Self {
+        Self {
+            auth_epoch: 1,
+            epoch_min_gen: 0,
+            last_issued_gen: 0,
+            active_query_gen: None,
+            active_cursor: None,
+            highest_auth_ok_gen: 0,
+            auth_state: SearchAuthState::Valid,
+        }
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn auth_epoch(&self) -> u64 {
+        self.auth_epoch
+    }
+
+    #[cfg(test)]
+    pub fn active_query_gen(&self) -> Option<u64> {
+        self.active_query_gen
+    }
+
+    pub fn active_cursor(&self) -> Option<&str> {
+        self.active_cursor.as_deref()
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn highest_auth_ok_gen(&self) -> u64 {
+        self.highest_auth_ok_gen
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn auth_state(&self) -> SearchAuthState {
+        self.auth_state
+    }
+
+    pub fn is_auth_revoked(&self) -> bool {
+        matches!(self.auth_state, SearchAuthState::Revoked { .. })
+    }
+
+    #[cfg(test)]
+    pub fn begin_query(&mut self) -> u64 {
+        self.begin_query_with_cursor(None)
+    }
+
+    pub fn begin_query_with_cursor(&mut self, cursor: Option<String>) -> u64 {
+        self.last_issued_gen = self.last_issued_gen.saturating_add(1);
+        self.active_query_gen = Some(self.last_issued_gen);
+        self.active_cursor = cursor;
+        self.last_issued_gen
+    }
+
+    pub fn cancel_active_query(&mut self) {
+        self.active_query_gen = None;
+        self.active_cursor = None;
+    }
+
+    pub fn reset_connection(&mut self) {
+        self.auth_epoch = self.auth_epoch.saturating_add(1);
+        self.epoch_min_gen = self.last_issued_gen;
+        self.active_query_gen = None;
+        self.active_cursor = None;
+        self.highest_auth_ok_gen = 0;
+        self.auth_state = SearchAuthState::Valid;
+    }
+
+    pub fn is_in_current_epoch(&self, response_gen: u64) -> bool {
+        response_gen > self.epoch_min_gen && response_gen <= self.last_issued_gen
+    }
+
+    pub fn on_response(
+        &mut self,
+        response_gen: u64,
+        outcome: Result<(), SearchErrorKind>,
+    ) -> SearchResponseDecision {
+        if !self.is_in_current_epoch(response_gen) {
+            return SearchResponseDecision::Ignore;
+        }
+        let is_active = self
+            .active_query_gen
+            .is_some_and(|active| should_apply_search_response(active, response_gen));
+        match outcome {
+            Ok(()) => {
+                if response_gen > self.highest_auth_ok_gen {
+                    self.highest_auth_ok_gen = response_gen;
+                }
+                let recovered_from_revoked = match self.auth_state {
+                    SearchAuthState::Revoked { at_gen } if response_gen > at_gen => {
+                        self.auth_state = SearchAuthState::Valid;
+                        true
+                    }
+                    _ => false,
+                };
+                if is_active && self.auth_state == SearchAuthState::Valid {
+                    self.active_query_gen = None;
+                    self.active_cursor = None;
+                    SearchResponseDecision::AdoptQueryOk
+                } else {
+                    SearchResponseDecision::RecordAuthOkOnly {
+                        recovered_from_revoked,
+                    }
+                }
+            }
+            Err(SearchErrorKind::AuthRevoked) => {
+                if response_gen <= self.highest_auth_ok_gen {
+                    return SearchResponseDecision::Ignore;
+                }
+                if let SearchAuthState::Revoked { at_gen } = self.auth_state
+                    && response_gen <= at_gen
+                {
+                    if is_active {
+                        self.active_query_gen = None;
+                        self.active_cursor = None;
+                        return SearchResponseDecision::AdoptQueryError(
+                            SearchErrorKind::AuthRevoked,
+                        );
+                    }
+                    return SearchResponseDecision::Ignore;
+                }
+                self.auth_state = SearchAuthState::Revoked {
+                    at_gen: response_gen,
+                };
+                if is_active {
+                    self.active_query_gen = None;
+                    self.active_cursor = None;
+                    SearchResponseDecision::AdoptQueryError(SearchErrorKind::AuthRevoked)
+                } else {
+                    SearchResponseDecision::ApplyAuthRevokedOnly
+                }
+            }
+            Err(kind) => {
+                if is_active {
+                    self.active_query_gen = None;
+                    self.active_cursor = None;
+                    if self.is_auth_revoked() {
+                        SearchResponseDecision::Ignore
+                    } else {
+                        SearchResponseDecision::AdoptQueryError(kind)
+                    }
+                } else {
+                    SearchResponseDecision::Ignore
+                }
+            }
+        }
+    }
+}
+
+pub fn resolve_pagination_next_cursor(
+    requested_cursor: Option<&str>,
+    response_next_cursor: Option<&str>,
+    added_new_items: usize,
+    append: bool,
+) -> Option<String> {
+    let next = response_next_cursor
+        .map(str::trim)
+        .filter(|c| !c.is_empty())?;
+    if append {
+        if added_new_items == 0 {
+            return None;
+        }
+        if requested_cursor.map(str::trim) == Some(next) {
+            return None;
+        }
+    }
+    Some(next.to_string())
+}
+
+pub fn offline_search_error_message() -> &'static str {
+    "Desk 서버에 연결되지 않았습니다. 연결 복구 후 다시 검색해 주세요."
+}
+
+pub fn auth_revoked_search_error_message() -> &'static str {
+    "인증이 만료되었거나 기기 권한이 철회되었습니다. 다시 연결해 주세요."
+}
+
+pub fn classify_search_error_message(raw: &str) -> (SearchErrorKind, String) {
+    let lower = raw.trim().to_ascii_lowercase();
+    if lower.contains("remote attach session revoked")
+        || lower.starts_with("http error 401:")
+        || lower.starts_with("http error 403:")
+        || lower.contains("http 401")
+        || lower.contains("http 403")
+        || raw.contains("권한이 철회")
+        || raw.contains("인증이 만료")
+    {
+        return (
+            SearchErrorKind::AuthRevoked,
+            auth_revoked_search_error_message().to_string(),
+        );
+    }
+    if lower.starts_with("transport error:")
+        || raw.contains("Desk 서버에 연결되지 않았습니다")
+        || raw.contains("연결 복구 후")
+    {
+        return (
+            SearchErrorKind::Offline,
+            offline_search_error_message().to_string(),
+        );
+    }
+    if lower.starts_with("invalid configuration:") {
+        return (
+            SearchErrorKind::Other,
+            "검색 조건을 확인해 주세요.".to_string(),
+        );
+    }
+    (SearchErrorKind::Other, raw.to_string())
+}
+
 pub fn should_apply_search_response(active_gen: u64, response_gen: u64) -> bool {
     active_gen > 0 && active_gen == response_gen
 }
@@ -299,14 +575,18 @@ pub struct GlobalSearchModal {
     project_filter: Option<String>,
     provider_filter: Option<String>,
     kind_filter: Option<String>,
+    include_archived: bool,
     hits: Vec<ServerTranscriptSearchHit>,
+    hit_row_bounds: Rc<RefCell<Vec<Bounds<Pixels>>>>,
     executed_query: String,
     next_cursor: Option<String>,
     loading: bool,
     loading_more: bool,
     error: Option<String>,
+    #[cfg(any(test, feature = "test-support"))]
+    error_kind: Option<SearchErrorKind>,
     selected_index: usize,
-    request_gen: u64,
+    gen_state: SearchGenState,
     debounce_task: Option<Task<()>>,
     directory: Option<Directory>,
     callbacks: GlobalSearchCallbacks,
@@ -330,14 +610,18 @@ impl GlobalSearchModal {
             project_filter: None,
             provider_filter: None,
             kind_filter: None,
+            include_archived: false,
             hits: Vec::new(),
+            hit_row_bounds: Rc::new(RefCell::new(Vec::new())),
             executed_query: String::new(),
             next_cursor: None,
             loading: false,
             loading_more: false,
             error: None,
+            #[cfg(any(test, feature = "test-support"))]
+            error_kind: None,
             selected_index: 0,
-            request_gen: 0,
+            gen_state: SearchGenState::new(),
             debounce_task: None,
             directory: None,
             callbacks,
@@ -353,7 +637,7 @@ impl GlobalSearchModal {
         cx: &mut Context<Self>,
     ) {
         self.leave_directory();
-        self.invalidate_results();
+        self.clear_search_state();
         self.directory = Some(Directory {
             title,
             matches: (0..entries.len()).collect(),
@@ -399,6 +683,117 @@ impl GlobalSearchModal {
         self.directory.as_ref().map(|d| d.matches.len())
     }
 
+    #[cfg(feature = "test-support")]
+    pub fn selected_index(&self) -> usize {
+        self.selected_index
+    }
+
+    #[cfg(feature = "test-support")]
+    pub fn scroll_offset_y(&self) -> f32 {
+        f32::from(self.scroll_handle.offset().y)
+    }
+
+    #[cfg(feature = "test-support")]
+    pub fn visible_hit_count(&self) -> usize {
+        self.visible_hits().len()
+    }
+
+    #[cfg(feature = "test-support")]
+    pub fn error_message(&self) -> Option<&str> {
+        self.error.as_deref()
+    }
+
+    #[cfg(feature = "test-support")]
+    pub fn error_kind(&self) -> Option<SearchErrorKind> {
+        self.error_kind
+    }
+
+    #[cfg(feature = "test-support")]
+    pub fn is_loading(&self) -> bool {
+        self.loading || self.loading_more
+    }
+
+    #[cfg(feature = "test-support")]
+    pub fn hit_at(&self, index: usize) -> Option<ServerTranscriptSearchHit> {
+        self.visible_hits().get(index).copied().cloned()
+    }
+
+    #[cfg(feature = "test-support")]
+    pub fn hit_session_title(&self, session_id: &str) -> Option<&str> {
+        self.sessions.get(session_id).map(|s| s.title.as_str())
+    }
+
+    #[cfg(feature = "test-support")]
+    pub fn executed_query_for_test(&self) -> &str {
+        self.executed_query.as_str()
+    }
+
+    #[cfg(feature = "test-support")]
+    pub fn auth_state_for_test(&self) -> SearchAuthState {
+        self.gen_state.auth_state()
+    }
+
+    #[cfg(feature = "test-support")]
+    pub fn auth_epoch_for_test(&self) -> u64 {
+        self.gen_state.auth_epoch()
+    }
+
+    #[cfg(feature = "test-support")]
+    pub fn highest_auth_ok_gen_for_test(&self) -> u64 {
+        self.gen_state.highest_auth_ok_gen()
+    }
+
+    pub fn include_archived(&self) -> bool {
+        self.include_archived
+    }
+
+    pub fn set_include_archived(&mut self, include_archived: bool, cx: &mut Context<Self>) {
+        if self.include_archived != include_archived {
+            self.include_archived = include_archived;
+            self.prune_unavailable_kind_filter();
+            self.trigger_search(None, false, cx);
+            cx.notify();
+        }
+    }
+
+    pub fn set_project_filter(&mut self, project_id: Option<String>, cx: &mut Context<Self>) {
+        if self.project_filter != project_id {
+            self.project_filter = project_id;
+            self.trigger_search(None, false, cx);
+            cx.notify();
+        }
+    }
+
+    pub fn set_provider_filter(&mut self, provider: Option<String>, cx: &mut Context<Self>) {
+        self.provider_filter = provider;
+        self.prune_unavailable_kind_filter();
+        self.selected_index = 0;
+        self.scroll_handle.set_offset(Point::default());
+        cx.notify();
+    }
+
+    pub fn set_kind_filter(&mut self, kind: Option<String>, cx: &mut Context<Self>) {
+        self.kind_filter = kind;
+        self.selected_index = 0;
+        self.scroll_handle.set_offset(Point::default());
+        cx.notify();
+    }
+
+    fn prune_unavailable_kind_filter(&mut self) {
+        let Some(active_kind) = self.kind_filter.as_deref() else {
+            return;
+        };
+        let available = collect_location_counts_with_archived(
+            &self.hits,
+            &self.sessions,
+            self.provider_filter.as_deref(),
+            self.include_archived,
+        );
+        if !available.iter().any(|(label, _)| *label == active_kind) {
+            self.kind_filter = None;
+        }
+    }
+
     fn leave_directory(&mut self) -> Option<Directory> {
         let mut directory = self.directory.take()?;
         std::mem::swap(&mut self.query_buffer, &mut directory.previous_query);
@@ -406,35 +801,90 @@ impl GlobalSearchModal {
         Some(directory)
     }
 
-    fn invalidate_results(&mut self) {
+    fn set_error_kind(&mut self, kind: Option<SearchErrorKind>) {
+        #[cfg(any(test, feature = "test-support"))]
+        {
+            self.error_kind = kind;
+        }
+        #[cfg(not(any(test, feature = "test-support")))]
+        let _ = kind;
+    }
+
+    fn clear_search_state(&mut self) {
         self.debounce_task = None;
-        self.request_gen = self.request_gen.wrapping_add(1);
+        self.gen_state.cancel_active_query();
         self.hits.clear();
+        self.hit_row_bounds.borrow_mut().clear();
         self.executed_query.clear();
         self.next_cursor = None;
         self.loading = false;
         self.loading_more = false;
-        self.error = None;
+        if self.gen_state.is_auth_revoked() {
+            self.set_error_kind(Some(SearchErrorKind::AuthRevoked));
+            if self.error.is_none() {
+                self.error = Some(auth_revoked_search_error_message().to_string());
+            }
+        } else {
+            self.error = None;
+            self.set_error_kind(None);
+        }
         self.selected_index = 0;
         self.kind_filter = None;
         self.scroll_handle.set_offset(Point::default());
     }
 
-    pub(crate) fn reset_connection(&mut self, cx: &mut Context<Self>) {
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn on_transport_disconnected(&mut self, cx: &mut Context<Self>) {
+        if self.directory.is_some() {
+            return;
+        }
+        if self.gen_state.is_auth_revoked() {
+            self.clear_search_state();
+            cx.notify();
+            return;
+        }
+        self.clear_search_state();
+        self.error_kind = Some(SearchErrorKind::Offline);
+        self.error = Some(offline_search_error_message().to_string());
+        cx.notify();
+    }
+
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn on_transport_reconnected(&mut self, is_modal_open: bool, cx: &mut Context<Self>) {
+        if self.directory.is_some() {
+            return;
+        }
+        if self.gen_state.is_auth_revoked() {
+            return;
+        }
+        if self.error_kind == Some(SearchErrorKind::Offline) {
+            self.error = None;
+            self.error_kind = None;
+        }
+        if is_modal_open && can_submit_search_query(self.query_buffer.text()) {
+            self.trigger_search(None, false, cx);
+        } else {
+            cx.notify();
+        }
+    }
+
+    pub fn reset_connection(&mut self, cx: &mut Context<Self>) {
         self.leave_directory();
-        self.invalidate_results();
+        self.gen_state.reset_connection();
+        self.clear_search_state();
         self.query_buffer.clear();
         self.projects.clear();
         self.sessions.clear();
         self.project_filter = None;
         self.provider_filter = None;
+        self.include_archived = false;
         self.set_registry(Default::default());
         cx.notify();
     }
 
-    pub(crate) fn close_search(&mut self) {
+    pub fn close_search(&mut self) {
         self.leave_directory();
-        self.invalidate_results();
+        self.clear_search_state();
     }
 
     fn choose_entry(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
@@ -496,7 +946,6 @@ impl GlobalSearchModal {
         }
     }
 
-    /// Synchronizes snapshot projects and sessions for filters and hit metadata display.
     pub fn set_snapshot_context(
         &mut self,
         projects: Vec<SearchProjectOption>,
@@ -504,37 +953,61 @@ impl GlobalSearchModal {
         cx: &mut Context<Self>,
     ) {
         let removed_session = self.sessions.keys().any(|id| !sessions.contains_key(id));
+        let archived_changed = self.sessions.iter().any(|(id, prev)| {
+            sessions
+                .get(id)
+                .is_some_and(|next| next.archived != prev.archived)
+        });
+        let had_active_search = self.directory.is_none()
+            && !self.gen_state.is_auth_revoked()
+            && (self.loading
+                || !self.executed_query.is_empty()
+                || !self.hits.is_empty()
+                || self.error.is_some());
         if self.directory.is_some() && self.projects != projects {
             self.close_search();
             (self.callbacks.on_close)();
         }
         self.projects = projects;
         self.sessions = sessions;
-        if removed_session {
-            self.invalidate_results();
+        let mut invalidated = false;
+        if removed_session || archived_changed {
+            self.clear_search_state();
+            invalidated = true;
         }
         if let Some(pid) = self.project_filter.as_deref()
             && !self.projects.iter().any(|p| p.id == pid)
         {
             self.project_filter = None;
-            self.invalidate_results();
+            self.clear_search_state();
+            invalidated = true;
+        }
+        if invalidated && had_active_search && can_submit_search_query(self.query_buffer.text()) {
+            self.trigger_search(None, false, cx);
+            return;
         }
         cx.notify();
     }
 
-    /// Resets transient selection state and focuses the query input when opening the modal.
     pub fn open_and_focus(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.error = None;
+        if self.gen_state.is_auth_revoked() {
+            self.set_error_kind(Some(SearchErrorKind::AuthRevoked));
+            if self.error.is_none() {
+                self.error = Some(auth_revoked_search_error_message().to_string());
+            }
+        } else {
+            self.error = None;
+            self.set_error_kind(None);
+        }
         self.selected_index = 0;
         self.focus_handle.focus(window);
         CursorBlink::touch(self, |v| &mut v.cursor_blink, cx);
-        if self.directory.is_none() && !self.loading {
+        if self.directory.is_none() && !self.loading && !self.gen_state.is_auth_revoked() {
             self.trigger_search(None, false, cx);
         }
         cx.notify();
     }
 
-    /// Applies an incoming transcript search result when its generation matches the active query.
     pub fn apply_search_result(
         &mut self,
         request_gen: u64,
@@ -542,35 +1015,93 @@ impl GlobalSearchModal {
         result: Result<ServerTranscriptSearchResponse, String>,
         cx: &mut Context<Self>,
     ) {
-        if !should_apply_search_response(self.request_gen, request_gen) {
-            return;
-        }
-        self.loading = false;
-        self.loading_more = false;
+        let requested_cursor = self.gen_state.active_cursor().map(str::to_string);
         match result {
-            Ok(resp) => {
-                self.error = None;
-                self.executed_query = resp.query;
-                self.next_cursor = resp.next_cursor;
-                if append {
-                    for hit in resp.hits {
-                        if !self.hits.iter().any(|existing| {
-                            existing.session_id == hit.session_id && existing.item_id == hit.item_id
-                        }) {
-                            self.hits.push(hit);
+            Ok(resp) => match self.gen_state.on_response(request_gen, Ok(())) {
+                SearchResponseDecision::AdoptQueryOk => {
+                    self.loading = false;
+                    self.loading_more = false;
+                    self.error = None;
+                    self.set_error_kind(None);
+                    self.executed_query = resp.query;
+                    let added_new_items = if append {
+                        let mut added = 0usize;
+                        for hit in resp.hits {
+                            if !self.hits.iter().any(|existing| {
+                                existing.session_id == hit.session_id
+                                    && existing.item_id == hit.item_id
+                            }) {
+                                self.hits.push(hit);
+                                added += 1;
+                            }
                         }
+                        added
+                    } else {
+                        let count = resp.hits.len();
+                        self.hits = resp.hits;
+                        self.selected_index = 0;
+                        self.kind_filter = None;
+                        count
+                    };
+                    self.next_cursor = resolve_pagination_next_cursor(
+                        requested_cursor.as_deref(),
+                        resp.next_cursor.as_deref(),
+                        added_new_items,
+                        append,
+                    );
+                    cx.notify();
+                }
+                SearchResponseDecision::RecordAuthOkOnly {
+                    recovered_from_revoked: true,
+                } => {
+                    self.error = None;
+                    self.set_error_kind(None);
+                    cx.notify();
+                }
+                SearchResponseDecision::RecordAuthOkOnly {
+                    recovered_from_revoked: false,
+                }
+                | SearchResponseDecision::Ignore
+                | SearchResponseDecision::AdoptQueryError(_)
+                | SearchResponseDecision::ApplyAuthRevokedOnly => {}
+            },
+            Err(raw_err) => {
+                let (kind, message) = classify_search_error_message(&raw_err);
+                match self.gen_state.on_response(request_gen, Err(kind)) {
+                    SearchResponseDecision::AdoptQueryError(applied_kind) => {
+                        self.loading = false;
+                        self.loading_more = false;
+                        self.hits.clear();
+                        self.hit_row_bounds.borrow_mut().clear();
+                        self.executed_query.clear();
+                        self.next_cursor = None;
+                        self.selected_index = 0;
+                        self.kind_filter = None;
+                        self.scroll_handle.set_offset(Point::default());
+                        self.set_error_kind(Some(applied_kind));
+                        self.error = Some(message);
+                        cx.notify();
                     }
-                } else {
-                    self.hits = resp.hits;
-                    self.selected_index = 0;
-                    self.kind_filter = None;
+                    SearchResponseDecision::ApplyAuthRevokedOnly => {
+                        self.loading = false;
+                        self.loading_more = false;
+                        self.hits.clear();
+                        self.hit_row_bounds.borrow_mut().clear();
+                        self.executed_query.clear();
+                        self.next_cursor = None;
+                        self.selected_index = 0;
+                        self.kind_filter = None;
+                        self.scroll_handle.set_offset(Point::default());
+                        self.set_error_kind(Some(SearchErrorKind::AuthRevoked));
+                        self.error = Some(message);
+                        cx.notify();
+                    }
+                    SearchResponseDecision::Ignore
+                    | SearchResponseDecision::AdoptQueryOk
+                    | SearchResponseDecision::RecordAuthOkOnly { .. } => {}
                 }
             }
-            Err(err) => {
-                self.error = Some(err);
-            }
         }
-        cx.notify();
     }
 
     fn schedule_debounced_search(&mut self, cx: &mut Context<Self>) {
@@ -579,8 +1110,8 @@ impl GlobalSearchModal {
             cx.notify();
             return;
         }
-        self.invalidate_results();
-        if !can_submit_search_query(self.query_buffer.text()) {
+        self.clear_search_state();
+        if self.gen_state.is_auth_revoked() || !can_submit_search_query(self.query_buffer.text()) {
             cx.notify();
             return;
         }
@@ -596,7 +1127,7 @@ impl GlobalSearchModal {
     }
 
     fn trigger_search(&mut self, cursor: Option<String>, append: bool, cx: &mut Context<Self>) {
-        if self.directory.is_some() {
+        if self.directory.is_some() || self.gen_state.is_auth_revoked() {
             return;
         }
         self.debounce_task = None;
@@ -612,8 +1143,9 @@ impl GlobalSearchModal {
         } else {
             (None, false)
         };
-        self.request_gen = self.request_gen.wrapping_add(1);
-        let request_gen = self.request_gen;
+        let request_gen = self
+            .gen_state
+            .begin_query_with_cursor(effective_cursor.clone());
         if effective_append {
             self.loading_more = true;
         } else {
@@ -621,15 +1153,18 @@ impl GlobalSearchModal {
             self.loading_more = false;
             self.next_cursor = None;
             self.hits.clear();
+            self.hit_row_bounds.borrow_mut().clear();
             self.executed_query.clear();
             self.selected_index = 0;
             self.scroll_handle.set_offset(Point::default());
         }
         self.error = None;
+        self.set_error_kind(None);
         let query = ServerTranscriptSearchQuery {
             q,
             project_id: self.project_filter.clone(),
             session_id: None,
+            include_archived: Some(self.include_archived),
             limit: Some(SEARCH_PAGE_LIMIT),
             cursor: effective_cursor,
         };
@@ -638,11 +1173,12 @@ impl GlobalSearchModal {
     }
 
     fn visible_hits(&self) -> Vec<&ServerTranscriptSearchHit> {
-        filter_search_hits(
+        filter_search_hits_with_archived(
             &self.hits,
             &self.sessions,
             self.provider_filter.as_deref(),
             self.kind_filter.as_deref(),
+            self.include_archived,
         )
     }
 
@@ -652,6 +1188,28 @@ impl GlobalSearchModal {
             hit.thread_id.clone(),
             hit.anchor_item_id.clone(),
         );
+    }
+
+    fn reveal_selected_hit(&self) {
+        let bounds_list = self.hit_row_bounds.borrow();
+        let Some(row) = bounds_list.get(self.selected_index).copied() else {
+            return;
+        };
+        let viewport = self.scroll_handle.bounds();
+        let zero = Pixels::default();
+        if viewport.size.height <= zero {
+            return;
+        }
+        let delta = if row.top() < viewport.top() {
+            viewport.top() - row.top()
+        } else if row.bottom() > viewport.bottom() {
+            viewport.bottom() - row.bottom()
+        } else {
+            return;
+        };
+        let max_y = self.scroll_handle.max_offset().height.max(zero);
+        let next_y = (self.scroll_handle.offset().y + delta).clamp(-max_y, zero);
+        self.scroll_handle.set_offset(gpui::point(zero, next_y));
     }
 
     fn move_selection(&mut self, delta: isize, cx: &mut Context<Self>) {
@@ -673,6 +1231,8 @@ impl GlobalSearchModal {
                 directory
                     .scroll
                     .scroll_to_item(next, ScrollStrategy::Center);
+            } else {
+                self.reveal_selected_hit();
             }
             cx.notify();
         }
@@ -768,7 +1328,10 @@ impl GlobalSearchModal {
             "enter" => {
                 let current_trimmed = self.query_buffer.text().trim();
                 let visible = self.visible_hits();
-                if !visible.is_empty() && current_trimmed == self.executed_query.trim() {
+                if self.error.is_none()
+                    && !visible.is_empty()
+                    && current_trimmed == self.executed_query.trim()
+                {
                     let idx = self.selected_index.min(visible.len().saturating_sub(1));
                     let hit = visible[idx].clone();
                     self.jump_to_hit(&hit);
@@ -1329,6 +1892,7 @@ pub struct GlobalSearchRenderSnapshot<'a> {
     pub project_filter: Option<&'a str>,
     pub provider_filter: Option<&'a str>,
     pub kind_filter: Option<&'a str>,
+    pub include_archived: bool,
     pub hits: &'a [ServerTranscriptSearchHit],
     pub selected_index: usize,
     pub loading: bool,
@@ -1380,6 +1944,17 @@ pub fn build_global_search_card_shell(
         .child(filter_bar)
         .child(body_viewport)
         .child(footer_bar)
+}
+
+fn make_toggle_archived_click_handler(
+    modal: Entity<GlobalSearchModal>,
+) -> GlobalSearchClickHandler {
+    Rc::new(move |_, app| {
+        modal.update(app, |this, cx| {
+            let next = !this.include_archived();
+            this.set_include_archived(next, cx);
+        });
+    })
 }
 
 fn make_load_more_click_handler(
@@ -1504,8 +2079,7 @@ pub fn render_global_search_surface(
     if let Some(m) = modal_entity.clone() {
         proj_all_pill = proj_all_pill.on_click(move |_, _, app| {
             m.update(app, |this, cx| {
-                this.project_filter = None;
-                this.trigger_search(None, false, cx);
+                this.set_project_filter(None, cx);
             });
         });
     }
@@ -1576,8 +2150,7 @@ pub fn render_global_search_surface(
             pill = pill.on_click(move |_, _, app| {
                 let pid = pid.clone();
                 m.update(app, |this, cx| {
-                    this.project_filter = Some(pid);
-                    this.trigger_search(None, false, cx);
+                    this.set_project_filter(Some(pid), cx);
                 });
             });
         }
@@ -1593,9 +2166,7 @@ pub fn render_global_search_surface(
     if let Some(m) = modal_entity.clone() {
         prov_all_pill = prov_all_pill.on_click(move |_, _, app| {
             m.update(app, |this, cx| {
-                this.provider_filter = None;
-                this.selected_index = 0;
-                cx.notify();
+                this.set_provider_filter(None, cx);
             });
         });
     }
@@ -1627,18 +2198,53 @@ pub fn render_global_search_surface(
             pill = pill.on_click(move |_, _, app| {
                 let prov_owned = prov_owned.clone();
                 m.update(app, |this, cx| {
-                    this.provider_filter = Some(prov_owned);
-                    this.selected_index = 0;
-                    cx.notify();
+                    this.set_provider_filter(Some(prov_owned), cx);
                 });
             });
         }
         provider_row = provider_row.child(pill);
     }
 
+    let mut archived_pill = render_filter_pill(
+        "global-search-include-archived",
+        "보관 포함",
+        snap.include_archived,
+        palette,
+    );
+    if let Some(m) = modal_entity.clone() {
+        let toggle = make_toggle_archived_click_handler(m);
+        archived_pill = archived_pill.on_click(move |_, window, app| {
+            toggle(window, app);
+        });
+    }
+    provider_row = provider_row.child(
+        div()
+            .ml(px(space::S1U))
+            .pl(px(space::S2U))
+            .border_l_1()
+            .border_color(rgba(palette.line))
+            .flex()
+            .items_center()
+            .gap(px(space::S1_5U))
+            .child(
+                div()
+                    .text_size(px(type_scale::XS3))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(rgb(palette.fg3))
+                    .whitespace_nowrap()
+                    .child("범위"),
+            )
+            .child(archived_pill),
+    );
+
     filter_rows = filter_rows.child(project_row).child(provider_row);
 
-    let location_counts = collect_location_counts(snap.hits, snap.sessions, snap.provider_filter);
+    let location_counts = collect_location_counts_with_archived(
+        snap.hits,
+        snap.sessions,
+        snap.provider_filter,
+        snap.include_archived,
+    );
     if !location_counts.is_empty() {
         let total_loc: usize = location_counts.iter().map(|(_, c)| *c).sum();
         let mut kind_all = render_filter_pill(
@@ -1650,9 +2256,7 @@ pub fn render_global_search_surface(
         if let Some(m) = modal_entity.clone() {
             kind_all = kind_all.on_click(move |_, _, app| {
                 m.update(app, |this, cx| {
-                    this.kind_filter = None;
-                    this.selected_index = 0;
-                    cx.notify();
+                    this.set_kind_filter(None, cx);
                 });
             });
         }
@@ -1675,9 +2279,7 @@ pub fn render_global_search_surface(
                 pill = pill.on_click(move |_, _, app| {
                     let target_label = target_label.clone();
                     m.update(app, |this, cx| {
-                        this.kind_filter = Some(target_label);
-                        this.selected_index = 0;
-                        cx.notify();
+                        this.set_kind_filter(Some(target_label), cx);
                     });
                 });
             }
@@ -1686,11 +2288,12 @@ pub fn render_global_search_surface(
         filter_rows = filter_rows.child(kind_row);
     }
 
-    let visible = filter_search_hits(
+    let visible = filter_search_hits_with_archived(
         snap.hits,
         snap.sessions,
         snap.provider_filter,
         snap.kind_filter,
+        snap.include_archived,
     );
     let clamped_selected = snap.selected_index.min(visible.len().saturating_sub(1));
     let mut results_col = div()
@@ -1795,6 +2398,13 @@ pub fn render_global_search_surface(
                 ),
         );
     } else {
+        let visible_len = visible.len();
+        if let Some(m) = modal_entity.clone() {
+            results_col = results_col.on_children_prepainted(move |children, _, app| {
+                let bounds_slot = Rc::clone(&m.read(app).hit_row_bounds);
+                *bounds_slot.borrow_mut() = children.into_iter().take(visible_len).collect();
+            });
+        }
         for (ix, hit) in visible.iter().enumerate() {
             let hit_owned = (*hit).clone();
             let mut card = render_hit_card(ix, hit, snap, ix == clamped_selected, palette);
@@ -2067,6 +2677,7 @@ impl Render for GlobalSearchModal {
             project_filter: self.project_filter.as_deref(),
             provider_filter: self.provider_filter.as_deref(),
             kind_filter: self.kind_filter.as_deref(),
+            include_archived: self.include_archived,
             hits: &self.hits,
             selected_index: self.selected_index,
             loading: self.loading,
@@ -2077,7 +2688,17 @@ impl Render for GlobalSearchModal {
 
         if let Some(probe) = &self.click_probe {
             let mut map = probe.borrow_mut();
-            if let Some(cursor) = self.next_cursor.clone() {
+            if self.directory.is_none() {
+                map.insert(
+                    "global-search-include-archived",
+                    make_toggle_archived_click_handler(cx.entity().clone()),
+                );
+            } else {
+                map.remove("global-search-include-archived");
+            }
+            if self.directory.is_none()
+                && let Some(cursor) = self.next_cursor.clone()
+            {
                 map.insert(
                     "global-search-load-more",
                     make_load_more_click_handler(cx.entity().clone(), cursor),
@@ -2273,6 +2894,7 @@ mod tests {
                 project_filter: None,
                 provider_filter: None,
                 kind_filter: None,
+                include_archived: false,
                 hits: &hits,
                 selected_index: 0,
                 loading: false,
@@ -2317,6 +2939,225 @@ mod tests {
     }
 
     #[test]
+    fn r3_counterexample_req2_ok_blocks_delayed_req1_401_while_req3_is_loading() {
+        let mut state = SearchGenState::new();
+        let req1 = state.begin_query();
+        let req2 = state.begin_query();
+        let req3 = state.begin_query();
+        assert_eq!((req1, req2, req3), (1, 2, 3));
+        assert_eq!(state.active_query_gen(), Some(3));
+
+        assert_eq!(
+            state.on_response(req2, Ok(())),
+            SearchResponseDecision::RecordAuthOkOnly {
+                recovered_from_revoked: false
+            }
+        );
+        assert_eq!(state.highest_auth_ok_gen(), 2);
+        assert_eq!(state.active_query_gen(), Some(3));
+        assert_eq!(state.auth_state(), SearchAuthState::Valid);
+
+        assert_eq!(
+            state.on_response(req1, Err(SearchErrorKind::AuthRevoked)),
+            SearchResponseDecision::Ignore
+        );
+        assert_eq!(state.active_query_gen(), Some(3));
+        assert_eq!(state.auth_state(), SearchAuthState::Valid);
+
+        assert_eq!(
+            state.on_response(req3, Ok(())),
+            SearchResponseDecision::AdoptQueryOk
+        );
+        assert_eq!(state.active_query_gen(), None);
+        assert_eq!(state.highest_auth_ok_gen(), 3);
+        assert_eq!(state.auth_state(), SearchAuthState::Valid);
+    }
+
+    #[test]
+    fn active_401_and_newer_401_after_earlier_ok_still_revoke_auth() {
+        let mut state = SearchGenState::new();
+        let req1 = state.begin_query();
+        let req2 = state.begin_query();
+        let req3 = state.begin_query();
+
+        assert_eq!(
+            state.on_response(req2, Ok(())),
+            SearchResponseDecision::RecordAuthOkOnly {
+                recovered_from_revoked: false
+            }
+        );
+        assert_eq!(
+            state.on_response(req3, Err(SearchErrorKind::AuthRevoked)),
+            SearchResponseDecision::AdoptQueryError(SearchErrorKind::AuthRevoked)
+        );
+        assert_eq!(state.active_query_gen(), None);
+        assert_eq!(state.auth_state(), SearchAuthState::Revoked { at_gen: 3 });
+
+        assert_eq!(
+            state.on_response(req1, Err(SearchErrorKind::AuthRevoked)),
+            SearchResponseDecision::Ignore
+        );
+    }
+
+    #[test]
+    fn active_ok_blocks_delayed_401_and_reset_connection_isolates_auth_epochs() {
+        let mut state = SearchGenState::new();
+        let req1 = state.begin_query();
+        let req2 = state.begin_query();
+        assert_eq!(
+            state.on_response(req2, Ok(())),
+            SearchResponseDecision::AdoptQueryOk
+        );
+        assert_eq!(
+            state.on_response(req1, Err(SearchErrorKind::AuthRevoked)),
+            SearchResponseDecision::Ignore
+        );
+        assert_eq!(state.auth_state(), SearchAuthState::Valid);
+
+        let req3 = state.begin_query();
+        state.cancel_active_query();
+        state.cancel_active_query();
+        assert_eq!(
+            state.on_response(req3, Err(SearchErrorKind::AuthRevoked)),
+            SearchResponseDecision::ApplyAuthRevokedOnly
+        );
+        assert_eq!(state.auth_state(), SearchAuthState::Revoked { at_gen: 3 });
+
+        let prev_epoch = state.auth_epoch();
+        state.reset_connection();
+        assert_eq!(state.auth_epoch(), prev_epoch + 1);
+        assert_eq!(state.auth_state(), SearchAuthState::Valid);
+        assert_eq!(state.highest_auth_ok_gen(), 0);
+
+        let req4 = state.begin_query();
+        assert_eq!(
+            state.on_response(req3, Err(SearchErrorKind::AuthRevoked)),
+            SearchResponseDecision::Ignore
+        );
+        assert_eq!(
+            state.on_response(req2, Ok(())),
+            SearchResponseDecision::Ignore
+        );
+        assert_eq!(state.highest_auth_ok_gen(), 0);
+        assert_eq!(
+            state.on_response(req4, Err(SearchErrorKind::AuthRevoked)),
+            SearchResponseDecision::AdoptQueryError(SearchErrorKind::AuthRevoked)
+        );
+        assert_eq!(state.auth_state(), SearchAuthState::Revoked { at_gen: 4 });
+    }
+
+    #[test]
+    fn out_of_order_older_401_adopts_active_newer_ok_and_blocks_offline_overwrite() {
+        let mut state = SearchGenState::new();
+        let req1 = state.begin_query();
+        let req2 = state.begin_query_with_cursor(Some("cursor-50".to_string()));
+
+        assert_eq!(
+            state.on_response(req1, Err(SearchErrorKind::AuthRevoked)),
+            SearchResponseDecision::ApplyAuthRevokedOnly
+        );
+        assert_eq!(state.auth_state(), SearchAuthState::Revoked { at_gen: 1 });
+        assert_eq!(state.active_query_gen(), Some(2));
+        assert_eq!(state.active_cursor(), Some("cursor-50"));
+
+        assert_eq!(
+            state.on_response(req2, Ok(())),
+            SearchResponseDecision::AdoptQueryOk
+        );
+        assert_eq!(state.auth_state(), SearchAuthState::Valid);
+        assert_eq!(state.highest_auth_ok_gen(), 2);
+        assert_eq!(state.active_query_gen(), None);
+        assert_eq!(state.active_cursor(), None);
+
+        let req3 = state.begin_query();
+        let req4 = state.begin_query();
+        assert_eq!(
+            state.on_response(req3, Err(SearchErrorKind::AuthRevoked)),
+            SearchResponseDecision::ApplyAuthRevokedOnly
+        );
+        assert_eq!(state.auth_state(), SearchAuthState::Revoked { at_gen: 3 });
+        assert_eq!(
+            state.on_response(req4, Err(SearchErrorKind::Offline)),
+            SearchResponseDecision::Ignore
+        );
+        assert_eq!(state.auth_state(), SearchAuthState::Revoked { at_gen: 3 });
+        assert_eq!(state.active_query_gen(), None);
+
+        let mut cancelled = SearchGenState::new();
+        let c1 = cancelled.begin_query();
+        let c2 = cancelled.begin_query();
+        cancelled.cancel_active_query();
+        assert_eq!(
+            cancelled.on_response(c1, Err(SearchErrorKind::AuthRevoked)),
+            SearchResponseDecision::ApplyAuthRevokedOnly
+        );
+        assert_eq!(
+            cancelled.on_response(c2, Ok(())),
+            SearchResponseDecision::RecordAuthOkOnly {
+                recovered_from_revoked: true
+            }
+        );
+        assert_eq!(cancelled.auth_state(), SearchAuthState::Valid);
+        assert_eq!(cancelled.highest_auth_ok_gen(), 2);
+    }
+
+    #[test]
+    fn pagination_terminates_by_current_item_ids_and_cursor() {
+        assert_eq!(
+            resolve_pagination_next_cursor(None, Some("50"), 50, false),
+            Some("50".to_string())
+        );
+        assert_eq!(
+            resolve_pagination_next_cursor(Some("50"), Some("100"), 5, true),
+            Some("100".to_string())
+        );
+        assert_eq!(
+            resolve_pagination_next_cursor(Some("50"), Some("50"), 5, true),
+            None
+        );
+        assert_eq!(
+            resolve_pagination_next_cursor(Some("50"), Some("100"), 0, true),
+            None
+        );
+        assert_eq!(
+            resolve_pagination_next_cursor(Some("50"), None, 5, true),
+            None
+        );
+        assert_eq!(
+            resolve_pagination_next_cursor(Some("50"), Some("   "), 5, true),
+            None
+        );
+    }
+
+    #[test]
+    fn classifies_desk_error_strings_into_auth_offline_and_other() {
+        assert_eq!(
+            classify_search_error_message("http error 401: unauthorized").0,
+            SearchErrorKind::AuthRevoked
+        );
+        assert_eq!(
+            classify_search_error_message("http error 403: forbidden").0,
+            SearchErrorKind::AuthRevoked
+        );
+        assert_eq!(
+            classify_search_error_message("remote attach session revoked").0,
+            SearchErrorKind::AuthRevoked
+        );
+        assert_eq!(
+            classify_search_error_message("transport error: connection refused").0,
+            SearchErrorKind::Offline
+        );
+        assert_eq!(
+            classify_search_error_message("Desk 서버에 연결되지 않았습니다.").0,
+            SearchErrorKind::Offline
+        );
+        assert_eq!(
+            classify_search_error_message("http error 500: internal").0,
+            SearchErrorKind::Other
+        );
+    }
+
+    #[test]
     fn load_more_button_renders_only_when_next_cursor_present() {
         let palette = ThemePalette::for_mode(ThemeMode::Dark);
         let empty_registry = ProviderRegistry::default();
@@ -2337,6 +3178,7 @@ mod tests {
                 project_filter: None,
                 provider_filter: None,
                 kind_filter: None,
+                include_archived: false,
                 hits: &hits,
                 selected_index: 0,
                 loading: false,
@@ -2347,5 +3189,21 @@ mod tests {
             let scroll = ScrollHandle::new();
             let _card = render_global_search_surface(&snap, &scroll, None, palette);
         }
+    }
+
+    #[test]
+    fn archived_filter_excludes_archived_hits_by_default_and_includes_when_enabled() {
+        let hits = sample_hits();
+        let sessions = sample_sessions();
+        let active_only = filter_search_hits_with_archived(&hits, &sessions, None, None, false);
+        assert_eq!(active_only.len(), 1);
+        assert_eq!(active_only[0].session_id, "s-1");
+        let active_counts = collect_location_counts_with_archived(&hits, &sessions, None, false);
+        assert_eq!(active_counts, vec![("명령", 1)]);
+
+        let with_archived = filter_search_hits_with_archived(&hits, &sessions, None, None, true);
+        assert_eq!(with_archived.len(), 2);
+        let all_counts = collect_location_counts_with_archived(&hits, &sessions, None, true);
+        assert_eq!(all_counts, vec![("답변", 1), ("명령", 1)]);
     }
 }

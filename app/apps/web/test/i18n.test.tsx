@@ -134,7 +134,7 @@ describe("Settings language selector and persistence", () => {
     const rail = screen.getByTestId("settings-rail");
     expect(within(rail).getByText("일반")).toBeTruthy();
     expect(within(rail).getByText("알림")).toBeTruthy();
-    expect(within(rail).getByText("네트워크 접근")).toBeTruthy();
+    expect(within(rail).getByText("기기 · 업데이트")).toBeTruthy();
   });
 });
 
@@ -231,6 +231,7 @@ describe("Shell and page controls", () => {
         withRouter: true,
       },
     );
+    fireEvent.click(await screen.findByTestId("ambient-actions"));
     expect(await screen.findByText("전체 봇 멈춤")).toBeTruthy();
     bar.unmount();
 

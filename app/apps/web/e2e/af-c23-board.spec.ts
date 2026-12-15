@@ -147,13 +147,29 @@ test.describe("C23 web board against real af-desk-server with external af-stub e
     });
     expect(autoProjPatch.ok(), await autoProjPatch.text()).toBe(true);
 
-    const rawSnapshotRes = await page.request.get(`${server.url}/api/snapshot`, { headers });
-    expect(rawSnapshotRes.ok(), await rawSnapshotRes.text()).toBe(true);
-    const parsedLiveSnapshot = Snapshot.parse(await rawSnapshotRes.json());
-    expect(Array.isArray(parsedLiveSnapshot.providers)).toBe(true);
-    const liveAgyDescriptor = parsedLiveSnapshot.providers?.find((p) => p.id === "agy");
-    const liveClaudeDescriptor = parsedLiveSnapshot.providers?.find((p) => p.id === "claude");
-    const liveCodexDescriptor = parsedLiveSnapshot.providers?.find((p) => p.id === "codex");
+    const snapshotHolder: { value: ReturnType<typeof Snapshot.parse> | null } = { value: null };
+    await expect
+      .poll(
+        async () => {
+          const rawSnapshotRes = await page.request.get(`${server.url}/api/snapshot`, { headers });
+          if (!rawSnapshotRes.ok()) return false;
+          const parsed = Snapshot.parse(await rawSnapshotRes.json());
+          if (!parsed.projects.some((p) => p.id === afProjectId)) return false;
+          snapshotHolder.value = parsed;
+          return true;
+        },
+        { timeout: 10000 },
+      )
+      .toBe(true);
+    const liveSnapshot = snapshotHolder.value;
+    expect(liveSnapshot).not.toBeNull();
+    if (!liveSnapshot) {
+      throw new Error(`Expected snapshot to contain ${afProjectId}`);
+    }
+    expect(Array.isArray(liveSnapshot.providers)).toBe(true);
+    const liveAgyDescriptor = liveSnapshot.providers?.find((p) => p.id === "agy");
+    const liveClaudeDescriptor = liveSnapshot.providers?.find((p) => p.id === "claude");
+    const liveCodexDescriptor = liveSnapshot.providers?.find((p) => p.id === "codex");
     expect(liveAgyDescriptor?.enabled).toBe(true);
     expect(liveAgyDescriptor?.capabilities?.afCodingDelegation).toBe(false);
     expect(liveClaudeDescriptor?.enabled).toBe(false);
@@ -161,7 +177,7 @@ test.describe("C23 web board against real af-desk-server with external af-stub e
     expect(liveCodexDescriptor?.enabled).toBe(false);
     expect(liveCodexDescriptor?.capabilities?.afCodingDelegation).toBe(true);
 
-    await openProjectWorkTab(page, server, project.id);
+    await openProjectWorkTab(page, server, afProjectId);
 
     await page.getByTestId("af-action-new-task").click();
     await expect(page.getByTestId("af-start-dialog")).toBeVisible();
@@ -213,7 +229,7 @@ test.describe("C23 web board against real af-desk-server with external af-stub e
       data: { providers: { disabled: ["claude", "codex", "agy"] } },
     });
     expect(disableAllPatch.ok(), await disableAllPatch.text()).toBe(true);
-    await page.goto(`${new URL(server.launchUrl).origin}/projects/${project.id}?tab=work`);
+    await page.goto(`${new URL(server.launchUrl).origin}/projects/${afProjectId}?tab=work`);
     await page.getByTestId("af-action-new-task").click();
     await expect(page.getByTestId("af-task-provider-select")).toHaveValue("");
     await expect(page.getByTestId("af-start-provider-blocked")).toHaveAttribute(
@@ -229,7 +245,7 @@ test.describe("C23 web board against real af-desk-server with external af-stub e
     });
     expect(enablePatch.ok(), await enablePatch.text()).toBe(true);
 
-    await page.goto(`${new URL(server.launchUrl).origin}/projects/${project.id}?tab=work`);
+    await page.goto(`${new URL(server.launchUrl).origin}/projects/${afProjectId}?tab=work`);
     await page.getByTestId("af-action-new-task").click();
     await expect(page.getByTestId("af-start-dialog")).toBeVisible();
     await expect(page.getByTestId("af-start-flow-chip-bugfix")).toBeVisible();
@@ -338,7 +354,7 @@ test.describe("C23 web board against real af-desk-server with external af-stub e
     });
     expect(claudeProjPatch.ok(), await claudeProjPatch.text()).toBe(true);
 
-    await page.goto(`${new URL(server.launchUrl).origin}/projects/${project.id}?tab=work`);
+    await page.goto(`${new URL(server.launchUrl).origin}/projects/${afProjectId}?tab=work`);
     await page.getByTestId("af-action-new-task").click();
     await expect(page.getByTestId("af-task-provider-select")).toHaveValue("claude");
     await page.getByTestId("af-start-flow-chip-bugfix").click();
@@ -384,7 +400,7 @@ test.describe("C23 web board against real af-desk-server with external af-stub e
     });
     expect(codexProjPatch.ok(), await codexProjPatch.text()).toBe(true);
 
-    await page.goto(`${new URL(server.launchUrl).origin}/projects/${project.id}?tab=work`);
+    await page.goto(`${new URL(server.launchUrl).origin}/projects/${afProjectId}?tab=work`);
     await page.getByTestId("af-action-new-task").click();
     await expect(page.getByTestId("af-task-provider-select")).toHaveValue("codex");
     await expect(page.getByTestId("af-start-codex-model-hidden")).toBeVisible();
@@ -484,7 +500,7 @@ test.describe("C23 web board against real af-desk-server with external af-stub e
     });
     try {
       const readonlyPage = await readonlyContext.newPage();
-      await readonlyPage.goto(`http://${roUiSession.boundHost}/projects/${project.id}?tab=work`, {
+      await readonlyPage.goto(`http://${roUiSession.boundHost}/projects/${afProjectId}?tab=work`, {
         waitUntil: "domcontentloaded",
       });
       const readonlyCard = readonlyPage.getByTestId(`af-card-${codexReceipt.origin}`);
@@ -521,7 +537,7 @@ test.describe("C23 web board against real af-desk-server with external af-stub e
     ).toBeVisible();
     expect(readExternalAfStubWriteCalls(server)).toHaveLength(writesBeforeRevokedUi);
 
-    await openProjectWorkTab(page, server, project.id);
+    await openProjectWorkTab(page, server, afProjectId);
     await expect(createdCard.getByTestId("af-card-state")).toHaveText("PAUSED");
     await Promise.all([
       page.waitForResponse((res) => res.url().endsWith("/api/af/resume") && res.status() === 200),

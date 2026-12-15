@@ -1,14 +1,17 @@
-import type { Session, SessionFileEntry } from "@codeden/contracts";
+import type { Session, SessionFileEntry, Snapshot } from "@codeden/contracts";
 import { QueryClientProvider } from "@tanstack/react-query";
 import { act, fireEvent, screen, waitFor, within } from "@testing-library/react";
 import { useEffect } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import * as attachmentsMod from "@/components/composer/attachments";
 import { TooltipProvider } from "@/components/ui/tooltip";
 import { FilesPanel } from "@/components/workbench/files-panel";
 import { RightPanel, useRightPanelAutoOpen } from "@/components/workbench/right-panel";
 import { ClientProvider, type CodeDenClient } from "@/lib/api";
 import { createMockClient } from "@/lib/api/mock";
 import { makeSession } from "@/lib/api/mock/fixtures/helpers";
+import { snapshotKey } from "@/lib/queries";
+import { getDraft, useComposerStore } from "@/stores/composer";
 import { useLayoutStore } from "@/stores/layout";
 import { useLocaleStore } from "@/stores/locale";
 import { renderWithClient } from "./utils";
@@ -205,6 +208,212 @@ describe("FilesPanel and RightPanel workbench upgrades", () => {
     expect(await screen.findByText("worktree 없이 저장소에서 바로 작업 중")).toBeTruthy();
     expect(await screen.findByText("99+")).toBeTruthy();
     expect(screen.getByRole("button", { name: "+100개 더 · 변경 탭에서 보기" })).toBeTruthy();
+  });
+
+  it("finds content on distinct lines and attaches the open text only once to its session", async () => {
+    const id = IN_PLACE_SESSION.id;
+    const content = "first\nNeedle needle\n\nNEEDLE";
+    const client = makeClient([IN_PLACE_SESSION], { files: { "README.md": content } });
+    const store = useComposerStore.getState();
+    store.setText(id, "pending");
+    try {
+      renderWithClient(<FilesPanel sessionId={id} />, client);
+      fireEvent.click(within(await screen.findByTestId("files-tree")).getByText("README.md"));
+      const attach = await screen.findByRole("button", { name: "README.md 첨부" });
+      fireEvent.change(screen.getByLabelText("파일 찾기"), { target: { value: "needle" } });
+      expect(screen.getByText("열린 파일 내용 · 2줄 일치")).toBeTruthy();
+      expect(screen.getByText("2행")).toBeTruthy();
+      expect(screen.getByText("4행")).toBeTruthy();
+      fireEvent.click(attach);
+      await waitFor(() =>
+        expect(getDraft(useComposerStore.getState(), id).attachments).toHaveLength(1),
+      );
+      fireEvent.click(attach);
+      await waitFor(() => expect(attach.hasAttribute("disabled")).toBe(false));
+      expect(getDraft(useComposerStore.getState(), id)).toMatchObject({
+        text: "pending",
+        attachments: [{ name: "README.md", path: "README.md", data: btoa(content) }],
+      });
+    } finally {
+      store.clear(id);
+    }
+  });
+
+  it("attaches same-basename files from distinct directories while deduplicating identical paths", async () => {
+    const id = IN_PLACE_SESSION.id;
+    const shared = "export const same = 1;\n";
+    const client = makeClient([IN_PLACE_SESSION], {
+      entries: [
+        { path: "a", kind: "dir" },
+        { path: "a/index.ts", kind: "file", sizeBytes: shared.length },
+        { path: "b", kind: "dir" },
+        { path: "b/index.ts", kind: "file", sizeBytes: shared.length },
+      ],
+      files: {
+        "a/index.ts": shared,
+        "b/index.ts": shared,
+      },
+    });
+    const store = useComposerStore.getState();
+    try {
+      renderWithClient(<FilesPanel sessionId={id} />, client);
+      const tree = await screen.findByTestId("files-tree");
+      const [nodeA, nodeB] = within(tree).getAllByText("index.ts");
+      if (!nodeA || !nodeB) throw new Error("expected two index.ts nodes");
+      fireEvent.click(nodeA);
+      const attachA = await screen.findByRole("button", { name: "a/index.ts 첨부" });
+      fireEvent.click(attachA);
+      await waitFor(() =>
+        expect(getDraft(useComposerStore.getState(), id).attachments).toHaveLength(1),
+      );
+      fireEvent.click(nodeB);
+      const attachB = await screen.findByRole("button", { name: "b/index.ts 첨부" });
+      fireEvent.click(attachB);
+      await waitFor(() =>
+        expect(getDraft(useComposerStore.getState(), id).attachments).toHaveLength(2),
+      );
+      fireEvent.click(attachB);
+      await waitFor(() => expect(attachB.hasAttribute("disabled")).toBe(false));
+      expect(getDraft(useComposerStore.getState(), id).attachments).toMatchObject([
+        { name: "index.ts", path: "a/index.ts", data: btoa(shared) },
+        { name: "index.ts", path: "b/index.ts", data: btoa(shared) },
+      ]);
+    } finally {
+      store.clear(id);
+    }
+  });
+
+  it("aborts in-flight attach when the project is archived before conversion resolves", async () => {
+    const id = IN_PLACE_SESSION.id;
+    const content = "archive race check";
+    const client = makeClient([IN_PLACE_SESSION], { files: { "README.md": content } });
+    const store = useComposerStore.getState();
+    let release!: (value: Awaited<ReturnType<typeof attachmentsMod.filesToAttachments>>) => void;
+    const spy = vi.spyOn(attachmentsMod, "filesToAttachments").mockImplementation(
+      () =>
+        new Promise((resolve) => {
+          release = resolve;
+        }),
+    );
+    try {
+      const { queryClient } = renderWithClient(<FilesPanel sessionId={id} />, client);
+      fireEvent.click(within(await screen.findByTestId("files-tree")).getByText("README.md"));
+      const attach = await screen.findByRole("button", { name: "README.md 첨부" });
+      fireEvent.click(attach);
+      await waitFor(() => expect(spy).toHaveBeenCalledTimes(1));
+      const snap = queryClient.getQueryData<Snapshot>(snapshotKey);
+      if (!snap) throw new Error("expected snapshot");
+      act(() => {
+        queryClient.setQueryData<Snapshot>(snapshotKey, { ...snap, projects: [] });
+      });
+      await act(async () => {
+        release({
+          attachments: [
+            {
+              id: "att-1",
+              type: "file",
+              name: "README.md",
+              path: "README.md",
+              data: btoa(content),
+            },
+          ],
+          tooLarge: [],
+          errors: [],
+          issues: [],
+        });
+      });
+      expect(getDraft(useComposerStore.getState(), id).attachments).toHaveLength(0);
+    } finally {
+      spy.mockRestore();
+      store.clear(id);
+    }
+  });
+
+  it("aborts in-flight attach when switching sessions before conversion resolves", async () => {
+    const idA = IN_PLACE_SESSION.id;
+    const idB = WORKTREE_SESSION.id;
+    const content = "session switch race check";
+    const client = makeClient([IN_PLACE_SESSION, WORKTREE_SESSION], {
+      files: { "README.md": content },
+    });
+    const store = useComposerStore.getState();
+    let release!: (value: Awaited<ReturnType<typeof attachmentsMod.filesToAttachments>>) => void;
+    const spy = vi.spyOn(attachmentsMod, "filesToAttachments").mockImplementation(
+      () =>
+        new Promise((resolve) => {
+          release = resolve;
+        }),
+    );
+    try {
+      const { rerender, queryClient } = renderWithClient(<FilesPanel sessionId={idA} />, client);
+      fireEvent.click(within(await screen.findByTestId("files-tree")).getByText("README.md"));
+      const attach = await screen.findByRole("button", { name: "README.md 첨부" });
+      fireEvent.click(attach);
+      await waitFor(() => expect(spy).toHaveBeenCalledTimes(1));
+      rerender(
+        <QueryClientProvider client={queryClient}>
+          <ClientProvider client={client}>
+            <TooltipProvider>
+              <FilesPanel sessionId={idB} />
+            </TooltipProvider>
+          </ClientProvider>
+        </QueryClientProvider>,
+      );
+      await act(async () => {
+        release({
+          attachments: [
+            {
+              id: "att-2",
+              type: "file",
+              name: "README.md",
+              path: "README.md",
+              data: btoa(content),
+            },
+          ],
+          tooLarge: [],
+          errors: [],
+          issues: [],
+        });
+      });
+      expect(getDraft(useComposerStore.getState(), idA).attachments).toHaveLength(0);
+      expect(getDraft(useComposerStore.getState(), idB).attachments).toHaveLength(0);
+    } finally {
+      spy.mockRestore();
+      store.clear(idA);
+      store.clear(idB);
+    }
+  });
+
+  it("keeps archived files readable without adding to an inaccessible draft", async () => {
+    const client = makeClient([IN_PLACE_SESSION]);
+    const snapshot = await client.getSnapshot();
+    client.getSnapshot = async () => ({ ...snapshot, projects: [] });
+    renderWithClient(<FilesPanel sessionId={IN_PLACE_SESSION.id} />, client);
+    fireEvent.click(within(await screen.findByTestId("files-tree")).getByText("README.md"));
+    await screen.findByTestId("files-markdown-preview");
+    expect(screen.queryByRole("button", { name: "README.md 첨부" })).toBeNull();
+  });
+
+  it("distinguishes an empty workspace from an empty change list", async () => {
+    const client = makeClient([IN_PLACE_SESSION], { entries: [] });
+    renderWithClient(<FilesPanel sessionId={IN_PLACE_SESSION.id} />, client);
+    await screen.findByText("작업 공간에 파일이 없습니다");
+    expect(screen.queryByText("변경된 파일이 없습니다")).toBeNull();
+  });
+
+  it("never offers a partial text preview as a complete attachment", async () => {
+    const client = makeClient([IN_PLACE_SESSION]);
+    client.readFile = async (_, path) => ({
+      path,
+      content: "partial",
+      sizeBytes: 100,
+      binary: false,
+      truncated: true,
+    });
+    renderWithClient(<FilesPanel sessionId={IN_PLACE_SESSION.id} />, client);
+    fireEvent.click(within(await screen.findByTestId("files-tree")).getByText("README.md"));
+    await screen.findByTestId("files-markdown-preview");
+    expect(screen.queryByRole("button", { name: "README.md 첨부" })).toBeNull();
   });
 
   it("propagates warm amber indicator dots to ancestor directories with modified descendants", async () => {
@@ -408,5 +617,314 @@ describe("FilesPanel and RightPanel workbench upgrades", () => {
 
     useLayoutStore.getState().toggleRight(false);
     expect(useLayoutStore.getState().dismissedRightForSession[IN_PLACE_SESSION.id]).toBe(true);
+  });
+
+  it("guards trailing-slash directory entries from legacy git/status without blank names or readFile calls, and opens nested duplicate Korean files distinctly", async () => {
+    const readFileSpy = vi.fn<CodeDenClient["readFile"]>(async (_sid, path) => {
+      const content =
+        path === "폴더가/중첩/동일문서.md"
+          ? "# 폴더가 본문\n\n가-전용-마커"
+          : path === "폴더나/중첩/동일문서.md"
+            ? "# 폴더나 본문\n\n나-전용-마커"
+            : `content:${path}`;
+      return {
+        path,
+        content,
+        sizeBytes: new TextEncoder().encode(content).byteLength,
+        binary: false,
+        truncated: false,
+      };
+    });
+
+    const entries: SessionFileEntry[] = [
+      { path: "dir-a", kind: "dir" },
+      { path: "dir-a/inside.txt", kind: "file", sizeBytes: 12 },
+      { path: "nested", kind: "dir" },
+      { path: "nested/dir-b", kind: "dir" },
+      { path: "nested/dir-b/deep.txt", kind: "file", sizeBytes: 12 },
+      { path: "폴더가", kind: "dir" },
+      { path: "폴더가/중첩", kind: "dir" },
+      { path: "폴더가/중첩/동일문서.md", kind: "file", sizeBytes: 40 },
+      { path: "폴더나", kind: "dir" },
+      { path: "폴더나/중첩", kind: "dir" },
+      { path: "폴더나/중첩/동일문서.md", kind: "file", sizeBytes: 40 },
+    ];
+
+    const client: CodeDenClient = {
+      ...makeClient([WORKTREE_SESSION], {
+        entries,
+        gitStatus: vi.fn<CodeDenClient["gitStatus"]>(async () => ({
+          branch: "feat/files-panel",
+          baseBranch: "main",
+          ahead: 0,
+          behind: 0,
+          files: [
+            { path: "dir-a/", status: "??" },
+            { path: "nested/dir-b/", status: "??" },
+            { path: '"\\354\\230\\201\\354\\227\\255\\352\\260\\200/"', status: "??" },
+            { path: "폴더가/중첩/동일문서.md", status: "??" },
+            { path: "폴더나/중첩/동일문서.md", status: "??" },
+          ],
+        })),
+      }),
+      readFile: readFileSpy,
+    };
+
+    renderWithClient(<FilesPanel sessionId={WORKTREE_SESSION.id} />, client);
+
+    const card = await screen.findByTestId("changed-files-card");
+    const dirABtn = card.querySelector('button[data-changed-path="dir-a/"]') as HTMLButtonElement;
+    const dirBBtn = card.querySelector(
+      'button[data-changed-path="nested/dir-b/"]',
+    ) as HTMLButtonElement;
+    const koQuotedDirBtn = card.querySelector(
+      'button[data-changed-path="영역가/"]',
+    ) as HTMLButtonElement;
+    expect(dirABtn).not.toBeNull();
+    expect(dirBBtn).not.toBeNull();
+    expect(koQuotedDirBtn).not.toBeNull();
+    expect(koQuotedDirBtn.getAttribute("data-changed-kind")).toBe("dir");
+    expect(koQuotedDirBtn.textContent).toContain("영역가/");
+    expect(dirABtn.getAttribute("data-changed-kind")).toBe("dir");
+    expect(dirABtn.textContent).toContain("dir-a/");
+    expect(dirBBtn.textContent).toContain("dir-b/");
+    expect(dirBBtn.textContent).toContain("nested");
+
+    fireEvent.click(dirBBtn);
+    await waitFor(() => {
+      expect(within(screen.getByTestId("files-tree")).getByText("deep.txt")).toBeTruthy();
+    });
+    expect(readFileSpy).not.toHaveBeenCalled();
+
+    const koFileA = card.querySelector(
+      'button[data-changed-path="폴더가/중첩/동일문서.md"]',
+    ) as HTMLButtonElement;
+    const koFileB = card.querySelector(
+      'button[data-changed-path="폴더나/중첩/동일문서.md"]',
+    ) as HTMLButtonElement;
+    expect(koFileA.getAttribute("data-changed-kind")).toBe("file");
+    expect(koFileB.getAttribute("data-changed-kind")).toBe("file");
+
+    fireEvent.click(koFileA);
+    await waitFor(() => {
+      expect(screen.getByText(/가-전용-마커/)).toBeTruthy();
+    });
+    fireEvent.click(koFileB);
+    await waitFor(() => {
+      expect(screen.getByText(/나-전용-마커/)).toBeTruthy();
+    });
+    expect(readFileSpy).toHaveBeenCalledWith(WORKTREE_SESSION.id, "폴더가/중첩/동일문서.md");
+    expect(readFileSpy).toHaveBeenCalledWith(WORKTREE_SESSION.id, "폴더나/중첩/동일문서.md");
+  });
+
+  it("decodes git-quoted UTF-8 files for followChanges, changedOnly tree filter, C-escapes/surrogates, and re-expands a collapsed dir on repeat click", async () => {
+    const readFileSpy = vi.fn<CodeDenClient["readFile"]>(async (_sid, path) => {
+      const content = `# ${path}\n\n한글-자동열기-본문`;
+      return {
+        path,
+        content,
+        sizeBytes: new TextEncoder().encode(content).byteLength,
+        binary: false,
+        truncated: false,
+      };
+    });
+
+    const entries: SessionFileEntry[] = [
+      { path: "nested", kind: "dir" },
+      { path: "nested/dir-b", kind: "dir" },
+      { path: "nested/dir-b/deep.txt", kind: "file", sizeBytes: 12 },
+      { path: "docs", kind: "dir" },
+      { path: "docs/한글.md", kind: "file", sizeBytes: 40 },
+      { path: "docs/🚀note.txt", kind: "file", sizeBytes: 10 },
+      { path: "docs/untouched.txt", kind: "file", sizeBytes: 10 },
+    ];
+
+    let gitFiles = [
+      { path: "nested/dir-b/", status: "??" },
+      { path: '"docs/🚀note.txt"', status: "M" },
+      { path: '"docs/\\400bad.txt"', status: "M" },
+    ];
+    const gitStatusSpy = vi.fn<CodeDenClient["gitStatus"]>(async () => ({
+      branch: "feat/files-panel-r2",
+      baseBranch: "main",
+      ahead: 0,
+      behind: 0,
+      files: gitFiles,
+    }));
+
+    const client: CodeDenClient = {
+      ...makeClient([WORKTREE_SESSION], { entries, gitStatus: gitStatusSpy }),
+      readFile: readFileSpy,
+    };
+
+    const { queryClient } = renderWithClient(
+      <FilesPanel sessionId={WORKTREE_SESSION.id} />,
+      client,
+    );
+    const card = await screen.findByTestId("changed-files-card");
+
+    expect(card.querySelector('button[data-changed-path="docs/🚀note.txt"]')).not.toBeNull();
+    expect(card.querySelector('button[data-changed-path="docs/400bad.txt"]')).toBeNull();
+
+    const dirBBtn = card.querySelector(
+      'button[data-changed-path="nested/dir-b/"]',
+    ) as HTMLButtonElement;
+    fireEvent.click(dirBBtn);
+    await waitFor(() => {
+      expect(within(screen.getByTestId("files-tree")).getByText("deep.txt")).toBeTruthy();
+    });
+    fireEvent.click(within(screen.getByTestId("files-tree")).getByText("dir-b"));
+    await waitFor(() => {
+      expect(within(screen.getByTestId("files-tree")).queryByText("deep.txt")).toBeNull();
+    });
+    fireEvent.click(dirBBtn);
+    await waitFor(() => {
+      expect(within(screen.getByTestId("files-tree")).getByText("deep.txt")).toBeTruthy();
+    });
+
+    gitFiles = [...gitFiles, { path: '"docs/\\355\\225\\234\\352\\270\\200.md"', status: "??" }];
+    await act(async () => {
+      await queryClient.invalidateQueries({ queryKey: ["git-status", WORKTREE_SESSION.id] });
+    });
+
+    await waitFor(() => {
+      expect(readFileSpy).toHaveBeenCalledWith(WORKTREE_SESSION.id, "docs/한글.md");
+    });
+    await waitFor(() => {
+      expect(screen.getByText(/한글-자동열기-본문/)).toBeTruthy();
+    });
+
+    fireEvent.click(screen.getByRole("button", { name: "변경만" }));
+    await waitFor(() => {
+      const tree = screen.getByTestId("files-tree");
+      expect(within(tree).getByText("한글.md")).toBeTruthy();
+      expect(within(tree).queryByText("untouched.txt")).toBeNull();
+    });
+  });
+
+  it("preserves literal leading-space and quoted filenames clicked from files-tree without trimming or unquoting", async () => {
+    const readFileSpy = vi.fn<CodeDenClient["readFile"]>(async (_sid, path) => {
+      const content = `literal:${path}`;
+      return {
+        path,
+        content,
+        sizeBytes: new TextEncoder().encode(content).byteLength,
+        binary: false,
+        truncated: false,
+      };
+    });
+
+    const entries: SessionFileEntry[] = [
+      { path: " README.md", kind: "file", sizeBytes: 20 },
+      { path: '"report.md"', kind: "file", sizeBytes: 20 },
+    ];
+
+    const client: CodeDenClient = {
+      ...makeClient([WORKTREE_SESSION], {
+        entries,
+        gitStatus: vi.fn<CodeDenClient["gitStatus"]>(async () => ({
+          branch: "feat/files-panel-r3",
+          baseBranch: "main",
+          ahead: 0,
+          behind: 0,
+          files: [],
+        })),
+      }),
+      readFile: readFileSpy,
+    };
+
+    renderWithClient(<FilesPanel sessionId={WORKTREE_SESSION.id} />, client);
+    const tree = await screen.findByTestId("files-tree");
+    const buttons = within(tree).getAllByRole("button");
+    const spaceBtn = buttons.find((b) => b.textContent === " README.md");
+    const quotedBtn = buttons.find((b) => b.textContent === '"report.md"');
+    if (!spaceBtn || !quotedBtn) throw new Error("expected literal filename buttons in tree");
+
+    fireEvent.click(spaceBtn);
+    await waitFor(() => {
+      expect(readFileSpy).toHaveBeenCalledWith(WORKTREE_SESSION.id, " README.md");
+    });
+
+    fireEvent.click(quotedBtn);
+    await waitFor(() => {
+      expect(readFileSpy).toHaveBeenCalledWith(WORKTREE_SESSION.id, '"report.md"');
+    });
+  });
+
+  it("decodes git-quoted escaped-quote and leading-space paths exactly once at the git status boundary", async () => {
+    const readFileSpy = vi.fn<CodeDenClient["readFile"]>(async (_sid, path) => {
+      const content = `once:${path}`;
+      return {
+        path,
+        content,
+        sizeBytes: new TextEncoder().encode(content).byteLength,
+        binary: false,
+        truncated: false,
+      };
+    });
+
+    const entries: SessionFileEntry[] = [
+      { path: '"report.md"', kind: "file", sizeBytes: 20 },
+      { path: " lead.md", kind: "file", sizeBytes: 20 },
+    ];
+
+    const client: CodeDenClient = {
+      ...makeClient([WORKTREE_SESSION], {
+        entries,
+        gitStatus: vi.fn<CodeDenClient["gitStatus"]>(async () => ({
+          branch: "feat/files-panel-r3",
+          baseBranch: "main",
+          ahead: 0,
+          behind: 0,
+          files: [
+            { path: '"\\"report.md\\""', status: "M" },
+            { path: '" lead.md"', status: "M" },
+          ],
+        })),
+      }),
+      readFile: readFileSpy,
+    };
+
+    const store = useComposerStore.getState();
+    try {
+      renderWithClient(<FilesPanel sessionId={WORKTREE_SESSION.id} />, client);
+      const card = await screen.findByTestId("changed-files-card");
+      const buttons = within(card).getAllByRole("button");
+      const quotedChanged = buttons.find(
+        (b) => b.getAttribute("data-changed-path") === '"report.md"',
+      );
+      const leadSpaceChanged = buttons.find(
+        (b) => b.getAttribute("data-changed-path") === " lead.md",
+      );
+      if (!quotedChanged || !leadSpaceChanged) {
+        throw new Error("expected single-decoded git status buttons");
+      }
+
+      fireEvent.click(quotedChanged);
+      await waitFor(() => {
+        expect(readFileSpy).toHaveBeenCalledWith(WORKTREE_SESSION.id, '"report.md"');
+      });
+
+      const attachBtn = await screen.findByRole("button", { name: '"report.md" 첨부' });
+      fireEvent.click(attachBtn);
+      await waitFor(() => {
+        expect(getDraft(useComposerStore.getState(), WORKTREE_SESSION.id).attachments).toHaveLength(
+          1,
+        );
+      });
+      expect(
+        getDraft(useComposerStore.getState(), WORKTREE_SESSION.id).attachments[0],
+      ).toMatchObject({
+        name: '"report.md"',
+        path: '"report.md"',
+      });
+
+      fireEvent.click(leadSpaceChanged);
+      await waitFor(() => {
+        expect(readFileSpy).toHaveBeenCalledWith(WORKTREE_SESSION.id, " lead.md");
+      });
+    } finally {
+      store.clear(WORKTREE_SESSION.id);
+    }
   });
 });

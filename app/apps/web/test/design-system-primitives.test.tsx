@@ -58,48 +58,63 @@ import {
 } from "@/components/ui/design-system";
 
 const indexCssPath = resolve(import.meta.dirname, "../src/index.css");
+const generatedTokensCssPath = resolve(import.meta.dirname, "../src/styles/generated-tokens.css");
 
 describe("AgentFlow v2 CSS design tokens", () => {
   const css = readFileSync(indexCssPath, "utf8");
+  const generatedTokensCss = readFileSync(generatedTokensCssPath, "utf8");
 
-  it("defines exact dark and light OKLCH surface, ink, status, and agent ramp tokens", () => {
+  it("imports generated-tokens.css and defines exact canonical light/dark surface, ink, status, and agent ramp tokens", () => {
+    expect(css).toContain('@import "./styles/generated-tokens.css";');
     const requiredTokens = [
-      "--bg: oklch(0.142 0.013 266);",
-      "--sunk: oklch(0.118 0.012 266);",
-      "--s1: oklch(0.176 0.014 266);",
-      "--s2: oklch(0.212 0.015 266);",
-      "--s3: oklch(0.248 0.016 266);",
-      "--fg: oklch(0.962 0.004 266);",
-      "--fg2: oklch(0.8 0.011 266);",
-      "--fg3: oklch(0.655 0.014 266);",
-      "--fg4: oklch(0.52 0.014 266);",
-      "--ember: oklch(0.805 0.155 68);",
+      "--bg: #1c1b22;",
+      "--sunk: #22212a;",
+      "--s1: #282731;",
+      "--s2: #353440;",
+      "--s3: #3f3e4d;",
+      "--fg: #f4f2fa;",
+      "--fg2: #d6d3e3;",
+      "--fg3: #b7b4c5;",
+      "--fg4: #8a869c;",
+      "--line: #3d3b49;",
+      "--line-2: #514f61;",
+      "--ember: #c5adff;",
+      "--ring: #c5adff;",
       "--needs: oklch(0.805 0.155 73);",
       "--refusal: oklch(0.705 0.05 250);",
       "--sealed: oklch(0.72 0.17 278);",
       "--human: oklch(0.735 0.145 212);",
       "--merged: oklch(0.745 0.14 302);",
       "--taint: oklch(0.715 0.18 332);",
-      "--bg: oklch(0.988 0.002 264);",
-      "--fg: oklch(0.195 0.014 264);",
-      "--ember: oklch(0.655 0.165 56);",
+      "--bg: #fcfbfd;",
+      "--sunk: #f4f3f8;",
+      "--s1: #ffffff;",
+      "--s2: #efeff5;",
+      "--fg: #222031;",
+      "--fg3: #625f73;",
+      "--line: #dfdfe8;",
+      "--ember: #6442ba;",
+      "--ring: #6442ba;",
       "--refusal: oklch(0.5 0.05 250);",
       "--agent-1: oklch(0.78 0.095 265);",
       "--agent-7: oklch(0.78 0.095 85);",
+      "--r-xl: 16px;",
       "--r-pill: 999px;",
       "--dur-1: 120ms;",
       "--dur-4: 420ms;",
     ];
     for (const token of requiredTokens) {
-      expect(css).toContain(token);
+      expect(generatedTokensCss).toContain(token);
     }
   });
 
-  it("keeps primary action fill achromatic rather than ember", () => {
-    expect(css).toContain("--action: oklch(0.962 0.004 266);");
-    expect(css).toContain("--action-ink: oklch(0.142 0.013 266);");
-    expect(css).toContain("--primary: oklch(0.962 0.004 266);");
-    expect(css).toContain("--primary: oklch(0.195 0.014 264);");
+  it("maps primary action fill and ink to canonical AgentFlow.html violet primary tokens via SSOT aliases", () => {
+    expect(generatedTokensCss).toContain("--action: #b69af8;");
+    expect(generatedTokensCss).toContain("--action-ink: #211838;");
+    expect(generatedTokensCss).toContain("--action: #6745bf;");
+    expect(generatedTokensCss).toContain("--action-ink: #ffffff;");
+    expect(css).toContain("--primary: var(--action);");
+    expect(css).toContain("--primary-foreground: var(--action-ink);");
   });
 
   it("fixes kv narrow-pane wrapping, bot notch tokens, heading keep-all, and v2.1 component utilities", () => {
