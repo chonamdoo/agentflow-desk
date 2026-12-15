@@ -815,10 +815,7 @@ fn compute_report_sha256(req: &ReportAttemptRequest) -> String {
 fn is_settled_cancel_ack(ack: &Result<serde_json::Value, ClientError>) -> bool {
     match ack {
         Ok(_) => true,
-        Err(ClientError::HttpStatus { status, .. }) => {
-            (400..500).contains(status) && *status != 429
-        }
-        Err(ClientError::Unauthorized { .. } | ClientError::Forbidden { .. }) => true,
+        Err(ClientError::HttpStatus { status: 409, .. }) => true,
         Err(_) => false,
     }
 }
