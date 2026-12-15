@@ -305,3 +305,44 @@ async fn put_binding_for_existing_harnesses_and_unknown_ids_is_unchanged() {
     assert_eq!(resp["error"]["code"], "unsupported_harness", "{resp}");
     srv.shutdown();
 }
+
+#[tokio::test]
+async fn put_binding_without_account_key_keeps_the_linked_account() {
+    let srv = TestServer::start("account-keep", |_| {}).await;
+    let (status, account) = srv
+        .send(
+            "POST",
+            "/api/provider-accounts",
+            Some(&json!({"id": "acc-keep", "providerKind": "claude", "label": "Keep"})),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{account}");
+    let (status, saved) = srv
+        .send(
+            "PUT",
+            "/api/bots/provider-bindings/bind-keep",
+            Some(&json!({
+                "harness": "claude-code", "model": "m1", "authMode": "host_cli_login",
+                "accountId": "acc-keep"
+            })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{saved}");
+    let (status, resaved) = srv
+        .send(
+            "PUT",
+            "/api/bots/provider-bindings/bind-keep",
+            Some(&json!({"harness": "claude-code", "model": "m2", "authMode": "host_cli_login"})),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{resaved}");
+    assert_eq!(resaved["accountId"], "acc-keep");
+    let listed = srv.bindings().await;
+    let row = listed
+        .iter()
+        .find(|b| b["bindingId"] == "bind-keep")
+        .expect("binding listed");
+    assert_eq!(row["model"], "m2");
+    assert_eq!(row["accountId"], "acc-keep");
+    srv.shutdown();
+}

@@ -180,7 +180,7 @@ describe("D2-B BotRoutingPanel UX overhaul", () => {
     expect(within(panel).queryByTestId("binding-shared-warning")).toBeNull();
   });
 
-  it("keeps the linked accountId when an existing binding is edited and saved", async () => {
+  it("does not send accountId when an account-linked binding is edited and the link survives", async () => {
     const client = createMockClient();
     await client.upsertProviderBinding("linked-codex", {
       harness: "codex",
@@ -202,45 +202,12 @@ describe("D2-B BotRoutingPanel UX overhaul", () => {
     await waitFor(() => expect(upsertSpy).toHaveBeenCalledTimes(1));
     const [calledBindingId, calledPayload] = upsertSpy.mock.calls[0] ?? [];
     expect(calledBindingId).toBe("linked-codex");
-    expect(calledPayload?.accountId).toBe("acc-linked");
+    expect(calledPayload).not.toHaveProperty("accountId");
     const saved = (await client.listProviderBindings()).find(
       (item) => item.bindingId === "linked-codex",
     );
     expect(saved?.accountId).toBe("acc-linked");
     expect(saved?.model).toBe("gpt-6.3");
-  });
-
-  it("drops the account link when the binding id or the harness changes", async () => {
-    const client = createMockClient();
-    await client.upsertProviderBinding("linked-codex", {
-      harness: "codex",
-      model: "gpt-6.2",
-      authMode: "host_cli_login",
-      accountId: "acc-linked",
-    });
-    const upsertSpy = vi.spyOn(client, "upsertProviderBinding");
-
-    renderWithClient(<BotRoutingPanel botId="bot-linked-drop" />, client);
-    const panel = await openRoutingPanel("en");
-    const form = () => within(panel).getByTestId("binding-model-input").closest("form") as Element;
-
-    fireEvent.click(within(panel).getByText("linked-codex"));
-    fireEvent.change(within(panel).getByTestId("binding-id-input"), {
-      target: { value: "linked-codex-renamed" },
-    });
-    fireEvent.submit(form());
-    await waitFor(() => expect(upsertSpy).toHaveBeenCalledTimes(1));
-    expect(upsertSpy.mock.calls[0]?.[0]).toBe("linked-codex-renamed");
-    expect(upsertSpy.mock.calls[0]?.[1]).not.toHaveProperty("accountId");
-
-    fireEvent.click(within(panel).getByText("linked-codex"));
-    fireEvent.change(within(panel).getByTestId("binding-harness-select"), {
-      target: { value: "claude-code" },
-    });
-    fireEvent.submit(form());
-    await waitFor(() => expect(upsertSpy).toHaveBeenCalledTimes(2));
-    expect(upsertSpy.mock.calls[1]?.[1].harness).toBe("claude-code");
-    expect(upsertSpy.mock.calls[1]?.[1]).not.toHaveProperty("accountId");
   });
 
   it("applies quick role presets cleanly with empty bindings and keeps existing testids intact", async () => {

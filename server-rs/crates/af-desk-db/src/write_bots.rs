@@ -5753,6 +5753,10 @@ impl DeskDb {
                 message: "adapter is only allowed for harness 'http-media'".to_string(),
             });
         }
+        let account_key_present = body
+            .get("accountId")
+            .or_else(|| body.get("account_id"))
+            .is_some();
         let account_id = body
             .get("accountId")
             .or_else(|| body.get("account_id"))
@@ -5807,6 +5811,14 @@ impl DeskDb {
                         },
                     )
                     .optional()?;
+                let account_id = if account_key_present {
+                    account_id.clone()
+                } else {
+                    prev_row
+                        .as_ref()
+                        .filter(|old| old.harness == harness)
+                        .and_then(|old| old.account_id.clone())
+                };
                 let changed_existing = prev_row.as_ref().is_some_and(|old| {
                     old.harness != harness
                         || old.model != model

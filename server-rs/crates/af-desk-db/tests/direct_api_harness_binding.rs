@@ -267,3 +267,74 @@ fn migration_preserves_existing_bindings_references_and_account_links() {
     db.close().expect("close");
     let _ = fs::remove_dir_all(&root);
 }
+
+fn stored_account(db: &DeskDb, binding_id: &str) -> Option<String> {
+    db.with_conn(|conn| {
+        Ok(conn.query_row(
+            "SELECT account_id FROM provider_bindings WHERE binding_id = ?1",
+            [binding_id],
+            |r| r.get(0),
+        )?)
+    })
+    .expect("read account")
+}
+
+#[test]
+fn binding_resave_keeps_clears_or_replaces_account_by_request_key() {
+    let db =
+        DeskDb::open_in_memory(Some(&af_desk_db::test_support::migrations_dir())).expect("open db");
+    for id in ["acc-one", "acc-two"] {
+        db.create_provider_account(&json!({
+            "id": id,
+            "providerKind": "claude",
+            "label": id,
+            "authMode": "subscription_cli"
+        }))
+        .expect("create account");
+    }
+    let save = |body: serde_json::Value| {
+        db.upsert_provider_binding("bind-acc", &body)
+            .expect("save binding")
+    };
+    let saved = save(json!({
+        "harness": "claude-code", "model": "m1", "authMode": "host_cli_login", "accountId": "acc-one"
+    }));
+    assert_eq!(saved["accountId"], "acc-one");
+
+    let kept = save(json!({"harness": "claude-code", "model": "m2", "authMode": "host_cli_login"}));
+    assert_eq!(kept["accountId"], "acc-one");
+    assert_eq!(stored_account(&db, "bind-acc").as_deref(), Some("acc-one"));
+
+    let replaced = save(json!({
+        "harness": "claude-code", "model": "m2", "authMode": "host_cli_login", "accountId": "acc-two"
+    }));
+    assert_eq!(replaced["accountId"], "acc-two");
+
+    for cleared_value in [json!(null), json!(""), json!("   ")] {
+        save(json!({
+            "harness": "claude-code", "model": "m2", "authMode": "host_cli_login", "accountId": "acc-two"
+        }));
+        let cleared = save(json!({
+            "harness": "claude-code", "model": "m2", "authMode": "host_cli_login",
+            "accountId": cleared_value
+        }));
+        assert_eq!(cleared["accountId"], json!(null));
+        assert_eq!(stored_account(&db, "bind-acc"), None);
+    }
+
+    save(json!({
+        "harness": "claude-code", "model": "m2", "authMode": "host_cli_login", "accountId": "acc-one"
+    }));
+    let switched =
+        save(json!({"harness": "codex", "model": "gpt-5", "authMode": "host_cli_login"}));
+    assert_eq!(switched["accountId"], json!(null));
+    assert_eq!(stored_account(&db, "bind-acc"), None);
+
+    let fresh = db
+        .upsert_provider_binding(
+            "bind-fresh",
+            &json!({"harness": "codex", "model": "gpt-5", "authMode": "host_cli_login"}),
+        )
+        .expect("new binding");
+    assert_eq!(fresh["accountId"], json!(null));
+}

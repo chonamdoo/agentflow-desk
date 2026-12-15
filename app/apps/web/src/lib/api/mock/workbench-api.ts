@@ -343,7 +343,14 @@ export function workbenchApi(world: MockWorld): WorkbenchApi {
       if (endpointErr !== null) {
         throw new Error(endpointErr);
       }
-      const stored = ProviderBindingSchema.parse({ ...parsed, bindingId });
+      const previous = providerBindings.get(bindingId);
+      const accountId =
+        body.accountId !== undefined
+          ? body.accountId
+          : previous?.harness === parsed.harness
+            ? (previous.accountId ?? null)
+            : null;
+      const stored = ProviderBindingSchema.parse({ ...parsed, bindingId, accountId });
       providerBindings.set(bindingId, stored);
       return delay(stored, 40);
     },

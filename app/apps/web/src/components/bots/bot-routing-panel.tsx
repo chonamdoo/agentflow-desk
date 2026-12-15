@@ -203,7 +203,6 @@ function validateBindingInput(input: {
   readonly adapter: string;
   readonly endpoint: string;
   readonly vaultRef: string;
-  readonly accountId: string | null;
 }):
   | { readonly ok: true; readonly binding: ProviderBindingRequest }
   | { readonly ok: false; readonly error: LocalizedMessage } {
@@ -271,7 +270,6 @@ function validateBindingInput(input: {
     authMode: input.authMode,
     vaultRef: input.authMode === "vault_ref" ? input.vaultRef || null : null,
     endpoint: resolvedEndpoint,
-    ...(input.accountId !== null ? { accountId: input.accountId } : {}),
     ...(input.harness === "http-media" ? { adapter: input.adapter || null } : {}),
   };
   const parsed = ProviderBindingRequestSchema.safeParse(candidate);
@@ -373,7 +371,6 @@ export function BotRoutingPanel({ botId, estopActive = false }: BotRoutingPanelP
   const [adapter, setAdapter] = useState("");
   const [endpoint, setEndpoint] = useState("");
   const [vaultRef, setVaultRef] = useState("");
-  const [editSource, setEditSource] = useState<ProviderBinding | null>(null);
   const [bindingBusy, setBindingBusy] = useState(false);
   const [bindingError, setBindingError] = useState<LocalizedMessage | null>(null);
   const [bindingNotice, setBindingNotice] = useState<BindingNoticeState | null>(null);
@@ -478,7 +475,6 @@ export function BotRoutingPanel({ botId, estopActive = false }: BotRoutingPanelP
     setAdapter(binding.adapter ?? "");
     setEndpoint(binding.endpoint ?? "");
     setVaultRef(binding.vaultRef ?? "");
-    setEditSource(binding);
     setBindingError(null);
     setBindingNotice(null);
     setLastSavedCopyId(null);
@@ -495,12 +491,6 @@ export function BotRoutingPanel({ botId, estopActive = false }: BotRoutingPanelP
       adapter: adapter.trim(),
       endpoint: endpoint.trim(),
       vaultRef: vaultRef.trim(),
-      accountId:
-        editSource !== null &&
-        editSource.bindingId === targetBindingId &&
-        editSource.harness === harness
-          ? (editSource.accountId ?? null)
-          : null,
     });
     if (!validation.ok) {
       setBindingError(validation.error);
@@ -512,16 +502,12 @@ export function BotRoutingPanel({ botId, estopActive = false }: BotRoutingPanelP
         harness: validation.binding.harness,
         model: validation.binding.model,
         authMode: validation.binding.authMode,
-        ...(validation.binding.accountId != null
-          ? { accountId: validation.binding.accountId }
-          : {}),
         vaultRef: validation.binding.vaultRef ?? null,
         endpoint: validation.binding.endpoint ?? null,
         ...(validation.binding.adapter !== undefined
           ? { adapter: validation.binding.adapter }
           : {}),
       });
-      setEditSource(saved);
       setBindings((prev) =>
         [...prev.filter((item) => item.bindingId !== saved.bindingId), saved].sort((a, b) =>
           a.bindingId.localeCompare(b.bindingId),
