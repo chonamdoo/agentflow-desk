@@ -20,6 +20,8 @@ TASKS = {
     "web": ("client", "app/apps/web", ["pnpm", "exec", "vitest", "run", "--maxWorkers=4"]),
 }
 
+LANE_SLOTS = {"rust": 2}
+
 
 def pressure():
     if sys.platform != "darwin":
@@ -43,31 +45,56 @@ def lock_file(path):
     return handle
 
 
-def acquire(handle, mode, reason, deadline):
-    while True:
+def acquire_blocking(handle, mode, reason, deadline):
+    delay = deadline - time.monotonic()
+    if delay <= 0:
         try:
             fcntl.flock(handle, mode | fcntl.LOCK_NB)
             return
         except BlockingIOError:
-            delay = deadline - time.monotonic()
-            if delay <= 0:
-                raise TimeoutError(reason)
-            time.sleep(min(delay, 0.25))
+            raise TimeoutError(reason) from None
+
+    def expire(number, frame):
+        raise TimeoutError(reason)
+
+    previous = signal.signal(signal.SIGALRM, expire)
+    try:
+        signal.setitimer(signal.ITIMER_REAL, delay)
+        fcntl.flock(handle, mode)
+    finally:
+        signal.setitimer(signal.ITIMER_REAL, 0)
+        signal.signal(signal.SIGALRM, previous)
+
+
+def acquire_any(handles, reason, deadline):
+    while True:
+        for handle in handles:
+            try:
+                fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                return handle
+            except BlockingIOError:
+                continue
+        delay = deadline - time.monotonic()
+        if delay <= 0:
+            raise TimeoutError(reason)
+        time.sleep(min(delay, 0.25))
 
 
 def admit(stack, folder, lane, parallel, deadline):
     prefix = folder / f"af-desk-{os.getuid()}"
     legacy = stack.enter_context(lock_file(folder / "af-heavy.lock"))
-    lane_file = stack.enter_context(lock_file(Path(f"{prefix}-{lane}.lock")))
-    acquire(lane_file, fcntl.LOCK_EX, lane, deadline)
+    slots = LANE_SLOTS.get(lane, 1) if parallel else 1
+    names = [f"{prefix}-{lane}.lock"] + [f"{prefix}-{lane}-{n}.lock" for n in range(2, slots + 1)]
+    lane_files = [stack.enter_context(lock_file(Path(name))) for name in names]
+    acquire_any(lane_files, lane, deadline)
     with lock_file(Path(f"{prefix}-admission.lock")) as gate:
-        acquire(gate, fcntl.LOCK_EX, "admission", deadline)
-        acquire(legacy, fcntl.LOCK_SH if parallel else fcntl.LOCK_EX, "af-heavy", deadline)
+        acquire_blocking(gate, fcntl.LOCK_EX, "admission", deadline)
+        acquire_blocking(legacy, fcntl.LOCK_SH if parallel else fcntl.LOCK_EX, "af-heavy", deadline)
         level = pressure() if parallel else None
         shared = parallel and level == 1
         if parallel and not shared:
             fcntl.flock(legacy, fcntl.LOCK_UN)
-            acquire(legacy, fcntl.LOCK_EX, "af-heavy", deadline)
+            acquire_blocking(legacy, fcntl.LOCK_EX, "af-heavy", deadline)
     return level, shared
 
 

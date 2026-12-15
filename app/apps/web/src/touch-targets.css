@@ -46,3 +46,19 @@
     min-width: calc(var(--s8u) - var(--s1u));
   }
 }
+
+@media (pointer: coarse) {
+  :is(
+    [data-e810-shell="true"] [data-testid="ambient-footer"],
+    [data-testid="ambient-footer"]
+  ).statusbar {
+    height: calc(var(--s8u) - var(--s1u));
+    min-height: calc(var(--s8u) - var(--s1u));
+  }
+
+  [data-testid="ambient-footer"].statusbar a {
+    min-height: calc(var(--s8u) - var(--s1u));
+    min-width: calc(var(--s8u) - var(--s1u));
+    justify-content: center;
+  }
+}

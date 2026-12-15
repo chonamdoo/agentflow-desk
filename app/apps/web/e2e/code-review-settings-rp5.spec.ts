@@ -218,6 +218,31 @@ test.describe("RP5 Web Code Review Settings (#960)", () => {
       await pageA.getByTestId("code-review-project-select").selectOption(newProject.id);
       await expect(pageA.getByTestId("code-review-max-rounds-select")).toBeVisible();
 
+      const slotCards = pageA.locator("[data-slot-id]");
+      const removeBtns = pageA.getByTestId("code-review-slot-remove-btn");
+      const initialSlotCount = await slotCards.count();
+      expect(initialSlotCount).toBeGreaterThanOrEqual(1);
+      await pageA.getByTestId("code-review-slot-add-btn").click();
+      await expect(slotCards).toHaveCount(initialSlotCount + 1);
+      await expect(removeBtns.first()).toBeEnabled();
+      const slotIdsBefore = await slotCards.evaluateAll((els) =>
+        els.map((el) => el.getAttribute("data-slot-id") ?? ""),
+      );
+      await removeBtns.first().click();
+      await expect(slotCards).toHaveCount(initialSlotCount);
+      const keptSlotIds = slotIdsBefore.slice(1);
+      expect(
+        await slotCards.evaluateAll((els) =>
+          els.map((el) => el.getAttribute("data-slot-id") ?? ""),
+        ),
+      ).toEqual(keptSlotIds);
+      if (initialSlotCount === 1) await expect(removeBtns.first()).toBeDisabled();
+      if (outDir) {
+        await pageA.getByTestId("code-review-slots-section").screenshot({
+          path: join(outDir, "code-review-slot-removed-1280x800.png"),
+        });
+      }
+
       await pageA.getByTestId("code-review-parallel-switch").click();
       await pageA.getByTestId("code-review-max-rounds-select").selectOption("2");
       await pageA.getByTestId("code-review-save-btn").click();
@@ -272,7 +297,9 @@ test.describe("RP5 Web Code Review Settings (#960)", () => {
       const loggedPolicy = JSON.parse(invocations[0]?.stdin ?? "{}") as {
         parallel: boolean;
         max_rounds: number;
+        slots: { id: string }[];
       };
+      expect(loggedPolicy.slots.map((slot) => slot.id)).toEqual(keptSlotIds);
       expect(loggedPolicy.parallel).toBe(true);
       expect(loggedPolicy.max_rounds).toBe(2);
       expect(invocations[1]?.sub).toBe("set");

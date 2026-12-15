@@ -51,6 +51,9 @@ pub enum JournalState {
         body: Box<ReportAttemptRequest>,
         result_sha256: String,
     },
+    CancelAcking {
+        lease_id: String,
+    },
     Completed {
         lease_id: String,
         outcome: String,
@@ -132,6 +135,18 @@ impl JournalEntry {
                 body: Box::new(body),
                 result_sha256,
             },
+        }
+    }
+
+    pub fn with_cancel_acking(&self, lease_id: String) -> Self {
+        Self {
+            request_id: self.request_id.clone(),
+            platform: self.platform.clone(),
+            attempt: self.attempt,
+            app_qa_run_id: self.app_qa_run_id.clone(),
+            reserved_at: self.reserved_at.clone(),
+            updated_at: now_iso(),
+            state: JournalState::CancelAcking { lease_id },
         }
     }
 

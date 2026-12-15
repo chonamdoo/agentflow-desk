@@ -7,6 +7,15 @@ use af_desk_db::qa_nodes_leases::{CANONICAL_QA_REASON_CODES, now_mono_ms};
 use af_desk_db::{CreateQaRequestOutcome, DbError, DeskDb};
 use serde_json::json;
 
+fn no_evidence_root() -> std::path::PathBuf {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    std::env::temp_dir().join(format!(
+        "af-qa-no-evidence-{}-{}",
+        std::process::id(),
+        NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    ))
+}
+
 static SEQ: AtomicU64 = AtomicU64::new(1);
 
 fn temp_db_path(label: &str) -> PathBuf {
@@ -190,7 +199,7 @@ fn qa_lease_claim_heartbeat_expiry_and_late_report_follow_model() {
     assert!(third_claim["job"].is_null());
 
     let valid_sha = "a".repeat(64);
-    let late_report = db.report_qa_attempt_with_evidence(
+    let late_report = db.report_qa_attempt_with_evidence_files(
         Some("req-lease-1"),
         Some("android"),
         Some(1),
@@ -210,6 +219,7 @@ fn qa_lease_claim_heartbeat_expiry_and_late_report_follow_model() {
                 { "id": "smoke.sync", "status": "PASS", "deviceId": "mac2-android" }
             ]
         }),
+        &no_evidence_root(),
     );
     assert!(matches!(
         late_report,
@@ -228,7 +238,13 @@ fn qa_lease_claim_heartbeat_expiry_and_late_report_follow_model() {
         "failedStep": "recovered_interrupted_attempt"
     });
     let recover = |body: &serde_json::Value| {
-        db.report_qa_attempt_with_evidence(Some("req-lease-1"), Some("android"), Some(1), body)
+        db.report_qa_attempt_with_evidence_files(
+            Some("req-lease-1"),
+            Some("android"),
+            Some(1),
+            body,
+            &no_evidence_root(),
+        )
     };
     for (key, value) in [
         ("leaseId", "different-lease"),
@@ -287,7 +303,13 @@ fn qa_lease_claim_heartbeat_expiry_and_late_report_follow_model() {
         ]
     });
     let submit = |body: &serde_json::Value| {
-        db.report_qa_attempt_with_evidence(Some("req-lease-1"), Some("android"), Some(2), body)
+        db.report_qa_attempt_with_evidence_files(
+            Some("req-lease-1"),
+            Some("android"),
+            Some(2),
+            body,
+            &no_evidence_root(),
+        )
     };
     let valid_report = submit(&report_body).expect("valid report");
     assert_eq!(valid_report["state"], "reported");
@@ -311,7 +333,7 @@ fn qa_lease_claim_heartbeat_expiry_and_late_report_follow_model() {
         })
     ));
 
-    let conflict = db.report_qa_attempt_with_evidence(
+    let conflict = db.report_qa_attempt_with_evidence_files(
         Some("req-lease-1"),
         Some("android"),
         Some(2),
@@ -331,6 +353,7 @@ fn qa_lease_claim_heartbeat_expiry_and_late_report_follow_model() {
                 { "id": "smoke.sync", "status": "PASS", "deviceId": "mac2-android" }
             ]
         }),
+        &no_evidence_root(),
     );
     assert!(matches!(
         conflict,
@@ -393,7 +416,7 @@ fn six_link_binding_chain_fails_closed_on_mismatches_and_validates_reason_codes(
     let (att1, lid1) = claim_and_start("android");
     assert_eq!(att1, 1);
     let commit_mismatch = db
-        .report_qa_attempt_with_evidence(
+        .report_qa_attempt_with_evidence_files(
             Some("req-bind"),
             Some("android"),
             Some(1),
@@ -408,6 +431,7 @@ fn six_link_binding_chain_fails_closed_on_mismatches_and_validates_reason_codes(
                 "requiredTestIds": ["t1"],
                 "tests": [{ "id": "t1", "status": "PASS" }]
             }),
+            &no_evidence_root(),
         )
         .expect("commit mismatch");
     assert_eq!(commit_mismatch["verdict"], "BLOCKED");
@@ -419,7 +443,7 @@ fn six_link_binding_chain_fails_closed_on_mismatches_and_validates_reason_codes(
     let (att2, lid2) = claim_and_start("android");
     assert_eq!(att2, 2);
     let hash_mismatch = db
-        .report_qa_attempt_with_evidence(
+        .report_qa_attempt_with_evidence_files(
             Some("req-bind"),
             Some("android"),
             Some(2),
@@ -434,6 +458,7 @@ fn six_link_binding_chain_fails_closed_on_mismatches_and_validates_reason_codes(
                 "requiredTestIds": ["t1"],
                 "tests": [{ "id": "t1", "status": "PASS" }]
             }),
+            &no_evidence_root(),
         )
         .expect("hash mismatch");
     assert_eq!(hash_mismatch["verdict"], "BLOCKED");
@@ -445,7 +470,7 @@ fn six_link_binding_chain_fails_closed_on_mismatches_and_validates_reason_codes(
     let (att3, lid3) = claim_and_start("android");
     assert_eq!(att3, 3);
     let run_id_mismatch = db
-        .report_qa_attempt_with_evidence(
+        .report_qa_attempt_with_evidence_files(
             Some("req-bind"),
             Some("android"),
             Some(3),
@@ -461,6 +486,7 @@ fn six_link_binding_chain_fails_closed_on_mismatches_and_validates_reason_codes(
                 "requiredTestIds": ["t1"],
                 "tests": [{ "id": "t1", "status": "PASS" }]
             }),
+            &no_evidence_root(),
         )
         .expect("runId mismatch");
     assert_eq!(run_id_mismatch["verdict"], "BLOCKED");
@@ -472,7 +498,7 @@ fn six_link_binding_chain_fails_closed_on_mismatches_and_validates_reason_codes(
     let (att4, lid4) = claim_and_start("android");
     assert_eq!(att4, 4);
     let empty_req_tests = db
-        .report_qa_attempt_with_evidence(
+        .report_qa_attempt_with_evidence_files(
             Some("req-bind"),
             Some("android"),
             Some(4),
@@ -489,6 +515,7 @@ fn six_link_binding_chain_fails_closed_on_mismatches_and_validates_reason_codes(
                 "requiredTestIds": [],
                 "tests": []
             }),
+            &no_evidence_root(),
         )
         .expect("empty required tests");
     assert_eq!(empty_req_tests["verdict"], "BLOCKED");
@@ -500,7 +527,7 @@ fn six_link_binding_chain_fails_closed_on_mismatches_and_validates_reason_codes(
     let (att5, lid5) = claim_and_start("android");
     assert_eq!(att5, 5);
     let missing_run_id = db
-        .report_qa_attempt_with_evidence(
+        .report_qa_attempt_with_evidence_files(
             Some("req-bind"),
             Some("android"),
             Some(5),
@@ -514,13 +541,14 @@ fn six_link_binding_chain_fails_closed_on_mismatches_and_validates_reason_codes(
                 "requiredTestIds": ["t1"],
                 "tests": [{ "id": "t1", "status": "PASS" }]
             }),
+            &no_evidence_root(),
         )
         .expect("missing appQaRunId");
     assert_eq!(missing_run_id["verdict"], "BLOCKED");
     assert_eq!(missing_run_id["reasonCode"], "binding_mismatch");
     assert_eq!(missing_run_id["bindingChain"]["matched"], false);
 
-    let bad_digest = db.report_qa_attempt_with_evidence(
+    let bad_digest = db.report_qa_attempt_with_evidence_files(
         Some("req-bind"),
         Some("ios"),
         Some(1),
@@ -528,6 +556,7 @@ fn six_link_binding_chain_fails_closed_on_mismatches_and_validates_reason_codes(
             "verdict": "PASS",
             "resultSha256": "not-valid-hex",
         }),
+        &no_evidence_root(),
     );
     assert!(matches!(
         bad_digest,
@@ -552,7 +581,7 @@ fn six_link_binding_chain_fails_closed_on_mismatches_and_validates_reason_codes(
             (claimed_att, claimed_lid)
         };
         let rep = db
-            .report_qa_attempt_with_evidence(
+            .report_qa_attempt_with_evidence_files(
                 Some("req-bind"),
                 Some("ios"),
                 Some(att),
@@ -562,12 +591,13 @@ fn six_link_binding_chain_fails_closed_on_mismatches_and_validates_reason_codes(
                     "verdict": "BLOCKED",
                     "reasonCode": reason,
                 }),
+                &no_evidence_root(),
             )
             .expect("canonical reason");
         assert_eq!(rep["reasonCode"], reason);
     }
 
-    let bad_reason = db.report_qa_attempt_with_evidence(
+    let bad_reason = db.report_qa_attempt_with_evidence_files(
         Some("req-bind"),
         Some("ios"),
         Some(1),
@@ -575,6 +605,7 @@ fn six_link_binding_chain_fails_closed_on_mismatches_and_validates_reason_codes(
             "verdict": "BLOCKED",
             "reasonCode": "not_a_canonical_reason",
         }),
+        &no_evidence_root(),
     );
     assert!(matches!(
         bad_reason,
@@ -890,11 +921,12 @@ fn omitted_lease_id_is_rejected_for_actively_leased_attempts_across_all_endpoint
         })
     ));
 
-    let report_no_lease = db.report_qa_attempt_with_evidence(
+    let report_no_lease = db.report_qa_attempt_with_evidence_files(
         Some("req-fence"),
         Some("android"),
         Some(1),
         &json!({ "verdict": "PASS" }),
+        &no_evidence_root(),
     );
     assert!(matches!(
         report_no_lease,
@@ -904,11 +936,12 @@ fn omitted_lease_id_is_rejected_for_actively_leased_attempts_across_all_endpoint
         })
     ));
 
-    let unleased_ios_report = db.report_qa_attempt_with_evidence(
+    let unleased_ios_report = db.report_qa_attempt_with_evidence_files(
         Some("req-fence"),
         Some("ios"),
         Some(1),
         &json!({ "verdict": "PASS" }),
+        &no_evidence_root(),
     );
     assert!(matches!(
         unleased_ios_report,
@@ -1056,11 +1089,12 @@ fn commit_time_revalidation_rejects_foreign_device_null_platform_missing_device_
     ];
 
     for (label, payload) in counterexamples {
-        let res = db.report_qa_attempt_with_evidence(
+        let res = db.report_qa_attempt_with_evidence_files(
             Some("req-rd799"),
             Some("android"),
             Some(1),
             &payload,
+            &no_evidence_root(),
         );
         assert!(
             matches!(
@@ -1075,13 +1109,14 @@ fn commit_time_revalidation_rejects_foreign_device_null_platform_missing_device_
     }
 
     let valid_pass = db
-        .report_qa_attempt_with_evidence(
+        .report_qa_attempt_with_evidence_files(
             Some("req-rd799"),
             Some("android"),
             Some(1),
             &base_report(json!({
                 "devices": [{ "id": "device-a", "platform": "android" }]
             })),
+            &no_evidence_root(),
         )
         .expect("matching device-a control must pass");
     assert_eq!(valid_pass["state"], "reported");
@@ -1110,7 +1145,7 @@ fn commit_time_revalidation_rejects_foreign_device_null_platform_missing_device_
     .expect("start 2");
 
     std::thread::sleep(std::time::Duration::from_millis(35));
-    let expired_res = db.report_qa_attempt_with_evidence(
+    let expired_res = db.report_qa_attempt_with_evidence_files(
         Some("req-rd799"),
         Some("android"),
         Some(2),
@@ -1129,6 +1164,7 @@ fn commit_time_revalidation_rejects_foreign_device_null_platform_missing_device_
             "requiredTestIds": ["smoke.launch"],
             "tests": [{ "id": "smoke.launch", "status": "PASS", "deviceId": "device-a" }]
         }),
+        &no_evidence_root(),
     );
     assert!(
         matches!(
@@ -1214,7 +1250,7 @@ fn commit_time_revalidation_enforces_exact_expiry_boundary_node_revocation_devic
     )
     .expect("start on dev-2");
 
-    let wrong_dev_report = db.report_qa_attempt_with_evidence(
+    let wrong_dev_report = db.report_qa_attempt_with_evidence_files(
         Some("req-multi"),
         Some("android"),
         Some(1),
@@ -1235,6 +1271,7 @@ fn commit_time_revalidation_enforces_exact_expiry_boundary_node_revocation_devic
                 { "id": "smoke.sync", "status": "PASS", "deviceId": "dev-1" }
             ]
         }),
+        &no_evidence_root(),
     );
     assert!(matches!(
         wrong_dev_report,
@@ -1358,7 +1395,7 @@ fn commit_time_revalidation_enforces_exact_expiry_boundary_node_revocation_devic
         "simulators": [{ "platform": "android", "udidOrAvd": "dev-1", "name": "Dev 1" }]
     }))
     .expect("drop dev-2");
-    let dropped_device_report = db.report_qa_attempt_with_evidence(
+    let dropped_device_report = db.report_qa_attempt_with_evidence_files(
         Some("req-multi"),
         Some("android"),
         Some(3),
@@ -1380,6 +1417,7 @@ fn commit_time_revalidation_enforces_exact_expiry_boundary_node_revocation_devic
                 { "id": "smoke.sync", "status": "PASS", "deviceId": "dev-2" }
             ]
         }),
+        &no_evidence_root(),
     );
     assert!(matches!(
         dropped_device_report,
@@ -1396,7 +1434,7 @@ fn commit_time_revalidation_enforces_exact_expiry_boundary_node_revocation_devic
     .expect("restore dev-2");
     db.revoke_qa_node_by_session_id("sess-multi")
         .expect("revoke node");
-    let revoked_node_report = db.report_qa_attempt_with_evidence(
+    let revoked_node_report = db.report_qa_attempt_with_evidence_files(
         Some("req-multi"),
         Some("android"),
         Some(3),
@@ -1418,6 +1456,7 @@ fn commit_time_revalidation_enforces_exact_expiry_boundary_node_revocation_devic
                 { "id": "smoke.sync", "status": "PASS", "deviceId": "dev-2" }
             ]
         }),
+        &no_evidence_root(),
     );
     assert!(matches!(
         revoked_node_report,
