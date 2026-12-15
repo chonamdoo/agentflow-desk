@@ -57,6 +57,7 @@
 | Web (세션 작업 기록) | `testid:work-items-tab-list`, `testid:work-items-tab-history`, `testid:work-items-refresh-btn`, `testid:work-item-title-input`, `testid:work-item-constraint-input`, `testid:work-item-create-btn` | 세션 상세 작업 기록 패널(`work-items-panel.tsx`, `run.done`과 분리된 복구 보조 원장) | `testid:work-items-tab-list`와 `testid:work-items-tab-history`로 열린 항목과 종결·변경 이력을 전환하고 `testid:work-items-refresh-btn`으로 목록·이력 쿼리를 새로고침한다. 쓰기 가능 세션에서 `testid:work-item-title-input`과 선택적 `testid:work-item-constraint-input`을 입력해 `testid:work-item-create-btn`으로 항목을 저장한다(읽기 전용 세션에서는 입력과 저장이 비활성화된다). |
 | Web (세션 자동 압축) | `testid:compaction-threshold-input`, `testid:compaction-apply-custom`, `testid:compaction-delegate-provider`, `testid:compaction-release-override` | 열린 세션의 상세 패널(`details-panel.tsx`, `PATCH /api/sessions/{id}`) | `testid:compaction-threshold-input`에 1–100% 임계값을 입력하고 `testid:compaction-apply-custom`으로 세션별 임계값(`autoCompactMode: "custom"`)을 저장한다. `testid:compaction-delegate-provider`로 프로바이더 기본 압축에 위임하거나 `testid:compaction-release-override`로 세션 덮어쓰기를 해제(`inherit`)하고 세션 사용량·스냅샷 상태를 갱신한다. |
 | Web (대화 최신 이동) | `testid:transcript-latest-btn` | 대화 타임라인을 위로 스크롤해 최하단이 아닌 상태(`transcript.tsx`) | 하단 고정 바(`transcript-latest-bar`)에 노출된 `testid:transcript-latest-btn`을 클릭하면 자동 스크롤 추적을 복원하고 최신 메시지로 이동한다. |
+| Web (단축키 모달 닫기) | `testid:shortcuts-dialog-close-btn` | 키보드 단축키 모달(`ShortcutsDialog`, `shortcuts.tsx`)이 열린 상태 | 우측 상단 `testid:shortcuts-dialog-close-btn`(`size-11 min-h-11 min-w-11`, `16px`·`20px` 큰 글자 양쪽 `>= 44×44px` 터치 타깃)을 클릭·터치해 단축키 모달을 닫는다. |
 
 ## 2. 1:1 봇 대화·스트리밍·단계 상태 (1:1 Bot Chat + Phase / Streaming)
 
@@ -164,6 +165,14 @@
 | Web (설정 탐색·복귀) | `testid:settings-search-input`, `testid:settings-exit-btn`, `testid:settings-close-btn`, `testid:settings-mobile-back-btn` | `/settings` 또는 `/settings/$section` 진입 (`settings.tsx`) | 데스크톱 레일 `testid:settings-search-input`에 검색어를 입력해 섹션 제목·설명·키워드 기준으로 실시간 필터링한다. 데스크톱 `testid:settings-exit-btn`·`testid:settings-close-btn`과 모바일 `testid:settings-mobile-back-btn`으로 직전 이력(이력이 없으면 `/` 홈)으로 돌아간다. |
 | Web (전역 자동 압축) | `testid:global-compaction-input`, `testid:global-compaction-apply`, `testid:global-compaction-clear` | 설정 일반 섹션(`sections-core.tsx`) | `testid:global-compaction-input`에 1–100% 정수를 입력하고 `testid:global-compaction-apply`로 전역 자동 압축 임계값을 저장한다(유효 범위 밖 입력 시 비활성). `testid:global-compaction-clear`를 클릭하면 전역 임계값을 `null`로 비워 프로바이더 기본 압축 정책에 위임한다(이미 미설정 상태에서는 비활성). |
 | Web (예약 일정 재시도) | `testid:schedules-retry` | `/schedules` 다가오는 예약 실행 조회 실패 상태 (`schedules.tsx`) | 오류 배너(`schedules-error`)의 `testid:schedules-retry`를 클릭해 예약 실행 목록을 읽기 전용으로 다시 조회한다(조회 진행 중 버튼 비활성). |
+
+### 6.2 웹 업데이트 안내 (Web Updates)
+
+사이드바 하단 알림 배지·축소 레일 아이콘과 설정 앱 업데이트 화면(`/settings/updates`)에서 웹 번들 버전과 서버 버전을 구분 표시하고, 자동 새로고침 없이 릴리스 노트와 초안·첨부 경고 포함 새로고침 안내를 제공하는 여정입니다.
+
+| 표면 | 검증된 셀렉터 · 경로 | 사전 조건 | 사용자 조작 및 기대 상태 |
+|---|---|---|---|
+| Web | `testid:sidebar-update-notice`, `testid:sidebar-rail-update-notice`, `testid:web-update-check-btn`, `testid:web-update-guide-btn`, `testid:web-update-later-btn`, `testid:web-update-notes-details`, `testid:web-update-notice-toggle`, `testid:web-refresh-guide-close`, `testid:web-refresh-guide-confirm` | 격리 로컬 서버, `/settings/updates` 진입 | 사이드바 `testid:sidebar-update-notice`(접힌 레일에서는 `testid:sidebar-rail-update-notice`) 클릭 → `testid:web-update-notes-details`로 릴리스 노트 확인 → `testid:web-update-guide-btn`으로 새로고침 안내 열고 작성 중인 초안·첨부 경고 확인 후 `testid:web-refresh-guide-confirm` 또는 `testid:web-refresh-guide-close`로 닫기(자동 새로고침·초안 손실 0건) → `testid:web-update-later-btn` 숨기기/취소, `testid:web-update-check-btn` 수동 확인·재시도, `testid:web-update-notice-toggle` 알림 켜기/끄기 동작 |
 
 ---
 

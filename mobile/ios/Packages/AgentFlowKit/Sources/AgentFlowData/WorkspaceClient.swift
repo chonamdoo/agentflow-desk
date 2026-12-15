@@ -231,4 +231,86 @@ package struct WorkspaceClient: Sendable {
             guard let account = receipt.account, account.providerKind == provider.rawValue, account.label == label, account.enabled == false else { throw Self.mismatch }
         }
     }
+
+    package func workItemsRepository() -> LiveSessionWorkItemsRepository {
+        LiveSessionWorkItemsRepository(api: api, profileStore: profiles, boundHost: host)
+    }
+
+    package func starterIssuesRepository() -> LiveStarterIssuesRepository {
+        LiveStarterIssuesRepository(api: api, profileStore: profiles)
+    }
+
+    private struct StarterCapabilitiesEnvelope: Decodable {
+        struct Capabilities: Decodable {
+            struct Item: Decodable {
+                let state: String?
+            }
+            let schema: Int?
+            let items: [String: Item]?
+        }
+        let capabilities: Capabilities?
+    }
+
+    package func starterIssuesSupported() async throws -> Bool {
+        try await execute { context in
+            let envelope: StarterCapabilitiesEnvelope = try await api.get(
+                baseURL: context.profile.baseURL,
+                path: "/api/snapshot",
+                bearerToken: context.token
+            )
+            let state = envelope.capabilities?.items?[StarterIssuesContract.capabilityId]?.state
+            return StarterIssuesDraftPolicy.isCapabilitySupported(
+                schema: envelope.capabilities?.schema,
+                capabilityState: state
+            )
+        }
+    }
+
+    private struct CreateGeneralSessionRequest: Encodable {
+        let projectId: String
+        let role: String
+        let input: SendSessionMessageRequestDTO.InputDTO
+        let clientMessageId: String
+        let requestId: String
+    }
+
+    private struct CreateGeneralSessionReceipt: Decodable {
+        let session: SnapshotResponseDTO.SessionDTO
+    }
+
+    package func createGeneralSession(
+        projectId: String,
+        prompt: String,
+        attachments: [ChatAttachmentDraft],
+        requestId: String
+    ) async throws -> ProjectSessionSummary {
+        let trimmedPrompt = prompt.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedPrompt.isEmpty || !attachments.isEmpty else {
+            throw DomainError.invalidInput("보낼 내용을 입력하거나 첨부 파일을 추가해 주세요.")
+        }
+        let encodedAttachments = attachments.isEmpty ? nil : attachments.map(ChatAttachmentUploadDTO.init)
+        let requestBody = CreateGeneralSessionRequest(
+            projectId: projectId,
+            role: "worker",
+            input: SendSessionMessageRequestDTO.InputDTO(
+                text: trimmedPrompt,
+                attachments: encodedAttachments
+            ),
+            clientMessageId: requestId,
+            requestId: requestId
+        )
+        return try await execute(write: true) { context in
+            let receipt: CreateGeneralSessionReceipt = try await api.post(
+                baseURL: context.profile.baseURL,
+                path: "/api/sessions",
+                body: requestBody,
+                bearerToken: context.token
+            )
+            let mapped = DtoMapper.mapProjectSession(receipt.session)
+            guard !mapped.id.isEmpty, mapped.projectId == projectId else {
+                throw Self.mismatch
+            }
+            return mapped
+        }
+    }
 }

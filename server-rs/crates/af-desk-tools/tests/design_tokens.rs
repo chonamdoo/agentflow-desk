@@ -511,9 +511,23 @@ fn invalid_specs_and_cli_flags_fail_closed() {
             .contains("unsupported colors schema")
     );
 
+    let mut bad_hex_json: serde_json::Value =
+        serde_json::from_str(&colors_raw).expect("parse colors json");
+    let bg_light_gpui = bad_hex_json
+        .get_mut("tokens")
+        .and_then(serde_json::Value::as_array_mut)
+        .and_then(|tokens| {
+            tokens
+                .iter_mut()
+                .find(|entry| entry.get("id").and_then(serde_json::Value::as_str) == Some("bg"))
+        })
+        .and_then(|entry| entry.get_mut("light"))
+        .and_then(|light| light.get_mut("gpui"))
+        .expect("bg light.gpui field");
+    *bg_light_gpui = serde_json::Value::String("not-a-hex".to_string());
     fs::write(
         &bad_colors_path,
-        colors_raw.replace("\"#fcfbfd\"", "\"not-a-hex\""),
+        serde_json::to_string_pretty(&bad_hex_json).expect("serialize bad hex json"),
     )
     .expect("write bad hex");
     assert!(
