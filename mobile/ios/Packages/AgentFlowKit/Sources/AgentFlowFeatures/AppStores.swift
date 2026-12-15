@@ -79,6 +79,23 @@ public final class AppStores {
     private var alertDelegate: ForegroundAlertDelegate?
     #endif
 
+    static func handleFetchCompletedUsageEffect(
+        roomId: String,
+        roomRepo: LiveAgentFlowRepository,
+        isCurrent: @escaping @MainActor () -> Bool,
+        notifyIfUnauthorized: @escaping @MainActor (Error) -> Void,
+        dispatch: @escaping @MainActor (RoomDetailIntent) -> Void
+    ) async {
+        do {
+            let snapshot = try await roomRepo.loadRoom(roomId: roomId).room
+            guard isCurrent() else { return }
+            dispatch(.completedUsageLoaded(snapshot))
+        } catch {
+            guard isCurrent() else { return }
+            notifyIfUnauthorized(error)
+        }
+    }
+
     static func handleFetchBotMessagesEffect(
         botId: String,
         conversationId: String? = nil,
@@ -551,14 +568,13 @@ public final class AppStores {
                 }
                 switch effect {
                 case .fetchCompletedUsage(let roomId):
-                    do {
-                        let snapshot = try await roomRepo.loadRoom(roomId: roomId).room
-                        guard connection == selfRoomConnection.current else { return }
-                        dispatch(.completedUsageLoaded(snapshot))
-                    } catch {
-                        guard connection == selfRoomConnection.current else { return }
-                        notifyIfUnauthorized(error)
-                    }
+                    await Self.handleFetchCompletedUsageEffect(
+                        roomId: roomId,
+                        roomRepo: roomRepo,
+                        isCurrent: { connection == selfRoomConnection.current },
+                        notifyIfUnauthorized: notifyIfUnauthorized,
+                        dispatch: dispatch
+                    )
                 case .fetchRoom(let roomId):
                     let revision = deliveryChanges[roomId, default: 0]
                     do {
