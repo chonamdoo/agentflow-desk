@@ -235,7 +235,20 @@ function ScopedBotsPage({
   const [studios, setStudios] = useState<WorkspaceLinkItem[]>(initialStudios);
   const [afProjects, setAfProjects] = useState<WorkspaceLinkItem[]>(initialAfProjects);
   const [packs, setPacks] = useState<ScenarioPackV1[]>(initialPacks);
-  const [libraryEntries, setLibraryEntries] = useState<readonly BotLibraryEntry[]>(initialLibrary);
+  const initialSelectedBotId = routeBotId ?? initialBots[0]?.botId ?? "";
+  const [scopedLibrary, setScopedLibrary] = useState<{
+    readonly botId: string;
+    readonly entries: readonly BotLibraryEntry[];
+  } | null>(() =>
+    initialSelectedBotId && initialLibrary.length > 0
+      ? {
+          botId: initialSelectedBotId,
+          entries: initialLibrary.filter((entry) => entry.botId === initialSelectedBotId),
+        }
+      : null,
+  );
+  const [unscopedLibrary, setUnscopedLibrary] =
+    useState<readonly BotLibraryEntry[]>(initialLibrary);
   const [status, setStatus] = useState<BotsStatusPayload | null>(null);
   const [installPreview, setInstallPreview] = useState<PackInstallPreview | null>(
     initialInstallPreview,
@@ -406,6 +419,11 @@ function ScopedBotsPage({
   const needsYouCardsRef = useRef(needsYouCards);
   needsYouCardsRef.current = needsYouCards;
   const effectiveSelectedBotId = selectedBotId || bots[0]?.botId || "";
+  const libraryEntries = effectiveSelectedBotId
+    ? scopedLibrary?.botId === effectiveSelectedBotId
+      ? scopedLibrary.entries
+      : []
+    : unscopedLibrary;
   const {
     bundle: activeBundle,
     loading: pageLoading,
@@ -536,11 +554,8 @@ function ScopedBotsPage({
         if (hydrated.afProjects && hydrated.afProjects.length > 0) {
           setAfProjects(hydrated.afProjects);
         }
-        if (
-          hydrated.library !== null &&
-          (hydrated.library.length > 0 || initialLibrary.length === 0)
-        ) {
-          setLibraryEntries(hydrated.library);
+        if (hydrated.library !== null) {
+          setUnscopedLibrary(hydrated.library);
         }
       } finally {
         signal?.removeEventListener("abort", forwardAbort);
@@ -549,7 +564,7 @@ function ScopedBotsPage({
         }
       }
     },
-    [initialBots.length, initialLibrary.length, initialNeedsYouCards.length, loadRoomDetail],
+    [initialBots.length, initialNeedsYouCards.length, loadRoomDetail],
   );
 
   const loadLatestBotMessages = useCallback(
@@ -596,7 +611,14 @@ function ScopedBotsPage({
         }),
         fetchBotGenUiBlocks(botId, signal),
       ]);
-      if (signal?.aborted || !mountedRef.current || seq !== botScopeSeqRef.current) return;
+      if (
+        signal?.aborted ||
+        !mountedRef.current ||
+        seq !== botScopeSeqRef.current ||
+        botId !== effectiveSelectedBotIdRef.current
+      ) {
+        return;
+      }
       if (scoped.detail) {
         const detail = scoped.detail;
         setBots((prev) => {
@@ -612,8 +634,13 @@ function ScopedBotsPage({
           );
         });
       }
-      if (scoped.library !== null && (scoped.library.length > 0 || initialLibrary.length === 0)) {
-        setLibraryEntries(scoped.library);
+      if (scoped.library !== null) {
+        setScopedLibrary({
+          botId,
+          entries: scoped.library.filter((entry) => entry.botId === botId),
+        });
+      } else {
+        setScopedLibrary((prev) => (prev?.botId === botId ? prev : null));
       }
       if (runs !== null) {
         setBotRunsByBotId((prev) => ({ ...prev, [botId]: runs }));
@@ -636,7 +663,7 @@ function ScopedBotsPage({
         setGenUiBlocksByBotId((prev) => ({ ...prev, [botId]: genUiBlocks }));
       }
     },
-    [commitTranscript, initialLibrary.length],
+    [commitTranscript],
   );
 
   const handleLoadOlderMessages = useCallback(async () => {
@@ -990,6 +1017,9 @@ function ScopedBotsPage({
     const prevBotId = prevSelectedBotIdRef.current;
     prevSelectedBotIdRef.current = effectiveSelectedBotId;
     if (prevBotId && prevBotId !== effectiveSelectedBotId) {
+      botScopeSeqRef.current += 1;
+      setScopedLibrary(null);
+      closePage();
       const leaving = botTranscriptsRef.current[prevBotId];
       if (leaving) {
         commitTranscript(prevBotId, switchBotTranscript(leaving, prevBotId, null));
@@ -1006,7 +1036,7 @@ function ScopedBotsPage({
     const controller = new AbortController();
     void loadBotScope(effectiveSelectedBotId, controller.signal);
     return () => controller.abort();
-  }, [commitTranscript, effectiveSelectedBotId, loadBotScope]);
+  }, [closePage, commitTranscript, effectiveSelectedBotId, loadBotScope]);
 
   const handleDispatchTicket = useCallback(
     (ticket: CardTicketDispatch) => {
@@ -1397,6 +1427,9 @@ function ScopedBotsPage({
         hydrationSeqRef.current += 1;
         hydrationAbortRef.current?.abort();
         const createdItem = mapApiBotToRosterItem(result.bot);
+        botScopeSeqRef.current += 1;
+        setScopedLibrary(null);
+        closePage();
         setBots((prev) => [...prev, createdItem]);
         setSelectedBotId(createdItem.botId);
         effectiveSelectedBotIdRef.current = createdItem.botId;
@@ -1406,7 +1439,7 @@ function ScopedBotsPage({
         triggerRefresh();
       });
     },
-    [triggerRefresh],
+    [closePage, triggerRefresh],
   );
 
   const handlePreviewPack = useCallback((pack: ScenarioPackV1) => {
@@ -1452,6 +1485,11 @@ function ScopedBotsPage({
         setPendingPackFiles(null);
         setPendingPackPolicyEpoch(null);
         if (result.botId) {
+          if (result.botId !== effectiveSelectedBotIdRef.current) {
+            botScopeSeqRef.current += 1;
+            setScopedLibrary(null);
+            closePage();
+          }
           setSelectedBotId(result.botId);
           effectiveSelectedBotIdRef.current = result.botId;
         }
@@ -1461,6 +1499,7 @@ function ScopedBotsPage({
       });
     },
     [
+      closePage,
       installPreview,
       pendingPackFiles,
       pendingPackPolicyEpoch,
@@ -1472,6 +1511,8 @@ function ScopedBotsPage({
 
   const handleSelectLibraryEntry = useCallback(
     (entry: BotLibraryEntry) => {
+      const currentBotId = effectiveSelectedBotIdRef.current;
+      if (currentBotId && entry.botId !== currentBotId) return;
       if (entry.category === "pages") openPage(entry.botId, entry.id);
     },
     [openPage],
@@ -1707,6 +1748,12 @@ function ScopedBotsPage({
             afProjects={afProjects}
             selectedBotId={effectiveSelectedBotId}
             onSelectBot={(id) => {
+              if (id !== effectiveSelectedBotIdRef.current) {
+                botScopeSeqRef.current += 1;
+                setScopedLibrary(null);
+                closePage();
+              }
+              effectiveSelectedBotIdRef.current = id;
               setSelectedBotId(id);
               setSelectedRoomId(null);
             }}
@@ -1811,6 +1858,11 @@ function ScopedBotsPage({
             setCreateModalOpen(true);
           }}
           onSelectExistingBot={(botId) => {
+            if (botId !== effectiveSelectedBotIdRef.current) {
+              botScopeSeqRef.current += 1;
+              setScopedLibrary(null);
+              closePage();
+            }
             setSelectedBotId(botId);
             setSelectedRoomId(null);
             effectiveSelectedBotIdRef.current = botId;
@@ -1832,6 +1884,11 @@ function ScopedBotsPage({
           }}
           onTemplateCommitted={(botId) => {
             if (botId) {
+              if (botId !== effectiveSelectedBotIdRef.current) {
+                botScopeSeqRef.current += 1;
+                setScopedLibrary(null);
+                closePage();
+              }
               setSelectedBotId(botId);
               effectiveSelectedBotIdRef.current = botId;
             }
