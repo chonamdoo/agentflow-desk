@@ -193,7 +193,8 @@ fun BriefingScreen(
     val pickedInDraft = !BriefingReducer.isProjectTargetedInput(state) &&
         pickedSlug?.let { HomeBriefingHelpers.containsMention(state.input, it) } == true
     val botUnavailable = pickedInDraft && (!botAvailable || mentionable.none { it.botId == pickedBotId && it.slug == pickedSlug })
-    val canSend = writable && targetAvailable && !botUnavailable && BriefingReducer.canSend(state, sessionId)
+    val canEditDraft = writable && targetAvailable && BriefingReducer.canSend(state, sessionId)
+    val canSend = canEditDraft && !botUnavailable
     val topStatusPill = HomeBriefingHelpers.resolveTopStatusPill(
         contentState = contentState,
         estopActive = estopActive,
@@ -410,7 +411,7 @@ fun BriefingScreen(
 
         val canSelectModel = writable && !BriefingReducer.isProjectTargetedInput(state)
         val showHeaderContext = isConnected && (projects.isNotEmpty() || state.selectedProjectId != null)
-        val matches = if (canSend && botAvailable && canSelectModel) {
+        val matches = if (canEditDraft && botAvailable && canSelectModel) {
             HomeBriefingHelpers.mentionSuggestions(state.input, mentionable)
         } else {
             emptyList()

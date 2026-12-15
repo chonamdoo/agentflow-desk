@@ -255,6 +255,14 @@ class HomeProjectRequestRenderTest {
         home = loaded
         composeRule.onNodeWithTag("composer-primary-action").performClick()
         assertEquals(listOf("sess-orch-1" to "진행 확인 @alpha "), sent)
+        home = loadedHome(listOf(bot.copy(botId = "replacement")))
+        state = state.copy(input = "진행 확인 @alpha")
+        send.assertIsNotEnabled()
+        candidate.assertIsDisplayed().performClick()
+        composeRule.waitForIdle()
+        assertEquals("진행 확인 @alpha ", state.input)
+        send.assertIsEnabled().performClick()
+        assertEquals("sess-orch-1" to "진행 확인 @alpha ", sent.last())
     }
 
     @Test
