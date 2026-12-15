@@ -180,6 +180,7 @@ SERVER_TEST_TARGETS=(
   "review_quota_db_adapter"
   "project_materials_e2e"
   "review_entitlement_race"
+  "review_round_parallel_merge_gate"
 )
 
 SERVER_LIB_TEST_FILTERS=(

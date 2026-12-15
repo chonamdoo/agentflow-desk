@@ -12,6 +12,7 @@ import { Logo } from "../logo";
 import { useIsActive } from "./nav-row";
 import { ProjectTile } from "./project-group";
 import { SidebarFooter } from "./sidebar-footer";
+import { SidebarUpdateNotice } from "./sidebar-update-notice";
 
 const NON_ACTIONABLE_INBOX_KINDS = new Set(["message", "automation_result"]);
 
@@ -128,6 +129,7 @@ export function SidebarRail({ onExpand }: { onExpand?: () => void } = {}) {
           );
         })}
       </div>
+      <SidebarUpdateNotice compact />
       <SidebarFooter compact />
     </aside>
   );
