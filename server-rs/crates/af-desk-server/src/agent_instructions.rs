@@ -877,6 +877,9 @@ pub fn format_auto_skills_mcp_compact_section(
             };
             format!("{header}{body}")
         } else {
+            let Some(release) = crate::skill_mcp::reviewed_session_skill(skill) else {
+                return (String::new(), Vec::new(), true);
+            };
             let companions_owned =
                 crate::skill_mcp::companion_files_for_embedded_release(&skill.id, &skill.version);
             let companions: Vec<(&str, usize)> = companions_owned
@@ -887,8 +890,8 @@ pub fn format_auto_skills_mcp_compact_section(
                 "\n\n{}",
                 crate::skill_mcp::format_skill_mcp_index_entry(
                     &skill.id,
-                    &skill.sha256,
-                    skill.body_bytes,
+                    &af_skill_bundle::tree::sha256_lower_hex(release.raw_skill_md),
+                    release.raw_skill_md.len(),
                     &skill.description,
                     &companions,
                 )

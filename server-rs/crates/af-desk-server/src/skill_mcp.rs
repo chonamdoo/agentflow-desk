@@ -8,9 +8,9 @@ use std::time::{Duration, Instant, UNIX_EPOCH};
 
 use af_desk_db::DeskDb;
 use af_skill_bundle::auto_resolve::{
-    AutoSkillResolution, AutoSkillTaskKind, is_mandatory_skill_for_task,
+    AutoSkillResolution, AutoSkillTaskKind, ResolvedAutoSkill, is_mandatory_skill_for_task,
 };
-use af_skill_bundle::registry::find_reviewed_release;
+use af_skill_bundle::registry::{ReviewedRelease, find_reviewed_release};
 use af_skill_bundle::tree::sha256_lower_hex;
 use serde::Serialize;
 use serde_json::json;
@@ -525,6 +525,17 @@ pub fn companion_files_for_embedded_release(id: &str, version: &str) -> Vec<(Str
         .collect()
 }
 
+pub(crate) fn reviewed_session_skill(
+    skill: &ResolvedAutoSkill,
+) -> Option<&'static ReviewedRelease> {
+    let release = find_reviewed_release(&skill.id, &skill.version).ok()??;
+    let tree = skill
+        .sha256
+        .strip_prefix("sha256:")
+        .unwrap_or(&skill.sha256);
+    (!release.raw_skill_md.is_empty() && release.release.tree.sha256 == tree).then_some(release)
+}
+
 pub fn maybe_prepare_session_skill_mcp_with_af_bin(
     data_dir: &Path,
     af_bin: &Path,
@@ -540,9 +551,7 @@ pub fn maybe_prepare_session_skill_mcp_with_af_bin(
     }
     let mut inputs = Vec::with_capacity(resolution.skills.len());
     for skill in &resolution.skills {
-        let Ok(Some(release)) = find_reviewed_release(&skill.id, &skill.version) else {
-            return None;
-        };
+        let release = reviewed_session_skill(skill)?;
         let mandatory = is_mandatory_skill_for_task(&skill.id, resolution.task_kind);
         let companion_files = release
             .files
