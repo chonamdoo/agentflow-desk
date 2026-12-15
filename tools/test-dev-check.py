@@ -9,12 +9,18 @@ import signal
 import subprocess
 import sys
 import tempfile
+import threading
+import time
 import unittest
 from unittest.mock import patch
 
 SCRIPT = Path(__file__).with_name("dev-check.py")
 RUN = runpy.run_path(str(SCRIPT))["run"]
 API = RUN.__globals__
+
+
+def lock_handle(path):
+    return open(path, "a+b", buffering=0)
 
 
 class BuildChecks(unittest.TestCase):
@@ -33,12 +39,46 @@ class BuildChecks(unittest.TestCase):
                 self.assertEqual(self.enter(first, "rust"), (1, True))
                 with contextlib.ExitStack() as other:
                     self.assertEqual(self.enter(other, "client"), (1, True))
-                    with contextlib.ExitStack() as third, self.assertRaises(TimeoutError):
-                        self.enter(third, "rust")
+                    with contextlib.ExitStack() as second_rust:
+                        self.assertEqual(self.enter(second_rust, "rust"), (1, True))
+                        with contextlib.ExitStack() as third, self.assertRaises(TimeoutError):
+                            self.enter(third, "rust")
+                        with contextlib.ExitStack() as client, self.assertRaises(TimeoutError):
+                            self.enter(client, "client")
                 with contextlib.ExitStack() as serial, self.assertRaises(TimeoutError):
                     self.enter(serial, "client", False)
             with contextlib.ExitStack() as serial:
                 self.assertEqual(self.enter(serial, "client", False), (None, False))
+
+    def test_second_rust_slot_is_refused_under_memory_pressure(self):
+        with contextlib.ExitStack() as first:
+            with patch.dict(API, pressure=lambda: 1):
+                self.assertEqual(self.enter(first, "rust"), (1, True))
+            with patch.dict(API, pressure=lambda: 2):
+                with contextlib.ExitStack() as second, self.assertRaisesRegex(TimeoutError, "af-heavy"):
+                    self.enter(second, "rust")
+
+    def test_serial_rust_run_waits_for_a_parallel_rust_run(self):
+        with patch.dict(API, pressure=lambda: 1), contextlib.ExitStack() as first:
+            self.assertEqual(self.enter(first, "rust"), (1, True))
+            with contextlib.ExitStack() as serial, self.assertRaises(TimeoutError):
+                self.enter(serial, "rust", False)
+
+    def test_legacy_wait_blocks_until_release_and_times_out(self):
+        holder = lock_handle(self.legacy)
+        fcntl.flock(holder, fcntl.LOCK_EX)
+        timer = threading.Timer(0.3, holder.close)
+        timer.start()
+        self.addCleanup(timer.cancel)
+        with lock_handle(self.legacy) as waiter:
+            with patch.object(API["time"], "sleep", side_effect=AssertionError("polled")):
+                API["acquire_blocking"](waiter, fcntl.LOCK_EX, "af-heavy", time.monotonic() + 5)
+        with lock_handle(self.legacy) as holder2, lock_handle(self.legacy) as waiter:
+            fcntl.flock(holder2, fcntl.LOCK_EX)
+            started = time.monotonic()
+            with self.assertRaisesRegex(TimeoutError, "af-heavy"):
+                API["acquire_blocking"](waiter, fcntl.LOCK_EX, "af-heavy", started + 0.2)
+            self.assertLess(time.monotonic() - started, 2)
 
     def test_memory_pressure_and_missing_probe_allow_only_exclusive_runs(self):
         for level in (None, 2, 4):
