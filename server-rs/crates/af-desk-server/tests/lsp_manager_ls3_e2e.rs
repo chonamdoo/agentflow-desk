@@ -28,6 +28,10 @@ struct Ls3Fixture {
 
 impl Ls3Fixture {
     async fn start() -> Self {
+        Self::start_with_lsp_enabled(true).await
+    }
+
+    async fn start_with_lsp_enabled(lsp_enabled: bool) -> Self {
         let root = std::env::temp_dir().join(format!("af-lsp-ls3-e2e-{}", uuid::Uuid::new_v4()));
         let data = root.join("data");
         let lock = root.join("lock");
@@ -37,11 +41,14 @@ impl Ls3Fixture {
         for dir in [&data, &lock, &home, &bin, &worktree] {
             fs::create_dir_all(dir).expect("mkdir fixture");
         }
-        fs::write(
-            data.join("settings.json"),
-            serde_json::to_vec_pretty(&json!({ "lsp": { "enabled": true } })).expect("settings"),
-        )
-        .expect("write settings.json");
+        if lsp_enabled {
+            fs::write(
+                data.join("settings.json"),
+                serde_json::to_vec_pretty(&json!({ "lsp": { "enabled": true } }))
+                    .expect("settings"),
+            )
+            .expect("write settings.json");
+        }
         fs::create_dir_all(worktree.join("src")).expect("mkdir src");
         fs::write(worktree.join("src/lib.rs"), "pub fn ls3() {}\n").expect("write lib.rs");
 
@@ -215,10 +222,70 @@ async fn ls3_rejects_model_card_non_owner_origin_replay_and_mobile_with_zero_ins
         .as_str()
         .expect("intentHash")
         .to_string();
+    let surface_id = prev["proposalCard"]["surfaceId"]
+        .as_str()
+        .expect("surfaceId")
+        .to_string();
     assert_eq!(prev["proposalCard"]["version"], A2UI_WIRE_VERSION);
     assert_eq!(
         prev["proposalCard"]["templateId"],
         "af.lsp.install_proposal"
+    );
+    assert_ne!(
+        surface_id,
+        format!("lsp-install-proposal-{approval_id}"),
+        "surfaceId must be server-issued opaque nonce, not derived from approvalId"
+    );
+    assert_eq!(fx.installed_managed_file_count(), 0);
+
+    let (st_unregistered_surface, _, unregistered_body) = fx
+        .send(
+            port,
+            Method::POST,
+            "/api/lsp/install/action",
+            &owner_refs,
+            Some(json!({
+                "action": "lsp.install.approve",
+                "surfaceId": "lsp-install-proposal-forged-model-card",
+                "approvalId": approval_id,
+                "intentHash": intent_hash,
+                "origin": "owner",
+            })),
+        )
+        .await;
+    assert_eq!(
+        st_unregistered_surface,
+        StatusCode::FORBIDDEN,
+        "unregistered/forged surfaceId must fail closed: {unregistered_body}"
+    );
+    assert_eq!(
+        unregistered_body["error"]["code"],
+        "lsp_untrusted_surface_issuer"
+    );
+    assert_eq!(fx.installed_managed_file_count(), 0);
+
+    let (st_omitted_origin, _, omitted_origin_body) = fx
+        .send(
+            port,
+            Method::POST,
+            "/api/lsp/install/action",
+            &owner_refs,
+            Some(json!({
+                "action": "lsp.install.approve",
+                "surfaceId": surface_id,
+                "approvalId": approval_id,
+                "intentHash": intent_hash,
+            })),
+        )
+        .await;
+    assert_eq!(
+        st_omitted_origin,
+        StatusCode::FORBIDDEN,
+        "omitted origin on approve must never default to owner: {omitted_origin_body}"
+    );
+    assert_eq!(
+        omitted_origin_body["error"]["code"],
+        "owner_approval_required"
     );
     assert_eq!(fx.installed_managed_file_count(), 0);
 
@@ -230,6 +297,7 @@ async fn ls3_rejects_model_card_non_owner_origin_replay_and_mobile_with_zero_ins
             &owner_refs,
             Some(json!({
                 "action": "lsp.install.defer",
+                "surfaceId": surface_id,
                 "approvalId": approval_id,
             })),
         )
@@ -237,53 +305,6 @@ async fn ls3_rejects_model_card_non_owner_origin_replay_and_mobile_with_zero_ins
     assert_eq!(st_defer, StatusCode::OK, "defer failed: {defer_body}");
     assert_eq!(defer_body["deferred"], Value::Bool(true));
     assert_eq!(defer_body["installed"], Value::Bool(false));
-    assert_eq!(fx.installed_managed_file_count(), 0);
-
-    let (st_replay_mode, _, replay_mode_body) = fx
-        .send(
-            port,
-            Method::POST,
-            "/api/lsp/install/action",
-            &owner_refs,
-            Some(json!({
-                "action": "lsp.install.approve",
-                "approvalId": approval_id,
-                "intentHash": intent_hash,
-                "replayMode": "read_only_replay",
-            })),
-        )
-        .await;
-    assert_eq!(
-        st_replay_mode,
-        StatusCode::FORBIDDEN,
-        "read_only_replay must fail closed: {replay_mode_body}"
-    );
-    assert_eq!(replay_mode_body["error"]["code"], "lsp_replay_read_only");
-    assert_eq!(fx.installed_managed_file_count(), 0);
-
-    let (st_untrusted_issuer, _, untrusted_body) = fx
-        .send(
-            port,
-            Method::POST,
-            "/api/lsp/install/action",
-            &owner_refs,
-            Some(json!({
-                "action": "lsp.install.approve",
-                "approvalId": approval_id,
-                "intentHash": intent_hash,
-                "surfaceIssuer": "untrusted_model",
-            })),
-        )
-        .await;
-    assert_eq!(
-        st_untrusted_issuer,
-        StatusCode::FORBIDDEN,
-        "untrusted_model surfaceIssuer must fail closed: {untrusted_body}"
-    );
-    assert_eq!(
-        untrusted_body["error"]["code"],
-        "lsp_untrusted_surface_issuer"
-    );
     assert_eq!(fx.installed_managed_file_count(), 0);
 
     for non_owner_origin in ["model", "agent", "a2ui_card", "unattended"] {
@@ -312,6 +333,7 @@ async fn ls3_rejects_model_card_non_owner_origin_replay_and_mobile_with_zero_ins
             &owner_refs,
             Some(json!({
                 "action": "lsp.install.continue_without",
+                "surfaceId": surface_id,
                 "approvalId": approval_id,
                 "language": "rust",
             })),
@@ -325,6 +347,32 @@ async fn ls3_rejects_model_card_non_owner_origin_replay_and_mobile_with_zero_ins
     assert_eq!(continue_body["continueWithoutLsp"], Value::Bool(true));
     assert_eq!(continue_body["fallback"], "Read/Grep/Glob");
     assert_eq!(continue_body["installed"], Value::Bool(false));
+    assert_eq!(fx.installed_managed_file_count(), 0);
+
+    let (st_replayed_surface, _, replayed_surface_body) = fx
+        .send(
+            port,
+            Method::POST,
+            "/api/lsp/install/action",
+            &owner_refs,
+            Some(json!({
+                "action": "lsp.install.approve",
+                "surfaceId": surface_id,
+                "approvalId": approval_id,
+                "intentHash": intent_hash,
+                "origin": "owner",
+            })),
+        )
+        .await;
+    assert_eq!(
+        st_replayed_surface,
+        StatusCode::FORBIDDEN,
+        "replaying a server-retired surface must fail closed: {replayed_surface_body}"
+    );
+    assert_eq!(
+        replayed_surface_body["error"]["code"],
+        "lsp_replay_read_only"
+    );
     assert_eq!(fx.installed_managed_file_count(), 0);
 
     let (st_prev2, _, prev2) = fx
@@ -345,6 +393,79 @@ async fn ls3_rejects_model_card_non_owner_origin_replay_and_mobile_with_zero_ins
         .as_str()
         .expect("intentHash 2")
         .to_string();
+    let surface_id_2 = prev2["proposalCard"]["surfaceId"]
+        .as_str()
+        .expect("surfaceId 2")
+        .to_string();
+
+    let (st_cross_approval, _, cross_body) = fx
+        .send(
+            port,
+            Method::POST,
+            "/api/lsp/install/action",
+            &owner_refs,
+            Some(json!({
+                "action": "lsp.install.defer",
+                "surfaceId": surface_id_2,
+                "approvalId": approval_id,
+            })),
+        )
+        .await;
+    assert_eq!(
+        st_cross_approval,
+        StatusCode::CONFLICT,
+        "cross-surface approvalId must fail closed: {cross_body}"
+    );
+    assert_eq!(cross_body["error"]["code"], "lsp_approval_binding_mismatch");
+
+    let (st_unknown_action, _, unknown_action_body) = fx
+        .send(
+            port,
+            Method::POST,
+            "/api/lsp/install/action",
+            &owner_refs,
+            Some(json!({
+                "action": "lsp.install.unknown",
+                "surfaceId": surface_id_2,
+            })),
+        )
+        .await;
+    assert_eq!(st_unknown_action, StatusCode::BAD_REQUEST);
+    assert_eq!(unknown_action_body["error"]["code"], "invalid_lsp_action");
+
+    let (st_missing_fields, _, missing_fields_body) = fx
+        .send(
+            port,
+            Method::POST,
+            "/api/lsp/install/action",
+            &owner_refs,
+            Some(json!({
+                "action": "lsp.install.approve",
+                "surfaceId": surface_id_2,
+            })),
+        )
+        .await;
+    assert_eq!(st_missing_fields, StatusCode::BAD_REQUEST);
+    assert_eq!(missing_fields_body["error"]["code"], "invalid_lsp_request");
+
+    let (st_rediscover, _, rediscover_body) = fx
+        .send(
+            port,
+            Method::POST,
+            "/api/lsp/install/action",
+            &owner_refs,
+            Some(json!({
+                "action": "lsp.rediscover",
+                "surfaceId": surface_id_2,
+            })),
+        )
+        .await;
+    assert_eq!(
+        st_rediscover,
+        StatusCode::OK,
+        "rediscover action failed: {rediscover_body}"
+    );
+    assert_eq!(rediscover_body["installed"], Value::Bool(false));
 
     let (st_cancel, _, cancel_body) = fx
         .send(
@@ -354,6 +475,7 @@ async fn ls3_rejects_model_card_non_owner_origin_replay_and_mobile_with_zero_ins
             &owner_refs,
             Some(json!({
                 "action": "lsp.install.cancel",
+                "surfaceId": surface_id_2,
                 "approvalId": approval_id_2,
             })),
         )
@@ -387,7 +509,7 @@ async fn ls3_rejects_model_card_non_owner_origin_replay_and_mobile_with_zero_ins
             ("/api/lsp/install/preview", sample_preview_body()),
             (
                 "/api/lsp/install/action",
-                json!({ "action": "lsp.rediscover" }),
+                json!({ "action": "lsp.rediscover", "surfaceId": surface_id_2 }),
             ),
         ] {
             let (st_ssh, _, ssh_body) = fx
@@ -401,60 +523,74 @@ async fn ls3_rejects_model_card_non_owner_origin_replay_and_mobile_with_zero_ins
         }
     }
 
-    let (st_rediscover, _, rediscover_body) = fx
-        .send(
-            port,
-            Method::POST,
-            "/api/lsp/install/action",
-            &owner_refs,
-            Some(json!({ "action": "lsp.rediscover" })),
-        )
-        .await;
-    assert_eq!(
-        st_rediscover,
-        StatusCode::OK,
-        "rediscover action failed: {rediscover_body}"
-    );
-    assert_eq!(rediscover_body["installed"], Value::Bool(false));
+    for (field, value) in [
+        ("surfaceIssuer", json!("af.lsp.install_proposal")),
+        ("replayMode", json!("live")),
+        ("surfaceTrust", json!("host_trusted")),
+        ("host_trusted", json!(true)),
+        ("approvalToken", json!("forged-token")),
+        ("preApproved", json!(true)),
+    ] {
+        let mut forged = json!({
+            "action": "lsp.install.approve",
+            "surfaceId": surface_id_2,
+            "approvalId": approval_id_2,
+            "intentHash": intent_hash_2,
+            "origin": "owner",
+        });
+        forged
+            .as_object_mut()
+            .expect("json object")
+            .insert(field.to_string(), value);
+        let (st_forged, _, forged_body) = fx
+            .send(
+                port,
+                Method::POST,
+                "/api/lsp/install/action",
+                &owner_refs,
+                Some(forged),
+            )
+            .await;
+        assert_eq!(
+            st_forged,
+            StatusCode::BAD_REQUEST,
+            "client-controlled trust/issuer field {field} must be rejected with 400: {forged_body}"
+        );
+        assert_eq!(forged_body["error"]["code"], "invalid_lsp_request");
+        assert_eq!(fx.installed_managed_file_count(), 0);
+    }
+    assert_eq!(fx.installed_managed_file_count(), 0);
 
-    let (st_unknown_action, _, unknown_action_body) = fx
-        .send(
-            port,
-            Method::POST,
-            "/api/lsp/install/action",
-            &owner_refs,
-            Some(json!({ "action": "lsp.install.unknown" })),
-        )
-        .await;
-    assert_eq!(st_unknown_action, StatusCode::BAD_REQUEST);
-    assert_eq!(unknown_action_body["error"]["code"], "invalid_lsp_action");
+    fx.shutdown().await;
+}
 
-    let (st_missing_fields, _, missing_fields_body) = fx
-        .send(
-            port,
-            Method::POST,
-            "/api/lsp/install/action",
-            &owner_refs,
-            Some(json!({ "action": "lsp.install.approve" })),
-        )
-        .await;
-    assert_eq!(st_missing_fields, StatusCode::BAD_REQUEST);
-    assert_eq!(missing_fields_body["error"]["code"], "invalid_lsp_request");
+#[tokio::test]
+async fn ls3_install_action_returns_503_capability_unavailable_when_lsp_manager_disabled() {
+    let fx = Ls3Fixture::start_with_lsp_enabled(false).await;
+    let port = fx.srv().port();
+    let owner_hdr = fx.owner_headers();
+    let owner_refs = [(owner_hdr[0].0, owner_hdr[0].1.as_str())];
 
-    let (st_not_found, _, not_found_body) = fx
+    let (st, _, body) = fx
         .send(
             port,
             Method::POST,
             "/api/lsp/install/action",
             &owner_refs,
             Some(json!({
-                "action": "lsp.install.defer",
-                "approvalId": "lsp-apr-nonexistent",
+                "action": "lsp.rediscover",
+                "surfaceId": "lsp-install-proposal-disabled",
             })),
         )
         .await;
-    assert_eq!(st_not_found, StatusCode::NOT_FOUND);
-    assert_eq!(not_found_body["error"]["code"], "install_intent_not_found");
+    assert_eq!(
+        st,
+        StatusCode::SERVICE_UNAVAILABLE,
+        "disabled lsp.manager must gate /api/lsp/install/action with 503: {body}"
+    );
+    assert_eq!(body["error"]["code"], "capability_unavailable");
+    assert_eq!(body["error"]["capability"], "lsp.manager");
+    assert_eq!(body["error"]["reason"], "disabled");
     assert_eq!(fx.installed_managed_file_count(), 0);
 
     fx.shutdown().await;

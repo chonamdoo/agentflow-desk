@@ -2276,9 +2276,106 @@ async fn negative_rejection_codes_ssh_attach_and_binary_tamper_guards() {
             .code,
         "install_binding_mismatch"
     );
+    assert_eq!(
+        manager
+            .installs()
+            .continue_without_lsp(
+                &wrong_host_binding,
+                Some(&defer_preview.approval_id),
+                Some(LspLanguage::Rust),
+            )
+            .expect_err("continue_without_lsp with mismatched host binding must fail")
+            .code,
+        "install_binding_mismatch"
+    );
+    assert!(
+        manager
+            .installs()
+            .peek_pending_intent(&defer_preview.approval_id)
+            .is_some(),
+        "rejected continue_without_lsp must not cancel pending intent"
+    );
     let _ = manager
         .installs()
         .cancel_install(&defer_preview.approval_id);
+
+    let install_preview = manager
+        .installs()
+        .preview_install(
+            &binding,
+            InstallPreviewInput {
+                language: LspLanguage::Rust,
+                version: "2026-01-02".to_string(),
+                source: InstallSourceSpec {
+                    official_provider: "github.com/rust-lang/rust-analyzer".to_string(),
+                    https_url:
+                        "https://github.com/rust-lang/rust-analyzer/releases/download/2026-01-02/rust-analyzer"
+                            .to_string(),
+                    sha256: valid_sha.clone(),
+                    size_bytes: fake_bytes.len() as u64,
+                },
+            },
+        )
+        .expect("preview for installed state preservation check");
+    manager
+        .installs()
+        .approve_and_install(
+            &binding,
+            InstallApprovalRequest {
+                approval_id: install_preview.approval_id.clone(),
+                intent_hash: install_preview.intent_hash.clone(),
+                origin: ApprovalOrigin::Owner,
+            },
+        )
+        .await
+        .expect("verified install succeeds");
+    assert_eq!(
+        manager.installs().state_for(LspLanguage::Rust),
+        InstallLifecycleState::Installed
+    );
+    let preserved_state = manager
+        .installs()
+        .continue_without_lsp(
+            &binding,
+            Some("lsp-apr-stale-after-install"),
+            Some(LspLanguage::Rust),
+        )
+        .expect("continue_without_lsp after installed must preserve state");
+    assert_eq!(preserved_state, InstallLifecycleState::Installed);
+    let upgrade_preview = manager
+        .installs()
+        .preview_install(
+            &binding,
+            InstallPreviewInput {
+                language: LspLanguage::Rust,
+                version: "2026-01-03".to_string(),
+                source: InstallSourceSpec {
+                    official_provider: "github.com/rust-lang/rust-analyzer".to_string(),
+                    https_url:
+                        "https://github.com/rust-lang/rust-analyzer/releases/download/2026-01-03/rust-analyzer"
+                            .to_string(),
+                    sha256: valid_sha.clone(),
+                    size_bytes: fake_bytes.len() as u64,
+                },
+            },
+        )
+        .expect("preview upgrade while already installed");
+    let preserved_after_upgrade_dismiss = manager
+        .installs()
+        .continue_without_lsp(
+            &binding,
+            Some(&upgrade_preview.approval_id),
+            Some(LspLanguage::Rust),
+        )
+        .expect("dismissing upgrade preview must preserve Installed state");
+    assert_eq!(
+        preserved_after_upgrade_dismiss,
+        InstallLifecycleState::Installed
+    );
+    assert_eq!(
+        manager.installs().state_for(LspLanguage::Rust),
+        InstallLifecycleState::Installed
+    );
 
     let bad_json_resp = try_handle_lsp(
         &Method::POST,

@@ -6,6 +6,7 @@ use af_protocol::a2ui_express::{
 use http::StatusCode;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use uuid::Uuid;
 
 use super::LspError;
 use super::install::{InstallLifecycleState, PendingInstallIntent, is_local_desktop_owner_actor};
@@ -162,7 +163,7 @@ pub fn compile_lsp_install_proposal_card(
     state: InstallLifecycleState,
     last_error: Option<&str>,
 ) -> Result<CompiledLspInstallProposalCard, LspError> {
-    let surface_id = format!("lsp-install-proposal-{}", intent.approval_id);
+    let surface_id = format!("lsp-install-proposal-{}", Uuid::new_v4());
     let mut options =
         A2UiCompileOptions::for_host_template(&surface_id, AF_LSP_INSTALL_PROPOSAL_TEMPLATE_ID)
             .map_err(|err| {

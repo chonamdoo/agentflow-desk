@@ -10,13 +10,12 @@ use serde::Deserialize;
 use serde_json::json;
 
 use super::install::{
-    ApprovalOrigin, InstallApprovalRequest, InstallPreviewInput, LspLanguage,
-    is_local_desktop_owner_actor,
+    ApprovalOrigin, InstallApprovalRequest, InstallPreviewInput, IssuedProposalSurface,
+    LspLanguage, is_local_desktop_owner_actor,
 };
 use super::proposal_card::{
-    AF_LSP_INSTALL_PROPOSAL_TEMPLATE_ID, LSP_ACTION_APPROVE, LSP_ACTION_CANCEL,
-    LSP_ACTION_CONTINUE_WITHOUT, LSP_ACTION_DEFER, LSP_ACTION_REDISCOVER,
-    LspProposalActionAuthInput, authorize_lsp_install_proposal_action,
+    LSP_ACTION_APPROVE, LSP_ACTION_CANCEL, LSP_ACTION_CONTINUE_WITHOUT, LSP_ACTION_DEFER,
+    LSP_ACTION_REDISCOVER, LspProposalActionAuthInput, authorize_lsp_install_proposal_action,
     compile_lsp_install_proposal_card, server_approval_record_from_intent,
 };
 use super::{LspError, LspManager, LspReadRequest};
@@ -42,15 +41,14 @@ struct CancelInstallBody {
 }
 
 #[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct InstallActionBody {
     action: String,
+    surface_id: String,
     approval_id: Option<String>,
     intent_hash: Option<String>,
     language: Option<LspLanguage>,
     origin: Option<ApprovalOrigin>,
-    surface_issuer: Option<String>,
-    replay_mode: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -156,12 +154,27 @@ pub async fn try_handle_lsp(
                     let state = ctx.manager.installs().state_for(intent.language);
                     let last_error = ctx.manager.installs().last_error_for(intent.language);
                     match compile_lsp_install_proposal_card(&intent, state, last_error.as_deref()) {
-                        Ok(card) => Some(json_response_opts(
-                            StatusCode::OK,
-                            &json!({ "proposal": intent, "proposalCard": card }),
-                            ctx.csp_host,
-                            ctx.skip_csp,
-                        )),
+                        Ok(card) => {
+                            ctx.manager
+                                .installs()
+                                .register_issued_surface(IssuedProposalSurface {
+                                    surface_id: card.surface_id.clone(),
+                                    template_id: card.template_id.clone(),
+                                    approval_id: intent.approval_id.clone(),
+                                    owner: intent.owner.clone(),
+                                    host: intent.host.clone(),
+                                    root: intent.root.clone(),
+                                    policy_generation: intent.policy_generation,
+                                    expires_at_ms: intent.expires_at_ms,
+                                    replay_only: false,
+                                });
+                            Some(json_response_opts(
+                                StatusCode::OK,
+                                &json!({ "proposal": intent, "proposalCard": card }),
+                                ctx.csp_host,
+                                ctx.skip_csp,
+                            ))
+                        }
                         Err(err) => Some(error_response(err, ctx.csp_host, ctx.skip_csp)),
                     }
                 }
@@ -299,26 +312,6 @@ pub async fn try_handle_lsp(
     }
 }
 
-fn parse_replay_mode(raw: Option<&str>) -> A2UiReplayMode {
-    match raw.map(str::trim) {
-        None | Some("") | Some("live") => A2UiReplayMode::Live,
-        Some(_) => A2UiReplayMode::ReadOnlyReplay,
-    }
-}
-
-fn parse_surface_issuer(raw: Option<&str>) -> A2UiSurfaceIssuer {
-    match raw.map(str::trim) {
-        None
-        | Some("")
-        | Some(AF_LSP_INSTALL_PROPOSAL_TEMPLATE_ID)
-        | Some("host_template:af.lsp.install_proposal") => {
-            A2UiSurfaceIssuer::host_template(AF_LSP_INSTALL_PROPOSAL_TEMPLATE_ID)
-                .unwrap_or(A2UiSurfaceIssuer::UntrustedModel)
-        }
-        Some(_) => A2UiSurfaceIssuer::UntrustedModel,
-    }
-}
-
 fn current_epoch_ms() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -331,8 +324,28 @@ async fn handle_install_action(
     ctx: &LspRouteContext<'_>,
     req: InstallActionBody,
 ) -> Response<Full<Bytes>> {
-    let replay_mode = parse_replay_mode(req.replay_mode.as_deref());
-    if replay_mode == A2UiReplayMode::ReadOnlyReplay {
+    let surface_id = req.surface_id.trim();
+    if surface_id.is_empty() {
+        return json_error_opts(
+            StatusCode::BAD_REQUEST,
+            "invalid_lsp_request",
+            "surfaceId is required for /api/lsp/install/action",
+            ctx.csp_host,
+            ctx.skip_csp,
+        );
+    }
+    let Some(issued_surface) = ctx.manager.installs().lookup_issued_surface(surface_id) else {
+        return error_response(
+            LspError::new(
+                StatusCode::FORBIDDEN,
+                "lsp_untrusted_surface_issuer",
+                "Model-authored or untrusted A2UI cards cannot execute LSP install actions",
+            ),
+            ctx.csp_host,
+            ctx.skip_csp,
+        );
+    };
+    if issued_surface.replay_only {
         return error_response(
             LspError::new(
                 StatusCode::FORBIDDEN,
@@ -343,7 +356,21 @@ async fn handle_install_action(
             ctx.skip_csp,
         );
     }
-    let surface_issuer = parse_surface_issuer(req.surface_issuer.as_deref());
+    let now_i64 = current_epoch_ms();
+    let now_u64 = u64::try_from(now_i64).unwrap_or(0);
+    if issued_surface.expires_at_ms <= now_u64 {
+        return error_response(
+            LspError::new(
+                StatusCode::CONFLICT,
+                "lsp_approval_expired_or_consumed",
+                "Issued LSP install proposal surface has expired",
+            ),
+            ctx.csp_host,
+            ctx.skip_csp,
+        );
+    }
+    let surface_issuer = A2UiSurfaceIssuer::host_template(&issued_surface.template_id)
+        .unwrap_or(A2UiSurfaceIssuer::UntrustedModel);
     if matches!(surface_issuer, A2UiSurfaceIssuer::UntrustedModel) {
         return error_response(
             LspError::new(
@@ -355,8 +382,42 @@ async fn handle_install_action(
             ctx.skip_csp,
         );
     }
+    let replay_mode = A2UiReplayMode::Live;
 
     let binding = ctx.manager.install_binding_for(ctx.actor);
+    if issued_surface.owner != binding.owner
+        || issued_surface.host != binding.host
+        || issued_surface.root != binding.root
+        || issued_surface.policy_generation != binding.policy_generation
+    {
+        return error_response(
+            LspError::new(
+                StatusCode::CONFLICT,
+                "lsp_approval_binding_mismatch",
+                "Issued LSP install proposal surface does not match current server binding",
+            ),
+            ctx.csp_host,
+            ctx.skip_csp,
+        );
+    }
+    if let Some(req_approval_id) = req
+        .approval_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        && req_approval_id != issued_surface.approval_id
+    {
+        return error_response(
+            LspError::new(
+                StatusCode::CONFLICT,
+                "lsp_approval_binding_mismatch",
+                "Submitted approvalId does not match the server-issued proposal surface",
+            ),
+            ctx.csp_host,
+            ctx.skip_csp,
+        );
+    }
+
     match req.action.as_str() {
         LSP_ACTION_APPROVE => {
             let Some(approval_id) = req
@@ -389,7 +450,28 @@ async fn handle_install_action(
                     ctx.skip_csp,
                 );
             };
-            let origin = req.origin.unwrap_or(ApprovalOrigin::Owner);
+            let Some(origin) = req.origin else {
+                return error_response(
+                    LspError::new(
+                        StatusCode::FORBIDDEN,
+                        "owner_approval_required",
+                        "Explicit owner approval origin is required for lsp.install.approve",
+                    ),
+                    ctx.csp_host,
+                    ctx.skip_csp,
+                );
+            };
+            if origin != ApprovalOrigin::Owner {
+                return error_response(
+                    LspError::new(
+                        StatusCode::FORBIDDEN,
+                        "owner_approval_required",
+                        "Only explicit owner origin may execute lsp.install.approve",
+                    ),
+                    ctx.csp_host,
+                    ctx.skip_csp,
+                );
+            }
             let pending = ctx.manager.installs().peek_pending_intent(&approval_id);
             let server_record = pending
                 .as_ref()
@@ -408,7 +490,7 @@ async fn handle_install_action(
                     expected_artifact_sha256: pending
                         .as_ref()
                         .map(|intent| intent.source.sha256.as_str()),
-                    now_ms: current_epoch_ms(),
+                    now_ms: now_i64,
                 },
                 server_record.as_ref(),
             ) {
@@ -472,18 +554,21 @@ async fn handle_install_action(
                 req.approval_id.as_deref(),
                 req.language,
             ) {
-                Ok(state) => json_response_opts(
-                    StatusCode::OK,
-                    &json!({
-                        "action": LSP_ACTION_CONTINUE_WITHOUT,
-                        "continueWithoutLsp": true,
-                        "fallback": "Read/Grep/Glob",
-                        "installed": false,
-                        "state": state,
-                    }),
-                    ctx.csp_host,
-                    ctx.skip_csp,
-                ),
+                Ok(state) => {
+                    ctx.manager.installs().mark_surface_replay_only(surface_id);
+                    json_response_opts(
+                        StatusCode::OK,
+                        &json!({
+                            "action": LSP_ACTION_CONTINUE_WITHOUT,
+                            "continueWithoutLsp": true,
+                            "fallback": "Read/Grep/Glob",
+                            "installed": false,
+                            "state": state,
+                        }),
+                        ctx.csp_host,
+                        ctx.skip_csp,
+                    )
+                }
                 Err(err) => error_response(err, ctx.csp_host, ctx.skip_csp),
             }
         }
@@ -503,17 +588,20 @@ async fn handle_install_action(
                 );
             };
             match ctx.manager.installs().cancel_install(approval_id) {
-                Ok(state) => json_response_opts(
-                    StatusCode::OK,
-                    &json!({
-                        "action": LSP_ACTION_CANCEL,
-                        "cancelled": true,
-                        "installed": false,
-                        "state": state,
-                    }),
-                    ctx.csp_host,
-                    ctx.skip_csp,
-                ),
+                Ok(state) => {
+                    ctx.manager.installs().mark_surface_replay_only(surface_id);
+                    json_response_opts(
+                        StatusCode::OK,
+                        &json!({
+                            "action": LSP_ACTION_CANCEL,
+                            "cancelled": true,
+                            "installed": false,
+                            "state": state,
+                        }),
+                        ctx.csp_host,
+                        ctx.skip_csp,
+                    )
+                }
                 Err(err) => error_response(err, ctx.csp_host, ctx.skip_csp),
             }
         }
