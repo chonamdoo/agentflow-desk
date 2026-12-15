@@ -2506,6 +2506,10 @@ impl DeskDb {
                         "UPDATE qa_attempts
                          SET state = 'cancelled',
                              stop_requested_at = COALESCE(stop_requested_at, ?1),
+                             verdict = NULL,
+                             code = NULL,
+                             reason_code = NULL,
+                             device_id = NULL,
                              lease_id = NULL,
                              leased_by_node_id = NULL,
                              lease_granted_at = NULL,

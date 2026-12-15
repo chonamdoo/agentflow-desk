@@ -3255,13 +3255,14 @@ impl DeskDb {
         let rid = request_id.to_string();
         let plat = platform.to_string();
         self.with_conn(|conn| {
+            sweep_expired_qa_leases_on_conn(conn, now_mono_ms())?;
             with_write_tx(conn, |tx| {
                 reject_oncall_repro_request(tx, &rid)?;
-                let current_state: String = tx
+                let (current_state, current_lease): (String, Option<String>) = tx
                     .query_row(
-                        "SELECT state FROM qa_attempts WHERE request_id = ?1 AND platform = ?2 AND attempt = ?3 LIMIT 1",
+                        "SELECT state, lease_id FROM qa_attempts WHERE request_id = ?1 AND platform = ?2 AND attempt = ?3 LIMIT 1",
                         params![rid, plat, attempt],
-                        |r| r.get(0),
+                        |r| Ok((r.get(0)?, r.get(1)?)),
                     )
                     .optional()?
                     .ok_or_else(|| DbError::NotFound {
@@ -3276,7 +3277,16 @@ impl DeskDb {
                     });
                 }
 
-                if current_state != "cancelled" {
+                if current_state == "running" || current_state == "unknown" {
+                    tx.execute(
+                        "UPDATE qa_attempts
+                         SET stop_requested_at = COALESCE(stop_requested_at, ?1),
+                             updated_at = ?1
+                         WHERE request_id = ?2 AND platform = ?3 AND attempt = ?4
+                           AND stop_requested_at IS NULL",
+                        params![now, rid, plat, attempt],
+                    )?;
+                } else if current_state != "cancelled" {
                     tx.execute(
                         "UPDATE qa_attempts
                          SET state = 'cancelled',
@@ -3289,6 +3299,13 @@ impl DeskDb {
                          WHERE request_id = ?2 AND platform = ?3 AND attempt = ?4",
                         params![now, rid, plat, attempt],
                     )?;
+                    if let Some(lid) = current_lease.as_deref() {
+                        tx.execute(
+                            "UPDATE qa_job_leases SET state = 'released', released_at = COALESCE(released_at, ?1)
+                             WHERE lease_id = ?2 AND state = 'active'",
+                            params![now, lid],
+                        )?;
+                    }
                 }
                 Ok(())
             })?;
