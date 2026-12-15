@@ -15,7 +15,7 @@ import { startE2eServer } from "./support/server";
 interface AckDropProxy {
   readonly url: string;
   armDropOnce(pathSuffix: string): void;
-  holdUnavailable(): { postPath: Promise<string>; restore(): void };
+  holdUnavailable(message?: string): { firstPost: string | null; restore(): void };
   getDropped(): { readonly requestBody: string; readonly firstId: string | undefined };
   stop(): Promise<void>;
 }
@@ -23,7 +23,12 @@ interface AckDropProxy {
 async function startAckDropProxy(targetOrigin: string): Promise<AckDropProxy> {
   const upstream = new URL(targetOrigin);
   let armedSuffix: string | null = null;
-  let outage: { released: Promise<void>; onPost(path: string): void } | null = null;
+  let outage: {
+    released: Promise<void>;
+    restore(): void;
+    firstPost: string | null;
+    message: string | undefined;
+  } | null = null;
   let droppedRequestBody = "";
   let droppedFirstId: string | undefined;
   let proxyHost = "";
@@ -55,10 +60,12 @@ async function startAckDropProxy(targetOrigin: string): Promise<AckDropProxy> {
 
   const server: Server = createServer((clientReq, clientRes) => {
     if (outage) {
-      if (clientReq.method === "POST") outage.onPost(clientReq.url ?? "/");
-      void outage.released.then(() => {
-        clientRes.writeHead(503);
-        clientRes.end();
+      if (clientReq.method === "POST") outage.firstPost ??= clientReq.url ?? "/";
+      const { message, released } = outage;
+      void released.then(() => {
+        if (clientRes.destroyed) return;
+        clientRes.writeHead(503, { "Content-Type": message ? "application/json" : "text/plain" });
+        clientRes.end(message ? JSON.stringify({ error: { message } }) : undefined);
       });
       return;
     }
@@ -168,17 +175,18 @@ async function startAckDropProxy(targetOrigin: string): Promise<AckDropProxy> {
   proxyHost = `127.0.0.1:${addr.port}`;
   return {
     url: `http://${proxyHost}`,
-    holdUnavailable() {
+    holdUnavailable(message) {
       const release = Promise.withResolvers<void>();
-      const post = Promise.withResolvers<string>();
-      outage = { released: release.promise, onPost: post.resolve };
-      return {
-        postPath: post.promise,
+      outage = {
+        released: release.promise,
+        firstPost: null,
+        message,
         restore() {
           outage = null;
           release.resolve();
         },
       };
+      return outage;
     },
     armDropOnce(pathSuffix: string) {
       droppedRequestBody = "";
@@ -189,6 +197,7 @@ async function startAckDropProxy(targetOrigin: string): Promise<AckDropProxy> {
       return { requestBody: droppedRequestBody, firstId: droppedFirstId };
     },
     stop() {
+      outage?.restore();
       return new Promise<void>((resolve) => {
         for (const sock of sockets) sock.destroy();
         sockets.clear();
@@ -262,24 +271,36 @@ for (const [width, height] of [
         await expect(input).toBeEnabled();
         await input.fill("유지할 초안");
         await more.press("Enter");
-        await stop.scrollIntoViewIfNeeded();
+        if (height === 320) await stop.scrollIntoViewIfNeeded();
+        else await expect(stop).toBeInViewport({ ratio: 1 });
         const bounds = await stop.boundingBox();
         if (!bounds) throw new Error("Missing stop control");
         await page.mouse.move(bounds.x + bounds.width / 2, bounds.y + bounds.height / 2);
         await page.mouse.down();
         await page.keyboard.press("Shift+Tab");
         await expect(more).toBeFocused();
-        const outage = proxy.holdUnavailable();
+        const longError =
+          height === 320 ? "게이트웨이에서 응답을 받을 수 없습니다. ".repeat(40) : undefined;
+        const outage = proxy.holdUnavailable(longError);
         await page.mouse.up();
-        expect(await outage.postPath).toBe("/api/bots/estop");
+        await expect.poll(() => outage.firstPost, { timeout: 3_000 }).toBe("/api/bots/estop");
         await expect(stop).toHaveAttribute("aria-busy", "true");
         await expect(stop).toBeFocused();
         await expect(input).toBeEnabled();
         await expect(page.getByTestId("bots-status-bar")).toContainText("정상 동작 중");
-        const failure = page.waitForResponse((res) => res.url().endsWith("/api/bots/estop"));
+        const failure = page.waitForResponse((res) => res.url().endsWith("/api/bots/estop"), {
+          timeout: 5_000,
+        });
         outage.restore();
         expect((await failure).status()).toBe(503);
-        await expect(page.getByTestId("bots-dispatch-error")).toBeInViewport({ ratio: 1 });
+        const alert = page.getByTestId("bots-dispatch-error");
+        await expect(alert).toBeInViewport({ ratio: 1 });
+        if (longError) {
+          await expect(alert).toContainText(longError.trim());
+          const hiddenHeight = await alert.evaluate((el) => el.scrollHeight - el.clientHeight);
+          expect(hiddenHeight).toBeGreaterThan(0);
+          await expect(page.getByTestId("bots-content-scroll")).toBeInViewport({ ratio: 0.5 });
+        }
         await expect(stop).toBeFocused();
         await expect(stop).toBeEnabled();
         await expect(input).toBeEnabled();

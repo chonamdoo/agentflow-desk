@@ -1669,7 +1669,7 @@ function ScopedBotsPage({
           <Button
             size="sm"
             variant="outline"
-            className="ml-auto max-md:h-[var(--sz-control-lg)]"
+            className="max-md:h-[var(--sz-control-lg)]"
             ref={openCreateRoomTriggerRef}
             type="button"
             data-testid="open-create-room-btn"
@@ -1748,7 +1748,7 @@ function ScopedBotsPage({
         <div
           role="alert"
           data-testid="bots-dispatch-error"
-          className="shrink-0 px-[var(--s4u)] py-[var(--s1u)] text-xs font-medium text-destructive"
+          className="max-h-[25%] shrink-0 overflow-y-auto wrap-anywhere px-[var(--s4u)] py-[var(--s1u)] text-xs font-medium text-destructive"
         >
           {dispatchError}
         </div>
