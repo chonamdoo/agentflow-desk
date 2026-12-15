@@ -14018,7 +14018,7 @@ impl DeskApp {
             || self.pending_delete_confirm.is_some()
             || self.pending_starter_prompt.is_some()
             || self.remote_attach_progress.is_some()
-            || self.limit_switch_modal.inbox.active.is_some()
+            || self.limit_switch_modal.is_open()
     }
 
     fn project_evidence_open(&self, cx: &App) -> bool {
