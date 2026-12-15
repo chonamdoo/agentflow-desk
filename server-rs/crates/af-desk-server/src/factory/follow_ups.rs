@@ -2,7 +2,7 @@ use af_desk_db::DbError;
 use af_desk_db::factory::SpotCheckFilingReservation;
 use af_desk_db::write::now_iso;
 use af_factory_core::WorkType;
-use af_protocol::factory::{SpotCheckVerdict, is_spot_check_blank_char};
+use af_protocol::factory::is_spot_check_blank_char;
 use bytes::Bytes;
 use http::StatusCode;
 use http_body_util::Full;

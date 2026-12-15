@@ -2316,7 +2316,8 @@ impl DeskDb {
                 if changed != 1 {
                     let existing =
                         load_spot_check_publication_on_tx(tx, project_id, item_id, sample_key)?;
-                    return Err(spot_check_publication_conflict("filed", existing.as_ref()));
+                    let status = existing.as_ref().map_or("filing", |row| row.status.as_str());
+                    return Err(spot_check_publication_conflict(status, existing.as_ref()));
                 }
                 if !matches_current_problem_sample {
                     return Ok(CompleteSpotCheckOutcome::StaleSample);
