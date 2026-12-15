@@ -135,6 +135,11 @@ path = "tests/entrypoints/run_room_composer_layout.rs"
 harness = false
 
 [[test]]
+name = "room_status_meta_real_server_journey"
+path = "tests/entrypoints/run_room_status_meta_real_server_journey.rs"
+harness = false
+
+[[test]]
 name = "evidence_decision_card_layout"
 path = "tests/entrypoints/run_evidence_decision_card_layout.rs"
 harness = false

@@ -11251,8 +11251,8 @@ impl BotsPane {
                 StatusTone::Idle,
             ));
         }
-        if !is_user && let Some(duration_ms) = msg.duration_ms {
-            let duration_label = format_room_duration_label(duration_ms);
+        let (duration, outcome) = room_message_meta(msg);
+        if let Some(duration_label) = duration {
             meta_left = meta_left.child(
                 div()
                     .flex_shrink_0()
@@ -11283,8 +11283,21 @@ impl BotsPane {
                     ),
             );
         }
-        if msg.status.as_deref() == Some("failed") {
-            meta_left = meta_left.child(status_pill(palette, "!", "실행 실패", StatusTone::Failed));
+        if let Some(badge) = outcome {
+            meta_left = meta_left.child(
+                div()
+                    .flex_shrink_0()
+                    .when_some(self.layout_probe.clone(), |el, probe| {
+                        el.on_children_prepainted(move |children, _, _| {
+                            if let Ok(mut map) = probe.lock()
+                                && let Some(b) = children.first().copied()
+                            {
+                                map.insert("bots-room-msg-outcome", b);
+                            }
+                        })
+                    })
+                    .child(status_badge(palette, badge)),
+            );
         }
 
         let quick_reply_bot_id = (!is_user)
@@ -21004,18 +21017,35 @@ fn prune_room_reply_targets(targets: &mut HashMap<String, RoomReplyTarget>, room
     });
 }
 
+pub(crate) fn room_message_meta(msg: &RoomMessage) -> (Option<String>, Option<StatusBadgeSpec>) {
+    let duration = msg
+        .duration_ms
+        .filter(|_| !msg.is_user_sender())
+        .map(format_room_duration_label);
+    let outcome = match msg.status.as_deref() {
+        Some("failed") => Some(StatusBadgeSpec {
+            glyph: "!",
+            label: "실행 실패",
+            tone: StatusTone::Failed,
+        }),
+        Some("cancelled" | "canceled" | "aborted") => Some(badge_for_run_state("cancelled")),
+        _ => None,
+    };
+    (duration, outcome)
+}
+
 pub fn format_room_duration_label(duration_ms: u64) -> String {
     let total_secs = duration_ms.saturating_add(500).div_euclid(1000).max(1);
     if total_secs >= 60 {
         let mins = total_secs / 60;
         let rem = total_secs % 60;
         if rem == 0 {
-            format!("{mins}m 작업 완료")
+            format!("{mins}분 소요")
         } else {
-            format!("{mins}m {rem}s 작업 완료")
+            format!("{mins}분 {rem}초 소요")
         }
     } else {
-        format!("{total_secs}s 작업 완료")
+        format!("{total_secs}초 소요")
     }
 }
 
@@ -25494,11 +25524,42 @@ mod tests {
     }
 
     #[test]
+    fn room_message_duration_never_implies_success() {
+        let mut msg = RoomMessage {
+            sender_role: "bot".into(),
+            duration_ms: Some(1_000),
+            ..Default::default()
+        };
+        for (status, expected) in [
+            (Some("failed"), Some(("실행 실패", StatusTone::Failed))),
+            (Some("cancelled"), Some(("취소됨", StatusTone::Refusal))),
+            (Some("canceled"), Some(("취소됨", StatusTone::Refusal))),
+            (Some("aborted"), Some(("취소됨", StatusTone::Refusal))),
+            (Some("done"), None),
+            (Some("passed"), None),
+            (None, None),
+        ] {
+            msg.status = status.map(str::to_owned);
+            let (duration, badge) = room_message_meta(&msg);
+            assert_eq!(duration.as_deref(), Some("1초 소요"));
+            assert_eq!(badge.map(|b| (b.label, b.tone)), expected);
+        }
+        msg.sender_role = "user".into();
+        assert_eq!(room_message_meta(&msg), (None, None));
+        msg.sender_role = "bot".into();
+        msg.duration_ms = None;
+        msg.status = Some("failed".into());
+        let (duration, badge) = room_message_meta(&msg);
+        assert_eq!(duration, None);
+        assert_eq!(badge.unwrap().label, "실행 실패");
+    }
+
+    #[test]
     fn room_reply_target_pruning_and_duration_formatting_work_cleanly() {
-        assert_eq!(format_room_duration_label(300), "1s 작업 완료");
-        assert_eq!(format_room_duration_label(3_400), "3s 작업 완료");
-        assert_eq!(format_room_duration_label(60_000), "1m 작업 완료");
-        assert_eq!(format_room_duration_label(92_000), "1m 32s 작업 완료");
+        assert_eq!(format_room_duration_label(300), "1초 소요");
+        assert_eq!(format_room_duration_label(3_400), "3초 소요");
+        assert_eq!(format_room_duration_label(60_000), "1분 소요");
+        assert_eq!(format_room_duration_label(92_000), "1분 32초 소요");
         assert_eq!(
             truncate_room_pill_label("답장: 모든 봇", 18),
             "답장: 모든 봇"

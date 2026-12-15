@@ -82,7 +82,7 @@ fn prepaint_sized(element: AnyElement, width: f32, height: f32, window: &mut Win
     );
 }
 
-fn noop_callbacks() -> BotsPaneCallbacks {
+pub(crate) fn noop_callbacks() -> BotsPaneCallbacks {
     BotsPaneCallbacks {
         on_run_prompt: Arc::new(|_, _| {}),
         on_toggle_state: Arc::new(|_, _| {}),

@@ -978,6 +978,12 @@ pub(super) fn http_post_json(base_url: &str, token: &str, path: &str, body: &Val
         .trim_end_matches('/');
     let body_bytes = serde_json::to_vec(body).expect("serialize request body");
     let mut stream = TcpStream::connect(host_port).expect("connect local af-desk-server");
+    stream
+        .set_read_timeout(Some(Duration::from_secs(30)))
+        .expect("set HTTP read timeout");
+    stream
+        .set_write_timeout(Some(Duration::from_secs(30)))
+        .expect("set HTTP write timeout");
     let req = format!(
         "POST {path} HTTP/1.1\r\nHost: {host_port}\r\nAuthorization: Bearer {token}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
         body_bytes.len()

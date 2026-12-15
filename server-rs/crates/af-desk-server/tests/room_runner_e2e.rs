@@ -2953,6 +2953,7 @@ async fn anti_loop_halts_cyclic_handoffs_and_sanitizes_errors_and_secrets() {
     let fail_msgs = after_fail["messages"].as_array().expect("messages");
     assert_eq!(fail_msgs.len(), 2);
     assert_eq!(fail_msgs[1]["status"], "failed");
+    assert!(fail_msgs[1]["durationMs"].is_u64());
     let fail_content = fail_msgs[1]["content"].as_str().expect("fail content");
     assert!(!fail_content.contains("raw-leak-marker"));
     assert!(!fail_content.contains('{'));
