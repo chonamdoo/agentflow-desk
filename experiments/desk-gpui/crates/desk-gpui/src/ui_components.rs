@@ -2318,7 +2318,7 @@ mod tests {
 
             let mut chip = render_composer_hint_chip(palette, "@ 멘션");
             let chip_style = chip.style();
-            assert_eq!(chip_style.padding.top, Some(px(3.0).into()));
+            assert_eq!(chip_style.padding.top, Some(px(space::S0_5U).into()));
             assert_eq!(chip_style.padding.top, chip_style.padding.bottom);
             assert!(chip_style.background.is_some());
         }
