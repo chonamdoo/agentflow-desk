@@ -1597,7 +1597,7 @@ PASS는 승인한 커밋의, 실제로 설치된 바이너리에서 나온 결�
 - **만료 시계.** 서버 프로세스의 **단조 시계**로만 TTL 만료를 판정한다(벽시계·노드 시계 금지). 서버 재기동 시 모든 임대가 새 TTL을 받는다.
 - **claim 멱등성과 `started` ack 선행.** claim 응답이 유실돼 다시 claim하면 같은 임대를 돌려준다(세대 상한 없음). 시작 전 임대가 만료되면 `queued`로 돌아가고 옛 임대의 `started`는 거절한다. 노드는 **`started`의 ack를 받은 뒤에만** 저널에 시작 표지를 쓰고 기기를 건드린다(ack 유실 시 같은 임대로 재전송; 그 사이 만료돼 `unknown`이 됐고 저널에 시작 표지가 없으면 반납해 `queued`로 되돌린다).
 - **노드 저널의 배타 예약.** 기기를 건드리기 전에 `(request_id, platform, attempt)` 저널 항목을 배타(`O_EXCL`) 생성·`fsync`한다. 이미 있으면 기기를 다시 실행하지 않고 저널의 상태로 보고한다.
-- **실행 중 만료와 늦은 보고.** 실행 중 임대가 만료되면 `unknown`으로 내리며 **자동으로 `queued`에 되돌리지 않는다**(모델 13 Q3). 같은 임대의 늦은 보고는 `unknown`에서도 받아 `reported`로 기록한다(Q4).
+- **실행 중 만료와 늦은 보고.** 실행 중 임대가 만료되면 `unknown`으로 내리며 **자동으로 `queued`에 되돌리지 않는다**(모델 13 Q3). 임대가 만료된 뒤에 온 결과 보고는 `leaseId`가 같아도 `409 stale_lease`로 거절하고 기록하지 않는다(`running`에서 커밋 시점에 만료된 경우 포함, 모델 13 Q6). 예외는 노드 재시작 회복 하나다: 같은 임대이고 취소 요청이 없으며 증거가 없는 `BLOCKED(interrupted)`만 `unknown`에서 받아 `reported`로 기록한다. 거절을 받은 노드는 저널을 닫고 기기를 반납하며, 그 attempt는 `unknown`으로 남는다(모델 13 Q4). 결과가 필요하면 사람이 다시 실행해 새 attempt를 만들고, 노드는 새 임대를 받아 다시 실행한다.
 - **먼저 기록된 결과 우선.** 결과 보고의 `result_sha256`이 이미 기록된 값과 같으면 `200`(변화 없음), 다르면 `409`로 거절해 덮어쓰지 않는다(Q2).
 - **노드 사망과 재시작.** 노드 재시작 시 저널에 시작 표지만 있으면 남은 자식 프로세스 그룹을 끝내고 기기를 반납한 **뒤에** `BLOCKED(interrupted)`를 보고한다(Q3). 자동 재실행은 없으며 사람이 누를 때만 새 attempt를 만든다.
 - **"취소 완료(`cancelled`)"의 세 경로.** (1) `queued`면 즉시, (2) `leased`(시작 전 임대)면 임대를 회수해 즉시(`started`는 거절), (3) `running`·`unknown`이면 노드가 프로세스를 끝내고 기기를 반납한 뒤 확인했을 때만 `cancelled`로 바꾼다(그 전까지는 `취소 요청됨`).
@@ -2353,6 +2353,12 @@ PASS는 승인한 커밋의, 실제로 설치된 바이너리에서 나온 결�
 ---
 
 ## 변경 기록
+
+### 2026-12-16, 설계 변경 (§27.5 늦은 보고를 fail-closed로 — 모델 13 `Q4` 재정의·`Q6` 신설, `#799`)
+
+| # | 무엇을 | 왜 | 닿는 패키지 |
+|---|---|---|---|
+| 1 | §27.5 "실행 중 만료와 늦은 보고"를 바꿨다. 이전: 같은 임대의 늦은 보고는 `unknown`에서도 받아 `reported`로 기록한다. 이후: 임대 만료 뒤의 결과 보고는 `leaseId`가 같아도 `409 stale_lease`로 거절한다. 예외는 같은 임대·취소 요청 없음·증거 없음인 `BLOCKED(interrupted)` 회복 하나다. 거절된 attempt는 `unknown`으로 남고, 사람이 다시 실행해 새 attempt와 새 임대로 다시 돌린다. 모델 13(`design/model/src/bin/qa_lease_model.rs`)을 먼저 고쳤다: `late_report`를 `accept_late_result`(기본 끔)로 바꾸고, 재시작 회복 결과를 일반 `BLOCKED`와 구분했다. `Q4`는 "노드와 연결이 살아 있는 끝 상태는 결과 기록됨·취소 완료, 또는 기기를 반납하고 저널을 닫은 `unknown`(사람의 다시 실행 대기)"으로 넓혔다. `Q6`(임대 만료 뒤의 결과는 기록되지 않는다)을 새로 두고, 옛 규칙을 변이 `qa_accept_late_result`로 남겼다(`Q6` 검출). 설계 264 상태·796 전이 반례 0, 변이 9/9. `abort_model`·`gates_model` "기대대로" | 기준 코드가 SPEC과 달랐다. `server-rs/crates/af-desk-db/src/qa_nodes_leases.rs:2556`은 `unknown`에서의 결과 보고를 `stale_lease`로 거절하고, `server-rs/crates/af-desk-db/src/qa_nodes_leases.rs:2527`은 `BLOCKED(interrupted)` 회복만 받으며, `server-rs/crates/af-desk-db/src/qa_nodes_leases.rs:897`은 `running`이어도 커밋 시점에 만료됐으면 거절한다. 시험 `server-rs/crates/af-desk-server/tests/qa_node_lease_and_room_dedup.rs:295`, `server-rs/crates/af-desk-db/tests/qa_lease_and_room_db.rs:217`, `server-rs/crates/af-desk-db/tests/qa_lease_and_room_db.rs:244`, `server-rs/crates/af-desk-db/tests/qa_lease_and_room_db.rs:1137`이 이를 고정한다. 노드는 `server-rs/crates/af-qa-node/src/runner.rs:833`에서 `stale_lease`를 끝 거절로 보고 저널을 닫는다. 소유자가 2026-12-16에 코드 쪽(fail-closed)을 택했다(`#799`, PR `#1084` 리뷰 스레드) | 코드 변경 없음. `af-desk-db`·`af-desk-server`·`af-qa-node`의 현재 동작을 정본으로 올림. 해당 `M<n>.md` 없음(§27은 `M*.md`에 없음) |
 
 ### 2026-12-15, 설계 변경 (직접 API 런타임 3종 도입 — 정책 모델 `P11`–`P22`, §26.6·§26.7·§28·§30, `#1386`·`#1394`)
 

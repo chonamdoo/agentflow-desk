@@ -26,7 +26,7 @@ struct Cfg13 {
     reap_before_report: bool,
     cancel_optimistic: bool,
     first_wins: bool,
-    late_report: bool,
+    accept_late_result: bool,
     clock_jump: bool,
 }
 
@@ -41,7 +41,7 @@ impl Default for Cfg13 {
             reap_before_report: true,
             cancel_optimistic: false,
             first_wins: true,
-            late_report: true,
+            accept_late_result: false,
             clock_jump: false,
         }
     }
@@ -329,7 +329,7 @@ fn trans13(s: &State13, c: &Cfg13) -> Vec<Step<State13>> {
         } else if c.reap_before_report {
             let mut t = *s;
             t[1] = 4;
-            t[8] = 3;
+            t[8] = 4;
             t[5] = 0;
             prog(
                 "N:재시작, 시작 표지만 있음 → 남은 자식 종료·기기 반납 → BLOCKED(interrupted) 를 저널에"
@@ -339,7 +339,7 @@ fn trans13(s: &State13, c: &Cfg13) -> Vec<Step<State13>> {
         } else {
             let mut t = *s;
             t[1] = 4;
-            t[8] = 3;
+            t[8] = 4;
             prog(
                 "N:[변이] 재시작, 남은 자식을 확인하지 않고 BLOCKED(interrupted) 를 저널에"
                     .to_string(),
@@ -348,8 +348,15 @@ fn trans13(s: &State13, c: &Cfg13) -> Vec<Step<State13>> {
         }
     }
     if up && h == 4 && rw == 0 {
-        let ok_state = att == RN || (c.late_report && att == UK);
-        if ok_state && hs == 0 && res == 0 {
+        let interrupted_recovery = att == UK && jres == 4 && cq == 0;
+        let ok_state = att == RN || interrupted_recovery || (c.accept_late_result && att == UK);
+        if ok_state && hs == 0 && res == 0 && att == UK && !interrupted_recovery {
+            o.borrow_mut().push(Step {
+                label: "N:임대 만료 뒤 결과 보고 → [변이] S 가 기록".to_string(),
+                kind: StepKind::Prog,
+                target: Outcome::Viol("Q6 임대가 만료된 뒤의 결과가 기록됐다"),
+            });
+        } else if ok_state && hs == 0 && res == 0 {
             let mut t = *s;
             t[7] = jres;
             t[12] = jres;
@@ -365,7 +372,10 @@ fn trans13(s: &State13, c: &Cfg13) -> Vec<Step<State13>> {
             t[1] = 0;
             t[2] = 0;
             t[4] = if hs != 0 { 1 } else { 2 };
-            prog("N:결과 보고 → S 가 거절(취소됨, 낡은 임대) → 저널을 닫음".to_string(), t);
+            prog(
+                "N:결과 보고 → S 가 거절(취소됨, 낡은 임대, 임대 만료) → 저널을 닫음".to_string(),
+                t,
+            );
         }
     }
     if up && h == 4 && rw == 3 {
@@ -379,10 +389,11 @@ fn trans13(s: &State13, c: &Cfg13) -> Vec<Step<State13>> {
 }
 
 fn sinks13(s: &State13) -> Vec<&'static str> {
-    let [att, _, _, _, _, _, _, _, _, link, nd, _, _] = *s;
+    let [att, h, _, _, jn, dv, _, _, _, link, nd, _, _] = *s;
     let mut bad = Vec::new();
     if link == 1 && nd == 1 {
-        if att != RP && att != CN {
+        let awaiting_rerun = att == UK && h == 0 && jn == 2 && dv == 0;
+        if att != RP && att != CN && !awaiting_rerun {
             bad.push("Q4");
         }
     } else if att == LS || att == RN {
@@ -527,11 +538,11 @@ fn main() -> ExitCode {
         ),
         (
             Cfg13 {
-                late_report: false,
+                accept_late_result: true,
                 ..Cfg13::default()
             },
-            "qa_no_late_report 미확인 뒤의 늦은 보고를 받지 않음",
-            &["Q4"],
+            "qa_accept_late_result 임대 만료 뒤의 결과를 기록함",
+            &["Q6"],
             &[],
         ),
         (
