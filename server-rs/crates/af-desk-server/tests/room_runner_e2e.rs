@@ -1799,6 +1799,7 @@ async fn room_queue_unknown_reconciles_via_production_read_and_restart_without_a
         "not_executed",
         "confirmed_executed",
         "explicit_resume",
+        "auto_mention_resume",
         "spawn_failed",
         "deleted_before_resume",
     ] {
@@ -1837,7 +1838,8 @@ async fn room_queue_unknown_reconciles_via_production_read_and_restart_without_a
         .await
         .expect("A started");
 
-        let queued_body = json!({
+        let auto_target = scenario == "auto_mention_resume";
+        let mut queued_body = json!({
             "clientMessageId": format!("cid-rec-{scenario}"),
             "content": "QUEUE_FILES_GATE reconcile-target",
             "sendMode": "queue",
@@ -1846,6 +1848,10 @@ async fn room_queue_unknown_reconciles_via_production_read_and_restart_without_a
                 { "name": "rec.txt", "mimeType": "text/plain", "dataBase64": "c2Vjb25k" }
             ]
         });
+        if auto_target {
+            queued_body["content"] = json!("@bot-claude QUEUE_FILES_GATE reconcile-target");
+            queued_body.as_object_mut().unwrap().remove("replyTarget");
+        }
         let (status, queued) = fixture
             .request(Method::POST, &url, queued_body.clone())
             .await;
@@ -1883,6 +1889,11 @@ async fn room_queue_unknown_reconciles_via_production_read_and_restart_without_a
             .unwrap();
         let cid = claim["room"]["activeChainId"].as_str().unwrap().to_owned();
         let turn_seq = claim["message"]["turnSeq"].as_i64().unwrap();
+        if auto_target {
+            assert_eq!(claim["room"]["turnOwner"], "bot-a", "{claim}");
+            db.set_p4_room_turn_owner(&room_id, Some(&cid), "bot-b")
+                .unwrap();
+        }
         let admission = db
             .begin_room_bot_launch(&room_id, Some(&cid), "bot-b", |_| true)
             .unwrap();
@@ -1961,7 +1972,7 @@ async fn room_queue_unknown_reconciles_via_production_read_and_restart_without_a
             fixture.finish().await;
             continue;
         }
-        if scenario == "explicit_resume" {
+        if matches!(scenario, "explicit_resume" | "auto_mention_resume") {
             let path = format!("/api/bots/rooms/{room_id}");
             let lookup = format!("{path}/delivery-status");
             let resume = format!("{path}/resume-delivery");

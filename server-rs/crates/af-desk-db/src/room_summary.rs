@@ -1341,7 +1341,19 @@ impl DeskDb {
                     QueueTarget::Auto => {
                         let members = load_room_members(tx, room_id)?;
                         let mut speaker = None;
-                        if room.mode == "coordinator"
+                        if let Some((_, _, original)) = expected
+                            && members.contains(&original.record.bot_id)
+                            && crate::rooms::active_room_member_on_conn(
+                                tx,
+                                room_id,
+                                &original.record.bot_id,
+                            )?
+                            .is_some()
+                        {
+                            speaker = Some(original.record.bot_id.clone());
+                        }
+                        if speaker.is_none()
+                            && room.mode == "coordinator"
                             && let Some(coord) = room.coordinator_bot_id.as_deref()
                             && members.iter().any(|m| m == coord)
                             && crate::rooms::active_room_member_on_conn(tx, room_id, coord)?
