@@ -40,6 +40,9 @@ import androidx.compose.ui.test.swipeUp
 import androidx.compose.ui.text.TextRange
 import androidx.test.core.app.ApplicationProvider
 import androidx.test.platform.app.InstrumentationRegistry
+import androidx.core.view.ViewCompat
+import androidx.core.view.WindowCompat
+import androidx.core.view.WindowInsetsCompat
 import androidx.test.runner.lifecycle.ActivityLifecycleMonitorRegistry
 import androidx.test.runner.lifecycle.Stage
 import com.agentflow.mobile.MainActivity
@@ -78,8 +81,7 @@ class ProjectHome1193RealServerE2eTest {
         }
     }
 
-    @Test
-    fun composerShowsTheThemeRingOnlyOnFocusAndKeepsKoreanInput() = withPairedHome { activity ->
+    private fun composerShowsTheThemeRingOnlyOnFocusAndKeepsKoreanInput(activity: MainActivity) {
         val dark = when (activity.devicePrefs.state.value.displayMode) {
             DisplayMode.SYSTEM ->
                 (activity.resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK) == Configuration.UI_MODE_NIGHT_YES
@@ -119,8 +121,7 @@ class ProjectHome1193RealServerE2eTest {
         assertZeroSends()
     }
 
-    @Test
-    fun fourTabsReturnToHomeWithReachableQuickMenu() = withPairedHome {
+    private fun fourTabsReturnToHomeWithReachableQuickMenu() {
         val tab = SemanticsMatcher.expectValue(SemanticsProperties.Role, Role.Tab)
         composeRule.onAllNodes(tab).assertCountEquals(4)
         for (label in listOf("확인", "프로젝트", "봇", "홈")) {
@@ -139,7 +140,9 @@ class ProjectHome1193RealServerE2eTest {
 
     @Test
     fun homeNeutralStartersDraftConflictAndUndoKeepZeroSendsAgainstRealServer() {
-        withPairedHome {
+        withPairedHome { activity ->
+            composerShowsTheThemeRingOnlyOnFocusAndKeepsKoreanInput(activity)
+            resetComposer(activity)
             composeRule.onNodeWithTag("home-starter-group").assertIsDisplayed()
             composeRule.onNodeWithTag("home-starter-row-polish-writing").performScrollTo().assertIsDisplayed()
             composeRule.onNodeWithTag("home-starter-row-organize-todos").performScrollTo().assertIsDisplayed()
@@ -210,7 +213,31 @@ class ProjectHome1193RealServerE2eTest {
             assertEquals(existingDraft, composerText())
             composeRule.onAllNodesWithTag("home-starter-undo-banner").assertCountEquals(0)
             assertZeroSends()
+            resetComposer(activity)
+            fourTabsReturnToHomeWithReachableQuickMenu()
+            assertZeroSends()
         }
+    }
+
+    private fun resetComposer(activity: MainActivity) {
+        val input = composeRule.onNodeWithTag("composer-input")
+        input.performTextReplacement("")
+        composeRule.waitForIdle()
+        val ime = WindowInsetsCompat.Type.ime()
+        runOnMain {
+            val window = activity.window
+            WindowCompat.getInsetsController(window, window.decorView).hide(ime)
+            activity.currentFocus?.clearFocus()
+        }
+        composeRule.waitUntil(timeoutMillis = 10_000L) {
+            var hidden = false
+            runOnMain {
+                hidden = ViewCompat.getRootWindowInsets(activity.window.decorView)?.isVisible(ime) == false
+            }
+            hidden
+        }
+        input.assertIsNotFocused()
+        assertEquals("", composerText())
     }
 
     private fun runOnMain(block: () -> Unit) {
