@@ -12,6 +12,7 @@ use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -1495,10 +1496,12 @@ impl ThreadModelPickerController {
         }
     }
 
-    fn selected_provider_supports_read_only(&self) -> bool {
-        self.model_selection
-            .as_ref()
-            .is_none_or(|sel| self.provider_registry.supports_read_only(&sel.provider))
+    fn show_read_only_unsupported_badge(&self) -> bool {
+        self.model_picker_open
+            && self
+                .model_selection
+                .as_ref()
+                .is_some_and(|sel| !self.provider_registry.supports_read_only(&sel.provider))
     }
 
     fn set_state(
@@ -1891,6 +1894,7 @@ pub struct ThreadPane {
     on_toggle_diff: ThreadContextActionHandler,
     model_picker: ThreadModelPickerController,
     pub model_picker_trigger_bounds: Arc<Mutex<Option<Bounds<Pixels>>>>,
+    pub(crate) home_mode_active: Arc<AtomicBool>,
     mention_candidates: Vec<BotMentionCandidate>,
     mention_active_index: usize,
     mention_dismissed_start: Option<usize>,
@@ -2071,6 +2075,7 @@ impl ThreadPane {
             on_toggle_diff: Arc::new(|| {}),
             model_picker: ThreadModelPickerController::default(),
             model_picker_trigger_bounds: Arc::new(Mutex::new(None)),
+            home_mode_active: Arc::default(),
             mention_candidates: Vec::new(),
             mention_active_index: 0,
             mention_dismissed_start: None,
@@ -3404,10 +3409,11 @@ impl ThreadPane {
     fn apply_mention_pick(
         &mut self,
         range: Range<usize>,
-        display_name: &str,
+        candidate: &BotMentionCandidate,
         cx: &mut Context<Self>,
     ) {
-        let (next_text, next_cursor) = apply_at_mention(self.composer.text(), range, display_name);
+        let name = thread_mention_name(candidate, self.home_mode_active.load(Ordering::Acquire));
+        let (next_text, next_cursor) = apply_at_mention(self.composer.text(), range, name);
         self.composer.clear();
         if !next_text.is_empty() {
             self.composer.replace_text_in_range(None, &next_text);
@@ -5163,7 +5169,7 @@ impl ThreadPane {
                     return;
                 }
                 "enter" | "tab" => {
-                    self.apply_mention_pick(range, filtered[active_ix].mention_name(), cx);
+                    self.apply_mention_pick(range, &filtered[active_ix], cx);
                     cx.stop_propagation();
                     return;
                 }
@@ -7584,12 +7590,6 @@ impl Render for ThreadPane {
                                         this.open_attachment_picker(cx);
                                     });
                                 },
-                            ))
-                            .child(crate::ui_components::render_composer_hint_chip(
-                                palette, "@ 멘션",
-                            ))
-                            .child(crate::ui_components::render_composer_hint_chip(
-                                palette, "/ 스킬",
                             )),
                     )
                     .child(
@@ -7613,7 +7613,7 @@ impl Render for ThreadPane {
                                 d.child(crate::model_picker::RESELECT_MODEL_KO)
                             })
                             .when(
-                                !self.model_picker.selected_provider_supports_read_only(),
+                                self.model_picker.show_read_only_unsupported_badge(),
                                 |d| {
                                     d.child(
                                         div()
@@ -8256,7 +8256,7 @@ impl Render for ThreadPane {
                 Arc::new(move |picked, window, app| {
                     let range = replace_range.clone();
                     pane_for_pick.update(app, |this, cx| {
-                        this.apply_mention_pick(range, picked.mention_name(), cx);
+                        this.apply_mention_pick(range, &picked, cx);
                         this.focus_handle.focus(window);
                     });
                 }),
@@ -9234,6 +9234,14 @@ fn search_matching_thread_indices(items: &[ThreadItemView], query: &str) -> Vec<
         })
         .map(|(ix, _)| ix)
         .collect()
+}
+
+pub(crate) fn thread_mention_name(candidate: &BotMentionCandidate, home: bool) -> &str {
+    if home && !candidate.slug.trim().is_empty() {
+        &candidate.slug
+    } else {
+        candidate.mention_name()
+    }
 }
 
 fn is_composer_turn_stoppable(controls_ready: bool, session_status: &str, sending: bool) -> bool {
@@ -12115,13 +12123,16 @@ mod tests {
             model: Some("gemini-4-carbon-medium".to_string()),
             effort: None,
         });
-        assert!(!controller.selected_provider_supports_read_only());
+        controller.model_picker_open = false;
+        assert!(!controller.show_read_only_unsupported_badge());
+        controller.model_picker_open = true;
+        assert!(controller.show_read_only_unsupported_badge());
         controller.model_selection = Some(ModelSelection {
             provider: "claude".to_string(),
             model: Some("opus".to_string()),
             effort: None,
         });
-        assert!(controller.selected_provider_supports_read_only());
+        assert!(!controller.show_read_only_unsupported_badge());
     }
 
     #[test]
@@ -13598,6 +13609,12 @@ mod tests {
             .expect("skill item present");
         assert_eq!(review.label, "/skill:code-review");
         assert_eq!(review.insert, "/skill:code-review");
+        let draft = "/검토해 줘";
+        let (range, query) = extract_slash_command_query(draft, 1).unwrap();
+        assert!(query.is_empty());
+        let (picked, cursor) = apply_slash_command(draft, range, &review.insert);
+        assert_eq!(picked, "/skill:code-review 검토해 줘");
+        assert_eq!(cursor, "/skill:code-review ".len());
 
         let running_session_items = slash_commands::build_slash_suggestions(
             &remote_cmds,

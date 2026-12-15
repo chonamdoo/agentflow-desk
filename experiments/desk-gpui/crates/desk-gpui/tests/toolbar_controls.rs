@@ -44,6 +44,22 @@ fn global_stop_is_in_settings_and_header_only_reports_status() {
 }
 
 #[test]
+fn home_recipient_keeps_folder_and_only_labels_a_selected_project() {
+    let home = between(
+        APP,
+        "fn render_home_body(",
+        "fn render_workspace_empty_body(",
+    );
+    let picker = between(home, "home-pick-recipient", "home-add-project");
+    assert!(!home.contains("홈 전체"));
+    assert!(home.contains("recipient.as_ref().map("));
+    assert!(picker.contains("IconName::Folder"));
+    assert!(picker.contains(".when_some(label,"));
+    assert!(picker.contains("pick_project(ProjectPicker::Recipient,"));
+    assert!(APP.contains("pane.home_mode_active = home_mode_active_slot.clone()"));
+}
+
+#[test]
 fn picker_chevrons_share_trailing_inset() {
     for (source, control) in [
         (APP, "header-target-switcher-btn"),

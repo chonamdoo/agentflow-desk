@@ -3529,6 +3529,7 @@ impl DeskApp {
                     )
                 },
             );
+            pane.home_mode_active = home_mode_active_slot.clone();
             pane.set_recovery_handlers(
                 Arc::new(move |sid| {
                     backend_for_recovery.resume_session_recovery(sid);
@@ -14691,35 +14692,35 @@ impl DeskApp {
             .expect("home_project_target")
             .clone();
         if !self.projects.is_empty() || recipient.is_some() {
-            let label = match &recipient {
-                Some(target)
-                    if self.project_target_epochs.get(&target.project_id)
-                        != target.target_epoch.as_ref()
-                        || !self.has_project(&target.project_id) =>
+            let label = recipient.as_ref().map(|target| {
+                if self.project_target_epochs.get(&target.project_id)
+                    != target.target_epoch.as_ref()
+                    || !self.has_project(&target.project_id)
                 {
                     format!("다시 선택하세요 · {}", target.project_name)
+                } else {
+                    target.project_name.clone()
                 }
-                Some(target) => target.project_name.clone(),
-                None => "홈 전체".to_owned(),
-            };
+            });
             let target_bar = div()
                 .w_full()
                 .flex()
                 .items_center()
                 .gap(px(space::S2U))
                 .child(
-                    div()
-                        .flex_shrink_0()
-                        .text_size(px(type_scale::XS2))
-                        .text_color(rgb(palette.fg2))
-                        .child("받는 곳"),
-                )
-                .child(
                     ui_components::render_secondary_button_frame("home-pick-recipient", palette)
-                        .min_w_0()
-                        .flex_1()
-                        .child(div().flex_1().min_w_0().truncate().child(label))
-                        .child("변경")
+                        .tooltip(bots_pane::build_room_hint_tooltip("받는 곳 선택", palette))
+                        .child(icon_svg(
+                            IconName::Folder,
+                            theme::workspace_empty::BUTTON_ICON_PX,
+                            Hsla::from(rgb(palette.fg2)),
+                        ))
+                        .when_some(label, |button, name| {
+                            button
+                                .min_w_0()
+                                .flex_1()
+                                .child(div().flex_1().min_w_0().truncate().child(name))
+                        })
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.pick_project(ProjectPicker::Recipient, cx);
                         })),

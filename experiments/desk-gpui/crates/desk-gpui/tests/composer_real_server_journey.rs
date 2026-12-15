@@ -1240,6 +1240,66 @@ fn isolated_workspace() -> (TempDirGuard, PathBuf, PathBuf) {
 }
 
 #[test]
+fn typed_triggers_select_server_skill_and_room_member_without_starting_a_run() {
+    use crate::thread_pane::slash_commands::{
+        apply_slash_command, build_slash_suggestions, extract_slash_command_query,
+    };
+    use crate::ui_components::{
+        apply_at_mention, extract_at_mention_query, filter_mention_candidates,
+    };
+
+    let (root, data, home) = isolated_workspace();
+    let (fixture, _server) = hydrate_from_real_server(&root.0, &data, &home);
+    let config = DeskConfig::new(fixture.base_url, fixture.token).expect("local server config");
+    let client = DeskClient::new(config).expect("desktop client");
+    let skill = data.join("skills").join("composer-review");
+    std::fs::create_dir_all(&skill).expect("skill directory");
+    std::fs::write(
+        skill.join("SKILL.md"),
+        "---\nname: composer-review\ndescription: Review draft\n---\n\nReview draft.\n",
+    )
+    .expect("local skill");
+    let runtime = tokio::runtime::Runtime::new().expect("runtime");
+    let commands = runtime
+        .block_on(client.list_global_slash_commands(None))
+        .expect("server slash commands");
+    let (range, query) = extract_slash_command_query("/", 1).expect("slash query");
+    let items = build_slash_suggestions(&commands, &query, None, None, false);
+    let skill = items
+        .iter()
+        .find(|item| item.name == "composer-review")
+        .expect("skill listed");
+    assert!(skill.disabled_reason.is_none());
+    let (picked, cursor) = apply_slash_command("/", range, &skill.insert);
+    assert_eq!(picked, "/skill:composer-review ");
+    assert_eq!(cursor, picked.len());
+
+    let bot = BotListItemView::from_summary(fixture.bot);
+    let member = crate::bot_mention_candidate(&bot);
+    let scoped = bots_pane::scope_mention_candidates_for_room(&[member], Some(&fixture.room));
+    let (range, query) = extract_at_mention_query("@", 1).expect("mention query");
+    let choices = filter_mention_candidates(&scoped, &query);
+    assert_eq!(choices.len(), 1);
+    assert_eq!(choices[0].bot_id, bot.bot_id);
+    assert_ne!(bot.name, bot.slug);
+    for (home, expected) in [(true, &bot.slug), (false, &bot.name)] {
+        let name = crate::thread_pane::thread_mention_name(choices[0], home);
+        let (text, end) = apply_at_mention("@", range.clone(), name);
+        assert_eq!(text, format!("@{expected} "));
+        assert_eq!(end, text.len());
+    }
+    let (picked, cursor) = apply_at_mention("@", range, choices[0].mention_name());
+    assert_eq!(picked, format!("@{} ", bot.name));
+    assert_eq!(cursor, picked.len());
+    assert!(
+        runtime
+            .block_on(client.list_bot_runs(&bot.bot_id))
+            .expect("bot runs")
+            .is_empty()
+    );
+}
+
+#[test]
 fn settings_stop_and_release_preserve_individual_pause_without_new_runs() {
     use crate::backend::{BackendController, BackendMsg};
 
