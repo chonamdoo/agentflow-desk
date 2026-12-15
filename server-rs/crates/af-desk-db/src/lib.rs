@@ -36,6 +36,7 @@ pub mod project_config;
 pub mod projection;
 pub mod projection_writer;
 pub mod qa_nodes_leases;
+pub mod qa_oncall_repro;
 pub mod qa_summary_read;
 pub mod read;
 pub mod read_bots;

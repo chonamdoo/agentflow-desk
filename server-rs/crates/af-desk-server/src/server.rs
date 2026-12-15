@@ -3732,6 +3732,7 @@ async fn dispatch_authenticated(
             &decoded_path,
             &OncallReproContext {
                 data_dir,
+                db: state.db.as_ref(),
                 host_mode: state.host_state.current_mode(),
                 actor: &actor,
                 raw_query: parts.uri.query(),
