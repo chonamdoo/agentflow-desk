@@ -12785,18 +12785,18 @@ impl BotsPane {
         let drop_border = palette.active_border();
         let drop_bg = palette.tint_bg(palette.ember);
         let pane_for_room_remove = cx.entity().clone();
-        let mut composer_card =
-            render_composer_card("bots-room-composer-card", palette, is_focused && !disabled)
-                .drag_over::<ExternalPaths>(move |style, _, _, _| {
-                    if disabled {
-                        style
-                    } else {
-                        style.border_color(drop_border).bg(drop_bg)
-                    }
-                })
-                .on_drop::<ExternalPaths>(cx.listener(|this, paths: &ExternalPaths, _, cx| {
-                    this.add_attachment_paths(paths.paths(), cx);
-                }));
+        let mut composer_card = render_composer_card(palette, is_focused && !disabled)
+            .id("bots-room-composer-card")
+            .drag_over::<ExternalPaths>(move |style, _, _, _| {
+                if disabled {
+                    style
+                } else {
+                    style.border_color(drop_border).bg(drop_bg)
+                }
+            })
+            .on_drop::<ExternalPaths>(cx.listener(|this, paths: &ExternalPaths, _, cx| {
+                this.add_attachment_paths(paths.paths(), cx);
+            }));
 
         if let Some(chips) = render_attachment_chips(
             "bots-room-attach",
@@ -13771,7 +13771,8 @@ impl BotsPane {
         let drop_border = palette.active_border();
         let drop_bg = palette.tint_bg(palette.ember);
         let pane_for_remove = cx.entity().clone();
-        let mut card = render_composer_card("bots-composer-card", palette, is_focused && !disabled)
+        let mut card = render_composer_card(palette, is_focused && !disabled)
+            .id("bots-composer-card")
             .drag_over::<ExternalPaths>(move |style, _, _, _| {
                 if disabled {
                     style
