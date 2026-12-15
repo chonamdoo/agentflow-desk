@@ -64,6 +64,12 @@ const SESSION_CANCEL_GRACE: Duration = Duration::from_millis(250);
 const SESSION_CLOSE_GRACE: Duration = Duration::from_secs(2);
 const CHILD_EXIT_GRACE: Duration = Duration::from_secs(2);
 const STDERR_COLLECT_GRACE: Duration = Duration::from_millis(500);
+const REVIEW_HOME_DIR: &str = "agy-gated";
+const REVIEW_APP_DATA_DIR: &str = "review";
+const REVIEW_SETTINGS_FILE: &str = "settings.json";
+const REVIEW_SETTINGS_JSON: &str = "{\"toolPermission\":\"request-review\"}";
+const GEMINI_DIR_FLAG: &str = "--gemini-dir";
+const APP_DATA_DIR_FLAG: &str = "--app-data-dir";
 const PLAN_MODE_ID: &str = "plan";
 const MODEL_CONFIG_ID: &str = "model";
 const MODE_CONFIG_ID: &str = "mode";
@@ -3928,6 +3934,26 @@ where
     run_agy_acp_turn_with_sandbox(command, request, None, support, on_progress).await
 }
 
+fn needs_server_review_home(policy: TurnPermissionPolicy) -> bool {
+    !matches!(
+        policy,
+        TurnPermissionPolicy::WorkspaceAutoEdit | TurnPermissionPolicy::FullBypass
+    )
+}
+
+fn prepare_review_home(data_dir: &Path) -> std::io::Result<PathBuf> {
+    let home = data_dir.join(REVIEW_HOME_DIR);
+    let app_dir = home.join(REVIEW_APP_DATA_DIR);
+    std::fs::create_dir_all(&app_dir)?;
+    let staged = app_dir.join(format!(
+        "{REVIEW_SETTINGS_FILE}.{}.tmp",
+        uuid::Uuid::new_v4()
+    ));
+    std::fs::write(&staged, REVIEW_SETTINGS_JSON)?;
+    std::fs::rename(&staged, app_dir.join(REVIEW_SETTINGS_FILE))?;
+    Ok(home)
+}
+
 fn filter_sandbox_work_items_mcp(
     work_items: Option<&SessionWorkItemsMcpAttachment>,
     sandbox_session: Option<&crate::providers::agy_sandbox_profile::AgyPmSandboxSession>,
@@ -4066,6 +4092,30 @@ where
     } else {
         None
     };
+    if sandbox_session.is_none() && needs_server_review_home(request.plan.permission_policy) {
+        let review_home = request
+            .sandbox_host
+            .and_then(|host| host.data_dir.as_deref())
+            .ok_or_else(|| {
+                CliTurnError::new(
+                    crate::providers::CAPABILITY_UNAVAILABLE_CODE,
+                    "AGY 승인 관문용 서버 데이터 폴더가 없어 실행하지 않습니다".to_string(),
+                )
+            })
+            .and_then(|data_dir| {
+                prepare_review_home(data_dir).map_err(|err| {
+                    CliTurnError::new(
+                        crate::providers::CAPABILITY_UNAVAILABLE_CODE,
+                        format!("AGY 승인 관문 설정을 준비하지 못했습니다: {err}"),
+                    )
+                })
+            })?;
+        command
+            .arg(GEMINI_DIR_FLAG)
+            .arg(&review_home)
+            .arg(APP_DATA_DIR_FLAG)
+            .arg(REVIEW_APP_DATA_DIR);
+    }
     command
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -5739,6 +5789,151 @@ done
             }),
             "expected session/cancel notification: {rpcs:?}"
         );
+        std::fs::remove_dir_all(dir).expect("cleanup");
+    }
+
+    async fn run_review_home_turn(
+        policy: TurnPermissionPolicy,
+        data_dir: Option<PathBuf>,
+    ) -> (
+        Result<ProviderCliOutput, CliTurnError>,
+        PathBuf,
+        Option<String>,
+    ) {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = std::env::temp_dir().join(format!("af-acp-review-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let argv_log = dir.join("argv.log");
+        let script = dir.join("agy");
+        std::fs::write(
+            &script,
+            format!(
+                r#"#!/bin/sh
+printf '%s\n' "$*" > '{}'
+while IFS= read -r line; do
+  id=$(printf '%s' "$line" | sed -n 's/^{{"jsonrpc":"2.0","id":\([0-9]*\),.*/\1/p')
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '{{"jsonrpc":"2.0","id":%s,"result":{{"protocolVersion":1}}}}\n' "$id" ;;
+    *'"method":"session/new"'*)
+      printf '{{"jsonrpc":"2.0","id":%s,"result":{{"sessionId":"review-1"}}}}\n' "$id" ;;
+    *'"method":"session/prompt"'*)
+      printf '{{"jsonrpc":"2.0","id":%s,"result":{{"stopReason":"end_turn"}}}}\n' "$id" ;;
+    *'"method":"session/close"'*)
+      printf '{{"jsonrpc":"2.0","id":%s,"result":{{}}}}\n' "$id"
+      exit 0 ;;
+  esac
+done
+"#,
+                argv_log.display()
+            ),
+        )
+        .expect("write review mock");
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755))
+            .expect("chmod review mock");
+        let mut cmd = Command::new(&script);
+        cmd.args(AGY_ACP_ARGS);
+        let mut turn_plan = plan(ToolProfile::WriteWorker);
+        turn_plan.permission_policy = policy;
+        let host = crate::providers::agy_sandbox_profile::AgyPmSandboxHostContext {
+            data_dir,
+            ..Default::default()
+        };
+        let result = run_agy_acp_turn(
+            cmd,
+            AcpTurnRequest {
+                plan: &turn_plan,
+                cwd: &dir,
+                heartbeat_interval: Duration::from_secs(5),
+                usage_sink: None,
+                file_sink: None,
+                evidence_sink: None,
+                launch_gate: None,
+                cancel_rx: None,
+                tool_approval: None,
+                sandbox_host: Some(&host),
+                clear_inherited_env: false,
+            },
+            |_| {},
+        )
+        .await;
+        let argv = std::fs::read_to_string(&argv_log).ok();
+        (result, dir, argv)
+    }
+
+    #[tokio::test]
+    async fn server_gated_write_policies_run_agy_in_the_review_home() {
+        for policy in [
+            TurnPermissionPolicy::Supervised,
+            TurnPermissionPolicy::BotWorkspaceWrite,
+        ] {
+            let data_dir =
+                std::env::temp_dir().join(format!("af-acp-review-data-{}", uuid::Uuid::new_v4()));
+            let (result, dir, argv) = run_review_home_turn(policy, Some(data_dir.clone())).await;
+            assert!(
+                result.is_ok(),
+                "{policy:?}: {:?}",
+                result.err().map(|e| e.message)
+            );
+            let review_home = data_dir.join(REVIEW_HOME_DIR);
+            assert_eq!(
+                argv.as_deref().map(str::trim),
+                Some(
+                    format!(
+                        "acp --stdio --process-per-session --gemini-dir {} --app-data-dir {REVIEW_APP_DATA_DIR}",
+                        review_home.display()
+                    )
+                    .as_str()
+                ),
+                "{policy:?}"
+            );
+            let settings: Value = serde_json::from_str(
+                &std::fs::read_to_string(
+                    review_home
+                        .join(REVIEW_APP_DATA_DIR)
+                        .join(REVIEW_SETTINGS_FILE),
+                )
+                .expect("review settings"),
+            )
+            .expect("settings json");
+            assert_eq!(settings, json!({ "toolPermission": "request-review" }));
+            std::fs::remove_dir_all(dir).expect("cleanup");
+            std::fs::remove_dir_all(data_dir).expect("cleanup data");
+        }
+    }
+
+    #[tokio::test]
+    async fn auto_policies_keep_the_user_agy_home() {
+        for policy in [
+            TurnPermissionPolicy::WorkspaceAutoEdit,
+            TurnPermissionPolicy::FullBypass,
+        ] {
+            let data_dir =
+                std::env::temp_dir().join(format!("af-acp-review-data-{}", uuid::Uuid::new_v4()));
+            let (result, dir, argv) = run_review_home_turn(policy, Some(data_dir.clone())).await;
+            assert!(
+                result.is_ok(),
+                "{policy:?}: {:?}",
+                result.err().map(|e| e.message)
+            );
+            assert_eq!(
+                argv.as_deref().map(str::trim),
+                Some("acp --stdio --process-per-session"),
+                "{policy:?}"
+            );
+            assert!(!data_dir.join(REVIEW_HOME_DIR).exists(), "{policy:?}");
+            std::fs::remove_dir_all(dir).expect("cleanup");
+        }
+    }
+
+    #[tokio::test]
+    async fn supervised_turn_without_server_data_dir_fails_closed_before_spawn() {
+        let (result, dir, argv) =
+            run_review_home_turn(TurnPermissionPolicy::Supervised, None).await;
+        let err = result.err().expect("missing data dir must fail closed");
+        assert_eq!(err.code, crate::providers::CAPABILITY_UNAVAILABLE_CODE);
+        assert!(argv.is_none(), "agy must not be spawned: {argv:?}");
         std::fs::remove_dir_all(dir).expect("cleanup");
     }
 
