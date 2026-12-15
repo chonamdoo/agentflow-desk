@@ -446,6 +446,16 @@ async fn handle_project_autonomy_put(
         );
     }
 
+    if body
+        .get("tuning")
+        .is_some_and(|t| !t.is_object() && !t.is_null())
+    {
+        return ctx.err(
+            StatusCode::BAD_REQUEST,
+            "invalid_request",
+            "tuning must be an object or null",
+        );
+    }
     let spot_check_percent = match body.pointer("/tuning/spotCheckPercent") {
         None => None,
         Some(Value::Null) => Some(None),

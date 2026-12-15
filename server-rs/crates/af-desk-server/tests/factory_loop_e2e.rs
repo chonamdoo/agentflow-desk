@@ -2293,130 +2293,12 @@ async fn get_inbox(env: &BuildEnv, status: &str) -> Vec<Value> {
     body.as_array().expect("inbox items").clone()
 }
 
+#[path = "support/spot_check_cli.rs"]
+mod spot_check_cli;
 async fn ready_cli_env(label: &str, author: &str) -> (BuildEnv, PathBuf, PathBuf, String) {
     let root = unique_temp_dir(label);
-    let repo_dir = root.join("repo");
-    fs::create_dir_all(&repo_dir).expect("mkdir repo");
-    let git = |args: &[&str]| -> String {
-        let out = af_desk_server::git_env::git_std_command()
-            .arg("-C")
-            .arg(&repo_dir)
-            .args(args)
-            .output()
-            .expect("git");
-        assert!(
-            out.status.success(),
-            "git {:?} failed: {}",
-            args,
-            String::from_utf8_lossy(&out.stderr)
-        );
-        String::from_utf8_lossy(&out.stdout).trim().to_string()
-    };
-    let commit_file = |rel: &str, body: &str, msg: &str| {
-        let p = repo_dir.join(rel);
-        fs::create_dir_all(p.parent().expect("parent")).expect("mkdir");
-        fs::write(&p, body).expect("write");
-        git(&["add", rel]);
-        git(&["commit", "-m", msg]);
-    };
-    git(&["init", "-b", "main"]);
-    git(&["config", "user.name", "Factory T1"]);
-    git(&["config", "user.email", "t1@example.invalid"]);
-    commit_file("src/lib.rs", "pub fn base() {}\n", "init");
-    git(&["checkout", "-b", "feat-t1"]);
-    commit_file("src/feature.rs", "pub fn feat() -> i32 { 42 }\n", "feat");
-    let feat_sha = git(&["rev-parse", "HEAD"]);
-    git(&["checkout", "main"]);
-
-    let af_home = root.join("af-home");
-    fs::create_dir_all(&af_home).expect("af home");
-    let af_stage_file = root.join("af-stage");
-    fs::write(&af_stage_file, "empty").expect("stage");
-    let af_bin = root.join("fake-af.sh");
-    let af_script = format!(
-        r#"#!/bin/sh
-STAGE=$(cat "{stage}")
-case "$1" in
-  host)
-    printf '0190a1b2-c3d4-7e5f-8a9b-0000000000aa\n'
-    ;;
-  status)
-    if [ "${{2-}}" = "--board" ]; then
-      if [ "$STAGE" = "live" ]; then
-        printf '{{"schema":"af-board/1","runs":[{{"run":"run-t1","origin":"issue:101","desired":"live","waiting":{{"kind":"none"}},"card_state":"IDLE"}}],"requests":[],"prs":[]}}\n'
-      elif [ "$STAGE" = "done" ]; then
-        printf '{{"schema":"af-board/1","runs":[{{"run":"run-t1","origin":"issue:101","desired":"done","waiting":{{"kind":"none"}},"card_state":"DONE"}}],"requests":[],"prs":[]}}\n'
-      elif [ "$STAGE" = "published" ]; then
-        printf '{{"schema":"af-board/1","runs":[{{"run":"run-t1","origin":"issue:101","desired":"done","waiting":{{"kind":"none"}},"card_state":"DONE"}}],"requests":[],"prs":[{{"run":"run-t1","sha":"{sha}","url":"https://github.com/acme/demo/pull/101","number":101,"merged":false}}]}}\n'
-      else
-        printf '{{"schema":"af-board/1","runs":[],"requests":[],"prs":[]}}\n'
-      fi
-    else
-      printf '{{"summary":{{"schema":1,"run":"run-t1","outcome":"done","run_done_event_sha256":"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef","sha":"{sha}"}}}}\n'
-    fi
-    ;;
-  start)
-    printf 'live' > "{stage}"
-    printf '{{"run":"run-t1"}}\n'
-    ;;
-  publish)
-    printf 'published' > "{stage}"
-    printf '{{"url":"https://github.com/acme/demo/pull/101","number":101,"sha":"{sha}"}}\n'
-    ;;
-  cost)
-    printf '{{"format":"af-cost/1","currency":"USD","by":"run","summary":{{"calls":0,"usd":0.0,"known_usd":0.0,"usd_missing":0}},"calls":[],"groups":[]}}\n'
-    ;;
-  *)
-    exit 99
-    ;;
-esac
-"#,
-        stage = af_stage_file.display(),
-        sha = feat_sha
-    );
-    fs::write(&af_bin, af_script).expect("write af");
-    fs::set_permissions(&af_bin, fs::Permissions::from_mode(0o755)).expect("chmod af");
-    fs::write(
-        af_home.join("tools.lock.json"),
-        json!({ "schema": 1, "af": { "path": af_bin.display().to_string() } }).to_string(),
-    )
-    .expect("tools lock");
-
-    let gh_pr_file = root.join("gh-pr-state");
-    fs::write(&gh_pr_file, "open_pending").expect("gh pr");
-    let gh_bin = root.join("fake-gh.sh");
-    let gh_script = format!(
-        r#"#!/bin/sh
-if [ "$1" = "api" ] && [ "$2" = "user" ]; then
-  echo '{{"login":"maintainer"}}'
-  exit 0
-fi
-if [ "$1" = "issue" ] && [ "$2" = "list" ]; then
-  echo '[{{"number":101,"title":"Fix S7 gate wiring","body":"Implement S7","author":{{"login":"{author}"}},"labels":[{{"name":"factory"}}],"state":"OPEN","createdAt":"2026-12-06T00:00:00Z","updatedAt":"2026-12-06T00:00:00Z","url":"https://github.com/acme/demo/issues/101"}}]'
-  exit 0
-fi
-if [ "$1" = "issue" ] && [ "$2" = "view" ]; then
-  echo '{{"number":101,"title":"Fix S7 gate wiring","body":"Implement S7","author":{{"login":"{author}"}},"labels":[{{"name":"factory"}}],"state":"OPEN","createdAt":"2026-12-06T00:00:00Z","updatedAt":"2026-12-06T00:00:00Z","url":"https://github.com/acme/demo/issues/101"}}'
-  exit 0
-fi
-if [ "$1" = "pr" ] && [ "$2" = "view" ]; then
-  STATE=$(cat "{pr_state}")
-  if [ "$STATE" = "open_pending" ]; then
-    echo '{{"number":101,"url":"https://github.com/acme/demo/pull/101","state":"OPEN","headRefOid":"{sha}","mergeable":"MERGEABLE","statusCheckRollup":[{{"name":"ci","status":"IN_PROGRESS","conclusion":null}}]}}'
-  elif [ "$STATE" = "open_green" ]; then
-    echo '{{"number":101,"url":"https://github.com/acme/demo/pull/101","state":"OPEN","headRefOid":"{sha}","mergeable":"MERGEABLE","statusCheckRollup":[{{"name":"ci","status":"COMPLETED","conclusion":"SUCCESS"}}]}}'
-  else
-    echo '{{"number":101,"url":"https://github.com/acme/demo/pull/101","state":"MERGED","headRefOid":"{sha}","mergeable":"UNKNOWN","statusCheckRollup":[{{"name":"ci","status":"COMPLETED","conclusion":"SUCCESS"}}]}}'
-  fi
-  exit 0
-fi
-exit 1
-"#,
-        pr_state = gh_pr_file.display(),
-        sha = feat_sha
-    );
-    fs::write(&gh_bin, gh_script).expect("write gh");
-    fs::set_permissions(&gh_bin, fs::Permissions::from_mode(0o755)).expect("chmod gh");
+    let (af_stage_file, gh_pr_file, feat_sha, af_home, gh_bin) =
+        spot_check_cli::ready_cli_files(&root, author, "2026-12-06T00:00:00Z");
 
     let gh_port: Arc<dyn GithubPort> = Arc::new(GhCli::with_bin(gh_bin));
     let af_port: Arc<dyn AfPort> =
@@ -2447,6 +2329,19 @@ exit 1
 #[tokio::test]
 async fn ready_t1_trusted_issue_full_flow_manifest_ci_ready_inbox_and_merge() {
     let (env, af_stage_file, gh_pr_file, feat_sha) = ready_cli_env("ready-t1", "maintainer").await;
+    let mode = format!("/api/projects/{}/autonomy", env.pid);
+    assert_eq!(
+        http_req(
+            env.srv.port(),
+            &env.token,
+            Method::PUT,
+            &mode,
+            Some(json!({"mode":"software_factory","tuning":{"spotCheckPercent":100}}))
+        )
+        .await
+        .0,
+        StatusCode::OK
+    );
     let p1 = env.pass().await;
     assert_eq!(p1.intaken_queued, 1);
     assert_eq!(p1.builds_started, 1);
@@ -2529,12 +2424,75 @@ async fn ready_t1_trusted_issue_full_flow_manifest_ci_ready_inbox_and_merge() {
     assert_eq!(p5.cleanup_events, 1);
     assert_eq!(p5.inbox_resolved, 1);
     assert_eq!(env.item(101).state.stage(), ItemStage::Merged);
+    let (_, merged) = http_req(
+        env.srv.port(),
+        &env.token,
+        Method::GET,
+        &format!("/api/projects/{}/factory/items/{item_id}", env.pid),
+        None,
+    )
+    .await;
+    assert!(
+        merged["item"].get("spotCheck").is_none(),
+        "ordinary manual merge was sampled: {merged}"
+    );
     assert!(get_inbox(&env, "open").await.is_empty());
     let resolved_inbox = get_inbox(&env, "resolved").await;
     assert_eq!(resolved_inbox.len(), 1);
     assert_eq!(resolved_inbox[0]["itemId"], item_id);
 
     env.finish().await;
+}
+
+#[tokio::test]
+async fn merged_large_change_sampling_matrix() {
+    for (mode, percent, expected) in [
+        ("dark_factory", Value::Null, true),
+        ("dark_factory", json!(0), false),
+        ("software_factory", Value::Null, false),
+        ("software_factory", json!(10), true),
+    ] {
+        let (env, af, pr, _) = ready_cli_env("large-public", "maintainer").await;
+        let port = env.srv.port();
+        let token = &env.token;
+        let autonomy = format!("/api/projects/{}/autonomy", env.pid);
+        for bad in [json!("invalid"), json!(9), json!({"spotCheckPercent":101})] {
+            assert_eq!(
+                http_req(
+                    port,
+                    token,
+                    Method::PUT,
+                    &autonomy,
+                    Some(json!({"mode":mode,"tuning":bad}))
+                )
+                .await
+                .0,
+                StatusCode::BAD_REQUEST
+            );
+        }
+        let (status,ack) = http_req(port,token,Method::PUT,&autonomy,Some(json!({"mode":mode,"tuning":{"spotCheckPercent":percent},"limits":{"dailyBudgetUsd":20,"maxReviewableLines":1}}))).await;
+        assert_eq!(status, StatusCode::OK, "{ack}");
+        let factory = format!("/api/projects/{}/factory", env.pid);
+        let tick = format!("{factory}/tick");
+        env.post_ok(&tick, json!({})).await;
+        fs::write(af, "done").unwrap();
+        env.post_ok(&tick, json!({})).await;
+        env.post_ok(&tick, json!({})).await;
+        let (_, state) = http_req(port, token, Method::GET, &factory, None).await;
+        assert_eq!(state["items"][0]["stage"], "held", "{state}");
+        fs::write(pr, "merged").unwrap();
+        env.post_ok(&tick, json!({})).await;
+        let (_, state) = http_req(port, token, Method::GET, &factory, None).await;
+        let row = &state["items"][0];
+        assert_eq!(row["stage"], "merged");
+        if expected {
+            assert_eq!(row["item"]["spotCheck"]["reason"], "large_change");
+            assert_eq!(row["item"]["spotCheck"]["state"], "pending");
+        } else {
+            assert!(row["item"].get("spotCheck").is_none(), "{row}");
+        }
+        env.finish().await;
+    }
 }
 
 #[tokio::test]

@@ -18,6 +18,9 @@ use tokio::net::TcpStream;
 const TOKEN: &str = "factory-followups-set-type-token-0123456789abcdef";
 static SEQ: AtomicU64 = AtomicU64::new(1);
 
+#[path = "support/spot_check_cli.rs"]
+mod spot_check_cli;
+
 struct TempDirGuard(PathBuf);
 
 impl Drop for TempDirGuard {
@@ -57,10 +60,14 @@ fn write_fake_gh(dir: &Path, log_file: &Path) -> PathBuf {
         r#"#!/bin/sh
 echo "$@" >> "{}"
 case "$1 $2" in
+  "api repos/"*"/issues?state=all"*)
+    echo '[]'
+    exit 0
+    ;;
   "issue create")
     case "$*" in
       *"FAIL_GH_TRIGGER"*)
-        echo "simulated gh rate limit" >&2
+        echo "HTTP 429: API rate limit exceeded" >&2
         exit 1
         ;;
       *"PARSE_ERR_TRIGGER"*)
@@ -115,6 +122,9 @@ fn spawn_test_server(root: &Path, gh_bin: &Path) -> (u16, PathBuf, ChildGuard) {
         migrations_dir.to_str().expect("mig utf8"),
     ])
     .env("AFDESK_TEST_GH_BIN", gh_bin)
+    .env("AGENT_FLOW_STATE_ROOT", root.join("af-state"))
+    .env("AFDESK_FACTORY_PASS_MS", "3600000")
+    .env("AFDESK_DISABLE_ROUTINE_SCHEDULER", "1")
     .env("AFDESK_TOKEN", TOKEN)
     .env("AFDESK_VAULT_KEY", "test-vault-secret-not-for-gh")
     .env("AFDESK_HOME", root)
@@ -122,6 +132,9 @@ fn spawn_test_server(root: &Path, gh_bin: &Path) -> (u16, PathBuf, ChildGuard) {
     .env("HOME", &home_dir)
     .stdout(Stdio::piped())
     .stderr(Stdio::inherit());
+    if root.join("fake-af.sh").is_file() {
+        cmd.env("AF_BIN", root.join("fake-af.sh"));
+    }
     let mut child = cmd.spawn().expect("spawn af-desk-server");
     let stdout = child.stdout.take().expect("capture stdout");
     let guard = ChildGuard(Some(child));
@@ -313,6 +326,143 @@ async fn set_type_updates_unstarted_items_and_rejects_started_or_invalid() {
     .await;
     assert_eq!(st, StatusCode::BAD_REQUEST, "{long_err}");
     assert_eq!(long_err["error"]["code"], "invalid_request");
+}
+
+#[tokio::test]
+async fn public_sample_recovers_the_existing_issue_after_server_restart() {
+    for file_with_verdict in [true, false] {
+        let (root, _guard) = unique_temp_dir("public-reconcile");
+        let issue_at = (chrono::Utc::now() + chrono::Duration::seconds(30)).to_rfc3339();
+        let (af, pr, _, af_home, gh) =
+            spot_check_cli::ready_cli_files(&root, "contributor", &issue_at);
+        fs::copy(
+            af_home.join("tools.lock.json"),
+            root.join("tools.lock.json"),
+        )
+        .unwrap();
+        let (port, _, server) = spawn_test_server(&root, &gh);
+        let (code, project) = http_req(port, Method::POST, "/api/projects", Some(json!({"name":"Regression","kind":"github","github":{"owner":"acme","repo":"demo"},"path":root.join("repo")}))).await;
+        assert_eq!(code, StatusCode::CREATED, "{project}");
+        let id = project["project"]["id"].as_str().unwrap();
+        let prefix = format!("/api/projects/{id}");
+        let factory = format!("{prefix}/factory");
+        let tick = format!("{factory}/tick");
+        for (method, url, body) in [
+            (
+                Method::PATCH,
+                "/api/settings".to_owned(),
+                json!({"factory":{"enabled":true}}),
+            ),
+            (
+                Method::PUT,
+                format!("{prefix}/vision"),
+                json!({"vision":"# Goals\n- Check public filing"}),
+            ),
+            (
+                Method::PUT,
+                format!("{prefix}/autonomy"),
+                json!({"mode":"dark_factory","limits":{"dailyBudgetUsd":10}}),
+            ),
+            (Method::POST, tick.clone(), json!({})),
+        ] {
+            let (code, ack) = http_req(port, method, &url, Some(body)).await;
+            assert_eq!(code, StatusCode::OK, "{url}: {ack}");
+        }
+        let (_, list) = http_req(port, Method::GET, &factory, None).await;
+        assert_eq!(list["items"][0]["stage"], "ignored");
+        let iid = list["items"][0]["id"].as_str().unwrap();
+        let detail = format!("{factory}/items/{iid}");
+        let check = format!("{detail}/spot-check");
+        let file = format!("{check}/file-issue");
+        for (path, body) in [
+            (format!("{factory}/admit"), json!({"itemId":iid})),
+            (tick.clone(), json!({})),
+        ] {
+            assert_eq!(
+                http_req(port, Method::POST, &path, Some(body)).await.0,
+                StatusCode::OK
+            );
+        }
+        fs::write(af, "done").unwrap();
+        assert_eq!(
+            http_req(port, Method::POST, &tick, Some(json!({}))).await.0,
+            StatusCode::OK
+        );
+        fs::write(pr, "merged").unwrap();
+        assert_eq!(
+            http_req(port, Method::POST, &tick, Some(json!({}))).await.0,
+            StatusCode::OK
+        );
+        let (_, merged) = http_req(port, Method::GET, &detail, None).await;
+        assert_eq!(merged["item"]["spotCheck"]["state"], "pending");
+        let (status, recorded) = http_req(
+            port,
+            Method::POST,
+            &check,
+            Some(json!({"verdict":"problem","note":"inspect merge","fileIssue":file_with_verdict})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{recorded}");
+        assert_eq!(recorded["item"]["spotCheck"]["state"], "problem");
+        assert_eq!(recorded["issueError"].is_string(), file_with_verdict);
+        if !file_with_verdict {
+            let (status, ack) = http_req(port, Method::POST, &file, Some(json!({}))).await;
+            assert_eq!(status, StatusCode::OK, "{ack}");
+            assert!(ack["issueError"].is_string());
+        }
+        let marker = fs::read_to_string(gh.with_extension("sh.marker")).unwrap();
+        let marker = marker.trim_end();
+        let digest = marker
+            .strip_prefix("<!-- afdesk-spot-check:")
+            .and_then(|s| s.strip_suffix(" -->"))
+            .unwrap();
+        assert_eq!(digest.len(), 64);
+        assert!(digest.bytes().all(|c| c.is_ascii_hexdigit()));
+        drop(server);
+        let (port, _, _restarted) = spawn_test_server(&root, &gh);
+        let candidate = |n, body: &str| json!({"number":n,"html_url":format!("https://github.com/acme/demo/issues/{n}"),"body":body});
+        for (results, expected) in [
+            (
+                json!([candidate(10, &format!("prefix {marker}"))]),
+                "spot_check_publication_missing",
+            ),
+            (
+                json!([candidate(10, marker), candidate(11, marker)]),
+                "spot_check_publication_ambiguous",
+            ),
+        ] {
+            fs::write(gh.with_extension("sh.results"), results.to_string()).unwrap();
+            let (status, ack) = http_req(port, Method::POST, &file, Some(json!({}))).await;
+            assert_eq!(status, StatusCode::CONFLICT, "{ack}");
+            assert_eq!(ack["error"]["code"], expected);
+        }
+        fs::write(
+            gh.with_extension("sh.results"),
+            json!([candidate(11, &format!("different title\n\n{marker}"))]).to_string(),
+        )
+        .unwrap();
+        let (status, ack) = http_req(port, Method::POST, &file, Some(json!({}))).await;
+        assert_eq!(status, StatusCode::OK, "{ack}");
+        assert_eq!(ack["item"]["spotCheck"]["issue"]["number"], 11);
+        assert_eq!(
+            http_req(port, Method::POST, &file, Some(json!({}))).await.0,
+            StatusCode::CONFLICT
+        );
+        let (_, list) = http_req(port, Method::GET, &factory, None).await;
+        let (_, persisted) = http_req(port, Method::GET, &detail, None).await;
+        assert_eq!(
+            persisted["item"]["spotCheck"],
+            list["items"][0]["item"]["spotCheck"]
+        );
+        assert_eq!(persisted["item"]["spotCheck"], ack["item"]["spotCheck"]);
+        assert_eq!(
+            fs::read_to_string(gh.with_extension("sh.creates"))
+                .unwrap()
+                .lines()
+                .count(),
+            1
+        );
+    }
 }
 
 fn pending_sample() -> Value {
@@ -566,9 +716,9 @@ async fn spot_check_concurrent_auto_manual_and_crash_restart_never_duplicate() {
         let (st, filed) = first.await.unwrap();
         assert_eq!(st, StatusCode::OK, "{filed}");
         assert_eq!(filed["spotCheck"]["issue"]["number"], 402);
-        let (st, err) = second.expect("concurrent manual filing must not hang or reach gh");
+        let (st, err) = second.expect("concurrent manual filing must not hang");
         assert_eq!(st, StatusCode::CONFLICT, "{err}");
-        assert_eq!(err["error"]["code"], "spot_check_issue_filed");
+        assert_eq!(err["error"]["code"], "spot_check_publication_missing");
         if let Some(res) = dup_auto {
             let (st, err) = res.expect("concurrent auto filing must not hang or reach gh");
             assert_eq!(st, StatusCode::CONFLICT, "{err}");
@@ -617,7 +767,7 @@ async fn spot_check_concurrent_auto_manual_and_crash_restart_never_duplicate() {
 
     let (st, err) = http_req(port, Method::POST, &crash_file, Some(json!({}))).await;
     assert_eq!(st, StatusCode::CONFLICT, "{err}");
-    assert_eq!(err["error"]["code"], "spot_check_issue_filed");
+    assert_eq!(err["error"]["code"], "spot_check_publication_missing");
     let calls = fs::read_to_string(&log).unwrap();
     assert_eq!(calls.matches("issue create ").count(), 3);
 }
@@ -693,7 +843,10 @@ async fn spot_check_handles_definite_vs_ambiguous_gh_failures_across_restart() {
     )
     .await;
     assert_eq!(st, StatusCode::CONFLICT, "{retry_ambig}");
-    assert_eq!(retry_ambig["error"]["code"], "spot_check_issue_filed");
+    assert_eq!(
+        retry_ambig["error"]["code"],
+        "spot_check_publication_missing"
+    );
 
     let (st, retry_offline) = http_req(
         port,
@@ -1061,7 +1214,7 @@ async fn follow_ups_file_dismiss_and_spot_check_file_issue_e2e() {
     assert!(
         spot_fail["issueError"]
             .as_str()
-            .is_some_and(|s| s.contains("simulated gh rate limit")),
+            .is_some_and(|s| s.contains("rate limit")),
         "{spot_fail}"
     );
     assert_eq!(spot_fail["item"]["spotCheck"]["state"], "problem");

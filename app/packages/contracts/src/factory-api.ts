@@ -1049,7 +1049,7 @@ export type FactoryItemResponse = z.infer<typeof FactoryItemResponse>;
  * `issueError` says why GitHub didn't take the issue ("File issue" tries again); null otherwise.
  */
 export const FactorySpotCheckResponse = z.object({
-  item: FactoryItem,
+  item: z.object({ spotCheck: SpotCheck }),
   issueError: z.string().nullable().default(null),
 });
 export type FactorySpotCheckResponse = z.infer<typeof FactorySpotCheckResponse>;

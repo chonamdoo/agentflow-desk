@@ -308,6 +308,7 @@ pub mod diff_layout {
 }
 
 pub mod factory_incidents_layout {
+    pub const ITEM_SUMMARY_MIN_WIDTH_REM: f32 = 18.0;
     pub const FIELD_MULTILINE_MIN_HEIGHT_PX: f32 = 240.0;
     pub const FIELD_SINGLELINE_HEIGHT_PX: f32 = 36.0;
 }

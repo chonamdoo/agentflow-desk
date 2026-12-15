@@ -25,8 +25,8 @@ use crate::bot_avatars::{render_resolved_bot_avatar, resolve_bot_avatar};
 use crate::composer::floor_char_boundary;
 use crate::icons::{IconName, icon_svg};
 use crate::theme::{
-    MONO_FONT_FAMILY, StatusTone, ThemePalette, border, component_size, danger_pill_colors,
-    radius, space, status_pill, type_scale,
+    MONO_FONT_FAMILY, StatusTone, ThemePalette, border, component_size, danger_pill_colors, radius,
+    space, status_pill, type_scale,
 };
 
 pub(crate) type ChildLayoutProbe = Rc<RefCell<Vec<(String, Bounds<Pixels>)>>>;
@@ -1234,10 +1234,7 @@ pub fn render_composer_hint_chip(palette: &'static ThemePalette, label: &'static
         .child(label)
 }
 
-pub fn render_secondary_button_frame(
-    id: impl Into<gpui::ElementId>,
-    palette: &ThemePalette,
-) -> Stateful<Div> {
+fn button_frame(id: impl Into<gpui::ElementId>) -> Stateful<Div> {
     div()
         .id(id)
         .flex_shrink_0()
@@ -1246,10 +1243,7 @@ pub fn render_secondary_button_frame(
         .px(px(space::S2_5U))
         .py(px(space::S1_5U))
         .rounded(px(radius::MD))
-        .bg(rgb(palette.s2))
-        .hover(|s| s.bg(rgb(palette.s3)))
         .border(px(border::HAIRLINE))
-        .border_color(rgba(palette.line2))
         .flex()
         .items_center()
         .justify_center()
@@ -1257,8 +1251,32 @@ pub fn render_secondary_button_frame(
         .text_size(px(type_scale::XS2))
         .line_height(px(type_scale::LH_XS2))
         .font_weight(FontWeight::MEDIUM)
-        .text_color(rgb(palette.fg2))
         .cursor_pointer()
+}
+
+pub fn render_secondary_button_frame(
+    id: impl Into<gpui::ElementId>,
+    palette: &ThemePalette,
+) -> Stateful<Div> {
+    button_frame(id)
+        .bg(rgb(palette.s2))
+        .hover(|s| s.bg(rgb(palette.s3)))
+        .border_color(rgba(palette.line2))
+        .text_color(rgb(palette.fg2))
+}
+
+pub(crate) fn render_primary_button(
+    id: impl Into<gpui::ElementId>,
+    label: &'static str,
+    palette: &ThemePalette,
+    enabled: bool,
+) -> Stateful<Div> {
+    let (bg, fg) = crate::theme::primary_action_style(palette, enabled);
+    button_frame(id)
+        .bg(bg)
+        .border_color(bg)
+        .text_color(fg)
+        .child(label)
 }
 
 pub fn render_secondary_button(

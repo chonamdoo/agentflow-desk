@@ -486,6 +486,66 @@ impl GhCli {
         Ok(pr)
     }
 
+    pub(super) async fn spot_check_issue_by_marker(
+        &self,
+        repo: &RepoRef,
+        id: &str,
+        since: &str,
+    ) -> Result<Option<Value>, PortError> {
+        let marker = format!("<!-- afdesk-spot-check:{id} -->");
+        let since = chrono::DateTime::parse_from_rfc3339(since)
+            .map_err(|_| PortError::ParseError("invalid filing timestamp".into()))?
+            .with_timezone(&chrono::Utc)
+            .date_naive()
+            .pred_opt()
+            .ok_or_else(|| PortError::ParseError("invalid filing date".into()))?;
+        let slug = repo.slug();
+        let mut result = None;
+        for page in 1..=self.issue_page_limit {
+            let endpoint = format!(
+                "repos/{slug}/issues?state=all&since={since}T00:00:00Z&sort=created&direction=asc&per_page=100&page={page}"
+            );
+            let matches = self
+                .run_gh_json(&["api", &endpoint], "issue listing")
+                .await?;
+            let candidates = matches
+                .as_array()
+                .ok_or_else(|| PortError::ParseError("invalid issue list".into()))?;
+            for issue in candidates {
+                if issue.get("pull_request").is_some() || issue["body"].is_null() {
+                    continue;
+                }
+                let body = issue["body"]
+                    .as_str()
+                    .ok_or_else(|| PortError::ParseError("invalid issue body".into()))?;
+                if !body.lines().any(|line| line == marker) {
+                    continue;
+                }
+                if result.is_some() {
+                    return Err(PortError::Conflict(
+                        "more than one issue has the filing marker".into(),
+                    ));
+                }
+                let n = issue["number"]
+                    .as_u64()
+                    .filter(|&n| n > 0)
+                    .ok_or_else(|| PortError::ParseError("missing issue number".into()))?;
+                let url = format!("https://github.com/{slug}/issues/{n}");
+                if !issue["html_url"]
+                    .as_str()
+                    .is_some_and(|s| s.eq_ignore_ascii_case(&url))
+                {
+                    return Err(PortError::ParseError("unexpected issue URL".into()));
+                }
+                result = Some(serde_json::json!({"number":n, "url":url}));
+            }
+            if candidates.len() < 100 {
+                return Ok(result);
+            }
+        }
+        Err(PortError::Conflict("incomplete marker search".into()))
+    }
+
     pub async fn create_issue(
         &self,
         repo: &RepoRef,

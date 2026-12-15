@@ -41,10 +41,12 @@ pub struct SpotCheckFilingReservation {
     pub sample_key: String,
     pub note: String,
     pub attempt_token: String,
+    pub reconcile_since: Option<String>,
 }
 
 struct SpotCheckPublicationRow {
     status: String,
+    attempt_token: String,
     issue_number: Option<i64>,
     issue_url: Option<String>,
     last_error: Option<String>,
@@ -59,7 +61,7 @@ fn load_spot_check_publication_on_tx(
     sample_key: &str,
 ) -> Result<Option<SpotCheckPublicationRow>, DbError> {
     tx.query_row(
-        "SELECT status, issue_number, issue_url, last_error, started_at, updated_at \
+        "SELECT status, issue_number, issue_url, last_error, started_at, updated_at, attempt_token \
          FROM factory_spot_check_publications \
          WHERE project_id = ?1 AND item_id = ?2 AND sampled_at = ?3 LIMIT 1",
         params![project_id, item_id, sample_key],
@@ -71,6 +73,7 @@ fn load_spot_check_publication_on_tx(
                 last_error: r.get(3)?,
                 started_at: r.get(4)?,
                 updated_at: r.get(5)?,
+                attempt_token: r.get(6)?,
             })
         },
     )
@@ -689,7 +692,11 @@ impl DeskDb {
                     map.insert("mode".to_string(), Value::String(canonical_mode.to_string()));
                     if let Some(percent) = spot_check_percent {
                         let tuning = map.entry("tuning").or_insert_with(|| json!({}));
-                        tuning["spotCheckPercent"] = json!(percent);
+                        if let Some(object) = tuning.as_object_mut() {
+                            object.insert("spotCheckPercent".into(), json!(percent));
+                        } else {
+                            *tuning = json!({ "spotCheckPercent": percent });
+                        }
                     }
                     if let Some(lim) = limits_clone.as_ref() {
                         if lim.is_null() {
@@ -1327,7 +1334,9 @@ impl DeskDb {
                         ),
                     });
                 }
-                let current_state: ItemState = serde_json::from_str(&raw_item)?;
+                let mut raw: Value = serde_json::from_str(&raw_item)?;
+                let previous_sample = raw.as_object_mut().and_then(|obj| obj.remove("spotCheck"));
+                let current_state: ItemState = serde_json::from_value(raw)?;
                 let next_state =
                     next_factory_item_state(&current_state, ev.clone()).map_err(|rejected| {
                         DbError::Conflict {
@@ -1340,9 +1349,8 @@ impl DeskDb {
                 let mut projection = factory_item_projection(&next_state)?;
                 let sample = match ev {
                     ItemEvent::MergedObserved { .. } => sample_observed_merge(tx, &pid, &current_state, &ts)?,
-                    ItemEvent::WatchingCompleted => serde_json::from_str::<Value>(&raw_item)?
-                        .get_mut("spotCheck").map(Value::take),
-                    _ => None,
+                    ItemEvent::RevertedObserved { .. } => previous_sample.filter(|sample| sample["state"] != "pending"),
+                    _ => previous_sample,
                 };
                 if let Some(sample) = sample {
                     projection["spotCheck"] = sample;
@@ -2147,6 +2155,7 @@ impl DeskDb {
                     sample_key,
                     note: normalized_note.clone(),
                     attempt_token,
+                    reconcile_since: None,
                 })
             })
         })
@@ -2204,7 +2213,7 @@ impl DeskDb {
                 let existing =
                     load_spot_check_publication_on_tx(tx, project_id, item_id, &sample_key)?;
                 if let Some(row) = existing.as_ref()
-                    && row.status != "failed"
+                    && row.status == "filed"
                 {
                     return Err(spot_check_publication_conflict(&row.status, Some(row)));
                 }
@@ -2214,20 +2223,28 @@ impl DeskDb {
                         message: "Project has no GitHub repository configured".to_string(),
                     });
                 }
-                let now = now_iso();
-                let attempt_token = reserve_spot_check_publication_on_tx(
-                    tx,
-                    project_id,
-                    item_id,
-                    &sample_key,
-                    &now,
-                )?;
+                let (attempt_token, reconcile_since) = match existing {
+                    Some(row) if row.status != "failed" => {
+                        (row.attempt_token, Some(row.started_at))
+                    }
+                    _ => (
+                        reserve_spot_check_publication_on_tx(
+                            tx,
+                            project_id,
+                            item_id,
+                            &sample_key,
+                            &now_iso(),
+                        )?,
+                        None,
+                    ),
+                };
                 filter_closed_unmerged_merge_checks(&mut item);
                 Ok(SpotCheckFilingReservation {
                     item,
                     sample_key,
                     note: normalized_note,
                     attempt_token,
+                    reconcile_since,
                 })
             })
         })
@@ -2278,7 +2295,7 @@ impl DeskDb {
                     "UPDATE factory_spot_check_publications \
                      SET status = 'filed', issue_number = ?5, issue_url = ?6, last_error = NULL, updated_at = ?7 \
                      WHERE project_id = ?1 AND item_id = ?2 AND sampled_at = ?3 \
-                       AND status = 'filing' AND attempt_token = ?4",
+                       AND status IN ('filing', 'uncertain') AND attempt_token = ?4",
                     params![
                         project_id,
                         item_id,
@@ -4889,6 +4906,101 @@ mod tests {
     }
 
     #[test]
+    fn watched_spot_check_keeps_decisions_and_drops_reverted_pending_samples() {
+        use af_factory_core::{IssueRef, PrRef, TrustKind, WorkType};
+        let db = DeskDb::open_in_memory(Some(&migrations_dir())).unwrap();
+        let (p, _) = db
+            .create_project(&json!({"name":"Watch","path":"/tmp/spot-watch"}))
+            .unwrap();
+        db.set_project_factory_mode_and_sampling_at(
+            &p.id,
+            "software_factory",
+            None,
+            Some(Some(10)),
+            0,
+        )
+        .unwrap();
+        let ts = "2026-12-08T00:00:00Z";
+        for (n, (complete, decided)) in [(true, false), (true, true), (false, false), (false, true)]
+            .into_iter()
+            .enumerate()
+        {
+            let mut state = ItemState::candidate(
+                format!("watch-{n}"),
+                IssueRef {
+                    repo: "acme/demo".into(),
+                    number: n as u64 + 1,
+                    title: "Watch".into(),
+                    author: "outside".into(),
+                    labels: vec![],
+                    created_at: 0,
+                },
+            );
+            state.trust = Some(TrustKind::Admitted);
+            state.data = StageData::Ready {
+                run: "run".into(),
+                done_sha: "abc".into(),
+                head_sha: "abc".into(),
+                pr: PrRef {
+                    number: 8,
+                    url: "https://github.com/acme/demo/pull/8".into(),
+                    head_sha: "abc".into(),
+                },
+            };
+            let initial = db
+                .insert_factory_item_from_issue(
+                    &p.id,
+                    &state,
+                    &ItemEvent::IssueSeen {
+                        trusted: false,
+                        work_type: WorkType::Bug,
+                        request_id: None,
+                    },
+                    ts,
+                )
+                .unwrap();
+            let watched = db
+                .apply_item_event(
+                    &p.id,
+                    &initial.id,
+                    initial.rev,
+                    &ItemEvent::MergedObserved {
+                        sha: "abc".into(),
+                        watch_main_ci: true,
+                        at: 0,
+                    },
+                    ts,
+                )
+                .unwrap();
+            let read =
+                || db.get_factory_item(&p.id, &initial.id).unwrap()["item"]["spotCheck"].clone();
+            assert_eq!(read()["state"], "pending");
+            if decided {
+                db.record_factory_spot_check(
+                    &p.id,
+                    &initial.id,
+                    SpotCheckVerdict::Problem,
+                    Some("watch finding"),
+                )
+                .unwrap();
+            }
+            let before = read();
+            let event = if complete {
+                ItemEvent::WatchingCompleted
+            } else {
+                ItemEvent::RevertedObserved { revert_pr: 11 }
+            };
+            db.apply_item_event(&p.id, &initial.id, watched.rev, &event, ts)
+                .unwrap();
+            if complete || decided {
+                assert_eq!(read(), before);
+            } else {
+                assert!(read().is_null());
+            }
+        }
+    }
+
+    #[test]
     fn spot_check_db_rejects_bom_notes_and_persists_publication_state() {
         let db = DeskDb::open_in_memory(Some(&migrations_dir())).expect("open in-memory db");
         let (proj, _) = db
@@ -4976,14 +5088,9 @@ mod tests {
 
         let dup_while_filing = db
             .reserve_factory_spot_check_issue_filing(&proj.id, "item-bom", true)
-            .unwrap_err();
-        assert!(matches!(
-            dup_while_filing,
-            DbError::Conflict {
-                code: "spot_check_issue_filed",
-                ..
-            }
-        ));
+            .unwrap();
+        assert!(dup_while_filing.reconcile_since.is_some());
+        assert_eq!(dup_while_filing.attempt_token, res.attempt_token);
 
         db.release_factory_spot_check_issue_filing(
             &proj.id,
@@ -5043,16 +5150,11 @@ mod tests {
             "timed out",
         )
         .expect("mark uncertain");
-        let blocked = db
+        let recovery = db
             .reserve_factory_spot_check_issue_filing(&proj.id, "item-uncertain", true)
-            .unwrap_err();
-        assert!(matches!(
-            blocked,
-            DbError::Conflict {
-                code: "spot_check_issue_filed",
-                ..
-            }
-        ));
+            .unwrap();
+        assert!(recovery.reconcile_since.is_some());
+        assert_eq!(recovery.attempt_token, u_res.attempt_token);
     }
 
     #[test]
