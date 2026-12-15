@@ -457,6 +457,7 @@ async fn handle_project_autonomy_put(
         );
     }
     let spot_check_percent = match body.pointer("/tuning/spotCheckPercent") {
+        None if body.get("tuning") == Some(&Value::Null) => Some(None),
         None => None,
         Some(Value::Null) => Some(None),
         Some(value) => match value.as_u64().filter(|n| *n <= 100) {

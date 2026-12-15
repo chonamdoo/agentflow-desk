@@ -72,7 +72,7 @@ fn map_port_error_status_and_code(err: PortError) -> (StatusCode, &'static str, 
             "gh_not_found",
             "GitHub CLI (gh) is not installed".to_string(),
         ),
-        PortError::GhUnauthenticated(m) => (StatusCode::UNAUTHORIZED, "gh_unauthenticated", m),
+        PortError::GhUnauthenticated(_, m) => (StatusCode::UNAUTHORIZED, "gh_unauthenticated", m),
         PortError::NotFound(m) => (StatusCode::NOT_FOUND, "github_not_found", m),
         PortError::Conflict(m) => (StatusCode::CONFLICT, "github_conflict", m),
         PortError::InvalidInput(m) => (StatusCode::BAD_REQUEST, "invalid_request", m),
@@ -517,8 +517,10 @@ pub(super) async fn handle_spot_check_file_issue(
 
 fn is_definite_non_creation_error(err: &PortError) -> bool {
     match err {
-        PortError::GhNotFound | PortError::InvalidInput(_) => true,
-        PortError::GhUnauthenticated(message)
+        PortError::GhNotFound
+        | PortError::InvalidInput(_)
+        | PortError::GhUnauthenticated(Some(4), _) => true,
+        PortError::GhUnauthenticated(_, message)
         | PortError::NotFound(message)
         | PortError::CommandFailed {
             code: Some(_),
@@ -588,7 +590,7 @@ pub(super) async fn publish_reserved_spot_check_issue(
                         "GitHub could not confirm the filing.",
                     ),
                 };
-                return ctx.err(StatusCode::CONFLICT, code, &format!("{reason} No issue was created. Check open and closed issues for the exact marker <!-- afdesk-spot-check:{marker_id} -->, then use File issue to check again. If it remains unresolved, contact the repository maintainer."));
+                return ctx.err(StatusCode::CONFLICT, code, &format!("{reason} This check did not create a new issue. Check open and closed issues for the exact marker <!-- afdesk-spot-check:{marker_id} -->, then use File issue to check again. If it remains unresolved, contact the repository maintainer."));
             }
         }
     } else {
@@ -597,15 +599,26 @@ pub(super) async fn publish_reserved_spot_check_issue(
             "{}\n\n<!-- afdesk-spot-check:{marker_id} -->",
             build_spot_check_issue_body(&item_id, &reservation.item, &reservation.note)
         );
-        let labels = vec![FOLLOW_UP_LABEL.to_string()];
-        let created = match gh
-            .create_issue(&repo, &title, Some(&issue_body), &labels)
-            .await
-        {
+        let publication = match gh.check_spot_check_label(&repo, FOLLOW_UP_LABEL).await {
+            Err(err) => Err((
+                format!(
+                    "Check the {FOLLOW_UP_LABEL} label and repository access before filing: {err}"
+                ),
+                true,
+            )),
+            Ok(()) => gh
+                .create_issue(
+                    &repo,
+                    &title,
+                    Some(&issue_body),
+                    &[FOLLOW_UP_LABEL.to_owned()],
+                )
+                .await
+                .map_err(|err| (err.to_string(), is_definite_non_creation_error(&err))),
+        };
+        let created = match publication {
             Ok(v) => v,
-            Err(err) => {
-                let err_text = err.to_string();
-                let definite_failure = is_definite_non_creation_error(&err);
+            Err((err_text, definite_failure)) => {
                 let pid = project_id.clone();
                 let iid = item_id.clone();
                 let sample_key = reservation.sample_key.clone();
@@ -667,7 +680,7 @@ mod tests {
             "gh_not_found"
         );
         assert_eq!(
-            map_port_error_status_and_code(PortError::GhUnauthenticated("auth".into())).1,
+            map_port_error_status_and_code(PortError::GhUnauthenticated(None, "auth".into())).1,
             "gh_unauthenticated"
         );
         assert_eq!(
@@ -757,7 +770,10 @@ mod tests {
         }
         assert!(is_definite_non_creation_error(&PortError::GhNotFound));
         assert!(!is_definite_non_creation_error(
-            &PortError::GhUnauthenticated("unclassified authentication diagnostic".to_string())
+            &PortError::GhUnauthenticated(
+                Some(1),
+                "unclassified authentication diagnostic".to_string()
+            )
         ));
     }
 }

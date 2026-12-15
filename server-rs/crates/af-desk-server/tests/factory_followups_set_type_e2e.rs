@@ -60,6 +60,10 @@ fn write_fake_gh(dir: &Path, log_file: &Path) -> PathBuf {
         r#"#!/bin/sh
 echo "$@" >> "{}"
 case "$1 $2" in
+  "api repos/acme/demo/labels/codeden-follow-up")
+    echo '{{"name":"codeden-follow-up"}}'
+    exit 0
+    ;;
   "api repos/"*"/issues?state=all"*)
     echo '[]'
     exit 0
@@ -395,6 +399,7 @@ async fn public_sample_recovers_the_existing_issue_after_server_restart() {
         );
         let (_, merged) = http_req(port, Method::GET, &detail, None).await;
         assert_eq!(merged["item"]["spotCheck"]["state"], "pending");
+        fs::write(gh.with_extension("sh.missing-label"), "").unwrap();
         let (status, recorded) = http_req(
             port,
             Method::POST,
@@ -410,6 +415,27 @@ async fn public_sample_recovers_the_existing_issue_after_server_restart() {
             assert_eq!(status, StatusCode::OK, "{ack}");
             assert!(ack["issueError"].is_string());
         }
+        assert!(!gh.with_extension("sh.creates").exists());
+        fs::remove_file(gh.with_extension("sh.missing-label")).unwrap();
+        fs::write(gh.with_extension("sh.auth-required"), "").unwrap();
+        let (status, ack) = http_req(port, Method::POST, &file, Some(json!({}))).await;
+        assert_eq!(status, StatusCode::OK, "{ack}");
+        assert!(
+            ack["issueError"]
+                .as_str()
+                .unwrap()
+                .contains("authentication")
+        );
+        assert!(ack["item"]["spotCheck"]["issue"].is_null());
+        fs::remove_file(gh.with_extension("sh.auth-required")).unwrap();
+        let (status, ack) = http_req(port, Method::POST, &file, Some(json!({}))).await;
+        assert_eq!(status, StatusCode::OK, "{ack}");
+        assert!(
+            ack["issueError"]
+                .as_str()
+                .unwrap()
+                .contains("not confirmed")
+        );
         let marker = fs::read_to_string(gh.with_extension("sh.marker")).unwrap();
         let marker = marker.trim_end();
         let digest = marker
@@ -420,7 +446,7 @@ async fn public_sample_recovers_the_existing_issue_after_server_restart() {
         assert!(digest.bytes().all(|c| c.is_ascii_hexdigit()));
         drop(server);
         let (port, _, _restarted) = spawn_test_server(&root, &gh);
-        let candidate = |n, body: &str| json!({"number":n,"html_url":format!("https://github.com/acme/demo/issues/{n}"),"body":body});
+        let candidate = |n, body: &str| json!({"number":n,"html_url":format!("https://github.com/acme/demo/issues/{n}"),"body":body,"created_at":issue_at});
         for (results, expected) in [
             (
                 json!([candidate(10, &format!("prefix {marker}"))]),
@@ -438,7 +464,7 @@ async fn public_sample_recovers_the_existing_issue_after_server_restart() {
         }
         fs::write(
             gh.with_extension("sh.results"),
-            json!([candidate(11, &format!("different title\n\n{marker}"))]).to_string(),
+            json!([candidate(11, &format!("different title\n\n{marker}")), {"created_at":"2000-01-01T00:00:00Z","body":marker}]).to_string(),
         )
         .unwrap();
         let (status, ack) = http_req(port, Method::POST, &file, Some(json!({}))).await;
@@ -718,7 +744,7 @@ async fn spot_check_concurrent_auto_manual_and_crash_restart_never_duplicate() {
         assert_eq!(filed["spotCheck"]["issue"]["number"], 402);
         let (st, err) = second.expect("concurrent manual filing must not hang");
         assert_eq!(st, StatusCode::CONFLICT, "{err}");
-        assert_eq!(err["error"]["code"], "spot_check_publication_missing");
+        assert_eq!(err["error"]["code"], "spot_check_issue_filed");
         if let Some(res) = dup_auto {
             let (st, err) = res.expect("concurrent auto filing must not hang or reach gh");
             assert_eq!(st, StatusCode::CONFLICT, "{err}");

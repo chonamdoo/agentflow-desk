@@ -2288,6 +2288,13 @@ impl DeskDb {
                 {
                     let existing =
                         load_spot_check_publication_on_tx(tx, project_id, item_id, sample_key)?;
+                    if existing.as_ref().is_some_and(|row| row.status == "filed"
+                        && row.attempt_token == attempt_token && row.issue_number == issue_number
+                        && row.issue_url.as_deref() == issue_url)
+                        && item["spotCheck"]["issue"] == *issue_ref {
+                        filter_closed_unmerged_merge_checks(&mut item);
+                        return Ok(CompleteSpotCheckOutcome::Applied(item));
+                    }
                     return Err(spot_check_publication_conflict("filed", existing.as_ref()));
                 }
                 let now = now_iso();
@@ -5114,6 +5121,20 @@ mod tests {
             )
             .expect("complete filing");
         assert_eq!(completed["spotCheck"]["issue"]["number"], 402);
+        let replay = |token: &str| {
+            db.complete_factory_spot_check_issue_filing(
+                &proj.id,
+                "item-bom",
+                &retry.sample_key,
+                token,
+                &completed["spotCheck"]["issue"],
+            )
+        };
+        assert_eq!(replay(&retry.attempt_token).unwrap(), completed);
+        assert!(matches!(
+            replay(&res.attempt_token),
+            Err(DbError::Conflict { .. })
+        ));
 
         let after_filed = db
             .reserve_factory_spot_check_issue_filing(&proj.id, "item-bom", true)

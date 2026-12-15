@@ -316,7 +316,7 @@ impl GhCli {
             let code = output.status.code();
             let detail = summarize_gh_error(&stderr, &stdout);
             if is_gh_unauthenticated(code, &stderr, &stdout) {
-                return Err(PortError::GhUnauthenticated(detail));
+                return Err(PortError::GhUnauthenticated(code, detail));
             }
             if is_gh_not_found(code, &stderr, &stdout) {
                 return Err(PortError::NotFound(detail));
@@ -367,7 +367,7 @@ impl GhCli {
                     "message": Value::Null
                 })
             }
-            Err(PortError::GhUnauthenticated(_)) => {
+            Err(PortError::GhUnauthenticated(..)) => {
                 disconnected("GitHub CLI(gh) 로그인이 필요합니다 (`gh auth login`).".to_string())
             }
             Err(PortError::GhNotFound) => {
@@ -486,6 +486,23 @@ impl GhCli {
         Ok(pr)
     }
 
+    pub(super) async fn check_spot_check_label(
+        &self,
+        repo: &RepoRef,
+        label: &str,
+    ) -> Result<(), PortError> {
+        let path = format!("repos/{}/labels/{label}", repo.slug());
+        let found = self.run_gh_json(&["api", &path], "follow-up label").await?;
+        if found["name"]
+            .as_str()
+            .is_some_and(|name| name.eq_ignore_ascii_case(label))
+        {
+            Ok(())
+        } else {
+            Err(PortError::ParseError("unexpected follow-up label".into()))
+        }
+    }
+
     pub(super) async fn spot_check_issue_by_marker(
         &self,
         repo: &RepoRef,
@@ -503,7 +520,7 @@ impl GhCli {
         let mut result = None;
         for page in 1..=self.issue_page_limit {
             let endpoint = format!(
-                "repos/{slug}/issues?state=all&since={since}T00:00:00Z&sort=created&direction=asc&per_page=100&page={page}"
+                "repos/{slug}/issues?state=all&since={since}T00:00:00Z&sort=created&direction=desc&per_page=100&page={page}"
             );
             let matches = self
                 .run_gh_json(&["api", &endpoint], "issue listing")
@@ -512,6 +529,15 @@ impl GhCli {
                 .as_array()
                 .ok_or_else(|| PortError::ParseError("invalid issue list".into()))?;
             for issue in candidates {
+                let created = issue["created_at"]
+                    .as_str()
+                    .and_then(|at| DateTime::parse_from_rfc3339(at).ok())
+                    .ok_or_else(|| {
+                        PortError::ParseError("invalid issue creation timestamp".into())
+                    })?;
+                if created.with_timezone(&Utc).date_naive() < since {
+                    return Ok(result);
+                }
                 if issue.get("pull_request").is_some() || issue["body"].is_null() {
                     continue;
                 }

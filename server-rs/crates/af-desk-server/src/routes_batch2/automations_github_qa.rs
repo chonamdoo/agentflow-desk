@@ -2362,7 +2362,7 @@ fn github_port_error_response(
             "gh_not_found",
             "GitHub CLI (gh) is not installed".into(),
         ),
-        PortError::GhUnauthenticated(m) => (StatusCode::UNAUTHORIZED, "gh_unauthenticated", m),
+        PortError::GhUnauthenticated(_, m) => (StatusCode::UNAUTHORIZED, "gh_unauthenticated", m),
         PortError::NotFound(m) => (StatusCode::NOT_FOUND, "github_not_found", m),
         PortError::Conflict(m) => (StatusCode::CONFLICT, "github_merge_conflict", m),
         PortError::InvalidInput(m) => (StatusCode::BAD_REQUEST, "invalid_request", m),
@@ -2667,7 +2667,7 @@ async fn handle_github(
                     Err(
                         err @ (PortError::NotFound(_)
                         | PortError::GhNotFound
-                        | PortError::GhUnauthenticated(_)),
+                        | PortError::GhUnauthenticated(..)),
                     ) => {
                         return Some(github_port_error_response(err, ctx));
                     }

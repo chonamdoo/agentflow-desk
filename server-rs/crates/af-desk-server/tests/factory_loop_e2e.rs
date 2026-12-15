@@ -2470,7 +2470,14 @@ async fn merged_large_change_sampling_matrix() {
                 StatusCode::BAD_REQUEST
             );
         }
-        let (status,ack) = http_req(port,token,Method::PUT,&autonomy,Some(json!({"mode":mode,"tuning":{"spotCheckPercent":percent},"limits":{"dailyBudgetUsd":20,"maxReviewableLines":1}}))).await;
+        let tuning = if percent.is_null() {
+            let (status, ack) = http_req(port, token, Method::PUT, &autonomy, Some(json!({"mode":mode,"tuning":{"spotCheckPercent":if expected {0} else {100}},"limits":{"dailyBudgetUsd":20}}))).await;
+            assert_eq!(status, StatusCode::OK, "{ack}");
+            Value::Null
+        } else {
+            json!({"spotCheckPercent":percent})
+        };
+        let (status,ack) = http_req(port,token,Method::PUT,&autonomy,Some(json!({"mode":mode,"tuning":tuning,"limits":{"dailyBudgetUsd":20,"maxReviewableLines":1}}))).await;
         assert_eq!(status, StatusCode::OK, "{ack}");
         let factory = format!("/api/projects/{}/factory", env.pid);
         let tick = format!("{factory}/tick");

@@ -4572,6 +4572,8 @@ impl FactoryIncidentsPane {
                                 div()
                                     .min_w_0()
                                     .flex_1()
+                                    .text_size(px(type_scale::XS2))
+                                    .line_height(px(type_scale::LH_UI))
                                     .text_color(rgb(color))
                                     .child(message.to_owned()),
                             )
@@ -4610,10 +4612,12 @@ impl FactoryIncidentsPane {
                             .gap(px(space::S2_5U))
                             .child(
                                 div()
-                                    .min_w(gpui::rems(
-                                        factory_incidents_layout::ITEM_SUMMARY_MIN_WIDTH_REM,
-                                    ))
+                                    .min_w_0()
+                                    .max_w_full()
                                     .flex_1()
+                                    .flex_basis(gpui::rems(
+                                        factory_incidents_layout::ITEM_SUMMARY_WIDTH_REM,
+                                    ))
                                     .flex()
                                     .flex_col()
                                     .gap(px(space::S1U))

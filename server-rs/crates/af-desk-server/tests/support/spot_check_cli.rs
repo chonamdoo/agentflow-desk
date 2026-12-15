@@ -110,7 +110,13 @@ if [ "$1" = "api" ] && [ "$2" = "user" ]; then
   echo '{{"login":"maintainer"}}'
   exit 0
 fi
+if [ "$1 $2" = "api repos/acme/demo/labels/codeden-follow-up" ]; then
+  if [ -f "$0.missing-label" ]; then echo 'HTTP 404: label not found' >&2; exit 1; fi
+  echo '{{"name":"codeden-follow-up"}}'
+  exit 0
+fi
 if [ "$1 $2" = "issue create" ]; then
+  if [ -f "$0.auth-required" ]; then echo 'authentication required' >&2; exit 4; fi
   echo create >> "$0.creates"
   while [ "$#" -gt 0 ]; do
     if [ "$1" = "--body" ]; then printf '%s\n' "$2" | tail -1 > "$0.marker"; break; fi

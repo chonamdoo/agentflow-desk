@@ -1251,7 +1251,6 @@ fn button_frame(id: impl Into<gpui::ElementId>) -> Stateful<Div> {
         .text_size(px(type_scale::XS2))
         .line_height(px(type_scale::LH_XS2))
         .font_weight(FontWeight::MEDIUM)
-        .cursor_pointer()
 }
 
 pub fn render_secondary_button_frame(
@@ -1259,6 +1258,7 @@ pub fn render_secondary_button_frame(
     palette: &ThemePalette,
 ) -> Stateful<Div> {
     button_frame(id)
+        .cursor_pointer()
         .bg(rgb(palette.s2))
         .hover(|s| s.bg(rgb(palette.s3)))
         .border_color(rgba(palette.line2))
@@ -1273,6 +1273,7 @@ pub(crate) fn render_primary_button(
 ) -> Stateful<Div> {
     let (bg, fg) = crate::theme::primary_action_style(palette, enabled);
     button_frame(id)
+        .when(enabled, |d| d.cursor_pointer())
         .bg(bg)
         .border_color(bg)
         .text_color(fg)
