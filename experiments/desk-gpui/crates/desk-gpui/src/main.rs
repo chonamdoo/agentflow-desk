@@ -3532,8 +3532,17 @@ impl DeskApp {
             pane.set_on_side_chat(Arc::new(move |sid, question| {
                 backend_for_side_chat.start_side_chat(sid, question);
             }));
+            let backend_for_compaction_policy = backend_for_compact.clone();
+            let compaction_policy_connection = model_connection.clone();
             pane.set_on_compact_session(Arc::new(move |sid| {
                 backend_for_compact.compact_session(sid);
+            }));
+            pane.set_on_update_compaction_policy(Arc::new(move |sid, request| {
+                backend_for_compaction_policy.update_session_compaction_policy(
+                    compaction_policy_connection.load(Ordering::Acquire),
+                    sid,
+                    request,
+                );
             }));
             pane.set_on_export_thread(Arc::new(move |sid, format| {
                 backend_for_export.export_session(sid, format);
@@ -3584,6 +3593,7 @@ impl DeskApp {
                             model: Some(selection.model),
                             effort: Some(selection.effort),
                             account_id: next_account_id,
+                            ..Default::default()
                         },
                         None,
                         registry,
@@ -6049,7 +6059,7 @@ impl DeskApp {
             return;
         }
         let now = Instant::now();
-        if self.center_mode == CenterMode::Project
+        if matches!(self.center_mode, CenterMode::Project | CenterMode::Home)
             && let Some(sid) = self.active_session_id.as_deref()
         {
             let recently_fetched = !force
@@ -7673,6 +7683,33 @@ impl DeskApp {
                             self.thread_pane.update(cx, |pane, cx| {
                                 pane.error_message = Some(err);
                                 cx.notify();
+                            });
+                        }
+                    }
+                }
+                cx.notify();
+            }
+            BackendMsg::SessionCompactionPolicyPatched {
+                connection: _,
+                session_id,
+                result,
+            } => {
+                match result {
+                    Ok(summary) => {
+                        let context_usage = summary.context_usage.clone();
+                        self.status_bar_session_usage_cache
+                            .insert(session_id.clone(), summary);
+                        if self.active_session_id.as_deref() == Some(session_id.as_str()) {
+                            self.thread_pane.update(cx, |pane, cx| {
+                                pane.apply_compaction_policy_result(Ok(context_usage), cx);
+                            });
+                            self.sync_thread_context_tokens(cx);
+                        }
+                    }
+                    Err(err) => {
+                        if self.active_session_id.as_deref() == Some(session_id.as_str()) {
+                            self.thread_pane.update(cx, |pane, cx| {
+                                pane.apply_compaction_policy_result(Err(err), cx);
                             });
                         }
                     }
@@ -11844,6 +11881,9 @@ impl DeskApp {
                     self.agent_config_pane.update(cx, |p, cx| {
                         p.set_response_style(response_style, cx);
                     });
+                    if from_patch {
+                        self.sync_status_bar_usage(true);
+                    }
                 }
                 Err(err) => {
                     self.settings_pane.update(cx, |p, cx| {
@@ -13415,12 +13455,22 @@ impl DeskApp {
     }
 
     fn sync_thread_context_tokens(&self, cx: &mut Context<Self>) {
-        let tokens = self.active_session_id.as_deref().and_then(|sid| {
-            self.status_bar_session_usage_cache
-                .latest_context_tokens(sid)
-        });
+        let (tokens, context_usage) = self
+            .active_session_id
+            .as_deref()
+            .map(|sid| {
+                let tokens = self
+                    .status_bar_session_usage_cache
+                    .latest_context_tokens(sid);
+                let context_usage = self
+                    .status_bar_session_usage_cache
+                    .get(sid)
+                    .and_then(|summary| summary.context_usage.clone());
+                (tokens, context_usage)
+            })
+            .unwrap_or((None, None));
         self.thread_pane.update(cx, |pane, cx| {
-            pane.set_session_context_tokens(tokens, cx);
+            pane.set_session_context_usage(tokens, context_usage, cx);
         });
     }
 
@@ -14839,6 +14889,7 @@ impl DeskApp {
         self.sync_thread_resumable_session(cx);
         self.sync_thread_side_chat_context(cx);
         self.refresh_thread_slash_commands(cx);
+        self.sync_status_bar_usage(true);
         cx.notify();
     }
 
@@ -21544,6 +21595,7 @@ mod tests {
             },
             turns: 4,
             latest_turn_context_tokens: None,
+            context_usage: None,
         };
         let today_usage = TokenCountsSummary {
             total_tokens: 1_250_000,
@@ -21756,6 +21808,7 @@ mod tests {
                 },
                 turns: 1,
                 latest_turn_context_tokens: None,
+                context_usage: None,
             },
         );
         let missing_ctx = ctx_cache.latest_context_tokens("missing-context-large-cumulative");
@@ -21780,6 +21833,7 @@ mod tests {
                 },
                 turns: 10,
                 latest_turn_context_tokens: Some(30_000),
+                context_usage: None,
             },
         );
         let ten_turn_ctx = ctx_cache.latest_context_tokens("ten-short-turns");
@@ -21804,6 +21858,7 @@ mod tests {
                 },
                 turns: 1,
                 latest_turn_context_tokens: Some(165_000),
+                context_usage: None,
             },
         );
         let single_turn_ctx = ctx_cache.latest_context_tokens("single-large-turn");
@@ -21828,6 +21883,7 @@ mod tests {
                 },
                 turns: 11,
                 latest_turn_context_tokens: None,
+                context_usage: None,
             },
         );
         let omitted_after_update = ctx_cache.latest_context_tokens("ten-short-turns");
@@ -21861,6 +21917,7 @@ mod tests {
             },
             turns: 1,
             latest_turn_context_tokens: None,
+            context_usage: None,
         };
         assert_eq!(estimate_latest_turn_context_tokens(&legacy_or_agy), None);
 

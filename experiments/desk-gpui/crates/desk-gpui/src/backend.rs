@@ -227,6 +227,11 @@ pub enum BackendMsg {
         session_id: String,
         result: Result<(), String>,
     },
+    SessionCompactionPolicyPatched {
+        connection: u64,
+        session_id: String,
+        result: Result<UsageSessionSummary, String>,
+    },
     SessionExported {
         session_id: String,
         format: ThreadExportFormat,
@@ -874,6 +879,10 @@ impl BackendMsg {
                 ..
             }
             | Self::SessionModelPatchFailed {
+                connection: generation,
+                ..
+            }
+            | Self::SessionCompactionPolicyPatched {
                 connection: generation,
                 ..
             }
@@ -2469,12 +2478,68 @@ impl BackendController {
             let result = match client.compact_session(&session_id).await {
                 Ok(()) => {
                     refresh_snapshot_and_emit(&client, &rt_slot, &tx).await;
+                    let usage_result = client
+                        .get_usage_session(&session_id)
+                        .await
+                        .map_err(|err| err.to_string());
+                    let _ = tx
+                        .send(BackendMsg::StatusBarSessionUsageLoaded {
+                            session_id: session_id.clone(),
+                            result: usage_result,
+                        })
+                        .await;
                     Ok(())
                 }
                 Err(err) => Err(err.to_string()),
             };
             let _ = tx
                 .send(BackendMsg::SessionCompacted { session_id, result })
+                .await;
+        });
+    }
+
+    pub fn update_session_compaction_policy(
+        &self,
+        connection: u64,
+        session_id: String,
+        request: UpdateSessionRequest,
+    ) {
+        let Some(client) = self.client_for_view(connection) else {
+            let _ = self
+                .ui_tx
+                .try_send(BackendMsg::SessionCompactionPolicyPatched {
+                    connection,
+                    session_id,
+                    result: Err("Desk 서버에 연결되지 않았습니다.".to_string()),
+                });
+            return;
+        };
+        let tx = self.ui_tx.clone();
+        let rt_slot = self.realtime_slot.clone();
+        let active_connection = self.realtime_gen.clone();
+        self.runtime.spawn(async move {
+            let result = match client.update_session(&session_id, &request).await {
+                Ok(_) => {
+                    refresh_connection_snapshot(
+                        &client,
+                        &rt_slot,
+                        &tx,
+                        Some((&active_connection, connection)),
+                    )
+                    .await;
+                    client
+                        .get_usage_session(&session_id)
+                        .await
+                        .map_err(|err| err.to_string())
+                }
+                Err(err) => Err(err.to_string()),
+            };
+            let _ = tx
+                .send(BackendMsg::SessionCompactionPolicyPatched {
+                    connection,
+                    session_id,
+                    result,
+                })
                 .await;
         });
     }
@@ -3253,6 +3318,16 @@ impl BackendController {
                 Some((&active_connection, connection)),
             )
             .await;
+            let usage_result = client
+                .get_usage_session(&session_id)
+                .await
+                .map_err(|err| err.to_string());
+            let _ = tx
+                .send(BackendMsg::StatusBarSessionUsageLoaded {
+                    session_id: session_id.clone(),
+                    result: usage_result,
+                })
+                .await;
             let _ = tx
                 .send(BackendMsg::SessionModelPatched {
                     connection,

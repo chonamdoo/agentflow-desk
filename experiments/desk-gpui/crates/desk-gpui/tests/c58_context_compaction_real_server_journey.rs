@@ -1,0 +1,1108 @@
+use std::fs;
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::TcpStream;
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use desk_protocol::{DeskClient, DeskConfig, HostMode, ProviderRegistry, UpdateSessionRequest};
+use gpui::{AppContext, AsyncApp, Bounds, Entity, Point, WindowBounds, WindowOptions, px, size};
+use serde_json::{Value, json};
+
+use crate::backend::{BackendController, BackendMsg, ConnectionMode};
+use crate::bench::BenchTracker;
+use crate::cli::Args;
+use crate::icons::DeskAssets;
+use crate::thread_pane::{
+    build_session_context_display, should_show_compact_suggestion_for_context,
+};
+use crate::{DeskApp, build_app_keybindings, platform_titlebar_options};
+
+static TEMP_SEQ: AtomicU64 = AtomicU64::new(1);
+
+struct TempDirGuard(PathBuf);
+
+impl Drop for TempDirGuard {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+struct ServerProcess {
+    child: Child,
+}
+
+impl ServerProcess {
+    fn shutdown(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+impl Drop for ServerProcess {
+    fn drop(&mut self) {
+        self.shutdown();
+    }
+}
+
+fn make_temp_dir(prefix: &str) -> PathBuf {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let dir = std::env::temp_dir().join(format!("{prefix}-{}-{nanos}-{seq}", std::process::id()));
+    fs::create_dir_all(&dir).expect("create temp dir");
+    dir
+}
+
+fn resolve_server_binary() -> PathBuf {
+    if let Ok(raw) = std::env::var("AF_DESK_SERVER_BIN") {
+        let candidate = PathBuf::from(raw.trim());
+        if candidate.is_file() {
+            return candidate;
+        }
+    }
+    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let repo_root = manifest_dir
+        .ancestors()
+        .nth(4)
+        .expect("resolve repo root from CARGO_MANIFEST_DIR");
+    let candidate = repo_root.join("server-rs/target/debug/af-desk-server");
+    if candidate.is_file() {
+        return candidate;
+    }
+    let status = Command::new("cargo")
+        .arg("build")
+        .arg("--offline")
+        .arg("--manifest-path")
+        .arg(repo_root.join("server-rs/Cargo.toml"))
+        .arg("-p")
+        .arg("af-desk-server")
+        .arg("--bin")
+        .arg("af-desk-server")
+        .status()
+        .expect("invoke cargo build for af-desk-server");
+    assert!(status.success(), "cargo build af-desk-server failed");
+    assert!(candidate.is_file(), "af-desk-server binary missing");
+    candidate
+}
+
+fn write_fake_c58_cli(dir: &Path, args_log: &Path) -> (PathBuf, PathBuf) {
+    let claude_path = dir.join("claude");
+    let af_path = dir.join("af");
+    let log_str = args_log.display();
+    let claude_script = format!(
+        r#"#!/bin/sh
+set -eu
+case "$*" in
+  *--version*)
+    printf 'claude 2.1.0\n'
+    exit 0
+    ;;
+  *--output-format\ stream-json*|*--output-format\ json*)
+    flat_args=$(printf '%s' "$*" | tr '\n' ' ')
+    printf 'CALL:%s\n' "$flat_args" >> "{log_str}"
+    case "$*" in
+      *"[USAGE:compact-follow]"*)
+        printf '%s\n' '{{"type":"assistant","message":{{"id":"msg-cf-1","model":"claude-sonnet-4-6","usage":{{"input_tokens":25000,"cache_read_input_tokens":5000,"output_tokens":400}}}}}}'
+        printf '%s\n' '{{"type":"result","subtype":"success","is_error":false,"session_id":"cl-c58-2","result":"claude compact follow ok","usage":{{"input_tokens":25000,"cache_read_input_tokens":5000,"output_tokens":400}}}}'
+        ;;
+      *"[USAGE:high]"*)
+        printf '%s\n' '{{"type":"assistant","message":{{"id":"msg-high-1","model":"claude-sonnet-4-6","usage":{{"input_tokens":20000,"cache_read_input_tokens":10000,"output_tokens":500}}}}}}'
+        printf '%s\n' '{{"type":"result","subtype":"success","is_error":false,"session_id":"cl-c58-1","result":"claude high reply","usage":{{"input_tokens":20000,"cache_read_input_tokens":10000,"output_tokens":500}}}}'
+        ;;
+      *"[USAGE:unknown]"*)
+        printf '%s\n' '{{"type":"result","subtype":"success","is_error":false,"session_id":"cl-c58-1","result":"claude unknown reply"}}'
+        ;;
+      *"[USAGE:zero]"*)
+        printf '%s\n' '{{"type":"result","subtype":"success","is_error":false,"session_id":"cl-c58-1","result":"claude zero reply","usage":{{"input_tokens":0,"output_tokens":0}}}}'
+        ;;
+      *)
+        printf '%s\n' '{{"type":"result","subtype":"success","is_error":false,"session_id":"cl-c58-1","result":"claude compact summary ok","usage":{{"input_tokens":1200,"output_tokens":300}}}}'
+        ;;
+    esac
+    ;;
+  *)
+    printf '{{"models":[{{"value":"claude-sonnet-4-6","displayName":"Sonnet 4.6"}},{{"value":"claude-opus-4-6[1m]","displayName":"Opus 4.6 1M"}}]}}\n'
+    ;;
+esac
+"#
+    );
+    fs::write(&claude_path, claude_script).expect("write fake claude");
+    fs::set_permissions(&claude_path, fs::Permissions::from_mode(0o755)).expect("chmod claude");
+
+    let af_script = "#!/bin/sh\necho 'af 0.1.0'\n";
+    fs::write(&af_path, af_script).expect("write fake af");
+    fs::set_permissions(&af_path, fs::Permissions::from_mode(0o755)).expect("chmod af");
+    (claude_path, af_path)
+}
+
+fn init_git_repo(dir: &Path) {
+    fs::create_dir_all(dir).expect("mkdir repo");
+    for args in [
+        &["init", "-b", "main"][..],
+        &["config", "user.name", "C58 Test"],
+        &["config", "user.email", "c58@example.com"],
+    ] {
+        let st = Command::new("git")
+            .args(args)
+            .current_dir(dir)
+            .status()
+            .expect("git init");
+        assert!(st.success(), "git {args:?} failed");
+    }
+    fs::write(dir.join("README.md"), "# c58 repo\n").expect("write README");
+    for args in [&["add", "README.md"][..], &["commit", "-m", "init"]] {
+        let st = Command::new("git")
+            .args(args)
+            .current_dir(dir)
+            .status()
+            .expect("git commit");
+        assert!(st.success(), "git {args:?} failed");
+    }
+}
+
+fn seed_settings_with_fake_claude(data_dir: &Path, claude_bin: &Path) {
+    fs::create_dir_all(data_dir).expect("mkdir data_dir");
+    let settings = json!({
+        "setupCompleted": true,
+        "setup": { "completed": true },
+        "providers": {
+            "claude": { "path": claude_bin.display().to_string() }
+        }
+    });
+    fs::write(
+        data_dir.join("settings.json"),
+        serde_json::to_string_pretty(&settings).expect("encode settings"),
+    )
+    .expect("write settings.json");
+}
+
+fn resolve_migrations_dir() -> PathBuf {
+    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let repo_root = manifest_dir
+        .ancestors()
+        .nth(4)
+        .expect("resolve repo root from CARGO_MANIFEST_DIR");
+    let dir = repo_root.join("server-rs/crates/af-desk-db/migrations");
+    assert!(dir.is_dir(), "migrations dir missing: {}", dir.display());
+    dir
+}
+
+fn start_isolated_server(
+    root: &Path,
+    data_dir: &Path,
+    lock_home: &Path,
+    af_bin: &Path,
+    claude_bin: &Path,
+    token: &str,
+) -> (String, ServerProcess) {
+    fs::create_dir_all(lock_home).expect("mkdir lock_home");
+    let bin = resolve_server_binary();
+    let migrations_dir = resolve_migrations_dir();
+    let state_root = root.join("af-state-root");
+    fs::create_dir_all(&state_root).expect("mkdir state_root");
+    let mut cmd = Command::new(&bin);
+    cmd.arg("--host")
+        .arg("127.0.0.1")
+        .arg("--port")
+        .arg("0")
+        .arg("--data-dir")
+        .arg(data_dir)
+        .arg("--lock-home")
+        .arg(lock_home)
+        .arg("--migrations-dir")
+        .arg(&migrations_dir)
+        .env("AFDESK_TOKEN", token)
+        .env("AFDESK_HOME", data_dir)
+        .env("AF_DESK_HOME", data_dir)
+        .env("HOME", lock_home)
+        .env("AF_BIN", af_bin)
+        .env("AFDESK_TEST_DISCOVERY_BIN_CLAUDE", claude_bin)
+        .env("AFDESK_TEST_DISCOVERY_BIN_CODEX", root.join("absent"))
+        .env("AFDESK_TEST_DISCOVERY_BIN_AGY", root.join("absent"))
+        .env("AGENT_FLOW_STATE_ROOT", &state_root)
+        .env(
+            "PATH",
+            format!(
+                "{}:{}",
+                claude_bin.parent().unwrap_or(root).display(),
+                std::env::var("PATH").unwrap_or_default()
+            ),
+        )
+        .env_remove("AGY_HOME")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::inherit());
+
+    let mut child = cmd.spawn().expect("spawn af-desk-server");
+    let stdout = child.stdout.take().expect("server stdout");
+    let mut reader = BufReader::new(stdout);
+    let mut line = String::new();
+    let n = reader.read_line(&mut line).expect("read ready line");
+    assert!(n > 0, "af-desk-server exited before ready JSON");
+    let ready: Value = serde_json::from_str(line.trim()).expect("parse ready JSON");
+    assert_eq!(ready["ready"], json!(true), "unexpected ready: {ready}");
+    let port = ready["port"].as_u64().expect("ready port");
+    std::thread::spawn(move || {
+        let mut sink = String::new();
+        while reader.read_line(&mut sink).unwrap_or(0) > 0 {
+            sink.clear();
+        }
+    });
+    (format!("http://127.0.0.1:{port}"), ServerProcess { child })
+}
+
+fn http_json(
+    base_url: &str,
+    method: &str,
+    path: &str,
+    token: Option<&str>,
+    body: Option<&Value>,
+) -> (u16, Value) {
+    let addr = base_url
+        .strip_prefix("http://")
+        .expect("http:// base_url");
+    let mut stream = TcpStream::connect(addr).expect("connect server");
+    stream
+        .set_read_timeout(Some(Duration::from_secs(15)))
+        .expect("set timeout");
+    let payload = body
+        .map(|v| serde_json::to_vec(v).expect("encode body"))
+        .unwrap_or_default();
+    let mut req = format!("{method} {path} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n");
+    if let Some(tok) = token {
+        req.push_str(&format!("Authorization: Bearer {tok}\r\n"));
+    }
+    if !payload.is_empty() {
+        req.push_str("Content-Type: application/json\r\n");
+        req.push_str(&format!("Content-Length: {}\r\n", payload.len()));
+    }
+    req.push_str("\r\n");
+    stream.write_all(req.as_bytes()).expect("write headers");
+    if !payload.is_empty() {
+        stream.write_all(&payload).expect("write payload");
+    }
+    let mut raw = Vec::new();
+    stream.read_to_end(&mut raw).expect("read response");
+    let text = String::from_utf8_lossy(&raw);
+    let (head, body_raw) = text.split_once("\r\n\r\n").expect("split HTTP response");
+    let status = head
+        .lines()
+        .next()
+        .and_then(|l| l.split_whitespace().nth(1))
+        .and_then(|s| s.parse::<u16>().ok())
+        .expect("parse HTTP status");
+    let trimmed = body_raw.trim();
+    let parsed = if trimmed.is_empty() {
+        Value::Null
+    } else if head.to_ascii_lowercase().contains("transfer-encoding: chunked") {
+        let mut decoded = String::new();
+        let mut rest = body_raw;
+        while let Some((size_hex, after)) = rest.split_once("\r\n") {
+            let chunk_len = usize::from_str_radix(size_hex.trim(), 16).unwrap_or(0);
+            if chunk_len == 0 {
+                break;
+            }
+            if after.len() >= chunk_len {
+                decoded.push_str(&after[..chunk_len]);
+                rest = &after[chunk_len..];
+                if let Some(stripped) = rest.strip_prefix("\r\n") {
+                    rest = stripped;
+                }
+            } else {
+                break;
+            }
+        }
+        serde_json::from_str(&decoded).unwrap_or(Value::Null)
+    } else {
+        serde_json::from_str(trimmed).unwrap_or(Value::Null)
+    };
+    (status, parsed)
+}
+
+fn pair_device(base_url: &str, host_token: &str, scope: &str, name: &str) -> (String, String, String) {
+    let (st_pair, pair_json) = http_json(
+        base_url,
+        "POST",
+        "/api/network/mobile-pair",
+        Some(host_token),
+        Some(&json!({ "scope": scope, "allowLoopback": true })),
+    );
+    assert_eq!(st_pair, 200, "mobile-pair failed: {st_pair} {pair_json}");
+    let code = pair_json["code"].as_str().expect("pair code");
+    let env_id = pair_json["environmentId"].as_str().expect("env id");
+    let (st_ex, ex_json) = http_json(
+        base_url,
+        "POST",
+        "/api/auth/pair/exchange",
+        None,
+        Some(&json!({
+            "code": code,
+            "deviceName": name,
+            "platform": "macos",
+            "env": env_id,
+        })),
+    );
+    assert_eq!(st_ex, 200, "pair/exchange failed: {st_ex} {ex_json}");
+    let device_id = ex_json["sessionId"].as_str().expect("device sessionId").to_string();
+    let device_token = ex_json["sessionToken"].as_str().expect("device sessionToken").to_string();
+    let bound_base = format!("http://{}", ex_json["boundHost"].as_str().expect("boundHost"));
+    (device_id, device_token, bound_base)
+}
+
+fn wait_server_session_idle(base_url: &str, token: &str, sid: &str, min_turns: usize) {
+    let start = Instant::now();
+    while start.elapsed() < Duration::from_secs(15) {
+        let (st, snap) = http_json(
+            base_url,
+            "GET",
+            &format!("/api/sessions/{sid}/snapshot"),
+            Some(token),
+            None,
+        );
+        if st == 200 {
+            let done_turns = snap["turns"]
+                .as_array()
+                .map(|arr| {
+                    arr.iter()
+                        .filter(|t| {
+                            t["status"] != "running"
+                                && t["status"] != "starting"
+                                && t["status"] != "queued"
+                        })
+                        .count()
+                })
+                .unwrap_or(0);
+            if snap["session"]["status"] == "idle" && done_turns >= min_turns {
+                return;
+            }
+        }
+        std::thread::sleep(Duration::from_millis(30));
+    }
+    panic!("timed out waiting for session {sid} idle with >= {min_turns} turns");
+}
+
+async fn wait_for(cx: &mut AsyncApp, label: &str, timeout: Duration, mut pred: impl FnMut(&mut AsyncApp) -> bool) {
+    let started = Instant::now();
+    while !pred(cx) {
+        assert!(started.elapsed() < timeout, "timed out waiting for {label}");
+        cx.background_executor()
+            .timer(Duration::from_millis(25))
+            .await;
+    }
+}
+
+pub fn run() {
+    let root = make_temp_dir("af-c58-gpui-journey");
+    let _temp_guard = TempDirGuard(root.clone());
+    let data_dir = root.join("data");
+    let lock_home = root.join("lock-home");
+    let bin_dir = root.join("bin");
+    let repo_dir = root.join("demo-repo");
+    fs::create_dir_all(&bin_dir).expect("mkdir bin_dir");
+    init_git_repo(&repo_dir);
+    let args_log = root.join("claude-calls.log");
+    let (claude_bin, af_bin) = write_fake_c58_cli(&bin_dir, &args_log);
+    seed_settings_with_fake_claude(&data_dir, &claude_bin);
+
+    let host_token = "c58-gpui-journey-token-0123456789";
+    let (base_url, server_1) = start_isolated_server(
+        &root,
+        &data_dir,
+        &lock_home,
+        &af_bin,
+        &claude_bin,
+        host_token,
+    );
+    let server_slot: Arc<Mutex<Option<ServerProcess>>> = Arc::new(Mutex::new(Some(server_1)));
+
+    let (st_proj, proj_json) = http_json(
+        &base_url,
+        "POST",
+        "/api/projects",
+        Some(host_token),
+        Some(&json!({
+            "name": "c58-demo-repo",
+            "path": repo_dir.display().to_string(),
+        })),
+    );
+    assert!(st_proj == 200 || st_proj == 201, "create project: {st_proj} {proj_json}");
+    let project_id = proj_json["project"]["id"]
+        .as_str()
+        .or_else(|| proj_json["id"].as_str())
+        .expect("project_id")
+        .to_string();
+
+    let (st_sess, sess_json) = http_json(
+        &base_url,
+        "POST",
+        "/api/sessions",
+        Some(host_token),
+        Some(&json!({
+            "projectId": project_id,
+            "provider": "claude",
+            "model": "claude-sonnet-4-6",
+            "role": "worker",
+            "title": "C58 GPUI Context Session",
+            "cwd": repo_dir.display().to_string(),
+        })),
+    );
+    assert!(st_sess == 200 || st_sess == 201, "create session: {st_sess} {sess_json}");
+    let sid = sess_json["sessionId"]
+        .as_str()
+        .or_else(|| sess_json["session"]["id"].as_str())
+        .expect("session_id")
+        .to_string();
+
+    let (_ro_id, ro_token, ro_base) = pair_device(&base_url, host_token, "mobile:readonly", "C58 Readonly");
+    let (std_id, std_token, std_base) = pair_device(&base_url, host_token, "mobile:standard", "C58 Standard");
+
+    let base_url_for_app = base_url.clone();
+    let sid_for_app = sid.clone();
+    let root_for_restart = root.clone();
+    let data_dir_for_restart = data_dir.clone();
+    let lock_home_for_restart = lock_home.clone();
+    let af_bin_for_restart = af_bin.clone();
+    let claude_bin_for_restart = claude_bin.clone();
+    let args_log_for_app = args_log.clone();
+    let server_slot_app = server_slot.clone();
+
+    let runtime = Arc::new(
+        tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .expect("tokio runtime"),
+    );
+    let (ui_tx, ui_rx) = async_channel::unbounded();
+    let backend = Arc::new(BackendController::new(Arc::clone(&runtime), ui_tx.clone()));
+    let client = DeskClient::new(DeskConfig::new(&base_url_for_app, host_token).expect("cfg"))
+        .expect("client");
+    backend.connect_client(client);
+    let bench = Arc::new(Mutex::new(BenchTracker::start_from(Instant::now(), None, None)));
+    let args = <Args as clap::Parser>::parse_from(["desk-gpui"]);
+    let journey_completed = Arc::new(AtomicBool::new(false));
+    let journey_completed_app = Arc::clone(&journey_completed);
+
+    gpui::Application::new()
+        .with_assets(DeskAssets)
+        .run(move |cx: &mut gpui::App| {
+            cx.bind_keys(build_app_keybindings());
+
+            let backend_for_win = Arc::clone(&backend);
+            let args_win = args.clone();
+            let window_bounds = WindowBounds::Windowed(Bounds::new(
+                Point::new(px(-20000.0), px(-20000.0)),
+                size(px(1440.0), px(900.0)),
+            ));
+            let entity_slot: Arc<Mutex<Option<Entity<DeskApp>>>> = Arc::new(Mutex::new(None));
+            let entity_slot_init = Arc::clone(&entity_slot);
+            let _app_handle = cx
+                .open_window(
+                    WindowOptions {
+                        window_bounds: Some(window_bounds),
+                        titlebar: Some(platform_titlebar_options()),
+                        show: false,
+                        focus: false,
+                        ..Default::default()
+                    },
+                    move |window, cx| {
+                        let entity = cx.new(|cx| {
+                            DeskApp::new(
+                                window,
+                                cx,
+                                &args_win,
+                                backend_for_win,
+                                bench,
+                                ui_rx,
+                                None,
+                                ConnectionMode::Local {
+                                    is_standalone: true,
+                                    identity: None,
+                                },
+                                Some(HostMode::Normal),
+                                None,
+                            )
+                        });
+                        *entity_slot_init.lock().expect("entity_slot") = Some(entity.clone());
+                        entity
+                    },
+                )
+                .expect("open hidden DeskApp window");
+
+            let app_entity = entity_slot
+                .lock()
+                .expect("entity_slot")
+                .take()
+                .expect("DeskApp entity");
+
+        cx.spawn(async move |cx: &mut AsyncApp| {
+            let sid = sid_for_app;
+
+            wait_for(cx, "session metadata loaded", Duration::from_secs(15), |cx| {
+                app_entity
+                    .read_with(cx, |app, _| app.sessions_meta.contains_key(&sid))
+                    .unwrap_or(false)
+            })
+            .await;
+
+            let _ = ui_tx.try_send(BackendMsg::SelectSession(sid.clone()));
+            wait_for(cx, "initial unknown contextUsage loaded in ThreadPane", Duration::from_secs(15), |cx| {
+                app_entity
+                    .read_with(cx, |app, cx| {
+                        let pane = app.thread_pane.read(cx);
+                        pane.session_id.as_deref() == Some(sid.as_str())
+                            && pane.session_context_usage.is_some()
+                    })
+                    .unwrap_or(false)
+            })
+            .await;
+
+            let initial_ctx = app_entity
+                .read_with(cx, |app, cx| {
+                    app.thread_pane
+                        .read(cx)
+                        .session_context_usage
+                        .clone()
+                        .expect("initial context_usage")
+                })
+                .expect("read initial context_usage");
+            assert_eq!(initial_ctx.usage_status, "unknown");
+            assert_eq!(initial_ctx.used_tokens, None);
+            assert_eq!(initial_ctx.context_window_tokens, Some(200_000));
+            assert_eq!(initial_ctx.compaction.owner, "provider");
+            assert_eq!(initial_ctx.compaction.source, "provider_default");
+            assert_eq!(initial_ctx.compaction.auto_compact_count, 0);
+            assert_eq!(initial_ctx.compaction.manual_compact_count, 0);
+            let d_init = build_session_context_display(&initial_ctx);
+            assert!(!d_init.is_observed);
+            assert_eq!(d_init.usage_summary, "미상(—) / 200K · 잔량 —");
+            assert_eq!(d_init.used_percent_clamped, None);
+            eprintln!("C58_STEP1_UNKNOWN_VS_ZERO_INITIAL_VERIFIED");
+
+            let (st_u, _) = http_json(
+                &base_url_for_app,
+                "POST",
+                &format!("/api/sessions/{sid}/messages"),
+                Some(host_token),
+                Some(&json!({ "text": "[USAGE:unknown] turn 1" })),
+            );
+            assert_eq!(st_u, 200);
+            wait_server_session_idle(&base_url_for_app, host_token, &sid, 1);
+            let (st_u_usage, u_usage_json) = http_json(
+                &base_url_for_app,
+                "GET",
+                &format!("/api/usage/sessions/{sid}"),
+                Some(host_token),
+                None,
+            );
+            assert_eq!(st_u_usage, 200);
+            assert_eq!(u_usage_json["turns"], json!(0));
+            assert_eq!(u_usage_json["totals"]["usageStatus"], json!("no_data"));
+            assert_eq!(u_usage_json["contextUsage"]["usageStatus"], json!("unknown"));
+            assert!(u_usage_json["contextUsage"]["usedTokens"].is_null());
+            backend.refresh_status_bar_session_usage(sid.clone());
+            cx.background_executor()
+                .timer(Duration::from_millis(150))
+                .await;
+            wait_for(cx, "post-unknown turn usage", Duration::from_secs(15), |cx| {
+                app_entity
+                    .read_with(cx, |app, cx| {
+                        app.thread_pane
+                            .read(cx)
+                            .session_context_usage
+                            .as_ref()
+                            .is_some_and(|u| u.usage_status == "unknown" && u.used_tokens.is_none())
+                    })
+                    .unwrap_or(false)
+            })
+            .await;
+
+            let (st_z, _) = http_json(
+                &base_url_for_app,
+                "POST",
+                &format!("/api/sessions/{sid}/messages"),
+                Some(host_token),
+                Some(&json!({ "text": "[USAGE:zero] turn 2" })),
+            );
+            assert_eq!(st_z, 200);
+            wait_server_session_idle(&base_url_for_app, host_token, &sid, 2);
+            backend.refresh_status_bar_session_usage(sid.clone());
+            wait_for(cx, "observed zero contextUsage in ThreadPane", Duration::from_secs(15), |cx| {
+                app_entity
+                    .read_with(cx, |app, cx| {
+                        app.thread_pane
+                            .read(cx)
+                            .session_context_usage
+                            .as_ref()
+                            .is_some_and(|u| {
+                                u.usage_status == "observed" && u.used_tokens == Some(0)
+                            })
+                    })
+                    .unwrap_or(false)
+            })
+            .await;
+            let zero_ctx = app_entity
+                .read_with(cx, |app, cx| {
+                    app.thread_pane
+                        .read(cx)
+                        .session_context_usage
+                        .clone()
+                        .expect("zero context_usage")
+                })
+                .expect("read zero context");
+            let d_zero = build_session_context_display(&zero_ctx);
+            assert!(d_zero.is_observed);
+            assert_eq!(d_zero.usage_summary, "0 / 200K · 잔량 200K · 0%");
+            assert_eq!(d_zero.used_percent_clamped, Some(0.0));
+            eprintln!("C58_STEP2_OBSERVED_ZERO_VERIFIED");
+
+            let expected_conn = backend.connection_generation();
+            backend.refresh_settings_document();
+            wait_for(cx, "settings document loaded for current connection", Duration::from_secs(15), |cx| {
+                app_entity
+                    .read_with(cx, |app, _| {
+                        app.settings_document_connection.load(Ordering::Acquire) == expected_conn
+                    })
+                    .unwrap_or(false)
+            })
+            .await;
+            eprintln!("C58_STEP2B_SETTINGS_DOC_READY conn={expected_conn}");
+
+            app_entity
+                .update(cx, |app, cx| {
+                    app.settings_pane.update(cx, |pane, cx| {
+                        pane.apply_global_compaction_threshold(50, cx);
+                    });
+                })
+                .expect("apply global 50% threshold");
+            wait_for(cx, "global 50% inherited into ThreadPane", Duration::from_secs(15), |cx| {
+                app_entity
+                    .read_with(cx, |app, cx| {
+                        app.thread_pane
+                            .read(cx)
+                            .session_context_usage
+                            .as_ref()
+                            .is_some_and(|u| {
+                                u.compaction.source == "user_setting"
+                                    && u.compaction.owner == "user"
+                                    && u.compaction.inherited_from.as_deref() == Some("global")
+                                    && u.compaction.threshold_percent == Some(50)
+                                    && u.compaction.threshold_tokens == Some(100_000)
+                            })
+                    })
+                    .unwrap_or(false)
+            })
+            .await;
+            eprintln!("C58_STEP2C_GLOBAL_50_INHERITED_VERIFIED");
+
+            let conn_gen = backend.connection_generation();
+            backend.update_session_model(
+                conn_gen,
+                sid.clone(),
+                1,
+                UpdateSessionRequest {
+                    provider: Some("claude".to_string()),
+                    model: Some(Some("claude-opus-4-6[1m]".to_string())),
+                    ..Default::default()
+                },
+                None,
+                ProviderRegistry::default(),
+            );
+            wait_for(cx, "model switch updates contextWindow to 1M and threshold to 500K", Duration::from_secs(15), |cx| {
+                app_entity
+                    .read_with(cx, |app, cx| {
+                        app.thread_pane
+                            .read(cx)
+                            .session_context_usage
+                            .as_ref()
+                            .is_some_and(|u| {
+                                u.model.as_deref() == Some("claude-opus-4-6[1m]")
+                                    && u.context_window_tokens == Some(1_000_000)
+                                    && u.remaining_tokens == Some(1_000_000)
+                                    && u.compaction.threshold_tokens == Some(500_000)
+                            })
+                    })
+                    .unwrap_or(false)
+            })
+            .await;
+            eprintln!("C58_STEP3_MODEL_SWITCH_WINDOW_VERIFIED");
+
+            backend.update_session_model(
+                conn_gen,
+                sid.clone(),
+                2,
+                UpdateSessionRequest {
+                    provider: Some("claude".to_string()),
+                    model: Some(Some("claude-sonnet-4-6".to_string())),
+                    ..Default::default()
+                },
+                None,
+                ProviderRegistry::default(),
+            );
+            wait_for(cx, "model switch back to 200K", Duration::from_secs(15), |cx| {
+                app_entity
+                    .read_with(cx, |app, cx| {
+                        app.thread_pane
+                            .read(cx)
+                            .session_context_usage
+                            .as_ref()
+                            .is_some_and(|u| {
+                                u.model.as_deref() == Some("claude-sonnet-4-6")
+                                    && u.context_window_tokens == Some(200_000)
+                                    && u.compaction.threshold_tokens == Some(100_000)
+                            })
+                    })
+                    .unwrap_or(false)
+            })
+            .await;
+
+            app_entity
+                .update(cx, |app, cx| {
+                    app.thread_pane.update(cx, |pane, cx| {
+                        pane.apply_session_compaction_custom_percent(10, cx);
+                    });
+                })
+                .expect("apply session custom 10%");
+            wait_for(cx, "session_override 10% reflected in ThreadPane", Duration::from_secs(15), |cx| {
+                app_entity
+                    .read_with(cx, |app, cx| {
+                        let pane = app.thread_pane.read(cx);
+                        !pane.compaction_policy_pending
+                            && pane.session_context_usage.as_ref().is_some_and(|u| {
+                                u.compaction.source == "session_override"
+                                    && u.compaction.owner == "session"
+                                    && u.compaction.threshold_percent == Some(10)
+                                    && u.compaction.threshold_tokens == Some(20_000)
+                            })
+                    })
+                    .unwrap_or(false)
+            })
+            .await;
+
+            app_entity
+                .update(cx, |app, cx| {
+                    app.thread_pane.update(cx, |pane, cx| {
+                        pane.delegate_session_compaction_to_provider(cx);
+                    });
+                })
+                .expect("delegate session to provider");
+            wait_for(cx, "session_provider_delegation reflected", Duration::from_secs(15), |cx| {
+                app_entity
+                    .read_with(cx, |app, cx| {
+                        let pane = app.thread_pane.read(cx);
+                        !pane.compaction_policy_pending
+                            && pane.session_context_usage.as_ref().is_some_and(|u| {
+                                u.compaction.source == "session_provider_delegation"
+                                    && u.compaction.owner == "provider"
+                                    && u.compaction.threshold_percent.is_none()
+                                    && u.compaction.threshold_tokens.is_none()
+                            })
+                    })
+                    .unwrap_or(false)
+            })
+            .await;
+
+            app_entity
+                .update(cx, |app, cx| {
+                    app.thread_pane.update(cx, |pane, cx| {
+                        pane.release_session_compaction_override(cx);
+                    });
+                })
+                .expect("release override to inherit global");
+            wait_for(cx, "inherit restores user_setting 50%", Duration::from_secs(15), |cx| {
+                app_entity
+                    .read_with(cx, |app, cx| {
+                        let pane = app.thread_pane.read(cx);
+                        !pane.compaction_policy_pending
+                            && pane.session_context_usage.as_ref().is_some_and(|u| {
+                                u.compaction.source == "user_setting"
+                                    && u.compaction.owner == "user"
+                                    && u.compaction.threshold_percent == Some(50)
+                                    && u.compaction.threshold_tokens == Some(100_000)
+                            })
+                    })
+                    .unwrap_or(false)
+            })
+            .await;
+
+            app_entity
+                .update(cx, |app, cx| {
+                    app.settings_pane.update(cx, |pane, cx| {
+                        pane.clear_global_compaction_threshold(cx);
+                    });
+                })
+                .expect("clear global threshold");
+            wait_for(cx, "clearing global reverts to provider_default", Duration::from_secs(15), |cx| {
+                app_entity
+                    .read_with(cx, |app, cx| {
+                        app.thread_pane
+                            .read(cx)
+                            .session_context_usage
+                            .as_ref()
+                            .is_some_and(|u| {
+                                u.compaction.source == "provider_default"
+                                    && u.compaction.owner == "provider"
+                                    && u.compaction.threshold_percent.is_none()
+                            })
+                    })
+                    .unwrap_or(false)
+            })
+            .await;
+            eprintln!("C58_STEP4_OWNER_OVERRIDE_DELEGATE_RELEASE_VERIFIED");
+
+            app_entity
+                .update(cx, |app, cx| {
+                    app.thread_pane.update(cx, |pane, cx| {
+                        pane.apply_session_compaction_custom_percent(10, cx);
+                    });
+                })
+                .expect("re-apply custom 10% for actual compaction test");
+            wait_for(cx, "custom 10% active", Duration::from_secs(15), |cx| {
+                app_entity
+                    .read_with(cx, |app, cx| {
+                        let pane = app.thread_pane.read(cx);
+                        !pane.compaction_policy_pending
+                            && pane.session_context_usage.as_ref().is_some_and(|u| {
+                                u.compaction.source == "session_override"
+                                    && u.compaction.threshold_percent == Some(10)
+                            })
+                    })
+                    .unwrap_or(false)
+            })
+            .await;
+
+            let (st_hi, _) = http_json(
+                &base_url_for_app,
+                "POST",
+                &format!("/api/sessions/{sid}/messages"),
+                Some(host_token),
+                Some(&json!({ "text": "[USAGE:high] turn 3 exceeds 10% threshold" })),
+            );
+            assert_eq!(st_hi, 200);
+            wait_server_session_idle(&base_url_for_app, host_token, &sid, 3);
+            backend.refresh_status_bar_session_usage(sid.clone());
+            wait_for(cx, "wouldTrigger true while counts remain 0", Duration::from_secs(15), |cx| {
+                app_entity
+                    .read_with(cx, |app, cx| {
+                        app.thread_pane
+                            .read(cx)
+                            .session_context_usage
+                            .as_ref()
+                            .is_some_and(|u| {
+                                u.used_tokens == Some(30_000)
+                                    && u.compaction.would_trigger == Some(true)
+                                    && u.compaction.auto_compact_count == 0
+                                    && u.compaction.manual_compact_count == 0
+                                    && u.compaction.total_compact_count == 0
+                            })
+                    })
+                    .unwrap_or(false)
+            })
+            .await;
+            let pre_compact_ctx = app_entity
+                .read_with(cx, |app, cx| {
+                    app.thread_pane
+                        .read(cx)
+                        .session_context_usage
+                        .clone()
+                        .expect("pre_compact_ctx")
+                })
+                .expect("read pre_compact_ctx");
+            assert!(should_show_compact_suggestion_for_context(
+                false,
+                Some(&pre_compact_ctx),
+                None,
+                false
+            ));
+
+            let (st_cf, _) = http_json(
+                &base_url_for_app,
+                "POST",
+                &format!("/api/sessions/{sid}/messages"),
+                Some(host_token),
+                Some(&json!({ "text": "[USAGE:compact-follow] turn 4 auto compact" })),
+            );
+            assert_eq!(st_cf, 200);
+            wait_server_session_idle(&base_url_for_app, host_token, &sid, 4);
+            backend.refresh_status_bar_session_usage(sid.clone());
+            wait_for(cx, "actual autoCompactCount incremented to 1", Duration::from_secs(15), |cx| {
+                app_entity
+                    .read_with(cx, |app, cx| {
+                        app.thread_pane
+                            .read(cx)
+                            .session_context_usage
+                            .as_ref()
+                            .is_some_and(|u| {
+                                u.compaction.auto_compact_count == 1
+                                    && u.compaction.manual_compact_count == 0
+                                    && u.compaction.total_compact_count == 1
+                            })
+                    })
+                    .unwrap_or(false)
+            })
+            .await;
+
+            let calls_raw = fs::read_to_string(&args_log_for_app).expect("read args_log");
+            let calls: Vec<&str> = calls_raw.lines().collect();
+            assert!(
+                calls.len() >= 4,
+                "expected >= 4 CLI calls, got {}: {calls_raw}",
+                calls.len()
+            );
+            assert!(
+                !calls[3].contains("--resume"),
+                "turn 4 auto-compact reseed must not pass --resume: {}",
+                calls[3]
+            );
+
+            app_entity
+                .update(cx, |app, cx| {
+                    app.thread_pane.update(cx, |pane, cx| {
+                        pane.trigger_manual_compact(cx);
+                    });
+                })
+                .expect("trigger manual compact");
+            wait_for(cx, "actual manualCompactCount incremented to 1 and total to 2", Duration::from_secs(15), |cx| {
+                app_entity
+                    .read_with(cx, |app, cx| {
+                        app.thread_pane
+                            .read(cx)
+                            .session_context_usage
+                            .as_ref()
+                            .is_some_and(|u| {
+                                u.compaction.auto_compact_count == 1
+                                    && u.compaction.manual_compact_count == 1
+                                    && u.compaction.total_compact_count == 2
+                            })
+                    })
+                    .unwrap_or(false)
+            })
+            .await;
+            eprintln!("C58_STEP5_ACTUAL_AUTO_AND_MANUAL_COMPACTION_COUNTS_VERIFIED");
+
+            let (st_ro_patch, _) = http_json(
+                &ro_base,
+                "PATCH",
+                &format!("/api/sessions/{sid}"),
+                Some(&ro_token),
+                Some(&json!({ "autoCompactMode": "custom", "autoCompactThresholdPercent": 80 })),
+            );
+            assert_eq!(st_ro_patch, 403, "readonly PATCH session must return 403");
+            let (st_ro_compact, _) = http_json(
+                &ro_base,
+                "POST",
+                &format!("/api/sessions/{sid}/compact"),
+                Some(&ro_token),
+                None,
+            );
+            assert_eq!(st_ro_compact, 403, "readonly POST compact must return 403");
+            let (st_ro_settings, _) = http_json(
+                &ro_base,
+                "PATCH",
+                "/api/settings",
+                Some(&ro_token),
+                Some(&json!({ "compaction": { "autoCompactThresholdPercent": 80 } })),
+            );
+            assert_eq!(st_ro_settings, 403, "readonly PATCH settings must return 403");
+
+            let (st_rev_del, _) = http_json(
+                &base_url_for_app,
+                "DELETE",
+                &format!("/api/network/devices/{std_id}"),
+                Some(host_token),
+                None,
+            );
+            assert_eq!(st_rev_del, 200, "revoke standard device");
+            let (st_rev_patch, _) = http_json(
+                &std_base,
+                "PATCH",
+                &format!("/api/sessions/{sid}"),
+                Some(&std_token),
+                Some(&json!({ "autoCompactMode": "provider" })),
+            );
+            assert_eq!(st_rev_patch, 401, "revoked device PATCH must return 401");
+
+            if let Ok(mut g) = server_slot_app.lock()
+                && let Some(mut srv) = g.take()
+            {
+                srv.shutdown();
+            }
+            cx.background_executor()
+                .timer(Duration::from_millis(200))
+                .await;
+            let (base_url_after, srv_after) = start_isolated_server(
+                &root_for_restart,
+                &data_dir_for_restart,
+                &lock_home_for_restart,
+                &af_bin_for_restart,
+                &claude_bin_for_restart,
+                host_token,
+            );
+            if let Ok(mut g) = server_slot_app.lock() {
+                *g = Some(srv_after);
+            }
+
+            let gen_before = backend.connection_generation();
+            let client_after =
+                DeskClient::new(DeskConfig::new(&base_url_after, host_token).expect("cfg after"))
+                    .expect("client after");
+            backend.connect_client(client_after);
+            wait_for(cx, "GPUI reconnect after server restart", Duration::from_secs(15), |cx| {
+                backend.connection_generation() > gen_before
+                    && app_entity
+                        .read_with(cx, |app, _| app.sessions_meta.contains_key(&sid))
+                        .unwrap_or(false)
+            })
+            .await;
+            let _ = ui_tx.try_send(BackendMsg::SelectSession(sid.clone()));
+            backend.refresh_status_bar_session_usage(sid.clone());
+            wait_for(cx, "C58 policy and counts persisted across restart", Duration::from_secs(15), |cx| {
+                app_entity
+                    .read_with(cx, |app, cx| {
+                        app.thread_pane
+                            .read(cx)
+                            .session_context_usage
+                            .as_ref()
+                            .is_some_and(|u| {
+                                u.compaction.source == "session_override"
+                                    && u.compaction.owner == "session"
+                                    && u.compaction.threshold_percent == Some(10)
+                                    && u.compaction.auto_compact_count == 1
+                                    && u.compaction.manual_compact_count == 1
+                                    && u.compaction.total_compact_count == 2
+                            })
+                    })
+                    .unwrap_or(false)
+            })
+            .await;
+            eprintln!("C58_STEP6_READONLY_REVOKE_AND_RESTART_PERSISTENCE_VERIFIED");
+
+            if let Ok(mut g) = server_slot_app.lock()
+                && let Some(mut srv) = g.take()
+            {
+                srv.shutdown();
+            }
+            journey_completed_app.store(true, Ordering::SeqCst);
+            eprintln!("C58_CONTEXT_COMPACTION_REAL_SERVER_JOURNEY: PASSED");
+            let _ = std::io::stdout().flush();
+            let _ = std::io::stderr().flush();
+            let _ = cx.update(|cx| cx.quit());
+        })
+        .detach();
+    });
+
+    if let Ok(mut g) = server_slot.lock()
+        && let Some(mut srv) = g.take()
+    {
+        srv.shutdown();
+    }
+    assert!(
+        journey_completed.load(Ordering::SeqCst),
+        "GPUI Application::run exited before C58 journey completed"
+    );
+}

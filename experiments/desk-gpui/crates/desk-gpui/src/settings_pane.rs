@@ -81,6 +81,7 @@ impl SettingsTab {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum SettingsTextField {
     ResponseStyleCustom,
+    GlobalCompactionThreshold,
     CustomModelId,
     CustomModelLabel,
     HttpEndpointHost,
@@ -581,6 +582,34 @@ fn sync_response_style_custom_buffer(
     }
 }
 
+fn sync_global_compaction_threshold_buffer(
+    active_field: Option<SettingsTextField>,
+    threshold_percent: Option<u8>,
+    buf: &mut ComposerBuffer,
+) {
+    let target = threshold_percent
+        .map(|pct| pct.to_string())
+        .unwrap_or_else(|| "50".to_string());
+    if active_field != Some(SettingsTextField::GlobalCompactionThreshold) && buf.text() != target {
+        let mut next = ComposerBuffer::new();
+        next.replace_text_in_range(None, &target);
+        *buf = next;
+    }
+}
+
+pub fn parse_compaction_threshold_percent(raw: &str) -> Option<u8> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || !trimmed.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let val = trimmed.parse::<u16>().ok()?;
+    if (1..=100).contains(&val) {
+        Some(val as u8)
+    } else {
+        None
+    }
+}
+
 pub(crate) const COMPUTER_ADHOC_SIGNING_NOTICE: &str = "개발 빌드(임시 서명)라서 다시 빌드할 때마다 권한이 풀립니다. 권한이 풀렸다면 시스템 설정에서 AgentFlow를 지운 뒤 다시 허용해 주시기 바랍니다. 임시 서명 빌드에서는 권한을 다시 허용해도 봇의 컴퓨터 제어 연결이 거부될 수 있으므로, 정식 서명으로 다시 빌드해 주시기 바랍니다.";
 
 pub(crate) fn computer_permission_badge(granted: bool) -> (&'static str, &'static str, StatusTone) {
@@ -879,6 +908,7 @@ pub struct SettingsPane {
     pub notice: Option<(String, bool)>,
     pub active_field: Option<SettingsTextField>,
     pub response_style_custom_input: ComposerBuffer,
+    pub global_compaction_threshold_input: ComposerBuffer,
     pub custom_model_id: ComposerBuffer,
     pub custom_model_label: ComposerBuffer,
     pub http_host_input: ComposerBuffer,
@@ -948,6 +978,11 @@ impl SettingsPane {
             notice: None,
             active_field: None,
             response_style_custom_input: ComposerBuffer::default(),
+            global_compaction_threshold_input: {
+                let mut buf = ComposerBuffer::new();
+                buf.replace_text_in_range(None, "50");
+                buf
+            },
             custom_model_id: ComposerBuffer::default(),
             custom_model_label: ComposerBuffer::default(),
             http_host_input: ComposerBuffer::default(),
@@ -1112,6 +1147,13 @@ impl SettingsPane {
                 &mut self.response_style_custom_input,
             );
         }
+        if self.settings_sync.pending_patches == 0 {
+            sync_global_compaction_threshold_buffer(
+                self.active_field,
+                self.settings.effective_auto_compact_threshold_percent(),
+                &mut self.global_compaction_threshold_input,
+            );
+        }
         self.raw_providers = parse_picker_providers(raw_providers);
         self.projects = projects
             .iter()
@@ -1173,6 +1215,11 @@ impl SettingsPane {
             false
         };
         if from_patch || self.settings_sync.pending_patches == 0 {
+            sync_global_compaction_threshold_buffer(
+                self.active_field,
+                self.settings.effective_auto_compact_threshold_percent(),
+                &mut self.global_compaction_threshold_input,
+            );
             self.busy = false;
         }
         if from_patch && saved_style {
@@ -1433,6 +1480,9 @@ impl SettingsPane {
     fn active_composer(&self) -> Option<&ComposerBuffer> {
         match self.active_field? {
             SettingsTextField::ResponseStyleCustom => Some(&self.response_style_custom_input),
+            SettingsTextField::GlobalCompactionThreshold => {
+                Some(&self.global_compaction_threshold_input)
+            }
             SettingsTextField::CustomModelId => Some(&self.custom_model_id),
             SettingsTextField::CustomModelLabel => Some(&self.custom_model_label),
             SettingsTextField::HttpEndpointHost => Some(&self.http_host_input),
@@ -1445,6 +1495,9 @@ impl SettingsPane {
     fn active_composer_mut(&mut self) -> Option<&mut ComposerBuffer> {
         match self.active_field? {
             SettingsTextField::ResponseStyleCustom => Some(&mut self.response_style_custom_input),
+            SettingsTextField::GlobalCompactionThreshold => {
+                Some(&mut self.global_compaction_threshold_input)
+            }
             SettingsTextField::CustomModelId => Some(&mut self.custom_model_id),
             SettingsTextField::CustomModelLabel => Some(&mut self.custom_model_label),
             SettingsTextField::HttpEndpointHost => Some(&mut self.http_host_input),
@@ -1584,6 +1637,9 @@ impl SettingsPane {
                 match field {
                     SettingsTextField::ResponseStyleCustom => {
                         self.submit_response_style_custom(cx);
+                    }
+                    SettingsTextField::GlobalCompactionThreshold => {
+                        self.submit_global_compaction_threshold(cx);
                     }
                     SettingsTextField::CustomModelId | SettingsTextField::CustomModelLabel => {
                         self.submit_custom_model(cx);
@@ -2211,9 +2267,58 @@ impl SettingsPane {
             .child(label.into())
     }
 
+    pub fn apply_global_compaction_threshold(&mut self, pct: u8, cx: &mut Context<Self>) {
+        if !(1..=100).contains(&pct) {
+            self.notice = Some((
+                "자동 압축 임계값은 1~100 사이 정수여야 합니다.".to_string(),
+                true,
+            ));
+            cx.notify();
+            return;
+        }
+        self.settings.compaction.auto_compact_threshold_percent = Some(pct);
+        self.settings.auto_compact_threshold_percent = Some(pct);
+        let mut next = ComposerBuffer::new();
+        next.replace_text_in_range(None, &pct.to_string());
+        self.global_compaction_threshold_input = next;
+        self.active_field = None;
+        self.notice = None;
+        self.dispatch_settings_patch(json!({
+            "compaction": { "autoCompactThresholdPercent": pct }
+        }));
+        cx.notify();
+    }
+
+    pub fn submit_global_compaction_threshold(&mut self, cx: &mut Context<Self>) {
+        let Some(pct) = parse_compaction_threshold_percent(self.global_compaction_threshold_input.text()) else {
+            self.notice = Some((
+                "자동 압축 임계값은 1~100 사이 정수여야 합니다.".to_string(),
+                true,
+            ));
+            cx.notify();
+            return;
+        };
+        self.apply_global_compaction_threshold(pct, cx);
+    }
+
+    pub fn clear_global_compaction_threshold(&mut self, cx: &mut Context<Self>) {
+        self.settings.compaction.auto_compact_threshold_percent = None;
+        self.settings.auto_compact_threshold_percent = None;
+        let mut next = ComposerBuffer::new();
+        next.replace_text_in_range(None, "50");
+        self.global_compaction_threshold_input = next;
+        self.active_field = None;
+        self.notice = None;
+        self.dispatch_settings_patch(json!({
+            "compaction": { "autoCompactThresholdPercent": Value::Null }
+        }));
+        cx.notify();
+    }
+
     fn composer_for_field(&self, field: SettingsTextField) -> &ComposerBuffer {
         match field {
             SettingsTextField::ResponseStyleCustom => &self.response_style_custom_input,
+            SettingsTextField::GlobalCompactionThreshold => &self.global_compaction_threshold_input,
             SettingsTextField::CustomModelId => &self.custom_model_id,
             SettingsTextField::CustomModelLabel => &self.custom_model_label,
             SettingsTextField::HttpEndpointHost => &self.http_host_input,
@@ -2934,7 +3039,91 @@ impl SettingsPane {
                     },
                     cx,
                 ),
-            ));
+            ))
+            .child({
+                let current_compact_pct = self.settings.effective_auto_compact_threshold_percent();
+                let compact_help = match current_compact_pct {
+                    Some(pct) => format!(
+                        "컨텍스트가 {pct}%에 도달하면 자동 압축을 실행합니다. 세션별로 개별 덮어쓰기·프로바이더 위임·해제할 수 있습니다."
+                    ),
+                    None => {
+                        "현재 프로바이더 기본 압축 정책에 위임 중입니다. 전역 %를 설정하면 상속 세션에 적용됩니다."
+                            .to_string()
+                    }
+                };
+                let mut preset_row = div().flex().flex_wrap().items_center().gap(px(space::S1U));
+                for pct in [40u8, 50, 75, 85] {
+                    preset_row = preset_row.child(Self::render_pill_button(
+                        format!("settings-compaction-preset-{pct}"),
+                        format!("{pct}%"),
+                        current_compact_pct == Some(pct),
+                        palette,
+                        move |this, _, cx| {
+                            this.apply_global_compaction_threshold(pct, cx);
+                        },
+                        cx,
+                    ));
+                }
+                let mut controls = div()
+                    .flex()
+                    .flex_col()
+                    .items_end()
+                    .gap(px(space::S1_5U))
+                    .child(preset_row)
+                    .child(
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .items_center()
+                            .gap(px(space::S1_5U))
+                            .child(div().w(px(space::S9U + space::S9U)).child(self.render_input_box(
+                                SettingsInputSpec {
+                                    id: "settings-global-compaction-input",
+                                    field: SettingsTextField::GlobalCompactionThreshold,
+                                    placeholder: "1~100",
+                                    masked: false,
+                                },
+                                palette,
+                                is_focused,
+                                caret_visible,
+                                cx,
+                            )))
+                            .child(Self::render_action_button(
+                                "settings-global-compaction-apply",
+                                "적용",
+                                true,
+                                palette,
+                                |this, _, cx| {
+                                    this.submit_global_compaction_threshold(cx);
+                                },
+                                cx,
+                            ))
+                            .when(current_compact_pct.is_some(), |row| {
+                                row.child(Self::render_action_button(
+                                    "settings-global-compaction-clear",
+                                    "해제",
+                                    false,
+                                    palette,
+                                    |this, _, cx| {
+                                        this.clear_global_compaction_threshold(cx);
+                                    },
+                                    cx,
+                                ))
+                            }),
+                    );
+                if current_compact_pct.is_none() {
+                    controls = controls.child(crate::ui_components::render_mono_tag_chip(
+                        "프로바이더 기본 위임",
+                        palette,
+                    ));
+                }
+                Self::render_setting_row(
+                    palette,
+                    "자동 컨텍스트 압축",
+                    Some(compact_help),
+                    controls,
+                )
+            });
         col = col.child(behavior);
 
         let ts_levels = [
@@ -7366,5 +7555,18 @@ mod tests {
             SettingsPane::resolve_next_utility_model_choice(Some(&enabled_caps), "auto", &refs),
             Some(("claude".to_string(), Some("sonnet".to_string())))
         );
+    }
+
+    #[test]
+    fn parse_compaction_threshold_percent_accepts_only_integers_in_1_to_100() {
+        assert_eq!(parse_compaction_threshold_percent("1"), Some(1));
+        assert_eq!(parse_compaction_threshold_percent(" 50 "), Some(50));
+        assert_eq!(parse_compaction_threshold_percent("100"), Some(100));
+        assert_eq!(parse_compaction_threshold_percent("0"), None);
+        assert_eq!(parse_compaction_threshold_percent("101"), None);
+        assert_eq!(parse_compaction_threshold_percent("-10"), None);
+        assert_eq!(parse_compaction_threshold_percent("50.5"), None);
+        assert_eq!(parse_compaction_threshold_percent("abc"), None);
+        assert_eq!(parse_compaction_threshold_percent(""), None);
     }
 }

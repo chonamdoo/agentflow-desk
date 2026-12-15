@@ -465,6 +465,7 @@ impl DeskApp {
                 model: Some(state.selection.model.clone()),
                 effort: Some(state.selection.effort.clone()),
                 account_id,
+                ..Default::default()
             },
             Some(state.notice.provider.clone()),
             self.provider_registry.clone(),
