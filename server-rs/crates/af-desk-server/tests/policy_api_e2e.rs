@@ -165,17 +165,14 @@ async fn direct_api_runtimes_close_at_capability_after_stop_and_provider_disable
     assert_eq!(status, StatusCode::BAD_REQUEST, "{unknown}");
     assert_eq!(unknown["error"]["code"], "unknown_provider");
 
-    let settings_path = fx.data_dir.join("settings.json");
-    let mut settings: Value = std::fs::read(&settings_path)
-        .ok()
-        .and_then(|raw| serde_json::from_slice(&raw).ok())
-        .unwrap_or_else(|| json!({}));
-    settings["providers"]["disabled"] = json!(["openai-responses"]);
-    std::fs::write(
-        &settings_path,
-        serde_json::to_vec(&settings).expect("encode settings"),
-    )
-    .expect("write settings");
+    let (status, body) = fx
+        .request(
+            Method::PATCH,
+            "/api/settings",
+            Some(json!({"providers": {"disabled": ["openai-responses"]}})),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
     let (status, disabled) = evaluate_raw(&fx, "openai-responses", "session").await;
     assert_eq!(status, StatusCode::OK, "{disabled}");
     assert_eq!(disabled["allowed"], false);

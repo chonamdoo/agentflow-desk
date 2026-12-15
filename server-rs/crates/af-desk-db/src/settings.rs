@@ -1549,6 +1549,12 @@ pub fn normalize_provider_id(id: &str) -> &str {
     }
 }
 
+pub fn is_direct_api_runtime_id(id: &str) -> bool {
+    af_protocol::capabilities::CapabilityId::for_direct_api_runtime(id)
+        .and_then(af_protocol::capabilities::CapabilityId::direct_api_runtime_id)
+        == Some(id)
+}
+
 pub fn is_known_provider_id(id: &str) -> bool {
     KNOWN_PROVIDER_IDS.contains(&id)
 }
@@ -1900,7 +1906,7 @@ pub fn validate_settings_patch(patch: &Value) -> Result<(), DbError> {
                 message: "providers.disabled entries must be strings".to_string(),
             });
         };
-        if !is_known_provider_id(id) {
+        if !is_known_provider_id(id) && !is_direct_api_runtime_id(id) {
             return Err(DbError::InvalidInput {
                 code: "invalid_provider_id",
                 message: format!("Invalid provider ID in providers.disabled: {id}"),

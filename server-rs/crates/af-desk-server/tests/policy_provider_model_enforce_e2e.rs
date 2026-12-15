@@ -1817,33 +1817,7 @@ async fn snapshot_and_preflight_match_policy_for_all_execution_slots() {
 #[tokio::test]
 async fn http_endpoint_hosts_setting_is_owner_only_and_mobile_standard_is_refused() {
     let fx = ProviderPolicyFx::start(DEFAULT_FAKE_SCRIPT).await;
-    let (st, issued) = fx
-        .req(
-            Method::POST,
-            "/api/network/mobile-pair",
-            Some(json!({ "allowLoopback": true, "scope": "mobile:standard" })),
-        )
-        .await;
-    assert_eq!(st, StatusCode::OK, "{issued}");
-    let (st, exchanged) = fx
-        .req_with_token(
-            Method::POST,
-            "/api/auth/pair/exchange",
-            Some(json!({
-                "code": issued["code"],
-                "env": issued["environmentId"],
-                "deviceId": "hosts-mobile-device",
-                "deviceName": "Hosts Mobile",
-                "platform": "ios"
-            })),
-            "",
-        )
-        .await;
-    assert_eq!(st, StatusCode::OK, "{exchanged}");
-    let mobile_token = exchanged["sessionToken"]
-        .as_str()
-        .expect("token")
-        .to_string();
+    let mobile_token = pair_mobile_token(&fx, "hosts-mobile-device").await;
     let settings_path = fx.root.join("data/settings.json");
     let before = fs::read(&settings_path).ok();
     for body in [
@@ -1872,5 +1846,200 @@ async fn http_endpoint_hosts_setting_is_owner_only_and_mobile_standard_is_refuse
         json!(["api.anthropic.com"]),
         "{saved}"
     );
+    fx.shutdown().await;
+}
+
+async fn pair_mobile_token(fx: &ProviderPolicyFx, device_id: &str) -> String {
+    let (st, issued) = fx
+        .req(
+            Method::POST,
+            "/api/network/mobile-pair",
+            Some(json!({ "allowLoopback": true, "scope": "mobile:standard" })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{issued}");
+    let (st, exchanged) = fx
+        .req_with_token(
+            Method::POST,
+            "/api/auth/pair/exchange",
+            Some(json!({
+                "code": issued["code"],
+                "env": issued["environmentId"],
+                "deviceId": device_id,
+                "deviceName": "Direct API Mobile",
+                "platform": "ios"
+            })),
+            "",
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{exchanged}");
+    exchanged["sessionToken"]
+        .as_str()
+        .expect("token")
+        .to_string()
+}
+
+#[tokio::test]
+async fn direct_api_accounts_are_owner_only_and_closed_for_owner_writes() {
+    let fx = ProviderPolicyFx::start(DEFAULT_FAKE_SCRIPT).await;
+    let mobile = pair_mobile_token(&fx, "direct-owner-device").await;
+    let secrets_path = fx.root.join("data/secrets.json");
+    let db = fx.db();
+    let legacy = db
+        .create_provider_account(&json!({
+            "providerKind": "anthropic-messages",
+            "label": "Legacy direct",
+            "authMode": "api_key"
+        }))
+        .expect("seed legacy direct api account");
+    let id = legacy["id"].as_str().expect("id").to_string();
+    let vault_key = legacy["vaultSecretRef"]
+        .as_str()
+        .and_then(|r| r.strip_prefix("vault:"))
+        .expect("vault ref")
+        .to_string();
+    fs::write(
+        &secrets_path,
+        serde_json::to_vec(&json!({ vault_key.clone(): "sk-legacy-direct" })).expect("secrets"),
+    )
+    .expect("seed secrets");
+    let secrets_before = fs::read(&secrets_path).expect("read secrets");
+
+    let create = json!({"providerKind": "openai-responses", "label": "New", "authMode": "api_key", "apiKey": "sk-new"});
+    let patch = json!({"label": "Renamed", "apiKey": "sk-rotated"});
+    let path = format!("/api/provider-accounts/{id}");
+    for (method, uri, body) in [
+        (
+            Method::POST,
+            "/api/provider-accounts".to_string(),
+            Some(create.clone()),
+        ),
+        (Method::PATCH, path.clone(), Some(patch.clone())),
+        (Method::DELETE, path.clone(), None),
+    ] {
+        let (st, denied) = fx.req_with_token(method.clone(), &uri, body, &mobile).await;
+        assert_eq!(st, StatusCode::FORBIDDEN, "{method} {denied}");
+        assert_eq!(denied["error"]["code"], "owner_required", "{denied}");
+    }
+    assert_eq!(
+        fs::read(&secrets_path).expect("read secrets"),
+        secrets_before
+    );
+    assert!(db.get_provider_account(&id).is_ok());
+
+    let (st, closed) = fx
+        .req(Method::POST, "/api/provider-accounts", Some(create))
+        .await;
+    assert_eq!(st, StatusCode::SERVICE_UNAVAILABLE, "{closed}");
+    assert_eq!(closed["error"]["capability"], "providers.openai_responses");
+    let (st, closed) = fx.req(Method::PATCH, &path, Some(patch)).await;
+    assert_eq!(st, StatusCode::SERVICE_UNAVAILABLE, "{closed}");
+    assert_eq!(
+        closed["error"]["capability"],
+        "providers.anthropic_messages"
+    );
+    assert_eq!(
+        fs::read(&secrets_path).expect("read secrets"),
+        secrets_before
+    );
+    assert_eq!(
+        db.get_provider_account(&id).expect("account")["label"],
+        "Legacy direct"
+    );
+
+    let (st, deleted) = fx.req(Method::DELETE, &path, None).await;
+    assert_eq!(st, StatusCode::OK, "{deleted}");
+    assert!(db.get_provider_account(&id).is_err());
+    let remaining: Value =
+        serde_json::from_slice(&fs::read(&secrets_path).expect("read secrets")).expect("json");
+    assert!(remaining.get(&vault_key).is_none(), "{remaining}");
+    fx.shutdown().await;
+}
+
+#[tokio::test]
+async fn direct_api_accounts_are_never_probed() {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+    listener.set_nonblocking(true).expect("nonblocking");
+    let endpoint = format!("http://{}", listener.local_addr().expect("addr"));
+    let fx = ProviderPolicyFx::start(DEFAULT_FAKE_SCRIPT).await;
+    let legacy = fx
+        .db()
+        .create_provider_account(&json!({
+            "providerKind": "google-generate-content",
+            "label": "Legacy direct",
+            "authMode": "api_key",
+            "endpointUrl": endpoint
+        }))
+        .expect("seed legacy direct api account");
+    let id = legacy["id"].as_str().expect("id").to_string();
+    let vault_key = legacy["vaultSecretRef"]
+        .as_str()
+        .and_then(|r| r.strip_prefix("vault:"))
+        .expect("vault ref")
+        .to_string();
+    fs::write(
+        fx.root.join("data/secrets.json"),
+        serde_json::to_vec(&json!({ vault_key: "sk-legacy-direct" })).expect("secrets"),
+    )
+    .expect("seed secrets");
+
+    let (st, closed) = fx
+        .req(
+            Method::POST,
+            &format!("/api/provider-accounts/{id}/probe"),
+            Some(json!({})),
+        )
+        .await;
+    assert_eq!(st, StatusCode::SERVICE_UNAVAILABLE, "{closed}");
+    assert_eq!(
+        closed["error"]["code"], "capability_unavailable",
+        "{closed}"
+    );
+    let (st, all) = fx
+        .req(
+            Method::POST,
+            "/api/provider-accounts/probe-all",
+            Some(json!({})),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{all}");
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(
+        matches!(listener.accept(), Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock),
+        "direct api account must not trigger an outbound probe"
+    );
+    fx.shutdown().await;
+}
+
+#[tokio::test]
+async fn provider_disabled_setting_accepts_direct_api_runtime_ids_only_in_canonical_form() {
+    let fx = ProviderPolicyFx::start(DEFAULT_FAKE_SCRIPT).await;
+    let (st, saved) = fx
+        .req(
+            Method::PATCH,
+            "/api/settings",
+            Some(json!({"providers": {"disabled": ["anthropic-messages", "claude"]}})),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{saved}");
+    assert_eq!(
+        saved["providers"]["disabled"],
+        json!(["anthropic-messages", "claude"])
+    );
+    for bad in [
+        "anthropic_messages",
+        "Anthropic-Messages",
+        "mystery-runtime",
+    ] {
+        let (st, denied) = fx
+            .req(
+                Method::PATCH,
+                "/api/settings",
+                Some(json!({"providers": {"disabled": [bad]}})),
+            )
+            .await;
+        assert_eq!(st, StatusCode::BAD_REQUEST, "{bad}: {denied}");
+        assert_eq!(denied["error"]["code"], "invalid_provider_id", "{denied}");
+    }
     fx.shutdown().await;
 }

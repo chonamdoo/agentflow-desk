@@ -1290,7 +1290,9 @@ fn runtime_cases() -> Vec<RuntimeCase> {
                 for request in [ModelRequest::Explicit, ModelRequest::Default] {
                     for default_listed in b {
                         for configured_default in b {
-                            for alt in [Alt::Unavailable, Alt::InstalledReady, Alt::OtherDirectReady] {
+                            for alt in
+                                [Alt::Unavailable, Alt::InstalledReady, Alt::OtherDirectReady]
+                            {
                                 for initiator in [
                                     Initiator::OwnerDirect,
                                     Initiator::OwnerChannel,
