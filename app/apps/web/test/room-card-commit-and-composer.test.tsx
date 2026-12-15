@@ -1,4 +1,4 @@
-import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { StrictMode } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
@@ -13,6 +13,7 @@ import {
   resolveRoomWorkspaceLabel,
 } from "@/components/bots/bot-workspace";
 import {
+  checkRoomDelivery,
   commitRoomCard,
   fetchBotRoomDetail,
   postBotRoomMessage,
@@ -1057,9 +1058,21 @@ describe("Group Room Proposal Card Commits & Composer UX in BotWorkspace", () =>
     fireEvent.submit(form);
     expect(send).toHaveBeenCalledTimes(1);
 
-    const beforeRefreshCalls = refresh.mock.calls.length;
+    const lookup = vi
+      .spyOn(globalThis, "fetch")
+      .mockResolvedValue(jsonResponse({ status: "unknown" }));
     fireEvent.click(recheckBtn);
-    expect(refresh).toHaveBeenCalledTimes(beforeRefreshCalls + 1);
+    await waitFor(() =>
+      expect(
+        screen.getByText("아직 실행 여부를 확인할 수 없어요. 잠시 후 다시 확인해 주세요."),
+      ).toBeTruthy(),
+    );
+    expect(lookup).toHaveBeenCalledTimes(1);
+    expect(lookup.mock.calls[0]?.[0]).toContain("/api/bots/rooms/unknown-room/delivery-status");
+    expect(JSON.parse(String(lookup.mock.calls[0]?.[1]?.body))).toEqual({
+      roomSendScope: scope,
+      clientMessageId: send.mock.calls[0]?.[1].clientMessageId,
+    });
     expect(send).toHaveBeenCalledTimes(1);
 
     fireEvent.click(screen.getByText("새 요청으로 편집"));
@@ -1067,28 +1080,19 @@ describe("Group Room Proposal Card Commits & Composer UX in BotWorkspace", () =>
     expect(input.value).toBe("불확정 요청");
   });
 
-  it("reconciles §39.2 unknown/reserved via optional onRecheckRoomDelivery without auto-sending or fabricating endpoints", async () => {
+  it("keeps unknown, not_executed and reserved blocked until the original request is accepted", async () => {
     const refresh = vi.fn();
     const recheck = vi
       .fn()
       .mockResolvedValueOnce({ status: "unknown" as const, statusMessage: "still checking" })
       .mockResolvedValueOnce({ status: "not_executed" as const });
-    const send = vi
-      .fn()
-      .mockResolvedValueOnce({
-        ok: false,
-        statusCode: 409,
-        code: "room_queue_launch_uncertain",
-        launchState: "unknown" as const,
-        error: "launch state unknown",
-      })
-      .mockResolvedValueOnce({
-        ok: false,
-        statusCode: 409,
-        code: "room_queue_launch_reserved",
-        launchState: "reserved" as const,
-        error: "launch reserved",
-      });
+    const send = vi.fn().mockResolvedValueOnce({
+      ok: false,
+      statusCode: 409,
+      code: "room_queue_launch_uncertain",
+      launchState: "unknown" as const,
+      error: "launch state unknown",
+    });
     const scope = "f".repeat(64);
     render(
       <ClientProvider client={createMockClient()}>
@@ -1128,21 +1132,287 @@ describe("Group Room Proposal Card Commits & Composer UX in BotWorkspace", () =>
     expect(send).toHaveBeenCalledTimes(1);
 
     fireEvent.click(recheckBtn);
-    const retryBtn = await screen.findByTestId("room-composer-retry-btn");
-    expect(retryBtn).toBeTruthy();
+    await waitFor(() => expect(recheck).toHaveBeenCalledTimes(2));
+    expect(screen.queryByTestId("room-composer-retry-btn")).toBeNull();
+    fireEvent.submit(form);
     expect(send).toHaveBeenCalledTimes(1);
 
+    recheck.mockResolvedValueOnce({ status: "reserved" as const });
+    fireEvent.click(recheckBtn);
+    await screen.findByText("원래 요청이 대기 중이거나 실행을 준비하고 있어요.");
+    expect(screen.queryByTestId("room-composer-retry-btn")).toBeNull();
     fireEvent.submit(form);
-    const recheckBtn2 = await screen.findByTestId("room-composer-recheck-btn");
-    expect(send).toHaveBeenCalledTimes(2);
-    expect(send.mock.calls[1]?.[1]?.clientMessageId).toBe(send.mock.calls[0]?.[1]?.clientMessageId);
-
+    expect(send).toHaveBeenCalledTimes(1);
     recheck.mockResolvedValueOnce({ status: "accepted" as const });
-    fireEvent.click(recheckBtn2);
+    fireEvent.click(recheckBtn);
+    await waitFor(() => expect(recheck).toHaveBeenCalledTimes(4));
+    for (const call of recheck.mock.calls)
+      expect(call).toEqual(["reconcile-room", send.mock.calls[0]?.[1].clientMessageId]);
     await waitFor(() => expect(screen.queryByTestId("room-composer-recheck-btn")).toBeNull());
     await waitFor(() => expect(input.disabled).toBe(false));
     expect(input.value).toBe("");
   });
+
+  it.each([
+    { status: "not_executed" },
+    { status: "resumable" },
+    { status: "resumable", resumeToken: " " },
+    { status: "accepted", resumeToken: "old" },
+    { status: "accepted", extra: true },
+  ])("rejects invalid delivery responses %j", async (body) => {
+    vi.spyOn(globalThis, "fetch").mockResolvedValueOnce(jsonResponse(body));
+    await expect(
+      checkRoomDelivery("room", "1".repeat(64), "2".repeat(32), new AbortController().signal),
+    ).rejects.toThrow();
+  });
+
+  it("resumes only after confirmation, rechecks after failure, and ignores late scope responses", async () => {
+    const send = vi
+      .fn()
+      .mockResolvedValue({ ok: false, statusCode: 409, launchState: "reserved", error: "예약" });
+    const original = "3".repeat(64);
+    const client = createMockClient();
+    const view = (scope: string) => (
+      <ClientProvider client={client}>
+        <BotWorkspace
+          bots={SAMPLE_BOTS}
+          rooms={[
+            {
+              roomId: "test/room",
+              name: "모임",
+              memberCount: 1,
+              activeChainStatus: "idle",
+              roomSendScope: scope,
+            },
+          ]}
+          needsYouCards={[]}
+          studios={[]}
+          afProjects={[]}
+          selectedRoomId="test/room"
+          onSendRoomMessage={send}
+          onRefreshRoom={vi.fn()}
+          onDispatchTicket={vi.fn()}
+        />
+      </ClientProvider>
+    );
+    const { rerender } = render(view(original));
+    const input = screen.getByTestId("room-composer-input") as HTMLTextAreaElement;
+    await waitFor(() => expect(input.disabled).toBe(false));
+    fireEvent.change(input, { target: { value: "원본" } });
+    fireEvent.submit(screen.getByTestId("room-composer-form"));
+    const recheck = () => screen.findByTestId("room-composer-recheck-btn");
+    const confirm = () => screen.findByTestId("room-delivery-confirm");
+    const late = Promise.withResolvers<Response>();
+    const btn = await recheck();
+    const api = vi.spyOn(globalThis, "fetch").mockReturnValueOnce(late.promise);
+    fireEvent.click(btn);
+    fireEvent.click(btn);
+    expect(api).toHaveBeenCalledTimes(1);
+    rerender(view("4".repeat(64)));
+    expect(api.mock.calls[0]?.[1]?.signal?.aborted).toBe(true);
+    late.resolve(jsonResponse({ status: "accepted" }));
+    await waitFor(() => expect(input.value).toBe(""));
+    rerender(view(original));
+    await waitFor(() => expect(input.value).toBe("원본"));
+    const offer = (token: string) =>
+      api.mockResolvedValueOnce(jsonResponse({ status: "resumable", resumeToken: token }));
+    offer("cancelled");
+    const lookup = await recheck();
+    fireEvent.click(lookup);
+    const confirmation = await confirm();
+    expect(await recheck()).toBe(lookup);
+    expect((lookup as HTMLButtonElement).disabled).toBe(true);
+    fireEvent.click(lookup);
+    expect(api).toHaveBeenCalledTimes(2);
+    const step = screen.getByRole("group", { name: "원본 요청 재개 확인" });
+    expect(within(step).getByRole("button", { name: "원본 요청 재개" })).toBe(confirmation);
+    expect(step.contains(lookup)).toBe(false);
+    fireEvent.click(within(step).getByRole("button", { name: "취소" }));
+    expect(screen.queryByTestId("room-delivery-confirm")).toBeNull();
+    expect((lookup as HTMLButtonElement).disabled).toBe(false);
+    expect(api).toHaveBeenCalledTimes(2);
+    offer("expired");
+    fireEvent.click(await recheck());
+    api.mockResolvedValueOnce(jsonResponse({ status: "accepted" }, 409));
+    fireEvent.click(await confirm());
+    await screen.findByText("재개 여부를 확인할 수 없어요. 전송 상태를 다시 확인해 주세요.");
+    expect(screen.queryByTestId("room-composer-retry-btn")).toBeNull();
+    expect(input.value).toBe("원본");
+    offer("valid");
+    fireEvent.click(await recheck());
+    const done = Promise.withResolvers<Response>();
+    api.mockReturnValueOnce(done.promise);
+    const action = await confirm();
+    fireEvent.click(action);
+    fireEvent.click(action);
+    fireEvent.submit(screen.getByTestId("room-composer-form"));
+    expect(api).toHaveBeenCalledTimes(6);
+    const expected = {
+      roomSendScope: original,
+      clientMessageId: send.mock.calls[0]?.[1].clientMessageId,
+    };
+    for (const [i, [url, options]] of api.mock.calls.entries()) {
+      const token = i === 3 ? "expired" : i === 5 ? "valid" : undefined;
+      expect(url).toContain(
+        `/api/bots/rooms/test%2Froom/${token ? "resume-delivery" : "delivery-status"}`,
+      );
+      expect(options?.method).toBe("POST");
+      expect(JSON.parse(String(options?.body))).toEqual(
+        token ? { ...expected, resumeToken: token } : expected,
+      );
+    }
+    done.resolve(jsonResponse({ status: "accepted" }));
+    await waitFor(() => expect(input.disabled).toBe(false));
+    expect(input.value).toBe("");
+    expect(send).toHaveBeenCalledTimes(1);
+  });
+
+  it.each(["delivery-status", "resume-delivery"])(
+    "times out %s without resending or clearing the original request",
+    async (path) => {
+      const send = vi
+        .fn()
+        .mockResolvedValue({ ok: false, statusCode: 409, launchState: "reserved", error: "예약" });
+      const scope = "8".repeat(64);
+      render(
+        <ClientProvider client={createMockClient()}>
+          <BotWorkspace
+            bots={SAMPLE_BOTS}
+            rooms={[
+              {
+                roomId: "timeout-room",
+                name: "모임",
+                memberCount: 1,
+                activeChainStatus: "idle",
+                roomSendScope: scope,
+              },
+            ]}
+            needsYouCards={[]}
+            studios={[]}
+            afProjects={[]}
+            selectedRoomId="timeout-room"
+            onSendRoomMessage={send}
+            onDispatchTicket={vi.fn()}
+          />
+        </ClientProvider>,
+      );
+      const input = screen.getByTestId("room-composer-input") as HTMLTextAreaElement;
+      const form = screen.getByTestId("room-composer-form");
+      await waitFor(() => expect(input.disabled).toBe(false));
+      fireEvent.change(input, { target: { value: "보관할 원본" } });
+      fireEvent.submit(form);
+      let action = await screen.findByTestId("room-composer-recheck-btn");
+      const api = vi.spyOn(globalThis, "fetch");
+      if (path === "resume-delivery") {
+        api.mockResolvedValueOnce(jsonResponse({ status: "resumable", resumeToken: "once" }));
+        fireEvent.click(action);
+        action = await screen.findByTestId("room-delivery-confirm");
+      }
+      const late = Promise.withResolvers<Response>();
+      api.mockReturnValueOnce(late.promise);
+      vi.useFakeTimers();
+      try {
+        fireEvent.click(action);
+        const call = api.mock.calls.at(-1);
+        expect(call?.[0]).toContain(`/timeout-room/${path}`);
+        expect(call?.[1]?.signal?.aborted).toBe(false);
+        await act(() => vi.advanceTimersByTimeAsync(15_000));
+        expect(call?.[1]?.signal?.aborted).toBe(true);
+        await act(async () => late.resolve(jsonResponse({ status: "accepted" })));
+      } finally {
+        vi.useRealTimers();
+      }
+      const retry = screen.getByTestId("room-composer-recheck-btn") as HTMLButtonElement;
+      expect(retry.disabled).toBe(false);
+      expect(input.disabled).toBe(true);
+      expect(input.value).toBe("보관할 원본");
+      expect(screen.queryByTestId("room-composer-retry-btn")).toBeNull();
+      fireEvent.submit(form);
+      expect(send).toHaveBeenCalledTimes(1);
+      expect(api).toHaveBeenCalledTimes(path === "resume-delivery" ? 2 : 1);
+      api.mockResolvedValueOnce(jsonResponse({ status: "accepted" }));
+      fireEvent.click(retry);
+      await waitFor(() => expect(input.disabled).toBe(false));
+      const last = api.mock.calls.at(-1);
+      expect(last?.[0]).toContain("/timeout-room/delivery-status");
+      expect(JSON.parse(String(last?.[1]?.body))).toEqual({
+        roomSendScope: scope,
+        clientMessageId: send.mock.calls[0]?.[1].clientMessageId,
+      });
+      expect(input.value).toBe("");
+      expect(send).toHaveBeenCalledTimes(1);
+    },
+  );
+
+  it.each(["new text with attachment", "same text without attachment"])(
+    "preserves the next draft when clearing the accepted receipt is slow (%s)",
+    async (variant) => {
+      const clearing = Promise.withResolvers<void>();
+      const clear = vi.fn().mockReturnValue(clearing.promise);
+      const scope = "6".repeat(64);
+      const id = "7".repeat(32);
+      vi.spyOn(roomOutboxModule, "openRoomOutbox").mockResolvedValue({
+        clonedFromParent: false,
+        read: async () => ({
+          payload: {
+            clientMessageId: id,
+            roomSendScope: scope,
+            content: "첫 번째 글",
+            sendMode: "steer",
+          },
+          deliveryState: "unknown",
+          recoveryLost: false,
+          clonedFromParent: false,
+        }),
+        preSendCheck: async () => ({ ok: true, clonedFromParent: false, keyLost: false }),
+        save: vi.fn(),
+        clear,
+      });
+      const refresh = vi.fn();
+      render(
+        <ClientProvider client={createMockClient()}>
+          <BotWorkspace
+            bots={SAMPLE_BOTS}
+            rooms={[
+              {
+                roomId: "slow",
+                name: "검토",
+                memberCount: 1,
+                activeChainStatus: "idle",
+                roomSendScope: scope,
+              },
+            ]}
+            needsYouCards={[]}
+            studios={[]}
+            afProjects={[]}
+            selectedRoomId="slow"
+            onRefreshRoom={refresh}
+            onRecheckRoomDelivery={async () => ({ status: "accepted" })}
+            onDispatchTicket={vi.fn()}
+          />
+        </ClientProvider>,
+      );
+      const input = screen.getByTestId("room-composer-input") as HTMLTextAreaElement;
+      fireEvent.click(await screen.findByTestId("room-composer-recheck-btn"));
+      await waitFor(() => expect(clear).toHaveBeenCalledWith(id));
+      await waitFor(() => expect(input.disabled).toBe(false));
+      const calls = refresh.mock.calls.length;
+      const withFile = variant === "new text with attachment";
+      const text = withFile ? "새 글" : "첫 번째 글";
+      expect(input.value).toBe("첫 번째 글");
+      fireEvent.change(input, { target: { value: "" } });
+      fireEvent.change(input, { target: { value: text } });
+      if (withFile) {
+        const file = new File(["new"], "next.txt", { type: "text/plain" });
+        fireEvent.change(screen.getByTestId("room-file-input"), { target: { files: [file] } });
+        await screen.findByText("next.txt");
+      }
+      clearing.resolve();
+      await waitFor(() => expect(refresh).toHaveBeenCalledTimes(calls + 1));
+      if (withFile) expect(screen.getByText("next.txt")).toBeTruthy();
+      expect(input.value).toBe(text);
+    },
+  );
 
   it("deduplicates outbox hydration under React StrictMode so recoveryLost notice is preserved", async () => {
     const read = vi

@@ -157,6 +157,7 @@ import {
   type BotWriteMode,
   type CommitRoomCardPayload,
   type CommitRoomCardResult,
+  checkRoomDelivery,
   commitRoomCard,
   fetchBotResultChecklist,
   type PostBotRoomMessagePayload,
@@ -509,6 +510,28 @@ export function isHaltedRoom(room: Pick<BotRoomSummary, "activeChainStatus" | "s
     normalizedState === "HALTED_BUDGET" ||
     normalizedState === "ESTOPPED" ||
     normalizedState === "HALTED"
+  );
+}
+
+function matchesRoomAttachments(
+  draft: ComposerAttachment[],
+  sent: NonNullable<PostBotRoomMessagePayload["attachments"]>,
+) {
+  return (
+    draft.length === sent.length &&
+    toInputAttachments(draft).every((item, index) => {
+      const other = sent[index];
+      return (
+        item.type === other?.type &&
+        item.name === other.name &&
+        item.mediaType === other.mediaType &&
+        ((!item.source && !other.source) ||
+          (item.source?.type === "base64" &&
+            other.source?.type === "base64" &&
+            item.source.data === other.source.data)) &&
+        (item.type !== "file" || (other.type === "file" && item.path === other.path))
+      );
+    })
   );
 }
 
@@ -1102,6 +1125,7 @@ export function BotWorkspace({
   const mentionListId = useId();
   const runPromptRef = useRef<HTMLTextAreaElement>(null);
   const roomPromptRef = useRef<HTMLTextAreaElement>(null);
+  const roomPromptRevision = useRef(0);
   const roomFileInputRef = useRef<HTMLInputElement>(null);
   const roomReplyTriggerRef = useRef<HTMLButtonElement>(null);
   const botRunsListRef = useRef<HTMLDivElement>(null);
@@ -2211,40 +2235,128 @@ export function BotWorkspace({
     }
   };
 
+  const deliveryRequest = useRef<AbortController | null>(null);
+  const [checkingDelivery, setCheckingDelivery] = useState(false);
+  const [resumeOffer, setResumeOffer] = useState<{
+    payload: PostBotRoomMessagePayload;
+    token: string;
+  } | null>(null);
+  const deliveryLocked = botSendLocked || promptLocked || disconnected || estopActive;
+  const deliveryOwner = JSON.stringify([effectiveRoomId, scope, draftEpoch, deliveryLocked]);
+  useLayoutEffect(() => {
+    void deliveryOwner;
+    setResumeOffer(null);
+    setCheckingDelivery(false);
+    return () => {
+      deliveryRequest.current?.abort();
+      deliveryRequest.current = null;
+    };
+  }, [deliveryOwner]);
+
   const handleRecheckBlockedRoomDelivery = async (
     room: BotRoomSummary,
     pending: PendingRoomRetry,
+    confirmResume = false,
   ) => {
-    const draftKey = room.roomSendScope ?? room.roomId;
-    onRefreshRoom?.(room.roomId);
-    if (!onRecheckRoomDelivery) return;
-    const outcome = await roomOutbox.recheckBlockedDelivery(
-      draftKey,
-      pending.payload.clientMessageId,
-      (requestId) => onRecheckRoomDelivery(room.roomId, requestId),
-    );
-    if (!outcome) return;
-    if (outcome.status === "accepted") {
-      setRoomPromptByRoomId((prev) => ({ ...prev, [draftKey]: "" }));
-      setRoomAttachmentsByRoomId((prev) => {
-        const nextMap = { ...prev, [draftKey]: [] };
-        roomAttachmentsRef.current = nextMap;
-        return nextMap;
-      });
-      onRefreshRoom?.(room.roomId);
-      onRefreshWorkspace?.();
-      return;
-    }
+    const draftKey = room.roomSendScope;
+    const payload = pending.payload;
     if (
-      (outcome.status === "unknown" ||
-        outcome.status === "reserved" ||
-        outcome.status === "lookup_failed") &&
-      outcome.statusMessage
-    ) {
-      setRoomSendErrorByRoomId((prev) => ({
-        ...prev,
-        [draftKey]: outcome.statusMessage ?? prev[draftKey] ?? null,
-      }));
+      !draftKey ||
+      draftKey !== payload.roomSendScope ||
+      deliveryLocked ||
+      deliveryRequest.current ||
+      roomOutbox.getPending(draftKey) !== pending ||
+      !canEditBotPrompt(draftEpoch) ||
+      isClientDisconnected() ||
+      useConnectionStore.getState().hostMode !== "normal"
+    )
+      return;
+    if (
+      confirmResume &&
+      (!resumeOffer || resumeOffer.payload !== payload || roomComposerMode(room) === "blocked")
+    )
+      return;
+    const promptRevision = roomPromptRevision.current;
+    const resumeToken = confirmResume ? resumeOffer?.token : undefined;
+    const controller = new AbortController();
+    const current = () =>
+      !controller.signal.aborted &&
+      deliveryRequest.current === controller &&
+      canEditBotPrompt(draftEpoch) &&
+      roomTarget.current.activeRoom?.roomId === room.roomId &&
+      roomTarget.current.activeRoom.roomSendScope === draftKey;
+    deliveryRequest.current = controller;
+    setCheckingDelivery(true);
+    setResumeOffer(null);
+    try {
+      const outcome = await roomOutbox.recheckBlockedDelivery(
+        draftKey,
+        payload.clientMessageId,
+        async (id) => {
+          try {
+            const result =
+              onRecheckRoomDelivery && !confirmResume
+                ? await onRecheckRoomDelivery(room.roomId, id)
+                : await checkRoomDelivery(
+                    room.roomId,
+                    draftKey,
+                    id,
+                    controller.signal,
+                    resumeToken,
+                  );
+            if (!current()) return null;
+            if (confirmResume && result.status !== "accepted") return { status: "lookup_failed" };
+            return result;
+          } catch {
+            return current() ? { status: "lookup_failed" } : null;
+          }
+        },
+      );
+      if (!outcome || !current()) return;
+      if (outcome.status === "accepted") {
+        const prompt = roomPromptByRoomId[draftKey] ?? "";
+        const attachments = roomAttachmentsByRoomId[draftKey];
+        if (
+          roomPromptRevision.current === promptRevision &&
+          roomPromptRef.current?.value === prompt &&
+          prompt.trim() === payload.content &&
+          roomAttachmentsRef.current[draftKey] === attachments &&
+          matchesRoomAttachments(attachments ?? [], payload.attachments ?? [])
+        ) {
+          setRoomPromptByRoomId((prev) =>
+            prev[draftKey] === prompt ? { ...prev, [draftKey]: "" } : prev,
+          );
+          setRoomAttachmentsByRoomId((prev) => {
+            if (prev[draftKey] !== attachments) return prev;
+            const nextMap = { ...prev, [draftKey]: [] };
+            roomAttachmentsRef.current = nextMap;
+            return nextMap;
+          });
+        }
+        toast.success("요청이 접수됐어요. 답변은 이 대화에 표시됩니다.");
+        onRefreshRoom?.(room.roomId);
+        onRefreshWorkspace?.();
+        return;
+      }
+      if (outcome.status === "resumable") {
+        setResumeOffer({ payload, token: outcome.resumeToken });
+      }
+      const message =
+        outcome.status === "resumable"
+          ? null
+          : outcome.status === "reserved"
+            ? "원래 요청이 대기 중이거나 실행을 준비하고 있어요."
+            : outcome.status === "unknown"
+              ? "아직 실행 여부를 확인할 수 없어요. 잠시 후 다시 확인해 주세요."
+              : confirmResume
+                ? "재개 여부를 확인할 수 없어요. 전송 상태를 다시 확인해 주세요."
+                : "전송 결과를 확인할 수 없어요. 잠시 후 다시 확인해 주세요.";
+      setRoomSendErrorByRoomId((prev) => ({ ...prev, [draftKey]: message }));
+    } finally {
+      if (deliveryRequest.current === controller) {
+        deliveryRequest.current = null;
+        setCheckingDelivery(false);
+      }
     }
   };
 
@@ -4516,6 +4628,10 @@ export function BotWorkspace({
               const retry = pendingRetry?.payload;
               const retryBlockedByLaunchState =
                 pendingRetry !== null && pendingRetry.deliveryState !== "retryable";
+              const canResumeDelivery =
+                retryBlockedByLaunchState &&
+                resumeOffer?.payload === retry &&
+                composerMode !== "blocked";
               const draftLocked =
                 promptLocked ||
                 roomOutbox.restoring ||
@@ -5026,6 +5142,7 @@ export function BotWorkspace({
                           onChange={(event) => {
                             if (draftLocked || !canEditBotPrompt(draftEpoch)) return;
                             const nextVal = event.target.value;
+                            roomPromptRevision.current += 1;
                             roomOutbox.dismissRecoveryNotice(draftKey);
                             setRoomPromptByRoomId((prev) => ({
                               ...prev,
@@ -5077,28 +5194,60 @@ export function BotWorkspace({
                       </div>
                       {pendingRetry ? (
                         <div className="flex flex-wrap items-center gap-2 px-3.5 pt-2 text-xs">
-                          <span>
-                            {pendingRetry.deliveryState === "unknown"
-                              ? "이전 요청의 실행 여부를 서버에서 확인하고 있어요."
-                              : pendingRetry.deliveryState === "reserved"
-                                ? "예약된 요청이 서버에서 진행 중이에요."
-                                : "이전 요청의 결과를 확인하지 못했어요."}
+                          <span role="status">
+                            {checkingDelivery
+                              ? "서버 응답을 기다리고 있어요."
+                              : canResumeDelivery
+                                ? "처음 보낸 내용과 첨부로 대기 중인 요청을 재개할까요?"
+                                : retryBlockedByLaunchState
+                                  ? "기존 요청의 상태를 먼저 확인해 주세요."
+                                  : "이전 요청의 결과를 확인하지 못했어요."}
                           </span>
-                          <button
-                            type="button"
-                            disabled={activeRoomSendBusy}
-                            className="rounded-lg border px-2 py-1.5 disabled:opacity-45"
-                            onClick={() => {
-                              if (!roomOutbox.isSendingSync(draftKey)) {
-                                roomOutbox.cancelPending(
-                                  draftKey,
-                                  pendingRetry.payload.clientMessageId,
-                                );
-                              }
-                            }}
-                          >
-                            새 요청으로 편집
-                          </button>
+                          {canResumeDelivery ? (
+                            <fieldset
+                              aria-label="원본 요청 재개 확인"
+                              className="flex min-w-0 flex-wrap items-center gap-2"
+                            >
+                              <button
+                                type="button"
+                                className="rounded-lg border px-3 py-2"
+                                onClick={() => setResumeOffer(null)}
+                              >
+                                취소
+                              </button>
+                              <button
+                                type="button"
+                                data-testid="room-delivery-confirm"
+                                disabled={activeRoomSendBusy || deliveryLocked || checkingDelivery}
+                                onClick={() =>
+                                  void handleRecheckBlockedRoomDelivery(
+                                    activeRoom,
+                                    pendingRetry,
+                                    true,
+                                  )
+                                }
+                                className="ds-press rounded-lg bg-[var(--action,var(--foreground))] px-3 py-2 font-medium text-[var(--action-ink,var(--background))] disabled:opacity-40"
+                              >
+                                원본 요청 재개
+                              </button>
+                            </fieldset>
+                          ) : (
+                            <button
+                              type="button"
+                              disabled={activeRoomSendBusy || checkingDelivery}
+                              className="rounded-lg border px-2 py-1.5 disabled:opacity-45"
+                              onClick={() => {
+                                if (!roomOutbox.isSendingSync(draftKey)) {
+                                  roomOutbox.cancelPending(
+                                    draftKey,
+                                    pendingRetry.payload.clientMessageId,
+                                  );
+                                }
+                              }}
+                            >
+                              새 요청으로 편집
+                            </button>
+                          )}
                         </div>
                       ) : responding &&
                         (activeRoomPrompt.trim() || activeRoomAttachments.length > 0) ? (
@@ -5304,7 +5453,12 @@ export function BotWorkspace({
                           <button
                             type="button"
                             data-testid="room-composer-recheck-btn"
-                            disabled={activeRoomSendBusy}
+                            disabled={
+                              activeRoomSendBusy ||
+                              deliveryLocked ||
+                              checkingDelivery ||
+                              canResumeDelivery
+                            }
                             onClick={() =>
                               void handleRecheckBlockedRoomDelivery(activeRoom, pendingRetry)
                             }

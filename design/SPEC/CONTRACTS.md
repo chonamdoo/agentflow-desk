@@ -2053,6 +2053,8 @@ PASS는 승인한 커밋의, 실제로 설치된 바이너리에서 나온 결�
    - **서버 조회로 미실행(`not_executed`)이 확정된 뒤에만 같은 `requestId`로 재시도를 허용한다.**
    - **`unknown` 또는 진행 중 `reserved` 상태에서 동일 `requestId` `POST` 재도착 시 서버 fail-closed:** `not_executed` 확정 전에 같은 `requestId`로 `POST /api/bots/rooms/:roomId/messages`(또는 별칭 `POST /api/rooms/:roomId/messages`)가 재도착하면 서버는 프로바이더를 재실행하지 않고(실행 0건) **HTTP `409`와 현재 영속 상태(`unknown` | `reserved`)**를 반환해 차단한다.
    - 이미 접수·실행이 확인된 같은 `requestId`는 기존 결과를 반환해 중복 실행을 0건으로 막고, 같은 `requestId`에 본문·대상·첨부·보내기 모드·`turnSeq`가 하나라도 다르면 **`409 room_message_id_conflict`**로 거절하고 기존 행을 변경하지 않는다.
+   - 웹은 `POST /api/bots/rooms/:roomId/delivery-status`에 `roomSendScope`와 `clientMessageId`를 보낸다. 읽기 전용 조회는 현재 인증 주체와 방의 접수 키를 대조한다. 메시지 내용과 내부 큐 번호는 반환하지 않는다. `accepted`는 접수, `reserved`는 대기, `unknown`은 미확인이다. 실행 완료는 별도로 확인한다.
+   - 서버가 원본의 미실행 증거와 대기열 첫 순서, 재개 가능한 방 상태를 확인한 경우에만 `resumable`과 `resumeToken`을 반환한다. 사용자가 확인하면 `POST /api/bots/rooms/:roomId/resume-delivery`에 같은 두 값과 토큰을 보낸다. 서버는 권한과 원본을 재검사하고 같은 큐 항목과 실행 번호로만 재개한다. 검증 실패 시 재전송을 막고 다시 조회한다.
 3. **클라이언트 `requestId` 보존 및 격리 (`#969`·`#970`·`#972`).**
    - 사용자가 새 전송을 확정할 때마다 새 `requestId`(`clientMessageId`)를 발급한다. 응답 유실·오프라인·재전송 시 최초 `requestId`와 본문·대상·첨부·보내기 모드·`turnSeq`를 그대로 유지한다.
    - 서버·계정·발신 세션·방 전환 시 이전 요청을 섞지 않는다:

@@ -53,7 +53,7 @@ export interface RoomOutboxController {
   readonly recheckBlockedDelivery: (
     draftKey: string,
     clientMessageId: string,
-    lookup: (requestId: string) => Promise<RoomDeliveryLookupOutcome>,
+    lookup: (requestId: string) => Promise<RoomDeliveryLookupOutcome | null>,
   ) => Promise<RoomDeliveryLookupOutcome | null>;
   readonly dismissRecoveryNotice: (draftKey: string) => void;
 }
@@ -143,7 +143,7 @@ export function useRoomOutbox({
     recheckBlockedDelivery: (
       draftKey: string,
       clientMessageId: string,
-      lookup: (requestId: string) => Promise<RoomDeliveryLookupOutcome>,
+      lookup: (requestId: string) => Promise<RoomDeliveryLookupOutcome | null>,
     ) => coordinator.recheckBlockedDelivery(draftKey, clientMessageId, lookup),
     dismissRecoveryNotice: (draftKey: string) => {
       coordinator.dismissRecoveryNotice(draftKey);

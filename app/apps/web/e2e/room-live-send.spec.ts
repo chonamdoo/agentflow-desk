@@ -221,6 +221,7 @@ for (const width of [390, 1440]) {
     "offline",
     "cloned-tab",
     "cancel-no-resurrect",
+    "delivery-status",
   ]) {
     test(`room ${mode} at ${width}px delivers each owner request once`, async ({ page }, info) => {
       let marker = "";
@@ -635,6 +636,95 @@ console.log(JSON.stringify({type:'result',subtype:'success',session_id:first?'fi
           expect(rect?.x).toBeGreaterThanOrEqual(0);
           expect((rect?.x ?? 0) + (rect?.width ?? 0)).toBeLessThanOrEqual(width);
           await page.screenshot({ path: info.outputPath("choices.png") });
+          if (mode === "delivery-status") {
+            const messagesPath = `/${room}/messages`;
+            const statusPath = `/${room}/delivery-status`;
+            const posts: string[] = [];
+            page.on("request", (request) => {
+              if (request.method() !== "POST") return;
+              const path = new URL(request.url()).pathname;
+              if (path.startsWith(`/api/${room}/`))
+                posts.push(path.slice(path.lastIndexOf("/") + 1));
+            });
+            await page.route(
+              `**${messagesPath}`,
+              async (route) => {
+                const original = await route.fetch();
+                expect(original.status()).toBe(200);
+                const ack = await original.json();
+                expect(ack.queued).toBe(true);
+                expect(ack.queueItem.queueId).toBeTruthy();
+                await route.fulfill({
+                  status: 409,
+                  json: {
+                    error: {
+                      code: "room_queue_launch_uncertain",
+                      state: "unknown",
+                      message: "접수 응답을 확인할 수 없습니다.",
+                    },
+                  },
+                });
+              },
+              { times: 1 },
+            );
+            const sent = page.waitForRequest(
+              (req) => req.method() === "POST" && req.url().endsWith(messagesPath),
+            );
+            await page.getByRole("button", { name: "대기열에 추가" }).click();
+            const payload = (await sent).postDataJSON();
+            expect(payload.roomSendScope).toBe(initial.roomSendScope);
+            expect(payload.clientMessageId).toBeTruthy();
+            const recheck = page.getByTestId("room-composer-recheck-btn");
+            await expect(recheck).toBeEnabled();
+            await expect.poll(() => countOutboxEntries(page)).toBe(1);
+            await page.reload();
+            await expect(recheck).toBeEnabled();
+            const check = async (expected: "reserved" | "accepted") => {
+              const status = page.waitForResponse(
+                (res) => res.request().method() === "POST" && res.url().endsWith(statusPath),
+              );
+              await recheck.click();
+              const response = await status;
+              expect(response.request().postDataJSON()).toEqual({
+                roomSendScope: initial.roomSendScope,
+                clientMessageId: payload.clientMessageId,
+              });
+              expect(response.status()).toBe(200);
+              expect(await response.json()).toEqual({ status: expected });
+            };
+            await check("reserved");
+            await expect(recheck).toBeEnabled();
+            await expect(page.getByTestId("room-composer-retry-btn")).toHaveCount(0);
+            await expect(page.getByTestId("room-delivery-confirm")).toHaveCount(0);
+            await expect(input).toBeDisabled();
+            await expect(input).toHaveValue("두 번째 요청");
+            await expect(page.getByText("second.txt", { exact: true })).toBeVisible();
+            const queued = await api(room);
+            expect([queued.queuedCount, queued.messages]).toEqual([1, initial.messages]);
+            expect(readFileSync(marker, "utf8")).toBe("A");
+            await page.screenshot({ path: info.outputPath("reserved.png") });
+            writeFileSync(`${marker}.release`, "ok");
+            await expect.poll(() => readFileSync(marker, "utf8")).toBe("AB");
+            await expect.poll(async () => (await api(room)).state).toBe("COMPLETED");
+            await check("accepted");
+            await expect(recheck).toHaveCount(0);
+            await expect(input).toBeEnabled();
+            await expect(input).toHaveValue("");
+            await expect.poll(() => countOutboxEntries(page)).toBe(0);
+            await expect(page.getByTestId("room-thread-view")).toContainText("BETA_DONE");
+            const messages = (await api(room)).messages as {
+              content: string;
+              senderRole: string;
+            }[];
+            expect(messages.filter((m) => m.senderRole === "user").map((m) => m.content)).toEqual([
+              "첫 번째 요청",
+              "두 번째 요청\n\n[첨부: second.txt]",
+            ]);
+            expect(posts).toEqual(["messages", "delivery-status", "delivery-status"]);
+            expect(readFileSync(marker, "utf8")).toBe("AB");
+            await page.screenshot({ path: info.outputPath("accepted.png") });
+            return;
+          }
           ackProxy?.armDropOnce(`/${room}/messages`);
           if (mode === "steer") await input.press("Enter");
           else if (mode === "queue")
