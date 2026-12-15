@@ -139,6 +139,32 @@ class AppReleaseUpdateStateAndUiTest {
     }
 
     @Test
+    fun availableReleaseWithoutPlayNotesHidesEmptyReleaseNotesRow() {
+        composeRule.setContent {
+            AgentFlowTheme(darkTheme = false) {
+                AppReleaseUpdateScreen(
+                    state = AppReleaseUpdateUiState(
+                        installedBuild = testBuild,
+                        phase = AppReleasePhase.Available(
+                            AppReleaseAvailability(versionName = "빌드 26", versionCode = 26L),
+                        ),
+                    ),
+                    onCheckForUpdates = {},
+                    onToggleReleaseNotes = {},
+                    onOpenGuideSheet = {},
+                    onCloseGuideSheet = {},
+                    onToggleDefer = {},
+                    onToggleAlerts = {},
+                    onBack = {},
+                )
+            }
+        }
+        composeRule.onNodeWithTag("app-update-target-version", useUnmergedTree = true).assertIsDisplayed()
+        composeRule.onNodeWithTag("app-update-release-summary", useUnmergedTree = true).assertDoesNotExist()
+        composeRule.onNodeWithTag("app-update-guide-button", useUnmergedTree = true).assertIsDisplayed()
+    }
+
+    @Test
     fun reducerGuardsNonCheckingStateDropsStaleOutcomesAndRejectsDowngradesOrBlankVersions() {
         val initial = AppReleaseUpdateUiState(installedBuild = testBuild)
         val ignoredWhileIdle = AppReleaseUpdateReducer.applyCheckOutcome(
