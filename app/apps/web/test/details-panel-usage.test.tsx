@@ -601,7 +601,11 @@ describe("manual compaction", () => {
     expect(await screen.findByRole("dialog")).toBeTruthy();
     fireEvent.click(screen.getByTestId("switch-to-b"));
     expect(screen.queryByRole("dialog")).toBeNull();
-    expect(((await screen.findByTestId("compact-now")) as HTMLButtonElement).disabled).toBe(true);
+    const button = (await screen.findByTestId("compact-now")) as HTMLButtonElement;
+    expect(button.disabled).toBe(true);
+    const reason = document.getElementById(button.getAttribute("aria-describedby") ?? "");
+    expect(reason?.textContent).toBeTruthy();
+    expect(reason?.textContent).toBe(button.title);
     expect(compact).not.toHaveBeenCalled();
   });
 });

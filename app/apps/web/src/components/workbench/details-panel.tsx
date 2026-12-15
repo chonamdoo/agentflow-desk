@@ -9,7 +9,7 @@ import {
 import { useMutation, useQueryClient } from "@tanstack/react-query";
 import { Link } from "@tanstack/react-router";
 import { Brain, ChevronDown, FoldVertical, MessageSquareText } from "lucide-react";
-import { type ReactNode, useState } from "react";
+import { type ReactNode, useId, useState } from "react";
 import { toast } from "sonner";
 import { ProviderMark } from "@/components/common/bits";
 import { StatusDot } from "@/components/common/status-dot";
@@ -128,11 +128,12 @@ function CompactNow({ session }: { session: Session }) {
   const { lang } = useI18n();
   const isKo = lang === "ko";
   const [open, setOpen] = useState(false);
+  const reasonId = useId();
   const action = useCompactSession(session);
   if (!action.supported) return null;
   const info = isKo
-    ? "지금까지의 내용을 요약해 다음 답변에 사용합니다. 원문에서 꼭 필요한 내용은 다시 알려 주세요."
-    : "Summarize this conversation for the next reply. You may need to repeat details from the original messages.";
+    ? "다음 답변부터 대화 문맥을 다시 구성합니다. 필요한 세부 내용은 다시 알려 주세요."
+    : "Rebuild the conversation context for the next reply. You may need to repeat details from the original messages.";
   return (
     <Dialog open={open} onOpenChange={setOpen}>
       <DialogTrigger asChild>
@@ -140,6 +141,7 @@ function CompactNow({ session }: { session: Session }) {
           size="xs"
           variant="outline"
           disabled={action.blocked !== null}
+          aria-describedby={action.blocked ? reasonId : undefined}
           title={action.blocked ?? info}
           data-testid="compact-now"
         >
@@ -153,6 +155,11 @@ function CompactNow({ session }: { session: Session }) {
               : "Compact now"}
         </Button>
       </DialogTrigger>
+      {action.blocked && (
+        <p id={reasonId} className="basis-full text-2xs text-muted-foreground">
+          {action.blocked}
+        </p>
+      )}
       <DialogContent>
         <DialogHeader>
           <DialogTitle>
