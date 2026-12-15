@@ -1,4 +1,4 @@
-use crate::theme::{space};
+use crate::theme::space;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -85,15 +85,12 @@ fn import_custom_avatar_file_into(
     src: &Path,
     target_dir: &Path,
 ) -> Result<(String, Arc<gpui::Image>), String> {
-    let ext_raw = src
-        .extension()
-        .and_then(|e| e.to_str())
-        .unwrap_or_default();
+    let ext_raw = src.extension().and_then(|e| e.to_str()).unwrap_or_default();
     let Some((fmt, canonical_ext)) = image_format_for_ext(ext_raw) else {
         return Err("PNG, JPG, WebP, GIF 이미지만 선택할 수 있습니다.".to_string());
     };
-    let bytes = std::fs::read(src)
-        .map_err(|err| format!("이미지 파일을 읽지 못했습니다: {err}"))?;
+    let bytes =
+        std::fs::read(src).map_err(|err| format!("이미지 파일을 읽지 못했습니다: {err}"))?;
     if bytes.is_empty() {
         return Err("비어 있는 이미지 파일은 사용할 수 없습니다.".to_string());
     }
@@ -131,7 +128,10 @@ fn load_cached_custom_image(seed: &str, dir: &Path) -> Option<Arc<gpui::Image>> 
     }
 
     let path = dir.join(filename);
-    let ext = path.extension().and_then(|e| e.to_str()).unwrap_or_default();
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or_default();
     let loaded = image_format_for_ext(ext).and_then(|(fmt, _)| {
         let bytes = std::fs::read(&path).ok()?;
         if bytes.is_empty() || bytes.len() > MAX_CUSTOM_AVATAR_BYTES {
@@ -181,16 +181,16 @@ pub fn render_resolved_bot_avatar(
     ground_hex: u32,
 ) -> Div {
     match avatar {
-        ResolvedBotAvatar::Preset(idx) => {
-            bot_character_avatar(*idx, palette.agent_color(*idx), status_pip_hex, size_px, ground_hex)
-        }
-        ResolvedBotAvatar::Custom(img_arc) => render_custom_avatar_image(
-            img_arc,
-            palette,
+        ResolvedBotAvatar::Preset(idx) => bot_character_avatar(
+            *idx,
+            palette.agent_color(*idx),
             status_pip_hex,
             size_px,
             ground_hex,
         ),
+        ResolvedBotAvatar::Custom(img_arc) => {
+            render_custom_avatar_image(img_arc, palette, status_pip_hex, size_px, ground_hex)
+        }
     }
 }
 
@@ -201,28 +201,24 @@ pub fn render_custom_avatar_image(
     size_px: f32,
     ground_hex: u32,
 ) -> Div {
-    let mut wrap = div()
-        .relative()
-        .size(px(size_px))
-        .flex_shrink_0()
-        .child(
-            div()
-                .size(px(size_px))
-                .rounded_full()
-                .bg(rgb(palette.s2))
-                .border_1()
-                .border_color(rgba(palette.line2))
-                .overflow_hidden()
-                .flex()
-                .items_center()
-                .justify_center()
-                .child(
-                    gpui::img(img_arc.clone())
-                        .size(px(size_px))
-                        .rounded_full()
-                        .object_fit(gpui::ObjectFit::Cover),
-                ),
-        );
+    let mut wrap = div().relative().size(px(size_px)).flex_shrink_0().child(
+        div()
+            .size(px(size_px))
+            .rounded_full()
+            .bg(rgb(palette.s2))
+            .border_1()
+            .border_color(rgba(palette.line2))
+            .overflow_hidden()
+            .flex()
+            .items_center()
+            .justify_center()
+            .child(
+                gpui::img(img_arc.clone())
+                    .size(px(size_px))
+                    .rounded_full()
+                    .object_fit(gpui::ObjectFit::Cover),
+            ),
+    );
 
     if let Some(pip_hex) = status_pip_hex {
         let pip_size = (size_px * 0.34).clamp(6.5, 12.0);
@@ -254,10 +250,7 @@ pub struct CompositeAvatarSlot {
     pub diameter: f32,
 }
 
-pub fn composite_group_avatar_slots(
-    member_count: usize,
-    size_px: f32,
-) -> Vec<CompositeAvatarSlot> {
+pub fn composite_group_avatar_slots(member_count: usize, size_px: f32) -> Vec<CompositeAvatarSlot> {
     let clamped = size_px.max(12.0);
     match member_count {
         0 => Vec::new(),
@@ -351,11 +344,7 @@ pub fn render_composite_group_avatar(
             .items_center()
             .justify_center()
             .child(render_resolved_bot_avatar(
-                avatar,
-                palette,
-                None,
-                inner_size,
-                ground_hex,
+                avatar, palette, None, inner_size, ground_hex,
             ));
         if idx > 0 {
             cell = cell.border_1().border_color(rgb(ground_hex));
@@ -391,11 +380,11 @@ mod tests {
     use super::*;
 
     const TINY_PNG: &[u8] = &[
-        0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x48,
-        0x44, 0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x06, 0x00, 0x00,
-        0x00, 0x1F, 0x15, 0xC4, 0x89, 0x00, 0x00, 0x00, 0x0A, 0x49, 0x44, 0x41, 0x54, 0x78,
-        0x9C, 0x63, 0x00, 0x01, 0x00, 0x00, 0x05, 0x00, 0x01, 0x0D, 0x0A, 0x2D, 0xB4, 0x00,
-        0x00, 0x00, 0x00, 0x49, 0x45, 0x4E, 0x44, 0xAE, 0x42, 0x60, 0x82,
+        0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x48, 0x44,
+        0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x06, 0x00, 0x00, 0x00, 0x1F,
+        0x15, 0xC4, 0x89, 0x00, 0x00, 0x00, 0x0A, 0x49, 0x44, 0x41, 0x54, 0x78, 0x9C, 0x63, 0x00,
+        0x01, 0x00, 0x00, 0x05, 0x00, 0x01, 0x0D, 0x0A, 0x2D, 0xB4, 0x00, 0x00, 0x00, 0x00, 0x49,
+        0x45, 0x4E, 0x44, 0xAE, 0x42, 0x60, 0x82,
     ];
 
     #[test]
@@ -413,7 +402,8 @@ mod tests {
             ResolvedBotAvatar::Preset(idx) => idx,
             ResolvedBotAvatar::Custom(_) => panic!("expected preset"),
         };
-        let f2 = match resolve_bot_avatar_in_dir(Some("img:../etc/passwd.png"), "bot-alpha", 7, dir) {
+        let f2 = match resolve_bot_avatar_in_dir(Some("img:../etc/passwd.png"), "bot-alpha", 7, dir)
+        {
             ResolvedBotAvatar::Preset(idx) => idx,
             ResolvedBotAvatar::Custom(_) => panic!("unsafe path must fallback"),
         };
@@ -468,7 +458,10 @@ mod tests {
         assert!(three[0].y < three[1].y && three[0].y < three[2].y);
         assert!(three[1].x < three[2].x);
 
-        for mode in [crate::theme::ThemeMode::Dark, crate::theme::ThemeMode::Light] {
+        for mode in [
+            crate::theme::ThemeMode::Dark,
+            crate::theme::ThemeMode::Light,
+        ] {
             let palette = ThemePalette::for_mode(mode);
             let _two = render_composite_group_avatar(
                 &[ResolvedBotAvatar::Preset(0), ResolvedBotAvatar::Preset(1)],

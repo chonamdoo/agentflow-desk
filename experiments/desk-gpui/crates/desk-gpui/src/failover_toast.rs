@@ -1,5 +1,5 @@
-use crate::ui_components::{render_fill_row};
-use crate::theme::{dim};
+use crate::theme::dim;
+use crate::ui_components::render_fill_row;
 use desk_protocol::ProviderFailoverEvent;
 use gpui::{
     FontWeight, Hsla, InteractiveElement, ParentElement, Stateful, Styled, div, prelude::*, px,
@@ -36,7 +36,9 @@ impl FailoverToastState {
                 .unwrap_or_default();
             (
                 "사용량 한도 도달 · 대체 계정 모두 소진됨".to_string(),
-                format!("{from_name} 한도에 도달했으며 전환 가능한 다른 계정이 없습니다{reset_part}"),
+                format!(
+                    "{from_name} 한도에 도달했으며 전환 가능한 다른 계정이 없습니다{reset_part}"
+                ),
                 StatusTone::Needs,
             )
         } else if let Some(to) = &event.to {

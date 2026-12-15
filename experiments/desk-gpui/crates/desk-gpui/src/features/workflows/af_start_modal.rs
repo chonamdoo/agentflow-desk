@@ -1185,10 +1185,9 @@ impl gpui::Element for AfStartFieldHook {
         } else {
             floor_char_boundary(display.as_ref(), self.selected.end)
         };
-        let shaped =
-            window
-                .text_system()
-                .shape_line(display, px(space::legacy::PX12_5), &runs, None);
+        let shaped = window
+            .text_system()
+            .shape_line(display, px(type_scale::UI), &runs, None);
         let caret_x = bounds.left() + px(space::S2_5U) + shaped.x_for_index(cursor_utf8);
         let field = self.field;
         self.modal.update(cx, |m, _| match field {

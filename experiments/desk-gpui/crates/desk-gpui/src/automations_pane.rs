@@ -2440,10 +2440,9 @@ impl gpui::Element for AutoFieldHook {
                 strikethrough: None,
             });
         }
-        let shaped =
-            window
-                .text_system()
-                .shape_line(display, px(space::legacy::PX12_5), &runs, None);
+        let shaped = window
+            .text_system()
+            .shape_line(display, px(type_scale::UI), &runs, None);
         let cursor_utf8 = if self.text.is_empty() {
             0
         } else {

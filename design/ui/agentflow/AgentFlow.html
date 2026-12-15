@@ -1945,9 +1945,10 @@ const stamp=[
  ['#406c9f',icon('M4 6v12a8 3 0 0 0 16 0V6M4 6a8 3 0 1 1 16 0 8 3 0 1 1-16 0M4 12a8 3 0 0 0 16 0',25)],
  ['#36775c',icon('M3 4h18v16H3ZM3 8h18M10 11v6l5-3Z',25)]
 ]
-stamp.push(stamp[5],['#2a58ae',icon('M2 5h20v14H2zM2 6l10 8L22 6',24)])
+const customToolColor='#2a58ae'
+stamp.push(stamp[5],[customToolColor,icon('M2 5h20v14H2zM2 6l10 8L22 6',24)])
 function badgeApp(a){
- const [bg,art]=stamp[a.id]||['#6557ad',icon(navList[2][1],23)]
+ const [bg,art]=stamp[a.id]||[customToolColor,icon(navList[2][1],23)]
  return `<span class="stamp" style="background:${bg}" aria-hidden="true">${art.startsWith('<b')||art.startsWith('<svg')?art:`<svg height="26" width="26" viewBox="0 0 24 24" fill="none">${art}</svg>`}</span>`
 }
 const isAlert=a=>['인증 만료','연결 오류'].includes(a.status),availableApp=a=>a.status&&!isAlert(a)

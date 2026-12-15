@@ -1,7 +1,7 @@
 #![allow(dead_code)]
 
-use crate::ui_components::{render_column_tight_clamped};
 use crate::theme::{component_size, dim};
+use crate::ui_components::render_column_tight_clamped;
 use std::sync::Arc;
 
 use gpui::{
@@ -305,7 +305,11 @@ pub struct WorkingStep {
 }
 
 impl WorkingStep {
-    pub fn running(kind: WorkingStepKind, label: impl Into<String>, detail: Option<String>) -> Self {
+    pub fn running(
+        kind: WorkingStepKind,
+        label: impl Into<String>,
+        detail: Option<String>,
+    ) -> Self {
         Self {
             kind,
             label: label.into(),
@@ -323,7 +327,11 @@ impl WorkingStep {
         }
     }
 
-    pub fn skipped(kind: WorkingStepKind, label: impl Into<String>, detail: Option<String>) -> Self {
+    pub fn skipped(
+        kind: WorkingStepKind,
+        label: impl Into<String>,
+        detail: Option<String>,
+    ) -> Self {
         Self {
             kind,
             label: label.into(),
@@ -1061,12 +1069,7 @@ fn render_note_bar(
         );
     }
     if !note.body.trim().is_empty() {
-        text_col = text_col.child(
-            div()
-                .w_full()
-                .max_w_full()
-                .child(note.body.clone()),
-        );
+        text_col = text_col.child(div().w_full().max_w_full().child(note.body.clone()));
     }
 
     div()
@@ -1082,7 +1085,10 @@ fn render_note_bar(
         .child(text_col)
 }
 
-fn render_detail_section_label(text: impl Into<SharedString>, palette: &'static ThemePalette) -> Div {
+fn render_detail_section_label(
+    text: impl Into<SharedString>,
+    palette: &'static ThemePalette,
+) -> Div {
     div()
         .text_size(px(type_scale::XS3))
         .line_height(px(type_scale::LH_XS3))
@@ -1172,11 +1178,10 @@ fn render_expanded_details(
     }
 
     if !details.files.is_empty() {
-        let mut files_col = render_column_tight_clamped()
-            .child(render_detail_section_label(
-                format!("읽은 파일 {}개", details.files.len()),
-                palette,
-            ));
+        let mut files_col = render_column_tight_clamped().child(render_detail_section_label(
+            format!("읽은 파일 {}개", details.files.len()),
+            palette,
+        ));
 
         for file in &details.files {
             let mut row = div()
@@ -1252,13 +1257,25 @@ fn render_expanded_details(
                 continue;
             }
             let ratio = (ms as f32 / total).max(0.04);
-            bar = bar.child(div().h_full().flex_grow().w(gpui::relative(ratio)).bg(color));
+            bar = bar.child(
+                div()
+                    .h_full()
+                    .flex_grow()
+                    .w(gpui::relative(ratio))
+                    .bg(color),
+            );
             legend = legend.child(
                 div()
                     .flex()
                     .items_center()
                     .gap(px(space::S1_5U))
-                    .child(div().size(px(space::S2U)).rounded_full().flex_shrink_0().bg(color))
+                    .child(
+                        div()
+                            .size(px(space::S2U))
+                            .rounded_full()
+                            .flex_shrink_0()
+                            .bg(color),
+                    )
                     .child(format!("{label} {}", format_elapsed_ko(ms, true))),
             );
         }
@@ -1897,8 +1914,12 @@ mod tests {
             WorkingVisualState::Stopped.header_status_label(None),
             WorkingVisualState::Failed.header_status_label(None),
             WorkingVisualState::Done.header_status_label(format_done_summary(1, 3).as_deref()),
-            WorkingVisualState::Active.action_label_ko(false).to_string(),
-            WorkingVisualState::Stopped.action_label_ko(false).to_string(),
+            WorkingVisualState::Active
+                .action_label_ko(false)
+                .to_string(),
+            WorkingVisualState::Stopped
+                .action_label_ko(false)
+                .to_string(),
             WorkingVisualState::Done.action_label_ko(false).to_string(),
             WorkingVisualState::Done.action_label_ko(true).to_string(),
             room_count_label_ko(0),

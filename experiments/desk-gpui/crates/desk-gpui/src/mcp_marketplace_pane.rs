@@ -1,5 +1,5 @@
-use crate::ui_components::{render_fixed_column_md};
-use crate::theme::{dim};
+use crate::theme::dim;
+use crate::ui_components::render_fixed_column_md;
 use std::ops::Range;
 use std::sync::Arc;
 
@@ -470,7 +470,11 @@ impl McpMarketplacePane {
                             .child(status_pill(
                                 palette,
                                 if install.enabled { "●" } else { "○" },
-                                if install.enabled { "활성" } else { "비활성" },
+                                if install.enabled {
+                                    "활성"
+                                } else {
+                                    "비활성"
+                                },
                                 if install.enabled {
                                     StatusTone::Done
                                 } else {
@@ -956,7 +960,9 @@ impl EntityInputHandler for McpMarketplacePane {
         _cx: &mut Context<Self>,
     ) -> Option<Bounds<Pixels>> {
         let base = self.search_bounds.unwrap_or(element_bounds);
-        let x = self.search_caret_x.unwrap_or_else(|| base.left() + px(space::S2_5U));
+        let x = self
+            .search_caret_x
+            .unwrap_or_else(|| base.left() + px(space::S2_5U));
         Some(Bounds::new(
             gpui::point(x, base.top() + px(space::S2U)),
             size(px(space::S3U), px(space::legacy::PX18)),
@@ -1164,7 +1170,7 @@ impl gpui::Element for MarketplaceSearchHook {
         };
         let shaped = window
             .text_system()
-            .shape_line(display, px(space::legacy::PX12_5), &runs, None);
+            .shape_line(display, px(type_scale::UI), &runs, None);
         let cursor_utf8 = if self.text.is_empty() {
             0
         } else {
@@ -1197,7 +1203,10 @@ impl gpui::Element for MarketplaceSearchHook {
             );
         }
         if let Some(line) = prepaint.take() {
-            let origin = gpui::point(bounds.left() + px(space::S2_5U), bounds.top() + px(space::S2U));
+            let origin = gpui::point(
+                bounds.left() + px(space::S2_5U),
+                bounds.top() + px(space::S2U),
+            );
             let _ = line.paint(origin, px(space::legacy::PX18), window, cx);
             if self.is_active && self.focused {
                 let cursor_utf8 = if self.text.is_empty() {
@@ -1207,7 +1216,10 @@ impl gpui::Element for MarketplaceSearchHook {
                 };
                 let cx_pos = origin.x + line.x_for_index(cursor_utf8);
                 window.paint_quad(gpui::fill(
-                    Bounds::new(gpui::point(cx_pos, origin.y), size(px(space::S0_5U), px(space::S4U))),
+                    Bounds::new(
+                        gpui::point(cx_pos, origin.y),
+                        size(px(space::S0_5U), px(space::S4U)),
+                    ),
                     rgb(self.palette.term_cursor),
                 ));
             }
@@ -1655,7 +1667,11 @@ mod tests {
         ];
         for (query, expected_id) in cases {
             let found = filter_builtin_connector_entries(None, query);
-            assert_eq!(found.len(), 1, "query `{query}` should match exactly one entry");
+            assert_eq!(
+                found.len(),
+                1,
+                "query `{query}` should match exactly one entry"
+            );
             assert_eq!(found[0].id, expected_id);
         }
 

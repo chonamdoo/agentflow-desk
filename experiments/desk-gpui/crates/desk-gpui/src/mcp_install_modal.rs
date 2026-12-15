@@ -1,5 +1,8 @@
-use crate::ui_components::{render_fixed_row_between, render_fixed_wrap_row_tight, render_wrap_row_between_clamped, render_wrap_row_between_fit};
-use crate::theme::{dim};
+use crate::theme::dim;
+use crate::ui_components::{
+    render_fixed_row_between, render_fixed_wrap_row_tight, render_wrap_row_between_clamped,
+    render_wrap_row_between_fit,
+};
 use std::collections::BTreeMap;
 use std::ops::Range;
 use std::sync::Arc;
@@ -53,7 +56,9 @@ pub fn host_incompat_warning(preview: &McpMarketplacePreviewResponse) -> Option<
     if preview.host_compatible {
         return None;
     }
-    Some("현재 호스트 환경과 서버 권장 호스트(로컬/클라우드 VM)가 다릅니다. 동작 여부를 확인한 뒤 승인하세요.")
+    Some(
+        "현재 호스트 환경과 서버 권장 호스트(로컬/클라우드 VM)가 다릅니다. 동작 여부를 확인한 뒤 승인하세요.",
+    )
 }
 
 #[derive(Clone)]
@@ -210,7 +215,10 @@ impl McpInstallModalState {
                     .map(|b| b.text().trim())
                     .unwrap_or("");
                 if val.is_empty() {
-                    return Some(format!("필수 설정 항목이 비어 있습니다: {}", field.label_ko));
+                    return Some(format!(
+                        "필수 설정 항목이 비어 있습니다: {}",
+                        field.label_ko
+                    ));
                 }
             }
         }
@@ -252,10 +260,7 @@ impl McpInstallModalState {
         }
         Ok(McpMarketplacePreviewRequest {
             catalog_id: entry.id.clone(),
-            install_id: self
-                .existing_install
-                .as_ref()
-                .map(|i| i.install_id.clone()),
+            install_id: self.existing_install.as_ref().map(|i| i.install_id.clone()),
             config_values: self.collect_config_values(),
             target_providers: self.target_providers.clone(),
             target_bot_ids: self.target_bot_ids.clone(),
@@ -771,7 +776,7 @@ impl gpui::Element for ModalInputHook {
         };
         let shaped = window
             .text_system()
-            .shape_line(display, px(space::legacy::PX12_5), &runs, None);
+            .shape_line(display, px(type_scale::UI), &runs, None);
         let cursor_idx = if self.text.is_empty() {
             0
         } else if self.is_secret {
@@ -807,7 +812,10 @@ impl gpui::Element for ModalInputHook {
         }
         if let Some(line) = prepaint.take() {
             window.with_content_mask(Some(gpui::ContentMask { bounds }), |window| {
-                let origin = gpui::point(bounds.left() + px(space::S3U), bounds.top() + px(space::S2_5U));
+                let origin = gpui::point(
+                    bounds.left() + px(space::S3U),
+                    bounds.top() + px(space::S2_5U),
+                );
                 let _ = line.paint(origin, px(space::legacy::PX18), window, cx);
                 if self.is_active && self.modal_focused {
                     let cursor_idx = if self.text.is_empty() {
@@ -819,7 +827,10 @@ impl gpui::Element for ModalInputHook {
                     };
                     let cx_pos = origin.x + line.x_for_index(cursor_idx);
                     window.paint_quad(gpui::fill(
-                        Bounds::new(gpui::point(cx_pos, origin.y), size(px(space::S0_5U), px(space::S4U))),
+                        Bounds::new(
+                            gpui::point(cx_pos, origin.y),
+                            size(px(space::S0_5U), px(space::S4U)),
+                        ),
                         rgb(self.palette.term_cursor),
                     ));
                 }
@@ -849,7 +860,10 @@ impl Render for McpInstallModal {
                 .id("mcp-install-modal-empty")
                 .w_full()
                 .max_w(px(dim::legacy::D640))
-                .max_h((window.viewport_size().height - px(space::S8U)).clamp(px(dim::legacy::D240), px(dim::legacy::D680)))
+                .max_h(
+                    (window.viewport_size().height - px(space::S8U))
+                        .clamp(px(dim::legacy::D240), px(dim::legacy::D680)),
+                )
                 .overflow_hidden()
                 .p(px(space::S5U))
                 .rounded(px(radius::XXL))
@@ -1047,8 +1061,11 @@ impl Render for McpInstallModal {
                             })
                             .cursor_pointer()
                             .on_click(cx.listener(move |this, _, _, cx| {
-                                if let Some(pos) =
-                                    this.state.target_providers.iter().position(|p| *p == chosen)
+                                if let Some(pos) = this
+                                    .state
+                                    .target_providers
+                                    .iter()
+                                    .position(|p| *p == chosen)
                                 {
                                     this.state.target_providers.remove(pos);
                                 } else {
@@ -1514,8 +1531,10 @@ impl Render for McpInstallModal {
                             if can_install {
                                 this.submit_install(cx);
                             } else {
-                                this.state.error_message =
-                                    Some("실행 미리보기 확인과 소유자 승인 체크가 필요합니다.".to_string());
+                                this.state.error_message = Some(
+                                    "실행 미리보기 확인과 소유자 승인 체크가 필요합니다."
+                                        .to_string(),
+                                );
                                 cx.notify();
                             }
                         }))
@@ -1537,7 +1556,10 @@ impl Render for McpInstallModal {
             .on_mouse_down(MouseButton::Left, cx.listener(Self::on_mouse_down))
             .w_full()
             .max_w(px(dim::legacy::D660))
-            .max_h((window.viewport_size().height - px(space::S8U)).clamp(px(dim::legacy::D240), px(dim::legacy::D680)))
+            .max_h(
+                (window.viewport_size().height - px(space::S8U))
+                    .clamp(px(dim::legacy::D240), px(dim::legacy::D680)),
+            )
             .overflow_hidden()
             .rounded(px(radius::XXL))
             .bg(rgb(palette.s3))

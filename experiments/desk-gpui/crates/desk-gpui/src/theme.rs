@@ -206,6 +206,10 @@ mod generated_spacing;
 mod generated_tokens;
 
 pub mod space {
+    pub const fn both_sides(inset: f32) -> f32 {
+        inset + inset
+    }
+
     pub use super::generated_spacing::{
         S0_5U, S1_5U, S1U, S2_5U, S2U, S3_5U, S3U, S4U, S5U, S6U, S7U, S8U, S9U,
     };
@@ -270,6 +274,8 @@ pub mod opacity {
 }
 
 pub mod dim {
+    pub const TRAFFIC_LIGHT_X: f32 = 14.0;
+    pub const TRAFFIC_LIGHT_Y: f32 = 20.0;
     pub mod legacy {
         pub const D80: f32 = 80.0;
         pub const D84: f32 = 84.0;
@@ -333,6 +339,11 @@ pub mod dim {
 
 pub mod component_size {
     pub use super::generated_tokens::component_size::*;
+    pub const INLINE_ACTION_HEIGHT: f32 = super::space::S7U;
+    pub const COMPOSER_ACTION_SIZE: f32 = super::space::S7U;
+    pub const COMPACT_FIELD_HEIGHT: f32 = super::space::S7U;
+    pub const REFRESH_BUTTON_SIZE: f32 = super::space::S6U;
+    pub const LEADING_ICON_TILE_SIZE: f32 = super::space::S7U;
 }
 
 pub mod spacing {
@@ -359,7 +370,7 @@ pub mod channels_ops {
 }
 
 pub mod settings_layout {
-    pub const CARD_MAX_WIDTH_PX: f32 = 760.0;
+    pub const CARD_MAX_WIDTH_PX: f32 = super::dim::legacy::D760;
 }
 
 pub mod thread_layout {
@@ -388,6 +399,8 @@ pub mod bot_slash_popup {
 }
 
 pub mod diff_layout {
+    pub const BRANCH_MIN_WIDTH_PX: f32 = super::space::S7U;
+    pub const COMPACT_ROW_HEIGHT_PX: f32 = super::space::S6U;
     pub const TOOLBAR_ROW_HEIGHT_PX: f32 = 26.0;
 }
 
@@ -477,6 +490,7 @@ pub mod motion {
 }
 
 pub mod type_scale {
+    pub const MONO_ADVANCE: f32 = 7.5;
     pub use super::generated_tokens::type_scale::*;
     #[cfg(target_os = "macos")]
     pub const FONT_SANS: &str = ".AppleSystemUIFont";

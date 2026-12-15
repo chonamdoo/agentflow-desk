@@ -1658,8 +1658,7 @@ impl SchedulePane {
         header = header.child(
             div()
                 .id("schedule-upcoming-refresh")
-                .w(px(component_size::AVATAR_SM))
-                .h(px(component_size::AVATAR_SM))
+                .size(px(component_size::REFRESH_BUTTON_SIZE))
                 .rounded(px(radius::SM))
                 .bg(rgb(palette.s2))
                 .hover(|s| s.bg(rgb(palette.s3)))

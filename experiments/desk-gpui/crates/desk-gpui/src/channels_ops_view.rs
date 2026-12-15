@@ -3059,9 +3059,10 @@ impl gpui::Element for ChannelsTextInputHook {
                 strikethrough: None,
             }]
         };
-        let shaped = window
-            .text_system()
-            .shape_line(display, px(space::S3U), &runs, None);
+        let shaped =
+            window
+                .text_system()
+                .shape_line(display, px(type_scale::legacy::T12), &runs, None);
         let cursor_utf8 = if clean.is_empty() {
             0
         } else {

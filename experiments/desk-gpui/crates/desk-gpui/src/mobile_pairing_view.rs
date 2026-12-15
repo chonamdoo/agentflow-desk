@@ -3478,7 +3478,7 @@ impl Render for MobilePairingView {
                     .gap(px(space::S2_5U))
                     .child(
                         div()
-                            .size(px(component_size::AVATAR_MD))
+                            .size(px(component_size::LEADING_ICON_TILE_SIZE))
                             .flex_shrink_0()
                             .rounded(px(radius::LG))
                             .bg(palette.tint_bg(palette.ember))

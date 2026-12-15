@@ -3570,7 +3570,7 @@ impl gpui::Element for BotFieldInputHook {
     ) -> (gpui::LayoutId, Self::RequestLayoutState) {
         let mut style = gpui::Style::default();
         style.size.width = gpui::relative(1.0).into();
-        style.size.height = px(self.pad_y * space::S0_5U + space::legacy::PX18).into();
+        style.size.height = px(space::both_sides(self.pad_y) + space::legacy::PX18).into();
         (window.request_layout(style, [], cx), ())
     }
 

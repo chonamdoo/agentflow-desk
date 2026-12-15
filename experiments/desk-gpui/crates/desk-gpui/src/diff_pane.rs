@@ -1193,9 +1193,10 @@ impl gpui::Element for FileFilterHook {
                 strikethrough: None,
             }]
         };
-        let shaped = window
-            .text_system()
-            .shape_line(display, px(space::S3U), &runs, None);
+        let shaped =
+            window
+                .text_system()
+                .shape_line(display, px(type_scale::legacy::T12), &runs, None);
         let cursor_utf8 = if self.text.is_empty() {
             0
         } else {
@@ -2168,7 +2169,7 @@ impl DiffPane {
                     )
                     .child(
                         div()
-                            .min_w(px(component_size::AVATAR_MD))
+                            .min_w(px(diff_layout::BRANCH_MIN_WIDTH_PX))
                             .flex_1()
                             .truncate()
                             .whitespace_nowrap()
@@ -3400,7 +3401,7 @@ impl DiffPane {
                 .flex_shrink_0()
                 .w_full()
                 .min_w_0()
-                .h(px(component_size::AVATAR_SM))
+                .h(px(diff_layout::COMPACT_ROW_HEIGHT_PX))
                 .px(px(space::S2_5U))
                 .bg(rgb(palette.s1))
                 .border_b_1()
@@ -3470,7 +3471,7 @@ impl DiffPane {
 
             let quick_filter_box = div()
                 .id("diff-changes-filter-box")
-                .h(px(component_size::AVATAR_SM))
+                .h(px(diff_layout::COMPACT_ROW_HEIGHT_PX))
                 .w_full()
                 .flex()
                 .items_center()
@@ -4109,7 +4110,7 @@ fn build_bottom_status_strip_bar(palette: &'static ThemePalette) -> gpui::Div {
         .flex_shrink_0()
         .w_full()
         .min_w_0()
-        .h(px(component_size::AVATAR_SM))
+        .h(px(diff_layout::COMPACT_ROW_HEIGHT_PX))
         .px(px(space::S2_5U))
         .bg(rgb(palette.s1))
         .border_t_1()

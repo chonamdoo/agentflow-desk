@@ -5858,7 +5858,7 @@ impl SettingsPane {
             .on_action(cx.listener(Self::on_paste))
             .on_key_down(cx.listener(Self::on_key_down))
             .w_full()
-            .max_w(px(dim::legacy::D760))
+            .max_w(px(crate::theme::settings_layout::CARD_MAX_WIDTH_PX))
             .min_w_0()
             .flex()
             .flex_col()
@@ -6119,10 +6119,9 @@ impl gpui::Element for SettingsTextInputHook {
                 strikethrough: None,
             }]
         };
-        let shaped =
-            window
-                .text_system()
-                .shape_line(display, px(space::legacy::PX12_5), &runs, None);
+        let shaped = window
+            .text_system()
+            .shape_line(display, px(type_scale::UI), &runs, None);
         let cursor_utf8 = if self.text.is_empty() {
             0
         } else if self.masked {
@@ -6451,7 +6450,7 @@ pub fn measure_settings_pane_layout_in_window(
                     });
                     let measured_content = div()
                         .w_full()
-                        .max_w(px(dim::legacy::D760))
+                        .max_w(px(crate::theme::settings_layout::CARD_MAX_WIDTH_PX))
                         .min_w_0()
                         .on_children_prepainted(move |children, _, _| {
                             inner_capture.borrow_mut().extend(children);

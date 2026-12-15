@@ -1,5 +1,8 @@
-use crate::ui_components::{render_fill_column_clip, render_fill_row, render_fill_row_clip, render_row_between_clamped, render_truncated_ui_title, render_ui_title_semibold};
-use crate::theme::{dim};
+use crate::theme::dim;
+use crate::ui_components::{
+    render_fill_column_clip, render_fill_row, render_fill_row_clip, render_row_between_clamped,
+    render_truncated_ui_title, render_ui_title_semibold,
+};
 use std::collections::{HashMap, HashSet};
 use std::fs::File;
 use std::io::{Cursor, Read};
@@ -197,7 +200,10 @@ impl LocalImageCache {
 
         self.tick += 1;
         let (value, decoded_bytes) = match result {
-            Ok(decoded) => (CacheEntryValue::Loaded(decoded.clone()), decoded.decoded_bytes),
+            Ok(decoded) => (
+                CacheEntryValue::Loaded(decoded.clone()),
+                decoded.decoded_bytes,
+            ),
             Err(error) => (
                 CacheEntryValue::Failed {
                     error: *error,
@@ -392,7 +398,9 @@ fn decode_local_image_from_disk(path: &Path) -> Result<DecodedLocalImage, ImageL
             return Err(ImageLoadError::UnsupportedExtension);
         }
     }
-    let format = reader.format().ok_or(ImageLoadError::UnsupportedExtension)?;
+    let format = reader
+        .format()
+        .ok_or(ImageLoadError::UnsupportedExtension)?;
     if !matches!(
         format,
         ImageFormat::Png | ImageFormat::Jpeg | ImageFormat::WebP | ImageFormat::Gif
@@ -812,9 +820,7 @@ pub fn right_drawer_container(
     layout: RightDrawerLayout,
 ) -> Div {
     match layout {
-        RightDrawerLayout::Side { .. } => render_fill_row_clip()
-            .child(center)
-            .child(drawer_slot),
+        RightDrawerLayout::Side { .. } => render_fill_row_clip().child(center).child(drawer_slot),
         RightDrawerLayout::Stacked { .. } => render_fill_column_clip()
             .child(
                 div()
@@ -985,7 +991,10 @@ pub fn render_chat_image_gallery_observed(
     let gallery_vec: Vec<ChatImageRef> = images.to_vec();
 
     for (img_ix, item) in images.iter().enumerate() {
-        let card_id = (id_prefix, message_ix.saturating_mul(64).saturating_add(img_ix));
+        let card_id = (
+            id_prefix,
+            message_ix.saturating_mul(64).saturating_add(img_ix),
+        );
         match load_cached_local_image(&item.path) {
             Ok(decoded) => {
                 let mut card = div()
@@ -1041,10 +1050,7 @@ pub fn render_chat_image_gallery_observed(
                     .flex()
                     .flex_col()
                     .gap(px(space::S1U))
-                    .child(
-                        render_truncated_ui_title(palette)
-                            .child(item.label.clone()),
-                    )
+                    .child(render_truncated_ui_title(palette).child(item.label.clone()))
                     .child(
                         div()
                             .w_full()
@@ -1078,6 +1084,7 @@ pub fn render_chat_image_gallery_observed(
                                     .child(
                                         div()
                                             .min_w_0()
+                                            .whitespace_nowrap()
                                             .truncate()
                                             .child("우측 패널에서 보기"),
                                     ),
@@ -1160,7 +1167,10 @@ pub fn render_chat_loopback_links(
         .gap(px(space::S1_5U));
 
     for (url_ix, item) in urls.iter().enumerate() {
-        let chip_id = (id_prefix, message_ix.saturating_mul(32).saturating_add(url_ix));
+        let chip_id = (
+            id_prefix,
+            message_ix.saturating_mul(32).saturating_add(url_ix),
+        );
         let display_label = if item.label == item.url {
             item.url.clone()
         } else {
@@ -1254,10 +1264,7 @@ pub fn render_image_preview_panel_observed(
             14.0,
             Hsla::from(rgb(palette.fg2)),
         ))
-        .child(
-            render_ui_title_semibold(palette)
-                .child("이미지 미리보기"),
-        );
+        .child(render_ui_title_semibold(palette).child("이미지 미리보기"));
 
     if total > 1 {
         header_left = header_left.child(
@@ -1465,10 +1472,7 @@ pub fn render_image_preview_panel_observed(
         };
 
         footer = footer
-            .child(
-                render_truncated_ui_title(palette)
-                    .child(item.label.clone()),
-            )
+            .child(render_truncated_ui_title(palette).child(item.label.clone()))
             .child(
                 render_row_between_clamped()
                     .child(
@@ -1533,7 +1537,11 @@ pub fn render_image_preview_panel_observed(
                     .cursor_pointer()
                     .hover(|s| s.bg(rgb(palette.s3)).text_color(rgb(palette.fg)))
                     .on_click(move |_, _, _| on_select(ix))
-                    .child(div().w_full().min_w_0().truncate().child(format!("{}. {}", ix + 1, item.label))),
+                    .child(div().w_full().min_w_0().truncate().child(format!(
+                        "{}. {}",
+                        ix + 1,
+                        item.label
+                    ))),
             );
         }
         footer = footer.child(
@@ -1821,14 +1829,14 @@ http://127.0.0.1:9999/ignored
             .collect();
 
         let mut slot = RightPanelSlotState::new(false);
-        assert_eq!(slot.resolve_active_panel(true, false), ActiveRightPanel::None);
+        assert_eq!(
+            slot.resolve_active_panel(true, false),
+            ActiveRightPanel::None
+        );
         assert!(!slot.open_image_preview(Vec::new(), 0));
 
         assert!(slot.open_image_preview(items.clone(), 99));
-        assert_eq!(
-            slot.image_preview.as_ref().map(|g| g.active_index),
-            Some(4)
-        );
+        assert_eq!(slot.image_preview.as_ref().map(|g| g.active_index), Some(4));
         assert_eq!(
             slot.resolve_active_panel(true, false),
             ActiveRightPanel::ImagePreview
@@ -1839,20 +1847,11 @@ http://127.0.0.1:9999/ignored
         );
 
         slot.next_image();
-        assert_eq!(
-            slot.image_preview.as_ref().map(|g| g.active_index),
-            Some(0)
-        );
+        assert_eq!(slot.image_preview.as_ref().map(|g| g.active_index), Some(0));
         slot.prev_image();
-        assert_eq!(
-            slot.image_preview.as_ref().map(|g| g.active_index),
-            Some(4)
-        );
+        assert_eq!(slot.image_preview.as_ref().map(|g| g.active_index), Some(4));
         slot.select_image(2);
-        assert_eq!(
-            slot.image_preview.as_ref().map(|g| g.active_index),
-            Some(2)
-        );
+        assert_eq!(slot.image_preview.as_ref().map(|g| g.active_index), Some(2));
 
         slot.open_qa_browser(true);
         assert!(slot.image_preview.is_none());
@@ -1874,10 +1873,16 @@ http://127.0.0.1:9999/ignored
         );
 
         slot.close_bots_browser();
-        assert_eq!(slot.resolve_active_panel(false, true), ActiveRightPanel::None);
+        assert_eq!(
+            slot.resolve_active_panel(false, true),
+            ActiveRightPanel::None
+        );
 
         slot.close_image_preview();
-        assert_eq!(slot.resolve_active_panel(true, false), ActiveRightPanel::None);
+        assert_eq!(
+            slot.resolve_active_panel(true, false),
+            ActiveRightPanel::None
+        );
     }
 
     #[test]

@@ -423,6 +423,7 @@ final class MobileDesignTests: XCTestCase {
         }
 
         for (isDark, palette) in [(true, AgentFlowPalette.dark), (false, AgentFlowPalette.light)] {
+            XCTAssertEqual(Set(palette.agents).count, palette.agents.count)
             let s1 = srgb(palette.s1)
             for tone in StatusTone.allCases {
                 let pillBg = blend(srgb(palette.color(for: tone)), over: s1, alpha: 0.15)
@@ -495,7 +496,7 @@ final class MobileDesignTests: XCTestCase {
         XCTAssertEqual(hex(AgentFlowPalette.dark.refusal), "#a6cafd")
         XCTAssertEqual(hex(AgentFlowPalette.dark.sealed), "#9dbaff")
         XCTAssertEqual(hex(AgentFlowPalette.dark.human), "#65ccdf")
-        XCTAssertEqual(hex(AgentFlowPalette.dark.merged), "#a9c6ea")
+        XCTAssertEqual(hex(AgentFlowPalette.dark.merged), "#73e2c8")
         XCTAssertEqual(hex(AgentFlowPalette.dark.taint), "#f290a6")
         XCTAssertEqual(hex(AgentFlowPalette.light.bg), "#f6f7fa")
         XCTAssertEqual(hex(AgentFlowPalette.light.sunk), "#edeff3")
@@ -524,7 +525,7 @@ final class MobileDesignTests: XCTestCase {
         XCTAssertEqual(hex(AgentFlowPalette.light.refusal), "#3d526b")
         XCTAssertEqual(hex(AgentFlowPalette.light.sealed), "#2c4f9c")
         XCTAssertEqual(hex(AgentFlowPalette.light.human), "#006885")
-        XCTAssertEqual(hex(AgentFlowPalette.light.merged), "#355a88")
+        XCTAssertEqual(hex(AgentFlowPalette.light.merged), "#006b68")
         XCTAssertEqual(hex(AgentFlowPalette.light.taint), "#a3214b")
         XCTAssertEqual(hex(AgentFlowPalette.light.fg4), "#606876")
         XCTAssertEqual(hex(AgentFlowPalette.light.stopBg), "#f6e2e4")

@@ -3,37 +3,8 @@ import { Terminal } from "@xterm/xterm";
 import "@xterm/xterm/css/xterm.css";
 import { useEffect, useRef } from "react";
 import { useClient } from "@/lib/api";
-import { cssToSrgb, srgbToHex } from "@/lib/oklch";
 import { cn } from "@/lib/utils";
-import { useResolvedTheme } from "@/stores/theme";
-
-const TERMINAL_TOKENS = {
-  background: "--s1",
-  foreground: "--fg",
-  cursor: "--ring",
-  black: "--fg3",
-  red: "--failed",
-  green: "--done",
-  yellow: "--needs",
-  blue: "--ring",
-  magenta: "--taint",
-  cyan: "--human",
-  white: "--fg2",
-} as const;
-
-type TerminalTheme = Partial<Record<keyof typeof TERMINAL_TOKENS | "selectionBackground", string>>;
-
-function readTerminalTheme(): TerminalTheme {
-  const root = globalThis.document?.documentElement;
-  const style = root ? getComputedStyle(root) : null;
-  const theme: TerminalTheme = {};
-  for (const [slot, name] of Object.entries(TERMINAL_TOKENS)) {
-    const rgb = cssToSrgb(style?.getPropertyValue(name) ?? "");
-    if (rgb) theme[slot as keyof typeof TERMINAL_TOKENS] = srgbToHex(rgb);
-  }
-  if (theme.cursor) theme.selectionBackground = `${theme.cursor}40`;
-  return theme;
-}
+import { readTerminalTheme } from "./terminal-theme";
 
 /** Terminals opened per slot (`<session>:<slot>`), re-attached when the view remounts. */
 const attached = new Map<string, string>();
@@ -58,9 +29,7 @@ export function TerminalView({
   ephemeral?: boolean;
 }) {
   const client = useClient();
-  const theme = useResolvedTheme();
   const host = useRef<HTMLDivElement>(null);
-  const termRef = useRef<Terminal | null>(null);
 
   useEffect(() => {
     if (!host.current) return;
@@ -69,6 +38,7 @@ export function TerminalView({
       fontSize: 12,
       lineHeight: 1.35,
       cursorBlink: true,
+      minimumContrastRatio: 4.5,
       scrollback: 5000,
       theme: readTerminalTheme(),
       allowProposedApi: false,
@@ -76,7 +46,13 @@ export function TerminalView({
     const fit = new FitAddon();
     term.loadAddon(fit);
     term.open(host.current);
-    termRef.current = term;
+    const paletteObserver = new MutationObserver(() => {
+      term.options.theme = readTerminalTheme();
+    });
+    paletteObserver.observe(document.documentElement, {
+      attributes: true,
+      attributeFilter: ["class", "data-theme"],
+    });
     const key = `${sessionId ?? "home"}:${slot}`;
     const ptyId = ephemeral ? undefined : attached.get(key);
     const channel = client.openTerminal({ sessionId, command, ptyId });
@@ -105,6 +81,7 @@ export function TerminalView({
     observer.observe(host.current);
     resize();
     return () => {
+      paletteObserver.disconnect();
       observer.disconnect();
       offData();
       offEvent();
@@ -112,13 +89,8 @@ export function TerminalView({
       if (ephemeral) channel.kill();
       else channel.close();
       term.dispose();
-      termRef.current = null;
     };
   }, [client, sessionId, command, slot, ephemeral]);
-
-  useEffect(() => {
-    if (termRef.current && theme) termRef.current.options.theme = readTerminalTheme();
-  }, [theme]);
 
   return (
     <div className={cn("h-full bg-s1 p-2", className)}>

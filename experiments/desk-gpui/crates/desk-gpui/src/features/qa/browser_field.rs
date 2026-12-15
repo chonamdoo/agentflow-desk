@@ -209,10 +209,10 @@ impl Render for BrowserField {
                         } else {
                             px(0.0)
                         };
+                        let text_y = (bounds.size.height - px(type_scale::LH_UI)) / 2.0;
                         let origin = point(
                             bounds.left() + px(space::S1_5U) - offset,
-                            bounds.top()
-                                + (bounds.size.height - px(type_scale::LH_UI)) / space::S0_5U,
+                            bounds.top() + text_y,
                         );
                         let layout = FieldLayout { line, origin };
                         measure_field.update(cx, |this, _| this.layout = Some(layout.clone()));

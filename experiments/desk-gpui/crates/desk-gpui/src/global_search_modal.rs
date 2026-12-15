@@ -1768,7 +1768,7 @@ impl gpui::Element for SearchQueryInputHook {
         let shaped =
             window
                 .text_system()
-                .shape_line(display, px(space::legacy::PX13_5), &runs, None);
+                .shape_line(display, px(type_scale::legacy::T13_5), &runs, None);
         let cursor_utf8 = if self.text.is_empty() {
             0
         } else {
@@ -1987,7 +1987,7 @@ pub fn render_global_search_surface(
         Some((_, el)) => el,
         None => div()
             .w_full()
-            .h(px(component_size::AVATAR_MD))
+            .h(px(component_size::COMPACT_FIELD_HEIGHT))
             .flex()
             .items_center()
             .overflow_hidden()

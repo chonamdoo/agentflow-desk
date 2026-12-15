@@ -1970,7 +1970,7 @@ fn render_bot_approval_inbox_card(
                     .child(
                         div()
                             .id(("inbox-bot-approve", ix))
-                            .h(px(component_size::AVATAR_MD))
+                            .h(px(component_size::INLINE_ACTION_HEIGHT))
                             .flex_shrink_0()
                             .px(px(space::S3U))
                             .rounded(px(radius::MD))
@@ -2008,7 +2008,7 @@ fn render_bot_approval_inbox_card(
                     .child(
                         div()
                             .id(("inbox-bot-deny", ix))
-                            .h(px(component_size::AVATAR_MD))
+                            .h(px(component_size::INLINE_ACTION_HEIGHT))
                             .flex_shrink_0()
                             .px(px(space::S3U))
                             .rounded(px(radius::MD))

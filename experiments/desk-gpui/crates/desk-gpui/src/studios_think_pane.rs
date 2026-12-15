@@ -1,5 +1,9 @@
-use crate::ui_components::{render_empty_state_card, render_fill_column, render_fill_column_compact, render_row_title_semibold, render_wrap_row, render_wrap_row_between, render_wrap_row_between_fit};
-use crate::theme::{dim};
+use crate::theme::dim;
+use crate::ui_components::{
+    render_empty_state_card, render_fill_column, render_fill_column_compact,
+    render_row_title_semibold, render_wrap_row, render_wrap_row_between,
+    render_wrap_row_between_fit,
+};
 use std::ops::Range;
 use std::sync::Arc;
 
@@ -441,7 +445,10 @@ impl StudiosThinkPane {
         self.busy = true;
         let (tx, rx) = async_channel::bounded(1);
         self.runtime.spawn(async move {
-            let res = client.create_studio(&payload).await.map_err(|e| e.to_string());
+            let res = client
+                .create_studio(&payload)
+                .await
+                .map_err(|e| e.to_string());
             let _ = tx.send(res).await;
         });
         cx.spawn(async move |this, cx| {
@@ -452,7 +459,8 @@ impl StudiosThinkPane {
                         Ok(created) => {
                             set_composer(&mut pane.studio_name, "");
                             pane.selected_studio_id = Some(created.id.clone());
-                            pane.status_message = Some(format!("스튜디오 생성됨: {}", created.name));
+                            pane.status_message =
+                                Some(format!("스튜디오 생성됨: {}", created.name));
                             pane.reload(cx);
                         }
                         Err(err) => pane.error_message = Some(err),
@@ -586,7 +594,8 @@ impl StudiosThinkPane {
                     match res {
                         Ok(r) => {
                             set_composer(&mut pane.recipe_title, "");
-                            pane.status_message = Some(format!("레시피 생성됨: {}", r.display_title()));
+                            pane.status_message =
+                                Some(format!("레시피 생성됨: {}", r.display_title()));
                             pane.reload(cx);
                         }
                         Err(err) => pane.error_message = Some(err),
@@ -635,7 +644,8 @@ impl StudiosThinkPane {
             return;
         };
         let ks = &event.keystroke;
-        if (ks.modifiers.platform || ks.modifiers.control) && ks.key.as_str() == "enter"
+        if (ks.modifiers.platform || ks.modifiers.control)
+            && ks.key.as_str() == "enter"
             && field == StField::ThinkPrompt
         {
             self.start_think(cx);
@@ -806,22 +816,21 @@ impl StudiosThinkPane {
                 .items_center()
                 .justify_between()
                 .gap(px(space::S2_5U))
-                .child(self.probe_children(
-                    "st-top-left",
-                    div()
-                        .min_w(px(dim::legacy::D180))
-                        .max_w_full()
-                        .flex_1()
-                        .flex()
-                        .flex_wrap()
-                        .items_center()
-                        .gap(px(space::S2_5U))
-                        .child(
-                            render_row_title_semibold(palette)
-                                .child("스튜디오 · 생각"),
-                        )
-                        .child(self.probe_children("st-tabs", tabs)),
-                ))
+                .child(
+                    self.probe_children(
+                        "st-top-left",
+                        div()
+                            .min_w(px(dim::legacy::D180))
+                            .max_w_full()
+                            .flex_1()
+                            .flex()
+                            .flex_wrap()
+                            .items_center()
+                            .gap(px(space::S2_5U))
+                            .child(render_row_title_semibold(palette).child("스튜디오 · 생각"))
+                            .child(self.probe_children("st-tabs", tabs)),
+                    ),
+                )
                 .child(
                     div()
                         .id("st-refresh-btn")
@@ -945,8 +954,10 @@ impl StudiosThinkPane {
             );
         }
 
-        let (cta_bg, cta_fg) =
-            primary_action_style(palette, !self.busy && !self.think_prompt.text().trim().is_empty());
+        let (cta_bg, cta_fg) = primary_action_style(
+            palette,
+            !self.busy && !self.think_prompt.text().trim().is_empty(),
+        );
 
         div()
             .w_full()
@@ -1037,71 +1048,71 @@ impl StudiosThinkPane {
         cx: &mut Context<Self>,
     ) -> gpui::Div {
         let (cta_bg, cta_fg) = primary_action_style(palette, !self.busy);
-        let mut col = div()
-            .w_full()
-            .flex()
-            .flex_col()
-            .gap(px(space::S3U))
-            .child(
-                div()
-                    .w_full()
-                    .p(px(space::S3U))
-                    .rounded(px(radius::LG))
-                    .bg(rgb(palette.surface_card))
-                    .border_1()
-                    .border_color(rgba(palette.border_subtle))
-                    .flex()
-                    .flex_col()
-                    .gap(px(space::S2U))
-                    .child(
-                        div()
-                            .text_size(px(type_scale::UI))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(rgb(palette.fg))
-                            .child("새 스튜디오 만들기"),
-                    )
-                    .child(
-                        render_wrap_row()
-                            .child(div().min_w(px(dim::legacy::D180)).flex_1().child(self.render_input_box(
+        let mut col = div().w_full().flex().flex_col().gap(px(space::S3U)).child(
+            div()
+                .w_full()
+                .p(px(space::S3U))
+                .rounded(px(radius::LG))
+                .bg(rgb(palette.surface_card))
+                .border_1()
+                .border_color(rgba(palette.border_subtle))
+                .flex()
+                .flex_col()
+                .gap(px(space::S2U))
+                .child(
+                    div()
+                        .text_size(px(type_scale::UI))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(rgb(palette.fg))
+                        .child("새 스튜디오 만들기"),
+                )
+                .child(
+                    render_wrap_row()
+                        .child(div().min_w(px(dim::legacy::D180)).flex_1().child(
+                            self.render_input_box(
                                 "st-studio-name",
                                 StField::StudioName,
                                 "스튜디오 이름",
                                 window,
                                 palette,
                                 cx,
-                            )))
-                            .child(div().min_w(px(dim::legacy::D120)).w(px(dim::legacy::D160)).child(self.render_input_box(
-                                "st-studio-cat",
-                                StField::StudioCategory,
-                                "카테고리 (development 등)",
-                                window,
-                                palette,
-                                cx,
-                            )))
-                            .child(
-                                div()
-                                    .id("st-create-studio-btn")
-                                    .px(px(space::S3U))
-                                    .py(px(space::legacy::PX7))
-                                    .rounded(px(radius::MD))
-                                    .bg(cta_bg)
-                                    .text_color(cta_fg)
-                                    .text_size(px(type_scale::XS2))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .whitespace_nowrap()
-                                    .flex_shrink_0()
-                                    .cursor_pointer()
-                                    .on_click(cx.listener(|this, _, _, cx| this.create_studio(cx)))
-                                    .child("+ 스튜디오 생성"),
                             ),
-                    ),
-            );
+                        ))
+                        .child(
+                            div()
+                                .min_w(px(dim::legacy::D120))
+                                .w(px(dim::legacy::D160))
+                                .child(self.render_input_box(
+                                    "st-studio-cat",
+                                    StField::StudioCategory,
+                                    "카테고리 (development 등)",
+                                    window,
+                                    palette,
+                                    cx,
+                                )),
+                        )
+                        .child(
+                            div()
+                                .id("st-create-studio-btn")
+                                .px(px(space::S3U))
+                                .py(px(space::legacy::PX7))
+                                .rounded(px(radius::MD))
+                                .bg(cta_bg)
+                                .text_color(cta_fg)
+                                .text_size(px(type_scale::XS2))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .whitespace_nowrap()
+                                .flex_shrink_0()
+                                .cursor_pointer()
+                                .on_click(cx.listener(|this, _, _, cx| this.create_studio(cx)))
+                                .child("+ 스튜디오 생성"),
+                        ),
+                ),
+        );
 
         if self.studios.is_empty() {
-            return col.child(
-                render_empty_state_card(palette)
-                    .child("생성된 스튜디오가 없습니다."),
-            );
+            return col
+                .child(render_empty_state_card(palette).child("생성된 스튜디오가 없습니다."));
         }
 
         for (ix, studio) in self.studios.iter().enumerate() {
@@ -1187,22 +1198,29 @@ impl StudiosThinkPane {
                     )
                     .child(
                         render_wrap_row()
-                            .child(div().min_w(px(dim::legacy::D180)).flex_1().child(self.render_input_box(
-                                "st-deliv-title",
-                                StField::DeliverableTitle,
-                                "새 산출물 이름 또는 파일명",
-                                window,
-                                palette,
-                                cx,
-                            )))
-                            .child(div().min_w(px(dim::legacy::D120)).w(px(dim::legacy::D150)).child(self.render_input_box(
-                                "st-reviewer",
-                                StField::ReviewerName,
-                                "검수자 이름",
-                                window,
-                                palette,
-                                cx,
-                            )))
+                            .child(div().min_w(px(dim::legacy::D180)).flex_1().child(
+                                self.render_input_box(
+                                    "st-deliv-title",
+                                    StField::DeliverableTitle,
+                                    "새 산출물 이름 또는 파일명",
+                                    window,
+                                    palette,
+                                    cx,
+                                ),
+                            ))
+                            .child(
+                                div()
+                                    .min_w(px(dim::legacy::D120))
+                                    .w(px(dim::legacy::D150))
+                                    .child(self.render_input_box(
+                                        "st-reviewer",
+                                        StField::ReviewerName,
+                                        "검수자 이름",
+                                        window,
+                                        palette,
+                                        cx,
+                                    )),
+                            )
                             .child(
                                 div()
                                     .id("st-add-deliv-btn")
@@ -1225,7 +1243,8 @@ impl StudiosThinkPane {
             );
 
             for (ix, deliv) in self.deliverables.iter().enumerate() {
-                let (badge_label, tone) = deliverable_verification_badge(&deliv.verification_status);
+                let (badge_label, tone) =
+                    deliverable_verification_badge(&deliv.verification_status);
                 let signed = deliv.verification_status == "signed_off";
                 let d_sid = if deliv.studio_id.is_empty() {
                     sid.clone()
@@ -1281,11 +1300,7 @@ impl StudiosThinkPane {
                                     .whitespace_nowrap()
                                     .cursor_pointer()
                                     .on_click(cx.listener(move |this, _, _, cx| {
-                                        this.sign_off_deliverable(
-                                            d_sid.clone(),
-                                            d_aid.clone(),
-                                            cx,
-                                        );
+                                        this.sign_off_deliverable(d_sid.clone(), d_aid.clone(), cx);
                                     }))
                                     .child("사람 확인 서명"),
                             )
@@ -1321,14 +1336,16 @@ impl StudiosThinkPane {
                     .flex_wrap()
                     .items_center()
                     .gap(px(space::S2U))
-                    .child(div().min_w(px(dim::legacy::D200)).flex_1().child(self.render_input_box(
-                        "st-recipe-title",
-                        StField::RecipeTitle,
-                        "새 스튜디오 레시피 제목",
-                        window,
-                        palette,
-                        cx,
-                    )))
+                    .child(div().min_w(px(dim::legacy::D200)).flex_1().child(
+                        self.render_input_box(
+                            "st-recipe-title",
+                            StField::RecipeTitle,
+                            "새 스튜디오 레시피 제목",
+                            window,
+                            palette,
+                            cx,
+                        ),
+                    ))
                     .child(
                         div()
                             .id("st-recipe-create-btn")
@@ -1348,10 +1365,7 @@ impl StudiosThinkPane {
             );
 
         if self.recipes.is_empty() {
-            return col.child(
-                render_empty_state_card(palette)
-                    .child("등록된 레시피가 없습니다."),
-            );
+            return col.child(render_empty_state_card(palette).child("등록된 레시피가 없습니다."));
         }
 
         for (ix, recipe) in self.recipes.iter().enumerate() {
@@ -1416,20 +1430,26 @@ impl StudiosThinkPane {
         col
     }
 
-    fn render_vault_tab(&self, palette: &'static ThemePalette, cx: &mut Context<Self>) -> gpui::Div {
-        let mut col = div().w_full().flex().flex_col().gap(px(space::S2_5U)).child(
-            div()
-                .text_size(px(type_scale::UI))
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(rgb(palette.fg))
-                .child(format!("결과물 보관함 ({})", self.vault_items.len())),
-        );
+    fn render_vault_tab(
+        &self,
+        palette: &'static ThemePalette,
+        cx: &mut Context<Self>,
+    ) -> gpui::Div {
+        let mut col = div()
+            .w_full()
+            .flex()
+            .flex_col()
+            .gap(px(space::S2_5U))
+            .child(
+                div()
+                    .text_size(px(type_scale::UI))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(rgb(palette.fg))
+                    .child(format!("결과물 보관함 ({})", self.vault_items.len())),
+            );
 
         if self.vault_items.is_empty() {
-            return col.child(
-                render_empty_state_card(palette)
-                    .child("보관된 결과물이 없습니다."),
-            );
+            return col.child(render_empty_state_card(palette).child("보관된 결과물이 없습니다."));
         }
 
         for (ix, item) in self.vault_items.iter().enumerate() {
@@ -1676,15 +1696,14 @@ impl Render for StudiosThinkPane {
         }
 
         root.child(
-            render_fill_column()
-                .child(render_centered_block_scroll_viewport(
-                    "studios-think-scroll",
-                    &self.main_scroll,
-                    16.0,
-                    16.0,
-                    16.0,
-                    padded,
-                )),
+            render_fill_column().child(render_centered_block_scroll_viewport(
+                "studios-think-scroll",
+                &self.main_scroll,
+                16.0,
+                16.0,
+                16.0,
+                padded,
+            )),
         )
     }
 }
@@ -1806,7 +1825,7 @@ impl gpui::Element for StFieldHook {
         }
         let shaped = window
             .text_system()
-            .shape_line(display, px(space::legacy::PX12_5), &runs, None);
+            .shape_line(display, px(type_scale::UI), &runs, None);
         let cursor_utf8 = if self.text.is_empty() {
             0
         } else {
@@ -1878,7 +1897,13 @@ mod tests {
 
     #[test]
     fn deliverable_verification_badges_cover_sign_off_states() {
-        assert_eq!(deliverable_verification_badge("signed_off").1, StatusTone::Done);
-        assert_eq!(deliverable_verification_badge("pending").1, StatusTone::Idle);
+        assert_eq!(
+            deliverable_verification_badge("signed_off").1,
+            StatusTone::Done
+        );
+        assert_eq!(
+            deliverable_verification_badge("pending").1,
+            StatusTone::Idle
+        );
     }
 }

@@ -8129,7 +8129,7 @@ impl gpui::Element for BotsComposerInputHook {
             self.disabled,
         );
         let line_height = px(COMPOSER_LINE_HEIGHT_PX);
-        let min_height = px(COMPOSER_LINE_HEIGHT_PX + COMPOSER_PAD_Y_PX * space::S0_5U);
+        let min_height = px(COMPOSER_LINE_HEIGHT_PX + space::both_sides(COMPOSER_PAD_Y_PX));
         let layout_id = window.request_measured_layout(
             style,
             move |known_dimensions, available_space, window, _cx| {
@@ -8141,7 +8141,7 @@ impl gpui::Element for BotsComposerInputHook {
                     })
                     .unwrap_or(px(THREAD_READING_MAX_WIDTH_PX - space::S7U));
                 let wrap_width =
-                    (width - px(COMPOSER_PAD_X_PX * space::S0_5U)).max(px(dim::legacy::D80));
+                    (width - px(space::both_sides(COMPOSER_PAD_X_PX))).max(px(dim::legacy::D80));
                 let shaped_height = if is_placeholder {
                     line_height
                 } else {
@@ -8159,7 +8159,7 @@ impl gpui::Element for BotsComposerInputHook {
                         Err(_) => line_height * (estimate_composer_rows(&text_for_fallback) as f32),
                     }
                 };
-                let height = (shaped_height + px(COMPOSER_PAD_Y_PX * space::S0_5U))
+                let height = (shaped_height + px(space::both_sides(COMPOSER_PAD_Y_PX)))
                     .max(min_height)
                     .min(px(COMPOSER_MAX_HEIGHT_PX));
                 size(width, height)
@@ -8183,8 +8183,8 @@ impl gpui::Element for BotsComposerInputHook {
         } else {
             self.text.clone().into()
         };
-        let wrap_width =
-            (bounds.size.width - px(COMPOSER_PAD_X_PX * space::S0_5U)).max(px(dim::legacy::D80));
+        let wrap_width = (bounds.size.width - px(space::both_sides(COMPOSER_PAD_X_PX)))
+            .max(px(dim::legacy::D80));
         let line_height = px(COMPOSER_LINE_HEIGHT_PX);
         let runs = build_composer_text_runs(
             display.len(),
@@ -8465,10 +8465,9 @@ impl gpui::Element for BotsSearchInputHook {
             self.palette,
             false,
         );
-        let shaped =
-            window
-                .text_system()
-                .shape_line(display, px(space::legacy::PX12_5), &runs, None);
+        let shaped = window
+            .text_system()
+            .shape_line(display, px(type_scale::UI), &runs, None);
         let cursor_utf8 = if is_placeholder {
             0
         } else {
@@ -10764,7 +10763,7 @@ impl BotsPane {
                             .child(
                                 div()
                                     .id(("bots-inline-confirm-approve", ix))
-                                    .h(px(component_size::AVATAR_MD))
+                                    .h(px(component_size::INLINE_ACTION_HEIGHT))
                                     .flex_shrink_0()
                                     .px(px(space::S3U))
                                     .rounded(px(radius::MD))
@@ -10802,7 +10801,7 @@ impl BotsPane {
                             .child(
                                 div()
                                     .id(("bots-inline-confirm-deny", ix))
-                                    .h(px(component_size::AVATAR_MD))
+                                    .h(px(component_size::INLINE_ACTION_HEIGHT))
                                     .flex_shrink_0()
                                     .px(px(space::S3U))
                                     .rounded(px(radius::MD))
@@ -10835,7 +10834,7 @@ impl BotsPane {
                             .child(
                                 div()
                                     .id(("bots-inline-confirm-open", ix))
-                                    .h(px(component_size::AVATAR_MD))
+                                    .h(px(component_size::INLINE_ACTION_HEIGHT))
                                     .flex_shrink_0()
                                     .px(px(space::S3U))
                                     .rounded(px(radius::MD))
@@ -10859,7 +10858,7 @@ impl BotsPane {
                             .child(
                                 div()
                                     .id(("bots-inline-confirm-defer", ix))
-                                    .h(px(component_size::AVATAR_MD))
+                                    .h(px(component_size::INLINE_ACTION_HEIGHT))
                                     .flex_shrink_0()
                                     .px(px(space::S3U))
                                     .rounded(px(radius::MD))
@@ -11028,7 +11027,7 @@ impl BotsPane {
                         .child(
                             div()
                                 .id(("bots-send-approve-btn", ix))
-                                .h(px(component_size::AVATAR_MD))
+                                .h(px(component_size::INLINE_ACTION_HEIGHT))
                                 .px(px(space::S3U))
                                 .rounded(px(radius::MD))
                                 .bg(action_bg)
@@ -11047,7 +11046,7 @@ impl BotsPane {
                         .child(
                             div()
                                 .id(("bots-send-deny-btn", ix))
-                                .h(px(component_size::AVATAR_MD))
+                                .h(px(component_size::INLINE_ACTION_HEIGHT))
                                 .px(px(space::S3U))
                                 .rounded(px(radius::MD))
                                 .bg(danger_bg)
@@ -13020,7 +13019,7 @@ impl BotsPane {
                 } else {
                     div()
                         .id("room-submit-btn")
-                        .size(px(component_size::AVATAR_MD))
+                        .size(px(component_size::COMPOSER_ACTION_SIZE))
                         .flex_shrink_0()
                         .rounded_full()
                         .flex()
@@ -15184,7 +15183,7 @@ impl BotsPane {
                 div()
                     .id("bots-inspector-delete-btn")
                     .w_full()
-                    .h(px(component_size::AVATAR_MD))
+                    .h(px(component_size::INLINE_ACTION_HEIGHT))
                     .px(px(space::S3U))
                     .rounded(px(radius::MD))
                     .bg(danger_bg)
@@ -15983,7 +15982,7 @@ impl BotsPane {
                     .child(
                         div()
                             .id("bots-browser-wall-finish")
-                            .h(px(component_size::AVATAR_MD))
+                            .h(px(component_size::INLINE_ACTION_HEIGHT))
                             .px(px(space::S3U))
                             .rounded(px(radius::MD))
                             .bg(action_bg)
@@ -16017,7 +16016,7 @@ impl BotsPane {
                     .child(
                         div()
                             .id("bots-browser-wall-abort")
-                            .h(px(component_size::AVATAR_MD))
+                            .h(px(component_size::INLINE_ACTION_HEIGHT))
                             .px(px(space::S3U))
                             .rounded(px(radius::MD))
                             .bg(rgb(palette.s2))

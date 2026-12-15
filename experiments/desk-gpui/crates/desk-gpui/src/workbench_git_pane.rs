@@ -955,7 +955,7 @@ impl WorkbenchGitPane {
             .id(id)
             .w_full()
             .min_w_0()
-            .h(px(component_size::AVATAR_MD))
+            .h(px(component_size::COMPACT_FIELD_HEIGHT))
             .px(px(space::legacy::PX9))
             .rounded(px(radius::MD))
             .bg(rgb(palette.sunk))
@@ -2004,9 +2004,10 @@ impl gpui::Element for WbFieldHook {
                 strikethrough: None,
             });
         }
-        let shaped = window
-            .text_system()
-            .shape_line(display, px(space::S3U), &runs, None);
+        let shaped =
+            window
+                .text_system()
+                .shape_line(display, px(type_scale::legacy::T12), &runs, None);
         let cursor_utf8 = if self.text.is_empty() {
             0
         } else {

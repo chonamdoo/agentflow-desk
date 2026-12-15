@@ -1298,7 +1298,7 @@ impl Element for ProviderAccountSearchHook {
         };
         let shaped = window
             .text_system()
-            .shape_line(display, px(space::legacy::PX11), &runs, None);
+            .shape_line(display, px(type_scale::XS2), &runs, None);
         let cursor_utf8 = if self.text.is_empty() {
             0
         } else {
@@ -19012,7 +19012,7 @@ fn platform_titlebar_options() -> TitlebarOptions {
         TitlebarOptions {
             title: None,
             appears_transparent: true,
-            traffic_light_position: Some(point(px(space::S3_5U), px(space::S5U))),
+            traffic_light_position: Some(point(px(dim::TRAFFIC_LIGHT_X), px(dim::TRAFFIC_LIGHT_Y))),
         }
     }
     #[cfg(not(target_os = "macos"))]

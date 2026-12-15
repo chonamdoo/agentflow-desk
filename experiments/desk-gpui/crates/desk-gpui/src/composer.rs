@@ -1018,7 +1018,7 @@ pub fn compute_wrapped_caret(
     if lines.is_empty() {
         let (row, col) = compute_soft_wrapped_caret_coords(text, cursor_utf8, 48);
         return gpui::point(
-            origin.x + px((col as f32) * space::legacy::PX7_5),
+            origin.x + px((col as f32) * type_scale::MONO_ADVANCE),
             origin.y + line_height * (row as f32),
         );
     }

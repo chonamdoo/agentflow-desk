@@ -146,12 +146,12 @@ pub mod palette {
         refusal: 0xa9b8cc,
         sealed: 0x9dbaff,
         human: 0x5cd6cc,
-        merged: 0xa9c6ea,
+        merged: 0x73e2c8,
         taint: 0xf290a6,
         diff_add: 0x5cd9a3,
         diff_del: 0xff909d,
         agents: [
-            0x9ab7f5, 0x70cfe8, 0xf4a3b6, 0x6fd6c4, 0xff909d, 0x5cd9a3, 0xf6bf7a,
+            0x9ab7f5, 0x70cfe8, 0xff91be, 0x70e2ba, 0xffaa82, 0xb1d980, 0xf8d667,
         ],
     };
 
@@ -184,12 +184,12 @@ pub mod palette {
         refusal: 0x3f5a78,
         sealed: 0x2f55a8,
         human: 0x0d6873,
-        merged: 0x3a5f8f,
+        merged: 0x006b68,
         taint: 0xad344e,
         diff_add: 0x147c57,
         diff_del: 0xad344e,
         agents: [
-            0x4f6eb7, 0x1f6f8b, 0xa8455e, 0x0f7a6e, 0xad344e, 0x147c57, 0x96540a,
+            0x4f6eb7, 0x1f6f8b, 0xa23860, 0x096959, 0xab4111, 0x4b7118, 0x806300,
         ],
     };
 }

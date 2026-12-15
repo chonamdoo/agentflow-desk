@@ -1,5 +1,8 @@
-use crate::ui_components::{render_fill_column_wide, render_fixed_section_column, render_row_between_tight, render_wrap_row, render_wrap_row_between, render_wrap_row_between_fit, render_wrap_row_tight};
 use crate::theme::{component_size, dim, opacity};
+use crate::ui_components::{
+    render_fill_column_wide, render_fixed_section_column, render_row_between_tight,
+    render_wrap_row, render_wrap_row_between, render_wrap_row_between_fit, render_wrap_row_tight,
+};
 use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap};
 use std::ops::Range;
@@ -2376,41 +2379,43 @@ impl AgentConfigPane {
             .clone()
             .or_else(|| self.on_back_to_settings.clone());
         let style_summary = format_response_style_summary(&self.response_style, &self.registry);
-        root = root.child(self.probe_children(
-            "files-response-style-bar",
-            well_surface(palette)
-                .w_full()
-                .flex_shrink_0()
-                .px(px(space::S3U))
-                .py(px(space::legacy::PX9))
-                .flex()
-                .flex_wrap()
-                .items_center()
-                .justify_between()
-                .gap(px(space::S2U))
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w(px(dim::legacy::D200))
-                        .max_w_full()
-                        .text_size(px(type_scale::legacy::T12))
-                        .line_height(px(type_scale::legacy::LH_17_5))
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(rgb(palette.fg))
-                        .child(style_summary),
-                )
-                .child(render_action_chip(
-                    "agent-cfg-change-response-style",
-                    "말투 변경",
-                    on_open_style.is_some(),
-                    palette,
-                    move |_, window, cx| {
-                        if let Some(cb) = &on_open_style {
-                            cb(window, cx);
-                        }
-                    },
-                )),
-        ));
+        root = root.child(
+            self.probe_children(
+                "files-response-style-bar",
+                well_surface(palette)
+                    .w_full()
+                    .flex_shrink_0()
+                    .px(px(space::S3U))
+                    .py(px(space::legacy::PX9))
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(space::S2U))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(dim::legacy::D200))
+                            .max_w_full()
+                            .text_size(px(type_scale::legacy::T12))
+                            .line_height(px(type_scale::legacy::LH_17_5))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(rgb(palette.fg))
+                            .child(style_summary),
+                    )
+                    .child(render_action_chip(
+                        "agent-cfg-change-response-style",
+                        "말투 변경",
+                        on_open_style.is_some(),
+                        palette,
+                        move |_, window, cx| {
+                            if let Some(cb) = &on_open_style {
+                                cb(window, cx);
+                            }
+                        },
+                    )),
+            ),
+        );
 
         if self.new_file_open {
             root = root.child(
@@ -2669,9 +2674,10 @@ impl AgentConfigPane {
                                         StatusTone::Done,
                                     ))
                                 })
-                                .when(!sel_is_legacy && !exists && !is_default && !is_empty_primary, |row| {
-                                    row.child(neutral_chip(palette, "새 파일"))
-                                })
+                                .when(
+                                    !sel_is_legacy && !exists && !is_default && !is_empty_primary,
+                                    |row| row.child(neutral_chip(palette, "새 파일")),
+                                )
                                 .when(!sel_is_legacy && dirty, |row| {
                                     row.child(status_pill(
                                         palette,
@@ -2802,18 +2808,20 @@ impl AgentConfigPane {
             editor_col = editor_col.child(toolbar);
 
             if sel_is_primary && !exists && self.file_draft.text().trim().is_empty() {
-                editor_col = editor_col.child(self.probe_children(
-                    "files-empty-instructions-hint",
-                    well_surface(palette)
-                        .w_full()
-                        .flex_shrink_0()
-                        .px(px(space::S2_5U))
-                        .py(px(space::S2U))
-                        .text_size(px(type_scale::legacy::T11_5))
-                        .line_height(px(type_scale::legacy::LH_17))
-                        .text_color(rgb(palette.fg2))
-                        .child(format_empty_primary_instructions_hint(&self.registry)),
-                ));
+                editor_col = editor_col.child(
+                    self.probe_children(
+                        "files-empty-instructions-hint",
+                        well_surface(palette)
+                            .w_full()
+                            .flex_shrink_0()
+                            .px(px(space::S2_5U))
+                            .py(px(space::S2U))
+                            .text_size(px(type_scale::legacy::T11_5))
+                            .line_height(px(type_scale::legacy::LH_17))
+                            .text_color(rgb(palette.fg2))
+                            .child(format_empty_primary_instructions_hint(&self.registry)),
+                    ),
+                );
             }
 
             let editor_active =
@@ -3045,7 +3053,9 @@ impl AgentConfigPane {
                                 )
                                 .child(status_pill(
                                     palette,
-                                    if file.exists || (!show_empty_primary && file.is_default == Some(true)) {
+                                    if file.exists
+                                        || (!show_empty_primary && file.is_default == Some(true))
+                                    {
                                         "✓"
                                     } else if show_empty_primary {
                                         "○"
@@ -3061,7 +3071,9 @@ impl AgentConfigPane {
                                     } else {
                                         "미생성"
                                     },
-                                    if file.exists || (!show_empty_primary && file.is_default == Some(true)) {
+                                    if file.exists
+                                        || (!show_empty_primary && file.is_default == Some(true))
+                                    {
                                         StatusTone::Done
                                     } else {
                                         StatusTone::Idle
@@ -4663,14 +4675,20 @@ impl EntityInputHandler for AgentConfigPane {
                     bounds.left() + px(EDITOR_GUTTER_WIDTH_PX + EDITOR_TEXT_PAD_X_PX) + x_offset;
                 let y =
                     bounds.top() + px(EDITOR_TOP_PAD_PX) + px(row as f32 * EDITOR_LINE_HEIGHT_PX);
-                return Some(Bounds::new(gpui::point(x, y), size(px(space::S2_5U), px(space::legacy::PX18))));
+                return Some(Bounds::new(
+                    gpui::point(x, y),
+                    size(px(space::S2_5U), px(space::legacy::PX18)),
+                ));
             }
             let delta = self.editor_scroll.offset() - self.editor_prepaint_scroll_offset;
             let pos = self
                 .editor_caret_pos
                 .map(|p| p + delta)
                 .unwrap_or(element_bounds.origin);
-            return Some(Bounds::new(pos, size(px(space::S2_5U), px(space::legacy::PX18))));
+            return Some(Bounds::new(
+                pos,
+                size(px(space::S2_5U), px(space::legacy::PX18)),
+            ));
         }
         let (bounds, caret_x) = self
             .active_field
@@ -4772,7 +4790,7 @@ fn shape_editor_line_text(
     }];
     window
         .text_system()
-        .shape_line(display, px(space::legacy::PX11_5), &runs, None)
+        .shape_line(display, px(type_scale::legacy::T11_5), &runs, None)
 }
 
 fn wrapping_neutral_chip(
@@ -4931,9 +4949,10 @@ impl gpui::Element for AgentSingleLineInputHook {
                 strikethrough: None,
             }]
         };
-        let shaped = window
-            .text_system()
-            .shape_line(display, px(space::S3U), &runs, None);
+        let shaped =
+            window
+                .text_system()
+                .shape_line(display, px(type_scale::legacy::T12), &runs, None);
         let cursor_utf8 = if clean.is_empty() {
             0
         } else {
@@ -4977,8 +4996,10 @@ impl gpui::Element for AgentSingleLineInputHook {
         }
         if let Some(SingleLinePrepaint { line, scroll_x }) = prepaint.take() {
             window.with_content_mask(Some(ContentMask { bounds }), |window| {
-                let origin =
-                    gpui::point(bounds.left() + px(space::S2_5U) - scroll_x, bounds.top() + px(space::S2U));
+                let origin = gpui::point(
+                    bounds.left() + px(space::S2_5U) - scroll_x,
+                    bounds.top() + px(space::S2U),
+                );
                 let _ = line.paint(origin, px(space::legacy::PX18), window, cx);
                 if self.is_active && self.focused {
                     let cursor_utf8 = if self.text.is_empty() {
@@ -4988,7 +5009,10 @@ impl gpui::Element for AgentSingleLineInputHook {
                     };
                     let cx_pos = origin.x + line.x_for_index(cursor_utf8);
                     window.paint_quad(gpui::fill(
-                        Bounds::new(gpui::point(cx_pos, origin.y), size(px(space::S0_5U), px(space::S4U))),
+                        Bounds::new(
+                            gpui::point(cx_pos, origin.y),
+                            size(px(space::S0_5U), px(space::S4U)),
+                        ),
                         rgb(self.palette.term_cursor),
                     ));
                 }
@@ -5118,9 +5142,12 @@ impl gpui::Element for AgentMultilineEditorHook {
                     strikethrough: None,
                 }]
             };
-            let shaped = window
-                .text_system()
-                .shape_line(display, px(space::legacy::PX11_5), &runs, None);
+            let shaped = window.text_system().shape_line(
+                display,
+                px(type_scale::legacy::T11_5),
+                &runs,
+                None,
+            );
             max_line_width = max_line_width.max(f32::from(shaped.width));
             let num_text: SharedString = format!("{:02}", line_idx + 1).into();
             let num_runs = [TextRun {
@@ -5131,9 +5158,12 @@ impl gpui::Element for AgentMultilineEditorHook {
                 underline: None,
                 strikethrough: None,
             }];
-            let num_shaped = window
-                .text_system()
-                .shape_line(num_text, px(space::legacy::PX10_5), &num_runs, None);
+            let num_shaped = window.text_system().shape_line(
+                num_text,
+                px(type_scale::legacy::T10_5),
+                &num_runs,
+                None,
+            );
             if caret_rel_pos.is_none() && cursor_utf8 >= line_start && cursor_utf8 <= line_end {
                 let raw_col = (cursor_utf8 - line_start).min(clean_line.len());
                 let col = floor_char_boundary(&clean_line, raw_col);
@@ -5301,20 +5331,22 @@ impl gpui::Element for AgentMultilineEditorHook {
                     underline: None,
                     strikethrough: None,
                 }];
-                let text_left =
-                    bounds.left() + px(EDITOR_GUTTER_WIDTH_PX + EDITOR_TEXT_PAD_X_PX);
+                let text_left = bounds.left() + px(EDITOR_GUTTER_WIDTH_PX + EDITOR_TEXT_PAD_X_PX);
                 let visible_right = if viewport_bounds.size.width > px(0.0) {
                     viewport_bounds.right().min(bounds.right())
                 } else {
                     bounds.right()
                 };
-                let wrap_width =
-                    (visible_right - text_left - px(EDITOR_TEXT_PAD_X_PX)).max(px(dim::legacy::D120));
+                let wrap_width = (visible_right - text_left - px(EDITOR_TEXT_PAD_X_PX))
+                    .max(px(dim::legacy::D120));
                 let line_height = px(EDITOR_LINE_HEIGHT_PX);
-                if let Ok(lines) = window
-                    .text_system()
-                    .shape_text(display, px(space::legacy::PX11_5), &runs, Some(wrap_width), None)
-                {
+                if let Ok(lines) = window.text_system().shape_text(
+                    display,
+                    px(space::legacy::PX11_5),
+                    &runs,
+                    Some(wrap_width),
+                    None,
+                ) {
                     let mut y = bounds.top() + px(EDITOR_TOP_PAD_PX);
                     for line in &lines {
                         let _ = line.paint(
@@ -5618,7 +5650,8 @@ mod tests {
         };
         let cleaned_banner = format_cli_sync_banner(&registry, &cleaned_resp).unwrap();
         assert!(
-            cleaned_banner.contains("Claude(CLAUDE.md) 외부 CLI의 AgentFlow 관리 블록을 정리했습니다")
+            cleaned_banner
+                .contains("Claude(CLAUDE.md) 외부 CLI의 AgentFlow 관리 블록을 정리했습니다")
         );
     }
 

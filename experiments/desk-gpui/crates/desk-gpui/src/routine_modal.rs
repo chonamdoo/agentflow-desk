@@ -1127,9 +1127,10 @@ impl gpui::Element for RoutineFieldInputHook {
                 strikethrough: None,
             }]
         };
-        let shaped = window
-            .text_system()
-            .shape_line(display, px(space::legacy::PX13), &runs, None);
+        let shaped =
+            window
+                .text_system()
+                .shape_line(display, px(type_scale::legacy::T13), &runs, None);
         let cursor_utf8 = if self.text.is_empty() {
             0
         } else {

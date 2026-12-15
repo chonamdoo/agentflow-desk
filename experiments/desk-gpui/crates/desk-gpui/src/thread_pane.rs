@@ -5559,8 +5559,8 @@ impl gpui::Element for ComposerInputHook {
                         _ => None,
                     })
                     .unwrap_or(px(THREAD_READING_MAX_WIDTH_PX - space::legacy::PX64));
-                let wrap_width =
-                    (width - px(THREAD_COMPOSER_PAD_X_PX * space::S0_5U)).max(px(dim::legacy::D80));
+                let wrap_width = (width - px(space::both_sides(THREAD_COMPOSER_PAD_X_PX)))
+                    .max(px(dim::legacy::D80));
                 let shaped_height = if is_placeholder {
                     line_height
                 } else {
@@ -5587,7 +5587,7 @@ impl gpui::Element for ComposerInputHook {
                         }
                     }
                 };
-                let height = (shaped_height + px(THREAD_COMPOSER_PAD_Y_PX * space::S0_5U))
+                let height = (shaped_height + px(space::both_sides(THREAD_COMPOSER_PAD_Y_PX)))
                     .max(px(THREAD_COMPOSER_MIN_HEIGHT_PX))
                     .min(px(COMPOSER_MAX_HEIGHT_PX));
                 size(width, height)
@@ -5611,7 +5611,7 @@ impl gpui::Element for ComposerInputHook {
         } else {
             self.text.clone().into()
         };
-        let wrap_width = (bounds.size.width - px(THREAD_COMPOSER_PAD_X_PX * space::S0_5U))
+        let wrap_width = (bounds.size.width - px(space::both_sides(THREAD_COMPOSER_PAD_X_PX)))
             .max(px(dim::legacy::D80));
         let line_height = px(THREAD_COMPOSER_LINE_HEIGHT_PX);
         let runs = build_composer_text_runs(
@@ -7409,6 +7409,13 @@ impl Render for ThreadPane {
                     .p(px(space::S3U))
                     .text_size(px(type_scale::BODY))
                     .text_color(rgb(palette.fg2))
+                    .when_some(self.layout_probe.clone(), |el, probe| {
+                        el.on_children_prepainted(move |children, _, _| {
+                            if let (Ok(mut map), Some(bounds)) = (probe.lock(), children.first()) {
+                                map.insert("thread-archive-notice", *bounds);
+                            }
+                        })
+                    })
                     .child("보관한 대화 · 읽기 전용"),
             );
         }
@@ -7790,7 +7797,7 @@ impl Render for ThreadPane {
                             .child(
                                 div()
                                     .id(("thread-inline-reject", ix))
-                                    .h(px(component_size::AVATAR_MD))
+                                    .h(px(component_size::INLINE_ACTION_HEIGHT))
                                     .flex_shrink_0()
                                     .px(px(space::S3_5U))
                                     .rounded(px(radius::MD))
@@ -7819,7 +7826,7 @@ impl Render for ThreadPane {
                             .child(
                                 div()
                                     .id(("thread-inline-approve", ix))
-                                    .h(px(component_size::AVATAR_MD))
+                                    .h(px(component_size::INLINE_ACTION_HEIGHT))
                                     .flex_shrink_0()
                                     .px(px(space::S3_5U))
                                     .rounded(px(radius::MD))
@@ -9292,7 +9299,7 @@ where
     };
     div()
         .id(id)
-        .size(px(component_size::AVATAR_MD))
+        .size(px(component_size::COMPOSER_ACTION_SIZE))
         .rounded_full()
         .flex()
         .items_center()

@@ -1,7 +1,9 @@
-use crate::ui_components::{render_wrap_row_between};
+use crate::ui_components::render_wrap_row_between;
 use std::rc::Rc;
 
-use desk_protocol::{SelfImprovementProjectState, SelfImprovementProposal, SelfImprovementSettings};
+use desk_protocol::{
+    SelfImprovementProjectState, SelfImprovementProposal, SelfImprovementSettings,
+};
 use gpui::{
     App, ClickEvent, Div, FontWeight, SharedString, Window, div, prelude::*, px, rgb, rgba,
 };
@@ -12,11 +14,9 @@ use crate::theme::{
 };
 
 pub(crate) const SELF_IMPROVEMENT_CARD_TITLE: &str = "자기 개선";
-pub(crate) const SELF_IMPROVEMENT_CARD_SUBTITLE: &str =
-    "완료된 작업 기록에서 반복 패턴과 리뷰 교훈을 초안으로 정리합니다. 실제 규칙·스킬 반영은 사람이 직접 확인합니다.";
+pub(crate) const SELF_IMPROVEMENT_CARD_SUBTITLE: &str = "완료된 작업 기록에서 반복 패턴과 리뷰 교훈을 초안으로 정리합니다. 실제 규칙·스킬 반영은 사람이 직접 확인합니다.";
 pub(crate) const SELF_IMPROVEMENT_CAPTURE_TITLE: &str = "리뷰 교훈 수집";
-pub(crate) const SELF_IMPROVEMENT_CAPTURE_CAPTION: &str =
-    "검토 중 나온 반복 규칙을 초안 교훈 목록에 기록합니다. 실행 중인 작업에는 자동 적용되지 않습니다.";
+pub(crate) const SELF_IMPROVEMENT_CAPTURE_CAPTION: &str = "검토 중 나온 반복 규칙을 초안 교훈 목록에 기록합니다. 실행 중인 작업에는 자동 적용되지 않습니다.";
 
 pub(crate) fn self_improvement_setting_badge(
     settings: Option<&SelfImprovementSettings>,
@@ -199,7 +199,11 @@ pub(crate) fn render_self_improvement_settings_card(
                 rgb(palette.text_secondary)
             })
             .on_click(on_toggle_capture)
-            .child(if capture_review_lessons { "켜짐" } else { "꺼짐" });
+            .child(if capture_review_lessons {
+                "켜짐"
+            } else {
+                "꺼짐"
+            });
 
         card = card
             .child(div().w_full().h(px(1.0)).bg(rgba(palette.line)))
@@ -387,52 +391,50 @@ pub(crate) fn render_self_improvement_project_section(
                 .flex_col()
                 .gap(px(space::S2U))
                 .child(
-                    render_wrap_row_between()
-                        .child(header_badges)
-                        .child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .gap(px(space::S1U))
-                                .child(
-                                    div()
-                                        .id(SharedString::from(format!("si-copy-draft-{idx}")))
-                                        .flex_shrink_0()
-                                        .whitespace_nowrap()
-                                        .cursor_pointer()
-                                        .px(px(space::S2U))
-                                        .py(px(space::S1U))
-                                        .rounded(px(radius::SM))
-                                        .bg(rgb(palette.surface_card))
-                                        .border_1()
-                                        .border_color(rgba(palette.border_strong))
-                                        .text_size(px(type_scale::XS2))
-                                        .text_color(rgb(palette.text_primary))
-                                        .on_click(move |_, window, cx| {
-                                            on_copy(copy_id.clone(), window, cx);
-                                        })
-                                        .child("초안 복사"),
-                                )
-                                .child(
-                                    div()
-                                        .id(SharedString::from(format!("si-dismiss-{idx}")))
-                                        .flex_shrink_0()
-                                        .whitespace_nowrap()
-                                        .cursor_pointer()
-                                        .px(px(space::S2U))
-                                        .py(px(space::S1U))
-                                        .rounded(px(radius::SM))
-                                        .bg(rgb(palette.surface_card))
-                                        .border_1()
-                                        .border_color(rgba(palette.border_subtle))
-                                        .text_size(px(type_scale::XS2))
-                                        .text_color(rgb(palette.text_secondary))
-                                        .on_click(move |_, window, cx| {
-                                            on_dismiss(dismiss_id.clone(), window, cx);
-                                        })
-                                        .child("숨기기"),
-                                ),
-                        ),
+                    render_wrap_row_between().child(header_badges).child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(space::S1U))
+                            .child(
+                                div()
+                                    .id(SharedString::from(format!("si-copy-draft-{idx}")))
+                                    .flex_shrink_0()
+                                    .whitespace_nowrap()
+                                    .cursor_pointer()
+                                    .px(px(space::S2U))
+                                    .py(px(space::S1U))
+                                    .rounded(px(radius::SM))
+                                    .bg(rgb(palette.surface_card))
+                                    .border_1()
+                                    .border_color(rgba(palette.border_strong))
+                                    .text_size(px(type_scale::XS2))
+                                    .text_color(rgb(palette.text_primary))
+                                    .on_click(move |_, window, cx| {
+                                        on_copy(copy_id.clone(), window, cx);
+                                    })
+                                    .child("초안 복사"),
+                            )
+                            .child(
+                                div()
+                                    .id(SharedString::from(format!("si-dismiss-{idx}")))
+                                    .flex_shrink_0()
+                                    .whitespace_nowrap()
+                                    .cursor_pointer()
+                                    .px(px(space::S2U))
+                                    .py(px(space::S1U))
+                                    .rounded(px(radius::SM))
+                                    .bg(rgb(palette.surface_card))
+                                    .border_1()
+                                    .border_color(rgba(palette.border_subtle))
+                                    .text_size(px(type_scale::XS2))
+                                    .text_color(rgb(palette.text_secondary))
+                                    .on_click(move |_, window, cx| {
+                                        on_dismiss(dismiss_id.clone(), window, cx);
+                                    })
+                                    .child("숨기기"),
+                            ),
+                    ),
                 )
                 .child(
                     div()
@@ -539,7 +541,10 @@ mod tests {
 
     #[test]
     fn self_improvement_setting_badge_uses_green_done_tone_only_when_enabled() {
-        assert_eq!(self_improvement_setting_badge(None), ("설정 미확인", StatusTone::Idle));
+        assert_eq!(
+            self_improvement_setting_badge(None),
+            ("설정 미확인", StatusTone::Idle)
+        );
         assert_eq!(
             self_improvement_setting_badge(Some(&SelfImprovementSettings {
                 enabled: false,
@@ -556,7 +561,10 @@ mod tests {
             })),
             ("설정 켜짐", StatusTone::Done)
         );
-        assert_ne!(proposal_kind_badge("lx_experience_draft").1, StatusTone::Done);
+        assert_ne!(
+            proposal_kind_badge("lx_experience_draft").1,
+            StatusTone::Done
+        );
     }
 
     #[test]
@@ -573,7 +581,13 @@ mod tests {
         ]
         .join(" ");
 
-        for forbidden in ["G7", "DC-1b", "af-retro-proposals/1", "model_observed", "remove_when"] {
+        for forbidden in [
+            "G7",
+            "DC-1b",
+            "af-retro-proposals/1",
+            "model_observed",
+            "remove_when",
+        ] {
             assert!(
                 !all_copy.contains(forbidden),
                 "Primary UI copy must not expose '{forbidden}'"

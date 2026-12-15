@@ -2186,9 +2186,10 @@ impl gpui::Element for AfSingleLineInputHook {
         } else {
             floor_char_boundary(display.as_ref(), self.selected.end)
         };
-        let shaped = window
-            .text_system()
-            .shape_line(display, px(space::S3U), &runs, None);
+        let shaped =
+            window
+                .text_system()
+                .shape_line(display, px(type_scale::legacy::T12), &runs, None);
         let caret_x = bounds.left() + px(space::S2_5U) + shaped.x_for_index(cursor_utf8);
         let field = self.field;
         self.modal.update(cx, |m, _| match field {
@@ -2350,10 +2351,12 @@ impl gpui::Element for AfYamlEditorHook {
                 color,
                 self.palette,
             );
-            let shaped =
-                window
-                    .text_system()
-                    .shape_line(display, px(space::legacy::PX11_5), &runs, None);
+            let shaped = window.text_system().shape_line(
+                display,
+                px(type_scale::legacy::T11_5),
+                &runs,
+                None,
+            );
             let num_text: SharedString = format!("{:02}", line_idx + 1).into();
             let num_runs = [TextRun {
                 len: num_text.len(),
@@ -2365,7 +2368,7 @@ impl gpui::Element for AfYamlEditorHook {
             }];
             let num_shaped = window.text_system().shape_line(
                 num_text,
-                px(space::legacy::PX10_5),
+                px(type_scale::legacy::T10_5),
                 &num_runs,
                 None,
             );

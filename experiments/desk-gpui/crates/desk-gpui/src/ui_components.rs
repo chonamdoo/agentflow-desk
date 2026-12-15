@@ -32,20 +32,14 @@ use crate::theme::{
 pub fn render_wrap_chip_row() -> Div {
     div()
         .w_full()
-        .min_w_0()
+        .min_w(Pixels::ZERO)
         .flex()
         .flex_wrap()
         .gap(px(space::S1U))
 }
 
 pub fn render_wrap_row_between() -> Div {
-    div()
-        .w_full()
-        .flex()
-        .flex_wrap()
-        .items_center()
-        .justify_between()
-        .gap(px(space::S2U))
+    render_wrap_row().justify_between()
 }
 
 pub fn render_wrap_row_tight() -> Div {
@@ -76,14 +70,7 @@ pub fn render_wrap_row() -> Div {
 }
 
 pub fn render_wrap_row_between_clamped() -> Div {
-    div()
-        .w_full()
-        .min_w_0()
-        .flex()
-        .flex_wrap()
-        .items_center()
-        .justify_between()
-        .gap(px(space::S2U))
+    render_wrap_row_between().min_w(Pixels::ZERO)
 }
 
 pub fn render_fill_column_compact() -> Div {
@@ -145,22 +132,11 @@ pub fn render_fixed_wrap_row_tight() -> Div {
 }
 
 pub fn render_row_between_clamped() -> Div {
-    div()
-        .w_full()
-        .min_w_0()
-        .flex()
-        .items_center()
-        .justify_between()
-        .gap(px(space::S2U))
+    render_row_between().min_w(Pixels::ZERO)
 }
 
 pub fn render_fill_column() -> Div {
-    div()
-        .flex_1()
-        .min_w_0()
-        .min_h_0()
-        .flex()
-        .flex_col()
+    div().flex_1().min_w_0().min_h_0().flex().flex_col()
 }
 
 pub fn render_fill_column_dense() -> Div {
@@ -173,13 +149,7 @@ pub fn render_fill_column_dense() -> Div {
 }
 
 pub fn render_wrap_row_tight_clamped() -> Div {
-    div()
-        .w_full()
-        .min_w_0()
-        .flex()
-        .flex_wrap()
-        .items_center()
-        .gap(px(space::S1_5U))
+    render_wrap_row_tight().min_w(Pixels::ZERO)
 }
 
 pub fn render_fill_column_clip() -> Div {
@@ -193,14 +163,7 @@ pub fn render_fill_column_clip() -> Div {
 }
 
 pub fn render_wrap_row_between_tight_clamped() -> Div {
-    div()
-        .w_full()
-        .min_w_0()
-        .flex()
-        .flex_wrap()
-        .items_center()
-        .justify_between()
-        .gap(px(space::S1_5U))
+    render_wrap_row_tight_clamped().justify_between()
 }
 
 pub fn render_fill_row() -> Div {
@@ -230,7 +193,11 @@ pub fn render_section_stack() -> Div {
         .gap(px(space::S3U))
 }
 
-pub fn render_danger_notice(danger_bg: impl Into<gpui::Fill>, danger_border: impl Into<Hsla>, danger_fg: impl Into<Hsla>) -> Div {
+pub fn render_danger_notice(
+    danger_bg: impl Into<gpui::Fill>,
+    danger_border: impl Into<Hsla>,
+    danger_fg: impl Into<Hsla>,
+) -> Div {
     div()
         .flex_shrink_0()
         .px(px(space::S3U))
@@ -376,7 +343,7 @@ pub fn render_raised_settings_card(palette: &ThemePalette) -> Div {
     div()
         .relative()
         .w_full()
-        .max_w(px(dim::legacy::D760))
+        .max_w(px(crate::theme::settings_layout::CARD_MAX_WIDTH_PX))
         .flex_shrink_0()
         .p(px(space::S4U))
         .rounded(px(radius::XL))
