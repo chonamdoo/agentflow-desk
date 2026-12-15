@@ -1487,7 +1487,7 @@ describe("HomeProjectRequestCard and RoleChat Home wiring", () => {
 
     const select = (await screen.findByTestId("home-project-target-select")) as HTMLSelectElement;
     expect(screen.queryByTestId("read-only-badge")).toBeNull();
-    expect(screen.getAllByTestId("execution-location-bar")).toHaveLength(1);
+    expect(screen.queryByTestId("execution-location-bar")).toBeNull();
 
     const box = screen.getByRole("textbox", { name: "Message" });
     fireEvent.change(select, { target: { value: "p-storefront" } });

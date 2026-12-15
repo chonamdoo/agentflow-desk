@@ -32,7 +32,6 @@ import {
   toInputAttachments,
 } from "./attachments";
 import { DictationStrip } from "./dictation-strip";
-import { detectTrigger } from "./trigger";
 import { useDictation } from "./use-dictation";
 import { VoiceButton } from "./voice-button";
 
@@ -78,7 +77,6 @@ export function ComposerBox({
   textareaRef,
   focusOnMount,
   combobox,
-  shortcuts,
   menu,
   pinnedBanner,
   options,
@@ -95,7 +93,6 @@ export function ComposerBox({
   textareaRef?: RefObject<HTMLTextAreaElement | null>;
   focusOnMount?: boolean;
   combobox?: { listId: string; open: boolean; activeId?: string };
-  shortcuts?: "all" | "commands" | "mentions";
   menu?: ReactNode;
   pinnedBanner?: ReactNode;
   options?: ReactNode;
@@ -163,28 +160,6 @@ export function ComposerBox({
       ref.current?.setSelectionRange(end, end);
     }
   }, [focusToken, ref]);
-
-  const openSuggestions = (prefix: "@" | "/") => {
-    const field = ref.current;
-    if (!field) return;
-    const start = prefix === "/" ? 0 : field.selectionStart;
-    const before = draft.text.slice(0, start);
-    const token = start && !/\s$/.test(before) ? " @" : prefix;
-    const command = prefix === "/" ? /^\/[\w:.-]*/.exec(draft.text)?.[0] : undefined;
-    const separator = prefix === "/" && /^\S/.test(draft.text) ? " " : "";
-    const mention = prefix === "@" && detectTrigger(draft.text, start)?.kind === "mention";
-    const text =
-      command || mention ? draft.text : before + token + separator + draft.text.slice(start);
-    const caret = mention ? start : (command?.length ?? start + token.length);
-    field.focus();
-    setText(draftKey, text);
-    requestAnimationFrame(() => {
-      if (field.value !== text || !field.isConnected) return;
-      field.setSelectionRange(caret, caret);
-      onCaret?.(caret);
-      onOpenSuggestions?.();
-    });
-  };
 
   const attach = async (files: File[]) => {
     const connection = useConnectionStore.getState();
@@ -275,6 +250,7 @@ export function ComposerBox({
               composingRef.current = false;
             }}
             onChange={(e) => {
+              onOpenSuggestions?.();
               setText(draftKey, e.target.value);
               onCaret?.(e.target.selectionStart);
             }}
@@ -321,16 +297,6 @@ export function ComposerBox({
               </TooltipTrigger>
               <TooltipContent>{t("composer.attachTooltip")}</TooltipContent>
             </Tooltip>
-            {shortcuts && shortcuts !== "commands" && (
-              <Button type="button" variant="ghost" size="sm" onClick={() => openSuggestions("@")}>
-                @ {t("composer.mention")}
-              </Button>
-            )}
-            {shortcuts && shortcuts !== "mentions" && (
-              <Button type="button" variant="ghost" size="sm" onClick={() => openSuggestions("/")}>
-                / {t("composer.skillsGroup")}
-              </Button>
-            )}
             {options}
             <div className="message-send">
               {actions}

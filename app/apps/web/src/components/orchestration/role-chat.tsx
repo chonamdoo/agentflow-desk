@@ -1,6 +1,6 @@
 import type { Session, UserInputInit } from "@codeden/contracts";
 import { useMutation } from "@tanstack/react-query";
-import { ArrowUp, Lock } from "lucide-react";
+import { ArrowUp } from "lucide-react";
 import { Fragment, type KeyboardEvent, type ReactNode, useId, useRef, useState } from "react";
 import { toast } from "sonner";
 import { toInputAttachments } from "@/components/composer/attachments";
@@ -323,6 +323,16 @@ export function StartComposer({
       suggestions.dismiss();
       return;
     }
+    if (
+      suggestions.open &&
+      e.key === "Enter" &&
+      unmodified &&
+      suggestions.trigger?.kind === "mention" &&
+      !suggestions.items.length
+    ) {
+      e.preventDefault();
+      return;
+    }
     if (suggestions.open && suggestions.items.length > 0) {
       const n = suggestions.items.length;
       if (e.key === "ArrowDown") {
@@ -346,10 +356,6 @@ export function StartComposer({
     e.preventDefault();
     void submit();
   };
-  const projectScope =
-    role === "orchestrator"
-      ? undefined
-      : t("role.readonlyProject", { project: project?.name ?? t("role.projectFallback") });
   return (
     <>
       {activeHomeController ? (
@@ -388,7 +394,6 @@ export function StartComposer({
         onOpenSuggestions={suggestions.reopen}
         textareaRef={ref}
         pinnedBanner={pinnedBanner}
-        shortcuts={projectId ? "all" : "commands"}
         focusOnMount={role === "orchestrator" && !drawerNav}
         combobox={
           suggestions.open
@@ -425,41 +430,19 @@ export function StartComposer({
           </>
         }
         options={
-          activeHomeController || role === "orchestrator" ? (
-            <div className="flex min-w-0 flex-1 flex-wrap items-center gap-[var(--s1_5u)]">
-              {activeHomeController ? (
-                <HomeProjectTargetPicker
-                  projects={activeHomeController.projects}
-                  selectedProjectId={activeHomeController.selectedProjectId}
-                  disabled={isBusy}
-                  onSelect={activeHomeController.setSelectedProjectId}
-                />
-              ) : null}
-              {role === "orchestrator" ? (
-                <span
-                  className="inline-flex max-w-full items-center gap-1 rounded-full bg-[color-mix(in_oklch,var(--human,var(--status-running))_12%,transparent)] px-2 py-0.5 text-3xs font-medium text-[var(--human,var(--status-running))]"
-                  data-testid="execution-location-bar"
-                >
-                  <Lock className="size-2.5 shrink-0" />
-                  {t("role.readonlyNoWorktree")}
-                </span>
-              ) : null}
+          activeHomeController ? (
+            <div className="flex min-w-0 flex-1 items-center">
+              <HomeProjectTargetPicker
+                projects={activeHomeController.projects}
+                selectedProjectId={activeHomeController.selectedProjectId}
+                disabled={isBusy}
+                onSelect={activeHomeController.setSelectedProjectId}
+              />
             </div>
           ) : undefined
         }
         footer={
           <div className="flex min-w-0 flex-1 flex-wrap items-center justify-between gap-x-[var(--s3u)] gap-y-[var(--s1u)]">
-            {projectScope ? (
-              <div className="flex min-w-0" data-testid="execution-location-bar">
-                <span
-                  className="inline-flex min-w-0 max-w-full items-center gap-1 rounded-full bg-[color-mix(in_oklch,var(--human,var(--status-running))_12%,transparent)] px-2 py-0.5 font-medium text-[var(--human,var(--status-running))]"
-                  title={projectScope}
-                >
-                  <Lock className="size-2.5 shrink-0" />
-                  <span className="min-w-0 truncate">{projectScope}</span>
-                </span>
-              </div>
-            ) : null}
             <span
               className="min-w-0 break-keep text-2xs text-muted-foreground [overflow-wrap:anywhere]"
               data-testid="role-first-message-hint"

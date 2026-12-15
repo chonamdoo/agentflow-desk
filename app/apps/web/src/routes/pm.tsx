@@ -19,7 +19,6 @@ import {
   useState,
   useSyncExternalStore,
 } from "react";
-import { ReadOnlyBadge } from "@/components/orchestration/role-badge";
 import { RoleChat, roleDraftKey, useRoleSession } from "@/components/orchestration/role-chat";
 import { MaterialDraftBanner, ProjectMaterialsPanel } from "@/components/project-materials-panel";
 import { RequestHeading } from "@/components/request-example";
@@ -1045,7 +1044,6 @@ export function PmPage({ projectId, embedded = false }: { projectId: string; emb
                   {t("pm.title", { name: project.name })}
                 </span>
               }
-              badge={<ReadOnlyBadge />}
               subtitle={t("pm.subtitle")}
             />
             <SuggestionGrid

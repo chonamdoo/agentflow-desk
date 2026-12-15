@@ -12,7 +12,6 @@ import {
   FolderTree,
   GitBranch,
   ListPlus,
-  Lock,
   Shield,
   Square,
   Zap,
@@ -151,6 +150,16 @@ export function Composer({
       suggestions.dismiss();
       return;
     }
+    if (
+      suggestions.open &&
+      e.key === "Enter" &&
+      unmodified &&
+      suggestions.trigger?.kind === "mention" &&
+      !suggestions.items.length
+    ) {
+      e.preventDefault();
+      return;
+    }
     if (suggestions.open && suggestions.items.length > 0) {
       const n = suggestions.items.length;
       if (e.key === "ArrowDown") {
@@ -189,13 +198,6 @@ export function Composer({
       onCaret={setCaret}
       onOpenSuggestions={suggestions.reopen}
       textareaRef={ref}
-      shortcuts={
-        source.kind === "project" && !source.provider
-          ? "mentions"
-          : source.kind === "role" && !source.projectId
-            ? "commands"
-            : "all"
-      }
       combobox={{
         listId,
         open: suggestions.open,
@@ -294,25 +296,13 @@ function ExecutionLocationBar({ session }: { session: Session }) {
   const everyday = isEverydaySession(session);
   const worktreeName = session.worktreePath?.split(/[\\/]/).at(-1);
   const folderName = session.cwd?.split(/[\\/]/).at(-1);
-  const readOnly =
-    session.role === "orchestrator" || session.role === "pm" || session.autonomy === "read_only";
+  const showWorkspace = session.role !== "orchestrator" && session.role !== "pm";
   return (
     <div
       className="flex min-w-0 flex-1 flex-wrap items-center gap-1.5"
       data-testid="execution-location-bar"
     >
-      {readOnly ? (
-        <span className="inline-flex items-center gap-1 rounded-full bg-[color-mix(in_oklch,var(--human,var(--status-running))_12%,transparent)] px-2 py-0.5 font-medium text-[var(--human,var(--status-running))]">
-          <Lock className="size-2.5" />
-          {session.role === "orchestrator"
-            ? t("role.readonlyNoWorktree")
-            : session.role === "pm"
-              ? t("role.readonlyProjectScope")
-              : everyday
-                ? t("role.readonlyScratch")
-                : t("role.readonly")}
-        </span>
-      ) : (
+      {showWorkspace && (
         <span className="inline-flex max-w-48 items-center gap-1 rounded-full bg-[var(--s2,var(--muted))] px-2 py-0.5 font-mono text-[var(--fg2,var(--foreground))]">
           <FolderTree className="size-2.5 shrink-0 text-[var(--fg3,var(--muted-foreground))]" />
           <span className="truncate">
@@ -391,6 +381,9 @@ export function SessionComposer({
   const switchingAccount = useIsMutating({ mutationKey: ["session-account", session.id] }) > 0;
   const recovery = useAccountRecovery(session.id);
   const accountLocked = switchingAccount || recovery.data === true;
+  const homeMentions = useComposerStore(
+    (s) => session.role === "orchestrator" && !getDraft(s, session.id).recipient,
+  );
   const missingContext = useComposerStore((s) => {
     const { recipient, pmIssue } = getDraft(s, session.id);
     if (recipient && !(checkInterceptSend && onInterceptSend)) return "composer.reviewHomeTarget";
@@ -723,7 +716,7 @@ export function SessionComposer({
     <div ref={attachMountRef} className="contents">
       <Composer
         draftKey={session.id}
-        source={{ kind: "session", sessionId: session.id, sideChatDisabledReason }}
+        source={{ kind: "session", sessionId: session.id, sideChatDisabledReason, homeMentions }}
         placeholder={
           compact
             ? t("composer.sideChatPlaceholder")
@@ -774,7 +767,14 @@ export function SessionComposer({
             pinnedBanner
           )
         }
-        footer={compact ? undefined : <ExecutionLocationBar session={session} />}
+        footer={
+          compact ||
+          ((session.role === "orchestrator" || session.role === "pm") &&
+            !session.branch &&
+            !session.scope.paths?.length) ? undefined : (
+            <ExecutionLocationBar session={session} />
+          )
+        }
         running={running}
         stoppable={checking}
         stopping={stop.isPending}

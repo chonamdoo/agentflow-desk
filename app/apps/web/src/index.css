@@ -3470,6 +3470,42 @@
 }
 
 @layer utilities {
+  .home-target[data-selected="false"] label {
+    position: relative;
+    justify-content: center;
+    width: var(--sz-control-lg);
+    height: var(--sz-control-lg);
+    padding: 0;
+    background: transparent;
+    border: none;
+  }
+
+  .home-target[data-selected="false"] svg {
+    width: var(--s4u);
+    height: var(--s4u);
+  }
+
+  .home-target[data-selected="false"] select {
+    position: absolute;
+    inset: 0;
+    width: 100%;
+    height: 100%;
+    opacity: 0;
+  }
+
+  .home-target label:focus-within {
+    outline: var(--border-thick) solid var(--ring);
+  }
+
+  .home-target[data-selected="true"] label {
+    min-width: 0;
+    padding-block: 0;
+  }
+
+  .home-target[data-selected="true"] select {
+    min-width: 0;
+  }
+
   .message-tools button[data-size] {
     min-width: var(--sz-control-lg);
     min-height: var(--sz-control-lg);
