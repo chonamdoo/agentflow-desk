@@ -253,10 +253,7 @@ fn contains_parent_traversal(path: &Path) -> bool {
     path.components().any(|c| matches!(c, Component::ParentDir))
 }
 
-fn is_protected_segment_os(seg: &std::ffi::OsStr) -> bool {
-    let Some(text) = seg.to_str() else {
-        return false;
-    };
+fn is_protected_segment_str(text: &str) -> bool {
     let lower = text.to_ascii_lowercase();
     PROTECTED_ROOT_DIRS.iter().any(|s| *s == lower)
         || EXTRA_PROTECTED_SEGMENTS.iter().any(|s| *s == lower)
@@ -264,9 +261,34 @@ fn is_protected_segment_os(seg: &std::ffi::OsStr) -> bool {
         || lower.starts_with(".env.")
 }
 
-fn has_protected_segment(path: &Path) -> bool {
+fn is_protected_segment_os(seg: &std::ffi::OsStr) -> bool {
+    seg.to_str().is_some_and(is_protected_segment_str)
+}
+
+pub(crate) fn has_protected_segment(path: &Path) -> bool {
     path.components().any(|comp| match comp {
         Component::Normal(seg) => is_protected_segment_os(seg),
         _ => false,
     })
+}
+
+pub(crate) fn has_protected_pattern_segment(pattern: &str) -> bool {
+    for raw_seg in pattern.split('/').filter(|s| !s.is_empty()) {
+        let lower = raw_seg.to_ascii_lowercase();
+        if is_protected_segment_str(&lower) || lower.starts_with(".env") {
+            return true;
+        }
+        if lower != "**" && lower != "*" && (lower.contains('*') || lower.contains('?')) {
+            for target in PROTECTED_ROOT_DIRS
+                .iter()
+                .chain(EXTRA_PROTECTED_SEGMENTS.iter())
+                .chain([".env", ".env.local"].iter())
+            {
+                if crate::swarm_scope_core::glob_matches(&lower, target) {
+                    return true;
+                }
+            }
+        }
+    }
+    false
 }

@@ -712,6 +712,13 @@ pub struct VoiceSettings {
 }
 
 /// Full typed representation of `GET /api/settings` and `PATCH /api/settings` responses.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CompactionSettings {
+    #[serde(default)]
+    pub auto_compact_threshold_percent: Option<u8>,
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SettingsDocument {
@@ -733,6 +740,10 @@ pub struct SettingsDocument {
     pub followups: FollowupsSettings,
     #[serde(default)]
     pub sessions: SessionBehaviorSettings,
+    #[serde(default)]
+    pub compaction: CompactionSettings,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auto_compact_threshold_percent: Option<u8>,
     #[serde(default)]
     pub token_saver: TokenSaverSettings,
     #[serde(default)]
@@ -769,6 +780,13 @@ impl SettingsDocument {
 
     pub fn is_setup_completed(&self) -> bool {
         self.setup.completed || self.setup_completed.unwrap_or(false)
+    }
+
+    pub fn effective_auto_compact_threshold_percent(&self) -> Option<u8> {
+        self.compaction
+            .auto_compact_threshold_percent
+            .or(self.auto_compact_threshold_percent)
+            .filter(|&pct| (1..=100).contains(&pct))
     }
 
     /// Returns the effective UI language (`"ko"` or `"en"`).
@@ -1747,6 +1765,24 @@ mod tests {
             let roundtripped: SettingsDocument = serde_json::from_value(serialized).unwrap();
             assert_eq!(roundtripped.response_style, parsed.response_style);
         }
+    }
+
+    #[test]
+    fn compaction_settings_parses_nested_and_top_level_threshold() {
+        let nested = SettingsDocument::from_snapshot_value(&json!({
+            "compaction": { "autoCompactThresholdPercent": 60 }
+        }));
+        assert_eq!(nested.effective_auto_compact_threshold_percent(), Some(60));
+
+        let legacy = SettingsDocument::from_snapshot_value(&json!({
+            "autoCompactThresholdPercent": 45
+        }));
+        assert_eq!(legacy.effective_auto_compact_threshold_percent(), Some(45));
+
+        let empty = SettingsDocument::from_snapshot_value(&json!({
+            "compaction": { "autoCompactThresholdPercent": null }
+        }));
+        assert_eq!(empty.effective_auto_compact_threshold_percent(), None);
     }
 
     #[test]

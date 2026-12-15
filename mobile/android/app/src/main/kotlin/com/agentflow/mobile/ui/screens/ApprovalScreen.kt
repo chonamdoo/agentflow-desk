@@ -26,6 +26,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.unit.dp
 import com.agentflow.mobile.core.designsystem.components.AuthorityEntry
@@ -46,6 +47,7 @@ import com.agentflow.mobile.core.designsystem.components.StatusPill
 import com.agentflow.mobile.core.designsystem.icons.DsIcons
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowMotion
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowRadius
+import com.agentflow.mobile.core.designsystem.theme.AgentFlowSpacing
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowTokens
 import com.agentflow.mobile.core.model.ActionClass
 import com.agentflow.mobile.core.model.AfExitCode
@@ -381,7 +383,10 @@ fun ApprovalScreen(
             return@ScreenList
         }
         item {
-            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            Column(
+                modifier = Modifier.testTag("approval-detail:${item.approvalId}"),
+                verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u),
+            ) {
                 ScreenTitle("확인 요청", subtitle = "${item.botDisplayName} 봇 · ${item.descriptor.actionClass.kindLabelKo}")
                 CardStateBadge(item.cardState)
             }

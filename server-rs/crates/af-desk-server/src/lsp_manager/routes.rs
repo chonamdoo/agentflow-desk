@@ -18,6 +18,7 @@ use super::proposal_card::{
     LSP_ACTION_REDISCOVER, LspProposalActionAuthInput, authorize_lsp_install_proposal_action,
     compile_lsp_install_proposal_card, server_approval_record_from_intent,
 };
+use super::swarm_advisory::{SwarmAdvisoryRequest, evaluate_swarm_advisory};
 use super::{LspError, LspManager, LspReadRequest};
 use crate::auth::IngressMode;
 use crate::boot_hold::boot_hold_response;
@@ -123,6 +124,35 @@ pub async fn try_handle_lsp(
                 Ok(reply) => Some(json_response_opts(
                     StatusCode::OK,
                     &reply,
+                    ctx.csp_host,
+                    ctx.skip_csp,
+                )),
+                Err(err) => Some(error_response(err, ctx.csp_host, ctx.skip_csp)),
+            }
+        }
+        (&Method::POST, "swarm-advisory") => {
+            if matches!(ctx.host_mode, HostMode::BootHold) {
+                return Some(boot_hold_response(ctx.csp_host, ctx.skip_csp));
+            }
+            if let Err(err) = ctx.manager.ensure_operational_for_route().await {
+                return Some(error_response(err, ctx.csp_host, ctx.skip_csp));
+            }
+            let req: SwarmAdvisoryRequest = match serde_json::from_slice(ctx.body) {
+                Ok(parsed) => parsed,
+                Err(err) => {
+                    return Some(json_error_opts(
+                        StatusCode::BAD_REQUEST,
+                        "invalid_lsp_request",
+                        &format!("Invalid swarm advisory payload: {err}"),
+                        ctx.csp_host,
+                        ctx.skip_csp,
+                    ));
+                }
+            };
+            match evaluate_swarm_advisory(ctx.manager, req).await {
+                Ok(advisory) => Some(json_response_opts(
+                    StatusCode::OK,
+                    &advisory,
                     ctx.csp_host,
                     ctx.skip_csp,
                 )),

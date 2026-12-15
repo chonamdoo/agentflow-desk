@@ -174,6 +174,8 @@ data class GenUiRequest(
     /** `open` or `submitted`, as the host reports it. */
     val status: String = GenUiStatus.OPEN,
     val submitLabel: String? = null,
+    val conversationId: String? = null,
+    val approvalId: String? = null,
 )
 
 /** The approval the host created from a submitted form block. */
@@ -192,7 +194,27 @@ class GenUiAlreadySubmittedException(
 
 object GenUiStatus {
     const val OPEN = "open"
+    const val SUBMITTING = "submitting"
     const val SUBMITTED = "submitted"
+    const val DISMISSED = "dismissed"
+    const val CLOSED = "closed"
+    const val EXPIRED = "expired"
+    const val CANCELLED = "cancelled"
+
+    fun isOpen(raw: String): Boolean = raw.trim().equals(OPEN, ignoreCase = true)
+
+    fun isTerminal(raw: String): Boolean = when (raw.trim().lowercase()) {
+        DISMISSED, CLOSED, EXPIRED, CANCELLED -> true
+        else -> false
+    }
+
+    fun rank(raw: String): Int = when (raw.trim().lowercase()) {
+        OPEN -> 0
+        SUBMITTING -> 1
+        SUBMITTED -> 2
+        DISMISSED, CLOSED, EXPIRED, CANCELLED -> 3
+        else -> 1
+    }
 }
 
 @Stable
@@ -207,8 +229,12 @@ sealed interface GenUiGateResult {
         val blockId: String = id,
         val status: String = GenUiStatus.OPEN,
         val submitLabel: String? = null,
+        val conversationId: String? = null,
+        val approvalId: String? = null,
     ) : GenUiGateResult {
-        val isSubmitted: Boolean get() = status.equals(GenUiStatus.SUBMITTED, ignoreCase = true)
+        val isOpen: Boolean get() = GenUiStatus.isOpen(status)
+        val isSubmitted: Boolean get() = status.trim().equals(GenUiStatus.SUBMITTED, ignoreCase = true)
+        val isTerminal: Boolean get() = GenUiStatus.isTerminal(status)
     }
 
     @Immutable
@@ -219,6 +245,7 @@ sealed interface GenUiGateResult {
         val forbiddenKind: GenUiForbiddenKind?,
         val reasonKo: String,
         val plainText: String,
+        val conversationId: String? = null,
     ) : GenUiGateResult
 }
 
@@ -235,6 +262,7 @@ object GenUiPolicyGate {
                 forbiddenKind = forbidden,
                 reasonKo = forbidden.reasonKo,
                 plainText = buildFallbackText(request),
+                conversationId = request.conversationId,
             )
         }
 
@@ -252,6 +280,7 @@ object GenUiPolicyGate {
                     "허용된 6종 컴포넌트 밖의 요청은 글로 내려 표시합니다"
                 },
                 plainText = buildFallbackText(request),
+                conversationId = request.conversationId,
             )
 
         if (allowed == GenUiAllowedKind.FORM && containsForbiddenApprovalMimicry(request)) {
@@ -262,6 +291,7 @@ object GenUiPolicyGate {
                 forbiddenKind = GenUiForbiddenKind.APPROVAL_BUTTON,
                 reasonKo = GenUiForbiddenKind.APPROVAL_BUTTON.reasonKo,
                 plainText = buildFallbackText(request),
+                conversationId = request.conversationId,
             )
         }
 
@@ -277,6 +307,8 @@ object GenUiPolicyGate {
             blockId = request.blockId,
             status = request.status,
             submitLabel = request.submitLabel,
+            conversationId = request.conversationId,
+            approvalId = request.approvalId,
         )
     }
 

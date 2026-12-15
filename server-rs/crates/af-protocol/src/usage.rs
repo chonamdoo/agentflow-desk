@@ -1,5 +1,31 @@
 use serde::{Deserialize, Serialize};
 
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionCompactionPolicySummary {
+    pub owner: String,
+    pub source: String,
+    pub inherited_from: Option<String>,
+    pub threshold_percent: Option<u8>,
+    pub threshold_tokens: Option<i64>,
+    pub would_trigger: Option<bool>,
+    pub auto_compact_count: u64,
+    pub manual_compact_count: u64,
+    pub total_compact_count: u64,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionContextUsageSummary {
+    pub model: Option<String>,
+    pub usage_status: String,
+    pub used_tokens: Option<i64>,
+    pub remaining_tokens: Option<i64>,
+    pub context_window_tokens: Option<i64>,
+    pub used_percent: Option<f64>,
+    pub compaction: SessionCompactionPolicySummary,
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AfRunUsageRow {

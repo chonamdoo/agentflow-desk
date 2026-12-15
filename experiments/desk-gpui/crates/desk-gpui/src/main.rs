@@ -709,6 +709,12 @@ impl BoundedSessionUsageCache {
         }
     }
 
+    fn clear(&mut self) {
+        self.entries.clear();
+        self.latest_turn_context.clear();
+        self.order.clear();
+    }
+
     fn get(&self, session_id: &str) -> Option<&UsageSessionSummary> {
         self.entries.get(session_id)
     }
@@ -3532,8 +3538,17 @@ impl DeskApp {
             pane.set_on_side_chat(Arc::new(move |sid, question| {
                 backend_for_side_chat.start_side_chat(sid, question);
             }));
+            let backend_for_compaction_policy = backend_for_compact.clone();
+            let compaction_policy_connection = model_connection.clone();
             pane.set_on_compact_session(Arc::new(move |sid| {
                 backend_for_compact.compact_session(sid);
+            }));
+            pane.set_on_update_compaction_policy(Arc::new(move |sid, request| {
+                backend_for_compaction_policy.update_session_compaction_policy(
+                    compaction_policy_connection.load(Ordering::Acquire),
+                    sid,
+                    request,
+                );
             }));
             pane.set_on_export_thread(Arc::new(move |sid, format| {
                 backend_for_export.export_session(sid, format);
@@ -3584,6 +3599,7 @@ impl DeskApp {
                             model: Some(selection.model),
                             effort: Some(selection.effort),
                             account_id: next_account_id,
+                            ..Default::default()
                         },
                         None,
                         registry,
@@ -6049,7 +6065,7 @@ impl DeskApp {
             return;
         }
         let now = Instant::now();
-        if self.center_mode == CenterMode::Project
+        if (force || matches!(self.center_mode, CenterMode::Project | CenterMode::Home))
             && let Some(sid) = self.active_session_id.as_deref()
         {
             let recently_fetched = !force
@@ -6714,7 +6730,12 @@ impl DeskApp {
                 .reset_for_connection_epoch(generation);
             self.host_status_revision_guard
                 .reset_for_connection_epoch(generation);
-            self.thread_pane.update(cx, |pane, _| {
+            self.status_bar_session_usage_cache.clear();
+            self.status_bar_last_session_usage_fetch = None;
+            self.thread_pane.update(cx, |pane, cx| {
+                pane.compaction_policy_pending = false;
+                pane.compaction_threshold_draft_percent = None;
+                pane.set_session_context_usage(None, None, cx);
                 pane.archive_project_id = None;
                 pane.suspend_send();
             });
@@ -7660,7 +7681,9 @@ impl DeskApp {
                 }
                 cx.notify();
             }
-            BackendMsg::SessionCompacted { session_id, result } => {
+            BackendMsg::SessionCompacted {
+                session_id, result, ..
+            } => {
                 match result {
                     Ok(()) => {
                         if self.active_session_id.as_deref() == Some(session_id.as_str()) {
@@ -7673,6 +7696,33 @@ impl DeskApp {
                             self.thread_pane.update(cx, |pane, cx| {
                                 pane.error_message = Some(err);
                                 cx.notify();
+                            });
+                        }
+                    }
+                }
+                cx.notify();
+            }
+            BackendMsg::SessionCompactionPolicyPatched {
+                connection: _,
+                session_id,
+                result,
+            } => {
+                match result {
+                    Ok(summary) => {
+                        let context_usage = summary.context_usage.clone();
+                        self.status_bar_session_usage_cache
+                            .insert(session_id.clone(), summary);
+                        if self.active_session_id.as_deref() == Some(session_id.as_str()) {
+                            self.thread_pane.update(cx, |pane, cx| {
+                                pane.apply_compaction_policy_result(Ok(context_usage), cx);
+                            });
+                            self.sync_thread_context_tokens(cx);
+                        }
+                    }
+                    Err(err) => {
+                        if self.active_session_id.as_deref() == Some(session_id.as_str()) {
+                            self.thread_pane.update(cx, |pane, cx| {
+                                pane.apply_compaction_policy_result(Err(err), cx);
                             });
                         }
                     }
@@ -11834,16 +11884,24 @@ impl DeskApp {
                         .store(connection, Ordering::Release);
                     self.setup_state.settings_setup_completed = doc.is_setup_completed();
                     let response_style = doc.response_style.clone();
-                    self.settings_pane.update(cx, |p, cx| {
+                    let policy_changed = self.settings_pane.update(cx, |p, cx| {
+                        let previous = p.confirmed_compaction_threshold();
                         p.apply_settings_document(*doc, from_patch, cx);
                         p.notify_sidebar_update_notice();
                         if !from_patch {
                             let _ = p.maybe_trigger_initial_app_update_check(cx);
                         }
+                        previous != p.confirmed_compaction_threshold()
                     });
                     self.agent_config_pane.update(cx, |p, cx| {
                         p.set_response_style(response_style, cx);
                     });
+                    if policy_changed {
+                        self.status_bar_session_usage_cache.clear();
+                        self.status_bar_last_session_usage_fetch = None;
+                        self.sync_thread_context_tokens(cx);
+                        self.sync_status_bar_usage(true);
+                    }
                 }
                 Err(err) => {
                     self.settings_pane.update(cx, |p, cx| {
@@ -12121,6 +12179,7 @@ impl DeskApp {
                 });
             }
             BackendMsg::UsageSessionLoaded {
+                connection: _,
                 session_id,
                 request_gen,
                 from,
@@ -12155,7 +12214,9 @@ impl DeskApp {
                     pane.apply_csv_export_result(result, cx);
                 });
             }
-            BackendMsg::StatusBarSessionUsageLoaded { session_id, result } => {
+            BackendMsg::StatusBarSessionUsageLoaded {
+                session_id, result, ..
+            } => {
                 if let Ok(summary) = result {
                     self.status_bar_session_usage_cache
                         .insert(session_id, summary);
@@ -13415,12 +13476,22 @@ impl DeskApp {
     }
 
     fn sync_thread_context_tokens(&self, cx: &mut Context<Self>) {
-        let tokens = self.active_session_id.as_deref().and_then(|sid| {
-            self.status_bar_session_usage_cache
-                .latest_context_tokens(sid)
-        });
+        let (tokens, context_usage) = self
+            .active_session_id
+            .as_deref()
+            .map(|sid| {
+                let tokens = self
+                    .status_bar_session_usage_cache
+                    .latest_context_tokens(sid);
+                let context_usage = self
+                    .status_bar_session_usage_cache
+                    .get(sid)
+                    .and_then(|summary| summary.context_usage.clone());
+                (tokens, context_usage)
+            })
+            .unwrap_or((None, None));
         self.thread_pane.update(cx, |pane, cx| {
-            pane.set_session_context_tokens(tokens, cx);
+            pane.set_session_context_usage(tokens, context_usage, cx);
         });
     }
 
@@ -14839,6 +14910,7 @@ impl DeskApp {
         self.sync_thread_resumable_session(cx);
         self.sync_thread_side_chat_context(cx);
         self.refresh_thread_slash_commands(cx);
+        self.sync_status_bar_usage(true);
         cx.notify();
     }
 
@@ -21544,6 +21616,7 @@ mod tests {
             },
             turns: 4,
             latest_turn_context_tokens: None,
+            context_usage: None,
         };
         let today_usage = TokenCountsSummary {
             total_tokens: 1_250_000,
@@ -21756,6 +21829,7 @@ mod tests {
                 },
                 turns: 1,
                 latest_turn_context_tokens: None,
+                context_usage: None,
             },
         );
         let missing_ctx = ctx_cache.latest_context_tokens("missing-context-large-cumulative");
@@ -21780,6 +21854,7 @@ mod tests {
                 },
                 turns: 10,
                 latest_turn_context_tokens: Some(30_000),
+                context_usage: None,
             },
         );
         let ten_turn_ctx = ctx_cache.latest_context_tokens("ten-short-turns");
@@ -21804,6 +21879,7 @@ mod tests {
                 },
                 turns: 1,
                 latest_turn_context_tokens: Some(165_000),
+                context_usage: None,
             },
         );
         let single_turn_ctx = ctx_cache.latest_context_tokens("single-large-turn");
@@ -21828,6 +21904,7 @@ mod tests {
                 },
                 turns: 11,
                 latest_turn_context_tokens: None,
+                context_usage: None,
             },
         );
         let omitted_after_update = ctx_cache.latest_context_tokens("ten-short-turns");
@@ -21861,6 +21938,7 @@ mod tests {
             },
             turns: 1,
             latest_turn_context_tokens: None,
+            context_usage: None,
         };
         assert_eq!(estimate_latest_turn_context_tokens(&legacy_or_agy), None);
 

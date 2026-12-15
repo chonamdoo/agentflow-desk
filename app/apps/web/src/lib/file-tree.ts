@@ -18,9 +18,7 @@ export function buildFileTree(
   entries: SessionFileEntry[],
   status?: GitStatusResponse["files"],
 ): FileNode[] {
-  const badges = new Map(
-    (status ?? []).map((f) => [f.path.replace(/\\/g, "/"), badgeFor(f.status)]),
-  );
+  const badges = new Map((status ?? []).map((f) => [f.path, badgeFor(f.status)]));
   const roots: FileNode[] = [];
   const dirs = new Map<string, FileNode>();
   for (const e of entries) {

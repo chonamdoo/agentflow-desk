@@ -205,7 +205,9 @@ interface IncidentRepository {
 }
 
 interface GenUiRepository {
-    /** Submits a form block. The host answers with the pending approval it created; nothing is reported before that. */
+    suspend fun loadBlocks(botId: String): Result<List<kotlinx.serialization.json.JsonObject>> =
+        Result.success(emptyList())
+
     suspend fun submit(botId: String, blockId: String, values: Map<String, String>): Result<GenUiSubmission>
 }
 

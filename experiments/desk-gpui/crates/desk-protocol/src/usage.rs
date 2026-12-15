@@ -1,4 +1,7 @@
-pub use af_protocol::{AfRunUsageRow, AfRunUsageSummary, AfTaskUsageRow};
+pub use af_protocol::{
+    AfRunUsageRow, AfRunUsageSummary, AfTaskUsageRow, SessionCompactionPolicySummary,
+    SessionContextUsageSummary,
+};
 use reqwest::Method;
 use serde::{Deserialize, Deserializer, Serialize};
 use url::Url;
@@ -447,6 +450,8 @@ pub struct UsageSessionSummary {
     pub turns: i64,
     #[serde(default, alias = "currentContextTokens")]
     pub latest_turn_context_tokens: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_usage: Option<SessionContextUsageSummary>,
 }
 
 /// Response payload from `GET /api/usage/projects/{id}`.
@@ -1349,5 +1354,80 @@ mod tests {
         let tz_bd_req = tz_bd_rx.await.unwrap();
         assert!(tz_bd_req.starts_with("POST /api/usage/breakdown?tzOffsetMinutes=540 "));
         assert!(tz_bd_req.contains("\"tzOffsetMinutes\":540"));
+    }
+
+    #[test]
+    fn usage_session_summary_decodes_context_usage_unknown_vs_observed_zero() {
+        let unknown_json = json!({
+            "sessionId": "s-unknown",
+            "totals": { "turns": 0 },
+            "turns": 0,
+            "contextUsage": {
+                "model": "claude-sonnet-4-6",
+                "usageStatus": "unknown",
+                "usedTokens": null,
+                "remainingTokens": null,
+                "contextWindowTokens": 200000,
+                "usedPercent": null,
+                "compaction": {
+                    "owner": "provider",
+                    "source": "provider_default",
+                    "inheritedFrom": "provider",
+                    "thresholdPercent": null,
+                    "thresholdTokens": null,
+                    "wouldTrigger": null,
+                    "autoCompactCount": 0,
+                    "manualCompactCount": 0,
+                    "totalCompactCount": 0
+                }
+            }
+        });
+        let unknown: UsageSessionSummary = serde_json::from_value(unknown_json).unwrap();
+        let ctx = unknown.context_usage.expect("context_usage");
+        assert_eq!(ctx.usage_status, "unknown");
+        assert_eq!(ctx.used_tokens, None);
+        assert_eq!(ctx.remaining_tokens, None);
+        assert_eq!(ctx.context_window_tokens, Some(200_000));
+        assert_eq!(ctx.compaction.owner, "provider");
+        assert_eq!(ctx.compaction.source, "provider_default");
+
+        let zero_json = json!({
+            "sessionId": "s-zero",
+            "totals": { "turns": 1 },
+            "turns": 1,
+            "latestTurnContextTokens": 0,
+            "contextUsage": {
+                "model": "claude-opus-4-6[1m]",
+                "usageStatus": "observed",
+                "usedTokens": 0,
+                "remainingTokens": 1000000,
+                "contextWindowTokens": 1000000,
+                "usedPercent": 0.0,
+                "compaction": {
+                    "owner": "session",
+                    "source": "session_override",
+                    "inheritedFrom": null,
+                    "thresholdPercent": 40,
+                    "thresholdTokens": 400000,
+                    "wouldTrigger": false,
+                    "autoCompactCount": 2,
+                    "manualCompactCount": 1,
+                    "totalCompactCount": 3
+                }
+            }
+        });
+        let zero: UsageSessionSummary = serde_json::from_value(zero_json).unwrap();
+        let ctx_zero = zero.context_usage.expect("context_usage");
+        assert_eq!(ctx_zero.usage_status, "observed");
+        assert_eq!(ctx_zero.used_tokens, Some(0));
+        assert_eq!(ctx_zero.remaining_tokens, Some(1_000_000));
+        assert_eq!(ctx_zero.context_window_tokens, Some(1_000_000));
+        assert_eq!(ctx_zero.used_percent, Some(0.0));
+        assert_eq!(ctx_zero.compaction.source, "session_override");
+        assert_eq!(ctx_zero.compaction.threshold_percent, Some(40));
+        assert_eq!(ctx_zero.compaction.threshold_tokens, Some(400_000));
+        assert_eq!(ctx_zero.compaction.auto_compact_count, 2);
+        assert_eq!(ctx_zero.compaction.manual_compact_count, 1);
+        assert_eq!(ctx_zero.compaction.total_compact_count, 3);
     }
 }
