@@ -7946,11 +7946,12 @@ impl Render for ThreadPane {
                     div()
                         .w_full()
                         .when_some(self.layout_probe.clone(), |el, probe| {
+                            let id = crate::composer::composer_probe_id(&composer_card);
                             el.on_children_prepainted(move |children, _, _| {
-                                if let Ok(mut map) = probe.lock()
-                                    && let Some(b) = children.first().copied()
+                                if let (Some(key), Some(b)) = (id, children.first().copied())
+                                    && let Ok(mut map) = probe.lock()
                                 {
-                                    map.insert("thread-composer-card", b);
+                                    map.insert(key, b);
                                 }
                             })
                         })

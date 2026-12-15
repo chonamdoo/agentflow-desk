@@ -1886,6 +1886,16 @@ fn attachment_chip_badge_label(att: &ComposerAttachment) -> Option<&'static str>
     None
 }
 
+pub(crate) fn composer_probe_id(card: &impl gpui::Element) -> Option<&'static str> {
+    match gpui::Element::id(card)? {
+        ElementId::Name(name) => match *name {
+            gpui::ArcCow::Borrowed(key) => Some(key),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
 pub(crate) fn render_composer_card(palette: &ThemePalette, focused: bool) -> Div {
     div()
         .relative()

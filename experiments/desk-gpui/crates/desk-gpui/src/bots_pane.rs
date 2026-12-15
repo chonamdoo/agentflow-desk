@@ -13418,10 +13418,11 @@ impl BotsPane {
             .flex_col()
             .gap(px(6.0))
             .when_some(self.layout_probe.clone(), |el, probe| {
+                let id = crate::composer::composer_probe_id(&composer_card);
                 el.on_children_prepainted(move |children, _, _| {
                     if let Ok(mut map) = probe.lock() {
-                        if let Some(b) = children.first().copied() {
-                            map.insert("bots-room-composer-card", b);
+                        if let (Some(key), Some(b)) = (id, children.first().copied()) {
+                            map.insert(key, b);
                         }
                         if let Some(b) = children.get(1).copied() {
                             map.insert("bots-room-workspace-footer", b);
@@ -13981,16 +13982,20 @@ impl BotsPane {
             .pb(px(spacing::COMPOSER_BOTTOM_PAD_PX))
             .flex()
             .justify_center()
-            .when_some(self.layout_probe.clone(), |el, probe| {
-                el.on_children_prepainted(move |children, _, _| {
-                    if let Ok(mut map) = probe.lock()
-                        && let Some(b) = children.first().copied()
-                    {
-                        map.insert("bots-composer-card", b);
-                    }
-                })
-            })
-            .child(wrapper.child(card))
+            .child(
+                wrapper
+                    .when_some(self.layout_probe.clone(), |el, probe| {
+                        let id = crate::composer::composer_probe_id(&card);
+                        el.on_children_prepainted(move |children, _, _| {
+                            if let (Some(key), Some(b)) = (id, children.last().copied())
+                                && let Ok(mut map) = probe.lock()
+                            {
+                                map.insert(key, b);
+                            }
+                        })
+                    })
+                    .child(card),
+            )
     }
 
     fn render_bot_instructions_card(
