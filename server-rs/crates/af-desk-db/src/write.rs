@@ -3258,7 +3258,16 @@ impl DeskDb {
                     });
                 }
 
-                if current_state != "cancelled" {
+                if current_state == "running" || current_state == "unknown" {
+                    tx.execute(
+                        "UPDATE qa_attempts
+                         SET stop_requested_at = COALESCE(stop_requested_at, ?1),
+                             updated_at = ?1
+                         WHERE request_id = ?2 AND platform = ?3 AND attempt = ?4
+                           AND stop_requested_at IS NULL",
+                        params![now, rid, plat, attempt],
+                    )?;
+                } else if current_state != "cancelled" {
                     tx.execute(
                         "UPDATE qa_attempts
                          SET state = 'cancelled',

@@ -2526,7 +2526,6 @@ impl DeskDb {
 
                 let interrupted_recovery = row.state == "unknown"
                     && row.lease_id.as_deref() == Some(supplied_lid)
-                    && row.stop_requested_at.is_none()
                     && parsed.verdict_raw.as_deref() == Some("BLOCKED")
                     && parsed.code.as_deref() == Some("interrupted")
                     && parsed.reason_code.as_deref() == Some("interrupted")
