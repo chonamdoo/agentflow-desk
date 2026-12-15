@@ -927,4 +927,170 @@ describe("FilesPanel and RightPanel workbench upgrades", () => {
       store.clear(WORKTREE_SESSION.id);
     }
   });
+
+  it("preserves raw git/status paths without unquoting or backslash normalization when pathEncoding is raw", async () => {
+    const contentByPath: Record<string, string> = {
+      '"report.md"': "QUOTED-REPORT-BODY-755C",
+      "report.md": "PLAIN-REPORT-BODY-755C",
+      "\\report.md": "LEADING-BACKSLASH-REPORT-BODY-768C",
+      "영역가/하위/공통명세.md": "KOREAN-NESTED-BODY-755C",
+      " lead.md": "LEADING-SPACE-BODY-755C",
+      "back\\slash.txt": "LITERAL-BACKSLASH-BODY-755C",
+      "back/slash.txt": "NESTED-SLASH-BODY-767C",
+    };
+    const readFileSpy = vi.fn<CodeDenClient["readFile"]>(async (_sid, path) => {
+      const content = contentByPath[path] ?? `missing:${path}`;
+      return {
+        path,
+        content,
+        sizeBytes: new TextEncoder().encode(content).byteLength,
+        binary: false,
+        truncated: false,
+      };
+    });
+
+    const entries: SessionFileEntry[] = [
+      { path: '"report.md"', kind: "file", sizeBytes: 24 },
+      { path: "report.md", kind: "file", sizeBytes: 22 },
+      { path: "\\report.md", kind: "file", sizeBytes: 34 },
+      { path: "영역가", kind: "dir" },
+      { path: "영역가/하위", kind: "dir" },
+      { path: "영역가/하위/공통명세.md", kind: "file", sizeBytes: 24 },
+      { path: " lead.md", kind: "file", sizeBytes: 24 },
+      { path: "back\\slash.txt", kind: "file", sizeBytes: 28 },
+      { path: "back", kind: "dir" },
+      { path: "back/slash.txt", kind: "file", sizeBytes: 24 },
+      { path: "untouched.txt", kind: "file", sizeBytes: 10 },
+    ];
+
+    const client: CodeDenClient = {
+      ...makeClient([WORKTREE_SESSION], {
+        entries,
+        gitStatus: vi.fn<CodeDenClient["gitStatus"]>(async () => ({
+          branch: "feat/raw-path-755c",
+          baseBranch: "main",
+          ahead: 0,
+          behind: 0,
+          pathEncoding: "raw",
+          files: Object.keys(contentByPath).map((p) => ({ path: p, status: "??" })),
+        })),
+      }),
+      readFile: readFileSpy,
+    };
+
+    const store = useComposerStore.getState();
+    try {
+      renderWithClient(<FilesPanel sessionId={WORKTREE_SESSION.id} />, client);
+      const card = await screen.findByTestId("changed-files-card");
+      const cardFileRows = within(card)
+        .getAllByRole("button")
+        .filter((b) => b.hasAttribute("data-changed-path"));
+      expect(cardFileRows).toHaveLength(5);
+      expect(within(card).getByText("+2개 더 · 변경 탭에서 보기")).toBeTruthy();
+
+      fireEvent.click(screen.getByRole("button", { name: "변경만" }));
+      const tree = await screen.findByTestId("files-tree");
+      await waitFor(() => {
+        expect(within(tree).queryByText("untouched.txt")).toBeNull();
+      });
+
+      const expectedLeafByPath: Record<string, string> = {
+        '"report.md"': '"report.md"',
+        "report.md": "report.md",
+        "\\report.md": "\\report.md",
+        "영역가/하위/공통명세.md": "공통명세.md",
+        " lead.md": " lead.md",
+        "back\\slash.txt": "back\\slash.txt",
+        "back/slash.txt": "slash.txt",
+      };
+
+      const attachedPairs: { name: string; path: string }[] = [];
+      for (const [targetPath, expectedBody] of Object.entries(contentByPath)) {
+        store.clear(WORKTREE_SESSION.id);
+        const cardRow = cardFileRows.find(
+          (b) => b.getAttribute("data-changed-path") === targetPath,
+        );
+        if (cardRow) {
+          expect(cardRow.getAttribute("data-changed-kind")).toBe("file");
+          fireEvent.click(cardRow);
+        } else {
+          const leafName = expectedLeafByPath[targetPath] ?? targetPath;
+          const treeRow = within(tree)
+            .getAllByRole("button")
+            .find((b) => (b.querySelector("span.truncate")?.textContent ?? "") === leafName);
+          if (!treeRow) throw new Error(`missing files-tree row for ${targetPath}`);
+          fireEvent.click(treeRow);
+        }
+        await waitFor(() => {
+          expect(readFileSpy).toHaveBeenCalledWith(WORKTREE_SESSION.id, targetPath);
+        });
+        await waitFor(() => {
+          expect(screen.getByText(expectedBody)).toBeTruthy();
+        });
+        const attachBtn = await screen.findByRole("button", {
+          name: `${targetPath.trim()} 첨부`,
+        });
+        fireEvent.click(attachBtn);
+        await waitFor(() => {
+          expect(
+            getDraft(useComposerStore.getState(), WORKTREE_SESSION.id).attachments,
+          ).toHaveLength(1);
+        });
+        const att = getDraft(useComposerStore.getState(), WORKTREE_SESSION.id).attachments[0];
+        attachedPairs.push(
+          att && att.type === "file" ? { name: att.name, path: att.path } : { name: "", path: "" },
+        );
+      }
+
+      expect(attachedPairs).toEqual([
+        { name: '"report.md"', path: '"report.md"' },
+        { name: "report.md", path: "report.md" },
+        { name: "\\report.md", path: "\\report.md" },
+        { name: "공통명세.md", path: "영역가/하위/공통명세.md" },
+        { name: " lead.md", path: " lead.md" },
+        { name: "back\\slash.txt", path: "back\\slash.txt" },
+        { name: "slash.txt", path: "back/slash.txt" },
+      ]);
+    } finally {
+      store.clear(WORKTREE_SESSION.id);
+    }
+  });
+
+  it("preserves literal backslash filenames even on legacy servers without pathEncoding", async () => {
+    const readFileSpy = vi.fn<CodeDenClient["readFile"]>(async (_sid, path) => {
+      const content = `legacy-bs:${path}`;
+      return {
+        path,
+        content,
+        sizeBytes: new TextEncoder().encode(content).byteLength,
+        binary: false,
+        truncated: false,
+      };
+    });
+    const entries: SessionFileEntry[] = [{ path: "a\\b.txt", kind: "file", sizeBytes: 18 }];
+    const client: CodeDenClient = {
+      ...makeClient([WORKTREE_SESSION], {
+        entries,
+        gitStatus: vi.fn<CodeDenClient["gitStatus"]>(async () => ({
+          branch: "feat/legacy-bs",
+          baseBranch: "main",
+          ahead: 0,
+          behind: 0,
+          files: [{ path: '"a\\\\b.txt"', status: "??" }],
+        })),
+      }),
+      readFile: readFileSpy,
+    };
+
+    renderWithClient(<FilesPanel sessionId={WORKTREE_SESSION.id} />, client);
+    const card = await screen.findByTestId("changed-files-card");
+    const row = within(card)
+      .getAllByRole("button")
+      .find((b) => b.getAttribute("data-changed-path") === "a\\b.txt");
+    if (!row) throw new Error("expected legacy literal backslash row a\\b.txt");
+    fireEvent.click(row);
+    await waitFor(() => {
+      expect(readFileSpy).toHaveBeenCalledWith(WORKTREE_SESSION.id, "a\\b.txt");
+    });
+  });
 });
