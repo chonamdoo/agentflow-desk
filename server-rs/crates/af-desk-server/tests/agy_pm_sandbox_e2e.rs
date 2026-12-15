@@ -1022,7 +1022,7 @@ done
     };
 
     let mut cmd = tokio::process::Command::new(&fake_cli);
-    cmd.args(AGY_ACP_ARGS);
+    cmd.current_dir(&fx.repo).args(AGY_ACP_ARGS);
     cmd.env_clear()
         .env("HOME", &fake_home)
         .env("PATH", "/usr/bin:/bin")
