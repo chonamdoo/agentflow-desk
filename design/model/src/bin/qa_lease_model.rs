@@ -402,7 +402,7 @@ fn sinks13(s: &State13) -> Vec<&'static str> {
     let mut bad = Vec::new();
     if link == 1 && nd == 1 {
         let awaiting_rerun =
-            att == UK && h == 0 && jn == 2 && dv == 0 && !(jres == 4 && cq == 0);
+            att == UK && h == 0 && jn == 2 && dv == 0 && jres != 0 && !(jres == 4 && cq == 0);
         if att != RP && att != CN && !awaiting_rerun {
             bad.push("Q4");
         }
