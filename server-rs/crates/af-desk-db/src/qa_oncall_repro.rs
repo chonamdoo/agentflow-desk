@@ -606,8 +606,9 @@ impl DeskDb {
                         } else {
                             tx.execute(
                                 "UPDATE qa_attempts
-                                 SET stop_requested_at = COALESCE(stop_requested_at, ?1), updated_at = ?1
-                                 WHERE request_id = ?2 AND platform = ?3 AND attempt = ?4",
+                                 SET stop_requested_at = ?1, updated_at = ?1
+                                 WHERE request_id = ?2 AND platform = ?3 AND attempt = ?4
+                                   AND stop_requested_at IS NULL",
                                 params![now, request_id, platform, att.attempt],
                             )?;
                             release_active_lease(tx, att.lease_id.as_deref(), &now)?;

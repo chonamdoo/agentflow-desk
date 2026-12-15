@@ -1,10 +1,12 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::path::Path;
 use std::sync::OnceLock;
 use std::time::Instant;
 
 use chrono::{DateTime, Utc};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 
 use crate::migrate::{DbError, DeskDb};
 use crate::qa_oncall_repro::{ONCALL_REPRO_NOT_REPRODUCED_CODE, ONCALL_REPRO_QA_KIND};
@@ -1253,6 +1255,44 @@ struct BindingEvaluation {
     binding_chain: Option<Value>,
 }
 
+fn verify_attempt_evidence_files(
+    tx: &Connection,
+    request_id: &str,
+    platform: &str,
+    attempt: i64,
+    evidence_root: Option<&Path>,
+) -> Result<(), DbError> {
+    let mut stmt = tx.prepare(
+        "SELECT relative_path, sha256, bytes FROM qa_artifacts
+         WHERE request_id = ?1 AND platform = ?2 AND attempt = ?3",
+    )?;
+    let files = stmt
+        .query_map(params![request_id, platform, attempt], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, i64>(2)?,
+            ))
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+    let intact = |(rel, sha, bytes): &(String, String, i64)| {
+        evidence_root.is_none_or(|root| {
+            std::fs::read(root.join(rel)).is_ok_and(|data| {
+                i64::try_from(data.len()).is_ok_and(|len| len == *bytes)
+                    && format!("{:x}", Sha256::digest(&data)).eq_ignore_ascii_case(sha)
+            })
+        })
+    };
+    if files.is_empty() || !files.iter().all(intact) {
+        return Err(DbError::Conflict {
+            code: "evidence_missing",
+            message: "Repro FAIL needs uploaded evidence files that are present and intact"
+                .to_string(),
+        });
+    }
+    Ok(())
+}
+
 struct BindingContext<'a> {
     request_id: &'a str,
     platform: &'a str,
@@ -1262,7 +1302,6 @@ struct BindingContext<'a> {
     catalog_ids: &'a [&'a str],
     pinned_device: Option<&'a str>,
     oncall_repro: bool,
-    oncall_evidence_present: bool,
 }
 
 fn evaluate_binding_and_verdict(
@@ -1427,16 +1466,6 @@ fn evaluate_binding_and_verdict(
                 normalized_tests,
                 failed_step: parsed.failed_step.clone(),
                 binding_chain: Some(build_chain_json(false)),
-            };
-        }
-        if requested_verdict == "FAIL" && !ctx.oncall_evidence_present {
-            return BindingEvaluation {
-                verdict: "BLOCKED".to_string(),
-                code: Some("evidence_missing".to_string()),
-                reason_code: Some("evidence_missing".to_string()),
-                normalized_tests,
-                failed_step: parsed.failed_step.clone(),
-                binding_chain: Some(build_chain_json(true)),
             };
         }
         return BindingEvaluation {
@@ -2490,7 +2519,25 @@ impl DeskDb {
         attempt: Option<i64>,
         input: &Value,
     ) -> Result<Value, DbError> {
-        self.report_qa_attempt_with_evidence_impl(request_id, platform, attempt, input, None)
+        self.report_qa_attempt_with_evidence_impl(request_id, platform, attempt, input, None, None)
+    }
+
+    pub fn report_qa_attempt_with_evidence_files(
+        &self,
+        request_id: Option<&str>,
+        platform: Option<&str>,
+        attempt: Option<i64>,
+        input: &Value,
+        evidence_root: &Path,
+    ) -> Result<Value, DbError> {
+        self.report_qa_attempt_with_evidence_impl(
+            request_id,
+            platform,
+            attempt,
+            input,
+            None,
+            Some(evidence_root),
+        )
     }
 
     #[cfg(any(test, feature = "test-support"))]
@@ -2508,6 +2555,7 @@ impl DeskDb {
             attempt,
             input,
             Some(commit_mono_ms),
+            None,
         )
     }
 
@@ -2518,6 +2566,7 @@ impl DeskDb {
         attempt: Option<i64>,
         input: &Value,
         override_mono_ms: Option<i64>,
+        evidence_root: Option<&Path>,
     ) -> Result<Value, DbError> {
         let parsed = parse_report_input(input)?;
         let now = now_iso();
@@ -2694,13 +2743,6 @@ impl DeskDb {
                 let catalog_ids =
                     catalog_required_tests(&req.suite_id, &req.suite_version, &row.platform);
                 let oncall_repro = req.kind == ONCALL_REPRO_QA_KIND;
-                let oncall_evidence_present = oncall_repro
-                    && tx.query_row(
-                        "SELECT EXISTS(SELECT 1 FROM qa_artifacts
-                         WHERE request_id = ?1 AND platform = ?2 AND attempt = ?3)",
-                        params![row.request_id, row.platform, row.attempt],
-                        |r| r.get::<_, bool>(0),
-                    )?;
                 let expected_artifact_sha256 =
                     extract_expected_artifact_for_platform(&req.expected_artifacts_json, &row.platform);
 
@@ -2721,10 +2763,18 @@ impl DeskDb {
                         catalog_ids,
                         pinned_device: row.device_id.as_deref(),
                         oncall_repro,
-                        oncall_evidence_present,
                     },
                     &parsed,
                 );
+                if oncall_repro && final_verdict == "FAIL" {
+                    verify_attempt_evidence_files(
+                        tx,
+                        &row.request_id,
+                        &row.platform,
+                        row.attempt,
+                        evidence_root,
+                    )?;
+                }
 
                 let digest_payload = json!({
                     "requestId": row.request_id,

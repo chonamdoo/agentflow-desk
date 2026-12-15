@@ -277,46 +277,41 @@ fn oncall_repro_outcomes_require_the_pinned_commit_binding_chain() {
             Some(3),
             &evidence(&lease3, "oncall-p3", 3, "FAIL", "repro_reproduced"),
         )
-        .expect("bound FAIL without an uploaded evidence file");
-    assert_eq!(no_file["verdict"], "BLOCKED");
-    assert_eq!(no_file["code"], "evidence_missing");
+        .expect_err("bound FAIL without an uploaded evidence file");
+    assert_eq!(code(no_file), "evidence_missing");
     assert_eq!(
-        db.oncall_repro_bindings().expect("bindings")["p3"]["outcome"],
-        "failed"
+        db.oncall_repro_bindings().expect("bindings")["p3"]["attemptState"],
+        "running"
     );
-
-    db.dispatch_oncall_repro_attempt(&dispatch("p3", "android", "node-a", false))
-        .expect("fourth generation");
-    let lease4 = claim_and_start(&db, "oncall-p3", 4);
-    attach_evidence_file(&db, "oncall-p3", 4);
+    attach_evidence_file(&db, "oncall-p3", 3);
     let pass = db
         .report_qa_attempt_with_evidence(
             Some("oncall-p3"),
             Some("android"),
-            Some(4),
-            &evidence(&lease4, "oncall-p3", 4, "PASS", "ok"),
+            Some(3),
+            &evidence(&lease3, "oncall-p3", 3, "PASS", "ok"),
         )
         .expect("bound PASS is recorded but never trusted");
     assert_eq!(pass["verdict"], "BLOCKED");
     assert_eq!(pass["code"], "binding_mismatch");
 
     db.dispatch_oncall_repro_attempt(&dispatch("p3", "android", "node-a", false))
-        .expect("fifth generation");
-    let lease5 = claim_and_start(&db, "oncall-p3", 5);
-    attach_evidence_file(&db, "oncall-p3", 5);
+        .expect("fourth generation");
+    let lease4 = claim_and_start(&db, "oncall-p3", 4);
+    attach_evidence_file(&db, "oncall-p3", 4);
     let bound = db
         .report_qa_attempt_with_evidence(
             Some("oncall-p3"),
             Some("android"),
-            Some(5),
-            &evidence(&lease5, "oncall-p3", 5, "FAIL", "repro_reproduced"),
+            Some(4),
+            &evidence(&lease4, "oncall-p3", 4, "FAIL", "repro_reproduced"),
         )
         .expect("bound FAIL");
     assert_eq!(bound["verdict"], "FAIL");
     assert_eq!(bound["bindingChain"]["matched"], true);
     let done = db.oncall_repro_bindings().expect("bindings")["p3"].clone();
     assert_eq!(done["outcome"], "reproduced");
-    assert_eq!(done["generation"], 5);
+    assert_eq!(done["generation"], 4);
     assert_eq!(
         code(
             db.dispatch_oncall_repro_attempt(&dispatch("p3", "android", "node-a", true))
@@ -463,4 +458,122 @@ fn cleanup_of_a_running_attempt_rejects_later_heartbeat_and_report() {
         )
         .expect_err("report after cleanup");
     assert_eq!(code(rep), "qa_request_not_active");
+}
+
+#[test]
+fn repro_fail_needs_intact_evidence_files_under_the_server_root() {
+    use sha2::{Digest, Sha256};
+    let db = open_mem();
+    register(&db, "node-a", &["android"], "emu-a");
+    db.dispatch_oncall_repro_attempt(&dispatch("p8", "android", "node-a", false))
+        .expect("dispatch p8");
+    let lease = claim_and_start(&db, "oncall-p8", 1);
+    let root = std::env::temp_dir().join(format!(
+        "af-qa-oncall-evidence-{}-{}",
+        std::process::id(),
+        chrono::Utc::now().timestamp_nanos_opt().unwrap_or_default()
+    ));
+    let rel = "oncall-p8/android/1/repro-shot.png";
+    let file = root.join(rel);
+    std::fs::create_dir_all(file.parent().expect("parent")).expect("mkdir evidence");
+    let bytes = b"repro evidence bytes";
+    std::fs::write(&file, bytes).expect("write evidence");
+    db.record_qa_artifact_idempotent(af_desk_db::write::QaArtifactInput {
+        request_id: "oncall-p8",
+        platform: "android",
+        attempt: 1,
+        artifact_id: "repro-shot.png",
+        rel_path: rel,
+        sha256: &format!("{:x}", Sha256::digest(bytes)),
+        bytes: i64::try_from(bytes.len()).expect("len"),
+    })
+    .expect("record evidence row");
+    let report = evidence(&lease, "oncall-p8", 1, "FAIL", "repro_reproduced");
+
+    std::fs::write(&file, b"tampered evidence bytes").expect("tamper");
+    let tampered = db
+        .report_qa_attempt_with_evidence_files(
+            Some("oncall-p8"),
+            Some("android"),
+            Some(1),
+            &report,
+            &root,
+        )
+        .expect_err("tampered file");
+    assert_eq!(code(tampered), "evidence_missing");
+
+    std::fs::remove_file(&file).expect("remove evidence");
+    let missing = db
+        .report_qa_attempt_with_evidence_files(
+            Some("oncall-p8"),
+            Some("android"),
+            Some(1),
+            &report,
+            &root,
+        )
+        .expect_err("missing file");
+    assert_eq!(code(missing), "evidence_missing");
+
+    std::fs::write(&file, bytes).expect("restore evidence");
+    let ok = db
+        .report_qa_attempt_with_evidence_files(
+            Some("oncall-p8"),
+            Some("android"),
+            Some(1),
+            &report,
+            &root,
+        )
+        .expect("intact evidence");
+    assert_eq!(ok["verdict"], "FAIL");
+    assert_eq!(
+        db.oncall_repro_bindings().expect("bindings")["p8"]["outcome"],
+        "reproduced"
+    );
+    std::fs::remove_dir_all(&root).expect("cleanup evidence root");
+}
+
+#[test]
+fn each_single_binding_link_mismatch_blocks_the_repro_outcome() {
+    let db = open_mem();
+    register(&db, "node-a", &["android"], "emu-a");
+    let mutations: [(&str, Value); 4] = [
+        (
+            "checkoutSha",
+            json!("abcdefabcdefabcdefabcdefabcdefabcdefabcd"),
+        ),
+        ("installedSha256", json!("f".repeat(64))),
+        ("appQaRunId", json!("dq-oncall-p9-android-0")),
+        ("deviceId", json!("emu-other")),
+    ];
+    for (generation, (field, value)) in (1_i64..).zip(mutations) {
+        db.dispatch_oncall_repro_attempt(&dispatch("p9", "android", "node-a", false))
+            .expect("dispatch p9");
+        let lease = claim_and_start(&db, "oncall-p9", generation);
+        attach_evidence_file(&db, "oncall-p9", generation);
+        let mut report = evidence(&lease, "oncall-p9", generation, "FAIL", "repro_reproduced");
+        report[field] = value;
+        match db.report_qa_attempt_with_evidence(
+            Some("oncall-p9"),
+            Some("android"),
+            Some(generation),
+            &report,
+        ) {
+            Ok(recorded) => {
+                assert_eq!(recorded["verdict"], "BLOCKED", "{field}");
+                assert_eq!(recorded["code"], "binding_mismatch", "{field}");
+            }
+            Err(err) => {
+                assert_eq!(field, "deviceId");
+                assert_eq!(code(err), "report_target_mismatch");
+                db.close_oncall_repro_request("p9").expect("close p9");
+                return;
+            }
+        }
+        assert_eq!(
+            db.oncall_repro_bindings().expect("bindings")["p9"]["outcome"],
+            "failed",
+            "{field}"
+        );
+    }
+    panic!("deviceId mismatch must be rejected by the lease check");
 }

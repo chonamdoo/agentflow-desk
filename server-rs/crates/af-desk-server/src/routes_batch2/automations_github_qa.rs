@@ -3602,12 +3602,14 @@ async fn handle_qa(
                         .await
                     }
                     "report" => {
+                        let qa_root = ctx.data_dir.join("qa-artifacts");
                         run_db(ctx.db, move |db| {
-                            db.report_qa_attempt_with_evidence(
+                            db.report_qa_attempt_with_evidence_files(
                                 Some(&rid),
                                 Some(&plat),
                                 Some(att),
                                 &body,
+                                &qa_root,
                             )
                         })
                         .await
@@ -3716,12 +3718,14 @@ async fn handle_qa(
                     .await
                 }
                 "report" => {
+                    let qa_root = ctx.data_dir.join("qa-artifacts");
                     run_db(ctx.db, move |db| {
-                        db.report_qa_attempt_with_evidence(
+                        db.report_qa_attempt_with_evidence_files(
                             req_id.as_deref(),
                             plat.as_deref(),
                             att,
                             &body,
+                            &qa_root,
                         )
                     })
                     .await

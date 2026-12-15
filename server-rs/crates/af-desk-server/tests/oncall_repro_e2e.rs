@@ -1779,6 +1779,42 @@ fn init_git_repo(dir: &Path) -> String {
     git(&["rev-parse", "main"])
 }
 
+fn advance_main(dir: &Path) -> String {
+    fs::write(dir.join("MOVED.md"), "main moved after first dispatch\n").expect("write moved");
+    for args in [
+        vec!["add", "MOVED.md"],
+        vec![
+            "-c",
+            "user.name=c44",
+            "-c",
+            "user.email=c44@example.invalid",
+            "-c",
+            "commit.gpgsign=false",
+            "commit",
+            "-q",
+            "-m",
+            "move main",
+        ],
+    ] {
+        let out = Command::new("git")
+            .args(&args)
+            .current_dir(dir)
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .output()
+            .expect("spawn git");
+        assert!(out.status.success(), "git {args:?} failed");
+    }
+    let out = Command::new("git")
+        .args(["rev-parse", "main"])
+        .current_dir(dir)
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .output()
+        .expect("spawn git");
+    String::from_utf8_lossy(&out.stdout).trim().to_string()
+}
+
 async fn register_project(port: u16, repo: &Path) -> String {
     let (st, _, proj) = send_request_raw(
         port,
@@ -1909,6 +1945,8 @@ async fn dispatch(port: u16, plan_id: &str, body: Value) -> (StatusCode, Value) 
     (st, parsed)
 }
 
+const C44_EVIDENCE_PNG: &[u8] = b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x00\x01c44";
+
 async fn upload_evidence(port: u16, token: &str, job: &str, name: &str) {
     let stream = TcpStream::connect(("127.0.0.1", port))
         .await
@@ -1925,9 +1963,7 @@ async fn upload_evidence(port: u16, token: &str, job: &str, name: &str) {
         .header("host", format!("127.0.0.1:{port}"))
         .header("authorization", format!("Bearer {token}"))
         .header("content-type", "image/png")
-        .body(Full::new(bytes::Bytes::from_static(
-            b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x00\x01c44",
-        )))
+        .body(Full::new(bytes::Bytes::from_static(C44_EVIDENCE_PNG)))
         .expect("build upload");
     let resp = sender.send_request(req).await.expect("send upload");
     let status = resp.status();
@@ -2322,6 +2358,8 @@ async fn c44_oncall_repro_runs_on_real_qa_lease_with_dedupe_fencing_node_device_
     assert_eq!(qa_after_expiry["attempts"][0]["state"], "unknown");
     assert_ne!(qa_after_expiry["attempts"][0]["verdict"], "FAIL");
 
+    let moved_sha = advance_main(&repo);
+    assert_ne!(moved_sha, target_sha);
     let (st_l2, l2) = dispatch(
         port,
         &plan_id,
@@ -2331,7 +2369,10 @@ async fn c44_oncall_repro_runs_on_real_qa_lease_with_dedupe_fencing_node_device_
     assert_eq!(st_l2, StatusCode::OK, "{l2}");
     assert_eq!(l2["lease"]["generation"], 2);
     assert_eq!(l2["lease"]["targetNodeId"], "node-c44-b");
-    assert_eq!(l2["lease"]["commitSha"], target_sha);
+    assert_eq!(
+        l2["lease"]["commitSha"], target_sha,
+        "reassignment keeps the commit pinned at first dispatch after main moved"
+    );
 
     let (st, a_claim_2) = node_post(port, &node_a, "/api/qa-node/claim", json!({})).await;
     assert_eq!(st, StatusCode::OK);
@@ -2428,6 +2469,32 @@ async fn c44_oncall_repro_runs_on_real_qa_lease_with_dedupe_fencing_node_device_
     assert_eq!(old_lease_on_new_gen["error"]["code"], "stale_lease");
 
     upload_evidence(port, &node_b, &job2, "repro-shot.png").await;
+    let stored_evidence = root.join(format!(
+        "data/qa-artifacts/{request_id}/android/2/repro-shot.png"
+    ));
+    assert_eq!(
+        fs::read(&stored_evidence).expect("stored evidence"),
+        C44_EVIDENCE_PNG
+    );
+    fs::write(&stored_evidence, b"tampered").expect("tamper evidence");
+    let (st, tampered) = node_post(
+        port,
+        &node_b,
+        &format!("{job2}/report"),
+        repro_report(
+            &lease2,
+            "emu-b1",
+            "FAIL",
+            "repro_reproduced",
+            &target_sha,
+            &request_id,
+            2,
+        ),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CONFLICT, "{tampered}");
+    assert_eq!(tampered["error"]["code"], "evidence_missing");
+    fs::write(&stored_evidence, C44_EVIDENCE_PNG).expect("restore evidence");
     let (st, ok_report) = node_post(
         port,
         &node_b,

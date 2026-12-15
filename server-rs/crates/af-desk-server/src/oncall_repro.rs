@@ -526,8 +526,7 @@ async fn handle_create_repro_plan(ctx: &OncallReproContext<'_>) -> Response<Full
         return error_response(err, ctx);
     }
 
-    let lock = lock_for_data_dir(ctx.data_dir);
-    let _guard = lock.lock().await;
+    let guard = lock_for_data_dir(ctx.data_dir).lock_owned().await;
     let bindings = match load_qa_bindings(ctx.db).await {
         Ok(b) => b,
         Err(err) => return error_response(err, ctx),
@@ -540,28 +539,32 @@ async fn handle_create_repro_plan(ctx: &OncallReproContext<'_>) -> Response<Full
     let reserved: HashSet<String> = bindings.keys().cloned().collect();
     let data_dir = ctx.data_dir.to_path_buf();
     let plan_to_store = plan.clone();
+    let evict_db = ctx.db.map(Arc::clone);
     let persist_res = tokio::task::spawn_blocking(move || {
-        persist_new_plan(
+        let _held = guard;
+        let stored = persist_new_plan(
             &data_dir,
             plan_to_store,
             &PlanGuards {
                 protected: &protected,
                 reserved: &reserved,
             },
-        )
+        )?;
+        if let (Some(evicted), Some(db)) = (stored.2.as_deref(), evict_db.as_ref())
+            && let Err(err) = db.close_oncall_repro_request(evicted)
+        {
+            eprintln!(
+                "oncall repro: closing the QA request of evicted plan {evicted} failed: {err}"
+            );
+        }
+        Ok(stored)
     })
     .await
     .map_err(|err| OncallError::internal("task_join_failed", err.to_string()))
     .and_then(|inner| inner);
 
     match persist_res {
-        Ok((stored_plan, deduplicated, evicted_plan_id)) => {
-            if let (Some(evicted), Some(db)) = (evicted_plan_id, ctx.db) {
-                let db = Arc::clone(db);
-                let _ =
-                    tokio::task::spawn_blocking(move || db.close_oncall_repro_request(&evicted))
-                        .await;
-            }
+        Ok((stored_plan, deduplicated, _)) => {
             let binding = bindings.get(&stored_plan.plan_id).cloned();
             let view = OncallReproPlanView::from_binding(stored_plan, binding.as_ref());
             json_response_opts(
@@ -734,11 +737,11 @@ async fn handle_decide_repro_run(
         .filter(|s| !s.is_empty());
     let clean_actor = redact_and_bound_text(ctx.actor, 120).0;
 
-    let lock = lock_for_data_dir(ctx.data_dir);
-    let _guard = lock.lock().await;
+    let guard = lock_for_data_dir(ctx.data_dir).lock_owned().await;
     let data_dir = ctx.data_dir.to_path_buf();
     let owned_plan_id = plan_id.to_string();
     let update_res = tokio::task::spawn_blocking(move || {
+        let _held = guard;
         apply_plan_decision(
             &data_dir,
             &owned_plan_id,
@@ -841,8 +844,7 @@ async fn handle_claim_repro_lease(
         );
     };
 
-    let lock = lock_for_data_dir(ctx.data_dir);
-    let _guard = lock.lock().await;
+    let guard = lock_for_data_dir(ctx.data_dir).lock_owned().await;
     let data_dir = ctx.data_dir.to_path_buf();
     let owned_plan_id = plan_id.to_string();
     let plan = match tokio::task::spawn_blocking(move || {
@@ -881,7 +883,9 @@ async fn handle_claim_repro_lease(
     };
     let resolved = match pinned_commit {
         Some(sha) => Some(sha),
-        None if plan.target_ref.trim().is_empty() || plan.target_ref.starts_with('-') => None,
+        None if plan.target_ref.trim().is_empty() || plan.target_ref.trim().starts_with('-') => {
+            None
+        }
         None => {
             let project_db = Arc::clone(db);
             let lookup_project_id = project_id.clone();
@@ -923,11 +927,13 @@ async fn handle_claim_repro_lease(
         force_reassign,
     };
     let dispatch_db = Arc::clone(db);
-    let res =
-        tokio::task::spawn_blocking(move || dispatch_db.dispatch_oncall_repro_attempt(&dispatch))
-            .await
-            .map_err(|err| OncallError::internal("task_join_failed", err.to_string()))
-            .and_then(|inner| inner.map_err(OncallError::from_db));
+    let res = tokio::task::spawn_blocking(move || {
+        let _held = guard;
+        dispatch_db.dispatch_oncall_repro_attempt(&dispatch)
+    })
+    .await
+    .map_err(|err| OncallError::internal("task_join_failed", err.to_string()))
+    .and_then(|inner| inner.map_err(OncallError::from_db));
 
     match res {
         Ok(binding) => {
@@ -1003,11 +1009,11 @@ async fn handle_cleanup_repro_run(
     let Some(close_db) = ctx.db.map(Arc::clone) else {
         return error_response(OncallError::qa_db_unavailable(), ctx);
     };
-    let lock = lock_for_data_dir(ctx.data_dir);
-    let _guard = lock.lock().await;
+    let guard = lock_for_data_dir(ctx.data_dir).lock_owned().await;
     let data_dir = ctx.data_dir.to_path_buf();
     let owned_plan_id = plan_id.to_string();
     let res = tokio::task::spawn_blocking(move || {
+        let _held = guard;
         cleanup_plan_run(&data_dir, &owned_plan_id, reason, |id| {
             close_db
                 .close_oncall_repro_request(id)
