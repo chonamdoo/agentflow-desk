@@ -1276,6 +1276,7 @@ public final class AppStores {
         )
         if shouldReset {
             checklistConnection.current += 1
+            inbox.send(.resetForConnectionChange)
             Self.resetStoresForConnectionBoundary(
                 bots: bots,
                 orchestrator: orchestrator,

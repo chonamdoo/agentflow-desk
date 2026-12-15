@@ -187,7 +187,7 @@ public struct ApprovalDetailView: View {
                 BotProseCard(agentName: approval.botName, text: approval.botExplanation)
             }
 
-            if approval.requiresBiometric && !(approval.sessionTool.map(Self.isDesktopOnly) ?? false) {
+            if approval.requiresBiometric {
                 InlineNotice(
                     tone: .needs,
                     icon: "faceid",

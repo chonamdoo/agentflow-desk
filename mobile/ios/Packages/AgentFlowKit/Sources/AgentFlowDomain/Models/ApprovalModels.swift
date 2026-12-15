@@ -252,7 +252,10 @@ public struct ApprovalRequest: Identifiable, Codable, Sendable, Equatable, Hasha
     }
 
     public var requiresBiometric: Bool {
-        actionClass.requiresBiometricOnMobile || !reversible
+        if let sessionTool {
+            return sessionTool.mayApprove && sessionTool.host.scope == .standard
+        }
+        return actionClass.requiresBiometricOnMobile || !reversible
     }
 
     public var orderedActionButtons: [ApprovalResolution] {

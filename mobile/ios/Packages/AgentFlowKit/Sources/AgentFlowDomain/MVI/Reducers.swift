@@ -17,7 +17,7 @@ public struct InboxState: Sendable, Equatable {
     public var pendingSubmissionIds: Set<String>
     /// Server-accepted decisions still waiting for the next authoritative snapshot to drop them.
     public var acceptedMessages: [String: String]
-    public private(set) var loadGeneration = 0
+    public fileprivate(set) var loadGeneration = 0
     public var refusals: [String: ApprovalRefusal]
     public var decisionErrors: [String: String] = [:]
     public var refusalBanner: String?
@@ -58,6 +58,7 @@ public enum InboxIntent: Sendable, Equatable {
     case decisionSubmitted(ApprovalOutcome)
     case decisionFailed(approvalId: String, message: String)
     case dismissNotice
+    case resetForConnectionChange
 }
 
 public enum InboxEffect: Sendable, Equatable {
@@ -94,9 +95,14 @@ public struct InboxReducer: MviReducer {
 
         case .loadFailed(let message, let generation, let unauthorized):
             guard generation == next.loadGeneration else { return ReduceResult(state: next) }
+            guard !unauthorized else {
+                var cleared = InboxState(errorMessage: message)
+                cleared.loadGeneration = next.loadGeneration
+                return ReduceResult(state: cleared, effects: [.sessionUnauthorized])
+            }
             next.isLoading = false
             next.errorMessage = message
-            return ReduceResult(state: next, effects: unauthorized ? [.sessionUnauthorized] : [])
+            return ReduceResult(state: next)
 
         case .select(let id):
             next.selectedApprovalId = id
@@ -144,6 +150,11 @@ public struct InboxReducer: MviReducer {
             next.decisionErrors.removeAll()
             next.errorMessage = nil
             return ReduceResult(state: next)
+
+        case .resetForConnectionChange:
+            var cleared = InboxState()
+            cleared.loadGeneration = next.loadGeneration + 1
+            return ReduceResult(state: cleared)
         }
     }
 }

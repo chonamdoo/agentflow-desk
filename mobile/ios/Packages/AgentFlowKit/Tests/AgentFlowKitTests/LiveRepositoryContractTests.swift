@@ -1980,29 +1980,32 @@ extension LiveRepositoryContractTests {
         serveTool(toolFixture())
         let items = try await repo.fetchPendingApprovals()
         let item = try XCTUnwrap(items.first)
-        for status in [404, 500, 502, 200, 401] {
+        let structured = [500: "database_error", 503: "service_unavailable", 403: "mobile_scope_denied"]
+        for status in [404, 500, 502, 503, 200, 401, 403] {
             MockDeskURLProtocol.configure { request in
                 let url = try XCTUnwrap(request.url)
                 let code = url.path == "/api/tool-approvals" ? status : 200
                 let body = url.path == "/api/inbox"
                     ? #"[{"id":"other","kind":"approval","status":"open","title":"Review"}]"#
                     : url.path == "/api/bots/approvals" ? #"{"approvals":[]}"#
-                    : code == 500 ? #"{"error":{"code":"database_error","message":"unavailable"}}"# : "{}"
+                    : structured[code].map { #"{"error":{"code":""# + $0 + #"","message":"unavailable"}}"# } ?? "{}"
                 return (HTTPURLResponse(url: url, statusCode: code, httpVersion: nil, headerFields: nil)!, Data(body.utf8))
             }
             do {
                 let existing = try await repo.fetchPendingApprovals()
-                XCTAssertNotEqual(status, 401)
+                XCTAssertFalse([401, 403].contains(status))
                 XCTAssertEqual(existing.map(\.title), ["Review"])
             } catch DomainError.unauthorized {
                 XCTAssertEqual(status, 401)
+            } catch DomainError.serverRefused(let code, _) {
+                XCTAssertEqual(status, 403)
+                XCTAssertEqual(code, "mobile_scope_denied")
             }
             do {
                 _ = try await repo.submitApprovalDecision(approval: item, decision: .approve, biometricAttested: true, denialReason: nil)
                 XCTFail("Tool verification was unavailable")
             } catch DomainError.serverRefused(let code, _) {
-                XCTAssertEqual(status, 500)
-                XCTAssertEqual(code, "database_error")
+                XCTAssertEqual(code, structured[status])
             } catch DomainError.networkFailure {
                 XCTAssertNotEqual(status, 500)
                 XCTAssertNotEqual(status, 401)

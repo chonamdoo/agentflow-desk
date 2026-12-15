@@ -1266,6 +1266,10 @@ public final class LiveAgentFlowRepository: ComposerModelRepository, BotReposito
         return DtoMapper.mapMcpInstall(response.install)
     }
 
+    static let toolListAccessCodes: Set<String> = [
+        "unauthorized", "sign_in_required", "forbidden", "mobile_scope_denied", "http_401", "http_403"
+    ]
+
     public func fetchPendingApprovals() async throws -> [ApprovalRequest] {
         try await profileStore.executeIsolated { context in
             try await fetchPendingApprovals(in: context)
@@ -1304,14 +1308,12 @@ public final class LiveAgentFlowRepository: ComposerModelRepository, BotReposito
             results += try await pendingTools(in: context)
         } catch let error as DomainError {
             switch error {
-            case .networkFailure("HTTP 401"), .networkFailure("HTTP 403"):
+            case .unauthorized, .noActiveProfile, .networkFailure("HTTP 401"), .networkFailure("HTTP 403"):
                 throw error
-            case .networkFailure, .transportFailure, .invalidInput:
-                break
-            case .serverRefused(let code, _) where ["not_found", "http_404", "http_500", "database_error"].contains(code):
-                break
+            case .serverRefused(let code, _) where Self.toolListAccessCodes.contains(code):
+                throw error
             default:
-                throw error
+                break
             }
         }
         try Task.checkCancellation()
