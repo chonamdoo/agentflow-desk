@@ -1,5 +1,12 @@
 import { execFileSync } from "node:child_process";
-import { appendFileSync, existsSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import {
+  appendFileSync,
+  existsSync,
+  mkdirSync,
+  readFileSync,
+  renameSync,
+  writeFileSync,
+} from "node:fs";
 import { join } from "node:path";
 import { expect, type Page, test } from "@playwright/test";
 
@@ -54,9 +61,14 @@ const openPage = async (page: Page, path: string) => {
   await page.goto(`${origin}${path}`);
 };
 
+const C13_HOST_ID = "0190a1b2-c3d4-7e5f-8a9b-0000000000c1";
+
 test.describe("M1 C13 Web UI & Server Assembly", () => {
   test.beforeAll(async () => {
-    server = await startE2eServer({ useAfStub: true });
+    server = await startE2eServer({
+      useAfStub: true,
+      env: (_, env) => ({ ...env, AF_STUB_HOST_ID: C13_HOST_ID }),
+    });
   });
   test.afterAll(async () => {
     await server?.stop();
@@ -64,11 +76,13 @@ test.describe("M1 C13 Web UI & Server Assembly", () => {
 
   test("시작 → 취소 → CANCELLED 흐름 및 originless run 표시", async ({ page }) => {
     const repo = server.repo;
+    const otherRepo = join(server.userHome, "other-c13-repo");
+    mkdirSync(otherRepo, { recursive: true });
     const queuedRequestId = "8f62d477-88f1-4c9b-9792-183fec6dd677";
 
     seedE2eSnapshot({
       schema: "af-board/1",
-      state_root: "/var/af/state",
+      state_root: server.afStateDir,
       projects: [
         {
           id: "proj-c13",
@@ -105,6 +119,49 @@ test.describe("M1 C13 Web UI & Server Assembly", () => {
               },
             ],
             scope: { grade: "A", root: repo },
+            control: { hold: null },
+          },
+        },
+        {
+          id: "proj-c13-other",
+          path: otherRepo,
+          kit: {
+            version: "0.2.0",
+            digest: "sha256-other",
+            capabilities: ["run"],
+            differs_from_machine: false,
+          },
+          board: {
+            cards: [
+              {
+                key: "run:orphan-term",
+                origin: null,
+                title: "다른 프로젝트 동일 run",
+                provider: "claude",
+                host: "host-1",
+                request_id: null,
+                run: "orphan-term",
+                card_state: "ABORTING",
+              },
+            ],
+            runs: [
+              {
+                run: "orphan-term",
+                desired: "aborted",
+                intent_pending: false,
+                origin: null,
+                request_id: null,
+                attempt: { task: "other-task", n: 1 },
+                waiting_on: "none",
+                scope: { frozen: false, leaves: [] },
+                cleanup: { pending: ["other-stale-dir"], recovery: [] },
+                lock: { held: false },
+                card_state: "ABORTING",
+                worktree: join(otherRepo, "wt", "orphan-term"),
+              },
+            ],
+            requests: [],
+            scope: { grade: "A", root: otherRepo },
             control: { hold: null },
           },
         },
@@ -160,11 +217,24 @@ test.describe("M1 C13 Web UI & Server Assembly", () => {
     await expect(orphanCard).toContainText("터미널 직접 실행");
     await expect(orphanCard.getByTestId("af-card-state")).toHaveText("WORKING");
     await expect(orphanCard.getByTestId("af-scope-grade")).toHaveText("Grade: A");
+    await expect(orphanCard.getByTestId("af-scope-containment")).toHaveCount(0);
+    const checkScopeBtn = page.getByRole("button", { name: /^(격리 상태 확인|Check isolation)$/ });
+    await expect(checkScopeBtn).toBeVisible();
+    const [doctorRes] = await Promise.all([
+      page.waitForResponse((res) => new URL(res.url()).pathname === "/api/af/doctor"),
+      checkScopeBtn.click(),
+    ]);
+    expect(doctorRes.status()).toBe(200);
     await expect(orphanCard.getByTestId("af-scope-containment")).toHaveText("landlock");
     await expect
       .poll(readAfCalls)
       .toContainEqual(
-        expect.objectContaining({ argv: ["doctor"], code: 0, human: false, exe: server.afBin }),
+        expect.objectContaining({
+          argv: ["doctor", "--project", "proj-c13"],
+          code: 0,
+          human: false,
+          exe: server.afBin,
+        }),
       );
     await expect(orphanCard.getByTestId("af-action-claim")).toHaveCount(0);
 
@@ -179,17 +249,110 @@ test.describe("M1 C13 Web UI & Server Assembly", () => {
     await expect(runPanel).toContainText("점유 중 (PID: 9999) [terminal]");
     await expect(runPanel).toContainText("stale-dir");
 
+    const authHeaders = { authorization: `Bearer ${server.token}` };
+    const writesBeforeMissingReconcile = readAfCalls().filter((c) => c.kind === "write").length;
+    for (const invalidBody of [
+      { project: "proj-c13", argv: ["--project", "proj-c13-other", "--all"] },
+      { project: "proj-c13", argv: ["--project=proj-c13-other", "--all"] },
+      { project: "proj-c13", run: "orphan-term", argv: ["--all"] },
+      { project: "proj-c13", run: "orphan-term", argv: ["--run", "other"] },
+      { argv: ["--project", "proj-c13", "--project", "proj-c13-other", "--all"] },
+      { project: "   ", argv: ["--all"] },
+    ]) {
+      const badReconcile = await page.request.post(`${server.url}/api/af/reconcile`, {
+        headers: authHeaders,
+        data: invalidBody,
+      });
+      expect(badReconcile.status()).toBe(400);
+      expect(await badReconcile.json()).toMatchObject({ error: { code: "invalid_request" } });
+    }
+    for (const missingBody of [
+      { project: "proj-does-not-exist", run: "orphan-term" },
+      { project: "proj-does-not-exist", argv: ["--all"] },
+      { argv: ["--project", "proj-does-not-exist", "--all"] },
+      { project: server.home, run: "orphan-term" },
+    ]) {
+      const missingProjReconcile = await page.request.post(`${server.url}/api/af/reconcile`, {
+        headers: authHeaders,
+        data: missingBody,
+      });
+      expect(missingProjReconcile.status()).toBe(404);
+      expect(await missingProjReconcile.json()).toMatchObject({
+        error: { code: "project_not_found" },
+      });
+    }
+    expect(readAfCalls().filter((c) => c.kind === "write")).toHaveLength(
+      writesBeforeMissingReconcile,
+    );
+
+    const scopedAllReconcile = await page.request.post(`${server.url}/api/af/reconcile`, {
+      headers: authHeaders,
+      data: { project: "proj-c13", argv: ["--all"] },
+    });
+    expect(scopedAllReconcile.status()).toBe(200);
+    expect(await scopedAllReconcile.json()).toMatchObject({ code: 0 });
+    await expectHumanCall(["reconcile", "--project", "proj-c13", "--all"]);
+
+    const boardAfterScopedAll = JSON.parse(
+      readFileSync(join(server.afStateDir, "board.json"), "utf8"),
+    ) as {
+      projects: Array<{
+        id: string;
+        board: { runs: Array<{ run: string; card_state: string; cleanup: { pending: string[] } }> };
+      }>;
+    };
+    const otherAfterScopedAll = boardAfterScopedAll.projects
+      .find((p) => p.id === "proj-c13-other")
+      ?.board.runs.find((r) => r.run === "orphan-term");
+    expect(otherAfterScopedAll?.card_state).toBe("ABORTING");
+    expect(otherAfterScopedAll?.cleanup.pending).toEqual(["other-stale-dir"]);
+
     await orphanCard.getByTestId("af-action-reconcile").click();
-    await expectHumanCall(["reconcile", "--run", "orphan-term"]);
+    await expectHumanCall(["reconcile", "--project", "proj-c13", "--run", "orphan-term"]);
     await expect(orphanCard.getByTestId("af-cleanup-pending")).toHaveCount(0);
     await expect(runPanel).not.toContainText("stale-dir");
+
+    const boardAfterScopedReconcile = JSON.parse(
+      readFileSync(join(server.afStateDir, "board.json"), "utf8"),
+    ) as {
+      projects: Array<{
+        id: string;
+        board: { runs: Array<{ run: string; card_state: string; cleanup: { pending: string[] } }> };
+      }>;
+    };
+    const otherAfterScoped = boardAfterScopedReconcile.projects
+      .find((p) => p.id === "proj-c13-other")
+      ?.board.runs.find((r) => r.run === "orphan-term");
+    expect(otherAfterScoped?.card_state).toBe("ABORTING");
+    expect(otherAfterScoped?.cleanup.pending).toEqual(["other-stale-dir"]);
+
+    const globalReconcile = await page.request.post(`${server.url}/api/af/reconcile`, {
+      headers: authHeaders,
+      data: { argv: ["--all"] },
+    });
+    expect(globalReconcile.status()).toBe(200);
+    expect(await globalReconcile.json()).toMatchObject({ code: 0 });
+    await expectHumanCall(["reconcile", "--all"]);
+    const boardAfterAllReconcile = JSON.parse(
+      readFileSync(join(server.afStateDir, "board.json"), "utf8"),
+    ) as {
+      projects: Array<{
+        id: string;
+        board: { runs: Array<{ run: string; card_state: string; cleanup: { pending: string[] } }> };
+      }>;
+    };
+    const otherAfterAll = boardAfterAllReconcile.projects
+      .find((p) => p.id === "proj-c13-other")
+      ?.board.runs.find((r) => r.run === "orphan-term");
+    expect(otherAfterAll?.card_state).toBe("CANCELLED");
+    expect(otherAfterAll?.cleanup.pending).toEqual([]);
 
     const queuedCard = page.getByTestId("af-card-card:queued");
     await expect(queuedCard.getByTestId("af-card-state")).toHaveText("QUEUED");
     await expect(queuedCard.getByRole("button", { name: "시작", exact: true })).toHaveCount(0);
     await expect(queuedCard.getByTestId("af-action-restart")).toHaveCount(0);
     await queuedCard.getByTestId("af-action-abort").click();
-    await expectHumanCall(["abort", "--origin", "card:queued"]);
+    await expectHumanCall(["abort", "--request", queuedRequestId]);
     await expect(queuedCard.getByTestId("af-card-state")).toHaveText("CANCELLED");
 
     await page.getByTestId("af-action-new-task").click();
@@ -200,18 +363,25 @@ test.describe("M1 C13 Web UI & Server Assembly", () => {
     await page.getByTestId("af-task-desc-input").fill("flow execution description");
 
     const [startRes] = await Promise.all([
-      page.waitForResponse((res) => res.url().includes("/api/af/start") && res.status() === 200),
+      page.waitForResponse((res) => new URL(res.url()).pathname === "/api/af/start"),
       page.getByTestId("af-start-dialog-submit").click(),
     ]);
     expect(startRes.status()).toBe(200);
     await expect(startDialog).toBeHidden();
-    const { requested, origin, run } = (await startRes.json()) as {
+    const startEnvelope = (await startRes.json()) as {
+      code: number;
+      stdout: string;
+      stderr: string;
+      timedOut: boolean;
+    };
+    expect(startEnvelope).toMatchObject({ code: 0, timedOut: false });
+    const { requested, origin, run } = JSON.parse(startEnvelope.stdout) as {
       requested: string;
       origin: string;
       run: string;
     };
-    expect(origin).toMatch(/^card:/);
     expect(requested).toMatch(/^[0-9a-f-]{36}$/);
+    expect(origin).toBe(`desk:${requested}`);
     expect(run).toMatch(/^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i);
 
     await expectHumanCall([
@@ -221,7 +391,7 @@ test.describe("M1 C13 Web UI & Server Assembly", () => {
       "--origin",
       origin,
       "--host",
-      "e2e-host-id",
+      C13_HOST_ID,
       "--title",
       "작업 흐름 카드",
       "--provider",
@@ -238,7 +408,7 @@ test.describe("M1 C13 Web UI & Server Assembly", () => {
     await expect(abortBtn).toBeVisible();
 
     const [abortRes] = await Promise.all([
-      page.waitForResponse((res) => res.url().includes("/api/af/abort") && res.status() === 200),
+      page.waitForResponse((res) => new URL(res.url()).pathname.startsWith("/api/af/abort")),
       abortBtn.click(),
     ]);
     expect(abortRes.status()).toBe(200);
@@ -421,9 +591,9 @@ test.describe("M1 C13 Web UI & Server Assembly", () => {
     const choiceArgv = [...choicePrefix, "2", "--if-unanswered", "--", "decision-e2e"];
     const decisionId = "af:proj-inbox:card-needs-decision:question:0";
 
-    seedE2eSnapshot({
+    const buildInboxSnapshot = (stateRoot: string) => ({
       schema: "af-board/1",
-      state_root: "/var/af/state",
+      state_root: stateRoot,
       projects: [
         {
           id: "proj-inbox",
@@ -508,6 +678,7 @@ test.describe("M1 C13 Web UI & Server Assembly", () => {
         },
       ],
     });
+    seedE2eSnapshot(buildInboxSnapshot("/var/af/state"));
 
     await page.setViewportSize({ width: 1100, height: 600 });
     await openPage(page, "/inbox");
@@ -516,6 +687,25 @@ test.describe("M1 C13 Web UI & Server Assembly", () => {
     );
     await expect(inboxEntry).toBeVisible();
     await expect(inboxEntry.getByText("승인 필요 작업")).toBeVisible();
+
+    const approveBtn = inboxEntry.getByTestId("af-inbox-approve");
+    await expect(approveBtn).toBeVisible();
+    await expect(approveBtn).toHaveText("작업 승인하기");
+
+    const writesBeforeMismatch = readAfCalls().filter((call) => call.kind === "write").length;
+    const [mismatchRes] = await Promise.all([
+      page.waitForResponse((res) => new URL(res.url()).pathname === "/api/af/act"),
+      approveBtn.click(),
+    ]);
+    expect(mismatchRes.status()).toBe(409);
+    expect(await mismatchRes.json()).toMatchObject({ error: { code: "action_unavailable" } });
+    expect(readAfCalls().filter((call) => call.kind === "write")).toHaveLength(
+      writesBeforeMismatch,
+    );
+    await expect(inboxEntry).toBeVisible();
+
+    seedE2eSnapshot(buildInboxSnapshot(server.afStateDir));
+    await openPage(page, "/inbox");
 
     const decisionEntry = page.getByTestId(`af-inbox-entry-${decisionId}`);
     await expect(decisionEntry).toBeVisible();
@@ -537,12 +727,11 @@ test.describe("M1 C13 Web UI & Server Assembly", () => {
     await expect(page.locator('[data-focused="true"]')).toContainText("실행 방식을 선택하세요");
     await expect(decisionEntry).toBeInViewport();
 
-    const approveBtn = inboxEntry.getByTestId("af-inbox-approve");
     await expect(approveBtn).toBeVisible();
     await expect(approveBtn).toHaveText("작업 승인하기");
 
     const [actRes] = await Promise.all([
-      page.waitForResponse((res) => res.url().includes("/api/af/act") && res.status() === 200),
+      page.waitForResponse((res) => new URL(res.url()).pathname === "/api/af/act"),
       approveBtn.click(),
     ]);
     expect(actRes.status()).toBe(200);
@@ -563,7 +752,7 @@ test.describe("M1 C13 Web UI & Server Assembly", () => {
     await expect(decisionEntry).toBeVisible();
 
     const [decisionRes] = await Promise.all([
-      page.waitForResponse((res) => res.url().includes("/api/af/act") && res.status() === 200),
+      page.waitForResponse((res) => new URL(res.url()).pathname === "/api/af/act"),
       decisionEntry.getByRole("button", { name: "안전하게 실행" }).click(),
     ]);
     expect(decisionRes.status()).toBe(200);
