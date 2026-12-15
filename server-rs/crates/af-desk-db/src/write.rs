@@ -16,7 +16,10 @@ use crate::qa_nodes_leases::{
     is_any_qa_node_online_for_request, now_mono_ms, sweep_expired_qa_leases_on_conn,
 };
 use crate::read::get_project_on_conn;
-use crate::settings::{disabled_providers_from_settings, try_read_settings_json};
+use crate::settings::{
+    disabled_providers_from_settings, project_settings_for_read, try_read_persisted_settings_json,
+    try_read_settings_json,
+};
 use crate::write_bots::{
     ensure_open_channel_bindings_allow_disabled_providers_on_conn,
     ensure_open_channel_bindings_for_account_change_on_conn,
@@ -711,7 +714,13 @@ impl DeskDb {
         }
         self.with_conn(|conn| {
             with_write_tx(conn, |tx| {
-                ensure_initial_provider_policy_seeded_on_conn(tx, data_dir, SeedAnnounce::Event)
+                let mut seed = ensure_initial_provider_policy_seeded_on_conn(
+                    tx,
+                    data_dir,
+                    SeedAnnounce::Event,
+                )?;
+                seed.settings = project_settings_for_read(&seed.settings);
+                Ok(seed)
             })
         })
     }
@@ -722,7 +731,13 @@ impl DeskDb {
     ) -> Result<crate::settings::ProviderPolicySeed, DbError> {
         self.with_conn(|conn| {
             with_write_tx(conn, |tx| {
-                ensure_initial_provider_policy_seeded_on_conn(tx, data_dir, SeedAnnounce::Silent)
+                let mut seed = ensure_initial_provider_policy_seeded_on_conn(
+                    tx,
+                    data_dir,
+                    SeedAnnounce::Silent,
+                )?;
+                seed.settings = project_settings_for_read(&seed.settings);
+                Ok(seed)
             })
         })
     }
@@ -802,7 +817,7 @@ impl DeskDb {
         command: GlobalFactoryCommand,
     ) -> Result<GlobalFactoryState, DbError> {
         self.with_write_tx(|tx| {
-            let mut settings = try_read_settings_json(data_dir)?;
+            let mut settings = try_read_persisted_settings_json(data_dir)?;
             let mut state = GlobalFactoryState::from_settings(&settings)?;
             state.kill_switch =
                 match command {
@@ -1143,10 +1158,40 @@ impl DeskDb {
     }
 
     pub fn reorder_provider_accounts(&self, ids: &[String]) -> Result<Vec<Value>, DbError> {
+        self.reorder_provider_accounts_for_actor(ids, true)
+    }
+
+    pub fn reorder_provider_accounts_for_actor(
+        &self,
+        ids: &[String],
+        is_owner: bool,
+    ) -> Result<Vec<Value>, DbError> {
         let now = now_iso();
         let list = ids.to_vec();
         self.with_conn(|conn| {
             with_write_tx(conn, |tx| {
+                if !is_owner {
+                    for aid in &list {
+                        let kind: Option<String> = tx
+                            .query_row(
+                                "SELECT provider_kind FROM provider_accounts WHERE id = ?1",
+                                [aid],
+                                |row| row.get(0),
+                            )
+                            .optional()?;
+                        if kind.as_deref().is_some_and(|k| {
+                            af_protocol::capabilities::CapabilityId::for_direct_api_runtime(k)
+                                .is_some()
+                        }) {
+                            return Err(DbError::Forbidden {
+                                code: "owner_required",
+                                message:
+                                    "Only the Desk owner can manage direct API provider accounts."
+                                        .to_string(),
+                            });
+                        }
+                    }
+                }
                 for (idx, aid) in list.iter().enumerate() {
                     tx.execute(
                         "UPDATE provider_accounts SET priority = ?1, updated_at = ?2 WHERE id = ?3",
@@ -3072,6 +3117,7 @@ impl DeskDb {
         let expected_sha = expected_payload_sha256.map(ToString::to_string);
         self.with_conn(|conn| {
             with_write_tx(conn, |tx| {
+                reject_oncall_repro_request(tx, &rid)?;
                 let (stored_sha, platforms_json, state): (String, String, String) = tx
                     .query_row(
                         "SELECT payload_sha256, required_platforms_json, state
@@ -3139,6 +3185,7 @@ impl DeskDb {
         let plat = platform.to_string();
         self.with_conn(|conn| {
             let next_attempt = with_write_tx(conn, |tx| {
+                reject_oncall_repro_request(tx, &rid)?;
                 let (platforms_json, state): (String, String) = tx
                     .query_row(
                         "SELECT required_platforms_json, state FROM qa_requests WHERE request_id = ?1 LIMIT 1",
@@ -3208,12 +3255,14 @@ impl DeskDb {
         let rid = request_id.to_string();
         let plat = platform.to_string();
         self.with_conn(|conn| {
+            sweep_expired_qa_leases_on_conn(conn, now_mono_ms())?;
             with_write_tx(conn, |tx| {
-                let current_state: String = tx
+                reject_oncall_repro_request(tx, &rid)?;
+                let (current_state, current_lease): (String, Option<String>) = tx
                     .query_row(
-                        "SELECT state FROM qa_attempts WHERE request_id = ?1 AND platform = ?2 AND attempt = ?3 LIMIT 1",
+                        "SELECT state, lease_id FROM qa_attempts WHERE request_id = ?1 AND platform = ?2 AND attempt = ?3 LIMIT 1",
                         params![rid, plat, attempt],
-                        |r| r.get(0),
+                        |r| Ok((r.get(0)?, r.get(1)?)),
                     )
                     .optional()?
                     .ok_or_else(|| DbError::NotFound {
@@ -3228,7 +3277,16 @@ impl DeskDb {
                     });
                 }
 
-                if current_state != "cancelled" {
+                if current_state == "running" || current_state == "unknown" {
+                    tx.execute(
+                        "UPDATE qa_attempts
+                         SET stop_requested_at = COALESCE(stop_requested_at, ?1),
+                             updated_at = ?1
+                         WHERE request_id = ?2 AND platform = ?3 AND attempt = ?4
+                           AND stop_requested_at IS NULL",
+                        params![now, rid, plat, attempt],
+                    )?;
+                } else if current_state != "cancelled" {
                     tx.execute(
                         "UPDATE qa_attempts
                          SET state = 'cancelled',
@@ -3241,6 +3299,13 @@ impl DeskDb {
                          WHERE request_id = ?2 AND platform = ?3 AND attempt = ?4",
                         params![now, rid, plat, attempt],
                     )?;
+                    if let Some(lid) = current_lease.as_deref() {
+                        tx.execute(
+                            "UPDATE qa_job_leases SET state = 'released', released_at = COALESCE(released_at, ?1)
+                             WHERE lease_id = ?2 AND state = 'active'",
+                            params![now, lid],
+                        )?;
+                    }
                 }
                 Ok(())
             })?;
@@ -3542,6 +3607,15 @@ fn parse_qa_request_scope(input: &Value) -> Result<(String, Option<String>), DbE
             });
         }
     };
+    if af_run
+        .as_deref()
+        .is_some_and(|run| run.starts_with(crate::qa_oncall_repro::ONCALL_REPRO_AF_RUN_PREFIX))
+    {
+        return Err(DbError::InvalidInput {
+            code: "invalid_request",
+            message: "afRun must be an af run id, not an on-call repro key".to_string(),
+        });
+    }
     Ok((project_id, af_run))
 }
 
@@ -3739,7 +3813,7 @@ const QA_REQUEST_COLS: &str = "request_id, project_id, af_run, card_key, af_requ
     suite_id, suite_version, required_platforms_json, payload_sha256,
     state, requested_by, approved_by, approved_at, created_at, updated_at,
     participants_json, requested_by_bot_id, bot_note, discarded_at, room_id,
-    expected_artifacts_json, approved_by_kind";
+    expected_artifacts_json, approved_by_kind, kind, target_node_id";
 
 pub(crate) fn is_valid_sha256_hex(raw: &str) -> bool {
     raw.len() == 64 && raw.bytes().all(|b| b.is_ascii_hexdigit())
@@ -3751,6 +3825,24 @@ const QA_ATTEMPT_COLS: &str =
     installed_sha256, app_qa_run_id, device_id, device_name, os_version,
     required_test_ids_json, tests_json, result_sha256, failed_step, created_at, updated_at,
     reason_code, checkout_sha, binding_chain_json";
+
+fn reject_oncall_repro_request(conn: &Connection, request_id: &str) -> Result<(), DbError> {
+    let kind: Option<String> = conn
+        .query_row(
+            "SELECT kind FROM qa_requests WHERE request_id = ?1 LIMIT 1",
+            [request_id],
+            |r| r.get(0),
+        )
+        .optional()?;
+    if kind.as_deref() == Some(crate::qa_oncall_repro::ONCALL_REPRO_QA_KIND) {
+        return Err(DbError::Conflict {
+            code: "oncall_repro_managed",
+            message: "On-call repro QA requests are managed only through /api/oncall/repro-runs"
+                .to_string(),
+        });
+    }
+    Ok(())
+}
 
 pub(crate) fn validate_qa_platform(platform: &str) -> Result<(), DbError> {
     if !matches!(platform, "android" | "ios") {
@@ -4049,6 +4141,8 @@ fn row_to_qa_request_json(r: &rusqlite::Row<'_>) -> rusqlite::Result<Value> {
         "botNote": r.get::<_, Option<String>>(18)?,
         "discardedAt": r.get::<_, Option<String>>(19)?,
         "roomId": r.get::<_, Option<String>>(20)?,
+        "kind": r.get::<_, String>(23)?,
+        "targetNodeId": r.get::<_, Option<String>>(24)?,
         "nodeOnline": false,
         "isAfRunDone": false,
         "createdAt": r.get::<_, String>(14)?,
@@ -4333,7 +4427,7 @@ fn ensure_initial_provider_policy_seeded_on_conn(
     data_dir: &Path,
     announce: SeedAnnounce,
 ) -> Result<crate::settings::ProviderPolicySeed, DbError> {
-    let mut base = try_read_settings_json(data_dir)?;
+    let mut base = try_read_persisted_settings_json(data_dir)?;
     if crate::settings::read_provider_allowlist(&base).is_some() {
         return Ok(crate::settings::ProviderPolicySeed {
             settings: base,
@@ -4499,9 +4593,12 @@ fn apply_settings_patch_on_conn(
     crate::settings::validate_response_style_patch(patch)?;
     crate::settings::validate_account_failover_patch(patch)?;
     validate_account_failover_accounts_on_conn(tx, patch)?;
-    let mut base = try_read_settings_json(data_dir)?;
+    let mut base = try_read_persisted_settings_json(data_dir)?;
     let prev_disabled = disabled_providers_from_settings(&base);
     merge_settings_value(&mut base, patch);
+    crate::settings::sync_patch_touched_aliases(&mut base, patch);
+    crate::settings::validate_merged_settings(&base)?;
+    crate::settings_contract::normalize_validated_settings_fields_in_place(&mut base);
     crate::settings::sync_setup_completion_fields(&mut base, Some(patch), true);
     crate::settings::sync_appearance_fields(&mut base, Some(patch));
     crate::settings::sync_compaction_fields(&mut base, Some(patch));
@@ -4566,29 +4663,66 @@ fn persist_settings_on_conn(
     struct SettingsUpdated<'a> {
         settings: &'a Value,
     }
-    append_serialized_event_on_conn(tx, None, "settings.updated", &SettingsUpdated { settings })?;
+    let projected = project_settings_for_read(settings);
+    append_serialized_event_on_conn(
+        tx,
+        None,
+        "settings.updated",
+        &SettingsUpdated {
+            settings: &projected,
+        },
+    )?;
     write_atomic_json_file(&data_dir.join("settings.json"), settings, true)
 }
 
+fn is_map_delete_container(path: &[&str]) -> bool {
+    matches!(
+        path,
+        ["projects"]
+            | ["models", "custom"]
+            | ["models", "hidden"]
+            | ["providers", "fallbacks"]
+            | ["providers", "projects"]
+            | ["providers", "projects", _]
+            | ["imageGeneration", "projects"]
+            | ["tokenSaver", "projects"]
+            | ["af", "workflowDefaults"]
+    )
+}
+
 fn merge_settings_value(base: &mut Value, patch: &Value) {
+    let mut path = Vec::new();
+    merge_settings_value_at_path(base, patch, &mut path);
+}
+
+fn merge_settings_value_at_path<'a>(base: &mut Value, patch: &'a Value, path: &mut Vec<&'a str>) {
     match (base, patch) {
         (Value::Object(b), Value::Object(p)) => {
+            let delete_on_null = is_map_delete_container(path);
             for (k, v) in p {
                 if v.is_null() {
-                    if b.get(k).is_some_and(Value::is_object) || !b.contains_key(k) {
+                    if delete_on_null
+                        || (path.is_empty() && k == "appearance")
+                        || b.get(k).is_some_and(Value::is_object)
+                        || !b.contains_key(k)
+                    {
                         b.remove(k);
                         continue;
                     }
                     b.insert(k.clone(), Value::Null);
                     continue;
                 }
-                match b.get_mut(k) {
-                    Some(existing) if existing.is_object() && v.is_object() => {
-                        merge_settings_value(existing, v);
+                if v.is_object() {
+                    if !b.get(k).is_some_and(Value::is_object) {
+                        b.insert(k.clone(), Value::Object(serde_json::Map::new()));
                     }
-                    _ => {
-                        b.insert(k.clone(), v.clone());
+                    if let Some(existing) = b.get_mut(k) {
+                        path.push(k.as_str());
+                        merge_settings_value_at_path(existing, v, path);
+                        path.pop();
                     }
+                } else {
+                    b.insert(k.clone(), v.clone());
                 }
             }
         }

@@ -1771,6 +1771,7 @@ async fn snapshot_and_preflight_match_policy_for_all_execution_slots() {
                         attended: matches!(surface, "session" | "bot" | "room"),
                         is_blackbox: false,
                     },
+                    provider_contract: Default::default(),
                 });
                 let expected = match decision {
                     PolicyDecision::Deny(reason) => {
@@ -1811,5 +1812,657 @@ async fn snapshot_and_preflight_match_policy_for_all_execution_slots() {
         assert_eq!(evaluated["allowed"], false);
     }
     assert!(fx.invocation_lines().is_empty());
+    fx.shutdown().await;
+}
+
+#[tokio::test]
+async fn http_endpoint_hosts_setting_is_owner_only_and_mobile_standard_is_refused() {
+    let fx = ProviderPolicyFx::start(DEFAULT_FAKE_SCRIPT).await;
+    let mobile_token = pair_mobile_token(&fx, "hosts-mobile-device").await;
+    let settings_path = fx.root.join("data/settings.json");
+    let before = fs::read(&settings_path).ok();
+    for body in [
+        json!({"providers": {"httpEndpointHosts": ["api.anthropic.com"]}}),
+        json!({"providers": {"httpEndpointHosts": []}}),
+        json!({"providers": {"disabled": [], "httpEndpointHosts": ["api.openai.com"]}}),
+    ] {
+        let (st, denied) = fx
+            .req_with_token(Method::PATCH, "/api/settings", Some(body), &mobile_token)
+            .await;
+        assert_eq!(st, StatusCode::FORBIDDEN, "{denied}");
+        assert_eq!(denied["error"]["code"], "owner_required", "{denied}");
+    }
+    assert_eq!(fs::read(&settings_path).ok(), before);
+
+    let (st, saved) = fx
+        .req(
+            Method::PATCH,
+            "/api/settings",
+            Some(json!({"providers": {"httpEndpointHosts": ["api.anthropic.com"]}})),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{saved}");
+    assert_eq!(
+        saved["providers"]["httpEndpointHosts"],
+        json!(["api.anthropic.com"]),
+        "{saved}"
+    );
+    fx.shutdown().await;
+}
+
+async fn pair_mobile_token(fx: &ProviderPolicyFx, device_id: &str) -> String {
+    let (st, issued) = fx
+        .req(
+            Method::POST,
+            "/api/network/mobile-pair",
+            Some(json!({ "allowLoopback": true, "scope": "mobile:standard" })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{issued}");
+    let (st, exchanged) = fx
+        .req_with_token(
+            Method::POST,
+            "/api/auth/pair/exchange",
+            Some(json!({
+                "code": issued["code"],
+                "env": issued["environmentId"],
+                "deviceId": device_id,
+                "deviceName": "Direct API Mobile",
+                "platform": "ios"
+            })),
+            "",
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{exchanged}");
+    exchanged["sessionToken"]
+        .as_str()
+        .expect("token")
+        .to_string()
+}
+
+#[tokio::test]
+async fn direct_api_accounts_are_owner_only_and_closed_for_owner_writes() {
+    let fx = ProviderPolicyFx::start(DEFAULT_FAKE_SCRIPT).await;
+    let mobile = pair_mobile_token(&fx, "direct-owner-device").await;
+    let secrets_path = fx.root.join("data/secrets.json");
+    let db = fx.db();
+    let legacy = db
+        .create_provider_account(&json!({
+            "providerKind": "anthropic-messages",
+            "label": "Legacy direct",
+            "authMode": "api_key"
+        }))
+        .expect("seed legacy direct api account");
+    let id = legacy["id"].as_str().expect("id").to_string();
+    let vault_key = legacy["vaultSecretRef"]
+        .as_str()
+        .and_then(|r| r.strip_prefix("vault:"))
+        .expect("vault ref")
+        .to_string();
+    fs::write(
+        &secrets_path,
+        serde_json::to_vec(&json!({ vault_key.clone(): "sk-legacy-direct" })).expect("secrets"),
+    )
+    .expect("seed secrets");
+    let secrets_before = fs::read(&secrets_path).expect("read secrets");
+
+    let create = json!({"providerKind": "openai-responses", "label": "New", "authMode": "api_key", "apiKey": "sk-new"});
+    let patch = json!({"label": "Renamed", "apiKey": "sk-rotated"});
+    let path = format!("/api/provider-accounts/{id}");
+    for (method, uri, body) in [
+        (
+            Method::POST,
+            "/api/provider-accounts".to_string(),
+            Some(create.clone()),
+        ),
+        (Method::PATCH, path.clone(), Some(patch.clone())),
+        (Method::DELETE, path.clone(), None),
+    ] {
+        let (st, denied) = fx.req_with_token(method.clone(), &uri, body, &mobile).await;
+        assert_eq!(st, StatusCode::FORBIDDEN, "{method} {denied}");
+        assert_eq!(denied["error"]["code"], "owner_required", "{denied}");
+    }
+    assert_eq!(
+        fs::read(&secrets_path).expect("read secrets"),
+        secrets_before
+    );
+    assert!(db.get_provider_account(&id).is_ok());
+
+    let (st, closed) = fx
+        .req(Method::POST, "/api/provider-accounts", Some(create))
+        .await;
+    assert_eq!(st, StatusCode::SERVICE_UNAVAILABLE, "{closed}");
+    assert_eq!(closed["error"]["capability"], "providers.openai_responses");
+    let (st, closed) = fx.req(Method::PATCH, &path, Some(patch)).await;
+    assert_eq!(st, StatusCode::SERVICE_UNAVAILABLE, "{closed}");
+    assert_eq!(
+        closed["error"]["capability"],
+        "providers.anthropic_messages"
+    );
+    assert_eq!(
+        fs::read(&secrets_path).expect("read secrets"),
+        secrets_before
+    );
+    assert_eq!(
+        db.get_provider_account(&id).expect("account")["label"],
+        "Legacy direct"
+    );
+
+    let (st, deleted) = fx.req(Method::DELETE, &path, None).await;
+    assert_eq!(st, StatusCode::OK, "{deleted}");
+    assert!(db.get_provider_account(&id).is_err());
+    let remaining: Value =
+        serde_json::from_slice(&fs::read(&secrets_path).expect("read secrets")).expect("json");
+    assert!(remaining.get(&vault_key).is_none(), "{remaining}");
+    fx.shutdown().await;
+}
+
+#[tokio::test]
+async fn direct_api_accounts_are_never_probed() {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+    listener.set_nonblocking(true).expect("nonblocking");
+    let endpoint = format!("http://{}", listener.local_addr().expect("addr"));
+    let fx = ProviderPolicyFx::start(DEFAULT_FAKE_SCRIPT).await;
+    let legacy = fx
+        .db()
+        .create_provider_account(&json!({
+            "providerKind": "google-generate-content",
+            "label": "Legacy direct",
+            "authMode": "api_key",
+            "endpointUrl": endpoint
+        }))
+        .expect("seed legacy direct api account");
+    let id = legacy["id"].as_str().expect("id").to_string();
+    let vault_key = legacy["vaultSecretRef"]
+        .as_str()
+        .and_then(|r| r.strip_prefix("vault:"))
+        .expect("vault ref")
+        .to_string();
+    fs::write(
+        fx.root.join("data/secrets.json"),
+        serde_json::to_vec(&json!({ vault_key: "sk-legacy-direct" })).expect("secrets"),
+    )
+    .expect("seed secrets");
+
+    let (st, closed) = fx
+        .req(
+            Method::POST,
+            &format!("/api/provider-accounts/{id}/probe"),
+            Some(json!({})),
+        )
+        .await;
+    assert_eq!(st, StatusCode::SERVICE_UNAVAILABLE, "{closed}");
+    assert_eq!(
+        closed["error"]["code"], "capability_unavailable",
+        "{closed}"
+    );
+    let (st, all) = fx
+        .req(
+            Method::POST,
+            "/api/provider-accounts/probe-all",
+            Some(json!({})),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{all}");
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(
+        matches!(listener.accept(), Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock),
+        "direct api account must not trigger an outbound probe"
+    );
+    fx.shutdown().await;
+}
+
+#[tokio::test]
+async fn provider_disabled_setting_accepts_direct_api_runtime_ids_only_in_canonical_form() {
+    let fx = ProviderPolicyFx::start(DEFAULT_FAKE_SCRIPT).await;
+    let (st, saved) = fx
+        .req(
+            Method::PATCH,
+            "/api/settings",
+            Some(json!({"providers": {"disabled": ["anthropic-messages", "claude"]}})),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{saved}");
+    assert_eq!(
+        saved["providers"]["disabled"],
+        json!(["anthropic-messages", "claude"])
+    );
+    for bad in [
+        "anthropic_messages",
+        "Anthropic-Messages",
+        "mystery-runtime",
+    ] {
+        let (st, denied) = fx
+            .req(
+                Method::PATCH,
+                "/api/settings",
+                Some(json!({"providers": {"disabled": [bad]}})),
+            )
+            .await;
+        assert_eq!(st, StatusCode::BAD_REQUEST, "{bad}: {denied}");
+        assert_eq!(denied["error"]["code"], "invalid_provider_id", "{denied}");
+    }
+    fx.shutdown().await;
+}
+
+#[tokio::test]
+async fn reorder_with_direct_api_account_is_owner_only() {
+    let fx = ProviderPolicyFx::start(DEFAULT_FAKE_SCRIPT).await;
+    let mobile = pair_mobile_token(&fx, "reorder-device").await;
+    let db = fx.db();
+    let plain = db
+        .create_provider_account(&json!({"providerKind": "claude", "label": "Plain"}))
+        .expect("plain");
+    let direct = db
+        .create_provider_account(
+            &json!({"providerKind": "openai-responses", "label": "Legacy", "authMode": "api_key"}),
+        )
+        .expect("direct");
+    let ids = [
+        plain["id"].as_str().expect("id").to_string(),
+        direct["id"].as_str().expect("id").to_string(),
+    ];
+    let order_before: Vec<_> = db
+        .list_provider_accounts()
+        .expect("list")
+        .iter()
+        .map(|a| (a["id"].clone(), a["priority"].clone()))
+        .collect();
+    let reversed = json!({"orderedIds": [ids[1], ids[0]]});
+    let (st, denied) = fx
+        .req_with_token(
+            Method::POST,
+            "/api/provider-accounts/reorder",
+            Some(reversed.clone()),
+            &mobile,
+        )
+        .await;
+    assert_eq!(st, StatusCode::FORBIDDEN, "{denied}");
+    assert_eq!(denied["error"]["code"], "owner_required", "{denied}");
+    let order_after: Vec<_> = db
+        .list_provider_accounts()
+        .expect("list")
+        .iter()
+        .map(|a| (a["id"].clone(), a["priority"].clone()))
+        .collect();
+    assert_eq!(order_after, order_before);
+    let (st, allowed) = fx
+        .req_with_token(
+            Method::POST,
+            "/api/provider-accounts/reorder",
+            Some(json!({"orderedIds": [ids[0]]})),
+            &mobile,
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{allowed}");
+    let (st, owner) = fx
+        .req(
+            Method::POST,
+            "/api/provider-accounts/reorder",
+            Some(reversed),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{owner}");
+    fx.shutdown().await;
+}
+
+#[tokio::test]
+async fn reorder_with_archived_direct_api_account_is_owner_only() {
+    let fx = ProviderPolicyFx::start(DEFAULT_FAKE_SCRIPT).await;
+    let mobile = pair_mobile_token(&fx, "reorder-archived-device").await;
+    let db = fx.db();
+    let archived = db
+        .create_provider_account(&json!({"providerKind": "google-generate-content", "label": "Archived direct", "authMode": "api_key"}))
+        .expect("direct");
+    let id = archived["id"].as_str().expect("id").to_string();
+    db.with_conn(|conn| {
+        conn.execute(
+            "UPDATE provider_accounts SET archived_at = '2026-01-01T00:00:00Z' WHERE id = ?1",
+            [&id],
+        )?;
+        Ok(())
+    })
+    .expect("archive");
+    let priority_before = db.get_provider_account(&id).expect("account")["priority"].clone();
+    let order = json!({"orderedIds": ["other-account", id]});
+    let (st, denied) = fx
+        .req_with_token(
+            Method::POST,
+            "/api/provider-accounts/reorder",
+            Some(order.clone()),
+            &mobile,
+        )
+        .await;
+    assert_eq!(st, StatusCode::FORBIDDEN, "{denied}");
+    assert_eq!(denied["error"]["code"], "owner_required", "{denied}");
+    assert_eq!(
+        db.get_provider_account(&id).expect("account")["priority"],
+        priority_before
+    );
+    let (st, owner) = fx
+        .req(Method::POST, "/api/provider-accounts/reorder", Some(order))
+        .await;
+    assert_eq!(st, StatusCode::OK, "{owner}");
+    assert_eq!(
+        db.get_provider_account(&id).expect("account")["priority"],
+        json!(1)
+    );
+    fx.shutdown().await;
+}
+
+#[tokio::test]
+async fn login_command_for_direct_api_account_is_closed_without_profile_dir() {
+    let fx = ProviderPolicyFx::start(DEFAULT_FAKE_SCRIPT).await;
+    let mobile = pair_mobile_token(&fx, "login-cmd-device").await;
+    let direct = fx
+        .db()
+        .create_provider_account(&json!({"providerKind": "anthropic-messages", "label": "Legacy", "authMode": "subscription_cli"}))
+        .expect("direct");
+    let id = direct["id"].as_str().expect("id").to_string();
+    let uri = format!("/api/provider-accounts/{id}/login-command");
+    let (st, denied) = fx
+        .req_with_token(Method::POST, &uri, Some(json!({})), &mobile)
+        .await;
+    assert_eq!(st, StatusCode::FORBIDDEN, "{denied}");
+    assert_eq!(denied["error"]["code"], "owner_required", "{denied}");
+    let (st, closed) = fx.req(Method::POST, &uri, Some(json!({}))).await;
+    assert_eq!(st, StatusCode::SERVICE_UNAVAILABLE, "{closed}");
+    fx.shutdown().await;
+}
+
+#[tokio::test]
+async fn session_patch_refuses_model_outside_allowlist_and_keeps_saved_model() {
+    let fx = ProviderPolicyFx::start_with_settings(
+        DEFAULT_FAKE_SCRIPT,
+        Some(json!({
+            "providers": {
+                "allowlist": [
+                    { "provider": "claude", "model": "claude-sonnet-4-6", "account": "default" },
+                    { "provider": "claude", "model": "claude-haiku-4-5", "account": "default" },
+                    { "provider": "claude", "model": "claude-opus-4-6", "account": "acct-b" },
+                    { "provider": "codex", "model": "default", "account": "acct-b" }
+                ]
+            }
+        })),
+    )
+    .await;
+
+    let (st, created) = fx
+        .req(
+            Method::POST,
+            "/api/sessions",
+            Some(json!({
+                "provider": "claude",
+                "model": "claude-sonnet-4-6",
+                "cwd": fx.repo.display().to_string()
+            })),
+        )
+        .await;
+    assert!(st.is_success(), "{created}");
+    let sid = created["session"]["id"]
+        .as_str()
+        .or_else(|| created["id"].as_str())
+        .expect("session id")
+        .to_string();
+
+    let (st, denied) = fx
+        .req(
+            Method::PATCH,
+            &format!("/api/sessions/{sid}"),
+            Some(json!({ "model": "claude-opus-4-6" })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CONFLICT, "{denied}");
+    assert_eq!(denied["error"]["code"], "model_not_allowed");
+    let saved = fx.db().get_session(&sid).expect("read session");
+    assert_eq!(saved.model.as_deref(), Some("claude-sonnet-4-6"));
+
+    let (st, switched_provider) = fx
+        .req(
+            Method::PATCH,
+            &format!("/api/sessions/{sid}"),
+            Some(json!({ "provider": "codex", "model": "gpt-6-luna" })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CONFLICT, "{switched_provider}");
+    assert_eq!(switched_provider["error"]["code"], "model_not_allowed");
+    let saved = fx.db().get_session(&sid).expect("read session");
+    assert_eq!(saved.provider, "claude");
+
+    let (st, provider_only) = fx
+        .req(
+            Method::PATCH,
+            &format!("/api/sessions/{sid}"),
+            Some(json!({ "provider": "codex" })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CONFLICT, "{provider_only}");
+    assert_eq!(provider_only["error"]["code"], "model_not_allowed");
+    let saved = fx.db().get_session(&sid).expect("read session");
+    assert_eq!(saved.provider, "claude");
+    assert_eq!(saved.model.as_deref(), Some("claude-sonnet-4-6"));
+
+    let (st, allowed) = fx
+        .req(
+            Method::PATCH,
+            &format!("/api/sessions/{sid}"),
+            Some(json!({ "model": "claude-haiku-4-5" })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{allowed}");
+    let saved = fx.db().get_session(&sid).expect("read session");
+    assert_eq!(saved.model.as_deref(), Some("claude-haiku-4-5"));
+
+    let (st, with_account) = fx
+        .req(
+            Method::PATCH,
+            &format!("/api/sessions/{sid}"),
+            Some(json!({ "model": "claude-opus-4-6", "accountId": "acct-b" })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{with_account}");
+    let saved = fx.db().get_session(&sid).expect("read session");
+    assert_eq!(saved.model.as_deref(), Some("claude-opus-4-6"));
+    assert_eq!(saved.account_id.as_deref(), Some("acct-b"));
+
+    let (st, cleared_account) = fx
+        .req(
+            Method::PATCH,
+            &format!("/api/sessions/{sid}"),
+            Some(json!({ "accountId": null })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CONFLICT, "{cleared_account}");
+    assert_eq!(cleared_account["error"]["code"], "model_not_allowed");
+    let saved = fx.db().get_session(&sid).expect("read session");
+    assert_eq!(saved.account_id.as_deref(), Some("acct-b"));
+
+    let (st, cleared_snake_account) = fx
+        .req(
+            Method::PATCH,
+            &format!("/api/sessions/{sid}"),
+            Some(json!({ "account_id": null })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CONFLICT, "{cleared_snake_account}");
+    assert_eq!(cleared_snake_account["error"]["code"], "model_not_allowed");
+    let saved = fx.db().get_session(&sid).expect("read session");
+    assert_eq!(saved.account_id.as_deref(), Some("acct-b"));
+
+    let (st, non_string_model) = fx
+        .req(
+            Method::PATCH,
+            &format!("/api/sessions/{sid}"),
+            Some(json!({ "provider": "codex", "model": 123 })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CONFLICT, "{non_string_model}");
+    assert_eq!(non_string_model["error"]["code"], "model_not_allowed");
+    let saved = fx.db().get_session(&sid).expect("read session");
+    assert_eq!(saved.provider, "claude");
+    assert_eq!(saved.model.as_deref(), Some("claude-opus-4-6"));
+    assert_eq!(saved.account_id.as_deref(), Some("acct-b"));
+
+    let (st, title_only) = fx
+        .req(
+            Method::PATCH,
+            &format!("/api/sessions/{sid}"),
+            Some(json!({ "title": "renamed" })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{title_only}");
+    let (st, estop) = fx
+        .req(
+            Method::POST,
+            "/api/bots/estop",
+            Some(json!({ "active": true })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{estop}");
+    let (st, during_estop) = fx
+        .req(
+            Method::PATCH,
+            &format!("/api/sessions/{sid}"),
+            Some(json!({ "model": "claude-sonnet-4-6" })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CONFLICT, "{during_estop}");
+    assert_eq!(during_estop["error"]["code"], "model_not_allowed");
+    let saved = fx.db().get_session(&sid).expect("read session");
+    assert_eq!(saved.model.as_deref(), Some("claude-opus-4-6"));
+
+    assert_eq!(fx.invocation_lines().len(), 0);
+    fx.shutdown().await;
+}
+
+#[tokio::test]
+async fn session_patch_to_disabled_provider_reports_provider_disabled_first() {
+    let fx = ProviderPolicyFx::start_with_settings(
+        DEFAULT_FAKE_SCRIPT,
+        Some(json!({
+            "providers": {
+                "disabled": ["codex"],
+                "allowlist": [
+                    { "provider": "claude", "model": "claude-sonnet-4-6", "account": "default" }
+                ]
+            }
+        })),
+    )
+    .await;
+    let (st, created) = fx
+        .req(
+            Method::POST,
+            "/api/sessions",
+            Some(json!({
+                "provider": "claude",
+                "model": "claude-sonnet-4-6",
+                "cwd": fx.repo.display().to_string()
+            })),
+        )
+        .await;
+    assert!(st.is_success(), "{created}");
+    let sid = created["session"]["id"]
+        .as_str()
+        .or_else(|| created["id"].as_str())
+        .expect("session id")
+        .to_string();
+    let (st, denied) = fx
+        .req(
+            Method::PATCH,
+            &format!("/api/sessions/{sid}"),
+            Some(json!({ "provider": "codex" })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CONFLICT, "{denied}");
+    assert_eq!(denied["error"]["code"], "provider_disabled");
+    let saved = fx.db().get_session(&sid).expect("read session");
+    assert_eq!(saved.provider, "claude");
+    fx.shutdown().await;
+}
+
+#[tokio::test]
+async fn session_patch_target_check_holds_under_concurrency_and_skips_title_only() {
+    let fx = ProviderPolicyFx::start_with_settings(
+        DEFAULT_FAKE_SCRIPT,
+        Some(json!({
+            "providers": {
+                "allowlist": [
+                    { "provider": "claude", "model": "claude-sonnet-4-6", "account": "default" },
+                    { "provider": "claude", "model": "claude-sonnet-4-6", "account": "acct-b" },
+                    { "provider": "claude", "model": "claude-opus-4-6", "account": "default" }
+                ]
+            }
+        })),
+    )
+    .await;
+    let (st, created) = fx
+        .req(
+            Method::POST,
+            "/api/sessions",
+            Some(json!({
+                "provider": "claude",
+                "model": "claude-sonnet-4-6",
+                "cwd": fx.repo.display().to_string()
+            })),
+        )
+        .await;
+    assert!(st.is_success(), "{created}");
+    let sid = created["session"]["id"]
+        .as_str()
+        .or_else(|| created["id"].as_str())
+        .expect("session id")
+        .to_string();
+    let path = format!("/api/sessions/{sid}");
+
+    for round in 0..20 {
+        fx.db()
+            .update_session(
+                &sid,
+                &json!({ "model": "claude-sonnet-4-6", "accountId": null }),
+            )
+            .expect("reset session");
+        let (model_patch, account_patch) = tokio::join!(
+            fx.req(
+                Method::PATCH,
+                &path,
+                Some(json!({ "model": "claude-opus-4-6" }))
+            ),
+            fx.req(Method::PATCH, &path, Some(json!({ "accountId": "acct-b" }))),
+        );
+        let mut statuses = [model_patch.0, account_patch.0];
+        statuses.sort();
+        assert_eq!(
+            statuses,
+            [StatusCode::OK, StatusCode::CONFLICT],
+            "round {round}: {} {}",
+            model_patch.1,
+            account_patch.1
+        );
+        let saved = fx.db().get_session(&sid).expect("read session");
+        let pair = (saved.model.as_deref(), saved.account_id.as_deref());
+        assert!(
+            matches!(
+                pair,
+                (Some("claude-opus-4-6"), None) | (Some("claude-sonnet-4-6"), Some("acct-b"))
+            ),
+            "round {round}: {pair:?}"
+        );
+    }
+
+    fx.db()
+        .update_session(
+            &sid,
+            &json!({ "model": "claude-opus-4-1", "accountId": null }),
+        )
+        .expect("seed model outside allowlist");
+    let (st, title_only) = fx
+        .req(Method::PATCH, &path, Some(json!({ "title": "renamed" })))
+        .await;
+    assert_eq!(st, StatusCode::OK, "{title_only}");
+    let saved = fx.db().get_session(&sid).expect("read session");
+    assert_eq!(saved.title.as_deref(), Some("renamed"));
+    assert_eq!(saved.model.as_deref(), Some("claude-opus-4-1"));
+
+    assert_eq!(fx.invocation_lines().len(), 0);
     fx.shutdown().await;
 }

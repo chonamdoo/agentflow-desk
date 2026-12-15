@@ -14,6 +14,10 @@
 
 홈과 프로젝트의 시작 화면, 최근 자료, 요청 예시, 봇 제안과 결과 카드는 D안을 기준으로 합니다. 아래 과거 홈 화면은 비교용입니다. 파일 변경 승인, 작업 탐색, 업데이트 등 다른 화면은 각 영역의 기준을 유지합니다.
 
+## 팩토리 · 병합 표본 확인
+
+[Mac 표본 행과 문제 설명 편집기](supplements/factory-spot-check/index.html)에서 판정 대기, 문제 없음, 문제 표시, 입력, 취소, 기록 완료, 저장 실패의 라이트·다크 시안과 원본 PNG를 봅니다. 두 화면은 같은 할 일에 속합니다. 취소하거나 기록을 마치면 편집기는 닫힙니다. 제품 캡처가 아닌 설계 기준입니다.
+
 ## 변경 검토 · 승인과 수정 요청
 
 [모바일·웹·Mac 비교](supplements/approval-review/index.html) · [검증 보고서](supplements/approval-review/report.html) · [구현 프롬프트](supplements/approval-review/README.md)
@@ -25,6 +29,12 @@
 [기본 규모](supplements/task-navigation/index.html#issues) · [각 1,000건](supplements/task-navigation/index.html#large) · [비교 보고서](supplements/task-navigation/report.html) · [구현 프롬프트와 수락 조건](supplements/task-navigation/README.md)
 
 기본 시안은 작업 120건, 이슈 170건, PR 70건을 구분합니다. 상단에서 현행과 개선안을 비교하고, 하단에서 합성 데이터 규모를 바꿉니다.
+
+## 개인 대화에서 내 말투로 답장하기
+
+[제안 · 예문 선택 · 미리보기](suggestions/index.html) · [설계 이슈 #1082](https://github.com/chonamdoo/agentflow-desk/issues/1082)
+
+개인 답장 초안을 완성한 뒤에만 말투 만들기를 제안합니다. 세 시안은 단계별 예시입니다. 실제 메일을 조회하거나 보내지 않습니다.
 
 ## 앱 업데이트와 답장 입력창
 

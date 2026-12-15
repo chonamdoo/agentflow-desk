@@ -4670,6 +4670,32 @@ pub async fn handle(
             Ok(v) => v,
             Err(r) => return Some(*r),
         };
+        let direct_harness = body
+            .get("harness")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|raw| crate::capability::Capability::for_direct_api_runtime(raw).is_some());
+        if let Some(raw) = direct_harness {
+            if !crate::oncall_repro::is_owner_approval_actor(ctx.actor) {
+                return Some(json_error_opts(
+                    StatusCode::FORBIDDEN,
+                    "owner_required",
+                    "Only the Desk owner can save direct API provider bindings.",
+                    ctx.csp_host,
+                    ctx.skip_csp,
+                ));
+            }
+            if let Some((capability, reason)) =
+                crate::capability::direct_api_runtime_unavailable(raw)
+            {
+                return Some(crate::capability::unavailable_response(
+                    capability,
+                    reason,
+                    ctx.csp_host,
+                    ctx.skip_csp,
+                ));
+            }
+        }
         let bid = binding_id.to_string();
         let binding_actor = (!crate::oncall_repro::is_owner_approval_actor(ctx.actor))
             .then(|| ctx.actor.trim().to_string());

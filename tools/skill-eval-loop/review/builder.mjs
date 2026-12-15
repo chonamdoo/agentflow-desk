@@ -1,3 +1,4 @@
+import { checks, manual } from "./regression.mjs";
 import { execFileSync } from "node:child_process";
 import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
@@ -25,7 +26,7 @@ const report = rows
 if (report && report.suiteId !== plan.suiteId) throw new Error("Review suite changed");
 const styles = "../../../app/apps/web/src/styles/";
 const css = read(styles + "generated-tokens.css") + read(styles + "generated-spacing.css");
-const payload = JSON.stringify({ suite, plan, report }).replaceAll("<", "\\u003c");
+const payload = JSON.stringify({ suite, plan, report, checks, manual }).replaceAll("<", "\\u003c");
 process.stdout.write(
   read("builder.html")
     .replace("@@style@@", () => css)

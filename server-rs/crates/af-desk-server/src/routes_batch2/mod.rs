@@ -1227,12 +1227,15 @@ async fn evaluate_policy(ctx: &Batch2Context<'_>) -> Response<Full<Bytes>> {
     })
     .await;
     match res {
-        Ok(slot) => crate::routes_wave0::json_response_opts(
+        Ok(crate::policy_api::Evaluation::Slot(slot)) => crate::routes_wave0::json_response_opts(
             StatusCode::OK,
             &slot,
             ctx.csp_host,
             ctx.skip_csp,
         ),
+        Ok(crate::policy_api::Evaluation::CapabilityUnavailable(capability, reason)) => {
+            crate::capability::unavailable_response(capability, reason, ctx.csp_host, ctx.skip_csp)
+        }
         Err(err) => crate::routes_batch1::db_error_response(err, &ctx.as_batch1()),
     }
 }

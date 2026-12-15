@@ -31,6 +31,9 @@ button[aria-pressed=true],button.primary:not(:disabled){background:var(--action)
 :focus-visible{outline:var(--border-thick) solid var(--ring);outline-offset:var(--s0_5u)}
 .grid{display:grid;grid-template-columns:minmax(0,2fr) minmax(0,3fr);gap:var(--s4u);align-items:start}
 #cases,.stack{display:grid;gap:var(--s3u);min-width:0}
+[hidden]{display:none}
+#scenarios{margin-top:var(--s5u);gap:var(--s5u)}
+#scenarios code{display:block}
 .stack>button{text-align:left}
 footer{margin-top:var(--s5u)}
 #status{color:var(--ring);min-height:var(--s6u);margin:var(--s3u) 0}
@@ -40,7 +43,7 @@ footer{margin-top:var(--s5u)}
 <header><b>AgentFlow　<em>/</em>　코드 리뷰</b><small>오프라인 · 모델 호출 없음</small></header>
 <h1>코드 리뷰 평가 빌더</h1>
 <p>같은 변경을 지침 한 줄만 다르게 검토합니다. 중요 결함을 놓쳤는지, 수정한 코드에도 불필요한 지적을 남겼는지 비교합니다.</p>
-<nav><button id="edit" aria-pressed="true">1　시험 구성</button><button id="label" aria-pressed="false">2　리뷰 분류</button></nav>
+<nav><button id="edit" aria-pressed="true">1　시험 구성</button><button id="label" aria-pressed="false">2　리뷰 분류</button><button id="check" aria-pressed="false">회귀 점검</button></nav>
 <div id="status" role="status"></div>
 <section id="result" hidden></section><div id="setup">
 <div class="grid">
@@ -71,6 +74,24 @@ footer{margin-top:var(--s5u)}
 <footer><b id="count"></b><button id="rows" disabled>채점 자료 저장</button></footer>
 <p>모든 리뷰를 확인하면 rows.json을 저장할 수 있습니다. 창을 닫으면 작성 중인 내용이 사라집니다.</p>
 <code>af-skill-eval-loop review-score suite.json rows.json &gt; report.json</code>
+</div>
+<div id="checks" hidden>
+<section>
+<div class="row"><h2 id="total" role="status"></h2><button id="evidence">전체 기록 저장</button></div>
+<div class="grid">
+<label>검증 대상<input id="revision" list="revisions" required pattern=".*\S.*" autocomplete="off" placeholder="커밋 SHA 또는 빌드 번호"><datalist id="revisions"></datalist></label>
+<label>점검 범위<select id="scope">
+<option value="all">전체 · 출시 전</option>
+<option value="pr">PR 기본 · 오프라인</option>
+<option value="workflow">워크플로우 변경</option>
+<option value="live">모델·프롬프트·스킬 변경</option>
+<option value="ui">화면 변경</option>
+</select></label>
+</div>
+<p>창을 닫기 전에 검증 대상별로 기록을 저장하세요. 인증 정보와 대화 원문은 제외하세요.</p>
+<code>node tools/skill-eval-loop/review/regression.mjs --run</code>
+</section>
+<div id="scenarios" class="stack"></div>
 </div>
 </main>
 <script type="application/json" id="data">@@data@@</script>

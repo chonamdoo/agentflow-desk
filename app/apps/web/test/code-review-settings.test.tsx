@@ -392,6 +392,62 @@ describe("CodeReviewSettings (#960 RP5)", () => {
     expect(screen.getByTestId("code-review-save-success")).toBeTruthy();
   });
 
+  it("removes the chosen reviewer slot, keeps the last slot, and saves the remaining policy", async () => {
+    const { client, snapshot } = await createReviewClient(true);
+    const initial = makePolicyStatus();
+    const updateSpy = vi.fn().mockImplementation(async (req) => ({
+      ok: true,
+      status: makePolicyStatus({
+        revision: "rev-2",
+        policy: "policy" in req ? { ...req.policy, revision: "rev-2" } : initial.policy,
+      }),
+    }));
+    client.getAfReviewStatus = vi.fn().mockResolvedValue(initial);
+    client.updateAfReviewConfig = updateSpy;
+
+    renderReviewUi(<CodeReviewSettings />, client, snapshot);
+
+    await waitFor(() => {
+      expect(screen.getAllByTestId("code-review-slot-remove-btn")).toHaveLength(2);
+    });
+
+    const removeButtons = screen.getAllByTestId("code-review-slot-remove-btn");
+    expect(removeButtons.map((btn) => btn.getAttribute("aria-label"))).toEqual([
+      "slot-1 슬롯 제거",
+      "slot-2 슬롯 제거",
+    ]);
+    expect(removeButtons.every((btn) => !btn.hasAttribute("disabled"))).toBe(true);
+
+    const firstRemove = removeButtons[0];
+    expect(firstRemove).toBeDefined();
+    if (firstRemove) fireEvent.click(firstRemove);
+
+    const remaining = screen.getAllByTestId("code-review-slot-remove-btn");
+    expect(remaining).toHaveLength(1);
+    expect(remaining[0]?.getAttribute("aria-label")).toBe("slot-2 슬롯 제거");
+    expect(remaining[0]?.hasAttribute("disabled")).toBe(true);
+    expect(document.querySelector('[data-slot-id="slot-1"]')).toBeNull();
+    expect(document.querySelector('[data-slot-id="slot-2"]')).not.toBeNull();
+
+    const lastRemove = remaining[0];
+    if (lastRemove) fireEvent.click(lastRemove);
+    expect(screen.getAllByTestId("code-review-slot-remove-btn")).toHaveLength(1);
+
+    fireEvent.click(screen.getByTestId("code-review-save-btn"));
+
+    await waitFor(() => {
+      expect(updateSpy).toHaveBeenCalledTimes(1);
+    });
+    const payload = updateSpy.mock.calls[0]?.[0];
+    expect(payload.revision).toBe("rev-1");
+    expect(payload.policy.slots).toHaveLength(1);
+    expect(payload.policy.slots[0]).toMatchObject({
+      id: "slot-2",
+      primary: { provider: "codex", account_id: "acct-codex-1", model: "gpt-5.4", effort: "high" },
+      backups: [],
+    });
+  });
+
   it("preserves unsaved draft on review_revision_conflict and reloads only on explicit user click", async () => {
     const { client, snapshot } = await createReviewClient(true);
     const rev1 = makePolicyStatus({ revision: "rev-1" });

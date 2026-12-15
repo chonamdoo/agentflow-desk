@@ -87,6 +87,9 @@ const EXPECTED_IDS: &[&str] = &[
     "bots.result_checklists",
     "lsp.manager",
     "lsp.bridge",
+    "providers.anthropic_messages",
+    "providers.openai_responses",
+    "providers.google_generate_content",
 ];
 
 const RUNTIME_PROBED_IDS: &[&str] = &[
@@ -947,5 +950,32 @@ async fn t7_automations_power_gate_endpoint_reports_platform_probe_and_fake_stat
     let (status, unauth) = request(h.port(), None, "GET", "/api/automations/power-gate").await;
     assert_eq!(status, StatusCode::UNAUTHORIZED, "{unauth}");
 
+    h.shutdown().await;
+}
+
+#[tokio::test]
+async fn t8_direct_api_runtime_capabilities_are_always_disabled() {
+    let h = Harness::start("t8").await;
+    let items = h.snapshot_items().await;
+    for id in [
+        "providers.anthropic_messages",
+        "providers.openai_responses",
+        "providers.google_generate_content",
+    ] {
+        assert_eq!(
+            items[id],
+            json!({ "state": "unavailable", "reason": "disabled" }),
+            "{id}"
+        );
+    }
+    assert!(
+        rows()
+            .filter(
+                |row| row.capability.id().starts_with("providers.anthropic_")
+                    || row.capability.id().starts_with("providers.openai_")
+                    || row.capability.id().starts_with("providers.google_")
+            )
+            .all(|row| row.routes.is_empty())
+    );
     h.shutdown().await;
 }
