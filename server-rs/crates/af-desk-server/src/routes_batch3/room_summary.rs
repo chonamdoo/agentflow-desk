@@ -19,6 +19,47 @@ use crate::routes_wave0::json_response_opts;
 
 const SUMMARY_MAX_MESSAGES: usize = 16;
 const SUMMARY_LINE_MAX_CHARS: usize = 220;
+const PRIOR_SUMMARY_MAX_BYTES: usize = 4_096;
+const SUMMARY_HEADING: &str = "## 이전 체인 컨텍스트 요약";
+
+const DIRECTION_SECTION: &str = "\n\n### 새 체인 방향\n\n";
+const PRIOR_HEADING: &str = "### 직전 요약\n\n";
+
+fn fit_summary_section(text: &str, limit: usize) -> String {
+    if text.len() <= limit {
+        return text.to_owned();
+    }
+    const GAP: &str = "...[truncated]...";
+    if limit <= GAP.len() {
+        return GAP[..limit].to_owned();
+    }
+    let available = limit - GAP.len();
+    let head = &text[..text.floor_char_boundary(available / 4)];
+    let tail = &text[text.ceil_char_boundary(text.len() - (available - head.len()))..];
+    let tail = match tail.find('\n') {
+        Some(ix) if tail[ix..].starts_with("\n- **") => &tail[ix..],
+        _ => tail,
+    };
+    format!("{head}{GAP}{tail}")
+}
+
+pub(crate) fn bound_chain_summary(text: &str, limit: usize) -> String {
+    if text.len() <= limit {
+        return text.to_owned();
+    }
+    let Some(offset) = text.rfind(DIRECTION_SECTION) else {
+        return fit_summary_section(text, limit);
+    };
+    let (history, direction) = text.split_at(offset);
+    let reserve = history
+        .len()
+        .min(af_desk_db::history_paging::CHAIN_SUMMARY_MAX_BYTES)
+        .min(limit / 2);
+    let direction = fit_summary_section(direction, limit - reserve);
+    let mut bounded = fit_summary_section(history, limit - direction.len());
+    bounded.push_str(&direction);
+    bounded
+}
 
 fn clip_summary_line(raw: &str, max_chars: usize) -> String {
     let compact: String = raw.split_whitespace().collect::<Vec<_>>().join(" ");
@@ -85,6 +126,14 @@ fn starter_suggestions_for_room(mode: &str, member_count: usize) -> Vec<Value> {
     }
 }
 
+fn scrub_summary_text(raw: &str, install_token: &str) -> String {
+    let clean = redact_sensitive_text_untruncated(raw);
+    if install_token.trim().is_empty() {
+        return clean;
+    }
+    clean.replace(install_token, "[REDACTED]")
+}
+
 fn build_chain_summary_payload(
     room: &Value,
     checkpoint_summary: Option<&str>,
@@ -97,11 +146,24 @@ fn build_chain_summary_payload(
         .map(Vec::as_slice)
         .unwrap_or(&[]);
 
-    let start_after_summary = messages
+    let boundary = messages
         .iter()
-        .rposition(|m| m.get("status").and_then(Value::as_str) == Some("summary"))
-        .map(|ix| ix + 1)
-        .unwrap_or(0);
+        .rposition(|m| m.get("status").and_then(Value::as_str) == Some("summary"));
+    let start_after_summary = boundary.map_or(0, |ix| ix + 1);
+    let prior_summary = boundary
+        .and_then(|ix| messages[ix].get("content").and_then(Value::as_str))
+        .map(|raw| {
+            raw.trim()
+                .trim_start_matches(SUMMARY_HEADING)
+                .trim()
+                .trim_start_matches(PRIOR_HEADING)
+                .trim()
+        })
+        .filter(|s| !s.is_empty())
+        .map(|raw| {
+            let clean = scrub_summary_text(raw, install_token);
+            bound_chain_summary(&clean, PRIOR_SUMMARY_MAX_BYTES)
+        });
     let relevant: Vec<&Value> = messages[start_after_summary..]
         .iter()
         .filter(|m| {
@@ -128,23 +190,22 @@ fn build_chain_summary_payload(
         if raw_text.is_empty() {
             continue;
         }
-        let mut clean = redact_sensitive_text_untruncated(raw_text);
-        if !install_token.trim().is_empty() {
-            clean = clean.replace(install_token, "[REDACTED]");
-        }
+        let clean = scrub_summary_text(raw_text, install_token);
         bullets.push(format!(
             "- **{sender}**: {}",
             clip_summary_line(&clean, SUMMARY_LINE_MAX_CHARS)
         ));
     }
 
-    let mut sections = vec!["## 이전 체인 컨텍스트 요약".to_string()];
+    let mut sections = vec![SUMMARY_HEADING.to_string()];
+    if let Some(prior) = prior_summary.as_deref() {
+        sections.push(format!("{PRIOR_HEADING}{prior}"));
+    }
     if let Some(cp) = checkpoint_summary.map(str::trim).filter(|s| !s.is_empty()) {
-        let mut clean_cp = redact_sensitive_text_untruncated(cp);
-        if !install_token.trim().is_empty() {
-            clean_cp = clean_cp.replace(install_token, "[REDACTED]");
-        }
-        sections.push(format!("### 누적 요약\n\n{clean_cp}"));
+        sections.push(format!(
+            "### 누적 요약\n\n{}",
+            scrub_summary_text(cp, install_token)
+        ));
     }
     if !bullets.is_empty() {
         sections.push(format!(
@@ -152,15 +213,16 @@ fn build_chain_summary_payload(
             bullets.len(),
             bullets.join("\n")
         ));
-    } else if checkpoint_summary.is_none() {
+    } else if checkpoint_summary.is_none() && prior_summary.is_none() {
         sections.push("_이전 체인에 요약할 대화가 없습니다._".to_string());
     }
+    let mut summary = sections.join("\n\n");
     if let Some(extra) = note.map(str::trim).filter(|s| !s.is_empty()) {
-        let clean_note = redact_sensitive_text_untruncated(extra);
-        sections.push(format!("### 새 체인 방향\n\n{clean_note}"));
+        summary.push_str(DIRECTION_SECTION);
+        summary.push_str(&scrub_summary_text(extra, install_token));
     }
     let headline = format!("이전 체인 요약 ({}건 반영)", bullets.len());
-    (sections.join("\n\n"), headline)
+    (summary, headline)
 }
 
 async fn handle_get_summary(ctx: &Batch3Context<'_>, room_id: &str) -> Response<Full<Bytes>> {
@@ -480,5 +542,145 @@ pub(crate) async fn handle(
             handle_room_queue(method, ctx, &room_id, Some(qid)).await
         }
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const K1: &str = "AZURE-MAPLE-7291";
+
+    fn prior_summary_room(extra: Vec<Value>) -> Value {
+        let mut messages = vec![
+            json!({
+                "messageId": "m-old", "chainId": "chain_old", "seqOrder": 0,
+                "senderRole": "user", "content": "OLD_RAW_BEFORE_FIRST_SUMMARY",
+            }),
+            json!({
+                "messageId": "m-sum-1", "chainId": "chain_sum", "seqOrder": 1,
+                "senderRole": "system", "authorRef": "summary", "status": "summary",
+                "content": format!("## 이전 체인 컨텍스트 요약\n\n- **owner**: project code {K1}"),
+            }),
+        ];
+        messages.extend(extra);
+        json!({ "messages": messages })
+    }
+
+    #[test]
+    fn repeated_compaction_without_new_turns_carries_prior_summary() {
+        let room = prior_summary_room(Vec::new());
+        let (summary, _) = build_chain_summary_payload(&room, None, None, "install-token-x");
+        assert_eq!(summary.matches(K1).count(), 1, "{summary}");
+        assert!(
+            !summary.contains("OLD_RAW_BEFORE_FIRST_SUMMARY"),
+            "{summary}"
+        );
+    }
+
+    #[test]
+    fn repeated_compaction_carries_prior_summary_and_new_turns_once() {
+        let room = prior_summary_room(vec![json!({
+            "messageId": "m-new", "chainId": "chain_sum", "seqOrder": 2,
+            "senderRole": "assistant", "senderBotId": "bot-a",
+            "content": "NEW_TURN_AFTER_SUMMARY install-token-x",
+        })]);
+        let (summary, _) = build_chain_summary_payload(
+            &room,
+            Some("[bot-a #2]: NEW_TURN_AFTER_SUMMARY"),
+            None,
+            "install-token-x",
+        );
+        assert_eq!(summary.matches(K1).count(), 1, "{summary}");
+        assert!(summary.contains("NEW_TURN_AFTER_SUMMARY"), "{summary}");
+        assert!(!summary.contains("install-token-x"), "{summary}");
+        assert!(
+            !summary.contains("OLD_RAW_BEFORE_FIRST_SUMMARY"),
+            "{summary}"
+        );
+    }
+
+    #[test]
+    fn oversized_korean_summary_keeps_latest_turns_and_direction_after_recompaction() {
+        let messages: Vec<_> = (0..16)
+            .map(|i| json!({"senderRole": "user", "content": format!("TURN_{i:02} {} 완료{i:02}", "한".repeat(204))}))
+            .collect();
+        let (summary, _) = build_chain_summary_payload(
+            &json!({"messages":messages}),
+            None,
+            Some("다음에는 배포만 확인\n지시 끝"),
+            "",
+        );
+        assert!(summary.len() > 8_192);
+        let mut current = summary;
+        for _ in 0..3 {
+            let entry = json!({"status":"summary","senderRole":"system","originClass":"system","content":current});
+            let transcript = crate::room_runner::format_shared_room_transcript_with_summary(
+                &[
+                    json!({"content":"OLD_UNSUMMARIZED"}),
+                    entry.clone(),
+                    json!({"content":"NEXT_TURN"}),
+                ],
+                &Default::default(),
+                None,
+                None,
+            )
+            .unwrap();
+            let quoted = transcript
+                .split_once("<quoted_room_history>\n")
+                .unwrap()
+                .1
+                .split_once("\n</quoted_room_history>")
+                .unwrap()
+                .0;
+            assert!(quoted.contains("다음에는 배포만 확인\n지시 끝"));
+            assert!(quoted.contains("완료14\n- **user**: TURN_15"));
+            assert_eq!(quoted.matches("완료15").count(), 1);
+            assert!(!quoted.contains("OLD_UNSUMMARIZED"));
+            assert!(quoted.contains("NEXT_TURN"));
+            assert!(quoted.rsplit_once('\n').unwrap().0.len() <= 8_192);
+            current = build_chain_summary_payload(&json!({"messages":[entry]}), None, None, "").0;
+            assert_eq!(current.matches("### 직전 요약").count(), 1);
+            assert!(
+                current.len()
+                    <= SUMMARY_HEADING.len() + 2 + PRIOR_HEADING.len() + PRIOR_SUMMARY_MAX_BYTES
+            );
+        }
+    }
+
+    #[test]
+    fn summary_budget_keeps_small_inputs_exact_and_never_splits_utf8() {
+        let text = format!(
+            "{SUMMARY_HEADING}\n\n{}{DIRECTION_SECTION}다음 단계 🧭",
+            "거래".repeat(24)
+        );
+        for limit in 0..=text.len() {
+            let bounded = bound_chain_summary(&text, limit);
+            assert!(bounded.len() <= limit);
+            if limit == text.len() {
+                assert_eq!(bounded, text);
+            }
+        }
+    }
+
+    #[test]
+    fn oversized_direction_keeps_both_ends_and_redacts_install_token() {
+        let (summary, _) = build_chain_summary_payload(
+            &json!({"messages":[{"senderRole":"user","content":"LATEST_REPLY"}]}),
+            None,
+            Some(&format!(
+                "방향 시작 {} 방향 끝 install-token-x",
+                "🧭".repeat(3000)
+            )),
+            "install-token-x",
+        );
+        assert!(!summary.contains("install-token-x"));
+        let transcript = crate::room_runner::format_shared_room_transcript_with_summary(
+            &[json!({"status":"summary","senderRole":"system","originClass":"system","content":summary})],
+            &Default::default(), None, None,
+        ).unwrap();
+        for value in ["LATEST_REPLY", "방향 시작", "방향 끝", "[REDACTED]"] {
+            assert!(transcript.contains(value), "{value}");
+        }
     }
 }

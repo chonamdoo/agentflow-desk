@@ -12785,18 +12785,18 @@ impl BotsPane {
         let drop_border = palette.active_border();
         let drop_bg = palette.tint_bg(palette.ember);
         let pane_for_room_remove = cx.entity().clone();
-        let mut composer_card =
-            render_composer_card("bots-room-composer-card", palette, is_focused && !disabled)
-                .drag_over::<ExternalPaths>(move |style, _, _, _| {
-                    if disabled {
-                        style
-                    } else {
-                        style.border_color(drop_border).bg(drop_bg)
-                    }
-                })
-                .on_drop::<ExternalPaths>(cx.listener(|this, paths: &ExternalPaths, _, cx| {
-                    this.add_attachment_paths(paths.paths(), cx);
-                }));
+        let mut composer_card = render_composer_card(palette, is_focused && !disabled)
+            .id("bots-room-composer-card")
+            .drag_over::<ExternalPaths>(move |style, _, _, _| {
+                if disabled {
+                    style
+                } else {
+                    style.border_color(drop_border).bg(drop_bg)
+                }
+            })
+            .on_drop::<ExternalPaths>(cx.listener(|this, paths: &ExternalPaths, _, cx| {
+                this.add_attachment_paths(paths.paths(), cx);
+            }));
 
         if let Some(chips) = render_attachment_chips(
             "bots-room-attach",
@@ -13418,10 +13418,11 @@ impl BotsPane {
             .flex_col()
             .gap(px(6.0))
             .when_some(self.layout_probe.clone(), |el, probe| {
+                let id = crate::composer::composer_probe_id(&composer_card);
                 el.on_children_prepainted(move |children, _, _| {
                     if let Ok(mut map) = probe.lock() {
-                        if let Some(b) = children.first().copied() {
-                            map.insert("bots-room-composer-card", b);
+                        if let (Some(key), Some(b)) = (id, children.first().copied()) {
+                            map.insert(key, b);
                         }
                         if let Some(b) = children.get(1).copied() {
                             map.insert("bots-room-workspace-footer", b);
@@ -13771,7 +13772,8 @@ impl BotsPane {
         let drop_border = palette.active_border();
         let drop_bg = palette.tint_bg(palette.ember);
         let pane_for_remove = cx.entity().clone();
-        let mut card = render_composer_card("bots-composer-card", palette, is_focused && !disabled)
+        let mut card = render_composer_card(palette, is_focused && !disabled)
+            .id("bots-composer-card")
             .drag_over::<ExternalPaths>(move |style, _, _, _| {
                 if disabled {
                     style
@@ -13980,16 +13982,20 @@ impl BotsPane {
             .pb(px(spacing::COMPOSER_BOTTOM_PAD_PX))
             .flex()
             .justify_center()
-            .when_some(self.layout_probe.clone(), |el, probe| {
-                el.on_children_prepainted(move |children, _, _| {
-                    if let Ok(mut map) = probe.lock()
-                        && let Some(b) = children.first().copied()
-                    {
-                        map.insert("bots-composer-card", b);
-                    }
-                })
-            })
-            .child(wrapper.child(card))
+            .child(
+                wrapper
+                    .when_some(self.layout_probe.clone(), |el, probe| {
+                        let id = crate::composer::composer_probe_id(&card);
+                        el.on_children_prepainted(move |children, _, _| {
+                            if let (Some(key), Some(b)) = (id, children.last().copied())
+                                && let Ok(mut map) = probe.lock()
+                            {
+                                map.insert(key, b);
+                            }
+                        })
+                    })
+                    .child(card),
+            )
     }
 
     fn render_bot_instructions_card(

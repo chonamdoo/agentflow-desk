@@ -2,11 +2,12 @@ use std::path::Path;
 
 use serde_json::{Value, json};
 
+use af_protocol::policy::ProviderContractInput;
+
 use super::{
-    BotRouting, Capabilities, ReadOnlySupport, ResolvedPermission, SkillTransport,
-    StructuredProgressSupport, SupportedProvider, UsageMode, read_only_supported,
+    BotRouting, Capabilities, ReadOnlySupport, SkillTransport, StructuredProgressSupport,
+    SupportedProvider, UsageMode, read_only_supported,
 };
-use crate::session_runner::{ToolProfile, TurnPermissionPolicy};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ProviderClass {
@@ -179,8 +180,6 @@ impl ProviderContractRejection {
 pub struct ProviderContractAction<'a> {
     pub provider_id: &'a str,
     pub feature: ContractFeature,
-    pub requested_permission: Option<ResolvedPermission>,
-    pub parent_permission_ceiling: Option<ResolvedPermission>,
     pub requested_owner_id: Option<&'a str>,
     pub actual_parent_owner_id: Option<&'a str>,
     pub forwards_credentials: bool,
@@ -551,25 +550,6 @@ pub fn lookup_provider_contract(raw_id: &str) -> Option<ProviderContractSpec> {
         })
 }
 
-fn permission_rank(policy: TurnPermissionPolicy) -> u8 {
-    match policy {
-        TurnPermissionPolicy::ReadOnly => 0,
-        TurnPermissionPolicy::UnattendedReject => 1,
-        TurnPermissionPolicy::Supervised => 2,
-        TurnPermissionPolicy::BotWorkspaceWrite => 3,
-        TurnPermissionPolicy::WorkspaceAutoEdit => 4,
-        TurnPermissionPolicy::FullBypass => 5,
-    }
-}
-
-fn profile_rank(profile: ToolProfile) -> u8 {
-    match profile {
-        ToolProfile::NoTools => 0,
-        ToolProfile::ReadOnlyExplorer => 1,
-        ToolProfile::WriteWorker => 2,
-    }
-}
-
 pub fn is_loopback_host(host: &str) -> bool {
     let trimmed = host.trim().trim_matches(['[', ']']);
     if trimmed.eq_ignore_ascii_case("localhost") {
@@ -637,19 +617,6 @@ pub fn evaluate_provider_contract_action(
         });
     }
 
-    if let (Some(req_perm), Some(ceiling)) = (
-        action.requested_permission,
-        action.parent_permission_ceiling,
-    ) && spec.delegation.child_cannot_escalate_parent
-        && (permission_rank(req_perm.policy()) > permission_rank(ceiling.policy())
-            || profile_rank(req_perm.profile()) > profile_rank(ceiling.profile()))
-    {
-        return Err(ProviderContractRejection::PermissionEscalation {
-            provider: spec.id.to_string(),
-            reason: "requested_permission_exceeds_parent_ceiling",
-        });
-    }
-
     let supported = match action.feature {
         ContractFeature::ChatTurn => spec.supports_chat_turns,
         ContractFeature::ResumeTurn => {
@@ -677,6 +644,41 @@ pub fn evaluate_provider_contract_action(
     }
 
     Ok(spec)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AccountProviderKind<'a> {
+    Absent,
+    Known(&'a str),
+    Unreadable,
+}
+
+pub fn provider_contract_policy_input(
+    provider_id: &str,
+    accounts: &[AccountProviderKind<'_>],
+    cross_parent_control: bool,
+) -> ProviderContractInput {
+    let Some(spec) = lookup_provider_contract(provider_id) else {
+        return ProviderContractInput {
+            cross_parent_control,
+            ..ProviderContractInput::default()
+        };
+    };
+    let account_owner_differs = accounts.iter().any(|account| match account {
+        AccountProviderKind::Absent => false,
+        AccountProviderKind::Unreadable => true,
+        AccountProviderKind::Known(kind) => {
+            let kind = kind.trim();
+            kind.is_empty()
+                || lookup_provider_contract(kind).is_none_or(|owner| owner.id != spec.id)
+        }
+    });
+    ProviderContractInput {
+        forwards_credentials: spec.auth.allows_credential_forwarding || account_owner_differs,
+        completion_spoofing: !spec.events.forbids_completion_spoofing,
+        cross_parent_control,
+        unsupported: !spec.supports_chat_turns || !contract_invariants_valid(&spec),
+    }
 }
 
 pub fn normalize_usage_metric(value: Option<f64>) -> Value {
@@ -724,5 +726,36 @@ mod tests {
             assert_eq!(spec.skill_delivery.transport, SkillTransport::Host);
             assert!(!spec.skill_delivery.host_body_and_event_verified);
         }
+    }
+
+    #[test]
+    fn contract_policy_input_checks_every_candidate_account_and_fails_closed_on_unreadable() {
+        let own = AccountProviderKind::Known("claude");
+        let other = AccountProviderKind::Known("codex");
+        assert_eq!(
+            provider_contract_policy_input("claude", &[own, AccountProviderKind::Absent], false),
+            ProviderContractInput::default()
+        );
+        assert!(
+            provider_contract_policy_input("claude", &[own, other], false).forwards_credentials
+        );
+        assert!(
+            provider_contract_policy_input("claude", &[AccountProviderKind::Absent, other], false)
+                .forwards_credentials
+        );
+        assert!(
+            provider_contract_policy_input("claude", &[AccountProviderKind::Unreadable], false)
+                .forwards_credentials
+        );
+        assert!(provider_contract_policy_input("claude", &[own], true).cross_parent_control);
+        assert!(
+            provider_contract_policy_input("claude", &[AccountProviderKind::Known(" ")], false)
+                .forwards_credentials
+        );
+        assert_eq!(
+            provider_contract_policy_input("cursor", &[other], false),
+            ProviderContractInput::default()
+        );
+        assert!(provider_contract_policy_input("cursor", &[], true).cross_parent_control);
     }
 }

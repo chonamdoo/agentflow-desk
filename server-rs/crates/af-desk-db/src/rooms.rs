@@ -1269,6 +1269,24 @@ pub(crate) fn open_fresh_chain_tx(
     Ok(chain_id)
 }
 
+fn summary_chain_awaits_owner_turn_tx(tx: &Connection, room: &RoomRow) -> Result<bool, DbError> {
+    let Some(cid) = room.active_chain_id.as_deref() else {
+        return Ok(false);
+    };
+    let (open, total, summaries): (bool, i64, i64) = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM p4_room_chains WHERE chain_id = ?1 AND status = 'open'),
+                COUNT(*),
+                COUNT(CASE WHEN json_valid(envelope_xml)
+                            AND json_extract(envelope_xml, '$.status') = 'summary'
+                           THEN 1 END)
+         FROM p4_room_messages
+         WHERE room_id = ?2 AND chain_id = ?1",
+        params![cid, room.room_id],
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+    )?;
+    Ok(open && summaries > 0 && summaries == total)
+}
+
 fn ensure_active_chain_tx(
     tx: &Connection,
     room: &mut RoomRow,
@@ -3503,9 +3521,11 @@ impl DeskDb {
                     verify_turn_seq_cas(body, room.turn_seq)?;
                 }
                 let members = load_run_members(tx, &room, require_all)?;
-                let chain_id = if start_new_round
-                    || (origin_class == "owner" && room.state == "IDLE" && !handoff_flag)
-                {
+                let idle_owner_start =
+                    origin_class == "owner" && room.state == "IDLE" && !handoff_flag;
+                let fresh_idle_start =
+                    idle_owner_start && !summary_chain_awaits_owner_turn_tx(tx, &room)?;
+                let chain_id = if start_new_round || fresh_idle_start {
                     open_fresh_chain_tx(tx, &mut room, now)?
                 } else {
                     ensure_active_chain_tx(tx, &mut room, now)?
@@ -5826,5 +5846,115 @@ mod tests {
             .expect("long utf8 decision");
         assert_eq!(long_utf8.effect, crate::bot_policy::DecisionEffect::Allow);
         assert_eq!(long_utf8.effective_class, ActionClass::AfDelegate);
+    }
+
+    fn summarized_idle_room(db: &DeskDb, room_id: &str) -> String {
+        db.create_or_upsert_p4_room(&json!({
+            "roomId": room_id, "mode": "pipeline", "members": ["bot-a", "bot-b"]
+        }))
+        .expect("create room");
+        db.send_p4_room_message(room_id, &json!({ "content": "pre summary round" }))
+            .expect("pre summary owner message");
+        set_room_state_for_test(db, room_id, "COMPLETED");
+        let summarized = db
+            .summarize_p4_room_to_new_chain(room_id, "summary body K1", "headline", None, false)
+            .expect("summarize into new chain");
+        assert_eq!(summarized["room"]["state"], "IDLE");
+        summarized["newChainId"]
+            .as_str()
+            .expect("new chain id")
+            .to_string()
+    }
+
+    fn set_room_state_for_test(db: &DeskDb, room_id: &str, state: &str) {
+        db.with_conn(|conn| {
+            conn.execute(
+                "UPDATE p4_rooms SET state = ?1, turn_owner = NULL WHERE room_id = ?2",
+                params![state, room_id],
+            )?;
+            Ok(())
+        })
+        .expect("set room state");
+    }
+
+    #[test]
+    fn idle_summary_only_chain_carries_over_to_first_owner_message() {
+        let db = test_db();
+        let summary_chain = summarized_idle_room(&db, "carry");
+        let sent = db
+            .send_p4_room_message("carry", &json!({ "content": "first after summary" }))
+            .expect("first post-summary owner message");
+        assert_eq!(sent["activeChainId"], summary_chain.as_str());
+        let room = db.get_p4_room("carry").expect("room");
+        assert_eq!(room["activeChainId"], summary_chain.as_str());
+        let owner_msg = room["messages"]
+            .as_array()
+            .expect("messages")
+            .iter()
+            .find(|m| m["content"] == "first after summary")
+            .cloned()
+            .expect("owner message persisted");
+        assert_eq!(owner_msg["chainId"], summary_chain.as_str());
+    }
+
+    #[test]
+    fn idle_after_summary_chain_has_owner_turn_opens_fresh_chain() {
+        let db = test_db();
+        let summary_chain = summarized_idle_room(&db, "fresh");
+        db.send_p4_room_message("fresh", &json!({ "content": "first after summary" }))
+            .expect("first post-summary owner message");
+        set_room_state_for_test(&db, "fresh", "IDLE");
+        let second = db
+            .send_p4_room_message("fresh", &json!({ "content": "second idle start" }))
+            .expect("second idle owner message");
+        let second_chain = second["activeChainId"]
+            .as_str()
+            .expect("chain id")
+            .to_string();
+        assert_ne!(second_chain, summary_chain);
+        set_room_state_for_test(&db, "fresh", "COMPLETED");
+        let resumed = db
+            .send_p4_room_message("fresh", &json!({ "content": "completed follow up" }))
+            .expect("completed follow-up owner message");
+        assert_ne!(resumed["activeChainId"], second_chain.as_str());
+        assert_ne!(resumed["activeChainId"], summary_chain.as_str());
+    }
+
+    #[test]
+    fn idle_new_room_and_closed_summary_chain_open_fresh_chains() {
+        let db = test_db();
+        db.create_or_upsert_p4_room(&json!({ "roomId": "plain", "members": ["bot-a"] }))
+            .expect("create room");
+        let first = db
+            .send_p4_room_message("plain", &json!({ "content": "hello" }))
+            .expect("first owner message");
+        assert!(first["activeChainId"].as_str().is_some());
+
+        let summary_chain = summarized_idle_room(&db, "closed");
+        db.with_conn(|conn| {
+            conn.execute(
+                "UPDATE p4_room_chains SET status = 'closed' WHERE chain_id = ?1",
+                [&summary_chain],
+            )?;
+            Ok(())
+        })
+        .expect("close summary chain");
+        let after_close = db
+            .send_p4_room_message("closed", &json!({ "content": "after close" }))
+            .expect("owner message after closed summary chain");
+        assert_ne!(after_close["activeChainId"], summary_chain.as_str());
+    }
+
+    #[test]
+    fn halted_resume_after_summary_carryover_opens_fresh_chain() {
+        let db = test_db();
+        let summary_chain = summarized_idle_room(&db, "halted");
+        db.send_p4_room_message("halted", &json!({ "content": "first after summary" }))
+            .expect("first post-summary owner message");
+        set_room_state_for_test(&db, "halted", "HALTED_LOOP");
+        let resumed = db
+            .send_p4_room_message("halted", &json!({ "resume": true }))
+            .expect("resume halted room");
+        assert_ne!(resumed["activeChainId"], summary_chain.as_str());
     }
 }

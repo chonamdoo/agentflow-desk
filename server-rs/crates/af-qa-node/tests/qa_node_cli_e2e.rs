@@ -15,8 +15,8 @@ use af_qa_node::client::{
 use af_qa_node::config::{NodeConfig, load_config, save_config_atomic, validate_desk_url};
 use af_qa_node::executor::{
     AppQaCliExecutor, ExecutionHandle, ExecutionOutput, ProducedArtifact, QaExecutor, QaJobContext,
-    QaVerdict, capture_process_identity, is_process_group_alive, map_closed_world_verdict,
-    parse_app_qa_summary_v2, validate_suite_id,
+    QaVerdict, capture_process_identity, is_process_group_alive, is_safe_child_pgid,
+    map_closed_world_verdict, parse_app_qa_summary_v2, validate_suite_id,
 };
 use af_qa_node::journal::{JobJournal, JournalEntry, JournalState};
 use af_qa_node::probe::{
@@ -98,6 +98,10 @@ struct MockDeskState {
     claimed_jobs: VecDeque<ClaimedJob>,
     heartbeat_mode: HeartbeatMode,
     fail_cancel_ack_409: bool,
+    cancel_ack_unavailable: u32,
+    cancel_ack_rejections: VecDeque<StatusCode>,
+    cancel_ack_pid_file: Option<PathBuf>,
+    observed_pgid_alive_on_first_cancel_ack: Option<(Option<u32>, bool)>,
     artifact_mode: ArtifactMode,
     observed_pgid_alive_on_report: Option<(u32, bool)>,
     watch_pgid_on_report: Option<u32>,
@@ -114,6 +118,10 @@ impl MockDeskState {
             claimed_jobs: VecDeque::new(),
             heartbeat_mode: HeartbeatMode::Ok,
             fail_cancel_ack_409: false,
+            cancel_ack_unavailable: 0,
+            cancel_ack_rejections: VecDeque::new(),
+            cancel_ack_pid_file: None,
+            observed_pgid_alive_on_first_cancel_ack: None,
             artifact_mode: ArtifactMode::Ok,
             observed_pgid_alive_on_report: None,
             watch_pgid_on_report: None,
@@ -262,7 +270,18 @@ async fn handle_mock_request(
                 }),
             )
         } else if method == "POST" && path.ends_with("/heartbeat") {
-            match st.heartbeat_mode {
+            let child_ready = st.cancel_ack_pid_file.as_ref().is_none_or(|pid_file| {
+                fs::read_to_string(pid_file)
+                    .ok()
+                    .and_then(|raw| raw.trim().parse::<u32>().ok())
+                    .is_some()
+            });
+            let mode = if child_ready {
+                st.heartbeat_mode.clone()
+            } else {
+                HeartbeatMode::Ok
+            };
+            match mode {
                 HeartbeatMode::Ok => (
                     StatusCode::OK,
                     json!({
@@ -292,7 +311,42 @@ async fn handle_mock_request(
                 ),
             }
         } else if method == "POST" && path.ends_with("/cancel-ack") {
-            if st.fail_cancel_ack_409 {
+            if st.observed_pgid_alive_on_first_cancel_ack.is_none()
+                && let Some(pid_file) = st.cancel_ack_pid_file.clone()
+            {
+                let pgid = fs::read_to_string(&pid_file)
+                    .ok()
+                    .and_then(|raw| raw.trim().parse::<u32>().ok());
+                let alive = pgid.is_none_or(is_process_group_alive);
+                st.observed_pgid_alive_on_first_cancel_ack = Some((pgid, alive));
+            }
+            if let Some(status) = st.cancel_ack_rejections.pop_front() {
+                let code = if status == StatusCode::UNAUTHORIZED {
+                    "unauthorized"
+                } else {
+                    "forbidden"
+                };
+                (
+                    status,
+                    json!({
+                        "error": {
+                            "code": code,
+                            "message": "Node token rejected"
+                        }
+                    }),
+                )
+            } else if st.cancel_ack_unavailable > 0 {
+                st.cancel_ack_unavailable -= 1;
+                (
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    json!({
+                        "error": {
+                            "code": "unavailable",
+                            "message": "Server busy"
+                        }
+                    }),
+                )
+            } else if st.fail_cancel_ack_409 {
                 (
                     StatusCode::CONFLICT,
                     json!({
@@ -754,6 +808,7 @@ async fn server_cancel_during_heartbeat_kills_child_process_group_and_sends_canc
     let (base_url, srv) = spawn_mock_desk(Arc::clone(&state)).await;
 
     let pid_file = root.join("child.pid");
+    state.lock().expect("lock").cancel_ack_pid_file = Some(pid_file.clone());
     let slow_script = root.join("slow-app-qa.sh");
     let script = format!(
         "#!/bin/sh\necho $$ > \"{}\"\nsleep 30 &\nwait\n",
@@ -788,14 +843,7 @@ async fn server_cancel_during_heartbeat_kills_child_process_group_and_sends_canc
         }
     );
 
-    if let Ok(pid_raw) = fs::read_to_string(&pid_file)
-        && let Ok(pgid) = pid_raw.trim().parse::<u32>()
-    {
-        assert!(
-            !is_process_group_alive(pgid),
-            "cancelled child process group {pgid} must be dead"
-        );
-    }
+    assert_child_dead_before_first_cancel_ack(&state, &pid_file);
 
     let st = state.lock().expect("lock");
     let cancel_ack = st
@@ -808,6 +856,282 @@ async fn server_cancel_during_heartbeat_kills_child_process_group_and_sends_canc
         !st.requests.iter().any(|r| r.path.ends_with("/report")),
         "cancelled attempt must not post report"
     );
+
+    srv.abort();
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
+async fn cancel_ack_is_retried_after_transient_server_errors() {
+    let root = temp_dir("cancel-retry");
+    let secret_token = "cds_cancel_retry_token_4455";
+    let state = Arc::new(Mutex::new(MockDeskState::new(secret_token)));
+    {
+        let mut st = state.lock().expect("lock");
+        st.claimed_jobs
+            .push_back(make_claimed_job("req-cancel-retry", "lease-cancel-retry"));
+        st.heartbeat_mode = HeartbeatMode::CancelRequested;
+        st.cancel_ack_unavailable = 2;
+    }
+    let (base_url, srv) = spawn_mock_desk(Arc::clone(&state)).await;
+
+    let pid_file = root.join("child.pid");
+    state.lock().expect("lock").cancel_ack_pid_file = Some(pid_file.clone());
+    let slow_script = root.join("slow-app-qa.sh");
+    let script = format!(
+        "#!/bin/sh\necho $$ > \"{}\"\nsleep 30 &\nwait\n",
+        pid_file.display()
+    );
+    write_executable_script(&slow_script, &script);
+
+    let cfg = make_config(&base_url, secret_token);
+    let mut opts = RunOptions::from_config_path(&root.join("config.json"));
+    opts.once = true;
+    opts.heartbeat_interval = Duration::from_millis(75);
+
+    let runner = QaNodeRunner::new(
+        cfg,
+        Arc::new(make_android_probe()),
+        Arc::new(AppQaCliExecutor::new(&slow_script)),
+        opts,
+    )
+    .expect("create runner");
+
+    let outcome = tokio::time::timeout(Duration::from_secs(10), runner.run_once())
+        .await
+        .expect("cancel must complete promptly")
+        .expect("run_once cancel");
+    assert_eq!(
+        outcome,
+        RunOnceOutcome::Cancelled {
+            request_id: "req-cancel-retry".to_string(),
+            platform: "android".to_string(),
+            attempt: 1,
+            lease_id: "lease-cancel-retry".to_string(),
+        }
+    );
+
+    assert_child_dead_before_first_cancel_ack(&state, &pid_file);
+
+    let st = state.lock().expect("lock");
+    let acks: Vec<_> = st
+        .requests
+        .iter()
+        .filter(|r| r.path == "/api/qa-node/jobs/req-cancel-retry/android/1/cancel-ack")
+        .collect();
+    assert_eq!(acks.len(), 3);
+    assert!(
+        acks.iter()
+            .all(|r| r.json()["leaseId"] == "lease-cancel-retry")
+    );
+    assert_eq!(st.cancel_ack_unavailable, 0);
+    assert!(
+        !st.requests.iter().any(|r| r.path.ends_with("/report")),
+        "cancelled attempt must not post report"
+    );
+
+    srv.abort();
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
+async fn cancel_ack_left_pending_is_sent_again_by_journal_recovery() {
+    let root = temp_dir("cancel-pending");
+    let secret_token = "cds_cancel_pending_token_7788";
+    let state = Arc::new(Mutex::new(MockDeskState::new(secret_token)));
+    {
+        let mut st = state.lock().expect("lock");
+        st.claimed_jobs.push_back(make_claimed_job(
+            "req-cancel-pending",
+            "lease-cancel-pending",
+        ));
+        st.heartbeat_mode = HeartbeatMode::CancelRequested;
+        st.cancel_ack_unavailable = 4;
+    }
+    let (base_url, srv) = spawn_mock_desk(Arc::clone(&state)).await;
+
+    let pid_file = root.join("child.pid");
+    state.lock().expect("lock").cancel_ack_pid_file = Some(pid_file.clone());
+    let slow_script = root.join("slow-app-qa.sh");
+    let script = format!(
+        "#!/bin/sh\necho $$ > \"{}\"\nsleep 30 &\nwait\n",
+        pid_file.display()
+    );
+    write_executable_script(&slow_script, &script);
+
+    let cfg = make_config(&base_url, secret_token);
+    let mut opts = RunOptions::from_config_path(&root.join("config.json"));
+    let jdir = opts.journal_dir.clone();
+    opts.once = true;
+    opts.heartbeat_interval = Duration::from_millis(75);
+
+    let runner = QaNodeRunner::new(
+        cfg,
+        Arc::new(make_android_probe()),
+        Arc::new(AppQaCliExecutor::new(&slow_script)),
+        opts,
+    )
+    .expect("create runner");
+
+    let outcome = tokio::time::timeout(Duration::from_secs(10), runner.run_once())
+        .await
+        .expect("cancel must complete promptly")
+        .expect("run_once cancel");
+    assert_eq!(
+        outcome,
+        RunOnceOutcome::Cancelled {
+            request_id: "req-cancel-pending".to_string(),
+            platform: "android".to_string(),
+            attempt: 1,
+            lease_id: "lease-cancel-pending".to_string(),
+        }
+    );
+
+    assert_child_dead_before_first_cancel_ack(&state, &pid_file);
+
+    let pending = JobJournal::new(jdir.clone())
+        .list_entries()
+        .expect("list journal");
+    assert!(pending.iter().any(|e| matches!(
+        &e.state,
+        JournalState::CancelAcking { lease_id } if lease_id == "lease-cancel-pending"
+    )));
+    assert_eq!(state.lock().expect("lock").cancel_ack_unavailable, 0);
+
+    assert_eq!(runner.recover_stale_journals().await.expect("recover"), 1);
+    let settled = JobJournal::new(jdir).list_entries().expect("list journal");
+    assert!(settled.iter().any(|e| matches!(
+        &e.state,
+        JournalState::Completed { lease_id, outcome }
+            if lease_id == "lease-cancel-pending" && outcome == "cancelled"
+    )));
+    let st = state.lock().expect("lock");
+    assert_eq!(
+        st.requests
+            .iter()
+            .filter(|r| r.path == "/api/qa-node/jobs/req-cancel-pending/android/1/cancel-ack")
+            .count(),
+        5
+    );
+    drop(st);
+
+    srv.abort();
+    let _ = fs::remove_dir_all(&root);
+}
+
+fn assert_child_dead_before_first_cancel_ack(state: &Arc<Mutex<MockDeskState>>, pid_file: &Path) {
+    let pgid = fs::read_to_string(pid_file)
+        .expect("child must write its pid file")
+        .trim()
+        .parse::<u32>()
+        .expect("child pid file must hold a valid pid");
+    assert!(
+        is_safe_child_pgid(pgid),
+        "child pid {pgid} must be a real child"
+    );
+    assert_eq!(
+        state
+            .lock()
+            .expect("lock")
+            .observed_pgid_alive_on_first_cancel_ack,
+        Some((Some(pgid), false)),
+        "child process group must be dead when the first cancel-ack arrives"
+    );
+    assert!(!is_process_group_alive(pgid));
+}
+
+#[tokio::test]
+async fn cancel_ack_rejected_by_auth_stays_pending_until_recovery_succeeds() {
+    let root = temp_dir("cancel-auth");
+    let secret_token = "cds_cancel_auth_token_6611";
+    let state = Arc::new(Mutex::new(MockDeskState::new(secret_token)));
+    {
+        let mut st = state.lock().expect("lock");
+        st.claimed_jobs
+            .push_back(make_claimed_job("req-cancel-auth", "lease-cancel-auth"));
+        st.heartbeat_mode = HeartbeatMode::CancelRequested;
+        st.cancel_ack_rejections =
+            VecDeque::from([StatusCode::UNAUTHORIZED, StatusCode::FORBIDDEN]);
+    }
+    let (base_url, srv) = spawn_mock_desk(Arc::clone(&state)).await;
+
+    let pid_file = root.join("child.pid");
+    state.lock().expect("lock").cancel_ack_pid_file = Some(pid_file.clone());
+    let slow_script = root.join("slow-app-qa.sh");
+    let script = format!(
+        "#!/bin/sh\necho $$ > \"{}\"\nsleep 30 &\nwait\n",
+        pid_file.display()
+    );
+    write_executable_script(&slow_script, &script);
+
+    let cfg = make_config(&base_url, secret_token);
+    let mut opts = RunOptions::from_config_path(&root.join("config.json"));
+    let jdir = opts.journal_dir.clone();
+    opts.once = true;
+    opts.heartbeat_interval = Duration::from_millis(75);
+
+    let runner = QaNodeRunner::new(
+        cfg,
+        Arc::new(make_android_probe()),
+        Arc::new(AppQaCliExecutor::new(&slow_script)),
+        opts,
+    )
+    .expect("create runner");
+
+    let outcome = tokio::time::timeout(Duration::from_secs(10), runner.run_once())
+        .await
+        .expect("cancel must complete promptly")
+        .expect("run_once cancel");
+    assert_eq!(
+        outcome,
+        RunOnceOutcome::Cancelled {
+            request_id: "req-cancel-auth".to_string(),
+            platform: "android".to_string(),
+            attempt: 1,
+            lease_id: "lease-cancel-auth".to_string(),
+        }
+    );
+    assert_child_dead_before_first_cancel_ack(&state, &pid_file);
+
+    let pending_state = |dir: &PathBuf| {
+        JobJournal::new(dir.clone())
+            .list_entries()
+            .expect("list journal")
+            .into_iter()
+            .map(|e| e.state)
+            .collect::<Vec<_>>()
+    };
+    let acking = JournalState::CancelAcking {
+        lease_id: "lease-cancel-auth".to_string(),
+    };
+    assert_eq!(pending_state(&jdir), vec![acking.clone()]);
+
+    assert_eq!(runner.recover_stale_journals().await.expect("recover"), 0);
+    assert_eq!(pending_state(&jdir), vec![acking]);
+
+    assert_eq!(runner.recover_stale_journals().await.expect("recover"), 1);
+    assert_eq!(
+        pending_state(&jdir),
+        vec![JournalState::Completed {
+            lease_id: "lease-cancel-auth".to_string(),
+            outcome: "cancelled".to_string(),
+        }]
+    );
+
+    let st = state.lock().expect("lock");
+    assert!(st.cancel_ack_rejections.is_empty());
+    assert_eq!(
+        st.requests
+            .iter()
+            .filter(|r| r.path == "/api/qa-node/jobs/req-cancel-auth/android/1/cancel-ack")
+            .count(),
+        3
+    );
+    assert!(
+        !st.requests.iter().any(|r| r.path.ends_with("/report")),
+        "cancelled attempt must not post report"
+    );
+    drop(st);
 
     srv.abort();
     let _ = fs::remove_dir_all(&root);
@@ -828,6 +1152,7 @@ async fn real_server_cancel_409_stale_lease_aborts_kills_child_closes_journal_wi
     let (base_url, srv) = spawn_mock_desk(Arc::clone(&state)).await;
 
     let pid_file = root.join("child.pid");
+    state.lock().expect("lock").cancel_ack_pid_file = Some(pid_file.clone());
     let slow_script = root.join("slow-app-qa.sh");
     let script = format!(
         "#!/bin/sh\necho $$ > \"{}\"\nsleep 30 &\nwait\n",
@@ -864,14 +1189,7 @@ async fn real_server_cancel_409_stale_lease_aborts_kills_child_closes_journal_wi
         }
     );
 
-    if let Ok(pid_raw) = fs::read_to_string(&pid_file)
-        && let Ok(pgid) = pid_raw.trim().parse::<u32>()
-    {
-        assert!(
-            !is_process_group_alive(pgid),
-            "aborted child process group {pgid} must be dead"
-        );
-    }
+    assert_child_dead_before_first_cancel_ack(&state, &pid_file);
 
     let entries = JobJournal::new(jdir).list_entries().expect("list journal");
     assert_eq!(entries.len(), 1);
@@ -887,6 +1205,13 @@ async fn real_server_cancel_409_stale_lease_aborts_kills_child_closes_journal_wi
     assert!(
         !st.requests.iter().any(|r| r.path.ends_with("/report")),
         "409 stale_lease cancel must never post report"
+    );
+    assert_eq!(
+        st.requests
+            .iter()
+            .filter(|r| r.path.ends_with("/cancel-ack"))
+            .count(),
+        1
     );
 
     srv.abort();

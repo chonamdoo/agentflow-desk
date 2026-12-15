@@ -346,10 +346,40 @@ impl QaNodeRunner {
                         Err(_) => {}
                     }
                 }
+                JournalState::CancelAcking { lease_id } => {
+                    if self.finish_cancel(&entry, &lease_id).await? {
+                        recovered += 1;
+                    }
+                }
                 JournalState::Completed { .. } => {}
             }
         }
         Ok(recovered)
+    }
+
+    async fn finish_cancel(
+        &self,
+        entry: &JournalEntry,
+        lease_id: &str,
+    ) -> Result<bool, RunnerError> {
+        let acking = entry.with_cancel_acking(lease_id.to_string());
+        self.journal.update_atomic(&acking)?;
+        let ack = self
+            .client
+            .cancel_ack(
+                &entry.request_id,
+                &entry.platform,
+                entry.attempt,
+                lease_id,
+                &self.config.node_id,
+            )
+            .await;
+        if !is_settled_cancel_ack(&ack) {
+            return Ok(false);
+        }
+        let completed = acking.with_completed(lease_id.to_string(), "cancelled");
+        self.journal.update_atomic(&completed)?;
+        Ok(true)
     }
 
     pub async fn run_once(&self) -> Result<RunOnceOutcome, RunnerError> {
@@ -518,18 +548,7 @@ impl QaNodeRunner {
         {
             Ok(resp) => resp,
             Err(err) if is_lease_abort_error(&err) => {
-                let _ = self
-                    .client
-                    .cancel_ack(
-                        &job.request_id,
-                        &job.platform,
-                        job.attempt,
-                        &job.lease_id,
-                        &self.config.node_id,
-                    )
-                    .await;
-                let completed = reserved_entry.with_completed(job.lease_id.clone(), "cancelled");
-                self.journal.update_atomic(&completed)?;
+                self.finish_cancel(&reserved_entry, &job.lease_id).await?;
                 return Ok(RunOnceOutcome::Cancelled {
                     request_id: job.request_id,
                     platform: job.platform,
@@ -546,18 +565,7 @@ impl QaNodeRunner {
         };
 
         if start_resp.should_cancel() {
-            let _ = self
-                .client
-                .cancel_ack(
-                    &job.request_id,
-                    &job.platform,
-                    job.attempt,
-                    &job.lease_id,
-                    &self.config.node_id,
-                )
-                .await;
-            let completed = reserved_entry.with_completed(job.lease_id.clone(), "cancelled");
-            self.journal.update_atomic(&completed)?;
+            self.finish_cancel(&reserved_entry, &job.lease_id).await?;
             return Ok(RunOnceOutcome::Cancelled {
                 request_id: job.request_id,
                 platform: job.platform,
@@ -614,15 +622,7 @@ impl QaNodeRunner {
                     ).await {
                         Ok(hb) if hb.should_cancel() => {
                             handle.cancel().await;
-                            let _ = self.client.cancel_ack(
-                                &job.request_id,
-                                &job.platform,
-                                job.attempt,
-                                &job.lease_id,
-                                &self.config.node_id,
-                            ).await;
-                            let completed = started_entry.with_completed(job.lease_id.clone(), "cancelled");
-                            self.journal.update_atomic(&completed)?;
+                            self.finish_cancel(&started_entry, &job.lease_id).await?;
                             return Ok(RunOnceOutcome::Cancelled {
                                 request_id: job.request_id,
                                 platform: job.platform,
@@ -632,15 +632,7 @@ impl QaNodeRunner {
                         }
                         Err(ref err) if is_lease_abort_error(err) => {
                             handle.cancel().await;
-                            let _ = self.client.cancel_ack(
-                                &job.request_id,
-                                &job.platform,
-                                job.attempt,
-                                &job.lease_id,
-                                &self.config.node_id,
-                            ).await;
-                            let completed = started_entry.with_completed(job.lease_id.clone(), "cancelled");
-                            self.journal.update_atomic(&completed)?;
+                            self.finish_cancel(&started_entry, &job.lease_id).await?;
                             return Ok(RunOnceOutcome::Cancelled {
                                 request_id: job.request_id,
                                 platform: job.platform,
@@ -818,6 +810,14 @@ fn build_interrupted_report(lease_id: &str, node_id: &str) -> ReportAttemptReque
 fn compute_report_sha256(req: &ReportAttemptRequest) -> String {
     let bytes = serde_json::to_vec(req).unwrap_or_default();
     af_redact::sha256_hex(&bytes)
+}
+
+fn is_settled_cancel_ack(ack: &Result<serde_json::Value, ClientError>) -> bool {
+    match ack {
+        Ok(_) => true,
+        Err(ClientError::HttpStatus { status: 409, .. }) => true,
+        Err(_) => false,
+    }
 }
 
 fn is_lease_abort_error(err: &ClientError) -> bool {

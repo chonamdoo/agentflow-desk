@@ -14,13 +14,14 @@ pub async fn handle(path: &str, ctx: &Batch1Context<'_>) -> Option<Response<Full
     if path == "/inbox" {
         let q = parse_query_map(ctx.raw_query);
         let status = q.get("status").cloned();
+        let session_id = q.get("sessionId").cloned();
         let project_id = q.get("projectId").cloned();
         let limit = q
             .get("limit")
             .and_then(|v| v.parse::<usize>().ok())
             .unwrap_or(200);
-        let computed = match (&ctx.af_attach, status.as_deref()) {
-            (Some(view), None | Some("open")) => view.computed_inbox(project_id.as_deref()),
+        let computed = match (&ctx.af_attach, status.as_deref(), &session_id) {
+            (Some(view), None | Some("open"), None) => view.computed_inbox(project_id.as_deref()),
             _ => Vec::new(),
         };
         let res = run_db(ctx.db, move |db| {
@@ -29,7 +30,12 @@ pub async fn handle(path: &str, ctx: &Batch1Context<'_>) -> Option<Response<Full
             if let Some(id) = &mut project_id {
                 registry.storage_id(id);
             }
-            let mut items = db.list_inbox(status.as_deref(), project_id.as_deref(), limit)?;
+            let mut items = db.list_inbox_for_session(
+                status.as_deref(),
+                project_id.as_deref(),
+                session_id.as_deref(),
+                limit,
+            )?;
             for item in &mut items {
                 if let Some(id) = &mut item.project_id {
                     registry.public_id(id);

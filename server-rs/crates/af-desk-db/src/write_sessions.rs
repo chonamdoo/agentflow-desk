@@ -393,6 +393,10 @@ pub fn is_retryable_failure_code(error_code: &str) -> bool {
             | "model_not_allowed"
             | "protected_path"
             | "account_unavailable"
+            | "credential_forwarding_forbidden"
+            | "completion_spoofing_forbidden"
+            | "permission_escalation_denied"
+            | "provider_contract_unsupported"
     )
 }
 
@@ -1913,6 +1917,12 @@ pub struct SessionPolicyMetaPatch {
     pub blackbox: Option<bool>,
 }
 
+pub struct SessionTargetPatch<'a> {
+    pub provider: &'a str,
+    pub model: Option<&'a str>,
+    pub account_id: Option<&'a str>,
+}
+
 impl DeskDb {
     fn resolve_public_session_git_branch(&self, input: &Value) -> Result<Option<String>, DbError> {
         let raw_start_meta = input.get("startMeta").or_else(|| input.get("start_meta"));
@@ -2035,6 +2045,16 @@ impl DeskDb {
         patch: &Value,
         policy_meta: Option<&SessionPolicyMetaPatch>,
     ) -> Result<(SessionRecord, i64), DbError> {
+        self.update_session_with_target_check(id, patch, policy_meta, |_| Ok(()))
+    }
+
+    pub fn update_session_with_target_check(
+        &self,
+        id: &str,
+        patch: &Value,
+        policy_meta: Option<&SessionPolicyMetaPatch>,
+        check_target: impl FnOnce(&SessionTargetPatch<'_>) -> Result<(), DbError>,
+    ) -> Result<(SessionRecord, i64), DbError> {
         let sid = id.to_string();
         let patch_clone = patch.clone();
         let policy_meta_owned = policy_meta.cloned();
@@ -2095,6 +2115,11 @@ impl DeskDb {
                 )?;
                 let model =
                     patch_optional_nullable_text(&patch_clone, &["model"], current.model, None)?;
+                check_target(&SessionTargetPatch {
+                    provider: &provider,
+                    model: model.as_deref(),
+                    account_id: account_id.as_deref(),
+                })?;
                 let effort =
                     patch_optional_nullable_text(&patch_clone, &["effort"], current.effort, None)?;
                 let patched_autonomy = crate::settings::normalize_autonomy_level(
@@ -6850,6 +6875,10 @@ mod tests {
             "model_not_allowed",
             "protected_path",
             "account_unavailable",
+            "credential_forwarding_forbidden",
+            "completion_spoofing_forbidden",
+            "permission_escalation_denied",
+            "provider_contract_unsupported",
             " auth_required ",
         ] {
             assert!(!super::is_retryable_failure_code(code), "{code}");
