@@ -178,17 +178,16 @@ public struct ApprovalDetailView: View {
                 Text(verbatim: approval.botExplanation)
                     .font(AgentFlowFont.ui.monospaced())
                     .textSelection(.enabled)
-                if tool.host.scope != .standard || !tool.mayApprove {
+                if Self.isDesktopOnly(tool) {
                     InlineNotice(tone: .needs, icon: "lock", title: "데스크톱에서 승인해 주세요", detail: "이 기기에서는 이 요청을 승인할 수 없습니다.")
-                }
-                if MobileBotActionGate.isHostBlocked(hostMode) {
+                } else if MobileBotActionGate.isHostBlocked(hostMode) {
                     InlineNotice(tone: .needs, icon: "lock", title: "호스트 재개 대기 중", detail: "호스트가 재개되면 승인할 수 있습니다.")
                 }
             } else {
                 BotProseCard(agentName: approval.botName, text: approval.botExplanation)
             }
 
-            if approval.requiresBiometric {
+            if approval.requiresBiometric && !(approval.sessionTool.map(Self.isDesktopOnly) ?? false) {
                 InlineNotice(
                     tone: .needs,
                     icon: "faceid",
@@ -275,6 +274,10 @@ public struct ApprovalDetailView: View {
         return "승인·검토 권한이 있는 기기에서만 외부 전송을 승인할 수 있습니다."
     }
 
+    private static func isDesktopOnly(_ tool: SessionToolBinding) -> Bool {
+        tool.host.scope != .standard || !tool.mayApprove
+    }
+
     private func canConfirm(_ original: ApprovalRequest) -> Bool {
         let state = inbox.state
         return sessionScope == .standard && !estopActive && !MobileBotActionGate.isHostBlocked(hostMode)
@@ -298,8 +301,11 @@ public struct ApprovalDetailView: View {
                     .foregroundStyle(palette.fg)
                     .textSelection(.enabled)
                 Button {
-                    guard canConfirm(original) else { return }
                     confirmation = nil
+                    guard canConfirm(original) else {
+                        inbox.send(.load)
+                        return
+                    }
                     inbox.send(.decide(approvalId: original.id, decision: .approve))
                 } label: {
                     confirmationLabel(english ? "Allow once" : "이번 한 번 승인")
