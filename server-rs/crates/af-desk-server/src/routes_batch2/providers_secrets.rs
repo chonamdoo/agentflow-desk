@@ -277,6 +277,27 @@ pub async fn handle(
                     .collect()
             })
             .unwrap_or_default();
+        if !crate::oncall_repro::is_owner_approval_actor(ctx.actor) {
+            let listed = match run_db(ctx.db, |db| db.list_provider_accounts()).await {
+                Ok(list) => list,
+                Err(err) => return Some(db_error_response(err, &b1)),
+            };
+            let touches_direct = listed.iter().any(|acc| {
+                is_direct_api_account(acc)
+                    && acc["id"]
+                        .as_str()
+                        .is_some_and(|id| ids.iter().any(|requested| requested == id))
+            });
+            if touches_direct {
+                return Some(json_error_opts(
+                    StatusCode::FORBIDDEN,
+                    "owner_required",
+                    "Only the Desk owner can manage direct API provider accounts.",
+                    ctx.csp_host,
+                    ctx.skip_csp,
+                ));
+            }
+        }
         let res = run_db(ctx.db, move |db| db.reorder_provider_accounts(&ids)).await;
         return Some(match res {
             Ok(list) => {
@@ -484,13 +505,17 @@ pub async fn handle(
                     let existing = {
                         let lookup_id = id.clone();
                         match run_db(ctx.db, move |db| db.get_provider_account(&lookup_id)).await {
-                            Ok(acc) => Some(acc),
-                            Err(DbError::NotFound { .. }) => None,
+                            Ok(acc) => acc,
                             Err(err) => return Some(db_error_response(err, &b1)),
                         }
                     };
-                    if let Some(rejection) = existing.as_ref().and_then(|acc| {
-                        direct_api_account_rejection(Some(&acc["providerKind"]), ctx, false)
+                    if let Some(rejection) = direct_api_account_rejection(
+                        body.get("providerKind"),
+                        ctx,
+                        false,
+                    )
+                    .or_else(|| {
+                        direct_api_account_rejection(Some(&existing["providerKind"]), ctx, false)
                     }) {
                         return Some(rejection);
                     }
@@ -514,10 +539,9 @@ pub async fn handle(
                         || body.get("enabled").is_some()
                         || body.get("endpointUrl").is_some();
                     if let Some(ref key_value) = api_key
-                        && let Some(ref existing) = existing
                         && existing.get("authMode").and_then(Value::as_str) == Some("api_key")
                     {
-                        let Some(secret_key) = account_vault_secret_key(existing)
+                        let Some(secret_key) = account_vault_secret_key(&existing)
                             .filter(|k| is_valid_secret_key(k))
                             .map(ToString::to_string)
                         else {

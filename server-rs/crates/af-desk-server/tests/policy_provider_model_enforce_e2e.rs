@@ -2043,3 +2043,64 @@ async fn provider_disabled_setting_accepts_direct_api_runtime_ids_only_in_canoni
     }
     fx.shutdown().await;
 }
+
+#[tokio::test]
+async fn reorder_with_direct_api_account_is_owner_only() {
+    let fx = ProviderPolicyFx::start(DEFAULT_FAKE_SCRIPT).await;
+    let mobile = pair_mobile_token(&fx, "reorder-device").await;
+    let db = fx.db();
+    let plain = db
+        .create_provider_account(&json!({"providerKind": "claude", "label": "Plain"}))
+        .expect("plain");
+    let direct = db
+        .create_provider_account(
+            &json!({"providerKind": "openai-responses", "label": "Legacy", "authMode": "api_key"}),
+        )
+        .expect("direct");
+    let ids = [
+        plain["id"].as_str().expect("id").to_string(),
+        direct["id"].as_str().expect("id").to_string(),
+    ];
+    let order_before: Vec<_> = db
+        .list_provider_accounts()
+        .expect("list")
+        .iter()
+        .map(|a| (a["id"].clone(), a["priority"].clone()))
+        .collect();
+    let reversed = json!({"orderedIds": [ids[1], ids[0]]});
+    let (st, denied) = fx
+        .req_with_token(
+            Method::POST,
+            "/api/provider-accounts/reorder",
+            Some(reversed.clone()),
+            &mobile,
+        )
+        .await;
+    assert_eq!(st, StatusCode::FORBIDDEN, "{denied}");
+    assert_eq!(denied["error"]["code"], "owner_required", "{denied}");
+    let order_after: Vec<_> = db
+        .list_provider_accounts()
+        .expect("list")
+        .iter()
+        .map(|a| (a["id"].clone(), a["priority"].clone()))
+        .collect();
+    assert_eq!(order_after, order_before);
+    let (st, allowed) = fx
+        .req_with_token(
+            Method::POST,
+            "/api/provider-accounts/reorder",
+            Some(json!({"orderedIds": [ids[0]]})),
+            &mobile,
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{allowed}");
+    let (st, owner) = fx
+        .req(
+            Method::POST,
+            "/api/provider-accounts/reorder",
+            Some(reversed),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{owner}");
+    fx.shutdown().await;
+}

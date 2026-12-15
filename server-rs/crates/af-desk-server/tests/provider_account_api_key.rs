@@ -1024,3 +1024,53 @@ async fn post_provider_account_for_direct_api_kind_is_closed_without_writes() {
     assert_eq!(status, StatusCode::CREATED, "{created}");
     srv.shutdown();
 }
+
+#[tokio::test]
+async fn patch_provider_account_body_kind_of_direct_api_is_closed_before_any_write() {
+    let srv = TestServer::start("direct-patch-body", |_| {}).await;
+    let (status, created) = srv
+        .send(
+            "POST",
+            "/api/provider-accounts",
+            Some(&json!({"providerKind": "claude", "label": "Plain", "authMode": "api_key", "apiKey": "sk-test-direct-api-patch-004"})),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{created}");
+    let id = created["account"]["id"].as_str().expect("id").to_string();
+    let before = account_rows(&srv).await;
+    let secrets_before = secrets_snapshot(&srv.data_dir);
+    for (kind, capability) in DIRECT_API_KINDS {
+        let (status, resp) = srv
+            .send(
+                "PATCH",
+                &format!("/api/provider-accounts/{id}"),
+                Some(&json!({"providerKind": kind, "label": "Moved", "apiKey": "sk-test-direct-api-patch-005"})),
+            )
+            .await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{kind}: {resp}");
+        assert_eq!(resp["error"]["capability"], capability, "{resp}");
+    }
+    assert_eq!(secrets_snapshot(&srv.data_dir), secrets_before);
+    assert_eq!(account_rows(&srv).await, before);
+    srv.shutdown();
+}
+
+#[tokio::test]
+async fn patch_missing_provider_account_is_not_found_without_writes() {
+    let srv = TestServer::start("patch-missing", |_| {}).await;
+    let secrets_before = secrets_snapshot(&srv.data_dir);
+    let (status, resp) = srv
+        .send(
+            "PATCH",
+            "/api/provider-accounts/no-such-account",
+            Some(&json!({"label": "x", "apiKey": "sk-test-missing-006"})),
+        )
+        .await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{resp}");
+    assert_eq!(
+        resp["error"]["code"], "provider_account_not_found",
+        "{resp}"
+    );
+    assert_eq!(secrets_snapshot(&srv.data_dir), secrets_before);
+    srv.shutdown();
+}
