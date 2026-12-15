@@ -828,7 +828,7 @@ pub fn run() {
                 );
                 settle_and_draw(cx, any_win).await;
 
-                backend_flow.connect_client(client_flow.clone());
+                connect_like_production(&backend_flow, client_flow.clone());
                 let hydrate_start = Instant::now();
                 loop {
                     let ready = app_entity
@@ -1781,7 +1781,7 @@ pub fn run() {
                         });
                     })
                     .expect("real in-flight send + next draft before server response");
-                backend_flow.connect_client(client_reconnect_flow.clone());
+                connect_like_production(&backend_flow, client_reconnect_flow.clone());
                 wait_for_ui(cx, &app_entity, "same-server reconnect hydration", |cx| {
                     app_entity
                         .read_with(cx, |app, cx| {
@@ -1842,7 +1842,7 @@ pub fn run() {
                 settle_and_draw(cx, any_win).await;
 
                 let gen_before_s2 = backend_flow.connection_generation();
-                backend_flow.connect_client(client_s2_flow.clone());
+                connect_like_production(&backend_flow, client_s2_flow.clone());
                 wait_for_ui(cx, &app_entity, "host switch to server 2 hydration", |cx| {
                     app_entity
                         .read_with(cx, |app, cx| {
@@ -1915,7 +1915,7 @@ pub fn run() {
                 );
 
                 let gen_before_s1_return = backend_flow.connection_generation();
-                backend_flow.connect_client(client_flow.clone());
+                connect_like_production(&backend_flow, client_flow.clone());
                 wait_for_ui(cx, &app_entity, "return to server 1 hydration", |cx| {
                     app_entity
                         .read_with(cx, |app, cx| {
@@ -2918,4 +2918,17 @@ pub fn run() {
             })
             .detach();
         });
+}
+
+fn connect_like_production(backend: &BackendController, client: DeskClient) {
+    backend.connect_client(client);
+    let _ = backend.ui_tx.try_send(BackendMsg::ServerReady {
+        generation: backend.connection_generation(),
+        auto_discovered: false,
+        connection_mode: ConnectionMode::Local {
+            is_standalone: true,
+            identity: None,
+        },
+        initial_host_mode: Some(HostMode::Normal),
+    });
 }

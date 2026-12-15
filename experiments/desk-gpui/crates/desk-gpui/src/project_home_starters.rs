@@ -1486,6 +1486,11 @@ pub(crate) fn render_draft_protection_modal(
 
     let show_append = should_show_append_action(pending);
     let handles = action_focus.clone();
+    let key_actions = [
+        cancel_on_click.clone(),
+        overwrite_on_click.clone(),
+        append_on_click.clone(),
+    ];
     let mut dialog = div()
         .id("starter-draft-protection-dialog")
         .track_focus(focus_handle)
@@ -1500,6 +1505,15 @@ pub(crate) fn render_draft_protection_modal(
             } else if event.keystroke.key == "escape" {
                 cancel_on_key(window, cx);
                 cx.stop_propagation();
+            } else if matches!(event.keystroke.key.as_str(), "enter" | "space") {
+                let count = if show_append { 3 } else { 2 };
+                if let Some(index) = handles[..count]
+                    .iter()
+                    .position(|handle| handle.is_focused(window))
+                {
+                    key_actions[index](window, cx);
+                    cx.stop_propagation();
+                }
             }
         })
         .on_mouse_down(MouseButton::Left, |_, _, cx| {
