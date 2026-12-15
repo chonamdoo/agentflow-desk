@@ -12,8 +12,8 @@ pub use crate::composer::{ComposerAttachment, ComposerAttachmentKind, ComposerBu
 use crate::composer::{ComposerAttachment, ComposerBuffer};
 use crate::icons::{IconName, icon_svg};
 use crate::theme::{
-    StatusTone, ThemePalette, modal_layout, primary_action_style, radius, space, thread_layout,
-    type_scale,
+    StatusTone, ThemePalette, modal_layout, primary_action_style, project_home_layout, radius,
+    space, type_scale,
 };
 #[cfg(feature = "test-support")]
 pub use crate::thread_pane::chat_send::{Chat, Origin};
@@ -576,7 +576,10 @@ impl IsolatedDraftStore {
                 None => OwnerSettle::RestoreOrKeep,
                 Some(_) => OwnerSettle::Keep,
             },
-            PaneDraftChange::BetweenNewDrafts(_) if prev.as_ref() == Some(&next) => {
+            PaneDraftChange::BetweenNewDrafts(_)
+                if prev.as_ref() == Some(&next)
+                    && (!composer.text().is_empty() || !attachments.is_empty()) =>
+            {
                 OwnerSettle::Keep
             }
             PaneDraftChange::FromDraft(outgoing) | PaneDraftChange::BetweenNewDrafts(outgoing) => {
@@ -926,7 +929,7 @@ fn render_starter_cards_grid(
     on_select: StarterSelectAction,
 ) -> Div {
     let mut grid = match layout {
-        StarterGridLayout::ThreeColumn => div().w_full().flex().flex_row().gap(px(space::S2_5U)),
+        StarterGridLayout::ThreeColumn => div().w_full().flex().flex_row().gap(px(space::S3U)),
         StarterGridLayout::SingleColumn => div().w_full().flex().flex_col().gap(px(space::S2U)),
     };
 
@@ -938,63 +941,75 @@ fn render_starter_cards_grid(
             StarterAction::FillDraft { .. } => IconName::ArrowUp,
         };
         let card = match layout {
-            StarterGridLayout::ThreeColumn => div().id(starter.id).flex_1().min_w_0(),
+            StarterGridLayout::ThreeColumn => div()
+                .id(starter.id)
+                .flex_1()
+                .min_w_0()
+                .min_h(px(crate::theme::project_home_layout::STARTER_HEIGHT)),
             StarterGridLayout::SingleColumn => div().id(starter.id).w_full(),
         }
         .tab_index(index as isize)
         .focus(|s| s.border_color(rgb(palette.brand_amber)))
-        .p(px(space::S3_5U))
-        .rounded(px(radius::LG))
+        .px(px(space::S4U))
+        .py(px(space::S3U))
+        .rounded(px(radius::XL))
         .bg(rgb(palette.s1))
         .hover(|s| s.bg(rgb(palette.s2)))
         .border_1()
-        .border_color(rgba(palette.line2))
-        .shadow(palette.lift_1())
+        .border_color(rgba(palette.line))
         .cursor_pointer()
         .flex()
-        .items_center()
-        .justify_between()
-        .gap(px(space::S2_5U))
-        .on_click(move |_, window, cx| {
-            on_select(starter, window, cx);
+        .gap(px(space::S3U))
+        .when(layout == StarterGridLayout::ThreeColumn, |d| {
+            d.flex_col().items_start().justify_center()
         })
+        .when(layout == StarterGridLayout::SingleColumn, |d| {
+            d.items_center()
+        })
+        .on_click(move |_, window, cx| on_select(starter, window, cx))
         .child(
             div()
-                .flex_1()
-                .min_w_0()
                 .flex()
                 .items_center()
-                .gap(px(space::S2_5U))
+                .justify_between()
+                .when(layout == StarterGridLayout::ThreeColumn, |d| d.w_full())
                 .child(
                     div()
                         .flex_shrink_0()
-                        .p(px(space::S1_5U))
+                        .p(px(space::S2U))
                         .rounded(px(radius::MD))
                         .bg(rgb(palette.s2))
-                        .border_1()
-                        .border_color(rgba(palette.line))
                         .child(icon_svg(
                             starter.icon,
                             type_scale::BODY,
                             Hsla::from(rgb(palette.fg2)),
                         )),
                 )
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .text_size(px(type_scale::UI))
-                        .line_height(px(type_scale::LH_UI))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(rgb(palette.fg))
-                        .child(starter.title),
-                ),
+                .when(layout == StarterGridLayout::ThreeColumn, |d| {
+                    d.child(icon_svg(
+                        trailing_icon,
+                        type_scale::UI,
+                        Hsla::from(rgb(palette.fg3)),
+                    ))
+                }),
         )
-        .child(div().flex_shrink_0().child(icon_svg(
-            trailing_icon,
-            type_scale::UI,
-            Hsla::from(rgb(palette.fg3)),
-        )));
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .text_size(px(type_scale::BODY))
+                .line_height(px(type_scale::LH_BODY))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(rgb(palette.fg))
+                .child(starter.title),
+        )
+        .when(layout == StarterGridLayout::SingleColumn, |d| {
+            d.child(icon_svg(
+                trailing_icon,
+                type_scale::UI,
+                Hsla::from(rgb(palette.fg3)),
+            ))
+        });
 
         grid = grid.child(card);
     }
@@ -1066,7 +1081,7 @@ pub(crate) fn render_home_starter_surface(
     };
     let mut inner = div()
         .w_full()
-        .max_w(px(thread_layout::READING_MAX_WIDTH_PX))
+        .max_w(px(project_home_layout::CONTENT_MAX))
         .flex()
         .flex_col()
         .items_center()
@@ -1080,7 +1095,10 @@ pub(crate) fn render_home_starter_surface(
                 .gap(px(space::S1_5U))
                 .child(
                     div()
-                        .p(px(space::S2_5U))
+                        .size(px(project_home_layout::HERO_TILE))
+                        .flex()
+                        .items_center()
+                        .justify_center()
                         .rounded(px(radius::LG))
                         .bg(rgb(palette.s1))
                         .border_1()
@@ -1094,8 +1112,12 @@ pub(crate) fn render_home_starter_surface(
                 )
                 .child(
                     div()
-                        .text_size(px(type_scale::H2))
-                        .line_height(px(type_scale::LH_H2))
+                        .text_size(px(if compact_vertical {
+                            type_scale::DISPLAY
+                        } else {
+                            project_home_layout::HEADLINE
+                        }))
+                        .line_height(px(type_scale::LH_HERO))
                         .font_weight(FontWeight::BOLD)
                         .text_color(rgb(palette.fg))
                         .child(HOME_TITLE),
@@ -1249,7 +1271,7 @@ pub(crate) fn render_project_starter_surface(
     };
     let mut inner = div()
         .w_full()
-        .max_w(px(thread_layout::READING_MAX_WIDTH_PX))
+        .max_w(px(project_home_layout::CONTENT_MAX))
         .flex()
         .flex_col()
         .items_center()
@@ -1263,7 +1285,10 @@ pub(crate) fn render_project_starter_surface(
                 .gap(px(space::S1_5U))
                 .child(
                     div()
-                        .p(px(space::S2_5U))
+                        .size(px(project_home_layout::HERO_TILE))
+                        .flex()
+                        .items_center()
+                        .justify_center()
                         .rounded(px(radius::LG))
                         .bg(rgb(palette.s1))
                         .border_1()
@@ -1277,8 +1302,12 @@ pub(crate) fn render_project_starter_surface(
                 )
                 .child(
                     div()
-                        .text_size(px(type_scale::H2))
-                        .line_height(px(type_scale::LH_H2))
+                        .text_size(px(if compact_vertical {
+                            type_scale::DISPLAY
+                        } else {
+                            project_home_layout::HEADLINE
+                        }))
+                        .line_height(px(type_scale::LH_HERO))
                         .font_weight(FontWeight::BOLD)
                         .text_color(rgb(palette.fg))
                         .child(SharedString::from(project_name.to_string())),
@@ -1401,12 +1430,15 @@ pub(crate) fn render_project_starter_surface(
         .pb(px(space::S2U))
         .flex()
         .justify_center()
+        .min_h_full()
+        .items_center()
         .child(inner)
 }
 
 pub(crate) fn render_draft_protection_modal(
     pending: &PendingStarterPrompt,
     focus_handle: &FocusHandle,
+    action_focus: &[FocusHandle; 3],
     palette: &'static ThemePalette,
     callbacks: DraftProtectionCallbacks,
 ) -> Div {
@@ -1417,12 +1449,20 @@ pub(crate) fn render_draft_protection_modal(
     let overwrite_on_click = callbacks.on_overwrite;
     let append_on_click = callbacks.on_append;
 
+    let show_append = should_show_append_action(pending);
+    let handles = action_focus.clone();
     let mut dialog = div()
         .id("starter-draft-protection-dialog")
         .track_focus(focus_handle)
         .tab_group()
         .on_key_down(move |event: &KeyDownEvent, window, cx| {
-            if event.keystroke.key == "escape" {
+            if event.keystroke.key == "tab" {
+                let count = if show_append { 3 } else { 2 };
+                let index = handles[..count].iter().position(|handle| handle.is_focused(window));
+                let next = if event.keystroke.modifiers.shift { index.map_or(count - 1, |i| (i + count - 1) % count) } else { index.map_or(0, |i| (i + 1) % count) };
+                handles[next].focus(window);
+                cx.stop_propagation();
+            } else if event.keystroke.key == "escape" {
                 cancel_on_key(window, cx);
                 cx.stop_propagation();
             }
@@ -1491,7 +1531,6 @@ pub(crate) fn render_draft_protection_modal(
         );
     }
 
-    let show_append = should_show_append_action(pending);
     if pending.attachment_count > 0 {
         let attachment_copy = if show_append {
             format!(
@@ -1531,20 +1570,20 @@ pub(crate) fn render_draft_protection_modal(
         .gap(px(space::S2U))
         .child(
             render_secondary_button("starter-draft-cancel", "취소", palette)
-                .tab_index(0)
+                .track_focus(&action_focus[0])
                 .on_click(move |_, window, cx| cancel_on_click(window, cx)),
         );
     if show_append {
         actions = actions
             .child(
                 render_secondary_button("starter-draft-overwrite", "덮어쓰기", palette)
-                    .tab_index(1)
+                    .track_focus(&action_focus[1])
                     .on_click(move |_, window, cx| overwrite_on_click(window, cx)),
             )
             .child(
                 div()
                     .id("starter-draft-append")
-                    .tab_index(2)
+                    .track_focus(&action_focus[2])
                     .flex_shrink_0()
                     .whitespace_nowrap()
                     .px(px(space::S3_5U))
@@ -1564,7 +1603,7 @@ pub(crate) fn render_draft_protection_modal(
         actions = actions.child(
             div()
                 .id("starter-draft-overwrite")
-                .tab_index(1)
+                .track_focus(&action_focus[1])
                 .flex_shrink_0()
                 .whitespace_nowrap()
                 .px(px(space::S3_5U))
@@ -2555,10 +2594,17 @@ mod tests {
             &mut attachments,
         ));
         composer.replace_text_in_range(None, "세션 A 초안");
-
+        assert!(!store.on_connection_scope_changed(
+            DraftConnectionScope::Disconnected,
+            &mut composer,
+            &mut attachments,
+        ));
+        composer.replace_text_in_range(None, " · 연결 대기 중 편집");
+        attachments.push(sample_attachment("offline-note.txt"));
         assert!(!store.on_connection_scope_changed(s1.clone(), &mut composer, &mut attachments));
         assert_eq!(store.active_owner(), Some(&sess_key));
-        assert_eq!(composer.text(), "세션 A 초안");
+        assert_eq!(composer.text(), "세션 A 초안 · 연결 대기 중 편집");
+        assert_eq!(attachments[0].name, "offline-note.txt");
 
         let home_key = ScopedDraftOwnerKey::new(s1, None, DraftTargetKey::Home);
         assert!(store.transfer_scoped_owner(

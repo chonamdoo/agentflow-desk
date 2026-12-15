@@ -2479,6 +2479,7 @@ pub(crate) enum ResolvedBotsComposerTarget<'a> {
 
 pub struct BotsPane {
     pub focus_handle: FocusHandle,
+    pub(crate) room_retry_focus: FocusHandle,
     theme_mode: ThemeMode,
     bots: Vec<BotListItemView>,
     selection: bot_selection::BotSelection,
@@ -2664,6 +2665,7 @@ impl BotsPane {
         });
         Self {
             focus_handle: cx.focus_handle(),
+            room_retry_focus: cx.focus_handle().tab_stop(true),
             theme_mode: ThemeMode::Dark,
             bots: Vec::new(),
             selection: bot_selection::BotSelection::default(),
@@ -13270,7 +13272,7 @@ impl BotsPane {
                 } else {
                     div()
                         .id("room-submit-btn")
-                        .size(px(32.0))
+                        .size(px(crate::theme::project_home_layout::SEND_HIT))
                         .flex_shrink_0()
                         .rounded_full()
                         .flex()
@@ -13333,24 +13335,41 @@ impl BotsPane {
                         }
                         let id = pending.id.clone();
                         let rid = room.room_id.clone();
+                        let activate = move |this: &mut Self, cx: &mut Context<Self>| {
+                            let action = if index == 0 {
+                                crate::room_outbox::Action::Retry(id.clone())
+                            } else {
+                                crate::room_outbox::Action::Discard(id.clone())
+                            };
+                            this.submit_room_action(rid.clone(), action);
+                            cx.notify();
+                        };
+                        let activate_key = activate.clone();
                         row = row.child(
                             div()
                                 .id(("room-outbox", index))
+                                .tab_index(index as isize)
+                                .when(index == 0, |el| {
+                                    el.track_focus(&self.room_retry_focus)
+                                        .on_key_down(cx.listener(
+                                            move |this, event: &KeyDownEvent, _, cx| {
+                                                if event.keystroke.key == "enter"
+                                                    && event.keystroke.modifiers.platform
+                                                {
+                                                    cx.stop_propagation();
+                                                    activate_key(this, cx);
+                                                }
+                                            },
+                                        ))
+                                })
+                                .focus(|s| s.border_1().border_color(rgb(palette.brand_amber)))
                                 .cursor_pointer()
                                 .rounded(px(radius::PILL))
                                 .px(px(space::S2U))
                                 .bg(rgb(palette.s2))
                                 .hover(|s| s.bg(rgb(palette.s3)))
                                 .text_color(rgb(palette.fg))
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    let action = if index == 0 {
-                                        crate::room_outbox::Action::Retry(id.clone())
-                                    } else {
-                                        crate::room_outbox::Action::Discard(id.clone())
-                                    };
-                                    this.submit_room_action(rid.clone(), action);
-                                    cx.notify();
-                                }))
+                                .on_click(cx.listener(move |this, _, _, cx| activate(this, cx)))
                                 .child(label),
                         );
                     }
@@ -14175,8 +14194,8 @@ impl BotsPane {
                                 } else {
                                     div()
                                         .id("bots-run-submit-btn")
-                                        .size(px(space::S7U))
-                                        .rounded(px(radius::MD))
+                                        .size(px(crate::theme::project_home_layout::SEND_HIT))
+                                        .rounded_full()
                                         .flex()
                                         .items_center()
                                         .justify_center()
@@ -14190,11 +14209,7 @@ impl BotsPane {
                                             this.trigger_submit(cx);
                                         }))
                                         .child(icon_svg(
-                                            if self.busy {
-                                                IconName::ArrowUp
-                                            } else {
-                                                IconName::ChevronRight
-                                            },
+                                            IconName::ArrowUp,
                                             15.0,
                                             Hsla::from(submit_fg),
                                         ))

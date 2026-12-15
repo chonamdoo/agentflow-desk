@@ -7,7 +7,7 @@ use gpui::{
 
 use crate::icons::{IconName, icon_svg};
 use crate::project_home_starters::should_use_modal_evidence_fallback;
-use crate::theme::{StatusTone, ThemePalette, radius, space, thread_layout, type_scale};
+use crate::theme::{StatusTone, ThemePalette, project_home_layout, radius, space, type_scale};
 use crate::ui_components::render_secondary_button;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -221,6 +221,7 @@ impl TargetSuggestion {
 pub enum PreSendReadiness {
     Ready,
     OfflineRoomQueue,
+    ResolvePreviousRequest,
     BlockedOffline,
     BlockedEstop,
     BlockedStaleTarget,
@@ -231,6 +232,9 @@ impl PreSendReadiness {
     pub fn notice_message(self) -> Option<&'static str> {
         match self {
             Self::Ready => None,
+            Self::ResolvePreviousRequest => Some(
+                "앞선 요청의 대상을 확인하거나 요청을 취소한 뒤 보내 주세요. 새 초안은 그대로 유지돼요.",
+            ),
             Self::OfflineRoomQueue => Some(
                 "오프라인이에요. 보내기를 누르면 기기에 보관해요. 다시 연결한 뒤 전송을 확인하세요.",
             ),
@@ -297,13 +301,8 @@ pub(crate) fn render_pre_send_target_bar(
     palette: &'static ThemePalette,
     callbacks: PreSendBarCallbacks,
 ) -> Div {
-    let is_group = matches!(summary.target, PreSendTargetKind::GroupRoom { .. });
-    let (scope_fg, scope_bg, scope_border) = if is_group {
-        palette.badge_colors(StatusTone::Human)
-    } else {
-        palette.badge_colors(StatusTone::Idle)
-    };
-    let (replier_fg, replier_bg, replier_border) = palette.badge_colors(StatusTone::Running);
+    let (scope_fg, scope_bg, scope_border) = palette.chip_colors();
+    let (replier_fg, replier_bg, replier_border) = (scope_fg, scope_bg, scope_border);
 
     let mut badges_row = div()
         .flex_1()
@@ -451,7 +450,7 @@ pub(crate) fn render_pre_send_target_bar(
 
     let mut card = div()
         .w_full()
-        .max_w(px(thread_layout::READING_MAX_WIDTH_PX))
+        .max_w(px(project_home_layout::CONTENT_MAX))
         .px(px(space::S3U))
         .py(px(space::S2U))
         .rounded(px(radius::LG))

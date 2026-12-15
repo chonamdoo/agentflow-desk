@@ -7,6 +7,36 @@ use desk_protocol::{
 use std::hash::{BuildHasher, RandomState};
 use std::sync::{Arc, LazyLock};
 
+fn draft_account_scope(server: &str, config: &desk_protocol::DeskConfig) -> Arc<str> {
+    static KEY: LazyLock<RandomState> = LazyLock::new(RandomState::new);
+    let digest = match config.credential() {
+        desk_protocol::AuthCredential::InstallToken(token) => {
+            KEY.hash_one((server, config.base_url().as_str(), token))
+        }
+        desk_protocol::AuthCredential::AttachSessionCookie { cookie_header, .. } => {
+            KEY.hash_one((server, cookie_header))
+        }
+    };
+    Arc::from(format!("{server}#acct:{digest:016x}"))
+}
+
+#[cfg(test)]
+#[test]
+fn remote_drafts_follow_device_credentials_not_forwarded_ports() {
+    let scope = |port, device| {
+        let url = format!("http://127.0.0.1:{port}");
+        let config = desk_protocol::DeskConfig::new_remote_attach(
+            &url,
+            format!("test-device={device}"),
+            url.clone(),
+        )
+        .unwrap();
+        draft_account_scope("ssh:example/instance", &config)
+    };
+    assert_eq!(scope(3001, "first"), scope(3002, "first"));
+    assert_ne!(scope(3001, "first"), scope(3001, "second"));
+}
+
 impl BackendController {
     pub(crate) fn chat_server_identity(
         &self,
@@ -48,14 +78,7 @@ impl BackendController {
             return None;
         }
         let client = slot.as_ref()?;
-        static SCOPE_KEY: LazyLock<RandomState> = LazyLock::new(RandomState::new);
-        let config = client.config();
-        let digest = SCOPE_KEY.hash_one((
-            server_identity.as_ref(),
-            (!mode.is_remote()).then(|| config.base_url().as_str()),
-            config.token(),
-        ));
-        Some(Arc::from(format!("{server_identity}#acct:{digest:016x}")))
+        Some(draft_account_scope(&server_identity, client.config()))
     }
 
     pub(crate) fn send_chat(self: &Arc<Self>, intent: Arc<SendIntent>) {

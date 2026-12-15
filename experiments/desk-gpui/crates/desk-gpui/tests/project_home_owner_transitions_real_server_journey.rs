@@ -54,7 +54,7 @@ impl Drop for ChildGuard {
     }
 }
 
-fn write_turnless_claude_stub(home: &Path, data_dir: &Path) -> PathBuf {
+fn write_turnless_claude_stub(home: &Path) -> PathBuf {
     let bin_dir = home.join("bin");
     std::fs::create_dir_all(&bin_dir).expect("create stub bin dir");
     let claude_bin = bin_dir.join("claude");
@@ -75,15 +75,6 @@ fn write_turnless_claude_stub(home: &Path, data_dir: &Path) -> PathBuf {
     .expect("write turnless claude stub");
     std::fs::set_permissions(&claude_bin, std::fs::Permissions::from_mode(0o755))
         .expect("chmod claude stub");
-    std::fs::write(
-        data_dir.join("tools.lock.json"),
-        json!({
-            "schema": 1,
-            "providers": { "claude": { "path": claude_bin.display().to_string() } }
-        })
-        .to_string(),
-    )
-    .expect("write tools.lock.json");
     claude_bin
 }
 
@@ -113,7 +104,7 @@ fn start_isolated_desk_server(root: &Path, token: &str, port: u16) -> (String, C
     ] {
         std::fs::create_dir_all(dir).expect("create isolated server dir");
     }
-    let claude_stub = write_turnless_claude_stub(root, &data_dir);
+    let claude_stub = write_turnless_claude_stub(root);
     let mut child = Command::new(&bin)
         .env("HOME", root)
         .env("AFDESK_HOME", root)
@@ -128,6 +119,8 @@ fn start_isolated_desk_server(root: &Path, token: &str, port: u16) -> (String, C
             "/nonexistent/af-privacy-guard-tailscale",
         )
         .env("AFDESK_TEST", "1")
+        .env_remove("AF_BIN")
+        .env("AGENT_FLOW_STATE_ROOT", &data_dir)
         .env("AFDESK_DISABLE_LIVE_MODEL_DISCOVERY", "1")
         .env("AFDESK_DISABLE_ROUTINE_SCHEDULER", "1")
         .env("AFDESK_DISABLE_STORAGE_MAINTENANCE", "1")
@@ -317,6 +310,64 @@ async fn settle_and_draw(cx: &mut gpui::AsyncApp, any_win: AnyWindowHandle) {
         .await;
 }
 
+#[cfg(feature = "gallery-observe")]
+async fn capture_product(
+    cx: &mut gpui::AsyncApp,
+    app: &Entity<DeskApp>,
+    window: AnyWindowHandle,
+    stage: &str,
+) {
+    let Some(folder) = std::env::var_os("AF_GPUI_CAPTURE_DIR").map(PathBuf::from) else {
+        return;
+    };
+    std::fs::create_dir_all(&folder).expect("create evidence directory");
+    let original = window.update(cx, |_, w, _| w.viewport_size()).unwrap();
+    let original_mode = app.read_with(cx, |app, _| app.theme_mode).unwrap();
+    for (width, height) in [(1280, 800), (1440, 900), (900, 640)] {
+        let wanted = size(px(width as f32), px(height as f32));
+        window.update(cx, |_, w, _| w.resize(wanted)).unwrap();
+        wait_for_ui(cx, app, "capture target resize", |cx| {
+            window
+                .update(cx, |_, w, _| w.viewport_size() == wanted)
+                .unwrap()
+        })
+        .await;
+        for (theme, mode) in [("dark", ThemeMode::Dark), ("light", ThemeMode::Light)] {
+            app.update(cx, |app, cx| app.set_theme_mode(mode, cx))
+                .unwrap();
+            settle_and_draw(cx, window).await;
+            let ((w,h,mut bytes),rows)=window.update(cx,|_,win,cx| {
+                win.observe_begin(); win.draw(cx).clear(); let nodes=win.observe_take();
+                let rect=|b: gpui::Bounds<gpui::Pixels>| [f32::from(b.origin.x),f32::from(b.origin.y),f32::from(b.size.width),f32::from(b.size.height)];
+                let rows=nodes.into_iter().filter(|n| n.id.is_some() || n.text.is_some()).map(|n| json!({"id":n.id,"bounds":rect(n.bounds),"clip":rect(n.clip),"text_node":n.text.is_some()})).collect::<Vec<_>>();
+                (win.observe_render_image().expect("actual Metal frame"),rows)
+            }).expect("read Metal and accessibility geometry");
+            for p in bytes.chunks_exact_mut(4) {
+                p.swap(0, 2);
+            }
+            let name = format!("{stage}-{width}x{height}-{theme}");
+            image::save_buffer(
+                folder.join(format!("{name}.png")),
+                &bytes,
+                w,
+                h,
+                image::ColorType::Rgba8,
+            )
+            .unwrap();
+            std::fs::write(
+                folder.join(format!("{name}.json")),
+                serde_json::to_vec(&rows).unwrap(),
+            )
+            .unwrap();
+            println!("PRODUCT_FRAME {name} {w}x{h}");
+        }
+    }
+    app.update(cx, |app, cx| app.set_theme_mode(original_mode, cx))
+        .unwrap();
+    window.update(cx, |_, w, _| w.resize(original)).unwrap();
+    settle_and_draw(cx, window).await;
+}
+
 async fn assert_empty_project_layout(
     cx: &mut gpui::AsyncApp,
     app: &Entity<DeskApp>,
@@ -342,6 +393,8 @@ async fn assert_empty_project_layout(
         })
     })
     .expect("install project layout probe");
+    #[cfg(feature = "gallery-observe")]
+    capture_product(cx, app, window, "project").await;
     for (width, height) in [(1280.0, 800.0), (900.0, 640.0)] {
         let target = size(px(width), px(height));
         window
@@ -375,6 +428,15 @@ async fn assert_empty_project_layout(
         let problem = visible("project-starter-problem-session-row");
         let composer = visible("thread-composer-card");
         let send = visible("thread-send-btn");
+        assert_eq!(send.size, size(px(38.), px(38.)), "D send hit area");
+        assert!(
+            (f32::from(composer.bottom() - send.bottom()) - 9.).abs() <= 1.,
+            "D send bottom inset: {composer:?} / {send:?}"
+        );
+        assert!(
+            (f32::from(composer.right() - send.right()) - 11.).abs() <= 1.,
+            "D send right inset: {composer:?} / {send:?}"
+        );
         for key in [
             "project-overview",
             "project-environment",
@@ -398,6 +460,71 @@ async fn assert_empty_project_layout(
             "PROJECT_EMPTY_LAYOUT {width}x{height} tabs={tabs:?} problem={problem:?} composer={composer:?} send={send:?}"
         );
     }
+    app.update(cx, |app, cx| {
+        app.open_project_evidence_window(
+            WindowOptions {
+                show: false,
+                focus: false,
+                ..Default::default()
+            },
+            cx,
+        );
+        let detached = app
+            .evidence_window
+            .expect("narrow project evidence opens its own window");
+        let status = desk_protocol::types::SessionGitStatusResponse {
+            branch: Some("main".into()),
+            base_branch: None,
+            ahead: 0,
+            behind: 0,
+            files: vec![desk_protocol::types::SessionGitStatusFile {
+                path: "edited-note.txt".into(),
+                status: " M".into(),
+            }],
+        };
+        app.handle_backend_msg(
+            BackendMsg::SessionGitStatusLoaded {
+                session_id: session.into(),
+                generation: app
+                    .git_status_gen
+                    .load(std::sync::atomic::Ordering::Relaxed),
+                result: Ok(status),
+            },
+            &app.session_slot.clone(),
+            cx,
+        );
+        assert!(
+            detached
+                .read(cx)
+                .expect("evidence window remains open")
+                .changed_files()
+                .iter()
+                .any(|file| file.path == "edited-note.txt")
+        );
+        assert!(
+            !app.right_panel.diff_open,
+            "late changed files reopened an inline drawer under the evidence window"
+        );
+    })
+    .expect("verify detached inspector receives changed files without opening inline drawer");
+    #[cfg(feature = "gallery-observe")]
+    {
+        let detached = app
+            .read_with(cx, |app, _| app.evidence_window.unwrap())
+            .expect("evidence window");
+        capture_product(cx, app, detached.into(), "evidence").await;
+    }
+    window
+        .update(cx, |_, w, cx| {
+            app.update(cx, |app, cx| {
+                app.toggle_project_evidence(600., w, cx);
+                assert!(
+                    !app.project_evidence_open(cx),
+                    "closing detached evidence left an inline drawer"
+                );
+            })
+        })
+        .expect("close narrow evidence window");
     window
         .update(cx, |_, w, _| w.resize(size(px(1280.), px(800.))))
         .expect("restore wide window");
@@ -767,6 +894,8 @@ pub fn run() {
                 .await;
                 settle_and_draw(cx, any_win).await;
                 let (bot_a_initial_text, bot_a_initial_files) = read_bots_draft(cx, &app_entity);
+                #[cfg(feature = "gallery-observe")]
+                capture_product(cx, &app_entity, any_win, "bot").await;
                 assert_eq!(bot_a_initial_text, "", "Home draft leaked into Bot A");
                 assert!(bot_a_initial_files.is_empty());
 
@@ -852,7 +981,7 @@ pub fn run() {
                 assert_eq!(sess_a_text, "세션 A 초안");
                 assert_eq!(sess_a_files, vec!["task-a.txt".to_string()]);
 
-                win.update(cx, |app, window, cx| app.switch_session_submode(CenterMode::Home, window, cx)).expect("invoke Home keyboard-navigator action");
+                win.update(cx, |app, window, cx| app.focus_home(window, cx)).expect("invoke Home keyboard-navigator action");
                 wait_for_ui(cx, &app_entity, "Home shortcut from session A", |cx| {
                     app_entity
                         .read_with(cx, |app, _| app.center_mode == CenterMode::Home)
@@ -864,6 +993,8 @@ pub fn run() {
                 assert_eq!(home_again_text, "최초 홈 초안");
                 assert_eq!(home_again_files, vec!["home-first.txt".to_string()]);
 
+                win.update(cx, |_,w,cx| w.dispatch_action(Box::new(crate::FocusThread),cx)).expect("invoke project keyboard shortcut");
+                wait_for_ui(cx, &app_entity, "project shortcut restores actual project session or draft, never home", |cx| app_entity.read_with(cx, |app,_| app.center_mode==CenterMode::Project && app.active_session_id != app.orchestrator_session_id && (app.new_task_draft_mode || app.active_session_id.is_some()) && *app.session_slot.lock().unwrap()==app.active_session_id).expect("actual project send target")).await;
                 let _ = ui_tx_flow.try_send(BackendMsg::SelectSession(session_a_flow.clone()));
                 wait_for_ui(cx, &app_entity, "re-enter session A before S1 archive", |cx| {
                     app_entity
@@ -1364,6 +1495,8 @@ pub fn run() {
                     .expect("re-select room restores room draft");
                 settle_and_draw(cx, any_win).await;
                 let (room_restored_text, room_restored_files) = read_bots_draft(cx, &app_entity);
+                #[cfg(feature = "gallery-observe")]
+                capture_product(cx, &app_entity, any_win, "room").await;
                 assert_eq!(room_restored_text, "방 초안");
                 assert_eq!(room_restored_files, vec!["room-1.txt".to_string()]);
 
@@ -1914,6 +2047,8 @@ pub fn run() {
                 set_thread_draft(cx, &app_entity, "", None);
                 settle_and_draw(cx, any_win).await;
                 let starter = &home_starter_cards()[0];
+                #[cfg(feature = "gallery-observe")]
+                capture_product(cx, &app_entity, any_win, "home").await;
                 let StarterAction::FillDraft {
                     prompt: starter_prompt,
                 } = starter.action
@@ -1927,6 +2062,8 @@ pub fn run() {
                     .expect("starter tap on empty Home composer");
                 settle_and_draw(cx, any_win).await;
                 let (direct_starter_text, _) = read_thread_draft(cx, &app_entity);
+                #[cfg(feature = "gallery-observe")]
+                capture_product(cx, &app_entity, any_win, "starter").await;
                 assert_eq!(direct_starter_text, starter_prompt);
                 app_entity
                     .update(cx, |app, cx| {
@@ -1954,12 +2091,18 @@ pub fn run() {
                     .read_with(cx, |app, _| app.pending_starter_prompt.is_some())
                     .expect("read pending_starter_prompt");
                 assert!(modal_open, "draft protection modal did not open");
+                #[cfg(feature = "gallery-observe")]
+                capture_product(cx, &app_entity, any_win, "confirm").await;
 
-                app_entity
-                    .update(cx, |app, cx| {
-                        app.resolve_project_home_starter_modal(None, cx);
-                    })
-                    .expect("cancel draft protection modal");
+                let actions = app_entity.read_with(cx, |app, _| app.starter_action_focus.clone()).expect("draft protection controls");
+                any_win.update(cx, |_, window, cx| {
+                    for (key, index) in [("tab", 0), ("shift-tab", 2), ("tab", 0), ("tab", 1)] {
+                        window.dispatch_keystroke(gpui::Keystroke::parse(key).expect("navigation shortcut"), cx);
+                        assert!(actions[index].is_focused(window), "{key} failed to move within the modal");
+                        window.draw(cx).clear();
+                    }
+                    window.dispatch_keystroke(gpui::Keystroke::parse("escape").unwrap(), cx);
+                }).expect("cancel draft protection with keyboard");
                 settle_and_draw(cx, any_win).await;
                 let (cancel_text, cancel_files) = read_thread_draft(cx, &app_entity);
                 assert_eq!(cancel_text, "기존 홈 작업 메모");
@@ -2244,6 +2387,8 @@ pub fn run() {
                         }
                     })
                     .expect("assert ambiguous preserved after apply_target_suggestion");
+                #[cfg(feature = "gallery-observe")]
+                capture_product(cx, &app_entity, any_win, "ambiguous").await;
 
                 let _ = ui_tx_flow.try_send(BackendMsg::ConfirmHomeProjectCandidate(
                     ambig_cand_id.clone(),
@@ -2356,6 +2501,8 @@ pub fn run() {
                         .expect("read new draft preserved")
                 })
                 .await;
+                app_entity.update(cx, |app,cx| app.thread_pane.update(cx,|pane,cx| pane.trigger_send(cx))).expect("try a new send while retained request is unresolved");
+                wait_for_ui(cx, &app_entity, "old request and new draft both survive attempted replacement", |cx| app_entity.read_with(cx,|app,cx| matches!(&app.home_project_request_state, HomeProjectRequestUiState::Ambiguous { content, .. } if content == "세 번째 요청") && app.thread_pane.read(cx).composer.text()=="사용자 새 초안").expect("both requests intact")).await;
                 ui_tx_flow.try_send(BackendMsg::DismissHomeProjectRequest).expect("dismiss the retained request");
                 wait_for_ui(cx, &app_entity, "cancel retained request without touching new draft", |cx| {
                     app_entity.read_with(cx, |app,cx| app.home_project_request_state == HomeProjectRequestUiState::Idle && app.thread_pane.read(cx).composer.text() == "사용자 새 초안").expect("old request dismissed independently")
@@ -2723,6 +2870,7 @@ pub fn run() {
                 }).expect("room selection")).await;
                 drop(server_guard_exit.lock().expect("server process").take().expect("running server"));
                 assert!(runtime_flow.block_on(client_flow.get_room(&room_id)).is_err(), "server must really be offline");
+                wait_for_ui(cx, &app_entity, "actual transport closes before queueing", |cx| app_entity.read_with(cx, |app,_| !app.surface_state.connection.connected).expect("offline surface")).await;
                 let queued_text = "실제 전송 중단 후 한 번만 도착할 요청";
                 set_bots_draft(cx, &app_entity, queued_text, None);
                 app_entity.update(cx, |app,cx| app.bots_pane.update(cx, |pane,cx| pane.trigger_submit(cx))).expect("send during actual outage");
@@ -2730,19 +2878,26 @@ pub fn run() {
                 let port = client_flow.config().base_url().port().expect("explicit loopback port");
                 let (_, restarted) = start_isolated_desk_server(&root_flow, client_flow.config().token(), port);
                 *server_guard_exit.lock().expect("server process") = Some(restarted);
-                backend_flow.connect_client(client_flow.clone());
-                backend_flow.load_room(room_id.clone());
+                let retry_probe: crate::bots_pane::LayoutProbe = Default::default();
+                app_entity.update(cx, |app,cx| app.bots_pane.update(cx, |pane,cx| { pane.layout_probe=Some(retry_probe.clone()); cx.notify(); })).expect("observe actual room retry button");
                 wait_for_ui(cx, &app_entity, "online room with persisted request", |cx| app_entity.read_with(cx, |app,cx| {
                     let pane = app.bots_pane.read(cx);
                     app.surface_state.connection.connected && pane.active_room_id() == Some(room_id.as_str()) && pane.pending_room_request(&room_id).is_some()
                 }).expect("reconnected room")).await;
                 let delivered_count = || runtime_flow.block_on(client_flow.get_room(&room_id)).expect("room after server restart").messages.iter().filter(|m| m.content == queued_text).count();
                 assert_eq!(delivered_count(), 0, "reconnect must not send without confirmation");
-                app_entity.update(cx, |app,cx| app.bots_pane.update(cx, |pane,cx| {
-                    let id = pane.pending_room_request(&room_id).expect("saved request").id.clone();
-                    for _ in 0..2 { pane.submit_room_action(room_id.clone(), crate::room_outbox::Action::Retry(id.clone())); }
-                    cx.notify();
-                })).expect("double tap the same pending request");
+                settle_and_draw(cx,any_win).await;
+                let retry = retry_probe.lock().expect("actual retry button bounds")["room-send-retry"];
+                assert!(retry.size.width > px(0.) && retry.size.height > px(0.));
+                let focus = app_entity.read_with(cx, |app, cx| app.bots_pane.read(cx).room_retry_focus.clone()).expect("retry button focus");
+                any_win.update(cx, |_, window, _| focus.focus(window)).expect("focus visible retry button");
+                settle_and_draw(cx, any_win).await;
+                any_win.update(cx, |_, window, cx| {
+                    assert!(focus.is_focused(window));
+                    for _ in 0..2 {
+                        window.dispatch_keystroke(gpui::Keystroke::parse("cmd-enter").expect("retry shortcut"), cx);
+                    }
+                }).expect("activate the visible retry button twice");
                 wait_for_ui(cx, &app_entity, "deduplicated retry reaches server", |cx| delivered_count() == 1 && app_entity.read_with(cx, |app,cx| app.bots_pane.read(cx).pending_room_request(&room_id).is_none()).expect("saved request consumed")).await;
                 assert_eq!(delivered_count(), 1);
                 println!("REAL_ROOM_OUTAGE_RETRY verified: no auto-send; double retry delivered once");

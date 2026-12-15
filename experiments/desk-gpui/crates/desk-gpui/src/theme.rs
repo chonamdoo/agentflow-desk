@@ -278,8 +278,22 @@ pub mod settings_layout {
     pub const CARD_MAX_WIDTH_PX: f32 = 760.0;
 }
 
+pub mod project_home_layout {
+    pub const CONTENT_MAX: f32 = 738.0;
+    pub const SEND_HIT: f32 = 38.0;
+    pub const STARTER_HEIGHT: f32 = 112.0;
+    pub const DOCK_RADIUS: f32 = 30.0;
+    pub const HERO_TILE: f32 = 52.0;
+    pub const HEADLINE: f32 = 32.0;
+    pub const DESKTOP_RAIL_MIN: f32 = 970.0;
+    pub fn rail_width(viewport: f32) -> f32 {
+        (viewport * 0.18).clamp(228.0, 266.0)
+    }
+}
+
 pub mod thread_layout {
     pub const READING_MAX_WIDTH_PX: f32 = 780.0;
+    pub const ATTACH_ROW_MIN: f32 = 140.0;
     pub const OTHER_BODY_LINE_HEIGHT_PX: f32 = 19.0;
     pub const SLASH_POPUP_WIDTH_PX: f32 = 380.0;
     pub const SLASH_FALLBACK_ANCHOR_X_PX: f32 = 280.0;

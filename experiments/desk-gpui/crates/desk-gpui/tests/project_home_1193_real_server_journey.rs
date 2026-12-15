@@ -48,7 +48,7 @@ fn spawn_real_server() -> TempServer {
     spawn_real_server_with_provider_stub(false)
 }
 
-fn write_turnless_claude_stub(home: &std::path::Path, data_dir: &std::path::Path) -> PathBuf {
+fn write_turnless_claude_stub(home: &std::path::Path) -> PathBuf {
     let bin_dir = home.join("bin");
     std::fs::create_dir_all(&bin_dir).expect("create stub bin dir");
     let claude_bin = bin_dir.join("claude");
@@ -66,15 +66,6 @@ fn write_turnless_claude_stub(home: &std::path::Path, data_dir: &std::path::Path
     .expect("write turnless claude stub");
     std::fs::set_permissions(&claude_bin, std::fs::Permissions::from_mode(0o755))
         .expect("chmod claude stub");
-    std::fs::write(
-        data_dir.join("tools.lock.json"),
-        serde_json::json!({
-            "schema": 1,
-            "providers": { "claude": { "path": claude_bin.display().to_string() } }
-        })
-        .to_string(),
-    )
-    .expect("write tools.lock.json");
     claude_bin
 }
 
@@ -115,7 +106,7 @@ fn spawn_real_server_with_provider_stub(provider_stub: bool) -> TempServer {
     );
     let token = format!("af-1193-gpui-token-{seq}-{nanos}");
     let claude_stub = if provider_stub {
-        write_turnless_claude_stub(&home, &data_dir)
+        write_turnless_claude_stub(&home)
     } else {
         home.join("absent-claude")
     };
@@ -135,6 +126,8 @@ fn spawn_real_server_with_provider_stub(provider_stub: bool) -> TempServer {
             "/nonexistent/af-privacy-guard-tailscale",
         )
         .env("AFDESK_TEST", "1")
+        .env_remove("AF_BIN")
+        .env("AGENT_FLOW_STATE_ROOT", &data_dir)
         .env("AFDESK_DISABLE_LIVE_MODEL_DISCOVERY", "1")
         .env("AFDESK_DISABLE_ROUTINE_SCHEDULER", "1")
         .env("AFDESK_DISABLE_STORAGE_MAINTENANCE", "1")
