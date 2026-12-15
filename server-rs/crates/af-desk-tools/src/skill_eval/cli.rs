@@ -605,12 +605,14 @@ pub fn run_cli(args: &[String], stdout: &mut dyn Write, stderr: &mut dyn Write) 
     let Some(cmd) = args.first().map(String::as_str) else {
         let _ = writeln!(
             stderr,
-            "Usage: af-skill-eval-loop <evaluate|hill-climb|verify-sealed|seal-benchmark> [OPTIONS]"
+            "Usage: af-skill-eval-loop <evaluate|hill-climb|verify-sealed|seal-benchmark|ablation|review-plan|review-score> [OPTIONS]"
         );
         return EXIT_USAGE_ERROR;
     };
     let rest = args.get(1..).unwrap_or(&[]);
     match cmd {
+        "review-plan" | "review-score" => super::review_ablation::run(cmd, rest, stdout, stderr),
+        "ablation" => super::ablation::run(rest, stdout, stderr),
         "evaluate" => handle_evaluate(rest, stdout, stderr),
         "hill-climb" => handle_hill_climb(rest, stdout, stderr),
         "verify-sealed" => handle_verify_sealed(rest, stdout, stderr),
@@ -618,7 +620,7 @@ pub fn run_cli(args: &[String], stdout: &mut dyn Write, stderr: &mut dyn Write) 
         "-h" | "--help" => {
             let _ = writeln!(
                 stdout,
-                "Usage: af-skill-eval-loop <evaluate|hill-climb|verify-sealed|seal-benchmark> [OPTIONS]"
+                "Usage: af-skill-eval-loop <evaluate|hill-climb|verify-sealed|seal-benchmark|ablation|review-plan|review-score> [OPTIONS]"
             );
             EXIT_OK
         }
