@@ -1,3 +1,4 @@
+@testable import AgentFlowData
 import AgentFlowDesignSystem
 import AgentFlowDomain
 import Foundation
@@ -6,6 +7,132 @@ import XCTest
 @testable import AgentFlowFeatures
 
 final class HomeShellUiTests: XCTestCase {
+    private func homeMentionRoster() throws -> BotsState {
+        let response = """
+        {"bots":[
+          {"botId":"qa","slug":"qa-review","displayName":"품질 검토","state":"active"},
+          {"botId":"pm","slug":"PM","displayName":"기획자","state":"active"},
+          {"botId":"pm2","slug":"planner","displayName":"P M","state":"active"},
+          {"botId":"paused","slug":"paused","displayName":"QA Review","state":"paused"},
+          {"botId":"unknown","slug":"unknown","displayName":"미확인"},
+          {"botId":"stop","slug":"stop","displayName":"중지","state":"estopped"},
+          {"botId":"same","slug":"dup","displayName":"중복 1","state":"active"},
+          {"botId":"case","slug":"DUP","displayName":"중복 2","state":"active"}
+        ]}
+        """
+        let list = try JSONDecoder().decode(BotsListResponseDTO.self, from: Data(response.utf8))
+        return BotsState(bots: list.bots.map { DtoMapper.mapBot($0) })
+    }
+
+    func testHomeMentionFiltersByServerStateAndUniqueSlugBeforeSearching() throws {
+        var roster = try homeMentionRoster()
+        func slugs(_ text: String) -> [String] {
+            HomeComposerStateHelper.botMentions(
+                OrchestratorState(composerText: text), roster: roster, canSubmit: true
+            ).map(\.slug)
+        }
+        XCTAssertEqual(slugs("@"), ["qa-review", "planner"])
+        XCTAssertEqual(slugs("@기획자"), [])
+        XCTAssertEqual(slugs("@품질검"), ["qa-review"])
+        XCTAssertEqual(slugs("@QA"), ["qa-review"])
+        for text in ["me@qa", "@planner 확인 @qa", "/pm 팀 @qa", "/project @qa", "확인 @qa "] {
+            XCTAssertEqual(slugs(text), [], text)
+        }
+        roster.errorMessage = "연결 오류"
+        XCTAssertEqual(slugs("@"), [])
+    }
+
+    func testHomeMentionFollowsSessionBoundariesAndPreservesPrefix() throws {
+        let roster = try homeMentionRoster()
+        func candidates(_ text: String) -> [RoomMentionParser.MentionCandidate] {
+            HomeComposerStateHelper.botMentions(OrchestratorState(composerText: text), roster: roster, canSubmit: true)
+        }
+        for prefix in ["(@planner) ", "「@planner」 ", "`설명 ", "```\n함수\n", "https://test.invalid/("] {
+            XCTAssertTrue(candidates(prefix + "@qa").isEmpty, prefix)
+        }
+        for prefix in ["\n", "「", "(", "> ", "`@planner` ", "연락 me@example.com\n", "```\n`\n```\n"] {
+            let text = prefix + "@qa"
+            let candidate = try XCTUnwrap(candidates(text).first, prefix)
+            XCTAssertEqual(HomeComposerStateHelper.mentionDraft(candidate, in: text), prefix + "@qa-review ")
+        }
+    }
+
+    @MainActor
+    func testComposerCandidatePanelBoundsInBothThemes() throws {
+        for scheme in [ColorScheme.dark, .light] {
+            for count in [1, 8] {
+                let items = (0..<count).map { index in
+                    ComposerCandidate(id: "\(index)", prefix: "@", title: "검토 담당", detail: "@qa-review-\(index)") {}
+                }
+                let view = ComposerCandidateList(items: items).frame(width: 288).environment(\.colorScheme, scheme)
+                let image = try XCTUnwrap(ImageRenderer(content: view).cgImage)
+                XCTAssertEqual(image.width, 288)
+                XCTAssertEqual(image.height, min(count, 3) * Int(AgentFlowComponentSize.controlLg))
+                XCTAssertGreaterThanOrEqual(AgentFlowComponentSize.controlLg, 44)
+            }
+        }
+    }
+
+    func testLateBotRepliesRequireTheSameConnection() throws {
+        let url = try XCTUnwrap(URL(string: "https://desk.invalid"))
+        let profile = RemoteHostProfile(id: "one", label: "데스크", baseURL: url, environmentId: "a")
+        let pending = BotConnectionScope(profile: profile, generation: 1)
+        XCTAssertEqual(pending, BotConnectionScope(profile: profile, generation: 1))
+        XCTAssertNotEqual(pending, BotConnectionScope(profile: profile, generation: 2))
+        XCTAssertNotEqual(pending, BotConnectionScope(profile: nil, generation: 1))
+        for other in [
+            RemoteHostProfile(id: "two", label: "데스크", baseURL: url, environmentId: "a"),
+            RemoteHostProfile(id: "one", label: "데스크", baseURL: url, environmentId: "b"),
+            RemoteHostProfile(id: "one", label: "데스크", baseURL: url.appendingPathComponent("other"), environmentId: "a")
+        ] {
+            XCTAssertNotEqual(pending, BotConnectionScope(profile: other, generation: 1))
+        }
+    }
+
+    func testHomeMentionRechecksIdentityBeforeSendAcrossDraftEditsAndProjectChanges() throws {
+        let reducer = OrchestratorReducer()
+        let roster = try homeMentionRoster()
+        let home = OrchestratorState(composerText: "@qa")
+        let candidate = try XCTUnwrap(HomeComposerStateHelper.botMentions(home, roster: roster, canSubmit: true).first)
+        let draft = reducer.reduce(state: home, intent: .updateComposer("@qa-review ", pickedBot: candidate)).state
+        let replacement = RoomMentionParser.MentionCandidate(botId: "replaced", slug: candidate.slug, displayName: candidate.displayName)
+        let replaced = reducer.reduce(state: draft, intent: .updateComposer(draft.composerText, pickedBot: replacement)).state
+        for suffix in [", 확인", "에게 확인", "님께", "\n기록", "。"] {
+            let edited = reducer.reduce(state: replaced, intent: .updateComposer("@qa-review" + suffix)).state
+            XCTAssertTrue(HomeComposerStateHelper.pickedBotUnavailable(edited, roster: roster, hostMode: nil))
+        }
+        XCTAssertFalse(HomeComposerStateHelper.pickedBotUnavailable(draft, roster: roster, hostMode: nil))
+        XCTAssertTrue(HomeComposerStateHelper.pickedBotUnavailable(draft, roster: nil, hostMode: nil))
+        XCTAssertTrue(HomeComposerStateHelper.pickedBotUnavailable(draft, roster: roster, hostMode: .quarantine))
+        let project = reducer.reduce(state: replaced, intent: .selectProjectTarget(id: "p", name: "팀")).state
+        XCTAssertFalse(HomeComposerStateHelper.pickedBotUnavailable(project, roster: roster, hostMode: nil))
+        let back = reducer.reduce(state: project, intent: .selectProjectTarget(id: nil, name: nil)).state
+        XCTAssertTrue(HomeComposerStateHelper.pickedBotUnavailable(back, roster: roster, hostMode: nil))
+        XCTAssertNil(reducer.reduce(state: back, intent: .updateComposer("초안")).state.pickedHomeBot)
+        XCTAssertNil(reducer.reduce(state: back, intent: .resetForConnectionChange).state.pickedHomeBot)
+    }
+
+    func testHomeMentionOnlyUpdatesDraftUntilExplicitSendAndPreservesProject() throws {
+        let reducer = OrchestratorReducer()
+        let roster = try homeMentionRoster()
+        let home = OrchestratorState(composerText: "확인해 줘 @품질")
+        XCTAssertTrue(HomeComposerStateHelper.botMentions(home, roster: roster, canSubmit: false).isEmpty)
+        let candidate = try XCTUnwrap(HomeComposerStateHelper.botMentions(home, roster: roster, canSubmit: true).first)
+        let text = HomeComposerStateHelper.mentionDraft(candidate, in: home.composerText)
+        let draft = reducer.reduce(state: home, intent: .updateComposer(text, pickedBot: candidate))
+        XCTAssertTrue(draft.effects.isEmpty)
+        XCTAssertEqual(draft.state.composerText, "확인해 줘 @qa-review ")
+        XCTAssertEqual(reducer.reduce(state: draft.state, intent: .submitPrompt).effects,
+                       [.sendPrompt(text: "확인해 줘 @qa-review", attachments: [], model: nil, sendToken: 1)])
+        let project = reducer.reduce(state: home, intent: .selectProjectTarget(id: "p1", name: "팀")).state
+        let targeted = reducer.reduce(state: project, intent: .updateComposer("@qa")).state
+        XCTAssertTrue(HomeComposerStateHelper.botMentions(targeted, roster: roster, canSubmit: true).isEmpty)
+        XCTAssertEqual(reducer.reduce(state: targeted, intent: .submitPrompt).effects, [
+            .sendHomeProjectRequest(input: HomeProjectRequestInput(content: "@qa", targetProjectId: "p1"),
+                                    rawInput: "@qa", fallbackTargetName: "팀", sendToken: 1)
+        ])
+    }
+
     func testHomeTargetShowsOnlySelectedProjectOrReselectionAndPreservesMentionDraft() {
         let reducer = OrchestratorReducer()
         let text = "@qa-review 이번 변경을 확인해 줘"

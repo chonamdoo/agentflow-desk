@@ -8,6 +8,8 @@ public struct BriefingView: View {
     @Environment(\.scenePhase) private var scenePhase
     private let board: BoardStore
     private let orchestrator: OrchestratorStore
+    private let bots: BotsStore?
+    private let hostMode: HostMode?
     private let connection: ConnectionStore
     private let projects: ProjectsStore?
     private let modelRepository: (any ComposerModelRepository)?
@@ -50,6 +52,8 @@ public struct BriefingView: View {
     public init(
         board: BoardStore,
         orchestrator: OrchestratorStore,
+        bots: BotsStore? = nil,
+        hostMode: HostMode? = nil,
         connection: ConnectionStore,
         projects: ProjectsStore? = nil,
         modelRepository: (any ComposerModelRepository)? = nil,
@@ -70,6 +74,8 @@ public struct BriefingView: View {
     ) {
         self.board = board
         self.orchestrator = orchestrator
+        self.bots = bots
+        self.hostMode = hostMode
         self.connection = connection
         self.projects = projects
         self.modelRepository = modelRepository
@@ -270,13 +276,14 @@ public struct BriefingView: View {
                     ),
                     placeholder: HomeComposerStateHelper.placeholder,
                     isSending: state.isSending,
-                    canSend: canSubmit && HomeComposerStateHelper.canSend(
+                    canSend: canSubmit && !pickedBotUnavailable && HomeComposerStateHelper.canSend(
                         text: state.composerText,
                         attachments: state.attachments,
                         isConnected: isConnected,
                         isSending: state.isSending
                     ),
                     isFocused: $composerFocused,
+                    candidates: botMentions,
                     quickActions: HomeComposerStateHelper.quickActions(isConnected: isConnected).filter {
                         if case .fillPrompt = $0.destination { return suggestions }
                         return true
@@ -606,6 +613,9 @@ public struct BriefingView: View {
         if needsTarget { return "선택한 프로젝트가 없습니다. 받는 곳을 다시 선택하세요." }
         if estopActive { return "긴급 중지 중입니다." }
         if !connection.state.canEditWorkspace { return "연결 상태와 쓰기 권한을 확인하세요." }
+        if pickedBotUnavailable {
+            return bots?.state.isLoading == true ? "봇 목록을 확인하고 있어요." : "선택한 봇을 확인할 수 없어요. @로 다시 선택하세요."
+        }
         if let name = orchestrator.state.selectedProjectName ?? parseHomeProjectDirective(orchestrator.state.composerText)?.projectName {
             return "\(name) · 담당 PM에게 요청"
         }
@@ -620,6 +630,33 @@ public struct BriefingView: View {
             estopActive: estopActive,
             canEditWorkspace: connection.state.canEditWorkspace
         )
+    }
+
+    private var botMentions: [ComposerCandidate] {
+        guard composerFocused, let bots, !MobileBotActionGate.isHostBlocked(hostMode) else { return [] }
+        let text = orchestrator.state.composerText
+        let profile = connection.state.activeProfile
+        let matches = HomeComposerStateHelper.botMentions(orchestrator.state, roster: bots.state, canSubmit: canSubmit)
+        return matches.map { candidate in
+            ComposerCandidate(
+                id: "home-mention-\(candidate.botId)",
+                prefix: "@",
+                title: candidate.displayName,
+                detail: "@\(candidate.slug)"
+            ) {
+                guard profile == connection.state.activeProfile, text == orchestrator.state.composerText,
+                      HomeComposerStateHelper.botMentions(
+                        orchestrator.state, roster: bots.state, canSubmit: canSubmit
+                      ).contains(candidate) else { return }
+                let draft = HomeComposerStateHelper.mentionDraft(candidate, in: text)
+                orchestrator.send(.updateComposer(draft, pickedBot: candidate))
+                composerFocused = true
+            }
+        }
+    }
+
+    private var pickedBotUnavailable: Bool {
+        HomeComposerStateHelper.pickedBotUnavailable(orchestrator.state, roster: bots?.state, hostMode: hostMode)
     }
 
     private var canSubmit: Bool {
@@ -639,7 +676,7 @@ public struct BriefingView: View {
     }
 
     private func submitPrompt() {
-        guard canSubmit, HomeComposerStateHelper.canSend(
+        guard canSubmit, !pickedBotUnavailable, HomeComposerStateHelper.canSend(
             text: orchestrator.state.composerText,
             attachments: orchestrator.state.attachments,
             isConnected: connection.state.activeProfile != nil,

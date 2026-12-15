@@ -1330,6 +1330,7 @@ public struct OrchestratorState: Sendable, Equatable {
     public var selectedProjectId: String?
     public var selectedProjectName: String?
     public var needsTargetReselection: Bool
+    public var pickedHomeBot: RoomMentionParser.MentionCandidate?
     public var projectRequestState: HomeProjectRequestUiState
     public var messages: [OrchestratorMessage]
     public var persistedMessages: [OrchestratorMessage]
@@ -1476,7 +1477,7 @@ public enum OrchestratorIntent: Sendable, Equatable {
     case selectModel(ComposerModel?)
     case selectProjectTarget(id: String?, name: String?)
     case syncAvailableProjects([ProjectSummary])
-    case updateComposer(String)
+    case updateComposer(String, pickedBot: RoomMentionParser.MentionCandidate? = nil)
     case updateAttachments([ChatAttachmentDraft])
     case attachMaterial(AttachedMaterialDraft)
     case clearAttachedMaterial
@@ -1651,8 +1652,15 @@ public struct OrchestratorReducer: MviReducer {
             }
             return ReduceResult(state: next)
 
-        case .updateComposer(let value):
+        case .updateComposer(let value, let pickedBot):
             next.composerText = value
+            if next.selectedProjectId == nil {
+                if let pickedBot {
+                    next.pickedHomeBot = pickedBot
+                } else if let selected = next.pickedHomeBot, value.range(of: "@\(selected.slug)", options: .caseInsensitive) == nil {
+                    next.pickedHomeBot = nil
+                }
+            }
             next.draftsByTarget.setDraft(next.currentDraftSnapshot, for: next.activeDraftTarget)
             if next.starterUndo != nil && !next.canUndoStarter {
                 next.starterUndo = nil
@@ -1938,6 +1946,7 @@ public struct OrchestratorReducer: MviReducer {
         case .promptAccepted(let sessionId, let status, _, let sendToken, let turnId, let itemId, let clientMessageId):
             guard next.activeSendToken == sendToken else { return ReduceResult(state: next) }
             next.activeSendToken = nil
+            if !next.activeSendIsChoice && next.composerText.isEmpty { next.pickedHomeBot = nil }
             let submittedIds = Set(next.pendingSentAttachments.map(\.id))
             next.pendingSentAttachments = []
             next.pendingSentRawText = nil

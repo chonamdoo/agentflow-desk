@@ -126,6 +126,56 @@ struct ComposerFallbackTypography: ViewModifier {
     }
 }
 
+struct ComposerCandidate: Identifiable {
+    let id: String
+    let prefix: String
+    let title: String
+    let detail: String
+    let select: () -> Void
+}
+
+struct ComposerCandidateList: View {
+    @Environment(\.colorScheme) private var colorScheme
+    let items: [ComposerCandidate]
+
+    var body: some View {
+        let palette = AgentFlowPalette.resolved(for: colorScheme)
+        let rowHeight = AgentFlowComponentSize.controlLg
+        AgentFlowGroupedBox {
+            ScrollView(.vertical) {
+                LazyVStack(spacing: 0) {
+                    ForEach(items) { item in
+                        Button(action: item.select) {
+                            HStack(spacing: AgentFlowSpace.u2_5) {
+                                Text(item.prefix)
+                                    .font(AgentFlowFont.title)
+                                    .foregroundStyle(palette.fg2)
+                                    .accessibilityHidden(true)
+                                Text(item.title)
+                                    .font(AgentFlowFont.body)
+                                    .foregroundStyle(palette.fg)
+                                    .lineLimit(1)
+                                Spacer(minLength: 0)
+                                Text(item.detail)
+                                    .font(AgentFlowFont.ui)
+                                    .foregroundStyle(palette.fg3)
+                                    .lineLimit(1)
+                                    .truncationMode(.middle)
+                            }
+                            .padding(.horizontal, AgentFlowSpace.u3)
+                            .frame(maxWidth: .infinity, minHeight: rowHeight)
+                            .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityIdentifier(item.id)
+                    }
+                }
+            }
+            .frame(height: CGFloat(min(items.count, 3)) * rowHeight)
+        }
+    }
+}
+
 struct UnifiedChatComposer: View {
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.scenePhase) private var scenePhase
@@ -145,6 +195,7 @@ struct UnifiedChatComposer: View {
     let isStopping: Bool
     let onStop: (() -> Void)?
     var isFocused: FocusState<Bool>.Binding
+    let candidates: [ComposerCandidate]
     let quickActions: [HomeComposerQuickAction]
     let onQuickAction: ((HomeComposerQuickAction.Destination) -> Void)?
     let attachments: Binding<[ChatAttachmentDraft]>?
@@ -170,6 +221,7 @@ struct UnifiedChatComposer: View {
         isStopping: Bool = false,
         onStop: (() -> Void)? = nil,
         isFocused: FocusState<Bool>.Binding,
+        candidates: [ComposerCandidate] = [],
         quickActions: [HomeComposerQuickAction] = [],
         onQuickAction: ((HomeComposerQuickAction.Destination) -> Void)? = nil,
         attachments: Binding<[ChatAttachmentDraft]>? = nil,
@@ -194,6 +246,7 @@ struct UnifiedChatComposer: View {
         self.isStopping = isStopping
         self.onStop = onStop
         self.isFocused = isFocused
+        self.candidates = candidates
         self.quickActions = quickActions
         self.onQuickAction = onQuickAction
         self.attachments = attachments
@@ -241,6 +294,10 @@ struct UnifiedChatComposer: View {
                 onOpenSettings: { voiceController.openSettings() },
                 onDismiss: { voiceController.dismissBanner() }
             )
+
+            if !candidates.isEmpty {
+                ComposerCandidateList(items: candidates)
+            }
 
             VStack(alignment: .leading, spacing: AgentFlowSpace.u1) {
                 if voiceController.state.isListening {

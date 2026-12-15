@@ -218,6 +218,82 @@ public enum TargetSheetDismissPolicy {
 public enum HomeComposerStateHelper {
     public static let placeholder = "메시지나 작업을 입력하세요"
 
+    private static func mentionQuery(in text: String) -> String? {
+        guard let at = text.lastIndex(of: "@"),
+              let query = RoomMentionParser.activeQuery(in: String(text[at...])),
+              !trimmedPrompt(text).hasPrefix("/") else { return nil }
+        func boundary(_ ch: Character) -> Bool {
+            ch.isWhitespace || "([\"'“‘「『".contains(ch)
+        }
+        let prefix = text[..<at]
+        if let last = prefix.last, !boundary(last) { return nil }
+        var rest = prefix
+        while let start = rest.firstIndex(where: { $0 == "@" || $0 == "`" }) {
+            if rest[start] == "@" {
+                if start == prefix.startIndex || boundary(prefix[prefix.index(before: start)]) { return nil }
+                rest = rest[rest.index(after: start)...]
+                continue
+            }
+            let delimiter = rest[start...].hasPrefix("```") ? "```" : "`"
+            let body = rest[start...].dropFirst(delimiter.count)
+            guard let end = body.range(of: delimiter) else { return nil }
+            rest = body[end.upperBound...]
+        }
+        let precedingToken = prefix.suffix(from: prefix.lastIndex(where: { $0.isWhitespace }) ?? prefix.startIndex)
+        guard !["http://", "https://", "mailto:"].contains(where: { precedingToken.contains($0) }) else { return nil }
+        return query
+    }
+
+    static func mentionDraft(_ candidate: RoomMentionParser.MentionCandidate, in text: String) -> String {
+        guard let at = text.lastIndex(of: "@") else { return text }
+        return String(text[..<at]) + RoomMentionParser.applyMention(token: candidate.slug, to: String(text[at...]))
+    }
+
+    static func botMentions(
+        _ state: OrchestratorState,
+        roster: BotsState,
+        canSubmit: Bool
+    ) -> [RoomMentionParser.MentionCandidate] {
+        let text = state.composerText
+        guard canSubmit, !state.isSending, !state.needsTargetReselection,
+              state.selectedProjectId == nil, state.attachedMaterial == nil,
+              let query = mentionQuery(in: text) else { return [] }
+        return matchingBots(roster, query: query)
+    }
+
+    static func pickedBotUnavailable(_ state: OrchestratorState, roster: BotsState?, hostMode: HostMode?) -> Bool {
+        guard state.selectedProjectId == nil, parseHomeProjectDirective(state.composerText) == nil,
+              let selected = state.pickedHomeBot,
+              state.composerText.range(of: "@\(selected.slug)", options: .caseInsensitive) != nil else { return false }
+        guard let roster, !MobileBotActionGate.isHostBlocked(hostMode) else { return true }
+        return !matchingBots(roster, query: selected.slug).contains {
+            $0.botId == selected.botId && $0.slug == selected.slug
+        }
+    }
+
+    private static func matchingBots(_ roster: BotsState, query: String) -> [RoomMentionParser.MentionCandidate] {
+        guard !roster.isLoading, roster.errorMessage == nil else { return [] }
+        let active = roster.bots.filter { $0.serverState == "active" }
+        var owners: [String: Set<String>] = [:]
+        for bot in active {
+            for name in [bot.slug, bot.displayName] {
+                let key = name.filter { !$0.isWhitespace }.lowercased()
+                owners[key, default: []].insert(bot.id)
+            }
+        }
+        let term = query.lowercased()
+        var seen = Set<String>()
+        return active.compactMap { bot in
+            let slug = bot.slug.lowercased()
+            guard !slug.isEmpty, !slug.contains("@"), !trimmedPrompt(bot.id).isEmpty,
+                  owners[slug]?.count == 1, seen.insert(bot.id).inserted,
+                  !roster.deletingBotIds.contains(bot.id), !roster.botToggleBusyIds.contains(bot.id),
+                  term.isEmpty || slug.contains(term) || bot.displayName.filter({ !$0.isWhitespace }).lowercased().contains(term)
+            else { return nil }
+            return .init(botId: bot.id, slug: bot.slug, displayName: bot.displayName)
+        }
+    }
+
     static func targetTitle(_ state: OrchestratorState) -> String? {
         if state.needsTargetReselection { return "받는 곳 다시 선택" }
         guard let id = state.selectedProjectId else { return nil }

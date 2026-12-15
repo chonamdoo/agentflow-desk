@@ -23,6 +23,20 @@ public typealias QaStore = MviStore<QaState, QaIntent, QaEffect>
 public typealias HealthStudioStore = MviStore<HealthStudioState, HealthStudioIntent, HealthStudioEffect>
 public typealias RoomDetailStore = MviStore<RoomDetailState, RoomDetailIntent, RoomDetailEffect>
 
+struct BotConnectionScope: Equatable {
+    let id: String?
+    let environmentId: String?
+    let baseURL: URL?
+    let generation: Int
+
+    init(profile: RemoteHostProfile?, generation: Int) {
+        self.id = profile?.id
+        self.environmentId = profile?.environmentId
+        self.baseURL = profile?.baseURL
+        self.generation = generation
+    }
+}
+
 @MainActor
 private final class ConnectionEpoch {
     var current = 0
@@ -232,22 +246,25 @@ public final class AppStores {
 
         let checklistEpoch = checklistConnection
         self.bots = BotsStore(initialState: BotsState(), reducer: BotsReducer()) { effect, dispatch in
-            let generation = checklistEpoch.current
-            let profile = connection.state.activeProfile
+            let requested = BotConnectionScope(profile: connection.state.activeProfile, generation: checklistEpoch.current)
             Task {
-                @MainActor func checklistIsCurrent() -> Bool {
-                    let active = connection.state.activeProfile
-                    return !Task.isCancelled && generation == checklistEpoch.current
-                        && profile?.id == active?.id && profile?.environmentId == active?.environmentId
-                        && profile?.baseURL == active?.baseURL
+                @MainActor func botConnectionIsCurrent() -> Bool {
+                    !Task.isCancelled && requested == BotConnectionScope(
+                        profile: connection.state.activeProfile, generation: checklistEpoch.current
+                    )
                 }
                 switch effect {
                 case .fetchBots:
+                    guard botConnectionIsCurrent() else { return }
                     do {
-                        dispatch(.loaded(try await botRepo.fetchBots()))
+                        let bots = try await botRepo.fetchBots()
+                        guard botConnectionIsCurrent() else { return }
+                        dispatch(.loaded(bots))
                     } catch DomainError.noActiveProfile {
+                        guard botConnectionIsCurrent() else { return }
                         dispatch(.resetForConnectionChange)
                     } catch {
+                        guard botConnectionIsCurrent() else { return }
                         notifyIfUnauthorized(error)
                         dispatch(.loadFailed(error.localizedDescription))
                     }
@@ -266,9 +283,13 @@ public final class AppStores {
                         dispatch(.detailFailed("산출물을 불러오지 못했습니다: \(error.localizedDescription)"))
                     }
                 case .fetchBotDetail(let botId):
+                    guard botConnectionIsCurrent() else { return }
                     do {
-                        dispatch(.botDetailLoaded(botId: botId, detail: try await botRepo.fetchBotDetail(botId: botId)))
+                        let value = try await botRepo.fetchBotDetail(botId: botId)
+                        guard botConnectionIsCurrent() else { return }
+                        dispatch(.botDetailLoaded(botId: botId, detail: value))
                     } catch {
+                        guard botConnectionIsCurrent() else { return }
                         notifyIfUnauthorized(error)
                         dispatch(.detailFailed("봇 상세 정보를 불러오지 못했습니다: \(error.localizedDescription)"))
                     }
@@ -319,18 +340,18 @@ public final class AppStores {
                         dispatch(.genUiFailed(blockId: blockId, message: error.localizedDescription))
                     }
                 case .fetchResultChecklist(let botId, let blockId):
-                    guard checklistIsCurrent() else { return }
+                    guard botConnectionIsCurrent() else { return }
                     do {
                         let snapshot = try await botRepo.fetchBotResultChecklist(botId: botId, blockId: blockId)
-                        guard checklistIsCurrent() else { return }
+                        guard botConnectionIsCurrent() else { return }
                         dispatch(.resultChecklistLoaded(snapshot))
                     } catch {
-                        guard checklistIsCurrent() else { return }
+                        guard botConnectionIsCurrent() else { return }
                         notifyIfUnauthorized(error)
                         dispatch(.resultChecklistFailed(botId: botId, blockId: blockId, message: Self.errorMessage(error)))
                     }
                 case .patchResultChecklistItem(let botId, let blockId, let itemId, let checked, let conversationId):
-                    guard checklistIsCurrent() else { return }
+                    guard botConnectionIsCurrent() else { return }
                     do {
                         let snapshot = try await botRepo.toggleBotResultChecklistItem(
                             botId: botId,
@@ -339,10 +360,10 @@ public final class AppStores {
                             checked: checked,
                             conversationId: conversationId
                         )
-                        guard checklistIsCurrent() else { return }
+                        guard botConnectionIsCurrent() else { return }
                         dispatch(.resultChecklistLoaded(snapshot))
                     } catch {
-                        guard checklistIsCurrent() else { return }
+                        guard botConnectionIsCurrent() else { return }
                         notifyIfUnauthorized(error)
                         dispatch(.resultChecklistFailed(botId: botId, blockId: blockId, message: Self.errorMessage(error)))
                     }
@@ -362,9 +383,13 @@ public final class AppStores {
                         dispatch(.mcpToggleFailed(error.localizedDescription))
                     }
                 case .patchBotState(let botId, let active):
+                    guard botConnectionIsCurrent() else { return }
                     do {
-                        dispatch(.botStateUpdated(try await botRepo.toggleBotState(botId: botId, active: active)))
+                        let value = try await botRepo.toggleBotState(botId: botId, active: active)
+                        guard botConnectionIsCurrent() else { return }
+                        dispatch(.botStateUpdated(value))
                     } catch {
+                        guard botConnectionIsCurrent() else { return }
                         notifyIfUnauthorized(error)
                         dispatch(.botToggleFailed(error.localizedDescription))
                     }
@@ -479,10 +504,13 @@ public final class AppStores {
                         dispatch: dispatch
                     )
                 case .deleteBot(let botId):
+                    guard botConnectionIsCurrent() else { return }
                     do {
                         try await deleteBotUseCase.execute(botId: botId)
+                        guard botConnectionIsCurrent() else { return }
                         dispatch(.botDeleted(botId: botId))
                     } catch {
+                        guard botConnectionIsCurrent() else { return }
                         notifyIfUnauthorized(error)
                         dispatch(.botDeleteFailed(botId: botId, message: Self.errorMessage(error)))
                     }
