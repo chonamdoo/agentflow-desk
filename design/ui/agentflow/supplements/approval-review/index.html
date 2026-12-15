@@ -4,14 +4,15 @@
     name="viewport"
     content="width=device-width,initial-scale=1"
   /><title>AgentFlow · 변경 검토 비교</title>
+  <script src="../../../../../docs/design/agentflow-1215/tokens.js"></script><script src="../../../../../docs/design/agentflow-1215/theme.js" data-preview="day"></script>
   <style>
     * {
       box-sizing: border-box;
     }
     body {
       margin: 0;
-      background: #f3f2f8;
-      color: #231f31;
+      background: var(--af-bg);
+      color: var(--af-fg);
       font:
         14px/1.5 -apple-system,
         BlinkMacSystemFont,
@@ -19,8 +20,8 @@
       word-break: keep-all;
     }
     header {
-      background: #fff;
-      border-bottom: 1px solid #dedce8;
+      background: var(--af-s1);
+      border-bottom: 1px solid var(--af-line);
       padding: 16px 4vw;
     }
     h1 {
@@ -44,7 +45,7 @@
       gap: 8px;
     }
     a {
-      color: #553898;
+      color: var(--af-tile_fg);
       font-weight: 630;
       text-underline-offset: 4px;
     }
@@ -54,18 +55,19 @@
       color: inherit;
       padding: 8px 10px;
       border-radius: 10px;
-      border: 1px solid #dcd9e7;
-      background: #faf9fc;
-      min-height: 42px;
+      border: 1px solid var(--af-line);
+      background: var(--af-s1);
+      min-height: var(--af-control_lg);
       cursor: pointer;
     }
     button[aria-pressed="true"] {
-      background: #483575;
-      color: white;
+      background: var(--af-tile_bg);
+      color: var(--af-tile_fg);
+      border-color: currentColor;
     }
     p {
       margin: 8px 0 2px;
-      color: #60596f;
+      color: var(--af-fg3);
     }
     main {
       padding: 18px 2vw;
@@ -87,40 +89,42 @@
       border-radius: 20px;
       display: block;
       transform-origin: 0 0;
-      box-shadow: 0 8px 25px #2519460f;
+      box-shadow: 0 8px 25px var(--af-hl);
     }
     article > div {
       overflow: hidden;
     }
     code {
       font-size: 12px;
-      color: #675582;
+      color: var(--af-fg3);
     }
     small {
-      color: #60596f;
+      color: var(--af-fg3);
     }
     label {
       display: flex;
       gap: 6px;
       align-items: center;
     }
-    button:focus-visible,
-    select:focus-visible {
-      outline: 3px solid #8556cb;
-    }
+
     #title {
       display: flex;
       gap: 15px;
       align-items: center;
       flex-wrap: wrap;
     }
+    :is(a, button, select, summary):focus-visible {
+      outline: var(--af-border_thick) solid var(--af-ring);
+      outline-offset: var(--af-s0_5u);
+    }
+    select { max-width: 100%; }
   </style>
   <header>
     <div>
       <h1>AgentFlow　/　변경 검토</h1>
       <section>
-        <a href="report.html">검증 결과</a
-        ><a id="full" target="_blank" rel="noopener">원본 크기로 열기 ↗</a>
+        <a id="full" target="_blank" rel="noopener">최신 시안 열기 ↗</a>
+        <a href="report.html">이전 검증 기록</a>
       </section>
     </div>
     <nav>
@@ -227,22 +231,13 @@
           ? "기존 모바일의 기본 홈 또는 승인 요청과 비교합니다."
           : "기존 데스크톱의 기본 홈 또는 확인 패널과 비교합니다.") +
         " 대량 데이터와 예외 상태는 개선안에만 적용됩니다.";
-      document.querySelector("main").innerHTML = (
-        pressed("compare")
-          ? [
-              [
-                "기존 · " + (home ? "홈" : mobile ? "요청 확인" : "확인 패널"),
-                old,
-              ],
-            ]
-          : []
-      )
-        .concat([
-          [
-            "개선안 · " + platform + " · " + $("view").selectedOptions[0].text,
-            next,
-          ],
-        ])
+      const screens = [
+        ["최신 시안 · " + platform + " · " + $("view").selectedOptions[0].text, next],
+      ];
+      if (pressed("compare")) {
+        screens.push(["비교 기준 · " + (home ? "홈" : mobile ? "요청 확인" : "확인 패널"), old]);
+      }
+      document.querySelector("main").innerHTML = screens
         .map(
           ([title, src]) =>
             "<article><h2>" +

@@ -3,7 +3,7 @@
 }
 body {
   margin: 0;
-  background: #100f15;
+  background: var(--af-bg);
   font:
     15px/1.55 -apple-system,
     BlinkMacSystemFont,
@@ -17,37 +17,37 @@ body {
 }
 :root {
   color-scheme: dark;
-  --bg: #19181f;
-  --fg: #f6f5fa;
-  --soft: #b1adbf;
-  --surface: #26252e;
-  --sub: #201f27;
-  --line: #3b3945;
-  --tint: #403359;
-  --light: #c9afff;
-  --accent: #bb9af9;
+  --bg:var(--af-bg);
+  --fg:var(--af-fg);
+  --soft:var(--af-fg3);
+  --surface:var(--af-s1);
+  --sub:var(--af-s2);
+  --line:var(--af-line);
+  --tint:var(--af-tile_bg);
+  --light:var(--af-tile_fg);
+  --accent:var(--af-ring);
   --green: #82dcbb;
   --amber: #efbc86;
   --old: #e6aaa5;
-  --reply: #eae5f4;
-  --chip: #30293e;
+  --reply:var(--af-fg2);
+  --chip:var(--af-s2);
 }
 .light {
   color-scheme: light;
-  --bg: #f6f5fa;
-  --fg: #231e30;
-  --soft: #656073;
-  --surface: #fff;
-  --sub: #f0eef6;
-  --line: #dedbe8;
-  --tint: #e7def9;
-  --light: #6945aa;
-  --accent: #bfa5ff;
+  --bg:var(--af-bg);
+  --fg:var(--af-fg);
+  --soft:var(--af-fg3);
+  --surface:var(--af-s1);
+  --sub:var(--af-s2);
+  --line:var(--af-line);
+  --tint:var(--af-tile_bg);
+  --light:var(--af-tile_fg);
+  --accent:var(--af-ring);
   --green: #18745a;
   --amber: #915216;
   --old: #974643;
-  --reply: #302b3a;
-  --chip: #ebe6f6;
+  --reply:var(--af-fg2);
+  --chip:var(--af-s2);
 }
 body,
 button,
@@ -77,7 +77,7 @@ button:disabled {
   opacity: 0.45;
 }
 button:focus-visible {
-  outline: 2px solid var(--light);
+  outline: 2px solid var(--af-ring);
   outline-offset: -3px;
 }
 svg {
@@ -272,8 +272,8 @@ main {
 }
 .actions .primary,
 .primary {
-  color: #241932;
-  background: var(--accent);
+  color:var(--af-action_ink);
+  background:var(--af-action);
   border: 0;
 }
 .primary svg {
@@ -326,8 +326,8 @@ textarea::placeholder {
   color: var(--soft);
 }
 .send {
-  color: #251a34;
-  background: var(--accent);
+  color:var(--af-action_ink);
+  background:var(--af-action);
 }
 .send:disabled {
   background: var(--line);
@@ -389,7 +389,7 @@ h2 {
   display: none;
 }
 .sheet .primary:focus-visible {
-  outline-color: #251a34;
+  outline-color: var(--af-ring);
 }
 .sheet .cancel:focus-visible {
   outline-offset: -4px;
@@ -588,8 +588,8 @@ summary:hover {
   place-items: center;
   width: 28px;
   height: 28px;
-  background: #0e0d12;
-  color: #ffb545;
+  background: var(--af-tile_bg);
+  color: var(--af-tile_fg);
   font-size: 21px;
   border-radius: 7px;
 }
@@ -977,15 +977,15 @@ main .search {
 }
 
 header button {
-  background-color: #302e3a;
-  color: #faf8ff;
-  border: 1px solid #42404e;
+  background-color: var(--af-s2);
+  color: var(--af-fg);
+  border: 1px solid var(--af-line);
   transition: none;
 }
 .light header button {
   background-color: #fff;
-  color: #30283f;
-  border-color: #d6d2e3;
+  color: var(--af-fg);
+  border-color: var(--af-line);
 }
 header button svg {
   stroke: currentColor;

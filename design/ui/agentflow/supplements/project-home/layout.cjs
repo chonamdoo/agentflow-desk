@@ -1,5 +1,4 @@
-const {devices,read,page,snap,chromium,write}=require('./base.cjs')
-const fixture=(d,q)=>read('home.html').replace('window.options||location.search',JSON.stringify('d='+d+q)).replace('<script>','<script>(()=>{').replace('</script>','})()</script>')
+const {devices,homeURL,page,snap,chromium,write}=require('./base.cjs')
 ;(async()=>{const b=await chromium.launch(),all=[],errors=[]
 try{await Promise.all(Object.entries(devices).map(async([d,size])=>{
 const m=size[0]<500,p=await page(b,size,'<html></html>')
@@ -7,7 +6,7 @@ p.on('pageerror',e=>errors.push(e.message))
 for(let [w,h,z] of [size,...(m?[[320,568],[360,435],[390,844,1],[430,932]]:[[800,540],[1080,640],[1024,768,1],[1440,600]])]){
 await p.setViewportSize({width:w,height:h})
 for(let t of ['dark','light'])for(let s of 'start first return writing event mixed empty scoped draft project route wrong offline long done proof text todo team'.split(' ')){
-await p.setContent(fixture(d,'&s='+s+'&t='+t+(z?'&zoom':'')))
+await p.goto(homeURL(d,s,t,z).href)
 let metrics=await p.evaluate(()=>{
 const fails=[],hit=parseInt(getComputedStyle(document.body).getPropertyValue('--hit')),rect=e=>e.getBoundingClientRect(),vis=e=>e.clientWidth>0
 for(let e of document.querySelectorAll('html,body,#root,section,main,header,nav,aside,.rail,.card,button,dialog,.dock,.type,.center,.grow,.list,.bubble,.example,small,.target')){
