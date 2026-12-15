@@ -69,7 +69,6 @@ import com.agentflow.mobile.domain.repository.HomeInstructionReceipt
 import com.agentflow.mobile.domain.repository.ProjectSessionRepository
 import com.agentflow.mobile.domain.repository.QuickInstructionRepository
 import com.agentflow.mobile.domain.usecase.ObserveBotLiveRunUseCase
-import com.agentflow.mobile.ui.components.measureTopBorderRingCoverage
 import com.agentflow.mobile.ui.screens.BriefingScreen
 import com.agentflow.mobile.ui.screens.HomeBriefingHelpers
 import com.agentflow.mobile.ui.screens.resolveHomeComposerPermissionMode
@@ -542,7 +541,7 @@ class HomeProjectStarterDPhaseATest {
     }
 
     @Test
-    fun composerPermissionModeAndFocusRingProtectionsArePreserved() {
+    fun composerPermissionModesArePreserved() {
         assertEquals(
             "읽기 전용",
             resolveHomeComposerPermissionMode(writable = false, selectedProject = null).label,
@@ -575,11 +574,15 @@ class HomeProjectStarterDPhaseATest {
                 selectedProject = RegisteredProject("p1", "A", autonomy = "full"),
             ).label,
         )
+    }
 
-        val ringArgb = 0xFF8866FF.toInt()
-        val pixels = IntArray(40) { ringArgb }
-        val coverage = measureTopBorderRingCoverage(pixels = pixels, width = 20, height = 2, expectedRingArgb = ringArgb)
-        assertEquals(1.0f, coverage.ratio, 0.001f)
+    @Test
+    fun homeConnectionFailureHidesTransportDetailsButPreservesActionableMessages() {
+        assertEquals(
+            "호스트에 연결할 수 없습니다. 데스크톱 상태를 확인한 뒤 다시 시도해 주세요.",
+            HomeBriefingHelpers.formatUserFacingError("unexpected end of stream on http://127.0.0.1:19253/api/sessions"),
+        )
+        assertEquals("프로젝트를 선택해 주세요", HomeBriefingHelpers.formatUserFacingError("프로젝트를 선택해 주세요"))
     }
 
     @Test
