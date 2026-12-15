@@ -1,5 +1,5 @@
 import { Outlet, useNavigate, useParams, useRouterState } from "@tanstack/react-router";
-import { useEffect, useRef } from "react";
+import { useEffect } from "react";
 import { AfHoldBanner, AfUnregisteredScopesBanner } from "@/components/af/af-hold-banner";
 import { useRoleSession } from "@/components/orchestration/role-chat";
 import { AddProjectDialog } from "@/components/setup/add-project-dialog";
@@ -91,14 +91,6 @@ export function AppShell() {
     sheetPanels: viewport.sheetPanels,
   });
   const useSheetPanel = rightPanelLayout.mode === "sheet";
-  const sheetSessionRef = useRef(sessionId);
-  useEffect(() => {
-    if (sheetSessionRef.current === sessionId) return;
-    sheetSessionRef.current = sessionId;
-    if (useSheetPanel && useLayoutStore.getState().rightSheetOpen) {
-      useLayoutStore.setState({ rightSheetOpen: false });
-    }
-  }, [sessionId, useSheetPanel]);
   const panel = sessionId && (hasWorkbench || hasSideChat) ? sessionId : null;
   const remoteDisconnect = useRemoteDisconnect();
   const isDisconnected = Boolean(remoteDisconnect);
