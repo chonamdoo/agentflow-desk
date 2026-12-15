@@ -42,7 +42,13 @@ const MAX_SELECTORS: usize = 16;
 const MAX_ROUTES: usize = 12;
 const MAX_SIGNALS_PER_KIND: usize = 12;
 const ONCALL_SUBDIR: &str = "oncall-repro";
+const ONCALL_ARTIFACTS_SUBDIR: &str = "artifacts";
 const REPRO_RUNS_FILE: &str = "runs.json";
+const DEFAULT_REPRO_LEASE_TTL_MS: i64 = 60_000;
+const MIN_REPRO_LEASE_TTL_MS: i64 = 50;
+const MAX_REPRO_LEASE_TTL_MS: i64 = 3_600_000;
+const MAX_DEDUPE_KEY_CHARS: usize = 128;
+const MAX_DEVICE_ID_CHARS: usize = 128;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -69,6 +75,58 @@ pub enum ReproApprovalStatus {
     AwaitingOwnerApproval,
     ApprovedForSandbox,
     Rejected,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReproLeaseStatus {
+    Active,
+    Completed,
+    Failed,
+    TimedOut,
+    Cleaned,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ReproLeaseBinding {
+    pub lease_id: String,
+    pub generation: u64,
+    pub device_id: String,
+    pub execution_id: String,
+    pub claimed_at: String,
+    pub expires_at_ms: i64,
+    pub status: ReproLeaseStatus,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reassign_reason: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ReproExecutionResult {
+    pub lease_id: String,
+    pub generation: u64,
+    pub device_id: String,
+    pub execution_id: String,
+    pub outcome: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub summary: Option<String>,
+    pub recorded_at: String,
+    pub not_af_run_done: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ReproCleanupReceipt {
+    pub cleaned_at: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    pub generation: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub device_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub execution_id: Option<String>,
+    pub artifacts_removed: usize,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -132,6 +190,16 @@ pub struct OncallReproPlan {
     pub signals: ParsedIncidentSignals,
     pub steps: Vec<ReproStepSpec>,
     pub evidence_receipt: ReproEvidenceReceipt,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dedupe_key: Option<String>,
+    #[serde(default)]
+    pub lease_generation: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_lease: Option<ReproLeaseBinding>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub execution_result: Option<ReproExecutionResult>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cleanup_receipt: Option<ReproCleanupReceipt>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -159,12 +227,42 @@ struct ReproPlanRequest {
     affected_route: Option<String>,
     target_url: Option<String>,
     selectors: Option<Vec<String>>,
+    #[serde(alias = "idempotencyKey")]
+    dedupe_key: Option<String>,
+    inactive: Option<bool>,
+    signal_state: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct ReproDecisionRequest {
     decision: String,
+    reason: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ReproLeaseRequest {
+    device_id: String,
+    ttl_ms: Option<i64>,
+    force_reassign: Option<bool>,
+    reassign_reason: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ReproResultRequest {
+    lease_id: String,
+    generation: u64,
+    device_id: String,
+    execution_id: String,
+    outcome: String,
+    summary: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ReproCleanupRequest {
     reason: Option<String>,
 }
 
@@ -322,6 +420,45 @@ pub async fn try_handle_oncall_repro(
             ctx.csp_host,
             ctx.skip_csp,
         )),
+        (&Method::POST, ["repro-runs", plan_id, "lease"]) => {
+            if ctx.host_mode == HostMode::BootHold {
+                return Some(boot_hold_response(ctx.csp_host, ctx.skip_csp));
+            }
+            Some(handle_claim_repro_lease(plan_id, ctx).await)
+        }
+        (_, ["repro-runs", _, "lease"]) => Some(json_error_opts(
+            StatusCode::METHOD_NOT_ALLOWED,
+            "method_not_allowed",
+            "POST is required for /api/oncall/repro-runs/{planId}/lease",
+            ctx.csp_host,
+            ctx.skip_csp,
+        )),
+        (&Method::POST, ["repro-runs", plan_id, "result"]) => {
+            if ctx.host_mode == HostMode::BootHold {
+                return Some(boot_hold_response(ctx.csp_host, ctx.skip_csp));
+            }
+            Some(handle_record_repro_result(plan_id, ctx).await)
+        }
+        (_, ["repro-runs", _, "result"]) => Some(json_error_opts(
+            StatusCode::METHOD_NOT_ALLOWED,
+            "method_not_allowed",
+            "POST is required for /api/oncall/repro-runs/{planId}/result",
+            ctx.csp_host,
+            ctx.skip_csp,
+        )),
+        (&Method::POST, ["repro-runs", plan_id, "cleanup"]) => {
+            if ctx.host_mode == HostMode::BootHold {
+                return Some(boot_hold_response(ctx.csp_host, ctx.skip_csp));
+            }
+            Some(handle_cleanup_repro_run(plan_id, ctx).await)
+        }
+        (_, ["repro-runs", _, "cleanup"]) => Some(json_error_opts(
+            StatusCode::METHOD_NOT_ALLOWED,
+            "method_not_allowed",
+            "POST is required for /api/oncall/repro-runs/{planId}/cleanup",
+            ctx.csp_host,
+            ctx.skip_csp,
+        )),
         _ => None,
     }
 }
@@ -376,9 +513,13 @@ async fn handle_create_repro_plan(ctx: &OncallReproContext<'_>) -> Response<Full
             .and_then(|inner| inner);
 
     match persist_res {
-        Ok(()) => json_response_opts(
-            StatusCode::CREATED,
-            &json!({ "plan": plan }),
+        Ok((stored_plan, deduplicated)) => json_response_opts(
+            if deduplicated {
+                StatusCode::OK
+            } else {
+                StatusCode::CREATED
+            },
+            &json!({ "plan": stored_plan, "deduplicated": deduplicated }),
             ctx.csp_host,
             ctx.skip_csp,
         ),
@@ -525,6 +666,256 @@ async fn handle_decide_repro_run(
         Ok(updated) => json_response_opts(
             StatusCode::OK,
             &json!({ "plan": updated }),
+            ctx.csp_host,
+            ctx.skip_csp,
+        ),
+        Err(err) => error_response(err, ctx),
+    }
+}
+
+fn is_valid_safe_identifier(raw: &str, max_len: usize) -> bool {
+    !raw.is_empty()
+        && raw.len() <= max_len
+        && raw
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b':'))
+}
+
+async fn handle_claim_repro_lease(
+    plan_id: &str,
+    ctx: &OncallReproContext<'_>,
+) -> Response<Full<Bytes>> {
+    if !is_owner_approval_actor(ctx.actor) {
+        return error_response(
+            OncallError::forbidden(
+                "owner_approval_required",
+                "Only a desktop owner or ssh-attach session may claim or reassign repro leases.",
+            ),
+            ctx,
+        );
+    }
+    if !is_valid_plan_id(plan_id) {
+        return error_response(
+            OncallError::bad_request("invalid_plan_id", "Invalid repro plan identifier."),
+            ctx,
+        );
+    }
+    if ctx.body.len() > MAX_INCIDENT_TEXT_BYTES {
+        return error_response(
+            OncallError::bad_request("payload_too_large", "Lease payload is too large."),
+            ctx,
+        );
+    }
+    let req: ReproLeaseRequest = match serde_json::from_slice(ctx.body) {
+        Ok(parsed) => parsed,
+        Err(_) => {
+            return error_response(
+                OncallError::bad_request("invalid_json", "Request body must be valid JSON."),
+                ctx,
+            );
+        }
+    };
+    let device_id = req.device_id.trim().to_string();
+    if !is_valid_safe_identifier(&device_id, MAX_DEVICE_ID_CHARS) {
+        return error_response(
+            OncallError::bad_request(
+                "invalid_device_id",
+                "deviceId must be 1..=128 safe ASCII characters.",
+            ),
+            ctx,
+        );
+    }
+    let ttl_ms = req.ttl_ms.unwrap_or(DEFAULT_REPRO_LEASE_TTL_MS);
+    if !(MIN_REPRO_LEASE_TTL_MS..=MAX_REPRO_LEASE_TTL_MS).contains(&ttl_ms) {
+        return error_response(
+            OncallError::bad_request(
+                "invalid_ttl_ms",
+                format!(
+                    "ttlMs must be between {MIN_REPRO_LEASE_TTL_MS} and {MAX_REPRO_LEASE_TTL_MS}."
+                ),
+            ),
+            ctx,
+        );
+    }
+    let force_reassign = req.force_reassign.unwrap_or(false);
+    let reassign_reason = req
+        .reassign_reason
+        .map(|raw| redact_and_bound_text(&raw, MAX_REASON_CHARS).0)
+        .filter(|s| !s.is_empty());
+
+    let lock = lock_for_data_dir(ctx.data_dir);
+    let _guard = lock.lock().await;
+    let data_dir = ctx.data_dir.to_path_buf();
+    let owned_plan_id = plan_id.to_string();
+    let res = tokio::task::spawn_blocking(move || {
+        claim_plan_lease(
+            &data_dir,
+            &owned_plan_id,
+            device_id,
+            ttl_ms,
+            force_reassign,
+            reassign_reason,
+        )
+    })
+    .await
+    .map_err(|err| OncallError::internal("task_join_failed", err.to_string()))
+    .and_then(|inner| inner);
+
+    match res {
+        Ok(updated) => {
+            let lease = updated.active_lease.clone();
+            json_response_opts(
+                StatusCode::OK,
+                &json!({ "plan": updated, "lease": lease }),
+                ctx.csp_host,
+                ctx.skip_csp,
+            )
+        }
+        Err(err) => error_response(err, ctx),
+    }
+}
+
+async fn handle_record_repro_result(
+    plan_id: &str,
+    ctx: &OncallReproContext<'_>,
+) -> Response<Full<Bytes>> {
+    if !is_owner_approval_actor(ctx.actor) {
+        return error_response(
+            OncallError::forbidden(
+                "owner_approval_required",
+                "Only a desktop owner or ssh-attach session may record repro execution results.",
+            ),
+            ctx,
+        );
+    }
+    if !is_valid_plan_id(plan_id) {
+        return error_response(
+            OncallError::bad_request("invalid_plan_id", "Invalid repro plan identifier."),
+            ctx,
+        );
+    }
+    if ctx.body.len() > MAX_INCIDENT_TEXT_BYTES {
+        return error_response(
+            OncallError::bad_request("payload_too_large", "Result payload is too large."),
+            ctx,
+        );
+    }
+    let req: ReproResultRequest = match serde_json::from_slice(ctx.body) {
+        Ok(parsed) => parsed,
+        Err(_) => {
+            return error_response(
+                OncallError::bad_request("invalid_json", "Request body must be valid JSON."),
+                ctx,
+            );
+        }
+    };
+    let outcome = req.outcome.trim().to_ascii_lowercase();
+    if !matches!(
+        outcome.as_str(),
+        "reproduced" | "not_reproduced" | "failed" | "timed_out"
+    ) {
+        return error_response(
+            OncallError::bad_request(
+                "invalid_outcome",
+                "outcome must be one of reproduced, not_reproduced, failed, or timed_out.",
+            ),
+            ctx,
+        );
+    }
+    let summary = req
+        .summary
+        .map(|raw| redact_and_bound_text(&raw, MAX_SUMMARY_CHARS).0)
+        .filter(|s| !s.is_empty());
+
+    let lock = lock_for_data_dir(ctx.data_dir);
+    let _guard = lock.lock().await;
+    let data_dir = ctx.data_dir.to_path_buf();
+    let owned_plan_id = plan_id.to_string();
+    let res = tokio::task::spawn_blocking(move || {
+        record_plan_execution_result(
+            &data_dir,
+            &owned_plan_id,
+            ReproExecutionResultInput {
+                lease_id: req.lease_id.trim().to_string(),
+                generation: req.generation,
+                device_id: req.device_id.trim().to_string(),
+                execution_id: req.execution_id.trim().to_string(),
+                outcome,
+                summary,
+            },
+        )
+    })
+    .await
+    .map_err(|err| OncallError::internal("task_join_failed", err.to_string()))
+    .and_then(|inner| inner);
+
+    match res {
+        Ok(updated) => json_response_opts(
+            StatusCode::OK,
+            &json!({ "plan": updated }),
+            ctx.csp_host,
+            ctx.skip_csp,
+        ),
+        Err(err) => error_response(err, ctx),
+    }
+}
+
+async fn handle_cleanup_repro_run(
+    plan_id: &str,
+    ctx: &OncallReproContext<'_>,
+) -> Response<Full<Bytes>> {
+    if !is_owner_approval_actor(ctx.actor) {
+        return error_response(
+            OncallError::forbidden(
+                "owner_approval_required",
+                "Only a desktop owner or ssh-attach session may clean up repro plans.",
+            ),
+            ctx,
+        );
+    }
+    if !is_valid_plan_id(plan_id) {
+        return error_response(
+            OncallError::bad_request("invalid_plan_id", "Invalid repro plan identifier."),
+            ctx,
+        );
+    }
+    if ctx.body.len() > MAX_INCIDENT_TEXT_BYTES {
+        return error_response(
+            OncallError::bad_request("payload_too_large", "Cleanup payload is too large."),
+            ctx,
+        );
+    }
+    let reason = if ctx.body.is_empty() {
+        None
+    } else {
+        let req: ReproCleanupRequest = match serde_json::from_slice(ctx.body) {
+            Ok(parsed) => parsed,
+            Err(_) => {
+                return error_response(
+                    OncallError::bad_request("invalid_json", "Request body must be valid JSON."),
+                    ctx,
+                );
+            }
+        };
+        req.reason
+            .map(|raw| redact_and_bound_text(&raw, MAX_REASON_CHARS).0)
+            .filter(|s| !s.is_empty())
+    };
+
+    let lock = lock_for_data_dir(ctx.data_dir);
+    let _guard = lock.lock().await;
+    let data_dir = ctx.data_dir.to_path_buf();
+    let owned_plan_id = plan_id.to_string();
+    let res =
+        tokio::task::spawn_blocking(move || cleanup_plan_run(&data_dir, &owned_plan_id, reason))
+            .await
+            .map_err(|err| OncallError::internal("task_join_failed", err.to_string()))
+            .and_then(|inner| inner);
+
+    match res {
+        Ok(updated) => json_response_opts(
+            StatusCode::OK,
+            &json!({ "plan": updated, "cleanupReceipt": updated.cleanup_receipt }),
             ctx.csp_host,
             ctx.skip_csp,
         ),
@@ -727,9 +1118,63 @@ fn sanitize_loaded_plan(plan: &mut OncallReproPlan) {
         step.title = redact_and_bound_text(&step.title, MAX_TITLE_CHARS).0;
         step.action_summary = redact_and_bound_text(&step.action_summary, MAX_SUMMARY_CHARS).0;
     }
+    if let Some(lease) = &mut plan.active_lease {
+        lease.reassign_reason = lease
+            .reassign_reason
+            .as_deref()
+            .map(|s| redact_and_bound_text(s, MAX_REASON_CHARS).0)
+            .filter(|s| !s.is_empty());
+    }
+    if let Some(result) = &mut plan.execution_result {
+        result.summary = result
+            .summary
+            .as_deref()
+            .map(|s| redact_and_bound_text(s, MAX_SUMMARY_CHARS).0)
+            .filter(|s| !s.is_empty());
+    }
+    if let Some(receipt) = &mut plan.cleanup_receipt {
+        receipt.reason = receipt
+            .reason
+            .as_deref()
+            .map(|s| redact_and_bound_text(s, MAX_REASON_CHARS).0)
+            .filter(|s| !s.is_empty());
+    }
 }
 
 fn build_repro_plan(req: ReproPlanRequest) -> Result<OncallReproPlan, OncallError> {
+    if req.inactive == Some(true)
+        || req.signal_state.as_deref().is_some_and(|st| {
+            matches!(
+                st.trim().to_ascii_lowercase().as_str(),
+                "inactive" | "resolved" | "muted" | "suppressed"
+            )
+        })
+    {
+        return Err(OncallError::conflict(
+            "inactive_incident_signal",
+            "Inactive or muted incident signals do not create repro plans.",
+        ));
+    }
+    let dedupe_key = match req.dedupe_key {
+        None => None,
+        Some(raw) => {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() || trimmed.chars().count() > MAX_DEDUPE_KEY_CHARS {
+                return Err(OncallError::bad_request(
+                    "invalid_dedupe_key",
+                    "dedupeKey must be 1..=128 safe ASCII characters.",
+                ));
+            }
+            let (clean, _) = redact_and_bound_text(trimmed, MAX_DEDUPE_KEY_CHARS);
+            if clean.is_empty() || !is_valid_safe_identifier(&clean, MAX_DEDUPE_KEY_CHARS) {
+                return Err(OncallError::bad_request(
+                    "invalid_dedupe_key",
+                    "dedupeKey must be 1..=128 safe ASCII characters.",
+                ));
+            }
+            Some(clean)
+        }
+    };
     let mut redacted_field_count = 0usize;
 
     let (title_clean, title_redacted) =
@@ -869,8 +1314,7 @@ fn build_repro_plan(req: ReproPlanRequest) -> Result<OncallReproPlan, OncallErro
         .map_err(|err| OncallError::internal("serialize_failed", err.to_string()))?;
     let spec_sha256 = sha256_hex(&canonical_bytes);
     let short_hash = sha256_short_hex(&canonical_bytes);
-    let unique_suffix = &Uuid::new_v4().simple().to_string()[..8];
-    let plan_id = format!("repro-{short_hash}-{unique_suffix}");
+    let plan_id = format!("repro-{short_hash}");
     let now = Utc::now().to_rfc3339();
 
     let evidence_receipt = ReproEvidenceReceipt {
@@ -914,6 +1358,11 @@ fn build_repro_plan(req: ReproPlanRequest) -> Result<OncallReproPlan, OncallErro
         signals,
         steps,
         evidence_receipt,
+        dedupe_key,
+        lease_generation: 0,
+        active_lease: None,
+        execution_result: None,
+        cleanup_receipt: None,
     })
 }
 
@@ -1459,26 +1908,136 @@ fn save_repro_runs(data_dir: &Path, runs: &[OncallReproPlan]) -> Result<(), Onca
     })
 }
 
-fn persist_new_plan(data_dir: &Path, plan: OncallReproPlan) -> Result<(), OncallError> {
+fn plan_artifacts_dir(data_dir: &Path, plan_id: &str) -> Result<PathBuf, OncallError> {
+    if !is_valid_plan_id(plan_id) {
+        return Err(OncallError::bad_request(
+            "invalid_plan_id",
+            "Invalid repro plan identifier.",
+        ));
+    }
+    Ok(data_dir
+        .join(ONCALL_SUBDIR)
+        .join(ONCALL_ARTIFACTS_SUBDIR)
+        .join(plan_id))
+}
+
+fn remove_plan_artifacts_dir(data_dir: &Path, plan_id: &str) -> Result<usize, OncallError> {
+    let dir = plan_artifacts_dir(data_dir, plan_id)?;
+    let meta = match fs::symlink_metadata(&dir) {
+        Ok(m) => m,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(0),
+        Err(err) => {
+            return Err(OncallError::internal(
+                "repro_cleanup_failed",
+                format!("Failed to inspect plan artifacts: {err}"),
+            ));
+        }
+    };
+    if meta.file_type().is_symlink() {
+        return Err(OncallError::conflict(
+            "repro_artifact_symlink_rejected",
+            "Refusing to traverse symlinked repro artifact path.",
+        ));
+    }
+    if meta.file_type().is_dir() {
+        let count = count_dir_entries(&dir);
+        fs::remove_dir_all(&dir).map_err(|err| {
+            OncallError::internal(
+                "repro_cleanup_failed",
+                format!("Failed to clean up plan artifacts: {err}"),
+            )
+        })?;
+        Ok(count)
+    } else {
+        fs::remove_file(&dir).map_err(|err| {
+            OncallError::internal(
+                "repro_cleanup_failed",
+                format!("Failed to remove plan artifact file: {err}"),
+            )
+        })?;
+        Ok(1)
+    }
+}
+
+fn count_dir_entries(dir: &Path) -> usize {
+    let Ok(read_dir) = fs::read_dir(dir) else {
+        return 0;
+    };
+    let mut total = 0usize;
+    for entry in read_dir.flatten() {
+        let path = entry.path();
+        if entry.file_type().is_ok_and(|ft| ft.is_dir()) {
+            total = total.saturating_add(count_dir_entries(&path));
+        } else {
+            total = total.saturating_add(1);
+        }
+    }
+    total
+}
+
+fn has_unexpired_active_lease(plan: &OncallReproPlan, now_ms: i64) -> bool {
+    plan.active_lease.as_ref().is_some_and(|lease| {
+        lease.status == ReproLeaseStatus::Active && now_ms < lease.expires_at_ms
+    })
+}
+
+fn persist_new_plan(
+    data_dir: &Path,
+    plan: OncallReproPlan,
+) -> Result<(OncallReproPlan, bool), OncallError> {
     let mut runs = load_repro_runs(data_dir)?;
     for existing in &mut runs {
         sanitize_loaded_plan(existing);
     }
+    if let Some(existing) = runs.iter().find(|r| {
+        if r.cleanup_receipt.is_some() {
+            return false;
+        }
+        match (plan.dedupe_key.as_deref(), r.dedupe_key.as_deref()) {
+            (Some(k1), Some(k2)) => k1 == k2,
+            (Some(_), None) | (None, Some(_)) => false,
+            (None, None) => r.evidence_receipt.spec_sha256 == plan.evidence_receipt.spec_sha256,
+        }
+    }) {
+        return Ok((existing.clone(), true));
+    }
+    let now_ms = Utc::now().timestamp_millis();
+    let mut evicted_plan_id: Option<String> = None;
     if runs.len() >= MAX_REPRO_RUNS_STORED {
-        if let Some(evict_idx) = runs
+        let evict_idx = runs
             .iter()
-            .rposition(|r| r.approval_status != ReproApprovalStatus::AwaitingOwnerApproval)
-        {
-            runs.remove(evict_idx);
+            .rposition(|r| {
+                (r.cleanup_receipt.is_some() || r.approval_status == ReproApprovalStatus::Rejected)
+                    && !has_unexpired_active_lease(r, now_ms)
+            })
+            .or_else(|| {
+                runs.iter().rposition(|r| {
+                    r.approval_status != ReproApprovalStatus::AwaitingOwnerApproval
+                        && !has_unexpired_active_lease(r, now_ms)
+                })
+            });
+        if let Some(idx) = evict_idx {
+            let evicted = runs.remove(idx);
+            evicted_plan_id = Some(evicted.plan_id);
         } else {
             return Err(OncallError::conflict(
                 "repro_queue_full",
-                "Maximum number of pending approval repro plans reached; decide existing plans first.",
+                "Maximum number of protected repro plans reached; complete, clean up, or decide existing plans first.",
             ));
         }
     }
-    runs.insert(0, plan);
-    save_repro_runs(data_dir, &runs)
+    let mut stored = plan;
+    if runs.iter().any(|r| r.plan_id == stored.plan_id) {
+        let suffix = &Uuid::new_v4().simple().to_string()[..8];
+        stored.plan_id = format!("{}-{suffix}", stored.plan_id);
+    }
+    let created = stored.clone();
+    runs.insert(0, stored);
+    save_repro_runs(data_dir, &runs)?;
+    if let Some(evicted_id) = evicted_plan_id {
+        let _ = remove_plan_artifacts_dir(data_dir, &evicted_id);
+    }
+    Ok((created, false))
 }
 
 fn apply_plan_decision(
@@ -1498,6 +2057,12 @@ fn apply_plan_decision(
             format!("Repro plan '{plan_id}' was not found."),
         ));
     };
+    if entry.cleanup_receipt.is_some() {
+        return Err(OncallError::conflict(
+            "plan_already_cleaned",
+            format!("Repro plan '{plan_id}' has already been cleaned up."),
+        ));
+    }
     if entry.approval_status != ReproApprovalStatus::AwaitingOwnerApproval {
         return Err(OncallError::conflict(
             "already_decided",
@@ -1513,6 +2078,232 @@ fn apply_plan_decision(
     };
     entry.decision_reason = reason;
     entry.decided_at = Some(now.clone());
+    entry.updated_at = now;
+    let updated = entry.clone();
+    verify_plan_clean_of_secrets(&updated)?;
+    save_repro_runs(data_dir, &runs)?;
+    if target_status == ReproApprovalStatus::Rejected {
+        let _ = remove_plan_artifacts_dir(data_dir, plan_id);
+    }
+    Ok(updated)
+}
+
+fn claim_plan_lease(
+    data_dir: &Path,
+    plan_id: &str,
+    device_id: String,
+    ttl_ms: i64,
+    force_reassign: bool,
+    reassign_reason: Option<String>,
+) -> Result<OncallReproPlan, OncallError> {
+    let mut runs = load_repro_runs(data_dir)?;
+    for existing in &mut runs {
+        sanitize_loaded_plan(existing);
+    }
+    let Some(entry) = runs.iter_mut().find(|r| r.plan_id == plan_id) else {
+        return Err(OncallError::not_found(
+            "plan_not_found",
+            format!("Repro plan '{plan_id}' was not found."),
+        ));
+    };
+    if entry.approval_status != ReproApprovalStatus::ApprovedForSandbox {
+        return Err(OncallError::conflict(
+            "repro_not_approved",
+            "Repro plan must be owner-approved before claiming a QA execution lease.",
+        ));
+    }
+    if entry.cleanup_receipt.is_some() {
+        return Err(OncallError::conflict(
+            "plan_already_cleaned",
+            "Cleaned repro plan cannot claim a new execution lease.",
+        ));
+    }
+    if entry
+        .active_lease
+        .as_ref()
+        .is_some_and(|lease| lease.status == ReproLeaseStatus::Completed)
+        || entry
+            .execution_result
+            .as_ref()
+            .is_some_and(|res| matches!(res.outcome.as_str(), "reproduced" | "not_reproduced"))
+    {
+        return Err(OncallError::conflict(
+            "repro_already_completed",
+            "Completed repro plan cannot claim a new execution lease.",
+        ));
+    }
+    let now = Utc::now();
+    let now_ms = now.timestamp_millis();
+    if let Some(active) = &entry.active_lease
+        && active.status == ReproLeaseStatus::Active
+        && now_ms < active.expires_at_ms
+        && !force_reassign
+    {
+        return Err(OncallError::conflict(
+            "lease_already_active",
+            "An unexpired QA execution lease is already active for this repro plan.",
+        ));
+    }
+    let next_gen = entry.lease_generation.saturating_add(1);
+    entry.lease_generation = next_gen;
+    let lease_id = format!("lease-{plan_id}-g{next_gen}");
+    let execution_id = format!(
+        "exec-{}-g{next_gen}",
+        &Uuid::new_v4().simple().to_string()[..12]
+    );
+    let now_rfc3339 = now.to_rfc3339();
+    entry.active_lease = Some(ReproLeaseBinding {
+        lease_id,
+        generation: next_gen,
+        device_id,
+        execution_id,
+        claimed_at: now_rfc3339.clone(),
+        expires_at_ms: now_ms.saturating_add(ttl_ms),
+        status: ReproLeaseStatus::Active,
+        reassign_reason,
+    });
+    entry.updated_at = now_rfc3339;
+    let updated = entry.clone();
+    verify_plan_clean_of_secrets(&updated)?;
+    save_repro_runs(data_dir, &runs)?;
+    Ok(updated)
+}
+
+struct ReproExecutionResultInput {
+    lease_id: String,
+    generation: u64,
+    device_id: String,
+    execution_id: String,
+    outcome: String,
+    summary: Option<String>,
+}
+
+fn record_plan_execution_result(
+    data_dir: &Path,
+    plan_id: &str,
+    input: ReproExecutionResultInput,
+) -> Result<OncallReproPlan, OncallError> {
+    let mut runs = load_repro_runs(data_dir)?;
+    for existing in &mut runs {
+        sanitize_loaded_plan(existing);
+    }
+    let Some(entry) = runs.iter_mut().find(|r| r.plan_id == plan_id) else {
+        return Err(OncallError::not_found(
+            "plan_not_found",
+            format!("Repro plan '{plan_id}' was not found."),
+        ));
+    };
+    if entry.approval_status != ReproApprovalStatus::ApprovedForSandbox {
+        return Err(OncallError::conflict(
+            "repro_not_approved",
+            "Repro plan is not approved for sandbox execution.",
+        ));
+    }
+    if entry.cleanup_receipt.is_some() {
+        return Err(OncallError::conflict(
+            "plan_already_cleaned",
+            "Repro plan has already been cleaned up; late result rejected.",
+        ));
+    }
+    let Some(active) = entry.active_lease.as_mut() else {
+        return Err(OncallError::conflict(
+            "no_active_lease",
+            "No QA execution lease is bound to this repro plan.",
+        ));
+    };
+    if input.generation != entry.lease_generation || input.generation != active.generation {
+        return Err(OncallError::conflict(
+            "stale_lease_generation",
+            format!(
+                "Stale lease generation {}; current generation is {}.",
+                input.generation, entry.lease_generation
+            ),
+        ));
+    }
+    if input.lease_id != active.lease_id
+        || input.device_id != active.device_id
+        || input.execution_id != active.execution_id
+    {
+        return Err(OncallError::conflict(
+            "lease_binding_mismatch",
+            "Result leaseId, deviceId, or executionId does not match the active QA lease.",
+        ));
+    }
+    if active.status != ReproLeaseStatus::Active {
+        return Err(OncallError::conflict(
+            "lease_not_active",
+            "Active lease has already finalized; duplicate or late result rejected.",
+        ));
+    }
+    let now = Utc::now();
+    let now_ms = now.timestamp_millis();
+    let now_rfc3339 = now.to_rfc3339();
+    if now_ms >= active.expires_at_ms {
+        return Err(OncallError::conflict(
+            "lease_expired",
+            "QA execution lease timed out before result arrived; late result rejected.",
+        ));
+    }
+    active.status = match input.outcome.as_str() {
+        "reproduced" | "not_reproduced" => ReproLeaseStatus::Completed,
+        "timed_out" => ReproLeaseStatus::TimedOut,
+        _ => ReproLeaseStatus::Failed,
+    };
+    entry.execution_result = Some(ReproExecutionResult {
+        lease_id: active.lease_id.clone(),
+        generation: active.generation,
+        device_id: active.device_id.clone(),
+        execution_id: active.execution_id.clone(),
+        outcome: input.outcome,
+        summary: input.summary,
+        recorded_at: now_rfc3339.clone(),
+        not_af_run_done: true,
+    });
+    entry.updated_at = now_rfc3339;
+    let updated = entry.clone();
+    verify_plan_clean_of_secrets(&updated)?;
+    save_repro_runs(data_dir, &runs)?;
+    Ok(updated)
+}
+
+fn cleanup_plan_run(
+    data_dir: &Path,
+    plan_id: &str,
+    reason: Option<String>,
+) -> Result<OncallReproPlan, OncallError> {
+    let mut runs = load_repro_runs(data_dir)?;
+    for existing in &mut runs {
+        sanitize_loaded_plan(existing);
+    }
+    let Some(entry) = runs.iter_mut().find(|r| r.plan_id == plan_id) else {
+        return Err(OncallError::not_found(
+            "plan_not_found",
+            format!("Repro plan '{plan_id}' was not found."),
+        ));
+    };
+    let artifacts_removed = remove_plan_artifacts_dir(data_dir, plan_id)?;
+    if entry.cleanup_receipt.is_some() {
+        return Ok(entry.clone());
+    }
+    let now = Utc::now().to_rfc3339();
+    let (device_id, execution_id) = match entry.active_lease.as_mut() {
+        Some(active) => {
+            active.status = ReproLeaseStatus::Cleaned;
+            (
+                Some(active.device_id.clone()),
+                Some(active.execution_id.clone()),
+            )
+        }
+        None => (None, None),
+    };
+    entry.cleanup_receipt = Some(ReproCleanupReceipt {
+        cleaned_at: now.clone(),
+        reason,
+        generation: entry.lease_generation,
+        device_id,
+        execution_id,
+        artifacts_removed,
+    });
     entry.updated_at = now;
     let updated = entry.clone();
     verify_plan_clean_of_secrets(&updated)?;
@@ -1580,5 +2371,259 @@ mod tests {
             validate_and_redact_target_url(Some("https://service.internal/bots".to_string()))
                 .is_err()
         );
+    }
+
+    fn unit_temp_dir(label: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "af-oncall-unit-{label}-{}-{}",
+            std::process::id(),
+            Uuid::new_v4().simple()
+        ));
+        fs::create_dir_all(&dir).expect("mkdir unit temp");
+        dir
+    }
+
+    fn sample_plan(title: &str, dedupe_key: Option<&str>) -> OncallReproPlan {
+        build_repro_plan(ReproPlanRequest {
+            title: Some(title.to_string()),
+            incident_summary: Some(format!("503 failure for {title}")),
+            error_log: Some("HTTP 503".to_string()),
+            stack_trace: None,
+            surface: Some(ReproSurface::Web),
+            baseline_ref: None,
+            target_ref: None,
+            affected_route: None,
+            target_url: None,
+            selectors: None,
+            dedupe_key: dedupe_key.map(ToString::to_string),
+            inactive: None,
+            signal_state: None,
+        })
+        .expect("build sample plan")
+    }
+
+    #[test]
+    fn dedupe_key_rejects_overlong_values_and_keeps_distinct_explicit_keys_separate() {
+        let overlong = "a".repeat(MAX_DEDUPE_KEY_CHARS + 1);
+        let err = build_repro_plan(ReproPlanRequest {
+            title: Some("Overlong dedupe".to_string()),
+            incident_summary: Some("HTTP 500".to_string()),
+            error_log: None,
+            stack_trace: None,
+            surface: None,
+            baseline_ref: None,
+            target_ref: None,
+            affected_route: None,
+            target_url: None,
+            selectors: None,
+            dedupe_key: Some(overlong),
+            inactive: None,
+            signal_state: None,
+        })
+        .expect_err("overlong dedupeKey must be rejected");
+        assert_eq!(err.code, "invalid_dedupe_key");
+
+        let data_dir = unit_temp_dir("distinct-dedupe");
+        let plan_a = sample_plan("Same spec incident", Some("explicit-key-a"));
+        let plan_b = sample_plan("Same spec incident", Some("explicit-key-b"));
+        assert_eq!(
+            plan_a.evidence_receipt.spec_sha256,
+            plan_b.evidence_receipt.spec_sha256
+        );
+        let (stored_a, dup_a) = persist_new_plan(&data_dir, plan_a).expect("store a");
+        let (stored_b, dup_b) = persist_new_plan(&data_dir, plan_b).expect("store b");
+        assert!(!dup_a);
+        assert!(!dup_b);
+        assert_ne!(stored_a.plan_id, stored_b.plan_id);
+        let _ = fs::remove_dir_all(&data_dir);
+    }
+
+    #[test]
+    fn sanitize_loaded_plan_redacts_lease_result_cleanup_and_rejects_decision_after_cleanup() {
+        let data_dir = unit_temp_dir("sanitize-cleaned");
+        let (created, _) =
+            persist_new_plan(&data_dir, sample_plan("Cleanup guard", Some("k-clean")))
+                .expect("persist");
+        let mut plan = created.clone();
+        let secret = "sk-ant-api03-ZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZ";
+        plan.active_lease = Some(ReproLeaseBinding {
+            lease_id: "lease-1".to_string(),
+            generation: 1,
+            device_id: "dev-1".to_string(),
+            execution_id: "exec-1".to_string(),
+            claimed_at: Utc::now().to_rfc3339(),
+            expires_at_ms: Utc::now().timestamp_millis() + 10_000,
+            status: ReproLeaseStatus::Active,
+            reassign_reason: Some(format!("reason {secret}")),
+        });
+        plan.execution_result = Some(ReproExecutionResult {
+            lease_id: "lease-1".to_string(),
+            generation: 1,
+            device_id: "dev-1".to_string(),
+            execution_id: "exec-1".to_string(),
+            outcome: "reproduced".to_string(),
+            summary: Some(format!("summary {secret}")),
+            recorded_at: Utc::now().to_rfc3339(),
+            not_af_run_done: true,
+        });
+        plan.cleanup_receipt = Some(ReproCleanupReceipt {
+            cleaned_at: Utc::now().to_rfc3339(),
+            reason: Some(format!("cleanup {secret}")),
+            generation: 1,
+            device_id: Some("dev-1".to_string()),
+            execution_id: Some("exec-1".to_string()),
+            artifacts_removed: 0,
+        });
+        sanitize_loaded_plan(&mut plan);
+        let serialized = serde_json::to_string(&plan).expect("serialize sanitized plan");
+        assert!(!serialized.contains(secret));
+
+        cleanup_plan_run(&data_dir, &created.plan_id, Some("done".to_string())).expect("cleanup");
+        let dec_err = apply_plan_decision(
+            &data_dir,
+            &created.plan_id,
+            ReproApprovalStatus::ApprovedForSandbox,
+            "owner".to_string(),
+            None,
+        )
+        .expect_err("cleaned plan must reject decision");
+        assert_eq!(dec_err.code, "plan_already_cleaned");
+        let _ = fs::remove_dir_all(&data_dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn remove_plan_artifacts_dir_rejects_symlink_and_count_does_not_traverse_symlink() {
+        use std::os::unix::fs::symlink;
+
+        let root = unit_temp_dir("symlink-guard");
+        let data_dir = root.join("data");
+        let outside = root.join("outside");
+        fs::create_dir_all(&outside).expect("mkdir outside");
+        fs::write(outside.join("keep.txt"), "do-not-delete").expect("write keep");
+
+        let artifacts_root = data_dir.join("oncall-repro/artifacts");
+        fs::create_dir_all(&artifacts_root).expect("mkdir artifacts root");
+        symlink(&outside, artifacts_root.join("plan-sym")).expect("symlink plan dir");
+
+        let err = remove_plan_artifacts_dir(&data_dir, "plan-sym")
+            .expect_err("symlinked artifact root must be rejected");
+        assert_eq!(err.code, "repro_artifact_symlink_rejected");
+        assert!(outside.join("keep.txt").is_file());
+
+        let nested_dir = artifacts_root.join("plan-nested");
+        fs::create_dir_all(&nested_dir).expect("mkdir nested");
+        fs::write(nested_dir.join("a.txt"), "ok").expect("write a");
+        symlink(&outside, nested_dir.join("link-out")).expect("symlink nested dir");
+        assert_eq!(count_dir_entries(&nested_dir), 2);
+        let removed = remove_plan_artifacts_dir(&data_dir, "plan-nested").expect("remove nested");
+        assert_eq!(removed, 2);
+        assert!(outside.join("keep.txt").is_file());
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn queue_eviction_protects_active_leases_evicts_cleaned_pending_and_enforces_full_guard() {
+        let data_dir = unit_temp_dir("queue-eviction-100-plus-1");
+        let mut initial_runs = Vec::with_capacity(MAX_REPRO_RUNS_STORED);
+        for idx in 0..MAX_REPRO_RUNS_STORED {
+            let mut p = sample_plan(&format!("incident-{idx}"), Some(&format!("k-{idx}")));
+            p.plan_id = format!("plan-{idx:03}");
+            initial_runs.push(p);
+        }
+
+        let active_plan_id = initial_runs[MAX_REPRO_RUNS_STORED - 1].plan_id.clone();
+        initial_runs[MAX_REPRO_RUNS_STORED - 1].approval_status =
+            ReproApprovalStatus::ApprovedForSandbox;
+        initial_runs[MAX_REPRO_RUNS_STORED - 1].lease_generation = 1;
+        initial_runs[MAX_REPRO_RUNS_STORED - 1].active_lease = Some(ReproLeaseBinding {
+            lease_id: "lease-active-g1".to_string(),
+            generation: 1,
+            device_id: "qa-dev-1".to_string(),
+            execution_id: "exec-active-g1".to_string(),
+            claimed_at: Utc::now().to_rfc3339(),
+            expires_at_ms: Utc::now().timestamp_millis() + 60_000,
+            status: ReproLeaseStatus::Active,
+            reassign_reason: None,
+        });
+        let active_art_dir = plan_artifacts_dir(&data_dir, &active_plan_id).expect("art dir");
+        fs::create_dir_all(&active_art_dir).expect("mkdir active art");
+        fs::write(active_art_dir.join("active.log"), "running").expect("write active art");
+
+        let evictable_plan_id = initial_runs[MAX_REPRO_RUNS_STORED - 2].plan_id.clone();
+        initial_runs[MAX_REPRO_RUNS_STORED - 2].approval_status = ReproApprovalStatus::Rejected;
+        let evictable_art_dir =
+            plan_artifacts_dir(&data_dir, &evictable_plan_id).expect("evict art");
+        fs::create_dir_all(&evictable_art_dir).expect("mkdir evict art");
+        fs::write(evictable_art_dir.join("stale.log"), "stale").expect("write stale art");
+        save_repro_runs(&data_dir, &initial_runs).expect("save 100 runs");
+
+        let (inserted_101, dup_101) =
+            persist_new_plan(&data_dir, sample_plan("incident-101", Some("k-101")))
+                .expect("101st plan must evict rejected plan while protecting active lease");
+        assert!(!dup_101);
+        assert!(active_art_dir.join("active.log").is_file());
+        assert!(!evictable_art_dir.exists());
+        let after_101 = load_repro_runs(&data_dir).expect("reload");
+        assert_eq!(after_101.len(), MAX_REPRO_RUNS_STORED);
+        assert!(after_101.iter().any(|r| r.plan_id == active_plan_id));
+        assert!(after_101.iter().any(|r| r.plan_id == inserted_101.plan_id));
+        assert!(!after_101.iter().any(|r| r.plan_id == evictable_plan_id));
+
+        let full_err = persist_new_plan(&data_dir, sample_plan("incident-102", Some("k-102")))
+            .expect_err("all 100 plans are now pending or active-leased; must return queue full");
+        assert_eq!(full_err.code, "repro_queue_full");
+        assert!(active_art_dir.join("active.log").is_file());
+        let after_full = load_repro_runs(&data_dir).expect("reload after full");
+        assert_eq!(after_full.len(), MAX_REPRO_RUNS_STORED);
+        assert!(after_full.iter().any(|r| r.plan_id == active_plan_id));
+
+        let recorded = record_plan_execution_result(
+            &data_dir,
+            &active_plan_id,
+            ReproExecutionResultInput {
+                lease_id: "lease-active-g1".to_string(),
+                generation: 1,
+                device_id: "qa-dev-1".to_string(),
+                execution_id: "exec-active-g1".to_string(),
+                outcome: "reproduced".to_string(),
+                summary: Some("still accepted after 101st plan".to_string()),
+            },
+        )
+        .expect("active lease result must succeed after queue pressure");
+        assert_eq!(
+            recorded
+                .execution_result
+                .as_ref()
+                .map(|r| r.outcome.as_str()),
+            Some("reproduced")
+        );
+
+        let cleaned_pending_id = "plan-000";
+        cleanup_plan_run(
+            &data_dir,
+            cleaned_pending_id,
+            Some("obsolete pending".to_string()),
+        )
+        .expect("clean pending plan");
+        let (inserted_after_clean, dup_after_clean) =
+            persist_new_plan(&data_dir, sample_plan("incident-103", Some("k-103")))
+                .expect("cleaned pending plan must be evictable");
+        assert!(!dup_after_clean);
+        let after_clean_evict = load_repro_runs(&data_dir).expect("reload after cleaned evict");
+        assert_eq!(after_clean_evict.len(), MAX_REPRO_RUNS_STORED);
+        assert!(
+            after_clean_evict
+                .iter()
+                .any(|r| r.plan_id == inserted_after_clean.plan_id)
+        );
+        assert!(
+            !after_clean_evict
+                .iter()
+                .any(|r| r.plan_id == cleaned_pending_id)
+        );
+
+        let _ = fs::remove_dir_all(&data_dir);
     }
 }
