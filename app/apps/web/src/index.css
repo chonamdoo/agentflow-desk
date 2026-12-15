@@ -3485,9 +3485,7 @@
 
 @layer utilities {
   @media (width < 48rem) and (max-height: 540px) {
-    [data-slot="page-header"]:has(
-        ~ [data-testid="project-chat-view"] .message-dock [role="listbox"]
-      ) {
+    [data-slot="page-header"]:has(~ [data-testid="project-chat-view"] .message-dock) {
       flex-wrap: nowrap;
       overflow-x: auto;
 

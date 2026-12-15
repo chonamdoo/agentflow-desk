@@ -255,50 +255,45 @@ export function SuggestionMenu({
             );
           };
 
-          if (!hasSlashEntries) {
-            return indexed.map(({ item, index }) => renderRow(item, index));
-          }
-
-          const commandEntries = indexed.filter(
-            ({ item }) => resolveSlashGroup(item) === "command",
-          );
-          const skillEntries = indexed.filter(({ item }) => resolveSlashGroup(item) === "skill");
-
-          return (
-            <>
-              {commandEntries.length > 0 && (
-                <fieldset
-                  aria-label={commandsHeading}
-                  className="m-0 flex min-w-0 flex-col gap-0.5 border-0 p-0"
+          const sections = hasSlashEntries
+            ? [
+                {
+                  heading: commandsHeading,
+                  rows: indexed.filter(({ item }) => resolveSlashGroup(item) === "command"),
+                },
+                {
+                  heading: skillsHeading,
+                  rows: indexed.filter(({ item }) => resolveSlashGroup(item) === "skill"),
+                },
+              ]
+            : [
+                { heading: t("nav.bots"), rows: indexed.filter(({ item }) => item.icon === "bot") },
+                {
+                  heading: t("composer.filesTitle"),
+                  rows: indexed.filter(({ item }) => item.icon !== "bot"),
+                },
+              ];
+          const visible = sections.filter(({ rows }) => rows.length > 0);
+          return visible.map(({ heading, rows }, sectionIndex) => (
+            <fieldset
+              key={heading}
+              aria-label={heading}
+              className="m-0 flex min-w-0 flex-col gap-0.5 border-0 p-0"
+            >
+              {(hasSlashEntries || heading !== title) && (
+                <div
+                  aria-hidden="true"
+                  className={cn(
+                    "px-2.5 pb-1 text-[length:var(--t-2xs)] font-semibold tracking-wide text-muted-foreground",
+                    sectionIndex > 0 ? "pt-2.5" : "pt-1.5",
+                  )}
                 >
-                  <div
-                    aria-hidden="true"
-                    className="px-2.5 pt-1.5 pb-1 text-[11px] font-semibold tracking-wide text-muted-foreground"
-                  >
-                    {commandsHeading}
-                  </div>
-                  {commandEntries.map(({ item, index }) => renderRow(item, index))}
-                </fieldset>
+                  {heading}
+                </div>
               )}
-              {skillEntries.length > 0 && (
-                <fieldset
-                  aria-label={skillsHeading}
-                  className="m-0 flex min-w-0 flex-col gap-0.5 border-0 p-0"
-                >
-                  <div
-                    aria-hidden="true"
-                    className={cn(
-                      "px-2.5 pb-1 text-[11px] font-semibold tracking-wide text-muted-foreground",
-                      commandEntries.length > 0 ? "pt-2.5" : "pt-1.5",
-                    )}
-                  >
-                    {skillsHeading}
-                  </div>
-                  {skillEntries.map(({ item, index }) => renderRow(item, index))}
-                </fieldset>
-              )}
-            </>
-          );
+              {rows.map(({ item, index }) => renderRow(item, index))}
+            </fieldset>
+          ));
         })()}
       </div>
     </div>

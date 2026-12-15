@@ -94,7 +94,7 @@ async function expectExample(button: Locator, name: string) {
 
 async function expectStartComposer(page: Page, project?: string) {
   const start = page.getByTestId("role-chat-start");
-  const composer = start.locator("fieldset");
+  const composer = start.locator("fieldset.message-box");
   const overflow = await start.evaluate((el) =>
     [document.documentElement, el].map((area) => area.scrollWidth - area.clientWidth),
   );
@@ -214,7 +214,7 @@ test("#1042 short project screen keeps file and slash suggestions reachable", as
           content: "상태",
         });
       }
-      await page.goto(server.url + `/projects/${project.id}`);
+      await page.goto(`${server.url}/projects/${project.id}`);
       const field = page.getByTestId("project-chat-view").locator(".message-body");
       const header = page.locator('[data-slot="page-header"]');
       const list = page.getByRole("listbox");
@@ -248,6 +248,8 @@ test("#1042 short project screen keeps file and slash suggestions reachable", as
         await expect(list).toBeHidden();
         await expect(field).toBeFocused();
         await visibleBox(field);
+        await visibleBox(page.getByTestId("project-chat-view").locator(".message-tools"));
+        await touchBox(page.getByRole("button", { name: "전송", exact: true }));
         expect((await visibleBox(header)).bottom).toBe(initial.bottom);
         await field.fill("");
       }
@@ -839,6 +841,9 @@ for (const theme of ["dark", "light"] as const) {
         await field.fill("@");
         const choice = page.getByRole("option", { name: "품질 점검, bot" });
         await expect(choice).toBeInViewport({ ratio: 1 });
+        const candidates = page.getByRole("listbox", { name: "봇" });
+        await expect(candidates.getByRole("group", { name: "봇" })).toContainText("품질 점검");
+        await expect(candidates.getByRole("group", { name: "파일" })).toHaveCount(0);
         await capture("home-bots");
         await choice.tap();
         await expect(field).toHaveValue("@bot-qa-check ");
