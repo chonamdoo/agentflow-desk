@@ -224,22 +224,7 @@ public final class AppStores {
             }
         }
 
-        let board = BoardStore(initialState: BoardState(), reducer: BoardReducer()) { effect, dispatch in
-            Task {
-                switch effect {
-                case .fetchBoard:
-                    do {
-                        dispatch(.loaded(try await boardRepo.fetchBoard()))
-                    } catch {
-                        notifyIfUnauthorized(error)
-                        dispatch(.loadFailed(error.localizedDescription))
-                    }
-                }
-            }
-        }
-        self.board = board
-
-        self.inbox = InboxStore(initialState: InboxState(), reducer: InboxReducer()) { effect, dispatch in
+        let inbox = InboxStore(initialState: InboxState(), reducer: InboxReducer()) { effect, dispatch in
             Task {
                 switch effect {
                 case .fetchApprovals(let generation):
@@ -259,6 +244,9 @@ public final class AppStores {
                 case .executeDecision(let approval, let decision, let reason):
                     do {
                         dispatch(.decisionSubmitted(try await resolveApproval.execute(approval: approval, decision: decision, denialReason: reason)))
+                    } catch let error as DomainError where error.revokesApprovalAccess {
+                        notifyIfUnauthorized(error)
+                        dispatch(.accessLost(error.localizedDescription, generation: nil))
                     } catch {
                         notifyIfUnauthorized(error)
                         if approval.source == .sessionTool { dispatch(.load) }
@@ -267,6 +255,26 @@ public final class AppStores {
                 }
             }
         }
+        self.inbox = inbox
+
+        let board = BoardStore(initialState: BoardState(), reducer: BoardReducer()) { effect, dispatch in
+            Task {
+                switch effect {
+                case .fetchBoard:
+                    do {
+                        dispatch(.loaded(try await boardRepo.fetchBoard()))
+                    } catch let error as DomainError where error.revokesApprovalAccess {
+                        notifyIfUnauthorized(error)
+                        inbox.send(.accessLost(error.localizedDescription, generation: nil))
+                        dispatch(.approvalAccessLost(error.localizedDescription))
+                    } catch {
+                        notifyIfUnauthorized(error)
+                        dispatch(.loadFailed(error.localizedDescription))
+                    }
+                }
+            }
+        }
+        self.board = board
 
         let checklistEpoch = checklistConnection
         self.bots = BotsStore(initialState: BotsState(), reducer: BotsReducer()) { effect, dispatch in

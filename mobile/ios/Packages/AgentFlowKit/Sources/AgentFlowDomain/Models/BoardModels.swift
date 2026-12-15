@@ -286,6 +286,7 @@ public enum BoardIntent: Sendable, Equatable {
     case load
     case loaded(BoardSnapshot)
     case loadFailed(String)
+    case approvalAccessLost(String)
     case select(BoardFilter)
 }
 
@@ -315,6 +316,15 @@ public struct BoardReducer: MviReducer {
         case .loadFailed(let message):
             next.isLoading = false
             next.hasLoaded = true
+            next.errorMessage = message
+            return ReduceResult(state: next)
+        case .approvalAccessLost(let message):
+            next.isLoading = false
+            next.hasLoaded = true
+            next.cards = next.cards.filter {
+                if case .approval = $0.origin { return false }
+                return true
+            }
             next.errorMessage = message
             return ReduceResult(state: next)
         case .select(let filter):

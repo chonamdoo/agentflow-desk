@@ -2005,13 +2005,15 @@ extension LiveRepositoryContractTests {
             do {
                 _ = try await repo.submitApprovalDecision(approval: item, decision: .approve, biometricAttested: true, denialReason: nil)
                 XCTFail("Tool verification was unavailable")
-            } catch DomainError.serverRefused(let code, _) {
-                XCTAssertEqual(code, structured[status])
             } catch DomainError.networkFailure {
                 XCTAssertNotEqual(status, 500)
                 XCTAssertNotEqual(status, 401)
             } catch DomainError.unauthorized {
                 XCTAssertEqual(status, 401)
+            } catch let error as DomainError {
+                guard case .serverRefused(let code, _) = error else { throw error }
+                XCTAssertEqual(code, structured[status])
+                XCTAssertEqual(error.revokesApprovalAccess, status == 403)
             }
             XCTAssertFalse(MockDeskURLProtocol.recordedRequests().contains { $0.httpMethod == "POST" })
         }

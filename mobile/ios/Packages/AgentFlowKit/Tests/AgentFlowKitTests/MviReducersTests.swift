@@ -144,6 +144,29 @@ final class MviReducersTests: XCTestCase {
         XCTAssertTrue(scopeLost.state.approvals.isEmpty)
         XCTAssertEqual(scopeLost.state.errorMessage, "mobile_scope_denied")
         XCTAssertTrue(scopeLost.effects.isEmpty)
+        let olderLoad = reducer.reduce(state: failed.state, intent: .load).state
+        let newerLoad = reducer.reduce(state: olderLoad, intent: .load).state
+        let olderRevoked = reducer.reduce(
+            state: newerLoad,
+            intent: .accessLost("mobile_scope_denied", generation: olderLoad.loadGeneration)
+        )
+        XCTAssertTrue(olderRevoked.state.approvals.isEmpty)
+        XCTAssertTrue(olderRevoked.state.isLoading)
+        let newerOffline = reducer.reduce(
+            state: olderRevoked.state,
+            intent: .loadFailed("Offline", generation: newerLoad.loadGeneration, unauthorized: false)
+        )
+        XCTAssertTrue(newerOffline.state.approvals.isEmpty)
+        XCTAssertFalse(newerOffline.state.isLoading)
+        let decisionRevoked = reducer.reduce(state: failed.state, intent: .accessLost("forbidden", generation: nil))
+        XCTAssertTrue(decisionRevoked.state.approvals.isEmpty)
+        XCTAssertTrue(decisionRevoked.state.pendingSubmissionIds.isEmpty)
+        XCTAssertNil(decisionRevoked.state.selectedApprovalId)
+        let reauthorized = reducer.reduce(
+            state: newerLoad,
+            intent: .loaded([highRisk], generation: newerLoad.loadGeneration)
+        )
+        XCTAssertEqual(reauthorized.state.approvals.map(\.id), [highRisk.id])
         let switched = reducer.reduce(state: failed.state, intent: .resetForConnectionChange)
         XCTAssertTrue(switched.state.approvals.isEmpty)
         XCTAssertNil(switched.state.selectedApprovalId)
