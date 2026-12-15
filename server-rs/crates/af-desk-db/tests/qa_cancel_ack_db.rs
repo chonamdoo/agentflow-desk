@@ -135,10 +135,68 @@ fn user_cancel_of_unknown_attempt_waits_for_node_cancel_ack() {
         )
         .expect("node cancel-ack");
     assert_eq!(acked["state"], "cancelled");
+    assert!(acked["verdict"].is_null());
+    assert!(acked["result"].is_null());
 }
 
 #[test]
-fn restarted_node_interrupted_report_settles_cancel_requested_unknown_attempt() {
+fn cancel_requested_running_attempt_keeps_request_when_lease_expires() {
+    let db = open_mem();
+    register_node(&db);
+    start_running(&db, "req-cancel-expire");
+    let requested = db
+        .cancel_qa_attempt("req-cancel-expire", "android", 1)
+        .expect("user cancel");
+    db.sweep_expired_qa_leases_at(now_mono_ms() + 100_000)
+        .expect("expire running lease");
+    let after = db
+        .get_qa_request("req-cancel-expire")
+        .expect("get after expiry");
+    assert_eq!(after["attempts"][0]["state"], "unknown");
+    assert_eq!(
+        after["attempts"][0]["cancelRequestedAt"],
+        requested["cancelRequestedAt"]
+    );
+}
+
+#[test]
+fn result_reported_before_cancel_ack_wins_and_later_ack_is_rejected() {
+    let db = open_mem();
+    register_node(&db);
+    let lease_id = start_running(&db, "req-cancel-race");
+    db.cancel_qa_attempt("req-cancel-race", "android", 1)
+        .expect("user cancel");
+    let reported = db
+        .report_qa_attempt_with_evidence(
+            Some("req-cancel-race"),
+            Some("android"),
+            Some(1),
+            &json!({
+                "leaseId": lease_id,
+                "nodeId": NODE,
+                "verdict": "BLOCKED",
+                "code": "device_unavailable",
+                "reasonCode": "device_unavailable"
+            }),
+        )
+        .expect("report before ack");
+    assert_eq!(reported["state"], "reported");
+    assert!(
+        db.cancel_ack_qa_job_lease(
+            Some("req-cancel-race"),
+            Some("android"),
+            Some(1),
+            &lease_body(&lease_id),
+        )
+        .is_err()
+    );
+    let after = db.get_qa_request("req-cancel-race").expect("get after ack");
+    assert_eq!(after["attempts"][0]["state"], "reported");
+    assert_eq!(after["attempts"][0]["verdict"], "BLOCKED");
+}
+
+#[test]
+fn returning_node_report_settles_cancel_requested_unknown_attempt_as_cancelled() {
     let db = open_mem();
     register_node(&db);
     let lease_id = start_running(&db, "req-cancel-restart");
@@ -147,30 +205,49 @@ fn restarted_node_interrupted_report_settles_cancel_requested_unknown_attempt() 
     db.cancel_qa_attempt("req-cancel-restart", "android", 1)
         .expect("user cancel");
 
-    let recovered = db
-        .report_qa_attempt_with_evidence(
+    let recovery = json!({
+        "leaseId": lease_id,
+        "nodeId": NODE,
+        "verdict": "BLOCKED",
+        "code": "interrupted",
+        "reasonCode": "interrupted",
+        "failedStep": "recovered_interrupted_attempt"
+    });
+    let report = |body: &Value| {
+        db.report_qa_attempt_with_evidence(
             Some("req-cancel-restart"),
             Some("android"),
             Some(1),
-            &json!({
-                "leaseId": lease_id,
-                "nodeId": NODE,
-                "verdict": "BLOCKED",
-                "code": "interrupted",
-                "reasonCode": "interrupted",
-                "failedStep": "recovered_interrupted_attempt"
-            }),
+            body,
         )
-        .expect("interrupted report after restart");
-    assert_eq!(recovered["state"], "reported");
-    assert_eq!(recovered["verdict"], "BLOCKED");
-    assert!(recovered["cancelRequestedAt"].is_string());
+    };
+    let mut foreign = recovery.clone();
+    foreign["leaseId"] = json!("lease-not-held");
+    assert!(report(&foreign).is_err());
+    assert_eq!(
+        db.get_qa_request("req-cancel-restart").expect("get")["attempts"][0]["state"],
+        "unknown"
+    );
+    assert!(matches!(
+        report(&recovery),
+        Err(DbError::Conflict {
+            code: "attempt_cancelled",
+            ..
+        })
+    ));
+    let settled = db
+        .get_qa_request("req-cancel-restart")
+        .expect("get settled");
+    assert_eq!(settled["attempts"][0]["state"], "cancelled");
+    assert!(settled["attempts"][0]["verdict"].is_null());
+    assert!(settled["attempts"][0]["cancelRequestedAt"].is_string());
 }
 
 #[test]
 fn user_cancel_keeps_immediate_paths_for_queued_and_leased_and_rejects_reported() {
     let db = open_mem();
     register_node(&db);
+    let mut claimed_lease = None;
     for request_id in ["req-cancel-leased", "req-cancel-queued"] {
         db.create_or_group_qa_request(&json!({
             "requestId": request_id,
@@ -188,6 +265,7 @@ fn user_cancel_keeps_immediate_paths_for_queued_and_leased_and_rejects_reported(
                 .claim_qa_job(&json!({ "nodeId": NODE, "leaseTtlMs": 5000 }))
                 .expect("claim");
             assert_eq!(claimed["job"]["requestId"], "req-cancel-leased");
+            claimed_lease = claimed["job"]["leaseId"].as_str().map(str::to_string);
         }
     }
 
@@ -199,6 +277,21 @@ fn user_cancel_keeps_immediate_paths_for_queued_and_leased_and_rejects_reported(
         .cancel_qa_attempt("req-cancel-leased", "android", 1)
         .expect("cancel leased");
     assert_eq!(leased["state"], "cancelled");
+    let leased_lease = claimed_lease.expect("leased attempt lease");
+    assert!(
+        db.start_qa_job_lease(
+            Some("req-cancel-leased"),
+            Some("android"),
+            Some(1),
+            &json!({
+                "leaseId": leased_lease,
+                "nodeId": NODE,
+                "deviceId": DEVICE,
+                "leaseTtlMs": 5000
+            }),
+        )
+        .is_err()
+    );
 
     let lease_id = start_running(&db, "req-cancel-reported");
     db.report_qa_attempt_with_evidence(

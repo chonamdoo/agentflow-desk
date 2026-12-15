@@ -25,6 +25,16 @@ use crate::probe::ProbedDevice;
 use std::os::unix::fs::OpenOptionsExt;
 
 const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
+const CANCEL_ACK_TRIES: u32 = 4;
+const CANCEL_ACK_RETRY_DELAY: Duration = Duration::from_millis(500);
+
+fn is_retryable_cancel_ack_error(err: &ClientError) -> bool {
+    match err {
+        ClientError::Transport(_) => true,
+        ClientError::HttpStatus { status, .. } => *status >= 500,
+        _ => false,
+    }
+}
 
 #[derive(Debug, Error)]
 pub enum ClientError {
@@ -537,10 +547,23 @@ impl QaNodeClient {
         });
         let body = serde_json::to_vec(&payload)
             .map_err(|err| ClientError::InvalidParameter(err.to_string()))?;
-        let (status, raw) = self
-            .send_raw("POST", &path, Some("application/json"), body, &[])
-            .await?;
-        self.decode_json_status(status, &raw, &[])
+        let mut tries = 1u32;
+        loop {
+            let result = match self
+                .send_raw("POST", &path, Some("application/json"), body.clone(), &[])
+                .await
+            {
+                Ok((status, raw)) => self.decode_json_status(status, &raw, &[]),
+                Err(err) => Err(err),
+            };
+            match result {
+                Err(err) if tries < CANCEL_ACK_TRIES && is_retryable_cancel_ack_error(&err) => {
+                    tokio::time::sleep(CANCEL_ACK_RETRY_DELAY * tries).await;
+                    tries += 1;
+                }
+                other => return other,
+            }
+        }
     }
 
     pub async fn release(
