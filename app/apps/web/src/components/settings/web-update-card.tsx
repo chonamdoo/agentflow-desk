@@ -296,7 +296,7 @@ export function WebUpdateCard({
             onToggle={(e) => setNotesOpen(e.currentTarget.open)}
             data-testid="web-update-notes-details"
           >
-            <summary className="flex min-h-[var(--sz-control-lg)] cursor-pointer list-none items-center justify-between gap-[var(--s2_5u)] border-y border-[var(--line-2,var(--border))] pr-[var(--s1_5u)] font-semibold focus-visible:outline-solid focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--ring)] [&::-webkit-details-marker]:hidden">
+            <summary className="flex min-h-[var(--sz-control-lg)] cursor-pointer list-none items-center justify-between gap-[var(--s2_5u)] border-y border-[var(--line-2,var(--border))] pr-[var(--s3u)] font-semibold focus-visible:outline-solid focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--ring)] [&::-webkit-details-marker]:hidden">
               <span>{t("settings.updates.notesSummary")}</span>
               <ChevronRight
                 className={cn(

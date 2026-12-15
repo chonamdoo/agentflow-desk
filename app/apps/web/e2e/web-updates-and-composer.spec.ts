@@ -1,8 +1,31 @@
 import { createServer, type Server } from "node:http";
 import { CODEDEN_VERSION } from "@codeden/contracts";
-import { expect, test } from "@playwright/test";
+import { expect, type Locator, test } from "@playwright/test";
+import colors from "../../../../design/tokens/colors.json" with { type: "json" };
+import spacing from "../../../../design/tokens/spacing.json" with { type: "json" };
 import { discoveredModel, withClaudeDiscovery } from "./support/claude-discovery";
 import { type E2eServer, startE2eServer } from "./support/server";
+
+function themeColor(theme: "dark" | "light", name: string) {
+  const hex = colors.tokens.find((token) => token.id === name)?.[theme].web;
+  if (!hex || !/^#[0-9a-f]{6}$/i.test(hex)) throw new Error(`Expected opaque web color ${name}`);
+  return `rgb(${[1, 3, 5].map((i) => Number.parseInt(hex.slice(i, i + 2), 16)).join(", ")})`;
+}
+
+async function expectChevronInset(control: Locator) {
+  const arrow = control.locator(":scope > svg:last-child");
+  await expect(arrow).toBeVisible();
+  const inset = await arrow.evaluate((icon) => {
+    const parent = icon.parentElement;
+    if (!parent) throw new Error("Chevron has no control");
+    return (
+      parent.getBoundingClientRect().right -
+      Number.parseFloat(getComputedStyle(parent).borderRightWidth) -
+      icon.getBoundingClientRect().right
+    );
+  });
+  expect(inset).toBe(spacing.tokens.find((token) => token.id === "s3u")?.px);
+}
 
 interface FeedState {
   mode: "available" | "current" | "error";
@@ -83,6 +106,48 @@ test.describe("Web update flow and reply composer (#1045)", () => {
     await srv?.stop();
     await new Promise<void>((resolve) => feedServer?.close(() => resolve()));
   });
+
+  for (const theme of ["dark", "light"] as const) {
+    test(`update controls follow shared tokens at desktop and narrow widths in ${theme}`, async ({
+      page,
+    }) => {
+      const headers = { authorization: `Bearer ${srv.token}` };
+      await page.request.post(`${srv.url}/api/setup/complete`, { headers });
+      const settings = await page.request.patch(`${srv.url}/api/settings`, {
+        headers,
+        data: { appearance: { theme } },
+      });
+      expect(settings.ok()).toBe(true);
+      const refresh = await page.request.get(`${srv.url}/api/updates?refresh=1`, { headers });
+      expect(refresh.ok()).toBe(true);
+      await page.setViewportSize({ width: 1280, height: 800 });
+      await page.goto(srv.launchUrl);
+      const notice = page.getByTestId("sidebar-update-notice");
+      const info = async (control: Locator) => {
+        await expect(control).toHaveCSS("background-color", themeColor(theme, "tile_bg"));
+        await expect(control).toHaveCSS("color", themeColor(theme, "tile_fg"));
+      };
+      await info(notice);
+      await expectChevronInset(notice);
+      await notice.click();
+      for (const width of [1280, 360]) {
+        await page.setViewportSize({ width, height: 800 });
+        await info(page.getByTestId("web-update-mark"));
+        const primary = page.getByTestId("web-update-guide-btn");
+        await expect(primary).toHaveCSS("background-color", themeColor(theme, "action"));
+        await expect(primary).toHaveCSS("color", themeColor(theme, "action_ink"));
+        const summary = page.getByTestId("web-update-notes-details").locator("summary");
+        await expectChevronInset(summary);
+        await page.keyboard.press("Tab");
+        await summary.focus();
+        await expect(summary).toHaveCSS("outline-color", themeColor(theme, "ring"));
+        await expect(summary).toHaveCSS("outline-style", "solid");
+        expect(await page.evaluate(() => document.documentElement.scrollWidth - innerWidth)).toBe(
+          0,
+        );
+      }
+    });
+  }
 
   test("verifies sidebar notice, update states, explicit refresh guide without reload, draft preservation, and composer geometry", async ({
     page,
