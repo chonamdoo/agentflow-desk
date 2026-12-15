@@ -221,7 +221,9 @@ class AppViewModelsTest {
                 return Result.failure(IllegalStateException("unexpected submission"))
             }
         }
-        val vm = InboxViewModel(ResolveApprovalUseCase(repository), feed, ApprovalDispatchLedger(), hosts, expiry)
+        val vm = InboxViewModel(
+            ResolveApprovalUseCase(repository), feed, ApprovalDispatchLedger(), hosts, expiry,
+        ) { item.createdAtEpochMs }
         fun publish(items: List<BotApprovalItem>) {
             feed.record(host.toSessionKey(), feed.nextGeneration(), ApprovalFeedState.Loaded(items))
         }
@@ -243,6 +245,45 @@ class AppViewModelsTest {
         verifyBlocked { hosts.activeProfile.value = host.copy(scope = "mobile:readonly") }
         hosts.activeProfile.value = host
         verifyBlocked { expiry.expire(host) }
+    }
+
+    @Test
+    fun inboxDecisionChecksExpiryWhenDispatchRunsForBothChoices() = runTest(mainDispatcher) {
+        val host = sampleHost()
+        val feed = ApprovalFeedStateStore()
+        val calls = mutableListOf<ApprovalDecision>()
+        val repository = object : ApprovalRepository {
+            override suspend fun resolveApproval(decision: ApprovalDecision): Result<ApprovalOutcome> {
+                calls.add(decision)
+                return Result.failure(IllegalStateException("retry"))
+            }
+        }
+        val approval = sampleInboxApproval()
+        var now = approval.createdAtEpochMs
+        val vm = InboxViewModel(
+            ResolveApprovalUseCase(repository), feed, ApprovalDispatchLedger(), FakeHostConnectionRepo(host), SessionExpiry(),
+        ) { now }
+        for (scope in listOf(ApprovalScopeChoice.ONCE, ApprovalScopeChoice.REJECT)) {
+            suspend fun decide(item: BotApprovalItem, delayMs: Long, expectedCalls: Int) {
+                now = approval.expiresAtEpochMs - 1L
+                calls.clear()
+                val items = listOf(item)
+                feed.record(host.toSessionKey(), feed.nextGeneration(), ApprovalFeedState.Loaded(items))
+                vm.setApprovals(items)
+                runCurrent()
+                vm.dispatch(InboxUiIntent.RequestDecision(item, scope))
+                assertTrue(item.approvalId in vm.state.value.pendingApprovalIds)
+                now += delayMs
+                runCurrent()
+                assertEquals(expectedCalls, calls.size)
+                if (expectedCalls == 1) assertEquals(scope, calls.single().scope)
+                assertTrue(vm.state.value.pendingApprovalIds.isEmpty())
+            }
+            decide(approval, 1L, 0)
+            decide(approval, 2L, 0)
+            decide(approval, 0L, 1)
+            decide(approval.copy(expiresAtEpochMs = 0L), 2L, 1)
+        }
     }
 
     @Test
@@ -269,12 +310,14 @@ class AppViewModelsTest {
                 )
             }
         }
+        val approvalItem = sampleInboxApproval()
         val vm = InboxViewModel(
             resolveApproval = ResolveApprovalUseCase(fakeRepo),
             approvalFeedStore = feedStore,
             dispatchLedger = ledger,
             hostRepository = hostRepo,
             sessionExpiry = sessionExpiry,
+            clockMs = { approvalItem.createdAtEpochMs },
         )
         runCurrent()
         assertEquals(ApprovalScreenReadState.Loading, vm.state.value.readState)
@@ -293,7 +336,6 @@ class AppViewModelsTest {
         vm.setApprovals(emptyList())
         assertTrue(vm.state.value.readState is ApprovalScreenReadState.Error)
 
-        val approvalItem = sampleInboxApproval()
         vm.setApprovals(listOf(approvalItem))
         feedStore.record(host.toSessionKey(), feedStore.nextGeneration(), ApprovalFeedState.Loaded(listOf(approvalItem)))
         runCurrent()
