@@ -18,9 +18,14 @@ import com.agentflow.mobile.core.model.AgentHueSlot
 import com.agentflow.mobile.core.model.BotCharacterState
 import com.agentflow.mobile.core.model.BotChatSendResult
 import com.agentflow.mobile.core.model.BotChatThread
+import com.agentflow.mobile.core.model.BotDetailSummary
+import com.agentflow.mobile.core.model.BotRoutineSummary
 import com.agentflow.mobile.core.model.BotSummary
+import com.agentflow.mobile.core.model.BotTemplateCategory
+import com.agentflow.mobile.core.model.BotTemplateSummary
 import com.agentflow.mobile.core.model.CardState
 import com.agentflow.mobile.core.model.ChatModelOption
+import com.agentflow.mobile.core.model.ConnectorHealthSummary
 import com.agentflow.mobile.core.model.GenUiAllowedKind
 import com.agentflow.mobile.core.model.GenUiFormPlacement
 import com.agentflow.mobile.core.model.GenUiGateResult
@@ -34,12 +39,15 @@ import com.agentflow.mobile.core.model.MobileScope
 import com.agentflow.mobile.core.model.PairingPayload
 import com.agentflow.mobile.core.model.TailscaleTransportKind
 import com.agentflow.mobile.core.model.VpnTransportState
+import com.agentflow.mobile.core.model.WorkflowRunSummary
 import com.agentflow.mobile.core.network.di.NetworkModule
 import com.agentflow.mobile.data.repository.GenUiRepositoryImpl
 import com.agentflow.mobile.domain.mvi.BotChatComposerState
 import com.agentflow.mobile.domain.mvi.BotLiveUiState
 import com.agentflow.mobile.domain.mvi.InboxUiState
+import com.agentflow.mobile.domain.repository.BotBrowserRepository
 import com.agentflow.mobile.domain.repository.BotChatRepository
+import com.agentflow.mobile.domain.repository.BotOperationsRepository
 import com.agentflow.mobile.domain.repository.BotStreamRepository
 import com.agentflow.mobile.domain.repository.GenUiRepository
 import com.agentflow.mobile.domain.repository.HostConnectionRepository
@@ -562,6 +570,119 @@ class GenUiGetHydration1262Test {
         assertEquals(GenUiStatus.CLOSED, afterOldSse.status)
         assertEquals(false, afterOldSse.isOpen)
         assertEquals(0, postCount.get())
+    }
+
+    @Test
+    fun deleteBotClearsPerBotGenUiDenyCutoffAndHydratedBlocksBeforeReattach() = runTest {
+        val sseFlow = MutableSharedFlow<AgUiStreamSignal>(replay = 0, extraBufferCapacity = 16)
+        val postCount = AtomicInteger(0)
+        val loadCount = AtomicInteger(0)
+        var nextLoadResult: Result<List<JsonObject>> = Result.success(
+            listOf(
+                parseObj("""{"blockId":"blk-before-del","botId":"bot-a","kind":"form","title":"삭제 전 폼","status":"open","fields":[{"id":"t","label":"T","value":"v"}]}"""),
+            ),
+        )
+        val genUiRepo = object : GenUiRepository {
+            override suspend fun loadBlocks(botId: String): Result<List<JsonObject>> {
+                loadCount.incrementAndGet()
+                return nextLoadResult
+            }
+            override suspend fun submit(botId: String, blockId: String, values: Map<String, String>): Result<GenUiSubmission> {
+                postCount.incrementAndGet()
+                return Result.success(GenUiSubmission(blockId, "apr-after-del", "apr:apr-after-del", "write_external"))
+            }
+        }
+        val streamRepo = object : BotStreamRepository {
+            override fun observeBotStream(botId: String, runId: String?): Flow<AgUiStreamSignal> = sseFlow
+        }
+        val chatRepo = object : BotChatRepository {
+            override suspend fun loadMessages(botId: String, conversationId: String?) = Result.success(BotChatThread())
+            override suspend fun sendMessage(botId: String, prompt: String, conversationId: String?, selection: ChatModelOption?) =
+                Result.success(BotChatSendResult())
+        }
+        val opsRepo = object : BotOperationsRepository {
+            override suspend fun loadBotDetail(botId: String) = Result.success(BotDetailSummary(bot = sampleBot(botId)))
+            override suspend fun toggleBotPaused(botId: String, paused: Boolean) = Result.success(sampleBot(botId))
+            override suspend fun toggleRoutinePaused(botId: String, routineId: String, paused: Boolean) =
+                Result.failure<BotRoutineSummary>(UnsupportedOperationException())
+            override suspend fun completeWorkflowHandoff(runId: String, handoffId: String, approved: Boolean, reason: String?) =
+                Result.failure<WorkflowRunSummary>(UnsupportedOperationException())
+            override suspend fun loadTemplates() =
+                Result.success(emptyList<BotTemplateCategory>() to emptyList<BotTemplateSummary>())
+            override suspend fun loadConnectors() = Result.success(emptyList<ConnectorHealthSummary>())
+            override suspend fun deleteBot(botId: String) = Result.success(Unit)
+        }
+        val vm = BotLiveViewModel(
+            observeBotLiveRun = ObserveBotLiveRunUseCase(streamRepo),
+            genUi = genUiRepo,
+            botChat = chatRepo,
+            botBrowser = object : BotBrowserRepository {
+                override suspend fun loadScreenshot(botId: String, artifactId: String) =
+                    Result.failure<ByteArray>(UnsupportedOperationException())
+                override suspend fun resolveWall(botId: String, action: String, runId: String?) =
+                    Result.failure<Unit>(UnsupportedOperationException())
+            },
+            botOperations = opsRepo,
+        )
+
+        vm.attach(sampleBot("bot-a"))
+        advanceUntilIdle()
+        assertEquals(1, loadCount.get())
+        sseFlow.emit(
+            AgUiStreamSignal.EventReceived(
+                AgUiEvent.ActivitySnapshot(
+                    messageId = "genui:blk-reused",
+                    activityType = GenUiActivityMapper.ACTIVITY_TYPE,
+                    content = parseObj("""{"blockId":"blk-reused","kind":"form","title":"재사용 ID 폼","status":"open","fields":[{"id":"t","label":"T","value":"v"}]}"""),
+                    replace = true,
+                    timestamp = 100L,
+                ),
+            ),
+        )
+        advanceUntilIdle()
+        assertEquals(
+            setOf("blk-before-del", "blk-reused"),
+            vm.state.value.genUiBlocks.filterIsInstance<GenUiGateResult.Allowed>().map { it.blockId }.toSet(),
+        )
+
+        val beforeSameBotReconnect = loadCount.get()
+        sseFlow.emit(AgUiStreamSignal.ConnectionChanged(AgUiConnectionStatus.FAILED))
+        advanceUntilIdle()
+        vm.attach(sampleBot("bot-a"))
+        advanceUntilIdle()
+        assertEquals(beforeSameBotReconnect + 1, loadCount.get())
+
+        nextLoadResult = Result.failure(SecurityException("HTTP 403"))
+        vm.refreshHistory("bot-a")
+        advanceUntilIdle()
+        assertTrue(vm.state.value.genUiBlocks.isEmpty())
+
+        vm.deleteBot("bot-a")
+        advanceUntilIdle()
+        assertTrue(vm.state.value.genUiBlocks.isEmpty())
+
+        nextLoadResult = Result.success(emptyList())
+        vm.attach(sampleBot("bot-a"))
+        advanceUntilIdle()
+        assertTrue(vm.state.value.genUiBlocks.isEmpty())
+
+        sseFlow.emit(
+            AgUiStreamSignal.EventReceived(
+                AgUiEvent.ActivitySnapshot(
+                    messageId = "genui:blk-reused",
+                    activityType = GenUiActivityMapper.ACTIVITY_TYPE,
+                    content = parseObj("""{"blockId":"blk-reused","kind":"form","title":"재사용 ID 폼","status":"open","fields":[{"id":"t","label":"T","value":"v"}]}"""),
+                    replace = true,
+                    timestamp = 100L,
+                ),
+            ),
+        )
+        advanceUntilIdle()
+        val reattached = vm.state.value.genUiBlocks.filterIsInstance<GenUiGateResult.Allowed>()
+        assertEquals(listOf("blk-reused"), reattached.map { it.blockId })
+        vm.submitForm("bot-a", reattached.single(), mapOf("t" to "v"))
+        advanceUntilIdle()
+        assertEquals(1, postCount.get())
     }
 }
 

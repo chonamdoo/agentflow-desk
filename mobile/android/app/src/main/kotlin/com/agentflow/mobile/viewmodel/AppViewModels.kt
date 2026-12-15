@@ -871,6 +871,7 @@ class BotLiveViewModel @Inject constructor(
                     }
                 loadDetailInternal(bot.botId)
             }
+            hydrateGenUiBlocks(bot.botId, bot.displayName)
         } else {
             mutableState.value = current.copy(
                 bot = bot,
@@ -883,7 +884,6 @@ class BotLiveViewModel @Inject constructor(
             refreshHistory(bot.botId)
             viewModelScope.launch { loadDetailInternal(bot.botId) }
         }
-        hydrateGenUiBlocks(bot.botId, bot.displayName)
         streamJob?.cancel()
         streamJob = viewModelScope.launch {
             observeBotLiveRun(bot.botId, bot.activeRunId).collect { signal ->
@@ -1787,6 +1787,17 @@ class BotLiveViewModel @Inject constructor(
                 .onSuccess {
                     if (connGeneration != connectionGeneration) return@onSuccess
                     botGeneration++
+                    genUiHydrateGeneration++
+                    genUiHydrateJob?.cancel()
+                    genUiHydrateJob = null
+                    if (hydratedGenUiBotId == botId) {
+                        hydratedGenUiBotId = null
+                        hydratedGenUiBlocks = emptyList()
+                    }
+                    if (genUiAccessDeniedBotId == botId) {
+                        genUiAccessDeniedBotId = null
+                    }
+                    invalidatedGenUiActivitiesByBot.remove(botId)
                     botSubmitEpoch[botId] = (botSubmitEpoch[botId] ?: 0L) + 1L
                     formSubmitJobsByBot.remove(botId)?.toList()?.forEach { it.cancel() }
                     formsByBot.remove(botId)
@@ -1840,6 +1851,8 @@ class BotLiveViewModel @Inject constructor(
         replyRefreshJob?.cancel()
         historyJob?.cancel()
         historySyncJob?.cancel()
+        genUiHydrateJob?.cancel()
+        genUiHydrateJob = null
         pendingReplyPollJob?.cancel()
         streamJob?.cancel()
         realtimeJob?.cancel()
