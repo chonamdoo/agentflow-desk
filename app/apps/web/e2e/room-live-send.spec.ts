@@ -322,8 +322,12 @@ for (const [width, height] of [
           await page.keyboard.press("Enter");
           const alertText = page.getByTestId("bots-dispatch-error-text");
           await expect(alertText).toHaveValue(longError);
-          await alertText.press("Home");
+          await expect(page.getByTestId("action-sheet-close-btn")).toBeFocused();
+          await page.keyboard.press("Tab");
           await expect(alertText).toBeFocused();
+          expect(
+            await alertText.evaluate((el) => el.scrollHeight - el.clientHeight - el.scrollTop),
+          ).toBeGreaterThan(0);
           await expect
             .poll(async () => {
               await page.keyboard.press("PageDown");

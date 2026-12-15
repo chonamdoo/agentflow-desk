@@ -1773,13 +1773,13 @@ function ScopedBotsPage({
       {dispatchError ? (
         <div
           data-keep-focus
-          className="flex max-h-[25%] min-h-0 shrink-0 flex-col items-start gap-[var(--s1u)] px-[var(--s4u)] py-[var(--s1u)]"
+          className="flex shrink-0 items-start gap-[var(--s2u)] px-[var(--s4u)] py-[var(--s1u)]"
         >
           <div
             ref={dispatchErrorRef}
             role="alert"
             data-testid="bots-dispatch-error"
-            className="min-h-0 w-full overflow-hidden wrap-anywhere text-xs font-medium text-destructive"
+            className="line-clamp-2 min-w-0 flex-1 wrap-anywhere text-xs font-medium text-destructive"
           >
             {dispatchError}
           </div>
