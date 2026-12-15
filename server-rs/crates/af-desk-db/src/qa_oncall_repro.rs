@@ -109,15 +109,17 @@ fn verify_target_node(
             message: "Target QA node is revoked".to_string(),
         });
     }
-    let plats = parse_string_vec(Some(&plats_raw));
-    if !plats.is_empty() && !plats.iter().any(|p| p == platform) {
+    let scoped = |raw: &str, wanted: &str| {
+        serde_json::from_str::<Vec<String>>(raw)
+            .is_ok_and(|list| list.iter().any(|item| item == wanted))
+    };
+    if !scoped(&plats_raw, platform) {
         return Err(DbError::Forbidden {
             code: "qa_node_scope_mismatch",
             message: "Target QA node is not authorized for this platform".to_string(),
         });
     }
-    let projs = parse_string_vec(Some(&projs_raw));
-    if !projs.is_empty() && !projs.iter().any(|p| p == project_id) {
+    if !scoped(&projs_raw, project_id) {
         return Err(DbError::Forbidden {
             code: "qa_node_scope_mismatch",
             message: "Target QA node is not authorized for this project".to_string(),
@@ -394,12 +396,14 @@ impl DeskDb {
             sweep_expired_qa_leases_on_conn(conn, mono)?;
             with_write_tx(conn, |tx| {
                 let now = now_iso();
-                verify_target_node(
-                    tx,
-                    &dispatch.target_node_id,
-                    &dispatch.platform,
-                    &dispatch.project_id,
-                )?;
+                let verify_node = || {
+                    verify_target_node(
+                        tx,
+                        &dispatch.target_node_id,
+                        &dispatch.platform,
+                        &dispatch.project_id,
+                    )
+                };
                 let existing: Option<(String, String, String, String)> = tx
                     .query_row(
                         "SELECT request_id, state, required_platforms_json, project_id FROM qa_requests
@@ -409,6 +413,7 @@ impl DeskDb {
                     )
                     .optional()?;
                 let Some((request_id, req_state, plats_raw, stored_project)) = existing else {
+                    verify_node()?;
                     let request_id = format!("oncall-{}", dispatch.plan_id);
                     let taken: Option<i64> = tx
                         .query_row(
@@ -463,6 +468,7 @@ impl DeskDb {
                             .to_string(),
                     });
                 }
+                verify_node()?;
                 let latest = load_latest_attempt(tx, &request_id, &dispatch.platform)?;
                 if let Some(latest) = latest.as_ref() {
                     let outcome = oncall_repro_outcome(
@@ -580,7 +586,7 @@ impl DeskDb {
                 for platform in parse_string_vec(Some(&plats_raw)) {
                     let mut stmt = tx.prepare(
                         "SELECT attempt, state, verdict, code, lease_id FROM qa_attempts
-                         WHERE request_id = ?1 AND platform = ?2 AND state IN ('queued', 'leased', 'running', 'unknown')",
+                         WHERE request_id = ?1 AND platform = ?2 AND state IN ('queued', 'leased', 'running')",
                     )?;
                     let open = stmt
                         .query_map(params![request_id, platform], |r| {
@@ -604,6 +610,7 @@ impl DeskDb {
                                  WHERE request_id = ?2 AND platform = ?3 AND attempt = ?4",
                                 params![now, request_id, platform, att.attempt],
                             )?;
+                            release_active_lease(tx, att.lease_id.as_deref(), &now)?;
                         }
                     }
                 }

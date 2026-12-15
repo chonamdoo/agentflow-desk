@@ -207,6 +207,19 @@ fn evidence(lease: &str, rid: &str, attempt: i64, verdict: &str, code: &str) -> 
     })
 }
 
+fn attach_evidence_file(db: &DeskDb, rid: &str, attempt: i64) {
+    db.record_qa_artifact_idempotent(af_desk_db::write::QaArtifactInput {
+        request_id: rid,
+        platform: "android",
+        attempt,
+        artifact_id: "repro-shot.png",
+        rel_path: &format!("{rid}/android/{attempt}/repro-shot.png"),
+        sha256: &"d".repeat(64),
+        bytes: 12,
+    })
+    .expect("record evidence file");
+}
+
 fn claim_and_start(db: &DeskDb, rid: &str, attempt: i64) -> String {
     let job = claim(db, "node-a");
     assert_eq!(job["job"]["requestId"], rid);
@@ -257,19 +270,53 @@ fn oncall_repro_outcomes_require_the_pinned_commit_binding_chain() {
     db.dispatch_oncall_repro_attempt(&dispatch("p3", "android", "node-a", false))
         .expect("third generation");
     let lease3 = claim_and_start(&db, "oncall-p3", 3);
-    let bound = db
+    let no_file = db
         .report_qa_attempt_with_evidence(
             Some("oncall-p3"),
             Some("android"),
             Some(3),
             &evidence(&lease3, "oncall-p3", 3, "FAIL", "repro_reproduced"),
         )
+        .expect("bound FAIL without an uploaded evidence file");
+    assert_eq!(no_file["verdict"], "BLOCKED");
+    assert_eq!(no_file["code"], "evidence_missing");
+    assert_eq!(
+        db.oncall_repro_bindings().expect("bindings")["p3"]["outcome"],
+        "failed"
+    );
+
+    db.dispatch_oncall_repro_attempt(&dispatch("p3", "android", "node-a", false))
+        .expect("fourth generation");
+    let lease4 = claim_and_start(&db, "oncall-p3", 4);
+    attach_evidence_file(&db, "oncall-p3", 4);
+    let pass = db
+        .report_qa_attempt_with_evidence(
+            Some("oncall-p3"),
+            Some("android"),
+            Some(4),
+            &evidence(&lease4, "oncall-p3", 4, "PASS", "ok"),
+        )
+        .expect("bound PASS is recorded but never trusted");
+    assert_eq!(pass["verdict"], "BLOCKED");
+    assert_eq!(pass["code"], "binding_mismatch");
+
+    db.dispatch_oncall_repro_attempt(&dispatch("p3", "android", "node-a", false))
+        .expect("fifth generation");
+    let lease5 = claim_and_start(&db, "oncall-p3", 5);
+    attach_evidence_file(&db, "oncall-p3", 5);
+    let bound = db
+        .report_qa_attempt_with_evidence(
+            Some("oncall-p3"),
+            Some("android"),
+            Some(5),
+            &evidence(&lease5, "oncall-p3", 5, "FAIL", "repro_reproduced"),
+        )
         .expect("bound FAIL");
     assert_eq!(bound["verdict"], "FAIL");
     assert_eq!(bound["bindingChain"]["matched"], true);
     let done = db.oncall_repro_bindings().expect("bindings")["p3"].clone();
     assert_eq!(done["outcome"], "reproduced");
-    assert_eq!(done["generation"], 3);
+    assert_eq!(done["generation"], 5);
     assert_eq!(
         code(
             db.dispatch_oncall_repro_attempt(&dispatch("p3", "android", "node-a", true))
@@ -280,12 +327,34 @@ fn oncall_repro_outcomes_require_the_pinned_commit_binding_chain() {
 
     db.dispatch_oncall_repro_attempt(&dispatch("p4", "android", "node-a", false))
         .expect("dispatch p4");
-    let lease4 = claim_and_start(&db, "oncall-p4", 1);
+    let p4_lease1 = claim_and_start(&db, "oncall-p4", 1);
+    let bare_not_reproduced = db
+        .report_qa_attempt_with_evidence(
+            Some("oncall-p4"),
+            Some("android"),
+            Some(1),
+            &json!({ "leaseId": p4_lease1, "nodeId": "node-a", "deviceId": "emu-a", "verdict": "BLOCKED", "code": "repro_not_reproduced" }),
+        )
+        .expect("bare not reproduced");
+    assert_eq!(bare_not_reproduced["code"], "binding_mismatch");
+    assert_eq!(
+        db.oncall_repro_bindings().expect("bindings")["p4"]["outcome"],
+        "failed"
+    );
+    db.dispatch_oncall_repro_attempt(&dispatch("p4", "android", "node-a", false))
+        .expect("p4 second generation");
+    let p4_lease2 = claim_and_start(&db, "oncall-p4", 2);
     db.report_qa_attempt_with_evidence(
         Some("oncall-p4"),
         Some("android"),
-        Some(1),
-        &evidence(&lease4, "oncall-p4", 1, "BLOCKED", "repro_not_reproduced"),
+        Some(2),
+        &evidence(
+            &p4_lease2,
+            "oncall-p4",
+            2,
+            "BLOCKED",
+            "repro_not_reproduced",
+        ),
     )
     .expect("bound not reproduced");
     assert_eq!(
@@ -334,6 +403,22 @@ fn generic_qa_routes_and_af_run_keys_cannot_touch_oncall_repro_requests() {
     assert_eq!(
         code(
             db.dispatch_oncall_repro_attempt(&other_project)
+                .expect_err("project is pinned at first dispatch")
+        ),
+        "repro_project_mismatch"
+    );
+    assert_eq!(
+        code(
+            db.dispatch_oncall_repro_attempt(&dispatch("p5", "ios", "node-a", true))
+                .expect_err("platform is pinned at first dispatch")
+        ),
+        "repro_platform_mismatch"
+    );
+    let mut new_plan_other_project = dispatch("p7", "android", "node-a", false);
+    new_plan_other_project.project_id = "proj-2".to_string();
+    assert_eq!(
+        code(
+            db.dispatch_oncall_repro_attempt(&new_plan_other_project)
                 .expect_err("node is not scoped to proj-2")
         ),
         "qa_node_scope_mismatch"
@@ -359,6 +444,7 @@ fn cleanup_of_a_running_attempt_rejects_later_heartbeat_and_report() {
     assert_eq!(closed["requestState"], "closed");
     assert_eq!(closed["attemptState"], "running");
     assert_eq!(closed["cancelRequested"], true);
+    assert_eq!(closed["leaseState"], "released");
     let hb = db
         .heartbeat_qa_job_lease(
             Some("oncall-p6"),

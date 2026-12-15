@@ -1262,6 +1262,7 @@ struct BindingContext<'a> {
     catalog_ids: &'a [&'a str],
     pinned_device: Option<&'a str>,
     oncall_repro: bool,
+    oncall_evidence_present: bool,
 }
 
 fn evaluate_binding_and_verdict(
@@ -1332,6 +1333,17 @@ fn evaluate_binding_and_verdict(
         }
         chain
     };
+
+    if ctx.oncall_repro && requested_verdict == "PASS" {
+        return BindingEvaluation {
+            verdict: "BLOCKED".to_string(),
+            code: Some("binding_mismatch".to_string()),
+            reason_code: Some("binding_mismatch".to_string()),
+            normalized_tests,
+            failed_step: parsed.failed_step.clone(),
+            binding_chain: Some(build_chain_json(false)),
+        };
+    }
 
     let claims_repro_outcome = ctx.oncall_repro
         && (requested_verdict == "FAIL"
@@ -1415,6 +1427,16 @@ fn evaluate_binding_and_verdict(
                 normalized_tests,
                 failed_step: parsed.failed_step.clone(),
                 binding_chain: Some(build_chain_json(false)),
+            };
+        }
+        if requested_verdict == "FAIL" && !ctx.oncall_evidence_present {
+            return BindingEvaluation {
+                verdict: "BLOCKED".to_string(),
+                code: Some("evidence_missing".to_string()),
+                reason_code: Some("evidence_missing".to_string()),
+                normalized_tests,
+                failed_step: parsed.failed_step.clone(),
+                binding_chain: Some(build_chain_json(true)),
             };
         }
         return BindingEvaluation {
@@ -2671,6 +2693,14 @@ impl DeskDb {
 
                 let catalog_ids =
                     catalog_required_tests(&req.suite_id, &req.suite_version, &row.platform);
+                let oncall_repro = req.kind == ONCALL_REPRO_QA_KIND;
+                let oncall_evidence_present = oncall_repro
+                    && tx.query_row(
+                        "SELECT EXISTS(SELECT 1 FROM qa_artifacts
+                         WHERE request_id = ?1 AND platform = ?2 AND attempt = ?3)",
+                        params![row.request_id, row.platform, row.attempt],
+                        |r| r.get::<_, bool>(0),
+                    )?;
                 let expected_artifact_sha256 =
                     extract_expected_artifact_for_platform(&req.expected_artifacts_json, &row.platform);
 
@@ -2690,7 +2720,8 @@ impl DeskDb {
                         expected_artifact_sha256: expected_artifact_sha256.as_deref(),
                         catalog_ids,
                         pinned_device: row.device_id.as_deref(),
-                        oncall_repro: req.kind == ONCALL_REPRO_QA_KIND,
+                        oncall_repro,
+                        oncall_evidence_present,
                     },
                     &parsed,
                 );

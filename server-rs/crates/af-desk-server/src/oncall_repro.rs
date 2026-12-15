@@ -294,6 +294,14 @@ struct OncallError {
 }
 
 impl OncallError {
+    fn qa_db_unavailable() -> Self {
+        Self {
+            status: StatusCode::SERVICE_UNAVAILABLE,
+            code: "qa_db_unavailable",
+            message: "The QA lease store is not available on this server.".to_string(),
+        }
+    }
+
     fn bad_request(code: &'static str, message: impl Into<String>) -> Self {
         Self {
             status: StatusCode::BAD_REQUEST,
@@ -572,12 +580,16 @@ async fn handle_create_repro_plan(ctx: &OncallReproContext<'_>) -> Response<Full
 }
 
 fn binding_has_open_attempt(binding: &serde_json::Value) -> bool {
-    matches!(
-        binding
-            .get("attemptState")
-            .and_then(serde_json::Value::as_str),
-        Some("queued" | "leased" | "running")
-    )
+    binding
+        .get("requestState")
+        .and_then(serde_json::Value::as_str)
+        != Some("closed")
+        && matches!(
+            binding
+                .get("attemptState")
+                .and_then(serde_json::Value::as_str),
+            Some("queued" | "leased" | "running")
+        )
 }
 
 async fn load_qa_bindings(
@@ -857,14 +869,7 @@ async fn handle_claim_repro_lease(
         }
     };
     let Some(db) = ctx.db else {
-        return error_response(
-            OncallError {
-                status: StatusCode::SERVICE_UNAVAILABLE,
-                code: "qa_db_unavailable",
-                message: "The QA lease store is not available on this server.".to_string(),
-            },
-            ctx,
-        );
+        return error_response(OncallError::qa_db_unavailable(), ctx);
     };
     let pinned_commit = match load_qa_bindings(ctx.db).await {
         Ok(b) => b
@@ -874,20 +879,22 @@ async fn handle_claim_repro_lease(
             .map(ToString::to_string),
         Err(err) => return error_response(err, ctx),
     };
-    let project_db = Arc::clone(db);
-    let lookup_project_id = project_id.clone();
-    let project_path =
-        match tokio::task::spawn_blocking(move || project_db.get_project(&lookup_project_id))
+    let resolved = match pinned_commit {
+        Some(sha) => Some(sha),
+        None if plan.target_ref.trim().is_empty() || plan.target_ref.starts_with('-') => None,
+        None => {
+            let project_db = Arc::clone(db);
+            let lookup_project_id = project_id.clone();
+            let project_path = match tokio::task::spawn_blocking(move || {
+                project_db.get_project(&lookup_project_id)
+            })
             .await
             .map_err(|err| OncallError::internal("task_join_failed", err.to_string()))
             .and_then(|inner| inner.map_err(OncallError::from_db))
-        {
-            Ok(project) => PathBuf::from(project.path),
-            Err(err) => return error_response(err, ctx),
-        };
-    let resolved = match pinned_commit {
-        Some(sha) => Some(sha),
-        None => {
+            {
+                Ok(project) => PathBuf::from(project.path),
+                Err(err) => return error_response(err, ctx),
+            };
             crate::routes_batch3::derived_sessions::git_resolve_commit(
                 &project_path,
                 &plan.target_ref,
@@ -993,17 +1000,18 @@ async fn handle_cleanup_repro_run(
             .filter(|s| !s.is_empty())
     };
 
+    let Some(close_db) = ctx.db.map(Arc::clone) else {
+        return error_response(OncallError::qa_db_unavailable(), ctx);
+    };
     let lock = lock_for_data_dir(ctx.data_dir);
     let _guard = lock.lock().await;
     let data_dir = ctx.data_dir.to_path_buf();
     let owned_plan_id = plan_id.to_string();
-    let close_db = ctx.db.map(Arc::clone);
     let res = tokio::task::spawn_blocking(move || {
-        cleanup_plan_run(&data_dir, &owned_plan_id, reason, |id| match close_db {
-            Some(db) => db
+        cleanup_plan_run(&data_dir, &owned_plan_id, reason, |id| {
+            close_db
                 .close_oncall_repro_request(id)
-                .map_err(OncallError::from_db),
-            None => Ok(None),
+                .map_err(OncallError::from_db)
         })
     })
     .await
@@ -2232,7 +2240,9 @@ fn cleanup_plan_run(
     };
     entry.cleanup_receipt = Some(ReproCleanupReceipt {
         cleaned_at: now.clone(),
-        reason,
+        reason: reason
+            .map(|raw| redact_and_bound_text(&raw, MAX_REASON_CHARS).0)
+            .filter(|s| !s.is_empty()),
         generation: binding
             .as_ref()
             .and_then(|b| b.get("generation"))

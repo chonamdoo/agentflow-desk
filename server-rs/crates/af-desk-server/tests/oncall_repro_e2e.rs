@@ -1909,6 +1909,42 @@ async fn dispatch(port: u16, plan_id: &str, body: Value) -> (StatusCode, Value) 
     (st, parsed)
 }
 
+async fn upload_evidence(port: u16, token: &str, job: &str, name: &str) {
+    let stream = TcpStream::connect(("127.0.0.1", port))
+        .await
+        .expect("connect");
+    let (mut sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(stream))
+        .await
+        .expect("handshake");
+    tokio::spawn(async move {
+        let _ = conn.await;
+    });
+    let req = Request::builder()
+        .method("PUT")
+        .uri(format!("{job}/artifacts/{name}"))
+        .header("host", format!("127.0.0.1:{port}"))
+        .header("authorization", format!("Bearer {token}"))
+        .header("content-type", "image/png")
+        .body(Full::new(bytes::Bytes::from_static(
+            b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x00\x01c44",
+        )))
+        .expect("build upload");
+    let resp = sender.send_request(req).await.expect("send upload");
+    let status = resp.status();
+    let raw = resp
+        .into_body()
+        .collect()
+        .await
+        .expect("collect upload")
+        .to_bytes();
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "evidence upload {name}: {}",
+        String::from_utf8_lossy(&raw)
+    );
+}
+
 fn repro_report(
     lease: &str,
     device: &str,
@@ -2391,6 +2427,7 @@ async fn c44_oncall_repro_runs_on_real_qa_lease_with_dedupe_fencing_node_device_
     assert_eq!(st, StatusCode::CONFLICT, "{old_lease_on_new_gen}");
     assert_eq!(old_lease_on_new_gen["error"]["code"], "stale_lease");
 
+    upload_evidence(port, &node_b, &job2, "repro-shot.png").await;
     let (st, ok_report) = node_post(
         port,
         &node_b,
@@ -2741,6 +2778,7 @@ async fn c44_oncall_repro_queue_pressure_100_plus_1_protects_active_leases_evict
         "repro_queue_full must cause zero artifact deletion"
     );
 
+    upload_evidence(port, &node, &job, "repro-shot.png").await;
     let (st_res, res_body) = node_post(
         port,
         &node,
