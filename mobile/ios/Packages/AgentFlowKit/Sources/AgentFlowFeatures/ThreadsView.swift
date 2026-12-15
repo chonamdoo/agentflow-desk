@@ -86,7 +86,7 @@ public struct ThreadsView: View {
         let visibleRooms = Self.filterRooms(state.rooms, query: trimmedQuery)
         VStack(spacing: 0) {
             AgentFlowMobileHeader(
-                title: "내 봇",
+                title: UserFacingCopy.conversationsTitle,
                 leading: {
                     if let onOpenHealthStudio {
                         AgentFlowCircleIconButton(systemName: "slider.horizontal.3", accessibilityLabel: "봇·스킬 운영 점검", action: onOpenHealthStudio)
