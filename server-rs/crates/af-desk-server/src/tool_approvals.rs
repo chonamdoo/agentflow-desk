@@ -137,9 +137,42 @@ pub struct ClaudeCanUseToolRequest {
     pub tool_input: Value,
 }
 
+#[derive(Clone, Default, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct LiveTarget {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    project_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    execution_cwd: Option<String>,
+}
+
+struct WaiterRegistration<'a> {
+    broker: &'a ToolApprovalBroker,
+    id: &'a str,
+}
+
+impl Drop for WaiterRegistration<'_> {
+    fn drop(&mut self) {
+        self.broker.remove_waiter(self.id);
+    }
+}
+
+struct ApprovalWaiter {
+    tx: oneshot::Sender<()>,
+    target: LiveTarget,
+}
+
+#[derive(serde::Serialize)]
+struct ListedApproval {
+    #[serde(flatten)]
+    record: SessionToolApprovalRecord,
+    #[serde(flatten)]
+    target: LiveTarget,
+}
+
 #[derive(Default)]
 pub struct ToolApprovalBroker {
-    waiters: Mutex<HashMap<String, oneshot::Sender<()>>>,
+    waiters: Mutex<HashMap<String, ApprovalWaiter>>,
     ttl_override_ms: Mutex<Option<u64>>,
 }
 
@@ -177,18 +210,43 @@ impl ToolApprovalBroker {
 
     pub fn notify_decided(&self, approval_id: &str) {
         if let Ok(mut guard) = self.waiters.lock()
-            && let Some(tx) = guard.remove(approval_id)
+            && let Some(waiter) = guard.remove(approval_id)
         {
-            let _ = tx.send(());
+            let _ = waiter.tx.send(());
         }
     }
 
-    fn register_waiter(&self, approval_id: &str) -> oneshot::Receiver<()> {
+    fn listed(&self, records: Vec<SessionToolApprovalRecord>) -> Vec<ListedApproval> {
+        let waiters = self.waiters.lock().unwrap_or_else(|e| e.into_inner());
+        records
+            .into_iter()
+            .map(|record| {
+                let target = (record.status == TOOL_APPROVAL_STATUS_PENDING)
+                    .then(|| waiters.get(&record.approval_id))
+                    .flatten()
+                    .map(|waiter| waiter.target.clone())
+                    .unwrap_or_default();
+                ListedApproval { record, target }
+            })
+            .collect()
+    }
+
+    fn register_waiter<'a>(
+        &'a self,
+        approval_id: &'a str,
+        target: LiveTarget,
+    ) -> (WaiterRegistration<'a>, oneshot::Receiver<()>) {
         let (tx, rx) = oneshot::channel();
         if let Ok(mut guard) = self.waiters.lock() {
-            guard.insert(approval_id.to_string(), tx);
+            guard.insert(approval_id.to_string(), ApprovalWaiter { tx, target });
         }
-        rx
+        (
+            WaiterRegistration {
+                broker: self,
+                id: approval_id,
+            },
+            rx,
+        )
     }
 
     fn remove_waiter(&self, approval_id: &str) {
@@ -206,7 +264,22 @@ pub struct TurnToolApprovalContext {
     pub session_id: String,
     pub turn_id: String,
     pub provider: String,
+    pub public_project_id: Option<String>,
     pub cwd: Option<PathBuf>,
+    pub execution_cwd: Option<PathBuf>,
+}
+
+pub async fn resolve_public_project_id(
+    db: &Arc<DeskDb>,
+    stored_project_id: Option<&str>,
+) -> Option<String> {
+    let stored = stored_project_id?.to_owned();
+    run_db(db, move |db| {
+        crate::features::read_api::registry::Registry::verified_public_id(db, &stored)
+    })
+    .await
+    .ok()
+    .flatten()
 }
 
 pub struct LiveToolApprovalInput<'a> {
@@ -249,7 +322,18 @@ impl TurnToolApprovalContext {
             + ChronoDuration::milliseconds(i64::try_from(ttl.as_millis()).unwrap_or(120_000)))
         .to_rfc3339();
         let approval_id = format!("tapp-{}", new_uuid());
-        let waiter_rx = self.broker.register_waiter(&approval_id);
+        let (registration, waiter_rx) = self.broker.register_waiter(
+            &approval_id,
+            LiveTarget {
+                project_id: self.public_project_id.clone(),
+                execution_cwd: self
+                    .execution_cwd
+                    .as_deref()
+                    .and_then(Path::to_str)
+                    .filter(|cwd| !cwd.is_empty())
+                    .map(str::to_owned),
+            },
+        );
 
         let (aid_c, sid_c, tid_c, prov_c, req_c, tname_c, tinput_c, hash_c, cat_c, eat_c) = (
             approval_id.clone(),
@@ -285,11 +369,9 @@ impl TurnToolApprovalContext {
                 code: "estop_active",
                 ..
             }) => {
-                self.broker.remove_waiter(&approval_id);
                 return ToolApprovalVerdict::Cancelled;
             }
             Err(_) => {
-                self.broker.remove_waiter(&approval_id);
                 return ToolApprovalVerdict::Deny {
                     message: "Failed to persist tool approval request".to_string(),
                 };
@@ -308,7 +390,7 @@ impl TurnToolApprovalContext {
             _ = waiter_rx => WaitOutcome::Signalled,
             _ = tokio::time::sleep(ttl) => WaitOutcome::TimedOut,
         };
-        self.broker.remove_waiter(&approval_id);
+        drop(registration);
 
         match wait_outcome {
             WaitOutcome::Cancelled => {
@@ -852,6 +934,15 @@ pub fn check_actor_can_decide(
     ))
 }
 
+fn list_approvals(
+    db: &DeskDb,
+    broker: &ToolApprovalBroker,
+    session: Option<&str>,
+    status: Option<&str>,
+) -> Result<Vec<ListedApproval>, af_desk_db::DbError> {
+    Ok(broker.listed(db.list_session_tool_approvals(session, status, &Utc::now().to_rfc3339())?))
+}
+
 pub async fn handle_route(
     method: &Method,
     trimmed: &str,
@@ -873,12 +964,13 @@ pub async fn handle_route(
             .filter(|s| !s.is_empty())
             .map(ToString::to_string)
             .or_else(|| Some(TOOL_APPROVAL_STATUS_PENDING.to_string()));
-        let now_rfc = Utc::now().to_rfc3339();
+        let broker = Arc::clone(&ctx.state.tool_approvals);
         let res = run_db(ctx.db, move |d| {
-            d.list_session_tool_approvals(
+            list_approvals(
+                d,
+                &broker,
                 session_filter.as_deref(),
                 status_filter.as_deref(),
-                &now_rfc,
             )
         })
         .await;
@@ -928,9 +1020,9 @@ pub async fn handle_route(
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .map(ToString::to_string);
-            let now_rfc = Utc::now().to_rfc3339();
+            let broker = Arc::clone(&ctx.state.tool_approvals);
             let res = run_db(ctx.db, move |d| {
-                d.list_session_tool_approvals(Some(&session_id), status_filter.as_deref(), &now_rfc)
+                list_approvals(d, &broker, Some(&session_id), status_filter.as_deref())
             })
             .await;
             return Some(match res {
@@ -1327,7 +1419,9 @@ mod tests {
             session_id: sess.id.clone(),
             turn_id: "turn-1".to_string(),
             provider: "claude".to_string(),
+            public_project_id: None,
             cwd: Some(std::env::temp_dir()),
+            execution_cwd: None,
         };
         let verdict = ctx
             .request_approval(
