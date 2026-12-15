@@ -219,7 +219,7 @@ export function WebUpdateCard({
               "flex size-[var(--s8u)] shrink-0 items-center justify-center rounded-[var(--r-lg)]",
               isNeutralMark
                 ? "bg-[var(--s2,var(--muted))] text-[var(--fg,var(--foreground))]"
-                : "bg-[color-mix(in_oklch,var(--ember)_15%,transparent)] text-[var(--ember)]",
+                : "bg-[var(--tile-bg)] text-[var(--tile-fg)]",
             )}
           >
             {isCurrent ? (
@@ -255,7 +255,7 @@ export function WebUpdateCard({
               {isAvailable && targetVersion && (
                 <>
                   <span aria-hidden="true">→</span>
-                  <b className="font-semibold text-[var(--ember)]">{targetVersion}</b>
+                  <b className="font-semibold text-[var(--tile-fg)]">{targetVersion}</b>
                 </>
               )}
               {evaluation.versionMismatch && evaluation.serverVersion && (
@@ -296,7 +296,7 @@ export function WebUpdateCard({
             onToggle={(e) => setNotesOpen(e.currentTarget.open)}
             data-testid="web-update-notes-details"
           >
-            <summary className="flex min-h-[var(--sz-control-lg)] cursor-pointer list-none items-center justify-between gap-[var(--s2_5u)] border-y border-[var(--line-2,var(--border))] pr-[var(--s1_5u)] font-semibold focus-visible:outline-solid focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--ember,var(--ring))] [&::-webkit-details-marker]:hidden">
+            <summary className="flex min-h-[var(--sz-control-lg)] cursor-pointer list-none items-center justify-between gap-[var(--s2_5u)] border-y border-[var(--line-2,var(--border))] pr-[var(--s1_5u)] font-semibold focus-visible:outline-solid focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--ring)] [&::-webkit-details-marker]:hidden">
               <span>{t("settings.updates.notesSummary")}</span>
               <ChevronRight
                 className={cn(
@@ -330,7 +330,7 @@ export function WebUpdateCard({
                     href={notesQuery.data.url}
                     target="_blank"
                     rel="noreferrer"
-                    className="inline-flex items-center gap-[var(--s1u)] font-medium text-[var(--ember)] underline-offset-2 hover:underline"
+                    className="inline-flex items-center gap-[var(--s1u)] font-medium text-[var(--tile-fg)] underline-offset-2 hover:underline focus-visible:outline-solid focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--ring)]"
                   >
                     <ExternalLink className="size-3.5" aria-hidden="true" />
                     {t("settings.updates.notesLink")}
@@ -426,7 +426,7 @@ export function WebUpdateSection() {
 
   return (
     <div data-testid="web-update-section" className="pb-[var(--s5u)]">
-      <h4 className="mt-[var(--s2u)] text-[length:var(--t-ui)] leading-[var(--lh-ui)] font-semibold text-[var(--ember)]">
+      <h4 className="mt-[var(--s2u)] text-[length:var(--t-ui)] leading-[var(--lh-ui)] font-semibold text-[var(--tile-fg)]">
         {t("settings.updates.sectionHeading")}
       </h4>
       <WebUpdateCard />
