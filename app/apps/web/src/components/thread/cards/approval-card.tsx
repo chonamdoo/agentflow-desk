@@ -165,7 +165,6 @@ function ActionApprovalCard({
     confirmedFileVersion,
     actionHash,
     disconnected,
-    requireStrictEvidence: requireConfirmDialog,
   });
   const needsConfirmDialog =
     requireConfirmDialog || item.action === "file_change" || item.action === "outside_worktree";

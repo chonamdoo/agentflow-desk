@@ -1,4 +1,4 @@
-import type { InboxItem, ItemOf } from "@codeden/contracts";
+import type { ApprovalDecision, InboxItem, ItemOf } from "@codeden/contracts";
 import { AlertTriangle, ShieldAlert } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { useProject, useSession } from "@/lib/queries";
@@ -25,6 +25,9 @@ export {
 export function ApprovalReviewDetail({
   inboxItem,
   approvalItem,
+  approvalId,
+  actionHash,
+  onDecide,
   confirmedFileVersion = null,
   sessions = [],
   disconnected = false,
@@ -33,6 +36,9 @@ export function ApprovalReviewDetail({
 }: {
   readonly inboxItem: InboxItem | undefined | null;
   readonly approvalItem?: ItemOf<"approval_request"> | null;
+  readonly approvalId?: string | null;
+  readonly actionHash?: string | null;
+  readonly onDecide?: (decision: ApprovalDecision) => Promise<unknown>;
   readonly confirmedFileVersion?: string | number | null;
   readonly sessions?: readonly { id: string; projectId: string | null }[];
   readonly disconnected?: boolean;
@@ -97,6 +103,9 @@ export function ApprovalReviewDetail({
         key={`${safeTarget.sessionId}:${approvalItem.requestId}:${inboxItem?.updatedAt ?? "v0"}`}
         item={approvalItem}
         sessionId={safeTarget.sessionId}
+        approvalId={approvalId ?? undefined}
+        actionHash={actionHash ?? undefined}
+        onDecide={onDecide}
         scopeRevision={inboxItem?.updatedAt ?? null}
         confirmedFileVersion={confirmedFileVersion}
         disconnected={disconnected}

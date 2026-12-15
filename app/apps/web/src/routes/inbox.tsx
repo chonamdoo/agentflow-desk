@@ -1,17 +1,29 @@
-import type { InboxItem, InboxItemKind } from "@codeden/contracts";
-import { useQuery } from "@tanstack/react-query";
+import type {
+  ApprovalDecision,
+  InboxItem,
+  InboxItemKind,
+  SessionToolApprovalRecord,
+} from "@codeden/contracts";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
+import { useRouter } from "@tanstack/react-router";
 import {
   AlertCircle,
   AlertTriangle,
   ArrowDown,
+  ArrowLeft,
   CheckCheck,
   CheckCircle2,
   Inbox,
   User,
 } from "lucide-react";
 import type * as React from "react";
-import { type ReactNode, useEffect, useState } from "react";
+import { type ReactNode, useEffect, useRef, useState } from "react";
 import { EmptyState, SectionLabel } from "@/components/common/bits";
+import {
+  ApprovalReviewDetail,
+  dedupeApprovalInboxItems,
+  resolveSafeApprovalTarget,
+} from "@/components/inbox/approval-review-detail";
 import { DismissView, useBulkDismiss } from "@/components/inbox/bulk-dismiss";
 import {
   FOCUSED_ENTRY,
@@ -20,13 +32,22 @@ import {
   inboxEntryId,
 } from "@/components/inbox/inbox-entry";
 import { ConflictCard } from "@/components/project/conflict-card";
+import {
+  decideSessionToolApproval,
+  fetchPendingToolApprovals,
+  fetchSessionToolApprovals,
+  pendingToolApprovalsKey,
+  sessionToolApprovalsKey,
+  sessionToolApprovalToInboxItem,
+  toApprovalRequestItem,
+} from "@/components/thread/session-tool-approvals";
 import { AuthoritySummary } from "@/components/ui/authority";
 import { Badge } from "@/components/ui/badge";
 import { BotCharacter } from "@/components/ui/bot-character";
 import { Button } from "@/components/ui/button";
 import type { KeyValueItem } from "@/components/ui/card";
 import { Skeleton } from "@/components/ui/skeleton";
-import { useClient } from "@/lib/api";
+import { isMockMode, useClient } from "@/lib/api";
 import { ago } from "@/lib/format";
 import { type MessageKey, useI18n } from "@/lib/i18n";
 import {
@@ -36,8 +57,10 @@ import {
   isAfInboxItem,
   splitForDismiss,
 } from "@/lib/inbox";
-import { useProject, useSnapshot } from "@/lib/queries";
+import { snapshotKey, useProject, useSnapshot, useTranscript } from "@/lib/queries";
+import { hasLoadedRootTurn } from "@/lib/transcript/reducer";
 import { cn } from "@/lib/utils";
+import { useConnectionStore } from "@/stores/connection";
 import { PageHeader } from "./page-header";
 
 const NO_ITEMS: InboxItem[] = [];
@@ -95,13 +118,120 @@ function InboxLoading() {
   );
 }
 
+function InboxApprovalInspectorDetail({
+  item,
+  sessions,
+  onFallbackToList,
+}: {
+  readonly item: InboxItem;
+  readonly sessions: readonly { id: string; projectId: string | null }[];
+  readonly onFallbackToList: () => void;
+}) {
+  const router = useRouter({ warn: false });
+  const queryClient = useQueryClient();
+  const disconnected = useConnectionStore((s) => s.disconnected);
+  const safeTarget = resolveSafeApprovalTarget(item, sessions);
+  const targetSessionId = safeTarget.kind === "detail" ? safeTarget.sessionId : undefined;
+
+  const { data: toolApprovals = [] } = useQuery({
+    queryKey: sessionToolApprovalsKey(targetSessionId ?? ""),
+    queryFn: () => fetchSessionToolApprovals(targetSessionId ?? ""),
+    enabled: Boolean(targetSessionId) && !isMockMode,
+    refetchOnWindowFocus: true,
+  });
+
+  const { transcript, focusedTranscript } = useTranscript(targetSessionId, {
+    turns: 1,
+    ...(item.itemId ? { item: item.itemId } : {}),
+  });
+  const source =
+    hasLoadedRootTurn(transcript, item.itemId ?? undefined) || !focusedTranscript
+      ? transcript
+      : focusedTranscript;
+  const mirrored = item.itemId ? source?.items[item.itemId]?.item : undefined;
+
+  const matchedToolApproval =
+    safeTarget.kind === "detail"
+      ? toolApprovals.find(
+          (rec) =>
+            rec.requestId === safeTarget.requestId ||
+            item.id === `tool-approval:${rec.approvalId}` ||
+            (Boolean(item.itemId) && rec.approvalId === item.itemId),
+        )
+      : undefined;
+
+  const approvalItem = matchedToolApproval
+    ? toApprovalRequestItem(matchedToolApproval)
+    : mirrored?.kind === "approval_request"
+      ? mirrored
+      : null;
+
+  const handleDecide =
+    matchedToolApproval && targetSessionId
+      ? async (decision: ApprovalDecision) => {
+          const mapped = decision === "deny" ? "deny" : "approve";
+          try {
+            const updated = await decideSessionToolApproval(
+              targetSessionId,
+              matchedToolApproval.approvalId,
+              {
+                decision: mapped,
+                actionHash: matchedToolApproval.actionHash,
+              },
+            );
+            queryClient.setQueryData<SessionToolApprovalRecord[]>(
+              sessionToolApprovalsKey(targetSessionId),
+              (prev) =>
+                prev
+                  ? prev.map((entry) => (entry.approvalId === updated.approvalId ? updated : entry))
+                  : [updated],
+            );
+            return updated;
+          } finally {
+            void queryClient.invalidateQueries({
+              queryKey: sessionToolApprovalsKey(targetSessionId),
+            });
+            void queryClient.invalidateQueries({ queryKey: pendingToolApprovalsKey() });
+            void queryClient.invalidateQueries({ queryKey: snapshotKey });
+          }
+        }
+      : undefined;
+
+  return (
+    <ApprovalReviewDetail
+      inboxItem={item}
+      approvalItem={approvalItem}
+      approvalId={matchedToolApproval?.approvalId ?? null}
+      actionHash={matchedToolApproval?.actionHash ?? null}
+      onDecide={handleDecide}
+      sessions={sessions}
+      disconnected={disconnected}
+      onFallbackToList={() => onFallbackToList()}
+      onRevisionDraftReady={(sid) => {
+        void router?.navigate({
+          to: "/sessions/$sessionId",
+          params: { sessionId: sid },
+        });
+      }}
+    />
+  );
+}
+
 function InboxInspector({
   item,
   openItems,
+  sessions,
+  mobileDetailOpen,
+  onCloseMobileDetail,
+  onFallbackToList,
   onSelectNext,
 }: {
   item: InboxItem | undefined;
   openItems: InboxItem[];
+  sessions: readonly { id: string; projectId: string | null }[];
+  mobileDetailOpen: boolean;
+  onCloseMobileDetail: () => void;
+  onFallbackToList: () => void;
   onSelectNext: () => void;
 }) {
   const project = useProject(item?.projectId);
@@ -177,13 +307,34 @@ function InboxInspector({
     <section
       data-testid="inbox-inspector"
       aria-label={t("inbox.inspectorTitle")}
+      onKeyDown={(e) => {
+        if (e.key === "Escape" && mobileDetailOpen && e.target === e.currentTarget) {
+          onCloseMobileDetail();
+        }
+      }}
       className={cn(
         "ds-drawer-enter space-y-4 rounded-[var(--r-xl,16px)] bg-[var(--s1,var(--card))] p-4 xl:sticky xl:top-5",
         isNeedsAttention ? "ds-amber-rim" : "ds-lift-2",
+        mobileDetailOpen ? "block" : "hidden xl:block",
       )}
     >
       <div className="flex items-center justify-between gap-2">
-        <span className="t-kicker text-[var(--fg3)]">{t("inbox.inspectorTitle")}</span>
+        <div className="flex min-w-0 items-center gap-2">
+          {mobileDetailOpen && (
+            <Button
+              type="button"
+              size="sm"
+              variant="outline"
+              data-testid="inbox-detail-back-btn"
+              onClick={onCloseMobileDetail}
+              className="min-h-11 min-w-11 shrink-0 xl:hidden"
+            >
+              <ArrowLeft className="size-4" />
+              <span>목록으로</span>
+            </Button>
+          )}
+          <span className="t-kicker text-[var(--fg3)]">{t("inbox.inspectorTitle")}</span>
+        </div>
         <span
           data-testid="inbox-inspector-af-badge"
           className="badge plain"
@@ -195,6 +346,13 @@ function InboxInspector({
 
       {item && spec ? (
         <div key={item.id} className="ds-card-enter space-y-3">
+          {item.kind === "approval" && (
+            <InboxApprovalInspectorDetail
+              item={item}
+              sessions={sessions}
+              onFallbackToList={onFallbackToList}
+            />
+          )}
           <div className="flex items-center gap-2.5">
             <BotCharacter
               seed={item.sessionId ?? item.projectId ?? item.id}
@@ -283,9 +441,25 @@ export function InboxPage({ focusItemId }: { focusItemId?: string }) {
   const { data: snapshot } = useSnapshot();
   const { t } = useI18n();
   const loaded = snapshot !== undefined;
-  const items = snapshot?.inbox ?? NO_ITEMS;
+  const sessions = snapshot?.sessions ?? [];
+  const { data: pendingToolApprovals = [] } = useQuery({
+    queryKey: pendingToolApprovalsKey(),
+    queryFn: fetchPendingToolApprovals,
+    enabled: !isMockMode,
+    retry: false,
+    refetchOnWindowFocus: true,
+  });
+  const sessionProjectById = new Map(sessions.map((s) => [s.id, s.projectId]));
+  const items = dedupeApprovalInboxItems([
+    ...(snapshot?.inbox ?? NO_ITEMS),
+    ...pendingToolApprovals.map((rec) =>
+      sessionToolApprovalToInboxItem(rec, sessionProjectById.get(rec.sessionId) ?? null),
+    ),
+  ]);
   const [filter, setFilter] = useState<InboxFilter>("all");
   const [selectedId, setSelectedId] = useState<string | null>(focusItemId ?? null);
+  const [mobileDetailOpen, setMobileDetailOpen] = useState(false);
+  const lastSelectTriggerRef = useRef<HTMLElement | null>(null);
   const conflicts = useQuery({ queryKey: ["conflicts"], queryFn: () => client.listConflicts() });
   const conflictList = conflicts.data ?? [];
   const groups = groupInbox(items, filter);
@@ -340,6 +514,33 @@ export function InboxPage({ focusItemId }: { focusItemId?: string }) {
       ? conflictList.map((c) => ({ id: c.id, title: `Already running: ${c.request.purpose}` }))
       : [];
 
+  const handleOpenDetail = (itemId: string) => {
+    lastSelectTriggerRef.current =
+      document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    setSelectedId(itemId);
+    setMobileDetailOpen(true);
+  };
+
+  const handleCloseMobileDetail = () => {
+    const targetId = selectedItem?.id ?? selectedId;
+    setMobileDetailOpen(false);
+    requestAnimationFrame(() => {
+      const trigger = lastSelectTriggerRef.current;
+      if (trigger?.isConnected) {
+        trigger.focus();
+        return;
+      }
+      if (targetId) {
+        document.getElementById(inboxEntryId(targetId))?.focus();
+      }
+    });
+  };
+
+  const handleFallbackToList = () => {
+    setSelectedId(null);
+    setMobileDetailOpen(false);
+  };
+
   const handleSelectNext = () => {
     if (viewItems.length === 0) return;
     const currentIndex = selectedItem
@@ -362,7 +563,7 @@ export function InboxPage({ focusItemId }: { focusItemId?: string }) {
       <div className="min-h-0 flex-1 overflow-y-auto scroll-pb-14 scroll-thin">
         <div className="mx-auto w-full max-w-6xl px-4 pt-5 pb-14 sm:px-6 sm:pt-6 sm:pb-14">
           <div className="grid gap-6 xl:grid-cols-[minmax(0,1fr)_340px] xl:items-start">
-            <div className="min-w-0">
+            <div className={cn("min-w-0", mobileDetailOpen && "hidden xl:block")}>
               <div
                 className="mb-4 flex flex-wrap items-center gap-2"
                 data-testid="inbox-filter-bar"
@@ -467,6 +668,7 @@ export function InboxPage({ focusItemId }: { focusItemId?: string }) {
                             selected={selectedItem?.id === item.id}
                             staggerIndex={idx}
                             onSelect={() => setSelectedId(item.id)}
+                            onOpenDetail={() => handleOpenDetail(item.id)}
                           />
                         ))}
                       </div>
@@ -486,6 +688,7 @@ export function InboxPage({ focusItemId }: { focusItemId?: string }) {
                         focused={item.id === focusItemId}
                         selected={selectedItem?.id === item.id}
                         onSelect={() => setSelectedId(item.id)}
+                        onOpenDetail={() => handleOpenDetail(item.id)}
                       />
                     ))}
                   </div>
@@ -497,6 +700,10 @@ export function InboxPage({ focusItemId }: { focusItemId?: string }) {
               <InboxInspector
                 item={selectedItem}
                 openItems={openItems}
+                sessions={sessions}
+                mobileDetailOpen={mobileDetailOpen}
+                onCloseMobileDetail={handleCloseMobileDetail}
+                onFallbackToList={handleFallbackToList}
                 onSelectNext={handleSelectNext}
               />
             )}
