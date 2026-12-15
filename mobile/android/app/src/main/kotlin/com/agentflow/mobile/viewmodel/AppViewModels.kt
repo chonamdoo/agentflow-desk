@@ -91,6 +91,7 @@ import com.agentflow.mobile.domain.repository.EvidenceRepository
 import com.agentflow.mobile.domain.repository.IncidentRepository
 import com.agentflow.mobile.domain.repository.NotificationReadStore
 import com.agentflow.mobile.domain.repository.QuickInstructionRepository
+import com.agentflow.mobile.domain.repository.RecentSessionLogin
 import com.agentflow.mobile.domain.repository.SessionRecoveryRepository
 import com.agentflow.mobile.domain.repository.UsageRepository
 import kotlinx.coroutines.sync.Semaphore
@@ -148,6 +149,7 @@ import com.agentflow.mobile.domain.mvi.InboxUiEffect
 import com.agentflow.mobile.domain.mvi.InboxUiIntent
 import com.agentflow.mobile.domain.mvi.InboxUiState
 import com.agentflow.mobile.core.model.HostProfile
+import com.agentflow.mobile.core.model.ProjectSessionSummary
 import com.agentflow.mobile.core.model.HostSessionKey
 import com.agentflow.mobile.core.model.toSessionKey
 import com.agentflow.mobile.domain.repository.BotChatRepository
@@ -2473,6 +2475,9 @@ class BriefingViewModel internal constructor(
             resolveAndLoadSession()
         }
     }
+
+    suspend fun recentSessionLogin(host: HostProfile, session: ProjectSessionSummary): RecentSessionLogin? =
+        quickInstruction.recentSessionLogin(host, session).getOrNull()
 
     suspend fun loadModels(sessionId: String): Result<List<ChatModelOption>> =
         quickInstruction.loadModels(sessionId)

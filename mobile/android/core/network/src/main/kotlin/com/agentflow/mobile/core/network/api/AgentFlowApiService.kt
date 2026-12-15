@@ -292,6 +292,12 @@ interface AgentFlowApiService {
     @GET("/api/bots/{botId}/chat-models")
     suspend fun getBotChatModels(@Path("botId") botId: String): Response<ChatModelsResponseDto>
 
+    @GET("/api/sessions/{id}/snapshot?turns=1&countEarlier=false")
+    suspend fun getRecentSessionTurn(
+        @Path("id") sessionId: String,
+        @Tag binding: HostBinding,
+    ): Response<SessionDetailResponseDto>
+
     @GET("/api/sessions/{id}")
     suspend fun getSessionDetail(
         @Path("id") sessionId: String,

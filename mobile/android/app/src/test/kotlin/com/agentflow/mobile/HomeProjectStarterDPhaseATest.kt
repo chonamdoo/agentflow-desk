@@ -29,6 +29,7 @@ import androidx.compose.ui.test.performScrollTo
 import androidx.compose.ui.test.performSemanticsAction
 import androidx.compose.ui.test.performTextInput
 import androidx.compose.ui.test.performTextReplacement
+import androidx.compose.ui.text.TextLayoutResult
 import androidx.compose.ui.text.TextRange
 import androidx.compose.ui.unit.Density
 import androidx.compose.ui.unit.dp
@@ -68,6 +69,7 @@ import com.agentflow.mobile.domain.repository.GenUiRepository
 import com.agentflow.mobile.domain.repository.HomeInstructionReceipt
 import com.agentflow.mobile.domain.repository.ProjectSessionRepository
 import com.agentflow.mobile.domain.repository.QuickInstructionRepository
+import com.agentflow.mobile.domain.repository.RecentSessionLogin
 import com.agentflow.mobile.domain.usecase.ObserveBotLiveRunUseCase
 import com.agentflow.mobile.ui.screens.BriefingScreen
 import com.agentflow.mobile.ui.screens.HomeBriefingHelpers
@@ -94,6 +96,7 @@ import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.annotation.Config
+import org.robolectric.annotation.GraphicsMode
 
 @OptIn(ExperimentalCoroutinesApi::class)
 @RunWith(RobolectricTestRunner::class)
@@ -132,6 +135,88 @@ class HomeProjectStarterDPhaseATest {
         dataBase64 = "bm90ZQ==",
         sizeBytes = 4L,
     )
+
+    @Test
+    @GraphicsMode(GraphicsMode.Mode.NATIVE)
+    fun recentLoginNoticeOnlyOpensTheMatchingSessionAndResetsOnChanges() {
+        var host by mutableStateOf(sampleHost())
+        var summary by mutableStateOf(ProjectSessionSummary("recent", "p1", "작업 1", "idle", updatedAtEpochMs = 1L))
+        var tick by mutableStateOf(1L)
+        var reads = 0
+        var sends = 0
+        var opened: Triple<String, String, String>? = null
+        val name = "아주 긴 프로젝트 이름 ".repeat(14).trim()
+        val expired = "로그인 만료로 중단 · 이전 대화 열기"
+        val required = "로그인 필요 · 이전 대화 열기"
+        val pending = CompletableDeferred<RecentSessionLogin?>()
+        composeRule.setContent {
+            val projects = listOf(RegisteredProject("p1", name, sessions = persistentListOf(summary)))
+            AgentFlowTheme(darkTheme = true) {
+                Box(modifier = Modifier.width(360.dp).height(740.dp)) {
+                    BriefingScreen(
+                        home = HomeUiState(activeHost = host, snapshot = sampleSnapshot(projects)),
+                        state = BriefingUiState(sessionId = "home"),
+                        unreadCount = 0,
+                        pendingConfirmCount = 0,
+                        estopActive = false,
+                        nowMs = tick,
+                        onEdit = {},
+                        onSend = { sends++ },
+                        onRetry = {},
+                        onOpenSettings = {},
+                        onOpenNotifications = {},
+                        onOpenHalt = {},
+                        onOpenPairing = {},
+                        onOpenApprovals = {},
+                        projects = projects,
+                        onRecentSessionLogin = { profile, session ->
+                            reads++
+                            when {
+                                profile.id != "host-1" -> null
+                                session.sessionId == "pending" -> pending.await()
+                                session.sessionId == "other" -> RecentSessionLogin.REQUIRED
+                                session.updatedAtEpochMs == 1L -> RecentSessionLogin.EXPIRED
+                                else -> null
+                            }
+                        },
+                        onOpenProjectSession = { id, name, sid -> opened = Triple(id, name, sid) },
+                    )
+                }
+            }
+        }
+        composeRule.onNodeWithText(expired).performScrollTo().assertIsDisplayed()
+        tick++
+        summary = summary.copy(title = "바뀐 제목")
+        composeRule.onNodeWithText("바뀐 제목").assertIsDisplayed()
+        val projectBounds = composeRule.onNodeWithText(name, useUnmergedTree = true).assertIsDisplayed().getUnclippedBoundsInRoot()
+        val label = composeRule.onNodeWithText(expired, useUnmergedTree = true).assertIsDisplayed()
+        val bounds = label.getUnclippedBoundsInRoot()
+        assertTrue(bounds.top >= projectBounds.bottom)
+        assertTrue(bounds.left >= 0.dp && bounds.right <= 360.dp)
+        assertTrue(bounds.top >= 0.dp && bounds.bottom <= 740.dp)
+        val layouts = mutableListOf<TextLayoutResult>()
+        label.performSemanticsAction(SemanticsActions.GetTextLayoutResult) { it(layouts) }
+        assertFalse("login label was clipped at $bounds", layouts.single().hasVisualOverflow)
+        composeRule.waitForIdle()
+        assertEquals(1, reads)
+        assertEquals(null, opened)
+        composeRule.onNodeWithTag("home-recent-session-row").performClick()
+        assertEquals(Triple("p1", name, "recent"), opened)
+        summary = summary.copy(updatedAtEpochMs = 2L)
+        composeRule.onAllNodesWithText(expired).assertCountEquals(0)
+        summary = summary.copy(sessionId = "pending")
+        composeRule.waitForIdle()
+        summary = summary.copy(sessionId = "other")
+        composeRule.onNodeWithText(required).performScrollTo().assertIsDisplayed()
+        pending.complete(RecentSessionLogin.EXPIRED)
+        composeRule.onAllNodesWithText(expired).assertCountEquals(0)
+        host = host.copy(id = "host-2")
+        composeRule.onAllNodesWithText(required).assertCountEquals(0)
+        summary = summary.copy(status = "running")
+        composeRule.waitForIdle()
+        assertEquals(5, reads)
+        assertEquals(0, sends)
+    }
 
     @Test
     fun homeStartShowsNeutralThreeRowSingleColumnListAndSeparatesLoadingState() {

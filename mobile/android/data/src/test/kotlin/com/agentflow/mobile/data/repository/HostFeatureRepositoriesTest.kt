@@ -96,7 +96,7 @@ class HostFeatureRepositoriesTest {
             val api = NetworkModule.provideApiService(NetworkModule.provideRetrofit(client, json))
             val botRepo = BotChatRepositoryImpl(FakeHostRepository(), api)
             val sessionRepo = ProjectSessionRepositoryImpl(FakeHostRepository(), api)
-            val homeRepo = QuickInstructionRepositoryImpl(FakeHostRepository(), api)
+            val homeRepo = QuickInstructionRepositoryImpl(FakeHostRepository(), api, registry)
 
             val botModels = botRepo.loadModels("b").getOrThrow()
             assertEquals(2, botModels.size)
@@ -177,7 +177,7 @@ class HostFeatureRepositoriesTest {
             val registry = ActiveHostRegistry().apply { update(server.url("/").toString().trimEnd('/'), "test-token") }
             val client = NetworkModule.provideOkHttpClient(DynamicHostInterceptor(registry))
             val api = NetworkModule.provideApiService(NetworkModule.provideRetrofit(client, json))
-            val repo = QuickInstructionRepositoryImpl(FakeHostRepository(), api)
+            val repo = QuickInstructionRepositoryImpl(FakeHostRepository(), api, registry)
 
             val resolved = repo.resolveSession().getOrThrow()
             assertEquals("orch-1", resolved.sessionId)
@@ -241,7 +241,7 @@ class HostFeatureRepositoriesTest {
             val registry = ActiveHostRegistry().apply { update(server.url("/").toString().trimEnd('/'), "test-token") }
             val client = NetworkModule.provideOkHttpClient(DynamicHostInterceptor(registry))
             val api = NetworkModule.provideApiService(NetworkModule.provideRetrofit(client, json))
-            val repo = QuickInstructionRepositoryImpl(FakeHostRepository(), api)
+            val repo = QuickInstructionRepositoryImpl(FakeHostRepository(), api, registry)
 
             val amb = repo.sendHomeProjectRequest(
                 com.agentflow.mobile.core.model.HomeProjectRequestInput(
@@ -321,7 +321,7 @@ class HostFeatureRepositoriesTest {
                 isActive = true,
             )
         }
-        val repo = QuickInstructionRepositoryImpl(readonlyHost, StubApiService())
+        val repo = QuickInstructionRepositoryImpl(readonlyHost, StubApiService(), ActiveHostRegistry())
         val failure = repo.send("orch-1", "테스트 실행해 줘")
         assertTrue(failure.isFailure)
         assertTrue(failure.exceptionOrNull()!!.message!!.contains("보기만"))

@@ -86,6 +86,7 @@ import com.agentflow.mobile.core.designsystem.components.StatusPill
 import com.agentflow.mobile.core.designsystem.components.innerTopHighlight
 import com.agentflow.mobile.core.designsystem.icons.DsIcons
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowBorder
+import com.agentflow.mobile.core.designsystem.theme.AgentFlowComponentSize
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowMotion
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowRadius
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowSpacing
@@ -96,8 +97,10 @@ import com.agentflow.mobile.core.model.ChatModelOption
 import com.agentflow.mobile.core.model.HomeProjectCandidate
 import com.agentflow.mobile.core.model.HomeProjectRequestUiState
 import com.agentflow.mobile.core.model.HostMode
+import com.agentflow.mobile.core.model.HostProfile
 import com.agentflow.mobile.core.model.HostStatus
 import com.agentflow.mobile.core.model.MobileScope
+import com.agentflow.mobile.core.model.ProjectSessionSummary
 import com.agentflow.mobile.core.model.RegisteredProject
 import com.agentflow.mobile.core.model.StatusTone
 import com.agentflow.mobile.core.model.homeProjectAmbiguityMessage
@@ -109,6 +112,7 @@ import com.agentflow.mobile.domain.mvi.HomeChatRole
 import com.agentflow.mobile.domain.mvi.HomeContentState
 import com.agentflow.mobile.domain.mvi.HomeUiState
 import com.agentflow.mobile.domain.mvi.StarterDraftApplyMode
+import com.agentflow.mobile.domain.repository.RecentSessionLogin
 import com.agentflow.mobile.ui.components.ChatScreenList
 import com.agentflow.mobile.ui.components.UnifiedChatComposer
 import com.agentflow.mobile.ui.components.rememberChatAttachmentPicker
@@ -164,6 +168,7 @@ fun BriefingScreen(
     onDismissUndo: () -> Unit = {},
     onChoiceSelected: (String) -> Unit = {},
     onOpenProjectSession: (projectId: String, projectName: String, sessionId: String) -> Unit = { _, _, _ -> },
+    onRecentSessionLogin: suspend (HostProfile, ProjectSessionSummary) -> RecentSessionLogin? = { _, _ -> null },
     modifier: Modifier = Modifier,
 ) {
     val tokens = AgentFlowTokens.colors
@@ -344,6 +349,8 @@ fun BriefingScreen(
                     onOpenApprovals = onOpenApprovals,
                     onOpenQaList = onOpenQaList,
                     onOpenProjectSession = onOpenProjectSession,
+                    activeHost = home.activeHost,
+                    onRecentSessionLogin = onRecentSessionLogin,
                     onClickHeroPill = { heroStatusPill?.let { handlePillAction(it.action) } },
                     onSelectStarter = handleStarterSelected,
                 )
@@ -751,6 +758,8 @@ private fun HomeIdleCanvas(
     onOpenApprovals: () -> Unit,
     onOpenQaList: () -> Unit,
     onOpenProjectSession: (projectId: String, projectName: String, sessionId: String) -> Unit,
+    activeHost: HostProfile?,
+    onRecentSessionLogin: suspend (HostProfile, ProjectSessionSummary) -> RecentSessionLogin?,
     onClickHeroPill: () -> Unit,
     onSelectStarter: (HomeStarterItem, FocusRequester) -> Unit,
     modifier: Modifier = Modifier,
@@ -870,7 +879,18 @@ private fun HomeIdleCanvas(
 
             if (showStarters && recentSession != null) {
                 val (project, session) = recentSession
-                val failed = session.statusTone == StatusTone.FAILED
+                val loginState = remember(activeHost, project.projectId, session.sessionId, session.updatedAtEpochMs, session.status) {
+                    mutableStateOf<RecentSessionLogin?>(null)
+                }
+                LaunchedEffect(loginState) {
+                    if (activeHost != null && session.sessionId.isNotBlank() &&
+                        (session.statusTone == StatusTone.IDLE || session.statusTone == StatusTone.FAILED)
+                    ) {
+                        loginState.value = onRecentSessionLogin(activeHost, session)
+                    }
+                }
+                val login = loginState.value
+                val failed = login != null || session.statusTone == StatusTone.FAILED
                 val shape = RoundedCornerShape(AgentFlowRadius.lg)
                 Row(
                     modifier = Modifier
@@ -888,10 +908,14 @@ private fun HomeIdleCanvas(
                     horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s3u),
                 ) {
                     Icon(
-                        imageVector = if (failed) DsIcons.Warning else DsIcons.TabThreads,
+                        imageVector = when {
+                            login != null -> DsIcons.Lock
+                            failed -> DsIcons.Warning
+                            else -> DsIcons.TabThreads
+                        },
                         contentDescription = null,
                         tint = if (failed) tokens.needs else tokens.accent,
-                        modifier = Modifier.size(20.dp),
+                        modifier = Modifier.size(AgentFlowComponentSize.iconLg),
                     )
                     Column(
                         modifier = Modifier.weight(1f),
@@ -905,12 +929,23 @@ private fun HomeIdleCanvas(
                             overflow = TextOverflow.Ellipsis,
                         )
                         Text(
-                            text = "${project.name} · ${session.statusLabelKo}",
+                            text = if (login == null) "${project.name} · ${session.statusLabelKo}" else project.name,
                             style = MaterialTheme.typography.labelMedium,
                             color = tokens.fg3,
                             maxLines = 2,
                             overflow = TextOverflow.Ellipsis,
                         )
+                        if (login != null) {
+                            Text(
+                                text = when (login) {
+                                    RecentSessionLogin.EXPIRED -> "로그인 만료로 중단 · 이전 대화 열기"
+                                    RecentSessionLogin.REQUIRED -> "로그인 필요 · 이전 대화 열기"
+                                },
+                                modifier = Modifier.fillMaxWidth(),
+                                style = MaterialTheme.typography.labelMedium,
+                                color = tokens.fg2,
+                            )
+                        }
                     }
                     Icon(
                         imageVector = DsIcons.Chevron,

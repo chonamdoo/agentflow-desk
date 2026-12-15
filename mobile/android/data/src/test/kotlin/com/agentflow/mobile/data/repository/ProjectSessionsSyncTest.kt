@@ -15,9 +15,15 @@ import com.agentflow.mobile.core.network.dto.SendMessageRequestDto
 import com.agentflow.mobile.core.network.dto.SendMessageResponseDto
 import com.agentflow.mobile.core.network.dto.SessionDetailResponseDto
 import com.agentflow.mobile.core.network.dto.SessionDto
+import com.agentflow.mobile.core.network.dto.SessionItemDto
 import com.agentflow.mobile.core.network.dto.SnapshotResponseDto
+import com.agentflow.mobile.core.network.interceptor.ActiveHostRegistry
+import com.agentflow.mobile.core.network.interceptor.HostBinding
+import com.agentflow.mobile.core.network.interceptor.DynamicHostInterceptor
+import com.agentflow.mobile.core.network.di.NetworkModule
 import com.agentflow.mobile.data.mapper.DeskMappers
 import com.agentflow.mobile.domain.repository.HostConnectionRepository
+import com.agentflow.mobile.domain.repository.RecentSessionLogin
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.test.runTest
 import kotlinx.serialization.json.Json
@@ -26,6 +32,8 @@ import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import okhttp3.OkHttpClient
+import okhttp3.mockwebserver.MockWebServer
 import retrofit2.Response
 
 class ProjectSessionsSyncTest {
@@ -327,6 +335,111 @@ class ProjectSessionsSyncTest {
         assertEquals("확인해줘\n\n첨부 파일: crash.txt", mapped.messages[2].content)
         assertEquals(BotChatRole.ASSISTANT, mapped.messages[3].role)
         assertEquals("첨부 파일: patch.diff", mapped.messages[3].content)
+    }
+
+    @Test
+    fun recentLoginCannotFollowAHostSwitchBeforeDispatch() = runTest {
+        MockWebServer().use { other ->
+            val hosts = FakeHostRepo("mobile:standard")
+            val host = requireNotNull(hosts.activeProfile.value)
+            val registry = ActiveHostRegistry().apply { update(host.baseUrl, null, host.id, host.pairedAtEpochMs) }
+            val next = host.copy(id = "other", baseUrl = other.url("/").toString().trimEnd('/'))
+            val client = OkHttpClient.Builder()
+                .addInterceptor { chain ->
+                    val request = chain.request()
+                    assertEquals("/api/sessions/recent/snapshot", request.url.encodedPath)
+                    assertEquals("turns=1&countEarlier=false", request.url.encodedQuery)
+                    assertTrue(request.tag(HostBinding::class.java) === registry.snapshot()?.binding)
+                    hosts.activeProfile.value = next
+                    registry.update(next.baseUrl, null, next.id, next.pairedAtEpochMs)
+                    chain.proceed(request)
+                }
+                .addInterceptor(DynamicHostInterceptor(registry))
+                .build()
+            val api = NetworkModule.provideApiService(NetworkModule.provideRetrofit(client, NetworkModule.provideJson()))
+            val repo = QuickInstructionRepositoryImpl(hosts, api, registry)
+            val session = DeskMappers.mapProjectSession(SessionDto(id = "recent", projectId = "p1"))
+            val failure = repo.recentSessionLogin(host, session).exceptionOrNull()
+            assertEquals(DynamicHostInterceptor.HOST_BINDING_CHANGED_MESSAGE, failure?.message)
+            assertEquals(next, hosts.activeProfile.value)
+            assertEquals(0, other.requestCount)
+        }
+    }
+
+    @Test
+    fun recentLoginChecksTheLastErrorOnlyAndNeverLoadsTheBoard() = runTest {
+        val hosts = FakeHostRepo("mobile:standard")
+        val host = requireNotNull(hosts.activeProfile.value)
+        val session = SessionDto(id = "recent", projectId = "p1", status = "idle", afRun = "run-1")
+        val expected = DeskMappers.mapProjectSession(session)
+        val error = SessionItemDto(
+            sessionId = "recent",
+            position = 1,
+            item = json.parseToJsonElement(
+                """{"kind":"error","error":{"code":"auth_required","message":"OAuth session expired: private"}}""",
+            ),
+        )
+        val registry = ActiveHostRegistry().apply { update(host.baseUrl, null, host.id, host.pairedAtEpochMs) }
+        var response = SessionDetailResponseDto(session, listOf(error))
+        var rePair = false
+        var reads = 0
+        var snapshots = 0
+        val api = object : StubApiService() {
+            override suspend fun getRecentSessionTurn(sessionId: String, binding: HostBinding): Response<SessionDetailResponseDto> {
+                reads++
+                if (rePair) registry.update(host.baseUrl, null, host.id, host.pairedAtEpochMs + 1)
+                return Response.success(response)
+            }
+            override suspend fun getSnapshot(): Response<SnapshotResponseDto> {
+                snapshots++
+                return Response.success(SnapshotResponseDto())
+            }
+        }
+        val repo = QuickInstructionRepositoryImpl(hosts, api, registry)
+        suspend fun checkLogin() = repo.recentSessionLogin(host, expected).getOrThrow()
+        assertEquals(RecentSessionLogin.EXPIRED, checkLogin())
+        assertEquals(1, reads)
+        response = response.copy(items = listOf(error.copy(item = json.parseToJsonElement(
+            """{"kind":"error","error":{"code":"auth_required","message":"로그인이 필요합니다"}}""",
+        ))))
+        assertEquals(RecentSessionLogin.REQUIRED, checkLogin())
+        val ambiguous = listOf(
+            "token has not expired",
+            "인증이 만료되지 않았습니다",
+            "인증이 만료되었거나 로그인이 필요합니다",
+            "Your session may have expired.",
+            "세션이 곧 만료됩니다.",
+            "이용권이 만료되었습니다.",
+        )
+        val expired = listOf(
+            "로그인 세션이 만료되었습니다.",
+            "Your session has expired.",
+            "Expired token",
+            "Failed to authenticate: OAuth session expired and could not be refreshed",
+        )
+        for (reason in ambiguous + expired) {
+            response = response.copy(items = listOf(error.copy(item = json.parseToJsonElement(
+                """{"kind":"error","error":{"code":"auth_required","message":"인증이 필요합니다: $reason"}}""",
+            ))))
+            val expectedLogin = if (reason in expired) RecentSessionLogin.EXPIRED else RecentSessionLogin.REQUIRED
+            assertEquals(reason, expectedLogin, checkLogin())
+        }
+        response = response.copy(items = listOf(error.copy(item = json.parseToJsonElement(
+            """{"kind":"error","error":{"code":"tool_failed","message":"로그인 화면 테스트 오류"}}""",
+        ))))
+        assertNull(checkLogin())
+        val success = error.copy(position = 2, item = json.parseToJsonElement("""{"kind":"assistant_message","text":"완료"}"""))
+        response = response.copy(items = listOf(success, error))
+        assertNull(checkLogin())
+        response = response.copy(session = session.copy(projectId = "other"), items = listOf(error))
+        assertNull(checkLogin())
+        response = SessionDetailResponseDto(session, listOf(error))
+        rePair = true
+        assertNull(checkLogin())
+        hosts.activeProfile.value = host.copy(id = "new-host")
+        assertNull(checkLogin())
+        assertEquals(6 + ambiguous.size + expired.size, reads)
+        assertEquals(0, snapshots)
     }
 
     @Test
