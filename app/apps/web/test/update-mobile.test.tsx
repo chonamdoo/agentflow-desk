@@ -111,6 +111,14 @@ describe("Settings > About on a phone (#296)", () => {
     const [major, minor, patch] = CODEDEN_VERSION.replace(/^[vV]/, "")
       .split(/[.+-]/, 3)
       .map(Number);
+    if (
+      major == null ||
+      minor == null ||
+      patch == null ||
+      ![major, minor, patch].every(Number.isInteger)
+    ) {
+      throw new Error(`Invalid web version ${CODEDEN_VERSION}`);
+    }
     const latest = `${major}.${minor}.${patch + 1}`;
     vi.spyOn(client, "getUpdates").mockResolvedValue({
       ...available,
