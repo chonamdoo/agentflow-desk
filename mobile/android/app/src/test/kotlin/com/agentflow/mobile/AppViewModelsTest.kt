@@ -186,6 +186,65 @@ class AppViewModelsTest {
         assertEquals("연결 실패", offline.message)
     }
 
+    private fun sampleInboxApproval() = BotApprovalItem(
+        approvalId = "apr-vm-1",
+        botId = "bot-1",
+        botDisplayName = "Slack Bot",
+        runId = "run-1",
+        actionId = "slack.send",
+        descriptor = ActionDescriptor(
+            toolName = "slack.send",
+            actionClass = ActionClass.SEND,
+            target = "C_TEST",
+            payloadSha256 = "a".repeat(64),
+            policyEpoch = 1,
+            reversible = false,
+            tainted = false,
+        ),
+        botProseNote = "",
+        createdAtEpochMs = 1797077379232L,
+        expiresAtEpochMs = 1797078279232L,
+        cardId = "apr:apr-vm-1",
+    )
+
+    @Test
+    fun inboxDecisionRechecksTheFeedAndHostBeforeResolve() = runTest(mainDispatcher) {
+        val host = sampleHost()
+        val hosts = FakeHostConnectionRepo(host)
+        val feed = ApprovalFeedStateStore()
+        val expiry = SessionExpiry()
+        val item = sampleInboxApproval()
+        val calls = mutableListOf<ApprovalDecision>()
+        val repository = object : ApprovalRepository {
+            override suspend fun resolveApproval(decision: ApprovalDecision): Result<ApprovalOutcome> {
+                calls.add(decision)
+                return Result.failure(IllegalStateException("unexpected submission"))
+            }
+        }
+        val vm = InboxViewModel(ResolveApprovalUseCase(repository), feed, ApprovalDispatchLedger(), hosts, expiry)
+        fun publish(items: List<BotApprovalItem>) {
+            feed.record(host.toSessionKey(), feed.nextGeneration(), ApprovalFeedState.Loaded(items))
+        }
+        suspend fun verifyBlocked(change: () -> Unit) {
+            publish(listOf(item))
+            vm.setApprovals(listOf(item))
+            runCurrent()
+            vm.dispatch(InboxUiIntent.RequestDecision(item, ApprovalScopeChoice.ONCE))
+            assertTrue(item.approvalId in vm.state.value.pendingApprovalIds)
+            change()
+            runCurrent()
+            assertTrue(calls.isEmpty())
+            assertTrue(vm.state.value.pendingApprovalIds.isEmpty())
+        }
+        verifyBlocked { vm.setApprovals(emptyList()) }
+        verifyBlocked { publish(emptyList()) }
+        verifyBlocked { publish(listOf(item.copy(cardId = "other"))) }
+        verifyBlocked { publish(listOf(item, item.copy(runId = "other"))) }
+        verifyBlocked { hosts.activeProfile.value = host.copy(scope = "mobile:readonly") }
+        hosts.activeProfile.value = host
+        verifyBlocked { expiry.expire(host) }
+    }
+
     @Test
     fun inboxViewModelTracksReadStateAndBlocksConcurrentAndReplayDispatches() = runTest(mainDispatcher) {
         val host = sampleHost()
@@ -234,26 +293,8 @@ class AppViewModelsTest {
         vm.setApprovals(emptyList())
         assertTrue(vm.state.value.readState is ApprovalScreenReadState.Error)
 
-        val approvalItem = BotApprovalItem(
-            approvalId = "apr-vm-1",
-            botId = "bot-1",
-            botDisplayName = "Slack Bot",
-            runId = "run-1",
-            actionId = "slack.send",
-            descriptor = ActionDescriptor(
-                toolName = "slack.send",
-                actionClass = ActionClass.SEND,
-                target = "C_TEST",
-                payloadSha256 = "a".repeat(64),
-                policyEpoch = 1,
-                reversible = false,
-                tainted = false,
-            ),
-            botProseNote = "",
-            createdAtEpochMs = 1797077379232L,
-            expiresAtEpochMs = 1797078279232L,
-            cardId = "apr:apr-vm-1",
-        )
+        val approvalItem = sampleInboxApproval()
+        vm.setApprovals(listOf(approvalItem))
         feedStore.record(host.toSessionKey(), feedStore.nextGeneration(), ApprovalFeedState.Loaded(listOf(approvalItem)))
         runCurrent()
         assertEquals(ApprovalScreenReadState.Authoritative, vm.state.value.readState)
