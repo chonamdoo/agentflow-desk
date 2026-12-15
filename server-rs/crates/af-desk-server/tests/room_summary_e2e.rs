@@ -27,6 +27,10 @@ struct Fixture {
 
 impl Fixture {
     async fn start() -> Self {
+        Self::start_with(write_fake_provider).await
+    }
+
+    async fn start_with(write_provider: fn(&Path)) -> Self {
         let root = std::env::temp_dir().join(format!("room-summary-e2e-{}", uuid::Uuid::new_v4()));
         let lock_home = root.join("lock");
         fs::create_dir_all(&lock_home).expect("create lock dir");
@@ -56,7 +60,7 @@ impl Fixture {
         .await
         .expect("start server");
         let cli = root.join("fake-room-summary-provider.sh");
-        write_fake_provider(&cli);
+        write_provider(&cli);
         server.set_test_provider_bin(Some(cli));
         provider_models::seed(
             &root.join("data"),
@@ -599,5 +603,183 @@ async fn room_summary_pass_queue_and_new_chain_e2e() {
     assert_eq!(st_c_arch, StatusCode::CONFLICT, "{c_arch}");
     assert_eq!(c_arch["error"]["code"], "room_archived");
 
+    fixture.finish().await;
+}
+
+const CARRY_ROOM: &str = "room-carry-1395";
+const CARRY_K1: &str = "AZURE-MAPLE-7291";
+const CARRY_HEADING: &str = "이전 체인 컨텍스트 요약";
+const CARRY_FILLER: &str = "PRE_FILLER_TOKEN";
+
+fn write_capture_provider(path: &Path) {
+    fs::write(
+        path,
+        r#"#!/bin/sh
+set -eu
+root=${0%/*}
+mkdir -p "$root/prompts"
+count=0
+if [ -f "$root/count" ]; then
+    read -r count < "$root/count"
+fi
+count=$((count + 1))
+printf '%s\n' "$count" > "$root/count"
+provider="codex"
+prompt=""
+prev=""
+for arg in "$@"; do
+    if [ "$arg" = "--tools" ]; then
+        provider="claude"
+    fi
+    if [ "$prev" = "-p" ]; then
+        prompt="$arg"
+    fi
+    prev="$arg"
+done
+if [ "$provider" = "codex" ]; then
+    for arg do prompt="$arg"; done
+fi
+printf '%s' "$prompt" > "$root/prompts/$(printf '%04d' "$count")-$provider.txt"
+if [ "$provider" = "codex" ]; then
+    printf '%s\n' "{\"thread_id\":\"t-cap-$count\",\"last_agent_message\":\"CAPTURE_CODEX_ACK_$count\"}"
+else
+    printf '%s\n' "{\"session_id\":\"s-cap-$count\",\"result\":\"CAPTURE_CLAUDE_ACK_$count\"}"
+fi
+exit 0
+"#,
+    )
+    .expect("write capture provider");
+    fs::set_permissions(path, fs::Permissions::from_mode(0o755)).expect("chmod");
+}
+
+fn captured_prompts(root: &Path) -> Vec<(String, String)> {
+    let dir = root.join("prompts");
+    let mut names: Vec<String> = fs::read_dir(&dir)
+        .map(|entries| {
+            entries
+                .filter_map(Result::ok)
+                .map(|e| e.file_name().to_string_lossy().into_owned())
+                .collect()
+        })
+        .unwrap_or_default();
+    names.sort();
+    names
+        .into_iter()
+        .map(|name| {
+            let body = fs::read_to_string(dir.join(&name)).expect("read prompt");
+            (name, body)
+        })
+        .collect()
+}
+
+impl Fixture {
+    async fn run_carry_round(&self, content: &str, expected_msgs: usize) -> Value {
+        let (st, sent) = self
+            .request(
+                Method::POST,
+                &format!("/api/rooms/{CARRY_ROOM}/messages"),
+                json!({ "content": content }),
+            )
+            .await;
+        assert_eq!(st, StatusCode::OK, "{sent}");
+        self.wait_for_room_condition(CARRY_ROOM, "carry round completed", |r| {
+            r["state"].as_str() == Some("COMPLETED")
+                && r["messages"]
+                    .as_array()
+                    .is_some_and(|msgs| msgs.len() >= expected_msgs)
+        })
+        .await
+    }
+}
+
+#[tokio::test]
+async fn idle_summary_chain_carryover_prompt_capture_e2e() {
+    let fixture = Fixture::start_with(write_capture_provider).await;
+    fixture.create_two_bots().await;
+    let (st, created) = fixture
+        .request(
+            Method::POST,
+            "/api/rooms",
+            json!({
+                "roomId": CARRY_ROOM,
+                "name": "압축 이월 룸",
+                "mode": "pipeline",
+                "memberBotIds": ["bot-a", "bot-b"]
+            }),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CREATED, "{created}");
+
+    let filler = format!("{CARRY_FILLER} ").repeat(300);
+    fixture
+        .run_carry_round(
+            &format!("PRE_ROUND_ONE project code {CARRY_K1}. {filler}"),
+            3,
+        )
+        .await;
+    let pre_two_start = captured_prompts(&fixture.root).len();
+    fixture.run_carry_round("PRE_ROUND_TWO continue", 6).await;
+    let prompts = captured_prompts(&fixture.root);
+    let pre_hop1 = prompts[pre_two_start].1.clone();
+    assert!(pre_hop1.matches(CARRY_FILLER).count() >= 300, "{pre_hop1}");
+    assert!(pre_hop1.contains("]: PRE_ROUND_ONE"), "{pre_hop1}");
+
+    let secret = format!("ghp_{}", "A1b2C3d4E5".repeat(4));
+    let (st, chain) = fixture
+        .request(
+            Method::POST,
+            &format!("/api/rooms/{CARRY_ROOM}/chains"),
+            json!({ "note": format!("keep going {secret}") }),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{chain}");
+    assert_eq!(chain["room"]["state"], "IDLE", "{chain}");
+    let summary_chain = chain["newChainId"]
+        .as_str()
+        .expect("newChainId")
+        .to_string();
+    let summary_text = chain["summary"].as_str().expect("summary").to_string();
+    assert_eq!(summary_text.matches(CARRY_K1).count(), 1, "{summary_text}");
+    assert!(!summary_text.contains(&secret), "{summary_text}");
+
+    let post_start = captured_prompts(&fixture.root).len();
+    let done = fixture
+        .run_carry_round("POST_ROUND recall the earlier project code", 9)
+        .await;
+    let prompts = captured_prompts(&fixture.root);
+    let post: Vec<&(String, String)> = prompts[post_start..].iter().collect();
+    assert_eq!(post.len(), 2, "{post:?}");
+    eprintln!(
+        "prompt_bytes pre_hop1={} post_hop1={} post_hop2={} pre_filler={} post_filler={}",
+        pre_hop1.len(),
+        post[0].1.len(),
+        post[1].1.len(),
+        pre_hop1.matches(CARRY_FILLER).count(),
+        post[0].1.matches(CARRY_FILLER).count()
+    );
+    for (name, body) in &post {
+        assert_eq!(body.matches(CARRY_K1).count(), 1, "{name}: {body}");
+        assert_eq!(body.matches(CARRY_HEADING).count(), 1, "{name}: {body}");
+        assert!(body.matches(CARRY_FILLER).count() <= 16, "{name}: {body}");
+        assert!(!body.contains("]: PRE_ROUND_ONE"), "{name}: {body}");
+        assert!(!body.contains("]: PRE_ROUND_TWO"), "{name}: {body}");
+        assert!(!body.contains(&secret), "{name}: {body}");
+    }
+    assert!(post[1].1.contains("CAPTURE_CODEX_ACK"), "{}", post[1].1);
+    assert!(
+        post[0].1.len() < pre_hop1.len(),
+        "post {} vs pre {}",
+        post[0].1.len(),
+        pre_hop1.len()
+    );
+    assert_eq!(done["activeChainId"], summary_chain.as_str(), "{done}");
+    let post_owner = done["messages"]
+        .as_array()
+        .expect("messages")
+        .iter()
+        .find(|m| m["content"] == "POST_ROUND recall the earlier project code")
+        .cloned()
+        .expect("post owner message");
+    assert_eq!(post_owner["chainId"], summary_chain.as_str());
     fixture.finish().await;
 }
