@@ -1360,13 +1360,15 @@ fn contract_policy(c: &Cfg, g: &Gate, k: &Caps, cc: &ContractCase) -> Decision {
     base
 }
 
+type ContractOrderRow = (&'static str, fn(&ContractCase) -> bool);
+
 fn contract_expected_deny(base: Decision, cc: &ContractCase) -> Option<&'static str> {
     if let Decision::Deny(reason) = base
         && is_stop_or_provider_reason(reason)
     {
         return Some(reason);
     }
-    const ORDER_2A: [(&str, fn(&ContractCase) -> bool); 4] = [
+    const ORDER_2A: [ContractOrderRow; 4] = [
         ("credential_forwarding_forbidden", |cc| {
             cc.forwards_credentials
         }),

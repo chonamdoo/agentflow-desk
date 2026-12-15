@@ -429,7 +429,9 @@ async fn n02_provider_switch_then_follow_up_turn_is_rejected_before_spawn_and_co
             Some(json!({ "provider": "codex", "model": null })),
         )
         .await;
-    assert_eq!(st, StatusCode::OK, "{patched}");
+    assert_eq!(st, StatusCode::CONFLICT, "{patched}");
+    assert_eq!(patched["error"]["code"], "model_not_allowed", "{patched}");
+    force_stale_provider(&fx, &sid, "codex");
     let session_after_patch = fx.db().get_session(&sid).expect("session");
     assert_eq!(session_after_patch.provider, "codex");
     assert_eq!(
@@ -683,7 +685,9 @@ async fn n02_resume_recovery_contract_denial_closes_the_orphaned_queued_turn() {
             Some(json!({ "provider": "codex", "model": null })),
         )
         .await;
-    assert_eq!(st, StatusCode::OK, "{patched}");
+    assert_eq!(st, StatusCode::CONFLICT, "{patched}");
+    assert_eq!(patched["error"]["code"], "model_not_allowed", "{patched}");
+    force_stale_provider(&fx, &sid, "codex");
 
     let queued = fx
         .db()
@@ -725,4 +729,16 @@ async fn n02_resume_recovery_contract_denial_closes_the_orphaned_queued_turn() {
     assert!(!fx.db().has_active_session_turn(&sid).expect("active turn"));
     assert_eq!(fx.invocation_lines().len(), 1);
     fx.shutdown().await;
+}
+
+fn force_stale_provider(fx: &ProviderPolicyFx, sid: &str, provider: &str) {
+    fx.db()
+        .with_write_tx(|tx| {
+            tx.execute(
+                "UPDATE sessions SET provider = ?2, model = NULL WHERE id = ?1",
+                af_desk_db::rusqlite::params![sid, provider],
+            )?;
+            Ok(())
+        })
+        .expect("force stale provider");
 }
