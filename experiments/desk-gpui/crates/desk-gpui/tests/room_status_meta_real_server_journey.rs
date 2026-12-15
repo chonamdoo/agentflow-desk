@@ -9,7 +9,6 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use desk_protocol::{
     CreateBotRequest, CreateRoomRequest, DeskClient, DeskConfig, HostMode, RoomDetail,
-    SendRoomMessageRequest,
 };
 use gpui::{
     AnyWindowHandle, App, AppContext, Application, Bounds, Context, Entity, IntoElement,
@@ -17,6 +16,7 @@ use gpui::{
     size,
 };
 
+use super::composer_real_server_journey::http_post_json;
 use crate::bots_pane::{BotListItemView, BotsPane, LayoutProbe, room_message_meta};
 use crate::scenarios::room_composer_layout::noop_callbacks;
 use crate::theme::ThemeMode;
@@ -120,7 +120,13 @@ fn start_server() -> RealServer {
     }
 }
 
-async fn finished_room(client: &DeskClient, bot_id: &str, name: &str, prompt: &str) -> RoomDetail {
+async fn finished_room(
+    server: &RealServer,
+    client: &DeskClient,
+    bot_id: &str,
+    name: &str,
+    prompt: &str,
+) -> RoomDetail {
     let room = client
         .create_room(&CreateRoomRequest {
             room_id: None,
@@ -133,16 +139,12 @@ async fn finished_room(client: &DeskClient, bot_id: &str, name: &str, prompt: &s
         })
         .await
         .expect("create_room");
-    client
-        .send_room_message(
-            &room.room_id,
-            &SendRoomMessageRequest {
-                content: prompt.to_string(),
-                ..Default::default()
-            },
-        )
-        .await
-        .expect("send_room_message");
+    http_post_json(
+        &server.url,
+        &server.token,
+        &format!("/api/rooms/{}/messages", room.room_id),
+        &serde_json::json!({ "content": prompt }),
+    );
     let deadline = Instant::now() + Duration::from_secs(20);
     loop {
         let detail = client.get_room(&room.room_id).await.expect("get_room");
@@ -264,6 +266,7 @@ pub fn run() {
             .await
             .expect("create_bot");
         let done = finished_room(
+            &server,
             &client,
             &bot.bot_id,
             "소요 시간 성공 방",
@@ -271,6 +274,7 @@ pub fn run() {
         )
         .await;
         let failed = finished_room(
+            &server,
             &client,
             &bot.bot_id,
             "소요 시간 실패 방",
