@@ -2146,6 +2146,9 @@ pub async fn handle(
                     }
                 }
             }
+            let touches_target = ["model", "provider", "accountId", "account_id"]
+                .iter()
+                .any(|key| body.get(*key).is_some());
             let disabled = read_disabled_providers(ctx.data_dir);
             let data_dir_patch = ctx.data_dir.to_path_buf();
             let patch_actor_grant = crate::policy_shadow::elevation_grant_for_actor(ctx.actor);
@@ -2252,8 +2255,36 @@ pub async fn handle(
                     return Err(agy_ro_conflict_err());
                 }
                 let registry = session_registry(db, &current)?;
-                let (mut session, _) =
-                    db.update_session_with_policy_meta(&sid, &patch_body, policy_meta.as_ref())?;
+                if touches_target {
+                    crate::policy_shadow::seed_provider_policy_logged(
+                        db,
+                        &data_dir_patch,
+                        "session_patch",
+                    );
+                }
+                let target_settings =
+                    touches_target.then(|| af_desk_db::read_settings_json(&data_dir_patch));
+                let (mut session, _) = db.update_session_with_target_check(
+                    &sid,
+                    &patch_body,
+                    policy_meta.as_ref(),
+                    |target| match &target_settings {
+                        Some(settings)
+                            if crate::policy_shadow::session_target_model_not_allowed(
+                                settings,
+                                target.provider,
+                                target.model,
+                                target.account_id,
+                            ) =>
+                        {
+                            Err(DbError::Conflict {
+                                code: "model_not_allowed",
+                                message: "Model is not allowed.".to_string(),
+                            })
+                        }
+                        _ => Ok(()),
+                    },
+                )?;
                 registry.session(&mut session);
                 Ok(session)
             })
@@ -3589,12 +3620,16 @@ async fn handle_queue(
                         ));
                     };
                     let mut response = json!(edited);
-                    response["from"] = json!(match edited.sender.as_deref() {
-                        Some(
-                            sender @ ("orchestrator" | "pm" | "factory" | "automation" | "codeden"),
-                        ) => sender,
-                        _ => "user",
-                    });
+                    response["from"] = json!(
+                        edited
+                            .sender
+                            .as_deref()
+                            .filter(|sender| matches!(
+                                *sender,
+                                "orchestrator" | "pm" | "factory" | "automation" | "codeden"
+                            ))
+                            .unwrap_or("user")
+                    );
                     response["messages"] = json!(messages);
                     json_response_opts(StatusCode::OK, &response, ctx.csp_host, ctx.skip_csp)
                 }
