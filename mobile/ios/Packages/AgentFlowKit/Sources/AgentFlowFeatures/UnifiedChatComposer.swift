@@ -225,7 +225,7 @@ struct UnifiedChatComposer: View {
         let palette = AgentFlowPalette.resolved(for: colorScheme)
         let isDark = colorScheme == .dark
         let shape = RoundedRectangle(cornerRadius: 24, style: .continuous)
-        let cardFill = isDark ? palette.s2 : palette.s1
+        let cardFill = palette.composerColors.surface
         let chipFill = isDark ? palette.s3 : palette.s2
         let shadowColor = AgentFlowElevation.lift2.shadowColor(isDark: isDark)
         let shadowRadius = AgentFlowElevation.lift2.shadowRadius(isDark: isDark)
@@ -484,7 +484,7 @@ struct UnifiedChatComposer: View {
             .overlay(TopHighlightOverlay(cornerRadius: 24, color: palette.hl))
             .overlay(
                 shape.strokeBorder(
-                    isFocused.wrappedValue ? palette.ring : palette.line2,
+                    palette.fieldBorder(focused: isFocused.wrappedValue),
                     lineWidth: isFocused.wrappedValue ? 1.5 : 1
                 )
             )
@@ -779,7 +779,7 @@ struct UnifiedChatComposer: View {
         ) {
             Button {} label: {
                 Circle()
-                    .fill(isDark ? palette.s3 : palette.action.opacity(0.28))
+                    .fill(palette.composerColors.stoppingFill)
                     .overlay(
                         Circle()
                             .strokeBorder(isDark ? palette.line2 : Color.clear, lineWidth: 1)
@@ -788,7 +788,7 @@ struct UnifiedChatComposer: View {
                     .overlay {
                         ProgressView()
                             .controlSize(.small)
-                            .tint(isDark ? palette.fg : palette.actionInk)
+                            .tint(palette.composerColors.stoppingInk)
                     }
                     .frame(minWidth: 44, minHeight: 44)
                     .contentShape(Circle())

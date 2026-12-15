@@ -148,7 +148,7 @@ public struct CreateRoomSheetView: View {
                                         Spacer(minLength: 0)
                                         Image(systemName: isSelected ? "checkmark.circle.fill" : "circle")
                                             .font(.system(size: 18, weight: .semibold))
-                                            .foregroundStyle(isSelected ? palette.action : palette.fg4)
+                                            .foregroundStyle(palette.selectionMark(selected: isSelected))
                                     }
                                     .padding(AgentFlowSpace.u3)
                                     .agentFlowCard(borderColor: isSelected ? palette.action : nil)
@@ -299,7 +299,7 @@ public struct EditRoomMembersSheetView: View {
                                     Spacer(minLength: 0)
                                     Image(systemName: isSelected ? "checkmark.circle.fill" : "circle")
                                         .font(.system(size: 18, weight: .semibold))
-                                        .foregroundStyle(isSelected ? palette.action : palette.fg4)
+                                        .foregroundStyle(palette.selectionMark(selected: isSelected))
                                 }
                                 .padding(AgentFlowSpace.u3)
                                 .agentFlowCard(borderColor: isSelected ? palette.action : nil)

@@ -64,6 +64,18 @@ public struct AgentFlowPalette: Sendable {
         }
     }
 
+    public var composerColors: (surface: Color, stoppingFill: Color, stoppingInk: Color) {
+        (s1, s3, fg)
+    }
+
+    public func fieldBorder(focused: Bool) -> Color {
+        focused ? ring : line2
+    }
+
+    public func selectionMark(selected: Bool) -> Color {
+        selected ? ring : fg4
+    }
+
     public func agentColor(index: Int) -> Color {
         let clamped = max(1, min(index, agents.count))
         return agents[clamped - 1]

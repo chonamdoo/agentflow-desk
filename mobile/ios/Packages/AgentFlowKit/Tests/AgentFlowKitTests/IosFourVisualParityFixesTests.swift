@@ -133,6 +133,25 @@ final class IosFourVisualParityFixesTests: XCTestCase {
         XCTAssertGreaterThanOrEqual(lightRatio, 4.5)
     }
 
+    func testComposerSurfaceAndStoppingContrastInBothThemes() {
+        for palette in [AgentFlowPalette.dark, .light] {
+            let colors = palette.composerColors
+            XCTAssertEqual(colors.surface, palette.s1)
+            XCTAssertGreaterThanOrEqual(contrastRatio(foreground: colors.stoppingInk, background: colors.stoppingFill), 4.5)
+        }
+    }
+
+    func testFocusAndMemberSelectionUseBlueOnlyForActiveState() {
+        for palette in [AgentFlowPalette.dark, .light] {
+            XCTAssertEqual(palette.fieldBorder(focused: true), palette.ring)
+            XCTAssertEqual(palette.fieldBorder(focused: false), palette.line2)
+            XCTAssertEqual(palette.selectionMark(selected: true), palette.ring)
+            XCTAssertEqual(palette.selectionMark(selected: false), palette.fg4)
+            XCTAssertGreaterThanOrEqual(contrastRatio(foreground: palette.ring, background: palette.s2), 3)
+            XCTAssertGreaterThanOrEqual(contrastRatio(foreground: palette.ring, background: palette.s1), 3)
+        }
+    }
+
     private func contrastRatio(foreground: Color, background: Color) -> Double {
         let l1 = relativeLuminance(foreground)
         let l2 = relativeLuminance(background)
