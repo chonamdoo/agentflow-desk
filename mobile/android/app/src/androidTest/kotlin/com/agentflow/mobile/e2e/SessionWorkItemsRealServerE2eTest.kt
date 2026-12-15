@@ -9,6 +9,8 @@ import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.test.SemanticsMatcher
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.assertIsEnabled
+import androidx.compose.ui.test.assertIsNotEnabled
+import androidx.compose.ui.test.assertTextContains
 import androidx.compose.ui.test.click
 import androidx.compose.ui.test.hasAnyAncestor
 import androidx.compose.ui.test.hasScrollToNodeAction
@@ -153,19 +155,30 @@ class SessionWorkItemsRealServerE2eTest {
                     payload = """{"status":"in_progress","expectedRevision":1,"idempotencyKey":"other-device-r1"}""",
                 )
                 assertEquals(200, otherCode)
+                waitForRowText(targetId, "r2")
+                waitForRowText(targetId, "진행 중")
+
                 scrollToTag("work_item_verify_$targetId")
-                composeRule.onNodeWithTag("work_item_verify_$targetId").performClick()
+                composeRule.onNodeWithTag("work_item_verify_$targetId").assertIsNotEnabled()
+                scrollToTag("work_item_evidence_input_$targetId")
+                composeRule.onNodeWithTag("work_item_evidence_input_$targetId").performTextReplacement("c52-r2:mobile-verified-proof")
+                scrollToTag("work_item_verify_$targetId")
+                composeRule.onNodeWithTag("work_item_verify_$targetId").assertIsEnabled().performClick()
                 composeRule.waitUntil("Conflict 409 visible", remainingMs()) {
                     runCatching {
                         scrollToTag("session_work_items_card")
                         composeRule.onNodeWithText("HTTP 409", substring = true).isDisplayed()
                     }.getOrDefault(false)
                 }
-                waitForRowText(targetId, "r2")
-                scrollToTag("work_item_verify_$targetId")
-                composeRule.onNodeWithTag("work_item_verify_$targetId").performClick()
                 waitForRowText(targetId, "r3")
+                waitForRowText(targetId, "차단")
+                scrollToTag("work_item_evidence_input_$targetId")
+                composeRule.onNodeWithTag("work_item_evidence_input_$targetId").assertTextContains("c52-r2:mobile-verified-proof")
+                scrollToTag("work_item_verify_$targetId")
+                composeRule.onNodeWithTag("work_item_verify_$targetId").assertIsEnabled().performClick()
+                waitForRowText(targetId, "r4")
                 waitForRowText(targetId, "완료 확인")
+                waitForRowText(targetId, "종결 근거: c52-r2:mobile-verified-proof")
             }
 
             scrollToTag("work_items_history_btn")

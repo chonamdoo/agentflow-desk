@@ -81,13 +81,17 @@ class SessionWorkItemsRepositoryImpl @Inject constructor(
                 message = "보기만 권한에서는 작업 상태를 변경할 수 없습니다",
             )
         }
+        val trimmedEvidence = request.evidenceRef?.trim()?.takeIf { it.isNotEmpty() }
+        if (request.status == SessionWorkItemStatus.VERIFIED_DONE && trimmedEvidence == null) {
+            throw IllegalArgumentException("완료 확인에는 종결 근거를 입력해 주세요")
+        }
         val response = api.transitionWorkItem(
             sessionId = sessionId,
             itemId = itemId,
             body = TransitionSessionWorkItemBodyDto(
                 status = request.status.wire,
                 expectedRevision = request.expectedRevision,
-                evidenceRef = request.evidenceRef?.trim()?.takeIf { it.isNotEmpty() },
+                evidenceRef = trimmedEvidence,
                 idempotencyKey = request.idempotencyKey?.trim()?.takeIf { it.isNotEmpty() },
                 allowReopen = request.allowReopen,
             ),
@@ -139,10 +143,12 @@ class SessionWorkItemsRepositoryImpl @Inject constructor(
             val conflictMessage = when (parsed?.code) {
                 "work_item_revision_conflict" ->
                     "다른 기기에서 먼저 변경된 항목입니다. 최신 상태로 다시 동기화합니다 (HTTP 409)"
-                "work_item_terminal" ->
+                "work_item_terminal_revival_blocked" ->
                     "이미 종결된 항목은 다시 열 수 없습니다 (HTTP 409)"
-                "work_item_dependency_unmet" ->
+                "work_item_unmet_dependencies" ->
                     "선행 의존 항목이 아직 완료되지 않았습니다 (HTTP 409)"
+                "work_item_idempotency_conflict" ->
+                    "동일 요청 키로 다른 변경이 감지되었습니다. 새로고침 후 다시 시도해 주세요 (HTTP 409)"
                 else -> detail ?: "작업 항목 상태 충돌이 발생했습니다 (HTTP 409)"
             }
             throw SessionWorkItemConflictException(

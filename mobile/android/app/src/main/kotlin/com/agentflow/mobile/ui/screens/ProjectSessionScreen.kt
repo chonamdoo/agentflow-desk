@@ -180,6 +180,7 @@ fun ProjectSessionScreen(
                         state = state.workItems,
                         canEdit = canSendRole && session?.isArchived != true,
                         lockReason = lockReason,
+                        isArchived = session?.isArchived == true,
                         actions = workItemsActions,
                     )
                 }

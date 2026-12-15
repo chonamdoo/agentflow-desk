@@ -27,6 +27,7 @@ import com.agentflow.mobile.domain.repository.UnauthorizedSessionException
 import com.agentflow.mobile.ui.screens.HomeBriefingHelpers
 import dagger.hilt.android.lifecycle.HiltViewModel
 import java.io.IOException
+import java.security.MessageDigest
 import java.util.UUID
 import javax.inject.Inject
 import kotlinx.collections.immutable.ImmutableList
@@ -58,6 +59,9 @@ data class SessionWorkItemsUiState(
     val noticeMessage: String? = null,
     val errorMessage: String? = null,
     val isLoadedOnce: Boolean = false,
+    val createSuccessSeq: Long = 0L,
+    val transitionSuccessSeq: Long = 0L,
+    val lastTransitionedItemId: String? = null,
 )
 
 @Immutable
@@ -150,16 +154,25 @@ class ProjectSessionViewModel internal constructor(
         val preservesDraft: Boolean,
     )
 
+    private data class PendingCreateFingerprint(
+        val sessionId: String,
+        val title: String,
+        val assignee: String?,
+        val verbatimConstraint: String?,
+    )
+
     private var loadJob: Job? = null
     private var pollJob: Job? = null
     private var pollJobIsActiveMode: Boolean = false
     private var expectActivePollsRemaining: Int = 0
     private var realtimeJob: Job? = null
     private var workItemsJob: Job? = null
+    private var workItemsMutationJob: Job? = null
     private var workItemsHistoryJob: Job? = null
     private var workItemsGeneration: Long = 0L
     private var workItemsHistoryGeneration: Long = 0L
-    private var pendingCreateFingerprint: String? = null
+    private var workItemsSessionEpoch: Long = 0L
+    private var pendingCreateFingerprint: PendingCreateFingerprint? = null
     private var pendingCreateIdempotencyKey: String? = null
     private var visibleSessionId: String? = null
 
@@ -196,10 +209,13 @@ class ProjectSessionViewModel internal constructor(
         realtimeJob = null
         workItemsJob?.cancel()
         workItemsJob = null
+        workItemsMutationJob?.cancel()
+        workItemsMutationJob = null
         workItemsHistoryJob?.cancel()
         workItemsHistoryJob = null
         workItemsGeneration += 1L
         workItemsHistoryGeneration += 1L
+        workItemsSessionEpoch += 1L
         pendingCreateFingerprint = null
         pendingCreateIdempotencyKey = null
         mutableState.value = ProjectSessionUiState()
@@ -249,10 +265,13 @@ class ProjectSessionViewModel internal constructor(
             realtimeJob = null
             workItemsJob?.cancel()
             workItemsJob = null
+            workItemsMutationJob?.cancel()
+            workItemsMutationJob = null
             workItemsHistoryJob?.cancel()
             workItemsHistoryJob = null
             workItemsGeneration += 1L
             workItemsHistoryGeneration += 1L
+            workItemsSessionEpoch += 1L
             pendingCreateFingerprint = null
             pendingCreateIdempotencyKey = null
             val restoredDraft = draftsBySessionId[sessionId] ?: ComposerDraftSnapshot()
@@ -285,6 +304,15 @@ class ProjectSessionViewModel internal constructor(
         pollJobIsActiveMode = false
         realtimeJob?.cancel()
         realtimeJob = null
+        workItemsJob?.cancel()
+        workItemsJob = null
+        workItemsMutationJob?.cancel()
+        workItemsMutationJob = null
+        workItemsHistoryJob?.cancel()
+        workItemsHistoryJob = null
+        workItemsGeneration += 1L
+        workItemsHistoryGeneration += 1L
+        workItemsSessionEpoch += 1L
     }
 
     fun setVisible(sessionId: String, visible: Boolean) {
@@ -299,6 +327,25 @@ class ProjectSessionViewModel internal constructor(
                 pollJobIsActiveMode = false
                 realtimeJob?.cancel()
                 realtimeJob = null
+                workItemsJob?.cancel()
+                workItemsJob = null
+                workItemsMutationJob?.cancel()
+                workItemsMutationJob = null
+                workItemsHistoryJob?.cancel()
+                workItemsHistoryJob = null
+                workItemsGeneration += 1L
+                workItemsHistoryGeneration += 1L
+                workItemsSessionEpoch += 1L
+                val current = mutableState.value
+                if (current.sessionId == sessionId && (current.workItems.isMutating || current.workItems.isLoading || current.workItems.isLoadingHistory)) {
+                    mutableState.value = current.copy(
+                        workItems = current.workItems.copy(
+                            isMutating = false,
+                            isLoading = false,
+                            isLoadingHistory = false,
+                        ),
+                    )
+                }
             }
         } else if (visibleSessionId != sessionId && mutableState.value.sessionId == sessionId) {
             visibleSessionId = sessionId
@@ -308,6 +355,10 @@ class ProjectSessionViewModel internal constructor(
                 forcePoll = isTurnLikelyActive(mutableState.value),
                 suppressFailureUi = mutableState.value.messages.isNotEmpty(),
             )
+            loadWorkItemsInternal(sessionId, preserveError = false)
+            if (mutableState.value.workItems.showHistory) {
+                loadWorkItemHistoryInternal(sessionId, mutableState.value.workItems.historyFilterItemId)
+            }
         }
     }
 
@@ -355,7 +406,7 @@ class ProjectSessionViewModel internal constructor(
                                 forcePoll = false,
                                 suppressFailureUi = mutableState.value.messages.isNotEmpty(),
                             )
-                            loadWorkItemsInternal(sessionId, preserveError = false)
+                            loadWorkItemsInternal(sessionId, preserveError = true)
                         }
                     }
                     is DeskRealtimeEvent.SessionUpdated -> {
@@ -373,7 +424,18 @@ class ProjectSessionViewModel internal constructor(
                                 forcePoll = event.isActiveTurn,
                                 suppressFailureUi = mutableState.value.messages.isNotEmpty(),
                             )
-                            loadWorkItemsInternal(sessionId, preserveError = false)
+                            loadWorkItemsInternal(sessionId, preserveError = true)
+                            if (mutableState.value.workItems.showHistory) {
+                                loadWorkItemHistoryInternal(sessionId, mutableState.value.workItems.historyFilterItemId)
+                            }
+                        }
+                    }
+                    is DeskRealtimeEvent.SessionWorkItemsUpdated -> {
+                        if (event.sessionId == sessionId) {
+                            loadWorkItemsInternal(sessionId, preserveError = true)
+                            if (mutableState.value.workItems.showHistory) {
+                                loadWorkItemHistoryInternal(sessionId, mutableState.value.workItems.historyFilterItemId)
+                            }
                         }
                     }
                     is DeskRealtimeEvent.Reconnected -> {
@@ -383,6 +445,9 @@ class ProjectSessionViewModel internal constructor(
                             suppressFailureUi = mutableState.value.messages.isNotEmpty(),
                         )
                         loadWorkItemsInternal(sessionId, preserveError = false)
+                        if (mutableState.value.workItems.showHistory) {
+                            loadWorkItemHistoryInternal(sessionId, mutableState.value.workItems.historyFilterItemId)
+                        }
                     }
                     else -> Unit
                 }
@@ -477,9 +542,23 @@ class ProjectSessionViewModel internal constructor(
         val sid = current.sessionId
         val cleanTitle = title.trim()
         if (sid.isBlank() || cleanTitle.isEmpty() || current.workItems.isMutating) return
+        if (current.isConnectionLost) {
+            mutableState.value = current.copy(
+                workItems = current.workItems.copy(
+                    errorMessage = "오프라인 상태에서는 작업 항목을 수정할 수 없습니다.",
+                    noticeMessage = null,
+                ),
+            )
+            return
+        }
         val cleanAssignee = assignee?.trim()?.takeIf { it.isNotEmpty() }
         val cleanConstraint = verbatimConstraint?.trim()?.takeIf { it.isNotEmpty() }
-        val fingerprint = "$sid|$cleanTitle|${cleanAssignee.orEmpty()}|${cleanConstraint.orEmpty()}"
+        val fingerprint = PendingCreateFingerprint(
+            sessionId = sid,
+            title = cleanTitle,
+            assignee = cleanAssignee,
+            verbatimConstraint = cleanConstraint,
+        )
         val idempotencyKey = if (pendingCreateFingerprint == fingerprint && pendingCreateIdempotencyKey != null) {
             pendingCreateIdempotencyKey!!
         } else {
@@ -488,10 +567,15 @@ class ProjectSessionViewModel internal constructor(
                 pendingCreateIdempotencyKey = it
             }
         }
+        workItemsJob?.cancel()
+        workItemsJob = null
+        workItemsGeneration += 1L
+        val mutationEpoch = ++workItemsSessionEpoch
         mutableState.value = current.copy(
             workItems = current.workItems.copy(isMutating = true, errorMessage = null, noticeMessage = null),
         )
-        viewModelScope.launch {
+        workItemsMutationJob?.cancel()
+        workItemsMutationJob = viewModelScope.launch {
             repo.createWorkItem(
                 sessionId = sid,
                 request = CreateSessionWorkItemRequest(
@@ -501,19 +585,24 @@ class ProjectSessionViewModel internal constructor(
                     idempotencyKey = idempotencyKey,
                 ),
             ).onSuccess { snapshot ->
-                if (mutableState.value.sessionId != sid) return@onSuccess
+                if (mutationEpoch != workItemsSessionEpoch || visibleSessionId != sid || mutableState.value.sessionId != sid) {
+                    return@onSuccess
+                }
                 pendingCreateFingerprint = null
                 pendingCreateIdempotencyKey = null
+                workItemsGeneration += 1L
                 val latest = mutableState.value
                 mutableState.value = latest.copy(
+                    isConnectionLost = false,
                     workItems = latest.workItems.copy(
-                        items = snapshot.workItems.toImmutableList(),
+                        items = mergeMonotonicWorkItems(latest.workItems.items, snapshot.workItems),
                         completionAuthority = snapshot.completionAuthority,
                         isRunDoneTruth = snapshot.isRunDoneTruth,
                         isMutating = false,
                         isLoadedOnce = true,
                         errorMessage = null,
                         noticeMessage = if (snapshot.deduplicated) "이미 반영된 작업 항목입니다 (중복 방지)" else null,
+                        createSuccessSeq = latest.workItems.createSuccessSeq + 1L,
                     ),
                 )
                 if (latest.workItems.showHistory) {
@@ -524,9 +613,11 @@ class ProjectSessionViewModel internal constructor(
                 if (error is UnauthorizedSessionException) {
                     hostRepository?.activeProfile?.value?.let { sessionExpiry?.expire(it) }
                 }
-                if (mutableState.value.sessionId != sid) return@onFailure
+                if (mutationEpoch != workItemsSessionEpoch || mutableState.value.sessionId != sid) return@onFailure
+                val offlineError = error is IOException || HomeBriefingHelpers.isConnectivityError(error.message)
                 val latest = mutableState.value
                 mutableState.value = latest.copy(
+                    isConnectionLost = latest.isConnectionLost || offlineError,
                     workItems = latest.workItems.copy(
                         isMutating = false,
                         errorMessage = error.message ?: "작업 항목을 저장하지 못했습니다",
@@ -545,14 +636,42 @@ class ProjectSessionViewModel internal constructor(
         val current = mutableState.value
         val sid = current.sessionId
         if (sid.isBlank() || current.workItems.isMutating) return
+        if (current.isConnectionLost) {
+            mutableState.value = current.copy(
+                workItems = current.workItems.copy(
+                    errorMessage = "오프라인 상태에서는 작업 항목을 수정할 수 없습니다.",
+                    noticeMessage = null,
+                ),
+            )
+            return
+        }
         val item = current.workItems.items.firstOrNull { it.id == itemId } ?: return
         val effectiveEvidence = evidenceRef?.trim()?.takeIf { it.isNotEmpty() }
-            ?: if (targetStatus == SessionWorkItemStatus.VERIFIED_DONE) "android:user-verified" else null
-        val idempotencyKey = "and-tr-$sid-$itemId-${item.revision}-${targetStatus.wire}"
+        if (targetStatus == SessionWorkItemStatus.VERIFIED_DONE && effectiveEvidence == null) {
+            mutableState.value = current.copy(
+                workItems = current.workItems.copy(
+                    errorMessage = "완료 확인에는 종결 근거를 입력해 주세요",
+                    noticeMessage = null,
+                ),
+            )
+            return
+        }
+        val idempotencyKey = buildTransitionIdempotencyKey(
+            sessionId = sid,
+            itemId = itemId,
+            revision = item.revision,
+            targetStatus = targetStatus,
+            evidenceRef = effectiveEvidence,
+        )
+        workItemsJob?.cancel()
+        workItemsJob = null
+        workItemsGeneration += 1L
+        val mutationEpoch = ++workItemsSessionEpoch
         mutableState.value = current.copy(
             workItems = current.workItems.copy(isMutating = true, errorMessage = null, noticeMessage = null),
         )
-        viewModelScope.launch {
+        workItemsMutationJob?.cancel()
+        workItemsMutationJob = viewModelScope.launch {
             repo.transitionWorkItem(
                 sessionId = sid,
                 itemId = itemId,
@@ -563,17 +682,23 @@ class ProjectSessionViewModel internal constructor(
                     idempotencyKey = idempotencyKey,
                 ),
             ).onSuccess { snapshot ->
-                if (mutableState.value.sessionId != sid) return@onSuccess
+                if (mutationEpoch != workItemsSessionEpoch || visibleSessionId != sid || mutableState.value.sessionId != sid) {
+                    return@onSuccess
+                }
+                workItemsGeneration += 1L
                 val latest = mutableState.value
                 mutableState.value = latest.copy(
+                    isConnectionLost = false,
                     workItems = latest.workItems.copy(
-                        items = snapshot.workItems.toImmutableList(),
+                        items = mergeMonotonicWorkItems(latest.workItems.items, snapshot.workItems),
                         completionAuthority = snapshot.completionAuthority,
                         isRunDoneTruth = snapshot.isRunDoneTruth,
                         isMutating = false,
                         isLoadedOnce = true,
                         errorMessage = null,
                         noticeMessage = if (snapshot.deduplicated) "이미 반영된 상태 변경입니다 (중복 방지)" else null,
+                        transitionSuccessSeq = latest.workItems.transitionSuccessSeq + 1L,
+                        lastTransitionedItemId = itemId,
                     ),
                 )
                 if (latest.workItems.showHistory) {
@@ -584,9 +709,11 @@ class ProjectSessionViewModel internal constructor(
                 if (error is UnauthorizedSessionException) {
                     hostRepository?.activeProfile?.value?.let { sessionExpiry?.expire(it) }
                 }
-                if (mutableState.value.sessionId != sid) return@onFailure
+                if (mutationEpoch != workItemsSessionEpoch || mutableState.value.sessionId != sid) return@onFailure
+                val offlineError = error is IOException || HomeBriefingHelpers.isConnectivityError(error.message)
                 val latest = mutableState.value
                 mutableState.value = latest.copy(
+                    isConnectionLost = latest.isConnectionLost || offlineError,
                     workItems = latest.workItems.copy(
                         isMutating = false,
                         errorMessage = error.message ?: "작업 상태를 변경하지 못했습니다",
@@ -614,10 +741,12 @@ class ProjectSessionViewModel internal constructor(
             true
         }
         val nextFilter = if (nextShow) itemId else null
+        val filterChanged = nextShow && nextFilter != current.workItems.historyFilterItemId
         mutableState.value = current.copy(
             workItems = current.workItems.copy(
                 showHistory = nextShow,
                 historyFilterItemId = nextFilter,
+                history = if (filterChanged) persistentListOf() else current.workItems.history,
             ),
         )
         if (nextShow) {
@@ -625,9 +754,35 @@ class ProjectSessionViewModel internal constructor(
         }
     }
 
+    private fun mergeMonotonicWorkItems(
+        existing: List<SessionWorkItem>,
+        incoming: List<SessionWorkItem>,
+    ): ImmutableList<SessionWorkItem> {
+        if (existing.isEmpty()) return incoming.toImmutableList()
+        val existingById = existing.associateBy { it.id }
+        return incoming.map { item ->
+            val prev = existingById[item.id]
+            if (prev != null && prev.revision > item.revision) prev else item
+        }.toImmutableList()
+    }
+
+    private fun buildTransitionIdempotencyKey(
+        sessionId: String,
+        itemId: String,
+        revision: Long,
+        targetStatus: SessionWorkItemStatus,
+        evidenceRef: String?,
+    ): String {
+        val encoded = "${sessionId.length}:$sessionId|${itemId.length}:$itemId|$revision|${targetStatus.wire}|${evidenceRef?.length ?: -1}:${evidenceRef.orEmpty()}"
+        val digest = MessageDigest.getInstance("SHA-256").digest(encoded.toByteArray(Charsets.UTF_8))
+        val hex = digest.take(8).joinToString("") { b -> "%02x".format(b.toInt() and 0xff) }
+        return "and-tr-$revision-${targetStatus.wire}-$hex"
+    }
+
     private fun loadWorkItemsInternal(sessionId: String, preserveError: Boolean) {
         val repo = workItemsRepository ?: return
         workItemsJob?.cancel()
+        val epoch = workItemsSessionEpoch
         val generation = ++workItemsGeneration
         workItemsJob = viewModelScope.launch {
             val before = mutableState.value
@@ -641,11 +796,18 @@ class ProjectSessionViewModel internal constructor(
             }
             repo.listWorkItems(sessionId)
                 .onSuccess { snapshot ->
-                    if (generation != workItemsGeneration || mutableState.value.sessionId != sessionId) return@onSuccess
+                    if (epoch != workItemsSessionEpoch ||
+                        generation != workItemsGeneration ||
+                        visibleSessionId != sessionId ||
+                        mutableState.value.sessionId != sessionId
+                    ) {
+                        return@onSuccess
+                    }
                     val latest = mutableState.value
                     mutableState.value = latest.copy(
+                        isConnectionLost = false,
                         workItems = latest.workItems.copy(
-                            items = snapshot.workItems.toImmutableList(),
+                            items = mergeMonotonicWorkItems(latest.workItems.items, snapshot.workItems),
                             completionAuthority = snapshot.completionAuthority,
                             isRunDoneTruth = snapshot.isRunDoneTruth,
                             isLoading = false,
@@ -659,9 +821,17 @@ class ProjectSessionViewModel internal constructor(
                     if (error is UnauthorizedSessionException) {
                         hostRepository?.activeProfile?.value?.let { sessionExpiry?.expire(it) }
                     }
-                    if (generation != workItemsGeneration || mutableState.value.sessionId != sessionId) return@onFailure
+                    if (epoch != workItemsSessionEpoch ||
+                        generation != workItemsGeneration ||
+                        visibleSessionId != sessionId ||
+                        mutableState.value.sessionId != sessionId
+                    ) {
+                        return@onFailure
+                    }
+                    val offlineError = error is IOException || HomeBriefingHelpers.isConnectivityError(error.message)
                     val latest = mutableState.value
                     mutableState.value = latest.copy(
+                        isConnectionLost = latest.isConnectionLost || offlineError,
                         workItems = latest.workItems.copy(
                             isLoading = false,
                             errorMessage = latest.workItems.errorMessage ?: (error.message ?: "작업 체크리스트를 불러오지 못했습니다"),
@@ -674,6 +844,7 @@ class ProjectSessionViewModel internal constructor(
     private fun loadWorkItemHistoryInternal(sessionId: String, itemId: String?) {
         val repo = workItemsRepository ?: return
         workItemsHistoryJob?.cancel()
+        val epoch = workItemsSessionEpoch
         val generation = ++workItemsHistoryGeneration
         workItemsHistoryJob = viewModelScope.launch {
             val before = mutableState.value
@@ -684,9 +855,16 @@ class ProjectSessionViewModel internal constructor(
             }
             repo.listHistory(sessionId, itemId)
                 .onSuccess { snapshot ->
-                    if (generation != workItemsHistoryGeneration || mutableState.value.sessionId != sessionId) return@onSuccess
+                    if (epoch != workItemsSessionEpoch ||
+                        generation != workItemsHistoryGeneration ||
+                        visibleSessionId != sessionId ||
+                        mutableState.value.sessionId != sessionId
+                    ) {
+                        return@onSuccess
+                    }
                     val latest = mutableState.value
                     mutableState.value = latest.copy(
+                        isConnectionLost = false,
                         workItems = latest.workItems.copy(
                             history = snapshot.history.toImmutableList(),
                             completionAuthority = snapshot.completionAuthority,
@@ -700,9 +878,17 @@ class ProjectSessionViewModel internal constructor(
                     if (error is UnauthorizedSessionException) {
                         hostRepository?.activeProfile?.value?.let { sessionExpiry?.expire(it) }
                     }
-                    if (generation != workItemsHistoryGeneration || mutableState.value.sessionId != sessionId) return@onFailure
+                    if (epoch != workItemsSessionEpoch ||
+                        generation != workItemsHistoryGeneration ||
+                        visibleSessionId != sessionId ||
+                        mutableState.value.sessionId != sessionId
+                    ) {
+                        return@onFailure
+                    }
+                    val offlineError = error is IOException || HomeBriefingHelpers.isConnectivityError(error.message)
                     val latest = mutableState.value
                     mutableState.value = latest.copy(
+                        isConnectionLost = latest.isConnectionLost || offlineError,
                         workItems = latest.workItems.copy(
                             isLoadingHistory = false,
                             errorMessage = error.message ?: "작업 변경 이력을 불러오지 못했습니다",
@@ -1037,6 +1223,7 @@ class ProjectSessionViewModel internal constructor(
         pollJob?.cancel()
         realtimeJob?.cancel()
         workItemsJob?.cancel()
+        workItemsMutationJob?.cancel()
         workItemsHistoryJob?.cancel()
         super.onCleared()
     }

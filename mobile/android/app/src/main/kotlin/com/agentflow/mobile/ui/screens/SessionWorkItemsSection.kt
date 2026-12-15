@@ -14,7 +14,9 @@ import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -45,6 +47,7 @@ internal fun SessionWorkItemsSection(
     state: SessionWorkItemsUiState,
     canEdit: Boolean,
     lockReason: ProjectSessionComposerLockReason?,
+    isArchived: Boolean = false,
     actions: SessionWorkItemsActions,
     modifier: Modifier = Modifier,
 ) {
@@ -53,6 +56,17 @@ internal fun SessionWorkItemsSection(
     var draftTitle by remember(sessionId) { mutableStateOf("") }
     var draftAssignee by remember(sessionId) { mutableStateOf("") }
     var draftConstraint by remember(sessionId) { mutableStateOf("") }
+    var handledCreateSeq by remember(sessionId) { mutableLongStateOf(state.createSuccessSeq) }
+
+    LaunchedEffect(sessionId, state.createSuccessSeq) {
+        if (state.createSuccessSeq > handledCreateSeq) {
+            handledCreateSeq = state.createSuccessSeq
+            draftTitle = ""
+            draftAssignee = ""
+            draftConstraint = ""
+            showComposer = false
+        }
+    }
 
     val openCount = state.items.count { !it.status.isTerminal }
     val totalCount = state.items.size
@@ -122,27 +136,32 @@ internal fun SessionWorkItemsSection(
             )
         }
 
-        if (!canEdit && lockReason != null) {
-            val readOnlyBody = when (lockReason) {
-                ProjectSessionComposerLockReason.READ_ONLY ->
+        if (!canEdit) {
+            val readOnlyBody = when {
+                lockReason == ProjectSessionComposerLockReason.READ_ONLY ->
                     "보기만 권한(mobile:readonly)에서는 작업 항목 조회와 이력 확인만 가능합니다."
-                ProjectSessionComposerLockReason.AUTH_EXPIRED ->
+                lockReason == ProjectSessionComposerLockReason.AUTH_EXPIRED ->
                     "기기 인증이 해제되거나 만료되어 작업 항목을 변경할 수 없습니다."
-                ProjectSessionComposerLockReason.OFFLINE ->
+                lockReason == ProjectSessionComposerLockReason.OFFLINE ->
                     "오프라인 상태에서는 작업 항목을 수정할 수 없습니다."
-                ProjectSessionComposerLockReason.ESTOP ->
+                lockReason == ProjectSessionComposerLockReason.ESTOP ->
                     "전체 정지 중에는 작업 항목을 수정할 수 없습니다."
-                ProjectSessionComposerLockReason.HOST_MAINTENANCE ->
+                lockReason == ProjectSessionComposerLockReason.HOST_MAINTENANCE ->
                     "호스트 점검 중에는 작업 항목을 수정할 수 없습니다."
-                ProjectSessionComposerLockReason.SYNCING ->
+                lockReason == ProjectSessionComposerLockReason.SYNCING ->
                     "세션 상태를 동기화하고 있습니다…"
+                isArchived ->
+                    "보관된 세션에서는 작업 항목 조회와 이력 확인만 가능합니다."
+                else -> null
             }
-            Text(
-                text = readOnlyBody,
-                style = MaterialTheme.typography.bodySmall,
-                color = tokens.fg3,
-                modifier = Modifier.testTag("work_items_lock_notice"),
-            )
+            if (readOnlyBody != null) {
+                Text(
+                    text = readOnlyBody,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = tokens.fg3,
+                    modifier = Modifier.testTag("work_items_lock_notice"),
+                )
+            }
         }
 
         if (state.isLoading && state.items.isEmpty()) {
@@ -165,10 +184,13 @@ internal fun SessionWorkItemsSection(
             ) {
                 state.items.forEach { item ->
                     SessionWorkItemRow(
+                        sessionId = sessionId,
                         item = item,
                         canEdit = canEdit && !state.isMutating,
-                        onTransition = { nextStatus ->
-                            actions.onTransitionItem(item.id, nextStatus, null)
+                        transitionSuccessSeq = state.transitionSuccessSeq,
+                        lastTransitionedItemId = state.lastTransitionedItemId,
+                        onTransition = { nextStatus, evidenceRef ->
+                            actions.onTransitionItem(item.id, nextStatus, evidenceRef)
                         },
                         onShowHistory = { actions.onToggleHistory(item.id) },
                     )
@@ -229,6 +251,7 @@ internal fun SessionWorkItemsSection(
                     SecondaryActionButton(
                         label = "취소",
                         onClick = { showComposer = false },
+                        enabled = !state.isMutating,
                         modifier = Modifier.weight(1f),
                     )
                     PrimaryActionButton(
@@ -241,10 +264,6 @@ internal fun SessionWorkItemsSection(
                                     draftAssignee.trim().ifEmpty { null },
                                     draftConstraint.trim().ifEmpty { null },
                                 )
-                                draftTitle = ""
-                                draftAssignee = ""
-                                draftConstraint = ""
-                                showComposer = false
                             }
                         },
                         enabled = !state.isMutating && draftTitle.trim().isNotEmpty(),
@@ -268,12 +287,27 @@ internal fun SessionWorkItemsSection(
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun SessionWorkItemRow(
+    sessionId: String,
     item: SessionWorkItem,
     canEdit: Boolean,
-    onTransition: (SessionWorkItemStatus) -> Unit,
+    transitionSuccessSeq: Long,
+    lastTransitionedItemId: String?,
+    onTransition: (SessionWorkItemStatus, String?) -> Unit,
     onShowHistory: () -> Unit,
 ) {
     val tokens = AgentFlowTokens.colors
+    var evidenceDraft by remember(sessionId, item.id) { mutableStateOf("") }
+    var handledTransitionSeq by remember(sessionId, item.id) { mutableLongStateOf(transitionSuccessSeq) }
+
+    LaunchedEffect(sessionId, item.id, transitionSuccessSeq, lastTransitionedItemId) {
+        if (transitionSuccessSeq > handledTransitionSeq) {
+            handledTransitionSeq = transitionSuccessSeq
+            if (lastTransitionedItemId == item.id) {
+                evidenceDraft = ""
+            }
+        }
+    }
+
     Column(
         modifier = Modifier
             .fillMaxWidth()
@@ -320,6 +354,25 @@ private fun SessionWorkItemRow(
             )
         }
         if (canEdit && !item.status.isTerminal) {
+            val fieldShape = RoundedCornerShape(AgentFlowRadius.md)
+            val fieldColors = OutlinedTextFieldDefaults.colors(
+                focusedTextColor = tokens.fg,
+                unfocusedTextColor = tokens.fg,
+                focusedBorderColor = tokens.action,
+                unfocusedBorderColor = tokens.line2,
+                focusedContainerColor = tokens.s1,
+                unfocusedContainerColor = tokens.s1,
+            )
+            val trimmedEvidence = evidenceDraft.trim()
+            OutlinedTextField(
+                value = evidenceDraft,
+                onValueChange = { evidenceDraft = it },
+                label = { Text("종결 근거 (완료 확인 시 필수)") },
+                singleLine = true,
+                shape = fieldShape,
+                colors = fieldColors,
+                modifier = Modifier.fillMaxWidth().testTag("work_item_evidence_input_${item.id}"),
+            )
             Column(
                 modifier = Modifier.fillMaxWidth(),
                 verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u),
@@ -331,13 +384,14 @@ private fun SessionWorkItemRow(
                     if (item.status != SessionWorkItemStatus.IN_PROGRESS) {
                         SecondaryActionButton(
                             label = "진행",
-                            onClick = { onTransition(SessionWorkItemStatus.IN_PROGRESS) },
+                            onClick = { onTransition(SessionWorkItemStatus.IN_PROGRESS, null) },
                             modifier = Modifier.weight(1f).testTag("work_item_start_${item.id}"),
                         )
                     }
                     SecondaryActionButton(
                         label = "완료 확인",
-                        onClick = { onTransition(SessionWorkItemStatus.VERIFIED_DONE) },
+                        onClick = { onTransition(SessionWorkItemStatus.VERIFIED_DONE, trimmedEvidence) },
+                        enabled = trimmedEvidence.isNotEmpty(),
                         modifier = Modifier.weight(1f).testTag("work_item_verify_${item.id}"),
                     )
                 }
@@ -347,7 +401,7 @@ private fun SessionWorkItemRow(
                 ) {
                     SecondaryActionButton(
                         label = "제외",
-                        onClick = { onTransition(SessionWorkItemStatus.DROPPED_BY_USER) },
+                        onClick = { onTransition(SessionWorkItemStatus.DROPPED_BY_USER, trimmedEvidence.ifEmpty { null }) },
                         modifier = Modifier.weight(1f).testTag("work_item_drop_${item.id}"),
                     )
                     SecondaryActionButton(

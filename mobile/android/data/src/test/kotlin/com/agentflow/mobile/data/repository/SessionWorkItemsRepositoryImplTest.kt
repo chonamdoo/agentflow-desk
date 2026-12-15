@@ -228,18 +228,43 @@ class SessionWorkItemsRepositoryImplTest {
         try {
             val stdRepo = SessionWorkItemsRepositoryImpl(FakeHostRepo(MobileScope.MOBILE_STANDARD.wire), buildApi(server))
 
-            server.enqueue(
-                MockResponse().setResponseCode(409).setBody(
-                    """{"error":{"code":"work_item_revision_conflict","message":"stale expectedRevision"}}""",
-                ),
-            )
-            val conflictErr = stdRepo.transitionWorkItem(
+            val beforeBlankEvidence = server.requestCount
+            val nullEvidenceErr = stdRepo.transitionWorkItem(
                 "sess-1",
                 "wi-1",
-                TransitionSessionWorkItemRequest(SessionWorkItemStatus.IN_PROGRESS, expectedRevision = 1L),
+                TransitionSessionWorkItemRequest(SessionWorkItemStatus.VERIFIED_DONE, expectedRevision = 2L, evidenceRef = null),
             ).exceptionOrNull()
-            assertTrue(conflictErr is SessionWorkItemConflictException)
-            assertEquals("work_item_revision_conflict", (conflictErr as SessionWorkItemConflictException).errorCode)
+            val blankEvidenceErr = stdRepo.transitionWorkItem(
+                "sess-1",
+                "wi-1",
+                TransitionSessionWorkItemRequest(SessionWorkItemStatus.VERIFIED_DONE, expectedRevision = 2L, evidenceRef = "   "),
+            ).exceptionOrNull()
+            assertTrue(nullEvidenceErr is IllegalArgumentException)
+            assertTrue(blankEvidenceErr is IllegalArgumentException)
+            assertEquals(beforeBlankEvidence, server.requestCount)
+
+            val conflictCases = listOf(
+                "work_item_revision_conflict" to "다른 기기에서 먼저 변경된 항목입니다",
+                "work_item_terminal_revival_blocked" to "이미 종결된 항목은 다시 열 수 없습니다",
+                "work_item_unmet_dependencies" to "선행 의존 항목이 아직 완료되지 않았습니다",
+                "work_item_idempotency_conflict" to "동일 요청 키로 다른 변경이 감지되었습니다",
+            )
+            for ((code, expectedSnippet) in conflictCases) {
+                server.enqueue(
+                    MockResponse().setResponseCode(409).setBody(
+                        """{"error":{"code":"$code","message":"server detail $code"}}""",
+                    ),
+                )
+                val err = stdRepo.transitionWorkItem(
+                    "sess-1",
+                    "wi-1",
+                    TransitionSessionWorkItemRequest(SessionWorkItemStatus.IN_PROGRESS, expectedRevision = 1L),
+                ).exceptionOrNull()
+                assertTrue(err is SessionWorkItemConflictException)
+                val conflict = err as SessionWorkItemConflictException
+                assertEquals(code, conflict.errorCode)
+                assertTrue("Expected '$expectedSnippet' in '${conflict.message}'", conflict.message.contains(expectedSnippet))
+            }
 
             server.enqueue(
                 MockResponse().setResponseCode(403).setBody(
@@ -249,7 +274,11 @@ class SessionWorkItemsRepositoryImplTest {
             val server403Err = stdRepo.transitionWorkItem(
                 "sess-1",
                 "wi-1",
-                TransitionSessionWorkItemRequest(SessionWorkItemStatus.VERIFIED_DONE, expectedRevision = 2L),
+                TransitionSessionWorkItemRequest(
+                    SessionWorkItemStatus.VERIFIED_DONE,
+                    expectedRevision = 2L,
+                    evidenceRef = "user:pr-1330-check",
+                ),
             ).exceptionOrNull()
             assertTrue(server403Err is SessionWorkItemForbiddenException)
 
