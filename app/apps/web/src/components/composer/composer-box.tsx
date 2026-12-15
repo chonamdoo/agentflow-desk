@@ -32,7 +32,12 @@ import {
   toInputAttachments,
 } from "./attachments";
 import { DictationStrip } from "./dictation-strip";
-import { forgetComposerFocus, rememberComposerFocus, takeReloadFocus } from "./reload-focus";
+import {
+  consumeReloadFocus,
+  forgetComposerFocus,
+  reloadFocusPending,
+  rememberComposerFocus,
+} from "./reload-focus";
 import { useDictation } from "./use-dictation";
 import { VoiceButton } from "./voice-button";
 
@@ -126,7 +131,8 @@ export function ComposerBox({
     (node: HTMLTextAreaElement | null) => {
       ref.current = node;
       if (!node || locked || initialFocusDoneRef.current) return;
-      if (!focusOnMount && !takeReloadFocus(draftKey)) return;
+      const reloadFocus = !focusOnMount && reloadFocusPending(draftKey);
+      if (!focusOnMount && !reloadFocus) return;
       if (
         node.disabled ||
         node.matches(":disabled") ||
@@ -145,6 +151,7 @@ export function ComposerBox({
         return;
       }
       initialFocusDoneRef.current = true;
+      if (reloadFocus) consumeReloadFocus();
       node.focus({ preventScroll: true });
     },
     [draftKey, focusOnMount, locked, ref],

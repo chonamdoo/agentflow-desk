@@ -183,6 +183,13 @@ test("reload after each width and keyboard transition keeps the run, draft and f
       await expect.poll(() => isFocused(page), `${label} focus after reload`).toBe(true);
       await expectNoHorizontalScroll(page, label);
     }
+
+    await page.getByLabel(MESSAGE).blur();
+    await page.setViewportSize(COMPACT);
+    await page.reload();
+    await expect(page.getByLabel(MESSAGE)).toHaveValue(draft);
+    await page.waitForTimeout(500);
+    expect(await isFocused(page), "an unfocused composer stays unfocused after reload").toBe(false);
   } finally {
     await context.close();
   }

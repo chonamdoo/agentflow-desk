@@ -37,8 +37,10 @@ function reloaded(): boolean {
   return nav?.type === "reload";
 }
 
-export function takeReloadFocus(draftKey: string): boolean {
-  if (restored || !reloaded() || read() !== draftKey) return false;
+export function reloadFocusPending(draftKey: string): boolean {
+  return !restored && reloaded() && read() === draftKey;
+}
+
+export function consumeReloadFocus(): void {
   restored = true;
-  return true;
 }
