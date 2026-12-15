@@ -802,46 +802,187 @@ fn parse_ahead_behind(tracking: &str) -> (u64, u64) {
     (ahead, behind)
 }
 
-fn parse_git_status_output(raw: &str) -> (Option<String>, u64, u64, Vec<Value>) {
+const MAX_GIT_STATUS_FILES: usize = 1_000;
+const MAX_GIT_STATUS_STDOUT_BYTES: usize = 2 * 1024 * 1024;
+const GIT_STATUS_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
+fn is_sensitive_untracked_git_status_path(rel_path: &str) -> bool {
+    if af_protocol::policy::is_forbidden_config_filename(rel_path)
+        || af_policy::is_protected_write_target(rel_path, &[])
+    {
+        return true;
+    }
+    for seg in rel_path.split('/') {
+        if seg.is_empty() {
+            continue;
+        }
+        if af_protocol::policy::is_forbidden_config_filename(seg) {
+            return true;
+        }
+        let lower = seg.to_ascii_lowercase();
+        if matches!(
+            lower.as_str(),
+            ".ssh" | ".gnupg" | ".aws" | ".git" | ".agent-flow" | ".claude" | ".codex" | ".gemini"
+        ) {
+            return true;
+        }
+    }
+    false
+}
+
+fn parse_git_status_output_z(
+    raw: &[u8],
+    max_files: usize,
+) -> (Option<String>, u64, u64, Vec<Value>, bool) {
+    let parsed = crate::swarm_scope_core::parse_porcelain_v1_z_entries(raw);
     let mut branch: Option<String> = None;
     let mut ahead = 0u64;
     let mut behind = 0u64;
-    let mut files = Vec::new();
-    for line in raw.lines() {
-        if let Some(rest) = line.strip_prefix("## ") {
-            let head = rest.strip_prefix("No commits yet on ").unwrap_or(rest);
-            let (b_raw, tracking) = match head.split_once("...") {
-                Some((local, remote_info)) => (local, Some(remote_info)),
-                None => (head, None),
-            };
-            let b = b_raw.trim();
-            if !b.is_empty() {
-                branch = Some(b.to_string());
-            }
-            if let Some(track) = tracking {
-                (ahead, behind) = parse_ahead_behind(track);
-            }
-            continue;
+    if let Some(rest) = parsed.branch_header {
+        let head = rest.strip_prefix("No commits yet on ").unwrap_or(&rest);
+        let (b_raw, tracking) = match head.split_once("...") {
+            Some((local, remote_info)) => (local, Some(remote_info)),
+            None => (head, None),
+        };
+        let b = b_raw.trim();
+        if !b.is_empty() {
+            branch = Some(b.to_string());
         }
-        if line.len() < 4 {
-            continue;
+        if let Some(track) = tracking {
+            (ahead, behind) = parse_ahead_behind(track);
         }
-        let index_status = line.as_bytes()[0] as char;
-        let worktree_status = line.as_bytes()[1] as char;
-        let path_part = line[3..].trim();
-        let file_path = path_part
-            .rsplit(" -> ")
-            .next()
-            .unwrap_or(path_part)
-            .to_string();
-        files.push(json!({
-            "path": file_path,
-            "index": index_status.to_string(),
-            "workingTree": worktree_status.to_string(),
-            "status": format!("{index_status}{worktree_status}")
-        }));
     }
-    (branch, ahead, behind, files)
+    let mut files = Vec::new();
+    let mut truncated = false;
+    for entry in parsed.entries {
+        if entry.index == '?'
+            && entry.working_tree == '?'
+            && is_sensitive_untracked_git_status_path(&entry.path)
+        {
+            continue;
+        }
+        if files.len() >= max_files {
+            truncated = true;
+            break;
+        }
+        let mut item = json!({
+            "path": entry.path,
+            "index": entry.index.to_string(),
+            "workingTree": entry.working_tree.to_string(),
+            "status": format!("{}{}", entry.index, entry.working_tree)
+        });
+        if let Some(orig_path) = entry.orig_path
+            && let Some(obj) = item.as_object_mut()
+        {
+            obj.insert("origPath".to_string(), Value::String(orig_path));
+        }
+        files.push(item);
+    }
+    (branch, ahead, behind, files, truncated)
+}
+
+async fn run_git_status_porcelain_z(workdir: &Path) -> Result<(Vec<u8>, bool), String> {
+    use tokio::io::AsyncReadExt;
+
+    let mut cmd = crate::git_env::git_tokio_command();
+    crate::publish_credential::strip_publish_credential_env(&mut cmd);
+    cmd.env("GIT_OPTIONAL_LOCKS", "0")
+        .args([
+            "status",
+            "--porcelain=v1",
+            "-b",
+            "-z",
+            "--untracked-files=all",
+        ])
+        .current_dir(workdir)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| format!("Failed to spawn git: {e}"))?;
+    let mut stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| "Failed to capture git status stdout".to_string())?;
+    let stderr_handle = child.stderr.take().map(|err_pipe| {
+        tokio::spawn(async move {
+            let mut err_buf = Vec::new();
+            let _ = err_pipe.take(8192).read_to_end(&mut err_buf).await;
+            err_buf
+        })
+    });
+
+    let read_fut = async {
+        let mut buf = Vec::new();
+        let mut chunk = [0u8; 8192];
+        let mut stdout_truncated = false;
+        let mut nul_count = 0usize;
+        let max_nul_budget = MAX_GIT_STATUS_FILES.saturating_mul(2).saturating_add(16);
+        loop {
+            let n = stdout
+                .read(&mut chunk)
+                .await
+                .map_err(|e| format!("Failed reading git status stdout: {e}"))?;
+            if n == 0 {
+                break;
+            }
+            let remaining = MAX_GIT_STATUS_STDOUT_BYTES.saturating_sub(buf.len());
+            if n > remaining {
+                buf.extend_from_slice(&chunk[..remaining]);
+                stdout_truncated = true;
+                break;
+            }
+            buf.extend_from_slice(&chunk[..n]);
+            nul_count = nul_count.saturating_add(chunk[..n].iter().filter(|&&b| b == 0).count());
+            if nul_count >= max_nul_budget {
+                stdout_truncated = true;
+                break;
+            }
+        }
+        Ok::<(Vec<u8>, bool), String>((buf, stdout_truncated))
+    };
+
+    let (mut buf, stdout_truncated) = match tokio::time::timeout(GIT_STATUS_TIMEOUT, read_fut).await
+    {
+        Ok(res) => res?,
+        Err(_) => {
+            let _ = child.kill().await;
+            let _ = child.wait().await;
+            return Err("git status timed out".to_string());
+        }
+    };
+
+    if stdout_truncated {
+        drop(stdout);
+        let _ = child.kill().await;
+        let _ = child.wait().await;
+        if let Some(last_nul) = buf.iter().rposition(|&b| b == 0) {
+            buf.truncate(last_nul + 1);
+        } else {
+            buf.clear();
+        }
+        return Ok((buf, true));
+    }
+
+    let status = match tokio::time::timeout(GIT_STATUS_TIMEOUT, child.wait()).await {
+        Ok(Ok(st)) => st,
+        Ok(Err(e)) => return Err(format!("Failed waiting for git status: {e}")),
+        Err(_) => {
+            let _ = child.kill().await;
+            let _ = child.wait().await;
+            return Err("git status timed out".to_string());
+        }
+    };
+    if !status.success() {
+        let stderr_bytes = match stderr_handle {
+            Some(h) => h.await.unwrap_or_default(),
+            None => Vec::new(),
+        };
+        return Err(String::from_utf8_lossy(&stderr_bytes).into_owned());
+    }
+    Ok((buf, false))
 }
 
 fn split_unified_diff_by_file(raw: &str) -> Vec<(String, String, &str)> {
@@ -1318,15 +1459,8 @@ async fn handle_workbench(
 
     match (method, sub) {
         (&Method::GET, "git/status") => {
-            let out = match run_git_readonly(&workdir, &["status", "--porcelain=v1", "-b"]).await {
-                Ok(o) if o.status.success() => o,
-                Ok(o) => {
-                    return Some(ctx.err(
-                        StatusCode::INTERNAL_SERVER_ERROR,
-                        "git_status_failed",
-                        &String::from_utf8_lossy(&o.stderr),
-                    ));
-                }
+            let (raw_bytes, stdout_truncated) = match run_git_status_porcelain_z(&workdir).await {
+                Ok(res) => res,
                 Err(msg) => {
                     return Some(ctx.err(
                         StatusCode::INTERNAL_SERVER_ERROR,
@@ -1335,17 +1469,20 @@ async fn handle_workbench(
                     ));
                 }
             };
-            let raw = String::from_utf8_lossy(&out.stdout);
-            let (branch, ahead, behind, files) = parse_git_status_output(&raw);
+            let (branch, ahead, behind, files, entries_truncated) =
+                parse_git_status_output_z(&raw_bytes, MAX_GIT_STATUS_FILES);
+            let truncated = stdout_truncated || entries_truncated;
             Some(json_response_opts(
                 StatusCode::OK,
                 &json!({
-                    "clean": files.is_empty(),
+                    "clean": files.is_empty() && !truncated,
                     "branch": branch,
                     "baseBranch": session.base_branch,
                     "ahead": ahead,
                     "behind": behind,
-                    "files": files
+                    "files": files,
+                    "truncated": truncated,
+                    "pathEncoding": "raw"
                 }),
                 ctx.csp_host,
                 ctx.skip_csp,
@@ -1594,7 +1731,8 @@ async fn workbench_git_commit(ctx: &Batch3Context<'_>, workdir: &Path) -> Respon
         "git_commit_failed",
         move |workdir| async move {
             if !paths.is_empty() {
-                let mut add_args: Vec<&str> = Vec::with_capacity(paths.len() + 2);
+                let mut add_args: Vec<&str> = Vec::with_capacity(paths.len() + 3);
+                add_args.push("--literal-pathspecs");
                 add_args.push("add");
                 add_args.push("--");
                 for p in &paths {
@@ -1614,7 +1752,7 @@ async fn workbench_git_commit(ctx: &Batch3Context<'_>, workdir: &Path) -> Respon
                     }
                 }
             } else if stage_all {
-                match run_git(&workdir, &["add", "-A"]).await {
+                match run_git(&workdir, &["add", "-u"]).await {
                     Ok(o) if o.status.success() => {}
                     Ok(o) => {
                         return Err((
@@ -1625,6 +1763,57 @@ async fn workbench_git_commit(ctx: &Batch3Context<'_>, workdir: &Path) -> Respon
                     }
                     Err(msg) => {
                         return Err((StatusCode::INTERNAL_SERVER_ERROR, "git_commit_failed", msg));
+                    }
+                }
+                let untracked_out = match run_git_readonly(
+                    &workdir,
+                    &["ls-files", "--others", "--exclude-standard", "-z"],
+                )
+                .await
+                {
+                    Ok(o) if o.status.success() => o.stdout,
+                    Ok(o) => {
+                        return Err((
+                            StatusCode::CONFLICT,
+                            "git_commit_failed",
+                            String::from_utf8_lossy(&o.stderr).into_owned(),
+                        ));
+                    }
+                    Err(msg) => {
+                        return Err((StatusCode::INTERNAL_SERVER_ERROR, "git_commit_failed", msg));
+                    }
+                };
+                let safe_untracked: Vec<String> = untracked_out
+                    .split(|&b| b == 0)
+                    .filter(|raw| !raw.is_empty())
+                    .filter_map(|raw| std::str::from_utf8(raw).ok())
+                    .filter(|p| !is_sensitive_untracked_git_status_path(p))
+                    .map(ToString::to_string)
+                    .collect();
+                for chunk in safe_untracked.chunks(100) {
+                    let mut add_args: Vec<&str> = Vec::with_capacity(chunk.len() + 3);
+                    add_args.push("--literal-pathspecs");
+                    add_args.push("add");
+                    add_args.push("--");
+                    for p in chunk {
+                        add_args.push(p.as_str());
+                    }
+                    match run_git(&workdir, &add_args).await {
+                        Ok(o) if o.status.success() => {}
+                        Ok(o) => {
+                            return Err((
+                                StatusCode::CONFLICT,
+                                "git_commit_failed",
+                                String::from_utf8_lossy(&o.stderr).into_owned(),
+                            ));
+                        }
+                        Err(msg) => {
+                            return Err((
+                                StatusCode::INTERNAL_SERVER_ERROR,
+                                "git_commit_failed",
+                                msg,
+                            ));
+                        }
                     }
                 }
             }
@@ -2410,5 +2599,43 @@ mod workbench_subpath_tests {
         }
 
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn parse_git_status_output_z_preserves_utf8_spaces_arrows_renames_caps_and_hides_sensitive_untracked()
+     {
+        let mut raw = Vec::new();
+        raw.extend_from_slice(b"## main...origin/main [ahead 3, behind 2]\0");
+        raw.extend_from_slice("?? 한글 폴더/파일 -> 이름 .txt\0".as_bytes());
+        raw.extend_from_slice(b"??  lead-and-trail \0");
+        raw.extend_from_slice(b"R  renamed/new -> path.txt\0old/src.txt\0");
+        raw.extend_from_slice(b"?? dir-a/.env\0");
+        raw.extend_from_slice(b"?? dir-a/.env.local\0");
+        raw.extend_from_slice(b"?? .ssh/id_rsa\0");
+        raw.extend_from_slice(b"?? certs/server.pem\0");
+        raw.extend_from_slice(b"?? .agent-flow/state.json\0");
+        raw.extend_from_slice(b" M tracked.rs\0");
+
+        let (branch, ahead, behind, files, truncated) = super::parse_git_status_output_z(&raw, 100);
+        assert_eq!(branch.as_deref(), Some("main"));
+        assert_eq!(ahead, 3);
+        assert_eq!(behind, 2);
+        assert!(!truncated);
+        let paths: Vec<&str> = files.iter().filter_map(|f| f["path"].as_str()).collect();
+        assert_eq!(
+            paths,
+            vec![
+                "한글 폴더/파일 -> 이름 .txt",
+                " lead-and-trail ",
+                "renamed/new -> path.txt",
+                "tracked.rs"
+            ]
+        );
+        assert_eq!(files[2]["status"], "R ");
+        assert_eq!(files[2]["origPath"], "old/src.txt");
+
+        let (_, _, _, capped, is_truncated) = super::parse_git_status_output_z(&raw, 2);
+        assert_eq!(capped.len(), 2);
+        assert!(is_truncated);
     }
 }

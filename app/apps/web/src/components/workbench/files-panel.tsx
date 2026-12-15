@@ -83,14 +83,16 @@ function decodeGitQuotedPath(raw: string): string {
   return new TextDecoder("utf-8", { fatal: false }).decode(new Uint8Array(bytes));
 }
 
-function parseGitStatusPath(raw: string): {
+function parseGitStatusPath(
+  raw: string,
+  pathEncoding?: "raw" | "git-quoted",
+): {
   name: string;
   dir: string;
   isDir: boolean;
   normalizedPath: string;
 } {
-  const decoded = decodeGitQuotedPath(raw);
-  const normalized = decoded.replace(/\\/g, "/");
+  const normalized = pathEncoding === "raw" ? raw : decodeGitQuotedPath(raw);
   const isDir = normalized.endsWith("/");
   const stripped = normalized.replace(/\/+$/, "");
   const idx = stripped.lastIndexOf("/");
@@ -112,7 +114,7 @@ function parseGitStatusPath(raw: string): {
 }
 
 function literalBasename(path: string): string {
-  const idx = Math.max(path.lastIndexOf("/"), path.lastIndexOf("\\"));
+  const idx = path.lastIndexOf("/");
   return idx === -1 ? path : path.slice(idx + 1);
 }
 
@@ -381,9 +383,11 @@ export function FilesPanel({ sessionId }: { sessionId: string }) {
     };
   }, [sessionId]);
 
+  const pathEncoding = git.data?.pathEncoding;
+
   useEffect(() => {
     if (!git.data) return;
-    const normalizedEntries = git.data.files.map((f) => parseGitStatusPath(f.path));
+    const normalizedEntries = git.data.files.map((f) => parseGitStatusPath(f.path, pathEncoding));
     const currentKeys = normalizedEntries
       .map((p) => (p.isDir ? `${p.normalizedPath}/` : p.normalizedPath))
       .filter(Boolean);
@@ -403,28 +407,28 @@ export function FilesPanel({ sessionId }: { sessionId: string }) {
         setMdMode("preview");
       }
     }
-  }, [git.data, followChanges]);
+  }, [git.data, pathEncoding, followChanges]);
 
   const changedFiles = git.data?.files ?? [];
   const decodedGitFiles = useMemo(
     () =>
       git.data?.files.flatMap((f) => {
-        const parsed = parseGitStatusPath(f.path);
+        const parsed = parseGitStatusPath(f.path, pathEncoding);
         if (parsed.isDir || !parsed.normalizedPath) return [];
         return [{ ...f, path: parsed.normalizedPath }];
       }),
-    [git.data?.files],
+    [git.data?.files, pathEncoding],
   );
   const gitMetaByPath = useMemo(() => {
     const map = new Map<string, { letter: GitChangeLetter; colorClass: string }>();
     for (const f of changedFiles) {
-      const parsed = parseGitStatusPath(f.path);
+      const parsed = parseGitStatusPath(f.path, pathEncoding);
       if (parsed.normalizedPath) {
         map.set(parsed.normalizedPath, gitChangeMeta(f.status));
       }
     }
     return map;
-  }, [changedFiles]);
+  }, [changedFiles, pathEncoding]);
 
   const tree = useMemo(
     () => (list.data ? buildFileTree(list.data.entries, decodedGitFiles) : []),
@@ -610,7 +614,10 @@ export function FilesPanel({ sessionId }: { sessionId: string }) {
             </div>
             <div className="space-y-0.5">
               {topChanged.map((item) => {
-                const { name, dir, isDir, normalizedPath } = parseGitStatusPath(item.path);
+                const { name, dir, isDir, normalizedPath } = parseGitStatusPath(
+                  item.path,
+                  pathEncoding,
+                );
                 const meta = gitChangeMeta(item.status);
                 const displayName = name || normalizedPath || item.path;
                 return (

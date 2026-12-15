@@ -1,0 +1,378 @@
+import type {
+  InboxItem,
+  ItemOf,
+  Project,
+  Session,
+  SessionSnapshot,
+  Snapshot,
+} from "@codeden/contracts";
+import { act, fireEvent, screen, waitFor, within } from "@testing-library/react";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { createMockClient } from "@/lib/api/mock";
+import { makeSession } from "@/lib/api/mock/fixtures/helpers";
+import { HomePage } from "@/routes/home";
+import { InboxPage } from "@/routes/inbox";
+import { getDraft, useComposerStore } from "@/stores/composer";
+import { renderWithClient } from "./utils";
+
+function makeTestProject(baseSnap: Snapshot, id: string, name: string): Project {
+  const tpl = baseSnap.projects[0];
+  if (!tpl) throw new Error("expected template project in mock snapshot");
+  return { ...tpl, id, name };
+}
+
+function makeTestSessionSnapshot(
+  session: Session,
+  item: ItemOf<"approval_request">,
+): SessionSnapshot {
+  const rootThread = {
+    id: "t-root",
+    sessionId: session.id,
+    parentThreadId: null,
+    parentItemId: null,
+    title: null,
+    agentType: null,
+    createdAt: "2026-12-15T00:00:00.000Z",
+  };
+  return {
+    seq: 1,
+    session: { ...session, rootThreadId: "t-root" },
+    threads: [rootThread],
+    turns: [
+      {
+        id: "turn-1",
+        sessionId: session.id,
+        threadId: "t-root",
+        status: "running",
+        startedAt: "2026-12-15T00:00:00.000Z",
+        rowId: 1,
+        completedAt: null,
+        error: null,
+      },
+    ],
+    items: [
+      {
+        sessionId: session.id,
+        threadId: "t-root",
+        turnId: "turn-1",
+        position: 0,
+        item,
+        createdAt: "2026-12-15T00:00:00.000Z",
+        updatedAt: "2026-12-15T00:00:00.000Z",
+      },
+    ],
+    earlierTurns: 0,
+  };
+}
+
+afterEach(() => {
+  useComposerStore.setState({ drafts: {} });
+  vi.restoreAllMocks();
+});
+
+function makeApprovalInboxItem(overrides: Partial<InboxItem> = {}): InboxItem {
+  const id = overrides.id ?? "ib-apr-1";
+  return {
+    id,
+    kind: "approval",
+    status: "open",
+    priority: "high",
+    notify: "needs_you",
+    projectId: "p-phase2",
+    sessionId: "sess-phase2",
+    threadId: null,
+    itemId: "item-apr-1",
+    requestId: "req-phase2-1",
+    title: "파일 변경 승인 요청",
+    body: "src/app.tsx 수정 승인 필요",
+    issue: null,
+    pr: null,
+    resolution: null,
+    resolvedAt: null,
+    automationRunId: null,
+    attempts: 0,
+    createdAt: "2026-12-15T00:00:00Z",
+    updatedAt: "2026-12-15T00:00:00Z",
+    ...overrides,
+  };
+}
+
+function makeApprovalTranscriptItem(
+  overrides: Partial<ItemOf<"approval_request">> = {},
+): ItemOf<"approval_request"> {
+  return {
+    id: overrides.id ?? "item-apr-1",
+    kind: "approval_request",
+    status: "in_progress",
+    requestId: overrides.requestId ?? "req-phase2-1",
+    action: overrides.action ?? "file_change",
+    title: overrides.title ?? "Edit src/app.tsx",
+    paths: overrides.paths ?? ["src/app.tsx"],
+    toolName: overrides.toolName ?? "Edit",
+    toolInput: overrides.toolInput ?? {
+      file_path: "src/app.tsx",
+      old_string: "const v = 1;",
+      new_string: "const v = 2;",
+    },
+    options: ["allow_once", "deny"],
+    ...overrides,
+  };
+}
+
+describe("#1192 Web Phase 2: routes/inbox & routes/home wiring", () => {
+  it("deduplicates duplicate approval requests in InboxPage, renders ApprovalReviewDetail, and handles narrow back focus restore", async () => {
+    const base = createMockClient();
+    const baseSnap = await base.getSnapshot();
+    const project = makeTestProject(baseSnap, "p-phase2", "Phase2Repo");
+    const session: Session = makeSession({
+      id: "sess-phase2",
+      projectId: project.id,
+      role: "agent",
+      provider: "claude",
+      title: "Phase2 Agent",
+      purpose: "Phase2 Agent",
+      workKey: "task:phase2-1",
+      status: "waiting",
+    });
+    const dupOlder = makeApprovalInboxItem({
+      id: "ib-dup-old",
+      updatedAt: "2026-12-15T00:00:01Z",
+    });
+    const dupNewer = makeApprovalInboxItem({
+      id: "ib-dup-new",
+      updatedAt: "2026-12-15T00:00:05Z",
+    });
+    const snap: Snapshot = {
+      ...baseSnap,
+      projects: [project],
+      sessions: [session],
+      inbox: [dupOlder, dupNewer],
+    };
+    const transcriptItem = makeApprovalTranscriptItem();
+    const client = {
+      ...base,
+      getSnapshot: async () => snap,
+      listConflicts: async () => [],
+      getSessionSnapshot: async () => makeTestSessionSnapshot(session, transcriptItem),
+    };
+
+    renderWithClient(<InboxPage />, client, { withRouter: true });
+
+    await screen.findByTestId("approval-review-detail");
+    expect(document.getElementById("inbox-item-ib-dup-new")).toBeTruthy();
+    expect(document.getElementById("inbox-item-ib-dup-old")).toBeNull();
+
+    const openDetailBtn = screen.getByTestId("inbox-open-detail-ib-dup-new");
+    openDetailBtn.focus();
+    fireEvent.click(openDetailBtn);
+
+    const backBtn = await screen.findByTestId("inbox-detail-back-btn");
+    fireEvent.click(backBtn);
+    await waitFor(() => {
+      expect(screen.queryByTestId("inbox-detail-back-btn")).toBeNull();
+    });
+  });
+
+  it("shows ambiguous-ID fallback in InboxPage and returns safely to list on fallback click", async () => {
+    const base = createMockClient();
+    const baseSnap = await base.getSnapshot();
+    const project = makeTestProject(baseSnap, "p-amb", "AmbRepo");
+    const ambiguousItem = makeApprovalInboxItem({
+      id: "ib-amb-1",
+      projectId: project.id,
+      sessionId: "sess-missing-unknown",
+      requestId: "req-amb-1",
+      title: "모호 식별자 승인",
+    });
+    const snap: Snapshot = {
+      ...baseSnap,
+      projects: [project],
+      sessions: [],
+      inbox: [ambiguousItem],
+    };
+    const client = {
+      ...base,
+      getSnapshot: async () => snap,
+      listConflicts: async () => [],
+    };
+
+    renderWithClient(<InboxPage />, client, { withRouter: true });
+    const fallback = await screen.findByTestId("approval-review-ambiguous-fallback");
+    expect(fallback.textContent).toContain("session_not_uniquely_resolved");
+    const backToList = screen.getByTestId("approval-review-fallback-btn");
+    fireEvent.click(backToList);
+    expect(screen.getByTestId("inbox-inspector")).toBeTruthy();
+  });
+
+  it("fills original session composer draft from InboxPage ApprovalReviewDetail without auto-reject or auto-send", async () => {
+    const base = createMockClient();
+    const respondSpy = vi.spyOn(base, "respond");
+    const baseSnap = await base.getSnapshot();
+    const project = makeTestProject(baseSnap, "p-rev", "RevRepo");
+    const session: Session = makeSession({
+      id: "sess-rev",
+      projectId: project.id,
+      role: "agent",
+      provider: "claude",
+      title: "Rev Agent",
+      purpose: "Rev Agent",
+      workKey: "task:rev-1",
+      status: "waiting",
+    });
+    const item = makeApprovalInboxItem({
+      id: "ib-rev-1",
+      projectId: project.id,
+      sessionId: session.id,
+      requestId: "req-rev-1",
+      itemId: "item-rev-1",
+    });
+    const transcriptItem = makeApprovalTranscriptItem({
+      id: "item-rev-1",
+      requestId: "req-rev-1",
+    });
+    const snap: Snapshot = {
+      ...baseSnap,
+      projects: [project],
+      sessions: [session],
+      inbox: [item],
+    };
+    const client = {
+      ...base,
+      respond: respondSpy,
+      getSnapshot: async () => snap,
+      listConflicts: async () => [],
+      getSessionSnapshot: async () => makeTestSessionSnapshot(session, transcriptItem),
+    };
+
+    renderWithClient(<InboxPage />, client, { withRouter: true });
+    const detail = await screen.findByTestId("approval-review-detail");
+    const revInput = within(detail).getByTestId("approval-revision-input");
+    fireEvent.change(revInput, { target: { value: "문서만 수정하고 코드 파일은 제외해 주세요" } });
+    fireEvent.click(within(detail).getByTestId("approval-revision-fill-btn"));
+
+    await waitFor(() => {
+      const draft = getDraft(useComposerStore.getState(), session.id);
+      expect(draft.text).toContain("[수정 요청 · req-rev-1]");
+      expect(draft.text).toContain("문서만 수정하고 코드 파일은 제외해 주세요");
+    });
+    expect(respondSpy).not.toHaveBeenCalled();
+  });
+
+  it("prioritizes deduped open approvals above starter suggestions on HomePage and protects active drafts", async () => {
+    const base = createMockClient();
+    const baseSnap = await base.getSnapshot();
+    const project = makeTestProject(baseSnap, "p-home-apr", "HomeAprRepo");
+    const session: Session = makeSession({
+      id: "sess-home-apr",
+      projectId: project.id,
+      role: "agent",
+      provider: "claude",
+      title: "Home Agent",
+      purpose: "Home Agent",
+      workKey: "task:home-apr",
+      status: "waiting",
+    });
+    const dupA = makeApprovalInboxItem({
+      id: "ib-home-old",
+      projectId: project.id,
+      sessionId: session.id,
+      requestId: "req-home-1",
+      title: "홈 우선 승인 요청",
+      updatedAt: "2026-12-15T00:00:01Z",
+    });
+    const dupB = makeApprovalInboxItem({
+      id: "ib-home-new",
+      projectId: project.id,
+      sessionId: session.id,
+      requestId: "req-home-1",
+      title: "홈 우선 승인 요청",
+      updatedAt: "2026-12-15T00:00:09Z",
+    });
+    const snap: Snapshot = {
+      ...baseSnap,
+      projects: [project],
+      sessions: [session],
+      roleSessions: { orchestrator: null, pms: {} },
+      inbox: [dupA, dupB],
+    };
+    const client = {
+      ...base,
+      getSnapshot: async () => snap,
+    };
+
+    renderWithClient(<HomePage />, client, { withRouter: true });
+
+    const pendingSection = await screen.findByTestId("home-pending-approvals");
+    const starterBtn = await screen.findByTestId("home-starter-writing");
+    expect(
+      pendingSection.compareDocumentPosition(starterBtn) & Node.DOCUMENT_POSITION_FOLLOWING,
+    ).toBeTruthy();
+
+    expect(pendingSection.textContent).toContain("확인이 필요한 요청 · 1");
+    expect(within(pendingSection).getByTestId("home-pending-approvals-all-link")).toBeTruthy();
+    expect(
+      within(pendingSection).getByTestId("home-pending-approval-row-ib-home-new"),
+    ).toBeTruthy();
+    expect(
+      within(pendingSection).queryByTestId("home-pending-approval-row-ib-home-old"),
+    ).toBeNull();
+
+    const composer = screen.getByRole("textbox");
+    act(() => {
+      fireEvent.change(composer, { target: { value: "작성 중인 초안 문장" } });
+    });
+    expect(await screen.findByTestId("home-draft-protected-notice")).toBeTruthy();
+  });
+
+  it("R6 synthetic UI stress (strictly separate from server LIMIT 200): handles 1,000 identical-title requests distinctly without mixing target IDs", async () => {
+    const base = createMockClient();
+    const baseSnap = await base.getSnapshot();
+    const project = makeTestProject(baseSnap, "p-1000", "Synthetic1000Repo");
+    const session: Session = makeSession({
+      id: "sess-1000",
+      projectId: project.id,
+      role: "agent",
+      provider: "claude",
+      title: "Synthetic Agent",
+      purpose: "Synthetic Agent",
+      workKey: "task:synth-1000",
+      status: "waiting",
+    });
+    const syntheticItems: InboxItem[] = Array.from({ length: 1000 }, (_, i) =>
+      makeApprovalInboxItem({
+        id: `ib-synth-${i}`,
+        projectId: project.id,
+        sessionId: session.id,
+        requestId: `req-synth-${i}`,
+        itemId: `item-synth-${i}`,
+        title: "동일 제목 승인 요청",
+        createdAt: `2026-12-15T00:${String(Math.floor(i / 60)).padStart(2, "0")}:${String(i % 60).padStart(2, "0")}Z`,
+        updatedAt: `2026-12-15T00:${String(Math.floor(i / 60)).padStart(2, "0")}:${String(i % 60).padStart(2, "0")}Z`,
+      }),
+    );
+    const snap: Snapshot = {
+      ...baseSnap,
+      projects: [project],
+      sessions: [session],
+      inbox: syntheticItems,
+    };
+    const client = {
+      ...base,
+      getSnapshot: async () => snap,
+      listConflicts: async () => [],
+      getSessionSnapshot: async () => ({
+        seq: 1,
+        session: { ...session, rootThreadId: "t-root" },
+        threads: [],
+        turns: [],
+        items: [],
+        earlierTurns: 0,
+      }),
+    };
+
+    renderWithClient(<InboxPage focusItemId="ib-synth-999" />, client, { withRouter: true });
+    const missingDetail = await screen.findByTestId("approval-review-missing-detail");
+    expect(missingDetail.textContent).toContain("req-synth-999");
+    expect(document.getElementById("inbox-item-ib-synth-999")?.dataset.focused).toBe("true");
+  });
+});
