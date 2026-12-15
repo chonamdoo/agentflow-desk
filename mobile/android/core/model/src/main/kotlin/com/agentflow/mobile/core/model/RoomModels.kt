@@ -390,6 +390,12 @@ sealed interface DeskRealtimeEvent {
     }
 
     @Immutable
+    data class SessionWorkItemsUpdated(
+        val sessionId: String,
+        override val timestampEpochMs: Long,
+    ) : DeskRealtimeEvent
+
+    @Immutable
     data class BotChatProgress(
         val botId: String,
         val conversationId: String,
