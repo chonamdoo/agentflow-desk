@@ -1,0 +1,229 @@
+package com.agentflow.mobile
+
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.width
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.test.assertCountEquals
+import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.junit4.v2.createComposeRule
+import androidx.compose.ui.test.onAllNodesWithText
+import androidx.compose.ui.test.onNodeWithText
+import androidx.compose.ui.test.performClick
+import androidx.compose.ui.unit.dp
+import com.agentflow.mobile.core.designsystem.theme.AgentFlowTheme
+import com.agentflow.mobile.core.model.ActionClass
+import com.agentflow.mobile.core.model.ApprovalFeedState
+import com.agentflow.mobile.core.model.ApprovalReadFailureKind
+import com.agentflow.mobile.core.model.ApprovalScreenReadState
+import com.agentflow.mobile.core.model.DeskSnapshot
+import com.agentflow.mobile.core.model.EstopState
+import com.agentflow.mobile.core.model.HostProfile
+import com.agentflow.mobile.core.model.TailscaleTransportKind
+import com.agentflow.mobile.core.network.dto.BotApprovalDto
+import com.agentflow.mobile.core.network.dto.NeedsYouDescriptorDto
+import com.agentflow.mobile.data.mapper.DeskMappers
+import com.agentflow.mobile.domain.mvi.HomeUiState
+import com.agentflow.mobile.domain.mvi.InboxUiState
+import com.agentflow.mobile.ui.screens.ApprovalScreen
+import com.agentflow.mobile.ui.screens.BoardScreen
+import com.agentflow.mobile.ui.screens.resolveApprovalDetailReadState
+import org.junit.Assert.assertEquals
+import org.junit.Rule
+import org.junit.Test
+import org.junit.runner.RunWith
+import org.robolectric.RobolectricTestRunner
+import org.robolectric.annotation.Config
+
+@RunWith(RobolectricTestRunner::class)
+@Config(sdk = [34], qualifiers = "w360dp-h740dp-xhdpi")
+class ApprovalEmptyErrorParityTest {
+
+    @get:Rule
+    val composeRule = createComposeRule()
+
+    private fun host() = HostProfile(
+        id = "host-811",
+        displayName = "Studio Mac",
+        baseUrl = "https://desk.tail9f.ts.net",
+        transportKind = TailscaleTransportKind.TAILSCALE_MAGIC_DNS,
+        isActive = true,
+    )
+
+    private fun emptySnapshot() = DeskSnapshot(
+        serverVersion = "0.8.0",
+        generatedAt = "2026-12-14T00:00:00Z",
+        estop = EstopState(active = false),
+        bots = emptyList(),
+        approvals = emptyList(),
+        rooms = emptyList(),
+        boardCards = emptyList(),
+        notifications = emptyList(),
+        evidence = emptyList(),
+        orchestratorSessionId = null,
+        approvalFeedState = ApprovalFeedState.Loaded(emptyList()),
+    )
+
+    @Test
+    fun boardScreenRendersAuthoritativeEmptyWithoutFixedTopStopAndKeepsWarmErrorRetryDistinct() {
+        var retried = 0
+        composeRule.setContent {
+            AgentFlowTheme(darkTheme = true) {
+                Box(Modifier.width(360.dp).fillMaxSize()) {
+                    BoardScreen(
+                        state = HomeUiState(activeHost = host(), snapshot = emptySnapshot()),
+                        unreadCount = 0,
+                        estopActive = false,
+                        nowMs = 1_765_000_000_000L,
+                        onSelectFilter = {},
+                        onOpenSettings = {},
+                        onOpenNotifications = {},
+                        onOpenHalt = {},
+                        onOpenCard = {},
+                        onRetry = { retried += 1 },
+                        onOpenPairing = {},
+                    )
+                }
+            }
+        }
+        composeRule.onNodeWithText("확인 0").assertIsDisplayed()
+        composeRule.onNodeWithText("확인할 항목이 없습니다").assertIsDisplayed()
+        composeRule.onAllNodesWithText("정지").assertCountEquals(0)
+        assertEquals(0, retried)
+    }
+
+    @Test
+    fun boardScreenShowsWarmNetworkErrorWithRetryAndNeverCollapsesToEmpty() {
+        var retried = 0
+        composeRule.setContent {
+            AgentFlowTheme(darkTheme = false) {
+                Box(Modifier.width(360.dp).fillMaxSize()) {
+                    BoardScreen(
+                        state = HomeUiState(
+                            activeHost = host(),
+                            snapshot = emptySnapshot(),
+                            errorMessage = "Failed to connect to /127.0.0.1:19122",
+                        ),
+                        unreadCount = 0,
+                        estopActive = false,
+                        nowMs = 1_765_000_000_000L,
+                        onSelectFilter = {},
+                        onOpenSettings = {},
+                        onOpenNotifications = {},
+                        onOpenHalt = {},
+                        onOpenCard = {},
+                        onRetry = { retried += 1 },
+                        onOpenPairing = {},
+                    )
+                }
+            }
+        }
+        composeRule.onNodeWithText("최신 상태를 받지 못했습니다").assertIsDisplayed()
+        composeRule.onNodeWithText("다시 시도").assertIsDisplayed().performClick()
+        assertEquals(1, retried)
+        composeRule.onAllNodesWithText("확인할 항목이 없습니다").assertCountEquals(0)
+    }
+
+    @Test
+    fun mapperReadsBotExplanationFieldFromApprovalDto() {
+        val dto = BotApprovalDto(
+            approvalId = "apr-811",
+            botId = "bot-1",
+            botName = "PR 리뷰",
+            runId = "run-1",
+            actionId = "docs.approve",
+            actionClass = "write_external",
+            descriptor = NeedsYouDescriptorDto(tool = "docs.approve", target = "README.md", actionClass = "write_external"),
+            payloadSha256 = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+            policyEpoch = 1,
+            reversible = true,
+            tainted = false,
+            status = "pending",
+            botExplanation = "README.md 변경을 반영하기 전에 소유자 확인을 요청합니다.",
+        )
+        val mapped = DeskMappers.mapApproval(dto, null)
+        assertEquals("README.md 변경을 반영하기 전에 소유자 확인을 요청합니다.", mapped.botProseNote)
+        assertEquals(ActionClass.WRITE_EXTERNAL, mapped.descriptor.actionClass)
+
+        val scopedDto = dto.copy(
+            approvalId = "apr-811-scoped",
+            actionId = "file.edit",
+            actionClass = "write_scoped",
+            descriptor = NeedsYouDescriptorDto(tool = "file.edit", target = "README.md", actionClass = "write_scoped"),
+        )
+        val scopedMapped = DeskMappers.mapApproval(scopedDto, null)
+        assertEquals(ActionClass.WRITE_LOCAL, scopedMapped.descriptor.actionClass)
+        assertEquals(ActionClass.WRITE_LOCAL, ActionClass.fromWire("write_scoped"))
+    }
+
+    @Test
+    fun approvalDetailPreservesForbiddenReadStateWhenHomeSnapshotFailsWith403() {
+        val forbidden = ApprovalScreenReadState.Error(
+            kind = ApprovalReadFailureKind.FORBIDDEN,
+            message = "스냅샷 조회 실패 (HTTP 403)",
+            httpStatus = 403,
+        )
+        val homeState = HomeUiState(
+            activeHost = host(),
+            errorMessage = "스냅샷 조회 실패 (HTTP 403)",
+        )
+        val resolved = resolveApprovalDetailReadState(forbidden, homeState)
+        assertEquals(forbidden, resolved)
+
+        var retried = 0
+        composeRule.setContent {
+            AgentFlowTheme(darkTheme = true) {
+                Box(Modifier.width(360.dp).fillMaxSize()) {
+                    ApprovalScreen(
+                        item = null,
+                        inbox = InboxUiState(readState = forbidden),
+                        nowMs = 1_765_000_000_000L,
+                        dispatch = {},
+                        onBack = {},
+                        readStateOverride = resolved,
+                        onRetry = { retried += 1 },
+                    )
+                }
+            }
+        }
+        composeRule.onNodeWithText("승인 요청 권한이 없습니다").assertIsDisplayed()
+        composeRule.onNodeWithText("스냅샷 조회 실패 (HTTP 403)").assertIsDisplayed()
+        composeRule.onAllNodesWithText("승인 서버에 연결할 수 없습니다").assertCountEquals(0)
+        composeRule.onNodeWithText("다시 시도").assertIsDisplayed().performClick()
+        assertEquals(1, retried)
+    }
+
+    @Test
+    fun approvalDetailPreservesMalformedResponseWithoutRawParserLeak() {
+        val malformed = ApprovalScreenReadState.Error(
+            kind = ApprovalReadFailureKind.MALFORMED_RESPONSE,
+            message = "스냅샷 응답 형식을 해석하지 못했습니다. 잠시 후 다시 시도하세요.",
+        )
+        val homeState = HomeUiState(
+            activeHost = host(),
+            errorMessage = "Unexpected JSON token at offset 0: Expected start of the object",
+        )
+        val resolved = resolveApprovalDetailReadState(malformed, homeState)
+        assertEquals(malformed, resolved)
+
+        composeRule.setContent {
+            AgentFlowTheme(darkTheme = false) {
+                Box(Modifier.width(360.dp).fillMaxSize()) {
+                    ApprovalScreen(
+                        item = null,
+                        inbox = InboxUiState(readState = malformed),
+                        nowMs = 1_765_000_000_000L,
+                        dispatch = {},
+                        onBack = {},
+                        readStateOverride = resolved,
+                        onRetry = {},
+                    )
+                }
+            }
+        }
+        composeRule.onNodeWithText("승인 요청 형식을 해석하지 못했습니다").assertIsDisplayed()
+        composeRule.onNodeWithText("스냅샷 응답 형식을 해석하지 못했습니다. 잠시 후 다시 시도하세요.").assertIsDisplayed()
+        composeRule.onAllNodesWithText("승인 서버에 연결할 수 없습니다").assertCountEquals(0)
+        composeRule.onAllNodesWithText("Unexpected JSON", substring = true).assertCountEquals(0)
+    }
+}

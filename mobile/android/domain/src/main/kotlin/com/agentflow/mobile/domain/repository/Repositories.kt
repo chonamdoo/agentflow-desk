@@ -238,6 +238,8 @@ data class HomeInstructionReceipt(
 enum class RecentSessionLogin { REQUIRED, EXPIRED }
 
 interface QuickInstructionRepository {
+    suspend fun recentProjectMaterialKind(host: HostProfile, projectId: String): Result<String?> =
+        Result.success(null)
     suspend fun recentSessionLogin(host: HostProfile, session: ProjectSessionSummary): Result<RecentSessionLogin?> =
         Result.success(null)
     suspend fun resolveSession(): Result<ProjectSessionSummary>

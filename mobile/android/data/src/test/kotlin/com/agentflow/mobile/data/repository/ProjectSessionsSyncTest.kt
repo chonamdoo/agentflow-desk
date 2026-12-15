@@ -11,6 +11,8 @@ import com.agentflow.mobile.core.network.dto.AfProjectStateDto
 import com.agentflow.mobile.core.network.dto.AfRunDto
 import com.agentflow.mobile.core.network.dto.AfStateDto
 import com.agentflow.mobile.core.network.dto.ProjectDto
+import com.agentflow.mobile.core.network.dto.ProjectMaterialKindDto
+import com.agentflow.mobile.core.network.dto.ProjectMaterialKindsDto
 import com.agentflow.mobile.core.network.dto.SendMessageRequestDto
 import com.agentflow.mobile.core.network.dto.SendMessageResponseDto
 import com.agentflow.mobile.core.network.dto.SessionDetailResponseDto
@@ -364,6 +366,35 @@ class ProjectSessionsSyncTest {
             assertEquals(next, hosts.activeProfile.value)
             assertEquals(0, other.requestCount)
         }
+    }
+
+    @Test
+    fun materialSuggestionRequiresBothProjectIdsAndTheOriginalPairing() = runTest {
+        val hosts = FakeHostRepo("mobile:standard")
+        val host = requireNotNull(hosts.activeProfile.value)
+        val registry = ActiveHostRegistry().apply { update(host.baseUrl, null, host.id, host.pairedAtEpochMs) }
+        var item = ProjectMaterialKindDto("project", "code")
+        var responseProject = "project"
+        var replaceBinding = false
+        val api = object : StubApiService() {
+            override suspend fun getRecentProjectMaterialKind(projectId: String, binding: HostBinding): Response<ProjectMaterialKindsDto> {
+                assertEquals("project", projectId)
+                assertTrue(registry.snapshot()?.binding === binding)
+                if (replaceBinding) registry.update(host.baseUrl, null, host.id, host.pairedAtEpochMs + 1)
+                return Response.success(ProjectMaterialKindsDto(responseProject, listOf(item)))
+            }
+        }
+        val repo = QuickInstructionRepositoryImpl(hosts, api, registry)
+        suspend fun readKind() = repo.recentProjectMaterialKind(host, "project").getOrThrow()
+        assertEquals("code", readKind())
+        responseProject = "other"
+        assertNull(readKind())
+        responseProject = "project"
+        item = item.copy(projectId = "other")
+        assertNull(readKind())
+        item = item.copy(projectId = "project")
+        replaceBinding = true
+        assertNull(readKind())
     }
 
     @Test

@@ -171,6 +171,7 @@ fun BriefingScreen(
     onChoiceSelected: (String) -> Unit = {},
     onOpenProjectSession: (projectId: String, projectName: String, sessionId: String) -> Unit = { _, _, _ -> },
     onRecentSessionLogin: suspend (HostProfile, ProjectSessionSummary) -> RecentSessionLogin? = { _, _ -> null },
+    onReadMaterialKind: suspend (HostProfile, String) -> String? = { _, _ -> null },
     modifier: Modifier = Modifier,
 ) {
     val tokens = AgentFlowTokens.colors
@@ -362,6 +363,8 @@ fun BriefingScreen(
                     onOpenProjectSession = onOpenProjectSession,
                     activeHost = home.activeHost,
                     onRecentSessionLogin = onRecentSessionLogin,
+                    canReadMaterials = home.snapshot?.projectMaterialsAvailable == true,
+                    onReadMaterialKind = onReadMaterialKind,
                     onClickHeroPill = { heroStatusPill?.let { handlePillAction(it.action) } },
                     onSelectStarter = handleStarterSelected,
                 )
@@ -640,7 +643,7 @@ private fun HomeTopChrome(
 ) {
     val tokens = AgentFlowTokens.colors
     val config = LocalConfiguration.current
-    val minHeight = if (config.screenHeightDp <= 760 && config.screenWidthDp <= 760) 60.dp else 72.dp
+    val minHeight = com.agentflow.mobile.ui.components.tabTopBarMinHeight(config.screenWidthDp, config.screenHeightDp)
     Row(
         modifier = modifier
             .fillMaxWidth()
@@ -767,12 +770,11 @@ private fun FloatingConnectionStatusPill(
             horizontalArrangement = Arrangement.spacedBy(7.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            Box(
-                modifier = Modifier
-                    .size(7.dp)
-                    .clip(CircleShape)
-                    .background(toneColor, CircleShape),
-            )
+            if (pill.tone == StatusTone.DONE) {
+                Icon(DsIcons.Device, null, Modifier.size(18.dp), tint = textColor)
+            } else {
+                Box(Modifier.size(7.dp).clip(CircleShape).background(toneColor, CircleShape))
+            }
             Text(
                 text = pill.label,
                 style = MaterialTheme.typography.labelLarge,
@@ -802,6 +804,8 @@ private fun HomeIdleCanvas(
     onOpenProjectSession: (projectId: String, projectName: String, sessionId: String) -> Unit,
     activeHost: HostProfile?,
     onRecentSessionLogin: suspend (HostProfile, ProjectSessionSummary) -> RecentSessionLogin?,
+    canReadMaterials: Boolean,
+    onReadMaterialKind: suspend (HostProfile, String) -> String?,
     onClickHeroPill: () -> Unit,
     onSelectStarter: (HomeStarterItem, FocusRequester) -> Unit,
     modifier: Modifier = Modifier,
@@ -999,8 +1003,17 @@ private fun HomeIdleCanvas(
             }
 
             if (showStarters) {
+                val projectId = selectedProject?.projectId
+                val recentKind = remember(activeHost, projectId, canReadMaterials) { mutableStateOf<String?>(null) }
+                LaunchedEffect(recentKind) {
+                    if (activeHost != null && projectId != null && canReadMaterials) {
+                        recentKind.value = onReadMaterialKind(activeHost, projectId)
+                    }
+                }
                 HomeStarterList(
-                    items = HomeBriefingHelpers.homeStartItems(selectedProject),
+                    items = remember(selectedProject, recentKind.value) {
+                        HomeBriefingHelpers.homeStartItems(selectedProject, recentKind.value)
+                    },
                     onSelect = onSelectStarter,
                 )
             }
