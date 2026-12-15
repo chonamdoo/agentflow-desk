@@ -13,7 +13,7 @@
 ## 구현 순서
 
 1. 기존 공통 컴포넌트를 먼저 확인합니다. Web은 [ui](../../../app/apps/web/src/components/ui), Mac은 [ui_components](../../../experiments/desk-gpui/crates/desk-gpui/src/ui_components.rs), Android는 [components](../../../mobile/android/app/src/main/kotlin/com/agentflow/mobile/ui/components), iOS는 [AgentFlowDesignSystem](../../../mobile/ios/Packages/AgentFlowKit/Sources/AgentFlowDesignSystem)을 사용합니다.
-2. 시안의 공통 스타일과 선택 화살표는 [theme.js](theme.js), 프로젝트 목록과 추가 버튼은 [project-rail.js](project-rail.js)에서 수정합니다. 새 화면도 같은 파일을 불러옵니다. 기존 화면의 마크업과 수치를 복제하지 않습니다.
+2. 시안의 공통 스타일과 선택 화살표는 [theme.js](theme.js), 프로젝트 목록과 추가 버튼은 [project-rail.js](project-rail.js), @와 / 후보 목록은 [composer-candidates.js](composer-candidates.js)에서 수정합니다. 새 화면도 같은 파일을 불러옵니다. 기존 화면의 마크업과 수치를 복제하지 않습니다.
 3. 토큰을 변경하면 저장소 루트에서 아래 명령으로 앱과 시안을 함께 갱신합니다. 생성된 파일은 직접 수정하지 않습니다.
 
 ```sh
@@ -27,4 +27,6 @@ node docs/design/agentflow-1215/generate-tokens.mjs
 - 앱 생성기의 두 명령에서 `--write`를 `--check`로 바꿔 실행합니다.
 - `node docs/design/agentflow-1215/generate-tokens.mjs --check`로 생성 결과와 공통 파일 연결을 확인합니다. 세 검사는 `tools/check-adr-ci.sh`의 Stage 10에도 포함됩니다.
 - 웹 의존성과 Playwright Chromium 설치 후 `node docs/design/agentflow-1215/check-rail.mjs`로 프로젝트 추가, 긴 이름, 선택 표시, 버튼 겹침을 확인합니다.
+- `node docs/design/agentflow-1215/check-candidates.mjs`로 화면별 후보, 삽입, 취소와 포커스 이동을 확인합니다.
+- `node docs/design/agentflow-1215/check-model-picker.mjs`로 모델 선택 버튼의 테두리 안쪽과 화살표 사이를 측정합니다.
 - 선택된 프로젝트는 배경으로 구분합니다. 키보드 포커스는 표시합니다. 실제 앱의 동작은 [리뷰 기준](../../../REVIEW.md)에 따라 별도로 검증합니다.

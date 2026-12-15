@@ -36,7 +36,7 @@ function afSelectStyle() {
 
 function afScreenStyle(device, theme) {
   const tokens = window.afDesignTokens[device][theme]
-  return ":root{" + afVariables(tokens) + "}" + afSelectStyle()
+  return ":root{" + afVariables(tokens) + "}" + afSelectStyle() + ' .mobile-ask-left [data-measure="model-picker-btn"] > svg:last-child{margin-inline-start:auto}'
 }
 
 const afSheet = document.createElement("style")
