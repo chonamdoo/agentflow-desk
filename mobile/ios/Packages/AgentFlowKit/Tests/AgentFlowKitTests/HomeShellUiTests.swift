@@ -64,10 +64,14 @@ final class HomeShellUiTests: XCTestCase {
                 let items = (0..<count).map { index in
                     ComposerCandidate(id: "\(index)", prefix: "@", title: "검토 담당", detail: "@qa-review-\(index)") {}
                 }
-                let view = ComposerCandidateList(items: items).frame(width: 288).environment(\.colorScheme, scheme)
-                let image = try XCTUnwrap(ImageRenderer(content: view).cgImage)
-                XCTAssertEqual(image.width, 288)
-                XCTAssertEqual(image.height, min(count, 3) * Int(AgentFlowComponentSize.controlLg))
+                for title in [nil, UserFacingCopy.botsTitle] {
+                    let view = ComposerCandidateList(title: title, items: items).frame(width: 288).environment(\.colorScheme, scheme)
+                    let image = try XCTUnwrap(ImageRenderer(content: view).cgImage)
+                    let rows = min(count, 3) * Int(AgentFlowComponentSize.controlLg)
+                    let header = title == nil ? 0 : Int(AgentFlowComponentSize.controlSm)
+                    XCTAssertEqual(image.width, 288)
+                    XCTAssertEqual(image.height, rows + header)
+                }
                 XCTAssertGreaterThanOrEqual(AgentFlowComponentSize.controlLg, 44)
             }
         }

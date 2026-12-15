@@ -283,6 +283,7 @@ public struct BriefingView: View {
                         isSending: state.isSending
                     ),
                     isFocused: $composerFocused,
+                    candidateTitle: UserFacingCopy.botsTitle,
                     candidates: botMentions,
                     quickActions: HomeComposerStateHelper.quickActions(isConnected: isConnected).filter {
                         if case .fillPrompt = $0.destination { return suggestions }

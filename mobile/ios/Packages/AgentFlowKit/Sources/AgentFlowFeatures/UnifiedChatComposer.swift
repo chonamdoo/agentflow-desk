@@ -136,12 +136,21 @@ struct ComposerCandidate: Identifiable {
 
 struct ComposerCandidateList: View {
     @Environment(\.colorScheme) private var colorScheme
+    let title: String?
     let items: [ComposerCandidate]
 
     var body: some View {
         let palette = AgentFlowPalette.resolved(for: colorScheme)
         let rowHeight = AgentFlowComponentSize.controlLg
         AgentFlowGroupedBox {
+            if let title, !title.isEmpty {
+                Text(title)
+                    .font(AgentFlowFont.ui.weight(.semibold))
+                    .foregroundStyle(palette.fg2)
+                    .padding(.horizontal, AgentFlowSpace.u3)
+                    .frame(minHeight: AgentFlowComponentSize.controlSm)
+                    .accessibilityAddTraits(.isHeader)
+            }
             ScrollView(.vertical) {
                 LazyVStack(spacing: 0) {
                     ForEach(items) { item in
@@ -195,6 +204,7 @@ struct UnifiedChatComposer: View {
     let isStopping: Bool
     let onStop: (() -> Void)?
     var isFocused: FocusState<Bool>.Binding
+    let candidateTitle: String?
     let candidates: [ComposerCandidate]
     let quickActions: [HomeComposerQuickAction]
     let onQuickAction: ((HomeComposerQuickAction.Destination) -> Void)?
@@ -221,6 +231,7 @@ struct UnifiedChatComposer: View {
         isStopping: Bool = false,
         onStop: (() -> Void)? = nil,
         isFocused: FocusState<Bool>.Binding,
+        candidateTitle: String? = nil,
         candidates: [ComposerCandidate] = [],
         quickActions: [HomeComposerQuickAction] = [],
         onQuickAction: ((HomeComposerQuickAction.Destination) -> Void)? = nil,
@@ -246,6 +257,7 @@ struct UnifiedChatComposer: View {
         self.isStopping = isStopping
         self.onStop = onStop
         self.isFocused = isFocused
+        self.candidateTitle = candidateTitle
         self.candidates = candidates
         self.quickActions = quickActions
         self.onQuickAction = onQuickAction
@@ -296,7 +308,7 @@ struct UnifiedChatComposer: View {
             )
 
             if !candidates.isEmpty {
-                ComposerCandidateList(items: candidates)
+                ComposerCandidateList(title: candidateTitle, items: candidates)
             }
 
             VStack(alignment: .leading, spacing: AgentFlowSpace.u1) {
