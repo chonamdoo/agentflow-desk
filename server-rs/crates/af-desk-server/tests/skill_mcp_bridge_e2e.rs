@@ -1318,6 +1318,8 @@ async fn spawn_real_desk_server(
         af_desk_server::git_env::command_std_without_git_env(env!("CARGO_BIN_EXE_af-desk-server"));
     cmd.env("AFDESK_TEST_PROVIDER_BIN", fake_claude_bin)
         .env("AF_BIN", af_bin)
+        .env("XDG_STATE_HOME", root.join("xdg-state"))
+        .env("AGENT_FLOW_STATE_ROOT", root.join("xdg-state/agent-flow"))
         .env(
             "AFDESK_MIGRATIONS_DIR",
             af_desk_db::test_support::migrations_dir(),
