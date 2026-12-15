@@ -4922,7 +4922,7 @@ impl gpui::Element for AgentSingleLineInputHook {
                     background_color: Some(rgba(self.palette.ime_bg).into()),
                     underline: Some(UnderlineStyle {
                         color: Some(rgb(self.palette.term_cursor).into()),
-                        thickness: px(space::S0_5U),
+                        thickness: px(border::THICK),
                         wavy: false,
                     }),
                     strikethrough: None,
@@ -5000,7 +5000,7 @@ impl gpui::Element for AgentSingleLineInputHook {
                     bounds.left() + px(space::S2_5U) - scroll_x,
                     bounds.top() + px(space::S2U),
                 );
-                let _ = line.paint(origin, px(space::legacy::PX18), window, cx);
+                let _ = line.paint(origin, px(type_scale::LH_UI), window, cx);
                 if self.is_active && self.focused {
                     let cursor_utf8 = if self.text.is_empty() {
                         0
@@ -5115,7 +5115,7 @@ impl gpui::Element for AgentMultilineEditorHook {
                         background_color: Some(rgba(self.palette.ime_bg).into()),
                         underline: Some(UnderlineStyle {
                             color: Some(rgb(self.palette.term_cursor).into()),
-                            thickness: px(space::S0_5U),
+                            thickness: px(border::THICK),
                             wavy: false,
                         }),
                         strikethrough: None,
@@ -5342,7 +5342,7 @@ impl gpui::Element for AgentMultilineEditorHook {
                 let line_height = px(EDITOR_LINE_HEIGHT_PX);
                 if let Ok(lines) = window.text_system().shape_text(
                     display,
-                    px(space::legacy::PX11_5),
+                    px(type_scale::legacy::T11_5),
                     &runs,
                     Some(wrap_width),
                     None,

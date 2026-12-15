@@ -868,7 +868,7 @@ pub fn build_inline_markdown_runs_with_links(
                     color: link_color.into(),
                     background_color: None,
                     underline: Some(gpui::UnderlineStyle {
-                        thickness: px(space::legacy::PX1),
+                        thickness: px(border::HAIRLINE),
                         color: Some(link_color.into()),
                         wavy: false,
                     }),
@@ -8841,7 +8841,7 @@ fn render_assistant_message(
                         div()
                             .px(px(space::S3_5U))
                             .py(px(space::S1_5U))
-                            .rounded_t(px(radius::LG - space::legacy::PX1))
+                            .rounded_t(px(radius::LG - border::HAIRLINE))
                             .bg(rgb(palette.s1))
                             .border_b_1()
                             .border_color(rgba(palette.line))

@@ -1738,7 +1738,7 @@ impl gpui::Element for SearchQueryInputHook {
                     background_color: Some(rgba(self.palette.ime_bg).into()),
                     underline: Some(UnderlineStyle {
                         color: Some(rgb(self.palette.term_cursor).into()),
-                        thickness: px(space::S0_5U),
+                        thickness: px(border::THICK),
                         wavy: false,
                     }),
                     strikethrough: None,
@@ -1831,7 +1831,7 @@ impl gpui::Element for SearchQueryInputHook {
                     }
                 }
             }
-            let _ = line.paint(origin, px(space::S5U), window, cx);
+            let _ = line.paint(origin, px(type_scale::legacy::LH_20), window, cx);
             if self.focused && self.blink_visible {
                 let cursor_utf8 = if self.text.is_empty() {
                     0

@@ -1,4 +1,4 @@
-use crate::theme::{component_size, dim};
+use crate::theme::{code_view, component_size, dim};
 use crate::ui_components::{
     render_fill_column_clip, render_mono_caption, render_sunk_toggle_group,
 };
@@ -1166,7 +1166,7 @@ impl gpui::Element for FileFilterHook {
                     background_color: Some(rgba(self.palette.ime_bg).into()),
                     underline: Some(UnderlineStyle {
                         color: Some(rgb(self.palette.term_cursor).into()),
-                        thickness: px(space::S0_5U),
+                        thickness: px(border::THICK),
                         wavy: false,
                     }),
                     strikethrough: None,
@@ -1233,7 +1233,7 @@ impl gpui::Element for FileFilterHook {
                 bounds.left() + px(space::S0_5U),
                 bounds.top() + px(space::S1U),
             );
-            let _ = line.paint(origin, px(space::S4U), window, cx);
+            let _ = line.paint(origin, px(type_scale::legacy::LH_16), window, cx);
             if self.caret_visible {
                 let cursor_utf8 = if self.text.is_empty() {
                     0
@@ -3778,7 +3778,7 @@ fn render_code_line_row(
 ) -> gpui::Stateful<gpui::Div> {
     div()
         .id(("viewer-line", ix))
-        .h(px(component_size::ICON_LG))
+        .h(px(code_view::ROW_HEIGHT))
         .w_full()
         .flex()
         .items_center()
@@ -3786,7 +3786,7 @@ fn render_code_line_row(
         .text_size(px(type_scale::legacy::T12))
         .child(
             div()
-                .w(px(component_size::CONTROL_LG))
+                .w(px(code_view::GUTTER_WIDTH))
                 .flex_shrink_0()
                 .h_full()
                 .pr(px(space::S2U))

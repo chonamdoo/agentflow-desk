@@ -24,8 +24,8 @@ use gpui::{
 use crate::composer::{ComposerBuffer, CursorBlink, floor_char_boundary};
 use crate::model_picker::{PickerModelOption, PickerProvider, effort_label_ko};
 use crate::theme::{
-    StatusTone, ThemeMode, ThemePalette, danger_pill_colors, primary_action_style, radius, space,
-    status_pill, type_scale,
+    StatusTone, ThemeMode, ThemePalette, border, danger_pill_colors, primary_action_style, radius,
+    space, status_pill, type_scale,
 };
 
 use super::af_workflow_codec::{
@@ -2230,7 +2230,7 @@ impl gpui::Element for AfSingleLineInputHook {
                     bounds.left() + px(space::S2_5U),
                     bounds.top() + px(space::S2U),
                 );
-                let _ = line.paint(origin, px(space::legacy::PX18), window, cx);
+                let _ = line.paint(origin, px(type_scale::LH_UI), window, cx);
                 if self.is_active && self.modal_focused && !self.read_only {
                     let cursor_utf8 = if self.text.is_empty() {
                         0
@@ -2658,7 +2658,7 @@ fn layer_ime_over_runs(
                 background_color: Some(rgba(palette.ime_bg).into()),
                 underline: Some(UnderlineStyle {
                     color: Some(rgb(palette.term_cursor).into()),
-                    thickness: px(space::S0_5U),
+                    thickness: px(border::THICK),
                     wavy: false,
                 }),
                 strikethrough: run.strikethrough,

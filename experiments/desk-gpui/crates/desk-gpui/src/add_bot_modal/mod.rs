@@ -3614,7 +3614,7 @@ impl gpui::Element for BotFieldInputHook {
             if m_end > m_start {
                 let mut m_style = style.clone();
                 m_style.underline = Some(UnderlineStyle {
-                    thickness: px(space::legacy::PX1_5),
+                    thickness: px(border::legacy::W1_5),
                     color: Some(rgb(self.palette.ember).into()),
                     wavy: false,
                 });

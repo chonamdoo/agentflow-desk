@@ -20,7 +20,8 @@ use serde_json::Value;
 
 use crate::composer::{ComposerBuffer, CursorBlink};
 use crate::theme::{
-    ThemeMode, ThemePalette, danger_pill_colors, primary_action_style, radius, space, type_scale,
+    ThemeMode, ThemePalette, border, danger_pill_colors, primary_action_style, radius, space,
+    type_scale,
 };
 
 actions!(desk_workflow_modal, [WorkflowModalPaste]);
@@ -851,7 +852,7 @@ impl gpui::Element for WorkflowFieldInputHook {
                     background_color: Some(rgba(self.palette.ime_bg).into()),
                     underline: Some(UnderlineStyle {
                         color: Some(rgb(self.palette.term_cursor).into()),
-                        thickness: px(space::S0_5U),
+                        thickness: px(border::THICK),
                         wavy: false,
                     }),
                     strikethrough: None,
@@ -934,7 +935,7 @@ impl gpui::Element for WorkflowFieldInputHook {
                     bounds.left() + px(space::S3U),
                     bounds.top() + px(space::legacy::PX9),
                 );
-                let _ = line.paint(origin, px(space::S5U), window, cx);
+                let _ = line.paint(origin, px(type_scale::legacy::LH_20), window, cx);
                 if self.is_active && self.modal_focused {
                     let cursor_utf8 = if self.text.is_empty() {
                         0

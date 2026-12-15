@@ -238,10 +238,6 @@ pub mod space {
         pub const PX28: f32 = 28.0;
         pub const PX34: f32 = 34.0;
         pub const PX36: f32 = 36.0;
-        pub const PX10_5: f32 = 10.5;
-        pub const PX11_5: f32 = 11.5;
-        pub const PX12_5: f32 = 12.5;
-        pub const PX13_5: f32 = 13.5;
         pub const PX19: f32 = 19.0;
         pub const PX23: f32 = 23.0;
         pub const PX30: f32 = 30.0;
@@ -261,6 +257,9 @@ pub const SPACE_SCALE: [f32; generated_spacing::SPACE_SCALE.len()] = generated_s
 
 pub mod border {
     pub use super::generated_tokens::border::*;
+    pub mod legacy {
+        pub const W1_5: f32 = 1.5;
+    }
 }
 
 pub mod opacity {
@@ -524,7 +523,15 @@ pub mod type_scale {
         pub const T18: f32 = 18.0;
         pub const T20: f32 = 20.0;
         pub const T22: f32 = 22.0;
+        pub const T26: f32 = 26.0;
+        pub const LH_15: f32 = 15.0;
+        pub const STEP_1_5: f32 = 1.5;
     }
+}
+
+pub mod code_view {
+    pub const ROW_HEIGHT: f32 = 20.0;
+    pub const GUTTER_WIDTH: f32 = 44.0;
 }
 
 pub const TYPE_SCALE: [(f32, f32); generated_tokens::type_scale::TYPE_SCALE.len()] =

@@ -17,8 +17,8 @@ use gpui::{
 
 use crate::composer::{ComposerBuffer, CursorBlink};
 use crate::theme::{
-    StatusTone, ThemeMode, ThemePalette, danger_pill_colors, primary_action_style, radius, space,
-    status_pill, type_scale,
+    StatusTone, ThemeMode, ThemePalette, border, danger_pill_colors, primary_action_style, radius,
+    space, status_pill, type_scale,
 };
 
 actions!(desk_mcp_marketplace, [McpMarketplaceSearchPaste]);
@@ -1141,7 +1141,7 @@ impl gpui::Element for MarketplaceSearchHook {
                     background_color: Some(rgba(self.palette.ime_bg).into()),
                     underline: Some(UnderlineStyle {
                         color: Some(rgb(self.palette.term_cursor).into()),
-                        thickness: px(space::S0_5U),
+                        thickness: px(border::THICK),
                         wavy: false,
                     }),
                     strikethrough: None,
@@ -1207,7 +1207,7 @@ impl gpui::Element for MarketplaceSearchHook {
                 bounds.left() + px(space::S2_5U),
                 bounds.top() + px(space::S2U),
             );
-            let _ = line.paint(origin, px(space::legacy::PX18), window, cx);
+            let _ = line.paint(origin, px(type_scale::LH_UI), window, cx);
             if self.is_active && self.focused {
                 let cursor_utf8 = if self.text.is_empty() {
                     0

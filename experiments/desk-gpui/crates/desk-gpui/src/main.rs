@@ -1269,7 +1269,7 @@ impl Element for ProviderAccountSearchHook {
                     background_color: Some(rgba(self.palette.ime_bg).into()),
                     underline: Some(UnderlineStyle {
                         color: Some(rgb(self.palette.term_cursor).into()),
-                        thickness: px(space::legacy::PX1_5),
+                        thickness: px(border::legacy::W1_5),
                         wavy: false,
                     }),
                     strikethrough: None,
@@ -1337,7 +1337,7 @@ impl Element for ProviderAccountSearchHook {
                     bounds.left() + px(space::S2U),
                     bounds.top() + px(space::legacy::PX3),
                 );
-                let _ = line.paint(origin, px(space::legacy::PX15), window, cx);
+                let _ = line.paint(origin, px(type_scale::legacy::LH_15), window, cx);
                 let cursor_utf8 = if self.text.is_empty() {
                     0
                 } else {
@@ -18186,7 +18186,7 @@ pub(crate) fn render_workspace_empty_surface(
                         .gap(px(space::S1_5U))
                         .child(
                             div()
-                                .text_size(px(space::legacy::PX26))
+                                .text_size(px(type_scale::legacy::T26))
                                 .font_weight(FontWeight::BOLD)
                                 .text_color(rgb(palette.fg))
                                 .child("AgentFlow"),

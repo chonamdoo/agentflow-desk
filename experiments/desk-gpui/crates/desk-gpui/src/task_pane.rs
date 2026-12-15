@@ -24,7 +24,7 @@ use crate::features::qa::state::OverallQaVerdict;
 use crate::icons::{IconName, icon_svg};
 use crate::theme::{
     StatusBadgeSpec, StatusTone, ThemeMode, ThemePalette, badge_for_card_state,
-    badge_for_session_status, danger_pill_colors, kbd_chip, radius, sidebar_scroll, space,
+    badge_for_session_status, border, danger_pill_colors, kbd_chip, radius, sidebar_scroll, space,
     type_scale,
 };
 
@@ -1219,7 +1219,7 @@ impl gpui::Element for SidebarFilterHook {
                     background_color: Some(rgba(self.palette.ime_bg).into()),
                     underline: Some(UnderlineStyle {
                         color: Some(rgb(self.palette.term_cursor).into()),
-                        thickness: px(space::S0_5U),
+                        thickness: px(border::THICK),
                         wavy: false,
                     }),
                     strikethrough: None,
@@ -1286,7 +1286,7 @@ impl gpui::Element for SidebarFilterHook {
                 bounds.left() + px(space::S1U),
                 bounds.top() + px(space::S1_5U),
             );
-            let _ = line.paint(origin, px(space::S4U), window, cx);
+            let _ = line.paint(origin, px(type_scale::legacy::LH_16), window, cx);
             if self.caret_visible {
                 let cursor_utf8 = if self.text.is_empty() {
                     0

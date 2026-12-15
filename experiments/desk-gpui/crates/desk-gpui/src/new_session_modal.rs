@@ -22,8 +22,8 @@ use crate::model_picker::{
 };
 use crate::provider_accounts_view::is_provider_in_disabled_list;
 use crate::theme::{
-    StatusBadgeSpec, StatusTone, ThemeMode, ThemePalette, danger_pill_colors, primary_action_style,
-    radius, space, status_badge, type_scale,
+    StatusBadgeSpec, StatusTone, ThemeMode, ThemePalette, border, danger_pill_colors,
+    primary_action_style, radius, space, status_badge, type_scale,
 };
 
 actions!(desk_new_session, [NewSessionPaste]);
@@ -894,7 +894,7 @@ impl gpui::Element for ModalPromptHook {
                     background_color: Some(rgba(self.palette.ime_bg).into()),
                     underline: Some(UnderlineStyle {
                         color: Some(rgb(self.palette.term_cursor).into()),
-                        thickness: px(space::S0_5U),
+                        thickness: px(border::THICK),
                         wavy: false,
                     }),
                     strikethrough: None,
@@ -960,7 +960,7 @@ impl gpui::Element for ModalPromptHook {
                     bounds.left() + px(space::S3U),
                     bounds.top() + px(space::S4U),
                 );
-                let _ = line.paint(origin, px(space::S5U), window, cx);
+                let _ = line.paint(origin, px(type_scale::legacy::LH_20), window, cx);
                 if self.focused {
                     let single_line_len = self.text.replace('\n', " ↵ ").len();
                     let cursor_utf8 = if self.text.is_empty() {

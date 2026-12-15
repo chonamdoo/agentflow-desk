@@ -254,7 +254,6 @@ pub struct ColorToken {
 pub struct ColorsSpec {
     pub schema: String,
     pub tokens: Vec<ColorToken>,
-    #[serde(default)]
     pub terminal: Vec<TerminalColorToken>,
 }
 
@@ -454,6 +453,11 @@ pub fn validate_bundle(bundle: &DesignTokensBundle) -> Result<(), String> {
             return Err(format!("duplicate css var {:?}", token.symbols.css));
         }
     }
+    for token in &bundle.colors.terminal {
+        if !css_vars.insert(token.css.as_str()) {
+            return Err(format!("duplicate css var {:?}", token.css));
+        }
+    }
     for token in &bundle.primitives.radii {
         if !css_vars.insert(token.symbols.css.as_str()) {
             return Err(format!("duplicate css var {:?}", token.symbols.css));
@@ -602,16 +606,10 @@ fn validate_colors(spec: &ColorsSpec) -> Result<(), String> {
         ));
     }
 
-    validate_terminal_colors(&spec.terminal, &seen_css)
+    validate_terminal_colors(&spec.terminal)
 }
 
-fn validate_terminal_colors(
-    terminal: &[TerminalColorToken],
-    color_css: &BTreeSet<&str>,
-) -> Result<(), String> {
-    if terminal.is_empty() {
-        return Ok(());
-    }
+fn validate_terminal_colors(terminal: &[TerminalColorToken]) -> Result<(), String> {
     let ids: Vec<&str> = terminal.iter().map(|t| t.id.as_str()).collect();
     if ids != TERMINAL_ANSI_IDS {
         return Err(format!(
@@ -619,20 +617,26 @@ fn validate_terminal_colors(
             TERMINAL_ANSI_IDS, ids
         ));
     }
-    let mut seen_css = BTreeSet::new();
     for token in terminal {
-        if !is_valid_css_var(&token.css) {
-            return Err(format!("invalid terminal css var {:?}", token.css));
-        }
-        if color_css.contains(token.css.as_str()) || !seen_css.insert(token.css.as_str()) {
-            return Err(format!("duplicate terminal css var {:?}", token.css));
+        let expected_css = format!("--term-{}", token.id.replace('_', "-"));
+        if token.css != expected_css {
+            return Err(format!(
+                "terminal color {:?} css must be {:?}, got {:?}",
+                token.id, expected_css, token.css
+            ));
         }
         validate_web_color(&token.light.web, &token.id, "light")?;
         validate_web_color(&token.dark.web, &token.id, "dark")?;
-        parse_hex_rgb_or_rgba(&token.light.gpui)
-            .map_err(|err| format!("terminal color {:?} light.gpui: {err}", token.id))?;
-        parse_hex_rgb_or_rgba(&token.dark.gpui)
-            .map_err(|err| format!("terminal color {:?} dark.gpui: {err}", token.id))?;
+        for (theme, raw) in [("light", &token.light.gpui), ("dark", &token.dark.gpui)] {
+            let parsed = parse_hex_rgb_or_rgba(raw)
+                .map_err(|err| format!("terminal color {:?} {theme}.gpui: {err}", token.id))?;
+            if parsed.a.is_some() {
+                return Err(format!(
+                    "terminal color {:?} {theme}.gpui must be #RRGGBB without alpha",
+                    token.id
+                ));
+            }
+        }
     }
     Ok(())
 }
@@ -1395,12 +1399,10 @@ pub fn render_gpui_rs(bundle: &DesignTokensBundle) -> Result<String, String> {
         "        pub agents: [u32; {}],\n",
         agent_colors.len()
     ));
-    if !bundle.colors.terminal.is_empty() {
-        out.push_str(&format!(
-            "        pub ansi: [u32; {}],\n",
-            bundle.colors.terminal.len()
-        ));
-    }
+    out.push_str(&format!(
+        "        pub ansi: [u32; {}],\n",
+        bundle.colors.terminal.len()
+    ));
     out.push_str("    }\n\n");
 
     for (const_name, is_dark) in [("DARK", true), ("LIGHT", false)] {
@@ -1431,22 +1433,20 @@ pub fn render_gpui_rs(bundle: &DesignTokensBundle) -> Result<String, String> {
         out.push_str("        agents: [\n");
         out.push_str(&format!("            {},\n", agent_hexes.join(", ")));
         out.push_str("        ],\n");
-        if !bundle.colors.terminal.is_empty() {
-            let mut ansi_hexes = Vec::with_capacity(bundle.colors.terminal.len());
-            for token in &bundle.colors.terminal {
-                let raw = if is_dark {
-                    &token.dark.gpui
-                } else {
-                    &token.light.gpui
-                };
-                ansi_hexes.push(format_gpui_u32_hex(raw)?);
-            }
-            out.push_str("        ansi: [\n");
-            for row in ansi_hexes.chunks(8) {
-                out.push_str(&format!("            {},\n", row.join(", ")));
-            }
-            out.push_str("        ],\n");
+        let mut ansi_hexes = Vec::with_capacity(bundle.colors.terminal.len());
+        for token in &bundle.colors.terminal {
+            let raw = if is_dark {
+                &token.dark.gpui
+            } else {
+                &token.light.gpui
+            };
+            ansi_hexes.push(format_gpui_u32_hex(raw)?);
         }
+        out.push_str("        ansi: [\n");
+        for row in ansi_hexes.chunks(8) {
+            out.push_str(&format!("            {},\n", row.join(", ")));
+        }
+        out.push_str("        ],\n");
         out.push_str("    };\n");
         if is_dark {
             out.push('\n');
@@ -2047,19 +2047,15 @@ fn check_gpui_wiring(
                 });
             }
         }
-        if !bundle.colors.terminal.is_empty() {
-            let expected_ansi = format!("generated_tokens::palette::{palette_const}.ansi");
-            match extract_colon_field_rhs(block, "ansi_16") {
-                Some(rhs) if normalize_ws(rhs) == expected_ansi => {}
-                _ => {
-                    drift.push(TokenDriftEntry {
-                        path: GPUI_WIRING_REL.to_string(),
-                        kind: TokenDriftKind::WiringDrift,
-                        detail: format!(
-                            "{palette_header}.ansi_16 must delegate to {expected_ansi}"
-                        ),
-                    });
-                }
+        let expected_ansi = format!("generated_tokens::palette::{palette_const}.ansi");
+        match extract_colon_field_rhs(block, "ansi_16") {
+            Some(rhs) if normalize_ws(rhs) == expected_ansi => {}
+            _ => {
+                drift.push(TokenDriftEntry {
+                    path: GPUI_WIRING_REL.to_string(),
+                    kind: TokenDriftKind::WiringDrift,
+                    detail: format!("{palette_header}.ansi_16 must delegate to {expected_ansi}"),
+                });
             }
         }
     }
@@ -2282,41 +2278,8 @@ fn check_android_wiring(
         None => {}
     }
 
-    let type_block = extract_braced_block(&content, "object AgentFlowTypeScale")
-        .or_else(|| extract_paren_block(&content, "val AgentFlowTypography = Typography"));
-    match type_block {
-        Some(block) => {
-            for token in &bundle.primitives.typography {
-                let size_ref = format!("GeneratedAgentFlowTypeScale.{}Size", token.symbols.kotlin);
-                let lh_ref = format!(
-                    "GeneratedAgentFlowTypeScale.{}LineHeight",
-                    token.symbols.kotlin
-                );
-                if !block.contains(&size_ref) {
-                    drift.push(TokenDriftEntry {
-                        path: ANDROID_WIRING_REL.to_string(),
-                        kind: TokenDriftKind::WiringDrift,
-                        detail: format!("Android typography must delegate to {size_ref}"),
-                    });
-                }
-                if !block.contains(&lh_ref) {
-                    drift.push(TokenDriftEntry {
-                        path: ANDROID_WIRING_REL.to_string(),
-                        kind: TokenDriftKind::WiringDrift,
-                        detail: format!("Android typography must delegate to {lh_ref}"),
-                    });
-                }
-            }
-        }
-        None if strict_wiring => {
-            drift.push(TokenDriftEntry {
-                path: ANDROID_WIRING_REL.to_string(),
-                kind: TokenDriftKind::WiringDrift,
-                detail: "missing AgentFlowTypeScale or AgentFlowTypography block".to_string(),
-            });
-        }
-        None => {}
-    }
+    check_android_type_scale(&content, bundle, strict_wiring, drift);
+    check_android_material_typography(&content, bundle, strict_wiring, drift);
 
     for (palette_header, palette_label, gen_obj) in [
         (
@@ -2552,6 +2515,25 @@ fn check_ios_wiring(
         drift,
     );
 
+    let type_syms: Vec<&str> = bundle
+        .primitives
+        .typography
+        .iter()
+        .map(|t| t.symbols.swift.as_str())
+        .collect();
+    check_ios_enum_delegations(
+        &content,
+        IosEnumDelegation {
+            header: "public enum AgentFlowTypeSize",
+            enum_label: "AgentFlowTypeSize",
+            gen_enum: "GeneratedAgentFlowTypeSize",
+            swift_type: "CGFloat",
+            syms: &type_syms,
+        },
+        strict_wiring,
+        drift,
+    );
+
     match extract_braced_block(&content, "public enum AgentFlowFont") {
         Some(block) => {
             for token in &bundle.primitives.typography {
@@ -2657,6 +2639,94 @@ fn check_ios_wiring(
     }
 
     Ok(())
+}
+
+const ANDROID_MATERIAL_TYPE_ROLES: [(&str, &str); 8] = [
+    ("hero", "displayLarge"),
+    ("display", "displaySmall"),
+    ("h2", "headlineSmall"),
+    ("title", "titleMedium"),
+    ("body", "bodyLarge"),
+    ("ui", "labelLarge"),
+    ("xs2", "labelMedium"),
+    ("xs3", "labelSmall"),
+];
+
+fn android_drift(detail: String) -> TokenDriftEntry {
+    TokenDriftEntry {
+        path: ANDROID_WIRING_REL.to_string(),
+        kind: TokenDriftKind::WiringDrift,
+        detail,
+    }
+}
+
+fn check_android_type_scale(
+    content: &str,
+    bundle: &DesignTokensBundle,
+    strict_wiring: bool,
+    drift: &mut Vec<TokenDriftEntry>,
+) {
+    let Some(block) = extract_braced_block(content, "object AgentFlowTypeScale") else {
+        if strict_wiring {
+            drift.push(android_drift(
+                "missing object AgentFlowTypeScale block".to_string(),
+            ));
+        }
+        return;
+    };
+    for token in &bundle.primitives.typography {
+        let k = token.symbols.kotlin.as_str();
+        for suffix in ["Size", "LineHeight"] {
+            let expected = format!("val {k}{suffix} = GeneratedAgentFlowTypeScale.{k}{suffix}");
+            if !block.lines().any(|line| normalize_ws(line) == expected) {
+                drift.push(android_drift(format!(
+                    "AgentFlowTypeScale.{k}{suffix} must delegate to GeneratedAgentFlowTypeScale.{k}{suffix}"
+                )));
+            }
+        }
+    }
+}
+
+fn check_android_material_typography(
+    content: &str,
+    bundle: &DesignTokensBundle,
+    strict_wiring: bool,
+    drift: &mut Vec<TokenDriftEntry>,
+) {
+    let Some(block) = extract_paren_block(content, "val AgentFlowTypography = Typography") else {
+        if strict_wiring {
+            drift.push(android_drift(
+                "missing val AgentFlowTypography = Typography block".to_string(),
+            ));
+        }
+        return;
+    };
+    let norm = normalize_ws(block);
+    for token in &bundle.primitives.typography {
+        let k = token.symbols.kotlin.as_str();
+        let Some((_, role)) = ANDROID_MATERIAL_TYPE_ROLES
+            .iter()
+            .find(|(sym, _)| *sym == k)
+        else {
+            drift.push(android_drift(format!(
+                "typography {k} has no Material role in AgentFlowTypography"
+            )));
+            continue;
+        };
+        let marker = format!("{role} = TextStyle(");
+        let style = norm
+            .find(&marker)
+            .map(|at| &norm[at + marker.len()..])
+            .map(|rest| rest.split(')').next().unwrap_or(rest));
+        let size_ref = format!("fontSize = GeneratedAgentFlowTypeScale.{k}Size");
+        let lh_ref = format!("lineHeight = GeneratedAgentFlowTypeScale.{k}LineHeight");
+        match style {
+            Some(style) if style.contains(&size_ref) && style.contains(&lh_ref) => {}
+            _ => drift.push(android_drift(format!(
+                "AgentFlowTypography.{role} must use GeneratedAgentFlowTypeScale.{k}Size and {k}LineHeight"
+            ))),
+        }
+    }
 }
 
 struct IosEnumDelegation<'a> {

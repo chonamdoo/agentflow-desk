@@ -285,8 +285,8 @@
     {
       "id": "red",
       "css": "--term-red",
-      "light": { "web": "#ad344e", "gpui": "#ad344e" },
-      "dark": { "web": "#ff909d", "gpui": "#ff909d" }
+      "light": { "web": "#b3261e", "gpui": "#b3261e" },
+      "dark": { "web": "#ff8a7a", "gpui": "#ff8a7a" }
     },
     {
       "id": "green",
@@ -327,19 +327,19 @@
     {
       "id": "bright_black",
       "css": "--term-bright-black",
-      "light": { "web": "#7c8492", "gpui": "#7c8492" },
-      "dark": { "web": "#707886", "gpui": "#707886" }
+      "light": { "web": "#6e7684", "gpui": "#6e7684" },
+      "dark": { "web": "#767e8d", "gpui": "#767e8d" }
     },
     {
       "id": "bright_red",
       "css": "--term-bright-red",
-      "light": { "web": "#be353a", "gpui": "#be353a" },
-      "dark": { "web": "#ffb4bd", "gpui": "#ffb4bd" }
+      "light": { "web": "#c4382f", "gpui": "#c4382f" },
+      "dark": { "web": "#ffb3a6", "gpui": "#ffb3a6" }
     },
     {
       "id": "bright_green",
       "css": "--term-bright-green",
-      "light": { "web": "#19875e", "gpui": "#19875e" },
+      "light": { "web": "#157f57", "gpui": "#157f57" },
       "dark": { "web": "#7ee6b7", "gpui": "#7ee6b7" }
     },
     {
@@ -363,7 +363,7 @@
     {
       "id": "bright_cyan",
       "css": "--term-bright-cyan",
-      "light": { "web": "#2689ab", "gpui": "#2689ab" },
+      "light": { "web": "#147999", "gpui": "#147999" },
       "dark": { "web": "#98e3f4", "gpui": "#98e3f4" }
     },
     {

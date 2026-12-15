@@ -23,8 +23,8 @@ use tokio::runtime::Runtime;
 use crate::composer::{ComposerBuffer, CursorBlink};
 use crate::icons::{IconName, icon_svg};
 use crate::theme::{
-    MONO_FONT_FAMILY, StatusTone, ThemeMode, ThemePalette, danger_pill_colors, panel_border,
-    primary_action_style, radius, space, status_pill, type_scale,
+    MONO_FONT_FAMILY, StatusTone, ThemeMode, ThemePalette, border, danger_pill_colors,
+    panel_border, primary_action_style, radius, space, status_pill, type_scale,
 };
 use crate::ui_components::{
     ChildLayoutProbe, probe_div_children, render_centered_block_scroll_viewport,
@@ -1797,7 +1797,7 @@ impl gpui::Element for StFieldHook {
                     background_color: Some(rgba(self.palette.ime_bg).into()),
                     underline: Some(UnderlineStyle {
                         color: Some(rgb(self.palette.term_cursor).into()),
-                        thickness: px(space::S0_5U),
+                        thickness: px(border::THICK),
                         wavy: false,
                     }),
                     strikethrough: None,
@@ -1861,7 +1861,7 @@ impl gpui::Element for StFieldHook {
         window.with_content_mask(Some(ContentMask { bounds }), |window| {
             if let Some(line) = prepaint.take() {
                 let origin = gpui::point(bounds.left(), bounds.top() + px(space::S0_5U));
-                let _ = line.paint(origin, px(space::legacy::PX18), window, cx);
+                let _ = line.paint(origin, px(type_scale::LH_UI), window, cx);
                 if self.caret_visible {
                     let cursor_utf8 = if self.text.is_empty() {
                         0

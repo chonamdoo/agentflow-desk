@@ -15,7 +15,7 @@ use unicode_width::UnicodeWidthChar;
 
 use crate::icons::{IconName, icon_svg};
 use crate::ime::{offset_from_utf16, utf16_len};
-use crate::theme::{ThemePalette, radius, space, type_scale};
+use crate::theme::{ThemePalette, border, radius, space, type_scale};
 
 pub const CURSOR_BLINK_INTERVAL: Duration = Duration::from_millis(530);
 pub const COMPOSER_MAX_HEIGHT_PX: f32 = 160.0;
@@ -976,7 +976,7 @@ pub fn build_composer_text_runs(
             background_color: Some(rgba(palette.ime_bg).into()),
             underline: Some(UnderlineStyle {
                 color: Some(rgb(palette.term_cursor).into()),
-                thickness: px(space::S0_5U),
+                thickness: px(border::THICK),
                 wavy: false,
             }),
             strikethrough: None,

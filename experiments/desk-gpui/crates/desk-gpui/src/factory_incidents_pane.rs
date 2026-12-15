@@ -29,7 +29,7 @@ use crate::composer::{
 };
 use crate::icons::{IconName, icon_svg};
 use crate::theme::{
-    MONO_FONT_FAMILY, StatusTone, ThemeMode, ThemePalette, danger_pill_colors,
+    MONO_FONT_FAMILY, StatusTone, ThemeMode, ThemePalette, border, danger_pill_colors,
     factory_incidents_layout, panel_border, primary_action_style, radius, space, status_pill,
     type_scale,
 };
@@ -5508,7 +5508,7 @@ impl FiFieldHook {
                     background_color: Some(rgba(palette.ime_bg).into()),
                     underline: Some(UnderlineStyle {
                         color: Some(rgb(palette.term_cursor).into()),
-                        thickness: px(space::S0_5U),
+                        thickness: px(border::THICK),
                         wavy: false,
                     }),
                     strikethrough: None,

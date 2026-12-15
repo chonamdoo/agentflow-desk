@@ -1,5 +1,6 @@
 import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
+import type { ITheme } from "@xterm/xterm";
 import { expect, it } from "vitest";
 import { readTerminalTheme, watchTerminalTheme } from "@/components/workbench/terminal-theme";
 import { cssToSrgb, srgbToHex } from "@/lib/oklch";
@@ -19,7 +20,35 @@ function luminance(hex?: string) {
   return 0.2126 * linear(r) + 0.7152 * linear(g) + 0.0722 * linear(b);
 }
 
-it("reads ANSI slots from terminal tokens with readable, distinct whites in both themes", async () => {
+function contrast(a?: string, b?: string) {
+  const x = luminance(a);
+  const y = luminance(b);
+  return (Math.max(x, y) + 0.05) / (Math.min(x, y) + 0.05);
+}
+
+const FOREGROUND_SLOTS = [
+  "red",
+  "green",
+  "yellow",
+  "blue",
+  "magenta",
+  "cyan",
+  "white",
+  "brightBlack",
+  "brightRed",
+  "brightGreen",
+  "brightYellow",
+  "brightBlue",
+  "brightMagenta",
+  "brightCyan",
+  "brightWhite",
+] as const satisfies readonly (keyof ITheme)[];
+
+function cssName(slot: string) {
+  return `--term-${slot.replace(/[A-Z]/g, (c) => `-${c.toLowerCase()}`)}`;
+}
+
+it("reads every ANSI slot from terminal tokens with readable colors and cursor in both themes", async () => {
   const css = document.createElement("style");
   css.textContent = readFileSync(
     resolve(import.meta.dirname, "../src/styles/generated-tokens.css"),
@@ -29,30 +58,24 @@ it("reads ANSI slots from terminal tokens with readable, distinct whites in both
   const root = document.documentElement;
   const originalDark = root.classList.contains("dark");
   let palette = readTerminalTheme();
-  const stop = watchTerminalTheme((next) => { palette = next; });
+  const stop = watchTerminalTheme((next) => {
+    palette = next;
+  });
   try {
     for (const dark of [!originalDark, originalDark, !originalDark]) {
       root.classList.toggle("dark", dark);
       const style = getComputedStyle(root);
       await Promise.resolve();
       expect(palette.background).toEqual(srgbToHex(color(style.getPropertyValue("--s1"))));
-      for (const swatch of [palette.white, palette.brightWhite]) {
-        const a = luminance(swatch);
-        const b = luminance(palette.background);
-        expect((Math.max(a, b) + 0.05) / (Math.min(a, b) + 0.05)).toBeGreaterThanOrEqual(4.5);
+      for (const slot of ["black", ...FOREGROUND_SLOTS] as const) {
+        expect(palette[slot]).toBe(srgbToHex(color(style.getPropertyValue(cssName(slot)))));
       }
-      const contrast = (luminance(palette.white) + 0.05) / (luminance(palette.black) + 0.05);
-      expect(contrast).toBeGreaterThanOrEqual(4.5);
-      const whites = [luminance(palette.white), luminance(palette.brightWhite)];
-      expect((Math.max(...whites) + 0.05) / (Math.min(...whites) + 0.05)).toBeGreaterThanOrEqual(1.5);
-      for (const [slot, token] of [
-        ["blue", "--term-blue"],
-        ["magenta", "--term-magenta"],
-        ["white", "--term-white"],
-        ["brightWhite", "--term-bright-white"],
-      ] as const) {
-        expect(palette[slot]).toBe(srgbToHex(color(style.getPropertyValue(token))));
+      for (const slot of FOREGROUND_SLOTS) {
+        expect(contrast(palette[slot], palette.background)).toBeGreaterThanOrEqual(4.5);
       }
+      expect(contrast(palette.white, palette.black)).toBeGreaterThanOrEqual(4.5);
+      expect(contrast(palette.white, palette.brightWhite)).toBeGreaterThanOrEqual(1.5);
+      expect(contrast(palette.cursor, palette.cursorAccent)).toBeGreaterThanOrEqual(4.5);
       expect(palette.blue).not.toBe(srgbToHex(color(style.getPropertyValue("--tile-fg"))));
       const [r, g, b] = color(palette.brightMagenta);
       expect(r).toBeGreaterThan(b);

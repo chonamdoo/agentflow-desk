@@ -6092,7 +6092,7 @@ impl gpui::Element for SettingsTextInputHook {
                     background_color: Some(rgba(self.palette.ime_bg).into()),
                     underline: Some(UnderlineStyle {
                         color: Some(rgb(self.palette.term_cursor).into()),
-                        thickness: px(space::S0_5U),
+                        thickness: px(border::THICK),
                         wavy: false,
                     }),
                     strikethrough: None,
@@ -6165,7 +6165,7 @@ impl gpui::Element for SettingsTextInputHook {
                     bounds.left() + px(space::S2_5U),
                     bounds.top() + px(space::S2U),
                 );
-                let _ = line.paint(origin, px(space::legacy::PX18), window, cx);
+                let _ = line.paint(origin, px(type_scale::LH_UI), window, cx);
                 if self.is_active && self.pane_focused {
                     let cursor_utf8 = if self.text.is_empty() {
                         0

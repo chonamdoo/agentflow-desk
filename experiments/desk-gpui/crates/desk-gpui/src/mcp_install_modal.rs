@@ -22,8 +22,8 @@ use gpui::{
 use crate::composer::{ComposerBuffer, CursorBlink};
 use crate::mcp_marketplace_pane::{risk_tier_tone, trust_tier_badge};
 use crate::theme::{
-    ThemeMode, ThemePalette, danger_pill_colors, primary_action_style, radius, space, status_pill,
-    type_scale,
+    ThemeMode, ThemePalette, border, danger_pill_colors, primary_action_style, radius, space,
+    status_pill, type_scale,
 };
 
 actions!(desk_mcp_install, [McpInstallPaste]);
@@ -747,7 +747,7 @@ impl gpui::Element for ModalInputHook {
                     background_color: Some(rgba(self.palette.ime_bg).into()),
                     underline: Some(UnderlineStyle {
                         color: Some(rgb(self.palette.term_cursor).into()),
-                        thickness: px(space::S0_5U),
+                        thickness: px(border::THICK),
                         wavy: false,
                     }),
                     strikethrough: None,
@@ -816,7 +816,7 @@ impl gpui::Element for ModalInputHook {
                     bounds.left() + px(space::S3U),
                     bounds.top() + px(space::S2_5U),
                 );
-                let _ = line.paint(origin, px(space::legacy::PX18), window, cx);
+                let _ = line.paint(origin, px(type_scale::LH_UI), window, cx);
                 if self.is_active && self.modal_focused {
                     let cursor_idx = if self.text.is_empty() {
                         0

@@ -4,7 +4,8 @@ import { cssToSrgb, srgbToHex } from "@/lib/oklch";
 const TERMINAL_TOKENS = {
   background: "--s1",
   foreground: "--fg",
-  cursor: "--fg",
+  cursor: "--ember",
+  cursorAccent: "--s1",
   black: "--term-black",
   red: "--term-red",
   green: "--term-green",

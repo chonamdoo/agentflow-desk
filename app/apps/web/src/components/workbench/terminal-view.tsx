@@ -66,12 +66,10 @@ export function TerminalView({
     });
     const offInput = term.onData((d) => channel.write(d));
     const resize = () => {
-      try {
-        fit.fit();
-        channel.resize(term.cols, term.rows);
-      } catch {
-        // Hidden or zero-size container; ignore until visible.
-      }
+      const box = host.current;
+      if (!box || box.clientWidth === 0 || box.clientHeight === 0) return;
+      fit.fit();
+      channel.resize(term.cols, term.rows);
     };
     const observer = new ResizeObserver(resize);
     observer.observe(host.current);

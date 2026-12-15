@@ -1,4 +1,4 @@
-use crate::theme::{component_size, dim, opacity};
+use crate::theme::{border, component_size, dim, opacity};
 use crate::ui_components::{
     render_wrap_row_between, render_wrap_row_between_fit, render_wrap_row_tight,
 };
@@ -3032,7 +3032,7 @@ impl gpui::Element for ChannelsTextInputHook {
                     background_color: Some(rgba(self.palette.ime_bg).into()),
                     underline: Some(UnderlineStyle {
                         color: Some(rgb(self.palette.term_cursor).into()),
-                        thickness: px(space::S0_5U),
+                        thickness: px(border::THICK),
                         wavy: false,
                     }),
                     strikethrough: None,
@@ -3100,7 +3100,7 @@ impl gpui::Element for ChannelsTextInputHook {
                     bounds.left() + px(space::S2_5U),
                     bounds.top() + px(space::S2U),
                 );
-                let _ = line.paint(origin, px(space::legacy::PX18), window, cx);
+                let _ = line.paint(origin, px(type_scale::LH_UI), window, cx);
                 if self.is_active && self.focused {
                     let cursor_utf8 = if self.text.is_empty() {
                         0

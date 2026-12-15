@@ -1,4 +1,4 @@
-use crate::theme::{component_size, dim};
+use crate::theme::{border, component_size, dim};
 use crate::ui_components::{
     render_fill_column, render_fill_column_compact, render_fill_column_dense,
     render_row_title_semibold, render_surface_card_column, render_wrap_row_between,
@@ -2414,7 +2414,7 @@ impl gpui::Element for AutoFieldHook {
                     background_color: Some(rgba(self.palette.ime_bg).into()),
                     underline: Some(UnderlineStyle {
                         color: Some(rgb(self.palette.term_cursor).into()),
-                        thickness: px(space::S0_5U),
+                        thickness: px(border::THICK),
                         wavy: false,
                     }),
                     strikethrough: None,
@@ -2478,7 +2478,7 @@ impl gpui::Element for AutoFieldHook {
         window.with_content_mask(Some(ContentMask { bounds }), |window| {
             if let Some(line) = prepaint.take() {
                 let origin = gpui::point(bounds.left(), bounds.top() + px(space::legacy::PX3));
-                let _ = line.paint(origin, px(space::legacy::PX18), window, cx);
+                let _ = line.paint(origin, px(type_scale::LH_UI), window, cx);
                 if self.caret_visible {
                     let cursor_utf8 = if self.text.is_empty() {
                         0

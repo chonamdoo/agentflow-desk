@@ -1,4 +1,4 @@
-use crate::theme::{component_size, dim};
+use crate::theme::{border, component_size, dim};
 use crate::ui_components::{
     render_fixed_row_between, render_fixed_wrap_row_tight, render_padded_section_column,
     render_wrap_row,
@@ -1578,7 +1578,7 @@ impl gpui::Element for WizardFieldInputHook {
                 background_color: Some(rgba(self.palette.ime_bg).into()),
                 underline: Some(UnderlineStyle {
                     color: Some(rgb(self.palette.term_cursor).into()),
-                    thickness: px(space::S0_5U),
+                    thickness: px(border::THICK),
                     wavy: false,
                 }),
                 strikethrough: None,
@@ -1630,7 +1630,7 @@ impl gpui::Element for WizardFieldInputHook {
         }
         if let Some(shaped) = prepaint.take() {
             window.with_content_mask(Some(gpui::ContentMask { bounds }), |window| {
-                let _ = shaped.paint(bounds.origin, px(space::legacy::PX18), window, cx);
+                let _ = shaped.paint(bounds.origin, px(type_scale::LH_UI), window, cx);
             });
         }
     }

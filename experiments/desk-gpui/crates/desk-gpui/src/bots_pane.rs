@@ -1,4 +1,4 @@
-use crate::theme::{component_size, dim, opacity};
+use crate::theme::{border, component_size, dim, opacity};
 use crate::ui_components::{
     render_column_tight_clamped, render_fill_column_clip, render_fill_column_compact,
     render_fill_column_sm, render_fill_row, render_fill_row_clip, render_fixed_wrap_row_tight,
@@ -8501,7 +8501,7 @@ impl gpui::Element for BotsSearchInputHook {
         }
         if let Some(line) = prepaint.take() {
             let origin = gpui::point(bounds.left(), bounds.top() + px(space::S0_5U));
-            let _ = line.paint(origin, px(space::S4U), window, cx);
+            let _ = line.paint(origin, px(type_scale::legacy::LH_16), window, cx);
             if self.caret_visible {
                 let cursor_utf8 = if self.text.is_empty() {
                     0
@@ -17234,7 +17234,7 @@ fn render_selectable_markdown_blocks(params: &SelectableMarkdownParams<'_>) -> g
                             .min_w_0()
                             .px(px(space::S2_5U))
                             .py(px(space::S1U))
-                            .rounded_t(px(radius::MD - space::legacy::PX1))
+                            .rounded_t(px(radius::MD - border::HAIRLINE))
                             .bg(rgb(palette.s1))
                             .border_b_1()
                             .border_color(rgba(palette.line))
@@ -17536,7 +17536,7 @@ fn render_assistant_markdown_blocks_with_params(
                             .min_w_0()
                             .px(px(space::S2_5U))
                             .py(px(space::S1U))
-                            .rounded_t(px(radius::MD - space::legacy::PX1))
+                            .rounded_t(px(radius::MD - border::HAIRLINE))
                             .bg(rgb(palette.s1))
                             .border_b_1()
                             .border_color(rgba(palette.line))

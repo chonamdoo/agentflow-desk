@@ -1,4 +1,4 @@
-use crate::theme::{component_size, dim};
+use crate::theme::{border, component_size, dim};
 use crate::ui_components::{
     render_column_tight_clamped, render_mono_label_strong, render_sunk_chip_bar,
     render_sunk_compact_card, render_wrap_row, render_wrap_row_between_fit, render_wrap_row_tight,
@@ -1370,7 +1370,7 @@ impl gpui::Element for NumericInputHook {
             background_color: None,
             underline: self.marked.as_ref().map(|_| UnderlineStyle {
                 color: Some(rgb(self.palette.term_cursor).into()),
-                thickness: px(space::legacy::PX1_5),
+                thickness: px(border::legacy::W1_5),
                 wavy: false,
             }),
             strikethrough: None,
@@ -1420,7 +1420,7 @@ impl gpui::Element for NumericInputHook {
                 bounds.left() + px(space::S2U),
                 bounds.top() + px(space::legacy::PX7),
             );
-            let _ = line.paint(origin, px(space::legacy::PX18), window, cx);
+            let _ = line.paint(origin, px(type_scale::LH_UI), window, cx);
             if self.is_active && self.focused && self.blink_visible {
                 let cursor_utf8 = if self.text.is_empty() {
                     0

@@ -18,7 +18,7 @@ public struct AppUpdateNoticeBanner: View {
         Button(action: action) {
             HStack(alignment: .center, spacing: AgentFlowSpace.u2) {
                 Image(systemName: "arrow.down.to.line")
-                    .font(.system(size: AgentFlowTypeSize.body, weight: .semibold))
+                    .font(.system(size: AgentFlowComponentSize.iconMd, weight: .semibold))
                     .frame(width: AgentFlowSpace.u5, height: AgentFlowSpace.u5)
                     .accessibilityHidden(true)
                 Text("새 버전 \(version)")
@@ -480,7 +480,7 @@ public struct AppUpdateAlertToggleCard: View {
                     .frame(width: 34, height: 34)
                     .overlay {
                         Image(systemName: "clock")
-                            .font(.system(size: AgentFlowTypeSize.body, weight: .semibold))
+                            .font(.system(size: AgentFlowComponentSize.iconMd, weight: .semibold))
                             .foregroundStyle(palette.tileFg)
                     }
                     .accessibilityHidden(true)
@@ -562,7 +562,7 @@ public struct AppUpdateGuideSheet: View {
                         .frame(width: 44, height: 44)
                         .overlay {
                             Image(systemName: "xmark")
-                                .font(.system(size: AgentFlowTypeSize.body, weight: .semibold))
+                                .font(.system(size: AgentFlowComponentSize.iconMd, weight: .semibold))
                                 .foregroundStyle(palette.fg)
                         }
                         .frame(minWidth: 44, minHeight: 44)
@@ -683,7 +683,7 @@ public struct DeviceUpdateMenuSheet: View {
                         .frame(width: 44, height: 44)
                         .overlay {
                             Image(systemName: "xmark")
-                                .font(.system(size: AgentFlowTypeSize.body, weight: .semibold))
+                                .font(.system(size: AgentFlowComponentSize.iconMd, weight: .semibold))
                                 .foregroundStyle(palette.fg)
                         }
                         .frame(minWidth: 44, minHeight: 44)
@@ -700,7 +700,7 @@ public struct DeviceUpdateMenuSheet: View {
                         .frame(width: 36, height: 36)
                         .overlay {
                             Image(systemName: "square.stack.3d.up")
-                                .font(.system(size: AgentFlowTypeSize.body, weight: .semibold))
+                                .font(.system(size: AgentFlowComponentSize.iconMd, weight: .semibold))
                                 .foregroundStyle(palette.tileFg)
                         }
                     VStack(alignment: .leading, spacing: AgentFlowSpace.u1) {
