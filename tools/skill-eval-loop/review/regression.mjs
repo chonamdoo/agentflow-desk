@@ -1,6 +1,6 @@
 import { execFileSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
-import { realpathSync } from "node:fs";
+import { existsSync, realpathSync } from "node:fs";
 
 const root = fileURLToPath(new URL("../../../", import.meta.url));
 const run = (program, args) => execFileSync(program, args, {
@@ -85,7 +85,8 @@ function execute(check) {
   console.error("PASS", check.id, ...check.tests);
 }
 
-if (process.argv[1] && realpathSync(process.argv[1]) === realpathSync(fileURLToPath(import.meta.url))) {
+const entry = process.argv[1];
+if (entry && existsSync(entry) && realpathSync(entry) === realpathSync(fileURLToPath(import.meta.url))) {
   if (process.argv.length !== 3 || process.argv[2] !== "--run") {
     throw new Error("Usage: node regression.mjs --run");
   }
