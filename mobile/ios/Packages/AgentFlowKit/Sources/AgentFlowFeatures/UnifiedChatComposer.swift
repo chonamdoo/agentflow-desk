@@ -312,7 +312,7 @@ struct UnifiedChatComposer: View {
                             }
                             .padding(.leading, AgentFlowSpace.u1)
                             .padding(.trailing, ComposerLayoutMetrics.chevronRightInset)
-                            .frame(minHeight: 40)
+                            .frame(minHeight: ComposerLayoutMetrics.buttonTouchTarget)
                             .background(
                                 GeometryReader { proxy in
                                     Color.clear.preference(
@@ -321,7 +321,6 @@ struct UnifiedChatComposer: View {
                                     )
                                 }
                             )
-                            .frame(minHeight: ComposerLayoutMetrics.buttonTouchTarget)
                             .contentShape(Rectangle())
                         }
                         .composerDisabled(replyTargetConfig.isDisabled)

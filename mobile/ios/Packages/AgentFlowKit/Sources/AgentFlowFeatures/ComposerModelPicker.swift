@@ -163,6 +163,7 @@ struct ComposerModelChipLabel: View {
             Capsule(style: .continuous)
                 .strokeBorder(isEmphasized ? palette.action.opacity(0.6) : palette.line, lineWidth: AgentFlowBorder.hairline)
         )
+        .frame(minHeight: ComposerLayoutMetrics.buttonTouchTarget)
         .background(
             GeometryReader { proxy in
                 Color.clear.preference(
@@ -197,7 +198,6 @@ struct ComposerModelPicker: View {
                 presented = true
             } label: {
                 ComposerModelChipLabel(title: chipTitle, isDisabled: !isEnabled)
-                    .frame(minHeight: 44)
                     .contentShape(Capsule(style: .continuous))
             }
             .buttonStyle(TactilePillButtonStyle())
@@ -216,7 +216,6 @@ struct ComposerModelPicker: View {
                         isEmphasized: activeSelection.effort != nil
                     )
                     .fixedSize(horizontal: true, vertical: false)
-                    .frame(minHeight: 44)
                     .contentShape(Capsule(style: .continuous))
                 }
                 .buttonStyle(TactilePillButtonStyle())

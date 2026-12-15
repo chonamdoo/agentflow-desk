@@ -612,7 +612,12 @@ final class AppUpdateAndComposerTests: XCTestCase {
         let modelChevronRect = try XCTUnwrap(composerFrames["composer-model-chevron"])
         XCTAssertLessThanOrEqual(abs(modelChevronRect.midY - modelChipRect.midY), 0.5)
         let modelInset = modelChipRect.maxX - modelChevronRect.maxX - AgentFlowBorder.hairline
+        XCTAssertEqual(modelInset, 12, accuracy: 0.5)
         XCTAssertEqual(modelInset, replyInset, accuracy: 0.5)
+        for target in [modelChipRect, replyChipRect] {
+            XCTAssertGreaterThanOrEqual(target.height, 44)
+            XCTAssertGreaterThanOrEqual(target.width, 44)
+        }
         XCTAssertLessThanOrEqual(plusRect.maxX, modelChipRect.minX)
         XCTAssertLessThanOrEqual(modelChipRect.maxX, voiceRect.minX)
         XCTAssertLessThanOrEqual(voiceRect.maxX, sendRect.minX)

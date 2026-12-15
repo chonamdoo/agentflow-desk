@@ -258,7 +258,7 @@ public struct AppUpdateCardView: View {
                                 .foregroundStyle(palette.fg2)
                                 .rotationEffect(.degrees(state.releaseNotesExpanded ? 90 : 0))
                         }
-                        .padding(.trailing, AgentFlowSpace.u2)
+                        .padding(.trailing, AgentFlowSpace.u3)
                         .frame(maxWidth: .infinity, minHeight: 46, alignment: .leading)
                         .contentShape(Rectangle())
                     }
