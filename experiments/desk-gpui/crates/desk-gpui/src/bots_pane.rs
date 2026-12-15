@@ -2948,23 +2948,6 @@ impl BotsPane {
         cx.notify();
     }
 
-    fn open_slash_skill_menu(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.is_input_disabled() || self.active_room_id.is_some() {
-            return;
-        }
-        let active_id = self.selected_bot_id.clone();
-        self.auto_fill.mark_manual_edit(active_id.as_deref());
-        let (next_text, next_cursor) =
-            crate::bot_genui_skills_view::open_slash_skill_draft(self.composer.text());
-        set_composer_text(&mut self.composer, &next_text);
-        self.composer.set_cursor_utf8(next_cursor);
-        self.reset_slash_skill_nav();
-        self.reset_mention_nav();
-        self.focus_handle.focus(window);
-        CursorBlink::touch(self, |v| &mut v.cursor_blink, cx);
-        cx.notify();
-    }
-
     fn toggle_bot_call_expanded(&mut self, key: String, cx: &mut Context<Self>) {
         if !self.expanded_bot_calls.remove(&key) {
             self.expanded_bot_calls.insert(key);
@@ -13356,34 +13339,6 @@ impl BotsPane {
                     });
                 },
             ))
-            .child(crate::ui_components::render_composer_hint_chip(
-                palette, "@ 멘션",
-            ))
-            .child(if !disabled && self.active_room_id.is_none() {
-                div()
-                    .id("bots-slash-skill-chip")
-                    .flex_shrink_0()
-                    .whitespace_nowrap()
-                    .px(px(space::S2U))
-                    .py(px(space::legacy::PX3))
-                    .rounded(px(radius::PILL))
-                    .bg(rgb(palette.s2))
-                    .hover(|s| s.bg(rgb(palette.s3)))
-                    .border_1()
-                    .border_color(rgba(palette.line))
-                    .text_size(px(type_scale::XS2))
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(rgb(palette.fg3))
-                    .cursor_pointer()
-                    .on_click(cx.listener(|this, _, window, cx| {
-                        this.open_slash_skill_menu(window, cx);
-                    }))
-                    .child("/ 스킬")
-                    .into_any_element()
-            } else {
-                crate::ui_components::render_composer_hint_chip(palette, "/ 스킬")
-                    .into_any_element()
-            })
             .child({
                 let bot_for_dd = bot.clone();
                 let dd_active = self.bot_deep_drill_enabled(bot);
@@ -20881,7 +20836,7 @@ impl gpui::Render for RoomHintTooltip {
     }
 }
 
-fn build_room_hint_tooltip(
+pub(crate) fn build_room_hint_tooltip(
     text: impl Into<SharedString>,
     palette: &'static ThemePalette,
 ) -> impl Fn(&mut Window, &mut App) -> AnyView + 'static {
@@ -21064,6 +21019,44 @@ mod tests {
             instructions_md: None,
             is_primary: false,
         }
+    }
+
+    #[test]
+    fn home_mention_candidates_omit_ambiguous_slugs_across_active_bots() {
+        let a = sample_bot("qa-review", "품질", "reviewer", None, "active");
+        for name in [
+            "QA-REVIEW",
+            "QA- REVIEW",
+            "Q A-\tReview",
+            "qa-\u{3000}review",
+        ] {
+            let mut b = sample_bot("beta", name, "worker", None, "active");
+            for bots in [[a.clone(), b.clone()], [b.clone(), a.clone()]] {
+                let choices = crate::home_mention_candidates(&bots);
+                assert_eq!(choices, vec![crate::bot_mention_candidate(&b)]);
+                assert!(
+                    crate::ui_components::filter_mention_candidates(&choices, "품질").is_empty()
+                );
+            }
+            b.state = "paused".into();
+            assert_eq!(
+                crate::home_mention_candidates(&[a.clone(), b]),
+                vec![crate::bot_mention_candidate(&a)]
+            );
+        }
+    }
+
+    #[test]
+    fn home_mention_candidates_allow_own_alias_and_hide_missing_or_duplicate_slugs() {
+        let a = sample_bot("qa-review", "QA- REVIEW", "reviewer", None, "active");
+        let mut b = sample_bot("beta", "품질", "worker", None, "active");
+        b.slug.clear();
+        assert_eq!(
+            crate::home_mention_candidates(&[a.clone(), b.clone()]),
+            vec![crate::bot_mention_candidate(&a)]
+        );
+        b.slug = "QA-review".into();
+        assert!(crate::home_mention_candidates(&[a, b]).is_empty());
     }
 
     #[test]
@@ -22459,6 +22452,13 @@ mod tests {
         let scoped = scope_mention_candidates_for_room(&all_candidates, Some(&completed_room));
         let scoped_ids: Vec<&str> = scoped.iter().map(|c| c.bot_id.as_str()).collect();
         assert_eq!(scoped_ids, vec!["bot-b", "bot-a"]);
+        let draft = "검토 @부탁해요";
+        let (range, query) = extract_at_mention_query(draft, "검토 @".len()).unwrap();
+        let choices = filter_mention_candidates(&scoped, &query);
+        assert_eq!(choices.len(), 2);
+        let (picked, cursor) = apply_at_mention(draft, range, choices[0].mention_name());
+        assert_eq!(picked, "검토 @리뷰봇 부탁해요");
+        assert_eq!(cursor, "검토 @리뷰봇 ".len());
         assert_eq!(
             scope_mention_candidates_for_room(&all_candidates, None).len(),
             3

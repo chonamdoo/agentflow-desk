@@ -999,8 +999,9 @@ impl Render for NewSessionModal {
         let has_accounts = !self.state.accounts_for_selected_provider().is_empty();
         let account_label = self.state.selected_account_label();
         let submitting = self.state.submitting;
-        let read_only_unsupported = !self.state.selected_provider_supports_read_only();
         let read_only_guard = self.state.read_only_guard_reason();
+        let read_only_unsupported =
+            self.model_picker_open && !self.state.selected_provider_supports_read_only();
         let on_close = self.on_close.clone();
         let (action_bg, action_fg) =
             primary_action_style(palette, !submitting && read_only_guard.is_none());
@@ -1132,7 +1133,7 @@ impl Render for NewSessionModal {
                             }))
                             .child(format!("프로바이더: {provider_label}")),
                     )
-                    .when(read_only_unsupported, |row| {
+                    .when(read_only_guard.is_some(), |row| {
                         row.child(
                             div()
                                 .id("new-session-read-only-badge")
