@@ -9,32 +9,40 @@ use std::sync::{Arc, LazyLock};
 
 fn draft_account_scope(server: &str, config: &desk_protocol::DeskConfig) -> Arc<str> {
     static KEY: LazyLock<RandomState> = LazyLock::new(RandomState::new);
-    let digest = match config.credential() {
+    match config.credential() {
         desk_protocol::AuthCredential::InstallToken(token) => {
-            KEY.hash_one((server, config.base_url().as_str(), token))
+            let digest = KEY.hash_one((server, config.base_url().as_str(), token));
+            Arc::from(format!("{server}#acct:{digest:016x}"))
         }
-        desk_protocol::AuthCredential::AttachSessionCookie { cookie_header, .. } => {
-            KEY.hash_one((server, cookie_header))
+        desk_protocol::AuthCredential::AttachSessionCookie { .. } => {
+            Arc::from(format!("{server}#attach"))
         }
-    };
-    Arc::from(format!("{server}#acct:{digest:016x}"))
+    }
 }
 
 #[cfg(test)]
 #[test]
 fn remote_drafts_follow_device_credentials_not_forwarded_ports() {
-    let scope = |port, device| {
+    let scope = |server: &str, port, cookie| {
         let url = format!("http://127.0.0.1:{port}");
         let config = desk_protocol::DeskConfig::new_remote_attach(
             &url,
-            format!("test-device={device}"),
+            format!("af_attach={cookie}"),
             url.clone(),
         )
         .unwrap();
-        draft_account_scope("ssh:example/instance", &config)
+        draft_account_scope(server, &config)
     };
-    assert_eq!(scope(3001, "first"), scope(3002, "first"));
-    assert_ne!(scope(3001, "first"), scope(3001, "second"));
+    let same = "ssh:me@example/instance-a";
+    assert_eq!(scope(same, 3001, "first"), scope(same, 3002, "rotated"));
+    assert_ne!(
+        scope(same, 3001, "first"),
+        scope("ssh:other@example/instance-a", 3001, "first")
+    );
+    assert_ne!(
+        scope(same, 3001, "first"),
+        scope("ssh:me@example/instance-b", 3001, "first")
+    );
 }
 
 impl BackendController {

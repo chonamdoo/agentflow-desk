@@ -168,6 +168,35 @@ pub fn resolve_thread_draft_owner(
     DraftTargetKey::Home
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FocusThreadTarget {
+    Home,
+    Project { reload_orchestrator: bool },
+}
+
+pub fn resolve_focus_thread_target(
+    active_project_id: Option<&str>,
+    active_session_id: Option<&str>,
+    orchestrator_session_id: Option<&str>,
+    new_task_draft_mode: bool,
+    active_session_owner: Option<Option<&str>>,
+) -> FocusThreadTarget {
+    let Some(project_id) = active_project_id else {
+        return FocusThreadTarget::Home;
+    };
+    let on_orchestrator = active_session_id == orchestrator_session_id;
+    if !new_task_draft_mode
+        && !on_orchestrator
+        && active_session_id.is_some()
+        && active_session_owner.is_some_and(|owner| owner != Some(project_id))
+    {
+        return FocusThreadTarget::Home;
+    }
+    FocusThreadTarget::Project {
+        reload_orchestrator: on_orchestrator && !new_task_draft_mode,
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum DraftConnectionScope {
     InitialUnbound,
@@ -1627,6 +1656,45 @@ pub(crate) fn render_draft_protection_modal(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn focus_thread_keeps_projectless_or_foreign_session_out_of_active_project() {
+        use super::FocusThreadTarget as T;
+        let r = super::resolve_focus_thread_target;
+        assert_eq!(r(None, Some("s"), Some("o"), false, Some(None)), T::Home);
+        assert_eq!(
+            r(Some("p"), Some("s"), Some("o"), false, Some(None)),
+            T::Home
+        );
+        assert_eq!(
+            r(Some("p"), Some("s"), Some("o"), false, Some(Some("q"))),
+            T::Home
+        );
+        assert_eq!(
+            r(Some("p"), Some("s"), Some("o"), false, Some(Some("p"))),
+            T::Project {
+                reload_orchestrator: false
+            }
+        );
+        assert_eq!(
+            r(Some("p"), Some("s"), Some("o"), false, None),
+            T::Project {
+                reload_orchestrator: false
+            }
+        );
+        assert_eq!(
+            r(Some("p"), Some("o"), Some("o"), false, Some(None)),
+            T::Project {
+                reload_orchestrator: true
+            }
+        );
+        assert_eq!(
+            r(Some("p"), Some("s"), Some("o"), true, Some(None)),
+            T::Project {
+                reload_orchestrator: false
+            }
+        );
+    }
+
     use std::path::PathBuf;
 
     use crate::composer::{ComposerAttachment, ComposerAttachmentKind, ComposerBuffer};

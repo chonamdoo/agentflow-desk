@@ -6244,7 +6244,10 @@ impl DeskApp {
         self.file_content_gen.fetch_add(1, Ordering::Relaxed);
         let t_gen = self.thread_gen.fetch_add(1, Ordering::Relaxed) + 1;
         self.diff_file_count = 0;
-        self.diff_manual_override = None;
+        self.diff_manual_override = self
+            .evidence_window
+            .is_some_and(|open| open.read(cx).is_ok())
+            .then_some(false);
         self.last_active_session_was_running = self
             .sessions_meta
             .get(sid)
@@ -13998,6 +14001,26 @@ impl DeskApp {
         cx.notify();
     }
 
+    fn root_modal_open(&self) -> bool {
+        self.show_new_session_modal
+            || self.show_add_bot_modal
+            || self.show_add_project_modal
+            || self.show_mcp_install_modal
+            || self.show_routine_modal
+            || self.show_workflow_modal
+            || self.show_af_workflow_modal
+            || self.show_af_start_modal
+            || self.show_connect_wizard
+            || self.show_mobile_pairing_modal
+            || self.show_add_account_modal
+            || self.show_global_search_modal
+            || self.show_target_switcher_menu
+            || self.pending_delete_confirm.is_some()
+            || self.pending_starter_prompt.is_some()
+            || self.remote_attach_progress.is_some()
+            || self.limit_switch_modal.inbox.active.is_some()
+    }
+
     fn project_evidence_open(&self, cx: &App) -> bool {
         self.evidence_window
             .is_some_and(|open| open.read(cx).is_ok())
@@ -14031,6 +14054,8 @@ impl DeskApp {
             w.on_window_should_close(cx, move |_, cx| {
                 let _ = owner.update(cx, |app, cx| {
                     app.evidence_window = None;
+                    app.diff_manual_override = Some(false);
+                    app.right_panel.set_diff_open(false);
                     cx.notify();
                 });
                 true
@@ -20055,8 +20080,8 @@ impl Render for DeskApp {
             .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
                 if event.keystroke.key == "tab"
                     && matches!(this.center_mode, CenterMode::Home | CenterMode::Project)
-                    && (this.thread_pane.read(cx).items.is_empty()
-                        || this.pending_starter_prompt.is_some())
+                    && this.thread_pane.read(cx).items.is_empty()
+                    && !this.root_modal_open()
                 {
                     if event.keystroke.modifiers.shift {
                         window.focus_prev();
@@ -20087,19 +20112,35 @@ impl Render for DeskApp {
                 cx.notify();
             }))
             .on_action(cx.listener(|this, _: &FocusThread, window, cx| {
-                let target = if let Some(pid) = this.active_project_id.clone() {
-                    if this.active_session_id == this.orchestrator_session_id
-                        && !this.new_task_draft_mode
-                    {
-                        this.handle_backend_msg(
-                            BackendMsg::SelectProject(pid),
-                            &this.session_slot.clone(),
-                            cx,
-                        );
+                let owner = this.active_session_id.as_deref().and_then(|sid| {
+                    this.sessions_meta
+                        .get(sid)
+                        .map(|meta| meta.project_id.as_deref())
+                });
+                let resolved = project_home_starters::resolve_focus_thread_target(
+                    this.active_project_id.as_deref(),
+                    this.active_session_id.as_deref(),
+                    this.orchestrator_session_id.as_deref(),
+                    this.new_task_draft_mode,
+                    owner,
+                );
+                let target = match (resolved, this.active_project_id.clone()) {
+                    (
+                        project_home_starters::FocusThreadTarget::Project {
+                            reload_orchestrator,
+                        },
+                        Some(pid),
+                    ) => {
+                        if reload_orchestrator {
+                            this.handle_backend_msg(
+                                BackendMsg::SelectProject(pid),
+                                &this.session_slot.clone(),
+                                cx,
+                            );
+                        }
+                        CenterMode::Project
                     }
-                    CenterMode::Project
-                } else {
-                    CenterMode::Home
+                    _ => CenterMode::Home,
                 };
                 this.project_tab = ProjectTab::Chat;
                 this.switch_session_submode(target, window, cx);
