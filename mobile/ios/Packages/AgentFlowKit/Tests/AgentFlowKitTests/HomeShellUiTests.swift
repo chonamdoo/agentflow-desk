@@ -6,6 +6,25 @@ import XCTest
 @testable import AgentFlowFeatures
 
 final class HomeShellUiTests: XCTestCase {
+    func testHomeTargetShowsOnlySelectedProjectOrReselectionAndPreservesMentionDraft() {
+        let reducer = OrchestratorReducer()
+        let text = "@qa-review 이번 변경을 확인해 줘"
+        let home = reducer.reduce(state: OrchestratorState(), intent: .updateComposer(text)).state
+        XCTAssertNil(HomeComposerStateHelper.targetTitle(home))
+        let selected = reducer.reduce(state: home, intent: .selectProjectTarget(id: "p1", name: "여름도서관")).state
+        XCTAssertEqual(HomeComposerStateHelper.targetTitle(selected), "여름도서관")
+        let draft = reducer.reduce(state: selected, intent: .updateComposer("프로젝트 초안")).state
+        let missing = reducer.reduce(state: draft, intent: .syncAvailableProjects([])).state
+        XCTAssertEqual(HomeComposerStateHelper.targetTitle(missing), "받는 곳 다시 선택")
+        let restored = reducer.reduce(state: missing, intent: .selectProjectTarget(id: nil, name: nil)).state
+        XCTAssertNil(HomeComposerStateHelper.targetTitle(restored))
+        XCTAssertEqual(restored.composerText, text)
+        XCTAssertEqual(
+            reducer.reduce(state: restored, intent: .submitPrompt).effects,
+            [.sendPrompt(text: text, attachments: [], model: nil, sendToken: 1)]
+        )
+    }
+
     func testHomeGreetingCoversAllHoursInKorean() throws {
         var calendar = Calendar(identifier: .gregorian)
         calendar.timeZone = try XCTUnwrap(TimeZone(secondsFromGMT: 0))

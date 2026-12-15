@@ -218,6 +218,12 @@ public enum TargetSheetDismissPolicy {
 public enum HomeComposerStateHelper {
     public static let placeholder = "메시지나 작업을 입력하세요"
 
+    static func targetTitle(_ state: OrchestratorState) -> String? {
+        if state.needsTargetReselection { return "받는 곳 다시 선택" }
+        guard let id = state.selectedProjectId else { return nil }
+        return state.selectedProjectName ?? id
+    }
+
     public static func trimmedPrompt(_ rawText: String) -> String {
         rawText.trimmingCharacters(in: .whitespacesAndNewlines)
     }

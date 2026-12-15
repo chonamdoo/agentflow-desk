@@ -194,13 +194,18 @@ public struct BriefingView: View {
                             choosingTarget = true
                         } label: {
                             HStack(spacing: AgentFlowSpace.u1) {
-                                Label(needsTarget ? "받는 곳 다시 선택" : state.selectedProjectName ?? "홈 전체", systemImage: state.selectedProjectId == nil ? "house" : "folder")
-                                    .font(AgentFlowFont.xxs.weight(.medium))
-                                    .multilineTextAlignment(.leading)
-                                    .lineLimit(1)
+                                if let title = HomeComposerStateHelper.targetTitle(state) {
+                                    Label(title, systemImage: "folder")
+                                        .lineLimit(1)
+                                } else {
+                                    Label("프로젝트 선택", systemImage: "folder")
+                                        .labelStyle(.iconOnly)
+                                }
                                 Image(systemName: "chevron.up.chevron.down")
                                     .font(AgentFlowFont.xxxs.weight(.semibold))
+                                    .accessibilityHidden(true)
                             }
+                            .font(AgentFlowFont.xxs.weight(.medium))
                             .frame(minWidth: 44, minHeight: 44, alignment: .leading)
                             .contentShape(Rectangle())
                         }
@@ -597,14 +602,14 @@ public struct BriefingView: View {
         orchestrator.state.needsTargetReselection
     }
 
-    private var footer: String {
+    private var footer: String? {
         if needsTarget { return "선택한 프로젝트가 없습니다. 받는 곳을 다시 선택하세요." }
         if estopActive { return "긴급 중지 중입니다." }
         if !connection.state.canEditWorkspace { return "연결 상태와 쓰기 권한을 확인하세요." }
         if let name = orchestrator.state.selectedProjectName ?? parseHomeProjectDirective(orchestrator.state.composerText)?.projectName {
             return "\(name) · 담당 PM에게 요청"
         }
-        return "홈 에이전트 · 읽기 전용 · 파일이 바뀌지 않습니다."
+        return nil
     }
 
     private var footerStyle: ComposerFooterStyle {
