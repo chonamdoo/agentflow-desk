@@ -10,6 +10,7 @@ import type {
   Turn,
   UiLanguage,
 } from "@codeden/contracts";
+import type { MaterialDraftRef } from "@/lib/project-materials";
 import type { Draft } from "@/stores/composer";
 import type { StarterIssueDraftRef } from "@/stores/new-session";
 
@@ -84,6 +85,7 @@ export interface StarterBlockInput {
 
 export interface StarterIssueNoticeInput {
   readonly project: Project;
+  readonly materialAllowsIssues?: boolean;
   readonly offline: boolean;
   readonly blockKind: StarterBlockKind | null;
   readonly capabilityAvailable: boolean;
@@ -542,9 +544,16 @@ export function resolveStarterBlockKind(input: StarterBlockInput): StarterBlockK
   return null;
 }
 
+export function isStarterIssuesAllowedForMaterial(
+  selectedMaterial: Pick<MaterialDraftRef, "kind"> | null | undefined,
+): boolean {
+  return !selectedMaterial || selectedMaterial.kind === "code";
+}
+
 export function resolveStarterIssueNoticeKind(
   input: StarterIssueNoticeInput,
 ): StarterIssueNoticeKind {
+  if (input.materialAllowsIssues === false) return "none";
   if (input.offline) return "offline";
   if (input.blockKind !== null) return "none";
   if (input.project.kind !== "github") return "none";
