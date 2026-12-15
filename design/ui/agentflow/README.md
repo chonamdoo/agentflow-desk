@@ -1,5 +1,13 @@
 # AgentFlow 최종 화면 시안
 
+## 홈과 대화 흐름 통합 시안
+
+[전체 화면 목록](../../../docs/design/agentflow-1215/wireframes.html) · [프로젝트 대화와 압축](../../../docs/design/agentflow-1215/project-flow.html) · [그룹 대화와 인계](../../../docs/design/agentflow-1215/group-flow.html) · [전송 결과 확인](../../../docs/design/agentflow-1215/delivery.html)
+
+저장소를 내려받은 뒤 브라우저에서 전체 화면 목록을 열고 기기와 테마를 선택하세요. 이슈와 대화는 예시이며 실제 파일 전송과 모델 호출은 수행하지 않습니다.
+
+실제 개발에서는 [공용 디자인 토큰](../../tokens/)과 각 플랫폼의 공용 UI 컴포넌트를 기준으로 사용합니다. [디자인 시스템 원칙](../../../docs/adr/0008-design-system-ssot-and-shared-components.md)에 따라 구현하고 아래 화면별 기준과 함께 대조하세요. 이 시안은 별도 시점의 검토 자료입니다. 제품 동작은 앱에서 확인하세요.
+
 ## 홈 · 프로젝트 시작 화면 최종 D안
 
 [네 플랫폼 시안](supplements/project-home/index.html) · [검증 보고서](supplements/project-home/report.html) · [구현 프롬프트와 수락 조건](supplements/project-home/README.md)
