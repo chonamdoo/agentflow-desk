@@ -58,6 +58,7 @@ import com.agentflow.mobile.update.AppReleaseUpdateSource
 import com.agentflow.mobile.update.AppReleaseUpdateUiState
 import com.agentflow.mobile.update.AppReleaseUpdateViewModel
 import com.agentflow.mobile.update.GooglePlayAppReleaseUpdateSource
+import com.google.android.play.core.appupdate.testing.FakeAppUpdateManager
 import kotlin.math.roundToInt
 import kotlinx.collections.immutable.persistentListOf
 import kotlinx.coroutines.CompletableDeferred
@@ -119,8 +120,10 @@ class AppReleaseUpdateStateAndUiTest {
     @Test
     fun googlePlaySourceDistinguishesSdkLimitAndNeverFakesCurrent() = runTest {
         val context = ApplicationProvider.getApplicationContext<android.content.Context>()
-        val source = GooglePlayAppReleaseUpdateSource(context)
+        val playManager = FakeAppUpdateManager(context)
+        val source = GooglePlayAppReleaseUpdateSource(context, playManager)
         val installed = source.installedBuild()
+        playManager.setUpdateAvailable(installed.versionCode.toInt() + 1)
         assertEquals(BuildConfig.VERSION_NAME, installed.versionName)
         assertEquals(BuildConfig.VERSION_CODE.toLong(), installed.versionCode)
         assertEquals(
@@ -133,6 +136,32 @@ class AppReleaseUpdateStateAndUiTest {
         )
         val outcome = source.checkForAppUpdate(installed)
         assertTrue(outcome is AppReleaseCheckOutcome.Unavailable)
+    }
+
+    @Test
+    fun availableReleaseWithoutPlayNotesHidesEmptyReleaseNotesRow() {
+        composeRule.setContent {
+            AgentFlowTheme(darkTheme = false) {
+                AppReleaseUpdateScreen(
+                    state = AppReleaseUpdateUiState(
+                        installedBuild = testBuild,
+                        phase = AppReleasePhase.Available(
+                            AppReleaseAvailability(versionName = "빌드 26", versionCode = 26L),
+                        ),
+                    ),
+                    onCheckForUpdates = {},
+                    onToggleReleaseNotes = {},
+                    onOpenGuideSheet = {},
+                    onCloseGuideSheet = {},
+                    onToggleDefer = {},
+                    onToggleAlerts = {},
+                    onBack = {},
+                )
+            }
+        }
+        composeRule.onNodeWithTag("app-update-target-version", useUnmergedTree = true).assertIsDisplayed()
+        composeRule.onNodeWithTag("app-update-release-summary", useUnmergedTree = true).assertDoesNotExist()
+        composeRule.onNodeWithTag("app-update-guide-button", useUnmergedTree = true).assertIsDisplayed()
     }
 
     @Test

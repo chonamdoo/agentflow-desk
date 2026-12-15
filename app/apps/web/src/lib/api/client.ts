@@ -170,6 +170,7 @@ export interface UpsertProviderBindingBody {
   readonly harness: ProviderBinding["harness"];
   readonly model: string;
   readonly authMode: ProviderBinding["authMode"];
+  readonly accountId?: string | null;
   readonly vaultRef?: string | null;
   readonly endpoint?: string | null;
   readonly adapter?: string | null;

@@ -2522,9 +2522,53 @@ printf '%s\n' '{"ok":true,"digest":"0123456789abcdef0123456789abcdef0123456789ab
              VALUES (?1, 'approval', 'open', 'normal', 1, 'Approve deploy', 'Review needed', NULL, ?2, '2026-11-29T00:00:00Z', '2026-11-29T00:00:00Z')",
             [inbox_id, second_orch_id],
         )?;
+        conn.execute(
+            "INSERT INTO inbox_items (id, kind, status, priority, notify, title, session_id, created_at, updated_at) VALUES ('inbox-reg-2', 'run_failed', 'open', 'normal', 1, 'Earlier session', ?1, '2026-11-30T00:00:00Z', '2026-11-30T00:00:00Z')",
+            [first_orch_id],
+        )?;
         Ok(())
     })
     .expect("seed inbox item");
+
+    let (st, scoped) = http_req(
+        port,
+        Method::GET,
+        &format!("/api/inbox?status=open&sessionId={second_orch_id}&limit=1"),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(scoped[0]["id"], inbox_id);
+    let (st, invalid) = http_req(
+        port,
+        Method::POST,
+        "/api/inbox/inbox-reg-2/resolve",
+        Some(json!({ "status": "open" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+    assert_eq!(invalid["error"]["code"], "invalid_input");
+    let (st, unchanged) = http_req(port, Method::GET, "/api/inbox/inbox-reg-2", None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(unchanged["status"], "open");
+    let (st, dismissed) = http_req(
+        port,
+        Method::POST,
+        "/api/inbox/inbox-reg-2/resolve",
+        Some(json!({ "status": "dismissed" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(dismissed["status"], "dismissed");
+    let (st, stored) = http_req(
+        port,
+        Method::GET,
+        &format!("/api/inbox?status=dismissed&sessionId={first_orch_id}"),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(stored[0]["id"], "inbox-reg-2");
 
     let (ist, resolved_item) = http_req(
         port,

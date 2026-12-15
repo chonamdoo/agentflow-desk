@@ -576,7 +576,7 @@ fun AppReleaseUpdateCard(
             )
         }
 
-        if (isAvailable && available != null) {
+        if (isAvailable && available != null && available.releaseNotes.isNotEmpty()) {
             ReleaseNotesSection(
                 expanded = state.isReleaseNotesExpanded,
                 notes = available.releaseNotes,
