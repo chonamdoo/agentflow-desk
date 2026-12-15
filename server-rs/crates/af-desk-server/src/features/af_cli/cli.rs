@@ -342,8 +342,7 @@ pub async fn handle(
                     Err(resp) => return Some(resp),
                 }
             } else if op == "reconcile" {
-                let target_pid = reconcile_project_from_argv(&argv).unwrap_or_else(|| pid.trim());
-                match resolve_af_project_cwd(ctx.data_dir, target_pid) {
+                match resolve_reconcile_cwd(ctx.data_dir, &mut argv) {
                     Some(p) => p,
                     None => {
                         return Some(json_error_opts(
@@ -1515,15 +1514,35 @@ fn project_remove_result_response(
     json_response_opts(status, &payload, ctx.csp_host, ctx.skip_csp)
 }
 
-fn reconcile_project_from_argv(argv: &[String]) -> Option<&str> {
-    let mut i = 1;
-    while i < argv.len() {
-        if argv[i] == "--project" {
-            return argv.get(i + 1).map(String::as_str);
-        }
-        i += 1;
+fn resolve_reconcile_cwd(data_dir: &Path, argv: &mut [String]) -> Option<PathBuf> {
+    let [_, flag, selector, ..] = argv else {
+        return None;
+    };
+    if flag != "--project" {
+        return None;
     }
-    None
+    let path = Path::new(selector);
+    if !path.is_absolute() {
+        return resolve_af_project_cwd(data_dir, selector);
+    }
+    let canonical = fs::canonicalize(path).ok()?;
+    let root = crate::workspace_isolation::canonical_workspace_lease_key(&canonical);
+    let conn = ProjectionReader::for_data_dir(data_dir).open_readonly()?;
+    let mut statement = conn.prepare("SELECT id, path FROM projects").ok()?;
+    let mut rows = statement.query([]).ok()?;
+    let mut matched = None;
+    while let Some(row) = rows.next().ok()? {
+        let registered = PathBuf::from(row.get::<_, String>(1).ok()?);
+        if !registered.is_absolute() || fs::canonicalize(registered).ok().as_ref() != Some(&root) {
+            continue;
+        }
+        if matched.is_some() || !root.is_dir() {
+            return None;
+        }
+        matched = Some(row.get::<_, String>(0).ok()?);
+    }
+    *selector = matched?;
+    Some(root)
 }
 
 fn validate_reconcile_run_id(raw: &str) -> Result<String, (&'static str, String)> {
@@ -6180,10 +6199,6 @@ mod tests {
             vec!["reconcile", "--project", "proj-c13", "--all"]
         );
         assert!(needs_project_from_flag);
-        assert_eq!(
-            super::reconcile_project_from_argv(&argv_from_flag),
-            Some("proj-c13")
-        );
 
         for invalid in [
             json!({"project": "proj-a", "argv": ["--project", "proj-b", "--all"]}),

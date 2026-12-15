@@ -1,5 +1,5 @@
 use af_protocol::a2ui_express::{
-    A2UI_WIRE_VERSION, A2UiActionAuthorizationRequest, A2UiActionDenyReason, A2UiActorSessionKind,
+    A2UiActionAuthorizationRequest, A2UiActionDenyReason, A2UiActorSessionKind,
     A2UiAuthorizedActionGrant, A2UiCatalogProfile, A2UiCompileOptions, A2UiReplayMode,
     A2UiServerApprovalRecord, A2UiSurfaceIssuer, authorize_privileged_action, compile_a2ui_express,
 };
@@ -308,15 +308,11 @@ fn map_deny_reason_to_lsp_error(reason: A2UiActionDenyReason) -> LspError {
     }
 }
 
-pub fn compiled_card_wire_version_is_v1(card: &CompiledLspInstallProposalCard) -> bool {
-    card.version == A2UI_WIRE_VERSION && !card.wire_messages.is_empty()
-}
-
 #[cfg(test)]
 mod tests {
     use std::path::PathBuf;
 
-    use af_protocol::a2ui_express::A2UiRejectionCode;
+    use af_protocol::a2ui_express::{A2UI_WIRE_VERSION, A2UiRejectionCode};
 
     use super::*;
     use crate::lsp_manager::install::{InstallSourceSpec, LspLanguage, RequiredPermissions};
@@ -379,7 +375,7 @@ mod tests {
         )
         .expect("host template must compile cleanly");
 
-        assert!(compiled_card_wire_version_is_v1(&card));
+        assert_eq!(card.version, A2UI_WIRE_VERSION);
         assert_eq!(card.template_id, AF_LSP_INSTALL_PROPOSAL_TEMPLATE_ID);
         assert_eq!(card.wire_messages.len(), 1);
         let serialized = serde_json::to_string(&card.wire_messages).expect("serialize wire");
