@@ -5,9 +5,9 @@ import android.content.Intent
 import android.net.Uri
 import android.os.ParcelFileDescriptor
 import android.util.Log
-import androidx.compose.ui.test.SemanticsNodeInteraction
+import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.test.assertIsDisplayed
-import androidx.compose.ui.test.hasScrollAction
+import androidx.compose.ui.test.hasScrollToIndexAction
 import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.junit4.createEmptyComposeRule
 import androidx.compose.ui.test.onAllNodesWithTag
@@ -18,8 +18,8 @@ import androidx.compose.ui.test.onRoot
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollTo
 import androidx.compose.ui.test.performScrollToNode
-import androidx.compose.ui.test.performTouchInput
-import androidx.compose.ui.test.swipeUp
+import androidx.compose.ui.test.performSemanticsAction
+import androidx.compose.ui.text.TextLayoutResult
 import androidx.test.core.app.ApplicationProvider
 import androidx.test.platform.app.InstrumentationRegistry
 import androidx.test.runner.lifecycle.ActivityLifecycleMonitorRegistry
@@ -41,6 +41,8 @@ class Incidents1058RealServerE2eTest {
         val expectedDraftId = args.getString("af1058_expected_draft_id")?.trim().orEmpty()
         val expectedLinkedIssue = args.getString("af1058_expected_linked_issue")?.trim().orEmpty()
         val capturePrefix = args.getString("af1058_capture_prefix")?.trim().orEmpty()
+        require(expectedDraftId.isNotEmpty() && expectedLinkedIssue.isNotEmpty())
+        require(capturePrefix in setOf("", "dark", "light"))
 
         val context = ApplicationProvider.getApplicationContext<Context>()
         val launchIntent = Intent(Intent.ACTION_VIEW, Uri.parse(pairUri), context, MainActivity::class.java)
@@ -56,16 +58,12 @@ class Incidents1058RealServerE2eTest {
             waitForText("빠른 이동", timeoutMs = 10_000L)
             composeRule.waitForIdle()
 
-            scrollToAndClick("설정")
-            waitForText("설정", timeoutMs = 15_000L)
-            composeRule.waitForIdle()
+            waitForText("설정", timeoutMs = 10_000L)
+            composeRule.onNode(hasText("설정")).performClick()
+            waitForText("일반", timeoutMs = 15_000L)
+            val incidents = scrollTo("안전 · 장애 이력")
             if (capturePrefix.isNotEmpty()) capture("$capturePrefix-settings")
-
-            if (hasAnyNodeWithText("안전 · 장애 이력")) {
-                scrollToAndClick("안전 · 장애 이력")
-            } else {
-                scrollToAndClick("안전·장애 이력")
-            }
+            incidents.performClick()
 
             waitForText("장애 접수", timeoutMs = 15_000L)
             waitForText("공유 가능 초안", timeoutMs = 15_000L)
@@ -77,21 +75,27 @@ class Incidents1058RealServerE2eTest {
             assertTrue("Incidents title clipped horizontally", titleBounds.left >= 0f && titleBounds.right <= rootBounds.right)
             if (capturePrefix.isNotEmpty()) capture("$capturePrefix-incidents-top")
 
-            if (expectedDraftId.isNotEmpty()) {
-                waitForScrollableText(expectedDraftId, timeoutMs = 15_000L)
-                composeRule.onAllNodesWithText(expectedDraftId, substring = true).onFirst().assertIsDisplayed()
-                Log.i(TAG, "verified_draft_id=$expectedDraftId")
+            scrollTo(expectedDraftId)
+            val layouts = mutableListOf<TextLayoutResult>()
+            val linkedStatus = scrollTo("이슈 연결")
+            linkedStatus.performSemanticsAction(SemanticsActions.GetTextLayoutResult) { getLayout ->
+                assertTrue(getLayout(layouts))
             }
-            if (expectedLinkedIssue.isNotEmpty()) {
-                waitForScrollableText(expectedLinkedIssue, timeoutMs = 15_000L)
-                composeRule.onAllNodesWithText(expectedLinkedIssue, substring = true).onFirst().assertIsDisplayed()
-                Log.i(TAG, "verified_linked_issue=$expectedLinkedIssue")
-            }
-
-            waitForScrollableText("미관측(unobserved)", timeoutMs = 15_000L)
-            composeRule.onAllNodesWithText("미관측(unobserved)").onFirst().assertIsDisplayed()
-            waitForScrollableText("환경 오류(env_only)", timeoutMs = 10_000L)
-            composeRule.onAllNodesWithText("환경 오류(env_only)").onFirst().assertIsDisplayed()
+            val status = layouts.single()
+            val bounds = linkedStatus.fetchSemanticsNode().boundsInRoot
+            val metrics = "lines=${status.lineCount} bounds=$bounds right=${status.getLineRight(0)} bottom=${status.getLineBottom(0)}"
+            Log.i(TAG, "linked_issue_status $metrics")
+            assertTrue(
+                "Linked issue status wrapped or clipped: $metrics",
+                status.lineCount == 1 && !status.isLineEllipsized(0) &&
+                    status.getLineEnd(0) == status.layoutInput.text.length &&
+                    status.getLineLeft(0) >= 0f && status.getLineRight(0) <= bounds.width &&
+                    status.getLineTop(0) >= 0f && status.getLineBottom(0) <= bounds.height,
+            )
+            scrollTo(expectedLinkedIssue)
+            Log.i(TAG, "verified_draft_id=$expectedDraftId verified_linked_issue=$expectedLinkedIssue")
+            scrollTo("미관측(unobserved)")
+            scrollTo("환경 오류(env_only)")
             if (capturePrefix.isNotEmpty()) capture("$capturePrefix-incidents-bottom")
         } catch (err: Throwable) {
             primaryFailure = err
@@ -193,44 +197,43 @@ class Incidents1058RealServerE2eTest {
                     monitor.getActivitiesInStage(stage).any { it is MainActivity }
                 } || (expectedActivity != null && !expectedActivity.isDestroyed)
             }
-            if (!anyAlive) break
+            if (!anyAlive) {
+                instrumentation.waitForIdleSync()
+                return
+            }
             Thread.sleep(150L)
         }
-        instrumentation.waitForIdleSync()
+        throw AssertionError("MainActivity did not reach DESTROYED")
     }
 
     private fun completeInitialPairing() {
         waitForText("호스트 확인", timeoutMs = 20_000L)
-        if (hasAnyNodeWithText("코드가 같습니다")) {
-            scrollToAndClick("코드가 같습니다")
-        } else {
-            scrollToAndClick("주소가 같습니다")
-        }
+        composeRule.onNode(hasText("코드가 같습니다") or hasText("주소가 같습니다"))
+            .assertIsDisplayed().performClick()
         waitForText("QR 읽기", timeoutMs = 15_000L)
-        waitForScrollableText("호스트 확인하고 연결", timeoutMs = 15_000L)
-        scrollToAndClick("호스트 확인하고 연결")
+        scrollTo("호스트 확인하고 연결").performClick()
         waitForText("이 기기의 권한", timeoutMs = 15_000L)
-        waitForScrollableText("이 권한으로 연결", timeoutMs = 15_000L)
-        scrollToAndClick("이 권한으로 연결")
+        scrollTo("이 권한으로 연결").performClick()
         composeRule.waitUntil(timeoutMillis = 25_000L) {
             hasAnyNodeWithText("권한 등록") || hasAnyNodeWithText("연결하지 못했습니다")
         }
         if (hasAnyNodeWithText("연결하지 못했습니다")) {
             throw AssertionError("Pairing failed against real server")
         }
-        waitForScrollableText("완료", timeoutMs = 15_000L)
-        scrollToAndClick("완료")
+        waitForText("지문 인증 등록", timeoutMs = 15_000L)
+        scrollTo("완료").performClick()
         waitForText("연결됨", timeoutMs = 15_000L)
-        waitForScrollableText("홈으로", timeoutMs = 15_000L)
-        scrollToAndClick("홈으로")
+        scrollTo("홈으로").performClick()
     }
 
     private fun hasAnyNodeWithText(text: String): Boolean {
         return composeRule.onAllNodesWithText(text, substring = true).fetchSemanticsNodes().isNotEmpty()
     }
 
-    private fun isDisplayed(node: SemanticsNodeInteraction): Boolean {
-        return runCatching { node.assertIsDisplayed() }.isSuccess
+    private fun scrollTo(text: String): androidx.compose.ui.test.SemanticsNodeInteraction {
+        val target = hasText(text)
+        composeRule.onNode(hasScrollToIndexAction()).performScrollToNode(target)
+        return composeRule.onNode(target).performScrollTo().assertIsDisplayed()
     }
 
     private fun waitForTag(tag: String, timeoutMs: Long) {
@@ -243,55 +246,6 @@ class Incidents1058RealServerE2eTest {
         composeRule.waitUntil(timeoutMillis = timeoutMs) {
             hasAnyNodeWithText(text)
         }
-    }
-
-    private fun waitForScrollableText(text: String, timeoutMs: Long) {
-        val deadlineMs = System.currentTimeMillis() + timeoutMs
-        while (System.currentTimeMillis() < deadlineMs) {
-            if (hasAnyNodeWithText(text)) {
-                val target = composeRule.onAllNodesWithText(text, substring = true).onFirst()
-                if (isDisplayed(target)) return
-            }
-            val scrollables = composeRule.onAllNodes(hasScrollAction())
-            val count = scrollables.fetchSemanticsNodes().size
-            for (index in 0 until count) {
-                if (runCatching { scrollables[index].performScrollToNode(hasText(text, substring = true)) }.isSuccess) {
-                    composeRule.waitForIdle()
-                    return
-                }
-            }
-            if (count > 0) {
-                runCatching { scrollables[0].performTouchInput { swipeUp() } }
-                composeRule.waitForIdle()
-            }
-            Thread.sleep(200L)
-        }
-        waitForText(text, timeoutMs = 1_000L)
-    }
-
-    private fun scrollToAndClick(label: String) {
-        val scrollables = composeRule.onAllNodes(hasScrollAction())
-        val count = scrollables.fetchSemanticsNodes().size
-        for (index in 0 until count) {
-            if (runCatching { scrollables[index].performScrollToNode(hasText(label)) }.isSuccess) {
-                composeRule.waitForIdle()
-                break
-            }
-        }
-        val target = composeRule.onAllNodesWithText(label).onFirst()
-        runCatching { target.performScrollTo() }
-        composeRule.waitForIdle()
-        if (!isDisplayed(target) && count > 0) {
-            repeat(5) {
-                if (!isDisplayed(target)) {
-                    runCatching { scrollables[0].performTouchInput { swipeUp() } }
-                    composeRule.waitForIdle()
-                }
-            }
-        }
-        target.assertIsDisplayed()
-        target.performClick()
-        composeRule.waitForIdle()
     }
 
     private companion object {
