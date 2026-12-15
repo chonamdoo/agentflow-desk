@@ -50,6 +50,7 @@ const ROOM_RESPONSE_GUIDANCE: &str = "Answer in Korean unless the user asks othe
 const STOP_POLL_INTERVAL: Duration = Duration::from_millis(150);
 const MAX_TRANSCRIPT_MESSAGES: usize = 24;
 const MAX_TRANSCRIPT_BYTES: usize = 16_384;
+const ROOM_SUMMARY_MAX_BYTES: usize = MAX_TRANSCRIPT_BYTES / 2;
 const MAX_EXECUTION_HOPS: usize = PIPELINE_MAX_HOPS as usize;
 
 /// Shared server dependencies needed to run a multi-bot group room chain asynchronously.
@@ -1083,31 +1084,47 @@ impl RoomTranscriptSpeaker {
     }
 }
 
-fn format_shared_room_transcript_with_summary(
+fn is_chain_summary_message(msg: &Value) -> bool {
+    msg["status"].as_str() == Some("summary")
+}
+
+fn format_room_transcript_entry(
+    msg: &Value,
+    bots_by_id: &HashMap<String, Value>,
+) -> Option<String> {
+    let raw_content = msg["content"].as_str().unwrap_or_default().trim();
+    if raw_content.is_empty() {
+        return None;
+    }
+    let redacted = RedactedText::redact(raw_content);
+    let neutralized = neutralize_room_prompt_text(redacted.as_str());
+    let speaker = escape_quoted_history_tags(
+        &RoomTranscriptSpeaker::from_message(msg, bots_by_id).format_label(),
+    );
+    Some(format!("[{speaker}]: {neutralized}"))
+}
+
+pub(crate) fn format_shared_room_transcript_with_summary(
     messages: &[Value],
     bots_by_id: &HashMap<String, Value>,
     exclude_message_id: Option<&str>,
     chain_summary: Option<&str>,
 ) -> Option<String> {
-    let mut entries = Vec::new();
-    for msg in messages {
-        if let Some(ex_id) = exclude_message_id
-            && msg["messageId"].as_str() == Some(ex_id)
-        {
-            continue;
-        }
-        let raw_content = msg["content"].as_str().unwrap_or_default().trim();
-        if raw_content.is_empty() {
-            continue;
-        }
-        let redacted = RedactedText::redact(raw_content);
-        let neutralized = neutralize_room_prompt_text(redacted.as_str());
-        let speaker = escape_quoted_history_tags(
-            &RoomTranscriptSpeaker::from_message(msg, bots_by_id).format_label(),
-        );
-        entries.push(format!("[{speaker}]: {neutralized}"));
-    }
-    let summary_block = chain_summary
+    let boundary = messages.iter().rposition(is_chain_summary_message);
+    let room_summary_block = boundary
+        .and_then(|ix| format_room_transcript_entry(&messages[ix], bots_by_id))
+        .map(|line| {
+            crate::routes_batch3::room_summary::bound_chain_summary(&line, ROOM_SUMMARY_MAX_BYTES)
+        });
+    let delta = boundary.map_or(messages, |ix| &messages[ix + 1..]);
+    let entries: Vec<String> = delta
+        .iter()
+        .filter(|msg| {
+            exclude_message_id.is_none_or(|ex_id| msg["messageId"].as_str() != Some(ex_id))
+        })
+        .filter_map(|msg| format_room_transcript_entry(msg, bots_by_id))
+        .collect();
+    let checkpoint_block = chain_summary
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(|raw| {
@@ -1116,14 +1133,15 @@ fn format_shared_room_transcript_with_summary(
             let bounded = truncate_bytes_with_suffix(&safe, CHAIN_SUMMARY_MAX_BYTES);
             format!("[Chain Summary]: {bounded}")
         });
-    if entries.is_empty() && summary_block.is_none() {
+    let pinned: Vec<String> = room_summary_block
+        .into_iter()
+        .chain(checkpoint_block)
+        .collect();
+    if entries.is_empty() && pinned.is_empty() {
         return None;
     }
-    let summary_bytes = summary_block
-        .as_ref()
-        .map(|s| s.len().saturating_add(1))
-        .unwrap_or(0);
-    let delta_budget = MAX_TRANSCRIPT_BYTES.saturating_sub(summary_bytes);
+    let pinned_bytes: usize = pinned.iter().map(|s| s.len().saturating_add(1)).sum();
+    let delta_budget = MAX_TRANSCRIPT_BYTES.saturating_sub(pinned_bytes);
     let start = entries.len().saturating_sub(MAX_TRANSCRIPT_MESSAGES);
     let mut kept: Vec<String> = Vec::new();
     let mut total_bytes = 0usize;
@@ -1139,10 +1157,7 @@ fn format_shared_room_transcript_with_summary(
         kept.push(line.clone());
     }
     kept.reverse();
-    let mut sections = Vec::with_capacity(kept.len() + 1);
-    if let Some(summary) = summary_block {
-        sections.push(summary);
-    }
+    let mut sections = pinned;
     sections.extend(kept);
     let joined = truncate_bytes_with_suffix(&sections.join("\n"), MAX_TRANSCRIPT_BYTES);
     Some(format!(
@@ -3375,7 +3390,7 @@ fn persist_chain_checkpoint_from_room(db: &DeskDb, chain_id: &str, room_messages
             continue;
         }
         let msg_status = msg["status"].as_str().unwrap_or("");
-        if msg_status == "passed" {
+        if msg_status == "passed" || msg_status == "summary" {
             continue;
         }
         let seq = msg["seqOrder"].as_i64().unwrap_or(-1);
@@ -7293,5 +7308,225 @@ mod tests {
                 .expect("evidence json");
         assert_eq!(evidence["unverified"][0]["text"], "Ghost file");
         assert_eq!(evidence["unverified"][0]["code"], "file_not_found");
+    }
+
+    const COMPACTION_K1: &str = "AZURE-MAPLE-7291";
+    const COMPACTION_HEADING: &str = "이전 체인 컨텍스트 요약";
+
+    fn compaction_summary_body() -> String {
+        format!(
+            "## {COMPACTION_HEADING}\n\n### 최근 핵심 발언 (1건)\n\n- **owner**: project code {COMPACTION_K1}"
+        )
+    }
+
+    fn compaction_room_messages() -> Vec<Value> {
+        vec![
+            json!({
+                "messageId": "m-pre-owner", "chainId": "chain_old", "seqOrder": 0,
+                "originClass": "owner", "senderRole": "user",
+                "content": format!("PRE_SUMMARY_FILLER_MARKER {}", "filler ".repeat(200)),
+            }),
+            json!({
+                "messageId": "m-pre-bot", "chainId": "chain_old", "seqOrder": 1,
+                "originClass": "bot", "senderRole": "assistant", "senderBotId": "bot-a",
+                "content": "PRE_SUMMARY_BOT_REPLY",
+            }),
+            json!({
+                "messageId": "m-summary", "chainId": "chain_sum", "seqOrder": 2,
+                "originClass": "system", "senderRole": "system", "authorRef": "summary",
+                "status": "summary", "content": compaction_summary_body(),
+            }),
+            json!({
+                "messageId": "m-post-owner", "chainId": "chain_sum", "seqOrder": 3,
+                "originClass": "owner", "senderRole": "user",
+                "content": "POST_SUMMARY_OWNER_ASK",
+            }),
+            json!({
+                "messageId": "m-post-bot", "chainId": "chain_sum", "seqOrder": 4,
+                "originClass": "bot", "senderRole": "assistant", "senderBotId": "bot-a",
+                "content": "POST_SUMMARY_BOT_REPLY",
+            }),
+        ]
+    }
+
+    fn compaction_bots() -> HashMap<String, Value> {
+        HashMap::from([(
+            "bot-a".to_string(),
+            json!({ "botId": "bot-a", "displayName": "코덱스봇" }),
+        )])
+    }
+
+    #[test]
+    fn shared_transcript_drops_pre_summary_messages_and_keeps_summary_once() {
+        let messages = compaction_room_messages();
+        let transcript = format_shared_room_transcript_with_summary(
+            &messages,
+            &compaction_bots(),
+            Some("m-post-owner"),
+            None,
+        )
+        .expect("transcript present");
+        assert!(
+            !transcript.contains("PRE_SUMMARY_FILLER_MARKER"),
+            "{transcript}"
+        );
+        assert!(
+            !transcript.contains("PRE_SUMMARY_BOT_REPLY"),
+            "{transcript}"
+        );
+        assert!(
+            !transcript.contains("POST_SUMMARY_OWNER_ASK"),
+            "{transcript}"
+        );
+        assert!(
+            transcript.contains("POST_SUMMARY_BOT_REPLY"),
+            "{transcript}"
+        );
+        assert_eq!(transcript.matches(COMPACTION_K1).count(), 1, "{transcript}");
+        assert_eq!(
+            transcript.matches(COMPACTION_HEADING).count(),
+            1,
+            "{transcript}"
+        );
+    }
+
+    #[test]
+    fn summary_chain_checkpoint_does_not_duplicate_summary_in_prompt() {
+        let migrations = af_desk_db::test_support::migrations_dir();
+        let db = DeskDb::open_in_memory(Some(&migrations)).expect("db");
+        let mut messages = compaction_room_messages();
+        persist_chain_checkpoint_from_room(&db, "chain_sum", &messages);
+        let first = db
+            .get_prompt_checkpoint("chain", "chain_sum")
+            .expect("read checkpoint")
+            .expect("checkpoint persisted");
+        assert!(
+            first.summary.contains("POST_SUMMARY_BOT_REPLY"),
+            "{}",
+            first.summary
+        );
+        let transcript = format_shared_room_transcript_with_summary(
+            &messages,
+            &compaction_bots(),
+            None,
+            Some(&first.summary),
+        )
+        .expect("transcript present");
+        assert!(transcript.contains("[Chain Summary]"), "{transcript}");
+        assert_eq!(transcript.matches(COMPACTION_K1).count(), 1, "{transcript}");
+        assert_eq!(
+            transcript.matches(COMPACTION_HEADING).count(),
+            1,
+            "{transcript}"
+        );
+
+        messages.push(json!({
+            "messageId": "m-post-bot-2", "chainId": "chain_sum", "seqOrder": 5,
+            "originClass": "bot", "senderRole": "assistant", "senderBotId": "bot-a",
+            "content": "POST_SUMMARY_SECOND_REPLY",
+        }));
+        persist_chain_checkpoint_from_room(&db, "chain_sum", &messages);
+        let second = db
+            .get_prompt_checkpoint("chain", "chain_sum")
+            .expect("read checkpoint")
+            .expect("checkpoint persisted");
+        let transcript_two = format_shared_room_transcript_with_summary(
+            &messages,
+            &compaction_bots(),
+            None,
+            Some(&second.summary),
+        )
+        .expect("transcript present");
+        assert!(transcript_two.contains("POST_SUMMARY_SECOND_REPLY"));
+        assert_eq!(
+            transcript_two.matches(COMPACTION_K1).count(),
+            1,
+            "{transcript_two}"
+        );
+        assert_eq!(
+            transcript_two.matches(COMPACTION_HEADING).count(),
+            1,
+            "{transcript_two}"
+        );
+    }
+
+    #[test]
+    fn summary_stays_pinned_beyond_recent_window_and_byte_cap() {
+        let mut messages = compaction_room_messages();
+        for idx in 0..(MAX_TRANSCRIPT_MESSAGES + 6) {
+            messages.push(json!({
+                "messageId": format!("m-tail-{idx}"), "chainId": "chain_sum",
+                "seqOrder": 10 + idx, "originClass": "bot", "senderRole": "assistant",
+                "senderBotId": "bot-a", "content": format!("TAIL_REPLY_{idx} {}", "t".repeat(900)),
+            }));
+        }
+        let transcript =
+            format_shared_room_transcript_with_summary(&messages, &compaction_bots(), None, None)
+                .expect("transcript present");
+        assert_eq!(transcript.matches(COMPACTION_K1).count(), 1, "{transcript}");
+        assert!(transcript.contains(&format!("TAIL_REPLY_{}", MAX_TRANSCRIPT_MESSAGES + 5)));
+        let inner_start = transcript
+            .find("<quoted_room_history>\n")
+            .expect("open tag")
+            + "<quoted_room_history>\n".len();
+        let inner_end = transcript
+            .rfind("\n</quoted_room_history>")
+            .expect("close tag");
+        assert!(transcript[inner_start..inner_end].len() <= MAX_TRANSCRIPT_BYTES);
+
+        let mut oversized = compaction_room_messages();
+        oversized[2]["content"] = json!(format!(
+            "{}\n{}",
+            compaction_summary_body(),
+            "s".repeat(MAX_TRANSCRIPT_BYTES * 2)
+        ));
+        let clamped =
+            format_shared_room_transcript_with_summary(&oversized, &compaction_bots(), None, None)
+                .expect("transcript present");
+        assert_eq!(clamped.matches(COMPACTION_K1).count(), 1, "{clamped}");
+        assert!(clamped.contains("POST_SUMMARY_BOT_REPLY"), "{clamped}");
+        let inner_start = clamped.find("<quoted_room_history>\n").expect("open tag")
+            + "<quoted_room_history>\n".len();
+        let inner_end = clamped
+            .rfind("\n</quoted_room_history>")
+            .expect("close tag");
+        assert!(clamped[inner_start..inner_end].len() <= MAX_TRANSCRIPT_BYTES);
+    }
+
+    #[test]
+    fn repeated_compaction_keeps_only_latest_summary() {
+        let mut messages = compaction_room_messages();
+        messages.push(json!({
+            "messageId": "m-summary-2", "chainId": "chain_sum_2", "seqOrder": 6,
+            "originClass": "system", "senderRole": "system", "authorRef": "summary",
+            "status": "summary",
+            "content": format!("## {COMPACTION_HEADING}\n\nSECOND_SUMMARY_MARKER carries {COMPACTION_K1}"),
+        }));
+        let transcript =
+            format_shared_room_transcript_with_summary(&messages, &compaction_bots(), None, None)
+                .expect("transcript present");
+        assert!(transcript.contains("SECOND_SUMMARY_MARKER"), "{transcript}");
+        assert!(
+            !transcript.contains("POST_SUMMARY_BOT_REPLY"),
+            "{transcript}"
+        );
+        assert_eq!(
+            transcript.matches(COMPACTION_HEADING).count(),
+            1,
+            "{transcript}"
+        );
+        assert_eq!(transcript.matches(COMPACTION_K1).count(), 1, "{transcript}");
+    }
+
+    #[test]
+    fn summary_secret_like_values_are_redacted_in_transcript() {
+        let secret = format!("ghp_{}", "A1b2C3d4E5".repeat(4));
+        let mut messages = compaction_room_messages();
+        messages[2]["content"] = json!(format!("{} token {secret}", compaction_summary_body()));
+        let transcript =
+            format_shared_room_transcript_with_summary(&messages, &compaction_bots(), None, None)
+                .expect("transcript present");
+        assert!(!transcript.contains(&secret), "{transcript}");
+        assert_eq!(transcript.matches(COMPACTION_K1).count(), 1, "{transcript}");
     }
 }
