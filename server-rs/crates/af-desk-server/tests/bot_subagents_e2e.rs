@@ -1593,7 +1593,37 @@ fn process_alive(pid: &str) -> bool {
         .output()
         .expect("run ps");
     let stat = String::from_utf8_lossy(&out.stdout).trim().to_string();
-    !stat.is_empty() && !stat.starts_with('Z')
+    match out.status.code() {
+        Some(0) => !stat.starts_with('Z'),
+        Some(1) if stat.is_empty() => false,
+        _ => panic!("ps inspection failed for {pid}: {out:?}"),
+    }
+}
+
+fn turn_statuses(snap: &Value) -> Vec<(String, String)> {
+    snap["turns"]
+        .as_array()
+        .expect("snapshot turns")
+        .iter()
+        .map(|t| {
+            (
+                t["id"].as_str().expect("turn id").to_string(),
+                t["status"].as_str().expect("turn status").to_string(),
+            )
+        })
+        .collect()
+}
+
+async fn assert_no_relaunch_during(child_pids: &Path, expected: &[String], window: Duration) {
+    let deadline = tokio::time::Instant::now() + window;
+    while tokio::time::Instant::now() < deadline {
+        assert_eq!(
+            read_pids(child_pids),
+            expected,
+            "restart must not relaunch cancelled turn-scoped subagents"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
 }
 
 fn read_pids(path: &Path) -> Vec<String> {
@@ -1649,14 +1679,21 @@ async fn c56_parent_turn_cancel_stops_turn_scoped_subagents_while_detached_hando
                  case \"$*\" in\n\
                *\"클로드 하위\"*) ;;\n\
                *c56-detached*)\n\
-                 printf '%s\\n' \"$$\" > \"{detached}\"\n\
-                 while [ ! -f \"{release}\" ]; do /bin/sleep 0.05; done\n\
+                 printf '%s\\n' \"$$\" > \"{detached}.tmp\"\n\
+                 mv \"{detached}.tmp\" \"{detached}\"\n\
+                 i=0\n\
+                 while [ ! -f \"{release}\" ]; do\n\
+                   [ \"$i\" -lt 600 ] || exit 1\n\
+                   /bin/sleep 0.05\n\
+                   i=$((i + 1))\n\
+                 done\n\
                  printf '%s\\n' '{{\"type\":\"result\",\"result\":\"detached done\",\"session_id\":\"c56-detached\",\"usage\":{{\"input_tokens\":77,\"output_tokens\":11}}}}'\n\
                  exit 0 ;;\n\
                *) exit 0 ;;\n\
              esac\n\
              printf '%s\\n' \"$$\" >> \"{pids}\"\n\
-             while true; do /bin/sleep 0.05; done\n",
+             i=0\n\
+             while [ \"$i\" -lt 600 ]; do /bin/sleep 0.05; i=$((i + 1)); done\n",
             detached = detached_pid.display(),
             release = release_detached.display(),
             pids = child_pids.display()
@@ -1673,7 +1710,8 @@ async fn c56_parent_turn_cancel_stops_turn_scoped_subagents_while_detached_hando
                *) exit 0 ;;\n\
              esac\n\
              printf '%s\\n' \"$$\" >> \"{pids}\"\n\
-             while true; do /bin/sleep 0.05; done\n",
+             i=0\n\
+             while [ \"$i\" -lt 600 ]; do /bin/sleep 0.05; i=$((i + 1)); done\n",
             pids = child_pids.display()
         ),
     );
@@ -1792,15 +1830,11 @@ async fn c56_parent_turn_cancel_stops_turn_scoped_subagents_while_detached_hando
         turn_children.iter().all(|pid| !process_alive(pid))
     })
     .await;
+    let parent_statuses = turn_statuses(&parent_after_cancel);
+    assert_eq!(parent_statuses.len(), 2, "{parent_after_cancel}");
+    assert_eq!(parent_statuses[0].1, "completed", "{parent_after_cancel}");
     assert!(
-        parent_after_cancel["turns"]
-            .as_array()
-            .expect("parent turns")
-            .iter()
-            .all(|t| !matches!(
-                t["status"].as_str(),
-                Some("running" | "starting" | "queued")
-            )),
+        matches!(parent_statuses[1].1.as_str(), "cancelled" | "interrupted"),
         "{parent_after_cancel}"
     );
 
@@ -1857,36 +1891,21 @@ async fn c56_parent_turn_cancel_stops_turn_scoped_subagents_while_detached_hando
     let server_pid_after = fx.restart_process().await;
     assert!(server_pid_after > 0);
 
-    tokio::time::sleep(Duration::from_millis(500)).await;
-    assert_eq!(
-        read_pids(&child_pids),
-        turn_children,
-        "restart must not relaunch cancelled turn-scoped subagents"
-    );
+    assert_no_relaunch_during(&child_pids, &turn_children, Duration::from_millis(1500)).await;
     for pid in &turn_children {
         assert!(!process_alive(pid), "subagent {pid} must stay stopped");
     }
     let parent_restored = fx.wait_session_idle(&parent_sid, 2).await;
     assert_eq!(
-        parent_restored["turns"].as_array().map(Vec::len),
-        parent_after_cancel["turns"].as_array().map(Vec::len),
-        "{parent_restored}"
-    );
-    assert!(
-        parent_restored["turns"]
-            .as_array()
-            .expect("restored parent turns")
-            .iter()
-            .all(|t| !matches!(
-                t["status"].as_str(),
-                Some("running" | "starting" | "queued")
-            )),
+        turn_statuses(&parent_restored),
+        parent_statuses,
         "{parent_restored}"
     );
 
     let detached_restored = fx.wait_session_idle(&detached_sid, 1).await;
     assert_eq!(
-        detached_restored["turns"][0]["status"], "completed",
+        turn_statuses(&detached_restored),
+        turn_statuses(&detached_done),
         "{detached_restored}"
     );
     let (st, detached_usage_restored) = fx
@@ -1907,6 +1926,7 @@ async fn c56_parent_turn_cancel_stops_turn_scoped_subagents_while_detached_hando
         .await;
     assert_eq!(st, StatusCode::OK, "{parent_usage_restored}");
     assert_eq!(parent_usage_restored["totals"], parent_usage["totals"]);
+    assert_no_relaunch_during(&child_pids, &turn_children, Duration::from_millis(300)).await;
 
     fx.finish();
 }
