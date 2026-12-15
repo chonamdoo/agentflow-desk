@@ -1,5 +1,6 @@
 import {
   type AutonomyMode,
+  FactorySpotCheckRequest,
   type FactorySpotCheckRequestInit,
   type FactorySpotChecks,
   type FactoryStatus,
@@ -104,17 +105,17 @@ export function decideMockSpotCheck(
   req: FactorySpotCheckRequestInit,
   issueNumber: number,
 ): FactoryStatus {
+  const decision = FactorySpotCheckRequest.parse(req);
   const waiting = s.spotChecks.pending.find((e) => e.itemId === itemId);
   if (!waiting) throw new Error("This merge's spot-check is already recorded");
-  const problem = req.verdict === "problem";
-  const fileIssue = problem && req.fileIssue !== false;
+  const fileIssue = decision.verdict === "problem" && decision.fileIssue;
   const checked: SpotCheckEntry = {
     ...waiting,
     check: {
       ...waiting.check,
-      state: req.verdict,
+      state: decision.verdict,
       checkedAt: new Date().toISOString(),
-      note: req.note?.trim() || null,
+      note: decision.note || null,
       issue: fileIssue
         ? {
             number: issueNumber,
@@ -131,7 +132,7 @@ export function decideMockSpotCheck(
       ...s.spotChecks,
       outstanding: pending.length,
       checked30d: s.spotChecks.checked30d + 1,
-      problems30d: s.spotChecks.problems30d + (problem ? 1 : 0),
+      problems30d: s.spotChecks.problems30d + (decision.verdict === "problem" ? 1 : 0),
       pending,
       recent: [checked, ...s.spotChecks.recent].slice(0, 10),
     },

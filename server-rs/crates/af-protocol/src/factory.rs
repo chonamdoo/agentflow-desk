@@ -97,7 +97,7 @@ fn default_file_issue() -> bool {
 
 #[derive(Debug, Deserialize)]
 #[serde(untagged, deny_unknown_fields)]
-pub enum FactorySpotCheckRequest {
+enum SpotCheckRequestShape {
     Web(SpotCheckDecision),
     Desktop {
         #[serde(alias = "outcome")]
@@ -106,16 +106,36 @@ pub enum FactorySpotCheckRequest {
     },
 }
 
+#[derive(Debug, Deserialize)]
+#[serde(try_from = "serde_json::Map<String, serde_json::Value>")]
+pub struct FactorySpotCheckRequest(SpotCheckRequestShape);
+
+impl TryFrom<serde_json::Map<String, serde_json::Value>> for FactorySpotCheckRequest {
+    type Error = String;
+
+    fn try_from(body: serde_json::Map<String, serde_json::Value>) -> Result<Self, Self::Error> {
+        if let Some(key) = ["verdict", "state", "outcome"]
+            .into_iter()
+            .find(|key| body.get(*key).is_some_and(|value| !value.is_string()))
+        {
+            return Err(format!("{key} must be a string"));
+        }
+        serde_json::from_value(serde_json::Value::Object(body))
+            .map(Self)
+            .map_err(|err| err.to_string())
+    }
+}
+
 impl FactorySpotCheckRequest {
     pub fn decision(&self) -> Result<(SpotCheckVerdict, Option<&str>, bool), &'static str> {
-        let (verdict, note, file_issue) = match self {
-            Self::Web(SpotCheckDecision::LooksGood { note }) => {
+        let (verdict, note, file_issue) = match &self.0 {
+            SpotCheckRequestShape::Web(SpotCheckDecision::LooksGood { note }) => {
                 (SpotCheckVerdict::LooksGood, Some(note.as_str()), false)
             }
-            Self::Web(SpotCheckDecision::Problem { note, file_issue }) => {
+            SpotCheckRequestShape::Web(SpotCheckDecision::Problem { note, file_issue }) => {
                 (SpotCheckVerdict::Problem, Some(note.as_str()), *file_issue)
             }
-            Self::Desktop { state, note } => (*state, note.as_deref(), false),
+            SpotCheckRequestShape::Desktop { state, note } => (*state, note.as_deref(), false),
         };
         Ok((verdict, verdict.validated_note(note)?, file_issue))
     }
@@ -164,6 +184,29 @@ mod tests {
             trimmed.decision(),
             Ok((SpotCheckVerdict::Problem, Some("retry fails"), false))
         );
+    }
+
+    #[test]
+    fn numeric_or_non_object_spot_check_requests_are_rejected_before_storage() {
+        for body in [
+            json!({ "verdict": 0 }),
+            json!({ "verdict": 1, "note": "x" }),
+            json!({ "verdict": 1, "note": "x", "fileIssue": true }),
+            json!({ "state": 0 }),
+            json!({ "outcome": 1, "note": "x" }),
+            json!({ "verdict": null }),
+            json!({ "verdict": ["problem"], "note": "x" }),
+            json!({ "verdict": "problem", "state": "looks_good", "note": "x" }),
+            json!("problem"),
+            json!(["problem", "x"]),
+            json!(null),
+            json!(1),
+        ] {
+            assert!(
+                serde_json::from_value::<FactorySpotCheckRequest>(body.clone()).is_err(),
+                "accepted {body}"
+            );
+        }
     }
 
     #[test]

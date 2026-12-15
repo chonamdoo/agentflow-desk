@@ -2183,6 +2183,20 @@ impl DeskDb {
                             .to_string(),
                     });
                 }
+                if !matches!(
+                    spot.get("reason").and_then(Value::as_str),
+                    Some("sampled" | "untrusted_author" | "large_change")
+                ) || spot
+                    .get("sampledAt")
+                    .and_then(Value::as_str)
+                    .is_none_or(str::is_empty)
+                {
+                    return Err(DbError::Conflict {
+                        code: "spot_check_not_problem",
+                        message: "This spot-check has no complete sample record to file from"
+                            .to_string(),
+                    });
+                }
                 if spot.get("issue").is_some_and(|v| !v.is_null()) {
                     let sample_key = spot
                         .get("sampledAt")
@@ -5082,6 +5096,43 @@ mod tests {
                 ..
             }
         ));
+
+        for (id, spot) in [
+            (
+                "legacy-no-sample",
+                json!({ "state": "problem", "note": "real problem" }),
+            ),
+            (
+                "legacy-no-reason",
+                json!({ "state": "problem", "sampledAt": "2026-12-08T00:00:00Z", "note": "real problem" }),
+            ),
+            (
+                "legacy-empty-sample",
+                json!({ "state": "problem", "reason": "sampled", "sampledAt": "", "note": "real problem" }),
+            ),
+        ] {
+            db.upsert_factory_item(
+                &proj.id,
+                Some(id),
+                "merged",
+                "issue:3",
+                &json!({ "id": id, "spotCheck": spot }),
+            )
+            .unwrap();
+            let err = db
+                .reserve_factory_spot_check_issue_filing(&proj.id, id, true)
+                .unwrap_err();
+            assert!(
+                matches!(
+                    err,
+                    DbError::Conflict {
+                        code: "spot_check_not_problem",
+                        ..
+                    }
+                ),
+                "{id}: {err:?}"
+            );
+        }
 
         let res = db
             .record_factory_spot_check_and_reserve_issue(

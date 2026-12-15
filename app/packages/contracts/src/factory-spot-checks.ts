@@ -88,14 +88,21 @@ export type SpotCheck = z.infer<typeof SpotCheck>;
  * `POST /api/projects/:id/factory/items/:itemId/spot-check`: what a person found. `problem` needs
  * a note; with `fileIssue` (the default) the note also becomes a follow-up issue.
  */
+const SPOT_CHECK_BLANK_EDGES = /^[\s\u0085\u180E\u200B\u2060]+|[\s\u0085\u180E\u200B\u2060]+$/g;
+
+/** A spot-check note without the blank characters the server trims (BOM and zero-width marks too). */
+export function normalizeSpotCheckNote(note: string): string {
+  return note.replace(SPOT_CHECK_BLANK_EDGES, "");
+}
+
 export const FactorySpotCheckRequest = z.discriminatedUnion("verdict", [
-  z.object({
+  z.strictObject({
     verdict: z.literal("looks_good"),
-    note: z.string().trim().max(SPOT_CHECK_NOTE_MAX).optional(),
+    note: z.string().overwrite(normalizeSpotCheckNote).max(SPOT_CHECK_NOTE_MAX).optional(),
   }),
-  z.object({
+  z.strictObject({
     verdict: z.literal("problem"),
-    note: z.string().trim().min(1).max(SPOT_CHECK_NOTE_MAX),
+    note: z.string().overwrite(normalizeSpotCheckNote).min(1).max(SPOT_CHECK_NOTE_MAX),
     fileIssue: z.boolean().default(true),
   }),
 ]);

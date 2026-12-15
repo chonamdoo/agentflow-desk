@@ -1673,6 +1673,24 @@ async fn handle_factory_item_action(
             } else {
                 None
             };
+            let label_preflight = if file_issue {
+                let pid_repo = project_id.clone();
+                let repo = match run_db(ctx.db, move |db| {
+                    let project = db.get_project(&pid_repo)?;
+                    Ok(loop_task::resolve_project_repo(&project))
+                })
+                .await
+                {
+                    Ok(repo) => repo,
+                    Err(err) => return Some(db_error_response(err, &b1)),
+                };
+                match repo {
+                    Some(repo) => follow_ups::preflight_spot_check_label(&repo).await,
+                    None => Ok(()),
+                }
+            } else {
+                Ok(())
+            };
             let note = note.map(str::to_owned);
             let res = run_db(ctx.db, move |db| {
                 if file_issue {
@@ -1715,6 +1733,7 @@ async fn handle_factory_item_action(
                         item_id,
                         repo,
                         reservation,
+                        label_preflight,
                         aliases,
                         ctx,
                     )

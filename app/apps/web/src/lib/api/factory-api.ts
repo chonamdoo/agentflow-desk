@@ -37,6 +37,12 @@ import {
   type ScorecardDays,
   type SetAutonomyModeRequestInit,
   SetAutonomyModeResponse,
+  SPOT_CHECK_PENDING_MAX,
+  SPOT_CHECK_RECENT_MAX,
+  SPOT_CHECK_WINDOW_DAYS,
+  SpotCheck,
+  type SpotCheckEntry,
+  spotCheckShare,
   Timestamp,
   VisionResponse,
 } from "@codeden/contracts";
@@ -291,6 +297,56 @@ function adaptRustWorkItem(entry: unknown): FactoryWorkItem | null {
   return parsed.success ? parsed.data : null;
 }
 
+function adaptRustSpotChecks(
+  rawItems: unknown[],
+  items: FactoryWorkItem[],
+  percent: number,
+  now: number,
+) {
+  const byId = new Map(items.map((item) => [item.id, item]));
+  const entries: { entry: SpotCheckEntry; stage: string | undefined }[] = [];
+  for (const raw of rawItems) {
+    if (!isRecord(raw) || typeof raw.id !== "string" || !isRecord(raw.item)) continue;
+    const check = SpotCheck.safeParse(raw.item.spotCheck);
+    if (!check.success) continue;
+    const work = byId.get(raw.id);
+    entries.push({
+      stage: work?.stage,
+      entry: {
+        itemId: raw.id,
+        title: work?.title ?? raw.id,
+        pr: null,
+        issue: work?.issue ?? null,
+        check: check.data,
+        mergedAt: check.data.sampledAt,
+        verdict: null,
+      },
+    });
+  }
+  const pending = entries
+    .filter(({ entry, stage }) => entry.check.state === "pending" && stage !== "reverted")
+    .map(({ entry }) => entry)
+    .sort((a, b) => Date.parse(b.check.sampledAt) - Date.parse(a.check.sampledAt));
+  const windowStart = now - SPOT_CHECK_WINDOW_DAYS * 24 * 60 * 60 * 1000;
+  const recent = entries
+    .map(({ entry }) => entry)
+    .filter(
+      (entry) =>
+        entry.check.state !== "pending" &&
+        entry.check.checkedAt !== null &&
+        Date.parse(entry.check.checkedAt) >= windowStart,
+    )
+    .sort((a, b) => Date.parse(b.check.checkedAt ?? "") - Date.parse(a.check.checkedAt ?? ""));
+  return {
+    percent,
+    outstanding: pending.length,
+    checked30d: recent.length,
+    problems30d: recent.filter((entry) => entry.check.state === "problem").length,
+    pending: pending.slice(0, SPOT_CHECK_PENDING_MAX),
+    recent: recent.slice(0, SPOT_CHECK_RECENT_MAX),
+  };
+}
+
 function adaptAttachedFactoryProjectState(v: unknown): FactoryStatus | null {
   if (!isRecord(v) || typeof v.projectId !== "string" || v.projectId.length === 0) return null;
   if (!isAttachedWorker(v)) return null;
@@ -351,6 +407,14 @@ function adaptAttachedFactoryProjectState(v: unknown): FactoryStatus | null {
       ? innerLoop.killSwitch
       : stopReason === "project_kill_switch" || (loopState === "stopped" && stopReason === null);
 
+  const tuning = FactoryTuning.parse(innerLoop?.tuning ?? {});
+  const spotChecks = adaptRustSpotChecks(
+    Array.isArray(v.items) ? v.items : [],
+    items,
+    spotCheckShare(mode, tuning),
+    Date.now(),
+  );
+
   return FactoryStatus.parse({
     projectId: v.projectId,
     mode,
@@ -360,7 +424,8 @@ function adaptAttachedFactoryProjectState(v: unknown): FactoryStatus | null {
     killSwitch,
     globalKillSwitch,
     limits,
-    tuning: FactoryTuning.parse(innerLoop?.tuning ?? {}),
+    tuning,
+    spotChecks,
     spendToday,
     startThrottle,
     mergesToday,

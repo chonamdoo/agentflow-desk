@@ -490,17 +490,28 @@ pub(super) async fn handle_spot_check_file_issue(
         );
     };
 
+    let pid_repo = project_id.clone();
+    let repo = match run_db(ctx.db, move |db| {
+        let project = db.get_project(&pid_repo)?;
+        Ok(crate::factory::loop_task::resolve_project_repo(&project))
+    })
+    .await
+    {
+        Ok(repo) => repo,
+        Err(err) => return db_error_response(err, &b1),
+    };
+    let label_preflight = match repo.as_ref() {
+        Some(repo) => preflight_spot_check_label(repo).await,
+        None => Ok(()),
+    };
     let pid_load = project_id.clone();
     let iid_load = item_id.clone();
-    let reserved = run_db(ctx.db, move |db| {
-        let project = db.get_project(&pid_load)?;
-        let repo = crate::factory::loop_task::resolve_project_repo(&project);
-        let reservation =
-            db.reserve_factory_spot_check_issue_filing(&pid_load, &iid_load, repo.is_some())?;
-        Ok((repo, reservation))
+    let has_repo = repo.is_some();
+    let reservation = match run_db(ctx.db, move |db| {
+        db.reserve_factory_spot_check_issue_filing(&pid_load, &iid_load, has_repo)
     })
-    .await;
-    let (repo, reservation) = match reserved {
+    .await
+    {
         Ok(v) => v,
         Err(err) => return db_error_response(err, &b1),
     };
@@ -512,7 +523,25 @@ pub(super) async fn handle_spot_check_file_issue(
         );
     };
 
-    publish_reserved_spot_check_issue(project_id, item_id, repo, reservation, aliases, ctx).await
+    publish_reserved_spot_check_issue(
+        project_id,
+        item_id,
+        repo,
+        reservation,
+        label_preflight,
+        aliases,
+        ctx,
+    )
+    .await
+}
+
+pub(super) async fn preflight_spot_check_label(repo: &RepoRef) -> Result<(), String> {
+    GhCli::new()
+        .check_spot_check_label(repo, FOLLOW_UP_LABEL)
+        .await
+        .map_err(|err| {
+            format!("Check the {FOLLOW_UP_LABEL} label and repository access before filing: {err}")
+        })
 }
 
 fn is_definite_non_creation_error(err: &PortError) -> bool {
@@ -554,6 +583,7 @@ pub(super) async fn publish_reserved_spot_check_issue(
     item_id: String,
     repo: RepoRef,
     reservation: SpotCheckFilingReservation,
+    label_preflight: Result<(), String>,
     aliases: &Registry,
     ctx: &Batch3Context<'_>,
 ) -> Response<Full<Bytes>> {
@@ -599,13 +629,8 @@ pub(super) async fn publish_reserved_spot_check_issue(
             "{}\n\n<!-- afdesk-spot-check:{marker_id} -->",
             build_spot_check_issue_body(&item_id, &reservation.item, &reservation.note)
         );
-        let publication = match gh.check_spot_check_label(&repo, FOLLOW_UP_LABEL).await {
-            Err(err) => Err((
-                format!(
-                    "Check the {FOLLOW_UP_LABEL} label and repository access before filing: {err}"
-                ),
-                true,
-            )),
+        let publication = match label_preflight {
+            Err(err) => Err((err, true)),
             Ok(()) => gh
                 .create_issue(
                     &repo,
