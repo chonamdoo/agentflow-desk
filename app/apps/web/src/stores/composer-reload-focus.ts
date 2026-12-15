@@ -69,3 +69,7 @@ export function reloadFocusPending(draftKey: string): boolean {
 export function consumeReloadFocus(): void {
   pending = null;
 }
+
+export function expireReloadFocus(): void {
+  pending = null;
+}
