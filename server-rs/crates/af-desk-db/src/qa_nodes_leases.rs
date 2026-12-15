@@ -113,7 +113,7 @@ fn build_claimed_job_json(fields: ClaimedJobFields<'_>) -> Value {
     json!({ "job": job })
 }
 
-fn parse_string_vec(raw: Option<&str>) -> Vec<String> {
+pub(crate) fn parse_string_vec(raw: Option<&str>) -> Vec<String> {
     raw.and_then(|s| serde_json::from_str::<Vec<String>>(s).ok())
         .unwrap_or_default()
 }
@@ -1910,10 +1910,11 @@ impl DeskDb {
                        AND a.stop_requested_at IS NULL
                        AND r.state = 'approved'
                        AND r.discarded_at IS NULL
+                       AND (r.target_node_id IS NULL OR r.target_node_id = ?1)
                      ORDER BY a.created_at ASC, a.attempt ASC",
                 )?;
                 let candidates = queued_stmt
-                    .query_map([], |r| {
+                    .query_map([&node_id], |r| {
                         Ok((
                             r.get::<_, String>(0)?,
                             r.get::<_, String>(1)?,

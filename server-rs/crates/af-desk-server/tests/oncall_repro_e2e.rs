@@ -557,6 +557,7 @@ async fn oncall_repro_respects_boot_hold_prefix_boundary_and_adr0002_unship_seam
         &Method::GET,
         "/api/oncall/repro-runs",
         &OncallReproContext {
+            db: None,
             data_dir: &root.join("data"),
             host_mode: HostMode::Normal,
             actor: "desktop_owner:local",
@@ -585,6 +586,7 @@ async fn oncall_repro_respects_boot_hold_prefix_boundary_and_adr0002_unship_seam
         &Method::GET,
         "/api/oncallX",
         &OncallReproContext {
+            db: None,
             data_dir: &root.join("data"),
             host_mode: HostMode::Normal,
             actor: "desktop_owner:local",
@@ -1741,10 +1743,186 @@ async fn hill_climb_bundled_multifile_skill_materializes_all_files_without_missi
     let _ = fs::remove_dir_all(&root);
 }
 
+fn init_git_repo(dir: &Path) -> String {
+    fs::create_dir_all(dir).expect("mkdir git repo");
+    let git = |args: &[&str]| {
+        let out = Command::new("git")
+            .args(args)
+            .current_dir(dir)
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_TERMINAL_PROMPT", "0")
+            .output()
+            .expect("spawn git");
+        assert!(
+            out.status.success(),
+            "git {args:?} failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    };
+    git(&["init", "-q", "-b", "main"]);
+    fs::write(dir.join("README.md"), "c44 repro target\n").expect("write readme");
+    git(&["add", "README.md"]);
+    git(&[
+        "-c",
+        "user.name=c44",
+        "-c",
+        "user.email=c44@example.invalid",
+        "-c",
+        "commit.gpgsign=false",
+        "commit",
+        "-q",
+        "-m",
+        "c44 target",
+    ]);
+    git(&["rev-parse", "main"])
+}
+
+async fn register_project(port: u16, repo: &Path) -> String {
+    let (st, _, proj) = send_request_raw(
+        port,
+        "POST",
+        "/api/projects",
+        Some(TEST_TOKEN),
+        Some(&json!({ "name": "C44Repro", "path": repo.display().to_string() })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "{proj}");
+    proj["project"]["id"]
+        .as_str()
+        .expect("project id")
+        .to_string()
+}
+
+async fn pair_qa_node(port: u16, node_id: &str, project_id: &str, devices: &[&str]) -> String {
+    let (st, _, issued) = send_request_raw(
+        port,
+        "POST",
+        "/api/network/mobile-pair",
+        Some(TEST_TOKEN),
+        Some(&json!({
+            "scope": "qa:node",
+            "nodeId": node_id,
+            "projectIds": [project_id],
+            "platforms": ["android"],
+            "allowLoopback": true
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "qa:node pair {node_id}: {issued}");
+    let (st, _, exchanged) = send_request_raw(
+        port,
+        "POST",
+        "/api/auth/pair/exchange",
+        None,
+        Some(&json!({
+            "code": issued["code"],
+            "deviceName": node_id,
+            "scope": "qa:node",
+        })),
+    )
+    .await;
+    assert_eq!(
+        st,
+        StatusCode::OK,
+        "qa:node exchange {node_id}: {exchanged}"
+    );
+    let token = exchanged["sessionToken"]
+        .as_str()
+        .expect("qa node token")
+        .to_string();
+    let sims: Vec<Value> = devices
+        .iter()
+        .map(|d| json!({ "platform": "android", "udidOrAvd": d }))
+        .collect();
+    let (st, _, reg) = send_request_raw(
+        port,
+        "POST",
+        "/api/qa-node/register",
+        Some(&token),
+        Some(&json!({ "simulators": sims })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "qa:node register {node_id}: {reg}");
+    token
+}
+
+async fn node_post(port: u16, token: &str, path: &str, body: Value) -> (StatusCode, Value) {
+    let (st, _, parsed) = send_request_raw(port, "POST", path, Some(token), Some(&body)).await;
+    (st, parsed)
+}
+
+async fn owner_get(port: u16, path: &str) -> Value {
+    let (st, _, parsed) = send_request_raw(port, "GET", path, Some(TEST_TOKEN), None).await;
+    assert_eq!(st, StatusCode::OK, "GET {path}: {parsed}");
+    parsed
+}
+
+async fn oncall_qa_requests(port: u16) -> Vec<Value> {
+    let listed = owner_get(port, "/api/qa/requests").await;
+    let arr = listed
+        .as_array()
+        .cloned()
+        .or_else(|| listed["requests"].as_array().cloned())
+        .unwrap_or_default();
+    arr.into_iter()
+        .filter(|r| r["kind"] == "oncall_repro")
+        .collect()
+}
+
+async fn create_and_approve_plan(port: u16, payload: Value) -> String {
+    let (st, _, created) = send_request_raw(
+        port,
+        "POST",
+        "/api/oncall/repro-plan",
+        Some(TEST_TOKEN),
+        Some(&payload),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "{created}");
+    let plan_id = created["plan"]["planId"]
+        .as_str()
+        .expect("planId")
+        .to_string();
+    let (st, _, approved) = send_request_raw(
+        port,
+        "POST",
+        &format!("/api/oncall/repro-runs/{plan_id}/decision"),
+        Some(TEST_TOKEN),
+        Some(&json!({ "decision": "approve" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{approved}");
+    plan_id
+}
+
+async fn dispatch(port: u16, plan_id: &str, body: Value) -> (StatusCode, Value) {
+    let (st, _, parsed) = send_request_raw(
+        port,
+        "POST",
+        &format!("/api/oncall/repro-runs/{plan_id}/lease"),
+        Some(TEST_TOKEN),
+        Some(&body),
+    )
+    .await;
+    (st, parsed)
+}
+
+fn find_run(listed: &Value, plan_id: &str) -> Value {
+    listed["runs"]
+        .as_array()
+        .expect("runs")
+        .iter()
+        .find(|r| r["planId"] == plan_id)
+        .cloned()
+        .expect("plan in list")
+}
+
 #[tokio::test]
-async fn c44_oncall_repro_deduplicates_fences_lease_generation_rejects_late_results_and_cleans_up()
-{
-    let (root, port, state1, task) = spawn_server("c44-lease-dedupe", HostMode::Normal).await;
+async fn c44_oncall_repro_runs_on_real_qa_lease_with_dedupe_fencing_node_device_binding_expiry_and_cleanup()
+ {
+    let (root, port, state1, task) = spawn_server("c44-real-lease", HostMode::Normal).await;
 
     for inactive_payload in [
         json!({
@@ -1769,6 +1947,7 @@ async fn c44_oncall_repro_deduplicates_fences_lease_generation_rejects_late_resu
         assert_eq!(st_inactive, StatusCode::CONFLICT, "{body_inactive}");
         assert_eq!(body_inactive["error"]["code"], "inactive_incident_signal");
     }
+    assert!(oncall_qa_requests(port).await.is_empty());
 
     let incident = json!({
         "title": "C44 checkout 502 spike",
@@ -1789,6 +1968,7 @@ async fn c44_oncall_repro_deduplicates_fences_lease_generation_rejects_late_resu
     assert_eq!(c1["deduplicated"], false);
     let plan_id = c1["plan"]["planId"].as_str().expect("planId").to_string();
     assert_eq!(c1["plan"]["leaseGeneration"], 0);
+    assert!(c1["plan"]["activeLease"].is_null());
 
     let (st_c2, _, c2) = send_request_raw(
         port,
@@ -1801,28 +1981,26 @@ async fn c44_oncall_repro_deduplicates_fences_lease_generation_rejects_late_resu
     assert_eq!(st_c2, StatusCode::OK, "{c2}");
     assert_eq!(c2["deduplicated"], true);
     assert_eq!(c2["plan"]["planId"], plan_id);
+    assert_eq!(owner_get(port, "/api/oncall/repro-runs").await["total"], 1);
 
-    let (st_list, _, listed) = send_request_raw(
+    let repo = root.join("target-repo");
+    let target_sha = init_git_repo(&repo);
+    let pid = register_project(port, &repo).await;
+    let node_a = pair_qa_node(port, "node-c44-a", &pid, &["emu-a1", "emu-a2"]).await;
+    let node_b = pair_qa_node(port, "node-c44-b", &pid, &["emu-b1"]).await;
+
+    let (st_unapproved, unapproved) = dispatch(
         port,
-        "GET",
-        "/api/oncall/repro-runs",
-        Some(TEST_TOKEN),
-        None,
+        &plan_id,
+        json!({ "nodeId": "node-c44-a", "projectId": pid }),
     )
     .await;
-    assert_eq!(st_list, StatusCode::OK);
-    assert_eq!(listed["total"], 1);
-
-    let (st_unapproved_lease, _, unapproved_lease) = send_request_raw(
-        port,
-        "POST",
-        &format!("/api/oncall/repro-runs/{plan_id}/lease"),
-        Some(TEST_TOKEN),
-        Some(&json!({ "deviceId": "android-emu-1", "ttlMs": 5000 })),
-    )
-    .await;
-    assert_eq!(st_unapproved_lease, StatusCode::CONFLICT);
-    assert_eq!(unapproved_lease["error"]["code"], "repro_not_approved");
+    assert_eq!(st_unapproved, StatusCode::CONFLICT, "{unapproved}");
+    assert_eq!(unapproved["error"]["code"], "repro_not_approved");
+    assert!(
+        oncall_qa_requests(port).await.is_empty(),
+        "unapproved plan must not create a QA request"
+    );
 
     let (st_app, _, approved) = send_request_raw(
         port,
@@ -1838,17 +2016,7 @@ async fn c44_oncall_repro_deduplicates_fences_lease_generation_rejects_late_resu
     let mobile_ro = pair_session_token(port, "mobile:readonly", &[], "c44-ro").await;
     let mobile_std = pair_session_token(port, "mobile:standard", &[], "c44-std").await;
     for (subroute, payload) in [
-        ("lease", json!({ "deviceId": "unauthorized-dev" })),
-        (
-            "result",
-            json!({
-                "leaseId": "lease-x",
-                "generation": 1,
-                "deviceId": "unauthorized-dev",
-                "executionId": "exec-x",
-                "outcome": "reproduced"
-            }),
-        ),
+        ("lease", json!({ "nodeId": "node-c44-a", "projectId": pid })),
         ("cleanup", json!({ "reason": "unauthorized" })),
     ] {
         let route_path = format!("/api/oncall/repro-runs/{plan_id}/{subroute}");
@@ -1859,7 +2027,7 @@ async fn c44_oncall_repro_deduplicates_fences_lease_generation_rejects_late_resu
             StatusCode::UNAUTHORIZED,
             "unauth on {route_path}"
         );
-        for tok in [&mobile_ro, &mobile_std] {
+        for tok in [&mobile_ro, &mobile_std, &node_a] {
             let (st_denied, _, _) =
                 send_request_raw(port, "POST", &route_path, Some(tok), Some(&payload)).await;
             assert_eq!(st_denied, StatusCode::FORBIDDEN, "scope on {route_path}");
@@ -1870,6 +2038,7 @@ async fn c44_oncall_repro_deduplicates_fences_lease_generation_rejects_late_resu
             &route_path,
             &OncallReproContext {
                 data_dir: &root.join("data"),
+                db: None,
                 host_mode: HostMode::Normal,
                 actor: "desktop_owner:local",
                 raw_query: None,
@@ -1897,94 +2066,270 @@ async fn c44_oncall_repro_deduplicates_fences_lease_generation_rejects_late_resu
         assert_eq!(unship_json["error"]["capability"], "oncall.repro");
         assert_eq!(unship_json["error"]["reason"], "disabled");
     }
+    let legacy_result_route = try_handle_oncall_repro(
+        &Method::POST,
+        &format!("/api/oncall/repro-runs/{plan_id}/result"),
+        &OncallReproContext {
+            data_dir: &root.join("data"),
+            db: None,
+            host_mode: HostMode::Normal,
+            actor: "desktop_owner:local",
+            raw_query: None,
+            body: b"{}",
+            csp_host: None,
+            skip_csp: true,
+            class_b_off: false,
+        },
+    )
+    .await;
+    assert!(
+        legacy_result_route.is_none(),
+        "owner-side result route is removed; results come only from the leased QA node"
+    );
 
-    let (st_l1, _, l1) = send_request_raw(
+    let web_plan = create_and_approve_plan(
         port,
-        "POST",
-        &format!("/api/oncall/repro-runs/{plan_id}/lease"),
-        Some(TEST_TOKEN),
-        Some(&json!({ "deviceId": "android-emu-1", "ttlMs": 120 })),
+        json!({
+            "title": "C44 web surface",
+            "incidentSummary": "HTTP 503 on /bots page",
+            "surface": "web",
+            "dedupeKey": "inc-c44-web"
+        }),
+    )
+    .await;
+    let (st_web, web_res) = dispatch(
+        port,
+        &web_plan,
+        json!({ "nodeId": "node-c44-a", "projectId": pid }),
+    )
+    .await;
+    assert_eq!(st_web, StatusCode::NOT_IMPLEMENTED, "{web_res}");
+    assert_eq!(web_res["error"]["code"], "capability_unavailable");
+    assert_eq!(web_res["error"]["capability"], "oncall.repro");
+    assert_eq!(web_res["error"]["reason"], "unsupported_platform");
+
+    let bad_ref_plan = create_and_approve_plan(
+        port,
+        json!({
+            "title": "C44 unknown ref",
+            "incidentSummary": "502 on Android checkout",
+            "surface": "android",
+            "targetRef": "release-does-not-exist",
+            "dedupeKey": "inc-c44-bad-ref"
+        }),
+    )
+    .await;
+    let (st_bad_ref, bad_ref) = dispatch(
+        port,
+        &bad_ref_plan,
+        json!({ "nodeId": "node-c44-a", "projectId": pid }),
+    )
+    .await;
+    assert_eq!(st_bad_ref, StatusCode::CONFLICT, "{bad_ref}");
+    assert_eq!(bad_ref["error"]["code"], "repro_ref_unresolved");
+
+    let (st_ghost, ghost) = dispatch(
+        port,
+        &plan_id,
+        json!({ "nodeId": "node-c44-ghost", "projectId": pid }),
+    )
+    .await;
+    assert_eq!(st_ghost, StatusCode::FORBIDDEN, "{ghost}");
+    assert_eq!(ghost["error"]["code"], "qa_node_unauthorized");
+    assert!(
+        oncall_qa_requests(port).await.is_empty(),
+        "unsupported, unresolved or unknown-node dispatch must not create QA rows"
+    );
+
+    let (st_l1, l1) = dispatch(
+        port,
+        &plan_id,
+        json!({ "nodeId": "node-c44-a", "projectId": pid }),
     )
     .await;
     assert_eq!(st_l1, StatusCode::OK, "{l1}");
+    let request_id = format!("oncall-{plan_id}");
+    assert_eq!(l1["lease"]["requestId"], request_id);
+    assert_eq!(l1["lease"]["generation"], 1);
+    assert_eq!(l1["lease"]["attemptState"], "queued");
+    assert_eq!(l1["lease"]["commitSha"], target_sha);
+    assert_eq!(l1["lease"]["targetNodeId"], "node-c44-a");
     assert_eq!(l1["plan"]["leaseGeneration"], 1);
-    let lease1_id = l1["lease"]["leaseId"].as_str().expect("lease1").to_string();
-    let exec1_id = l1["lease"]["executionId"]
-        .as_str()
-        .expect("exec1")
-        .to_string();
-    assert_eq!(l1["lease"]["deviceId"], "android-emu-1");
 
-    let (st_dup_lease, _, dup_lease) = send_request_raw(
+    let qa_req = owner_get(port, &format!("/api/qa/requests/{request_id}")).await;
+    assert_eq!(qa_req["kind"], "oncall_repro");
+    assert_eq!(qa_req["afRun"], format!("oncall-repro:{plan_id}"));
+    assert_eq!(qa_req["state"], "approved");
+    assert_eq!(qa_req["commitSha"], target_sha);
+    assert_eq!(qa_req["approvedBy"], "local-human");
+    assert_eq!(qa_req["approvedByKind"], "desktop_owner");
+    assert_eq!(qa_req["isAfRunDone"], false);
+
+    let (st_dup_lease, dup_lease) = dispatch(
         port,
-        "POST",
-        &format!("/api/oncall/repro-runs/{plan_id}/lease"),
-        Some(TEST_TOKEN),
-        Some(&json!({ "deviceId": "android-emu-2", "ttlMs": 5000 })),
+        &plan_id,
+        json!({ "nodeId": "node-c44-b", "projectId": pid }),
     )
     .await;
     assert_eq!(st_dup_lease, StatusCode::CONFLICT, "{dup_lease}");
     assert_eq!(dup_lease["error"]["code"], "lease_already_active");
 
-    tokio::time::sleep(Duration::from_millis(160)).await;
-    let store_path = root.join("data/oncall-repro/runs.json");
-    let before_expired_bytes = fs::read(&store_path).expect("read store before expired results");
-    for outcome in ["reproduced", "failed", "timed_out"] {
-        let (st_late_exp, _, late_exp) = send_request_raw(
+    let (st, b_claim) = node_post(port, &node_b, "/api/qa-node/claim", json!({})).await;
+    assert_eq!(st, StatusCode::OK, "{b_claim}");
+    assert!(
+        b_claim["job"].is_null(),
+        "a request targeted at node A must be invisible to node B: {b_claim}"
+    );
+
+    let (st, a_claim) = node_post(
+        port,
+        &node_a,
+        "/api/qa-node/claim",
+        json!({ "leaseTtlMs": 1500 }),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{a_claim}");
+    assert_eq!(a_claim["job"]["requestId"], request_id);
+    assert_eq!(a_claim["job"]["attempt"], 1);
+    let lease1 = a_claim["job"]["leaseId"]
+        .as_str()
+        .expect("lease1")
+        .to_string();
+    let job1 = format!("/api/qa-node/jobs/{request_id}/android/1");
+
+    let (st, b_start) = node_post(
+        port,
+        &node_b,
+        &format!("{job1}/started"),
+        json!({ "leaseId": lease1, "deviceId": "emu-b1" }),
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN, "{b_start}");
+
+    let (st, a_start) = node_post(
+        port,
+        &node_a,
+        &format!("{job1}/started"),
+        json!({ "leaseId": lease1, "deviceId": "emu-a1", "leaseTtlMs": 1500 }),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{a_start}");
+    assert_eq!(a_start["state"], "running");
+    assert_eq!(a_start["deviceId"], "emu-a1");
+
+    let (st, foreign_device) = node_post(
+        port,
+        &node_a,
+        &format!("{job1}/report"),
+        json!({ "leaseId": lease1, "deviceId": "emu-a2", "verdict": "FAIL", "code": "repro_reproduced" }),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CONFLICT, "{foreign_device}");
+    assert_eq!(foreign_device["error"]["code"], "report_target_mismatch");
+
+    let (st, foreign_node) = node_post(
+        port,
+        &node_b,
+        &format!("{job1}/report"),
+        json!({ "leaseId": lease1, "deviceId": "emu-a1", "verdict": "FAIL", "code": "repro_reproduced" }),
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN, "{foreign_node}");
+
+    let running = find_run(&owner_get(port, "/api/oncall/repro-runs").await, &plan_id);
+    assert_eq!(running["activeLease"]["attemptState"], "running");
+    assert_eq!(running["activeLease"]["leaseId"], lease1);
+    assert_eq!(running["activeLease"]["nodeId"], "node-c44-a");
+    assert_eq!(running["activeLease"]["deviceId"], "emu-a1");
+    assert!(running["executionResult"].is_null());
+
+    tokio::time::sleep(Duration::from_millis(2000)).await;
+    for verdict in ["FAIL", "BLOCKED", "unknown"] {
+        let (st, late) = node_post(
             port,
-            "POST",
-            &format!("/api/oncall/repro-runs/{plan_id}/result"),
-            Some(TEST_TOKEN),
-            Some(&json!({
-                "leaseId": lease1_id,
-                "generation": 1,
-                "deviceId": "android-emu-1",
-                "executionId": exec1_id,
-                "outcome": outcome,
-                "summary": "arrived after ttl"
-            })),
+            &node_a,
+            &format!("{job1}/report"),
+            json!({ "leaseId": lease1, "deviceId": "emu-a1", "verdict": verdict, "code": "repro_reproduced" }),
         )
         .await;
-        assert_eq!(
-            st_late_exp,
-            StatusCode::CONFLICT,
-            "outcome={outcome} {late_exp}"
-        );
-        assert_eq!(late_exp["error"]["code"], "lease_expired");
-        let after_expired_bytes = fs::read(&store_path).expect("read store after expired result");
-        assert_eq!(
-            after_expired_bytes, before_expired_bytes,
-            "409 lease_expired must not mutate persisted state for outcome={outcome}"
-        );
+        assert_eq!(st, StatusCode::CONFLICT, "verdict={verdict} {late}");
+        assert_eq!(late["error"]["code"], "stale_lease", "verdict={verdict}");
     }
+    let expired = find_run(&owner_get(port, "/api/oncall/repro-runs").await, &plan_id);
+    assert_eq!(expired["activeLease"]["attemptState"], "unknown");
+    assert_eq!(expired["activeLease"]["leaseState"], "expired");
+    assert_eq!(expired["executionResult"]["outcome"], "timed_out");
+    let qa_after_expiry = owner_get(port, &format!("/api/qa/requests/{request_id}")).await;
+    assert_eq!(qa_after_expiry["attempts"][0]["state"], "unknown");
+    assert_ne!(qa_after_expiry["attempts"][0]["verdict"], "FAIL");
 
-    let (st_l2, _, l2) = send_request_raw(
+    let (st_l2, l2) = dispatch(
         port,
-        "POST",
-        &format!("/api/oncall/repro-runs/{plan_id}/lease"),
-        Some(TEST_TOKEN),
-        Some(&json!({
-            "deviceId": "ios-sim-2",
-            "ttlMs": 60000,
-            "reassignReason": "gen 1 timed out"
-        })),
+        &plan_id,
+        json!({ "nodeId": "node-c44-b", "projectId": pid }),
     )
     .await;
     assert_eq!(st_l2, StatusCode::OK, "{l2}");
-    assert_eq!(l2["plan"]["leaseGeneration"], 2);
-    let lease2_id = l2["lease"]["leaseId"].as_str().expect("lease2").to_string();
-    let exec2_id = l2["lease"]["executionId"]
+    assert_eq!(l2["lease"]["generation"], 2);
+    assert_eq!(l2["lease"]["targetNodeId"], "node-c44-b");
+    assert_eq!(l2["lease"]["commitSha"], target_sha);
+
+    let (st, a_claim_2) = node_post(port, &node_a, "/api/qa-node/claim", json!({})).await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(a_claim_2["job"].is_null(), "{a_claim_2}");
+    let (st, b_claim_2) = node_post(
+        port,
+        &node_b,
+        "/api/qa-node/claim",
+        json!({ "leaseTtlMs": 60_000 }),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{b_claim_2}");
+    assert_eq!(b_claim_2["job"]["attempt"], 2);
+    let lease2 = b_claim_2["job"]["leaseId"]
         .as_str()
-        .expect("exec2")
+        .expect("lease2")
         .to_string();
-    assert_ne!(lease2_id, lease1_id);
-    assert_ne!(exec2_id, exec1_id);
+    assert_ne!(lease2, lease1);
+    let job2 = format!("/api/qa-node/jobs/{request_id}/android/2");
+    let (st, b_start_2) = node_post(
+        port,
+        &node_b,
+        &format!("{job2}/started"),
+        json!({ "leaseId": lease2, "deviceId": "emu-b1", "leaseTtlMs": 60_000 }),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{b_start_2}");
+
+    let store_path = root.join("data/oncall-repro/runs.json");
+    let mut legacy: Value =
+        serde_json::from_str(&fs::read_to_string(&store_path).expect("read store"))
+            .expect("parse store");
+    for run in legacy["runs"].as_array_mut().expect("runs array") {
+        if run["planId"] == plan_id {
+            run["leaseGeneration"] = json!(9);
+            run["activeLease"] = json!({
+                "leaseId": "lease-legacy-file-g9",
+                "generation": 9,
+                "deviceId": "legacy-file-device",
+                "executionId": "exec-legacy",
+                "claimedAt": "2026-12-01T00:00:00Z",
+                "expiresAtMs": 4_102_444_800_000i64,
+                "status": "active"
+            });
+        }
+    }
+    fs::write(
+        &store_path,
+        serde_json::to_string(&legacy).expect("encode legacy"),
+    )
+    .expect("write legacy store");
 
     task.abort();
     let _ = task.await;
     drop(state1);
     let (port, _state2, task2) =
-        spawn_server_with_root(&root, "c44-lease-dedupe-restarted", HostMode::Normal).await;
+        spawn_server_with_root(&root, "c44-real-lease", HostMode::Normal).await;
 
     let (st_dup_restart, _, dup_restart) = send_request_raw(
         port,
@@ -1997,74 +2342,58 @@ async fn c44_oncall_repro_deduplicates_fences_lease_generation_rejects_late_resu
     assert_eq!(st_dup_restart, StatusCode::OK, "{dup_restart}");
     assert_eq!(dup_restart["deduplicated"], true);
     assert_eq!(dup_restart["plan"]["planId"], plan_id);
+    assert_eq!(dup_restart["plan"]["leaseGeneration"], 2);
+    assert_eq!(dup_restart["plan"]["activeLease"]["leaseId"], lease2);
+    assert_ne!(
+        dup_restart["plan"]["activeLease"]["deviceId"],
+        "legacy-file-device"
+    );
 
-    let (st_stale, _, stale_res) = send_request_raw(
+    let (st, stale_gen) = node_post(
         port,
-        "POST",
-        &format!("/api/oncall/repro-runs/{plan_id}/result"),
-        Some(TEST_TOKEN),
-        Some(&json!({
-            "leaseId": lease1_id,
-            "generation": 1,
-            "deviceId": "android-emu-1",
-            "executionId": exec1_id,
-            "outcome": "failed",
-            "summary": "late gen 1 failure must not overwrite gen 2 after restart"
-        })),
+        &node_a,
+        &format!("{job1}/report"),
+        json!({ "leaseId": lease1, "deviceId": "emu-a1", "verdict": "BLOCKED", "code": "infra_error" }),
     )
     .await;
-    assert_eq!(st_stale, StatusCode::CONFLICT, "{stale_res}");
-    assert_eq!(stale_res["error"]["code"], "stale_lease_generation");
-
-    let (st_wrong_dev, _, wrong_dev) = send_request_raw(
+    assert_eq!(st, StatusCode::CONFLICT, "{stale_gen}");
+    assert_eq!(stale_gen["error"]["code"], "stale_lease");
+    let (st, old_lease_on_new_gen) = node_post(
         port,
-        "POST",
-        &format!("/api/oncall/repro-runs/{plan_id}/result"),
-        Some(TEST_TOKEN),
-        Some(&json!({
-            "leaseId": lease2_id,
-            "generation": 2,
-            "deviceId": "wrong-device",
-            "executionId": exec2_id,
-            "outcome": "reproduced"
-        })),
+        &node_b,
+        &format!("{job2}/report"),
+        json!({ "leaseId": lease1, "deviceId": "emu-b1", "verdict": "BLOCKED", "code": "infra_error" }),
     )
     .await;
-    assert_eq!(st_wrong_dev, StatusCode::CONFLICT, "{wrong_dev}");
-    assert_eq!(wrong_dev["error"]["code"], "lease_binding_mismatch");
+    assert_eq!(st, StatusCode::CONFLICT, "{old_lease_on_new_gen}");
+    assert_eq!(old_lease_on_new_gen["error"]["code"], "stale_lease");
 
-    let (st_ok_res, _, ok_res) = send_request_raw(
+    let (st, ok_report) = node_post(
         port,
-        "POST",
-        &format!("/api/oncall/repro-runs/{plan_id}/result"),
-        Some(TEST_TOKEN),
-        Some(&json!({
-            "leaseId": lease2_id,
-            "generation": 2,
-            "deviceId": "ios-sim-2",
-            "executionId": exec2_id,
-            "outcome": "reproduced",
-            "summary": "Confirmed 502 on gen 2"
-        })),
+        &node_b,
+        &format!("{job2}/report"),
+        json!({ "leaseId": lease2, "deviceId": "emu-b1", "verdict": "FAIL", "code": "repro_reproduced" }),
     )
     .await;
-    assert_eq!(st_ok_res, StatusCode::OK, "{ok_res}");
-    assert_eq!(ok_res["plan"]["executionResult"]["generation"], 2);
-    assert_eq!(ok_res["plan"]["executionResult"]["deviceId"], "ios-sim-2");
-    assert_eq!(ok_res["plan"]["executionResult"]["executionId"], exec2_id);
-    assert_eq!(ok_res["plan"]["executionResult"]["outcome"], "reproduced");
-    assert_eq!(ok_res["plan"]["executionResult"]["notAfRunDone"], true);
+    assert_eq!(st, StatusCode::OK, "{ok_report}");
+    assert_eq!(ok_report["state"], "reported");
+    assert_eq!(ok_report["verdict"], "FAIL");
+
+    let done = find_run(&owner_get(port, "/api/oncall/repro-runs").await, &plan_id);
+    assert_eq!(done["leaseGeneration"], 2);
+    assert_eq!(done["executionResult"]["generation"], 2);
+    assert_eq!(done["executionResult"]["nodeId"], "node-c44-b");
+    assert_eq!(done["executionResult"]["deviceId"], "emu-b1");
+    assert_eq!(done["executionResult"]["leaseId"], lease2);
+    assert_eq!(done["executionResult"]["outcome"], "reproduced");
+    assert_eq!(done["executionResult"]["notAfRunDone"], true);
+    assert_eq!(done["activeLease"]["leaseState"], "completed");
 
     for force_reassign in [false, true] {
-        let (st_reclaim, _, reclaim) = send_request_raw(
+        let (st_reclaim, reclaim) = dispatch(
             port,
-            "POST",
-            &format!("/api/oncall/repro-runs/{plan_id}/lease"),
-            Some(TEST_TOKEN),
-            Some(&json!({
-                "deviceId": "ios-sim-overwrite",
-                "forceReassign": force_reassign
-            })),
+            &plan_id,
+            json!({ "nodeId": "node-c44-a", "projectId": pid, "forceReassign": force_reassign }),
         )
         .await;
         assert_eq!(
@@ -2075,22 +2404,15 @@ async fn c44_oncall_repro_deduplicates_fences_lease_generation_rejects_late_resu
         assert_eq!(reclaim["error"]["code"], "repro_already_completed");
     }
 
-    let (st_dup_res, _, dup_res) = send_request_raw(
+    let (st, overwrite) = node_post(
         port,
-        "POST",
-        &format!("/api/oncall/repro-runs/{plan_id}/result"),
-        Some(TEST_TOKEN),
-        Some(&json!({
-            "leaseId": lease2_id,
-            "generation": 2,
-            "deviceId": "ios-sim-2",
-            "executionId": exec2_id,
-            "outcome": "failed"
-        })),
+        &node_b,
+        &format!("{job2}/report"),
+        json!({ "leaseId": lease2, "deviceId": "emu-b1", "verdict": "BLOCKED", "code": "repro_not_reproduced" }),
     )
     .await;
-    assert_eq!(st_dup_res, StatusCode::CONFLICT, "{dup_res}");
-    assert_eq!(dup_res["error"]["code"], "lease_not_active");
+    assert_eq!(st, StatusCode::CONFLICT, "{overwrite}");
+    assert_eq!(overwrite["error"]["code"], "result_conflict");
 
     let art_dir = root.join(format!("data/oncall-repro/artifacts/{plan_id}/nested"));
     fs::create_dir_all(&art_dir).expect("mkdir artifacts");
@@ -2108,10 +2430,20 @@ async fn c44_oncall_repro_deduplicates_fences_lease_generation_rejects_late_resu
     assert_eq!(st_clean, StatusCode::OK, "{clean_res}");
     assert_eq!(clean_res["cleanupReceipt"]["artifactsRemoved"], 2);
     assert_eq!(clean_res["cleanupReceipt"]["generation"], 2);
+    assert_eq!(clean_res["cleanupReceipt"]["qaRequestId"], request_id);
+    assert_eq!(clean_res["cleanupReceipt"]["deviceId"], "emu-b1");
+    assert_eq!(clean_res["cleanupReceipt"]["leaseState"], "completed");
     assert!(
         !root
             .join(format!("data/oncall-repro/artifacts/{plan_id}"))
             .exists()
+    );
+    let rewritten = fs::read_to_string(&store_path).expect("read rewritten store");
+    assert!(!rewritten.contains("legacy-file-device"));
+    assert!(!rewritten.contains("activeLease"));
+    assert_eq!(
+        owner_get(port, &format!("/api/qa/requests/{request_id}")).await["state"],
+        "closed"
     );
 
     let (st_clean2, _, clean_res2) = send_request_raw(
@@ -2125,33 +2457,113 @@ async fn c44_oncall_repro_deduplicates_fences_lease_generation_rejects_late_resu
     assert_eq!(st_clean2, StatusCode::OK, "{clean_res2}");
     assert_eq!(clean_res2["cleanupReceipt"]["artifactsRemoved"], 2);
 
-    let (st_post_clean_lease, _, post_clean_lease) = send_request_raw(
+    let (st_post_clean, post_clean) = dispatch(
+        port,
+        &plan_id,
+        json!({ "nodeId": "node-c44-a", "projectId": pid }),
+    )
+    .await;
+    assert_eq!(st_post_clean, StatusCode::CONFLICT, "{post_clean}");
+    assert_eq!(post_clean["error"]["code"], "plan_already_cleaned");
+
+    let release_plan = create_and_approve_plan(
+        port,
+        json!({
+            "title": "C44 cleanup releases lease",
+            "incidentSummary": "502 on Android settings",
+            "surface": "android",
+            "dedupeKey": "inc-c44-release"
+        }),
+    )
+    .await;
+    let (st, queued) = dispatch(
+        port,
+        &release_plan,
+        json!({ "nodeId": "node-c44-a", "projectId": pid }),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{queued}");
+    let release_req = format!("oncall-{release_plan}");
+    let (st, a_claim_3) = node_post(
+        port,
+        &node_a,
+        "/api/qa-node/claim",
+        json!({ "leaseTtlMs": 60_000 }),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{a_claim_3}");
+    assert_eq!(a_claim_3["job"]["requestId"], release_req);
+    let lease3 = a_claim_3["job"]["leaseId"]
+        .as_str()
+        .expect("lease3")
+        .to_string();
+
+    let (st_force, forced) = dispatch(
+        port,
+        &release_plan,
+        json!({ "nodeId": "node-c44-a", "projectId": pid, "forceReassign": true }),
+    )
+    .await;
+    assert_eq!(st_force, StatusCode::OK, "{forced}");
+    assert_eq!(forced["lease"]["generation"], 2);
+    let (st, revoked_start) = node_post(
+        port,
+        &node_a,
+        &format!("/api/qa-node/jobs/{release_req}/android/1/started"),
+        json!({ "leaseId": lease3, "deviceId": "emu-a1" }),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CONFLICT, "{revoked_start}");
+
+    let (st, a_claim_4) = node_post(
+        port,
+        &node_a,
+        "/api/qa-node/claim",
+        json!({ "leaseTtlMs": 60_000 }),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{a_claim_4}");
+    assert_eq!(a_claim_4["job"]["attempt"], 2);
+    let lease4 = a_claim_4["job"]["leaseId"]
+        .as_str()
+        .expect("lease4")
+        .to_string();
+
+    let (st_rel, _, released) = send_request_raw(
         port,
         "POST",
-        &format!("/api/oncall/repro-runs/{plan_id}/lease"),
+        &format!("/api/oncall/repro-runs/{release_plan}/cleanup"),
         Some(TEST_TOKEN),
-        Some(&json!({ "deviceId": "ios-sim-3" })),
+        Some(&json!({ "reason": "abandon before start" })),
     )
     .await;
-    assert_eq!(st_post_clean_lease, StatusCode::CONFLICT);
-    assert_eq!(post_clean_lease["error"]["code"], "plan_already_cleaned");
-
-    let (st_final_list, _, final_list) = send_request_raw(
-        port,
-        "GET",
-        "/api/oncall/repro-runs",
-        Some(TEST_TOKEN),
-        None,
-    )
-    .await;
-    assert_eq!(st_final_list, StatusCode::OK);
-    assert_eq!(final_list["total"], 1);
-    assert_eq!(final_list["runs"][0]["leaseGeneration"], 2);
-    assert_eq!(final_list["runs"][0]["activeLease"]["status"], "cleaned");
-    assert_eq!(
-        final_list["runs"][0]["executionResult"]["outcome"],
-        "reproduced"
+    assert_eq!(st_rel, StatusCode::OK, "{released}");
+    assert_eq!(released["cleanupReceipt"]["generation"], 2);
+    assert_eq!(released["cleanupReceipt"]["leaseState"], "released");
+    let release_qa = owner_get(port, &format!("/api/qa/requests/{release_req}")).await;
+    assert_eq!(release_qa["state"], "closed");
+    let attempts = release_qa["attempts"].as_array().expect("attempts");
+    assert!(
+        attempts.iter().all(|a| a["state"] == "cancelled"),
+        "{release_qa}"
     );
+    let (st, after_release_start) = node_post(
+        port,
+        &node_a,
+        &format!("/api/qa-node/jobs/{release_req}/android/2/started"),
+        json!({ "leaseId": lease4, "deviceId": "emu-a1" }),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CONFLICT, "{after_release_start}");
+    let (st, a_claim_5) = node_post(port, &node_a, "/api/qa-node/claim", json!({})).await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(a_claim_5["job"].is_null(), "{a_claim_5}");
+
+    let final_list = owner_get(port, "/api/oncall/repro-runs").await;
+    let final_run = find_run(&final_list, &plan_id);
+    assert_eq!(final_run["leaseGeneration"], 2);
+    assert_eq!(final_run["activeLease"]["requestState"], "closed");
+    assert_eq!(final_run["executionResult"]["outcome"], "reproduced");
 
     task2.abort();
     let _ = fs::remove_dir_all(&root);
@@ -2161,19 +2573,27 @@ async fn c44_oncall_repro_deduplicates_fences_lease_generation_rejects_late_resu
 async fn c44_oncall_repro_queue_pressure_100_plus_1_protects_active_leases_evicts_cleaned_and_enforces_full()
  {
     let (root, port, _state, task) = spawn_server("c44-queue-100", HostMode::Normal).await;
+    let repo = root.join("target-repo");
+    init_git_repo(&repo);
+    let pid = register_project(port, &repo).await;
+    let node = pair_qa_node(port, "node-c44-q", &pid, &["emu-q1"]).await;
 
     let mut plan_ids = Vec::with_capacity(100);
     for idx in 0..100usize {
+        let mut payload = json!({
+            "title": format!("Queue pressure incident {idx}"),
+            "incidentSummary": format!("HTTP 503 burst #{idx}"),
+            "dedupeKey": format!("q100-key-{idx}")
+        });
+        if idx == 0 {
+            payload["surface"] = json!("android");
+        }
         let (st, _, created) = send_request_raw(
             port,
             "POST",
             "/api/oncall/repro-plan",
             Some(TEST_TOKEN),
-            Some(&json!({
-                "title": format!("Queue pressure incident {idx}"),
-                "incidentSummary": format!("HTTP 503 burst #{idx}"),
-                "dedupeKey": format!("q100-key-{idx}")
-            })),
+            Some(&payload),
         )
         .await;
         assert_eq!(st, StatusCode::CREATED, "idx={idx} body={created}");
@@ -2199,23 +2619,38 @@ async fn c44_oncall_repro_queue_pressure_100_plus_1_protects_active_leases_evict
     .await;
     assert_eq!(st_app, StatusCode::OK);
 
-    let (st_lease, _, leased) = send_request_raw(
+    let (st_lease, leased) = dispatch(
         port,
-        "POST",
-        &format!("/api/oncall/repro-runs/{active_plan_id}/lease"),
-        Some(TEST_TOKEN),
-        Some(&json!({ "deviceId": "qa-active-1", "ttlMs": 60000 })),
+        &active_plan_id,
+        json!({ "nodeId": "node-c44-q", "projectId": pid }),
     )
     .await;
     assert_eq!(st_lease, StatusCode::OK, "{leased}");
-    let active_lease_id = leased["lease"]["leaseId"]
+    let request_id = leased["lease"]["requestId"]
         .as_str()
-        .expect("active leaseId")
+        .expect("requestId")
         .to_string();
-    let active_exec_id = leased["lease"]["executionId"]
+    let (st, claimed) = node_post(
+        port,
+        &node,
+        "/api/qa-node/claim",
+        json!({ "leaseTtlMs": 60_000 }),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{claimed}");
+    let lease_id = claimed["job"]["leaseId"]
         .as_str()
-        .expect("active executionId")
+        .expect("leaseId")
         .to_string();
+    let job = format!("/api/qa-node/jobs/{request_id}/android/1");
+    let (st, started) = node_post(
+        port,
+        &node,
+        &format!("{job}/started"),
+        json!({ "leaseId": lease_id, "deviceId": "emu-q1", "leaseTtlMs": 60_000 }),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{started}");
     let active_art_dir = root.join(format!("data/oncall-repro/artifacts/{active_plan_id}"));
     fs::create_dir_all(&active_art_dir).expect("mkdir active art");
     fs::write(active_art_dir.join("live.log"), "active-run").expect("write active art");
@@ -2245,7 +2680,7 @@ async fn c44_oncall_repro_queue_pressure_100_plus_1_protects_active_leases_evict
     assert_eq!(st_101, StatusCode::CREATED, "{body_101}");
     assert!(
         active_art_dir.join("live.log").is_file(),
-        "unexpired active lease artifacts must survive 101st plan"
+        "artifacts of a plan with a running QA lease must survive the 101st plan"
     );
 
     let (st_full, _, body_full) = send_request_raw(
@@ -2267,23 +2702,19 @@ async fn c44_oncall_repro_queue_pressure_100_plus_1_protects_active_leases_evict
         "repro_queue_full must cause zero artifact deletion"
     );
 
-    let (st_res, _, res_body) = send_request_raw(
+    let (st_res, res_body) = node_post(
         port,
-        "POST",
-        &format!("/api/oncall/repro-runs/{active_plan_id}/result"),
-        Some(TEST_TOKEN),
-        Some(&json!({
-            "leaseId": active_lease_id,
-            "generation": 1,
-            "deviceId": "qa-active-1",
-            "executionId": active_exec_id,
-            "outcome": "reproduced",
-            "summary": "active lease completed after queue pressure"
-        })),
+        &node,
+        &format!("{job}/report"),
+        json!({ "leaseId": lease_id, "deviceId": "emu-q1", "verdict": "FAIL", "code": "repro_reproduced" }),
     )
     .await;
     assert_eq!(st_res, StatusCode::OK, "{res_body}");
-    assert_eq!(res_body["plan"]["executionResult"]["outcome"], "reproduced");
+    let after_report = find_run(
+        &owner_get(port, "/api/oncall/repro-runs").await,
+        &active_plan_id,
+    );
+    assert_eq!(after_report["executionResult"]["outcome"], "reproduced");
 
     let (st_clean_pending, _, clean_pending) = send_request_raw(
         port,
@@ -2309,15 +2740,7 @@ async fn c44_oncall_repro_queue_pressure_100_plus_1_protects_active_leases_evict
     .await;
     assert_eq!(st_103, StatusCode::CREATED, "{body_103}");
 
-    let (st_list, _, listed) = send_request_raw(
-        port,
-        "GET",
-        "/api/oncall/repro-runs",
-        Some(TEST_TOKEN),
-        None,
-    )
-    .await;
-    assert_eq!(st_list, StatusCode::OK);
+    let listed = owner_get(port, "/api/oncall/repro-runs").await;
     assert_eq!(listed["total"], 100);
     let runs = listed["runs"].as_array().expect("runs array");
     assert!(

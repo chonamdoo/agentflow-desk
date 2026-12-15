@@ -1561,7 +1561,7 @@ gates:
 
 ### 27.2 요청, 승인, 인증
 
-- **요청 멱등성.** 같은 `request_id`와 같은 내용이면 기존 요청을 돌려주고, 내용이 다르면 `409`로 거절한다. PR이 없는 run에는 요청을 만들 수 없다. 봇·PM은 초안(`draft`)까지만 만든다.
+- **요청 멱등성.** 같은 `request_id`와 같은 내용이면 기존 요청을 돌려주고, 내용이 다르면 `409`로 거절한다. PR이 없는 run에는 요청을 만들 수 없다(온콜 재현 요청 예외는 §27.7). 봇·PM은 초안(`draft`)까지만 만든다.
 - **승인은 사람만.** 데스크톱 소유자(`desktop_owner`), `mobile:standard`, SSH attach(`ssh_attach`) 세션만 승인할 수 있다. `mobile:readonly` 세션은 `403`으로 거절한다. Slack·GitHub 메시지나 MCP 도구는 승인이 아니다. 승인 두 번은 상태 CAS로 한 번과 같다. 승인자 기록은 요청 본문이 아니라 인증 세션에서 유도하며 `approvedBy`에는 사람이 읽는 라벨(로컬 데스크톱 소유자 `"local-human"`, 모바일 등록 기기 이름 `GET /api/mobile/devices`, SSH attach 라벨; 내부 세션 UUID 노출 금지)을, 판정용 행위자 종류는 추가 열 `approvedByKind`(`desktop_owner` | `mobile_standard` | `ssh_attach`)에 저장하고, 토큰·세션 재검증 실패 시 일반 문자열로 대체하지 않고 `401`/`403`으로 거절한다.
 - **노드 인증(P1).** 페어링으로 `qa:node` 범위의 bearer 세션을 발급하고, 서버가 `qa_nodes` 행과 `session_id`·허용 프로젝트를 묶는다. 노드 id는 요청 본문이 아니라 **세션에서만** 유도한다. 주체 판정은 허용 목록(`mobile:standard`만 소유자, `mobile:readonly`는 읽기, 그 밖은 거절)을 쓰고, `qa:node` 세션은 `/api/qa-node/*`와 `GET /api/health`만 허용한다(WebSocket ticket 차단; 모바일 세션은 `/api/qa-node/*` `403`).
 - **전용 실행 계정.** Mac QA 노드는 claim 전에 개인 SSH 키·`ssh-add` 키·키체인 코드 서명 신원·`gh` 로그인 0건을 확인하고 하나라도 있으면 claim하지 않고 종료한다(K4).
@@ -1610,6 +1610,20 @@ PASS는 승인한 커밋의, 실제로 설치된 바이너리에서 나온 결�
 - **용량 한도와 원장 공간 보호.** 파일당 20MB, 작업당 200MB, QA 증거 전체 5GB(설정값)를 넘거나 데이터 볼륨 빈 공간이 **2GB 아래**면 `507`로 거절해 QA 업로드가 원장·취소 표지 공간을 잠식하지 못하게 한다.
 - **재시작 정리와 보고 검증.** 서버 재시작 시 임시 파일과 DB 행이 없는 1시간 경과 파일을 지운다. 결과 보고 트랜잭션은 참조된 증거가 디스크에 있고 해시가 맞는지 다시 검증하며 없으면 `409`(`evidence_missing`)로 거절한다.
 - **상태별 증거 요건과 `ENOSPC`.** PASS와 FAIL은 `summary_json`과 리포트가 필수이고, BLOCKED는 사유 코드만으로 허용한다. 파일 쓰기·DB·노드 저널 어느 지점에서 `ENOSPC`가 나더라도 PASS 행은 생성되지 않는다.
+
+### 27.7 온콜 재현 요청 (`oncall_repro`, #851)
+
+온콜 재현(`/api/oncall/*`, Class B)은 자기 임대 상태를 따로 두지 않는다. 승인된 재현 계획의 실행은 이 절의 QA 요청 종류 하나로만 표현하며, 임대·세대·만료·보고·정리는 §27.5의 QA 임대가 유일한 진실 원천이다.
+
+- **요청 종류.** `qa_requests.kind`는 `af_run`(기본, §27.1–§27.3)과 `oncall_repro` 둘이다. `oncall_repro` 요청은 `af` run·PR에 묶이지 않으므로 §27.2의 "PR이 없는 run에는 요청을 만들 수 없다"의 예외다. `af_run` 열에는 run id가 아니라 `oncall-repro:<planId>` 표지를 저장하고, 이 값은 `af` 투영 조회·run 연결·`run.done` 판정에 쓰지 않는다. 재현 계획 하나에 `oncall_repro` 요청은 최대 하나다.
+- **플랫폼.** 실제 임대로 실행하는 재현은 `android`·`ios`만 다룬다(`qa_attempts.platform` 제약 불변). `web`·`gpui`·`api` 표면의 계획은 임대 요청 시 `501` `capability_unavailable`(`capability: oncall.repro`, `reason: unsupported_platform`)로 거절하고 QA 행을 만들지 않는다.
+- **커밋 고정.** 커밋 SHA는 요청 본문이 아니라 서버가 등록된 프로젝트 저장소에서 계획의 `targetRef`를 `git rev-parse --verify <ref>^{commit}`로 해석한 값으로 고정한다. 해석에 실패하면 `409` `repro_ref_unresolved`로 거절한다. `suite_id`는 `oncall-repro`, `suite_version`은 계획 명세 해시이며 카탈로그에 없으므로 이 요청은 PASS를 만들 수 없다(§27.3 결속 사슬 불충족 시 BLOCKED).
+- **승인과 실행 요청.** 계획 승인은 데스크톱 소유자·SSH attach만 한다. 승인된 계획의 실행 요청(`POST /api/oncall/repro-runs/<planId>/lease`)이 `approved` 상태의 `oncall_repro` 요청과 attempt를 `queued`로 만든다. 승인자 기록은 §27.2처럼 인증 세션에서 유도한다. 미승인 계획은 `409` `repro_not_approved`, 정리된 계획은 `409` `plan_already_cleaned`로 거절한다.
+- **지정 노드 필터.** 실행 요청은 노드 id(`nodeId`)를 지정하고 `target_node_id`에 저장한다. 서버는 여전히 일을 밀지 않는다(§27.1). 지정된 노드의 `qa:node` 세션이 claim할 때만 이 요청이 후보가 되며 다른 노드의 claim에는 보이지 않는다. 노드 id는 계속 세션에서만 유도한다(§27.2). 지정 노드가 없거나 폐기·범위 밖이면 `qa_node_unauthorized`·`qa_node_revoked`·`qa_node_scope_mismatch`로 거절한다.
+- **세대와 재할당.** 재현 세대는 attempt 번호다. 현재 attempt가 `queued`·`leased`·`running`이면 새 실행 요청은 `409` `lease_already_active`다. `forceReassign`은 `queued`·`leased` attempt만 즉시 `cancelled`로 바꾸고 임대를 회수한 뒤 다음 attempt(`human_rerun`)를 만든다. `running` attempt는 §27.5의 취소·만료 규칙을 따르며 강제 재할당 대상이 아니다. 끝난 결과가 있는 계획은 `409` `repro_already_completed`다.
+- **보고.** 결과는 노드가 `/api/qa-node/jobs/<request_id>/<platform>/<attempt>/report`로만 보고하고 §27.5의 임대·노드·장치 검증을 그대로 받는다. 다른 노드는 `lease_owner_mismatch`, 다른 장치는 `report_target_mismatch`, 옛 세대·만료된 임대는 `stale_lease`로 거절한다. 재현 결과는 판정에서 유도한다: `FAIL` → `reproduced`, `BLOCKED`이고 `code = repro_not_reproduced` → `not_reproduced`, 그 밖의 `BLOCKED` → `failed`, `unknown` → `timed_out`. 결과는 `isAfRunDone: false`다.
+- **정리.** 계획 정리는 요청을 `closed`로 바꾸고, `queued`·`leased` attempt를 `cancelled`로 바꾸며 활성 임대를 `released`로 회수한다. `running` attempt는 취소 요청을 남기고 닫힌 요청이므로 이후 시작·하트비트·보고가 `qa_request_not_active`로 거절된다.
+- **옛 파일 상태.** 이전 버전의 `<data>/oncall-repro/runs.json`에 남은 `leaseGeneration`·`activeLease`·`executionResult`는 읽을 때 무시하고 다시 쓰지 않는다. 옛 파일 임대는 실제 임대로 옮기지 않으며 필요한 경우 새 실행 요청을 만든다.
 
 ---
 

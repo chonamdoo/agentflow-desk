@@ -3769,7 +3769,7 @@ const QA_REQUEST_COLS: &str = "request_id, project_id, af_run, card_key, af_requ
     suite_id, suite_version, required_platforms_json, payload_sha256,
     state, requested_by, approved_by, approved_at, created_at, updated_at,
     participants_json, requested_by_bot_id, bot_note, discarded_at, room_id,
-    expected_artifacts_json, approved_by_kind";
+    expected_artifacts_json, approved_by_kind, kind, target_node_id";
 
 pub(crate) fn is_valid_sha256_hex(raw: &str) -> bool {
     raw.len() == 64 && raw.bytes().all(|b| b.is_ascii_hexdigit())
@@ -4079,6 +4079,8 @@ fn row_to_qa_request_json(r: &rusqlite::Row<'_>) -> rusqlite::Result<Value> {
         "botNote": r.get::<_, Option<String>>(18)?,
         "discardedAt": r.get::<_, Option<String>>(19)?,
         "roomId": r.get::<_, Option<String>>(20)?,
+        "kind": r.get::<_, String>(23)?,
+        "targetNodeId": r.get::<_, Option<String>>(24)?,
         "nodeOnline": false,
         "isAfRunDone": false,
         "createdAt": r.get::<_, String>(14)?,
