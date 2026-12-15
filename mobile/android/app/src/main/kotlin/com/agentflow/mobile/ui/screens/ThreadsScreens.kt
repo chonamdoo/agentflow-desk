@@ -209,7 +209,7 @@ fun ThreadsScreen(
     val tokens = AgentFlowTokens.colors
     ScreenList(modifier = modifier) {
         item(key = "header", contentType = "title") {
-            ScreenTitle("봇", subtitle = "여러 프로젝트에서 함께 쓰는 봇과 그룹 대화입니다.")
+            ScreenTitle("대화", subtitle = "여러 프로젝트에서 함께 쓰는 봇과 그룹 대화입니다.")
         }
         if (!connected) {
             item(key = "unpaired", contentType = "empty") {
