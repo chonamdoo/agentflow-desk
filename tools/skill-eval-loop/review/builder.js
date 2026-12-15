@@ -1,5 +1,5 @@
 const $ = (id) => document.getElementById(id);
-const { suite, plan, report } = JSON.parse($("data").textContent);
+const { suite, plan, report, checks, manual } = JSON.parse($("data").textContent);
 const working = structuredClone(suite);
 const perCase = plan.tasks.length / suite.cases.length;
 const jobs = plan.tasks
@@ -273,18 +273,106 @@ $("rows").onclick = () =>
   );
 $("task").replaceChildren(...jobs.map((j) => new Option(j.taskId, j.taskId)));
 $("task").onchange = render;
-function tab(mark) {
-  $("setup").hidden = mark;
-  $("mark").hidden = !mark;
-  $("edit").setAttribute("aria-pressed", String(!mark));
-  $("label").setAttribute("aria-pressed", String(mark));
-  if (mark) {
+const groups = [
+  ["pr", "PR 기본", checks.filter((check) => check.id !== "workflow")],
+  ["workflow", "워크플로우", checks.filter((check) => check.id === "workflow")],
+  ["live", "실제 모델", manual.filter((check) => check.id.startsWith("live-"))],
+  ["ui", "화면", manual.filter((check) => check.id.startsWith("ui-"))],
+];
+const entries = [];
+for (const [group, title, items] of groups) {
+  const section = create("div");
+  section.className = "stack";
+  section.append(create("h2", title));
+  $("scenarios").append(section);
+  for (const item of items) {
+    const card = create("details");
+    const heading = create("summary");
+    const state = create("span");
+    heading.className = "row";
+    heading.append(item.title, state);
+    card.append(heading, create("p", item.expect));
+    if (item.tests) {
+      const source = create("details");
+      source.append(create("summary", "시험 이름"), create("code", [item.target, ...item.tests].join("\n")));
+      card.append(source);
+    }
+    const observation = create("input");
+    observation.placeholder = "검사 링크 또는 실행 번호와 관찰 결과";
+    const verdict = create("select");
+    verdict.append(new Option("미확인", "pending"), new Option("통과", "pass"), new Option("실패", "fail"));
+    field(card, "확인 근거", observation, "", () => {
+      verdict.value = "pending";
+      updateChecks();
+    });
+    field(card, "판정", verdict, "pending", updateChecks);
+    entries.push({ group, id: item.id, section, state, verdict, observation });
+    section.append(card);
+  }
+}
+function updateChecks() {
+  const rows = [];
+  let passed = 0;
+  let failed = 0;
+  for (const { group, id, section, state, verdict, observation } of entries) {
+    const evidence = observation.value.trim();
+    observation.disabled = !revision;
+    verdict.disabled = !revision || !evidence;
+    if (!evidence) verdict.value = "pending";
+    const result = verdict.value;
+    state.textContent = verdict.selectedOptions[0].textContent;
+    section.hidden = $("scope").value !== "all" && $("scope").value !== group;
+    if (result === "pass") passed++;
+    if (result === "fail") failed++;
+    rows.push({ group, id, result, evidence });
+  }
+  $("total").textContent = "전체 " + rows.length + "건　·　통과 " + passed +
+    "　실패 " + failed + "　미확인 " + (rows.length - passed - failed);
+  $("evidence").disabled = !rows.some((row) => row.evidence);
+  return rows;
+}
+const drafts = new Map();
+let revision = "";
+$("revision").oninput = () => {
+  const next = $("revision").value.trim();
+  if (next === revision) return;
+  if (revision && entries.some((item) => item.observation.value.trim())) {
+    drafts.set(revision, new Map(entries.map(({ id, observation, verdict }) =>
+      [id, { evidence: observation.value, result: verdict.value }])));
+  } else {
+    drafts.delete(revision);
+  }
+  $("revisions").replaceChildren(...Array.from(drafts.keys(), (key) => new Option(key, key)));
+  revision = next;
+  for (const { id, observation, verdict } of entries) {
+    const draft = drafts.get(revision)?.get(id);
+    observation.value = draft?.evidence ?? "";
+    verdict.value = draft?.result ?? "pending";
+  }
+  updateChecks();
+};
+$("scope").onchange = updateChecks;
+$("evidence").onclick = () => {
+  if (!$("revision").reportValidity() || !revision || revision !== $("revision").value.trim()) return;
+  download("regression.json", {
+    revision, recordedAt: new Date().toISOString(), checks: updateChecks(),
+  });
+};
+function tab(page) {
+  for (const [button, panel] of [["edit", "setup"], ["label", "mark"], ["check", "checks"]]) {
+    $(panel).hidden = button !== page;
+    $(button).setAttribute("aria-pressed", String(button === page));
+  }
+  $("result").hidden = page === "check" || !report || changed();
+  if (page === "check") {
+    message("검증 대상을 먼저 입력하세요. 실행 근거를 남기면 판정할 수 있습니다.");
+    updateChecks();
+  } else if (page === "label") {
     message("과제 ID 앞 12자리로 리뷰를 찾으세요. 조건은 가려져 있습니다.");
     render();
   } else summary();
 }
-$("edit").onclick = () => tab(false);
-$("label").onclick = () => tab(true);
+for (const page of ["edit", "label", "check"]) $(page).onclick = () => tab(page);
 rules();
 cases();
 

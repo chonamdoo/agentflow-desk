@@ -109,6 +109,22 @@ function mac(sha, ranges, picker, ...anchors) {
   ].join("\n\n");
 }
 
+function room(sha, fixed) {
+  const src = "server-rs/crates/af-desk-server/src";
+  const runner = src + "/room_runner.rs";
+  const summary = src + "/routes_batch3/room_summary.rs";
+  return [
+    "동작 기준 · 한글로 길게 대화한 뒤 방을 요약하고 다음 작업을 지정한다. 다음 봇은 최근 발언과 사용자의 지시를 함께 받아야 한다.",
+    "참고 코드 · 요약 생성과 대화 길이 제한",
+    excerpt(sha, summary, fixed ? [[20, 62], [175, 225]] : [[20, 23], [130, 179]]),
+    excerpt(sha, runner, [[52, 53], [899, 907]]),
+    "검토할 변경분",
+    patch(sha, runner, 6, fixed
+      ? "+            crate::routes_batch3::room_summary::bound_chain_summary(&line, ROOM_SUMMARY_MAX_BYTES)"
+      : "+    let room_summary_block = boundary"),
+  ].join("\n\n");
+}
+
 function suite(model, effort) {
   const policy = readFileSync(new URL("../../../REVIEW.md", import.meta.url), "utf8").replaceAll(
     "\r\n",
@@ -197,6 +213,19 @@ function suite(model, effort) {
           "+                &self.home_mention_candidates",
           "+        if home && !self.home_mention_candidates.contains(candidate) {",
         ),
+        bugs: [],
+      },
+      {
+        id: "case5",
+        diff: room("7046d1773b558cb124c38cb64bf0353bdd3f4534", false),
+        bugs: [{
+          id: "missing-owner-direction",
+          description: "긴 한글 요약을 앞에서 8,192바이트만 남기면 끝에 있는 최근 발언과 새 체인 방향이 다음 봇에게 전달되지 않는다.",
+        }],
+      },
+      {
+        id: "case6",
+        diff: room("47dda43bbd4706f4b0c236371ee16f0c27ed0861", true),
         bugs: [],
       },
     ],
