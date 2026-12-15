@@ -15,8 +15,8 @@ use af_qa_node::client::{
 use af_qa_node::config::{NodeConfig, load_config, save_config_atomic, validate_desk_url};
 use af_qa_node::executor::{
     AppQaCliExecutor, ExecutionHandle, ExecutionOutput, ProducedArtifact, QaExecutor, QaJobContext,
-    QaVerdict, capture_process_identity, is_process_group_alive, map_closed_world_verdict,
-    parse_app_qa_summary_v2, validate_suite_id,
+    QaVerdict, capture_process_identity, is_process_group_alive, is_safe_child_pgid,
+    map_closed_world_verdict, parse_app_qa_summary_v2, validate_suite_id,
 };
 use af_qa_node::journal::{JobJournal, JournalEntry, JournalState};
 use af_qa_node::probe::{
@@ -1025,6 +1025,10 @@ fn assert_child_dead_before_first_cancel_ack(state: &Arc<Mutex<MockDeskState>>, 
         .trim()
         .parse::<u32>()
         .expect("child pid file must hold a valid pid");
+    assert!(
+        is_safe_child_pgid(pgid),
+        "child pid {pgid} must be a real child"
+    );
     assert_eq!(
         state
             .lock()
