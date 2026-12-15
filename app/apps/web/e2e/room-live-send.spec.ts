@@ -15,7 +15,7 @@ import { startE2eServer } from "./support/server";
 interface AckDropProxy {
   readonly url: string;
   armDropOnce(pathSuffix: string): void;
-  setGatewayAvailable(available: boolean): void;
+  holdUnavailable(): { postPath: Promise<string>; restore(): void };
   getDropped(): { readonly requestBody: string; readonly firstId: string | undefined };
   stop(): Promise<void>;
 }
@@ -23,7 +23,7 @@ interface AckDropProxy {
 async function startAckDropProxy(targetOrigin: string): Promise<AckDropProxy> {
   const upstream = new URL(targetOrigin);
   let armedSuffix: string | null = null;
-  let available = true;
+  let outage: { released: Promise<void>; onPost(path: string): void } | null = null;
   let droppedRequestBody = "";
   let droppedFirstId: string | undefined;
   let proxyHost = "";
@@ -54,9 +54,12 @@ async function startAckDropProxy(targetOrigin: string): Promise<AckDropProxy> {
   };
 
   const server: Server = createServer((clientReq, clientRes) => {
-    if (!available) {
-      clientRes.writeHead(503);
-      clientRes.end();
+    if (outage) {
+      if (clientReq.method === "POST") outage.onPost(clientReq.url ?? "/");
+      void outage.released.then(() => {
+        clientRes.writeHead(503);
+        clientRes.end();
+      });
       return;
     }
     const reqUrl = clientReq.url ?? "/";
@@ -165,8 +168,17 @@ async function startAckDropProxy(targetOrigin: string): Promise<AckDropProxy> {
   proxyHost = `127.0.0.1:${addr.port}`;
   return {
     url: `http://${proxyHost}`,
-    setGatewayAvailable(next) {
-      available = next;
+    holdUnavailable() {
+      const release = Promise.withResolvers<void>();
+      const post = Promise.withResolvers<string>();
+      outage = { released: release.promise, onPost: post.resolve };
+      return {
+        postPath: post.promise,
+        restore() {
+          outage = null;
+          release.resolve();
+        },
+      };
     },
     armDropOnce(pathSuffix: string) {
       droppedRequestBody = "";
@@ -253,13 +265,16 @@ for (const width of [390, 1440]) {
         await page.mouse.down();
         await page.keyboard.press("Shift+Tab");
         await expect(more).toBeFocused();
-        proxy.setGatewayAvailable(false);
-        const [failure] = await Promise.all([
-          page.waitForResponse((res) => res.url().endsWith("/api/bots/estop")),
-          page.mouse.up(),
-        ]);
-        proxy.setGatewayAvailable(true);
-        expect(failure.status()).toBe(503);
+        const outage = proxy.holdUnavailable();
+        await page.mouse.up();
+        expect(await outage.postPath).toBe("/api/bots/estop");
+        await expect(stop).toHaveAttribute("aria-busy", "true");
+        await expect(stop).toBeFocused();
+        await expect(input).toBeEnabled();
+        await expect(page.getByTestId("bots-status-bar")).toContainText("정상 동작 중");
+        const failure = page.waitForResponse((res) => res.url().endsWith("/api/bots/estop"));
+        outage.restore();
+        expect((await failure).status()).toBe(503);
         await expect(page.getByTestId("bots-dispatch-error")).toBeVisible();
         await expect(stop).toBeFocused();
         await expect(stop).toBeEnabled();

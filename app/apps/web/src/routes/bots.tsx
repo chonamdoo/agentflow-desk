@@ -1450,6 +1450,7 @@ function ScopedBotsPage({
         nextActive ? "owner_ui_estop_engage" : "owner_ui_estop_release",
       ).then((result) => {
         setEstopBusy(false);
+        if (!result.ok || result.estop !== nextActive) restoreStopFocus.current = false;
         if (!result.ok) {
           setDispatchError(result.error);
           return;
@@ -1650,9 +1651,9 @@ function ScopedBotsPage({
       ref={stopButtonRef}
       data-testid="estop-toggle-btn"
       aria-disabled={estopBusy}
-      aria-busy={estopBusy}
-      onBlur={(event) => {
-        if (event.relatedTarget) restoreStopFocus.current = false;
+      pending={estopBusy}
+      onBlur={() => {
+        restoreStopFocus.current = false;
       }}
       onClick={(event) => handleToggleEstop(event.currentTarget)}
     >
@@ -1662,8 +1663,8 @@ function ScopedBotsPage({
 
   return (
     <div className="flex min-h-0 flex-1 flex-col" data-testid="bots-page">
-      <div className="flex max-h-[50%] shrink-0 flex-col gap-[var(--s4u)] overflow-y-auto scroll-thin px-[var(--s4u)] pt-[var(--s4u)]">
-        <header className="flex flex-wrap items-center gap-[var(--s2_5u)] rounded-[var(--r-lg)] border border-[var(--line,var(--border))] bg-[var(--s1,var(--card))]/95 px-[var(--s4u)] py-[var(--s2_5u)] shadow-[inset_0_1px_0_var(--hl)] backdrop-blur">
+      <div className="flex max-h-[50%] shrink-0 flex-wrap items-center gap-x-[var(--s3u)] gap-y-[var(--s1u)] overflow-y-auto scroll-thin border-b border-line bg-s1 px-[var(--s4u)] py-[var(--s2u)]">
+        <header className="flex items-center gap-[var(--s2u)]">
           <MobileNavButton />
           <h1 className="sr-only">봇</h1>
           <Button
@@ -1696,10 +1697,8 @@ function ScopedBotsPage({
         </header>
 
         <div
-          className={`flex flex-wrap items-center gap-[var(--s3u)] rounded-[var(--r-md)] border px-[var(--s3u)] py-[var(--s2u)] text-xs ${
-            status?.estop
-              ? "border-destructive/50 bg-destructive/10 text-destructive"
-              : "border-border bg-surface text-muted-foreground"
+          className={`flex min-w-0 grow basis-fit flex-wrap items-center gap-[var(--s2u)] text-xs ${
+            status?.estop ? "text-destructive" : "text-muted-foreground"
           }`}
           data-testid="bots-status-bar"
         >
