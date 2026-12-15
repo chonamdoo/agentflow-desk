@@ -2436,7 +2436,14 @@ fn resolve_session_account_id(
     default_account_id: Option<&str>,
 ) -> Option<String> {
     let norm_provider = normalize_provider_id(provider);
-    let accounts = db.list_provider_accounts().unwrap_or_default();
+    let explicit = body
+        .get("accountId")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let Ok(accounts) = db.list_provider_accounts() else {
+        return explicit.map(ToString::to_string);
+    };
     let matching_enabled: Vec<&Value> = accounts
         .iter()
         .filter(|acc| {
@@ -2444,19 +2451,44 @@ fn resolve_session_account_id(
                 && acc
                     .get("providerKind")
                     .and_then(Value::as_str)
-                    .is_some_and(|pk| normalize_provider_id(pk) == norm_provider)
+                    .is_some_and(|pk| normalize_provider_id(pk).eq_ignore_ascii_case(norm_provider))
         })
         .collect();
     let highest_priority = matching_enabled
         .first()
         .and_then(|acc| acc.get("id").and_then(Value::as_str))
         .map(ToString::to_string);
-    let requested = body
-        .get("accountId")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .or(default_account_id);
+    if let Some(req_id) = explicit {
+        let owner_kind = match accounts
+            .iter()
+            .find(|acc| acc.get("id").and_then(Value::as_str) == Some(req_id))
+        {
+            Some(acc) => Some(
+                acc.get("providerKind")
+                    .and_then(Value::as_str)
+                    .map(ToString::to_string),
+            ),
+            None => match db.get_provider_account(req_id) {
+                Ok(acc) => Some(
+                    acc.get("providerKind")
+                        .and_then(Value::as_str)
+                        .map(ToString::to_string),
+                ),
+                Err(crate::DbError::NotFound { .. }) => None,
+                Err(_) => Some(None),
+            },
+        };
+        if let Some(kind) = owner_kind
+            && kind
+                .as_deref()
+                .map(str::trim)
+                .filter(|pk| !pk.is_empty())
+                .is_none_or(|pk| !normalize_provider_id(pk).eq_ignore_ascii_case(norm_provider))
+        {
+            return Some(req_id.to_string());
+        }
+    }
+    let requested = explicit.or(default_account_id);
     match requested {
         Some(req_id) => {
             if matching_enabled
@@ -3031,6 +3063,62 @@ mod tests {
         )
         .expect("no accounts omits gracefully");
         assert!(no_accounts.get("accountId").is_none());
+
+        let cross_provider = resolve_session_body_with_enabled_provider(
+            &db,
+            &dir,
+            "agent",
+            None,
+            None,
+            &json!({ "provider": "codex", "accountId": "agy-acc-low" }),
+        )
+        .expect("cross provider account is kept for the execution policy");
+        assert_eq!(cross_provider["provider"], "codex");
+        assert_eq!(cross_provider["accountId"], "agy-acc-low");
+
+        db.create_provider_account(&json!({
+            "id": "agy-acc-archived",
+            "providerKind": "agy",
+            "label": "AGY Archived",
+            "enabled": true
+        }))
+        .expect("create archived");
+        db.with_conn(|conn| {
+            conn.execute(
+                "UPDATE provider_accounts SET archived_at = '2026-01-01T00:00:00Z' WHERE id = ?1",
+                ["agy-acc-archived"],
+            )?;
+            Ok(())
+        })
+        .expect("archive account");
+        let archived_cross = resolve_session_body_with_enabled_provider(
+            &db,
+            &dir,
+            "agent",
+            None,
+            None,
+            &json!({ "provider": "codex", "accountId": "agy-acc-archived" }),
+        )
+        .expect("archived cross provider account is kept for the execution policy");
+        assert_eq!(archived_cross["accountId"], "agy-acc-archived");
+
+        db.create_provider_account(&json!({
+            "id": "claude-acc-upper",
+            "providerKind": "Claude",
+            "label": "Claude Upper",
+            "enabled": true
+        }))
+        .expect("create upper-case kind");
+        let upper_same = resolve_session_body_with_enabled_provider(
+            &db,
+            &dir,
+            "agent",
+            None,
+            None,
+            &json!({ "provider": "claude", "accountId": "claude-acc-upper" }),
+        )
+        .expect("case-variant same provider account is kept");
+        assert_eq!(upper_same["accountId"], "claude-acc-upper");
 
         let _ = fs::remove_dir_all(&dir);
     }

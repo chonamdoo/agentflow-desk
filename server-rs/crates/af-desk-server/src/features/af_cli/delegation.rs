@@ -826,6 +826,18 @@ fn stop_block_cause(
             "프로젝트 실행 범위가 일시정지되어"
         }
         StopEnforceError::Denied(PolicyDenyReason::ProviderDisabled) => "프로바이더가 꺼져 있어",
+        StopEnforceError::Denied(PolicyDenyReason::CredentialForwardingForbidden) => {
+            "다른 프로바이더의 계정이라"
+        }
+        StopEnforceError::Denied(PolicyDenyReason::CompletionSpoofingForbidden) => {
+            "프로바이더 계약이 완료 위조를 막지 않아"
+        }
+        StopEnforceError::Denied(PolicyDenyReason::PermissionEscalationDenied) => {
+            "다른 부모가 소유한 실행이라"
+        }
+        StopEnforceError::Denied(PolicyDenyReason::ProviderContractUnsupported) => {
+            "프로바이더 계약이 이 실행을 지원하지 않아"
+        }
         StopEnforceError::Denied(PolicyDenyReason::ModelNotAllowed) => "허용 목록에 없는 모델이라",
         StopEnforceError::Denied(PolicyDenyReason::AccountUnavailable) => {
             "사용할 수 있는 계정이 없어"
