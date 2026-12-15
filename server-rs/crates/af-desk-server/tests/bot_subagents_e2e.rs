@@ -1604,8 +1604,8 @@ fn process_alive(pid: &str) -> bool {
         .expect("run ps");
     let stat = String::from_utf8_lossy(&out.stdout).trim().to_string();
     match out.status.code() {
-        Some(0) => !stat.starts_with('Z'),
-        Some(1) if stat.is_empty() => false,
+        Some(0) if !stat.is_empty() => !stat.starts_with('Z'),
+        Some(1) if stat.is_empty() && out.stderr.is_empty() => false,
         _ => panic!("ps inspection failed for {pid}: {out:?}"),
     }
 }
@@ -1634,6 +1634,11 @@ async fn assert_no_relaunch_during(child_pids: &Path, expected: &[String], windo
         );
         tokio::time::sleep(Duration::from_millis(50)).await;
     }
+    assert_eq!(
+        read_pids(child_pids),
+        expected,
+        "restart must not relaunch cancelled turn-scoped subagents"
+    );
 }
 
 fn pid_of(entry: &str) -> &str {
