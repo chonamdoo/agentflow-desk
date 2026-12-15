@@ -34,6 +34,7 @@ import {
   hasLatestTurnFailed,
   isSameStarterPrompt,
   isSessionDirectlyFailed,
+  isStarterIssuesAllowedForMaterial,
   resolveStarterIssueNoticeKind,
   type StarterBlockKind,
   type StarterIssueSendBlockReason,
@@ -43,6 +44,7 @@ import {
   starterIssueFailure,
 } from "@/lib/new-session-starters";
 import { isClientDisconnected } from "@/lib/offline-guard";
+import type { MaterialDraftRef } from "@/lib/project-materials";
 import { useSnapshotData } from "@/lib/queries";
 import { cn } from "@/lib/utils";
 import {
@@ -51,6 +53,7 @@ import {
   newSessionDraftKey,
   useComposerStore,
 } from "@/stores/composer";
+import { getComposerDraftAuthEpoch } from "@/stores/composer-draft-storage";
 import { draftsLocked, useConnectionStore } from "@/stores/connection";
 import {
   getNewSessionDraft,
@@ -72,12 +75,14 @@ interface PendingDraftChoice {
 interface ValidatedIssueDetail {
   readonly projectId: string;
   readonly generation: number;
+  readonly materialKey: string;
   readonly item: StarterIssueItem;
 }
 
 interface DetailBlockedState {
   readonly projectId: string;
   readonly generation: number;
+  readonly materialKey: string;
   readonly number: number;
   readonly reason: StarterIssueSendBlockReason;
 }
@@ -114,6 +119,7 @@ export function NewSessionStarters({
   blockKind,
   draftEpoch,
   liveStarterIssue,
+  selectedMaterial = null,
   permissionGeneration,
   onDraftIssueChanged,
 }: {
@@ -126,6 +132,7 @@ export function NewSessionStarters({
   blockKind: StarterBlockKind | null;
   draftEpoch: number;
   liveStarterIssue: StarterIssueDraftRef | null;
+  selectedMaterial?: MaterialDraftRef | null;
   permissionGeneration: number;
   onDraftIssueChanged?: () => void;
 }) {
@@ -158,10 +165,16 @@ export function NewSessionStarters({
   const [validatingDetail, setValidatingDetail] = useState<{
     number: number;
     generation: number;
+    materialKey: string;
   } | null>(null);
   const [mobileExpanded, setMobileExpanded] = useState(false);
   const [pendingChoice, setPendingChoice] = useState<PendingDraftChoice | null>(null);
   const [undoDraft, setUndoDraft] = useState<StarterUndoSnapshot | null>(null);
+
+  const materialAllowsIssues = isStarterIssuesAllowedForMaterial(selectedMaterial);
+  const selectedMaterialKey = selectedMaterial
+    ? `${selectedMaterial.id}:${selectedMaterial.kind}:${selectedMaterial.sha256}`
+    : "";
 
   const mountedRef = useRef(false);
   const focusFrameRef = useRef<number | null>(null);
@@ -173,6 +186,8 @@ export function NewSessionStarters({
   const sendingRef = useRef(sending);
   const hasConflictRef = useRef(hasConflict);
   const permissionGenerationRef = useRef(permissionGeneration);
+  const materialAllowsIssuesRef = useRef(materialAllowsIssues);
+  const selectedMaterialKeyRef = useRef(selectedMaterialKey);
   const guideTriggerRef = useRef<HTMLButtonElement>(null);
   const issueTriggerRefs = useRef<Record<number, HTMLButtonElement | null>>({});
 
@@ -186,16 +201,28 @@ export function NewSessionStarters({
   sendingRef.current = sending;
   hasConflictRef.current = hasConflict;
   permissionGenerationRef.current = permissionGeneration;
+  materialAllowsIssuesRef.current = materialAllowsIssues;
+  selectedMaterialKeyRef.current = selectedMaterialKey;
 
   const hasDraftAccessNow = () => draftActionAllowed(draftEpoch);
   const shouldQueryStarterIssues =
     project.kind === "github" &&
+    materialAllowsIssues &&
     starterIssuesSupported &&
     !offline &&
     !hostHeld &&
+    !authLocked &&
     blockKind !== "auth_locked";
 
-  const starterIssuesKey = ["starter-issues", project.id, draftEpoch, permissionGeneration];
+  const starterIssuesKey = [
+    "starter-issues",
+    project.id,
+    selectedMaterialKey,
+    draftEpoch,
+    permissionGeneration,
+    hostInstanceId,
+    accountScope,
+  ];
   const starterIssuesQuery = useQuery({
     queryKey: starterIssuesKey,
     enabled: () => shouldQueryStarterIssues && hasDraftAccessNow(),
@@ -207,7 +234,32 @@ export function NewSessionStarters({
       if (!client.starterIssues) {
         throw new Error("Starter issues API unavailable");
       }
-      return client.starterIssues.list(project.id, { limit: 3 });
+      const capturedProjectId = project.id;
+      const capturedGeneration = permissionGeneration;
+      const capturedMaterialKey = selectedMaterialKey;
+      try {
+        const res = await client.starterIssues.list(capturedProjectId, { limit: 3 });
+        if (
+          !mountedRef.current ||
+          activeProjectIdRef.current !== capturedProjectId ||
+          permissionGenerationRef.current !== capturedGeneration ||
+          !materialAllowsIssuesRef.current ||
+          selectedMaterialKeyRef.current !== capturedMaterialKey ||
+          !hasDraftAccessNow()
+        ) {
+          return null;
+        }
+        return res;
+      } catch (error) {
+        if (
+          error instanceof ApiRequestError &&
+          error.status === 401 &&
+          draftEpoch === getComposerDraftAuthEpoch()
+        ) {
+          useConnectionStore.getState().setAuth("unauthorized");
+        }
+        throw error;
+      }
     },
   });
 
@@ -218,11 +270,13 @@ export function NewSessionStarters({
   const starterIssuesItems = starterIssuesData?.status === "ok" ? starterIssuesData.items : [];
   const selectedIssue: StarterIssueItem | null =
     selectedIssueNumber === null ||
+    !materialAllowsIssues ||
     starterIssuesData === null ||
     starterIssuesQuery.isError ||
     validatedDetail === null ||
     validatedDetail.projectId !== project.id ||
     validatedDetail.generation !== permissionGeneration ||
+    validatedDetail.materialKey !== selectedMaterialKey ||
     validatedDetail.item.number !== selectedIssueNumber ||
     !starterIssuesItems.some(
       (item) => item.number === selectedIssueNumber && item.repo === validatedDetail.item.repo,
@@ -234,10 +288,14 @@ export function NewSessionStarters({
     (selectedIssueNumber !== null || validatedDetail !== null || validatingDetail !== null) &&
     (starterIssuesQuery.isError ||
       !shouldQueryStarterIssues ||
-      (validatingDetail !== null && validatingDetail.generation !== permissionGeneration) ||
+      !materialAllowsIssues ||
+      (validatingDetail !== null &&
+        (validatingDetail.generation !== permissionGeneration ||
+          validatingDetail.materialKey !== selectedMaterialKey)) ||
       (validatedDetail !== null &&
         (validatedDetail.projectId !== project.id ||
-          validatedDetail.generation !== permissionGeneration)))
+          validatedDetail.generation !== permissionGeneration ||
+          validatedDetail.materialKey !== selectedMaterialKey)))
   ) {
     detailRequestSeqRef.current += 1;
     setSelectedIssueNumber(null);
@@ -245,10 +303,25 @@ export function NewSessionStarters({
     setValidatingDetail(null);
   }
 
+  if (
+    detailBlocked !== null &&
+    (!materialAllowsIssues ||
+      detailBlocked.projectId !== project.id ||
+      detailBlocked.generation !== permissionGeneration ||
+      detailBlocked.materialKey !== selectedMaterialKey ||
+      authLocked ||
+      blockKind === "auth_locked")
+  ) {
+    setDetailBlocked(null);
+  }
+
   const visibleDetailBlocked =
     detailBlocked !== null &&
+    materialAllowsIssues &&
     detailBlocked.projectId === project.id &&
     detailBlocked.generation === permissionGeneration &&
+    detailBlocked.materialKey === selectedMaterialKey &&
+    !authLocked &&
     blockKind !== "auth_locked"
       ? detailBlocked
       : null;
@@ -260,7 +333,8 @@ export function NewSessionStarters({
       blockKind !== null ||
       isComposing ||
       pendingChoice.projectId !== project.id ||
-      pendingChoice.generation !== permissionGeneration)
+      pendingChoice.generation !== permissionGeneration ||
+      (pendingChoice.starterIssue !== null && !materialAllowsIssues))
   ) {
     setPendingChoice(null);
   }
@@ -436,6 +510,7 @@ export function NewSessionStarters({
     item: StarterIssueItem,
     triggerEl: HTMLButtonElement | null = null,
   ) => {
+    if (!materialAllowsIssuesRef.current) return;
     const prompt = buildStarterIssueDraftPrompt(lang, item.number);
     const issueRef: StarterIssueDraftRef = {
       repo: item.repo,
@@ -523,6 +598,7 @@ export function NewSessionStarters({
   };
 
   const handleToggleIssueDetail = async (item: StarterIssueItem) => {
+    if (!materialAllowsIssuesRef.current) return;
     if (!isCurrentPermission(project.id, permissionGeneration)) return;
     if (selectedIssue?.number === item.number) {
       handleCloseIssueDetail(item.number);
@@ -530,6 +606,7 @@ export function NewSessionStarters({
     }
     const capturedProjectId = project.id;
     const capturedGeneration = permissionGeneration;
+    const capturedMaterialKey = selectedMaterialKey;
     const reqSeq = ++detailRequestSeqRef.current;
     setDetailBlocked(null);
 
@@ -540,6 +617,7 @@ export function NewSessionStarters({
       setDetailBlocked({
         projectId: capturedProjectId,
         generation: capturedGeneration,
+        materialKey: capturedMaterialKey,
         number: item.number,
         reason: "offline",
       });
@@ -552,19 +630,30 @@ export function NewSessionStarters({
       setDetailBlocked({
         projectId: capturedProjectId,
         generation: capturedGeneration,
+        materialKey: capturedMaterialKey,
         number: item.number,
         reason: "unsupported",
       });
       return;
     }
 
-    setValidatingDetail({ number: item.number, generation: capturedGeneration });
+    setValidatingDetail({
+      number: item.number,
+      generation: capturedGeneration,
+      materialKey: capturedMaterialKey,
+    });
     try {
       const reval = await client.starterIssues.revalidate(capturedProjectId, item.number, {
         repo: item.repo,
         forSend: false,
       });
-      if (!isCurrentPermission(capturedProjectId, capturedGeneration, reqSeq)) return;
+      if (
+        !isCurrentPermission(capturedProjectId, capturedGeneration, reqSeq) ||
+        !materialAllowsIssuesRef.current ||
+        selectedMaterialKeyRef.current !== capturedMaterialKey
+      ) {
+        return;
+      }
       setValidatingDetail(null);
       const reason = starterIssueFailure(item, reval);
       if (reason) {
@@ -573,6 +662,7 @@ export function NewSessionStarters({
         setDetailBlocked({
           projectId: capturedProjectId,
           generation: capturedGeneration,
+          materialKey: capturedMaterialKey,
           number: item.number,
           reason,
         });
@@ -583,23 +673,38 @@ export function NewSessionStarters({
       setValidatedDetail({
         projectId: capturedProjectId,
         generation: capturedGeneration,
+        materialKey: capturedMaterialKey,
         item: reval.item ?? item,
       });
       setSelectedIssueNumber(item.number);
     } catch (error) {
-      if (!isCurrentPermission(capturedProjectId, capturedGeneration, reqSeq)) return;
+      if (
+        error instanceof ApiRequestError &&
+        error.status === 401 &&
+        draftEpoch === getComposerDraftAuthEpoch()
+      ) {
+        useConnectionStore.getState().setAuth("unauthorized");
+      }
+      if (
+        !isCurrentPermission(capturedProjectId, capturedGeneration, reqSeq) ||
+        !materialAllowsIssuesRef.current ||
+        selectedMaterialKeyRef.current !== capturedMaterialKey
+      ) {
+        return;
+      }
       setValidatingDetail(null);
       setSelectedIssueNumber(null);
       setValidatedDetail(null);
       let reason: StarterIssueSendBlockReason = "request_failed";
       if (error instanceof ApiRequestError) {
-        if (error.status === 403) reason = "permission_denied";
+        if (error.status === 401 || error.status === 403) reason = "permission_denied";
         else if (isUnsupportedStarterIssuesError(error)) reason = "unsupported";
         else if (error.status === 0) reason = "offline";
       }
       setDetailBlocked({
         projectId: capturedProjectId,
         generation: capturedGeneration,
+        materialKey: capturedMaterialKey,
         number: item.number,
         reason,
       });
@@ -619,6 +724,7 @@ export function NewSessionStarters({
 
   const issueNoticeKind = resolveStarterIssueNoticeKind({
     project,
+    materialAllowsIssues,
     offline,
     blockKind,
     capabilityAvailable: starterIssuesSupported,
