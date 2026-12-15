@@ -201,6 +201,10 @@ SERVER_LIB_TEST_FILTERS=(
   "decision_metrics"
   "conversation_grounding"
   "prompt_compaction"
+  "routes_batch3::room_summary::tests::"
+  "room_runner::tests::summary_"
+  "room_runner::tests::shared_transcript_drops_pre_summary"
+  "room_runner::tests::repeated_compaction"
   "policy_shadow"
   "classify_cli_turn_error_auth_fixtures"
   "parses_logged_out_claude_2_1_345"
@@ -220,7 +224,7 @@ STAGE10_CARGO_TEST_SPECS=(
   "af-desk-db|--test pm_swarm_db --test af_delegate_tool_gate --test project_brief_read --test dc4_conversation_refs --test provider_allowlist_seed --test property_storage"
   "af-tamper-verdict|"
   "af-arch-lint|--test execution_sites_policy_matrix"
-  "$DESK_SERVER_PKG|--test room_runner_e2e --test triangulation_e2e --test qa_codemode_mcp_e2e --test property_suite"
+  "$DESK_SERVER_PKG|--test room_runner_e2e --test room_summary_e2e --test triangulation_e2e --test qa_codemode_mcp_e2e --test property_suite"
   "af-review-gate|--test attribute --test calibrate --test shadow_and_breaker"
 )
 

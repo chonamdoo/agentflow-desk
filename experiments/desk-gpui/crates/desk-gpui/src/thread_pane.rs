@@ -7482,14 +7482,14 @@ impl Render for ThreadPane {
         let drop_bg = palette.tint_bg(palette.ember);
         let pane_for_attach = cx.entity().clone();
         let pane_for_remove = cx.entity().clone();
-        let mut composer_card =
-            render_composer_card("thread-composer-card", palette, composer_focused)
-                .drag_over::<ExternalPaths>(move |style, _, _, _| {
-                    style.border_color(drop_border).bg(drop_bg)
-                })
-                .on_drop::<ExternalPaths>(cx.listener(|this, paths: &ExternalPaths, _, cx| {
-                    this.add_attachment_paths(paths.paths(), cx);
-                }));
+        let mut composer_card = render_composer_card(palette, composer_focused)
+            .id("thread-composer-card")
+            .drag_over::<ExternalPaths>(move |style, _, _, _| {
+                style.border_color(drop_border).bg(drop_bg)
+            })
+            .on_drop::<ExternalPaths>(cx.listener(|this, paths: &ExternalPaths, _, cx| {
+                this.add_attachment_paths(paths.paths(), cx);
+            }));
 
         if let Some(recoveries) = self.render_send_recoveries(palette, cx) {
             composer_card = composer_card.child(recoveries);
@@ -7983,11 +7983,12 @@ impl Render for ThreadPane {
                     div()
                         .w_full()
                         .when_some(self.layout_probe.clone(), |el, probe| {
+                            let id = crate::composer::composer_probe_id(&composer_card);
                             el.on_children_prepainted(move |children, _, _| {
-                                if let Ok(mut map) = probe.lock()
-                                    && let Some(b) = children.first().copied()
+                                if let (Some(key), Some(b)) = (id, children.first().copied())
+                                    && let Ok(mut map) = probe.lock()
                                 {
-                                    map.insert("thread-composer-card", b);
+                                    map.insert(key, b);
                                 }
                             })
                         })

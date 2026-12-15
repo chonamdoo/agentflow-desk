@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { execFileSync, spawnSync } from "node:child_process";
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -176,4 +176,17 @@ test("rejects ambiguous revisions, directories, pathspecs and invalid limits wit
     assert.equal(result.stdout, "");
     assert(result.stderr.trim());
   }
+});
+
+test("a linked regression runner fails if no test can start", (t) => {
+  const cwd = mkdtempSync(join(tmpdir(), "regression-entry-"));
+  t.after(() => rmSync(cwd, { recursive: true, force: true }));
+  const entry = join(cwd, "run.mjs");
+  symlinkSync(fileURLToPath(new URL("./regression.mjs", import.meta.url)), entry);
+  const result = spawnSync(process.execPath, [entry, "--run"], {
+    cwd, encoding: "utf8", env: { PATH: cwd },
+  });
+  assert.ifError(result.error);
+  assert.notEqual(result.status, 0);
+  assert.match(result.stderr, /cargo ENOENT/);
 });

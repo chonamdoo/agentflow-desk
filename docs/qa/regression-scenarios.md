@@ -7,9 +7,15 @@
 
 | 게이트 / 지침 포인터 | 대체된 수동 명령 범위 |
 |---|---|
-| `sh tools/lint-diff.sh --staged` · `bash tools/check-adr-ci.sh` | diff 린트·주석·경쟁 제품명·rustfmt·workspace clippy·TS 계약·`af-arch-lint` 10단계 |
+| `sh tools/lint-diff.sh --staged` · `bash tools/check-adr-ci.sh` | diff 린트·주석·경쟁 제품명·rustfmt·workspace clippy·TS 계약·`af-arch-lint` |
 | `bash tools/check-skills-ci.sh` | `af-skill-bundle`/`af-skills-mcp` 시험·스킬 락·MCP 중복·`af-feature-map-check` |
 | `server-rs/AGENTS.md` · `experiments/desk-gpui/AGENTS.md` · `app/AGENTS.md` | 영역별 빌드·타입체크·단위 시험 기본 명령 |
+
+## 핵심 회귀 관리
+
+자동 검사와 실제 모델·화면 검수의 근거를 구분한다.
+`room_summary_e2e`, `room_runner_e2e`, `bot_resume_reseed_e2e`는 PR 검사에서 실행한다.
+관련 변경에서는 `user_regression_cases`의 단계별 모델 선택만 추가로 실행한다. 나머지 사례는 아래 전체 시험으로 확인한다.
 
 ## 추가 회귀 스위트 (게이트 외 개별 E2E)
 
@@ -17,8 +23,8 @@
 cargo test --manifest-path server-rs/Cargo.toml -p af-desk-server \
   --test agent_config_unified_api --test skills_auto_loader_e2e --test session_chat_runner \
   --test model_switch_and_realtime_fixes --test stream_drain_resilience --test user_regression_cases \
-  --test batch4_realtime_cutover --test desk_ux_reliability_wave_b --test bot_resume_reseed_e2e \
-  --test room_runner_e2e --test mobile_auth_surface --test bots_fail_closed --test af_abort_target --test dark_factory_integration
+  --test batch4_realtime_cutover --test desk_ux_reliability_wave_b \
+  --test mobile_auth_surface --test bots_fail_closed --test af_abort_target --test dark_factory_integration
 bash experiments/desk-gpui/scripts/test-codesign-identity.sh
 swift test --package-path native/computer-use-macos --filter CodeSigningTests
 cargo test --locked --manifest-path experiments/desk-gpui/Cargo.toml -p desk-gpui \
