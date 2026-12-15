@@ -40,6 +40,9 @@ export function orderSuggestions(items: readonly Suggestion[]): Suggestion[] {
   return [...commands, ...skills];
 }
 
+const candidateClass =
+  "flex min-h-[var(--sz-control-lg)] rounded-[var(--r-md)] px-[var(--s3u)] py-[var(--s2u)] text-[length:var(--t-body)] aria-selected:bg-[var(--s3)] aria-selected:font-semibold";
+
 const icons = { bot: Bot, file: File, dir: Folder, command: SquareSlash, skill: Box };
 /** What a screen reader hears after an option's label. */
 const kinds = { bot: "bot", file: "file", dir: "folder", command: "command", skill: "skill" };
@@ -109,10 +112,10 @@ export function SuggestionMenu({
   }, [active]);
 
   return (
-    <div className="absolute inset-x-0 bottom-full z-30 mb-2 overflow-hidden rounded-[var(--r-xl,14px)] border border-[var(--line-2,var(--border))] bg-[var(--s2,var(--popover))] shadow-[var(--lift-3,0_12px_36px_-8px_oklch(0_0_0/58%))] animate-rise">
+    <div className="absolute inset-x-0 bottom-full z-30 mb-[var(--s2u)] overflow-hidden rounded-[var(--r-lg)] border border-[var(--line-2)] bg-[var(--s1)] px-[var(--s1u)] pt-[var(--s1u)] animate-rise">
       <div
         id={`${id}-title`}
-        className="border-b border-[var(--line,var(--border))] px-3 py-1.5 text-3xs font-medium tracking-wider text-[var(--fg3,var(--muted-foreground))] uppercase"
+        className="candidate-title border-b border-[var(--line)] px-[var(--s3u)] py-[var(--s1_5u)] text-[length:var(--t-ui)] leading-[var(--lh-ui)] font-semibold text-[var(--fg2)]"
       >
         {title}
       </div>
@@ -121,7 +124,7 @@ export function SuggestionMenu({
         id={id}
         role="listbox"
         aria-labelledby={`${id}-title`}
-        className="max-h-[min(18rem,32dvh)] overflow-y-auto overscroll-contain p-1.5 scroll-thin"
+        className="max-h-[min(18rem,32dvh)] overflow-y-auto overscroll-contain pb-[var(--s1u)] scroll-thin"
       >
         {orderedItems.length === 0 && (
           <div className="space-y-0.5 px-2.5 py-2 text-xs text-[var(--fg3,var(--muted-foreground))]">
@@ -167,12 +170,12 @@ export function SuggestionMenu({
                     if (!disabled) onPick(s);
                   }}
                   className={cn(
-                    "flex flex-col gap-0.5 rounded-[var(--r-md,8px)] px-2.5 py-2 text-[13px] transition-colors",
+                    candidateClass,
+                    "flex-col justify-center gap-[var(--s0_5u)]",
                     disabled ? "cursor-not-allowed opacity-60" : "cursor-pointer",
-                    i === active && "bg-[var(--s3,var(--accent))]",
                   )}
                 >
-                  <div className="flex min-w-0 items-center gap-1.5">
+                  <div className="flex min-w-0 items-center gap-[var(--s2_5u)]">
                     {disabled ? (
                       <Lock className="size-3.5 shrink-0 text-[var(--needs,var(--status-waiting))]" />
                     ) : (
@@ -185,9 +188,7 @@ export function SuggestionMenu({
                         )}
                       />
                     )}
-                    <span className="truncate font-mono text-[12.5px] font-medium text-[var(--fg,var(--foreground))]">
-                      {s.label}
-                    </span>
+                    <span className="truncate font-mono text-[var(--fg)]">{s.label}</span>
                     {s.argumentHint && (
                       <span className="shrink-0 truncate font-mono text-2xs text-[var(--fg4,var(--muted-foreground))]">
                         {s.argumentHint}
@@ -199,7 +200,7 @@ export function SuggestionMenu({
                       id={`${optionId}-description`}
                       title={detailText}
                       className={cn(
-                        "line-clamp-2 pl-5 text-xs leading-[1.45]",
+                        "line-clamp-2 pl-[var(--s6u)] text-xs font-normal leading-[1.45]",
                         disabled
                           ? "text-[var(--needs,var(--status-waiting))]"
                           : "text-[var(--fg3,var(--muted-foreground))]",
@@ -227,17 +228,14 @@ export function SuggestionMenu({
                   e.preventDefault();
                   onPick(s);
                 }}
-                className={cn(
-                  "flex min-h-[var(--sz-control-lg)] cursor-pointer items-center gap-2.5 rounded-md px-2.5 py-1.5 text-[length:var(--t-body)]",
-                  i === active && "bg-accent",
-                )}
+                className={cn(candidateClass, "cursor-pointer items-center gap-[var(--s2_5u)]")}
               >
                 <Icon className="size-3.5 shrink-0 text-muted-foreground" />
                 {/* The name keeps its width (up to most of the row); a long description is cut. */}
                 <span
                   className={cn(
                     "max-w-[70%] shrink-0 truncate",
-                    (s.icon === "file" || s.icon === "dir") && "font-mono text-[12px]",
+                    (s.icon === "file" || s.icon === "dir") && "font-mono",
                   )}
                 >
                   {s.label}
@@ -246,7 +244,7 @@ export function SuggestionMenu({
                   <span
                     id={`${optionId}-description`}
                     title={s.description}
-                    className="ml-auto min-w-0 truncate pl-3 text-2xs text-muted-foreground"
+                    className="ml-auto min-w-0 truncate text-[length:var(--t-ui)] font-normal text-[var(--fg3)]"
                   >
                     {s.description}
                   </span>
@@ -272,7 +270,7 @@ export function SuggestionMenu({
             <fieldset
               key={key}
               aria-label={heading}
-              className="m-0 flex min-w-0 flex-col gap-0.5 border-0 p-0"
+              className="m-0 flex min-w-0 flex-col border-0 p-0"
             >
               {(hasSlashEntries || heading !== title) && (
                 <div

@@ -3496,8 +3496,12 @@
       }
     }
 
+    [data-testid="project-chat-view"] .message-dock .candidate-title {
+      padding-block: var(--s0_5u);
+    }
+
     [data-testid="project-chat-view"] .message-dock [role="listbox"] {
-      max-height: 25dvh;
+      max-height: min(25dvh, calc(var(--sz-control-lg) * 2 + var(--s1u)));
       scroll-padding-block: var(--s1u);
     }
   }

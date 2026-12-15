@@ -144,6 +144,30 @@ async function expectStartComposer(page: Page, project?: string) {
   return { frame, guidance };
 }
 
+async function expectSelectedCandidate(list: Locator) {
+  const option = list.getByRole("option", { selected: true });
+  await expect(option).toBeVisible();
+  await expect
+    .poll(() =>
+      option.evaluate((row) => {
+        const style = getComputedStyle(row);
+        const reference = document.createElement("span");
+        reference.style.background = "var(--s3)";
+        reference.hidden = true;
+        row.append(reference);
+        const background = getComputedStyle(reference).backgroundColor;
+        reference.remove();
+        return {
+          selected: style.backgroundColor === background,
+          emphasis: style.fontWeight,
+          inline: style.paddingInline === style.getPropertyValue("--s3u").trim(),
+          block: style.paddingBlock === style.getPropertyValue("--s2u").trim(),
+        };
+      }),
+    )
+    .toEqual({ selected: true, emphasis: "600", inline: true, block: true });
+}
+
 async function expectToolbarRow(tools: Locator) {
   const frame = await readableBox(tools);
   const buttonRow = await tools.locator("button:visible, select:visible").evaluateAll((nodes) =>
@@ -239,6 +263,7 @@ test("#1042 short project screen keeps file and slash suggestions reachable", as
         await field.fill(action === "escape" ? "/" : "@");
         const options = list.getByRole("option");
         await expect(options.nth(1)).toBeVisible();
+        await visibleBox(page.locator(".candidate-title"));
         await visibleBox(list);
         await visibleBox(field);
         await visibleBox(header.getByRole("heading"));
@@ -419,6 +444,7 @@ for (const theme of ["dark", "light"] as const) {
           await expectStartComposer(page);
           await field.fill("검토 @품질");
           await expect(bot).toBeInViewport({ ratio: 1 });
+          await expectSelectedCandidate(page.getByRole("listbox"));
           await capture("mention-" + width);
           await bot.tap();
           await expect(field).toHaveValue("검토 @bot-qa-check ");
@@ -429,6 +455,7 @@ for (const theme of ["dark", "light"] as const) {
           await field.fill("/");
           const list = page.getByRole("listbox");
           await expect(list.getByRole("option").first()).toBeVisible();
+          await expectSelectedCandidate(list);
           await expect(list).toBeInViewport({ ratio: 1 });
           await expect(field).toBeInViewport({ ratio: 1 });
           await capture("keyboard-" + width);
