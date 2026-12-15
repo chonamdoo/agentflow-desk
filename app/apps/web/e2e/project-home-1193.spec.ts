@@ -153,7 +153,7 @@ for (const theme of ["dark", "light"] as const) {
       await page.goto(server.launchUrl);
       await api(server, page, "POST", "/setup/complete", {});
       await api(server, page, "PATCH", "/settings", {
-        appearance: { language: "ko" },
+        appearance: { theme, language: "ko" },
         providers: {
           allowlist: [{ provider: "claude", account: "default", model: discoveredModel }],
           pm: { provider: "claude", model: discoveredModel },
@@ -450,7 +450,10 @@ for (const theme of ["dark", "light"] as const) {
           expect(first.bottom).toBeLessThanOrEqual(initial.frame.top);
 
           await page.mouse.move((first.left + first.right) / 2, (first.top + first.bottom) / 2);
-          await page.mouse.wheel(0, height);
+          const starters = page.getByTestId("role-chat-starters");
+          const scrollTop = await starters.evaluate((el) => el.getBoundingClientRect().top);
+          await page.mouse.wheel(0, Math.floor(first.top - scrollTop));
+          await expect.poll(() => starters.evaluate((el) => el.scrollTop)).toBeGreaterThan(0);
           await expect(hint).toBeInViewport({ ratio: 1 });
           await capture(`examples-${label}`);
           const scrolled = await expectStartComposer(page, longName);
@@ -544,8 +547,11 @@ for (const theme of ["dark", "light"] as const) {
         await page.setViewportSize({ width: 360, height: 740 });
         await page.getByTestId("room-reply-target-pill").tap();
         const member = page.getByTestId(`room-reply-option-bot-${target.botId}`);
+        await expect(member).toBeInViewport({ ratio: 1 });
+        await member.tap({ trial: true });
         await touchBox(member);
         await member.tap();
+        await expect(member).toBeHidden();
         await expect(page.getByTestId("room-reply-target-pill")).toHaveText("답장: 품질 점검");
         await expectRoomControls(page);
         await capture("room-selected-360x740");
