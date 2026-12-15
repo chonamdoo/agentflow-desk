@@ -472,7 +472,7 @@ fn cleanup_of_a_running_attempt_rejects_later_heartbeat_and_report() {
             &json!({ "leaseId": lease, "nodeId": "node-a" }),
         )
         .expect_err("heartbeat after cleanup");
-    assert_eq!(code(hb), "qa_request_not_active");
+    assert_eq!(code(hb), "stale_lease");
     let rep = db
         .report_qa_attempt_with_evidence(
             Some("oncall-p6"),

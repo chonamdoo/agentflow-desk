@@ -219,7 +219,7 @@ fn insert_oncall_request(
 }
 
 fn binding_on_conn(conn: &Connection, af_run: &str) -> Result<Option<Value>, DbError> {
-    let req: Option<(
+    type RequestRow = (
         String,
         String,
         String,
@@ -227,7 +227,8 @@ fn binding_on_conn(conn: &Connection, af_run: &str) -> Result<Option<Value>, DbE
         String,
         Option<String>,
         String,
-    )> = conn
+    );
+    let req: Option<RequestRow> = conn
         .query_row(
             "SELECT request_id, project_id, commit_sha, required_platforms_json, state,
                     target_node_id, updated_at

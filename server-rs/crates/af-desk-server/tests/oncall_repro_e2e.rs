@@ -97,6 +97,15 @@ async fn spawn_server_with_root(
     label: &str,
     host_mode: HostMode,
 ) -> (u16, Arc<ServerState>, tokio::task::JoinHandle<()>) {
+    spawn_server_with_root_on(root, label, host_mode, 0).await
+}
+
+async fn spawn_server_with_root_on(
+    root: &Path,
+    label: &str,
+    host_mode: HostMode,
+    bind_port: u16,
+) -> (u16, Arc<ServerState>, tokio::task::JoinHandle<()>) {
     let data_dir = root.join("data");
     let lock_dir = root.join("lock");
     let repo_dir = root.join("repo");
@@ -104,7 +113,7 @@ async fn spawn_server_with_root(
     fs::create_dir_all(&lock_dir).expect("mkdir lock");
     fs::create_dir_all(repo_dir.join(".git")).expect("mkdir git");
 
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+    let listener = tokio::net::TcpListener::bind(("127.0.0.1", bind_port))
         .await
         .expect("bind");
     let port = listener.local_addr().expect("addr").port();
@@ -2428,8 +2437,9 @@ async fn c44_oncall_repro_runs_on_real_qa_lease_with_dedupe_fencing_node_device_
     task.abort();
     let _ = task.await;
     drop(state1);
-    let (port, _state2, task2) =
-        spawn_server_with_root(&root, "c44-real-lease", HostMode::Normal).await;
+    let (restarted_port, _state2, task2) =
+        spawn_server_with_root_on(&root, "c44-real-lease", HostMode::Normal, port).await;
+    assert_eq!(restarted_port, port);
 
     let (st_dup_restart, _, dup_restart) = send_request_raw(
         port,
