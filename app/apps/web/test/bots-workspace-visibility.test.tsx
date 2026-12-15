@@ -136,14 +136,9 @@ describe("BotsPage workspace visibility & launch UX", () => {
 
     renderWithClient(<BotsPage />);
 
-    const botsPage = screen.getByTestId("bots-page");
-    expect(botsPage.className).toContain("min-h-0");
-    expect(botsPage.className).toContain("flex-1");
-    expect(botsPage.className).toContain("overflow-y-auto");
-    expect(botsPage.className).not.toContain("flex-col");
-
-    const workspace = screen.getByTestId("bot-workspace");
-    expect(workspace.className).toContain("shrink-0");
+    const content = screen.getByTestId("bots-content-scroll");
+    expect(within(content).getByTestId("bot-workspace")).toBeTruthy();
+    expect(within(content).queryByTestId("open-create-bot-btn")).toBeNull();
 
     fireEvent.click(screen.getByTestId("open-create-bot-btn"));
     const dialog = screen.getByTestId("bot-create-modal");
