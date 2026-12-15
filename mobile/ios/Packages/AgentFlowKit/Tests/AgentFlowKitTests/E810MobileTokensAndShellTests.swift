@@ -70,6 +70,7 @@ final class E810MobileTokensAndShellTests: XCTestCase {
     #if os(macOS)
     @MainActor
     func testCommonShellComponentsMeasureAgainstE810MobileDimensions() {
+        XCTAssertEqual(UserFacingCopy.conversationsTitle, "대화")
         for scheme in [ColorScheme.dark, ColorScheme.light] {
             let tabBar = AgentFlowTabBar(selection: .bots, confirmationsBadgeCount: 0) { _ in }
                 .frame(width: 390)
@@ -81,7 +82,7 @@ final class E810MobileTokensAndShellTests: XCTestCase {
             XCTAssertEqual(tabBarSize.height, 88, accuracy: 0.5)
 
             let header = AgentFlowMobileHeader(
-                title: "내 봇",
+                title: UserFacingCopy.conversationsTitle,
                 subtitle: "PR 리뷰 · UI 디자인",
                 leading: { AgentFlowCircleIconButton(systemName: "arrow.left", accessibilityLabel: "뒤로") {} },
                 trailing: { AgentFlowCircleIconButton(systemName: "plus", accessibilityLabel: "추가") {} }

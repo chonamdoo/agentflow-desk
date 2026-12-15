@@ -194,7 +194,7 @@ function mobileScreen(){
  if(['bots','projects','sessions'].includes(page)){
   const bots=page==='bots',list=page==='projects'
   const right=bots?circle('create','plus','새 그룹 대화'):list?circle('history','time','대화 찾기'):circle('filter','folder','프로젝트 범위')
-  return head(bots?'내 봇':list?'프로젝트 목록':'대화 찾기',null,right)+`<div class="body">${pickSearch(bots?'봇 또는 그룹 이름':list?'프로젝트 또는 대화 제목':'대화 제목 또는 프로젝트')}${bots?`<div class="space">${btn('go-bot','봇 상세 · 설정','link')}${btn('create',i('plus',16)+'새 그룹 대화','link')}</div>`:list?btn('history','대화 960개에서 찾기'+i('right',16),'link'):btn('filter',(scope<0?'모든 프로젝트':projectNames[scope])+i('down',16),'link')}<div data-matches>${matches()}</div></div>`+nav()
+  return head(bots?'대화':list?'프로젝트 목록':'대화 찾기',null,right)+`<div class="body">${pickSearch(bots?'봇 또는 그룹 이름':list?'프로젝트 또는 대화 제목':'대화 제목 또는 프로젝트')}${bots?`<div class="space">${btn('go-bot','봇 상세 · 설정','link')}${btn('create',i('plus',16)+'새 그룹 대화','link')}</div>`:list?btn('history','대화 960개에서 찾기'+i('right',16),'link'):btn('filter',(scope<0?'모든 프로젝트':projectNames[scope])+i('down',16),'link')}<div data-matches>${matches()}</div></div>`+nav()
  }
  if(page==='request'){
   const req=buffer('h'+project)
@@ -317,7 +317,7 @@ else content+=section('담당 봇 · 예시')+fill(botRow())+section('관련 이
 h=head(page==='pulls'?'이슈 · PR':'확인',page==='review'?circle('go-project','folder','프로젝트로'):null)
 content=`<div class="space"><div class="line muted">${i('repo',16)}agentflow-desk</div><small>${when.slice(-5)} 기준</small></div>`+(page==='review'?`<h1 style="margin:18px 0 10px">병합 보류 ${waiting.length}건</h1><p class="sub">3차 검토에서 의견이 갈렸거나 추가 수정이 필요했던 PR입니다.</p><div style="margin-top:18px">${fill(waiting.map(t=>item(t[0])).join(''))}</div>`:`<div class="tabs">${[['issues','이슈 '+arr.length],['prs','PR '+opened.length],['merged','병합 '+joined.length]].map(([k,t])=>btn('filter-'+k,t,(filter===k||k==='prs'&&filter==='hold')?'active':'')).join('')}</div>${find()}<div id="results">${showResults()}</div>`)+source
 }else if(page==='bot'){
-h=head('봇',circle('go-bots','bots','내 봇 목록'),circle('palette','more','봇 설정'))
+h=head('상세 정보',circle('go-bots','bots','내 봇 목록'),circle('palette','more','봇 설정'))
 content=titleBot()+`<div class="actions">${action('go-chat','대화 열기')}${action('palette','색상 · 설정','')}</div>`+section('담당 프로젝트')+fill(row('go-project','folder','agentflow-desk','열린 이슈와 PR 조회'))+section('봇 대시보드 · 예시')+fill(row('list-hold','shield','검토가 필요한 PR',`${waiting.length}건 · GitHub 기준`,'amber')+row('memory','layers','작업과 기억','근거 · 기억 범위 · 사용 내역')+row('schedule','time','정기 요약','평일 오전 9시','blue'))+`<div class="actions">${action('pause',off?'이 봇 다시 시작':'이 봇만 일시 정지',off?'primary':'')}</div><div class="footnote">다른 봇과 예약 일정은 그대로 유지됩니다.</div>`
 }
 el.innerHTML=h+`<div class="body">${content}</div>`+nav()
