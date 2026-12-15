@@ -1891,13 +1891,18 @@ fn attachment_chip_badge_label(att: &ComposerAttachment) -> Option<&'static str>
     None
 }
 
-pub(crate) fn render_composer_card(
-    id: &'static str,
-    palette: &ThemePalette,
-    focused: bool,
-) -> Stateful<Div> {
+pub(crate) fn composer_probe_id(card: &impl gpui::Element) -> Option<&'static str> {
+    match gpui::Element::id(card)? {
+        ElementId::Name(name) => match *name {
+            gpui::ArcCow::Borrowed(key) => Some(key),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+pub(crate) fn render_composer_card(palette: &ThemePalette, focused: bool) -> Div {
     div()
-        .id(id)
         .relative()
         .w_full()
         .flex()
@@ -2091,7 +2096,7 @@ mod tests {
     fn composer_cards_and_attachment_badges_share_control_colors() {
         for palette in [&crate::theme::DARK_PALETTE, &crate::theme::LIGHT_PALETTE] {
             for (focused, border) in [(true, rgb(palette.ring)), (false, rgba(palette.line2))] {
-                let mut card = render_composer_card("composer-test", palette, focused);
+                let mut card = render_composer_card(palette, focused);
                 let style = card.style();
                 assert_eq!(style.background, Some(rgb(palette.s1).into()));
                 assert_eq!(style.border_color, Some(border.into()));
