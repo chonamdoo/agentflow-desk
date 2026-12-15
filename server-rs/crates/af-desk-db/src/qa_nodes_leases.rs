@@ -1,12 +1,15 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::path::Path;
 use std::sync::OnceLock;
 use std::time::Instant;
 
 use chrono::{DateTime, Utc};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 
 use crate::migrate::{DbError, DeskDb};
+use crate::qa_oncall_repro::{ONCALL_REPRO_NOT_REPRODUCED_CODE, ONCALL_REPRO_QA_KIND};
 use crate::write::{
     append_event_on_conn, get_qa_attempt_on_conn, is_valid_sha256_hex, new_uuid,
     normalize_qa_verdict, now_iso, sha256_lower_hex, validate_qa_attempt_number,
@@ -113,7 +116,7 @@ fn build_claimed_job_json(fields: ClaimedJobFields<'_>) -> Value {
     json!({ "job": job })
 }
 
-fn parse_string_vec(raw: Option<&str>) -> Vec<String> {
+pub(crate) fn parse_string_vec(raw: Option<&str>) -> Vec<String> {
     raw.and_then(|s| serde_json::from_str::<Vec<String>>(s).ok())
         .unwrap_or_default()
 }
@@ -602,6 +605,7 @@ struct RequestCommitRow {
     state: String,
     discarded_at: Option<String>,
     required_platforms: Vec<String>,
+    kind: String,
 }
 
 struct NodeCommitRow {
@@ -766,7 +770,7 @@ fn load_request_for_commit(
     let row = conn
         .query_row(
             "SELECT project_id, af_run, card_key, commit_sha, suite_id, suite_version,
-                    expected_artifacts_json, state, discarded_at, required_platforms_json
+                    expected_artifacts_json, state, discarded_at, required_platforms_json, kind
              FROM qa_requests WHERE request_id = ?1 LIMIT 1",
             [request_id],
             |r| {
@@ -782,6 +786,7 @@ fn load_request_for_commit(
                     state: r.get(7)?,
                     discarded_at: r.get(8)?,
                     required_platforms: parse_string_vec(Some(&plats_raw)),
+                    kind: r.get(10)?,
                 })
             },
         )
@@ -1250,6 +1255,62 @@ struct BindingEvaluation {
     binding_chain: Option<Value>,
 }
 
+pub const QA_SUMMARY_JSON_ARTIFACT_ID: &str = "summary.json";
+pub const QA_REPORT_ARTIFACT_PREFIX: &str = "report.";
+
+fn verify_attempt_evidence_files(
+    tx: &Connection,
+    request_id: &str,
+    platform: &str,
+    attempt: i64,
+    evidence_root: Option<&Path>,
+) -> Result<(), DbError> {
+    let mut stmt = tx.prepare(
+        "SELECT artifact_id, relative_path, sha256, bytes FROM qa_artifacts
+         WHERE request_id = ?1 AND platform = ?2 AND attempt = ?3",
+    )?;
+    let files = stmt
+        .query_map(params![request_id, platform, attempt], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, i64>(3)?,
+            ))
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+    let read_intact = |rel: &str, sha: &str, bytes: i64| {
+        evidence_root.and_then(|root| {
+            std::fs::read(root.join(rel)).ok().filter(|data| {
+                i64::try_from(data.len()).is_ok_and(|len| len == bytes)
+                    && format!("{:x}", Sha256::digest(data)).eq_ignore_ascii_case(sha)
+            })
+        })
+    };
+    let mut summary_ok = false;
+    let mut report_ok = false;
+    let mut all_intact = true;
+    for (artifact_id, rel, sha, bytes) in &files {
+        let Some(data) = read_intact(rel, sha, *bytes) else {
+            all_intact = false;
+            continue;
+        };
+        if artifact_id == QA_SUMMARY_JSON_ARTIFACT_ID {
+            summary_ok = serde_json::from_slice::<Value>(&data).is_ok_and(|v| v.is_object());
+        } else if artifact_id.starts_with(QA_REPORT_ARTIFACT_PREFIX) && !data.is_empty() {
+            report_ok = true;
+        }
+    }
+    if !(all_intact && summary_ok && report_ok) {
+        return Err(DbError::Conflict {
+            code: "evidence_missing",
+            message: "Repro FAIL needs an intact summary.json and report.* evidence file"
+                .to_string(),
+        });
+    }
+    Ok(())
+}
+
 struct BindingContext<'a> {
     request_id: &'a str,
     platform: &'a str,
@@ -1258,6 +1319,7 @@ struct BindingContext<'a> {
     expected_artifact_sha256: Option<&'a str>,
     catalog_ids: &'a [&'a str],
     pinned_device: Option<&'a str>,
+    oncall_repro: bool,
 }
 
 fn evaluate_binding_and_verdict(
@@ -1329,8 +1391,24 @@ fn evaluate_binding_and_verdict(
         chain
     };
 
+    if ctx.oncall_repro && requested_verdict == "PASS" {
+        return BindingEvaluation {
+            verdict: "BLOCKED".to_string(),
+            code: Some("binding_mismatch".to_string()),
+            reason_code: Some("binding_mismatch".to_string()),
+            normalized_tests,
+            failed_step: parsed.failed_step.clone(),
+            binding_chain: Some(build_chain_json(false)),
+        };
+    }
+
+    let claims_repro_outcome = ctx.oncall_repro
+        && (requested_verdict == "FAIL"
+            || (requested_verdict == "BLOCKED"
+                && parsed.code.as_deref() == Some(ONCALL_REPRO_NOT_REPRODUCED_CODE)));
+
     if !has_evidence_metadata {
-        if requested_verdict == "PASS" {
+        if requested_verdict == "PASS" || claims_repro_outcome {
             return BindingEvaluation {
                 verdict: "BLOCKED".to_string(),
                 code: Some("binding_mismatch".to_string()),
@@ -1396,6 +1474,27 @@ fn evaluate_binding_and_verdict(
         && run_id_ok
         && device_ok
         && !has_malformed_test_entry;
+
+    if claims_repro_outcome {
+        if !chain_links_matched {
+            return BindingEvaluation {
+                verdict: "BLOCKED".to_string(),
+                code: Some("binding_mismatch".to_string()),
+                reason_code: Some("binding_mismatch".to_string()),
+                normalized_tests,
+                failed_step: parsed.failed_step.clone(),
+                binding_chain: Some(build_chain_json(false)),
+            };
+        }
+        return BindingEvaluation {
+            verdict: requested_verdict.to_string(),
+            code: parsed.code.clone(),
+            reason_code: parsed.reason_code.clone(),
+            normalized_tests,
+            failed_step: parsed.failed_step.clone(),
+            binding_chain: Some(build_chain_json(true)),
+        };
+    }
 
     if matches!(requested_verdict, "BLOCKED" | "unknown") {
         let reason = parsed.reason_code.clone().or_else(|| {
@@ -1765,6 +1864,10 @@ impl DeskDb {
             .get("enforceProjectAllowlist")
             .and_then(Value::as_bool)
             .unwrap_or(false);
+        let exclude_oncall_repro = input
+            .get("excludeOncallRepro")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
 
         self.with_conn(|conn| {
             sweep_expired_qa_leases_on_conn(conn, mono)?;
@@ -1829,10 +1932,11 @@ impl DeskDb {
                        AND a.stop_requested_at IS NULL
                        AND r.state = 'approved'
                        AND r.discarded_at IS NULL
+                       AND (?2 = 0 OR r.kind != 'oncall_repro')
                      ORDER BY a.created_at ASC, a.attempt ASC",
                 )?;
                 let existing_leased = leased_stmt
-                    .query_map([&node_id], |r| {
+                    .query_map(params![node_id, exclude_oncall_repro], |r| {
                         Ok((
                             r.get::<_, String>(0)?,
                             r.get::<_, String>(1)?,
@@ -1910,10 +2014,12 @@ impl DeskDb {
                        AND a.stop_requested_at IS NULL
                        AND r.state = 'approved'
                        AND r.discarded_at IS NULL
+                       AND (r.target_node_id IS NULL OR r.target_node_id = ?1)
+                       AND (?2 = 0 OR r.kind != 'oncall_repro')
                      ORDER BY a.created_at ASC, a.attempt ASC",
                 )?;
                 let candidates = queued_stmt
-                    .query_map([], |r| {
+                    .query_map(params![node_id, exclude_oncall_repro], |r| {
                         Ok((
                             r.get::<_, String>(0)?,
                             r.get::<_, String>(1)?,
@@ -2435,7 +2541,25 @@ impl DeskDb {
         attempt: Option<i64>,
         input: &Value,
     ) -> Result<Value, DbError> {
-        self.report_qa_attempt_with_evidence_impl(request_id, platform, attempt, input, None)
+        self.report_qa_attempt_with_evidence_impl(request_id, platform, attempt, input, None, None)
+    }
+
+    pub fn report_qa_attempt_with_evidence_files(
+        &self,
+        request_id: Option<&str>,
+        platform: Option<&str>,
+        attempt: Option<i64>,
+        input: &Value,
+        evidence_root: &Path,
+    ) -> Result<Value, DbError> {
+        self.report_qa_attempt_with_evidence_impl(
+            request_id,
+            platform,
+            attempt,
+            input,
+            None,
+            Some(evidence_root),
+        )
     }
 
     #[cfg(any(test, feature = "test-support"))]
@@ -2453,6 +2577,7 @@ impl DeskDb {
             attempt,
             input,
             Some(commit_mono_ms),
+            None,
         )
     }
 
@@ -2463,6 +2588,7 @@ impl DeskDb {
         attempt: Option<i64>,
         input: &Value,
         override_mono_ms: Option<i64>,
+        evidence_root: Option<&Path>,
     ) -> Result<Value, DbError> {
         let parsed = parse_report_input(input)?;
         let now = now_iso();
@@ -2638,6 +2764,7 @@ impl DeskDb {
 
                 let catalog_ids =
                     catalog_required_tests(&req.suite_id, &req.suite_version, &row.platform);
+                let oncall_repro = req.kind == ONCALL_REPRO_QA_KIND;
                 let expected_artifact_sha256 =
                     extract_expected_artifact_for_platform(&req.expected_artifacts_json, &row.platform);
 
@@ -2657,9 +2784,19 @@ impl DeskDb {
                         expected_artifact_sha256: expected_artifact_sha256.as_deref(),
                         catalog_ids,
                         pinned_device: row.device_id.as_deref(),
+                        oncall_repro,
                     },
                     &parsed,
                 );
+                if oncall_repro && final_verdict == "FAIL" {
+                    verify_attempt_evidence_files(
+                        tx,
+                        &row.request_id,
+                        &row.platform,
+                        row.attempt,
+                        evidence_root,
+                    )?;
+                }
 
                 let digest_payload = json!({
                     "requestId": row.request_id,

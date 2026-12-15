@@ -284,16 +284,26 @@ fn seed_sync(db: &DeskDb, project_id: &str, last_sync_at: Option<&str>, last_err
     .expect("seed sync");
 }
 
-fn seed_issue(
-    db: &DeskDb,
-    project_id: &str,
+struct IssueSeed<'a> {
+    project_id: &'a str,
     number: i64,
-    title: &str,
-    state: &str,
-    url: &str,
-    body: &str,
-    synced_at: &str,
-) {
+    title: &'a str,
+    state: &'a str,
+    url: &'a str,
+    body: &'a str,
+    synced_at: &'a str,
+}
+
+fn seed_issue(db: &DeskDb, seed: IssueSeed<'_>) {
+    let IssueSeed {
+        project_id,
+        number,
+        title,
+        state,
+        url,
+        body,
+        synced_at,
+    } = seed;
     db.with_conn(|conn| {
         conn.execute(
             "INSERT OR REPLACE INTO github_issues (project_id, number, title, state, url, labels, author, body, comments, created_at, updated_at, closed_at, state_reason, synced_at)
@@ -305,16 +315,26 @@ fn seed_issue(
     .expect("seed issue");
 }
 
-fn seed_session(
-    db: &DeskDb,
-    id: &str,
-    project_id: &str,
-    title: Option<&str>,
-    status: &str,
+struct SessionSeed<'a> {
+    id: &'a str,
+    project_id: &'a str,
+    title: Option<&'a str>,
+    status: &'a str,
     issue: Option<Value>,
-    updated_at: &str,
-    archived_at: Option<&str>,
-) {
+    updated_at: &'a str,
+    archived_at: Option<&'a str>,
+}
+
+fn seed_session(db: &DeskDb, seed: SessionSeed<'_>) {
+    let SessionSeed {
+        id,
+        project_id,
+        title,
+        status,
+        issue,
+        updated_at,
+        archived_at,
+    } = seed;
     let issue_str = issue.map(|v| serde_json::to_string(&v).expect("issue json"));
     db.with_conn(|conn| {
         conn.execute(
@@ -392,104 +412,128 @@ async fn starter_issues_e2e_minimal_response_filtering_ranking_and_zero_side_eff
 
     seed_issue(
         &db,
-        "proj-1",
-        42,
-        "\u{202E}<script>alert(1)</script>\n\t/deploy rm -rf",
-        "open",
-        "https://github.com/example-org/demo-app/issues/42",
-        "TOP_SECRET_ISSUE_BODY_42",
-        &synced_at,
+        IssueSeed {
+            project_id: "proj-1",
+            number: 42,
+            title: "\u{202E}<script>alert(1)</script>\n\t/deploy rm -rf",
+            state: "open",
+            url: "https://github.com/example-org/demo-app/issues/42",
+            body: "TOP_SECRET_ISSUE_BODY_42",
+            synced_at: &synced_at,
+        },
     );
     seed_issue(
         &db,
-        "proj-1",
-        43,
-        "Failed work issue",
-        "open",
-        "https://github.com/example-org/demo-app/issues/43",
-        "TOP_SECRET_ISSUE_BODY_43",
-        &synced_at,
+        IssueSeed {
+            project_id: "proj-1",
+            number: 43,
+            title: "Failed work issue",
+            state: "open",
+            url: "https://github.com/example-org/demo-app/issues/43",
+            body: "TOP_SECRET_ISSUE_BODY_43",
+            synced_at: &synced_at,
+        },
     );
     seed_issue(
         &db,
-        "proj-1",
-        44,
-        "Verified factory work item issue",
-        "open",
-        "https://github.com/example-org/demo-app/issues/44",
-        "TOP_SECRET_ISSUE_BODY_44",
-        &synced_at,
+        IssueSeed {
+            project_id: "proj-1",
+            number: 44,
+            title: "Verified factory work item issue",
+            state: "open",
+            url: "https://github.com/example-org/demo-app/issues/44",
+            body: "TOP_SECRET_ISSUE_BODY_44",
+            synced_at: &synced_at,
+        },
     );
     seed_issue(
         &db,
-        "proj-1",
-        45,
-        "Unlinked open issue",
-        "open",
-        "https://github.com/example-org/demo-app/issues/45",
-        "TOP_SECRET_ISSUE_BODY_45",
-        &synced_at,
+        IssueSeed {
+            project_id: "proj-1",
+            number: 45,
+            title: "Unlinked open issue",
+            state: "open",
+            url: "https://github.com/example-org/demo-app/issues/45",
+            body: "TOP_SECRET_ISSUE_BODY_45",
+            synced_at: &synced_at,
+        },
     );
     seed_issue(
         &db,
-        "proj-1",
-        46,
-        "Closed linked issue",
-        "closed",
-        "https://github.com/example-org/demo-app/issues/46",
-        "TOP_SECRET_ISSUE_BODY_46",
-        &synced_at,
+        IssueSeed {
+            project_id: "proj-1",
+            number: 46,
+            title: "Closed linked issue",
+            state: "closed",
+            url: "https://github.com/example-org/demo-app/issues/46",
+            body: "TOP_SECRET_ISSUE_BODY_46",
+            synced_at: &synced_at,
+        },
     );
     seed_issue(
         &db,
-        "proj-1",
-        47,
-        "Missing from latest sync",
-        "open",
-        "https://github.com/example-org/demo-app/issues/47",
-        "TOP_SECRET_ISSUE_BODY_47",
-        &stale_item_at,
+        IssueSeed {
+            project_id: "proj-1",
+            number: 47,
+            title: "Missing from latest sync",
+            state: "open",
+            url: "https://github.com/example-org/demo-app/issues/47",
+            body: "TOP_SECRET_ISSUE_BODY_47",
+            synced_at: &stale_item_at,
+        },
     );
     seed_issue(
         &db,
-        "proj-1",
-        48,
-        "Other repo collision",
-        "open",
-        "https://github.com/example-org/demo-app/issues/48",
-        "TOP_SECRET_ISSUE_BODY_48",
-        &synced_at,
+        IssueSeed {
+            project_id: "proj-1",
+            number: 48,
+            title: "Other repo collision",
+            state: "open",
+            url: "https://github.com/example-org/demo-app/issues/48",
+            body: "TOP_SECRET_ISSUE_BODY_48",
+            synced_at: &synced_at,
+        },
     );
     seed_issue(
         &db,
-        "proj-1",
-        49,
-        "Archived session only",
-        "open",
-        "https://github.com/example-org/demo-app/issues/49",
-        "TOP_SECRET_ISSUE_BODY_49",
-        &synced_at,
+        IssueSeed {
+            project_id: "proj-1",
+            number: 49,
+            title: "Archived session only",
+            state: "open",
+            url: "https://github.com/example-org/demo-app/issues/49",
+            body: "TOP_SECRET_ISSUE_BODY_49",
+            synced_at: &synced_at,
+        },
     );
 
     seed_session(
         &db,
-        "sess-42-a",
-        "proj-1",
-        Some("Old session 42"),
-        "idle",
-        Some(json!({ "number": 42, "url": "https://github.com/example-org/demo-app/issues/42" })),
-        &rfc3339_offset(50),
-        None,
+        SessionSeed {
+            id: "sess-42-a",
+            project_id: "proj-1",
+            title: Some("Old session 42"),
+            status: "idle",
+            issue: Some(
+                json!({ "number": 42, "url": "https://github.com/example-org/demo-app/issues/42" }),
+            ),
+            updated_at: &rfc3339_offset(50),
+            archived_at: None,
+        },
     );
     seed_session(
         &db,
-        "sess-42-b",
-        "proj-1",
-        Some("New session 42"),
-        "idle",
-        Some(json!({ "number": 42, "url": "https://github.com/example-org/demo-app/issues/42" })),
-        &rfc3339_offset(20),
-        None,
+        SessionSeed {
+            id: "sess-42-b",
+            project_id: "proj-1",
+            title: Some("New session 42"),
+            status: "idle",
+            issue: Some(
+                json!({ "number": 42, "url": "https://github.com/example-org/demo-app/issues/42" }),
+            ),
+            updated_at: &rfc3339_offset(20),
+            archived_at: None,
+        },
     );
     seed_inbox(
         &db,
@@ -501,73 +545,97 @@ async fn starter_issues_e2e_minimal_response_filtering_ranking_and_zero_side_eff
     );
     seed_session(
         &db,
-        "sess-43",
-        "proj-1",
-        Some("Failed session 43"),
-        "failed",
-        Some(json!({ "number": 43, "url": "https://github.com/example-org/demo-app/issues/43" })),
-        &rfc3339_offset(30),
-        None,
+        SessionSeed {
+            id: "sess-43",
+            project_id: "proj-1",
+            title: Some("Failed session 43"),
+            status: "failed",
+            issue: Some(
+                json!({ "number": 43, "url": "https://github.com/example-org/demo-app/issues/43" }),
+            ),
+            updated_at: &rfc3339_offset(30),
+            archived_at: None,
+        },
     );
     seed_session(
         &db,
-        "sess-46-closed",
-        "proj-1",
-        Some("Closed issue session"),
-        "idle",
-        Some(json!({ "number": 46, "url": "https://github.com/example-org/demo-app/issues/46" })),
-        &rfc3339_offset(25),
-        None,
+        SessionSeed {
+            id: "sess-46-closed",
+            project_id: "proj-1",
+            title: Some("Closed issue session"),
+            status: "idle",
+            issue: Some(
+                json!({ "number": 46, "url": "https://github.com/example-org/demo-app/issues/46" }),
+            ),
+            updated_at: &rfc3339_offset(25),
+            archived_at: None,
+        },
     );
     seed_session(
         &db,
-        "sess-47-stale",
-        "proj-1",
-        Some("Stale issue session"),
-        "idle",
-        Some(json!({ "number": 47, "url": "https://github.com/example-org/demo-app/issues/47" })),
-        &rfc3339_offset(25),
-        None,
+        SessionSeed {
+            id: "sess-47-stale",
+            project_id: "proj-1",
+            title: Some("Stale issue session"),
+            status: "idle",
+            issue: Some(
+                json!({ "number": 47, "url": "https://github.com/example-org/demo-app/issues/47" }),
+            ),
+            updated_at: &rfc3339_offset(25),
+            archived_at: None,
+        },
     );
     seed_session(
         &db,
-        "sess-48-other-repo",
-        "proj-1",
-        Some("Wrong repo link"),
-        "idle",
-        Some(json!({ "number": 48, "url": "https://github.com/other-org/other-app/issues/48" })),
-        &rfc3339_offset(10),
-        None,
+        SessionSeed {
+            id: "sess-48-other-repo",
+            project_id: "proj-1",
+            title: Some("Wrong repo link"),
+            status: "idle",
+            issue: Some(
+                json!({ "number": 48, "url": "https://github.com/other-org/other-app/issues/48" }),
+            ),
+            updated_at: &rfc3339_offset(10),
+            archived_at: None,
+        },
     );
     seed_session(
         &db,
-        "sess-48-invalid",
-        "proj-1",
-        Some("Invalid fallback URL"),
-        "idle",
-        Some(json!({ "number": 48, "url": "https://issue.invalid/proj-1/issues/48" })),
-        &rfc3339_offset(10),
-        None,
+        SessionSeed {
+            id: "sess-48-invalid",
+            project_id: "proj-1",
+            title: Some("Invalid fallback URL"),
+            status: "idle",
+            issue: Some(json!({ "number": 48, "url": "https://issue.invalid/proj-1/issues/48" })),
+            updated_at: &rfc3339_offset(10),
+            archived_at: None,
+        },
     );
     seed_session(
         &db,
-        "sess-49-archived",
-        "proj-1",
-        Some("Archived session"),
-        "idle",
-        Some(json!({ "number": 49, "url": "https://github.com/example-org/demo-app/issues/49" })),
-        &rfc3339_offset(10),
-        Some(&rfc3339_offset(5)),
+        SessionSeed {
+            id: "sess-49-archived",
+            project_id: "proj-1",
+            title: Some("Archived session"),
+            status: "idle",
+            issue: Some(
+                json!({ "number": 49, "url": "https://github.com/example-org/demo-app/issues/49" }),
+            ),
+            updated_at: &rfc3339_offset(10),
+            archived_at: Some(&rfc3339_offset(5)),
+        },
     );
     seed_session(
         &db,
-        "sess-45-title-only",
-        "proj-1",
-        Some("Investigate #45"),
-        "idle",
-        None,
-        &rfc3339_offset(10),
-        None,
+        SessionSeed {
+            id: "sess-45-title-only",
+            project_id: "proj-1",
+            title: Some("Investigate #45"),
+            status: "idle",
+            issue: None,
+            updated_at: &rfc3339_offset(10),
+            archived_at: None,
+        },
     );
 
     let fi_44 = ItemState {
@@ -721,43 +789,51 @@ async fn starter_issues_e2e_auth_readonly_revocation_revalidation_offline_and_pr
 
     seed_issue(
         &db,
-        "proj-a",
-        42,
-        "Issue A-42",
-        "open",
-        "https://github.com/org-a/app-a/issues/42",
-        "SECRET_A",
-        &synced_at,
+        IssueSeed {
+            project_id: "proj-a",
+            number: 42,
+            title: "Issue A-42",
+            state: "open",
+            url: "https://github.com/org-a/app-a/issues/42",
+            body: "SECRET_A",
+            synced_at: &synced_at,
+        },
     );
     seed_issue(
         &db,
-        "proj-b",
-        42,
-        "Issue B-42",
-        "open",
-        "https://github.com/org-b/app-b/issues/42",
-        "SECRET_B",
-        &synced_at,
+        IssueSeed {
+            project_id: "proj-b",
+            number: 42,
+            title: "Issue B-42",
+            state: "open",
+            url: "https://github.com/org-b/app-b/issues/42",
+            body: "SECRET_B",
+            synced_at: &synced_at,
+        },
     );
     seed_session(
         &db,
-        "sess-a-42",
-        "proj-a",
-        Some("Work A"),
-        "idle",
-        Some(json!({ "number": 42, "url": "https://github.com/org-a/app-a/issues/42" })),
-        &rfc3339_offset(15),
-        None,
+        SessionSeed {
+            id: "sess-a-42",
+            project_id: "proj-a",
+            title: Some("Work A"),
+            status: "idle",
+            issue: Some(json!({ "number": 42, "url": "https://github.com/org-a/app-a/issues/42" })),
+            updated_at: &rfc3339_offset(15),
+            archived_at: None,
+        },
     );
     seed_session(
         &db,
-        "sess-b-42",
-        "proj-b",
-        Some("Work B"),
-        "idle",
-        Some(json!({ "number": 42, "url": "https://github.com/org-b/app-b/issues/42" })),
-        &rfc3339_offset(15),
-        None,
+        SessionSeed {
+            id: "sess-b-42",
+            project_id: "proj-b",
+            title: Some("Work B"),
+            status: "idle",
+            issue: Some(json!({ "number": 42, "url": "https://github.com/org-b/app-b/issues/42" })),
+            updated_at: &rfc3339_offset(15),
+            archived_at: None,
+        },
     );
 
     let (unauth_status, _, _) =
@@ -870,13 +946,15 @@ async fn starter_issues_e2e_auth_readonly_revocation_revalidation_offline_and_pr
 
     seed_issue(
         &db,
-        "proj-a",
-        42,
-        "Issue A-42",
-        "closed",
-        "https://github.com/org-a/app-a/issues/42",
-        "SECRET_A",
-        &synced_at,
+        IssueSeed {
+            project_id: "proj-a",
+            number: 42,
+            title: "Issue A-42",
+            state: "closed",
+            url: "https://github.com/org-a/app-a/issues/42",
+            body: "SECRET_A",
+            synced_at: &synced_at,
+        },
     );
     let (closed_status, _, closed_body) = request_full(
         h.port(),
