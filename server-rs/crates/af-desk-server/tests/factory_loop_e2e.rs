@@ -2293,9 +2293,8 @@ async fn get_inbox(env: &BuildEnv, status: &str) -> Vec<Value> {
     body.as_array().expect("inbox items").clone()
 }
 
-#[tokio::test]
-async fn ready_t1_trusted_issue_full_flow_manifest_ci_ready_inbox_and_merge() {
-    let root = unique_temp_dir("ready-t1");
+async fn ready_cli_env(label: &str, author: &str) -> (BuildEnv, PathBuf, PathBuf, String) {
+    let root = unique_temp_dir(label);
     let repo_dir = root.join("repo");
     fs::create_dir_all(&repo_dir).expect("mkdir repo");
     let git = |args: &[&str]| -> String {
@@ -2393,11 +2392,11 @@ if [ "$1" = "api" ] && [ "$2" = "user" ]; then
   exit 0
 fi
 if [ "$1" = "issue" ] && [ "$2" = "list" ]; then
-  echo '[{{"number":101,"title":"Fix S7 gate wiring","body":"Implement S7","author":{{"login":"maintainer"}},"labels":[{{"name":"factory"}}],"state":"OPEN","createdAt":"2026-12-06T00:00:00Z","updatedAt":"2026-12-06T00:00:00Z","url":"https://github.com/acme/demo/issues/101"}}]'
+  echo '[{{"number":101,"title":"Fix S7 gate wiring","body":"Implement S7","author":{{"login":"{author}"}},"labels":[{{"name":"factory"}}],"state":"OPEN","createdAt":"2026-12-06T00:00:00Z","updatedAt":"2026-12-06T00:00:00Z","url":"https://github.com/acme/demo/issues/101"}}]'
   exit 0
 fi
 if [ "$1" = "issue" ] && [ "$2" = "view" ]; then
-  echo '{{"number":101,"title":"Fix S7 gate wiring","body":"Implement S7","author":{{"login":"maintainer"}},"labels":[{{"name":"factory"}}],"state":"OPEN","createdAt":"2026-12-06T00:00:00Z","updatedAt":"2026-12-06T00:00:00Z","url":"https://github.com/acme/demo/issues/101"}}'
+  echo '{{"number":101,"title":"Fix S7 gate wiring","body":"Implement S7","author":{{"login":"{author}"}},"labels":[{{"name":"factory"}}],"state":"OPEN","createdAt":"2026-12-06T00:00:00Z","updatedAt":"2026-12-06T00:00:00Z","url":"https://github.com/acme/demo/issues/101"}}'
   exit 0
 fi
 if [ "$1" = "pr" ] && [ "$2" = "view" ]; then
@@ -2430,8 +2429,8 @@ exit 1
         inbox: Arc::new(FakeInbox::new()),
     };
     let env = BuildEnv::with_opts(BuildEnvOpts {
-        label: "ready-t1",
-        root: root.clone(),
+        label,
+        root,
         gh_port,
         gh_fake: Arc::new(FakeGithub::new("maintainer")),
         af_fake: Arc::new(FakeAf::new()),
@@ -2442,6 +2441,12 @@ exit 1
     })
     .await;
 
+    (env, af_stage_file, gh_pr_file, feat_sha)
+}
+
+#[tokio::test]
+async fn ready_t1_trusted_issue_full_flow_manifest_ci_ready_inbox_and_merge() {
+    let (env, af_stage_file, gh_pr_file, feat_sha) = ready_cli_env("ready-t1", "maintainer").await;
     let p1 = env.pass().await;
     assert_eq!(p1.intaken_queued, 1);
     assert_eq!(p1.builds_started, 1);
@@ -2530,7 +2535,82 @@ exit 1
     assert_eq!(resolved_inbox[0]["itemId"], item_id);
 
     env.finish().await;
-    let _ = fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
+async fn admitted_merge_spot_check_through_public_api() {
+    let (env, af_stage, gh_pr, _) = ready_cli_env("public-spot", "contributor").await;
+    let port = env.srv.port();
+    let token = &env.token;
+    let factory = format!("/api/projects/{}/factory", env.pid);
+    let tick = format!("{factory}/tick");
+    let autonomy = format!("/api/projects/{}/autonomy", env.pid);
+    let (status, response) = http_req(
+        port,
+        token,
+        Method::PUT,
+        &autonomy,
+        Some(json!({"mode":"software_factory","tuning":{"spotCheckPercent":10}})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{response}");
+    env.post_ok(&tick, json!({})).await;
+    let (status, list) = http_req(port, token, Method::GET, &factory, None).await;
+    assert_eq!(status, StatusCode::OK);
+    let ignored = &list["items"][0];
+    assert_eq!(ignored["stage"], "ignored");
+    let id = ignored["id"].as_str().unwrap();
+    let detail = format!("{factory}/items/{id}");
+    env.post_ok(&format!("{factory}/admit"), json!({"itemId":id}))
+        .await;
+    env.post_ok(&tick, json!({})).await;
+    fs::write(af_stage, "done").unwrap();
+    env.post_ok(&tick, json!({})).await;
+    let (_, before) = http_req(port, token, Method::GET, &detail, None).await;
+    assert_eq!(before["stage"], "verifying");
+    assert!(before["item"]["spotCheck"].is_null());
+    fs::write(gh_pr, "merged").unwrap();
+    env.post_ok(&tick, json!({})).await;
+    let (status, merged) = http_req(port, token, Method::GET, &detail, None).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(merged["stage"], "merged");
+    let sample = &merged["item"]["spotCheck"];
+    assert_eq!(sample["state"], "pending");
+    assert_eq!(sample["reason"], "untrusted_author");
+    assert!(chrono::DateTime::parse_from_rfc3339(sample["sampledAt"].as_str().unwrap()).is_ok());
+
+    let check = format!("{detail}/spot-check");
+    let (status, _) = http_req(
+        port,
+        token,
+        Method::POST,
+        &check,
+        Some(json!({"verdict":"problem","note":"\u{feff}","fileIssue":false})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let (_, unchanged) = http_req(port, token, Method::GET, &detail, None).await;
+    assert_eq!(unchanged["item"]["spotCheck"], *sample);
+    let decision = env
+        .post_ok(
+            &check,
+            json!({"verdict":"problem","note":"public regression","fileIssue":false}),
+        )
+        .await;
+    assert_eq!(decision["spotCheck"]["sampledAt"], sample["sampledAt"]);
+    assert_eq!(decision["spotCheck"]["state"], "problem");
+    let (_, list) = http_req(port, token, Method::GET, &factory, None).await;
+    assert_eq!(list["items"][0]["item"]["spotCheck"], decision["spotCheck"]);
+    let (status, _) = http_req(
+        port,
+        token,
+        Method::POST,
+        &check,
+        Some(json!({"verdict":"looks_good"})),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    env.finish().await;
 }
 
 #[tokio::test]

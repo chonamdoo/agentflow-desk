@@ -360,7 +360,7 @@ function adaptAttachedFactoryProjectState(v: unknown): FactoryStatus | null {
     killSwitch,
     globalKillSwitch,
     limits,
-    tuning: FactoryTuning.parse({}),
+    tuning: FactoryTuning.parse(innerLoop?.tuning ?? {}),
     spendToday,
     startThrottle,
     mergesToday,
