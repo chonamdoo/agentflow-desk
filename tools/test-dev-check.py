@@ -9,12 +9,18 @@ import signal
 import subprocess
 import sys
 import tempfile
+import threading
+import time
 import unittest
 from unittest.mock import patch
 
 SCRIPT = Path(__file__).with_name("dev-check.py")
 RUN = runpy.run_path(str(SCRIPT))["run"]
 API = RUN.__globals__
+
+
+def lock_handle(path):
+    return open(path, "a+b", buffering=0)
 
 
 class BuildChecks(unittest.TestCase):
@@ -33,12 +39,40 @@ class BuildChecks(unittest.TestCase):
                 self.assertEqual(self.enter(first, "rust"), (1, True))
                 with contextlib.ExitStack() as other:
                     self.assertEqual(self.enter(other, "client"), (1, True))
-                    with contextlib.ExitStack() as third, self.assertRaises(TimeoutError):
-                        self.enter(third, "rust")
+                    with contextlib.ExitStack() as second_rust:
+                        self.assertEqual(self.enter(second_rust, "rust"), (1, True))
+                        with contextlib.ExitStack() as third, self.assertRaises(TimeoutError):
+                            self.enter(third, "rust")
+                        with contextlib.ExitStack() as client, self.assertRaises(TimeoutError):
+                            self.enter(client, "client")
                 with contextlib.ExitStack() as serial, self.assertRaises(TimeoutError):
                     self.enter(serial, "client", False)
             with contextlib.ExitStack() as serial:
                 self.assertEqual(self.enter(serial, "client", False), (None, False))
+
+    def test_second_rust_slot_is_refused_under_memory_pressure(self):
+        with contextlib.ExitStack() as first:
+            with patch.dict(API, pressure=lambda: 1):
+                self.assertEqual(self.enter(first, "rust"), (1, True))
+            with patch.dict(API, pressure=lambda: 2):
+                with contextlib.ExitStack() as second, self.assertRaisesRegex(TimeoutError, "af-heavy"):
+                    self.enter(second, "rust")
+
+    def test_serial_rust_run_waits_for_a_parallel_rust_run(self):
+        with patch.dict(API, pressure=lambda: 1), contextlib.ExitStack() as first:
+            self.assertEqual(self.enter(first, "rust"), (1, True))
+            with contextlib.ExitStack() as serial, self.assertRaisesRegex(TimeoutError, "^rust$"):
+                self.enter(serial, "rust", False)
+
+    def test_legacy_wait_blocks_until_release(self):
+        holder = lock_handle(self.legacy)
+        fcntl.flock(holder, fcntl.LOCK_EX)
+        timer = threading.Timer(0.3, holder.close)
+        timer.start()
+        self.addCleanup(timer.cancel)
+        with lock_handle(self.legacy) as waiter:
+            with patch.object(API["time"], "sleep", side_effect=AssertionError("polled")):
+                API["acquire_blocking"](waiter, fcntl.LOCK_EX, "af-heavy", time.monotonic() + 5)
 
     def test_memory_pressure_and_missing_probe_allow_only_exclusive_runs(self):
         for level in (None, 2, 4):
@@ -86,12 +120,53 @@ for fd in os.listdir("/dev/fd"):
         with patch.dict(API, TASKS=tasks), contextlib.redirect_stderr(io.StringIO()):
             self.assertEqual(RUN("trial", [child, str(self.legacy), str(lane)], 0, False, self.folder), 0)
 
-    def test_wait_retries_after_the_final_sleep(self):
-        with self.legacy.open("wb") as holder, self.legacy.open("rb") as waiter:
+    def test_slot_wait_retries_after_the_final_sleep(self):
+        first, second = self.folder / "slot-1.lock", self.folder / "slot-2.lock"
+        with lock_handle(first) as held_first, lock_handle(second) as held_second:
+            fcntl.flock(held_first, fcntl.LOCK_EX)
+            fcntl.flock(held_second, fcntl.LOCK_EX)
+            with lock_handle(first) as wait_first, lock_handle(second) as wait_second:
+                with patch.object(API["time"], "sleep", side_effect=lambda _: held_second.close()):
+                    with patch.object(API["time"], "monotonic", side_effect=[0, 1]):
+                        won = API["acquire_any"]([wait_first, wait_second], "rust", 0.1)
+                self.assertIs(won, wait_second)
+
+    def assert_admit_blocks_on(self, held):
+        with lock_handle(held) as holder:
             fcntl.flock(holder, fcntl.LOCK_EX)
-            with patch.object(API["time"], "sleep", side_effect=lambda _: holder.close()):
-                with patch.object(API["time"], "monotonic", side_effect=[0, 1]):
-                    API["acquire"](waiter, fcntl.LOCK_EX, "af-heavy", 0.1)
+            timer = threading.Timer(0.3, holder.close)
+            timer.start()
+            self.addCleanup(timer.cancel)
+            started = time.monotonic()
+            with patch.dict(API, pressure=lambda: 1), contextlib.ExitStack() as stack:
+                with patch.object(API["time"], "sleep", side_effect=AssertionError("polled")):
+                    level, shared = API["admit"](stack, self.folder, "client", True, started + 5)
+            self.assertGreaterEqual(time.monotonic() - started, 0.25)
+            self.assertEqual((level, shared), (1, True))
+
+    def test_admission_wait_blocks_without_polling(self):
+        self.assert_admit_blocks_on(self.folder / f"af-desk-{os.getuid()}-admission.lock")
+
+    def test_shared_wait_blocks_without_polling(self):
+        self.assert_admit_blocks_on(self.legacy)
+
+    def test_blocking_wait_ends_at_its_deadline(self):
+        script = (
+            "import fcntl, runpy, sys, time\n"
+            f"api = runpy.run_path({str(SCRIPT)!r})['run'].__globals__\n"
+            "handle = open(sys.argv[1], 'a+b', buffering=0)\n"
+            "started = time.monotonic()\n"
+            "try:\n"
+            "    api['acquire_blocking'](handle, fcntl.LOCK_EX, 'af-heavy', started + 0.2)\n"
+            "except TimeoutError as exc:\n"
+            "    waited = time.monotonic() - started\n"
+            "    sys.exit(0 if str(exc) == 'af-heavy' and 0.18 <= waited <= 1 else 3)\n"
+            "sys.exit(4)\n"
+        )
+        with lock_handle(self.legacy) as holder:
+            fcntl.flock(holder, fcntl.LOCK_EX)
+            done = subprocess.run([sys.executable, "-c", script, str(self.legacy)], timeout=10)
+        self.assertEqual(done.returncode, 0)
 
     def test_legacy_exclusion_in_both_directions(self):
         command = ["lockf", "-k", "-t", "0", str(self.legacy), "true"]
