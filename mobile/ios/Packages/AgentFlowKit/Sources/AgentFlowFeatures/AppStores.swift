@@ -550,6 +550,15 @@ public final class AppStores {
                     }
                 }
                 switch effect {
+                case .fetchCompletedUsage(let roomId):
+                    do {
+                        let snapshot = try await roomRepo.loadRoom(roomId: roomId).room
+                        guard connection == selfRoomConnection.current else { return }
+                        dispatch(.completedUsageLoaded(snapshot))
+                    } catch {
+                        guard connection == selfRoomConnection.current else { return }
+                        notifyIfUnauthorized(error)
+                    }
                 case .fetchRoom(let roomId):
                     let revision = deliveryChanges[roomId, default: 0]
                     do {
