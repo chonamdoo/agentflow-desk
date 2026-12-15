@@ -1,6 +1,7 @@
 package com.agentflow.mobile
 
 import android.os.Build
+import android.view.View
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.fillMaxSize
@@ -11,9 +12,18 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.toArgb
+import androidx.compose.ui.input.InputMode
+import androidx.compose.ui.input.InputModeManager
+import androidx.compose.ui.platform.LocalInputModeManager
+import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.test.assertCountEquals
 import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.assertIsFocused
 import androidx.compose.ui.test.getUnclippedBoundsInRoot
 import androidx.compose.ui.test.junit4.v2.createComposeRule
 import androidx.compose.ui.test.onAllNodesWithTag
@@ -22,15 +32,20 @@ import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performSemanticsAction
 import androidx.compose.ui.unit.dp
+import androidx.core.view.drawToBitmap
 import androidx.test.core.app.ApplicationProvider
+import com.agentflow.mobile.core.designsystem.theme.AgentFlowDarkColors
+import com.agentflow.mobile.core.designsystem.theme.AgentFlowLightColors
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowSpacing
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowTheme
 import com.agentflow.mobile.core.model.ChatAttachmentDraft
 import com.agentflow.mobile.prefs.DevicePrefs
 import com.agentflow.mobile.ui.components.UnifiedChatComposer
 import com.agentflow.mobile.ui.screens.AppDeviceConnectionUpdateEntryRow
+import com.agentflow.mobile.ui.screens.AppReleaseUpdateCard
 import com.agentflow.mobile.ui.screens.AppReleaseUpdateScreen
 import com.agentflow.mobile.ui.screens.AppUpdateHomeNoticeBanner
+import com.agentflow.mobile.ui.screens.GooglePlayUpdateGuideSheetContent
 import com.agentflow.mobile.update.AppInstallerVerification
 import com.agentflow.mobile.update.AppReleaseAvailability
 import com.agentflow.mobile.update.AppReleaseChannel
@@ -43,6 +58,7 @@ import com.agentflow.mobile.update.AppReleaseUpdateSource
 import com.agentflow.mobile.update.AppReleaseUpdateUiState
 import com.agentflow.mobile.update.AppReleaseUpdateViewModel
 import com.agentflow.mobile.update.GooglePlayAppReleaseUpdateSource
+import kotlin.math.roundToInt
 import kotlinx.collections.immutable.persistentListOf
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
@@ -62,6 +78,7 @@ import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.annotation.Config
+import org.robolectric.annotation.GraphicsMode
 
 @OptIn(ExperimentalCoroutinesApi::class)
 @RunWith(RobolectricTestRunner::class)
@@ -248,6 +265,82 @@ class AppReleaseUpdateStateAndUiTest {
             assertTrue(DevicePrefs(context).state.value.appUpdateAlertsEnabled)
         } finally {
             Dispatchers.resetMain()
+        }
+    }
+
+    @Test
+    @GraphicsMode(GraphicsMode.Mode.NATIVE)
+    fun updateAndSendActionsUseThemeInkAndNoticeTilesInBothThemes() {
+        var dark by mutableStateOf(true)
+        var guide by mutableStateOf(false)
+        lateinit var root: View
+        lateinit var inputModes: InputModeManager
+        val noticeFocus = FocusRequester()
+        val release = sampleRelease()
+        val state = AppReleaseUpdateUiState(
+            installedBuild = testBuild,
+            phase = AppReleasePhase.Available(release),
+            alertsEnabled = true,
+        )
+        composeRule.setContent {
+            AgentFlowTheme(darkTheme = dark) {
+                root = LocalView.current
+                inputModes = LocalInputModeManager.current
+                if (guide) {
+                    GooglePlayUpdateGuideSheetContent(release.channel, release.versionName, onClose = { guide = false })
+                } else {
+                    Column {
+                        AppUpdateHomeNoticeBanner(
+                            release.versionName,
+                            onOpenUpdates = {},
+                            modifier = Modifier.focusRequester(noticeFocus),
+                        )
+                        UnifiedChatComposer(
+                            value = "보낼 메시지",
+                            placeholder = "메시지 입력",
+                            canSend = true,
+                            isSending = false,
+                            onEdit = {},
+                            onSend = {},
+                        )
+                        AppReleaseUpdateCard(
+                            state = state,
+                            onCheckForUpdates = {},
+                            onToggleReleaseNotes = {},
+                            onOpenGuideSheet = { guide = true },
+                            onToggleDefer = {},
+                        )
+                    }
+                }
+            }
+        }
+
+        for (isDark in listOf(true, false)) {
+            dark = isDark
+            val colors = if (isDark) AgentFlowDarkColors else AgentFlowLightColors
+            fun assertPaint(tag: String, surface: Color, ink: Color, focused: Boolean = false) {
+                val bounds = composeRule.onNodeWithTag(tag, useUnmergedTree = true)
+                    .assertIsDisplayed().fetchSemanticsNode().boundsInRoot
+                val image = composeRule.runOnIdle { root.drawToBitmap() }
+                val width = bounds.width.roundToInt()
+                val height = bounds.height.roundToInt()
+                val pixels = IntArray(width * height)
+                image.getPixels(pixels, 0, width, bounds.left.roundToInt(), bounds.top.roundToInt(), width, height)
+                val sample = "dark=$isDark tag=$tag"
+                assertTrue(sample, pixels.count { it == surface.toArgb() } > pixels.size / 2)
+                assertTrue(sample, pixels.any { it == ink.toArgb() })
+                assertFalse(sample, pixels.any { it == colors.merged.toArgb() })
+                if (focused) assertTrue(sample, pixels.count { it == colors.ring.toArgb() } > width)
+            }
+            composeRule.runOnIdle { inputModes.requestInputMode(InputMode.Keyboard) }
+            composeRule.runOnIdle { noticeFocus.requestFocus() }
+            composeRule.onNodeWithTag("app-update-home-notice").assertIsFocused()
+            assertPaint("app-update-home-notice", colors.tileBg, colors.tileFg, focused = true)
+            assertPaint("composer-primary-action", colors.action, colors.actionInk)
+            assertPaint("app-update-guide-button", colors.action, colors.actionInk)
+            composeRule.onNodeWithTag("app-update-guide-button").performClick()
+            assertPaint("app-update-install-confirm", colors.action, colors.actionInk)
+            composeRule.onNodeWithTag("app-update-install-confirm").performClick()
         }
     }
 
