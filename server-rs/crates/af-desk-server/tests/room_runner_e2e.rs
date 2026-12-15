@@ -3456,9 +3456,13 @@ async fn room_bot_on_agy_executes_via_acp_stdio_without_print_flags() {
     let argv = fixture.invocation(1, "argv");
     let args: Vec<&str> = argv.lines().collect();
     assert_eq!(
-        args,
-        vec!["acp", "--stdio", "--process-per-session", "--sandbox"]
+        args[..4],
+        ["acp", "--stdio", "--process-per-session", "--sandbox"]
     );
+    assert_eq!(args.len(), 8, "{args:?}");
+    assert_eq!(args[4], "--gemini-dir");
+    assert!(args[5].ends_with("/data/agy-gated"), "{args:?}");
+    assert_eq!(args[6..], ["--app-data-dir", "review"]);
     assert!(!args.iter().any(|arg| *arg == "-p" || *arg == "--print"));
     fixture.finish().await;
 }

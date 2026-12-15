@@ -132,6 +132,7 @@ MODEL_MANIFEST="$REPO_ROOT/$MODEL_MANIFEST_REL"
 SERVER_TEST_TARGETS=(
   "provider_conformance"
   "agy_ro_failclosed_e2e"
+  "agy_review_home_e2e"
   "bot_resume_reseed_e2e"
   "bot_write_scope_e2e"
   "af_delegation_and_room_reply_target_e2e"
