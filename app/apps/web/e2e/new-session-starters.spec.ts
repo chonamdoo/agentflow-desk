@@ -709,3 +709,239 @@ process.exit(1);
     rmSync(stubRoot, { recursive: true, force: true });
   }
 });
+
+test("github-kind project suppresses starter issues on code -> manuscript material switch, preserves raw draft & attachment across undo, and sends 0 POSTs before explicit send", async ({
+  browser,
+}, testInfo) => {
+  const repoDir = makeTempGithubRemoteRepo(testInfo.outputPath("sc2-gh-materials-repo"));
+  mkdirSync(join(repoDir, "src"), { recursive: true });
+  mkdirSync(join(repoDir, "docs"), { recursive: true });
+  writeFileSync(join(repoDir, "src", "app.ts"), "export const ready = true;\n", "utf8");
+  writeFileSync(join(repoDir, "docs", "manuscript.md"), "# 1장 초고\n본문 초안입니다.\n", "utf8");
+  execFileSync("git", ["add", "src/app.ts", "docs/manuscript.md"], { cwd: repoDir });
+  execFileSync("git", ["commit", "-q", "-m", "add code and manuscript materials"], {
+    cwd: repoDir,
+  });
+
+  const context = await browser.newContext({ viewport: { width: 1440, height: 900 } });
+  const page = await context.newPage();
+  const sessionPosts: string[] = [];
+  const githubMutationPosts: string[] = [];
+  let createdProjectId: string | null = null;
+
+  try {
+    await page.goto(env("CODEDEN_E2E_LAUNCH_URL"));
+    const created = await api<{ project: { id: string; kind: string } }>(
+      page,
+      "POST",
+      "/projects",
+      {
+        source: { type: "local", path: repoDir },
+      },
+    );
+    createdProjectId = created.project.id;
+    expect(created.project.kind).toBe("github");
+
+    const materialsRes = await api<{
+      items: { materialId: string; kind: string; relPath: string }[];
+    }>(page, "GET", `/projects/${createdProjectId}/materials?limit=20`);
+    const codeMat = materialsRes.items.find((m) => m.relPath === "src/app.ts" && m.kind === "code");
+    const docMat = materialsRes.items.find(
+      (m) => m.relPath === "docs/manuscript.md" && m.kind === "document",
+    );
+    expect(codeMat, JSON.stringify(materialsRes.items)).toBeTruthy();
+    expect(docMat, JSON.stringify(materialsRes.items)).toBeTruthy();
+
+    page.on("request", (req) => {
+      if (req.method() === "POST") {
+        if (/\/api\/sessions(\b|\/)/.test(req.url())) {
+          sessionPosts.push(req.url());
+        }
+        if (/\/api\/projects\/[^/]+\/(github|starter-issues)/.test(req.url())) {
+          githubMutationPosts.push(req.url());
+        }
+      }
+    });
+
+    await page.goto(`${env("CODEDEN_E2E_URL")}/projects/${createdProjectId}/new`, {
+      waitUntil: "networkidle",
+    });
+    await expect(page.getByTestId("new-session-starters-panel")).toBeVisible();
+    await expect(page.getByTestId("starter-issue-status")).toBeVisible();
+    await expect(page.getByTestId("new-session-materials")).toBeVisible();
+
+    const ta = page.locator("textarea").first();
+    await page.getByTestId(`new-session-materials-select-${codeMat?.materialId}`).click();
+    await page.getByTestId("starter-reopen").click();
+    await expect(page.getByTestId("new-session-starters-panel")).toBeVisible();
+    await expect(page.getByTestId("starter-issue-status")).toBeVisible();
+
+    await ta.fill("");
+    await page.getByTestId(`new-session-materials-select-${docMat?.materialId}`).click();
+    await page.getByTestId("starter-reopen").click();
+    await expect(page.getByTestId("new-session-starters-panel")).toBeVisible();
+    await expect(page.getByTestId("starter-issues-section")).toHaveCount(0);
+    await expect(page.getByTestId("starter-issue-detail")).toHaveCount(0);
+    await expect(page.getByTestId("starter-issue-status")).toHaveCount(0);
+    await expect(page.getByTestId("starter-issue-detail-blocked")).toHaveCount(0);
+
+    await ta.fill("원고 초안 메모   ");
+    await page
+      .locator('input[type="file"]')
+      .first()
+      .setInputFiles({
+        name: "notes.txt",
+        mimeType: "text/plain",
+        buffer: Buffer.from("raw-attachment-742a", "utf8"),
+      });
+    await expect(page.getByRole("button", { name: "Remove notes.txt" })).toBeVisible();
+
+    await page.getByTestId("starter-reopen").click();
+    await page.getByTestId("starter-card-run_project").click();
+    const dialog = page.getByTestId("starter-overwrite-dialog");
+    await expect(dialog).toBeVisible();
+    await expect(dialog.getByTestId("starter-overwrite-preview")).toHaveText("원고 초안 메모   ");
+    await expect(dialog.getByTestId("starter-overwrite-attachments")).toContainText("1");
+    await dialog.getByTestId("starter-overwrite-append").click();
+    await expect(dialog).toBeHidden();
+
+    const appended = await ta.inputValue();
+    expect(appended.startsWith("원고 초안 메모   \n")).toBe(true);
+    await expect(page.getByRole("button", { name: "Remove notes.txt" })).toBeVisible();
+
+    await page.getByTestId("starter-undo-replace").click();
+    await expect(ta).toHaveValue("원고 초안 메모   ");
+    await expect(page.getByRole("button", { name: "Remove notes.txt" })).toBeVisible();
+
+    await ta.fill("");
+    await page.getByRole("button", { name: "Remove notes.txt" }).click();
+    await page.getByTestId(`new-session-materials-select-${codeMat?.materialId}`).click();
+    await page.getByTestId("starter-reopen").click();
+    await expect(page.getByTestId("starter-issue-status")).toBeVisible();
+
+    await expectNoHorizontalScroll(page, "github material switch 1440");
+    expect(sessionPosts).toEqual([]);
+    expect(githubMutationPosts).toEqual([]);
+  } finally {
+    if (createdProjectId) {
+      await api(page, "DELETE", `/projects/${createdProjectId}`).catch(() => {});
+    }
+    await context.close();
+  }
+});
+
+test("PM GitHub project hides starter issues on manuscript and event-notes switch, restores on code return, and preserves raw draft/attachment with 0 POSTs", async ({
+  browser,
+}) => {
+  const context = await browser.newContext({
+    viewport: { width: 1280, height: 800 },
+  });
+  const page = await context.newPage();
+  const repoDir = makeTempGithubRemoteRepo(
+    mkdtempSync(join(tmpdir(), "codeden-e2e-pm-mat-switch-")),
+  );
+  mkdirSync(join(repoDir, "src"), { recursive: true });
+  mkdirSync(join(repoDir, "docs"), { recursive: true });
+  mkdirSync(join(repoDir, "notes"), { recursive: true });
+  writeFileSync(join(repoDir, "src", "app.ts"), "export const ok = true;\n", "utf8");
+  writeFileSync(join(repoDir, "docs", "manuscript.md"), "# 1장 초고\n본문 원고\n", "utf8");
+  writeFileSync(join(repoDir, "notes", "event-plan.txt"), "행사 일정: 5월 세미나\n", "utf8");
+  execFileSync("git", ["add", "."], { cwd: repoDir });
+  execFileSync("git", ["commit", "-m", "add code manuscript and event notes"], { cwd: repoDir });
+
+  let createdProjectId = "";
+  const sessionPosts: string[] = [];
+  const githubMutationPosts: string[] = [];
+
+  try {
+    await page.goto(env("CODEDEN_E2E_LAUNCH_URL"));
+    const created = await api<{ project: { id: string; kind: string } }>(
+      page,
+      "POST",
+      "/projects",
+      {
+        source: { type: "local", path: repoDir },
+      },
+    );
+    createdProjectId = created.project.id;
+    expect(created.project.kind).toBe("github");
+
+    const materialsRes = await api<{
+      items: { materialId: string; kind: string; relPath: string }[];
+    }>(page, "GET", `/projects/${createdProjectId}/materials?limit=20`);
+    const codeMat = materialsRes.items.find((m) => m.relPath === "src/app.ts" && m.kind === "code");
+    const docMat = materialsRes.items.find(
+      (m) => m.relPath === "docs/manuscript.md" && m.kind === "document",
+    );
+    const eventMat = materialsRes.items.find(
+      (m) => m.relPath === "notes/event-plan.txt" && m.kind === "notes",
+    );
+    expect(codeMat, JSON.stringify(materialsRes.items)).toBeTruthy();
+    expect(docMat, JSON.stringify(materialsRes.items)).toBeTruthy();
+    expect(eventMat, JSON.stringify(materialsRes.items)).toBeTruthy();
+
+    page.on("request", (req) => {
+      if (req.method() === "POST") {
+        if (/\/api\/(sessions|orchestration|projects\/[^/]+\/pm)(\b|\/)/.test(req.url())) {
+          sessionPosts.push(req.url());
+        }
+        if (/\/api\/projects\/[^/]+\/(github|starter-issues)/.test(req.url())) {
+          githubMutationPosts.push(req.url());
+        }
+      }
+    });
+
+    await page.goto(`${env("CODEDEN_E2E_URL")}/projects/${createdProjectId}`, {
+      waitUntil: "networkidle",
+    });
+    await expect(page.getByTestId("pm-d-guide")).toBeVisible();
+    await expect(page.getByTestId("pm-starter-issues")).toHaveCount(1);
+    await expect(page.getByTestId("pm-materials")).toBeVisible();
+
+    const ta = page.locator("textarea").first();
+    await page.getByTestId(`pm-materials-select-${docMat?.materialId}`).click();
+    await expect(page.getByTestId("pm-starter-issues")).toHaveCount(0);
+
+    await ta.fill("");
+    await page.getByTestId(`pm-materials-select-${eventMat?.materialId}`).click();
+    await expect(page.getByTestId("pm-starter-issues")).toHaveCount(0);
+
+    await ta.fill("PM 원고 초안   ");
+    await page
+      .locator('input[type="file"]')
+      .first()
+      .setInputFiles({
+        name: "pm-notes.txt",
+        mimeType: "text/plain",
+        buffer: Buffer.from("raw-pm-attachment-775a", "utf8"),
+      });
+    await expect(page.getByRole("button", { name: "Remove pm-notes.txt" })).toBeVisible();
+
+    await page.getByTestId("pm-starter-writing").click();
+    const dialog = page.getByTestId("starter-overwrite-dialog");
+    await expect(dialog).toBeVisible();
+    await expect(dialog.getByTestId("starter-overwrite-preview")).toHaveText("PM 원고 초안   ");
+    await expect(dialog.getByTestId("starter-overwrite-attachments")).toContainText("1");
+    await dialog.getByTestId("starter-overwrite-append").click();
+    await expect(dialog).toBeHidden();
+
+    const appended = await ta.inputValue();
+    expect(appended.startsWith("PM 원고 초안   \n")).toBe(true);
+    await expect(page.getByRole("button", { name: "Remove pm-notes.txt" })).toBeVisible();
+
+    await ta.fill("");
+    await page.getByRole("button", { name: "Remove pm-notes.txt" }).click();
+    await page.getByTestId(`pm-materials-select-${codeMat?.materialId}`).click();
+    await expect(page.getByTestId("pm-starter-issues")).toHaveCount(1);
+
+    await expectNoHorizontalScroll(page, "pm github material switch 1280");
+    expect(sessionPosts).toEqual([]);
+    expect(githubMutationPosts).toEqual([]);
+  } finally {
+    if (createdProjectId) {
+      await api(page, "DELETE", `/projects/${createdProjectId}`).catch(() => {});
+    }
+    rmSync(repoDir, { recursive: true, force: true });
+    await context.close();
+  }
+});

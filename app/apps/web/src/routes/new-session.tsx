@@ -251,6 +251,7 @@ export function NewSessionPage({ projectId }: { projectId: string }) {
             blockKind={blockKind}
             draftEpoch={draftEpoch}
             liveStarterIssue={draft.starterIssue ?? null}
+            selectedMaterial={draft.materialRef ?? null}
             permissionGeneration={capturedGeneration}
             onDraftIssueChanged={start.clearIssueBlocked}
           />

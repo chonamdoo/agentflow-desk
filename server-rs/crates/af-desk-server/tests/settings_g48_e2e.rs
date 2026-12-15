@@ -319,23 +319,33 @@ async fn g48_updates_and_notes_read_settings_cache_and_changelog_honestly() {
     assert_eq!(initial["canRollback"], json!(false));
     assert_eq!(initial.get("error"), Some(&Value::Null));
 
-    fs::write(
-        h.data_dir.join("update-check.json"),
-        serde_json::to_string(&json!({
-            "latest": "1.3.0",
-            "checkedAt": "2026-12-07T00:00:00Z",
-            "notes": ["Release 1.3.0"]
-        }))
-        .unwrap(),
-    )
-    .expect("write update cache");
+    let seeded_cache = serde_json::to_string(&json!({
+        "latest": "1.3.0",
+        "checkedAt": "2026-12-07T00:00:00Z",
+        "notes": ["Release 1.3.0"]
+    }))
+    .unwrap();
+    fs::write(h.data_dir.join("update-check.json"), &seeded_cache).expect("write update cache");
 
-    let (st, available_res) = api_req(h.port(), Method::GET, "/api/updates", None).await;
-    assert_eq!(st, StatusCode::OK, "{available_res}");
-    assert_eq!(available_res["latest"], json!("1.3.0"));
-    assert_eq!(available_res["updateAvailable"], json!(true));
-    assert_eq!(available_res["available"], json!(true));
-    assert_eq!(available_res.get("error"), Some(&Value::Null));
+    let (st, unconfigured_cached) = api_req(h.port(), Method::GET, "/api/updates", None).await;
+    assert_eq!(st, StatusCode::OK, "{unconfigured_cached}");
+    assert_eq!(unconfigured_cached["latest"], json!("1.3.0"));
+    assert_eq!(
+        unconfigured_cached["checkedAt"],
+        json!("2026-12-07T00:00:00Z")
+    );
+    assert_eq!(unconfigured_cached["updateAvailable"], json!(false));
+    assert_eq!(unconfigured_cached["available"], json!(false));
+    assert!(
+        unconfigured_cached["error"]
+            .as_str()
+            .is_some_and(|msg| msg.contains("AFDESK_UPDATE_CHECK_URL")),
+        "{unconfigured_cached}"
+    );
+    assert_eq!(
+        fs::read_to_string(h.data_dir.join("update-check.json")).expect("read cache"),
+        seeded_cache
+    );
 
     let (st, _) = api_req(
         h.port(),
@@ -1306,6 +1316,208 @@ mod updates_boundary_e2e {
             assert_eq!(res["updateAvailable"], json!(false));
             assert_eq!(res["available"], json!(false));
         }
+
+        feed_task.abort();
+    }
+
+    #[tokio::test]
+    async fn updates_plain_get_and_readonly_suppress_stale_cache_without_feed_url_and_preserve_checked_at()
+     {
+        let feed_hits = Arc::new(AtomicUsize::new(0));
+        let feed_mode = Arc::new(AtomicUsize::new(0));
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let feed_port = listener.local_addr().expect("addr").port();
+        let hits_srv = Arc::clone(&feed_hits);
+        let mode_srv = Arc::clone(&feed_mode);
+        let feed_task = tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let hits_conn = Arc::clone(&hits_srv);
+                let mode_conn = Arc::clone(&mode_srv);
+                tokio::spawn(async move {
+                    hits_conn.fetch_add(1, Ordering::SeqCst);
+                    let mut buf = [0u8; 1024];
+                    let _ = sock.read(&mut buf).await;
+                    let (status, body) = match mode_conn.load(Ordering::SeqCst) {
+                        0 => ("503 Service Unavailable", r#"{"error":"upstream down"}"#),
+                        _ => (
+                            "200 OK",
+                            r#"{"product":"agentflow-desk","channel":"stable","version":"0.7.16","notes":["Recovered 0.7.16"]}"#,
+                        ),
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let seeded_raw = serde_json::to_string(&json!({
+            "latest": "0.7.15",
+            "channel": "stable",
+            "checkedAt": "2026-12-07T00:00:00Z",
+            "lastSuccessAt": "2026-12-07T00:00:00Z",
+            "notes": ["Cached 0.7.15"]
+        }))
+        .unwrap();
+
+        for (label, feed_opt) in [("unset-feed", None), ("blank-feed", Some("   "))] {
+            let root = make_temp_root(label);
+            let srv =
+                spawn_real_server_in_root(root, true, "0.7.14", feed_opt, Some("stable")).await;
+            let cache_path = srv.data_dir.join("update-check.json");
+            fs::write(&cache_path, &seeded_raw).expect("seed stale cache");
+            let ro_token = pair_mobile_token(srv.port, "mobile:readonly", "Pixel-RO-Unset").await;
+
+            let (st, owner_get) = api_req(srv.port, Method::GET, "/api/updates", None).await;
+            assert_eq!(st, StatusCode::OK, "{label}: {owner_get}");
+            assert_eq!(owner_get["latest"], json!("0.7.15"));
+            assert_eq!(owner_get["checkedAt"], json!("2026-12-07T00:00:00Z"));
+            assert_eq!(owner_get["updateAvailable"], json!(false));
+            assert_eq!(owner_get["available"], json!(false));
+            assert!(
+                owner_get["error"]
+                    .as_str()
+                    .is_some_and(|e| e.contains("AFDESK_UPDATE_CHECK_URL")),
+                "{label}: {owner_get}"
+            );
+            assert_eq!(fs::read_to_string(&cache_path).expect("disk"), seeded_raw);
+
+            let (st, ro_get) =
+                api_req_token(srv.port, Some(&ro_token), Method::GET, "/api/updates", None).await;
+            assert_eq!(st, StatusCode::OK, "{label}: {ro_get}");
+            assert_eq!(ro_get["latest"], json!("0.7.15"));
+            assert_eq!(ro_get["checkedAt"], json!("2026-12-07T00:00:00Z"));
+            assert_eq!(ro_get["updateAvailable"], json!(false));
+            assert_eq!(ro_get["available"], json!(false));
+            assert!(
+                ro_get["error"]
+                    .as_str()
+                    .is_some_and(|e| e.contains("AFDESK_UPDATE_CHECK_URL")),
+                "{label}: {ro_get}"
+            );
+            assert_eq!(fs::read_to_string(&cache_path).expect("disk"), seeded_raw);
+
+            let (st, ro_refresh) = api_req_token(
+                srv.port,
+                Some(&ro_token),
+                Method::GET,
+                "/api/updates?refresh=1",
+                None,
+            )
+            .await;
+            assert_eq!(st, StatusCode::FORBIDDEN, "{label}: {ro_refresh}");
+            assert_eq!(ro_refresh["error"]["code"], json!("forbidden"));
+            assert_eq!(fs::read_to_string(&cache_path).expect("disk"), seeded_raw);
+        }
+        assert_eq!(feed_hits.load(Ordering::SeqCst), 0);
+
+        let canary_root = make_temp_root("unset-feed-channel-iso");
+        let canary_srv =
+            spawn_real_server_in_root(canary_root, true, "0.7.14", None, Some("canary")).await;
+        let canary_cache = canary_srv.data_dir.join("update-check.json");
+        fs::write(&canary_cache, &seeded_raw).expect("seed stable cache on canary");
+        let (st, canary_get) = api_req(canary_srv.port, Method::GET, "/api/updates", None).await;
+        assert_eq!(st, StatusCode::OK, "{canary_get}");
+        assert_eq!(canary_get["latest"], Value::Null);
+        assert_eq!(canary_get["checkedAt"], Value::Null);
+        assert_eq!(canary_get["error"], Value::Null);
+        assert_eq!(canary_get["updateAvailable"], json!(false));
+        assert_eq!(canary_get["available"], json!(false));
+        assert_eq!(fs::read_to_string(&canary_cache).expect("disk"), seeded_raw);
+
+        let feed_url = format!("http://127.0.0.1:{feed_port}/feed.json");
+        let configured_root = make_temp_root("configured-feed-positive");
+        let configured_srv = spawn_real_server_in_root(
+            configured_root,
+            true,
+            "0.7.14",
+            Some(&feed_url),
+            Some("stable"),
+        )
+        .await;
+        let configured_cache = configured_srv.data_dir.join("update-check.json");
+        fs::write(&configured_cache, &seeded_raw).expect("seed configured cache");
+        let ro_cfg =
+            pair_mobile_token(configured_srv.port, "mobile:readonly", "Pixel-RO-Cfg").await;
+
+        let (st, pos_owner) = api_req(configured_srv.port, Method::GET, "/api/updates", None).await;
+        assert_eq!(st, StatusCode::OK, "{pos_owner}");
+        assert_eq!(pos_owner["latest"], json!("0.7.15"));
+        assert_eq!(pos_owner["checkedAt"], json!("2026-12-07T00:00:00Z"));
+        assert_eq!(pos_owner["updateAvailable"], json!(true));
+        assert_eq!(pos_owner["available"], json!(true));
+        assert_eq!(pos_owner["error"], Value::Null);
+        assert_eq!(feed_hits.load(Ordering::SeqCst), 0);
+        assert_eq!(
+            fs::read_to_string(&configured_cache).expect("disk"),
+            seeded_raw
+        );
+
+        let (st, pos_ro) = api_req_token(
+            configured_srv.port,
+            Some(&ro_cfg),
+            Method::GET,
+            "/api/updates",
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{pos_ro}");
+        assert_eq!(pos_ro["updateAvailable"], json!(true));
+        assert_eq!(pos_ro["available"], json!(true));
+        assert_eq!(pos_ro["checkedAt"], json!("2026-12-07T00:00:00Z"));
+        assert_eq!(feed_hits.load(Ordering::SeqCst), 0);
+
+        let (st, ro_cfg_refresh) = api_req_token(
+            configured_srv.port,
+            Some(&ro_cfg),
+            Method::GET,
+            "/api/updates?refresh=1",
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::FORBIDDEN, "{ro_cfg_refresh}");
+        assert_eq!(feed_hits.load(Ordering::SeqCst), 0);
+
+        let (st, err_refresh) = api_req(
+            configured_srv.port,
+            Method::GET,
+            "/api/updates?refresh=1",
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{err_refresh}");
+        assert_eq!(feed_hits.load(Ordering::SeqCst), 1);
+        assert_eq!(err_refresh["checkedAt"], json!("2026-12-07T00:00:00Z"));
+        assert_eq!(err_refresh["updateAvailable"], json!(false));
+        assert_eq!(err_refresh["available"], json!(false));
+        assert!(
+            err_refresh["error"]
+                .as_str()
+                .is_some_and(|e| e.contains("HTTP 503")),
+            "{err_refresh}"
+        );
+
+        feed_mode.store(1, Ordering::SeqCst);
+        let (st, rec_refresh) = api_req(
+            configured_srv.port,
+            Method::GET,
+            "/api/updates?refresh=1",
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{rec_refresh}");
+        assert_eq!(feed_hits.load(Ordering::SeqCst), 2);
+        assert_eq!(rec_refresh["latest"], json!("0.7.16"));
+        assert_eq!(rec_refresh["updateAvailable"], json!(true));
+        assert_eq!(rec_refresh["available"], json!(true));
+        assert_eq!(rec_refresh["error"], Value::Null);
+        assert_ne!(rec_refresh["checkedAt"], json!("2026-12-07T00:00:00Z"));
 
         feed_task.abort();
     }

@@ -32,6 +32,8 @@ import com.agentflow.mobile.core.designsystem.components.WorkingCardModel
 import com.agentflow.mobile.core.designsystem.components.WorkingCopy
 import com.agentflow.mobile.core.designsystem.components.WorkingDetails
 import com.agentflow.mobile.core.designsystem.components.WorkingFileRead
+import com.agentflow.mobile.core.designsystem.components.WorkingNote
+import com.agentflow.mobile.core.designsystem.components.WorkingNoteKind
 import com.agentflow.mobile.core.designsystem.components.WorkingRoomStack
 import com.agentflow.mobile.core.designsystem.components.WorkingStage
 import com.agentflow.mobile.core.designsystem.components.WorkingStatus
@@ -308,6 +310,51 @@ class SpacingMigrationLayoutBoundsTest {
             assertTrue("card right <= 360.5dp", cardBounds.right.value <= 360.5f)
             assertTrue("notice right <= 360.5dp", noticeBounds.right.value <= 360.5f)
             assertTrue("snackbar right <= 360.5dp", snackBounds.right.value <= 360.5f)
+        }
+    }
+
+    @Test
+    fun workingNoteRowExact15dpHorizontalInsetsAndWrappingHoldInNarrowAndNormalDarkAndLight() {
+        var darkTheme by mutableStateOf(true)
+        var widthDp by mutableStateOf(360)
+        val noteModel = WorkingCardModel(
+            id = "wc-note-1035",
+            stage = WorkingStage.USING_TOOL,
+            status = WorkingStatus.DONE,
+            note = WorkingNote(
+                kind = WorkingNoteKind.WARN,
+                leadBold = "여백 정합 점검:",
+                body = "좁은 화면과 일반 화면에서 줄바꿈과 좌우 15dp 여백 대칭을 확인합니다.",
+            ),
+        )
+        composeRule.setContent {
+            AgentFlowTheme(darkTheme = darkTheme) {
+                Column(modifier = Modifier.width(widthDp.dp)) {
+                    WorkingCard(
+                        model = noteModel,
+                        modifier = Modifier.testTag("working-card-note-1035"),
+                    )
+                }
+            }
+        }
+        for (targetWidth in listOf(320, 360)) {
+            widthDp = targetWidth
+            for (isDark in listOf(true, false)) {
+                darkTheme = isDark
+                pumpFrames()
+                val cardBounds = composeRule.onNodeWithTag("working-card-note-1035").assertIsDisplayed().getUnclippedBoundsInRoot()
+                val iconBounds = composeRule.onNodeWithTag("working-note-icon", useUnmergedTree = true).getUnclippedBoundsInRoot()
+                val textBounds = composeRule.onNodeWithTag("working-note-text", useUnmergedTree = true).getUnclippedBoundsInRoot()
+                val leftPad = (iconBounds.left - cardBounds.left).value
+                val rightPad = (cardBounds.right - textBounds.right).value
+                val symDiff = abs(leftPad - rightPad)
+                val textHeight = (textBounds.bottom - textBounds.top).value
+                println("BOUNDS working-note width=$targetWidth dark=$isDark leftPad=$leftPad rightPad=$rightPad symDiff=$symDiff textH=$textHeight")
+                assertTrue("WorkingNoteRow left pad != 15dp (actual=$leftPad)", abs(leftPad - 15f) <= 1.5f)
+                assertTrue("WorkingNoteRow right pad != 15dp (actual=$rightPad)", abs(rightPad - 15f) <= 1.5f)
+                assertTrue("WorkingNoteRow horizontal pads asymmetric ($symDiff)", symDiff <= 1.5f)
+                assertTrue("WorkingNoteRow text clipped", textBounds.right.value <= cardBounds.right.value + 0.5f && textHeight > 0f)
+            }
         }
     }
 }
