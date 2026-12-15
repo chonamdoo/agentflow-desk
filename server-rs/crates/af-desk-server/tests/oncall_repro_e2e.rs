@@ -2526,6 +2526,16 @@ async fn c44_oncall_repro_runs_on_real_qa_lease_with_dedupe_fencing_node_device_
         C44_EVIDENCE_PNG,
     )
     .await;
+    let (st, _, bad_summary) = send_request_raw(
+        port,
+        "PUT",
+        &format!("{job2}/artifacts/summary.json"),
+        Some(&node_b),
+        Some(&json!([1, 2])),
+    )
+    .await;
+    assert_eq!(st, StatusCode::UNPROCESSABLE_ENTITY, "{bad_summary}");
+    assert_eq!(bad_summary["error"]["code"], "invalid_summary_json");
     upload_file(
         port,
         &node_b,

@@ -3340,6 +3340,17 @@ async fn handle_qa(
                         ctx.skip_csp,
                     ));
                 }
+                if aid == af_desk_db::qa_nodes_leases::QA_SUMMARY_JSON_ARTIFACT_ID
+                    && !serde_json::from_slice::<Value>(ctx.body).is_ok_and(|v| v.is_object())
+                {
+                    return Some(json_error_opts(
+                        StatusCode::UNPROCESSABLE_ENTITY,
+                        "invalid_summary_json",
+                        "summary.json must be a JSON object",
+                        ctx.csp_host,
+                        ctx.skip_csp,
+                    ));
+                }
                 let qa_root = ctx.data_dir.join("qa-artifacts");
                 let rel = format!("{rid}/{plat}/{att}/{aid}");
                 if fs::create_dir_all(&qa_root).is_err() {

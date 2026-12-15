@@ -569,6 +569,13 @@ fn repro_fail_needs_intact_summary_json_and_report_under_the_server_root() {
         "evidence_missing"
     );
     std::fs::write(&report_file, b"repro evidence bytes").expect("restore report");
+    let shot = root.join("oncall-p8/android/1/repro-shot.png");
+    std::fs::write(&shot, b"screen bytez").expect("same-size tamper of an extra file");
+    assert_eq!(
+        code(submit().expect_err("tampered extra evidence file")),
+        "evidence_missing"
+    );
+    std::fs::write(&shot, b"screen bytes").expect("restore screenshot");
     let ok = submit().expect("intact summary and report");
     assert_eq!(ok["verdict"], "FAIL");
     assert_eq!(
