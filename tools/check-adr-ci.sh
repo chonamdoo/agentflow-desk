@@ -182,6 +182,7 @@ SERVER_TEST_TARGETS=(
   "project_materials_e2e"
   "review_entitlement_race"
   "review_round_parallel_merge_gate"
+  "lsp_manager_ls7_e2e"
 )
 
 SERVER_LIB_TEST_FILTERS=(

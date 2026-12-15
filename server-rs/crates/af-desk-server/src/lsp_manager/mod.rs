@@ -1,4 +1,5 @@
 pub mod bridge;
+pub mod evidence;
 pub mod install;
 pub mod jsonrpc;
 pub mod path_guard;
@@ -23,6 +24,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::sync::{Mutex, OnceCell, RwLock, watch};
 
+use evidence::{AdvertisedLspCapabilities, LSP_EVIDENCE_SOURCE, LspCapabilityOp};
 use install::{
     BinaryOrigin, CompatibilityState, InstallArtifactSource, InstallBinding, InstallLifecycleState,
     LspInstallCoordinator, LspLanguage, ManualInstallGuide, VerifiedHttpsArtifactSource,
@@ -155,9 +157,12 @@ pub struct LspReadRequest {
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct LspReadResponse {
+    pub source: &'static str,
     pub language: LspLanguage,
     pub worktree_root: String,
     pub operation: ReadQueryKind,
+    pub supported: bool,
+    pub advertised_capabilities: AdvertisedLspCapabilities,
     pub position_encoding: PositionEncoding,
     pub pid: u32,
     pub locations: Vec<NormalizedLocation>,
@@ -180,6 +185,7 @@ pub struct InstanceSnapshot {
     pub active_requests: usize,
     pub idle_ms: u64,
     pub position_encoding: PositionEncoding,
+    pub advertised_capabilities: AdvertisedLspCapabilities,
     pub open_documents: usize,
     pub cache_dir: String,
 }
@@ -471,6 +477,7 @@ impl LspManager {
                 active_requests: inst.active_requests.load(Ordering::Acquire),
                 idle_ms: inst.idle_duration().as_millis() as u64,
                 position_encoding: inst.connection.position_encoding(),
+                advertised_capabilities: inst.connection.effective_capabilities(),
                 open_documents: inst.connection.open_document_count().await,
                 cache_dir: inst.cache_dir.display().to_string(),
             });
@@ -587,6 +594,32 @@ impl LspManager {
         self.ensure_operational().await
     }
 
+    pub async fn worktree_advertised_capabilities_by_language(
+        &self,
+        worktree_root: &str,
+    ) -> BTreeMap<LspLanguage, AdvertisedLspCapabilities> {
+        let mut by_lang = BTreeMap::new();
+        let Ok(canonical) = CanonicalWorktreeRoot::parse(worktree_root) else {
+            return by_lang;
+        };
+        let target_root = canonical.path();
+        let active: Vec<Arc<ManagedInstance>> = {
+            let guard = self.instances.lock().await;
+            guard
+                .values()
+                .filter(|inst| inst.key.worktree_root == target_root)
+                .cloned()
+                .collect()
+        };
+        for inst in active {
+            if inst.is_exited().await {
+                continue;
+            }
+            by_lang.insert(inst.key.language, inst.connection.effective_capabilities());
+        }
+        by_lang
+    }
+
     pub async fn query(self: &Arc<Self>, req: LspReadRequest) -> Result<LspReadResponse, LspError> {
         if let Some(raw_method) = req.raw_method.as_deref() {
             validate_readonly_method(raw_method)?;
@@ -604,8 +637,33 @@ impl LspManager {
 
         let (instance, _guard) = self.get_or_spawn_with_guard(&key, &root).await?;
         let lang_id = req.language.as_str();
+        let initial_caps = instance.connection.effective_capabilities();
+        let cap_op = LspCapabilityOp::from_read_query_kind(req.operation);
 
         let result: Result<LspReadResponse, LspError> = async {
+            if !matches!(req.operation, ReadQueryKind::Diagnostics)
+                && !initial_caps.supports(cap_op)
+            {
+                if let Some(raw_path) = req.path.as_deref() {
+                    let _ = root.resolve_document(raw_path)?;
+                }
+                return Ok(LspReadResponse {
+                    source: LSP_EVIDENCE_SOURCE,
+                    language: req.language,
+                    worktree_root: root.path().display().to_string(),
+                    operation: req.operation,
+                    supported: false,
+                    advertised_capabilities: initial_caps,
+                    position_encoding: instance.connection.position_encoding(),
+                    pid: instance.pid,
+                    locations: Vec::new(),
+                    symbols: Vec::new(),
+                    diagnostics: Vec::new(),
+                    hover: None,
+                    diagnostics_generation: None,
+                    document_version: None,
+                });
+            }
             match req.operation {
                 ReadQueryKind::Definition => {
                     let raw_path = req.path.as_deref().ok_or_else(|| {
@@ -628,9 +686,12 @@ impl LspManager {
                         })
                         .await?;
                     Ok(LspReadResponse {
+                        source: LSP_EVIDENCE_SOURCE,
                         language: req.language,
                         worktree_root: root.path().display().to_string(),
                         operation: req.operation,
+                        supported: true,
+                        advertised_capabilities: instance.connection.effective_capabilities(),
                         position_encoding: instance.connection.position_encoding(),
                         pid: instance.pid,
                         locations,
@@ -665,9 +726,12 @@ impl LspManager {
                         )
                         .await?;
                     Ok(LspReadResponse {
+                        source: LSP_EVIDENCE_SOURCE,
                         language: req.language,
                         worktree_root: root.path().display().to_string(),
                         operation: req.operation,
+                        supported: true,
+                        advertised_capabilities: instance.connection.effective_capabilities(),
                         position_encoding: instance.connection.position_encoding(),
                         pid: instance.pid,
                         locations,
@@ -699,9 +763,12 @@ impl LspManager {
                         })
                         .await?;
                     Ok(LspReadResponse {
+                        source: LSP_EVIDENCE_SOURCE,
                         language: req.language,
                         worktree_root: root.path().display().to_string(),
                         operation: req.operation,
+                        supported: true,
+                        advertised_capabilities: instance.connection.effective_capabilities(),
                         position_encoding: instance.connection.position_encoding(),
                         pid: instance.pid,
                         locations: Vec::new(),
@@ -726,9 +793,12 @@ impl LspManager {
                         .document_symbols(&doc, lang_id, req.buffer_text.as_deref(), timeout)
                         .await?;
                     Ok(LspReadResponse {
+                        source: LSP_EVIDENCE_SOURCE,
                         language: req.language,
                         worktree_root: root.path().display().to_string(),
                         operation: req.operation,
+                        supported: true,
+                        advertised_capabilities: instance.connection.effective_capabilities(),
                         position_encoding: instance.connection.position_encoding(),
                         pid: instance.pid,
                         locations: Vec::new(),
@@ -746,9 +816,12 @@ impl LspManager {
                         .workspace_symbols(query, timeout)
                         .await?;
                     Ok(LspReadResponse {
+                        source: LSP_EVIDENCE_SOURCE,
                         language: req.language,
                         worktree_root: root.path().display().to_string(),
                         operation: req.operation,
+                        supported: true,
+                        advertised_capabilities: instance.connection.effective_capabilities(),
                         position_encoding: instance.connection.position_encoding(),
                         pid: instance.pid,
                         locations: Vec::new(),
@@ -777,10 +850,14 @@ impl LspManager {
                             timeout,
                         )
                         .await?;
+                    let eff_caps = instance.connection.effective_capabilities();
                     Ok(LspReadResponse {
+                        source: LSP_EVIDENCE_SOURCE,
                         language: req.language,
                         worktree_root: root.path().display().to_string(),
                         operation: req.operation,
+                        supported: eff_caps.diagnostics,
+                        advertised_capabilities: eff_caps,
                         position_encoding: instance.connection.position_encoding(),
                         pid: instance.pid,
                         locations: Vec::new(),

@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::net::Ipv4Addr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -9,8 +10,12 @@ use tokio::net::TcpListener;
 use tokio::task::JoinHandle;
 use uuid::Uuid;
 
+use super::evidence::{
+    AdvertisedLspCapabilities, BoundedEvidenceLimits, LSP_EVIDENCE_SOURCE, LSP_FALLBACK_TOOLS,
+    LspCapabilityOp, allowed_languages_for_op, bound_reply_payload, build_evidence_value_for_reply,
+    detect_worktree_languages, validate_readonly_evidence_request,
+};
 use super::install::LspLanguage;
-use super::jsonrpc::ReadQueryKind;
 use super::path_guard::CanonicalWorktreeRoot;
 use super::{LspManager, LspReadRequest};
 use crate::capability::{State, lsp_bridge_state_for_turn};
@@ -248,7 +253,12 @@ async fn dispatch_lsp_bridge_rpc(turn: &BoundLspBridgeTurn, body: &Bytes) -> Mcp
                 "error": {
                     "code": -32003,
                     "message": "LSP bridge is disabled",
-                    "data": { "code": "lsp_disabled" }
+                    "data": {
+                        "code": "lsp_disabled",
+                        "source": LSP_EVIDENCE_SOURCE,
+                        "status": "disabled_fallback",
+                        "fallbackTools": LSP_FALLBACK_TOOLS,
+                    }
                 }
             }),
         );
@@ -262,7 +272,12 @@ async fn dispatch_lsp_bridge_rpc(turn: &BoundLspBridgeTurn, body: &Bytes) -> Mcp
                 "error": {
                     "code": -32003,
                     "message": "Emergency stop is active; LSP bridge is blocked",
-                    "data": { "code": "estop_active" }
+                    "data": {
+                        "code": "estop_active",
+                        "source": LSP_EVIDENCE_SOURCE,
+                        "status": "disabled_fallback",
+                        "fallbackTools": LSP_FALLBACK_TOOLS,
+                    }
                 }
             }),
         );
@@ -299,14 +314,22 @@ async fn dispatch_lsp_bridge_rpc(turn: &BoundLspBridgeTurn, body: &Bytes) -> Mcp
                 "result": {}
             }),
         ),
-        "tools/list" => rpc_json(
-            StatusCode::OK,
-            &json!({
-                "jsonrpc": "2.0",
-                "id": id,
-                "result": { "tools": bridge_tool_schemas() }
-            }),
-        ),
+        "tools/list" => {
+            let running_caps = turn
+                .manager
+                .worktree_advertised_capabilities_by_language(&turn.worktree_root)
+                .await;
+            let applicable_languages =
+                detect_worktree_languages(Path::new(&turn.worktree_root), &running_caps);
+            rpc_json(
+                StatusCode::OK,
+                &json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "result": { "tools": bridge_tool_schemas(&applicable_languages, &running_caps) }
+                }),
+            )
+        }
         "tools/call" => handle_tool_call(turn, id, parsed.get("params")).await,
         other => rpc_json(
             StatusCode::OK,
@@ -334,28 +357,13 @@ async fn handle_tool_call(
     let Some(tool_name) = params.get("name").and_then(Value::as_str) else {
         return rpc_error(id, -32602, "invalid_lsp_request", "Missing tool name");
     };
-    let operation = match tool_name {
-        LSP_TOOL_DEFINITION => ReadQueryKind::Definition,
-        LSP_TOOL_REFERENCES => ReadQueryKind::References,
-        LSP_TOOL_HOVER => ReadQueryKind::Hover,
-        LSP_TOOL_DOCUMENT_SYMBOLS => ReadQueryKind::DocumentSymbols,
-        LSP_TOOL_WORKSPACE_SYMBOLS => ReadQueryKind::WorkspaceSymbols,
-        LSP_TOOL_DIAGNOSTICS => ReadQueryKind::Diagnostics,
-        other => {
-            return rpc_error(
-                id,
-                -32601,
-                "lsp_write_forbidden",
-                &format!("Tool `{other}` is not allowlisted on read-only afdesk_lsp bridge"),
-            );
-        }
-    };
     let args = params
         .get("arguments")
         .and_then(Value::as_object)
         .cloned()
         .unwrap_or_default();
     if let Some(raw_method) = args.get("rawMethod").and_then(Value::as_str) {
+        let _ = validate_readonly_evidence_request(tool_name, Some(raw_method));
         return rpc_error(
             id,
             -32602,
@@ -363,6 +371,12 @@ async fn handle_tool_call(
             &format!("Raw LSP method `{raw_method}` is forbidden on read-only bridge"),
         );
     }
+    let cap_op = match validate_readonly_evidence_request(tool_name, None) {
+        Ok(op) => op,
+        Err(err) => return rpc_error(id, -32601, err.code, &err.message),
+    };
+    let operation = cap_op.to_read_query_kind();
+    let limits = BoundedEvidenceLimits::clamped_from_args(&args);
     if let Some(requested_root) = args.get("worktreeRoot").and_then(Value::as_str) {
         let trimmed = requested_root.trim();
         if !trimmed.is_empty() && trimmed != turn.worktree_root {
@@ -406,12 +420,25 @@ async fn handle_tool_call(
             .map(str::to_string),
         timeout_ms: args.get("timeoutMs").and_then(Value::as_u64),
     };
-    match turn.manager.query(req).await {
+    match turn.manager.query(req.clone()).await {
         Ok(reply) => {
+            let evidence = match CanonicalWorktreeRoot::parse(&turn.worktree_root) {
+                Ok(canonical_root) => {
+                    build_evidence_value_for_reply(&canonical_root, &req, &reply, limits)
+                }
+                Err(_) => json!({
+                    "source": LSP_EVIDENCE_SOURCE,
+                    "status": "disabled_fallback",
+                    "fallbackTools": LSP_FALLBACK_TOOLS,
+                }),
+            };
+            let bounded_reply = bound_reply_payload(reply, limits);
             let structured = json!({
+                "source": LSP_EVIDENCE_SOURCE,
                 "sessionId": turn.session_id,
                 "projectId": turn.project_id,
-                "result": reply,
+                "result": bounded_reply,
+                "evidence": evidence,
             });
             let text = serde_json::to_string(&structured).unwrap_or_else(|_| "{}".to_string());
             rpc_json(
@@ -429,6 +456,8 @@ async fn handle_tool_call(
         }
         Err(err) => {
             let err_payload = json!({
+                "source": LSP_EVIDENCE_SOURCE,
+                "fallbackTools": LSP_FALLBACK_TOOLS,
                 "error": {
                     "code": err.code,
                     "message": err.message,
@@ -471,30 +500,61 @@ fn rpc_json(status: StatusCode, body: &Value) -> McpResponse {
     json_response_opts(status, body, None, true)
 }
 
-fn bridge_tool_schemas() -> Value {
-    let lang_prop = json!({
-        "type": "string",
-        "enum": ["rust", "typescript", "kotlin", "swift"]
+fn bridge_tool_schemas(
+    applicable_languages: &[LspLanguage],
+    running_caps: &BTreeMap<LspLanguage, AdvertisedLspCapabilities>,
+) -> Value {
+    let readonly_annotations = json!({
+        "readOnlyHint": true,
+        "destructiveHint": false,
+        "idempotentHint": true,
+        "openWorldHint": false
     });
-    json!([
-        {
-            "name": LSP_TOOL_DEFINITION,
-            "description": "Read-only LSP go-to-definition within the session canonical worktree",
-            "inputSchema": {
-                "type": "object",
-                "required": ["language", "path", "line", "character"],
-                "properties": {
-                    "language": lang_prop,
-                    "path": { "type": "string" },
-                    "line": { "type": "integer", "minimum": 0 },
-                    "character": { "type": "integer", "minimum": 0 }
-                }
-            }
-        },
-        {
-            "name": LSP_TOOL_REFERENCES,
-            "description": "Read-only LSP find-references within the session canonical worktree",
-            "inputSchema": {
+    let mut tools = Vec::new();
+    let specs = [
+        (
+            LspCapabilityOp::Definition,
+            LSP_TOOL_DEFINITION,
+            "Read-only shared afdesk_lsp_manager go-to-definition returning bounded hashed evidence within the session canonical worktree",
+        ),
+        (
+            LspCapabilityOp::References,
+            LSP_TOOL_REFERENCES,
+            "Read-only shared afdesk_lsp_manager find-references returning bounded hashed evidence within the session canonical worktree",
+        ),
+        (
+            LspCapabilityOp::Hover,
+            LSP_TOOL_HOVER,
+            "Read-only shared afdesk_lsp_manager hover documentation returning bounded hashed evidence within the session canonical worktree",
+        ),
+        (
+            LspCapabilityOp::DocumentSymbols,
+            LSP_TOOL_DOCUMENT_SYMBOLS,
+            "Read-only shared afdesk_lsp_manager document symbols returning bounded hashed evidence within the session canonical worktree",
+        ),
+        (
+            LspCapabilityOp::WorkspaceSymbols,
+            LSP_TOOL_WORKSPACE_SYMBOLS,
+            "Read-only shared afdesk_lsp_manager workspace symbols returning bounded hashed evidence within the session canonical worktree",
+        ),
+        (
+            LspCapabilityOp::Diagnostics,
+            LSP_TOOL_DIAGNOSTICS,
+            "Read-only shared afdesk_lsp_manager diagnostics returning bounded hashed evidence within the session canonical worktree",
+        ),
+    ];
+
+    for (op, name, description) in specs {
+        let allowed_langs = allowed_languages_for_op(applicable_languages, running_caps, op);
+        if allowed_langs.is_empty() {
+            continue;
+        }
+        let lang_prop = json!({
+            "type": "string",
+            "enum": allowed_langs
+        });
+        let input_schema = match op {
+            LspCapabilityOp::Definition => json!({
                 "type": "object",
                 "required": ["language", "path", "line", "character"],
                 "properties": {
@@ -502,59 +562,82 @@ fn bridge_tool_schemas() -> Value {
                     "path": { "type": "string" },
                     "line": { "type": "integer", "minimum": 0 },
                     "character": { "type": "integer", "minimum": 0 },
-                    "includeDeclaration": { "type": "boolean" }
+                    "bufferText": { "type": "string" },
+                    "maxItems": { "type": "integer", "minimum": 1, "maximum": 25 },
+                    "maxSnippetLines": { "type": "integer", "minimum": 1, "maximum": 5 },
+                    "maxSnippetBytes": { "type": "integer", "minimum": 16, "maximum": 512 }
                 }
-            }
-        },
-        {
-            "name": LSP_TOOL_HOVER,
-            "description": "Read-only LSP hover documentation within the session canonical worktree",
-            "inputSchema": {
+            }),
+            LspCapabilityOp::References => json!({
                 "type": "object",
                 "required": ["language", "path", "line", "character"],
                 "properties": {
                     "language": lang_prop,
                     "path": { "type": "string" },
                     "line": { "type": "integer", "minimum": 0 },
-                    "character": { "type": "integer", "minimum": 0 }
+                    "character": { "type": "integer", "minimum": 0 },
+                    "includeDeclaration": { "type": "boolean" },
+                    "bufferText": { "type": "string" },
+                    "maxItems": { "type": "integer", "minimum": 1, "maximum": 25 },
+                    "maxSnippetLines": { "type": "integer", "minimum": 1, "maximum": 5 },
+                    "maxSnippetBytes": { "type": "integer", "minimum": 16, "maximum": 512 }
                 }
-            }
-        },
-        {
-            "name": LSP_TOOL_DOCUMENT_SYMBOLS,
-            "description": "Read-only LSP document symbols within the session canonical worktree",
-            "inputSchema": {
+            }),
+            LspCapabilityOp::Hover => json!({
+                "type": "object",
+                "required": ["language", "path", "line", "character"],
+                "properties": {
+                    "language": lang_prop,
+                    "path": { "type": "string" },
+                    "line": { "type": "integer", "minimum": 0 },
+                    "character": { "type": "integer", "minimum": 0 },
+                    "bufferText": { "type": "string" },
+                    "maxSnippetLines": { "type": "integer", "minimum": 1, "maximum": 5 },
+                    "maxSnippetBytes": { "type": "integer", "minimum": 16, "maximum": 512 }
+                }
+            }),
+            LspCapabilityOp::DocumentSymbols => json!({
                 "type": "object",
                 "required": ["language", "path"],
                 "properties": {
                     "language": lang_prop,
-                    "path": { "type": "string" }
+                    "path": { "type": "string" },
+                    "bufferText": { "type": "string" },
+                    "maxItems": { "type": "integer", "minimum": 1, "maximum": 25 },
+                    "maxSnippetLines": { "type": "integer", "minimum": 1, "maximum": 5 },
+                    "maxSnippetBytes": { "type": "integer", "minimum": 16, "maximum": 512 }
                 }
-            }
-        },
-        {
-            "name": LSP_TOOL_WORKSPACE_SYMBOLS,
-            "description": "Read-only LSP workspace symbols within the session canonical worktree",
-            "inputSchema": {
+            }),
+            LspCapabilityOp::WorkspaceSymbols => json!({
                 "type": "object",
                 "required": ["language"],
                 "properties": {
                     "language": lang_prop,
-                    "query": { "type": "string" }
+                    "query": { "type": "string" },
+                    "maxItems": { "type": "integer", "minimum": 1, "maximum": 25 },
+                    "maxSnippetLines": { "type": "integer", "minimum": 1, "maximum": 5 },
+                    "maxSnippetBytes": { "type": "integer", "minimum": 16, "maximum": 512 }
                 }
-            }
-        },
-        {
-            "name": LSP_TOOL_DIAGNOSTICS,
-            "description": "Read-only LSP diagnostics within the session canonical worktree",
-            "inputSchema": {
+            }),
+            LspCapabilityOp::Diagnostics => json!({
                 "type": "object",
                 "required": ["language", "path"],
                 "properties": {
                     "language": lang_prop,
-                    "path": { "type": "string" }
+                    "path": { "type": "string" },
+                    "bufferText": { "type": "string" },
+                    "maxItems": { "type": "integer", "minimum": 1, "maximum": 25 },
+                    "maxSnippetBytes": { "type": "integer", "minimum": 16, "maximum": 512 }
                 }
-            }
-        }
-    ])
+            }),
+        };
+        tools.push(json!({
+            "name": name,
+            "description": description,
+            "annotations": readonly_annotations,
+            "inputSchema": input_schema
+        }));
+    }
+
+    Value::Array(tools)
 }
