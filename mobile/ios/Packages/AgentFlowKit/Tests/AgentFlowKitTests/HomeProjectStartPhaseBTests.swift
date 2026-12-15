@@ -414,7 +414,7 @@ final class HomeProjectStartPhaseBTests: XCTestCase {
         )
         XCTAssertEqual(botResult.conversationId, "conv-1")
 
-        let roomJSON = #"{"room":{"roomId":"room-1","name":"행사방","mode":"directed","state":"active","maxHops":4,"members":["bot-1"],"messages":[],"roomSendScope":"scope-1"}}"#
+        let roomJSON = #"{"room":{"roomId":"room-1","name":"행사방","mode":"directed","state":"active","maxHops":4,"members":["bot-1"],"messages":[],"roomSendScope":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"}}"#
         let roomPostCounter = NSLock()
         nonisolated(unsafe) var roomPostCount = 0
         PhaseBMockURLProtocol.configure { request in
