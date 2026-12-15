@@ -87,8 +87,7 @@ enum ComposerLayoutMetrics {
     static let inputMaxHeight = inputMinHeight * CGFloat(visibleLines)
     static let buttonTouchTarget: CGFloat = 44
     static let buttonTextGap: CGFloat = 10
-    static let modelChevronRightInset: CGFloat = 10
-    static let permissionChevronRightInset: CGFloat = AgentFlowSpace.u3
+    static let chevronRightInset: CGFloat = AgentFlowSpace.u3
 }
 
 private struct ComposerTypography: ViewModifier {
@@ -312,7 +311,7 @@ struct UnifiedChatComposer: View {
                                     )
                             }
                             .padding(.leading, AgentFlowSpace.u1)
-                            .padding(.trailing, ComposerLayoutMetrics.permissionChevronRightInset)
+                            .padding(.trailing, ComposerLayoutMetrics.chevronRightInset)
                             .frame(minHeight: 40)
                             .background(
                                 GeometryReader { proxy in

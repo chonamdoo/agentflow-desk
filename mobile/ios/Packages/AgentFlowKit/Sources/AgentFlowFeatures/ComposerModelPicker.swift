@@ -156,12 +156,12 @@ struct ComposerModelChipLabel: View {
                 )
         }
         .padding(.leading, AgentFlowSpace.u3)
-        .padding(.trailing, ComposerLayoutMetrics.modelChevronRightInset)
+        .padding(.trailing, ComposerLayoutMetrics.chevronRightInset + AgentFlowBorder.hairline)
         .padding(.vertical, AgentFlowSpace.u2)
         .background(Capsule(style: .continuous).fill(fill))
         .overlay(
             Capsule(style: .continuous)
-                .strokeBorder(isEmphasized ? palette.action.opacity(0.6) : palette.line, lineWidth: 1)
+                .strokeBorder(isEmphasized ? palette.action.opacity(0.6) : palette.line, lineWidth: AgentFlowBorder.hairline)
         )
         .background(
             GeometryReader { proxy in
