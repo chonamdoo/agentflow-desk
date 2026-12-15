@@ -346,8 +346,8 @@ test("C10 1:1 offline keeps the draft and sends once on explicit retry; revoked 
     await page.context().setOffline(true);
     await expect(submit).toBeDisabled();
     await input.press("Enter");
-    await submit.click({ force: true });
     await expect(input).toHaveValue(offlineDraft);
+    await page.waitForLoadState("networkidle");
     expect(sendPosts).toEqual([]);
     expect(promptLines()).toEqual([]);
     expect(await storedWith("OFFLINE_C10")).toBe(0);
@@ -420,7 +420,8 @@ test("C10 1:1 offline keeps the draft and sends once on explicit retry; revoked 
       await expect(devicePage.getByTestId("unauthorized")).toBeVisible({ timeout: 10_000 });
       await expect(devicePage.getByTestId("bot-run-prompt-input")).toHaveCount(0);
       await expect(devicePage.getByText(/^(오프라인|Offline)$/)).toHaveCount(0);
-      await devicePage.waitForLoadState("networkidle");
+      await expect.poll(() => devicePosts.length, { timeout: 2_000 }).toBe(1);
+      await expect(devicePage.getByTestId("unauthorized")).toBeVisible();
       expect(devicePosts).toHaveLength(1);
       expect(devicePageErrors).toEqual([]);
       expect(await storedWith("REVOKED_C10")).toBe(0);

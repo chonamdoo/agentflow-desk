@@ -348,6 +348,7 @@ describe("BotsPage Direct Execution & Routine Toggle", () => {
       }
       return jsonResponse({});
     });
+    const initialConnection = useConnectionStore.getState();
     useConnectionStore.setState({ auth: "ok" });
     try {
       renderWithClient(<BotsPage />);
@@ -363,7 +364,7 @@ describe("BotsPage Direct Execution & Routine Toggle", () => {
       expect(posts).toEqual(["/api/bots/bot-revoked/messages"]);
       expect(screen.queryByTestId("bots-dispatch-error")).toBeNull();
     } finally {
-      useConnectionStore.setState({ auth: "unknown" });
+      useConnectionStore.setState(initialConnection, true);
     }
   });
 
