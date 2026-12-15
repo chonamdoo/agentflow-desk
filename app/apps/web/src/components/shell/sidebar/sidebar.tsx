@@ -449,7 +449,7 @@ export function Sidebar({
           )}
 
           <section aria-label={t("nav.projects")} className="flex flex-col gap-0.5">
-            <div className="flex h-7 items-center pl-2">
+            <div className="flex min-h-[var(--sz-control-sm)] items-center pr-[var(--s1u)] pl-[var(--s2u)]">
               <SectionLabel>
                 <span>{t("nav.projects")}</span> · {others.length}
               </SectionLabel>
