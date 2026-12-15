@@ -1,5 +1,6 @@
 package com.agentflow.mobile
 
+import android.view.View
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -8,8 +9,15 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.toArgb
+import androidx.compose.ui.input.InputMode
+import androidx.compose.ui.input.InputModeManager
+import androidx.compose.ui.platform.LocalInputModeManager
+import androidx.compose.ui.platform.LocalView
+import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.test.assertCountEquals
 import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.assertIsFocused
 import androidx.compose.ui.test.getUnclippedBoundsInRoot
 import androidx.compose.ui.test.junit4.v2.createComposeRule
 import androidx.compose.ui.test.onAllNodesWithContentDescription
@@ -18,11 +26,15 @@ import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
+import androidx.compose.ui.test.performSemanticsAction
 import androidx.compose.ui.unit.dp
+import androidx.core.view.drawToBitmap
 import com.agentflow.mobile.core.agui.AgUiConnectionStatus
 import com.agentflow.mobile.core.agui.AgUiStreamState
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowBorder
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowComponentSize
+import com.agentflow.mobile.core.designsystem.theme.AgentFlowDarkColors
+import com.agentflow.mobile.core.designsystem.theme.AgentFlowLightColors
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowSpacing
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowTheme
 import com.agentflow.mobile.core.model.AgentHueSlot
@@ -35,6 +47,7 @@ import com.agentflow.mobile.core.model.HostMode
 import com.agentflow.mobile.core.model.MobileScope
 import com.agentflow.mobile.core.model.ProjectSessionSummary
 import com.agentflow.mobile.core.model.RoomProgressState
+import com.agentflow.mobile.core.model.RoomReplyTarget
 import com.agentflow.mobile.core.model.RoomSummary
 import com.agentflow.mobile.domain.mvi.BotChatComposerState
 import com.agentflow.mobile.domain.mvi.BotLiveUiState
@@ -45,6 +58,7 @@ import com.agentflow.mobile.ui.screens.BotThreadScreen
 import com.agentflow.mobile.ui.screens.ProjectSessionScreen
 import com.agentflow.mobile.ui.screens.RoomThreadScreen
 import com.agentflow.mobile.viewmodel.ProjectSessionUiState
+import kotlin.math.roundToInt
 import kotlinx.collections.immutable.persistentListOf
 import kotlinx.collections.immutable.persistentMapOf
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -105,7 +119,6 @@ class UnifiedChatComposerLayoutTest {
             assertTrue("$label text and icon overlap", text.right <= visible.left)
             val arrow = arrows[index].getUnclippedBoundsInRoot()
             val pill = pills[index].assertIsDisplayed().getUnclippedBoundsInRoot()
-            println("LAYOUT_MEASURE picker chip=$chip pill=$pill arrow=$arrow")
             assertTrue("$label icon outside pill", arrow.top >= pill.top && arrow.bottom <= pill.bottom)
             val inset = pill.right - arrow.right - AgentFlowBorder.hairline
             assertEquals(AgentFlowSpacing.s3u, inset)
@@ -117,6 +130,8 @@ class UnifiedChatComposerLayoutTest {
     @Test
     @GraphicsMode(GraphicsMode.Mode.NATIVE)
     fun longModelAndEffortHaveEqualArrowInsetsAndSeparateTouchTargetsAt320dp() {
+        lateinit var root: View
+        lateinit var inputModes: InputModeManager
         var selected: ChatModelOption? = null
         val model = ChatModelOption(
             accountId = "account",
@@ -129,6 +144,8 @@ class UnifiedChatComposerLayoutTest {
         var darkTheme by mutableStateOf(true)
         composeRule.setContent {
             AgentFlowTheme(darkTheme = darkTheme) {
+                root = LocalView.current
+                inputModes = LocalInputModeManager.current
                 Box(Modifier.width(320.dp)) {
                     UnifiedChatComposer(
                         value = "",
@@ -149,6 +166,24 @@ class UnifiedChatComposerLayoutTest {
         for (isDark in listOf(true, false)) {
             darkTheme = isDark
             composeRule.waitForIdle()
+            assertPickerLayout(model.label, "매우 높음")
+            val colors = if (isDark) AgentFlowDarkColors else AgentFlowLightColors
+            fun assertEffortFocus(focused: Boolean) {
+                pumpFrames()
+                val bounds = composeRule.onAllNodesWithTag("composer-picker-pill", useUnmergedTree = true)[1]
+                    .fetchSemanticsNode().boundsInRoot
+                val image = composeRule.runOnIdle { root.drawToBitmap() }
+                val width = bounds.width.roundToInt()
+                val height = bounds.height.roundToInt()
+                val pixels = IntArray(width * height)
+                image.getPixels(pixels, 0, width, bounds.left.roundToInt(), bounds.top.roundToInt(), width, height)
+                assertEquals("effort ring dark=$isDark", focused, pixels.any { it == colors.ring.toArgb() })
+            }
+            composeRule.runOnIdle { inputModes.requestInputMode(InputMode.Keyboard) }
+            composeRule.onNodeWithText(model.label).performSemanticsAction(SemanticsActions.RequestFocus).assertIsFocused()
+            assertEffortFocus(false)
+            composeRule.onNodeWithText("매우 높음").performSemanticsAction(SemanticsActions.RequestFocus).assertIsFocused()
+            assertEffortFocus(true)
             assertPickerLayout(model.label, "매우 높음")
         }
         composeRule.onNodeWithText("매우 높음").performClick()
@@ -258,9 +293,19 @@ class UnifiedChatComposerLayoutTest {
     @Test
     @GraphicsMode(GraphicsMode.Mode.NATIVE)
     fun roomThreadRunningHasSingleStopButtonStrictlyInComposerAt360dp() {
+        checkRoomComposer(360, RoomReplyTarget.Auto)
+    }
+
+    @Test
+    @GraphicsMode(GraphicsMode.Mode.NATIVE)
+    fun longKoreanReplyTargetKeepsArrowAndStopSeparateAt320dp() {
+        checkRoomComposer(320, RoomReplyTarget.Bot("bot-b", "신규 프로젝트 디자인 검수와 사용성 검증을 담당하는 봇"))
+    }
+
+    private fun checkRoomComposer(width: Int, target: RoomReplyTarget) {
         composeRule.mainClock.autoAdvance = false
         val botA = sampleBot("bot-a", "Alpha")
-        val botB = sampleBot("bot-b", "Beta")
+        val botB = sampleBot("bot-b", (target as? RoomReplyTarget.Bot)?.botName ?: "Beta")
         val room = RoomSummary(
             roomId = "room-1",
             name = "출시 점검실",
@@ -277,6 +322,7 @@ class UnifiedChatComposerLayoutTest {
         val roomState = RoomThreadUiState(
             roomId = "room-1",
             room = room,
+            replyTarget = target,
             activeProgress = RoomProgressState(
                 roomId = "room-1",
                 botId = "bot-a",
@@ -292,7 +338,7 @@ class UnifiedChatComposerLayoutTest {
         var stopRoomClicks = 0
         composeRule.setContent {
             AgentFlowTheme(darkTheme = darkTheme) {
-                Box(modifier = Modifier.width(360.dp).height(760.dp)) {
+                Box(modifier = Modifier.width(width.dp).height(760.dp)) {
                     RoomThreadScreen(
                         state = roomState,
                         installedBots = persistentListOf(botA, botB),
@@ -318,7 +364,7 @@ class UnifiedChatComposerLayoutTest {
         for (isDark in listOf(true, false)) {
             darkTheme = isDark
             pumpFrames()
-            assertPickerLayout("답장: 자동")
+            assertPickerLayout(target.chipLabelKo)
             composeRule.onAllNodesWithText("멈추기").assertCountEquals(0)
             composeRule.onAllNodesWithContentDescription("멈추기").assertCountEquals(1)
             val stopNode = composeRule.onNodeWithContentDescription("멈추기")
@@ -326,7 +372,9 @@ class UnifiedChatComposerLayoutTest {
             val bounds = stopNode.getUnclippedBoundsInRoot()
             println("LAYOUT_MEASURE room_composer_stop dark=$isDark left=${bounds.left.value} right=${bounds.right.value} top=${bounds.top.value} bottom=${bounds.bottom.value} width=${(bounds.right - bounds.left).value} height=${(bounds.bottom - bounds.top).value}")
             assertTrue(bounds.left.value >= 0f)
-            assertTrue(bounds.right.value <= 360.5f)
+            val reply = composeRule.onNodeWithText(target.chipLabelKo).getUnclippedBoundsInRoot()
+            assertTrue(reply.left >= 0.dp && reply.right <= bounds.left)
+            assertTrue(bounds.right <= width.dp)
             assertTrue((bounds.right - bounds.left).value >= 36f)
             assertTrue((bounds.bottom - bounds.top).value >= 36f)
             assertTrue("stop button must sit inside bottom composer (top=${bounds.top.value})", bounds.top.value > 500f)

@@ -1,8 +1,10 @@
 package com.agentflow.mobile.ui.components
 
+import androidx.compose.foundation.LocalIndication
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.indication
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.interaction.collectIsFocusedAsState
 import androidx.compose.foundation.layout.Arrangement
@@ -48,10 +50,10 @@ internal fun ComposerPickerChip(
     val interactions = remember { MutableInteractionSource() }
     val focused by interactions.collectIsFocusedAsState()
     val target = AgentFlowComponentSize.controlMd
-    val stroke = AgentFlowBorder.hairline
+    val stroke = if (focused && enabled) AgentFlowBorder.thick else AgentFlowBorder.hairline
     val edge = when {
         !enabled -> tokens.line
-        highlighted || focused -> tokens.ring
+        focused -> tokens.ring
         else -> tokens.line2
     }
     Box(
@@ -61,6 +63,7 @@ internal fun ComposerPickerChip(
             .clickable(
                 enabled = enabled,
                 interactionSource = interactions,
+                indication = null,
                 role = Role.Button,
                 onClickLabel = actionLabel,
                 onClick = onClick,
@@ -70,10 +73,12 @@ internal fun ComposerPickerChip(
         Row(
             modifier = Modifier
                 .heightIn(min = AgentFlowComponentSize.controlSm)
-                .background(background, shape)
                 .border(stroke, edge, shape)
+                .clip(shape)
+                .background(background)
+                .indication(interactions, LocalIndication.current)
                 .testTag("composer-picker-pill")
-                .padding(horizontal = AgentFlowSpacing.s3u + stroke, vertical = AgentFlowSpacing.s1_5u + stroke),
+                .padding(horizontal = AgentFlowSpacing.s3u + AgentFlowBorder.hairline, vertical = AgentFlowSpacing.s1_5u + AgentFlowBorder.hairline),
             horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s1u),
             verticalAlignment = Alignment.CenterVertically,
         ) {
