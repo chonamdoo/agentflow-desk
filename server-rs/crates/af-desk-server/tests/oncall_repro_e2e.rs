@@ -1955,8 +1955,17 @@ async fn dispatch(port: u16, plan_id: &str, body: Value) -> (StatusCode, Value) 
 }
 
 const C44_EVIDENCE_PNG: &[u8] = b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x00\x01c44";
+const C44_SUMMARY_JSON: &[u8] = b"{\"reproduced\":true,\"steps\":3}";
+const C44_REPORT_MD: &[u8] = b"# c44 repro report\n502 seen on step 3\n";
 
-async fn upload_evidence(port: u16, token: &str, job: &str, name: &str) {
+async fn upload_file(
+    port: u16,
+    token: &str,
+    job: &str,
+    name: &str,
+    content_type: &str,
+    body: &'static [u8],
+) {
     let stream = TcpStream::connect(("127.0.0.1", port))
         .await
         .expect("connect");
@@ -1971,8 +1980,8 @@ async fn upload_evidence(port: u16, token: &str, job: &str, name: &str) {
         .uri(format!("{job}/artifacts/{name}"))
         .header("host", format!("127.0.0.1:{port}"))
         .header("authorization", format!("Bearer {token}"))
-        .header("content-type", "image/png")
-        .body(Full::new(bytes::Bytes::from_static(C44_EVIDENCE_PNG)))
+        .header("content-type", content_type)
+        .body(Full::new(bytes::Bytes::from_static(body)))
         .expect("build upload");
     let resp = sender.send_request(req).await.expect("send upload");
     let status = resp.status();
@@ -1988,6 +1997,36 @@ async fn upload_evidence(port: u16, token: &str, job: &str, name: &str) {
         "evidence upload {name}: {}",
         String::from_utf8_lossy(&raw)
     );
+}
+
+async fn upload_repro_evidence(port: u16, token: &str, job: &str) {
+    upload_file(
+        port,
+        token,
+        job,
+        "repro-shot.png",
+        "image/png",
+        C44_EVIDENCE_PNG,
+    )
+    .await;
+    upload_file(
+        port,
+        token,
+        job,
+        "summary.json",
+        "application/json",
+        C44_SUMMARY_JSON,
+    )
+    .await;
+    upload_file(
+        port,
+        token,
+        job,
+        "report.md",
+        "text/markdown",
+        C44_REPORT_MD,
+    )
+    .await;
 }
 
 fn repro_report(
@@ -2478,15 +2517,60 @@ async fn c44_oncall_repro_runs_on_real_qa_lease_with_dedupe_fencing_node_device_
     assert_eq!(st, StatusCode::CONFLICT, "{old_lease_on_new_gen}");
     assert_eq!(old_lease_on_new_gen["error"]["code"], "stale_lease");
 
-    upload_evidence(port, &node_b, &job2, "repro-shot.png").await;
+    upload_file(
+        port,
+        &node_b,
+        &job2,
+        "repro-shot.png",
+        "image/png",
+        C44_EVIDENCE_PNG,
+    )
+    .await;
+    upload_file(
+        port,
+        &node_b,
+        &job2,
+        "summary.json",
+        "application/json",
+        C44_SUMMARY_JSON,
+    )
+    .await;
+    let (st, no_report) = node_post(
+        port,
+        &node_b,
+        &format!("{job2}/report"),
+        repro_report(
+            &lease2,
+            "emu-b1",
+            "FAIL",
+            "repro_reproduced",
+            &target_sha,
+            &request_id,
+            2,
+        ),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CONFLICT, "{no_report}");
+    assert_eq!(no_report["error"]["code"], "evidence_missing");
+    upload_file(
+        port,
+        &node_b,
+        &job2,
+        "report.md",
+        "text/markdown",
+        C44_REPORT_MD,
+    )
+    .await;
     let stored_evidence = root.join(format!(
-        "data/qa-artifacts/{request_id}/android/2/repro-shot.png"
+        "data/qa-artifacts/{request_id}/android/2/report.md"
     ));
     assert_eq!(
         fs::read(&stored_evidence).expect("stored evidence"),
-        C44_EVIDENCE_PNG
+        C44_REPORT_MD
     );
-    fs::write(&stored_evidence, b"tampered").expect("tamper evidence");
+    let mut same_size = C44_REPORT_MD.to_vec();
+    same_size[2] = b'X';
+    fs::write(&stored_evidence, &same_size).expect("tamper evidence");
     let (st, tampered) = node_post(
         port,
         &node_b,
@@ -2504,7 +2588,7 @@ async fn c44_oncall_repro_runs_on_real_qa_lease_with_dedupe_fencing_node_device_
     .await;
     assert_eq!(st, StatusCode::CONFLICT, "{tampered}");
     assert_eq!(tampered["error"]["code"], "evidence_missing");
-    fs::write(&stored_evidence, C44_EVIDENCE_PNG).expect("restore evidence");
+    fs::write(&stored_evidence, C44_REPORT_MD).expect("restore evidence");
     let (st, ok_report) = node_post(
         port,
         &node_b,
@@ -2855,7 +2939,7 @@ async fn c44_oncall_repro_queue_pressure_100_plus_1_protects_active_leases_evict
         "repro_queue_full must cause zero artifact deletion"
     );
 
-    upload_evidence(port, &node, &job, "repro-shot.png").await;
+    upload_repro_evidence(port, &node, &job).await;
     let (st_res, res_body) = node_post(
         port,
         &node,

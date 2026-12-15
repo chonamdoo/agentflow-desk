@@ -207,28 +207,51 @@ fn evidence(lease: &str, rid: &str, attempt: i64, verdict: &str, code: &str) -> 
     })
 }
 
-fn attach_evidence_file(db: &DeskDb, rid: &str, attempt: i64) -> std::path::PathBuf {
-    use sha2::{Digest, Sha256};
-    let root = std::env::temp_dir().join(format!(
-        "af-qa-oncall-attach-{}-{rid}-{attempt}-{}",
+fn evidence_root(tag: &str) -> std::path::PathBuf {
+    std::env::temp_dir().join(format!(
+        "af-qa-oncall-{tag}-{}-{}",
         std::process::id(),
         chrono::Utc::now().timestamp_nanos_opt().unwrap_or_default()
-    ));
-    let rel = format!("{rid}/android/{attempt}/repro-shot.png");
+    ))
+}
+
+fn write_evidence(
+    db: &DeskDb,
+    root: &std::path::Path,
+    rid: &str,
+    attempt: i64,
+    artifact_id: &str,
+    bytes: &[u8],
+) -> std::path::PathBuf {
+    use sha2::{Digest, Sha256};
+    let rel = format!("{rid}/android/{attempt}/{artifact_id}");
     let file = root.join(&rel);
     std::fs::create_dir_all(file.parent().expect("parent")).expect("mkdir evidence");
-    let bytes = format!("evidence {rid} {attempt}");
-    std::fs::write(&file, &bytes).expect("write evidence");
+    std::fs::write(&file, bytes).expect("write evidence");
     db.record_qa_artifact_idempotent(af_desk_db::write::QaArtifactInput {
         request_id: rid,
         platform: "android",
         attempt,
-        artifact_id: "repro-shot.png",
+        artifact_id,
         rel_path: &rel,
-        sha256: &format!("{:x}", Sha256::digest(bytes.as_bytes())),
+        sha256: &format!("{:x}", Sha256::digest(bytes)),
         bytes: i64::try_from(bytes.len()).expect("len"),
     })
     .expect("record evidence file");
+    file
+}
+
+fn attach_evidence_file(db: &DeskDb, rid: &str, attempt: i64) -> std::path::PathBuf {
+    let root = evidence_root(&format!("attach-{rid}-{attempt}"));
+    write_evidence(
+        db,
+        &root,
+        rid,
+        attempt,
+        "summary.json",
+        br#"{"reproduced":true}"#,
+    );
+    write_evidence(db, &root, rid, attempt, "report.md", b"# repro report\n");
     root
 }
 
@@ -485,74 +508,96 @@ fn cleanup_of_a_running_attempt_rejects_later_heartbeat_and_report() {
 }
 
 #[test]
-fn repro_fail_needs_intact_evidence_files_under_the_server_root() {
-    use sha2::{Digest, Sha256};
+fn repro_fail_needs_intact_summary_json_and_report_under_the_server_root() {
     let db = open_mem();
     register(&db, "node-a", &["android"], "emu-a");
     db.dispatch_oncall_repro_attempt(&dispatch("p8", "android", "node-a", false))
         .expect("dispatch p8");
     let lease = claim_and_start(&db, "oncall-p8", 1);
-    let root = std::env::temp_dir().join(format!(
-        "af-qa-oncall-evidence-{}-{}",
-        std::process::id(),
-        chrono::Utc::now().timestamp_nanos_opt().unwrap_or_default()
-    ));
-    let rel = "oncall-p8/android/1/repro-shot.png";
-    let file = root.join(rel);
-    std::fs::create_dir_all(file.parent().expect("parent")).expect("mkdir evidence");
-    let bytes = b"repro evidence bytes";
-    std::fs::write(&file, bytes).expect("write evidence");
-    db.record_qa_artifact_idempotent(af_desk_db::write::QaArtifactInput {
-        request_id: "oncall-p8",
-        platform: "android",
-        attempt: 1,
-        artifact_id: "repro-shot.png",
-        rel_path: rel,
-        sha256: &format!("{:x}", Sha256::digest(bytes)),
-        bytes: i64::try_from(bytes.len()).expect("len"),
-    })
-    .expect("record evidence row");
+    let root = evidence_root("p8");
     let report = evidence(&lease, "oncall-p8", 1, "FAIL", "repro_reproduced");
-
-    std::fs::write(&file, b"repro evidence bytez").expect("tamper with same size");
-    let tampered = db
-        .report_qa_attempt_with_evidence_files(
+    let submit = || {
+        db.report_qa_attempt_with_evidence_files(
             Some("oncall-p8"),
             Some("android"),
             Some(1),
             &report,
             &root,
         )
-        .expect_err("tampered file");
-    assert_eq!(code(tampered), "evidence_missing");
+    };
 
-    std::fs::remove_file(&file).expect("remove evidence");
-    let missing = db
-        .report_qa_attempt_with_evidence_files(
-            Some("oncall-p8"),
-            Some("android"),
-            Some(1),
-            &report,
-            &root,
-        )
-        .expect_err("missing file");
-    assert_eq!(code(missing), "evidence_missing");
-
-    std::fs::write(&file, bytes).expect("restore evidence");
-    let ok = db
-        .report_qa_attempt_with_evidence_files(
-            Some("oncall-p8"),
-            Some("android"),
-            Some(1),
-            &report,
-            &root,
-        )
-        .expect("intact evidence");
+    write_evidence(
+        &db,
+        &root,
+        "oncall-p8",
+        1,
+        "repro-shot.png",
+        b"screen bytes",
+    );
+    assert_eq!(
+        code(submit().expect_err("screenshot only")),
+        "evidence_missing"
+    );
+    write_evidence(
+        &db,
+        &root,
+        "oncall-p8",
+        1,
+        "summary.json",
+        br#"{"ok":true}"#,
+    );
+    assert_eq!(
+        code(submit().expect_err("summary without report")),
+        "evidence_missing"
+    );
+    let report_file = write_evidence(
+        &db,
+        &root,
+        "oncall-p8",
+        1,
+        "report.md",
+        b"repro evidence bytes",
+    );
+    std::fs::write(&report_file, b"repro evidence bytez").expect("same-size tamper");
+    assert_eq!(
+        code(submit().expect_err("tampered report")),
+        "evidence_missing"
+    );
+    std::fs::remove_file(&report_file).expect("remove report");
+    assert_eq!(
+        code(submit().expect_err("missing report file")),
+        "evidence_missing"
+    );
+    std::fs::write(&report_file, b"repro evidence bytes").expect("restore report");
+    let ok = submit().expect("intact summary and report");
     assert_eq!(ok["verdict"], "FAIL");
     assert_eq!(
         db.oncall_repro_bindings().expect("bindings")["p8"]["outcome"],
         "reproduced"
     );
+    std::fs::remove_dir_all(&root).expect("cleanup evidence root");
+}
+
+#[test]
+fn repro_fail_summary_json_must_be_a_json_object() {
+    let db = open_mem();
+    register(&db, "node-a", &["android"], "emu-a");
+    db.dispatch_oncall_repro_attempt(&dispatch("p11", "android", "node-a", false))
+        .expect("dispatch p11");
+    let lease = claim_and_start(&db, "oncall-p11", 1);
+    let root = evidence_root("p11");
+    write_evidence(&db, &root, "oncall-p11", 1, "summary.json", b"[1,2]");
+    write_evidence(&db, &root, "oncall-p11", 1, "report.md", b"# report\n");
+    let rejected = db
+        .report_qa_attempt_with_evidence_files(
+            Some("oncall-p11"),
+            Some("android"),
+            Some(1),
+            &evidence(&lease, "oncall-p11", 1, "FAIL", "repro_reproduced"),
+            &root,
+        )
+        .expect_err("summary.json is not an object");
+    assert_eq!(code(rejected), "evidence_missing");
     std::fs::remove_dir_all(&root).expect("cleanup evidence root");
 }
 

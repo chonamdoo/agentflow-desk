@@ -1255,6 +1255,9 @@ struct BindingEvaluation {
     binding_chain: Option<Value>,
 }
 
+pub const QA_SUMMARY_JSON_ARTIFACT_ID: &str = "summary.json";
+pub const QA_REPORT_ARTIFACT_PREFIX: &str = "report.";
+
 fn verify_attempt_evidence_files(
     tx: &Connection,
     request_id: &str,
@@ -1263,7 +1266,7 @@ fn verify_attempt_evidence_files(
     evidence_root: Option<&Path>,
 ) -> Result<(), DbError> {
     let mut stmt = tx.prepare(
-        "SELECT relative_path, sha256, bytes FROM qa_artifacts
+        "SELECT artifact_id, relative_path, sha256, bytes FROM qa_artifacts
          WHERE request_id = ?1 AND platform = ?2 AND attempt = ?3",
     )?;
     let files = stmt
@@ -1271,22 +1274,37 @@ fn verify_attempt_evidence_files(
             Ok((
                 r.get::<_, String>(0)?,
                 r.get::<_, String>(1)?,
-                r.get::<_, i64>(2)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, i64>(3)?,
             ))
         })?
         .collect::<Result<Vec<_>, _>>()?;
-    let intact = |(rel, sha, bytes): &(String, String, i64)| {
-        evidence_root.is_some_and(|root| {
-            std::fs::read(root.join(rel)).is_ok_and(|data| {
-                i64::try_from(data.len()).is_ok_and(|len| len == *bytes)
-                    && format!("{:x}", Sha256::digest(&data)).eq_ignore_ascii_case(sha)
+    let read_intact = |rel: &str, sha: &str, bytes: i64| {
+        evidence_root.and_then(|root| {
+            std::fs::read(root.join(rel)).ok().filter(|data| {
+                i64::try_from(data.len()).is_ok_and(|len| len == bytes)
+                    && format!("{:x}", Sha256::digest(data)).eq_ignore_ascii_case(sha)
             })
         })
     };
-    if files.is_empty() || !files.iter().all(intact) {
+    let mut summary_ok = false;
+    let mut report_ok = false;
+    let mut all_intact = true;
+    for (artifact_id, rel, sha, bytes) in &files {
+        let Some(data) = read_intact(rel, sha, *bytes) else {
+            all_intact = false;
+            continue;
+        };
+        if artifact_id == QA_SUMMARY_JSON_ARTIFACT_ID {
+            summary_ok = serde_json::from_slice::<Value>(&data).is_ok_and(|v| v.is_object());
+        } else if artifact_id.starts_with(QA_REPORT_ARTIFACT_PREFIX) && !data.is_empty() {
+            report_ok = true;
+        }
+    }
+    if !(all_intact && summary_ok && report_ok) {
         return Err(DbError::Conflict {
             code: "evidence_missing",
-            message: "Repro FAIL needs uploaded evidence files that are present and intact"
+            message: "Repro FAIL needs an intact summary.json and report.* evidence file"
                 .to_string(),
         });
     }
