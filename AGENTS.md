@@ -18,6 +18,8 @@
 9. **듀얼 병렬 리뷰 & 정리**: Class A 코어·계약·보안·다중 크레이트 등 주요 변경은 로컬 `claude` CLI(`--model opus --effort high`)와 병렬 리뷰(`REVIEW.md` §3, 최대 3라운드)를 수행한다. 검증 후 임시 서버·에뮬레이터·`/tmp/af-*`·빌드 캐시를 정리하고 회귀 점검은 [`docs/qa/regression-scenarios.md`](docs/qa/regression-scenarios.md)를 확인한다.
 10. **컨텍스트 스코핑 · CLI 위임 · 주기적 Unship (`ADR-0023`)**: 루트 지침은 포인터만 유지하고 절차는 읽기 전용 스킬과 프로바이더 CLI 네이티브 기능(하위 지침·훅·LSP·`.ignore`/`permissions.deny`)에 위임하며, 스킬 스캔은 작업 `cwd` 기준으로 분리한다.
 
+11. **로컬 병렬 개발**: [개발 빌드와 선별 시험](README.md#local-dev-check)의 `python3 tools/dev-check.py`를 최상위에서 한 번만 호출한다. 외부 `lockf`와 중첩하지 않는다. 서버 전체 검증, 에뮬레이터와 공유 자원 사용은 단독 실행한다.
+
 ## 기계 강제 린트 포인터
 
 | 금지·불변식 영역 | 대체된 산문 규칙 | 강제 도구·게이트 위치 |
