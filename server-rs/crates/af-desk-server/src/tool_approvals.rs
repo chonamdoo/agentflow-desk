@@ -264,9 +264,22 @@ pub struct TurnToolApprovalContext {
     pub session_id: String,
     pub turn_id: String,
     pub provider: String,
-    pub project_id: Option<String>,
+    pub public_project_id: Option<String>,
     pub cwd: Option<PathBuf>,
     pub execution_cwd: Option<PathBuf>,
+}
+
+pub async fn resolve_public_project_id(
+    db: &Arc<DeskDb>,
+    stored_project_id: Option<&str>,
+) -> Option<String> {
+    let stored = stored_project_id?.to_owned();
+    run_db(db, move |db| {
+        crate::features::read_api::registry::Registry::verified_public_id(db, &stored)
+    })
+    .await
+    .ok()
+    .flatten()
 }
 
 pub struct LiveToolApprovalInput<'a> {
@@ -302,15 +315,6 @@ impl TurnToolApprovalContext {
             tool_name,
             input.tool_input,
         );
-        let project_id = match self.project_id.clone() {
-            Some(id) => run_db(&self.db, move |db| {
-                crate::features::read_api::registry::Registry::verified_public_id(db, &id)
-            })
-            .await
-            .ok()
-            .flatten(),
-            None => None,
-        };
         let ttl = self.broker.effective_ttl();
         let now = Utc::now();
         let created_at = now.to_rfc3339();
@@ -321,7 +325,7 @@ impl TurnToolApprovalContext {
         let (registration, waiter_rx) = self.broker.register_waiter(
             &approval_id,
             LiveTarget {
-                project_id,
+                project_id: self.public_project_id.clone(),
                 execution_cwd: self
                     .execution_cwd
                     .as_deref()
@@ -1414,7 +1418,7 @@ mod tests {
             session_id: sess.id.clone(),
             turn_id: "turn-1".to_string(),
             provider: "claude".to_string(),
-            project_id: None,
+            public_project_id: None,
             cwd: Some(std::env::temp_dir()),
             execution_cwd: None,
         };

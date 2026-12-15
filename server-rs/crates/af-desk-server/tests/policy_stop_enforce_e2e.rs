@@ -2130,7 +2130,7 @@ mod c19_estop_hold_resume {
             session_id: sess.id.clone(),
             turn_id: "turn-epoch".to_string(),
             provider: "claude".to_string(),
-            project_id: sess.project_id.clone(),
+            public_project_id: None,
             cwd: Some(repo_dir.clone()),
             execution_cwd: None,
         };
@@ -2234,7 +2234,7 @@ mod c19_estop_hold_resume {
             session_id: sess.id.clone(),
             turn_id: "turn-af-estop".to_string(),
             provider: "claude".to_string(),
-            project_id: sess.project_id.clone(),
+            public_project_id: None,
             cwd: Some(repo_dir.clone()),
             execution_cwd: None,
         };
@@ -2543,7 +2543,7 @@ mod c19_estop_hold_resume {
             session_id: sess.id.clone(),
             turn_id: "turn-rb".to_string(),
             provider: "claude".to_string(),
-            project_id: sess.project_id.clone(),
+            public_project_id: None,
             cwd: Some(repo_dir.clone()),
             execution_cwd: None,
         };
@@ -2688,7 +2688,7 @@ mod c19_estop_hold_resume {
             session_id: sess.id.clone(),
             turn_id: "turn-wake".to_string(),
             provider: "claude".to_string(),
-            project_id: sess.project_id.clone(),
+            public_project_id: None,
             cwd: Some(repo_dir.clone()),
             execution_cwd: None,
         };

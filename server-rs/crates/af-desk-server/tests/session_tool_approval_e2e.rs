@@ -565,9 +565,9 @@ async fn claude_supervised_stdio_approve_executes_and_deny_blocks_with_permissio
     assert_eq!(st, StatusCode::OK, "approve edit: {dec}");
 
     let bash_card = fx.wait_pending_approval(&sid, "Bash").await;
-    assert!(
-        bash_card.get("projectId").is_none(),
-        "missing registry must not leak the storage ID"
+    assert_eq!(
+        bash_card["projectId"], public_id,
+        "the public ID checked at turn start is kept without a registry read"
     );
     assert_eq!(bash_card["executionCwd"], edit_card["executionCwd"]);
     assert_eq!(bash_card["riskLevel"], "high");
@@ -639,6 +639,31 @@ async fn claude_supervised_stdio_approve_executes_and_deny_blocks_with_permissio
     assert!(edit_final["consumedAt"].is_string());
     let bash_final = cards.iter().find(|c| c["approvalId"] == bash_aid).unwrap();
     assert_eq!(bash_final["status"], "denied");
+
+    fx.send_message(&sid, "run again without a registry").await;
+    let next_card = fx.wait_pending_approval(&sid, "Edit").await;
+    assert!(
+        next_card.get("projectId").is_none(),
+        "missing registry must not leak the storage ID: {next_card}"
+    );
+    assert!(next_card["executionCwd"].is_string());
+    for tool in ["Edit", "Bash"] {
+        let card = fx.wait_pending_approval(&sid, tool).await;
+        let (st, body) = send_json(
+            fx.port,
+            "POST",
+            &format!(
+                "/api/sessions/{sid}/tool-approvals/{}/decision",
+                card["approvalId"].as_str().unwrap()
+            ),
+            None,
+            Some(TEST_TOKEN),
+            Some(&json!({ "decision": "deny", "actionHash": card["actionHash"] })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "deny {tool}: {body}");
+    }
+    fx.wait_turn_done(&sid).await;
 
     fx.finish().await;
     let _ = fs::remove_dir_all(&stage);

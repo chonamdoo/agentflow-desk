@@ -8970,19 +8970,26 @@ pub fn spawn_session_turn_with_provenance(
         } else {
             None
         };
-        let tool_approval_ctx = (permission.policy() == TurnPermissionPolicy::Supervised
-            && !permission.rejects_interactive_prompts())
-        .then(|| crate::tool_approvals::TurnToolApprovalContext {
-            broker: Arc::clone(&state.tool_approvals),
-            db: Arc::clone(&db),
-            realtime: Arc::clone(&realtime),
-            session_id: session.id.clone(),
-            turn_id: turn_id.clone(),
-            provider: provider.id().to_string(),
-            project_id: session.project_id.clone(),
-            cwd: Some(cli.cwd.clone()),
-            execution_cwd: None,
-        });
+        let tool_approval_live = permission.policy() == TurnPermissionPolicy::Supervised
+            && !permission.rejects_interactive_prompts();
+        let public_project_id = if tool_approval_live {
+            crate::tool_approvals::resolve_public_project_id(&db, session.project_id.as_deref())
+                .await
+        } else {
+            None
+        };
+        let tool_approval_ctx =
+            tool_approval_live.then(|| crate::tool_approvals::TurnToolApprovalContext {
+                broker: Arc::clone(&state.tool_approvals),
+                db: Arc::clone(&db),
+                realtime: Arc::clone(&realtime),
+                session_id: session.id.clone(),
+                turn_id: turn_id.clone(),
+                provider: provider.id().to_string(),
+                public_project_id,
+                cwd: Some(cli.cwd.clone()),
+                execution_cwd: None,
+            });
         let attempt_ctx = GatedSessionAttemptCtx {
             db: &db,
             state: &state,
@@ -11070,19 +11077,29 @@ async fn execute_session_failover_attempt(
             launch_gate: None,
             cancel_rx: Some(acp_rx),
         };
-        let fo_tool_approval = (attempt_permission.policy() == TurnPermissionPolicy::Supervised
-            && !attempt_permission.rejects_interactive_prompts())
-        .then(|| crate::tool_approvals::TurnToolApprovalContext {
-            broker: Arc::clone(&ctx.state.tool_approvals),
-            db: Arc::clone(ctx.db),
-            realtime: Arc::clone(ctx.realtime),
-            session_id: attempt_session.id.clone(),
-            turn_id: ctx.turn_id.to_string(),
-            provider: ctx.provider.id().to_string(),
-            project_id: attempt_session.project_id.clone(),
-            cwd: Some(ctx.cli.cwd.clone()),
-            execution_cwd: None,
-        });
+        let fo_tool_approval_live = attempt_permission.policy() == TurnPermissionPolicy::Supervised
+            && !attempt_permission.rejects_interactive_prompts();
+        let fo_public_project_id = if fo_tool_approval_live {
+            crate::tool_approvals::resolve_public_project_id(
+                ctx.db,
+                attempt_session.project_id.as_deref(),
+            )
+            .await
+        } else {
+            None
+        };
+        let fo_tool_approval =
+            fo_tool_approval_live.then(|| crate::tool_approvals::TurnToolApprovalContext {
+                broker: Arc::clone(&ctx.state.tool_approvals),
+                db: Arc::clone(ctx.db),
+                realtime: Arc::clone(ctx.realtime),
+                session_id: attempt_session.id.clone(),
+                turn_id: ctx.turn_id.to_string(),
+                provider: ctx.provider.id().to_string(),
+                public_project_id: fo_public_project_id,
+                cwd: Some(ctx.cli.cwd.clone()),
+                execution_cwd: None,
+            });
         let (fut_cli, fut_transport) = ctx.role_extras.exec_target(ctx.cli, &transport);
         let initial_todos = load_latest_session_todos(ctx.db, &attempt_session.id).await;
         let (live_progress_tx, live_progress_handle) = spawn_live_progress_consumer(
