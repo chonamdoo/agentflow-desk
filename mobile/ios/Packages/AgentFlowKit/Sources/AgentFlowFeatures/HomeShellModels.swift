@@ -264,7 +264,7 @@ public enum HomeComposerStateHelper {
     static func pickedBotUnavailable(_ state: OrchestratorState, roster: BotsState?, hostMode: HostMode?) -> Bool {
         guard state.selectedProjectId == nil, parseHomeProjectDirective(state.composerText) == nil,
               let selected = state.pickedHomeBot,
-              state.composerText.range(of: "@\(selected.slug)", options: .caseInsensitive) != nil else { return false }
+              RoomMentionParser.containsMention(slug: selected.slug, in: state.composerText) else { return false }
         guard let roster, !MobileBotActionGate.isHostBlocked(hostMode) else { return true }
         return !matchingBots(roster, query: selected.slug).contains {
             $0.botId == selected.botId && $0.slug == selected.slug

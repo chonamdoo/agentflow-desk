@@ -116,6 +116,24 @@ final class HomeShellUiTests: XCTestCase {
         XCTAssertNil(reducer.reduce(state: back, intent: .resetForConnectionChange).state.pickedHomeBot)
     }
 
+    func testEditingToALongerSlugDropsTheStalePickedBot() throws {
+        let reducer = OrchestratorReducer()
+        let roster = try homeMentionRoster()
+        let gone = RoomMentionParser.MentionCandidate(botId: "gone", slug: "qa", displayName: "QA")
+        let picked = reducer.reduce(state: OrchestratorState(), intent: .updateComposer("@qa ", pickedBot: gone)).state
+        XCTAssertTrue(HomeComposerStateHelper.pickedBotUnavailable(picked, roster: roster, hostMode: nil))
+        for kept in ["@qa에게 확인", "(@QA) 확인", "@qa. 확인", "확인 @qa"] {
+            let edited = reducer.reduce(state: picked, intent: .updateComposer(kept)).state
+            XCTAssertEqual(edited.pickedHomeBot, gone, kept)
+            XCTAssertTrue(HomeComposerStateHelper.pickedBotUnavailable(edited, roster: roster, hostMode: nil), kept)
+        }
+        for replaced in ["@qa-review 확인", "@qa_x", "@qab", "메일 a@qa"] {
+            let edited = reducer.reduce(state: picked, intent: .updateComposer(replaced)).state
+            XCTAssertNil(edited.pickedHomeBot, replaced)
+            XCTAssertFalse(HomeComposerStateHelper.pickedBotUnavailable(edited, roster: roster, hostMode: nil), replaced)
+        }
+    }
+
     func testHomeMentionOnlyUpdatesDraftUntilExplicitSendAndPreservesProject() throws {
         let reducer = OrchestratorReducer()
         let roster = try homeMentionRoster()

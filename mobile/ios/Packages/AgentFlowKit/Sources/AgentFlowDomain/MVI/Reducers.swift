@@ -1657,7 +1657,7 @@ public struct OrchestratorReducer: MviReducer {
             if next.selectedProjectId == nil {
                 if let pickedBot {
                     next.pickedHomeBot = pickedBot
-                } else if let selected = next.pickedHomeBot, value.range(of: "@\(selected.slug)", options: .caseInsensitive) == nil {
+                } else if let selected = next.pickedHomeBot, !RoomMentionParser.containsMention(slug: selected.slug, in: value) {
                     next.pickedHomeBot = nil
                 }
             }

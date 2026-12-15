@@ -1673,6 +1673,40 @@ public enum RoomMentionParser {
         }
     }
 
+    private static let particles = [
+        "님에게", "님께", "님은", "님이", "에게", "에서", "으로", "한테", "이랑",
+        "님", "씨", "야", "아", "을", "를", "이", "가", "은", "는", "에", "로", "와", "과", "도", "만", "께", "의", "랑"
+    ]
+
+    private static func isPrefixBoundary(_ ch: Character) -> Bool {
+        ch.isWhitespace || "([\"'“‘「『".contains(ch)
+    }
+
+    private static func isSuffixBoundary(_ ch: Character) -> Bool {
+        if ch.isWhitespace { return true }
+        if ch.isASCII, ch.isPunctuation || ch.isSymbol { return !"_-@".contains(ch) }
+        return "。、，！？：；…—–·”’）」』〉》".contains(ch)
+    }
+
+    private static func endsMention(_ rest: Substring) -> Bool {
+        guard let first = rest.first, !isSuffixBoundary(first) else { return true }
+        return particles.contains { particle in
+            guard rest.hasPrefix(particle) else { return false }
+            return rest.dropFirst(particle.count).first.map(isSuffixBoundary) ?? true
+        }
+    }
+
+    public static func containsMention(slug: String, in text: String) -> Bool {
+        let token = "@" + slug
+        var searchStart = text.startIndex
+        while let found = text.range(of: token, options: .caseInsensitive, range: searchStart..<text.endIndex) {
+            let prefixOk = found.lowerBound == text.startIndex || isPrefixBoundary(text[text.index(before: found.lowerBound)])
+            if prefixOk && endsMention(text[found.upperBound...]) { return true }
+            searchStart = text.index(after: found.lowerBound)
+        }
+        return false
+    }
+
     /// Replaces a trailing `@query` (or appends `@token `) with the chosen bot mention.
     public static func applyMention(token: String, to text: String) -> String {
         let cleanToken = token.trimmingCharacters(in: .whitespacesAndNewlines)
