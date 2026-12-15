@@ -37,7 +37,7 @@ struct HomeTopChrome: View {
                         Circle()
                             .fill(palette.s1)
                             .overlay(TopHighlightOverlay(cornerRadius: AgentFlowRadius.pill, color: palette.hl))
-                            .overlay(Circle().strokeBorder(palette.line, lineWidth: 1))
+                            .overlay(Circle().strokeBorder(palette.line, lineWidth: AgentFlowBorder.hairline))
                             .frame(width: 44, height: 44)
                             .overlay {
                                 VStack(alignment: .leading, spacing: AgentFlowSpace.u1) {
@@ -53,7 +53,7 @@ struct HomeTopChrome: View {
                             Circle()
                                 .fill(estopActive ? palette.failed : palette.needs)
                                 .frame(width: 8, height: 8)
-                                .overlay(Circle().strokeBorder(palette.bg, lineWidth: 1.5))
+                                .overlay(Circle().strokeBorder(palette.bg, lineWidth: AgentFlowBorder.thick))
                                 .offset(x: -1, y: 1)
                         }
                     }
@@ -92,7 +92,7 @@ struct HomeTopChrome: View {
                         Capsule(style: .continuous)
                             .strokeBorder(
                                 pillState.tone == .needs ? pillTint.opacity(0.34) : palette.line2,
-                                lineWidth: 1
+                                lineWidth: AgentFlowBorder.hairline
                             )
                     )
                     .frame(minHeight: 44)
@@ -132,13 +132,13 @@ struct HomeStartSection: View {
 
         VStack(spacing: AgentFlowSpace.u4) {
             VStack(spacing: AgentFlowSpace.u2) {
-                RoundedRectangle(cornerRadius: 14, style: .continuous)
+                RoundedRectangle(cornerRadius: AgentFlowRadius.lg, style: .continuous)
                     .fill(palette.s2)
                     .frame(width: 48, height: 48)
-                    .overlay(TopHighlightOverlay(cornerRadius: 14, color: palette.hl))
+                    .overlay(TopHighlightOverlay(cornerRadius: AgentFlowRadius.lg, color: palette.hl))
                     .overlay(
-                        RoundedRectangle(cornerRadius: 14, style: .continuous)
-                            .strokeBorder(palette.line, lineWidth: 1)
+                        RoundedRectangle(cornerRadius: AgentFlowRadius.lg, style: .continuous)
+                            .strokeBorder(palette.line, lineWidth: AgentFlowBorder.hairline)
                     )
                     .overlay {
                         BrandLogoView(size: 28, showTile: false)

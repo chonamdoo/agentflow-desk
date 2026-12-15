@@ -17,7 +17,7 @@ struct AttachedMaterialBar: View {
         VStack(alignment: .leading, spacing: AgentFlowSpace.u2) {
             HStack(spacing: AgentFlowSpace.u2) {
                 Image(systemName: "doc.text")
-                    .font(.system(size: 13, weight: .semibold))
+                    .font(AgentFlowFont.xxs.weight(.semibold))
                     .foregroundStyle(palette.accent)
                     .accessibilityHidden(true)
                 VStack(alignment: .leading, spacing: AgentFlowSpace.u0_5) {
@@ -34,7 +34,7 @@ struct AttachedMaterialBar: View {
                 Spacer(minLength: AgentFlowSpace.u1)
                 Button(action: onUnlink) {
                     Image(systemName: "xmark")
-                        .font(.system(size: 11, weight: .bold))
+                        .font(AgentFlowFont.xxxs.weight(.bold))
                         .foregroundStyle(palette.fg3)
                         .frame(minWidth: 44, minHeight: 44)
                         .contentShape(Rectangle())
@@ -49,7 +49,7 @@ struct AttachedMaterialBar: View {
             .overlay(
                 shape.strokeBorder(
                     refusal == nil ? palette.line : palette.failed.opacity(0.45),
-                    lineWidth: 1
+                    lineWidth: AgentFlowBorder.hairline
                 )
             )
 
@@ -75,7 +75,7 @@ struct AttachedMaterialBar: View {
                                     )
                                     .overlay(
                                         RoundedRectangle(cornerRadius: AgentFlowRadius.md, style: .continuous)
-                                            .strokeBorder(palette.line2, lineWidth: 1)
+                                            .strokeBorder(palette.line2, lineWidth: AgentFlowBorder.hairline)
                                     )
                                     .contentShape(Rectangle())
                             }
@@ -96,7 +96,7 @@ struct AttachedMaterialBar: View {
                                     )
                                     .overlay(
                                         RoundedRectangle(cornerRadius: AgentFlowRadius.md, style: .continuous)
-                                            .strokeBorder(palette.line2, lineWidth: 1)
+                                            .strokeBorder(palette.line2, lineWidth: AgentFlowBorder.hairline)
                                     )
                                     .contentShape(Rectangle())
                             }
@@ -119,7 +119,7 @@ struct AttachedMaterialBar: View {
                 .padding(AgentFlowSpace.u3)
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .background(shape.fill(palette.s1))
-                .overlay(shape.strokeBorder(palette.failed.opacity(0.38), lineWidth: 1))
+                .overlay(shape.strokeBorder(palette.failed.opacity(0.38), lineWidth: AgentFlowBorder.hairline))
                 .accessibilityElement(children: .contain)
                 .accessibilityIdentifier("material-refusal-banner")
             }

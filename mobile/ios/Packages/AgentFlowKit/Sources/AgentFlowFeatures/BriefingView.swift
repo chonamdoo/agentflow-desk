@@ -199,7 +199,7 @@ public struct BriefingView: View {
                                     .multilineTextAlignment(.leading)
                                     .lineLimit(1)
                                 Image(systemName: "chevron.up.chevron.down")
-                                    .font(.system(size: 10, weight: .semibold))
+                                    .font(AgentFlowFont.xxxs.weight(.semibold))
                             }
                             .frame(minWidth: 44, minHeight: 44, alignment: .leading)
                             .contentShape(Rectangle())
