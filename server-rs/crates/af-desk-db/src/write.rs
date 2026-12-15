@@ -3102,6 +3102,7 @@ impl DeskDb {
         let expected_sha = expected_payload_sha256.map(ToString::to_string);
         self.with_conn(|conn| {
             with_write_tx(conn, |tx| {
+                reject_oncall_repro_request(tx, &rid)?;
                 let (stored_sha, platforms_json, state): (String, String, String) = tx
                     .query_row(
                         "SELECT payload_sha256, required_platforms_json, state
@@ -3169,6 +3170,7 @@ impl DeskDb {
         let plat = platform.to_string();
         self.with_conn(|conn| {
             let next_attempt = with_write_tx(conn, |tx| {
+                reject_oncall_repro_request(tx, &rid)?;
                 let (platforms_json, state): (String, String) = tx
                     .query_row(
                         "SELECT required_platforms_json, state FROM qa_requests WHERE request_id = ?1 LIMIT 1",
@@ -3239,6 +3241,7 @@ impl DeskDb {
         let plat = platform.to_string();
         self.with_conn(|conn| {
             with_write_tx(conn, |tx| {
+                reject_oncall_repro_request(tx, &rid)?;
                 let current_state: String = tx
                     .query_row(
                         "SELECT state FROM qa_attempts WHERE request_id = ?1 AND platform = ?2 AND attempt = ?3 LIMIT 1",
@@ -3572,6 +3575,15 @@ fn parse_qa_request_scope(input: &Value) -> Result<(String, Option<String>), DbE
             });
         }
     };
+    if af_run
+        .as_deref()
+        .is_some_and(|run| run.starts_with(crate::qa_oncall_repro::ONCALL_REPRO_AF_RUN_PREFIX))
+    {
+        return Err(DbError::InvalidInput {
+            code: "invalid_request",
+            message: "afRun must be an af run id, not an on-call repro key".to_string(),
+        });
+    }
     Ok((project_id, af_run))
 }
 
@@ -3781,6 +3793,24 @@ const QA_ATTEMPT_COLS: &str =
     installed_sha256, app_qa_run_id, device_id, device_name, os_version,
     required_test_ids_json, tests_json, result_sha256, failed_step, created_at, updated_at,
     reason_code, checkout_sha, binding_chain_json";
+
+fn reject_oncall_repro_request(conn: &Connection, request_id: &str) -> Result<(), DbError> {
+    let kind: Option<String> = conn
+        .query_row(
+            "SELECT kind FROM qa_requests WHERE request_id = ?1 LIMIT 1",
+            [request_id],
+            |r| r.get(0),
+        )
+        .optional()?;
+    if kind.as_deref() == Some(crate::qa_oncall_repro::ONCALL_REPRO_QA_KIND) {
+        return Err(DbError::Conflict {
+            code: "oncall_repro_managed",
+            message: "On-call repro QA requests are managed only through /api/oncall/repro-runs"
+                .to_string(),
+        });
+    }
+    Ok(())
+}
 
 pub(crate) fn validate_qa_platform(platform: &str) -> Result<(), DbError> {
     if !matches!(platform, "android" | "ios") {

@@ -259,7 +259,7 @@ fn latest_project_qa_outcome(
             "SELECT request_id, commit_sha, suite_id, suite_version, required_platforms_json, \
              state, approved_at, updated_at \
              FROM qa_requests \
-             WHERE project_id = ?1 \
+             WHERE project_id = ?1 AND kind = 'af_run' \
              ORDER BY created_at DESC, rowid DESC \
              LIMIT 1",
             [project_id],

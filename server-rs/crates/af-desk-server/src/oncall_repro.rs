@@ -175,6 +175,8 @@ pub struct OncallReproPlanView {
 
 impl OncallReproPlanView {
     fn from_binding(plan: OncallReproPlan, binding: Option<&serde_json::Value>) -> Self {
+        let sanitized = binding.map(sanitize_binding);
+        let binding = sanitized.as_ref();
         let lease_generation = binding
             .and_then(|b| b.get("generation"))
             .and_then(serde_json::Value::as_i64)
@@ -203,6 +205,26 @@ impl OncallReproPlanView {
             execution_result,
         }
     }
+}
+
+fn sanitize_binding(binding: &serde_json::Value) -> serde_json::Value {
+    let mut clean = binding.clone();
+    if let Some(map) = clean.as_object_mut() {
+        for key in [
+            "code",
+            "reasonCode",
+            "verdict",
+            "deviceId",
+            "nodeId",
+            "targetNodeId",
+        ] {
+            if let Some(serde_json::Value::String(raw)) = map.get(key) {
+                let bounded = redact_and_bound_text(raw, MAX_NODE_ID_CHARS).0;
+                map.insert(key.to_string(), json!(bounded));
+            }
+        }
+    }
+    clean
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -507,13 +529,22 @@ async fn handle_create_repro_plan(ctx: &OncallReproContext<'_>) -> Response<Full
         .filter(|(_, b)| binding_has_open_attempt(b))
         .map(|(plan_id, _)| plan_id.clone())
         .collect();
+    let reserved: HashSet<String> = bindings.keys().cloned().collect();
     let data_dir = ctx.data_dir.to_path_buf();
     let plan_to_store = plan.clone();
-    let persist_res =
-        tokio::task::spawn_blocking(move || persist_new_plan(&data_dir, plan_to_store, &protected))
-            .await
-            .map_err(|err| OncallError::internal("task_join_failed", err.to_string()))
-            .and_then(|inner| inner);
+    let persist_res = tokio::task::spawn_blocking(move || {
+        persist_new_plan(
+            &data_dir,
+            plan_to_store,
+            &PlanGuards {
+                protected: &protected,
+                reserved: &reserved,
+            },
+        )
+    })
+    .await
+    .map_err(|err| OncallError::internal("task_join_failed", err.to_string()))
+    .and_then(|inner| inner);
 
     match persist_res {
         Ok((stored_plan, deduplicated, evicted_plan_id)) => {
@@ -835,6 +866,14 @@ async fn handle_claim_repro_lease(
             ctx,
         );
     };
+    let pinned_commit = match load_qa_bindings(ctx.db).await {
+        Ok(b) => b
+            .get(&plan.plan_id)
+            .and_then(|binding| binding.get("commitSha"))
+            .and_then(serde_json::Value::as_str)
+            .map(ToString::to_string),
+        Err(err) => return error_response(err, ctx),
+    };
     let project_db = Arc::clone(db);
     let lookup_project_id = project_id.clone();
     let project_path =
@@ -846,10 +885,17 @@ async fn handle_claim_repro_lease(
             Ok(project) => PathBuf::from(project.path),
             Err(err) => return error_response(err, ctx),
         };
-    let Some(commit_sha) =
-        crate::routes_batch3::derived_sessions::git_resolve_commit(&project_path, &plan.target_ref)
+    let resolved = match pinned_commit {
+        Some(sha) => Some(sha),
+        None => {
+            crate::routes_batch3::derived_sessions::git_resolve_commit(
+                &project_path,
+                &plan.target_ref,
+            )
             .await
-    else {
+        }
+    };
+    let Some(commit_sha) = resolved else {
         return error_response(
             OncallError::conflict(
                 "repro_ref_unresolved",
@@ -2042,10 +2088,15 @@ fn count_dir_entries(dir: &Path) -> usize {
     total
 }
 
+struct PlanGuards<'a> {
+    protected: &'a HashSet<String>,
+    reserved: &'a HashSet<String>,
+}
+
 fn persist_new_plan(
     data_dir: &Path,
     plan: OncallReproPlan,
-    protected: &HashSet<String>,
+    guards: &PlanGuards<'_>,
 ) -> Result<(OncallReproPlan, bool, Option<String>), OncallError> {
     let mut runs = load_repro_runs(data_dir)?;
     for existing in &mut runs {
@@ -2069,12 +2120,12 @@ fn persist_new_plan(
             .iter()
             .rposition(|r| {
                 (r.cleanup_receipt.is_some() || r.approval_status == ReproApprovalStatus::Rejected)
-                    && !protected.contains(&r.plan_id)
+                    && !guards.protected.contains(&r.plan_id)
             })
             .or_else(|| {
                 runs.iter().rposition(|r| {
                     r.approval_status != ReproApprovalStatus::AwaitingOwnerApproval
-                        && !protected.contains(&r.plan_id)
+                        && !guards.protected.contains(&r.plan_id)
                 })
             });
         if let Some(idx) = evict_idx {
@@ -2088,7 +2139,8 @@ fn persist_new_plan(
         }
     }
     let mut stored = plan;
-    if runs.iter().any(|r| r.plan_id == stored.plan_id) {
+    if runs.iter().any(|r| r.plan_id == stored.plan_id) || guards.reserved.contains(&stored.plan_id)
+    {
         let suffix = &Uuid::new_v4().simple().to_string()[..8];
         stored.plan_id = format!("{}-{suffix}", stored.plan_id);
     }
@@ -2271,6 +2323,35 @@ mod tests {
         );
     }
 
+    fn no_guards(empty: &HashSet<String>) -> PlanGuards<'_> {
+        PlanGuards {
+            protected: empty,
+            reserved: empty,
+        }
+    }
+
+    #[test]
+    fn plan_id_held_by_a_qa_request_is_never_reused_after_eviction() {
+        let data_dir = unit_temp_dir("reserved-plan-id");
+        let first = sample_plan("Reserved id incident", Some("k-reserved"));
+        let reused_id = first.plan_id.clone();
+        let none = HashSet::new();
+        let reserved: HashSet<String> = [reused_id.clone()].into_iter().collect();
+        let (stored, dup, _) = persist_new_plan(
+            &data_dir,
+            first,
+            &PlanGuards {
+                protected: &none,
+                reserved: &reserved,
+            },
+        )
+        .expect("persist with reserved id");
+        assert!(!dup);
+        assert_ne!(stored.plan_id, reused_id);
+        assert!(stored.plan_id.starts_with(&reused_id));
+        let _ = fs::remove_dir_all(&data_dir);
+    }
+
     fn unit_temp_dir(label: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!(
             "af-oncall-unit-{label}-{}-{}",
@@ -2329,8 +2410,10 @@ mod tests {
             plan_b.evidence_receipt.spec_sha256
         );
         let none = HashSet::new();
-        let (stored_a, dup_a, _) = persist_new_plan(&data_dir, plan_a, &none).expect("store a");
-        let (stored_b, dup_b, _) = persist_new_plan(&data_dir, plan_b, &none).expect("store b");
+        let (stored_a, dup_a, _) =
+            persist_new_plan(&data_dir, plan_a, &no_guards(&none)).expect("store a");
+        let (stored_b, dup_b, _) =
+            persist_new_plan(&data_dir, plan_b, &no_guards(&none)).expect("store b");
         assert!(!dup_a);
         assert!(!dup_b);
         assert_ne!(stored_a.plan_id, stored_b.plan_id);
@@ -2343,7 +2426,7 @@ mod tests {
         let (created, _, _) = persist_new_plan(
             &data_dir,
             sample_plan("Cleanup guard", Some("k-clean")),
-            &HashSet::new(),
+            &no_guards(&HashSet::new()),
         )
         .expect("persist");
         let secret = "sk-ant-api03-ZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZ";
@@ -2452,6 +2535,11 @@ mod tests {
         initial_runs[MAX_REPRO_RUNS_STORED - 1].approval_status =
             ReproApprovalStatus::ApprovedForSandbox;
         let protected: HashSet<String> = [active_plan_id.clone()].into_iter().collect();
+        let none = HashSet::new();
+        let guards = PlanGuards {
+            protected: &protected,
+            reserved: &none,
+        };
         let active_art_dir = plan_artifacts_dir(&data_dir, &active_plan_id).expect("art dir");
         fs::create_dir_all(&active_art_dir).expect("mkdir active art");
         fs::write(active_art_dir.join("active.log"), "running").expect("write active art");
@@ -2467,7 +2555,7 @@ mod tests {
         let (inserted_101, dup_101, evicted_101) = persist_new_plan(
             &data_dir,
             sample_plan("incident-101", Some("k-101")),
-            &protected,
+            &guards,
         )
         .expect("101st plan must evict rejected plan while protecting active lease");
         assert!(!dup_101);
@@ -2483,7 +2571,7 @@ mod tests {
         let full_err = persist_new_plan(
             &data_dir,
             sample_plan("incident-102", Some("k-102")),
-            &protected,
+            &guards,
         )
         .expect_err("all 100 plans are now pending or active-leased; must return queue full");
         assert_eq!(full_err.code, "repro_queue_full");
@@ -2503,7 +2591,7 @@ mod tests {
         let (inserted_after_clean, dup_after_clean, _) = persist_new_plan(
             &data_dir,
             sample_plan("incident-103", Some("k-103")),
-            &protected,
+            &guards,
         )
         .expect("cleaned pending plan must be evictable");
         assert!(!dup_after_clean);

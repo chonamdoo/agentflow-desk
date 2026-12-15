@@ -13,6 +13,7 @@ use crate::write::{
 pub const ONCALL_REPRO_QA_KIND: &str = "oncall_repro";
 pub const ONCALL_REPRO_SUITE_ID: &str = "oncall-repro";
 pub const ONCALL_REPRO_NOT_REPRODUCED_CODE: &str = "repro_not_reproduced";
+pub const ONCALL_REPRO_AF_RUN_PREFIX: &str = "oncall-repro:";
 
 #[derive(Debug, Clone)]
 pub struct OncallReproDispatch {
@@ -28,7 +29,7 @@ pub struct OncallReproDispatch {
 }
 
 pub fn oncall_repro_af_run_key(plan_id: &str) -> String {
-    format!("oncall-repro:{plan_id}")
+    format!("{ONCALL_REPRO_AF_RUN_PREFIX}{plan_id}")
 }
 
 pub fn oncall_repro_outcome(
@@ -399,16 +400,30 @@ impl DeskDb {
                     &dispatch.platform,
                     &dispatch.project_id,
                 )?;
-                let existing: Option<(String, String, String)> = tx
+                let existing: Option<(String, String, String, String)> = tx
                     .query_row(
-                        "SELECT request_id, state, required_platforms_json FROM qa_requests
+                        "SELECT request_id, state, required_platforms_json, project_id FROM qa_requests
                          WHERE kind = 'oncall_repro' AND af_run = ?1 LIMIT 1",
                         [&af_run],
-                        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
                     )
                     .optional()?;
-                let Some((request_id, req_state, plats_raw)) = existing else {
+                let Some((request_id, req_state, plats_raw, stored_project)) = existing else {
                     let request_id = format!("oncall-{}", dispatch.plan_id);
+                    let taken: Option<i64> = tx
+                        .query_row(
+                            "SELECT 1 FROM qa_requests WHERE request_id = ?1 LIMIT 1",
+                            [&request_id],
+                            |r| r.get(0),
+                        )
+                        .optional()?;
+                    if taken.is_some() {
+                        return Err(DbError::Conflict {
+                            code: "qa_request_id_conflict",
+                            message: "Another QA request already uses this repro request id"
+                                .to_string(),
+                        });
+                    }
                     insert_oncall_request(tx, &request_id, &af_run, &dispatch, &now)?;
                     append_event_on_conn(
                         tx,
@@ -427,8 +442,15 @@ impl DeskDb {
                 };
                 if req_state != "approved" {
                     return Err(DbError::Conflict {
-                        code: "plan_already_cleaned",
+                        code: "qa_request_not_active",
                         message: "Repro QA request is closed".to_string(),
+                    });
+                }
+                if stored_project != dispatch.project_id {
+                    return Err(DbError::Conflict {
+                        code: "repro_project_mismatch",
+                        message: "projectId does not match the project pinned at first dispatch"
+                            .to_string(),
                     });
                 }
                 if !parse_string_vec(Some(&plats_raw))
@@ -436,7 +458,7 @@ impl DeskDb {
                     .any(|p| p == &dispatch.platform)
                 {
                     return Err(DbError::Conflict {
-                        code: "report_target_mismatch",
+                        code: "repro_platform_mismatch",
                         message: "Repro platform does not match the existing QA request"
                             .to_string(),
                     });

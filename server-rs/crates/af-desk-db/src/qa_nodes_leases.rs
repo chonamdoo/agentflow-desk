@@ -7,6 +7,7 @@ use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::{Value, json};
 
 use crate::migrate::{DbError, DeskDb};
+use crate::qa_oncall_repro::{ONCALL_REPRO_NOT_REPRODUCED_CODE, ONCALL_REPRO_SUITE_ID};
 use crate::write::{
     append_event_on_conn, get_qa_attempt_on_conn, is_valid_sha256_hex, new_uuid,
     normalize_qa_verdict, now_iso, sha256_lower_hex, validate_qa_attempt_number,
@@ -1258,6 +1259,7 @@ struct BindingContext<'a> {
     expected_artifact_sha256: Option<&'a str>,
     catalog_ids: &'a [&'a str],
     pinned_device: Option<&'a str>,
+    oncall_repro: bool,
 }
 
 fn evaluate_binding_and_verdict(
@@ -1329,8 +1331,13 @@ fn evaluate_binding_and_verdict(
         chain
     };
 
+    let claims_repro_outcome = ctx.oncall_repro
+        && (requested_verdict == "FAIL"
+            || (requested_verdict == "BLOCKED"
+                && parsed.code.as_deref() == Some(ONCALL_REPRO_NOT_REPRODUCED_CODE)));
+
     if !has_evidence_metadata {
-        if requested_verdict == "PASS" {
+        if requested_verdict == "PASS" || claims_repro_outcome {
             return BindingEvaluation {
                 verdict: "BLOCKED".to_string(),
                 code: Some("binding_mismatch".to_string()),
@@ -1396,6 +1403,27 @@ fn evaluate_binding_and_verdict(
         && run_id_ok
         && device_ok
         && !has_malformed_test_entry;
+
+    if claims_repro_outcome {
+        if !chain_links_matched {
+            return BindingEvaluation {
+                verdict: "BLOCKED".to_string(),
+                code: Some("binding_mismatch".to_string()),
+                reason_code: Some("binding_mismatch".to_string()),
+                normalized_tests,
+                failed_step: parsed.failed_step.clone(),
+                binding_chain: Some(build_chain_json(false)),
+            };
+        }
+        return BindingEvaluation {
+            verdict: requested_verdict.to_string(),
+            code: parsed.code.clone(),
+            reason_code: parsed.reason_code.clone(),
+            normalized_tests,
+            failed_step: parsed.failed_step.clone(),
+            binding_chain: Some(build_chain_json(true)),
+        };
+    }
 
     if matches!(requested_verdict, "BLOCKED" | "unknown") {
         let reason = parsed.reason_code.clone().or_else(|| {
@@ -1765,6 +1793,10 @@ impl DeskDb {
             .get("enforceProjectAllowlist")
             .and_then(Value::as_bool)
             .unwrap_or(false);
+        let exclude_oncall_repro = input
+            .get("excludeOncallRepro")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
 
         self.with_conn(|conn| {
             sweep_expired_qa_leases_on_conn(conn, mono)?;
@@ -1829,10 +1861,11 @@ impl DeskDb {
                        AND a.stop_requested_at IS NULL
                        AND r.state = 'approved'
                        AND r.discarded_at IS NULL
+                       AND (?2 = 0 OR r.kind != 'oncall_repro')
                      ORDER BY a.created_at ASC, a.attempt ASC",
                 )?;
                 let existing_leased = leased_stmt
-                    .query_map([&node_id], |r| {
+                    .query_map(params![node_id, exclude_oncall_repro], |r| {
                         Ok((
                             r.get::<_, String>(0)?,
                             r.get::<_, String>(1)?,
@@ -1911,10 +1944,11 @@ impl DeskDb {
                        AND r.state = 'approved'
                        AND r.discarded_at IS NULL
                        AND (r.target_node_id IS NULL OR r.target_node_id = ?1)
+                       AND (?2 = 0 OR r.kind != 'oncall_repro')
                      ORDER BY a.created_at ASC, a.attempt ASC",
                 )?;
                 let candidates = queued_stmt
-                    .query_map([&node_id], |r| {
+                    .query_map(params![node_id, exclude_oncall_repro], |r| {
                         Ok((
                             r.get::<_, String>(0)?,
                             r.get::<_, String>(1)?,
@@ -2654,6 +2688,7 @@ impl DeskDb {
                         expected_artifact_sha256: expected_artifact_sha256.as_deref(),
                         catalog_ids,
                         pinned_device: row.device_id.as_deref(),
+                        oncall_repro: req.suite_id == ONCALL_REPRO_SUITE_ID,
                     },
                     &parsed,
                 );

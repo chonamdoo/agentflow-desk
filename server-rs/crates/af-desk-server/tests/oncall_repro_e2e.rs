@@ -1909,6 +1909,29 @@ async fn dispatch(port: u16, plan_id: &str, body: Value) -> (StatusCode, Value) 
     (st, parsed)
 }
 
+fn repro_report(
+    lease: &str,
+    device: &str,
+    verdict: &str,
+    code: &str,
+    commit: &str,
+    request_id: &str,
+    attempt: i64,
+) -> Value {
+    let artifact = "e".repeat(64);
+    json!({
+        "leaseId": lease,
+        "deviceId": device,
+        "verdict": verdict,
+        "code": code,
+        "builtCommitSha": commit,
+        "checkoutSha": commit,
+        "artifactSha256": artifact,
+        "installedSha256": artifact,
+        "appQaRunId": format!("dq-{request_id}-android-{attempt}")
+    })
+}
+
 fn find_run(listed: &Value, plan_id: &str) -> Value {
     listed["runs"]
         .as_array()
@@ -2372,7 +2395,15 @@ async fn c44_oncall_repro_runs_on_real_qa_lease_with_dedupe_fencing_node_device_
         port,
         &node_b,
         &format!("{job2}/report"),
-        json!({ "leaseId": lease2, "deviceId": "emu-b1", "verdict": "FAIL", "code": "repro_reproduced" }),
+        repro_report(
+            &lease2,
+            "emu-b1",
+            "FAIL",
+            "repro_reproduced",
+            &target_sha,
+            &request_id,
+            2,
+        ),
     )
     .await;
     assert_eq!(st, StatusCode::OK, "{ok_report}");
@@ -2408,7 +2439,15 @@ async fn c44_oncall_repro_runs_on_real_qa_lease_with_dedupe_fencing_node_device_
         port,
         &node_b,
         &format!("{job2}/report"),
-        json!({ "leaseId": lease2, "deviceId": "emu-b1", "verdict": "BLOCKED", "code": "repro_not_reproduced" }),
+        repro_report(
+            &lease2,
+            "emu-b1",
+            "BLOCKED",
+            "repro_not_reproduced",
+            &target_sha,
+            &request_id,
+            2,
+        ),
     )
     .await;
     assert_eq!(st, StatusCode::CONFLICT, "{overwrite}");
@@ -2574,7 +2613,7 @@ async fn c44_oncall_repro_queue_pressure_100_plus_1_protects_active_leases_evict
  {
     let (root, port, _state, task) = spawn_server("c44-queue-100", HostMode::Normal).await;
     let repo = root.join("target-repo");
-    init_git_repo(&repo);
+    let target_sha = init_git_repo(&repo);
     let pid = register_project(port, &repo).await;
     let node = pair_qa_node(port, "node-c44-q", &pid, &["emu-q1"]).await;
 
@@ -2706,7 +2745,15 @@ async fn c44_oncall_repro_queue_pressure_100_plus_1_protects_active_leases_evict
         port,
         &node,
         &format!("{job}/report"),
-        json!({ "leaseId": lease_id, "deviceId": "emu-q1", "verdict": "FAIL", "code": "repro_reproduced" }),
+        repro_report(
+            &lease_id,
+            "emu-q1",
+            "FAIL",
+            "repro_reproduced",
+            &target_sha,
+            &request_id,
+            1,
+        ),
     )
     .await;
     assert_eq!(st_res, StatusCode::OK, "{res_body}");

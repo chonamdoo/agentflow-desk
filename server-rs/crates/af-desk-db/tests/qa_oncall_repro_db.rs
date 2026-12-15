@@ -133,7 +133,7 @@ fn oncall_repro_dispatch_targets_one_node_fences_generations_and_close_releases_
             db.dispatch_oncall_repro_attempt(&dispatch("p1", "android", "node-a", false))
                 .expect_err("closed request cannot dispatch")
         ),
-        "plan_already_cleaned"
+        "qa_request_not_active"
     );
     assert!(claim(&db, "node-b")["job"].is_null());
     assert!(
@@ -189,4 +189,192 @@ fn oncall_repro_outcome_maps_qa_verdicts_without_pass() {
     );
     assert_eq!(oncall_repro_outcome("running", None, None), None);
     assert_eq!(oncall_repro_outcome("queued", None, None), None);
+}
+
+fn evidence(lease: &str, rid: &str, attempt: i64, verdict: &str, code: &str) -> Value {
+    let art = "c".repeat(64);
+    json!({
+        "leaseId": lease,
+        "nodeId": "node-a",
+        "deviceId": "emu-a",
+        "verdict": verdict,
+        "code": code,
+        "builtCommitSha": SHA,
+        "checkoutSha": SHA,
+        "artifactSha256": art,
+        "installedSha256": art,
+        "appQaRunId": format!("dq-{rid}-android-{attempt}")
+    })
+}
+
+fn claim_and_start(db: &DeskDb, rid: &str, attempt: i64) -> String {
+    let job = claim(db, "node-a");
+    assert_eq!(job["job"]["requestId"], rid);
+    assert_eq!(job["job"]["attempt"], attempt);
+    let lease = job["job"]["leaseId"].as_str().expect("lease").to_string();
+    db.start_qa_job_lease(
+        Some(rid),
+        Some("android"),
+        Some(attempt),
+        &json!({ "leaseId": lease, "nodeId": "node-a", "deviceId": "emu-a", "leaseTtlMs": 60_000 }),
+    )
+    .expect("start");
+    lease
+}
+
+#[test]
+fn oncall_repro_outcomes_require_the_pinned_commit_binding_chain() {
+    let db = open_mem();
+    register(&db, "node-a", &["android"], "emu-a");
+
+    db.dispatch_oncall_repro_attempt(&dispatch("p3", "android", "node-a", false))
+        .expect("dispatch p3");
+    let lease1 = claim_and_start(&db, "oncall-p3", 1);
+    let bare = db
+        .report_qa_attempt_with_evidence(
+            Some("oncall-p3"),
+            Some("android"),
+            Some(1),
+            &json!({ "leaseId": lease1, "nodeId": "node-a", "deviceId": "emu-a", "verdict": "FAIL", "code": "repro_reproduced" }),
+        )
+        .expect("bare FAIL is recorded but not trusted");
+    assert_eq!(bare["verdict"], "BLOCKED");
+    assert_eq!(bare["reasonCode"], "binding_mismatch");
+    let after_bare = db.oncall_repro_bindings().expect("bindings")["p3"].clone();
+    assert_eq!(after_bare["outcome"], "failed");
+
+    db.dispatch_oncall_repro_attempt(&dispatch("p3", "android", "node-a", false))
+        .expect("failed outcome allows the next generation");
+    let lease2 = claim_and_start(&db, "oncall-p3", 2);
+    let mut wrong_commit = evidence(&lease2, "oncall-p3", 2, "FAIL", "repro_reproduced");
+    wrong_commit["builtCommitSha"] = json!("abcdefabcdefabcdefabcdefabcdefabcdefabcd");
+    let mismatched = db
+        .report_qa_attempt_with_evidence(Some("oncall-p3"), Some("android"), Some(2), &wrong_commit)
+        .expect("mismatched chain is recorded as BLOCKED");
+    assert_eq!(mismatched["verdict"], "BLOCKED");
+    assert_eq!(mismatched["code"], "binding_mismatch");
+
+    db.dispatch_oncall_repro_attempt(&dispatch("p3", "android", "node-a", false))
+        .expect("third generation");
+    let lease3 = claim_and_start(&db, "oncall-p3", 3);
+    let bound = db
+        .report_qa_attempt_with_evidence(
+            Some("oncall-p3"),
+            Some("android"),
+            Some(3),
+            &evidence(&lease3, "oncall-p3", 3, "FAIL", "repro_reproduced"),
+        )
+        .expect("bound FAIL");
+    assert_eq!(bound["verdict"], "FAIL");
+    assert_eq!(bound["bindingChain"]["matched"], true);
+    let done = db.oncall_repro_bindings().expect("bindings")["p3"].clone();
+    assert_eq!(done["outcome"], "reproduced");
+    assert_eq!(done["generation"], 3);
+    assert_eq!(
+        code(
+            db.dispatch_oncall_repro_attempt(&dispatch("p3", "android", "node-a", true))
+                .expect_err("completed")
+        ),
+        "repro_already_completed"
+    );
+
+    db.dispatch_oncall_repro_attempt(&dispatch("p4", "android", "node-a", false))
+        .expect("dispatch p4");
+    let lease4 = claim_and_start(&db, "oncall-p4", 1);
+    db.report_qa_attempt_with_evidence(
+        Some("oncall-p4"),
+        Some("android"),
+        Some(1),
+        &evidence(&lease4, "oncall-p4", 1, "BLOCKED", "repro_not_reproduced"),
+    )
+    .expect("bound not reproduced");
+    assert_eq!(
+        db.oncall_repro_bindings().expect("bindings")["p4"]["outcome"],
+        "not_reproduced"
+    );
+}
+
+#[test]
+fn generic_qa_routes_and_af_run_keys_cannot_touch_oncall_repro_requests() {
+    let db = open_mem();
+    register(&db, "node-a", &["android"], "emu-a");
+    db.dispatch_oncall_repro_attempt(&dispatch("p5", "android", "node-a", false))
+        .expect("dispatch p5");
+    assert_eq!(
+        code(db.rerun_qa_job("oncall-p5", "android").expect_err("rerun")),
+        "oncall_repro_managed"
+    );
+    assert_eq!(
+        code(
+            db.cancel_qa_attempt("oncall-p5", "android", 1)
+                .expect_err("cancel")
+        ),
+        "oncall_repro_managed"
+    );
+    assert_eq!(
+        code(
+            db.approve_qa_request("oncall-p5", "local-human", None)
+                .expect_err("approve")
+        ),
+        "oncall_repro_managed"
+    );
+    assert_eq!(
+        code(
+            db.create_qa_request(&json!({
+                "projectId": "proj-1",
+                "afRun": "oncall-repro:p5",
+                "commitSha": SHA
+            }))
+            .expect_err("reserved af_run key")
+        ),
+        "invalid_request"
+    );
+    let mut other_project = dispatch("p5", "android", "node-a", true);
+    other_project.project_id = "proj-2".to_string();
+    assert_eq!(
+        code(
+            db.dispatch_oncall_repro_attempt(&other_project)
+                .expect_err("node is not scoped to proj-2")
+        ),
+        "qa_node_scope_mismatch"
+    );
+    assert!(
+        db.claim_qa_job(&json!({ "nodeId": "node-a", "excludeOncallRepro": true }))
+            .expect("claim with class b off")["job"]
+            .is_null()
+    );
+}
+
+#[test]
+fn cleanup_of_a_running_attempt_rejects_later_heartbeat_and_report() {
+    let db = open_mem();
+    register(&db, "node-a", &["android"], "emu-a");
+    db.dispatch_oncall_repro_attempt(&dispatch("p6", "android", "node-a", false))
+        .expect("dispatch p6");
+    let lease = claim_and_start(&db, "oncall-p6", 1);
+    let closed = db
+        .close_oncall_repro_request("p6")
+        .expect("close")
+        .expect("binding");
+    assert_eq!(closed["requestState"], "closed");
+    assert_eq!(closed["attemptState"], "running");
+    assert_eq!(closed["cancelRequested"], true);
+    let hb = db
+        .heartbeat_qa_job_lease(
+            Some("oncall-p6"),
+            Some("android"),
+            Some(1),
+            &json!({ "leaseId": lease, "nodeId": "node-a" }),
+        )
+        .expect_err("heartbeat after cleanup");
+    assert_eq!(code(hb), "qa_request_not_active");
+    let rep = db
+        .report_qa_attempt_with_evidence(
+            Some("oncall-p6"),
+            Some("android"),
+            Some(1),
+            &evidence(&lease, "oncall-p6", 1, "FAIL", "repro_reproduced"),
+        )
+        .expect_err("report after cleanup");
+    assert_eq!(code(rep), "qa_request_not_active");
 }

@@ -3699,6 +3699,12 @@ async fn handle_qa(
             {
                 return Some(*resp);
             }
+            if rest == "claim"
+                && crate::oncall_repro::is_oncall_repro_disabled()
+                && let Some(obj) = body.as_object_mut()
+            {
+                obj.insert("excludeOncallRepro".to_string(), Value::Bool(true));
+            }
             let res = match rest {
                 "register" => run_db(ctx.db, move |db| db.register_qa_node(&body)).await,
                 "heartbeat" => run_db(ctx.db, move |db| db.heartbeat_qa_node(&body)).await,
