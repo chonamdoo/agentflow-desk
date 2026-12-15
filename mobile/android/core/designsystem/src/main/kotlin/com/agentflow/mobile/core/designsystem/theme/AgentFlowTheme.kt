@@ -144,17 +144,17 @@ data class AgentFlowColors(
     val agent5: Color,
     val agent6: Color,
     val agent7: Color,
-    val tileBg: Color = Color(0xFF27262F),
-    val tileFg: Color = Color(0xFFC9AFFF),
+    val tileBg: Color = s1,
+    val tileFg: Color = ring,
     val action: Color = fg,
     val actionInk: Color = bg,
     val secondaryAction: Color = s2,
-    val accent: Color = Color(0xFFC9AFFF),
-    val accentTint: Color = Color(0xFF403359),
-    val accentTintInk: Color = Color(0xFFC9AFFF),
-    val sheetBg: Color = s3,
-    val userBubble: Color = Color(0xFF483665),
-    val userBubbleInk: Color = Color(0xFFF9F5FF),
+    val accent: Color = ring,
+    val accentTint: Color = tileBg,
+    val accentTintInk: Color = tileFg,
+    val sheetBg: Color = s1,
+    val userBubble: Color = s2,
+    val userBubbleInk: Color = fg,
 ) {
     fun accessibleToneTextColor(tone: StatusTone): Color = when {
         tone == StatusTone.IDLE -> fg2
@@ -233,13 +233,6 @@ val AgentFlowDarkColors = AgentFlowColors(
     tileFg = GeneratedAgentFlowDarkColors.tileFg,
     action = GeneratedAgentFlowDarkColors.action,
     actionInk = GeneratedAgentFlowDarkColors.actionInk,
-    secondaryAction = Color(0xFF34323F),
-    accent = Color(0xFFC9AFFF),
-    accentTint = Color(0xFF403359),
-    accentTintInk = Color(0xFFC9AFFF),
-    sheetBg = Color(0xFF25242D),
-    userBubble = Color(0xFF483665),
-    userBubbleInk = Color(0xFFF9F5FF),
 )
 
 val AgentFlowLightColors = AgentFlowColors(
@@ -283,13 +276,6 @@ val AgentFlowLightColors = AgentFlowColors(
     tileFg = GeneratedAgentFlowLightColors.tileFg,
     action = GeneratedAgentFlowLightColors.action,
     actionInk = GeneratedAgentFlowLightColors.actionInk,
-    secondaryAction = Color(0xFFFFFFFF),
-    accent = Color(0xFF6945AA),
-    accentTint = Color(0xFFE2D6FC),
-    accentTintInk = Color(0xFF4C2E86),
-    sheetBg = Color(0xFFFFFFFF),
-    userBubble = Color(0xFF483665),
-    userBubbleInk = Color(0xFFFFFFFF),
 )
 
 val LocalAgentFlowColors = staticCompositionLocalOf { AgentFlowDarkColors }

@@ -59,7 +59,7 @@ public struct BrandLogoView: View {
         let palette = AgentFlowPalette.resolved(for: colorScheme)
         let tileRadius = size * 0.24
         let useSmallOptical = !showTile && size <= 22
-        let fill = showTile ? palette.tileFg : palette.ember
+        let fill = palette.tileFg
         ZStack {
             if showTile {
                 RoundedRectangle(cornerRadius: tileRadius, style: .continuous)
