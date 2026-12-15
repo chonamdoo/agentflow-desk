@@ -11,12 +11,11 @@ button:focus-visible,input:focus-visible{outline:2px solid var(--light);outline-
 [tabindex="-1"]:focus{outline:none}
 svg,img,.bot,.tile{flex:none}
 svg{width:20px;height:20px}
-img{width:27px;border-radius:7px}
+img{content:var(--af-logo);width:27px;border-radius:7px}
 .bot,.tile{display:grid;place-items:center}
 .bot svg{width:32px;height:32px}
-.c0{color:var(--green)}.c1{color:var(--light)}.c2{color:#92bdff}.light .c2{color:#335caa}.c3,.warning{color:var(--amber)}
-.bot.c0{color:#63cadd}.bot.c1{color:#c1a2ff}.bot.c2{color:#f3a6d2}.bot.c3{color:#f4b76a}
-.light .bot{background:#231e30;border-radius:10px}
+.c0,.c1,.c2,.c3{color:var(--light)}.warning{color:var(--amber)}
+.bot{color:var(--af-tile_fg)}
 .tile{width:36px;height:36px;border-radius:12px;background:color-mix(in srgb,currentColor 12%,var(--surface))}
 .grow{flex:1;min-width:0}
 strong{font-weight:650}
@@ -67,9 +66,9 @@ main{display:flex;flex-direction:column;overflow:auto;flex:1;min-height:0;paddin
 .type{gap:8px}
 textarea{flex:1;min-width:0;resize:none;line-height:1.5;padding:4px 0;outline:none;box-shadow:none;border:0;font-size:1rem}
 textarea::placeholder{color:var(--soft)}
-.send,.primary{color:#241b37;background:var(--accent)}
+.send,.primary{color:var(--af-action_ink);background:var(--af-action)}
 .send:disabled,.primary:disabled{color:var(--soft);background:var(--line)}
-.send:not(:disabled):hover,.primary:not(:disabled):hover{background:color-mix(in srgb,var(--accent),white 18%)}
+.send:not(:disabled):hover,.primary:not(:disabled):hover{background:color-mix(in srgb,var(--af-action),var(--af-ring) 14%)}
 .file,.scope{max-width:100%;background:var(--chip);color:var(--light);font-size:.86rem;padding:6px 12px;border-radius:14px}
 .file{margin:4px 8px}
 .target{justify-content:center;gap:4px;margin:0 0 8px}
@@ -167,7 +166,6 @@ details[open] div{padding-top:8px}
 .phone .route .meta,.phone .route .actions,.phone .route .scope{margin-top:9px}
 .phone .route .hint{margin-top:6px}
 }
-.bot.c4{color:#75cfb4}.bot.c5{color:#ecc782}
 .inside.welcome{margin:0 0 22px}
 .inside.welcome .tile{width:46px;height:46px;margin-bottom:12px}
 .inside.welcome .tile svg{width:25px;height:25px}

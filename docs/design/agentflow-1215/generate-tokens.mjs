@@ -74,6 +74,29 @@ if (!args.length) {
       previous = index;
     }
   }
+  const previewRoot = new URL("../../../design/ui/agentflow/", dir);
+  const sharedEntries = [
+    "index", "all", "compare", "checks", "AgentFlow", "Mobile", "journeys",
+    "supplements/project-home/index", "supplements/project-home/home", "supplements/project-home/report",
+    "supplements/approval-review/index", "supplements/approval-review/screen", "supplements/approval-review/report",
+    "supplements/task-navigation/index", "supplements/task-navigation/report",
+    "supplements/viewers-and-states", "supplements/a2ui-and-composer"
+  ];
+  for (const name of sharedEntries) {
+    const file = new URL(name + ".html", previewRoot);
+    const html = readFileSync(file, "utf8");
+    const scripts = Array.from(html.matchAll(/<script src="([^"]+)"/g), m => new URL(m[1], file).href);
+    if (scripts[0] !== target.href || scripts[1] !== new URL("theme.js", dir).href) {
+      throw new Error(name + " must start with shared preview tokens and theme");
+    }
+    if (["index", "all"].includes(name) && !scripts.includes(new URL("gallery.js", previewRoot).href)) {
+      throw new Error(name + " must route through the shared gallery");
+    }
+  }
+  const deck = readFileSync(new URL("supplements/project-home/index.html", previewRoot), "utf8");
+  if (!deck.includes("wireframes.html?embed") || deck.includes("prev:version")) {
+    throw new Error("Home D must open the current wireframe");
+  }
   if (readFileSync(target, "utf8") !== output) {
     console.error("tokens.js is stale. Run node docs/design/agentflow-1215/generate-tokens.mjs");
     process.exitCode = 1;

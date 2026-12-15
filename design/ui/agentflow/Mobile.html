@@ -94,7 +94,7 @@ const fill=html=>`<div class="box">${html||'<div class="empty">검색 결과가 
 const section=t=>`<h3 class="kicker">${t}</h3>`
 const tag=(s,c='')=>`<span class="meta2 ${c}">${s}</span>`
 const labels=[['프로젝트','저장소와 작업 현황','project'],['봇','담당 범위와 개별 제어','bot'],['이슈 · PR','검토 결과와 원문','pulls']]
-const colors=['#65ccdf','#c5a2ff','#f5b875','#ff9fba','#94adff']
+const colors=['var(--af-tile_fg)','var(--af-ring)',... [20,40,60].map(r=>'color-mix(in srgb,var(--af-tile_fg),var(--af-fg) '+r+'%)')]
 function start(el,initial){
 let page=initial,history=[],color=0,off=false,fav=true,filter='prs',q='',draft='',log=''
 const go=to=>{if(to!==page){history.push([page,filter,q,el.querySelector('.body')?.scrollTop||0]);page=to;q=''}draw()}
@@ -163,9 +163,9 @@ function matches(){
 const compose=(home=false)=>{
  const d=buffer(current()),readOnly=d.readOnly
  const reply=page==='room',who=reply?(d.to===null?'답장할 봇 선택':people[d.to]+'만 답장'):projectNames[project]
- return `<div class="new">${home?`<div class="space context">${btn('change',i('folder',16)+who+i('down',14),'line purple')}${btn('mode',i('lock',14)+(readOnly?'읽기 전용':'승인 후 수정'),'line muted')}</div>`:reply?`<div class="space context">${btn('chooseReply',i('bots',17)+who+i('down',14),'line purple')}<small>${groups[group].ids.length}명에게 공개</small></div>`:''}
+ return `<div class="new">${home?`<div class="space context">${btn('change',i('folder',16)+who+i('down',14),'line purple')}${btn('mode',i('lock',14)+(readOnly?'파일 권한':'승인 후 수정'),'line muted')}</div>`:reply?`<div class="space context">${btn('chooseReply',i('bots',17)+who+i('down',14),'line purple')}<small>${groups[group].ids.length}명에게 공개</small></div>`:''}
  <div class="files">${d.files.map((f,n)=>btn('remove-'+n,esc(f)+' ×','link')).join('')}</div>
- <form class="ask" data-compose>${btn('tools',i('plus',23),'icon','파일 및 도구')}<textarea rows="1" aria-label="메시지" autocomplete="off" placeholder="${home?'메시지를 입력하세요':'답장을 입력하세요'}">${esc(d.text)}</textarea><button class="icon send" aria-label="보내기" ${!d.text.trim()||!connected||locked()?'disabled':''}>${i('up')}</button></form></div>`
+ <form class="ask" data-compose>${btn('tools',i('plus',23),'icon','파일 및 도구')}<textarea rows="1" aria-label="메시지" ${home?'data-home-bots="딥 드릴|PR 리뷰|UI 디자인"':''} autocomplete="off" placeholder="${home?'메시지를 입력하세요':'답장을 입력하세요'}">${esc(d.text)}</textarea><button class="icon send" aria-label="보내기" ${!d.text.trim()||!connected||locked()?'disabled':''}>${i('up')}</button></form></div>`
 }
 function mobileScreen(){
  const d=buffer(current())
@@ -331,7 +331,7 @@ return sheet('PR #'+n,`${tag(t[4]==='병합 보류'?'초안 · 병합 보류':t[
 if(id==='github')return sheet('저장소 정보',`<p>chonamdoo/agentflow-desk<br>${when} KST 기준 · 실시간 동기화 꺼짐</p>`+ext('','GitHub 저장소 열기'))
 if(id==='legacySwitch')return sheet('프로젝트 선택',fill(row('close','folder','agentflow-desk','현재 프로젝트'))+btn('go-projects','목록 관리','link'))
 if(id==='pin'){fav=!fav;return draw()}
-if(id==='palette')return sheet('딥 드릴 · 봇 설정',`<div class="line">${bot(45)}<b>아이콘 색상</b></div><div class="swatches">${colors.map((c,j)=>`<button data-id="color-${j}" style="background:${c}" aria-label="${['하늘','보라','주황','분홍','파랑'][j]}">${j===color?i('check'):''}</button>`).join('')}</div><p>색상은 이 시안의 딥 드릴 아이콘에만 적용됩니다.</p>`+action('close','닫기'))
+if(id==='palette')return sheet('딥 드릴 · 봇 설정',`<div class="line">${bot(45)}<b>아이콘 색상</b></div><div class="swatches">${colors.map((c,j)=>`<button data-id="color-${j}" style="background:${c}" aria-label="${['기본 블루','포커스 블루','블루 1','블루 2','블루 3'][j]}">${j===color?i('check'):''}</button>`).join('')}</div><p>색상은 이 시안의 딥 드릴 아이콘에만 적용됩니다.</p>`+action('close','닫기'))
 if(k==='color'){color=n;el.style.setProperty('--aqua',colors[n]);return handle('palette')}
 if(id==='pause')return sheet(off?'딥 드릴을 다시 시작할까요?':'딥 드릴만 멈출까요?','<p>예시 봇의 대화 가능 상태만 바뀝니다. 실제 작업과 일정에는 영향이 없습니다.</p><div class="actions">'+action('close','취소','')+action('toggle',off?'다시 시작':'일시 정지',off?'primary':'stop')+'</div>')
 if(id==='toggle'){off=!off;return draw()}
@@ -382,4 +382,4 @@ grid.querySelectorAll('.phone').forEach((el,j)=>start(el,labels[j][2]));layout()
 function layout(){grid.style.zoom=innerWidth>760?Math.min(1,document.getElementById('wrap').clientWidth/1238):1}
 
 window.onresize=layout;document.getElementById('reset').onclick=build;build()
-</script></html>
+</script><script src="../../../docs/design/agentflow-1215/composer-candidates.js"></script><script>mountComposerCandidates()</script></html>

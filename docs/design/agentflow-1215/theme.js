@@ -46,9 +46,9 @@ function afPreviewStyle(mode) {
   const platform = mode === "mobile" ? "Android" : "Web"
   const palette = window.afDesignTokens[platform]
   const dark = mode === "mobile" || mode === "night"
-  const selector = mode === "desktop" ? "#view.dark" : dark ? "html.light" : "html.dark"
+  const selector = mode === "desktop" ? "html:has(#view.dark),#view.dark" : dark ? "html.light" : "html.dark"
   return ":root{" + afVariables(palette[dark ? "dark" : "light"]) + "}" +
-    selector + "{" + afVariables(palette[dark ? "light" : "dark"]) + "}"
+    selector + "{" + afVariables(palette[dark ? "light" : "dark"]) + "}" + (mode === "day" ? afSelectStyle() : "")
 }
 
 const previewMode = document.currentScript?.dataset.preview

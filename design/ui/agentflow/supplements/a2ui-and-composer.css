@@ -136,7 +136,7 @@ html.mobile.dark{
 .lab{display:flex;align-items:center;gap:8px;flex-wrap:wrap;padding:6px 14px;background:#222529;color:#e7e9ee;font-size:13px;border-bottom:1px solid #353940}
 .lab strong{font-weight:600;color:#ced2d9;margin-right:6px}
 .lab select,.lab button{min-height:44px;min-width:44px;padding:0 12px;border-radius:10px;background:#31353b;color:#f4f5f8;border:1px solid #454a52;font-weight:550}
-.lab button[aria-pressed="true"]{background:#f4f2fa;color:#211838;border-color:#f4f2fa}
+.lab button[aria-pressed="true"]{background:var(--af-tile_bg);color:var(--af-tile_fg);border-color:var(--af-tile_bg)}
 .lab select{color-scheme:dark}
 html.clean .lab{display:none}
 
@@ -146,7 +146,7 @@ html:not(.clean) .app-root{height:calc(100dvh - 57px)}
 .desk-shell{flex:1;min-height:0;display:flex;overflow:hidden}
 .rail{width:236px;flex:none;background:var(--rail);border-right:1px solid var(--line);display:flex;flex-direction:column;min-height:0}
 .rail-top{height:56px;flex:none;border-bottom:1px solid var(--line);padding:0 18px;display:flex;align-items:center;gap:10px;font-size:18px;font-weight:720;letter-spacing:-.04em}
-.brand-mark{width:28px;height:28px;border-radius:8px;background:#1a1921;color:#f5c56b;display:grid;place-items:center;font-weight:800;font-size:16px;flex:none}
+.brand-mark{width:28px;height:28px;border-radius:8px;background:var(--af-tile_bg);color:var(--af-tile_fg);display:grid;place-items:center;font-weight:800;font-size:16px;flex:none}
 .rail-scroll{flex:1;min-height:0;overflow:auto;padding:12px 10px;display:flex;flex-direction:column;gap:4px}
 .rail-item{width:100%;min-height:44px;padding:0 12px;border-radius:11px;display:flex;align-items:center;gap:11px;font-size:14px;color:var(--muted);font-weight:530;text-align:left}
 .rail-item:hover{background:var(--soft);color:var(--ink)}

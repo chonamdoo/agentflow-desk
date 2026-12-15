@@ -11,7 +11,7 @@
 .release-version,.release-copy,.release-guide ol,.release-card ul,.release-wait{color:var(--muted)}
 .release-version{margin-top:4px;font-variant-numeric:tabular-nums}
 .release-version b{color:var(--accent)}
-.release-card summary{cursor:pointer;min-height:46px;list-style:none;border-block:1px solid var(--line);padding-right:6px}
+.release-card summary{cursor:pointer;min-height:46px;list-style:none;border-block:1px solid var(--line);padding-inline-end:var(--af-s3u)}
 .release-card summary::-webkit-details-marker{display:none}
 .release-card details[open] summary svg{transform:rotate(90deg)}
 .release-guide ol,.release-card ul{padding-left:21px;margin:12px 0 0}

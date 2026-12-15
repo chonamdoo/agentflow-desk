@@ -6,6 +6,7 @@ const { chromium } = require("@playwright/test");
 const browser = await chromium.launch({ headless: true });
 const errors = [];
 let count = 0;
+let arrowCount = 0;
 try {
   for (const device of ["Android", "iOS", "Web", "Mac"]) {
     const mobile = ["Android", "iOS"].includes(device);
@@ -38,12 +39,22 @@ try {
         }, theme);
         assert(info.visible && info.token && info.logo && !info.retired && info.ink && info.overflow <= 0, key + JSON.stringify(info));
         if (flow === "updates") assert(info.primary > 0, key + JSON.stringify(info));
+        for (const summary of await page.locator(".release-card summary:visible").all()) {
+          const inset = await summary.evaluate(el => {
+            const arrow = el.querySelector("svg");
+            return el.getBoundingClientRect().right - arrow.getBoundingClientRect().right;
+          });
+          assert.equal(inset, 12, key);
+          arrowCount++;
+        }
         count++;
       }
     }
     await page.close();
   }
+  assert(arrowCount >= 8);
   assert.deepEqual(errors, []);
+  console.log(arrowCount + " release arrows passed");
   console.log(count + " preview color checks passed");
 } finally {
   await browser.close();
