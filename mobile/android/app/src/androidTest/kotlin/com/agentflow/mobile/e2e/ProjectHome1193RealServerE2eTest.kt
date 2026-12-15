@@ -100,8 +100,10 @@ class ProjectHome1193RealServerE2eTest {
             assertTrue(!columns.isEmpty() && image.height > 1)
             val ringCount = columns.count { image.getPixel(it, 1) == ring }
             val mergedCount = columns.count { image.getPixel(it, 1) == merged }
-            val sample = "dark=$dark focused=$focused ring=$ringCount merged=$mergedCount columns=${columns.count()}"
+            val ringCoverage = (0 until image.width).count { image.getPixel(it, 1) == ring }.toFloat() / image.width
+            val sample = "dark=$dark focused=$focused ring=$ringCount merged=$mergedCount columns=${columns.count()} coverage=$ringCoverage"
             Log.i("HomeFocus", sample)
+            assertTrue(sample, if (focused) ringCoverage >= 0.60f else ringCoverage < 0.05f)
             assertEquals(sample, 0, mergedCount)
             assertEquals(sample, if (focused) columns.count() else 0, ringCount)
             if (InstrumentationRegistry.getArguments().getString("afdesk_capture") == "true") {
