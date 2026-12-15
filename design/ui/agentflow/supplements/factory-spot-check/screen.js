@@ -41,18 +41,27 @@ secondary.onclick = () => {
     verdict.focus()
   }
 }
-byId('sample').onsubmit = event => {
-  event.preventDefault()
-  if (note.hidden) return edit(true)
+function validNote() {
   const text = note.value.replace(/^[\p{White_Space}\u180e\u200b\u2060\ufeff]+|[\p{White_Space}\u180e\u200b\u2060\ufeff]+$/gu, '')
-  if (!text || text.length > 4000) {
-    showMessage(text ? '문제 설명은 4000자 이하로 입력해 주세요.' : '발견한 문제를 입력해 주세요.', true)
+  const error = !text ? '발견한 문제를 입력해 주세요.' : text.length > 4000 ? '문제 설명은 4000자 이하로 입력해 주세요.' : ''
+  if (error) {
+    if (errorMessage.textContent !== error) showMessage(error, true)
     note.setAttribute('aria-invalid', 'true')
-    note.focus()
-  } else finish(true)
+  } else if (note.hasAttribute('aria-invalid')) showMessage('')
+  return !error
+}
+verdict.onclick = () => {
+  if (note.hidden) edit(true)
+  else if (validNote()) finish(true)
+  else note.focus()
 }
 note.oninput = () => {
-  if (note.hasAttribute('aria-invalid')) showMessage('')
+  if (note.hasAttribute('aria-invalid')) validNote()
+}
+note.onkeydown = event => {
+  if (event.key !== 'Enter' || event.isComposing || event.keyCode === 229 || event.repeat) return
+  event.preventDefault()
+  verdict.click()
 }
 dismiss.onclick = () => {
   showMessage('')
