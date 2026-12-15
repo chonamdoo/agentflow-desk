@@ -1270,6 +1270,15 @@ pub fn run() {
         let room = fixture.room.clone();
         let room_id = room.room_id.clone();
         let room_detail = fixture.room_detail.clone();
+        let room_session = crate::room_outbox::Session::new(
+            &DeskClient::new(
+                DeskConfig::new(fixture.base_url.clone(), fixture.token.clone())
+                    .expect("room DeskConfig"),
+            )
+            .expect("room DeskClient"),
+            room_detail.room.room_send_scope.clone().unwrap_or_default(),
+            1,
+        );
 
         let bots_pane = cx.new(|cx| {
             let mut pane = BotsPane::new(cx, noop_callbacks());
@@ -1347,6 +1356,7 @@ pub fn run() {
             bots_pane.update(cx, |pane, cx| {
                 pane.composer.clear();
                 pane.select_room(Some(room_id.clone()), cx);
+                pane.room_delivery_changed(room_id.clone(), room_session.clone(), Ok(None), None, cx);
             });
             verify_bots_composer_surface(
                 "bots_room_composer",
