@@ -1,0 +1,27 @@
+<!doctype html>
+<html lang="ko"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>팩토리 · 병합 표본 확인 시안</title>
+<script src="../../../../../docs/design/agentflow-1215/tokens.js"></script><script src="../../../../../docs/design/agentflow-1215/theme.js" data-preview="day"></script>
+<link rel="stylesheet" href="../../gallery.css">
+</head><body><main class="wrap">
+<h1>팩토리 · 병합 표본 확인</h1><p>Mac 1440 × 900 · 합성 데이터 · 표본 판정 영역만 표시합니다. 실제 이슈를 만들거나 게시하지 않습니다.</p>
+<p>표본 행에서 <b>문제 표시</b>를 누르면 같은 행에 문제 설명 편집기가 열립니다. <b>취소</b>는 입력을 지우고 판정을 보류합니다. 저장에 실패하면 내용을 고쳐 다시 기록할 수 있습니다.</p>
+<div id="states"></div><p><a href="../../journeys.html">다른 화면 보기</a></p>
+<script>
+const sections = [
+  ['표본 행', [['pending','판정 대기'],['good','문제 없음'],['cancelled','취소'],['recorded','기록 완료']]],
+  ['문제 설명 편집기', [['flagged','문제 표시'],['input','문제 입력'],['failed','저장 실패']]]
+]
+for (const [heading, states] of sections) {
+  const h2 = document.createElement('h2'); h2.textContent = heading; document.querySelector('#states').append(h2)
+  const list = document.createElement('ul'); h2.after(list)
+  for (const [state, label] of states) {
+    const li = document.createElement('li'); li.textContent = label + '　'; list.append(li)
+    for (const [theme, name] of [['light','라이트'],['dark','다크']]) {
+      const preview = document.createElement('a'), image = document.createElement('a')
+      preview.href = `screen.html?state=${state}&theme=${theme}`; preview.textContent = name + ' 시안'; preview.setAttribute('aria-label',`${label} ${name} 시안`)
+      image.href = `${state}-${theme}.png`; image.textContent = 'PNG'; image.setAttribute('aria-label',`${label} ${name} 원본 이미지`)
+      li.append(preview, ' · ', image, '　')
+    }
+  }
+}
+</script></main></body></html>
