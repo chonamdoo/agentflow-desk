@@ -1,6 +1,7 @@
 import { fireEvent, screen } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { Composer } from "@/components/composer/composer";
+import { RoleChat } from "@/components/orchestration/role-chat";
 import type { CodeDenClient } from "@/lib/api/client";
 import { createMockClient } from "@/lib/api/mock";
 import { useComposerStore } from "@/stores/composer";
@@ -51,6 +52,36 @@ describe("Composer mention insertion caret determinism (#1169)", () => {
 
   afterEach(() => {
     vi.restoreAllMocks();
+  });
+
+  it("keeps QA in order across a delayed frame after picking a home bot (#1215)", async () => {
+    const client = createMockClient();
+    const snapshot = await client.getSnapshot();
+    const bot = { botId: "qa", slug: "bot-qa-check", displayName: "QA check", state: "active" };
+    vi.spyOn(window, "fetch").mockImplementation(async (url) => {
+      if (!String(url).endsWith("/api/bots")) throw new Error("Unexpected request");
+      return Response.json({ bots: [bot] });
+    });
+    renderWithClient(<RoleChat kind="orchestrator" projectId={null} empty={() => null} />, {
+      ...client,
+      getSnapshot: async () => ({
+        ...snapshot,
+        sessions: snapshot.sessions.filter((s) => s.role === "agent"),
+        roleSessions: { orchestrator: null, pms: {} },
+      }),
+    });
+    const box = screen.getByRole("textbox", { name: "Message" }) as HTMLTextAreaElement;
+    typeCharAtCaret(box, "@");
+    const option = await screen.findByRole("option", { name: /QA check/ });
+    const frames: FrameRequestCallback[] = [];
+    vi.spyOn(window, "requestAnimationFrame").mockImplementation((cb) => frames.push(cb));
+    fireEvent.mouseDown(option);
+    expect(box.value).toBe("@bot-qa-check ");
+    typeCharAtCaret(box, "Q");
+    for (const frame of frames.splice(0)) frame(16.6);
+    typeCharAtCaret(box, "A");
+    expect(box.value).toBe("@bot-qa-check QA");
+    expect(box.selectionStart).toBe(box.value.length);
   });
 
   it("places caret synchronously after end-of-input mention click and never rewinds past fast typing", async () => {

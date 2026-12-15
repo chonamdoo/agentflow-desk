@@ -30,6 +30,7 @@ anyhow = "1"
 async-channel = "2"
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
 clap = { version = "4", features = ["derive", "env"] }
+ring = "0.17"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tokio = { version = "1", features = ["rt-multi-thread", "sync", "time", "macros"] }
@@ -131,6 +132,11 @@ harness = false
 [[test]]
 name = "room_composer_layout"
 path = "tests/entrypoints/run_room_composer_layout.rs"
+harness = false
+
+[[test]]
+name = "room_status_meta_real_server_journey"
+path = "tests/entrypoints/run_room_status_meta_real_server_journey.rs"
 harness = false
 
 [[test]]

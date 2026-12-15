@@ -978,6 +978,12 @@ pub(super) fn http_post_json(base_url: &str, token: &str, path: &str, body: &Val
         .trim_end_matches('/');
     let body_bytes = serde_json::to_vec(body).expect("serialize request body");
     let mut stream = TcpStream::connect(host_port).expect("connect local af-desk-server");
+    stream
+        .set_read_timeout(Some(Duration::from_secs(30)))
+        .expect("set HTTP read timeout");
+    stream
+        .set_write_timeout(Some(Duration::from_secs(30)))
+        .expect("set HTTP write timeout");
     let req = format!(
         "POST {path} HTTP/1.1\r\nHost: {host_port}\r\nAuthorization: Bearer {token}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
         body_bytes.len()
@@ -1401,6 +1407,15 @@ pub fn run() {
         let room = fixture.room.clone();
         let room_id = room.room_id.clone();
         let room_detail = fixture.room_detail.clone();
+        let room_session = crate::room_outbox::Session::new(
+            &DeskClient::new(
+                DeskConfig::new(fixture.base_url.clone(), fixture.token.clone())
+                    .expect("room DeskConfig"),
+            )
+            .expect("room DeskClient"),
+            room_detail.room.room_send_scope.clone().unwrap_or_default(),
+            1,
+        );
 
         let bots_pane = cx.new(|cx| {
             let mut pane = BotsPane::new(cx, noop_callbacks());
@@ -1478,6 +1493,7 @@ pub fn run() {
             bots_pane.update(cx, |pane, cx| {
                 pane.composer.clear();
                 pane.select_room(Some(room_id.clone()), cx);
+                pane.room_delivery_changed(room_id.clone(), room_session.clone(), Ok(None), None, cx);
             });
             verify_bots_composer_surface(
                 "bots_room_composer",

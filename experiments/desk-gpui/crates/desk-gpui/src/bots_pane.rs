@@ -1448,7 +1448,8 @@ pub struct BotsPaneCallbacks {
     pub on_discard_qa_request: Arc<dyn Fn(String) + Send + Sync>,
     pub on_rerun_qa_job: Arc<dyn Fn(String, QaPlatform) + Send + Sync>,
     pub on_open_task_qa: Arc<dyn Fn(String) + Send + Sync>,
-    pub on_send_room_message: Arc<dyn Fn(String, String, Option<i64>) + Send + Sync>,
+    pub on_send_room_message:
+        Arc<dyn Fn(String, crate::room_outbox::Session, crate::room_outbox::Action) + Send + Sync>,
     pub on_advance_room: Arc<dyn Fn(String, Option<i64>) + Send + Sync>,
     pub on_halt_room: Arc<dyn Fn(String) + Send + Sync>,
     pub on_update_room: Arc<dyn Fn(String, UpdateRoomRequest) + Send + Sync>,
@@ -2395,12 +2396,41 @@ type RunBotPromptHandler = Arc<dyn Fn(String, String, Option<bool>) + Send + Syn
 type RunBotPromptWithAttachmentsHandler =
     Arc<dyn Fn(String, String, Option<bool>, Vec<ComposerAttachment>) + Send + Sync>;
 type StopBotConversationHandler = Arc<dyn Fn(String, Option<String>) + Send + Sync>;
-type RoomSendWithAttachmentsHandler =
-    Arc<dyn Fn(String, SendRoomMessageRequest, Vec<ComposerAttachment>) + Send + Sync>;
 type UpgradeBotInstructionsHandler = Arc<dyn Fn(Vec<(String, String)>) + Send + Sync>;
 type BotFileUploadHandler = Arc<dyn Fn(String, String, String) + Send + Sync>;
 
-pub type RoomSendOptionsHandler = Arc<dyn Fn(String, SendRoomMessageRequest) + Send + Sync>;
+#[derive(Default)]
+struct RoomDelivery {
+    session: Option<crate::room_outbox::Session>,
+    suspended: bool,
+    sending: bool,
+    pending: Option<crate::room_outbox::Preview>,
+    error: Option<String>,
+    draft: Option<(String, Vec<ComposerAttachment>)>,
+    submitted: Option<(String, Vec<ComposerAttachment>)>,
+}
+
+impl RoomDelivery {
+    fn settle_submitted(
+        &mut self,
+        saved: bool,
+        pending_attachments: &[ComposerAttachment],
+        last_working_attachments_by_bot: &HashMap<String, Vec<ComposerAttachment>>,
+    ) {
+        let Some(submitted) = self.submitted.take() else {
+            return;
+        };
+        if !saved && self.draft.is_none() {
+            self.draft = Some(submitted);
+            return;
+        }
+        cleanup_unreferenced_clipboard_attachments(
+            &submitted.1,
+            pending_attachments,
+            last_working_attachments_by_bot,
+        );
+    }
+}
 pub type RoomHaltBotHandler = Arc<dyn Fn(String, Option<String>) + Send + Sync>;
 
 pub struct BotsPane {
@@ -2550,8 +2580,8 @@ pub struct BotsPane {
     pub on_stop_bot_conversation: Option<StopBotConversationHandler>,
     bot_deep_drill_overrides: HashMap<String, bool>,
     room_deep_drill_by_room: HashMap<String, bool>,
-    pub on_send_room_message_options: Option<RoomSendOptionsHandler>,
-    pub on_send_room_message_with_attachments: Option<RoomSendWithAttachmentsHandler>,
+    room_deliveries: HashMap<String, RoomDelivery>,
+    before_room_drafts: HashMap<String, (String, Vec<ComposerAttachment>)>,
     pub on_halt_room_bot: Option<RoomHaltBotHandler>,
     pub on_commit_room_card: Option<RoomActionProposalClickHandler>,
     pub on_load_bot_messages_page: Option<LoadBotMessagesPageHandler>,
@@ -2735,8 +2765,8 @@ impl BotsPane {
             on_stop_bot_conversation: None,
             bot_deep_drill_overrides: HashMap::new(),
             room_deep_drill_by_room: HashMap::new(),
-            on_send_room_message_options: None,
-            on_send_room_message_with_attachments: None,
+            room_deliveries: HashMap::new(),
+            before_room_drafts: HashMap::new(),
             on_halt_room_bot: None,
             on_commit_room_card: None,
             on_load_bot_messages_page: None,
@@ -4042,8 +4072,8 @@ impl BotsPane {
         let prev_selected = self.selected_bot_id.clone();
         let changed = self.active_room_id.is_some()
             || self.selected_bot_id.as_deref() != Some(bot_id.as_str());
-        self.active_room_id = None;
         self.selected_bot_id = Some(bot_id.clone());
+        self.change_composer_room(None);
         self.computer_action_in_flight = false;
         self.selected_run_id = None;
         self.diagnostics_open = false;
@@ -4116,7 +4146,7 @@ impl BotsPane {
         if let Some(active) = &self.active_room_id
             && !self.rooms.iter().any(|r| &r.room_id == active)
         {
-            self.active_room_id = None;
+            self.change_composer_room(None);
             self.room_reply_picker_open = false;
             self.composer_drag.end_drag();
             self.reset_room_list_state();
@@ -4759,7 +4789,7 @@ impl BotsPane {
                 self.reset_bot_list_state();
             }
         }
-        self.active_room_id = room_id.clone();
+        self.change_composer_room(room_id.clone());
         self.context_menu = None;
         self.model_picker_open = false;
         self.room_reply_picker_open = false;
@@ -5091,7 +5121,7 @@ impl BotsPane {
             self.room_progress_by_room.remove(&room_id);
             self.room_send_mode_by_room.remove(&room_id);
             if self.active_room_id.as_deref() == Some(room_id.as_str()) {
-                self.active_room_id = None;
+                self.change_composer_room(None);
                 self.reset_room_list_state();
                 self.reset_bot_list_state();
             }
@@ -5859,27 +5889,196 @@ impl BotsPane {
         }
     }
 
-    fn dispatch_room_message_with_attachments(
-        &self,
-        room_id: String,
-        req: SendRoomMessageRequest,
-        attachments: Vec<ComposerAttachment>,
-    ) {
-        if let Some(handler) = self.on_send_room_message_with_attachments.as_ref() {
-            handler(room_id, req, attachments);
-        } else {
-            let content =
-                compose_prompt_with_attachments(&req.content, &attachments).unwrap_or(req.content);
-            self.dispatch_room_message(room_id, SendRoomMessageRequest { content, ..req });
+    fn park_composer(&mut self) {
+        if self.composer.text().is_empty() && self.pending_attachments.is_empty() {
+            return;
+        }
+        let draft = (
+            self.composer.take_for_send().unwrap_or_default(),
+            std::mem::take(&mut self.pending_attachments),
+        );
+        self.composer.clear();
+        if let Some(id) = &self.active_room_id {
+            self.room_deliveries.entry(id.clone()).or_default().draft = Some(draft);
+        } else if let Some(id) = &self.selected_bot_id {
+            self.before_room_drafts.insert(id.clone(), draft);
         }
     }
 
-    fn dispatch_room_message(&self, room_id: String, req: SendRoomMessageRequest) {
-        if let Some(handler) = self.on_send_room_message_options.as_ref() {
-            handler(room_id, req);
-        } else {
-            (self.callbacks.on_send_room_message)(room_id, req.content, req.turn_seq);
+    fn change_composer_room(&mut self, room_id: Option<String>) {
+        if self.active_room_id == room_id {
+            return;
         }
+        self.park_composer();
+        self.active_room_id = room_id;
+        if self.active_room_id.is_some() {
+            self.restore_room_draft();
+        } else if let Some(id) = &self.selected_bot_id
+            && let Some((text, files)) = self.before_room_drafts.remove(id)
+        {
+            self.composer.restore_if_empty(&text);
+            self.pending_attachments = files;
+        }
+    }
+
+    pub(crate) fn reset_room_delivery(&mut self, cx: &mut Context<Self>) {
+        if self.active_room_id.is_some() {
+            self.park_composer();
+        }
+        for (_, (_, files)) in self.before_room_drafts.drain() {
+            cleanup_unreferenced_clipboard_attachments(
+                &files,
+                &self.pending_attachments,
+                &self.last_working_attachments_by_bot,
+            );
+        }
+        self.room_deliveries.retain(|_, delivery| {
+            delivery.suspended = true;
+            delivery.pending = None;
+            delivery.error = None;
+            delivery.sending || delivery.draft.is_some()
+        });
+        cx.notify();
+    }
+
+    pub(crate) fn retire_room_send(&mut self, id: &str, issued: &crate::room_outbox::Session) {
+        if let Some(delivery) = self.room_deliveries.get_mut(id)
+            && delivery.sending
+            && delivery
+                .session
+                .as_ref()
+                .is_some_and(|prior| prior.matches(issued) && prior.generation == issued.generation)
+        {
+            delivery.sending = false;
+            delivery.suspended = true;
+            delivery.settle_submitted(
+                issued.saved,
+                &self.pending_attachments,
+                &self.last_working_attachments_by_bot,
+            );
+        }
+    }
+
+    fn restore_room_draft(&mut self) {
+        if let Some(id) = self.active_room_id.as_ref()
+            && let Some(delivery) = self.room_deliveries.get_mut(id)
+            && !delivery.sending
+            && !delivery.suspended
+            && delivery.pending.is_none()
+            && self.composer.text().is_empty()
+            && self.pending_attachments.is_empty()
+            && let Some((text, files)) = delivery.draft.take()
+        {
+            self.composer.restore_if_empty(&text);
+            self.pending_attachments = files;
+        }
+    }
+
+    pub(crate) fn room_delivery_changed(
+        &mut self,
+        room_id: String,
+        scope: crate::room_outbox::Session,
+        pending: Result<Option<crate::room_outbox::Preview>, String>,
+        outcome: Option<Option<String>>,
+        cx: &mut Context<Self>,
+    ) {
+        let active = self.active_room_id.as_ref() == Some(&room_id);
+        let delivery = self.room_deliveries.entry(room_id).or_default();
+        if let Some(prior) = delivery.session.as_ref() {
+            if scope.generation < prior.generation {
+                return;
+            }
+            if !prior.matches(&scope) {
+                if outcome.is_some() {
+                    return;
+                }
+                if active {
+                    self.composer.clear();
+                    let files = std::mem::take(&mut self.pending_attachments);
+                    cleanup_unreferenced_clipboard_attachments(
+                        &files,
+                        &self.pending_attachments,
+                        &self.last_working_attachments_by_bot,
+                    );
+                }
+                for (_, files) in [delivery.draft.take(), delivery.submitted.take()]
+                    .into_iter()
+                    .flatten()
+                {
+                    cleanup_unreferenced_clipboard_attachments(
+                        &files,
+                        &self.pending_attachments,
+                        &self.last_working_attachments_by_bot,
+                    );
+                }
+                *delivery = RoomDelivery::default();
+            } else if outcome.is_none()
+                && (delivery.sending
+                    || (prior.generation == scope.generation && prior.revision > scope.revision))
+            {
+                return;
+            }
+        }
+        let consumed = scope.saved;
+        delivery.session = Some(scope);
+        delivery.sending = false;
+        delivery.suspended = false;
+        delivery.error = outcome.flatten();
+        match pending {
+            Ok(preview) => delivery.pending = preview,
+            Err(err) => {
+                delivery.error = Some(err);
+                delivery.suspended = true;
+                delivery.pending = None;
+            }
+        }
+        delivery.settle_submitted(
+            consumed,
+            &self.pending_attachments,
+            &self.last_working_attachments_by_bot,
+        );
+        self.restore_room_draft();
+        cx.notify();
+    }
+
+    fn dispatch_room_message(&mut self, room_id: String, req: SendRoomMessageRequest) {
+        self.submit_room_action(room_id, crate::room_outbox::Action::Send(req, Vec::new()));
+    }
+
+    fn submit_room_action(&mut self, room_id: String, action: crate::room_outbox::Action) {
+        if self.host_mode != HostMode::Normal
+            || self.estop_active
+            || self.busy
+            || self.active_room_id.as_ref() != Some(&room_id)
+        {
+            return;
+        }
+        let Some(delivery) = self.room_deliveries.get_mut(&room_id) else {
+            return;
+        };
+        let Some(mut session) = delivery.session.clone() else {
+            return;
+        };
+        if delivery.sending || delivery.suspended {
+            return;
+        }
+        session.online = self.connected;
+        session.saved = false;
+        match &action {
+            crate::room_outbox::Action::Send(..) if delivery.pending.is_some() => return,
+            crate::room_outbox::Action::Retry(id) | crate::room_outbox::Action::Discard(id)
+                if delivery
+                    .pending
+                    .as_ref()
+                    .is_none_or(|saved| &saved.id != id) =>
+            {
+                return;
+            }
+            _ => {}
+        }
+        delivery.sending = true;
+        delivery.error = None;
+        (self.callbacks.on_send_room_message)(room_id, session, action);
     }
 
     fn dispatch_halt_room(&self, room_id: String, bot_id: Option<String>) {
@@ -6713,8 +6912,8 @@ impl BotsPane {
             || self.selected_bot_id.as_deref() != Some(target_bot_id.as_str());
         self.context_menu = None;
         self.search_focused = false;
-        self.active_room_id = None;
         self.selected_bot_id = Some(target_bot_id.clone());
+        self.change_composer_room(None);
         self.selected_run_id = None;
         self.pending_scroll_to_bottom = false;
         self.follow_submitted_scroll_bot_id = None;
@@ -6877,10 +7076,18 @@ impl BotsPane {
 
     fn is_input_disabled(&self) -> bool {
         if let Some((room, _)) = self.active_room_and_messages() {
-            return !self.connected
-                || self.host_mode != HostMode::Normal
+            return self.host_mode != HostMode::Normal
                 || self.estop_active
                 || self.busy
+                || self
+                    .room_deliveries
+                    .get(&room.room_id)
+                    .is_none_or(|delivery| {
+                        delivery.sending
+                            || delivery.suspended
+                            || delivery.pending.is_some()
+                            || delivery.session.is_none()
+                    })
                 || room_is_terminal(&room);
         }
         let Some(bot) = self.active_bot() else {
@@ -7011,15 +7218,10 @@ impl BotsPane {
             let send_attachments = attachments.clone();
             let (send_mode, turn_seq) =
                 take_room_send_request_params(&mut self.room_send_mode_by_room, &room, is_running);
-            if let Some((_, prev_attachments)) =
-                self.last_submitted_draft.replace((raw, attachments))
-            {
-                cleanup_unreferenced_clipboard_attachments(
-                    &prev_attachments,
-                    &self.pending_attachments,
-                    &self.last_working_attachments_by_bot,
-                );
-            }
+            let was_sending = self
+                .room_deliveries
+                .get(&room_id)
+                .is_some_and(|delivery| delivery.sending);
             self.composer_scroll_y = px(0.0);
             self.error_message = None;
             self.pending_scroll_to_bottom = true;
@@ -7027,20 +7229,29 @@ impl BotsPane {
             let room_deep_drill = self.room_deep_drill_enabled(&room_id);
             let reply_target = self.effective_room_reply_target(&room);
             self.room_reply_picker_open = false;
-            self.dispatch_room_message_with_attachments(
-                room_id,
-                SendRoomMessageRequest {
-                    content: outgoing,
-                    sender_bot_id: None,
-                    turn_seq,
-                    send_mode,
-                    resume: None,
-                    deep_drill: room_deep_drill.then_some(true),
-                    reply_target,
-                    attachments: Vec::new(),
-                },
-                send_attachments,
+            self.submit_room_action(
+                room_id.clone(),
+                crate::room_outbox::Action::Send(
+                    SendRoomMessageRequest {
+                        content: outgoing,
+                        sender_bot_id: None,
+                        turn_seq,
+                        send_mode,
+                        resume: None,
+                        deep_drill: room_deep_drill.then_some(true),
+                        reply_target,
+                        attachments: Vec::new(),
+                    },
+                    send_attachments,
+                ),
             );
+            if let Some(delivery) = self.room_deliveries.get_mut(&room_id) {
+                if !was_sending && delivery.sending {
+                    delivery.submitted = Some((raw, attachments));
+                } else {
+                    delivery.draft = Some((raw, attachments));
+                }
+            }
             cx.notify();
             return;
         }
@@ -11040,8 +11251,8 @@ impl BotsPane {
                 StatusTone::Idle,
             ));
         }
-        if !is_user && let Some(duration_ms) = msg.duration_ms {
-            let duration_label = format_room_duration_label(duration_ms);
+        let (duration, outcome) = room_message_meta(msg);
+        if let Some(duration_label) = duration {
             meta_left = meta_left.child(
                 div()
                     .flex_shrink_0()
@@ -11072,8 +11283,21 @@ impl BotsPane {
                     ),
             );
         }
-        if msg.status.as_deref() == Some("failed") {
-            meta_left = meta_left.child(status_pill(palette, "!", "실행 실패", StatusTone::Failed));
+        if let Some(badge) = outcome {
+            meta_left = meta_left.child(
+                div()
+                    .flex_shrink_0()
+                    .when_some(self.layout_probe.clone(), |el, probe| {
+                        el.on_children_prepainted(move |children, _, _| {
+                            if let Ok(mut map) = probe.lock()
+                                && let Some(b) = children.first().copied()
+                            {
+                                map.insert("bots-room-msg-outcome", b);
+                            }
+                        })
+                    })
+                    .child(status_badge(palette, badge)),
+            );
         }
 
         let quick_reply_bot_id = (!is_user)
@@ -11387,7 +11611,7 @@ impl BotsPane {
                 .gap(px(space::S1_5U))
                 .pt(px(space::S2_5U));
             for (s_ix, (title, prompt_text)) in starters.iter().enumerate() {
-                let on_send = self.callbacks.on_send_room_message.clone();
+                let pane = pane_entity.clone();
                 let rid = room.room_id.clone();
                 let prompt_s = (*prompt_text).to_string();
                 starter_row = starter_row.child(
@@ -11403,9 +11627,20 @@ impl BotsPane {
                         .text_size(px(type_scale::legacy::T11_5))
                         .text_color(rgb(palette.fg2))
                         .cursor_pointer()
-                        .on_click(move |_, _, _| {
+                        .on_click(move |_, _, cx| {
                             if can_start {
-                                on_send(rid.clone(), prompt_s.clone(), None);
+                                pane.update(cx, |this, cx| {
+                                    if !this.is_input_disabled() {
+                                        this.dispatch_room_message(
+                                            rid.clone(),
+                                            SendRoomMessageRequest {
+                                                content: prompt_s.clone(),
+                                                ..Default::default()
+                                            },
+                                        );
+                                        cx.notify();
+                                    }
+                                });
                             }
                         })
                         .child(*title),
@@ -12847,6 +13082,74 @@ impl BotsPane {
                 }),
         );
 
+        if let Some(delivery) = self.room_deliveries.get(&room.room_id) {
+            let mut row = div()
+                .w_full()
+                .flex()
+                .flex_wrap()
+                .gap(px(space::S2U))
+                .px(px(space::S3_5U))
+                .pt(px(space::S1U))
+                .text_size(px(type_scale::XS2))
+                .text_color(rgb(palette.fg2));
+            if delivery.sending {
+                row = row.child("그룹 요청 처리 중…");
+            } else if let Some(pending) = &delivery.pending {
+                row = row
+                    .when_some(self.layout_probe.clone(), |el, probe| {
+                        el.on_children_prepainted(move |children, _, _| {
+                            if let Ok(mut map) = probe.lock()
+                                && let [_, retry, discard] = children.as_slice()
+                            {
+                                map.insert("room-send-retry", *retry);
+                                map.insert("room-send-discard", *discard);
+                            }
+                        })
+                    })
+                    .child(format!("결과 미확인 · {}", pending.label));
+                if self.connected
+                    && !self.estop_active
+                    && !self.busy
+                    && self.host_mode == HostMode::Normal
+                {
+                    for (index, label) in ["같은 요청 다시 보내기", "기록 지우기"]
+                        .into_iter()
+                        .enumerate()
+                    {
+                        if index == 0 && pending.id.starts_with("damaged:") {
+                            continue;
+                        }
+                        let id = pending.id.clone();
+                        let rid = room.room_id.clone();
+                        row = row.child(
+                            div()
+                                .id(("room-outbox", index))
+                                .cursor_pointer()
+                                .rounded(px(radius::PILL))
+                                .px(px(space::S2U))
+                                .bg(rgb(palette.s2))
+                                .hover(|s| s.bg(rgb(palette.s3)))
+                                .text_color(rgb(palette.fg))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    let action = if index == 0 {
+                                        crate::room_outbox::Action::Retry(id.clone())
+                                    } else {
+                                        crate::room_outbox::Action::Discard(id.clone())
+                                    };
+                                    this.submit_room_action(rid.clone(), action);
+                                    cx.notify();
+                                }))
+                                .child(label),
+                        );
+                    }
+                }
+            } else if let Some(error) = &delivery.error {
+                row = row.child(error.clone());
+            }
+            if delivery.sending || delivery.pending.is_some() || delivery.error.is_some() {
+                composer_card = composer_card.child(row);
+            }
+        }
         let composer_card = composer_card
             .child(
                 div()
@@ -12906,6 +13209,21 @@ impl BotsPane {
                             .items_center()
                             .flex_wrap()
                             .gap(px(6.0))
+                            .when_some(self.layout_probe.clone(), |el, probe| {
+                                el.on_children_prepainted(move |children, _, _| {
+                                    if let Ok(mut map) = probe.lock()
+                                        && children.len() >= 6
+                                    {
+                                        for (name, bounds) in
+                                            ["room-steer", "room-queue", "room-stop-and-send"]
+                                                .into_iter()
+                                                .zip(&children[3..])
+                                        {
+                                            map.insert(name, *bounds);
+                                        }
+                                    }
+                                })
+                            })
                             .child(attach_btn)
                             .child(reply_pill);
                         let room_dd_id = room.room_id.clone();
@@ -20699,18 +21017,35 @@ fn prune_room_reply_targets(targets: &mut HashMap<String, RoomReplyTarget>, room
     });
 }
 
+pub(crate) fn room_message_meta(msg: &RoomMessage) -> (Option<String>, Option<StatusBadgeSpec>) {
+    let duration = msg
+        .duration_ms
+        .filter(|_| !msg.is_user_sender())
+        .map(format_room_duration_label);
+    let outcome = match msg.status.as_deref() {
+        Some("failed") => Some(StatusBadgeSpec {
+            glyph: "!",
+            label: "실행 실패",
+            tone: StatusTone::Failed,
+        }),
+        Some("cancelled" | "canceled" | "aborted") => Some(badge_for_run_state("cancelled")),
+        _ => None,
+    };
+    (duration, outcome)
+}
+
 pub fn format_room_duration_label(duration_ms: u64) -> String {
     let total_secs = duration_ms.saturating_add(500).div_euclid(1000).max(1);
     if total_secs >= 60 {
         let mins = total_secs / 60;
         let rem = total_secs % 60;
         if rem == 0 {
-            format!("{mins}m 작업 완료")
+            format!("{mins}분 소요")
         } else {
-            format!("{mins}m {rem}s 작업 완료")
+            format!("{mins}분 {rem}초 소요")
         }
     } else {
-        format!("{total_secs}s 작업 완료")
+        format!("{total_secs}초 소요")
     }
 }
 
@@ -20945,7 +21280,7 @@ fn room_composer_placeholder(
     room: &RoomSummary,
 ) -> String {
     if !connected {
-        return "원격 연결이 끊겨 그룹 대화가 잠겨 있습니다.".to_string();
+        return "연결이 끊겨 전송할 수 없어요. 입력한 요청은 기기에 보관합니다.".to_string();
     }
     if host_mode == HostMode::BootHold {
         return "재개 대기 중이라 그룹 대화가 잠겨 있습니다.".to_string();
@@ -25189,11 +25524,42 @@ mod tests {
     }
 
     #[test]
+    fn room_message_duration_never_implies_success() {
+        let mut msg = RoomMessage {
+            sender_role: "bot".into(),
+            duration_ms: Some(1_000),
+            ..Default::default()
+        };
+        for (status, expected) in [
+            (Some("failed"), Some(("실행 실패", StatusTone::Failed))),
+            (Some("cancelled"), Some(("취소됨", StatusTone::Refusal))),
+            (Some("canceled"), Some(("취소됨", StatusTone::Refusal))),
+            (Some("aborted"), Some(("취소됨", StatusTone::Refusal))),
+            (Some("done"), None),
+            (Some("passed"), None),
+            (None, None),
+        ] {
+            msg.status = status.map(str::to_owned);
+            let (duration, badge) = room_message_meta(&msg);
+            assert_eq!(duration.as_deref(), Some("1초 소요"));
+            assert_eq!(badge.map(|b| (b.label, b.tone)), expected);
+        }
+        msg.sender_role = "user".into();
+        assert_eq!(room_message_meta(&msg), (None, None));
+        msg.sender_role = "bot".into();
+        msg.duration_ms = None;
+        msg.status = Some("failed".into());
+        let (duration, badge) = room_message_meta(&msg);
+        assert_eq!(duration, None);
+        assert_eq!(badge.unwrap().label, "실행 실패");
+    }
+
+    #[test]
     fn room_reply_target_pruning_and_duration_formatting_work_cleanly() {
-        assert_eq!(format_room_duration_label(300), "1s 작업 완료");
-        assert_eq!(format_room_duration_label(3_400), "3s 작업 완료");
-        assert_eq!(format_room_duration_label(60_000), "1m 작업 완료");
-        assert_eq!(format_room_duration_label(92_000), "1m 32s 작업 완료");
+        assert_eq!(format_room_duration_label(300), "1초 소요");
+        assert_eq!(format_room_duration_label(3_400), "3초 소요");
+        assert_eq!(format_room_duration_label(60_000), "1분 소요");
+        assert_eq!(format_room_duration_label(92_000), "1분 32초 소요");
         assert_eq!(
             truncate_room_pill_label("답장: 모든 봇", 18),
             "답장: 모든 봇"
@@ -25335,5 +25701,56 @@ mod bot_tone_picker_tests {
         assert!(!zip_b64.is_empty());
 
         let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn settling_a_room_send_keeps_drafts_that_were_not_submitted() {
+        let none = HashMap::new();
+        let parked = ("아직 보내지 않은 초안".to_string(), Vec::new());
+        let sent = ("보낸 메시지".to_string(), Vec::new());
+
+        let mut inline_choice = RoomDelivery {
+            draft: Some(parked.clone()),
+            ..Default::default()
+        };
+        inline_choice.settle_submitted(true, &[], &none);
+        assert_eq!(
+            inline_choice.draft.as_ref().map(|d| d.0.as_str()),
+            Some("아직 보내지 않은 초안")
+        );
+
+        let mut saved = RoomDelivery {
+            draft: Some(parked.clone()),
+            submitted: Some(sent.clone()),
+            ..Default::default()
+        };
+        saved.settle_submitted(true, &[], &none);
+        assert_eq!(
+            saved.draft.as_ref().map(|d| d.0.as_str()),
+            Some("아직 보내지 않은 초안")
+        );
+        assert!(saved.submitted.is_none());
+
+        let mut failed = RoomDelivery {
+            submitted: Some(sent.clone()),
+            ..Default::default()
+        };
+        failed.settle_submitted(false, &[], &none);
+        assert_eq!(
+            failed.draft.as_ref().map(|d| d.0.as_str()),
+            Some("보낸 메시지")
+        );
+        assert!(failed.submitted.is_none());
+
+        let mut failed_after_parking = RoomDelivery {
+            draft: Some(parked),
+            submitted: Some(sent),
+            ..Default::default()
+        };
+        failed_after_parking.settle_submitted(false, &[], &none);
+        assert_eq!(
+            failed_after_parking.draft.as_ref().map(|d| d.0.as_str()),
+            Some("아직 보내지 않은 초안")
+        );
     }
 }

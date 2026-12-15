@@ -151,6 +151,7 @@ import com.agentflow.mobile.domain.mvi.InboxUiState
 import com.agentflow.mobile.core.model.HostProfile
 import com.agentflow.mobile.core.model.ProjectSessionSummary
 import com.agentflow.mobile.core.model.HostSessionKey
+import com.agentflow.mobile.core.model.MobileScope
 import com.agentflow.mobile.core.model.toSessionKey
 import com.agentflow.mobile.domain.repository.BotChatRepository
 import com.agentflow.mobile.domain.repository.DeskRealtimeRepository
@@ -412,13 +413,22 @@ class HomeViewModel internal constructor(
 }
 
 @HiltViewModel
-class InboxViewModel @Inject constructor(
+class InboxViewModel internal constructor(
     private val resolveApproval: ResolveApprovalUseCase,
     private val approvalFeedStore: ApprovalFeedStateStore,
     private val dispatchLedger: ApprovalDispatchLedger,
     private val hostRepository: HostConnectionRepository,
     private val sessionExpiry: SessionExpiry,
+    private val clockMs: () -> Long,
 ) : ViewModel() {
+    @Inject
+    constructor(
+        resolveApproval: ResolveApprovalUseCase,
+        approvalFeedStore: ApprovalFeedStateStore,
+        dispatchLedger: ApprovalDispatchLedger,
+        hostRepository: HostConnectionRepository,
+        sessionExpiry: SessionExpiry,
+    ) : this(resolveApproval, approvalFeedStore, dispatchLedger, hostRepository, sessionExpiry, System::currentTimeMillis)
 
     private val mutableState = MutableStateFlow(
         InboxUiState(readState = ApprovalScreenReadState.Loading),
@@ -486,7 +496,23 @@ class InboxViewModel @Inject constructor(
     }
 
     private fun submitDecision(item: BotApprovalItem, scope: ApprovalScopeChoice, rejectionReason: String?) {
+        val sessionKey = lastSessionKey
         viewModelScope.launch {
+            if (lastSessionKey != sessionKey) return@launch
+            val host = hostRepository.activeProfile.value
+            val entry = approvalFeedStore.state.value
+            val feed = entry?.feedState as? ApprovalFeedState.Loaded
+            if (host == null || host.toSessionKey() != sessionKey || sessionExpiry.isExpired(host) ||
+                !MobileScope.isMobileOwner(host.scope) || entry?.sessionKey != sessionKey || feed == null ||
+                !InboxReducer.matchesCurrentApproval(state.value, item, feed.items)
+            ) {
+                dispatch(InboxUiIntent.DecisionFailed(item.approvalId, "현재 승인 요청과 권한을 목록에서 다시 확인하세요."))
+                return@launch
+            }
+            if (item.expiresAtEpochMs > 0L && clockMs() >= item.expiresAtEpochMs) {
+                dispatch(InboxUiIntent.DecisionFailed(item.approvalId, "승인 요청이 만료되었습니다. 목록을 새로고침하세요."))
+                return@launch
+            }
             resolveApproval(
                 item = item,
                 decision = ApprovalDecision(

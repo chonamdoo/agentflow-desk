@@ -122,8 +122,6 @@ fun AppUpdateHomeNoticeBanner(
     val tokens = AgentFlowTokens.colors
     val interactionSource = remember { MutableInteractionSource() }
     val focused by interactionSource.collectIsFocusedAsState()
-    val accent = tokens.merged
-    val wash = accent.copy(alpha = 0.15f)
     val shape = RoundedCornerShape(AgentFlowRadius.lg)
 
     Row(
@@ -132,10 +130,10 @@ fun AppUpdateHomeNoticeBanner(
             .heightIn(min = AgentFlowSpacing.s8u)
             .testTag("app-update-home-notice")
             .clip(shape)
-            .background(wash, shape)
+            .background(tokens.tileBg, shape)
             .then(
                 if (focused) {
-                    Modifier.border(2.dp, accent, shape)
+                    Modifier.border(AgentFlowBorder.thick, tokens.ring, shape)
                 } else {
                     Modifier
                 },
@@ -154,7 +152,7 @@ fun AppUpdateHomeNoticeBanner(
         Icon(
             imageVector = UpdateDownloadIcon,
             contentDescription = null,
-            tint = accent,
+            tint = tokens.tileFg,
             modifier = Modifier.size(AgentFlowSpacing.s5u),
         )
         Text(
@@ -164,7 +162,7 @@ fun AppUpdateHomeNoticeBanner(
                 lineHeight = 21.sp,
                 fontWeight = FontWeight.SemiBold,
             ),
-            color = accent,
+            color = tokens.tileFg,
             maxLines = 1,
             overflow = TextOverflow.Ellipsis,
             modifier = Modifier.weight(1f),
@@ -172,7 +170,7 @@ fun AppUpdateHomeNoticeBanner(
         Icon(
             imageVector = DsIcons.Chevron,
             contentDescription = null,
-            tint = accent,
+            tint = tokens.tileFg,
             modifier = Modifier
                 .size(AgentFlowSpacing.s5u)
                 .testTag("app-update-home-notice-arrow"),
@@ -190,7 +188,6 @@ fun AppDeviceConnectionUpdateEntryRow(
     val tokens = AgentFlowTokens.colors
     val interactionSource = remember { MutableInteractionSource() }
     val focused by interactionSource.collectIsFocusedAsState()
-    val accent = tokens.merged
     val shape = RoundedCornerShape(20.dp)
     val subtitle = if (!availableVersion.isNullOrBlank()) {
         "현재 $installedVersion · 새 버전 $availableVersion"
@@ -206,8 +203,8 @@ fun AppDeviceConnectionUpdateEntryRow(
             .clip(shape)
             .background(tokens.s1, shape)
             .border(
-                width = if (focused) 2.dp else AgentFlowBorder.hairline,
-                color = if (focused) accent else tokens.line,
+                width = if (focused) AgentFlowBorder.thick else AgentFlowBorder.hairline,
+                color = if (focused) tokens.ring else tokens.line,
                 shape = shape,
             )
             .clickable(
@@ -225,13 +222,13 @@ fun AppDeviceConnectionUpdateEntryRow(
             modifier = Modifier
                 .size(34.dp)
                 .clip(RoundedCornerShape(AgentFlowRadius.lg))
-                .background(accent.copy(alpha = 0.15f)),
+                .background(tokens.tileBg),
             contentAlignment = Alignment.Center,
         ) {
             Icon(
                 imageVector = DsIcons.Layers,
                 contentDescription = null,
-                tint = accent,
+                tint = tokens.tileFg,
                 modifier = Modifier.size(19.dp),
             )
         }
@@ -353,7 +350,7 @@ private fun AppReleaseHeader(
                 .background(tokens.s2, CircleShape)
                 .then(
                     if (focused) {
-                        Modifier.border(2.dp, tokens.merged, CircleShape)
+                        Modifier.border(AgentFlowBorder.thick, tokens.ring, CircleShape)
                     } else {
                         Modifier
                     },
@@ -399,11 +396,7 @@ fun AppReleaseUpdateCard(
     modifier: Modifier = Modifier,
 ) {
     val tokens = AgentFlowTokens.colors
-    val accent = tokens.merged
-    val wash = accent.copy(alpha = 0.15f)
     val soft = tokens.fg3.copy(alpha = 0.14f)
-    val primaryBg = accent
-    val primaryFg = if (tokens.isDark) tokens.bg else tokens.s1
     val cardShape = RoundedCornerShape(20.dp)
     val phase = state.phase
     val available = state.availableRelease
@@ -492,13 +485,13 @@ fun AppReleaseUpdateCard(
                     .size(46.dp)
                     .testTag("app-update-status-mark")
                     .clip(RoundedCornerShape(15.dp))
-                    .background(if (isError) soft else wash),
+                    .background(if (isError) soft else tokens.tileBg),
                 contentAlignment = Alignment.Center,
             ) {
                 Icon(
                     imageVector = markIcon,
                     contentDescription = null,
-                    tint = if (isError) tokens.fg else accent,
+                    tint = if (isError) tokens.fg else tokens.tileFg,
                     modifier = Modifier.size(AgentFlowSpacing.s5u),
                 )
             }
@@ -546,7 +539,7 @@ fun AppReleaseUpdateCard(
                                 fontWeight = FontWeight.Bold,
                                 fontFeatureSettings = "tnum",
                             ),
-                            color = accent,
+                            color = tokens.tileFg,
                             modifier = Modifier.testTag("app-update-target-version"),
                         )
                     }
@@ -599,18 +592,12 @@ fun AppReleaseUpdateCard(
                     ReleaseActionButton(
                         label = "${available.channel.labelKo} 업데이트 안내",
                         isPrimary = true,
-                        primaryBg = primaryBg,
-                        primaryFg = primaryFg,
-                        focusRing = accent,
                         onClick = onOpenGuideSheet,
                         modifier = Modifier.testTag("app-update-guide-button"),
                     )
                     ReleaseActionButton(
                         label = if (state.isDeferredForAvailable) "알림 숨기기 취소" else "나중에",
                         isPrimary = false,
-                        primaryBg = primaryBg,
-                        primaryFg = primaryFg,
-                        focusRing = accent,
                         onClick = onToggleDefer,
                         modifier = Modifier.testTag("app-update-later-button"),
                     )
@@ -638,9 +625,6 @@ fun AppReleaseUpdateCard(
                     ReleaseActionButton(
                         label = if (isError) "다시 시도" else "업데이트 확인",
                         isPrimary = true,
-                        primaryBg = primaryBg,
-                        primaryFg = primaryFg,
-                        focusRing = accent,
                         onClick = onCheckForUpdates,
                         modifier = Modifier.testTag(if (isError) "app-update-retry-button" else "app-update-check-button"),
                     )
@@ -678,7 +662,7 @@ private fun ReleaseNotesSection(
                 .testTag("app-update-release-summary")
                 .then(
                     if (focused) {
-                        Modifier.border(2.dp, tokens.merged, RoundedCornerShape(AgentFlowRadius.sm))
+                        Modifier.border(AgentFlowBorder.thick, tokens.ring, RoundedCornerShape(AgentFlowRadius.sm))
                     } else {
                         Modifier
                     },
@@ -753,9 +737,6 @@ private fun ReleaseNotesSection(
 private fun ReleaseActionButton(
     label: String,
     isPrimary: Boolean,
-    primaryBg: Color,
-    primaryFg: Color,
-    focusRing: Color,
     onClick: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
@@ -769,10 +750,10 @@ private fun ReleaseActionButton(
             .fillMaxWidth()
             .heightIn(min = AgentFlowSpacing.s8u)
             .clip(shape)
-            .background(if (isPrimary) primaryBg else Color.Transparent, shape)
+            .background(if (isPrimary) tokens.action else Color.Transparent, shape)
             .then(
                 if (focused) {
-                    Modifier.border(2.dp, focusRing, shape)
+                    Modifier.border(AgentFlowBorder.thick, tokens.ring, shape)
                 } else {
                     Modifier
                 },
@@ -794,7 +775,7 @@ private fun ReleaseActionButton(
                 lineHeight = 21.sp,
                 fontWeight = FontWeight.SemiBold,
             ),
-            color = if (isPrimary) primaryFg else tokens.fg3,
+            color = if (isPrimary) tokens.actionInk else tokens.fg3,
             maxLines = 1,
             overflow = TextOverflow.Ellipsis,
         )
@@ -808,7 +789,6 @@ fun AppReleaseAlertToggleCard(
     modifier: Modifier = Modifier,
 ) {
     val tokens = AgentFlowTokens.colors
-    val accent = tokens.merged
     val interactionSource = remember { MutableInteractionSource() }
     val focused by interactionSource.collectIsFocusedAsState()
     val cardShape = RoundedCornerShape(20.dp)
@@ -822,8 +802,8 @@ fun AppReleaseAlertToggleCard(
             .clip(cardShape)
             .background(tokens.s1, cardShape)
             .border(
-                width = if (focused) 2.dp else AgentFlowBorder.hairline,
-                color = if (focused) accent else tokens.line,
+                width = if (focused) AgentFlowBorder.thick else AgentFlowBorder.hairline,
+                color = if (focused) tokens.ring else tokens.line,
                 shape = cardShape,
             )
             .semantics {
@@ -845,13 +825,13 @@ fun AppReleaseAlertToggleCard(
             modifier = Modifier
                 .size(30.dp)
                 .clip(RoundedCornerShape(AgentFlowRadius.lg))
-                .background(accent.copy(alpha = 0.15f)),
+                .background(tokens.tileBg),
             contentAlignment = Alignment.Center,
         ) {
             Icon(
                 imageVector = UpdateClockIcon,
                 contentDescription = null,
-                tint = accent,
+                tint = tokens.tileFg,
                 modifier = Modifier.size(18.dp),
             )
         }
@@ -881,7 +861,7 @@ fun AppReleaseAlertToggleCard(
             modifier = Modifier
                 .testTag("app-update-alert-pill")
                 .clip(RoundedCornerShape(AgentFlowSpacing.s2u))
-                .background(if (alertsEnabled) accent.copy(alpha = 0.18f) else tokens.s2)
+                .background(if (alertsEnabled) tokens.tileBg else tokens.s2)
                 .padding(horizontal = 7.dp, vertical = 5.dp),
             contentAlignment = Alignment.Center,
         ) {
@@ -892,7 +872,7 @@ fun AppReleaseAlertToggleCard(
                     lineHeight = 14.sp,
                     fontWeight = FontWeight.SemiBold,
                 ),
-                color = if (alertsEnabled) accent else tokens.fg3,
+                color = if (alertsEnabled) tokens.tileFg else tokens.fg3,
             )
         }
     }
@@ -906,7 +886,6 @@ fun GooglePlayUpdateGuideSheetContent(
     modifier: Modifier = Modifier,
 ) {
     val tokens = AgentFlowTokens.colors
-    val accent = tokens.merged
     val closeInteraction = remember { MutableInteractionSource() }
     val closeFocused by closeInteraction.collectIsFocusedAsState()
     val confirmInteraction = remember { MutableInteractionSource() }
@@ -952,7 +931,7 @@ fun GooglePlayUpdateGuideSheetContent(
                     .background(tokens.s2, CircleShape)
                     .then(
                         if (closeFocused) {
-                            Modifier.border(2.dp, accent, CircleShape)
+                            Modifier.border(AgentFlowBorder.thick, tokens.ring, CircleShape)
                         } else {
                             Modifier
                         },
@@ -1044,10 +1023,10 @@ fun GooglePlayUpdateGuideSheetContent(
                 .heightIn(min = AgentFlowSpacing.s8u)
                 .testTag("app-update-install-confirm")
                 .clip(confirmShape)
-                .background(accent, confirmShape)
+                .background(tokens.action, confirmShape)
                 .then(
                     if (confirmFocused) {
-                        Modifier.border(2.dp, tokens.fg, confirmShape)
+                        Modifier.border(AgentFlowBorder.thick, tokens.ring, confirmShape)
                     } else {
                         Modifier
                     },
@@ -1069,7 +1048,7 @@ fun GooglePlayUpdateGuideSheetContent(
                     lineHeight = 22.sp,
                     fontWeight = FontWeight.SemiBold,
                 ),
-                color = if (tokens.isDark) tokens.bg else tokens.s1,
+                color = tokens.actionInk,
             )
         }
     }

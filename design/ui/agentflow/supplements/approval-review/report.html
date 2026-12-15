@@ -4,15 +4,16 @@
     name="viewport"
     content="width=device-width,initial-scale=1"
   /><title>AgentFlow · 변경 검토 시험 결과</title
-  ><style>
+  ><script src="../../../../../docs/design/agentflow-1215/tokens.js"></script><script src="../../../../../docs/design/agentflow-1215/theme.js" data-preview="day"></script>
+  <style>
     * {
       box-sizing: border-box;
     }
     body {
       max-width: 1120px;
       margin: auto;
-      background: #f5f4f9;
-      color: #231f31;
+      background: var(--af-bg);
+      color: var(--af-fg);
       font:
         16px/1.7 -apple-system,
         BlinkMacSystemFont,
@@ -24,7 +25,7 @@
     }
     a,
     b {
-      color: #59368d;
+      color: var(--af-tile_fg);
     }
     a {
       text-underline-offset: 4px;
@@ -35,7 +36,7 @@
       letter-spacing: -0.04em;
     }
     h2 {
-      border-top: 1px solid #d8d4e2;
+      border-top: 1px solid var(--af-line);
       padding-top: 22px;
       margin-top: 40px;
       font-size: 22px;
@@ -57,7 +58,7 @@
     figcaption,
     small {
       font-size: 14px;
-      color: #5f5870;
+      color: var(--af-fg3);
       margin-top: 8px;
     }
     nav {
@@ -66,23 +67,29 @@
       flex-wrap: wrap;
     }
     .metrics {
-      background: #272432;
+      background: var(--af-tile_bg);
       border-radius: 18px;
       display: grid;
       grid-template-columns: repeat(auto-fit, minmax(140px, 1fr));
       gap: 18px;
       padding: 24px;
-      color: #e7e3ef;
+      color: var(--af-fg2);
     }
     .metrics b {
       display: block;
       font-size: 29px;
       line-height: 1.25;
-      color: #d7c4ff;
+      color: var(--af-tile_fg);
+    }
+    :is(a, button, select, summary):focus-visible {
+      outline: var(--af-border_thick) solid var(--af-ring);
+      outline-offset: var(--af-s0_5u);
     }
   </style>
   <b>AgentFlow　/　변경 검토　·　2026.12.14</b>
   <h1>승인하기 전에 바뀌는 내용을 읽을 수 있는가?</h1>
+<p><a href="../../../../../docs/design/agentflow-1215/wireframes.html#approve-normal">최신 변경 검토 시안 열기 ↗</a></p>
+<small>아래 이미지와 수치는 이전 검증 당시의 기록입니다. 현재 시안의 색상과 배치는 달라질 수 있습니다.</small>
   <nav>
     <a href="index.html">직접 비교</a
     ><a href="index.html?wire&solo">와이어프레임</a

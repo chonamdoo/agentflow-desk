@@ -39,21 +39,21 @@ use desk_protocol::{
     RoomCardCommitResult, RoomDetail, RoomMemberRef, RoomMessage, RoomMessagesPage,
     RoomProgressEvent, RoomSummary, RuntimeResponse, ScheduleCalendarResponse, SecretsListResponse,
     SelfImprovementProjectState, SelfImprovementProposalExport, SelfImprovementSettings,
-    SendExecuteRequest, SendRoomMessageRequest, ServerTranscriptSearchQuery,
-    ServerTranscriptSearchResponse, SessionSnapshot, SessionStatus, SessionTranscriptExport,
-    SessionWorkItem, SetNetworkPasswordRequest, SetNetworkPasswordResponse, SettingsDocument,
-    SetupCompleteResponse, SetupLoginCommandResponse, SetupStatusResponse, SlashCommand,
-    StartSessionOutcome, StartSessionRequest, StartSideChatRequest, TailscalePairRequest,
-    TailscalePairResponse, TailscaleStatus, TailscaleVpnProbe, ToolCallItemFields,
-    ToolOutputBlobResponse, TurnStatus, UnifiedConnectorsResponse, UpdateNotesResponse,
-    UpdateProviderAccountRequest, UpdateRoomRequest, UpdateSessionRequest, UpdateStatusResponse,
-    UploadBotToneRequest, UpsertBotBindingRequest, UpsertConnectorRequest, UsageBreakdownRequest,
-    UsageBreakdownResponse, UsageBudgetsResponse, UsageLimitsResponse, UsageProjectSummary,
-    UsageReportQuery, UsageReportResponse, UsageSessionSummary, UsageSettings,
-    UsageSettingsResponse, VoiceInventoryResponse, WorkflowDefinitionRecord,
-    WorkflowDryRunResponse, WorkflowRunRecord, WorkflowRunStepsResponse,
-    classify_project_remove_blocker, classify_project_remove_op, format_attach_retry_cleared,
-    format_attach_retry_error, parse_af_abort_outcome, parse_project_remove_http_blocker,
+    SendExecuteRequest, ServerTranscriptSearchQuery, ServerTranscriptSearchResponse,
+    SessionSnapshot, SessionStatus, SessionTranscriptExport, SessionWorkItem,
+    SetNetworkPasswordRequest, SetNetworkPasswordResponse, SettingsDocument, SetupCompleteResponse,
+    SetupLoginCommandResponse, SetupStatusResponse, SlashCommand, StartSessionOutcome,
+    StartSessionRequest, StartSideChatRequest, TailscalePairRequest, TailscalePairResponse,
+    TailscaleStatus, TailscaleVpnProbe, ToolCallItemFields, ToolOutputBlobResponse, TurnStatus,
+    UnifiedConnectorsResponse, UpdateNotesResponse, UpdateProviderAccountRequest,
+    UpdateRoomRequest, UpdateSessionRequest, UpdateStatusResponse, UploadBotToneRequest,
+    UpsertBotBindingRequest, UpsertConnectorRequest, UsageBreakdownRequest, UsageBreakdownResponse,
+    UsageBudgetsResponse, UsageLimitsResponse, UsageProjectSummary, UsageReportQuery,
+    UsageReportResponse, UsageSessionSummary, UsageSettings, UsageSettingsResponse,
+    VoiceInventoryResponse, WorkflowDefinitionRecord, WorkflowDryRunResponse, WorkflowRunRecord,
+    WorkflowRunStepsResponse, classify_project_remove_blocker, classify_project_remove_op,
+    format_attach_retry_cleared, format_attach_retry_error, parse_af_abort_outcome,
+    parse_project_remove_http_blocker,
     types::{SessionFileContentResponse, SessionFileListResponse, SessionGitStatusResponse},
 };
 use tokio::runtime::Runtime;
@@ -424,6 +424,13 @@ pub enum BackendMsg {
     SelectRoom(String),
     RoomsLoaded(Result<Vec<RoomSummary>, String>),
     RoomDetailLoaded(Result<RoomDetail, String>),
+    RoomDelivery {
+        generation: u64,
+        room_id: String,
+        scope: crate::room_outbox::Session,
+        pending: Result<Option<crate::room_outbox::Preview>, String>,
+        result: Option<Result<Option<RoomDetail>, String>>,
+    },
     RoomMessagesPageLoaded {
         room_id: String,
         before_seq: Option<String>,
@@ -7773,11 +7780,7 @@ impl BackendController {
         self.runtime.spawn(async move {
             match client.create_room(&req).await {
                 Ok(room) => {
-                    let room_id = room.room_id.clone();
                     let _ = tx.send(BackendMsg::RoomCreated(Ok(room))).await;
-                    if let Ok(detail) = client.get_room(&room_id).await {
-                        let _ = tx.send(BackendMsg::RoomDetailLoaded(Ok(detail))).await;
-                    }
                     if let Ok(rooms) = client.list_rooms(None).await {
                         let _ = tx.send(BackendMsg::RoomsLoaded(Ok(rooms))).await;
                     }
@@ -7868,11 +7871,7 @@ impl BackendController {
 
             match client.create_room(&room_req).await {
                 Ok(room) => {
-                    let room_id = room.room_id.clone();
                     let _ = tx.send(BackendMsg::RoomCreated(Ok(room))).await;
-                    if let Ok(detail) = client.get_room(&room_id).await {
-                        let _ = tx.send(BackendMsg::RoomDetailLoaded(Ok(detail))).await;
-                    }
                     if let Ok(rooms) = client.list_rooms(None).await {
                         let _ = tx.send(BackendMsg::RoomsLoaded(Ok(rooms))).await;
                     }
@@ -7885,7 +7884,8 @@ impl BackendController {
     }
 
     pub fn load_room(&self, room_id: String) {
-        let Some(client) = self.client_slot.lock().expect("client").clone() else {
+        let generation = self.connection_generation();
+        let Some(client) = self.client_for_view(generation) else {
             return;
         };
         let tx = self.ui_tx.clone();
@@ -7894,6 +7894,22 @@ impl BackendController {
                 client.get_room(&room_id),
                 client.list_room_messages_page(&room_id, None, 40),
             );
+            if let Ok(detail) = &res {
+                let scope = detail.room.room_send_scope.clone().unwrap_or_default();
+                let scope = crate::room_outbox::Session::new(&client, scope, generation);
+                let pending = crate::room_outbox::preview(scope.clone())
+                    .await
+                    .map_err(|err| err.to_string());
+                let _ = tx
+                    .send(BackendMsg::RoomDelivery {
+                        generation,
+                        room_id: room_id.clone(),
+                        scope,
+                        pending,
+                        result: None,
+                    })
+                    .await;
+            }
             let _ = tx
                 .send(BackendMsg::RoomDetailLoaded(res.map_err(|e| e.to_string())))
                 .await;
@@ -7992,65 +8008,34 @@ impl BackendController {
         });
     }
 
-    pub fn send_room_message(&self, room_id: String, content: String, turn_seq: Option<i64>) {
-        self.send_room_message_with_options(
-            room_id,
-            SendRoomMessageRequest {
-                content,
-                sender_bot_id: None,
-                turn_seq,
-                send_mode: None,
-                resume: None,
-                deep_drill: None,
-                reply_target: None,
-                attachments: Vec::new(),
-            },
-        );
-    }
-
-    pub fn send_room_message_with_options(&self, room_id: String, req: SendRoomMessageRequest) {
-        self.send_room_message_with_options_and_attachments(room_id, req, Vec::new());
-    }
-
-    pub fn send_room_message_with_options_and_attachments(
+    pub fn send_room_message(
         &self,
         room_id: String,
-        mut req: SendRoomMessageRequest,
-        attachments: Vec<crate::composer::ComposerAttachment>,
+        mut scope: crate::room_outbox::Session,
+        action: crate::room_outbox::Action,
     ) {
-        let Some(client) = self.client_slot.lock().expect("client").clone() else {
-            return;
-        };
+        let generation = scope.generation;
+        let client = self.client_for_view(generation);
+        let epoch = self.realtime_gen.clone();
         let tx = self.ui_tx.clone();
         self.runtime.spawn(async move {
-            if !attachments.is_empty() {
-                match tokio::task::spawn_blocking(move || {
-                    crate::composer::build_protocol_attachments(&attachments)
+            let result =
+                crate::room_outbox::deliver(client.as_ref(), &room_id, &mut scope, action, &epoch)
+                    .await
+                    .map_err(|err| err.to_string());
+            let pending = crate::room_outbox::preview(scope.clone())
+                .await
+                .map_err(|err| err.to_string());
+            scope.revision = std::time::Instant::now();
+            let _ = tx
+                .send(BackendMsg::RoomDelivery {
+                    generation,
+                    room_id,
+                    scope,
+                    pending,
+                    result: Some(result),
                 })
-                .await
-                {
-                    Ok(Ok(encoded)) => {
-                        req.attachments = encoded;
-                    }
-                    Ok(Err(err)) => {
-                        let _ = tx.send(BackendMsg::RoomActionResult(Err(err))).await;
-                        return;
-                    }
-                    Err(err) => {
-                        let _ = tx
-                            .send(BackendMsg::RoomActionResult(Err(format!(
-                                "첨부 파일 인코딩에 실패했습니다: {err}"
-                            ))))
-                            .await;
-                        return;
-                    }
-                }
-            }
-            let res = client
-                .send_room_message(&room_id, &req)
-                .await
-                .map_err(|e| e.to_string());
-            let _ = tx.send(BackendMsg::RoomActionResult(res)).await;
+                .await;
         });
     }
 

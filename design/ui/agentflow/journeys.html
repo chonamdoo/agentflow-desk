@@ -1,12 +1,17 @@
 <!doctype html><html lang="ko"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>AgentFlow · 대화와 작업</title>
+<script src="../../../docs/design/agentflow-1215/tokens.js"></script><script src="../../../docs/design/agentflow-1215/theme.js" data-preview="day"></script>
 <style>
-*{box-sizing:border-box}body{margin:0;font:15px/1.5 -apple-system,BlinkMacSystemFont,"Apple SD Gothic Neo",system-ui,sans-serif;background:#f2f1f6;color:#24212f;letter-spacing:-.025em;word-break:keep-all}a{color:#664796;text-decoration:none}a:hover{text-decoration:underline}button,select,a.open{font:inherit;font-weight:570;cursor:pointer;border-radius:13px;min-height:42px;padding:8px 14px;color:#3b354e;border:1px solid #e1dfea;background:white}button[aria-pressed=true],a.open{background:#382856;color:#fff;border-color:#382856}
-main,header{width:min(1370px,94vw);margin:auto}header,.line,nav,.buttons{display:flex;align-items:center;gap:12px;flex-wrap:wrap}header{padding:22px 0}header img{height:34px}header strong{font-size:20px;letter-spacing:-.045em}.buttons,header nav{margin-left:auto}h1{font-size:29px;letter-spacing:-.048em;margin:20px 0 4px}p{margin:0 0 22px;color:#6b6579}nav{gap:7px}section{margin-bottom:37px}.line{justify-content:space-between;margin:0 0 13px}.line span{color:#746391;font-size:13px;margin-right:12px}.line b{font-size:17px}#grid{display:grid;align-items:start;gap:24px;margin:26px 0 48px}#grid.mobile{grid-template-columns:repeat(3,1fr)}.shot img{width:100%;height:auto;display:block;border-radius:17px;box-shadow:0 4px 16px #251a4312}#grid.mobile .shot img{border-radius:29px}iframe{display:block;border:0;overflow:hidden;transform-origin:top left;background:#1b1a21}dialog{border:0;border-radius:20px;padding:0;max-width:98vw;max-height:99dvh;overflow:hidden;background:#fff}dialog::backdrop{background:#17131fbd}dialog .line{padding:8px 12px;margin:0}.frame{margin:auto;overflow:hidden}.heading{border-bottom:1px solid #dcd9e6;padding:0 0 17px}small{color:#615973}footer{padding:28px 0 46px;border-top:1px solid #dcd9e6}.stack{display:flex;align-items:center;gap:12px;flex-wrap:wrap}
+*{box-sizing:border-box}body{margin:0;font:15px/1.5 -apple-system,BlinkMacSystemFont,"Apple SD Gothic Neo",system-ui,sans-serif;background:var(--af-bg);color:var(--af-fg);letter-spacing:-.025em;word-break:keep-all}a{color:var(--af-tile_fg);text-decoration:none}a:hover{text-decoration:underline}button,select,a.open{font:inherit;font-weight:570;cursor:pointer;border-radius:13px;min-height:var(--af-control_lg);padding:8px 14px;color:var(--af-fg2);border:1px solid var(--af-line);background:var(--af-s1)}button[aria-pressed=true]{background:var(--af-tile_bg);color:var(--af-tile_fg);border-color:currentColor}a.open{background:var(--af-action);color:var(--af-action_ink);border-color:transparent}
+main,header{width:min(1370px,94vw);margin:auto}header,.line,nav,.buttons{display:flex;align-items:center;gap:12px;flex-wrap:wrap}header{padding:22px 0}header .af-mark{height:var(--af-control_md)}header strong{font-size:20px;letter-spacing:-.045em}.buttons,header nav{margin-left:auto}h1{font-size:29px;letter-spacing:-.048em;margin:20px 0 4px}p{margin:0 0 22px;color:var(--af-fg3)}nav{gap:7px}section{margin-bottom:37px}.line{justify-content:space-between;margin:0 0 13px}.line span{color:var(--af-fg3);font-size:13px;margin-right:12px}.line b{font-size:17px}#grid{display:grid;align-items:start;gap:24px;margin:26px 0 48px}#grid.mobile{grid-template-columns:repeat(3,1fr)}.shot img{width:100%;height:auto;display:block;border-radius:17px;box-shadow:0 4px 16px var(--af-hl)}#grid.mobile .shot img{border-radius:29px}iframe{display:block;border:0;overflow:hidden;transform-origin:top left;background:var(--af-bg)}dialog{border:0;border-radius:20px;padding:0;max-width:98vw;max-height:99dvh;overflow:hidden;background:var(--af-s1)}dialog::backdrop{background:color-mix(in srgb,var(--af-action) 74%,transparent)}dialog .line{padding:8px 12px;margin:0}.frame{margin:auto;overflow:hidden}.heading{border-bottom:1px solid var(--af-line);padding:0 0 17px}small{color:var(--af-fg3)}footer{padding:28px 0 46px;border-top:1px solid var(--af-line)}.stack{display:flex;align-items:center;gap:12px;flex-wrap:wrap}
 @media(max-width:900px){#grid.mobile{grid-template-columns:repeat(2,1fr)}header nav{margin-left:0}}
 @media(max-width:610px){#grid.mobile{grid-template-columns:1fr}main,header{width:92vw}h1{font-size:23px;margin-top:4px}button,select,a.open{font-size:14px;padding:8px 10px}header strong{font-size:18px}.buttons{margin-left:0}#grid{gap:4px}.line b{font-size:15px}}
+
+:is(a,button,select,summary):focus-visible{outline:var(--af-border_thick) solid var(--af-ring);outline-offset:var(--af-s0_5u)}
+select{max-width:100%}
+summary{cursor:pointer;margin-block:var(--af-s4u);color:var(--af-fg2)}
 </style>
-<header><img src="images/existing-icon.png" alt=""><strong>AgentFlow</strong><nav><a id="section" href="?section=updates">업데이트 모아보기</a><a class="open" href="Mobile.html">프로젝트 · 봇 · 이슈 열기</a><a href="index.html">기존 시안 전체</a>　<a href="design-qa.md">검증 기록</a></nav></header>
-<main><div class="heading"><h1>새 대화와 작업 이어가기</h1><p>프로젝트 24개 · 대화 960개 · 개인 봇 3개 · 그룹 2개. 화면을 누르면 그 상태에서 직접 조작할 수 있습니다.</p><div class="line"><nav id="devices"></nav><div class="buttons"><select id="theme" aria-label="테마"><option value="dark">다크</option><option value="light">라이트</option></select><select id="jump" aria-label="화면 이동"><option value="">화면 이동</option></select></div></div><small>브라우저용 시안입니다. 이전 작업의 오류와 로그인은 예시입니다. 새로고침하면 초기화됩니다. 저장소 기록은 2026년 12월 12일 22시 37분 기준입니다.</small></div><div id="grid"></div><footer><a href="all.html">기존 전체 화면 모음</a>　　 <a href="compare.html">이전 제품과 비교</a>　　 <a href="AgentFlow.html">데스크톱 조작</a></footer></main>
+<header><i class="af-mark" aria-hidden="true"></i><strong>AgentFlow</strong><nav><a class="open" id="currentPreview" href="../../../docs/design/agentflow-1215/wireframes.html#d-start">최신 시안 열기</a><a id="section" href="?section=updates">업데이트 모아보기</a><a href="Mobile.html">프로젝트 · 봇 · 이슈 열기</a><a href="index.html">기존 시안 전체</a>　<a href="design-qa.md">검증 기록</a></nav></header>
+<main><div class="heading"><h1>새 대화와 작업 이어가기</h1><p>프로젝트 24개 · 대화 960개 · 개인 봇 3개 · 그룹 2개. 화면을 선택하면 현재 시안에서 해당 단계를 조작할 수 있습니다.</p><div class="line"><nav id="devices"></nav><div class="buttons"><select id="theme" aria-label="테마"><option value="dark">다크</option><option value="light">라이트</option></select><select id="jump" aria-label="화면 이동"><option value="">화면 이동</option></select></div></div><small>브라우저용 시안입니다. 이전 작업의 오류와 로그인은 예시입니다. 새로고침하면 초기화됩니다. 저장소 기록은 2026년 12월 12일 22시 37분 기준입니다.</small></div><details id="archive"><summary>이전 검증 이미지 보기 · 이미지를 누르면 현재 시안이 열립니다</summary><div id="grid"></div></details><footer><a href="all.html">기존 전체 화면 모음</a>　　 <a href="compare.html">이전 제품과 비교</a>　　 <a href="AgentFlow.html">데스크톱 조작</a></footer></main>
 <dialog id="demo"><div class="line"><b id="name"></b><div class="stack"><a id="raw" target="_blank" rel="noopener">새 창</a><button id="close">닫기</button></div></div><div class="frame"><iframe title="AgentFlow 작동 시안"></iframe></div></dialog>
 <script>
 const $=id=>document.getElementById(id)
@@ -31,6 +36,9 @@ function fit(){
 }
 function draw(){
  const [w,h,p]=devices.find(d=>d[0]===sel),mobile=w<700,theme=$('theme').value
+ const current=$('currentPreview')
+ current.href=releaseOnly?(mobile?'Mobile':'AgentFlow')+'.html?p='+p+'&theme='+theme+'&flow=notice':'../../../docs/design/agentflow-1215/wireframes.html?device='+(p==='웹'?'Web':p)+'&theme='+theme+'#d-start'
+ current.textContent=releaseOnly?'최신 업데이트 시안 열기':'최신 홈 시안 열기'
  $('devices').innerHTML=devices.map(([n,height,label])=>`<button aria-pressed="${w===n}" data-width="${n}">${label} · ${n}</button>`).join('')
  $('section').href='?device='+sel+(releaseOnly?'':'&section=updates')
  const entries=Object.entries(list)
@@ -39,14 +47,14 @@ function draw(){
  $('grid').className=mobile?'mobile':''
  $('grid').innerHTML=flows.map(([key,title],n)=>{
  const src='journeys/'+w+'-'+theme+'-'+key+'.jpg',url=(mobile?'Mobile':'AgentFlow')+'.html?p='+p+'&theme='+theme+'&flow='+key
- return `<section id="${key}"><div class="line"><b><span>${String(n+1).padStart(2,'0')}</span>${title}</b><a href="${src}" target="_blank" rel="noopener">원본 ↗</a></div><a class="shot" data-name="${title}" href="${url}"><img src="${src}" loading="lazy" width="${w}" height="${h}" alt="${title} 조작"></a></section>`
+ return `<section id="${key}"><div class="line"><b><span>${String(n+1).padStart(2,'0')}</span>${title}</b><a href="${src}" target="_blank" rel="noopener">검증 당시 원본 ↗</a></div><a class="shot" data-name="${title}" href="${url}"><img src="${src}" loading="lazy" width="${w}" height="${h}" alt="${title} 검증 당시 화면"></a></section>`
  }).join('')
 }
 $('devices').onclick=e=>{if(e.target.dataset.width){sel=+e.target.dataset.width;draw()}}
 $('theme').onchange=draw
-$('jump').onchange=e=>$(e.target.value)?.scrollIntoView()
+$('jump').onchange=e=>{if(e.target.value){$('archive').open=true;$(e.target.value)?.scrollIntoView()}}
 $('grid').onclick=e=>{const a=e.target.closest('.shot');if(!a||e.metaKey||e.ctrlKey)return;e.preventDefault();fit();$('name').textContent=a.dataset.name;$('raw').href=a.href;frame.src=a.href;$('demo').showModal()}
 $('close').onclick=()=>$('demo').close()
 $('demo').onclose=()=>frame.src='about:blank'
-window.onresize=fit;draw()
+window.onresize=fit;draw();if(location.hash&&document.getElementById(location.hash.slice(1))?.closest('#archive'))$('archive').open=true
 </script></html>

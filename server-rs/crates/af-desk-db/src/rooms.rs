@@ -369,6 +369,24 @@ struct RoomSendReceipt<'a> {
     steered: bool,
 }
 
+pub(crate) fn room_send_suffix(actor: &str, id: &str) -> Result<String, DbError> {
+    let key = sha256_lower_hex(&serde_json::to_vec(&(actor, id))?);
+    Ok(format!("send:{key}"))
+}
+
+pub(crate) fn room_send_queue(
+    conn: &Connection,
+    room_id: &str,
+    actor: &str,
+    id: &str,
+) -> Result<Option<Option<String>>, DbError> {
+    let Some(raw) = load_room_meta(conn, room_id, &room_send_suffix(actor, id)?)? else {
+        return Ok(None);
+    };
+    let receipt: RoomSendReceipt<'_> = serde_json::from_str(&raw)?;
+    Ok(Some(receipt.queue.map(str::to_owned)))
+}
+
 impl RoomSendKey {
     pub fn from_request(actor: &str, body: &mut Value) -> Result<Option<Self>, DbError> {
         let Some(raw) = body.get("clientMessageId").filter(|id| !id.is_null()) else {
@@ -382,12 +400,12 @@ impl RoomSendKey {
                 message: "clientMessageId must be a nonempty string of at most 256 bytes"
                     .to_owned(),
             })?;
-        let key = sha256_lower_hex(&serde_json::to_vec(&(actor, id))?);
+        let suffix = room_send_suffix(actor, id)?;
         body.sort_all_objects();
         let mut hash = Sha256::new();
         serde_json::to_writer(&mut hash, body)?;
         Ok(Some(Self {
-            suffix: format!("send:{key}"),
+            suffix,
             digest: format!("{:x}", hash.finalize()),
         }))
     }

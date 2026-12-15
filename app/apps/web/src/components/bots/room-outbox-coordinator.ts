@@ -14,6 +14,7 @@ export type RoomRetryDeliveryState = RoomOutboxDeliveryState;
 export type RoomDeliveryLookupOutcome =
   | { readonly status: "accepted" }
   | { readonly status: "not_executed" }
+  | { readonly status: "resumable"; readonly resumeToken: string }
   | { readonly status: "unknown"; readonly statusMessage?: string }
   | { readonly status: "reserved"; readonly statusMessage?: string }
   | { readonly status: "lookup_failed"; readonly statusMessage?: string };
@@ -716,41 +717,8 @@ export class RoomOutboxCoordinator {
       });
     }
 
-    if (outcome.status === "not_executed") {
-      slot.generation += 1;
-      slot.pending = { payload: pending.payload, deliveryState: "retryable" };
-      this.hooks.onClearError?.(ownerKey);
-      const capturedBox = slot.box;
-      const reconcileGeneration = slot.generation;
-      this.notify();
-      if (!capturedBox || slot.phase !== "ready") return Promise.resolve();
-      return this.enqueueLocal(slot, async () => {
-        if (
-          this.disposed ||
-          slot.box !== capturedBox ||
-          slot.phase !== "ready" ||
-          slot.generation !== reconcileGeneration ||
-          slot.pending?.payload.clientMessageId !== requestId
-        ) {
-          return;
-        }
-        try {
-          await capturedBox.save(pending.payload, "retryable");
-          if (
-            this.disposed ||
-            slot.box !== capturedBox ||
-            slot.generation !== reconcileGeneration ||
-            slot.pending?.payload.clientMessageId !== requestId
-          ) {
-            await capturedBox.clear(requestId).catch((cleanupError) => {
-              console.debug("room-outbox invalidated reconcile save cleanup failed", cleanupError);
-            });
-          }
-        } catch (error) {
-          if (this.disposed || slot.box !== capturedBox) return;
-          this.markSlotUnavailable(slot, toUnavailableReason(error));
-        }
-      });
+    if (outcome.status === "not_executed" || outcome.status === "resumable") {
+      return Promise.resolve();
     }
 
     if (outcome.status === "unknown" || outcome.status === "reserved") {
@@ -814,7 +782,7 @@ export class RoomOutboxCoordinator {
   async recheckBlockedDelivery(
     ownerKey: string,
     requestId: string,
-    lookup: (requestId: string) => Promise<RoomDeliveryLookupOutcome>,
+    lookup: (requestId: string) => Promise<RoomDeliveryLookupOutcome | null>,
   ): Promise<RoomDeliveryLookupOutcome | null> {
     const slot = this.slots.get(ownerKey);
     if (!slot || slot.sendingRequestId !== null) return null;
@@ -827,17 +795,17 @@ export class RoomOutboxCoordinator {
       return null;
     }
     const startGeneration = slot.generation;
-    let outcome: RoomDeliveryLookupOutcome;
+    let outcome: RoomDeliveryLookupOutcome | null;
     try {
       outcome = await lookup(requestId);
-    } catch (lookupError) {
-      console.debug("room-outbox delivery status lookup failed closed", lookupError);
+    } catch {
       outcome = { status: "lookup_failed" };
     }
     if (
       this.disposed ||
+      !outcome ||
       slot.generation !== startGeneration ||
-      slot.pending?.payload.clientMessageId !== requestId
+      slot.pending !== pending
     ) {
       return null;
     }

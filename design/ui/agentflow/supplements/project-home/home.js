@@ -113,9 +113,9 @@ return bubble(x)+by(x.b)+'<div class="card result" tabindex="-1">'+(pname(x)?'<d
 function proof(){return '<small>'+projects[last.p]+' · PR #918</small><h2>알림 중복 테스트</h2><p>재연결 후 같은 요청에 대한 알림 수를 비교했어요.</p><dl><dt>예상</dt><dd>1건</dd><dt>실제</dt><dd class="warning">2건</dd><dt>근거</dt><dd>reconnect.spec.ts · 42행</dd></dl><small>예시 기록 · 읽기 전용</small>'}
 function composer(){
 const x=st(),chosen=known(x)
-return '<div class="dock">'+(!online?retry():'')+(chosen?'<div class="target">'+btn('switch',(x.g?ic('Users'):bot(x.b))+copy(dest(x),x.g?[pname(x),'두 봇에게 공개',names[x.b]+' 답장'].filter(Boolean).join(' · '):pname(x)?(mode==='home'&&x.b===3?'읽기 전용':pname(x)+' · 읽기 전용'):'개인 대화')+ic('ChevronDown'),'scope')+round('unset','X','대상 해제')+'</div>':'')+
+return '<div class="dock">'+(!online?retry():'')+(chosen?'<div class="target">'+btn('switch',(x.g?ic('Users'):bot(x.b))+copy(dest(x),x.g?[pname(x),'두 봇에게 공개',names[x.b]+' 답장'].filter(Boolean).join(' · '):pname(x)?(mode==='home'&&x.b===3?'':pname(x)):'개인 대화')+ic('ChevronDown'),'scope')+round('unset','X','대상 해제')+'</div>':'')+
 '<div class="composer">'+(x.file?btn('file',ic('Paperclip')+'note.txt'+ic('X'),'file','첨부 제거'):'')+
-'<div class="type">'+round('tools','Plus','파일 및 도구')+'<textarea rows="1" aria-label="메시지" placeholder="'+(chosen?'요청을 입력하세요':'메시지를 입력하세요')+'">'+esc(x.text)+'</textarea>'+btn('send',ic('ArrowUp'),'send',chosen?dest(x)+'에 보내기':'AgentFlow에 요청하기',!x.text.trim()||!online)+'</div></div></div>'
+'<div class="type">'+round('tools','Plus','파일 및 도구')+'<textarea rows="1" aria-label="메시지" data-home-bots="딥 드릴|글 다듬기|일정 도우미|PR 리뷰|UI 디자인" placeholder="'+(chosen?'요청을 입력하세요':'메시지를 입력하세요')+'">'+esc(x.text)+'</textarea>'+btn('send',ic('ArrowUp'),'send',chosen?dest(x)+'에 보내기':'AgentFlow에 요청하기',!x.text.trim()||!online)+'</div></div></div>'
 }
 function resizeComposer(){
 const t=$('textarea');if(!t)return

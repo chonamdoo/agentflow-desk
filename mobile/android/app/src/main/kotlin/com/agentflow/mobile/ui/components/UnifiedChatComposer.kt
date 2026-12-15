@@ -129,6 +129,7 @@ internal fun UnifiedChatComposer(
     leadingActionSlot: (@Composable RowScope.() -> Unit)? = null,
     footerSlot: (@Composable () -> Unit)? = null,
     showVoiceButton: Boolean = true,
+    suggestionsSlot: (@Composable () -> Unit)? = null,
 ) {
     val tokens = AgentFlowTokens.colors
     val activeVoice = voiceController ?: rememberVoiceInputController(
@@ -206,7 +207,7 @@ internal fun UnifiedChatComposer(
         modifier = modifier
             .fillMaxWidth()
             .navigationBarsPadding()
-            .padding(horizontal = 14.dp, vertical = AgentFlowSpacing.s2u),
+            .padding(horizontal = AgentFlowSpacing.s3_5u, vertical = AgentFlowSpacing.s2u),
         verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u),
     ) {
         errorBanner?.invoke()
@@ -215,6 +216,7 @@ internal fun UnifiedChatComposer(
             onOpenSettings = activeVoice::openAppSettings,
             onDismiss = activeVoice::dismissBanner,
         )
+        suggestionsSlot?.invoke()
         Column(
             modifier = Modifier
                 .fillMaxWidth()
@@ -410,7 +412,7 @@ internal fun UnifiedChatComposer(
                     }
                     val actionBg = when (primaryAction) {
                         ComposerPrimaryActionMode.STOP -> if (tokens.isDark) tokens.s3 else tokens.action
-                        ComposerPrimaryActionMode.SEND_ENABLED -> tokens.merged
+                        ComposerPrimaryActionMode.SEND_ENABLED -> tokens.action
                         ComposerPrimaryActionMode.SENDING,
                         ComposerPrimaryActionMode.STOPPING,
                         ComposerPrimaryActionMode.SEND_DISABLED,
@@ -418,7 +420,7 @@ internal fun UnifiedChatComposer(
                     }
                     val actionFg = when (primaryAction) {
                         ComposerPrimaryActionMode.STOP -> if (tokens.isDark) tokens.fg else tokens.actionInk
-                        ComposerPrimaryActionMode.SEND_ENABLED -> if (tokens.isDark) tokens.bg else tokens.s1
+                        ComposerPrimaryActionMode.SEND_ENABLED -> tokens.actionInk
                         ComposerPrimaryActionMode.SENDING,
                         ComposerPrimaryActionMode.STOPPING,
                         ComposerPrimaryActionMode.SEND_DISABLED,
