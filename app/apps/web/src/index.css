@@ -3058,15 +3058,15 @@
   [data-slot="context-menu-item"],
   [data-slot="select-item"],
   [data-slot="command-item"] {
-    min-height: 2.5rem;
+    min-height: calc(var(--s8u) - var(--s1u));
   }
   [data-variant][data-size^="icon"] {
-    min-width: 2.5rem;
+    min-width: calc(var(--s8u) - var(--s1u));
   }
   input:not([type="checkbox"]):not([type="radio"]):not([type="range"]),
   textarea,
   select {
-    min-height: 2.5rem;
+    min-height: calc(var(--s8u) - var(--s1u));
     font-size: max(16px, 1em);
   }
 }
