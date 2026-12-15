@@ -156,114 +156,30 @@ internal fun ChatModelPicker(
     var effortSheetOpen by remember(threadId) { mutableStateOf(false) }
     var reloadNonce by remember(threadId) { mutableIntStateOf(0) }
     val chipEnabled = enabled && threadId.isNotBlank()
-    val pillShape = RoundedCornerShape(AgentFlowRadius.pill)
     val labelText = selected?.label ?: currentModel?.takeIf { it.isNotBlank() } ?: "기본 모델"
 
     Row(
         modifier = modifier,
-        horizontalArrangement = Arrangement.spacedBy(6.dp),
+        horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s1_5u),
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        Box(
-            modifier = Modifier
-                .weight(1f, fill = false)
-                .heightIn(min = 44.dp)
-                .clip(pillShape)
-                .then(
-                    if (chipEnabled) {
-                        Modifier.clickable(
-                            role = Role.Button,
-                            onClickLabel = "모델 선택",
-                            onClick = { open = true },
-                        )
-                    } else {
-                        Modifier
-                    },
-                ),
-            contentAlignment = Alignment.CenterStart,
-        ) {
-            Row(
-                modifier = Modifier
-                    .heightIn(min = 34.dp)
-                    .clip(pillShape)
-                    .background(tokens.sunk, pillShape)
-                    .border(1.dp, if (chipEnabled) tokens.line2 else tokens.line, pillShape)
-                    .padding(horizontal = AgentFlowSpacing.s3u, vertical = AgentFlowSpacing.s1_5u),
-                horizontalArrangement = Arrangement.spacedBy(5.dp),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                Text(
-                    text = labelText,
-                    style = MaterialTheme.typography.labelLarge,
-                    color = if (chipEnabled) tokens.fg2 else tokens.fg4,
-                    maxLines = 1,
-                    softWrap = false,
-                    overflow = TextOverflow.Ellipsis,
-                    modifier = Modifier.weight(1f, fill = false),
-                )
-                Icon(
-                    imageVector = DsIcons.ChevronDown,
-                    contentDescription = null,
-                    tint = if (chipEnabled) tokens.fg3 else tokens.fg4,
-                    modifier = Modifier.size(14.dp),
-                )
-            }
-        }
-
+        ComposerPickerChip(
+            label = labelText,
+            actionLabel = "모델 선택",
+            enabled = chipEnabled,
+            background = tokens.sunk,
+            modifier = Modifier.weight(1f, fill = false),
+            onClick = { open = true },
+        )
         if (selected != null && selected.efforts.isNotEmpty()) {
-            val effortLabel = formatEffortLabelKo(selected.effort)
-            Box(
-                modifier = Modifier
-                    .heightIn(min = 44.dp)
-                    .clip(pillShape)
-                    .then(
-                        if (chipEnabled) {
-                            Modifier.clickable(
-                                role = Role.Button,
-                                onClickLabel = "추론 강도 선택",
-                                onClick = { effortSheetOpen = true },
-                            )
-                        } else {
-                            Modifier
-                        },
-                    ),
-                contentAlignment = Alignment.Center,
-            ) {
-                Row(
-                    modifier = Modifier
-                        .heightIn(min = 34.dp)
-                        .clip(pillShape)
-                        .background(tokens.s2, pillShape)
-                        .border(
-                            1.dp,
-                            if (chipEnabled && selected.effort != null) {
-                                tokens.ember.copy(alpha = 0.55f)
-                            } else if (chipEnabled) {
-                                tokens.line2
-                            } else {
-                                tokens.line
-                            },
-                            pillShape,
-                        )
-                        .padding(horizontal = 10.dp, vertical = 6.dp),
-                    horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s1u),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    Text(
-                        text = effortLabel,
-                        style = MaterialTheme.typography.labelLarge,
-                        color = if (chipEnabled) tokens.fg2 else tokens.fg4,
-                        maxLines = 1,
-                        softWrap = false,
-                    )
-                    Icon(
-                        imageVector = DsIcons.ChevronDown,
-                        contentDescription = null,
-                        tint = if (chipEnabled) tokens.fg3 else tokens.fg4,
-                        modifier = Modifier.size(12.dp),
-                    )
-                }
-            }
+            ComposerPickerChip(
+                label = formatEffortLabelKo(selected.effort),
+                actionLabel = "추론 강도 선택",
+                enabled = chipEnabled,
+                background = tokens.s2,
+                highlighted = selected.effort != null,
+                onClick = { effortSheetOpen = true },
+            )
         }
     }
 

@@ -111,6 +111,7 @@ import com.agentflow.mobile.core.model.ChatAttachmentDraft
 import com.agentflow.mobile.core.model.HostMode
 import com.agentflow.mobile.core.model.MobileScope
 import com.agentflow.mobile.ui.components.ChatAttachmentSheet
+import com.agentflow.mobile.ui.components.ComposerPickerChip
 import com.agentflow.mobile.ui.components.UnifiedChatComposer
 import com.agentflow.mobile.ui.components.rememberChatAttachmentPicker
 import com.agentflow.mobile.core.model.RoomCardActionKind
@@ -1288,67 +1289,18 @@ private fun RoomReplyTargetPicker(
     modifier: Modifier = Modifier,
 ) {
     val tokens = AgentFlowTokens.colors
-    val pillShape = RoundedCornerShape(AgentFlowRadius.pill)
     var expanded by remember { mutableStateOf(false) }
     val isTargeted = replyTarget !is RoomReplyTarget.Auto
 
     Box(modifier = modifier) {
-        Box(
-            modifier = Modifier
-                .heightIn(min = 44.dp)
-                .clip(pillShape)
-                .then(
-                    if (enabled) {
-                        Modifier.clickable(
-                            role = Role.Button,
-                            onClickLabel = "답장 대상 선택",
-                            onClick = { expanded = true },
-                        )
-                    } else {
-                        Modifier
-                    },
-                ),
-            contentAlignment = Alignment.CenterStart,
-        ) {
-            Row(
-                modifier = Modifier
-                    .heightIn(min = 34.dp)
-                    .clip(pillShape)
-                    .background(if (isTargeted) tokens.s3 else tokens.sunk, pillShape)
-                    .border(
-                        width = 1.dp,
-                        color = when {
-                            !enabled -> tokens.line
-                            isTargeted -> tokens.running.copy(alpha = 0.55f)
-                            else -> tokens.line2
-                        },
-                        shape = pillShape,
-                    )
-                    .padding(horizontal = 10.dp, vertical = 6.dp),
-                horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s1u),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                Text(
-                    text = replyTarget.chipLabelKo,
-                    style = MaterialTheme.typography.labelLarge,
-                    color = when {
-                        !enabled -> tokens.fg4
-                        isTargeted -> tokens.fg
-                        else -> tokens.fg2
-                    },
-                    maxLines = 1,
-                    softWrap = false,
-                    overflow = TextOverflow.Ellipsis,
-                    modifier = Modifier.weight(1f, fill = false),
-                )
-                Icon(
-                    imageVector = DsIcons.ChevronDown,
-                    contentDescription = null,
-                    tint = if (enabled) tokens.fg3 else tokens.fg4,
-                    modifier = Modifier.size(14.dp),
-                )
-            }
-        }
+        ComposerPickerChip(
+            label = replyTarget.chipLabelKo,
+            actionLabel = "답장 대상 선택",
+            enabled = enabled,
+            background = if (isTargeted) tokens.s3 else tokens.sunk,
+            highlighted = isTargeted,
+            onClick = { expanded = true },
+        )
         DropdownMenu(
             expanded = expanded,
             onDismissRequest = { expanded = false },

@@ -13,18 +13,24 @@ import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.getUnclippedBoundsInRoot
 import androidx.compose.ui.test.junit4.v2.createComposeRule
 import androidx.compose.ui.test.onAllNodesWithContentDescription
+import androidx.compose.ui.test.onAllNodesWithTag
 import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.test.onNodeWithContentDescription
+import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.unit.dp
 import com.agentflow.mobile.core.agui.AgUiConnectionStatus
 import com.agentflow.mobile.core.agui.AgUiStreamState
+import com.agentflow.mobile.core.designsystem.theme.AgentFlowBorder
+import com.agentflow.mobile.core.designsystem.theme.AgentFlowComponentSize
+import com.agentflow.mobile.core.designsystem.theme.AgentFlowSpacing
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowTheme
 import com.agentflow.mobile.core.model.AgentHueSlot
 import com.agentflow.mobile.core.model.BotCharacterState
 import com.agentflow.mobile.core.model.BotSummary
 import com.agentflow.mobile.core.model.CardState
 import com.agentflow.mobile.core.model.ChatAttachmentDraft
+import com.agentflow.mobile.core.model.ChatModelOption
 import com.agentflow.mobile.core.model.HostMode
 import com.agentflow.mobile.core.model.MobileScope
 import com.agentflow.mobile.core.model.ProjectSessionSummary
@@ -49,6 +55,7 @@ import org.junit.Test
 import org.junit.runner.RunWith
 import org.robolectric.RobolectricTestRunner
 import org.robolectric.annotation.Config
+import org.robolectric.annotation.GraphicsMode
 
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [34], qualifiers = "w360dp-h800dp-xhdpi")
@@ -77,6 +84,71 @@ class UnifiedChatComposerLayoutTest {
     private fun pumpFrames() {
         composeRule.mainClock.advanceTimeBy(120L)
         composeRule.waitForIdle()
+    }
+
+    private fun assertPickerLayout(vararg labels: String) {
+        val arrows = composeRule.onAllNodesWithTag("composer-picker-arrow", useUnmergedTree = true)
+        val pills = composeRule.onAllNodesWithTag("composer-picker-pill", useUnmergedTree = true)
+        var previousRight = 0.dp
+        labels.forEachIndexed { index, label ->
+            val chip = composeRule.onNodeWithText(label).assertIsDisplayed().getUnclippedBoundsInRoot()
+            assertTrue("$label height=${chip.bottom - chip.top}", chip.bottom - chip.top >= AgentFlowComponentSize.controlMd)
+            assertTrue("$label width=${chip.right - chip.left}", chip.right - chip.left >= AgentFlowComponentSize.controlMd)
+            assertTrue(chip.left >= previousRight)
+            previousRight = chip.right
+            val arrow = arrows[index].assertIsDisplayed().getUnclippedBoundsInRoot()
+            val pill = pills[index].assertIsDisplayed().getUnclippedBoundsInRoot()
+            println("LAYOUT_MEASURE picker chip=$chip pill=$pill arrow=$arrow")
+            val inset = pill.right - arrow.right - AgentFlowBorder.hairline
+            assertEquals(AgentFlowSpacing.s3u, inset)
+            assertEquals(AgentFlowComponentSize.iconSm, arrow.right - arrow.left)
+        }
+        arrows.assertCountEquals(labels.size)
+    }
+
+    @Test
+    @GraphicsMode(GraphicsMode.Mode.NATIVE)
+    fun longModelAndEffortHaveEqualArrowInsetsAndSeparateTouchTargetsAt320dp() {
+        var selected: ChatModelOption? = null
+        val model = ChatModelOption(
+            accountId = "account",
+            provider = "provider",
+            model = "model",
+            label = "아주 긴 모델 이름을 선택해도 오른쪽의 화살표가 보여야 합니다",
+            efforts = listOf("medium", "xhigh"),
+            effort = "xhigh",
+        )
+        var darkTheme by mutableStateOf(true)
+        composeRule.setContent {
+            AgentFlowTheme(darkTheme = darkTheme) {
+                Box(Modifier.width(320.dp)) {
+                    UnifiedChatComposer(
+                        value = "",
+                        placeholder = "메시지 보내기",
+                        canSend = false,
+                        isSending = false,
+                        onEdit = {},
+                        onSend = {},
+                        modelTargetId = "thread",
+                        selectedModel = model,
+                        onLoadModels = { Result.success(listOf(model)) },
+                        onSelectModel = { selected = it },
+                    )
+                }
+            }
+        }
+
+        for (isDark in listOf(true, false)) {
+            darkTheme = isDark
+            composeRule.waitForIdle()
+            assertPickerLayout(model.label, "매우 높음")
+        }
+        composeRule.onNodeWithText("매우 높음").performClick()
+        composeRule.onNodeWithText("보통").assertIsDisplayed().performClick()
+        composeRule.waitForIdle()
+        assertEquals(model.withEffort("medium"), selected)
+        composeRule.onNodeWithText(model.label).performClick()
+        composeRule.onNodeWithText("모델 선택").assertIsDisplayed()
     }
 
     @Test
@@ -176,6 +248,7 @@ class UnifiedChatComposerLayoutTest {
     }
 
     @Test
+    @GraphicsMode(GraphicsMode.Mode.NATIVE)
     fun roomThreadRunningHasSingleStopButtonStrictlyInComposerAt360dp() {
         composeRule.mainClock.autoAdvance = false
         val botA = sampleBot("bot-a", "Alpha")
@@ -237,6 +310,7 @@ class UnifiedChatComposerLayoutTest {
         for (isDark in listOf(true, false)) {
             darkTheme = isDark
             pumpFrames()
+            assertPickerLayout("답장: 자동")
             composeRule.onAllNodesWithText("멈추기").assertCountEquals(0)
             composeRule.onAllNodesWithContentDescription("멈추기").assertCountEquals(1)
             val stopNode = composeRule.onNodeWithContentDescription("멈추기")
