@@ -38,7 +38,7 @@ use crate::composer::{
     clamp_composer_scroll, cleanup_clipboard_temp_attachment, cleanup_clipboard_temp_attachments,
     clipboard_item_images, compute_wrapped_caret, estimate_wrapped_rows, hit_test_wrapped_lines,
     paint_wrapped_selection, remove_composer_attachment, render_attach_button,
-    render_attachment_chips, visual_vertical_move_utf8,
+    render_attachment_chips, render_composer_card, visual_vertical_move_utf8,
 };
 use crate::genui_view::{
     CoreInlineBlock, GenUiCallbacks, GenUiChoiceHandler, GenUiClickProbe, GenUiFormSubmitHandler,
@@ -6824,11 +6824,7 @@ impl Render for ThreadPane {
                             .rounded(px(radius::MD))
                             .bg(rgb(palette.s2))
                             .border_1()
-                            .border_color(if self.search_focused {
-                                palette.active_border()
-                            } else {
-                                rgba(palette.line2)
-                            })
+                            .border_color(palette.field_border(self.search_focused))
                             .flex()
                             .items_center()
                             .gap(px(8.0))
@@ -7449,27 +7445,14 @@ impl Render for ThreadPane {
         let drop_bg = palette.tint_bg(palette.ember);
         let pane_for_attach = cx.entity().clone();
         let pane_for_remove = cx.entity().clone();
-        let mut composer_card = div()
-            .id("thread-composer-card")
-            .relative()
-            .w_full()
-            .flex()
-            .flex_col()
-            .rounded(px(radius::XL))
-            .bg(rgb(palette.s1))
-            .border_1()
-            .border_color(if composer_focused {
-                rgb(palette.merged).into()
-            } else {
-                rgba(palette.line2)
-            })
-            .shadow(palette.lift_2())
-            .drag_over::<ExternalPaths>(move |style, _, _, _| {
-                style.border_color(drop_border).bg(drop_bg)
-            })
-            .on_drop::<ExternalPaths>(cx.listener(|this, paths: &ExternalPaths, _, cx| {
-                this.add_attachment_paths(paths.paths(), cx);
-            }));
+        let mut composer_card =
+            render_composer_card("thread-composer-card", palette, composer_focused)
+                .drag_over::<ExternalPaths>(move |style, _, _, _| {
+                    style.border_color(drop_border).bg(drop_bg)
+                })
+                .on_drop::<ExternalPaths>(cx.listener(|this, paths: &ExternalPaths, _, cx| {
+                    this.add_attachment_paths(paths.paths(), cx);
+                }));
 
         if let Some(recoveries) = self.render_send_recoveries(palette, cx) {
             composer_card = composer_card.child(recoveries);

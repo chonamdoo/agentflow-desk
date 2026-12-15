@@ -2359,11 +2359,7 @@ impl SettingsPane {
             .rounded(px(radius::MD))
             .bg(rgb(palette.s2))
             .border_1()
-            .border_color(if is_active && is_focused {
-                palette.active_border()
-            } else {
-                rgba(palette.line2)
-            })
+            .border_color(palette.field_border(is_active && is_focused))
             .cursor_text()
             .on_mouse_down(
                 MouseButton::Left,
@@ -5112,7 +5108,7 @@ impl SettingsPane {
                     .text_size(px(type_scale::BODY))
                     .line_height(px(type_scale::LH_BODY))
                     .font_weight(FontWeight::BOLD)
-                    .text_color(rgb(palette.merged))
+                    .text_color(rgb(palette.brand_amber))
                     .child("앱 업데이트"),
             )
             .child(app_update_card)

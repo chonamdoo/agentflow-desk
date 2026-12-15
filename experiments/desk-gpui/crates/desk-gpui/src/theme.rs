@@ -709,6 +709,14 @@ impl ThemePalette {
         rgba((self.failed << 8) | alpha)
     }
 
+    pub fn field_border(&self, focused: bool) -> Rgba {
+        if focused {
+            rgb(self.ring)
+        } else {
+            rgba(self.line2)
+        }
+    }
+
     pub fn active_border(&self) -> Rgba {
         match self.mode {
             ThemeMode::Dark => rgba(0xf1f2f54d),
@@ -1693,6 +1701,32 @@ mod tests {
                     }
                 }
             }
+        }
+    }
+
+    #[test]
+    fn composer_and_search_focus_use_ring_without_recoloring_idle_borders_or_badges() {
+        for p in [DARK_PALETTE, LIGHT_PALETTE] {
+            assert_eq!(p.field_border(true), rgb(p.ring));
+            assert_eq!(p.field_border(false), rgba(p.line2));
+            assert_ne!(p.field_border(true), rgb(p.merged));
+            assert_eq!(p.tone_hex(StatusTone::Merged), p.merged);
+            let (text, surface, _) = p.chip_colors();
+            assert!(contrast_ratio(text, surface) >= 4.5);
+            for background in [p.s1, p.s2] {
+                assert!(contrast_ratio(p.field_border(true), rgb(background)) >= 3.0);
+            }
+        }
+    }
+
+    #[test]
+    fn update_guide_text_and_icons_are_legible_in_both_modes() {
+        for p in [DARK_PALETTE, LIGHT_PALETTE] {
+            assert!(contrast_ratio(rgb(p.ring), rgb(p.surface_popover)) >= 4.5);
+            for bg in [p.brand_tile_bg, p.surface_elevated, p.surface_popover] {
+                assert!(contrast_ratio(rgb(p.ring), rgb(bg)) >= 3.0);
+            }
+            assert_ne!(p.surface_elevated, p.surface_popover);
         }
     }
 

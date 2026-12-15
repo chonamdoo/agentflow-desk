@@ -11,7 +11,9 @@ use gpui::{
 };
 
 use crate::icons::{IconName, icon_svg};
-use crate::theme::{ThemeMode, ThemePalette, radius, space, type_scale};
+use crate::theme::{
+    ThemePalette, border, primary_action_style, radius, space, transparent, type_scale,
+};
 
 pub type AppUpdateLayoutProbe = Arc<Mutex<BTreeMap<&'static str, Bounds<Pixels>>>>;
 
@@ -574,11 +576,16 @@ pub fn validated_official_release_url(
     }
 }
 
-fn accent_fg_hex(palette: &'static ThemePalette) -> u32 {
-    match palette.mode {
-        ThemeMode::Dark => palette.bg,
-        ThemeMode::Light => palette.on_danger_fg,
-    }
+fn release_control(el: Div, id: &'static str, palette: &ThemePalette) -> Stateful<Div> {
+    el.id(id)
+        .tab_index(0)
+        .focus(|s| s.border_color(rgb(palette.ring)))
+}
+
+fn release_button_control(id: &'static str, palette: &ThemePalette) -> Stateful<Div> {
+    release_control(div(), id, palette)
+        .border(px(border::HAIRLINE))
+        .border_color(transparent())
 }
 
 fn button_min_height() -> f32 {
@@ -608,25 +615,19 @@ fn render_release_button(
     palette: &'static ThemePalette,
     on_click: impl Fn(&ClickEvent, &mut Window, &mut gpui::App) + 'static,
 ) -> Stateful<Div> {
-    let bg = if primary {
-        rgb(palette.merged)
+    let (bg, fg) = if primary {
+        primary_action_style(palette, true)
     } else {
-        rgb(palette.surface_elevated)
+        (rgb(palette.surface_elevated), rgb(palette.text_primary))
     };
-    let fg = if primary {
-        rgb(accent_fg_hex(palette))
-    } else {
-        rgb(palette.text_primary)
-    };
-    div()
-        .id(id)
+    release_button_control(id, palette)
         .min_h(px(button_min_height()))
-        .px(px(space::S4U))
+        .px(px(space::S4U - border::HAIRLINE))
         .rounded(px(radius::LG))
         .bg(bg)
         .hover(|s| {
             if primary {
-                s.border_1().border_color(rgb(palette.ring))
+                s.border_color(rgb(palette.ring))
             } else {
                 s.bg(rgb(palette.surface_popover))
             }
@@ -648,31 +649,26 @@ fn render_release_button(
         .child(label.into())
 }
 
-pub fn render_sidebar_update_notice(
+fn release_notice_button(
     version: &str,
     palette: &'static ThemePalette,
-    probe: Option<AppUpdateLayoutProbe>,
     on_open: impl Fn() + Send + Sync + 'static,
-) -> Div {
+) -> Stateful<Div> {
     let label = format!("새 버전 {version}");
-    let btn = div()
-        .id("sidebar-update-notice")
+    release_button_control("sidebar-update-notice", palette)
         .w_full()
         .min_h(px(button_min_height()))
-        .px(px(space::S3U))
+        .px(px(space::S3U - border::HAIRLINE))
         .rounded(px(radius::LG))
-        .bg(palette.tint_bg(palette.merged))
-        .hover(|s| {
-            s.border_1()
-                .border_color(palette.tint_border(palette.merged))
-        })
+        .bg(rgb(palette.brand_tile_bg))
+        .hover(|s| s.bg(rgb(palette.surface_popover)))
         .flex()
         .items_center()
         .gap(px(space::S2U))
         .text_size(px(type_scale::BODY))
         .line_height(px(type_scale::LH_BODY))
         .font_weight(FontWeight::SEMIBOLD)
-        .text_color(rgb(palette.merged))
+        .text_color(rgb(palette.brand_amber))
         .cursor_pointer()
         .on_mouse_down(MouseButton::Left, |_, _, cx| {
             cx.stop_propagation();
@@ -681,7 +677,7 @@ pub fn render_sidebar_update_notice(
         .child(icon_svg(
             IconName::Download,
             space::S5U,
-            Hsla::from(rgb(palette.merged)),
+            Hsla::from(rgb(palette.brand_amber)),
         ))
         .child(
             div()
@@ -694,9 +690,16 @@ pub fn render_sidebar_update_notice(
         .child(icon_svg(
             IconName::ChevronRight,
             space::S5U,
-            Hsla::from(rgb(palette.merged)),
-        ));
+            Hsla::from(rgb(palette.brand_amber)),
+        ))
+}
 
+pub fn render_sidebar_update_notice(
+    version: &str,
+    palette: &'static ThemePalette,
+    probe: Option<AppUpdateLayoutProbe>,
+    on_open: impl Fn() + Send + Sync + 'static,
+) -> Div {
     div()
         .w_full()
         .flex_shrink_0()
@@ -712,7 +715,7 @@ pub fn render_sidebar_update_notice(
                 }
             })
         })
-        .child(btn)
+        .child(release_notice_button(version, palette, on_open))
 }
 
 pub struct MacUpdateCardCallbacks {
@@ -772,12 +775,12 @@ pub fn render_mac_app_update_card(
     let mark_bg = if is_error_mark {
         rgb(palette.surface_elevated)
     } else {
-        palette.tint_bg(palette.merged)
+        rgb(palette.brand_tile_bg)
     };
     let mark_fg = if is_error_mark {
         rgb(palette.text_primary)
     } else {
-        rgb(palette.merged)
+        rgb(palette.brand_amber)
     };
 
     let mut version_row = div()
@@ -795,7 +798,7 @@ pub fn render_mac_app_update_card(
         version_row = version_row.child("→").child(
             div()
                 .font_weight(FontWeight::BOLD)
-                .text_color(rgb(palette.merged))
+                .text_color(rgb(palette.brand_amber))
                 .child(latest.to_string()),
         );
     }
@@ -915,33 +918,44 @@ pub fn render_mac_app_update_card(
                 })
             })
             .child(
-                div()
-                    .id("mac-update-notes-toggle")
-                    .w_full()
-                    .min_h(px(mark_size()))
-                    .pr(px(space::S1_5U))
-                    .border_t_1()
-                    .border_b_1()
-                    .border_color(rgba(palette.line))
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .gap(px(space::S2_5U))
-                    .text_size(px(type_scale::BODY))
-                    .line_height(px(type_scale::LH_BODY))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(rgb(palette.text_primary))
-                    .cursor_pointer()
-                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
-                        cx.stop_propagation();
-                    })
-                    .on_click(move |_, _, cx| on_toggle_notes(cx))
-                    .child("변경 내용")
-                    .child(icon_svg(
-                        chevron,
-                        space::S5U,
-                        Hsla::from(rgb(palette.text_secondary)),
-                    )),
+                release_control(
+                    div().when_some(probe.clone(), |el, p| {
+                        el.on_children_prepainted(move |children, _, _| {
+                            if let Ok(mut map) = p.lock()
+                                && let Some(arrow) = children.get(1).copied()
+                            {
+                                map.insert("mac-update-notes-arrow", arrow);
+                            }
+                        })
+                    }),
+                    "mac-update-notes-toggle",
+                    palette,
+                )
+                .w_full()
+                .min_h(px(mark_size()))
+                .pr(px(space::S3U))
+                .border_t_1()
+                .border_b_1()
+                .border_color(rgba(palette.line))
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(px(space::S2_5U))
+                .text_size(px(type_scale::BODY))
+                .line_height(px(type_scale::LH_BODY))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(rgb(palette.text_primary))
+                .cursor_pointer()
+                .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                    cx.stop_propagation();
+                })
+                .on_click(move |_, _, cx| on_toggle_notes(cx))
+                .child("변경 내용")
+                .child(icon_svg(
+                    chevron,
+                    space::S5U,
+                    Hsla::from(rgb(palette.text_primary)),
+                )),
             );
 
         if state.notes_expanded {
@@ -1188,8 +1202,7 @@ pub fn render_mac_manual_install_guide_modal(
                         .child("Mac 앱 설치"),
                 )
                 .child(
-                    div()
-                        .id("mac-update-guide-close")
+                    release_button_control("mac-update-guide-close", palette)
                         .size(px(space::S7U))
                         .rounded(px(radius::MD))
                         .hover(|s| s.bg(rgb(palette.surface_elevated)))
@@ -1226,7 +1239,7 @@ pub fn render_mac_manual_install_guide_modal(
                             .pb(px(space::S3U))
                             .text_size(px(type_scale::UI))
                             .line_height(px(type_scale::LH_UI))
-                            .text_color(rgb(palette.merged))
+                            .text_color(rgb(palette.ring))
                             .child(format!("공식 배포 페이지: {url}")),
                     )
                 })
@@ -1290,6 +1303,54 @@ pub fn render_mac_manual_install_guide_modal(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn release_buttons_use_shared_neutral_colors_in_both_modes() {
+        for palette in [&crate::theme::DARK_PALETTE, &crate::theme::LIGHT_PALETTE] {
+            for (primary, bg, fg) in [
+                (true, palette.action_bg, palette.action_fg),
+                (false, palette.surface_elevated, palette.text_primary),
+            ] {
+                let mut button =
+                    render_release_button("update-test", "확인", primary, palette, |_, _, _| {});
+                let style = button.style();
+                assert_eq!(style.background, Some(rgb(bg).into()));
+                assert_eq!(style.text.as_ref().unwrap().color, Some(rgb(fg).into()));
+            }
+        }
+    }
+
+    #[test]
+    fn release_controls_reserve_their_focus_border_in_both_modes() {
+        for palette in [&crate::theme::DARK_PALETTE, &crate::theme::LIGHT_PALETTE] {
+            for mut button in [
+                render_release_button("primary", "확인", true, palette, |_, _, _| {}),
+                render_release_button("secondary", "나중에", false, palette, |_, _, _| {}),
+                release_notice_button("1.1.0", palette, || {}),
+                release_button_control("mac-update-guide-close", palette),
+            ] {
+                let style = button.style();
+                let widths = &style.border_widths;
+                for width in [widths.top, widths.right, widths.bottom, widths.left] {
+                    assert_eq!(width, Some(px(border::HAIRLINE).into()));
+                }
+                assert_eq!(style.border_color, Some(transparent().into()));
+            }
+        }
+    }
+
+    #[test]
+    fn release_notice_uses_shared_tile_colors_in_both_modes() {
+        for palette in [&crate::theme::DARK_PALETTE, &crate::theme::LIGHT_PALETTE] {
+            let mut button = release_notice_button("1.1.0", palette, || {});
+            let style = button.style();
+            assert_eq!(style.background, Some(rgb(palette.brand_tile_bg).into()));
+            assert_eq!(
+                style.text.as_ref().unwrap().color,
+                Some(rgb(palette.brand_amber).into())
+            );
+        }
+    }
 
     fn desktop_status(latest: Option<&str>, error: Option<&str>) -> UpdateStatusResponse {
         UpdateStatusResponse {
