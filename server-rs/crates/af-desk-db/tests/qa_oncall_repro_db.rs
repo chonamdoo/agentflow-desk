@@ -2,6 +2,15 @@ use af_desk_db::qa_oncall_repro::{OncallReproDispatch, oncall_repro_outcome};
 use af_desk_db::{DbError, DeskDb};
 use serde_json::{Value, json};
 
+fn no_evidence_root() -> std::path::PathBuf {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    std::env::temp_dir().join(format!(
+        "af-qa-no-evidence-{}-{}",
+        std::process::id(),
+        NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    ))
+}
+
 const SHA: &str = "1234567890abcdef1234567890abcdef12345678";
 
 fn open_mem() -> DeskDb {
@@ -279,11 +288,12 @@ fn oncall_repro_outcomes_require_the_pinned_commit_binding_chain() {
         .expect("dispatch p3");
     let lease1 = claim_and_start(&db, "oncall-p3", 1);
     let bare = db
-        .report_qa_attempt_with_evidence(
+        .report_qa_attempt_with_evidence_files(
             Some("oncall-p3"),
             Some("android"),
             Some(1),
             &json!({ "leaseId": lease1, "nodeId": "node-a", "deviceId": "emu-a", "verdict": "FAIL", "code": "repro_reproduced" }),
+            &no_evidence_root(),
         )
         .expect("bare FAIL is recorded but not trusted");
     assert_eq!(bare["verdict"], "BLOCKED");
@@ -297,7 +307,13 @@ fn oncall_repro_outcomes_require_the_pinned_commit_binding_chain() {
     let mut wrong_commit = evidence(&lease2, "oncall-p3", 2, "FAIL", "repro_reproduced");
     wrong_commit["builtCommitSha"] = json!("abcdefabcdefabcdefabcdefabcdefabcdefabcd");
     let mismatched = db
-        .report_qa_attempt_with_evidence(Some("oncall-p3"), Some("android"), Some(2), &wrong_commit)
+        .report_qa_attempt_with_evidence_files(
+            Some("oncall-p3"),
+            Some("android"),
+            Some(2),
+            &wrong_commit,
+            &no_evidence_root(),
+        )
         .expect("mismatched chain is recorded as BLOCKED");
     assert_eq!(mismatched["verdict"], "BLOCKED");
     assert_eq!(mismatched["code"], "binding_mismatch");
@@ -306,11 +322,12 @@ fn oncall_repro_outcomes_require_the_pinned_commit_binding_chain() {
         .expect("third generation");
     let lease3 = claim_and_start(&db, "oncall-p3", 3);
     let no_file = db
-        .report_qa_attempt_with_evidence(
+        .report_qa_attempt_with_evidence_files(
             Some("oncall-p3"),
             Some("android"),
             Some(3),
             &evidence(&lease3, "oncall-p3", 3, "FAIL", "repro_reproduced"),
+            &no_evidence_root(),
         )
         .expect_err("bound FAIL without an uploaded evidence file");
     assert_eq!(code(no_file), "evidence_missing");
@@ -321,11 +338,12 @@ fn oncall_repro_outcomes_require_the_pinned_commit_binding_chain() {
     let p3_root3 = attach_evidence_file(&db, "oncall-p3", 3);
     std::fs::remove_dir_all(&p3_root3).expect("cleanup p3 attempt 3 evidence");
     let pass = db
-        .report_qa_attempt_with_evidence(
+        .report_qa_attempt_with_evidence_files(
             Some("oncall-p3"),
             Some("android"),
             Some(3),
             &evidence(&lease3, "oncall-p3", 3, "PASS", "ok"),
+            &no_evidence_root(),
         )
         .expect("bound PASS is recorded but never trusted");
     assert_eq!(pass["verdict"], "BLOCKED");
@@ -336,11 +354,12 @@ fn oncall_repro_outcomes_require_the_pinned_commit_binding_chain() {
     let lease4 = claim_and_start(&db, "oncall-p3", 4);
     let p3_root4 = attach_evidence_file(&db, "oncall-p3", 4);
     let rootless = db
-        .report_qa_attempt_with_evidence(
+        .report_qa_attempt_with_evidence_files(
             Some("oncall-p3"),
             Some("android"),
             Some(4),
             &evidence(&lease4, "oncall-p3", 4, "FAIL", "repro_reproduced"),
+            &no_evidence_root(),
         )
         .expect_err("a repro FAIL is never accepted without checking files on disk");
     assert_eq!(code(rootless), "evidence_missing");
@@ -371,12 +390,11 @@ fn oncall_repro_outcomes_require_the_pinned_commit_binding_chain() {
         .expect("dispatch p4");
     let p4_lease1 = claim_and_start(&db, "oncall-p4", 1);
     let bare_not_reproduced = db
-        .report_qa_attempt_with_evidence(
+        .report_qa_attempt_with_evidence_files(
             Some("oncall-p4"),
             Some("android"),
             Some(1),
-            &json!({ "leaseId": p4_lease1, "nodeId": "node-a", "deviceId": "emu-a", "verdict": "BLOCKED", "code": "repro_not_reproduced" }),
-        )
+            &json!({ "leaseId": p4_lease1, "nodeId": "node-a", "deviceId": "emu-a", "verdict": "BLOCKED", "code": "repro_not_reproduced" }), &no_evidence_root())
         .expect("bare not reproduced");
     assert_eq!(bare_not_reproduced["code"], "binding_mismatch");
     assert_eq!(
@@ -386,7 +404,7 @@ fn oncall_repro_outcomes_require_the_pinned_commit_binding_chain() {
     db.dispatch_oncall_repro_attempt(&dispatch("p4", "android", "node-a", false))
         .expect("p4 second generation");
     let p4_lease2 = claim_and_start(&db, "oncall-p4", 2);
-    db.report_qa_attempt_with_evidence(
+    db.report_qa_attempt_with_evidence_files(
         Some("oncall-p4"),
         Some("android"),
         Some(2),
@@ -397,6 +415,7 @@ fn oncall_repro_outcomes_require_the_pinned_commit_binding_chain() {
             "BLOCKED",
             "repro_not_reproduced",
         ),
+        &no_evidence_root(),
     )
     .expect("bound not reproduced");
     assert_eq!(
@@ -497,11 +516,12 @@ fn cleanup_of_a_running_attempt_rejects_later_heartbeat_and_report() {
         .expect_err("heartbeat after cleanup");
     assert_eq!(code(hb), "stale_lease");
     let rep = db
-        .report_qa_attempt_with_evidence(
+        .report_qa_attempt_with_evidence_files(
             Some("oncall-p6"),
             Some("android"),
             Some(1),
             &evidence(&lease, "oncall-p6", 1, "FAIL", "repro_reproduced"),
+            &no_evidence_root(),
         )
         .expect_err("report after cleanup");
     assert_eq!(code(rep), "qa_request_not_active");
@@ -629,11 +649,12 @@ fn each_single_binding_link_mismatch_blocks_the_repro_outcome() {
         std::fs::remove_dir_all(&root).expect("cleanup p9 evidence");
         let mut report = evidence(&lease, "oncall-p9", generation, "FAIL", "repro_reproduced");
         report[field] = value;
-        match db.report_qa_attempt_with_evidence(
+        match db.report_qa_attempt_with_evidence_files(
             Some("oncall-p9"),
             Some("android"),
             Some(generation),
             &report,
+            &no_evidence_root(),
         ) {
             Ok(recorded) => {
                 assert_eq!(recorded["verdict"], "BLOCKED", "{field}");

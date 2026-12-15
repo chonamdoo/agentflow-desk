@@ -2534,16 +2534,6 @@ impl DeskDb {
         })
     }
 
-    pub fn report_qa_attempt_with_evidence(
-        &self,
-        request_id: Option<&str>,
-        platform: Option<&str>,
-        attempt: Option<i64>,
-        input: &Value,
-    ) -> Result<Value, DbError> {
-        self.report_qa_attempt_with_evidence_impl(request_id, platform, attempt, input, None, None)
-    }
-
     pub fn report_qa_attempt_with_evidence_files(
         &self,
         request_id: Option<&str>,
