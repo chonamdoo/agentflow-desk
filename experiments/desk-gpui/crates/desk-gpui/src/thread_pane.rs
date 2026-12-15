@@ -7,6 +7,10 @@ pub mod slash_commands;
 #[path = "turn_diff.rs"]
 mod turn_diff;
 use crate::theme::{border, component_size, dim};
+use crate::ui_components::{
+    render_note_panel, render_ui_title_semibold, render_wrap_row_between,
+    render_wrap_row_between_fit, render_wrap_row_between_tight_clamped,
+};
 use chat_send::{Chat, Origin, SendContent, SendFailure, SendIntent, SendOutbox};
 
 use std::collections::{HashMap, HashSet};
@@ -2297,15 +2301,7 @@ impl ThreadPane {
             .flex_wrap()
             .items_center()
             .gap(px(space::S2U))
-            .child(
-                div()
-                    .flex_shrink_0()
-                    .whitespace_nowrap()
-                    .text_size(px(type_scale::UI))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(rgb(palette.fg))
-                    .child("할 일"),
-            )
+            .child(render_ui_title_semibold(palette).child("할 일"))
             .child(status_pill(
                 palette,
                 summary_badge_glyph,
@@ -2335,12 +2331,7 @@ impl ThreadPane {
 
         let header_probe = probe.clone();
         let header_child_probe = child_probe.cloned();
-        let mut header_row = div()
-            .flex()
-            .flex_wrap()
-            .items_center()
-            .justify_between()
-            .gap(px(space::S2U))
+        let mut header_row = render_wrap_row_between_fit()
             .when(
                 header_probe.is_some() || header_child_probe.is_some(),
                 |el| {
@@ -2454,13 +2445,7 @@ impl ThreadPane {
             if let Some(closed_toggle_label) =
                 work_items_closed_toggle_label(closed_count, self.work_items_show_closed)
             {
-                let mut filter_bar = div()
-                    .w_full()
-                    .flex()
-                    .flex_wrap()
-                    .items_center()
-                    .justify_between()
-                    .gap(px(space::S2U));
+                let mut filter_bar = render_wrap_row_between();
                 if displayed_items.is_empty() {
                     filter_bar = filter_bar.child(
                         div()
@@ -2914,13 +2899,7 @@ impl ThreadPane {
             .flex_col()
             .gap(px(space::S1_5U))
             .child(
-                div()
-                    .w_full()
-                    .flex()
-                    .flex_wrap()
-                    .items_center()
-                    .justify_between()
-                    .gap(px(space::S2U))
+                render_wrap_row_between()
                     .child(header_left)
                     .child(header_right),
             );
@@ -7350,14 +7329,7 @@ impl Render for ThreadPane {
                         .shadow(palette.lift_1())
                         .text_size(px(type_scale::legacy::T12))
                         .child(
-                            div()
-                                .w_full()
-                                .min_w_0()
-                                .flex()
-                                .flex_wrap()
-                                .items_center()
-                                .justify_between()
-                                .gap(px(space::S1_5U))
+                            render_wrap_row_between_tight_clamped()
                                 .child(
                                     div()
                                         .flex_shrink_0()
@@ -8680,19 +8652,8 @@ fn render_assistant_message(
                     a2ui_fence_seen += 1;
                     let block_id = inline_a2ui_block_id(&item.id, fence_index);
                     if is_streaming_item && !closed {
-                        content = content.child(
-                            div()
-                                .w_full()
-                                .px(px(space::S3_5U))
-                                .py(px(space::S2_5U))
-                                .rounded(px(radius::LG))
-                                .bg(rgb(palette.s1))
-                                .border_1()
-                                .border_color(rgba(palette.line))
-                                .text_size(px(type_scale::legacy::T12))
-                                .text_color(rgb(palette.fg3))
-                                .child("선택 카드 준비 중…"),
-                        );
+                        content =
+                            content.child(render_note_panel(palette).child("선택 카드 준비 중…"));
                         continue;
                     }
                     if a2ui_ctx.pending_block_id.as_deref() == Some(block_id.as_str()) {
@@ -8853,19 +8814,8 @@ fn render_assistant_message(
                         continue;
                     }
                     if is_streaming_item {
-                        content = content.child(
-                            div()
-                                .w_full()
-                                .px(px(space::S3_5U))
-                                .py(px(space::S2_5U))
-                                .rounded(px(radius::LG))
-                                .bg(rgb(palette.s1))
-                                .border_1()
-                                .border_color(rgba(palette.line))
-                                .text_size(px(type_scale::legacy::T12))
-                                .text_color(rgb(palette.fg3))
-                                .child("선택 카드 준비 중…"),
-                        );
+                        content =
+                            content.child(render_note_panel(palette).child("선택 카드 준비 중…"));
                         continue;
                     }
                 }
@@ -8927,19 +8877,7 @@ fn render_assistant_message(
                 a2ui_sentinel_seen += 1;
                 let block_id = inline_a2ui_block_id(&item.id, fence_index);
                 if is_streaming_item && !closed {
-                    content = content.child(
-                        div()
-                            .w_full()
-                            .px(px(space::S3_5U))
-                            .py(px(space::S2_5U))
-                            .rounded(px(radius::LG))
-                            .bg(rgb(palette.s1))
-                            .border_1()
-                            .border_color(rgba(palette.line))
-                            .text_size(px(type_scale::legacy::T12))
-                            .text_color(rgb(palette.fg3))
-                            .child("선택 카드 준비 중…"),
-                    );
+                    content = content.child(render_note_panel(palette).child("선택 카드 준비 중…"));
                     continue;
                 }
                 if let Some((resolved, mode)) = resolve_session_sentinel_card(
@@ -9086,19 +9024,7 @@ fn render_assistant_message(
                     continue;
                 }
                 if is_streaming_item {
-                    content = content.child(
-                        div()
-                            .w_full()
-                            .px(px(space::S3_5U))
-                            .py(px(space::S2_5U))
-                            .rounded(px(radius::LG))
-                            .bg(rgb(palette.s1))
-                            .border_1()
-                            .border_color(rgba(palette.line))
-                            .text_size(px(type_scale::legacy::T12))
-                            .text_color(rgb(palette.fg3))
-                            .child("선택 카드 준비 중…"),
-                    );
+                    content = content.child(render_note_panel(palette).child("선택 카드 준비 중…"));
                     continue;
                 }
                 let (styled, links) = render_inline_markdown_with_links(

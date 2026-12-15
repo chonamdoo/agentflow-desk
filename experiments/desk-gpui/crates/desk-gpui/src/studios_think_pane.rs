@@ -1,3 +1,4 @@
+use crate::ui_components::{render_empty_state_card, render_fill_column, render_fill_column_compact, render_row_title_semibold, render_wrap_row, render_wrap_row_between, render_wrap_row_between_fit};
 use crate::theme::{dim};
 use std::ops::Range;
 use std::sync::Arc;
@@ -816,12 +817,7 @@ impl StudiosThinkPane {
                         .items_center()
                         .gap(px(space::S2_5U))
                         .child(
-                            div()
-                                .flex_shrink_0()
-                                .text_size(px(type_scale::BODY))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(rgb(palette.fg))
-                                .whitespace_nowrap()
+                            render_row_title_semibold(palette)
                                 .child("스튜디오 · 생각"),
                         )
                         .child(self.probe_children("st-tabs", tabs)),
@@ -960,12 +956,7 @@ impl StudiosThinkPane {
             .flex_col()
             .gap(px(space::S3U))
             .child(
-                div()
-                    .flex()
-                    .flex_wrap()
-                    .items_center()
-                    .justify_between()
-                    .gap(px(space::S2U))
+                render_wrap_row_between_fit()
                     .child(self.probe_children("st-think-modes", mode_bar))
                     .child(
                         div()
@@ -1009,13 +1000,7 @@ impl StudiosThinkPane {
                         cx,
                     ))
                     .child(
-                        div()
-                            .w_full()
-                            .flex()
-                            .flex_wrap()
-                            .items_center()
-                            .justify_between()
-                            .gap(px(space::S2U))
+                        render_wrap_row_between()
                             .child(
                                 div()
                                     .text_size(px(type_scale::XS3))
@@ -1076,12 +1061,7 @@ impl StudiosThinkPane {
                             .child("새 스튜디오 만들기"),
                     )
                     .child(
-                        div()
-                            .w_full()
-                            .flex()
-                            .flex_wrap()
-                            .items_center()
-                            .gap(px(space::S2U))
+                        render_wrap_row()
                             .child(div().min_w(px(dim::legacy::D180)).flex_1().child(self.render_input_box(
                                 "st-studio-name",
                                 StField::StudioName,
@@ -1119,16 +1099,7 @@ impl StudiosThinkPane {
 
         if self.studios.is_empty() {
             return col.child(
-                div()
-                    .w_full()
-                    .p(px(space::S6U))
-                    .rounded(px(radius::LG))
-                    .bg(rgb(palette.surface_card))
-                    .border_1()
-                    .border_color(rgba(palette.border_subtle))
-                    .text_center()
-                    .text_size(px(type_scale::XS2))
-                    .text_color(rgb(palette.fg3))
+                render_empty_state_card(palette)
                     .child("생성된 스튜디오가 없습니다."),
             );
         }
@@ -1170,12 +1141,7 @@ impl StudiosThinkPane {
                         this.reload(cx);
                     }))
                     .child(
-                        div()
-                            .min_w_0()
-                            .flex_1()
-                            .flex()
-                            .flex_col()
-                            .gap(px(space::S0_5U))
+                        render_fill_column_compact()
                             .child(
                                 div()
                                     .truncate()
@@ -1220,12 +1186,7 @@ impl StudiosThinkPane {
                             .child(format!("선택 스튜디오 산출물 ({sid})")),
                     )
                     .child(
-                        div()
-                            .w_full()
-                            .flex()
-                            .flex_wrap()
-                            .items_center()
-                            .gap(px(space::S2U))
+                        render_wrap_row()
                             .child(div().min_w(px(dim::legacy::D180)).flex_1().child(self.render_input_box(
                                 "st-deliv-title",
                                 StField::DeliverableTitle,
@@ -1388,16 +1349,7 @@ impl StudiosThinkPane {
 
         if self.recipes.is_empty() {
             return col.child(
-                div()
-                    .w_full()
-                    .p(px(space::S6U))
-                    .rounded(px(radius::LG))
-                    .bg(rgb(palette.surface_card))
-                    .border_1()
-                    .border_color(rgba(palette.border_subtle))
-                    .text_center()
-                    .text_size(px(type_scale::XS2))
-                    .text_color(rgb(palette.fg3))
+                render_empty_state_card(palette)
                     .child("등록된 레시피가 없습니다."),
             );
         }
@@ -1419,12 +1371,7 @@ impl StudiosThinkPane {
                     .justify_between()
                     .gap(px(space::S2U))
                     .child(
-                        div()
-                            .min_w_0()
-                            .flex_1()
-                            .flex()
-                            .flex_col()
-                            .gap(px(space::S0_5U))
+                        render_fill_column_compact()
                             .child(
                                 div()
                                     .truncate()
@@ -1480,16 +1427,7 @@ impl StudiosThinkPane {
 
         if self.vault_items.is_empty() {
             return col.child(
-                div()
-                    .w_full()
-                    .p(px(space::S6U))
-                    .rounded(px(radius::LG))
-                    .bg(rgb(palette.surface_card))
-                    .border_1()
-                    .border_color(rgba(palette.border_subtle))
-                    .text_center()
-                    .text_size(px(type_scale::XS2))
-                    .text_color(rgb(palette.fg3))
+                render_empty_state_card(palette)
                     .child("보관된 결과물이 없습니다."),
             );
         }
@@ -1738,12 +1676,7 @@ impl Render for StudiosThinkPane {
         }
 
         root.child(
-            div()
-                .flex_1()
-                .min_w_0()
-                .min_h_0()
-                .flex()
-                .flex_col()
+            render_fill_column()
                 .child(render_centered_block_scroll_viewport(
                     "studios-think-scroll",
                     &self.main_scroll,

@@ -1,4 +1,5 @@
 use crate::theme::dim;
+use crate::ui_components::{render_danger_notice, render_fixed_row_between};
 use std::collections::HashSet;
 use std::ops::Range;
 use std::sync::{Arc, Mutex};
@@ -1036,12 +1037,7 @@ impl Render for NewSessionModal {
             .flex_col()
             .gap(px(space::S3_5U))
             .child(
-                div()
-                    .flex_shrink_0()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .gap(px(space::S2U))
+                render_fixed_row_between()
                     .child(
                         div()
                             .flex_1()
@@ -1251,17 +1247,7 @@ impl Render for NewSessionModal {
 
         if let Some(err) = &self.state.error_message {
             card = card.child(
-                div()
-                    .flex_shrink_0()
-                    .px(px(space::S3U))
-                    .py(px(space::S2U))
-                    .rounded(px(radius::legacy::R8))
-                    .bg(danger_bg)
-                    .border_1()
-                    .border_color(danger_border)
-                    .text_size(px(type_scale::legacy::T12))
-                    .text_color(danger_fg)
-                    .child(err.clone()),
+                render_danger_notice(danger_bg, danger_border, danger_fg).child(err.clone()),
             );
         } else if let Some(guard_msg) = read_only_guard {
             card = card.child(

@@ -1,4 +1,8 @@
 use crate::theme::{component_size, dim};
+use crate::ui_components::{
+    render_column_tight_clamped, render_mono_label_strong, render_sunk_chip_bar,
+    render_sunk_compact_card, render_wrap_row, render_wrap_row_between_fit, render_wrap_row_tight,
+};
 use std::collections::BTreeMap;
 use std::ops::Range;
 use std::sync::{Arc, Mutex, OnceLock};
@@ -1671,12 +1675,7 @@ fn render_breakdown_rows(
             .child("세부 분류 항목이 없습니다.");
     }
 
-    let mut list = div()
-        .w_full()
-        .min_w_0()
-        .flex()
-        .flex_col()
-        .gap(px(space::S1_5U));
+    let mut list = render_column_tight_clamped();
     for (ix, bucket) in buckets.iter().enumerate() {
         let share = match metric {
             ReportChartMetric::Cost => {
@@ -1705,19 +1704,7 @@ fn render_breakdown_rows(
             bucket.label.as_str()
         };
         list = list.child(
-            div()
-                .w_full()
-                .min_w_0()
-                .px(px(space::S2_5U))
-                .py(px(space::legacy::PX7))
-                .rounded(px(radius::MD))
-                .bg(rgb(palette.sunk))
-                .border_1()
-                .border_color(rgba(palette.line))
-                .flex()
-                .items_center()
-                .flex_wrap()
-                .gap(px(space::S2_5U))
+            render_sunk_chip_bar(palette)
                 .child(
                     div()
                         .min_w(px(dim::legacy::D110))
@@ -1780,26 +1767,20 @@ fn render_breakdown_rows(
                                 .child(format_fraction_percent(share)),
                         ),
                 )
-                .child(
-                    div()
-                        .font_family(MONO_FONT_FAMILY)
-                        .text_size(px(type_scale::legacy::T11_5))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(rgb(palette.fg))
-                        .whitespace_nowrap()
-                        .child(if bucket.totals.unpriced_turns > 0 {
-                            format_nullable_cost_ko(
-                                None,
-                                bucket
-                                    .totals
-                                    .known_cost_usd
-                                    .unwrap_or(bucket.totals.cost_usd),
-                                bucket.totals.unpriced_turns,
-                            )
-                        } else {
-                            format_usd(bucket.totals.cost_usd)
-                        }),
-                )
+                .child(render_mono_label_strong(palette).child(
+                    if bucket.totals.unpriced_turns > 0 {
+                        format_nullable_cost_ko(
+                            None,
+                            bucket
+                                .totals
+                                .known_cost_usd
+                                .unwrap_or(bucket.totals.cost_usd),
+                            bucket.totals.unpriced_turns,
+                        )
+                    } else {
+                        format_usd(bucket.totals.cost_usd)
+                    },
+                ))
                 .child(
                     div()
                         .font_family(MONO_FONT_FAMILY)
@@ -1845,23 +1826,17 @@ fn render_af_run_usage_section(
         .flex_col()
         .gap(px(space::S3U))
         .child(
-            div()
-                .flex()
-                .items_center()
-                .justify_between()
-                .flex_wrap()
-                .gap(px(space::S2U))
-                .child(
-                    div()
-                        .text_size(px(type_scale::legacy::T13))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(rgb(palette.fg))
-                        .child(if show_tasks {
-                            "작업별 토큰 효율"
-                        } else {
-                            "실행 · 작업별 토큰 효율"
-                        }),
-                ),
+            render_wrap_row_between_fit().child(
+                div()
+                    .text_size(px(type_scale::legacy::T13))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(rgb(palette.fg))
+                    .child(if show_tasks {
+                        "작업별 토큰 효율"
+                    } else {
+                        "실행 · 작업별 토큰 효율"
+                    }),
+            ),
         );
 
     if let Some(summary) = af_run_summary {
@@ -1933,12 +1908,7 @@ fn render_af_run_usage_section(
         );
     }
 
-    let mut list = div()
-        .w_full()
-        .min_w_0()
-        .flex()
-        .flex_col()
-        .gap(px(space::S1_5U));
+    let mut list = render_column_tight_clamped();
     if show_tasks {
         if af_tasks.is_empty() {
             list = list.child(
@@ -1961,19 +1931,7 @@ fn render_af_run_usage_section(
             let cost_text =
                 format_nullable_cost_ko(row.cost_usd, row.known_cost_usd, row.unpriced_turns);
             list = list.child(
-                div()
-                    .w_full()
-                    .min_w_0()
-                    .px(px(space::S2_5U))
-                    .py(px(space::legacy::PX7))
-                    .rounded(px(radius::MD))
-                    .bg(rgb(palette.sunk))
-                    .border_1()
-                    .border_color(rgba(palette.line))
-                    .flex()
-                    .items_center()
-                    .flex_wrap()
-                    .gap(px(space::S2_5U))
+                render_sunk_chip_bar(palette)
                     .child(
                         div()
                             .min_w(px(space::S9U + space::S9U))
@@ -1993,15 +1951,7 @@ fn render_af_run_usage_section(
                             )),
                     )
                     .child(status_pill(palette, "•", badge_label, badge_tone))
-                    .child(
-                        div()
-                            .font_family(MONO_FONT_FAMILY)
-                            .text_size(px(type_scale::legacy::T11_5))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(rgb(palette.fg))
-                            .whitespace_nowrap()
-                            .child(cost_text),
-                    )
+                    .child(render_mono_label_strong(palette).child(cost_text))
                     .child(
                         div()
                             .font_family(MONO_FONT_FAMILY)
@@ -2044,19 +1994,7 @@ fn render_af_run_usage_section(
             let cost_text =
                 format_nullable_cost_ko(row.cost_usd, row.known_cost_usd, row.unpriced_turns);
             list = list.child(
-                div()
-                    .w_full()
-                    .min_w_0()
-                    .px(px(space::S2_5U))
-                    .py(px(space::legacy::PX7))
-                    .rounded(px(radius::MD))
-                    .bg(rgb(palette.sunk))
-                    .border_1()
-                    .border_color(rgba(palette.line))
-                    .flex()
-                    .items_center()
-                    .flex_wrap()
-                    .gap(px(space::S2_5U))
+                render_sunk_chip_bar(palette)
                     .child(
                         div()
                             .min_w(px(space::S9U + space::S9U))
@@ -2068,15 +2006,7 @@ fn render_af_run_usage_section(
                             .child(truncate_utf8_preview(&label, 34, "…")),
                     )
                     .child(status_pill(palette, "•", badge_label, badge_tone))
-                    .child(
-                        div()
-                            .font_family(MONO_FONT_FAMILY)
-                            .text_size(px(type_scale::legacy::T11_5))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(rgb(palette.fg))
-                            .whitespace_nowrap()
-                            .child(cost_text),
-                    )
+                    .child(render_mono_label_strong(palette).child(cost_text))
                     .child(
                         div()
                             .font_family(MONO_FONT_FAMILY)
@@ -2170,12 +2100,7 @@ fn render_rate_limits_section(
         .flex_col()
         .gap(px(space::S2_5U))
         .child(
-            div()
-                .flex()
-                .items_center()
-                .justify_between()
-                .flex_wrap()
-                .gap(px(space::S2U))
+            render_wrap_row_between_fit()
                 .child(
                     div()
                         .text_size(px(type_scale::legacy::T13))
@@ -2314,12 +2239,7 @@ pub(crate) fn render_quota_grid(
                     .flex_col()
                     .gap(px(space::S1U))
                     .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .flex_wrap()
-                            .gap(px(space::S2U))
+                        render_wrap_row_between_fit()
                             .child(
                                 div()
                                     .font_family(MONO_FONT_FAMILY)
@@ -2564,12 +2484,7 @@ pub fn render_reports_inner(
             });
         });
     }
-    let mut project_row = div()
-        .w_full()
-        .flex()
-        .items_center()
-        .flex_wrap()
-        .gap(px(space::S1_5U))
+    let mut project_row = render_wrap_row_tight()
         .child(
             div()
                 .text_size(px(type_scale::XS2))
@@ -2673,12 +2588,7 @@ pub fn render_reports_inner(
         .flex_col()
         .gap(px(space::S3U))
         .child(
-            div()
-                .flex()
-                .items_center()
-                .justify_between()
-                .flex_wrap()
-                .gap(px(space::S2U))
+            render_wrap_row_between_fit()
                 .child(
                     div()
                         .text_size(px(type_scale::legacy::T13))
@@ -3090,12 +3000,7 @@ pub fn render_reports_inner(
 
         let p_cancel = pane.clone();
         let p_save = pane;
-        let mut form_row = div()
-            .w_full()
-            .flex()
-            .items_center()
-            .flex_wrap()
-            .gap(px(space::S2U));
+        let mut form_row = render_wrap_row();
         if let Some(el) = live_ref.limit_box.take() {
             form_row = form_row.child(el);
         }
@@ -3327,16 +3232,7 @@ pub fn render_reports_inner(
             );
         } else if let Some(su) = live_ref.session_usage {
             session_card = session_card.child(
-                div()
-                    .w_full()
-                    .p(px(space::S2_5U))
-                    .rounded(px(radius::MD))
-                    .bg(rgb(palette.sunk))
-                    .border_1()
-                    .border_color(rgba(palette.line))
-                    .flex()
-                    .flex_col()
-                    .gap(px(space::S1U))
+                render_sunk_compact_card(palette)
                     .child(
                         div()
                             .flex()

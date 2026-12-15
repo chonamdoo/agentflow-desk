@@ -1,3 +1,4 @@
+use crate::ui_components::{render_fixed_column_md};
 use crate::theme::{dim};
 use std::ops::Range;
 use std::sync::Arc;
@@ -1517,7 +1518,7 @@ impl Render for McpMarketplacePane {
                     }),
             );
         } else if cols >= 2 {
-            let mut grid = div().w_full().flex_shrink_0().flex().flex_col().gap(px(space::S2_5U));
+            let mut grid = render_fixed_column_md();
             let mut iter = rendered_cards.into_iter();
             while let Some(left) = iter.next() {
                 let mut row = div()
@@ -1535,7 +1536,7 @@ impl Render for McpMarketplacePane {
             }
             card = card.child(grid);
         } else {
-            let mut list = div().w_full().flex_shrink_0().flex().flex_col().gap(px(space::S2_5U));
+            let mut list = render_fixed_column_md();
             for item in rendered_cards {
                 list = list.child(item.w_full().flex_shrink_0());
             }

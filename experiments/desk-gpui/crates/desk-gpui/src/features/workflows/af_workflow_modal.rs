@@ -1,4 +1,9 @@
 use crate::theme::dim;
+use crate::ui_components::{
+    render_body_title_bold, render_fill_column_dense, render_fill_row, render_fixed_column_md,
+    render_fixed_row_between, render_wrap_row_between_clamped, render_wrap_row_tight,
+    render_wrap_row_tight_clamped,
+};
 use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 use std::sync::Arc;
@@ -2748,28 +2753,10 @@ impl Render for AfWorkflowModal {
         let on_install_kit = self.callbacks.on_install_kit.clone();
         let project_id_for_kit = self.state.project_id.clone();
 
-        let header = div()
-            .flex_shrink_0()
-            .flex()
-            .items_center()
-            .justify_between()
-            .gap(px(space::S2U))
+        let header = render_fixed_row_between()
             .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .flex()
-                    .items_center()
-                    .gap(px(space::S2U))
-                    .child(
-                        div()
-                            .flex_shrink_0()
-                            .text_size(px(type_scale::BODY))
-                            .font_weight(FontWeight::BOLD)
-                            .text_color(rgb(palette.fg))
-                            .whitespace_nowrap()
-                            .child("작업 흐름 편집"),
-                    )
+                render_fill_row()
+                    .child(render_body_title_bold(palette).child("작업 흐름 편집"))
                     .when(!self.state.project_name.is_empty(), |d| {
                         d.child(
                             div()
@@ -2985,19 +2972,13 @@ impl Render for AfWorkflowModal {
             .flex_col()
             .gap(px(space::S2U));
 
-        let mut builtin_row = div()
-            .w_full()
-            .flex()
-            .flex_wrap()
-            .items_center()
-            .gap(px(space::S1_5U))
-            .child(
-                div()
-                    .text_size(px(type_scale::legacy::T10_5))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(rgb(palette.fg3))
-                    .child("내장 흐름 (읽기 전용)"),
-            );
+        let mut builtin_row = render_wrap_row_tight().child(
+            div()
+                .text_size(px(type_scale::legacy::T10_5))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(rgb(palette.fg3))
+                .child("내장 흐름 (읽기 전용)"),
+        );
         if self.state.selected_is_builtin
             && let Some(cur_builtin) = self.state.selected_id.clone()
         {
@@ -3075,19 +3056,13 @@ impl Render for AfWorkflowModal {
         }
         selector_col = selector_col.child(builtin_row);
 
-        let mut custom_row = div()
-            .w_full()
-            .flex()
-            .flex_wrap()
-            .items_center()
-            .gap(px(space::S1_5U))
-            .child(
-                div()
-                    .text_size(px(type_scale::legacy::T10_5))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(rgb(palette.fg3))
-                    .child("이 저장소의 흐름"),
-            );
+        let mut custom_row = render_wrap_row_tight().child(
+            div()
+                .text_size(px(type_scale::legacy::T10_5))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(rgb(palette.fg3))
+                .child("이 저장소의 흐름"),
+        );
         if self.state.customs.is_empty() {
             custom_row = custom_row.child(
                 div()
@@ -4228,12 +4203,7 @@ impl AfWorkflowModal {
         cx: &mut Context<Self>,
     ) -> gpui::Div {
         let (danger_fg, danger_bg, _) = danger_pill_colors(palette);
-        let mut container = div()
-            .w_full()
-            .flex_shrink_0()
-            .flex()
-            .flex_col()
-            .gap(px(space::S2_5U));
+        let mut container = render_fixed_column_md();
 
         if let Some(graph) = &self.state.parsed_graph {
             let mut list = div()
@@ -4285,20 +4255,9 @@ impl AfWorkflowModal {
                         cx.notify();
                     }))
                     .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .flex()
-                            .flex_col()
-                            .gap(px(space::legacy::PX3))
+                        render_fill_column_dense()
                             .child(
-                                div()
-                                    .w_full()
-                                    .min_w_0()
-                                    .flex()
-                                    .flex_wrap()
-                                    .items_center()
-                                    .gap(px(space::S1_5U))
+                                render_wrap_row_tight_clamped()
                                     .when_some(self.layout_probe.clone(), |el, probe| {
                                         el.on_children_prepainted(move |children, _, _| {
                                             const TITLE_KEYS: [&str; 6] = [
@@ -4938,42 +4897,36 @@ impl AfWorkflowModal {
         let (save_def_bg, save_def_fg) = primary_action_style(palette, !self.state.busy);
 
         let follow_active = self.state.model_default_provider.is_none();
-        let mut provider_row = div()
-            .w_full()
-            .flex()
-            .flex_wrap()
-            .items_center()
-            .gap(px(space::S1_5U))
-            .child(
-                div()
-                    .id("af-wf-default-provider-follow")
-                    .px(px(space::S2_5U))
-                    .py(px(space::legacy::PX4_5))
-                    .rounded(px(radius::MD))
-                    .bg(if follow_active {
-                        rgb(palette.s3)
-                    } else {
-                        rgb(palette.s2)
-                    })
-                    .border_1()
-                    .border_color(if follow_active {
-                        palette.active_border()
-                    } else {
-                        rgba(palette.line)
-                    })
-                    .text_size(px(type_scale::XS2))
-                    .text_color(if follow_active {
-                        rgb(palette.fg)
-                    } else {
-                        rgb(palette.fg2)
-                    })
-                    .cursor_pointer()
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.state.select_default_provider(None);
-                        cx.notify();
-                    }))
-                    .child("기본값 따름"),
-            );
+        let mut provider_row = render_wrap_row_tight().child(
+            div()
+                .id("af-wf-default-provider-follow")
+                .px(px(space::S2_5U))
+                .py(px(space::legacy::PX4_5))
+                .rounded(px(radius::MD))
+                .bg(if follow_active {
+                    rgb(palette.s3)
+                } else {
+                    rgb(palette.s2)
+                })
+                .border_1()
+                .border_color(if follow_active {
+                    palette.active_border()
+                } else {
+                    rgba(palette.line)
+                })
+                .text_size(px(type_scale::XS2))
+                .text_color(if follow_active {
+                    rgb(palette.fg)
+                } else {
+                    rgb(palette.fg2)
+                })
+                .cursor_pointer()
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.state.select_default_provider(None);
+                    cx.notify();
+                }))
+                .child("기본값 따름"),
+        );
         let provider_chips = collect_af_provider_chips(
             &self.state.registry,
             &self.state.picker_providers,
@@ -5152,14 +5105,7 @@ impl AfWorkflowModal {
             .flex_col()
             .gap(px(space::S2U))
             .child(
-                div()
-                    .w_full()
-                    .min_w_0()
-                    .flex()
-                    .flex_wrap()
-                    .items_center()
-                    .justify_between()
-                    .gap(px(space::S2U))
+                render_wrap_row_between_clamped()
                     .child(
                         div()
                             .min_w(px(dim::legacy::D140))

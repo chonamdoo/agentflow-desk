@@ -1,4 +1,5 @@
 use crate::theme::dim;
+use crate::ui_components::{render_fixed_column_sm, render_fixed_row_between};
 use std::ops::Range;
 use std::sync::Arc;
 
@@ -803,12 +804,7 @@ impl Render for AddAccountModal {
             .flex_col()
             .gap(px(space::S3_5U))
             .child(
-                div()
-                    .flex_shrink_0()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .gap(px(space::S2U))
+                render_fixed_row_between()
                     .child(
                         div()
                             .flex_1()
@@ -954,12 +950,7 @@ impl Render for AddAccountModal {
 
         let label_active = self.state.active_field == AddAccountField::Label;
         body = body.child(
-            div()
-                .w_full()
-                .flex_shrink_0()
-                .flex()
-                .flex_col()
-                .gap(px(space::S1U))
+            render_fixed_column_sm()
                 .child(
                     div()
                         .text_size(px(type_scale::legacy::T12))
@@ -1006,12 +997,7 @@ impl Render for AddAccountModal {
         if self.state.auth_mode == ProviderAccountAuthMode::ApiKey && !self.state.is_local_http() {
             let key_active = self.state.active_field == AddAccountField::ApiKey;
             body = body.child(
-                div()
-                    .w_full()
-                    .flex_shrink_0()
-                    .flex()
-                    .flex_col()
-                    .gap(px(space::S1U))
+                render_fixed_column_sm()
                     .child(
                         div()
                             .text_size(px(type_scale::legacy::T12))
@@ -1059,12 +1045,7 @@ impl Render for AddAccountModal {
         if self.state.needs_endpoint() {
             let ep_active = self.state.active_field == AddAccountField::Endpoint;
             body = body.child(
-                div()
-                    .w_full()
-                    .flex_shrink_0()
-                    .flex()
-                    .flex_col()
-                    .gap(px(space::S1U))
+                render_fixed_column_sm()
                     .child(
                         div()
                             .text_size(px(type_scale::legacy::T12))

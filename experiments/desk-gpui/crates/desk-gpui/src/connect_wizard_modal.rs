@@ -1,3 +1,4 @@
+use crate::ui_components::{render_fixed_row_between, render_fixed_wrap_row_tight, render_padded_section_column, render_wrap_row};
 use crate::theme::{component_size, dim};
 use std::ops::Range;
 use std::sync::Arc;
@@ -789,7 +790,7 @@ impl ConnectWizardModal {
     }
 
     fn render_kind_row(&self, palette: &'static ThemePalette, cx: &mut Context<Self>) -> gpui::Div {
-        let mut kind_row = div().w_full().flex_shrink_0().flex().flex_wrap().gap(px(space::S1_5U));
+        let mut kind_row = render_fixed_wrap_row_tight();
         for (ix, kind) in WIZARD_KINDS.iter().copied().enumerate() {
             let active = self.state.kind == kind;
             let is_remote = self.is_remote;
@@ -922,7 +923,7 @@ impl ConnectWizardModal {
                         .child("버튼을 누르면 앱 안의 가짜 로그인 창이 아니라 시스템 브라우저가 열립니다. 비밀번호를 우리 화면에 치게 하지 않습니다."),
                 );
         } else {
-            let mut action_row = div().w_full().flex().flex_wrap().items_center().gap(px(space::S2U));
+            let mut action_row = render_wrap_row();
             action_row = action_row
                 .child(
                     div()
@@ -1026,12 +1027,7 @@ impl ConnectWizardModal {
                             .child(banner_text),
                     )
                     .child(
-                        div()
-                            .w_full()
-                            .flex()
-                            .flex_wrap()
-                            .items_center()
-                            .gap(px(space::S2U))
+                        render_wrap_row()
                             .child(
                                 div()
                                     .id("wizard-oauth-open-browser")
@@ -1176,12 +1172,7 @@ impl ConnectWizardModal {
                 .flex_col()
                 .gap(px(space::S2_5U))
                 .child(
-                    div()
-                        .w_full()
-                        .flex()
-                        .flex_wrap()
-                        .items_center()
-                        .gap(px(space::S2U))
+                    render_wrap_row()
                         .child(
                             div()
                                 .id("wizard-oauth-mode-auto")
@@ -1702,12 +1693,7 @@ impl Render for ConnectWizardModal {
             .flex_col()
             .gap(px(space::S3U))
             .child(
-                div()
-                    .flex_shrink_0()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .gap(px(space::S2U))
+                render_fixed_row_between()
                     .child(header_left)
                     .child(
                         div()
@@ -1745,12 +1731,7 @@ impl Render for ConnectWizardModal {
             );
         }
 
-        let mut content = div()
-            .w_full()
-            .py(px(space::S2U))
-            .flex()
-            .flex_col()
-            .gap(px(space::S3U));
+        let mut content = render_padded_section_column();
 
         if is_oauth {
             content = content
@@ -1937,12 +1918,7 @@ impl Render for ConnectWizardModal {
                             cx,
                         ))
                         .child(
-                            div()
-                                .w_full()
-                                .flex()
-                                .flex_wrap()
-                                .items_center()
-                                .gap(px(space::S2U))
+                            render_wrap_row()
                                 .child(
                                     div()
                                         .id("wizard-owner-only-toggle")

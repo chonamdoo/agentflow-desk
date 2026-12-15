@@ -1,3 +1,4 @@
+use crate::ui_components::{render_raised_settings_card, render_wrap_row_between, render_wrap_row_between_clamped, render_wrap_row_tight};
 use crate::theme::{dim};
 use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -1300,20 +1301,7 @@ fn render_provider_accounts_settings_observed_internal(
     let active_by_provider = state.active_account_ids_by_provider();
     let active_ids: HashSet<&str> = active_by_provider.values().map(String::as_str).collect();
 
-    let mut accounts_card = div()
-        .relative()
-        .w_full()
-        .max_w(px(dim::legacy::D760))
-        .flex_shrink_0()
-        .p(px(space::S4U))
-        .rounded(px(radius::XL))
-        .bg(rgb(palette.s1))
-        .border_1()
-        .border_color(rgba(palette.line))
-        .shadow(palette.lift_1())
-        .flex()
-        .flex_col()
-        .gap(px(space::S3U))
+    let mut accounts_card = render_raised_settings_card(palette)
         .child(
             div()
                 .w_full()
@@ -1840,13 +1828,7 @@ fn render_provider_accounts_settings_observed_internal(
                 })
             })
             .child(
-                div()
-                    .w_full()
-                    .flex()
-                    .flex_wrap()
-                    .items_center()
-                    .justify_between()
-                    .gap(px(space::S2U))
+                render_wrap_row_between()
                     .when_some(probe.clone(), |el, p| {
                         el.on_children_prepainted(move |children, _, _| {
                             if let Ok(mut map) = p.lock() {
@@ -1937,12 +1919,7 @@ fn render_provider_accounts_settings_observed_internal(
             );
 
         if !env_entries.is_empty() {
-            let mut env_row = div()
-                .w_full()
-                .flex()
-                .flex_wrap()
-                .items_center()
-                .gap(px(space::S1_5U))
+            let mut env_row = render_wrap_row_tight()
                 .when_some(probe.clone(), |el, p| {
                     el.on_children_prepainted(move |children, _, _| {
                         const ENV_CHIP_KEYS: [&str; 4] = [
@@ -2047,20 +2024,7 @@ fn render_provider_accounts_settings_observed_internal(
 
     let now_ts = chrono::Utc::now().timestamp();
     let failover_windows = state.account_windows(now_ts);
-    let mut failover_card = div()
-        .relative()
-        .w_full()
-        .max_w(px(dim::legacy::D760))
-        .flex_shrink_0()
-        .p(px(space::S4U))
-        .rounded(px(radius::XL))
-        .bg(rgb(palette.s1))
-        .border_1()
-        .border_color(rgba(palette.line))
-        .shadow(palette.lift_1())
-        .flex()
-        .flex_col()
-        .gap(px(space::S3U))
+    let mut failover_card = render_raised_settings_card(palette)
         .child(
             div()
                 .w_full()
@@ -2347,20 +2311,7 @@ fn render_provider_accounts_settings_observed_internal(
         failover_card = failover_card.child(provider_box);
     }
 
-    let mut providers_card = div()
-        .relative()
-        .w_full()
-        .max_w(px(dim::legacy::D760))
-        .flex_shrink_0()
-        .p(px(space::S4U))
-        .rounded(px(radius::XL))
-        .bg(rgb(palette.s1))
-        .border_1()
-        .border_color(rgba(palette.line))
-        .shadow(palette.lift_1())
-        .flex()
-        .flex_col()
-        .gap(px(space::S3U))
+    let mut providers_card = render_raised_settings_card(palette)
         .child(
             div()
                 .flex()
@@ -2530,14 +2481,7 @@ fn render_provider_cli_update_row(
     on_action: impl Fn(ProviderSettingsAction) + Clone + 'static,
 ) -> Div {
     let is_updating = status.state == ProviderCliUpdateState::Updating;
-    let mut header = div()
-        .w_full()
-        .min_w_0()
-        .flex()
-        .flex_wrap()
-        .items_center()
-        .justify_between()
-        .gap(px(space::S2U))
+    let mut header = render_wrap_row_between_clamped()
         .child({
             let mut info = div()
                 .min_w_0()
@@ -2688,14 +2632,7 @@ fn render_provider_cli_update_row(
                         "재설치"
                     };
                     banner = banner.child(
-                        div()
-                            .w_full()
-                            .min_w_0()
-                            .flex()
-                            .flex_wrap()
-                            .items_center()
-                            .justify_between()
-                            .gap(px(space::S2U))
+                        render_wrap_row_between_clamped()
                             .child(
                                 div()
                                     .min_w_0()

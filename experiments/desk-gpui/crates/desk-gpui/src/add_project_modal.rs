@@ -1,4 +1,5 @@
 use crate::theme::dim;
+use crate::ui_components::render_fill_column_sm;
 use std::ops::Range;
 use std::sync::Arc;
 
@@ -938,12 +939,7 @@ impl Render for AddProjectModal {
                     .justify_between()
                     .gap(px(space::S3U))
                     .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .flex()
-                            .flex_col()
-                            .gap(px(space::S1U))
+                        render_fill_column_sm()
                             .child(
                                 div()
                                     .text_size(px(type_scale::BODY))

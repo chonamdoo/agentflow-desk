@@ -1,4 +1,7 @@
 use crate::theme::{component_size, dim};
+use crate::ui_components::{
+    render_fill_column, render_fill_column_compact, render_mono_caption, render_wrap_row_tight,
+};
 use std::collections::VecDeque;
 use std::ops::Range;
 use std::sync::Arc;
@@ -999,149 +1002,142 @@ impl WorkbenchGitPane {
         let (cta_bg, cta_fg) = primary_action_style(palette, !self.busy);
         let gh_connected = self.github_conn.as_ref().is_some_and(|c| c.connected);
 
-        let mut col = div()
-            .w_full()
-            .flex()
-            .flex_col()
-            .gap(px(space::S2_5U))
-            .child(
-                div()
-                    .w_full()
-                    .p(px(space::S2_5U))
-                    .rounded(px(radius::LG))
-                    .bg(rgb(palette.surface_card))
-                    .border_1()
-                    .border_color(rgba(palette.border_subtle))
-                    .flex()
-                    .flex_col()
-                    .gap(px(space::S2U))
-                    .child(
-                        self.probe_children(
-                            "wb-git-hdr",
+        let mut col =
+            div()
+                .w_full()
+                .flex()
+                .flex_col()
+                .gap(px(space::S2_5U))
+                .child(
+                    div()
+                        .w_full()
+                        .p(px(space::S2_5U))
+                        .rounded(px(radius::LG))
+                        .bg(rgb(palette.surface_card))
+                        .border_1()
+                        .border_color(rgba(palette.border_subtle))
+                        .flex()
+                        .flex_col()
+                        .gap(px(space::S2U))
+                        .child(
+                            self.probe_children(
+                                "wb-git-hdr",
+                                div()
+                                    .w_full()
+                                    .flex()
+                                    .flex_wrap()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap(px(space::S1_5U))
+                                    .child(
+                                        div()
+                                            .min_w(px(space::S9U + space::S9U))
+                                            .max_w_full()
+                                            .flex_1()
+                                            .flex()
+                                            .flex_wrap()
+                                            .items_center()
+                                            .gap(px(space::S1_5U))
+                                            .child(
+                                                div()
+                                                    .min_w(px(space::S9U))
+                                                    .max_w_full()
+                                                    .font_family(MONO_FONT_FAMILY)
+                                                    .text_size(px(type_scale::XS2))
+                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                    .text_color(rgb(palette.fg))
+                                                    .truncate()
+                                                    .child(branch.to_string()),
+                                            )
+                                            .child(render_mono_caption(palette).child(format!(
+                                                "↑{ahead} ↓{behind} · 변경 {changed}"
+                                            ))),
+                                    )
+                                    .child(
+                                        div()
+                                            .id("wb-force-lease-toggle")
+                                            .flex_shrink_0()
+                                            .px(px(space::S2U))
+                                            .py(px(space::legacy::PX2_5))
+                                            .rounded(px(radius::PILL))
+                                            .bg(rgb(palette.s2))
+                                            .border_1()
+                                            .border_color(if self.force_with_lease {
+                                                palette.active_border()
+                                            } else {
+                                                rgba(palette.line)
+                                            })
+                                            .text_size(px(type_scale::XS3))
+                                            .text_color(rgb(if self.force_with_lease {
+                                                palette.needs
+                                            } else {
+                                                palette.fg3
+                                            }))
+                                            .whitespace_nowrap()
+                                            .cursor_pointer()
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.force_with_lease = !this.force_with_lease;
+                                                cx.notify();
+                                            }))
+                                            .child(if self.force_with_lease {
+                                                "force-with-lease: 켜짐"
+                                            } else {
+                                                "force-with-lease"
+                                            }),
+                                    ),
+                            ),
+                        )
+                        .child(self.render_input_box(
+                            "wb-commit-msg",
+                            WbField::CommitMsg,
+                            "커밋 메시지 입력",
+                            window,
+                            palette,
+                            cx,
+                        ))
+                        .child(
                             div()
                                 .w_full()
                                 .flex()
                                 .flex_wrap()
                                 .items_center()
-                                .justify_between()
+                                .justify_end()
                                 .gap(px(space::S1_5U))
                                 .child(
                                     div()
-                                        .min_w(px(space::S9U + space::S9U))
-                                        .max_w_full()
-                                        .flex_1()
-                                        .flex()
-                                        .flex_wrap()
-                                        .items_center()
-                                        .gap(px(space::S1_5U))
-                                        .child(
-                                            div()
-                                                .min_w(px(space::S9U))
-                                                .max_w_full()
-                                                .font_family(MONO_FONT_FAMILY)
-                                                .text_size(px(type_scale::XS2))
-                                                .font_weight(FontWeight::SEMIBOLD)
-                                                .text_color(rgb(palette.fg))
-                                                .truncate()
-                                                .child(branch.to_string()),
-                                        )
-                                        .child(
-                                            div()
-                                                .flex_shrink_0()
-                                                .font_family(MONO_FONT_FAMILY)
-                                                .text_size(px(type_scale::XS3))
-                                                .text_color(rgb(palette.fg3))
-                                                .whitespace_nowrap()
-                                                .child(format!(
-                                                    "↑{ahead} ↓{behind} · 변경 {changed}"
-                                                )),
-                                        ),
+                                        .id("wb-git-commit-btn")
+                                        .px(px(space::S2_5U))
+                                        .py(px(space::legacy::PX5))
+                                        .rounded(px(radius::MD))
+                                        .bg(cta_bg)
+                                        .text_color(cta_fg)
+                                        .text_size(px(type_scale::XS2))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .whitespace_nowrap()
+                                        .cursor_pointer()
+                                        .on_click(cx.listener(|this, _, _, cx| this.git_commit(cx)))
+                                        .child("커밋 (Stage All)"),
                                 )
                                 .child(
                                     div()
-                                        .id("wb-force-lease-toggle")
-                                        .flex_shrink_0()
-                                        .px(px(space::S2U))
-                                        .py(px(space::legacy::PX2_5))
-                                        .rounded(px(radius::PILL))
+                                        .id("wb-git-push-btn")
+                                        .px(px(space::S2_5U))
+                                        .py(px(space::legacy::PX5))
+                                        .rounded(px(radius::MD))
                                         .bg(rgb(palette.s2))
+                                        .hover(|s| s.bg(rgb(palette.s3)))
                                         .border_1()
-                                        .border_color(if self.force_with_lease {
-                                            palette.active_border()
-                                        } else {
-                                            rgba(palette.line)
-                                        })
-                                        .text_size(px(type_scale::XS3))
-                                        .text_color(rgb(if self.force_with_lease {
-                                            palette.needs
-                                        } else {
-                                            palette.fg3
-                                        }))
+                                        .border_color(rgba(palette.line2))
+                                        .text_size(px(type_scale::XS2))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(rgb(palette.fg))
                                         .whitespace_nowrap()
                                         .cursor_pointer()
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            this.force_with_lease = !this.force_with_lease;
-                                            cx.notify();
-                                        }))
-                                        .child(if self.force_with_lease {
-                                            "force-with-lease: 켜짐"
-                                        } else {
-                                            "force-with-lease"
-                                        }),
+                                        .on_click(cx.listener(|this, _, _, cx| this.git_push(cx)))
+                                        .child("원격 푸시"),
                                 ),
                         ),
-                    )
-                    .child(self.render_input_box(
-                        "wb-commit-msg",
-                        WbField::CommitMsg,
-                        "커밋 메시지 입력",
-                        window,
-                        palette,
-                        cx,
-                    ))
-                    .child(
-                        div()
-                            .w_full()
-                            .flex()
-                            .flex_wrap()
-                            .items_center()
-                            .justify_end()
-                            .gap(px(space::S1_5U))
-                            .child(
-                                div()
-                                    .id("wb-git-commit-btn")
-                                    .px(px(space::S2_5U))
-                                    .py(px(space::legacy::PX5))
-                                    .rounded(px(radius::MD))
-                                    .bg(cta_bg)
-                                    .text_color(cta_fg)
-                                    .text_size(px(type_scale::XS2))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .whitespace_nowrap()
-                                    .cursor_pointer()
-                                    .on_click(cx.listener(|this, _, _, cx| this.git_commit(cx)))
-                                    .child("커밋 (Stage All)"),
-                            )
-                            .child(
-                                div()
-                                    .id("wb-git-push-btn")
-                                    .px(px(space::S2_5U))
-                                    .py(px(space::legacy::PX5))
-                                    .rounded(px(radius::MD))
-                                    .bg(rgb(palette.s2))
-                                    .hover(|s| s.bg(rgb(palette.s3)))
-                                    .border_1()
-                                    .border_color(rgba(palette.line2))
-                                    .text_size(px(type_scale::XS2))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(rgb(palette.fg))
-                                    .whitespace_nowrap()
-                                    .cursor_pointer()
-                                    .on_click(cx.listener(|this, _, _, cx| this.git_push(cx)))
-                                    .child("원격 푸시"),
-                            ),
-                    ),
-            );
+                );
 
         col = col.child(
             div()
@@ -1253,12 +1249,7 @@ impl WorkbenchGitPane {
                         .justify_between()
                         .gap(px(space::S1_5U))
                         .child(
-                            div()
-                                .min_w_0()
-                                .flex_1()
-                                .flex()
-                                .flex_col()
-                                .gap(px(space::S0_5U))
+                            render_fill_column_compact()
                                 .child(
                                     div()
                                         .flex()
@@ -1320,12 +1311,7 @@ impl WorkbenchGitPane {
                     .child(format!("이슈 ({})", self.issues.len())),
             )
             .child(
-                div()
-                    .w_full()
-                    .flex()
-                    .flex_wrap()
-                    .items_center()
-                    .gap(px(space::S1_5U))
+                render_wrap_row_tight()
                     .child(div().min_w(px(dim::legacy::D160)).flex_1().child(
                         self.render_input_box(
                             "wb-issue-title",
@@ -1881,9 +1867,11 @@ impl Render for WorkbenchGitPane {
                     .flex_col()
                     .gap(px(space::S2_5U))
                     .child(self.render_git_and_github_tab(window, palette, cx));
-                root.child(div().flex_1().min_w_0().min_h_0().flex().flex_col().child(
-                    render_block_scroll_viewport("workbench-git-scroll", &self.main_scroll, body),
-                ))
+                root.child(render_fill_column().child(render_block_scroll_viewport(
+                    "workbench-git-scroll",
+                    &self.main_scroll,
+                    body,
+                )))
             }
             WorkbenchSectionTab::Terminal => {
                 let body = div()

@@ -1,4 +1,7 @@
 use crate::theme::{component_size, dim};
+use crate::ui_components::{
+    render_fill_column_clip, render_mono_caption, render_sunk_toggle_group,
+};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ops::Range;
 use std::sync::Arc;
@@ -2387,13 +2390,7 @@ impl DiffPane {
             _ => String::new(),
         };
 
-        let right = div()
-            .flex_shrink_0()
-            .whitespace_nowrap()
-            .font_family(MONO_FONT_FAMILY)
-            .text_size(px(type_scale::XS3))
-            .text_color(rgb(palette.fg3))
-            .child(right_label);
+        let right = render_mono_caption(palette).child(right_label);
 
         build_bottom_status_strip_bar(palette)
             .when_some(self.layout_probe.clone(), |el, probe| {
@@ -2670,14 +2667,7 @@ impl DiffPane {
                     .child("따라가기"),
             );
 
-        let mut container = div()
-            .flex_1()
-            .min_h_0()
-            .w_full()
-            .flex()
-            .flex_col()
-            .overflow_hidden()
-            .child(toolbar);
+        let mut container = render_fill_column_clip().child(toolbar);
 
         if let Some(err) = &self.files_error {
             let (danger_fg, danger_bg, danger_border) = danger_pill_colors(palette);
@@ -2982,16 +2972,7 @@ impl DiffPane {
 
         if is_md {
             bar = bar.child(
-                div()
-                    .flex_shrink_0()
-                    .flex()
-                    .items_center()
-                    .gap(px(space::S0_5U))
-                    .p(px(space::S0_5U))
-                    .rounded(px(radius::SM))
-                    .bg(rgb(palette.sunk))
-                    .border_1()
-                    .border_color(rgba(palette.line))
+                render_sunk_toggle_group(palette)
                     .child(
                         div()
                             .id("md-toggle-preview")
@@ -3043,14 +3024,7 @@ impl DiffPane {
             );
         }
 
-        let mut root = div()
-            .flex_1()
-            .min_h_0()
-            .w_full()
-            .flex()
-            .flex_col()
-            .overflow_hidden()
-            .child(bar);
+        let mut root = render_fill_column_clip().child(bar);
 
         if let Some(err) = &self.file_error {
             return root.child(
@@ -3344,16 +3318,7 @@ impl DiffPane {
             btn
         };
 
-        let scope_switch = div()
-            .flex_shrink_0()
-            .flex()
-            .items_center()
-            .gap(px(space::S0_5U))
-            .p(px(space::S0_5U))
-            .rounded(px(radius::SM))
-            .bg(rgb(palette.sunk))
-            .border_1()
-            .border_color(rgba(palette.line))
+        let scope_switch = render_sunk_toggle_group(palette)
             .child(
                 segment_btn(
                     "scope-session",
@@ -3375,16 +3340,7 @@ impl DiffPane {
                 })),
             );
 
-        let mode_switch = div()
-            .flex_shrink_0()
-            .flex()
-            .items_center()
-            .gap(px(space::S0_5U))
-            .p(px(space::S0_5U))
-            .rounded(px(radius::SM))
-            .bg(rgb(palette.sunk))
-            .border_1()
-            .border_color(rgba(palette.line))
+        let mode_switch = render_sunk_toggle_group(palette)
             .child(
                 segment_btn(
                     "diff-mode-unified",
@@ -3423,14 +3379,7 @@ impl DiffPane {
             .child(scope_switch)
             .child(mode_switch);
 
-        let mut root = div()
-            .flex_1()
-            .min_h_0()
-            .w_full()
-            .flex()
-            .flex_col()
-            .overflow_hidden()
-            .child(files_toolbar);
+        let mut root = render_fill_column_clip().child(files_toolbar);
 
         if !self.turns.is_empty() {
             let mut turn_bar = div()

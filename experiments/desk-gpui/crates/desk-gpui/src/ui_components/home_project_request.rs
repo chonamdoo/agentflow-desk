@@ -1,3 +1,4 @@
+use crate::ui_components::{render_row_between, render_wrap_row, render_wrap_row_between};
 use std::sync::Arc;
 
 use desk_protocol::{
@@ -578,12 +579,7 @@ pub(crate) fn render_home_project_request_card(
 
             card = card
                 .child(
-                    div()
-                        .w_full()
-                        .flex()
-                        .items_center()
-                        .justify_between()
-                        .gap(px(space::S2U))
+                    render_row_between()
                         .child(
                             div()
                                 .flex_shrink_0()
@@ -625,12 +621,7 @@ pub(crate) fn render_home_project_request_card(
                         ),
                 );
             } else {
-                let mut buttons = div()
-                    .w_full()
-                    .flex()
-                    .items_center()
-                    .flex_wrap()
-                    .gap(px(space::S2U));
+                let mut buttons = render_wrap_row();
                 for (ix, candidate) in candidates.iter().enumerate() {
                     let is_this_busy =
                         confirming_project_id.as_deref() == Some(candidate.project_id.as_str());
@@ -721,13 +712,7 @@ pub(crate) fn render_home_project_request_card(
                     .border_color(border)
                     .shadow(palette.lift_1())
                     .child(
-                        div()
-                            .w_full()
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .flex_wrap()
-                            .gap(px(space::S2U))
+                        render_wrap_row_between()
                             .child(
                                 div()
                                     .min_w(px(200.0))
@@ -835,13 +820,7 @@ pub(crate) fn render_home_project_request_card(
                     .border_color(border)
                     .shadow(palette.lift_1())
                     .child(
-                        div()
-                            .w_full()
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .flex_wrap()
-                            .gap(px(space::S2U))
+                        render_wrap_row_between()
                             .child(
                                 div()
                                     .min_w(px(200.0))

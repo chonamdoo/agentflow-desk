@@ -1,3 +1,4 @@
+use crate::ui_components::{render_wrap_row_between};
 use std::rc::Rc;
 
 use desk_protocol::{SelfImprovementProjectState, SelfImprovementProposal, SelfImprovementSettings};
@@ -290,13 +291,7 @@ pub(crate) fn render_self_improvement_project_section(
         .border_1()
         .border_color(rgba(palette.border_subtle))
         .child(
-            div()
-                .w_full()
-                .flex()
-                .flex_wrap()
-                .items_center()
-                .justify_between()
-                .gap(px(space::S2U))
+            render_wrap_row_between()
                 .child(
                     div()
                         .flex()
@@ -392,13 +387,7 @@ pub(crate) fn render_self_improvement_project_section(
                 .flex_col()
                 .gap(px(space::S2U))
                 .child(
-                    div()
-                        .w_full()
-                        .flex()
-                        .flex_wrap()
-                        .items_center()
-                        .justify_between()
-                        .gap(px(space::S2U))
+                    render_wrap_row_between()
                         .child(header_badges)
                         .child(
                             div()

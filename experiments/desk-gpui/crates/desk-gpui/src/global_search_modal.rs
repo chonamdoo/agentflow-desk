@@ -1,4 +1,5 @@
 use crate::theme::{component_size, dim};
+use crate::ui_components::{render_fill_row, render_wrap_row_tight_clamped};
 use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap};
 use std::ops::Range;
@@ -1394,12 +1395,7 @@ impl GlobalSearchModal {
         cx: &mut Context<Self>,
     ) -> Div {
         let count = directory.matches.len();
-        let header = div()
-            .flex_1()
-            .min_w_0()
-            .flex()
-            .items_center()
-            .gap(px(space::S2U))
+        let header = render_fill_row()
             .child(div().flex_1().min_w_0().overflow_hidden().child(input))
             .when(!self.query_buffer.text().is_empty(), |row| {
                 row.child(
@@ -2057,12 +2053,7 @@ pub fn render_global_search_surface(
         });
     }
 
-    let header_input_row = div()
-        .flex_1()
-        .min_w_0()
-        .flex()
-        .items_center()
-        .gap(px(space::S2U))
+    let header_input_row = render_fill_row()
         .child(div().flex_1().min_w_0().overflow_hidden().child(input_el))
         .when_some(clear_btn, |d, btn| d.child(btn))
         .child(close_btn);
@@ -2528,23 +2519,16 @@ fn render_hit_card(
     let (snippet_text, highlights) = build_highlighted_snippet(hit, query, palette);
     let ts_label = format_hit_timestamp(&hit.created_at);
 
-    let mut header = div()
-        .w_full()
-        .min_w_0()
-        .flex()
-        .items_center()
-        .flex_wrap()
-        .gap(px(space::S1_5U))
-        .child(
-            div()
-                .min_w(px(dim::legacy::D140))
-                .max_w_full()
-                .flex_1()
-                .text_size(px(type_scale::UI))
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(rgb(palette.fg))
-                .child(truncate_utf8_preview(session_title, 48, "…")),
-        );
+    let mut header = render_wrap_row_tight_clamped().child(
+        div()
+            .min_w(px(dim::legacy::D140))
+            .max_w_full()
+            .flex_1()
+            .text_size(px(type_scale::UI))
+            .font_weight(FontWeight::SEMIBOLD)
+            .text_color(rgb(palette.fg))
+            .child(truncate_utf8_preview(session_title, 48, "…")),
+    );
 
     if let Some(pname) = project_name {
         header = header.child(

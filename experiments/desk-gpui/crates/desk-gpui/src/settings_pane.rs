@@ -1,4 +1,9 @@
 use crate::theme::{component_size, dim};
+use crate::ui_components::{
+    render_fill_column_wide, render_fixed_column_md, render_row_between, render_section_stack,
+    render_wrap_row, render_wrap_row_between, render_wrap_row_between_clamped,
+    render_wrap_row_between_tight_clamped, render_wrap_row_tight_clamped,
+};
 use std::cell::RefCell;
 use std::collections::{HashMap, VecDeque};
 use std::ops::Range;
@@ -2119,12 +2124,7 @@ impl SettingsPane {
             .justify_between()
             .gap(px(space::S3U))
             .child(
-                div()
-                    .flex_1()
-                    .min_w(px(dim::legacy::D200))
-                    .flex()
-                    .flex_col()
-                    .gap(px(space::S0_5U))
+                render_fill_column_wide()
                     .child(
                         div()
                             .text_size(px(type_scale::UI))
@@ -2445,12 +2445,7 @@ impl SettingsPane {
                 d.child(status_pill(palette, "⊘", "화면 잠김", StatusTone::Needs))
             });
 
-        let rows = div()
-            .w_full()
-            .flex_shrink_0()
-            .flex()
-            .flex_col()
-            .gap(px(space::S2_5U))
+        let rows = render_fixed_column_md()
             .child(Self::render_setting_row(
                 palette,
                 "손쉬운 사용",
@@ -2783,12 +2778,7 @@ impl SettingsPane {
             let draft_trimmed = self.response_style_custom_input.text().trim();
             let char_count = draft_trimmed.chars().count();
             let over_limit = char_count > MAX_RESPONSE_STYLE_CUSTOM_CHARS;
-            let custom_row = div()
-                .w_full()
-                .flex()
-                .flex_wrap()
-                .items_center()
-                .gap(px(space::S2U))
+            let custom_row = render_wrap_row()
                 .child(
                     div()
                         .flex_1()
@@ -2825,13 +2815,7 @@ impl SettingsPane {
             } else {
                 "저장된 직접 입력 말투가 적용 중입니다.".to_string()
             };
-            let custom_meta = div()
-                .w_full()
-                .flex()
-                .flex_wrap()
-                .items_center()
-                .justify_between()
-                .gap(px(space::S2U))
+            let custom_meta = render_wrap_row_between()
                 .child(
                     div()
                         .flex_1()
@@ -2875,12 +2859,7 @@ impl SettingsPane {
         caret_visible: bool,
         cx: &mut Context<Self>,
     ) -> gpui::Div {
-        let mut col = div()
-            .w_full()
-            .min_w(px(0.0))
-            .flex()
-            .flex_col()
-            .gap(px(space::S3U));
+        let mut col = render_section_stack();
 
         let theme_label = match self.theme_mode {
             ThemeMode::Dark => "다크",
@@ -3450,12 +3429,7 @@ impl SettingsPane {
         caret_visible: bool,
         cx: &mut Context<Self>,
     ) -> gpui::Div {
-        let mut col = div()
-            .w_full()
-            .min_w(px(0.0))
-            .flex()
-            .flex_col()
-            .gap(px(space::S3U));
+        let mut col = render_section_stack();
 
         let mut roles_card = Self::render_section_card(
             palette,
@@ -3747,12 +3721,7 @@ impl SettingsPane {
         }
         custom_card =
             custom_card.child(
-                div()
-                    .w_full()
-                    .flex()
-                    .flex_wrap()
-                    .items_center()
-                    .gap(px(space::S2U))
+                render_wrap_row()
                     .child(div().flex_1().min_w(px(dim::legacy::D180)).child(
                         self.render_input_box(
                             SettingsInputSpec {
@@ -3821,12 +3790,7 @@ impl SettingsPane {
         }
         hosts_card =
             hosts_card.child(
-                div()
-                    .w_full()
-                    .flex()
-                    .flex_wrap()
-                    .items_center()
-                    .gap(px(space::S2U))
+                render_wrap_row()
                     .child(div().flex_1().min_w(px(dim::legacy::D220)).child(
                         self.render_input_box(
                             SettingsInputSpec {
@@ -3862,12 +3826,7 @@ impl SettingsPane {
         caret_visible: bool,
         cx: &mut Context<Self>,
     ) -> gpui::Div {
-        let mut col = div()
-            .w_full()
-            .min_w(px(0.0))
-            .flex()
-            .flex_col()
-            .gap(px(space::S3U));
+        let mut col = render_section_stack();
 
         let mut autonomy_card = Self::render_section_card(
             palette,
@@ -3937,14 +3896,7 @@ impl SettingsPane {
                     .child(
                         self.probe_children(
                             "autonomy-card-hdr",
-                            div()
-                                .w_full()
-                                .min_w_0()
-                                .flex()
-                                .flex_wrap()
-                                .items_center()
-                                .justify_between()
-                                .gap(px(space::S1_5U))
+                            render_wrap_row_between_tight_clamped()
                                 .child(
                                     div()
                                         .flex_1()
@@ -4292,12 +4244,7 @@ impl SettingsPane {
 
         secrets_card =
             secrets_card.child(
-                div()
-                    .w_full()
-                    .flex()
-                    .flex_wrap()
-                    .items_center()
-                    .gap(px(space::S2U))
+                render_wrap_row()
                     .child(div().flex_1().min_w(px(dim::legacy::D180)).child(
                         self.render_input_box(
                             SettingsInputSpec {
@@ -4387,12 +4334,7 @@ impl SettingsPane {
         palette: &'static ThemePalette,
         cx: &mut Context<Self>,
     ) -> gpui::Div {
-        let mut col = div()
-            .w_full()
-            .min_w(px(0.0))
-            .flex()
-            .flex_col()
-            .gap(px(space::S3U));
+        let mut col = render_section_stack();
 
         let notif = self.settings.notifications.clone();
         let mut notif_card = Self::render_section_card(
@@ -5069,12 +5011,7 @@ impl SettingsPane {
         caret_visible: bool,
         cx: &mut Context<Self>,
     ) -> gpui::Div {
-        let mut col = div()
-            .w_full()
-            .min_w(px(0.0))
-            .flex()
-            .flex_col()
-            .gap(px(space::S3U));
+        let mut col = render_section_stack();
 
         let pane_for_check = cx.entity().clone();
         let pane_for_notes = cx.entity().clone();
@@ -5445,12 +5382,7 @@ impl SettingsPane {
                 },
             ))
             .child(
-                div()
-                    .w_full()
-                    .flex()
-                    .flex_wrap()
-                    .items_center()
-                    .gap(px(space::S2U))
+                render_wrap_row()
                     .child(div().flex_1().min_w(px(dim::legacy::D220)).child(
                         self.render_input_box(
                             SettingsInputSpec {
@@ -5514,24 +5446,16 @@ impl SettingsPane {
             Some("모바일이나 원격에서 연결된 기기와 허용된 권한 범위를 확인하고 해제합니다."),
         );
 
-        let mut toolbar = div()
-            .w_full()
-            .min_w_0()
-            .flex()
-            .flex_wrap()
-            .items_center()
-            .justify_between()
-            .gap(px(space::S2U))
-            .child(status_pill(
-                palette,
-                if count > 0 { "●" } else { "○" },
-                SharedString::from(format!("연결 기기 {count}대")),
-                if count > 0 {
-                    StatusTone::Done
-                } else {
-                    StatusTone::Idle
-                },
-            ));
+        let mut toolbar = render_wrap_row_between_clamped().child(status_pill(
+            palette,
+            if count > 0 { "●" } else { "○" },
+            SharedString::from(format!("연결 기기 {count}대")),
+            if count > 0 {
+                StatusTone::Done
+            } else {
+                StatusTone::Idle
+            },
+        ));
 
         let mut actions = div()
             .flex_shrink_0()
@@ -5637,13 +5561,7 @@ impl SettingsPane {
                         .flex_col()
                         .gap(px(space::S1U))
                         .child(
-                            div()
-                                .w_full()
-                                .min_w_0()
-                                .flex()
-                                .flex_wrap()
-                                .items_center()
-                                .gap(px(space::S1_5U))
+                            render_wrap_row_tight_clamped()
                                 .child(
                                     div()
                                         .min_w(px(dim::legacy::D120))
@@ -5706,12 +5624,7 @@ impl SettingsPane {
         palette: &'static ThemePalette,
         cx: &mut Context<Self>,
     ) -> gpui::Div {
-        let mut col = div()
-            .w_full()
-            .min_w(px(0.0))
-            .flex()
-            .flex_col()
-            .gap(px(space::S3U));
+        let mut col = render_section_stack();
 
         let header_card = div()
             .w_full()
@@ -5728,12 +5641,7 @@ impl SettingsPane {
             .justify_between()
             .gap(px(space::S2_5U))
             .child(
-                div()
-                    .flex_1()
-                    .min_w(px(dim::legacy::D200))
-                    .flex()
-                    .flex_col()
-                    .gap(px(space::S0_5U))
+                render_fill_column_wide()
                     .child(
                         div()
                             .text_size(px(type_scale::UI))
@@ -5958,30 +5866,24 @@ impl SettingsPane {
             .child(
                 self.probe_children(
                     "settings-header",
-                    div()
-                        .w_full()
-                        .flex()
-                        .items_center()
-                        .justify_between()
-                        .gap(px(space::S2U))
-                        .child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .gap(px(space::S2U))
-                                .child(icon_svg(
-                                    IconName::Settings,
-                                    15.0,
-                                    Hsla::from(rgb(palette.fg2)),
-                                ))
-                                .child(
-                                    div()
-                                        .text_size(px(type_scale::BODY))
-                                        .font_weight(FontWeight::BOLD)
-                                        .text_color(rgb(palette.fg))
-                                        .child("환경 및 상세 설정"),
-                                ),
-                        ),
+                    render_row_between().child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(space::S2U))
+                            .child(icon_svg(
+                                IconName::Settings,
+                                15.0,
+                                Hsla::from(rgb(palette.fg2)),
+                            ))
+                            .child(
+                                div()
+                                    .text_size(px(type_scale::BODY))
+                                    .font_weight(FontWeight::BOLD)
+                                    .text_color(rgb(palette.fg))
+                                    .child("환경 및 상세 설정"),
+                            ),
+                    ),
                 ),
             )
             .when(!self.grouped_navigation, |root| {

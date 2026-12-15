@@ -1,4 +1,8 @@
 use crate::theme::dim;
+use crate::ui_components::{
+    render_body_title_bold, render_fill_row, render_fixed_column_sm, render_fixed_row_between,
+    render_padded_section_column, render_wrap_row_between_fit,
+};
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::ops::Range;
@@ -1264,12 +1268,7 @@ impl Render for AfStartTaskModal {
         let on_open_tasks_pr = self.callbacks.on_open_tasks_pr.clone();
         let project_id = self.state.project_id.clone();
 
-        let mut body_col = div()
-            .w_full()
-            .flex()
-            .flex_col()
-            .gap(px(space::S3U))
-            .py(px(space::S2U));
+        let mut body_col = render_padded_section_column();
 
         if let Some(err) = &self.state.validation_error_ko {
             body_col = body_col.child(
@@ -1426,12 +1425,7 @@ impl Render for AfStartTaskModal {
 
         body_col = body_col
             .child(
-                div()
-                    .w_full()
-                    .flex_shrink_0()
-                    .flex()
-                    .flex_col()
-                    .gap(px(space::S1U))
+                render_fixed_column_sm()
                     .child(
                         div()
                             .text_size(px(type_scale::legacy::T11_5))
@@ -1474,12 +1468,7 @@ impl Render for AfStartTaskModal {
                     ),
             )
             .child(
-                div()
-                    .w_full()
-                    .flex_shrink_0()
-                    .flex()
-                    .flex_col()
-                    .gap(px(space::S1U))
+                render_fixed_column_sm()
                     .child(
                         div()
                             .text_size(px(type_scale::legacy::T11_5))
@@ -1756,12 +1745,7 @@ impl Render for AfStartTaskModal {
             }
         }
 
-        let provider_header = div()
-            .flex()
-            .flex_wrap()
-            .items_center()
-            .justify_between()
-            .gap(px(space::S2U))
+        let provider_header = render_wrap_row_between_fit()
             .child(
                 div()
                     .text_size(px(type_scale::legacy::T11_5))
@@ -2084,26 +2068,11 @@ impl Render for AfStartTaskModal {
             .flex_col()
             .gap(px(space::S3U))
             .child(
-                div()
-                    .flex_shrink_0()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .gap(px(space::S2U))
+                render_fixed_row_between()
                     .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .flex()
-                            .items_center()
-                            .gap(px(space::S2U))
+                        render_fill_row()
                             .child(
-                                div()
-                                    .flex_shrink_0()
-                                    .text_size(px(type_scale::BODY))
-                                    .font_weight(FontWeight::BOLD)
-                                    .text_color(rgb(palette.fg))
-                                    .whitespace_nowrap()
+                                render_body_title_bold(palette)
                                     .child("새 작업 시작"),
                             )
                             .when(!self.state.project_name.is_empty(), |d| {

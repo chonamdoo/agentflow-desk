@@ -1,3 +1,4 @@
+use crate::ui_components::{render_fill_column_clip, render_fill_row, render_fill_row_clip, render_row_between_clamped, render_truncated_ui_title, render_ui_title_semibold};
 use crate::theme::{dim};
 use std::collections::{HashMap, HashSet};
 use std::fs::File;
@@ -811,22 +812,10 @@ pub fn right_drawer_container(
     layout: RightDrawerLayout,
 ) -> Div {
     match layout {
-        RightDrawerLayout::Side { .. } => div()
-            .flex_1()
-            .min_h_0()
-            .w_full()
-            .flex()
-            .flex_row()
-            .overflow_hidden()
+        RightDrawerLayout::Side { .. } => render_fill_row_clip()
             .child(center)
             .child(drawer_slot),
-        RightDrawerLayout::Stacked { .. } => div()
-            .flex_1()
-            .min_h_0()
-            .w_full()
-            .flex()
-            .flex_col()
-            .overflow_hidden()
+        RightDrawerLayout::Stacked { .. } => render_fill_column_clip()
             .child(
                 div()
                     .flex_1()
@@ -1053,13 +1042,7 @@ pub fn render_chat_image_gallery_observed(
                     .flex_col()
                     .gap(px(space::S1U))
                     .child(
-                        div()
-                            .w_full()
-                            .min_w_0()
-                            .truncate()
-                            .text_size(px(type_scale::UI))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(rgb(palette.fg))
+                        render_truncated_ui_title(palette)
                             .child(item.label.clone()),
                     )
                     .child(
@@ -1265,24 +1248,14 @@ pub fn render_image_preview_panel_observed(
     let active_ix = gallery.active_index;
     let active = gallery.active_item();
 
-    let mut header_left = div()
-        .flex_1()
-        .min_w_0()
-        .flex()
-        .items_center()
-        .gap(px(space::S2U))
+    let mut header_left = render_fill_row()
         .child(icon_svg(
             IconName::PanelRight,
             14.0,
             Hsla::from(rgb(palette.fg2)),
         ))
         .child(
-            div()
-                .flex_shrink_0()
-                .whitespace_nowrap()
-                .text_size(px(type_scale::UI))
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(rgb(palette.fg))
+            render_ui_title_semibold(palette)
                 .child("이미지 미리보기"),
         );
 
@@ -1493,23 +1466,11 @@ pub fn render_image_preview_panel_observed(
 
         footer = footer
             .child(
-                div()
-                    .w_full()
-                    .min_w_0()
-                    .truncate()
-                    .text_size(px(type_scale::UI))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(rgb(palette.fg))
+                render_truncated_ui_title(palette)
                     .child(item.label.clone()),
             )
             .child(
-                div()
-                    .w_full()
-                    .min_w_0()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .gap(px(space::S2U))
+                render_row_between_clamped()
                     .child(
                         div()
                             .min_w_0()

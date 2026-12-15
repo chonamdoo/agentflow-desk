@@ -1,4 +1,7 @@
 use crate::theme::{component_size, dim, opacity};
+use crate::ui_components::{
+    render_wrap_row_between, render_wrap_row_between_fit, render_wrap_row_tight,
+};
 use std::collections::HashMap;
 use std::ops::Range;
 use std::sync::{Arc, Mutex};
@@ -315,12 +318,7 @@ fn render_tickets_notice_well(
     }
     box_el
         .child(
-            div()
-                .flex()
-                .flex_wrap()
-                .items_center()
-                .justify_between()
-                .gap(px(space::S2U))
+            render_wrap_row_between_fit()
                 .child(
                     div()
                         .text_size(px(type_scale::legacy::T12))
@@ -1566,18 +1564,12 @@ impl ChannelsOpsView {
             );
         }
 
-        let mut scope_chips = div()
-            .w_full()
-            .flex()
-            .flex_wrap()
-            .items_center()
-            .gap(px(space::S1_5U))
-            .child(
-                div()
-                    .text_size(px(type_scale::legacy::T11_5))
-                    .text_color(rgb(palette.fg3))
-                    .child("허용 스코프:"),
-            );
+        let mut scope_chips = render_wrap_row_tight().child(
+            div()
+                .text_size(px(type_scale::legacy::T11_5))
+                .text_color(rgb(palette.fg3))
+                .child("허용 스코프:"),
+        );
         for (ix, scope) in CHANNEL_SCOPES.iter().enumerate() {
             let active = self.pair_scopes.iter().any(|s| s == scope);
             let scope_owned = (*scope).to_string();
@@ -1968,22 +1960,16 @@ impl ChannelsOpsView {
             .and_then(|id| self.tickets.iter().find(|t| t.action_id == id))
             .or_else(|| self.tickets.first());
 
-        let mut queue_header = div()
-            .flex()
-            .flex_wrap()
-            .items_center()
-            .justify_between()
-            .gap(px(space::S2U))
-            .child(
-                div()
-                    .text_size(px(type_scale::legacy::T13_5))
-                    .font_weight(FontWeight::BOLD)
-                    .text_color(rgb(palette.fg))
-                    .child(tickets_queue_heading(
-                        self.tickets().len(),
-                        self.tickets_load_state(),
-                    )),
-            );
+        let mut queue_header = render_wrap_row_between_fit().child(
+            div()
+                .text_size(px(type_scale::legacy::T13_5))
+                .font_weight(FontWeight::BOLD)
+                .text_color(rgb(palette.fg))
+                .child(tickets_queue_heading(
+                    self.tickets().len(),
+                    self.tickets_load_state(),
+                )),
+        );
         if self.is_capability_available(CapabilityId::MobileBiometric) {
             queue_header = queue_header.child(render_small_pill(
                 "ticket-biometric-btn",
@@ -2152,12 +2138,7 @@ impl ChannelsOpsView {
                     .flex_col()
                     .gap(px(space::S2U))
                     .child(
-                        div()
-                            .flex()
-                            .flex_wrap()
-                            .items_center()
-                            .justify_between()
-                            .gap(px(space::S2U))
+                        render_wrap_row_between_fit()
                             .child(
                                 div()
                                     .text_size(px(type_scale::UI))
@@ -2214,12 +2195,7 @@ impl ChannelsOpsView {
             .flex_col()
             .gap(px(space::S3U))
             .child(
-                div()
-                    .flex()
-                    .flex_wrap()
-                    .items_center()
-                    .justify_between()
-                    .gap(px(space::S2U))
+                render_wrap_row_between_fit()
                     .child(
                         div()
                             .text_size(px(type_scale::legacy::T13_5))
@@ -2336,13 +2312,7 @@ impl ChannelsOpsView {
                     }),
             )
             .child(
-                div()
-                    .w_full()
-                    .flex()
-                    .flex_wrap()
-                    .items_center()
-                    .justify_between()
-                    .gap(px(space::S2U))
+                render_wrap_row_between()
                     .child(
                         div()
                             .text_size(px(type_scale::XS2))
@@ -2414,12 +2384,7 @@ impl ChannelsOpsView {
             .flex_col()
             .gap(px(space::S2U))
             .child(
-                div()
-                    .flex()
-                    .flex_wrap()
-                    .items_center()
-                    .justify_between()
-                    .gap(px(space::S2U))
+                render_wrap_row_between_fit()
                     .child(
                         div()
                             .text_size(px(type_scale::legacy::T13_5))
@@ -2632,12 +2597,7 @@ impl ChannelsOpsView {
             .flex_col()
             .gap(px(space::S3U))
             .child(
-                div()
-                    .flex()
-                    .flex_wrap()
-                    .items_center()
-                    .justify_between()
-                    .gap(px(space::S2U))
+                render_wrap_row_between_fit()
                     .child(
                         div()
                             .text_size(px(type_scale::legacy::T13_5))

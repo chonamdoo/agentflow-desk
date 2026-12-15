@@ -1,3 +1,4 @@
+use crate::ui_components::{render_fill_column_wide, render_fixed_section_column, render_row_between_tight, render_wrap_row, render_wrap_row_between, render_wrap_row_between_fit, render_wrap_row_tight};
 use crate::theme::{component_size, dim, opacity};
 use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap};
@@ -2361,12 +2362,7 @@ impl AgentConfigPane {
         let new_root = new_file_roots[self.new_file_root_idx % new_file_roots.len()].clone();
         let new_root_count = new_file_roots.len();
 
-        let mut root = div()
-            .w_full()
-            .flex_shrink_0()
-            .flex()
-            .flex_col()
-            .gap(px(space::S3U));
+        let mut root = render_fixed_section_column();
         root = root.child(self.render_policy_notice_banner(
             "files-cli-sync-notice",
             IconName::Alert,
@@ -2425,12 +2421,7 @@ impl AgentConfigPane {
                     .flex_col()
                     .gap(px(space::S2_5U))
                     .child(
-                        div()
-                            .flex()
-                            .flex_wrap()
-                            .items_center()
-                            .justify_between()
-                            .gap(px(space::S2U))
+                        render_wrap_row_between_fit()
                             .child(
                                 div()
                                     .text_size(px(type_scale::legacy::T13))
@@ -2513,12 +2504,7 @@ impl AgentConfigPane {
             .child(
                 self.probe_children(
                     "files-list-hdr",
-                    div()
-                        .w_full()
-                        .flex()
-                        .items_center()
-                        .justify_between()
-                        .gap(px(space::S1_5U))
+                    render_row_between_tight()
                         .child(
                             div()
                                 .flex_1()
@@ -2634,13 +2620,7 @@ impl AgentConfigPane {
             let import_path = sel_path.clone();
             let mut toolbar = self.probe_children(
                 "files-toolbar",
-                div()
-                    .w_full()
-                    .flex()
-                    .flex_wrap()
-                    .items_center()
-                    .justify_between()
-                    .gap(px(space::S2U))
+                render_wrap_row_between()
                     .child(
                         self.probe_children(
                             "files-toolbar-left",
@@ -3049,12 +3029,7 @@ impl AgentConfigPane {
                     .child(
                         self.probe_children(
                             "files-row-hdr",
-                            div()
-                                .w_full()
-                                .flex()
-                                .items_center()
-                                .justify_between()
-                                .gap(px(space::S1_5U))
+                            render_row_between_tight()
                                 .child(
                                     div()
                                         .flex_1()
@@ -3176,12 +3151,7 @@ impl AgentConfigPane {
                     .child(
                         self.probe_children(
                             "files-row-hdr",
-                            div()
-                                .w_full()
-                                .flex()
-                                .items_center()
-                                .justify_between()
-                                .gap(px(space::S1_5U))
+                            render_row_between_tight()
                                 .child(
                                     div()
                                         .flex_1()
@@ -3241,12 +3211,7 @@ impl AgentConfigPane {
         window: &Window,
         cx: &mut Context<Self>,
     ) -> gpui::Div {
-        let mut root = div()
-            .w_full()
-            .flex_shrink_0()
-            .flex()
-            .flex_col()
-            .gap(px(space::S3U));
+        let mut root = render_fixed_section_column();
         let (action_bg, action_fg) = primary_action_style(palette, !self.busy);
         let (danger_fg, danger_bg, danger_border) = danger_pill_colors(palette);
 
@@ -3261,12 +3226,7 @@ impl AgentConfigPane {
                     .justify_between()
                     .gap(px(space::S2_5U))
                     .child(
-                        div()
-                            .flex_1()
-                            .min_w(px(dim::legacy::D200))
-                            .flex()
-                            .flex_col()
-                            .gap(px(space::S0_5U))
+                        render_fill_column_wide()
                             .child(
                                 div()
                                     .text_size(px(type_scale::BODY))
@@ -3339,12 +3299,7 @@ impl AgentConfigPane {
                     .flex_col()
                     .gap(px(space::S2_5U))
                     .child(
-                        div()
-                            .flex()
-                            .flex_wrap()
-                            .items_center()
-                            .justify_between()
-                            .gap(px(space::S2U))
+                        render_wrap_row_between_fit()
                             .child(
                                 div()
                                     .text_size(px(type_scale::legacy::T13))
@@ -3653,23 +3608,13 @@ impl AgentConfigPane {
         window: &Window,
         cx: &mut Context<Self>,
     ) -> gpui::Div {
-        let mut root = div()
-            .w_full()
-            .flex_shrink_0()
-            .flex()
-            .flex_col()
-            .gap(px(space::S3U));
+        let mut root = render_fixed_section_column();
         let (action_bg, action_fg) = primary_action_style(palette, !self.busy);
 
         let displayed_sessions: Vec<&AgentConfigSessionRef> =
             self.sessions.iter().take(6).collect();
         let pill_labels = format_session_pill_labels(&self.sessions);
-        let mut session_pills = div()
-            .w_full()
-            .flex()
-            .flex_wrap()
-            .items_center()
-            .gap(px(space::S1_5U));
+        let mut session_pills = render_wrap_row_tight();
         for (ix, sess) in displayed_sessions.iter().enumerate() {
             let sid = sess.id.clone();
             let active = self.loaded_session_id.text().trim() == sid;
@@ -3800,12 +3745,7 @@ impl AgentConfigPane {
                 .child(
                     self.probe_children(
                         "loaded-summary-hdr",
-                        div()
-                            .w_full()
-                            .flex()
-                            .flex_wrap()
-                            .items_center()
-                            .gap(px(space::S2U))
+                        render_wrap_row()
                             .child(
                                 div()
                                     .flex_shrink_0()
@@ -3879,12 +3819,7 @@ impl AgentConfigPane {
                                 .child(
                                     self.probe_children(
                                         "loaded-mcp-hdr",
-                                        div()
-                                            .w_full()
-                                            .flex()
-                                            .flex_wrap()
-                                            .items_center()
-                                            .gap(px(space::S1_5U))
+                                        render_wrap_row_tight()
                                             .child(
                                                 div()
                                                     .flex_shrink_0()
@@ -4070,12 +4005,7 @@ impl AgentConfigPane {
     }
 
     fn render_hooks_tab(&self, palette: &'static ThemePalette) -> gpui::Div {
-        let mut root = div()
-            .w_full()
-            .flex_shrink_0()
-            .flex()
-            .flex_col()
-            .gap(px(space::S3U));
+        let mut root = render_fixed_section_column();
         root = root.child(
             div()
                 .text_size(px(type_scale::BODY))
@@ -4106,13 +4036,7 @@ impl AgentConfigPane {
                             .flex_col()
                             .gap(px(space::S1U))
                             .child(
-                                div()
-                                    .w_full()
-                                    .flex()
-                                    .flex_wrap()
-                                    .items_center()
-                                    .justify_between()
-                                    .gap(px(space::S2U))
+                                render_wrap_row_between()
                                     .child(
                                         self.probe_children(
                                             "hooks-card-hdr",
@@ -4176,12 +4100,7 @@ impl AgentConfigPane {
 
     fn render_skills_tab(&self, palette: &'static ThemePalette) -> gpui::Div {
         let skills = visible_skills(&self.skills);
-        let mut root = div()
-            .w_full()
-            .flex_shrink_0()
-            .flex()
-            .flex_col()
-            .gap(px(space::S3U));
+        let mut root = render_fixed_section_column();
         root = root.child(
             div()
                 .text_size(px(type_scale::BODY))
@@ -4212,13 +4131,7 @@ impl AgentConfigPane {
                             .flex_col()
                             .gap(px(space::S1U))
                             .child(
-                                div()
-                                    .w_full()
-                                    .flex()
-                                    .flex_wrap()
-                                    .items_center()
-                                    .justify_between()
-                                    .gap(px(space::S2U))
+                                render_wrap_row_between()
                                     .child(
                                         self.probe_children(
                                             "skills-card-hdr",

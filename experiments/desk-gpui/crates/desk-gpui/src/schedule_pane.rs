@@ -1,4 +1,5 @@
 use crate::theme::{component_size, dim};
+use crate::ui_components::{render_fill_column, render_fill_column_compact, render_row_between};
 use std::collections::BTreeMap;
 use std::sync::{Arc, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -1205,12 +1206,7 @@ impl SchedulePane {
                                         )),
                                 )
                                 .child(
-                                    div()
-                                        .min_w_0()
-                                        .flex_1()
-                                        .flex()
-                                        .flex_col()
-                                        .gap(px(space::S0_5U))
+                                    render_fill_column_compact()
                                         .child(
                                             div()
                                                 .truncate()
@@ -1807,19 +1803,9 @@ impl SchedulePane {
                             edit_cb(bot_id.clone(), routine_id.clone());
                         })
                         .child(
-                            div()
-                                .w_full()
-                                .flex()
-                                .items_center()
-                                .justify_between()
-                                .gap(px(space::S2U))
+                            render_row_between()
                                 .child(
-                                    div()
-                                        .min_w_0()
-                                        .flex_1()
-                                        .flex()
-                                        .flex_col()
-                                        .gap(px(space::S0_5U))
+                                    render_fill_column_compact()
                                         .child(
                                             div()
                                                 .truncate()
@@ -2046,12 +2032,7 @@ impl SchedulePane {
                             edit_cb(bot_id.clone(), routine_id.clone());
                         })
                         .child(
-                            div()
-                                .w_full()
-                                .flex()
-                                .items_center()
-                                .justify_between()
-                                .gap(px(space::S2U))
+                            render_row_between()
                                 .child(
                                     div()
                                         .min_w_0()
@@ -2068,12 +2049,7 @@ impl SchedulePane {
                                                 .bg(rgb(dot_hex)),
                                         )
                                         .child(
-                                            div()
-                                                .min_w_0()
-                                                .flex_1()
-                                                .flex()
-                                                .flex_col()
-                                                .gap(px(space::S0_5U))
+                                            render_fill_column_compact()
                                                 .child(
                                                     div()
                                                         .truncate()
@@ -2501,15 +2477,7 @@ impl Render for SchedulePane {
                         }
                     })
                 })
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .min_h_0()
-                        .flex()
-                        .flex_col()
-                        .child(calendar_surface),
-                )
+                .child(render_fill_column().child(calendar_surface))
                 .child(self.render_upcoming_sidebar(compact_stack, palette, cx)),
         )
     }

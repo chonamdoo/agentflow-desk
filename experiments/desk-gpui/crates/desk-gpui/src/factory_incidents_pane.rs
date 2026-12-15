@@ -1,4 +1,9 @@
 use crate::theme::dim;
+use crate::ui_components::{
+    render_fill_column, render_mono_caption, render_row_between, render_row_between_tight,
+    render_row_title_semibold, render_surface_card_column, render_ui_title_semibold,
+    render_wrap_row, render_wrap_row_between, render_wrap_row_tight,
+};
 use std::collections::HashSet;
 use std::ops::Range;
 use std::sync::Arc;
@@ -3184,12 +3189,7 @@ impl FactoryIncidentsPane {
                 .items_center()
                 .gap(px(space::S2_5U))
                 .child(
-                    div()
-                        .flex_shrink_0()
-                        .text_size(px(type_scale::BODY))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(rgb(palette.fg))
-                        .whitespace_nowrap()
+                    render_row_title_semibold(palette)
                         .child(format!("팩토리 · 장애 ({project_label})")),
                 )
                 .child(self.probe_children("fi-tabs", tabs)),
@@ -3250,12 +3250,7 @@ impl FactoryIncidentsPane {
             .autonomy_mode
             .as_deref()
             .and_then(FactoryAutonomyMode::parse);
-        let mut autonomy_chips = div()
-            .w_full()
-            .flex()
-            .flex_wrap()
-            .items_center()
-            .gap(px(space::S1_5U));
+        let mut autonomy_chips = render_wrap_row_tight();
         let saved_budget = self.saved_daily_budget_usd();
         for (ix, mode) in FactoryAutonomyMode::ALL.into_iter().enumerate() {
             let active = current_mode == Some(mode);
@@ -3317,13 +3312,7 @@ impl FactoryIncidentsPane {
     pub(crate) fn render_daily_budget_header(&self, palette: &'static ThemePalette) -> gpui::Div {
         let spend_summary = self.spend_today_summary_ko();
         let over_budget = self.is_daily_budget_exceeded();
-        div()
-            .w_full()
-            .flex()
-            .flex_wrap()
-            .items_center()
-            .justify_between()
-            .gap(px(space::S2U))
+        render_wrap_row_between()
             .child(
                 div()
                     .flex_shrink_0()
@@ -3390,12 +3379,7 @@ impl FactoryIncidentsPane {
         }
 
         let input_row =
-            div()
-                .w_full()
-                .flex()
-                .flex_wrap()
-                .items_center()
-                .gap(px(space::S2U))
+            render_wrap_row()
                 .child(div().min_w(px(space::S9U + space::S9U)).flex_1().child(
                     self.render_input_box(
                         "fi-daily-budget-input",
@@ -3525,12 +3509,7 @@ impl FactoryIncidentsPane {
                     .flex_col()
                     .gap(px(space::S1U))
                     .child(
-                        div()
-                            .w_full()
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .gap(px(space::S2U))
+                        render_row_between()
                             .child(
                                 div()
                                     .flex()
@@ -3607,12 +3586,7 @@ impl FactoryIncidentsPane {
         } else {
             StatusTone::Needs
         };
-        div()
-            .w_full()
-            .flex()
-            .items_center()
-            .justify_between()
-            .gap(px(space::S1_5U))
+        render_row_between_tight()
             .child(
                 div()
                     .flex_shrink_0()
@@ -3692,15 +3666,7 @@ impl FactoryIncidentsPane {
             .flex_wrap()
             .items_center()
             .gap(px(space::S2U))
-            .child(
-                div()
-                    .flex_shrink_0()
-                    .whitespace_nowrap()
-                    .text_size(px(type_scale::BODY))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(rgb(palette.fg))
-                    .child("자동 실행 설정"),
-            )
+            .child(render_row_title_semibold(palette).child("자동 실행 설정"))
             .child(status_pill(palette, "●", loop_label, loop_tone).flex_shrink_0())
     }
 
@@ -3784,12 +3750,7 @@ impl FactoryIncidentsPane {
         title: String,
         palette: &'static ThemePalette,
     ) -> gpui::Div {
-        div()
-            .w_full()
-            .flex()
-            .flex_wrap()
-            .items_center()
-            .gap(px(space::S1_5U))
+        render_wrap_row_tight()
             .child(status_pill(palette, "•", stage_label, tone).flex_shrink_0())
             .child(
                 div()
@@ -3809,12 +3770,7 @@ impl FactoryIncidentsPane {
         entry_id: String,
         palette: &'static ThemePalette,
     ) -> gpui::Div {
-        div()
-            .w_full()
-            .flex()
-            .flex_wrap()
-            .items_center()
-            .gap(px(space::S1_5U))
+        render_wrap_row_tight()
             .child(status_pill(palette, "•", action_label, tone).flex_shrink_0())
             .child(
                 div()
@@ -4004,13 +3960,7 @@ impl FactoryIncidentsPane {
                 .flex_col()
                 .gap(px(space::S1_5U))
                 .child(
-                    div()
-                        .w_full()
-                        .flex()
-                        .flex_wrap()
-                        .items_center()
-                        .justify_between()
-                        .gap(px(space::S2U))
+                    render_wrap_row_between()
                         .child(
                             div()
                                 .flex()
@@ -4028,15 +3978,7 @@ impl FactoryIncidentsPane {
                                         .child(summary.day),
                                 )
                                 .when(!summary.created_at.is_empty(), |d| {
-                                    d.child(
-                                        div()
-                                            .flex_shrink_0()
-                                            .whitespace_nowrap()
-                                            .font_family(MONO_FONT_FAMILY)
-                                            .text_size(px(type_scale::XS3))
-                                            .text_color(rgb(palette.fg3))
-                                            .child(summary.created_at),
-                                    )
+                                    d.child(render_mono_caption(palette).child(summary.created_at))
                                 }),
                         )
                         .child(counts),
@@ -4130,13 +4072,7 @@ impl FactoryIncidentsPane {
                 .flex_col()
                 .gap(px(space::S3U))
                 .child(
-                    div()
-                        .w_full()
-                        .flex()
-                        .flex_wrap()
-                        .items_center()
-                        .justify_between()
-                        .gap(px(space::S2U))
+                    render_wrap_row_between()
                         .child(Self::render_factory_title_pill_group(
                             loop_label,
                             loop_tone,
@@ -4269,13 +4205,7 @@ impl FactoryIncidentsPane {
                         .flex_col()
                         .gap(px(space::S2U))
                         .child(
-                            div()
-                                .w_full()
-                                .flex()
-                                .flex_wrap()
-                                .items_center()
-                                .justify_between()
-                                .gap(px(space::S2U))
+                            render_wrap_row_between()
                                 .child(self.render_factory_everyday_buttons(palette, cx))
                                 .child(
                                     div()
@@ -4315,16 +4245,7 @@ impl FactoryIncidentsPane {
         }
 
         col = col.child(
-            div()
-                .w_full()
-                .p(px(space::S3_5U))
-                .rounded(px(radius::LG))
-                .bg(rgb(palette.surface_card))
-                .border_1()
-                .border_color(rgba(palette.border_subtle))
-                .flex()
-                .flex_col()
-                .gap(px(space::S2U))
+            render_surface_card_column(palette)
                 .child(
                     div()
                         .flex()
@@ -4345,12 +4266,7 @@ impl FactoryIncidentsPane {
                         ),
                 )
                 .child(
-                    div()
-                        .w_full()
-                        .flex()
-                        .flex_wrap()
-                        .items_center()
-                        .gap(px(space::S2U))
+                    render_wrap_row()
                         .child(div().min_w(px(dim::legacy::D180)).flex_1().child(
                             self.render_input_box(
                                 "fi-admit-key",
@@ -4486,12 +4402,7 @@ impl FactoryIncidentsPane {
                                     palette,
                                 ))
                                 .child(
-                                    div()
-                                        .w_full()
-                                        .flex()
-                                        .flex_wrap()
-                                        .items_center()
-                                        .gap(px(space::S1_5U))
+                                    render_wrap_row_tight()
                                         .child(
                                             div()
                                                 .min_w(px(space::S9U + space::S8U))
@@ -4822,29 +4733,13 @@ impl FactoryIncidentsPane {
                     .flex_col()
                     .gap(px(space::S2_5U))
                     .child(
-                        div()
-                            .w_full()
-                            .flex()
-                            .flex_wrap()
-                            .items_center()
-                            .justify_between()
-                            .gap(px(space::S2U))
+                        render_wrap_row_between()
                             .child(
-                                div()
-                                    .flex_shrink_0()
-                                    .whitespace_nowrap()
-                                    .text_size(px(type_scale::UI))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(rgb(palette.fg))
+                                render_ui_title_semibold(palette)
                                     .child("비전 문서 편집"),
                             )
                             .child(
-                                div()
-                                    .flex_shrink_0()
-                                    .whitespace_nowrap()
-                                    .font_family(MONO_FONT_FAMILY)
-                                    .text_size(px(type_scale::XS3))
-                                    .text_color(rgb(palette.fg3))
+                                render_mono_caption(palette)
                                     .child(format!(".agent-flow/VISION.md · {line_count_label}")),
                             ),
                     )
@@ -4923,12 +4818,7 @@ impl FactoryIncidentsPane {
                             ),
                     )
                     .child(
-                        div()
-                            .w_full()
-                            .flex()
-                            .flex_wrap()
-                            .items_center()
-                            .gap(px(space::S2U))
+                        render_wrap_row()
                             .child(div().min_w(px(dim::legacy::D220)).flex_1().child(self.render_input_box(
                                 "fi-inc-summary",
                                 FiField::IncidentSummary,
@@ -5539,16 +5429,16 @@ impl Render for FactoryIncidentsPane {
             );
         }
 
-        root.child(div().flex_1().min_w_0().min_h_0().flex().flex_col().child(
-            render_centered_block_scroll_viewport(
+        root.child(
+            render_fill_column().child(render_centered_block_scroll_viewport(
                 "factory-incidents-scroll",
                 &self.main_scroll,
                 20.0,
                 16.0,
                 16.0,
                 centered_col,
-            ),
-        ))
+            )),
+        )
     }
 }
 

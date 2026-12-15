@@ -1,4 +1,7 @@
 use crate::theme::dim;
+use crate::ui_components::{
+    render_fill_column_compact, render_solid_button_frame, render_wrap_row, render_wrap_row_between,
+};
 use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::ops::Range;
@@ -2368,19 +2371,11 @@ fn render_form_body(
     }
 
     let (btn_bg, btn_fg) = primary_action_style(palette, can_submit);
-    let mut submit_btn = div()
-        .px(px(space::S3U))
-        .py(px(space::S1_5U))
-        .rounded(px(radius::legacy::R6))
-        .bg(btn_bg)
-        .text_color(btn_fg)
-        .text_size(px(type_scale::legacy::T12))
-        .font_weight(FontWeight::SEMIBOLD)
-        .child(if submitted {
-            "제출됨".to_string()
-        } else {
-            submit_label.to_string()
-        });
+    let mut submit_btn = render_solid_button_frame(btn_bg, btn_fg).child(if submitted {
+        "제출됨".to_string()
+    } else {
+        submit_label.to_string()
+    });
 
     if can_submit {
         let scope_owned = scope_key.to_string();
@@ -2620,12 +2615,7 @@ fn render_choice_list_body(
                     .child(if active { "✓" } else { "○" }),
             )
             .child({
-                let mut col = div()
-                    .flex_1()
-                    .min_w_0()
-                    .flex()
-                    .flex_col()
-                    .gap(px(space::S0_5U));
+                let mut col = render_fill_column_compact();
                 col = col.child(
                     div()
                         .text_size(px(type_scale::legacy::T12))
@@ -2947,12 +2937,7 @@ impl CoreChoiceWalk<'_> {
             }
         }
         let active = self.selected.as_deref() == Some(option_id);
-        let mut text_col = div()
-            .flex_1()
-            .min_w_0()
-            .flex()
-            .flex_col()
-            .gap(px(space::S0_5U));
+        let mut text_col = render_fill_column_compact();
         for (idx, text) in texts.into_iter().enumerate().filter(|(_, t)| !t.is_empty()) {
             text_col = if idx == 0 {
                 text_col.child(
@@ -3067,15 +3052,7 @@ fn render_choice_confirm_button(
     enabled: bool,
 ) -> Div {
     let (btn_bg, btn_fg) = primary_action_style(ctx.palette, enabled);
-    let mut button = div()
-        .px(px(space::S3U))
-        .py(px(space::S1_5U))
-        .rounded(px(radius::legacy::R6))
-        .bg(btn_bg)
-        .text_color(btn_fg)
-        .text_size(px(type_scale::legacy::T12))
-        .font_weight(FontWeight::SEMIBOLD)
-        .child(label);
+    let mut button = render_solid_button_frame(btn_bg, btn_fg).child(label);
     if let (true, Some(selected), Some(cb)) =
         (enabled, selected, ctx.callbacks.on_select_choice.clone())
     {
@@ -3162,12 +3139,7 @@ fn render_progress_group_body(
             rgb(ctx.accent_hex)
         };
 
-        let mut text_col = div()
-            .flex_1()
-            .min_w_0()
-            .flex()
-            .flex_col()
-            .gap(px(space::S0_5U));
+        let mut text_col = render_fill_column_compact();
         text_col = text_col.child(
             div()
                 .text_size(px(type_scale::legacy::T12))
@@ -3818,15 +3790,7 @@ fn render_breakdown_body(
         } else {
             submit_label.unwrap_or("보내기").to_string()
         };
-        let mut submit_btn = div()
-            .px(px(space::S3U))
-            .py(px(space::S1_5U))
-            .rounded(px(radius::legacy::R6))
-            .bg(btn_bg)
-            .text_color(btn_fg)
-            .text_size(px(type_scale::legacy::T12))
-            .font_weight(FontWeight::SEMIBOLD)
-            .child(btn_text);
+        let mut submit_btn = render_solid_button_frame(btn_bg, btn_fg).child(btn_text);
 
         if can_submit {
             let scope_owned = scope_key.to_string();
@@ -4004,12 +3968,7 @@ fn render_toggle_group_body(
             );
         }
 
-        let mut label_col = div()
-            .flex_1()
-            .min_w_0()
-            .flex()
-            .flex_col()
-            .gap(px(space::S0_5U));
+        let mut label_col = render_fill_column_compact();
         label_col = label_col.child(
             div()
                 .text_size(px(type_scale::legacy::T12))
@@ -4089,23 +4048,16 @@ fn render_fallback_body(
             .ok()
             .is_some_and(|guard| guard.contains(&diag_key));
 
-    let mut header = div()
-        .w_full()
-        .flex()
-        .flex_wrap()
-        .items_center()
-        .justify_between()
-        .gap(px(space::S2U))
-        .child(
-            div()
-                .flex_1()
-                .min_w(px(dim::legacy::D120))
-                .text_size(px(type_scale::XS2))
-                .line_height(px(type_scale::LH_XS2))
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(rgb(palette.fg3))
-                .child(heading),
-        );
+    let mut header = render_wrap_row_between().child(
+        div()
+            .flex_1()
+            .min_w(px(dim::legacy::D120))
+            .text_size(px(type_scale::XS2))
+            .line_height(px(type_scale::LH_XS2))
+            .font_weight(FontWeight::SEMIBOLD)
+            .text_color(rgb(palette.fg3))
+            .child(heading),
+    );
 
     if !raw_kind.is_empty() {
         let key_for_toggle = diag_key;
@@ -4459,23 +4411,17 @@ fn render_room_action_proposal_card_inner(
         .flex_col()
         .gap(px(space::S2_5U))
         .child(
-            div()
-                .w_full()
-                .flex()
-                .items_center()
-                .flex_wrap()
-                .gap(px(space::S2U))
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w(px(genui::PROPOSAL_TITLE_MIN_WIDTH_PX))
-                        .max_w_full()
-                        .text_size(px(type_scale::UI))
-                        .line_height(px(type_scale::LH_UI))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(rgb(palette.fg))
-                        .child(title.to_string()),
-                ),
+            render_wrap_row().child(
+                div()
+                    .flex_1()
+                    .min_w(px(genui::PROPOSAL_TITLE_MIN_WIDTH_PX))
+                    .max_w_full()
+                    .text_size(px(type_scale::UI))
+                    .line_height(px(type_scale::LH_UI))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(rgb(palette.fg))
+                    .child(title.to_string()),
+            ),
         );
 
     match &state {

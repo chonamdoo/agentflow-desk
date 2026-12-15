@@ -1,4 +1,5 @@
 use crate::theme::dim;
+use crate::ui_components::{render_wrap_row_between_clamped, render_wrap_row_tight};
 use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus};
@@ -627,14 +628,7 @@ fn render_setup_tool_row(
     let cmd_key = keys.cmd;
     let actions_key = keys.actions;
 
-    let header_row = div()
-        .w_full()
-        .min_w_0()
-        .flex()
-        .flex_wrap()
-        .items_center()
-        .justify_between()
-        .gap(px(space::S2U))
+    let header_row = render_wrap_row_between_clamped()
         .when_some(probe.clone(), |el, p| {
             el.on_children_prepainted(move |children, _, _| {
                 if let Ok(mut map) = p.lock() {
@@ -688,12 +682,7 @@ fn render_setup_tool_row(
         .child(header_row);
     if let Some(meta) = meta_chip {
         header_section = header_section.child(
-            div()
-                .w_full()
-                .flex()
-                .flex_wrap()
-                .items_center()
-                .gap(px(space::S1_5U))
+            render_wrap_row_tight()
                 .when_some(probe.clone(), |el, p| {
                     el.on_children_prepainted(move |children, _, _| {
                         if let Ok(mut map) = p.lock()

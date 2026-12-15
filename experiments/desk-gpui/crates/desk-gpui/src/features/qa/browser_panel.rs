@@ -1,4 +1,5 @@
 use crate::theme::dim;
+use crate::ui_components::render_wrap_row_tight;
 use std::cell::Cell;
 use std::rc::Rc;
 use std::sync::{Arc, Mutex};
@@ -1538,12 +1539,7 @@ impl QaBrowserPanel {
             .border_1()
             .border_color(border)
             .child(
-                div()
-                    .w_full()
-                    .flex()
-                    .flex_wrap()
-                    .items_center()
-                    .gap(px(space::S1_5U))
+                render_wrap_row_tight()
                     .child(status_pill(palette, "!", pill_label, StatusTone::Needs))
                     .child(
                         div()

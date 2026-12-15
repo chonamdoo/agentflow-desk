@@ -1,4 +1,8 @@
 use crate::theme::{component_size, dim, opacity};
+use crate::ui_components::{
+    render_fill_column_sm, render_fill_row_clip, render_row_between_clamped,
+    render_wrap_row_between_clamped,
+};
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
@@ -680,13 +684,7 @@ impl Render for InboxPane {
             );
         }
 
-        let mut split = div()
-            .flex_1()
-            .min_h_0()
-            .w_full()
-            .flex()
-            .flex_row()
-            .overflow_hidden()
+        let mut split = render_fill_row_clip()
             .when_some(self.layout_probe.clone(), |el, probe| {
                 el.on_children_prepainted(move |children, _, _| {
                     if let Ok(mut map) = probe.lock() {
@@ -1008,12 +1006,7 @@ fn render_inbox_detail(
                             palette.s1,
                         ))
                         .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .flex()
-                                .flex_col()
-                                .gap(px(space::S1U))
+                            render_fill_column_sm()
                                 .child(
                                     div()
                                         .w_full()
@@ -1282,13 +1275,7 @@ fn render_authority_kv(
     value: impl Into<gpui::SharedString>,
     palette: &'static ThemePalette,
 ) -> gpui::Div {
-    div()
-        .w_full()
-        .min_w_0()
-        .flex()
-        .items_center()
-        .justify_between()
-        .gap(px(space::S2U))
+    render_row_between_clamped()
         .child(
             div()
                 .flex_shrink_0()
@@ -1414,14 +1401,7 @@ fn render_inbox_row(
                         .gap(px(space::S2U))
                         .text_size(px(type_scale::legacy::T12))
                         .child(
-                            div()
-                                .w_full()
-                                .min_w_0()
-                                .flex()
-                                .flex_wrap()
-                                .items_center()
-                                .justify_between()
-                                .gap(px(space::S2U))
+                            render_wrap_row_between_clamped()
                                 .when(ix == 0, |el| {
                                     el.when_some(pane.layout_probe.clone(), |el, probe| {
                                         el.on_children_prepainted(move |children, _, _| {

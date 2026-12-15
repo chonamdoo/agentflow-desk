@@ -1,4 +1,8 @@
 use crate::theme::{component_size, dim, opacity};
+use crate::ui_components::{
+    render_fill_column_compact, render_fill_column_wide, render_label_semibold_muted,
+    render_raised_card_column, render_wrap_row_between_clamped, render_wrap_row_tight_clamped,
+};
 use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -2109,15 +2113,7 @@ impl MobilePairingView {
             .flex_wrap()
             .items_center()
             .gap(px(space::S2_5U))
-            .child(
-                div()
-                    .flex_shrink_0()
-                    .whitespace_nowrap()
-                    .text_size(px(type_scale::legacy::T12))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(rgb(palette.fg2))
-                    .child("휴대폰과 대조할 코드:"),
-            )
+            .child(render_label_semibold_muted(palette).child("휴대폰과 대조할 코드:"))
             .child(
                 div()
                     .flex_shrink_0()
@@ -2218,25 +2214,16 @@ impl MobilePairingView {
                     .flex()
                     .flex_col()
                     .gap(px(space::S2U))
-                    .child(
-                        div()
-                            .w_full()
-                            .min_w_0()
-                            .flex()
-                            .flex_wrap()
-                            .items_center()
-                            .gap(px(space::S1_5U))
-                            .child(status_pill(
-                                palette,
-                                "⏱",
-                                ttl_text,
-                                if expired {
-                                    StatusTone::Failed
-                                } else {
-                                    StatusTone::Done
-                                },
-                            )),
-                    )
+                    .child(render_wrap_row_tight_clamped().child(status_pill(
+                        palette,
+                        "⏱",
+                        ttl_text,
+                        if expired {
+                            StatusTone::Failed
+                        } else {
+                            StatusTone::Done
+                        },
+                    )))
                     .child(comparison_row)
                     .child(guidance)
                     .child(
@@ -2591,19 +2578,7 @@ impl MobilePairingView {
         measure_slot: Option<&Rc<std::cell::RefCell<MobilePairingMeasuredBounds>>>,
         cx: &mut Context<Self>,
     ) -> gpui::Div {
-        let mut section = div()
-            .w_full()
-            .min_w_0()
-            .flex_shrink_0()
-            .p(px(space::S4U))
-            .rounded(px(radius::XL))
-            .bg(rgb(palette.s1))
-            .border_1()
-            .border_color(rgba(palette.line))
-            .shadow(palette.lift_1())
-            .flex()
-            .flex_col()
-            .gap(px(space::S2_5U));
+        let mut section = render_raised_card_column(palette);
 
         if self.network.remote {
             return section
@@ -2860,14 +2835,7 @@ impl MobilePairingView {
             .flex_col()
             .gap(px(space::S1_5U))
             .child(
-                div()
-                    .w_full()
-                    .min_w_0()
-                    .flex()
-                    .flex_wrap()
-                    .items_center()
-                    .justify_between()
-                    .gap(px(space::S2U))
+                render_wrap_row_between_clamped()
                     .child(
                         div()
                             .flex_1()
@@ -2974,51 +2942,33 @@ impl MobilePairingView {
                 header_right.child(status_pill(palette, "●", "3단계 안내", StatusTone::Running));
         }
 
-        let mut card = div()
-            .w_full()
-            .min_w_0()
-            .flex_shrink_0()
-            .p(px(space::S4U))
-            .rounded(px(radius::XL))
-            .bg(rgb(palette.s1))
-            .border_1()
-            .border_color(rgba(palette.line))
-            .shadow(palette.lift_1())
-            .flex()
-            .flex_col()
-            .gap(px(space::S2_5U))
-            .child(
-                div()
-                    .w_full()
-                    .min_w_0()
-                    .flex()
-                    .flex_wrap()
-                    .items_center()
-                    .justify_between()
-                    .gap(px(space::S2_5U))
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w(px(dim::legacy::D200))
-                            .flex()
-                            .flex_col()
-                            .gap(px(space::S0_5U))
-                            .child(
-                                div()
-                                    .text_size(px(type_scale::legacy::T13_5))
-                                    .font_weight(FontWeight::BOLD)
-                                    .text_color(rgb(palette.fg))
-                                    .child("휴대폰 연결 준비 가이드"),
-                            )
-                            .child(
-                                div()
-                                    .text_size(px(type_scale::legacy::T11_5))
-                                    .text_color(rgb(palette.fg3))
-                                    .child("처음 연결할 때 아래 3단계를 순서대로 확인해 주세요."),
-                            ),
-                    )
-                    .child(header_right),
-            );
+        let mut card = render_raised_card_column(palette).child(
+            div()
+                .w_full()
+                .min_w_0()
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .justify_between()
+                .gap(px(space::S2_5U))
+                .child(
+                    render_fill_column_wide()
+                        .child(
+                            div()
+                                .text_size(px(type_scale::legacy::T13_5))
+                                .font_weight(FontWeight::BOLD)
+                                .text_color(rgb(palette.fg))
+                                .child("휴대폰 연결 준비 가이드"),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(type_scale::legacy::T11_5))
+                                .text_color(rgb(palette.fg3))
+                                .child("처음 연결할 때 아래 3단계를 순서대로 확인해 주세요."),
+                        ),
+                )
+                .child(header_right),
+        );
 
         if expanded {
             let step1_actions = vec![Self::render_pill_button(
@@ -3218,63 +3168,43 @@ impl MobilePairingView {
             );
         }
 
-        let mut section = div()
-            .w_full()
-            .min_w_0()
-            .flex_shrink_0()
-            .p(px(space::S4U))
-            .rounded(px(radius::XL))
-            .bg(rgb(palette.s1))
-            .border_1()
-            .border_color(rgba(palette.line))
-            .shadow(palette.lift_1())
-            .flex()
-            .flex_col()
-            .gap(px(space::S2_5U))
-            .child(
-                div()
-                    .w_full()
-                    .min_w_0()
-                    .flex()
-                    .flex_wrap()
-                    .items_center()
-                    .justify_between()
-                    .gap(px(space::S2U))
-                    .child(
-                        div()
-                            .text_size(px(type_scale::legacy::T13_5))
-                            .font_weight(FontWeight::BOLD)
-                            .text_color(rgb(palette.fg))
-                            .child("네트워크 접속 상태"),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .flex_wrap()
-                            .items_center()
-                            .gap(px(space::S1_5U))
-                            .child(status_pill(
-                                palette,
-                                "●",
-                                listening_label,
-                                if network_listening {
-                                    StatusTone::Done
-                                } else {
-                                    StatusTone::Idle
-                                },
-                            ))
-                            .child(status_pill(
-                                palette,
-                                "●",
-                                password_label,
-                                if self.network.password_set {
-                                    StatusTone::Done
-                                } else {
-                                    StatusTone::Needs
-                                },
-                            )),
-                    ),
-            );
+        let mut section = render_raised_card_column(palette).child(
+            render_wrap_row_between_clamped()
+                .child(
+                    div()
+                        .text_size(px(type_scale::legacy::T13_5))
+                        .font_weight(FontWeight::BOLD)
+                        .text_color(rgb(palette.fg))
+                        .child("네트워크 접속 상태"),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .items_center()
+                        .gap(px(space::S1_5U))
+                        .child(status_pill(
+                            palette,
+                            "●",
+                            listening_label,
+                            if network_listening {
+                                StatusTone::Done
+                            } else {
+                                StatusTone::Idle
+                            },
+                        ))
+                        .child(status_pill(
+                            palette,
+                            "●",
+                            password_label,
+                            if self.network.password_set {
+                                StatusTone::Done
+                            } else {
+                                StatusTone::Needs
+                            },
+                        )),
+                ),
+        );
 
         if addresses.is_empty() {
             section = section.child(
@@ -3434,28 +3364,9 @@ impl MobilePairingView {
         let on_revoke_all = self.callbacks.on_revoke_all_devices.clone();
         let count = self.network.devices.len();
 
-        let mut section = div()
-            .w_full()
-            .min_w_0()
-            .flex_shrink_0()
-            .p(px(space::S4U))
-            .rounded(px(radius::XL))
-            .bg(rgb(palette.s1))
-            .border_1()
-            .border_color(rgba(palette.line))
-            .shadow(palette.lift_1())
-            .flex()
-            .flex_col()
-            .gap(px(space::S2_5U))
+        let mut section = render_raised_card_column(palette)
             .child(
-                div()
-                    .w_full()
-                    .min_w_0()
-                    .flex()
-                    .flex_wrap()
-                    .items_center()
-                    .justify_between()
-                    .gap(px(space::S2U))
+                render_wrap_row_between_clamped()
                     .child(
                         div()
                             .flex()
@@ -3583,12 +3494,7 @@ impl Render for MobilePairingView {
                             )),
                     )
                     .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .flex()
-                            .flex_col()
-                            .gap(px(space::S0_5U))
+                        render_fill_column_compact()
                             .child(
                                 div()
                                     .flex()

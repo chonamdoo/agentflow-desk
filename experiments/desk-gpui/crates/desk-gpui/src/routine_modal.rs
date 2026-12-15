@@ -1,4 +1,7 @@
 use crate::theme::dim;
+use crate::ui_components::{
+    render_danger_notice, render_fixed_wrap_row_tight, render_padded_section_column,
+};
 use std::ops::Range;
 use std::sync::Arc;
 
@@ -1221,12 +1224,7 @@ impl Render for RoutineModal {
         let on_close_header = self.on_close.clone();
         let on_close_footer = self.on_close.clone();
 
-        let mut presets_row = div()
-            .w_full()
-            .flex_shrink_0()
-            .flex()
-            .flex_wrap()
-            .gap(px(space::S1_5U));
+        let mut presets_row = render_fixed_wrap_row_tight();
         for (idx, preset) in SchedulePresetMode::ALL.iter().copied().enumerate() {
             let active = self.state.mode == preset;
             presets_row = presets_row.child(
@@ -1454,12 +1452,7 @@ impl Render for RoutineModal {
                     ),
             );
 
-        let mut form_scroll = div()
-            .w_full()
-            .py(px(space::S2U))
-            .flex()
-            .flex_col()
-            .gap(px(space::S3U));
+        let mut form_scroll = render_padded_section_column();
 
         if self.state.host_mode != HostMode::Normal || self.state.estop_active {
             let reason = if self.state.editing_routine_id.is_some() {
@@ -1913,17 +1906,7 @@ impl Render for RoutineModal {
 
         if let Some(err) = &self.state.error_message {
             form_scroll = form_scroll.child(
-                div()
-                    .flex_shrink_0()
-                    .px(px(space::S3U))
-                    .py(px(space::S2U))
-                    .rounded(px(radius::legacy::R8))
-                    .bg(danger_bg)
-                    .border_1()
-                    .border_color(danger_border)
-                    .text_size(px(type_scale::legacy::T12))
-                    .text_color(danger_fg)
-                    .child(err.clone()),
+                render_danger_notice(danger_bg, danger_border, danger_fg).child(err.clone()),
             );
         }
 

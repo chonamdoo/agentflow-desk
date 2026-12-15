@@ -1,4 +1,5 @@
 use crate::theme::component_size;
+use crate::ui_components::render_fill_column_clip;
 use std::cell::Cell;
 use std::collections::BTreeSet;
 use std::ops::Range;
@@ -2396,24 +2397,16 @@ impl Render for TaskListPane {
             layout_probe: self.layout_probe.clone(),
         };
         let body = match body_layout {
-            SidebarBodyLayout::SplitScroll => div()
-                .flex()
-                .flex_col()
-                .flex_1()
-                .min_h_0()
-                .w_full()
-                .overflow_hidden()
-                .child(nav_slot)
-                .child(
-                    render_sidebar_scroll_region(
-                        "flat-sidebar-scroll",
-                        &self.sidebar_scroll,
-                        flat_nav,
-                        palette,
-                        region_probe,
-                    )
-                    .min_h(px(sidebar_scroll::LIST_MIN_HEIGHT_PX)),
-                ),
+            SidebarBodyLayout::SplitScroll => render_fill_column_clip().child(nav_slot).child(
+                render_sidebar_scroll_region(
+                    "flat-sidebar-scroll",
+                    &self.sidebar_scroll,
+                    flat_nav,
+                    palette,
+                    region_probe,
+                )
+                .min_h(px(sidebar_scroll::LIST_MIN_HEIGHT_PX)),
+            ),
             SidebarBodyLayout::SingleScroll => render_sidebar_scroll_region(
                 "flat-sidebar-body-scroll",
                 &self.sidebar_scroll,

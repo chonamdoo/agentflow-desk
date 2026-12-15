@@ -72,6 +72,11 @@ pub(crate) mod workbench_git_pane;
 pub(crate) mod working_card;
 
 use crate::theme::{component_size, dim, opacity};
+use crate::ui_components::{
+    render_fill_clip, render_fill_column, render_fill_column_clip, render_fill_column_compact,
+    render_fill_column_dense, render_fill_column_sm, render_fill_row, render_fill_row_clip,
+    render_settings_summary_card,
+};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::ops::Range;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -2620,12 +2625,7 @@ impl DeskApp {
                     }
                 }))
                 .child(
-                    div()
-                        .min_w_0()
-                        .flex_1()
-                        .flex()
-                        .items_center()
-                        .gap(px(space::S2U))
+                    render_fill_row()
                         .child(icon_svg(
                             IconName::Home,
                             target_switcher::HEADER_ICON_PX,
@@ -2636,12 +2636,7 @@ impl DeskApp {
                             })),
                         ))
                         .child(
-                            div()
-                                .min_w_0()
-                                .flex_1()
-                                .flex()
-                                .flex_col()
-                                .gap(px(space::S0_5U))
+                            render_fill_column_compact()
                                 .child(
                                     div()
                                         .text_size(px(type_scale::legacy::T12))
@@ -2707,12 +2702,7 @@ impl DeskApp {
                         this.switch_to_cloud_profile(profile_for_click.clone(), cx);
                     }))
                     .child(
-                        div()
-                            .min_w_0()
-                            .flex_1()
-                            .flex()
-                            .items_center()
-                            .gap(px(space::S2U))
+                        render_fill_row()
                             .child(icon_svg(
                                 IconName::BotCloud,
                                 target_switcher::HEADER_ICON_PX,
@@ -2723,12 +2713,7 @@ impl DeskApp {
                                 })),
                             ))
                             .child(
-                                div()
-                                    .min_w_0()
-                                    .flex_1()
-                                    .flex()
-                                    .flex_col()
-                                    .gap(px(space::S0_5U))
+                                render_fill_column_compact()
                                     .child(
                                         div()
                                             .truncate()
@@ -15267,17 +15252,11 @@ impl DeskApp {
                 );
             }
         }
-        div()
-            .flex_1()
-            .min_h_0()
-            .min_w_0()
-            .flex()
-            .flex_col()
-            .child(render_block_scroll_viewport(
-                "project-overview-scroll",
-                &self.project_overview_scroll,
-                body,
-            ))
+        render_fill_column().child(render_block_scroll_viewport(
+            "project-overview-scroll",
+            &self.project_overview_scroll,
+            body,
+        ))
     }
 
     fn render_project_body(
@@ -15781,12 +15760,7 @@ impl DeskApp {
                                     );
                                 }))
                                 .child(
-                                    div()
-                                        .min_w_0()
-                                        .flex_1()
-                                        .flex()
-                                        .flex_col()
-                                        .gap(px(space::S1U))
+                                    render_fill_column_sm()
                                         .child(
                                             div()
                                                 .text_size(px(type_scale::legacy::T13))
@@ -15869,14 +15843,7 @@ impl DeskApp {
                         body_col,
                     );
 
-                    div()
-                        .flex_1()
-                        .min_h_0()
-                        .w_full()
-                        .flex()
-                        .flex_col()
-                        .overflow_hidden()
-                        .child(list)
+                    render_fill_column_clip().child(list)
                 }
             }
             (_, ProjectTab::Qa) => div()
@@ -16051,12 +16018,7 @@ impl DeskApp {
                     .justify_between()
                     .gap(px(space::S3U))
                     .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .flex()
-                            .flex_col()
-                            .gap(px(space::S1U))
+                        render_fill_column_sm()
                             .child(
                                 div()
                                     .flex()
@@ -16427,12 +16389,7 @@ impl DeskApp {
                         .justify_between()
                         .gap(px(space::S3U))
                         .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .flex()
-                                .flex_col()
-                                .gap(px(space::legacy::PX3))
+                            render_fill_column_dense()
                                 .child(
                                     div()
                                         .flex()
@@ -16558,12 +16515,7 @@ impl DeskApp {
                         .justify_between()
                         .gap(px(space::S3U))
                         .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .flex()
-                                .flex_col()
-                                .gap(px(space::legacy::PX3))
+                            render_fill_column_dense()
                                 .child(
                                     div()
                                         .flex()
@@ -16637,28 +16589,9 @@ impl DeskApp {
                 None => "프로젝트를 먼저 추가해 주세요.".to_string(),
             };
             let target_pid = wf_target_project.map(|(id, _)| id);
-            div()
-                .relative()
-                .w_full()
-                .max_w(px(theme::settings_layout::CARD_MAX_WIDTH_PX))
-                .flex_shrink_0()
-                .p(px(space::S4U))
-                .rounded(px(radius::XL))
-                .bg(rgb(palette.surface_card))
-                .border_1()
-                .border_color(rgba(palette.border_subtle))
-                .shadow(palette.lift_1())
-                .flex()
-                .items_center()
-                .justify_between()
-                .gap(px(space::S3U))
+            render_settings_summary_card(palette)
                 .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .flex()
-                        .flex_col()
-                        .gap(px(space::legacy::PX3))
+                    render_fill_column_dense()
                         .child(
                             div()
                                 .text_size(px(type_scale::legacy::T13))
@@ -16825,12 +16758,7 @@ impl DeskApp {
                 .justify_between()
                 .gap(px(space::S3U))
                 .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .flex()
-                        .flex_col()
-                        .gap(px(space::legacy::PX3))
+                    render_fill_column_dense()
                         .child(
                             div()
                                 .text_size(px(type_scale::legacy::T13))
@@ -16870,28 +16798,9 @@ impl DeskApp {
 
         let agent_config_card = (page == SettingsPage::Flow).then(|| {
             let (btn_bg, btn_fg) = primary_action_style(palette, true);
-            div()
-                .relative()
-                .w_full()
-                .max_w(px(theme::settings_layout::CARD_MAX_WIDTH_PX))
-                .flex_shrink_0()
-                .p(px(space::S4U))
-                .rounded(px(radius::XL))
-                .bg(rgb(palette.surface_card))
-                .border_1()
-                .border_color(rgba(palette.border_subtle))
-                .shadow(palette.lift_1())
-                .flex()
-                .items_center()
-                .justify_between()
-                .gap(px(space::S3U))
+            render_settings_summary_card(palette)
                 .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .flex()
-                        .flex_col()
-                        .gap(px(space::legacy::PX3))
+                    render_fill_column_dense()
                         .child(
                             div()
                                 .text_size(px(type_scale::legacy::T13))
@@ -16962,28 +16871,9 @@ impl DeskApp {
             .children(mobile_pairing_card)
             .when(page == SettingsPage::Native(SettingsTab::General), |body| {
                 body.child(
-                    div()
-                        .relative()
-                        .w_full()
-                        .max_w(px(theme::settings_layout::CARD_MAX_WIDTH_PX))
-                        .flex_shrink_0()
-                        .p(px(space::S4U))
-                        .rounded(px(radius::XL))
-                        .bg(rgb(palette.surface_card))
-                        .border_1()
-                        .border_color(rgba(palette.border_subtle))
-                        .shadow(palette.lift_1())
-                        .flex()
-                        .items_center()
-                        .justify_between()
-                        .gap(px(space::S3U))
+                    render_settings_summary_card(palette)
                         .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .flex()
-                                .flex_col()
-                                .gap(px(space::legacy::PX3))
+                            render_fill_column_dense()
                                 .child(
                                     div()
                                         .text_size(px(type_scale::legacy::T13))
@@ -17038,28 +16928,9 @@ impl DeskApp {
                     })),
                 )
                 .child(
-                    div()
-                        .relative()
-                        .w_full()
-                        .max_w(px(theme::settings_layout::CARD_MAX_WIDTH_PX))
-                        .flex_shrink_0()
-                        .p(px(space::S4U))
-                        .rounded(px(radius::XL))
-                        .bg(rgb(palette.surface_card))
-                        .border_1()
-                        .border_color(rgba(palette.border_subtle))
-                        .shadow(palette.lift_1())
-                        .flex()
-                        .items_center()
-                        .justify_between()
-                        .gap(px(space::S3U))
+                    render_settings_summary_card(palette)
                         .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .flex()
-                                .flex_col()
-                                .gap(px(space::S1U))
+                            render_fill_column_sm()
                                 .child(
                                     div()
                                         .flex()
@@ -17277,15 +17148,7 @@ impl DeskApp {
                                 )),
                         )
                     })
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .min_h_0()
-                            .flex()
-                            .flex_col()
-                            .child(scroll),
-                    ),
+                    .child(render_fill_column().child(scroll)),
             )
     }
 
@@ -17369,77 +17232,19 @@ impl DeskApp {
                 )
             }
             CenterMode::WorkspaceEmpty => self.render_workspace_empty_body(palette, cx),
-            CenterMode::Confirm => div()
-                .flex_1()
-                .min_w_0()
-                .min_h_0()
-                .h_full()
-                .overflow_hidden()
-                .child(self.inbox_pane.clone()),
+            CenterMode::Confirm => render_fill_clip().child(self.inbox_pane.clone()),
             CenterMode::Project => self.render_project_body(palette, cx),
-            CenterMode::Bots => div()
-                .flex_1()
-                .min_w_0()
-                .min_h_0()
-                .h_full()
-                .overflow_hidden()
-                .child(self.bots_pane.clone()),
-            CenterMode::Connections => div()
-                .flex_1()
-                .min_w_0()
-                .min_h_0()
-                .h_full()
-                .overflow_hidden()
-                .child(self.connections_pane.clone()),
-            CenterMode::Schedule => div()
-                .flex_1()
-                .min_w_0()
-                .min_h_0()
-                .h_full()
-                .overflow_hidden()
-                .child(self.schedule_pane.clone()),
-            CenterMode::HealthStudio => div()
-                .flex_1()
-                .min_w_0()
-                .min_h_0()
-                .h_full()
-                .overflow_hidden()
-                .child(self.health_studio_pane.clone()),
-            CenterMode::Reports => div()
-                .flex_1()
-                .min_w_0()
-                .min_h_0()
-                .h_full()
-                .overflow_hidden()
-                .child(self.reports_pane.clone()),
-            CenterMode::Automations => div()
-                .flex_1()
-                .min_w_0()
-                .min_h_0()
-                .h_full()
-                .overflow_hidden()
-                .child(self.automations_pane.clone()),
-            CenterMode::FactoryIncidents => div()
-                .flex_1()
-                .min_w_0()
-                .min_h_0()
-                .h_full()
-                .overflow_hidden()
-                .child(self.factory_incidents_pane.clone()),
-            CenterMode::StudiosThink => div()
-                .flex_1()
-                .min_w_0()
-                .min_h_0()
-                .h_full()
-                .overflow_hidden()
-                .child(self.studios_think_pane.clone()),
-            CenterMode::AgentConfig => div()
-                .flex_1()
-                .min_w_0()
-                .min_h_0()
-                .h_full()
-                .overflow_hidden()
-                .child(self.agent_config_pane.clone()),
+            CenterMode::Bots => render_fill_clip().child(self.bots_pane.clone()),
+            CenterMode::Connections => render_fill_clip().child(self.connections_pane.clone()),
+            CenterMode::Schedule => render_fill_clip().child(self.schedule_pane.clone()),
+            CenterMode::HealthStudio => render_fill_clip().child(self.health_studio_pane.clone()),
+            CenterMode::Reports => render_fill_clip().child(self.reports_pane.clone()),
+            CenterMode::Automations => render_fill_clip().child(self.automations_pane.clone()),
+            CenterMode::FactoryIncidents => {
+                render_fill_clip().child(self.factory_incidents_pane.clone())
+            }
+            CenterMode::StudiosThink => render_fill_clip().child(self.studios_think_pane.clone()),
+            CenterMode::AgentConfig => render_fill_clip().child(self.agent_config_pane.clone()),
             CenterMode::Settings => self.render_settings_body(palette, viewport_width, cx),
         };
 
@@ -17482,14 +17287,7 @@ impl DeskApp {
                     }
                 }),
             );
-            center = div()
-                .flex_1()
-                .min_w_0()
-                .min_h_0()
-                .flex()
-                .flex_col()
-                .child(summary)
-                .child(center);
+            center = render_fill_column().child(summary).child(center);
             if let Some(factory) = detail {
                 let panel = workflow_progress::detail(
                     &progress,
@@ -17515,12 +17313,7 @@ impl DeskApp {
             }
         }
         if unavailable {
-            center = div()
-                .flex_1()
-                .min_w_0()
-                .min_h_0()
-                .flex()
-                .flex_col()
+            center = render_fill_column()
                 .child(
                     div()
                         .px(px(space::S3U))
@@ -17593,14 +17386,7 @@ impl DeskApp {
             );
         }
 
-        div()
-            .flex_1()
-            .min_h_0()
-            .w_full()
-            .flex()
-            .flex_row()
-            .overflow_hidden()
-            .child(center)
+        render_fill_row_clip().child(center)
     }
 
     fn total_working_count(&self) -> usize {
@@ -18962,13 +18748,7 @@ impl Render for DeskApp {
             .bg(rgb(palette.bg))
             .text_color(rgb(palette.fg))
             .child(
-                div()
-                    .flex_1()
-                    .min_h_0()
-                    .w_full()
-                    .flex()
-                    .flex_row()
-                    .overflow_hidden()
+                render_fill_row_clip()
                     .when(self.show_sidebar, |d| {
                         d.child(
                             div()

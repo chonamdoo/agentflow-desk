@@ -1,4 +1,9 @@
 use crate::theme::{component_size, dim};
+use crate::ui_components::{
+    render_fill_column, render_fill_column_compact, render_fill_column_dense,
+    render_row_title_semibold, render_surface_card_column, render_wrap_row_between,
+    render_wrap_row_between_fit,
+};
 use std::ops::Range;
 use std::sync::Arc;
 
@@ -1133,15 +1138,7 @@ impl AutomationsPane {
                             .flex_wrap()
                             .items_center()
                             .gap(px(space::S2_5U))
-                            .child(
-                                div()
-                                    .flex_shrink_0()
-                                    .text_size(px(type_scale::BODY))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(rgb(palette.fg))
-                                    .whitespace_nowrap()
-                                    .child("자동화 관리"),
-                            )
+                            .child(render_row_title_semibold(palette).child("자동화 관리"))
                             .child(self.probe_children("auto-tabs", tabs)),
                     ),
                 )
@@ -1251,12 +1248,7 @@ impl AutomationsPane {
             .justify_between()
             .gap(px(space::S2_5U))
             .child(
-                div()
-                    .min_w_0()
-                    .flex_1()
-                    .flex()
-                    .flex_col()
-                    .gap(px(space::S0_5U))
+                render_fill_column_compact()
                     .child(
                         div()
                             .truncate()
@@ -1394,13 +1386,7 @@ impl AutomationsPane {
             .flex_col()
             .gap(px(space::S2_5U))
             .child(
-                div()
-                    .w_full()
-                    .flex()
-                    .flex_wrap()
-                    .items_center()
-                    .justify_between()
-                    .gap(px(space::S2U))
+                render_wrap_row_between()
                     .child(
                         div()
                             .text_size(px(type_scale::UI))
@@ -1637,12 +1623,7 @@ impl AutomationsPane {
                     .justify_between()
                     .gap(px(space::S2_5U))
                     .child(
-                        div()
-                            .min_w_0()
-                            .flex_1()
-                            .flex()
-                            .flex_col()
-                            .gap(px(space::legacy::PX3))
+                        render_fill_column_dense()
                             .child(
                                 div()
                                     .flex()
@@ -1904,12 +1885,7 @@ impl AutomationsPane {
                     .justify_between()
                     .gap(px(space::S2_5U))
                     .child(
-                        div()
-                            .min_w_0()
-                            .flex_1()
-                            .flex()
-                            .flex_col()
-                            .gap(px(space::legacy::PX3))
+                        render_fill_column_dense()
                             .child(
                                 div()
                                     .flex()
@@ -2010,23 +1986,9 @@ impl AutomationsPane {
             .flex_col()
             .gap(px(space::S3U))
             .child(
-                div()
-                    .w_full()
-                    .p(px(space::S3_5U))
-                    .rounded(px(radius::LG))
-                    .bg(rgb(palette.surface_card))
-                    .border_1()
-                    .border_color(rgba(palette.border_subtle))
-                    .flex()
-                    .flex_col()
-                    .gap(px(space::S2U))
+                render_surface_card_column(palette)
                     .child(
-                        div()
-                            .flex()
-                            .flex_wrap()
-                            .items_center()
-                            .justify_between()
-                            .gap(px(space::S2U))
+                        render_wrap_row_between_fit()
                             .child(
                                 div()
                                     .text_size(px(type_scale::UI))
@@ -2104,16 +2066,7 @@ impl AutomationsPane {
                     ),
             )
             .child(
-                div()
-                    .w_full()
-                    .p(px(space::S3_5U))
-                    .rounded(px(radius::LG))
-                    .bg(rgb(palette.surface_card))
-                    .border_1()
-                    .border_color(rgba(palette.border_subtle))
-                    .flex()
-                    .flex_col()
-                    .gap(px(space::S2U))
+                render_surface_card_column(palette)
                     .child(
                         div()
                             .text_size(px(type_scale::UI))
@@ -2359,16 +2312,16 @@ impl Render for AutomationsPane {
             );
         }
 
-        root.child(div().flex_1().min_w_0().min_h_0().flex().flex_col().child(
-            render_centered_block_scroll_viewport(
+        root.child(
+            render_fill_column().child(render_centered_block_scroll_viewport(
                 "automations-main-scroll",
                 &self.main_scroll,
                 16.0,
                 16.0,
                 16.0,
                 padded_body,
-            ),
-        ))
+            )),
+        )
     }
 }
 

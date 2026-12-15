@@ -1,3 +1,4 @@
+use crate::ui_components::{render_fixed_row_between, render_fixed_wrap_row_tight, render_wrap_row_between_clamped, render_wrap_row_between_fit};
 use crate::theme::{dim};
 use std::collections::BTreeMap;
 use std::ops::Range;
@@ -1016,12 +1017,7 @@ impl Render for McpInstallModal {
                     body = body.child(sec_col);
                 }
 
-                let mut providers_row = div()
-                    .w_full()
-                    .flex_shrink_0()
-                    .flex()
-                    .flex_wrap()
-                    .gap(px(space::S1_5U));
+                let mut providers_row = render_fixed_wrap_row_tight();
                 for (idx, target) in McpMarketplaceProviderTarget::ALL.iter().enumerate() {
                     let active = self.state.target_providers.contains(target);
                     let chosen = *target;
@@ -1080,12 +1076,7 @@ impl Render for McpInstallModal {
                 );
 
                 if !self.state.bot_options.is_empty() {
-                    let mut bots_row = div()
-                        .w_full()
-                        .flex_shrink_0()
-                        .flex()
-                        .flex_wrap()
-                        .gap(px(space::S1_5U));
+                    let mut bots_row = render_fixed_wrap_row_tight();
                     for (idx, (bot_id, bot_title)) in self.state.bot_options.iter().enumerate() {
                         let active = self.state.target_bot_ids.iter().any(|id| id == bot_id);
                         let id_clone = bot_id.clone();
@@ -1206,12 +1197,7 @@ impl Render for McpInstallModal {
                         .flex_col()
                         .gap(px(space::S2U))
                         .child(
-                            div()
-                                .flex()
-                                .flex_wrap()
-                                .items_center()
-                                .justify_between()
-                                .gap(px(space::S2U))
+                            render_wrap_row_between_fit()
                                 .child(
                                     div()
                                         .min_w(px(dim::legacy::D140))
@@ -1289,14 +1275,7 @@ impl Render for McpInstallModal {
                     .flex_col()
                     .gap(px(space::S1_5U))
                     .child(
-                        div()
-                            .w_full()
-                            .min_w_0()
-                            .flex()
-                            .flex_wrap()
-                            .items_center()
-                            .justify_between()
-                            .gap(px(space::S2U))
+                        render_wrap_row_between_clamped()
                             .child(
                                 div()
                                     .min_w(px(dim::legacy::D140))
@@ -1570,12 +1549,7 @@ impl Render for McpInstallModal {
             .flex_col()
             .gap(px(space::S3_5U))
             .child(
-                div()
-                    .flex_shrink_0()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .gap(px(space::S2U))
+                render_fixed_row_between()
                     .child(
                         div()
                             .flex_1()

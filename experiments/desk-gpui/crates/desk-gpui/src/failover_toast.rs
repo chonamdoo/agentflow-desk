@@ -1,3 +1,4 @@
+use crate::ui_components::{render_fill_row};
 use crate::theme::{dim};
 use desk_protocol::ProviderFailoverEvent;
 use gpui::{
@@ -113,12 +114,7 @@ pub fn render_failover_toast(
                 .justify_between()
                 .gap(px(space::S2_5U))
                 .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap(px(space::S2U))
-                        .min_w_0()
-                        .flex_1()
+                    render_fill_row()
                         .child(icon_svg(IconName::Alert, 15.0, Hsla::from(rgb(tone_hex))))
                         .child(
                             div()

@@ -15,6 +15,7 @@ use crate::theme::{
     StatusTone, ThemePalette, danger_pill_colors, primary_action_style, radius, space, status_pill,
     transparent, type_scale,
 };
+use crate::ui_components::{render_fill_column_compact, render_fill_column_sm};
 
 /// Badge copy shown whenever a Mac-local-only feature is disabled in remote VM mode.
 pub const REMOTE_LOCAL_ONLY_BADGE: &str = "원격 VM 모드에서 비활성 (로컬 전용)";
@@ -85,12 +86,7 @@ pub fn render_disconnect_banner(
                         Hsla::from(danger_fg),
                     )))
                     .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .flex()
-                            .flex_col()
-                            .gap(px(space::S0_5U))
+                        render_fill_column_compact()
                             .child(
                                 div()
                                     .text_size(px(type_scale::UI))
@@ -180,12 +176,7 @@ pub fn render_host_mode_banner(
                                 .child("⏸"),
                         )
                         .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .flex()
-                                .flex_col()
-                                .gap(px(space::S0_5U))
+                            render_fill_column_compact()
                                 .child(
                                     div()
                                         .text_size(px(type_scale::UI))
@@ -275,12 +266,7 @@ pub fn render_host_mode_banner(
                                 Hsla::from(danger_fg),
                             )))
                             .child(
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .flex()
-                                    .flex_col()
-                                    .gap(px(space::S0_5U))
+                                render_fill_column_compact()
                                     .child(
                                         div()
                                             .text_size(px(type_scale::UI))
@@ -334,12 +320,7 @@ pub fn render_host_mode_banner(
                             .flex_grow()
                             .child(div().flex_shrink_0().child(icon_svg(IconName::Shield, 15.0, fg)))
                             .child(
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .flex()
-                                    .flex_col()
-                                    .gap(px(space::S0_5U))
+                                render_fill_column_compact()
                                     .child(
                                         div()
                                             .text_size(px(type_scale::UI))
@@ -443,12 +424,7 @@ pub fn render_abort_request_banner(
                         .child(leading_glyph),
                 )
                 .child(
-                    div()
-                        .min_w_0()
-                        .flex_1()
-                        .flex()
-                        .flex_col()
-                        .gap(px(space::S1U))
+                    render_fill_column_sm()
                         .child(
                             div()
                                 .text_size(px(type_scale::UI))
@@ -735,12 +711,7 @@ pub fn render_remote_attach_card_with_local_switch(
                                 .child(step_glyph),
                         )
                         .child(
-                            div()
-                                .min_w_0()
-                                .flex_1()
-                                .flex()
-                                .flex_col()
-                                .gap(px(space::S0_5U))
+                            render_fill_column_compact()
                                 .child(
                                     div()
                                         .text_size(px(type_scale::UI))
