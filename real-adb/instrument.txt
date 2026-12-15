@@ -3,8 +3,8 @@
     installerPackageName=null
 OK (1 test)
 --------- beginning of main
-12-16 02:31:12.511 12511 12527 I PlayAppUpdateE2e: installer=NotFromGooglePlay app=0.7.12(25) server=0.7.14
-12-16 02:31:18.067 12511 12527 I PlayAppUpdateE2e: result title=버전을 확인하지 못했어요 copy=현재 버전을 계속 사용할 수 있어요. 연결을 확인하고 다시 시도하세요.|Google Play에서 설치된 빌드가 아니라 스토어 업데이트를 확인할 수 없어요.
+12-16 02:39:22.820 13303 13320 I PlayAppUpdateE2e: installer=NotFromGooglePlay app=0.7.12(25) server=0.7.14
+12-16 02:39:28.451 13303 13320 I PlayAppUpdateE2e: result title=버전을 확인하지 못했어요 copy=현재 버전을 계속 사용할 수 있어요. 연결을 확인하고 다시 시도하세요.|Google Play에서 설치된 빌드가 아니라 스토어 업데이트를 확인할 수 없어요.
 FATAL=0
 real-0-pairing-0.png
 real-0-pairing-1.png

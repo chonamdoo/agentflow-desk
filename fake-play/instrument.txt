@@ -3,7 +3,7 @@
     installerPackageName=com.android.vending
 OK (1 test)
 --------- beginning of main
-12-16 02:31:34.622 12849 12870 I PlayAppUpdateE2e: server /api/updates current=0.7.14
+12-16 02:39:40.470 13630 13644 I PlayAppUpdateE2e: server /api/updates current=0.7.14
 FATAL=0
 fake-1-update-available.png
 fake-2-install-guide.png
