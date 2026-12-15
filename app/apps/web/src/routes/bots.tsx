@@ -14,7 +14,7 @@ import type {
 } from "@codeden/contracts/bots";
 import { Link, useRouter } from "@tanstack/react-router";
 import { ChevronRight, MessagesSquare } from "lucide-react";
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import type { BotCardItem, CardTicketDispatch } from "@/components/bots/bot-cards";
 import { BotCharacter, deriveBotCharacterState } from "@/components/bots/bot-character";
 import {
@@ -86,7 +86,7 @@ import { BotPackInstallerModal } from "@/components/bots/p45-pages/BotPackInstal
 import { BotPagesViewer, PreviewBlobLru } from "@/components/bots/p45-pages/BotPagesViewer";
 import { usePagePreview } from "@/components/bots/p45-pages/use-page-preview";
 import { MobileNavButton } from "@/components/shell/mobile-nav";
-import { ActionSheetDialog, Button } from "@/components/ui/design-system";
+import { ActionSheetDialog, Button, Textarea } from "@/components/ui/design-system";
 import { useI18n } from "@/lib/i18n";
 import { onBotChatMessageEvent, onBotEvent, onLiveEvent } from "@/lib/realtime";
 import { useViewport } from "@/lib/viewport";
@@ -262,6 +262,9 @@ function ScopedBotsPage({
   const [installingPackId, setInstallingPackId] = useState<string | null>(null);
   const [lastDispatchedTicket, setLastDispatchedTicket] = useState<string | null>(null);
   const [dispatchError, setDispatchError] = useState<string | null>(null);
+  const dispatchErrorRef = useRef<HTMLDivElement | null>(null);
+  const [dispatchErrorOverflow, setDispatchErrorOverflow] = useState(false);
+  const [dispatchErrorOpen, setDispatchErrorOpen] = useState(false);
   const [createModalOpen, setCreateModalOpen] = useState(initialOpenCreate);
   const [createInitialDraft, setCreateInitialDraft] = useState<{
     readonly displayName: string;
@@ -1441,9 +1444,25 @@ function ScopedBotsPage({
     };
   }, []);
 
+  useLayoutEffect(() => {
+    const el = dispatchErrorRef.current;
+    if (!dispatchError || !el) {
+      setDispatchErrorOverflow(false);
+      setDispatchErrorOpen(false);
+      return;
+    }
+    const measure = () => setDispatchErrorOverflow(el.scrollHeight > el.clientHeight + 1);
+    measure();
+    const observer = new ResizeObserver(measure);
+    observer.observe(el);
+    return () => observer.disconnect();
+  }, [dispatchError]);
+
+  const estopBusyRef = useRef(false);
   const handleToggleEstop = useCallback(
     (button: HTMLButtonElement) => {
-      if (estopBusy) return;
+      if (estopBusyRef.current) return;
+      estopBusyRef.current = true;
       const nextActive = !(status?.estop ?? false);
       button.focus({ preventScroll: true });
       setEstopBusy(true);
@@ -1452,6 +1471,7 @@ function ScopedBotsPage({
         nextActive,
         nextActive ? "owner_ui_estop_engage" : "owner_ui_estop_release",
       ).then((result) => {
+        estopBusyRef.current = false;
         setEstopBusy(false);
         if (!result.ok) {
           setDispatchError(result.error);
@@ -1468,7 +1488,7 @@ function ScopedBotsPage({
         triggerRefresh();
       });
     },
-    [estopBusy, status?.estop, triggerRefresh],
+    [status?.estop, triggerRefresh],
   );
 
   const handleCreateBot = useCallback(
@@ -1654,6 +1674,9 @@ function ScopedBotsPage({
       data-testid="estop-toggle-btn"
       aria-disabled={estopBusy}
       pending={estopBusy}
+      onKeyDown={(event) => {
+        if (event.repeat && (event.key === "Enter" || event.key === " ")) event.preventDefault();
+      }}
       onClick={(event) => handleToggleEstop(event.currentTarget)}
     >
       {status?.estop ? "전체 봇 다시 켜기" : "전체 봇 멈춤"}
@@ -1662,7 +1685,10 @@ function ScopedBotsPage({
 
   return (
     <div className="flex min-h-0 flex-1 flex-col" data-testid="bots-page">
-      <div className="flex max-h-[50%] shrink-0 flex-wrap items-center gap-x-[var(--s3u)] gap-y-[var(--s1u)] overflow-y-auto scroll-thin border-b border-line bg-s1 px-[var(--s4u)] py-[var(--s2u)]">
+      <div
+        data-keep-focus
+        className="flex max-h-[50%] shrink-0 flex-wrap items-center gap-x-[var(--s3u)] gap-y-[var(--s1u)] overflow-y-auto scroll-thin border-b border-line bg-s1 px-[var(--s4u)] py-[var(--s2u)]"
+      >
         <header className="flex items-center gap-[var(--s2u)]">
           <MobileNavButton />
           <h1 className="sr-only">봇</h1>
@@ -1696,7 +1722,7 @@ function ScopedBotsPage({
         </header>
 
         <div
-          className={`flex min-w-0 grow basis-fit flex-wrap items-center gap-[var(--s2u)] text-xs ${
+          className={`flex min-w-0 grow flex-wrap items-center gap-[var(--s2u)] text-xs ${
             status?.estop ? "text-destructive" : "text-muted-foreground"
           }`}
           data-testid="bots-status-bar"
@@ -1746,18 +1772,29 @@ function ScopedBotsPage({
       </div>
       {dispatchError ? (
         <div
-          role="alert"
-          data-testid="bots-dispatch-error"
-          className="flex max-h-[25%] min-h-0 shrink-0 flex-col px-[var(--s4u)] py-[var(--s1u)]"
+          data-keep-focus
+          className="flex max-h-[25%] min-h-0 shrink-0 flex-col items-start gap-[var(--s1u)] px-[var(--s4u)] py-[var(--s1u)]"
         >
-          <textarea
-            readOnly
-            rows={1}
-            aria-label="운영 오류 전체 내용"
-            data-testid="bots-dispatch-error-text"
-            value={dispatchError}
-            className="field-sizing-content min-h-0 w-full flex-1 resize-none overflow-y-auto scroll-thin bg-transparent wrap-anywhere text-xs font-medium text-destructive outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring/60"
-          />
+          <div
+            ref={dispatchErrorRef}
+            role="alert"
+            data-testid="bots-dispatch-error"
+            className="min-h-0 w-full overflow-hidden wrap-anywhere text-xs font-medium text-destructive"
+          >
+            {dispatchError}
+          </div>
+          {dispatchErrorOverflow ? (
+            <Button
+              type="button"
+              size="sm"
+              variant="outline"
+              className="shrink-0 max-md:h-[var(--sz-control-lg)]"
+              data-testid="bots-dispatch-error-more"
+              onClick={() => setDispatchErrorOpen(true)}
+            >
+              오류 전체 보기
+            </Button>
+          ) : null}
         </div>
       ) : null}
       <div
@@ -2222,6 +2259,20 @@ function ScopedBotsPage({
               </div>
             </div>
           </form>
+        </ActionSheetDialog>
+        <ActionSheetDialog
+          open={dispatchErrorOpen && dispatchError !== null}
+          onOpenChange={setDispatchErrorOpen}
+          testId="bots-dispatch-error-dialog"
+          title="운영 오류"
+        >
+          <Textarea
+            readOnly
+            aria-label="운영 오류 전체 내용"
+            data-testid="bots-dispatch-error-text"
+            value={dispatchError ?? ""}
+            className="h-[50dvh] resize-none field-sizing-fixed text-xs wrap-anywhere"
+          />
         </ActionSheetDialog>
       </div>
     </div>

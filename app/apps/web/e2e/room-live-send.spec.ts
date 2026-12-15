@@ -273,12 +273,25 @@ for (const [width, height] of [
         await more.press("Enter");
         if (height === 320) await stop.scrollIntoViewIfNeeded();
         else await expect(stop).toBeInViewport({ ratio: 1 });
+        const estopPosts: string[] = [];
+        page.on("request", (req) => {
+          if (req.method() === "POST" && req.url().endsWith("/api/bots/estop")) {
+            estopPosts.push(req.url());
+          }
+        });
         const bounds = await stop.boundingBox();
         if (!bounds) throw new Error("Missing stop control");
-        await page.mouse.move(bounds.x + bounds.width / 2, bounds.y + bounds.height / 2);
+        const pointer = { x: bounds.x + bounds.width / 2, y: bounds.y + bounds.height / 2 };
+        await page.mouse.move(pointer.x, pointer.y);
         await page.mouse.down();
         await page.keyboard.press("Shift+Tab");
         await expect(more).toBeFocused();
+        const pressed = await stop.boundingBox();
+        if (!pressed) throw new Error("Missing pressed stop control");
+        expect(pointer.x).toBeGreaterThan(pressed.x);
+        expect(pointer.x).toBeLessThan(pressed.x + pressed.width);
+        expect(pointer.y).toBeGreaterThan(pressed.y);
+        expect(pointer.y).toBeLessThan(pressed.y + pressed.height);
         const longError =
           height === 320 ? "게이트웨이에서 응답을 받을 수 없습니다. ".repeat(40) : undefined;
         const outage = proxy.holdUnavailable(longError);
@@ -297,33 +310,46 @@ for (const [width, height] of [
         await expect(alert).toBeInViewport({ ratio: 1 });
         if (longError) {
           await expect(alert).toContainText(longError.trim());
-          const alertText = page.getByTestId("bots-dispatch-error-text");
-          await expect(alertText).toHaveValue(longError);
-          const remaining = () =>
-            alertText.evaluate((el) => el.scrollHeight - el.clientHeight - el.scrollTop);
-          expect(await remaining()).toBeGreaterThan(0);
           const content = page.getByTestId("bots-content-scroll");
           const contentBox = await content.boundingBox();
           if (!contentBox) throw new Error("Missing content scroll");
           const visibleContent =
             Math.min(height, contentBox.y + contentBox.height) - Math.max(0, contentBox.y);
           expect(visibleContent).toBeGreaterThanOrEqual(64);
+          const showAll = page.getByTestId("bots-dispatch-error-more");
           await page.keyboard.press("Tab");
+          await expect(showAll).toBeFocused();
+          await page.keyboard.press("Enter");
+          const alertText = page.getByTestId("bots-dispatch-error-text");
+          await expect(alertText).toHaveValue(longError);
+          await alertText.press("Home");
           await expect(alertText).toBeFocused();
-          for (let i = 0; i < 80 && (await remaining()) > 1; i += 1) {
-            await page.keyboard.press("PageDown");
-          }
-          expect(await remaining()).toBeLessThanOrEqual(1);
+          await expect
+            .poll(async () => {
+              await page.keyboard.press("PageDown");
+              return alertText.evaluate((el) => el.scrollHeight - el.clientHeight - el.scrollTop);
+            })
+            .toBeLessThanOrEqual(1);
+          await page.keyboard.press("Escape");
+          await expect(showAll).toBeFocused();
           await page.keyboard.press("Shift+Tab");
+        } else {
+          await expect(page.getByTestId("bots-dispatch-error-more")).toHaveCount(0);
         }
         await expect(stop).toBeFocused();
         await expect(stop).toBeEnabled();
         await expect(input).toBeEnabled();
         await expect(input).toHaveValue("유지할 초안");
-        await page.keyboard.press("Enter");
+        const postsBeforeRetry = estopPosts.length;
+        await page.keyboard.down("Enter");
+        await expect(stop).toHaveAccessibleName("전체 봇 다시 켜기");
+        await expect(stop).toBeEnabled();
+        await page.keyboard.down("Enter");
+        await page.keyboard.up("Enter");
         await expect(stop).toHaveAccessibleName("전체 봇 다시 켜기");
         await expect(stop).toBeFocused();
         await expect(input).toBeDisabled();
+        expect(estopPosts.length - postsBeforeRetry).toBe(1);
         await page.keyboard.press("Enter");
         await expect(more).toBeFocused();
         await expect(input).toBeEnabled();

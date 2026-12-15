@@ -425,6 +425,7 @@ test("S-03: Bot Platform full flow (pack install, routine toggle, L0->L2, direct
 
     await expectSeparateRegions();
     await expect(estopBtn).toBeFocused();
+    await expect(estopBtn).toBeEnabled();
     await estopBtn.press("Enter");
     await expect(statusBar).toContainText("정상 동작 중");
     await expect(more).toBeFocused();

@@ -1415,6 +1415,7 @@ export function BotWorkspace({
     const resuming = wasStopped.current && !estopActive;
     wasStopped.current = estopActive;
     if (!triggerChanged && resuming && document.activeElement !== document.body) return;
+    if (!triggerChanged && document.activeElement?.closest("[data-keep-focus]")) return;
     if (selectedView !== "bot" || !activeHandle || runPromptInputDisabled) return;
     const saved = useBotDraftStore.getState().readDraft(activeHandle);
     const shouldFocus = triggerChanged || saved?.wasFocused !== false;
