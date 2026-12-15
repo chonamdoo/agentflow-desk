@@ -18,7 +18,6 @@ import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollTo
 import androidx.compose.ui.test.performTextClearance
-import androidx.test.core.app.ActivityScenario
 import androidx.test.core.app.ApplicationProvider
 import androidx.test.platform.app.InstrumentationRegistry
 import com.agentflow.mobile.MainActivity
@@ -182,7 +181,7 @@ class BriefingHomeGuideRealServerE2eTest {
         val launchIntent = Intent(Intent.ACTION_VIEW, Uri.parse(pairUri), context, MainActivity::class.java)
         lateinit var beforeExamples: ServerLedgerState
 
-        ActivityScenario.launch<MainActivity>(launchIntent).use {
+        composeRule.withRealServerMainActivity(launchIntent) {
             val pairingLabels = listOf(
                 "코드가 같습니다",
                 "주소가 같습니다",

@@ -21,7 +21,6 @@ import androidx.compose.ui.test.performScrollToNode
 import androidx.compose.ui.test.performTouchInput
 import androidx.compose.ui.test.swipeUp
 import androidx.compose.ui.unit.dp
-import androidx.test.core.app.ActivityScenario
 import androidx.test.core.app.ApplicationProvider
 import androidx.test.platform.app.InstrumentationRegistry
 import com.agentflow.mobile.MainActivity
@@ -40,7 +39,7 @@ class HomeTopChromeRealServerE2eTest {
         val context = ApplicationProvider.getApplicationContext<Context>()
         val launchIntent = Intent(Intent.ACTION_VIEW, Uri.parse(pairUri), context, MainActivity::class.java)
 
-        ActivityScenario.launch<MainActivity>(launchIntent).use {
+        composeRule.withRealServerMainActivity(launchIntent) {
             logSafeScreen("after_launch")
             completeInitialPairing()
             logSafeScreen("after_pairing_home")

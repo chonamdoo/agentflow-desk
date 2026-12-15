@@ -257,7 +257,9 @@ fun BoardScreen(
             item {
                 EmptyStateCard(
                     title = feedError.kind.titleKo(),
-                    body = feedError.message,
+                    body = formatApprovalReadErrorBody(
+                        ApprovalScreenReadState.Error(feedError.kind, feedError.message, feedError.httpStatus),
+                    ),
                     actionLabel = "다시 시도",
                     onAction = onRetry,
                 )
