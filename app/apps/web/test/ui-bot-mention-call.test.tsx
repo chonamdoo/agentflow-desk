@@ -135,7 +135,9 @@ describe("UI SSOT bot mention popup, bot call cards, and workflow navigation", (
       "➤ 질문 대상 리서치 봇 · PR 상태 확인",
     );
     expect(screen.getByTestId("bot-call-card-list").textContent).toContain("운영 봇");
-    expect(screen.getByTestId("bot-call-card-list").textContent).toContain("Re: 테스트 통과했습니다");
+    expect(screen.getByTestId("bot-call-card-list").textContent).toContain(
+      "Re: 테스트 통과했습니다",
+    );
   });
 
   it("wires @ mention popup, mention pills, and bot-call cards inside BotWorkspace", () => {
@@ -224,6 +226,8 @@ describe("UI SSOT bot mention popup, bot call cards, and workflow navigation", (
     const workflowCard = await screen.findByTestId("settings-coding-workflow-card");
     const wrapper = workflowCard.closest("#af-workflow");
     expect(wrapper).toBeTruthy();
-    expect(wrapper?.previousElementSibling).toBeNull();
+    const subtitle = screen.getByTestId("settings-section-subtitle");
+    expect(subtitle.previousElementSibling).toBe(screen.getByTestId("settings-section-heading"));
+    expect(wrapper?.previousElementSibling).toBe(subtitle);
   });
 });
