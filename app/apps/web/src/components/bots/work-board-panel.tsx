@@ -10,6 +10,7 @@ import {
   AF_BTN_SECONDARY,
   AF_INPUT_CLASS,
   AF_SURFACE_CARD,
+  BotFilterButton,
   TONE_VARS,
   ToneBadge,
 } from "./bot-design-tokens";
@@ -112,7 +113,7 @@ function renderTruthRow(row: WorkBoardRow, asOf: number, onSelectBot?: (botId: s
           <button
             type="button"
             onClick={() => onSelectBot(row.botId as string)}
-            className="shrink-0 font-medium text-[var(--accent)] hover:underline"
+            className="shrink-0 font-medium text-[var(--brand-accent)] hover:underline"
           >
             봇 보기
           </button>
@@ -177,23 +178,18 @@ export function WorkBoardPanel({
       </header>
 
       <div className="flex flex-wrap gap-1.5 text-[11px]">
-        <button
-          type="button"
-          onClick={() => setActiveBucket("all")}
-          className={`${AF_BTN_SECONDARY} px-2.5 py-1 ${activeBucket === "all" ? "border-[var(--accent)] text-foreground" : ""}`}
-        >
+        <BotFilterButton active={activeBucket === "all"} onClick={() => setActiveBucket("all")}>
           전체 ({visibleRows.length})
-        </button>
+        </BotFilterButton>
         {BUCKET_META.map((meta) => (
-          <button
+          <BotFilterButton
             key={meta.id}
-            type="button"
+            active={activeBucket === meta.id}
             data-testid={`work-board-tab-${meta.id}`}
             onClick={() => setActiveBucket(meta.id)}
-            className={`${AF_BTN_SECONDARY} px-2.5 py-1 ${activeBucket === meta.id ? "border-[var(--accent)] text-foreground" : ""}`}
           >
             {meta.label} ({grouped[meta.id].length})
-          </button>
+          </BotFilterButton>
         ))}
       </div>
 

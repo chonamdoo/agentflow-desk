@@ -208,7 +208,13 @@ describe("BP-3: BotImportPanel", () => {
       const { container } = render(
         <BotImportPanel open onCommitted={onCommitted} onClose={onClose} />,
       );
-      fireEvent.click(screen.getByTestId("import-source-bundle-tab"));
+      const link = screen.getByTestId("import-source-link-tab");
+      const bundle = screen.getByTestId("import-source-bundle-tab");
+      expect(link.getAttribute("aria-pressed")).toBe("true");
+      expect(bundle.getAttribute("aria-pressed")).toBe("false");
+      fireEvent.click(bundle);
+      expect(link.getAttribute("aria-pressed")).toBe("false");
+      expect(bundle.getAttribute("aria-pressed")).toBe("true");
       fireEvent.change(screen.getByLabelText("봇 설정 붙여넣기"), {
         target: { value: "agents:\n  - id: research-desk\n    name: Research Desk" },
       });
