@@ -927,7 +927,7 @@ async fn handle_claim_repro_lease(
             let view = OncallReproPlanView::from_binding(plan, Some(&binding));
             json_response_opts(
                 StatusCode::OK,
-                &json!({ "plan": view, "lease": binding }),
+                &json!({ "plan": view, "lease": sanitize_binding(&binding) }),
                 ctx.csp_host,
                 ctx.skip_csp,
             )
@@ -2217,7 +2217,7 @@ fn cleanup_plan_run(
             format!("Repro plan '{plan_id}' was not found."),
         ));
     };
-    let binding = close_qa_request(plan_id)?;
+    let binding = close_qa_request(plan_id)?.map(|b| sanitize_binding(&b));
     let artifacts_removed = remove_plan_artifacts_dir(data_dir, plan_id)?;
     if entry.cleanup_receipt.is_some() {
         return Ok((entry.clone(), binding));

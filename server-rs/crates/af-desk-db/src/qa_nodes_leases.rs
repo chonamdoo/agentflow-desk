@@ -7,7 +7,7 @@ use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::{Value, json};
 
 use crate::migrate::{DbError, DeskDb};
-use crate::qa_oncall_repro::{ONCALL_REPRO_NOT_REPRODUCED_CODE, ONCALL_REPRO_SUITE_ID};
+use crate::qa_oncall_repro::{ONCALL_REPRO_NOT_REPRODUCED_CODE, ONCALL_REPRO_QA_KIND};
 use crate::write::{
     append_event_on_conn, get_qa_attempt_on_conn, is_valid_sha256_hex, new_uuid,
     normalize_qa_verdict, now_iso, sha256_lower_hex, validate_qa_attempt_number,
@@ -603,6 +603,7 @@ struct RequestCommitRow {
     state: String,
     discarded_at: Option<String>,
     required_platforms: Vec<String>,
+    kind: String,
 }
 
 struct NodeCommitRow {
@@ -767,7 +768,7 @@ fn load_request_for_commit(
     let row = conn
         .query_row(
             "SELECT project_id, af_run, card_key, commit_sha, suite_id, suite_version,
-                    expected_artifacts_json, state, discarded_at, required_platforms_json
+                    expected_artifacts_json, state, discarded_at, required_platforms_json, kind
              FROM qa_requests WHERE request_id = ?1 LIMIT 1",
             [request_id],
             |r| {
@@ -783,6 +784,7 @@ fn load_request_for_commit(
                     state: r.get(7)?,
                     discarded_at: r.get(8)?,
                     required_platforms: parse_string_vec(Some(&plats_raw)),
+                    kind: r.get(10)?,
                 })
             },
         )
@@ -2688,7 +2690,7 @@ impl DeskDb {
                         expected_artifact_sha256: expected_artifact_sha256.as_deref(),
                         catalog_ids,
                         pinned_device: row.device_id.as_deref(),
-                        oncall_repro: req.suite_id == ONCALL_REPRO_SUITE_ID,
+                        oncall_repro: req.kind == ONCALL_REPRO_QA_KIND,
                     },
                     &parsed,
                 );
