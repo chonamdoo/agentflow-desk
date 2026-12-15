@@ -127,9 +127,11 @@ export const useLayoutStore = create<LayoutState>()(
       toggleSidebar: () => set((s) => ({ sidebarCollapsed: !s.sidebarCollapsed })),
       setRightWidth: (w) => set({ rightWidth: clamp(w, RIGHT.min, RIGHT.max) }),
       setActiveRightSessionId: (sessionId) =>
-        set((s) =>
-          s.activeRightSessionId === sessionId ? s : { activeRightSessionId: sessionId },
-        ),
+        set((s) => {
+          if (s.activeRightSessionId === sessionId) return s;
+          if (s.activeRightSessionId === null) return { activeRightSessionId: sessionId };
+          return { activeRightSessionId: sessionId, rightSheetOpen: false };
+        }),
       toggleRight: (open, sessionId) =>
         set((s) => {
           const next = open ?? !s.rightOpen;
@@ -153,6 +155,7 @@ export const useLayoutStore = create<LayoutState>()(
       openChildThread: (sessionId, threadId, focusItemId) =>
         set({
           childThread: { sessionId, threadId, ...(focusItemId ? { focusItemId } : {}) },
+          activeRightSessionId: sessionId,
           rightTab: "thread",
           rightOpen: true,
           rightSheetOpen: true,
@@ -160,6 +163,7 @@ export const useLayoutStore = create<LayoutState>()(
       openSideChat: (parentSessionId, sessionId) =>
         set({
           sideChat: { parentSessionId, sessionId },
+          activeRightSessionId: parentSessionId,
           rightTab: "side-chat",
           rightOpen: true,
           rightSheetOpen: true,
