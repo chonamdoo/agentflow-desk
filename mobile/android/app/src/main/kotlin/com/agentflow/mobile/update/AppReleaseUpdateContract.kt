@@ -4,12 +4,23 @@ import android.content.Context
 import android.os.Build
 import androidx.compose.runtime.Immutable
 import com.agentflow.mobile.BuildConfig
+import com.google.android.gms.tasks.Task
+import com.google.android.play.core.appupdate.AppUpdateInfo
+import com.google.android.play.core.appupdate.AppUpdateManager
+import com.google.android.play.core.install.InstallException
+import com.google.android.play.core.install.model.InstallErrorCode
+import com.google.android.play.core.install.model.InstallStatus
+import com.google.android.play.core.install.model.UpdateAvailability
 import dagger.hilt.android.qualifiers.ApplicationContext
+import javax.inject.Inject
+import javax.inject.Singleton
+import kotlin.coroutines.resume
+import kotlin.coroutines.resumeWithException
 import kotlinx.collections.immutable.ImmutableList
 import kotlinx.collections.immutable.persistentListOf
 import kotlinx.collections.immutable.toImmutableList
-import javax.inject.Inject
-import javax.inject.Singleton
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.suspendCancellableCoroutine
 
 enum class AppReleaseChannel(val labelKo: String) {
     GOOGLE_PLAY("Google Play"),
@@ -229,25 +240,104 @@ sealed interface AppInstallerVerification {
 @Singleton
 class GooglePlayAppReleaseUpdateSource @Inject constructor(
     @param:ApplicationContext private val context: Context,
+    private val appUpdateManager: AppUpdateManager,
 ) : AppReleaseUpdateSource {
 
     override fun installedBuild(): AppReleaseInstalledBuild = AppReleaseInstalledBuild.current()
 
-    override suspend fun checkForAppUpdate(installed: AppReleaseInstalledBuild): AppReleaseCheckOutcome =
-        when (verifyInstaller(context, installed.packageName, Build.VERSION.SDK_INT)) {
-            AppInstallerVerification.UnsupportedSdk -> AppReleaseCheckOutcome.Unavailable(
-                detail = "Android 11 미만 기기에서는 설치 출처 확인이 제한되어 Google Play 업데이트를 자동 판정할 수 없어요.",
-            )
-            AppInstallerVerification.NotFromGooglePlay -> AppReleaseCheckOutcome.Unavailable(
-                detail = "Google Play에서 설치된 빌드가 아니라 스토어 업데이트를 확인할 수 없어요.",
-            )
-            AppInstallerVerification.VerifiedGooglePlay -> AppReleaseCheckOutcome.Unavailable(
-                detail = "Google Play 스토어 버전 조회가 아직 연결되지 않았어요.",
-            )
+    override suspend fun checkForAppUpdate(installed: AppReleaseInstalledBuild): AppReleaseCheckOutcome {
+        if (verifyInstaller(context, installed.packageName, Build.VERSION.SDK_INT) == AppInstallerVerification.NotFromGooglePlay) {
+            return AppReleaseCheckOutcome.Unavailable(detail = NOT_FROM_PLAY_DETAIL)
         }
+        val info = try {
+            appUpdateManager.appUpdateInfo.awaitResult()
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (error: Exception) {
+            return mapPlayFailure(error)
+        }
+        return mapPlayInfo(info, installed, System.currentTimeMillis())
+    }
 
     companion object {
         const val GOOGLE_PLAY_PACKAGE = "com.android.vending"
+
+        internal const val NOT_FROM_PLAY_DETAIL = "Google Play에서 설치된 빌드가 아니라 스토어 업데이트를 확인할 수 없어요."
+        internal const val PLAY_UNAVAILABLE_DETAIL = "이 기기에서 Google Play 업데이트 정보를 사용할 수 없어요."
+        internal const val PLAY_UNKNOWN_DETAIL = "Google Play가 이 기기의 업데이트 가능 여부를 알려 주지 않았어요."
+        internal const val PLAY_IN_PROGRESS_DETAIL = "Google Play에서 업데이트를 진행하고 있어요. 설치가 끝난 뒤 앱을 다시 열면 새 버전을 확인할 수 있어요."
+        internal const val PLAY_ERROR_DETAIL = "Google Play 업데이트 정보를 가져오지 못했어요."
+
+        private val inProgressInstallStatuses = setOf(
+            InstallStatus.PENDING,
+            InstallStatus.DOWNLOADING,
+            InstallStatus.DOWNLOADED,
+            InstallStatus.INSTALLING,
+        )
+
+        internal fun mapPlayInfo(
+            info: AppUpdateInfo,
+            installed: AppReleaseInstalledBuild,
+            nowEpochMs: Long,
+        ): AppReleaseCheckOutcome = mapPlayInfo(
+            packageName = info.packageName(),
+            updateAvailability = info.updateAvailability(),
+            installStatus = info.installStatus(),
+            availableVersionCode = info.availableVersionCode(),
+            installed = installed,
+            nowEpochMs = nowEpochMs,
+        )
+
+        internal fun mapPlayInfo(
+            packageName: String?,
+            updateAvailability: Int,
+            installStatus: Int,
+            availableVersionCode: Int,
+            installed: AppReleaseInstalledBuild,
+            nowEpochMs: Long,
+        ): AppReleaseCheckOutcome {
+            if (packageName != installed.packageName) {
+                return AppReleaseCheckOutcome.Unavailable(detail = PLAY_UNKNOWN_DETAIL)
+            }
+            if (installStatus in inProgressInstallStatuses) {
+                return AppReleaseCheckOutcome.Unavailable(detail = PLAY_IN_PROGRESS_DETAIL)
+            }
+            return when (updateAvailability) {
+                UpdateAvailability.UPDATE_AVAILABLE -> {
+                    val versionCode = availableVersionCode.toLong()
+                    if (versionCode <= installed.versionCode) {
+                        AppReleaseCheckOutcome.Unavailable(detail = PLAY_UNKNOWN_DETAIL)
+                    } else {
+                        AppReleaseCheckOutcome.Available(
+                            AppReleaseAvailability(
+                                versionName = "빌드 $versionCode",
+                                versionCode = versionCode,
+                                channel = AppReleaseChannel.GOOGLE_PLAY,
+                                checkedAtEpochMs = nowEpochMs,
+                            ),
+                        )
+                    }
+                }
+                UpdateAvailability.UPDATE_NOT_AVAILABLE -> AppReleaseCheckOutcome.Current(nowEpochMs)
+                UpdateAvailability.DEVELOPER_TRIGGERED_UPDATE_IN_PROGRESS ->
+                    AppReleaseCheckOutcome.Unavailable(detail = PLAY_IN_PROGRESS_DETAIL)
+                else -> AppReleaseCheckOutcome.Unavailable(detail = PLAY_UNKNOWN_DETAIL)
+            }
+        }
+
+        internal fun mapPlayFailure(error: Throwable): AppReleaseCheckOutcome.Unavailable {
+            val code = (error as? InstallException)?.errorCode
+            val detail = when (code) {
+                InstallErrorCode.ERROR_APP_NOT_OWNED -> NOT_FROM_PLAY_DETAIL
+                InstallErrorCode.ERROR_API_NOT_AVAILABLE,
+                InstallErrorCode.ERROR_PLAY_STORE_NOT_FOUND,
+                InstallErrorCode.ERROR_INSTALL_UNAVAILABLE,
+                InstallErrorCode.ERROR_INSTALL_NOT_ALLOWED,
+                -> PLAY_UNAVAILABLE_DETAIL
+                else -> PLAY_ERROR_DETAIL
+            }
+            return AppReleaseCheckOutcome.Unavailable(detail = detail)
+        }
 
         internal fun verifyInstaller(
             context: Context,
@@ -265,6 +355,17 @@ class GooglePlayAppReleaseUpdateSource @Inject constructor(
             } else {
                 AppInstallerVerification.NotFromGooglePlay
             }
+        }
+    }
+}
+
+internal suspend fun <T> Task<T>.awaitResult(): T = suspendCancellableCoroutine { continuation ->
+    addOnCompleteListener({ runnable -> runnable.run() }) { task ->
+        val failure = task.exception
+        when {
+            failure != null -> continuation.resumeWithException(failure)
+            task.isCanceled -> continuation.cancel()
+            else -> continuation.resume(task.result)
         }
     }
 }

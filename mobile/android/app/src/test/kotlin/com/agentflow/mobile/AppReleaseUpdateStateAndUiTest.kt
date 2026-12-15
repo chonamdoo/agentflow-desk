@@ -58,6 +58,7 @@ import com.agentflow.mobile.update.AppReleaseUpdateSource
 import com.agentflow.mobile.update.AppReleaseUpdateUiState
 import com.agentflow.mobile.update.AppReleaseUpdateViewModel
 import com.agentflow.mobile.update.GooglePlayAppReleaseUpdateSource
+import com.google.android.play.core.appupdate.testing.FakeAppUpdateManager
 import kotlin.math.roundToInt
 import kotlinx.collections.immutable.persistentListOf
 import kotlinx.coroutines.CompletableDeferred
@@ -119,8 +120,10 @@ class AppReleaseUpdateStateAndUiTest {
     @Test
     fun googlePlaySourceDistinguishesSdkLimitAndNeverFakesCurrent() = runTest {
         val context = ApplicationProvider.getApplicationContext<android.content.Context>()
-        val source = GooglePlayAppReleaseUpdateSource(context)
+        val playManager = FakeAppUpdateManager(context)
+        val source = GooglePlayAppReleaseUpdateSource(context, playManager)
         val installed = source.installedBuild()
+        playManager.setUpdateAvailable(installed.versionCode.toInt() + 1)
         assertEquals(BuildConfig.VERSION_NAME, installed.versionName)
         assertEquals(BuildConfig.VERSION_CODE.toLong(), installed.versionCode)
         assertEquals(
