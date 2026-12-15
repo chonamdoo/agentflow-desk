@@ -1927,7 +1927,7 @@ async fn c44_oncall_repro_deduplicates_fences_lease_generation_rejects_late_resu
     assert_eq!(dup_lease["error"]["code"], "lease_already_active");
 
     tokio::time::sleep(Duration::from_millis(160)).await;
-    let store_path = root.join("data/oncall-repro/repro-runs.json");
+    let store_path = root.join("data/oncall-repro/runs.json");
     let before_expired_bytes = fs::read(&store_path).expect("read store before expired results");
     for outcome in ["reproduced", "failed", "timed_out"] {
         let (st_late_exp, _, late_exp) = send_request_raw(
