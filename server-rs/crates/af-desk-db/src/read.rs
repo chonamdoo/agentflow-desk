@@ -1005,6 +1005,16 @@ impl DeskDb {
         project_id: Option<&str>,
         limit: usize,
     ) -> Result<Vec<InboxItemRecord>, DbError> {
+        self.list_inbox_for_session(status, project_id, None, limit)
+    }
+
+    pub fn list_inbox_for_session(
+        &self,
+        status: Option<&str>,
+        project_id: Option<&str>,
+        session_id: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<InboxItemRecord>, DbError> {
         let clamped = crate::validation::clamp_page_limit(limit);
         self.with_conn(|conn| {
             let mut clauses = Vec::new();
@@ -1016,6 +1026,10 @@ impl DeskDb {
             if let Some(pid) = project_id {
                 args.push(SqlValue::Text(pid.to_string()));
                 clauses.push(format!("project_id = ?{}", args.len()));
+            }
+            if let Some(sid) = session_id {
+                args.push(SqlValue::Text(sid.to_string()));
+                clauses.push(format!("session_id = ?{}", args.len()));
             }
             let where_sql = if clauses.is_empty() {
                 String::new()
