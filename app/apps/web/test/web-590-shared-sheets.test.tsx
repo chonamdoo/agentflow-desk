@@ -1,4 +1,11 @@
-import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import {
+  createMemoryHistory,
+  createRootRoute,
+  createRoute,
+  createRouter,
+  RouterProvider,
+} from "@tanstack/react-router";
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   type BotRoomSummary,
@@ -19,6 +26,7 @@ import { ActionSheetDialog } from "@/components/ui/design-system";
 import { ClientProvider } from "@/lib/api";
 import { createMockClient } from "@/lib/api/mock";
 import { BotsPage } from "@/routes/bots";
+import { useConnectionStore } from "@/stores/connection";
 import { renderWithClient } from "./utils";
 
 const TWO_BOTS: BotRosterItem[] = [
@@ -512,4 +520,94 @@ describe("Shared 590px ActionSheetDialog migration & scrim separation", () => {
     expect(postSubmitDetailCalls).not.toContain("room-old-1");
     expect(postSubmitDetailCalls.at(-1)).toBe("room-new-race-1");
   });
+
+  it.each(["created", "other room", "dismissed", "device changed"] as const)(
+    "keeps the intended room URL after create resolves (%s)",
+    async (scenario) => {
+      const prior = useConnectionStore.getState();
+      const scope = {
+        origin: "http://localhost",
+        hostEnvironmentId: "host",
+        accountScope: null,
+        deviceId: "one",
+      };
+      useConnectionStore.setState({ draftScope: scope });
+      const result = Promise.withResolvers<Response>();
+      const room = {
+        roomId: "new-room",
+        name: "새 점검 방",
+        memberBotIds: ["bot-alpha", "bot-beta"],
+      };
+      const other = { ...room, roomId: "other", name: "다른 방" };
+      let posts = 0;
+      vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+        const url = String(input);
+        if (url.endsWith("/api/bots/rooms")) {
+          if (init?.method === "POST") {
+            posts++;
+            return result.promise;
+          }
+          return jsonResponse({ rooms: posts ? [other, room] : [other] });
+        }
+        if (url.endsWith("/rooms/new-room")) return jsonResponse({ room });
+        if (url.endsWith("/rooms/other")) return jsonResponse({ room: other });
+        return jsonResponse({});
+      });
+      const mount = (href: string) => {
+        const root = createRootRoute();
+        const bots = createRoute({
+          getParentRoute: () => root,
+          path: "/bots",
+          validateSearch: (input) => ({
+            room: typeof input.room === "string" ? input.room : undefined,
+          }),
+          component: () => <BotsPage initialBots={TWO_BOTS} routeRoomId={bots.useSearch().room} />,
+        });
+        const history = createMemoryHistory({ initialEntries: [href] });
+        const router = createRouter({ routeTree: root.addChildren([bots]), history });
+        const view = renderWithClient(<RouterProvider router={router} />);
+        return { history, view };
+      };
+      try {
+        const { history, view } = mount("/bots");
+        fireEvent.click(await screen.findByTestId("open-create-room-btn"));
+        fireEvent.change(await screen.findByTestId("room-create-name-input"), {
+          target: { value: room.name },
+        });
+        fireEvent.click(screen.getByTestId("room-create-submit-btn"));
+        await waitFor(() => expect(posts).toBe(1));
+        if (scenario === "other room")
+          await act(async () => {
+            history.push("/bots?room=other");
+          });
+        if (scenario === "dismissed") fireEvent.click(screen.getByTestId("room-create-cancel-btn"));
+        if (scenario === "device changed")
+          useConnectionStore.setState({ draftScope: { ...scope, deviceId: "two" } });
+        if (scenario !== "created") {
+          await waitFor(() => expect(screen.queryByTestId("room-create-modal")).toBeNull());
+          expect(screen.queryByTestId("room-create-submit-btn")).toBeNull();
+        }
+        await act(async () => {
+          result.resolve(jsonResponse({ ok: true, room }));
+        });
+        if (scenario === "created") {
+          await waitFor(() => expect(history.location.href).toBe("/bots?room=new-room"));
+          view.unmount();
+          mount(history.location.href);
+          expect(await screen.findByRole("heading", { name: room.name })).toBeTruthy();
+        } else {
+          expect(history.location.href).toBe(
+            scenario === "other room" ? "/bots?room=other" : "/bots",
+          );
+          expect(screen.queryByRole("heading", { name: room.name })).toBeNull();
+          if (scenario === "other room") {
+            expect(await screen.findByRole("heading", { name: other.name })).toBeTruthy();
+          }
+        }
+        expect(posts).toBe(1);
+      } finally {
+        useConnectionStore.setState(prior);
+      }
+    },
+  );
 });
