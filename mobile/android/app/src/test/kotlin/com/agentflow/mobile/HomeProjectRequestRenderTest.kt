@@ -4,6 +4,9 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.height
 import androidx.compose.ui.input.key.Key
 import androidx.compose.ui.semantics.SemanticsActions
+import androidx.compose.ui.semantics.SemanticsProperties
+import androidx.compose.ui.test.SemanticsMatcher
+import androidx.compose.ui.test.assert
 import androidx.compose.ui.test.assertIsEnabled
 import androidx.compose.ui.test.assertIsFocused
 import androidx.compose.ui.test.assertIsNotEnabled
@@ -156,6 +159,7 @@ class HomeProjectRequestRenderTest {
     }
 
     @Test
+    @Config(qualifiers = "w320dp-h450dp-xhdpi")
     fun onlyAnUnambiguousHomeMentionPreparesADraftAndRequiresExplicitSend() {
         val bot = BotSummary(
             botId = "id-a", slug = "alpha", displayName = "조사 담당", role = "helper",
@@ -179,16 +183,25 @@ class HomeProjectRequestRenderTest {
                 )
             }
         }
+        val category = composeRule.onNodeWithText("봇")
         val candidate = composeRule.onNodeWithText(choice)
+        category.assertDoesNotExist()
         candidate.assertDoesNotExist()
         home = loadedHome(listOf(bot))
+        category.assertIsDisplayed().assert(SemanticsMatcher.keyIsDefined(SemanticsProperties.Heading))
         candidate.assertIsDisplayed()
         val suggestions = composeRule.onNodeWithTag("home-bot-mentions")
         val composer = composeRule.onNodeWithTag("composer-container")
         assertEquals(composer.fetchSemanticsNode().boundsInRoot.width, suggestions.fetchSemanticsNode().boundsInRoot.width)
         home = loadedHome(List(8) { bot.copy(botId = "bot-$it", slug = "bot-$it", displayName = "봇 $it") })
         suggestions.performScrollToNode(hasText("@bot-7"))
-        composeRule.onNodeWithText("@bot-7").assertIsDisplayed().assertHasClickAction()
+        category.assertIsDisplayed()
+        composer.assertIsDisplayed()
+        composeRule.onNodeWithText("@bot-7").assertIsDisplayed().assertHasClickAction().performClick()
+        category.assertDoesNotExist()
+        suggestions.assertDoesNotExist()
+        assertEquals("@bot-7 ", state.input)
+        assertEquals(0, sent.size)
         home = loadedHome(listOf(bot))
         for (text in listOf("`태그`\n@", "me@example.com\n@조", "```\n`\n```\n@", "`@other` @a")) {
             state = state.copy(input = text)
@@ -214,6 +227,7 @@ class HomeProjectRequestRenderTest {
         candidate.assertDoesNotExist()
         stopped = false
         state = state.copy(selectedProjectId = "p-alpha-1")
+        category.assertDoesNotExist()
         candidate.assertDoesNotExist()
         state = state.copy(selectedProjectId = null)
         for (text in listOf("/pm Alpha @", "me@a", "@first @", "`code @", "```\n@", "```\n`\n@", "@alpha\n")) {

@@ -82,6 +82,7 @@ import com.agentflow.mobile.core.designsystem.components.CardStateBadge
 import com.agentflow.mobile.core.designsystem.components.DsCard
 import com.agentflow.mobile.core.designsystem.components.NoticeBox
 import com.agentflow.mobile.core.designsystem.components.NoticeTone
+import com.agentflow.mobile.core.designsystem.components.SectionLabel
 import com.agentflow.mobile.core.designsystem.components.StatusPill
 import com.agentflow.mobile.core.designsystem.components.innerTopHighlight
 import com.agentflow.mobile.core.designsystem.icons.DsIcons
@@ -419,7 +420,7 @@ fun BriefingScreen(
                 Modifier
                     .layout { measurable, constraints ->
                         val starterHeight = AgentFlowSpacing.s8u + AgentFlowSpacing.s4u * 2
-                        val reserved = minOf(starterHeight.roundToPx(), constraints.maxHeight / 2)
+                        val reserved = if (matches.isEmpty()) minOf(starterHeight.roundToPx(), constraints.maxHeight / 2) else 0
                         val composer = measurable.measure(constraints.copy(maxHeight = constraints.maxHeight - reserved))
                         layout(composer.width, composer.height) { composer.placeRelative(0, 0) }
                     }
@@ -448,6 +449,7 @@ fun BriefingScreen(
             cursorToEndRevision = state.cursorToEndRevision,
             suggestionsSlot = if (matches.isEmpty()) null else {
                 {
+                    SectionLabel("봇", Modifier.semantics { heading() })
                     androidx.compose.foundation.lazy.LazyColumn(
                         modifier = Modifier.fillMaxWidth().heightIn(max = AgentFlowSpacing.s8u * 3)
                             .testTag("home-bot-mentions"),
