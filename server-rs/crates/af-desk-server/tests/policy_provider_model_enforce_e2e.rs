@@ -2378,3 +2378,90 @@ async fn session_patch_to_disabled_provider_reports_provider_disabled_first() {
     assert_eq!(saved.provider, "claude");
     fx.shutdown().await;
 }
+
+#[tokio::test]
+async fn session_patch_target_check_holds_under_concurrency_and_skips_title_only() {
+    let fx = ProviderPolicyFx::start_with_settings(
+        DEFAULT_FAKE_SCRIPT,
+        Some(json!({
+            "providers": {
+                "allowlist": [
+                    { "provider": "claude", "model": "claude-sonnet-4-6", "account": "default" },
+                    { "provider": "claude", "model": "claude-sonnet-4-6", "account": "acct-b" },
+                    { "provider": "claude", "model": "claude-opus-4-6", "account": "default" }
+                ]
+            }
+        })),
+    )
+    .await;
+    let (st, created) = fx
+        .req(
+            Method::POST,
+            "/api/sessions",
+            Some(json!({
+                "provider": "claude",
+                "model": "claude-sonnet-4-6",
+                "cwd": fx.repo.display().to_string()
+            })),
+        )
+        .await;
+    assert!(st.is_success(), "{created}");
+    let sid = created["session"]["id"]
+        .as_str()
+        .or_else(|| created["id"].as_str())
+        .expect("session id")
+        .to_string();
+    let path = format!("/api/sessions/{sid}");
+
+    for round in 0..20 {
+        fx.db()
+            .update_session(
+                &sid,
+                &json!({ "model": "claude-sonnet-4-6", "accountId": null }),
+            )
+            .expect("reset session");
+        let (model_patch, account_patch) = tokio::join!(
+            fx.req(
+                Method::PATCH,
+                &path,
+                Some(json!({ "model": "claude-opus-4-6" }))
+            ),
+            fx.req(Method::PATCH, &path, Some(json!({ "accountId": "acct-b" }))),
+        );
+        let mut statuses = [model_patch.0, account_patch.0];
+        statuses.sort();
+        assert_eq!(
+            statuses,
+            [StatusCode::OK, StatusCode::CONFLICT],
+            "round {round}: {} {}",
+            model_patch.1,
+            account_patch.1
+        );
+        let saved = fx.db().get_session(&sid).expect("read session");
+        let pair = (saved.model.as_deref(), saved.account_id.as_deref());
+        assert!(
+            matches!(
+                pair,
+                (Some("claude-opus-4-6"), None) | (Some("claude-sonnet-4-6"), Some("acct-b"))
+            ),
+            "round {round}: {pair:?}"
+        );
+    }
+
+    fx.db()
+        .update_session(
+            &sid,
+            &json!({ "model": "claude-opus-4-1", "accountId": null }),
+        )
+        .expect("seed model outside allowlist");
+    let (st, title_only) = fx
+        .req(Method::PATCH, &path, Some(json!({ "title": "renamed" })))
+        .await;
+    assert_eq!(st, StatusCode::OK, "{title_only}");
+    let saved = fx.db().get_session(&sid).expect("read session");
+    assert_eq!(saved.title.as_deref(), Some("renamed"));
+    assert_eq!(saved.model.as_deref(), Some("claude-opus-4-1"));
+
+    assert_eq!(fx.invocation_lines().len(), 0);
+    fx.shutdown().await;
+}
