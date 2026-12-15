@@ -162,40 +162,54 @@ async function expectToolbarRow(tools: Locator) {
 
 test.use({ hasTouch: true });
 
-test("#1042 role chat keeps the model picker and send controls on one line", async ({ page }) => {
-  const server = await startE2eServer({ pinPath: true, env: withClaudeDiscovery });
-  try {
-    const role = { provider: "claude", model: discoveredModel };
-    await api(server, page, "POST", "/setup/complete", {});
-    await api(server, page, "PATCH", "/settings", {
-      providers: { allowlist: [{ ...role, account: "default" }], pm: role, orchestrator: role },
+for (const displayName of ["Discovered Claude", "Lite"]) {
+  test(`#1042 role chat keeps the model picker and send controls on one line for ${displayName}`, async ({
+    page,
+  }) => {
+    const server = await startE2eServer({
+      pinPath: true,
+      env: (base, env) => withClaudeDiscovery(base, env, displayName),
     });
-    const { project } = await api<{ project: { id: string } }>(server, page, "POST", "/projects", {
-      source: { type: "local", path: server.repo },
-    });
-    await api(server, page, "POST", "/orchestration/orchestrator/messages", { content: "상태" });
-    await api(server, page, "POST", `/orchestration/projects/${project.id}/pm/messages`, {
-      content: "상태",
-    });
-    await page.goto(server.launchUrl);
-    for (const path of ["/", `/projects/${project.id}`]) {
-      await page.goto(server.url + path);
-      const tools = page.locator(".message-tools");
-      const model = tools.locator('[data-composer-picker="model"]');
-      await expect(model).toHaveAccessibleName(/Discovered Claude/);
-      for (const width of [320, 360, 390, 1280]) {
-        await page.setViewportSize({ width, height: 740 });
-        await expectToolbarRow(tools);
-        const trigger = await readableBox(model);
-        const arrow = await model.locator(":scope > svg:last-child").boundingBox();
-        expect(arrow && trigger.right - arrow.x - arrow.width).toBeCloseTo(12);
-        await expect(model.locator(".truncate")).toBeVisible();
+    try {
+      const role = { provider: "claude", model: discoveredModel };
+      await api(server, page, "POST", "/setup/complete", {});
+      await api(server, page, "PATCH", "/settings", {
+        providers: { allowlist: [{ ...role, account: "default" }], pm: role, orchestrator: role },
+      });
+      const { project } = await api<{ project: { id: string } }>(
+        server,
+        page,
+        "POST",
+        "/projects",
+        {
+          source: { type: "local", path: server.repo },
+        },
+      );
+      await api(server, page, "POST", "/orchestration/orchestrator/messages", { content: "상태" });
+      await api(server, page, "POST", `/orchestration/projects/${project.id}/pm/messages`, {
+        content: "상태",
+      });
+      await page.goto(server.launchUrl);
+      for (const path of ["/", `/projects/${project.id}`]) {
+        await page.goto(server.url + path);
+        const tools = page.locator(".message-tools");
+        const model = tools.locator('[data-composer-picker="model"]');
+        await expect(model).toHaveAccessibleName(new RegExp(displayName));
+        for (const width of [320, 360, 390, 1280]) {
+          await page.setViewportSize({ width, height: 740 });
+          await expectToolbarRow(tools);
+          const trigger = await readableBox(model);
+          const arrow = await model.locator(":scope > svg:last-child").boundingBox();
+          if (!arrow) throw new Error("Missing model picker chevron");
+          expect(trigger.right - arrow.x - arrow.width).toBeCloseTo(12);
+          await expect(model.locator(".truncate")).toBeVisible();
+        }
       }
+    } finally {
+      await server.stop();
     }
-  } finally {
-    await server.stop();
-  }
-});
+  });
+}
 
 test("#1042 short project screen keeps file and slash suggestions reachable", async ({ page }) => {
   const server = await startE2eServer({ pinPath: true, env: withClaudeDiscovery });

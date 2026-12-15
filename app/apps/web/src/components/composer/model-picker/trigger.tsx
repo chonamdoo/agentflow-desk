@@ -82,7 +82,7 @@ export function PickerTrigger({
       {...props}
     >
       {providerId ? (
-        <span data-model-meta="" className="relative flex shrink-0">
+        <span data-model-meta={ready ? "" : undefined} className="relative flex shrink-0">
           <ProviderMark provider={providerId} className="size-3.5 text-[8px]" />
           {!ready && (
             <span

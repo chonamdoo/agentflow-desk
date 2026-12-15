@@ -3,7 +3,11 @@ import { join } from "node:path";
 
 export const discoveredModel = "claude-fable-5-2";
 
-export function withClaudeDiscovery(base: string, env: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
+export function withClaudeDiscovery(
+  base: string,
+  env: NodeJS.ProcessEnv,
+  displayName = "Discovered Claude",
+): NodeJS.ProcessEnv {
   const bin = join(base, "af-bin", "claude");
   const response = JSON.stringify({
     type: "control_response",
@@ -14,7 +18,7 @@ export function withClaudeDiscovery(base: string, env: NodeJS.ProcessEnv): NodeJ
         models: [
           {
             value: discoveredModel,
-            displayName: "Discovered Claude",
+            displayName,
             supportedEffortLevels: ["high", "max"],
           },
         ],

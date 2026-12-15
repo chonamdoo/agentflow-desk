@@ -255,28 +255,22 @@ export function SuggestionMenu({
             );
           };
 
-          const sections = hasSlashEntries
-            ? [
-                {
-                  heading: commandsHeading,
-                  rows: indexed.filter(({ item }) => resolveSlashGroup(item) === "command"),
-                },
-                {
-                  heading: skillsHeading,
-                  rows: indexed.filter(({ item }) => resolveSlashGroup(item) === "skill"),
-                },
-              ]
-            : [
-                { heading: t("nav.bots"), rows: indexed.filter(({ item }) => item.icon === "bot") },
-                {
-                  heading: t("composer.filesTitle"),
-                  rows: indexed.filter(({ item }) => item.icon !== "bot"),
-                },
-              ];
-          const visible = sections.filter(({ rows }) => rows.length > 0);
-          return visible.map(({ heading, rows }, sectionIndex) => (
+          const sections: { heading: string; rows: typeof indexed; key: string }[] = [];
+          for (const row of indexed) {
+            const heading = hasSlashEntries
+              ? resolveSlashGroup(row.item) === "command"
+                ? commandsHeading
+                : skillsHeading
+              : row.item.icon === "bot"
+                ? t("nav.bots")
+                : t("composer.filesTitle");
+            const previous = sections.at(-1);
+            if (previous?.heading === heading) previous.rows.push(row);
+            else sections.push({ heading, rows: [row], key: suggestionOptionId(id, row.item) });
+          }
+          return sections.map(({ heading, rows, key }, sectionIndex) => (
             <fieldset
-              key={heading}
+              key={key}
               aria-label={heading}
               className="m-0 flex min-w-0 flex-col gap-0.5 border-0 p-0"
             >

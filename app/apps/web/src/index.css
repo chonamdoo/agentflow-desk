@@ -3502,6 +3502,10 @@
     }
   }
 
+  .message-role-options .home-target[data-selected="false"] {
+    flex-shrink: 0;
+  }
+
   .home-target[data-selected="false"] label {
     position: relative;
     justify-content: center;
@@ -3564,15 +3568,12 @@
 
   .message-role-options {
     flex: 1;
+    flex-wrap: nowrap;
     min-width: 0;
-  }
-
-  .message-role-options button[data-composer-picker="model"] {
-    flex: 1 1 var(--sz-control-lg);
     container: role-model / inline-size;
   }
 
-  @container role-model (width < 8rem) {
+  @container role-model (width < 12rem) {
     [data-model-meta] {
       display: none;
     }
