@@ -136,13 +136,15 @@ for fd in os.listdir("/dev/fd"):
         with lock_handle(gate) as gate_holder, lock_handle(self.legacy) as legacy_holder:
             fcntl.flock(gate_holder, fcntl.LOCK_EX)
             fcntl.flock(legacy_holder, fcntl.LOCK_EX)
-            timers = [threading.Timer(0.2, gate_holder.close), threading.Timer(0.4, legacy_holder.close)]
+            timers = [threading.Timer(0.4, gate_holder.close), threading.Timer(0.05, legacy_holder.close)]
             for timer in timers:
                 timer.start()
                 self.addCleanup(timer.cancel)
+            started = time.monotonic()
             with patch.dict(API, pressure=lambda: 1), contextlib.ExitStack() as stack:
                 with patch.object(API["time"], "sleep", side_effect=AssertionError("polled")):
-                    level, shared = API["admit"](stack, self.folder, "client", True, time.monotonic() + 5)
+                    level, shared = API["admit"](stack, self.folder, "client", True, started + 5)
+            self.assertGreaterEqual(time.monotonic() - started, 0.35)
             self.assertEqual((level, shared), (1, True))
 
     def test_blocking_wait_ends_at_its_deadline(self):
@@ -150,10 +152,12 @@ for fd in os.listdir("/dev/fd"):
             "import fcntl, runpy, sys, time\n"
             f"api = runpy.run_path({str(SCRIPT)!r})['run'].__globals__\n"
             "handle = open(sys.argv[1], 'a+b', buffering=0)\n"
+            "started = time.monotonic()\n"
             "try:\n"
-            "    api['acquire_blocking'](handle, fcntl.LOCK_EX, 'af-heavy', time.monotonic() + 0.2)\n"
+            "    api['acquire_blocking'](handle, fcntl.LOCK_EX, 'af-heavy', started + 0.2)\n"
             "except TimeoutError as exc:\n"
-            "    sys.exit(0 if str(exc) == 'af-heavy' else 3)\n"
+            "    late = time.monotonic() - started > 1\n"
+            "    sys.exit(0 if str(exc) == 'af-heavy' and not late else 3)\n"
             "sys.exit(4)\n"
         )
         with lock_handle(self.legacy) as holder:
