@@ -39,6 +39,9 @@ import com.agentflow.mobile.domain.repository.HostConnectionRepository
 import com.agentflow.mobile.domain.repository.HostNotConnectedException
 import com.agentflow.mobile.domain.repository.UnauthorizedSessionException
 import kotlinx.coroutines.CancellationException
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.contentOrNull
+import kotlinx.serialization.json.jsonPrimitive
 import com.agentflow.mobile.domain.repository.PushRegistrationRepository
 import java.security.MessageDigest
 import java.util.UUID
@@ -54,6 +57,28 @@ class GenUiRepositoryImpl @Inject constructor(
     private val hostRepository: HostConnectionRepository,
     private val api: AgentFlowApiService,
 ) : GenUiRepository {
+
+    override suspend fun loadBlocks(botId: String): Result<List<JsonObject>> =
+        try {
+            hostRepository.requireActiveHost()
+            val response = api.getBotGenUiBlocks(botId)
+            if (response.code() == 401) throw UnauthorizedSessionException()
+            if (response.code() == 403) {
+                throw SecurityException("권한이 없어 봇 양식을 불러올 수 없습니다 (HTTP 403)")
+            }
+            if (!response.isSuccessful) {
+                throw IllegalStateException("봇 양식 조회 실패 (HTTP ${response.code()})")
+            }
+            val blocks = response.body()?.blocks.orEmpty().filter { block ->
+                val blockBotId = block["botId"]?.jsonPrimitive?.contentOrNull?.trim()
+                blockBotId.isNullOrEmpty() || blockBotId == botId
+            }
+            Result.success(blocks)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Throwable) {
+            Result.failure(e)
+        }
 
     override suspend fun submit(botId: String, blockId: String, values: Map<String, String>): Result<GenUiSubmission> =
         try {

@@ -36,6 +36,7 @@ import {
   buildStarterIssueDraftPrompt,
   getStarterCopy,
   hasExistingDraftContent,
+  isStarterIssuesAllowedForMaterial,
   resolveStarterIssueNoticeKind,
   type StarterIssueSendBlockReason,
   sameAttachmentIds,
@@ -51,7 +52,10 @@ import {
   getDraft,
   useComposerStore,
 } from "@/stores/composer";
-import { useComposerDraftAuthEpoch } from "@/stores/composer-draft-storage";
+import {
+  getComposerDraftAuthEpoch,
+  useComposerDraftAuthEpoch,
+} from "@/stores/composer-draft-storage";
 import { draftsLocked, useConnectionStore } from "@/stores/connection";
 import type { StarterIssueDraftRef } from "@/stores/new-session";
 import { SuggestionGrid, type SuggestionItem } from "./home";
@@ -111,6 +115,7 @@ function PmGitHubStarterIssues({
   lang,
   isComposing,
   selectedIssueRef,
+  selectedMaterial = null,
   onSelectIssueRef,
 }: {
   readonly project: Project;
@@ -118,6 +123,7 @@ function PmGitHubStarterIssues({
   readonly lang: UiLanguage;
   readonly isComposing: boolean;
   readonly selectedIssueRef: StarterIssueDraftRef | null;
+  readonly selectedMaterial?: MaterialDraftRef | null;
   readonly onSelectIssueRef: (issue: StarterIssueDraftRef | null) => void;
 }) {
   const client = useClient();
@@ -126,24 +132,33 @@ function PmGitHubStarterIssues({
   const capabilities = useSnapshotData((s) => s.capabilities, undefined);
   const disconnected = useConnectionStore((s) => s.disconnected);
   const locked = useConnectionStore(draftsLocked);
+  const hostInstanceId = useConnectionStore((s) => s.hostInstanceId ?? "");
+  const accountScope = useConnectionStore((s) => s.accountScope ?? "");
   const browserOnline = useBrowserOnline();
   const offline = !browserOnline || disconnected;
   const starterIssuesSupported =
     Boolean(client.starterIssues) && isCapabilityAvailable(capabilities, "sessions.starter_issues");
   const copy = useMemo(() => getStarterCopy(lang), [lang]);
   const draft = useComposerStore((s) => getDraft(s, draftKey));
+  const materialAllowsIssues = isStarterIssuesAllowedForMaterial(selectedMaterial);
+  const selectedMaterialKey = selectedMaterial
+    ? `${selectedMaterial.id}:${selectedMaterial.kind}:${selectedMaterial.sha256}`
+    : "";
 
   const [detailIssue, setDetailIssue] = useState<{
     readonly projectId: string;
+    readonly materialKey: string;
     readonly item: StarterIssueItem;
   } | null>(null);
   const [detailBlocked, setDetailBlocked] = useState<{
     readonly projectId: string;
+    readonly materialKey: string;
     readonly number: number;
     readonly reason: StarterIssueSendBlockReason;
   } | null>(null);
   const [validatingState, setValidatingState] = useState<{
     readonly projectId: string;
+    readonly materialKey: string;
     readonly number: number;
     readonly seq: number;
   } | null>(null);
@@ -154,16 +169,28 @@ function PmGitHubStarterIssues({
   const closeReasonRef = useRef<"confirm" | "cancel" | null>(null);
   const activeProjectIdRef = useRef(project.id);
   activeProjectIdRef.current = project.id;
-  const mountedRef = useRef(false);
-  const attachMountRef = useCallback((node: HTMLDivElement | null) => {
-    mountedRef.current = node !== null;
+  const materialAllowsIssuesRef = useRef(materialAllowsIssues);
+  materialAllowsIssuesRef.current = materialAllowsIssues;
+  const selectedMaterialKeyRef = useRef(selectedMaterialKey);
+  selectedMaterialKeyRef.current = selectedMaterialKey;
+  const mountedRef = useRef(true);
+  useLayoutEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+    };
   }, []);
   const validatingNumber =
-    validatingState?.projectId === project.id ? validatingState.number : null;
+    materialAllowsIssues &&
+    validatingState?.projectId === project.id &&
+    validatingState?.materialKey === selectedMaterialKey
+      ? validatingState.number
+      : null;
 
   const hostMode = useConnectionStore((s) => s.hostMode);
   const shouldQuery =
     project.kind === "github" &&
+    materialAllowsIssues &&
     hostMode === "normal" &&
     !project.archivedAt &&
     !project.killSwitch &&
@@ -173,8 +200,16 @@ function PmGitHubStarterIssues({
     Boolean(client.starterIssues);
 
   const epoch = useComposerDraftAuthEpoch();
+  const starterIssuesQueryKey = [
+    "pm-starter-issues",
+    project.id,
+    selectedMaterialKey,
+    epoch,
+    hostInstanceId,
+    accountScope,
+  ];
   const starterIssuesQuery = useQuery({
-    queryKey: ["pm-starter-issues", project.id, epoch],
+    queryKey: starterIssuesQueryKey,
     enabled: shouldQuery,
     staleTime: 0,
     gcTime: 0,
@@ -182,7 +217,31 @@ function PmGitHubStarterIssues({
     networkMode: "always",
     queryFn: async () => {
       if (!client.starterIssues) throw new Error("Starter issues API unavailable");
-      return client.starterIssues.list(project.id, { limit: 3 });
+      const capturedProjectId = project.id;
+      const capturedMaterialKey = selectedMaterialKey;
+      const capturedEpoch = epoch;
+      try {
+        const res = await client.starterIssues.list(capturedProjectId, { limit: 3 });
+        if (
+          !mountedRef.current ||
+          activeProjectIdRef.current !== capturedProjectId ||
+          !materialAllowsIssuesRef.current ||
+          selectedMaterialKeyRef.current !== capturedMaterialKey ||
+          !draftActionAllowed(capturedEpoch)
+        ) {
+          return null;
+        }
+        return res;
+      } catch (error) {
+        if (
+          error instanceof ApiRequestError &&
+          error.status === 401 &&
+          capturedEpoch === getComposerDraftAuthEpoch()
+        ) {
+          useConnectionStore.getState().setAuth("unauthorized");
+        }
+        throw error;
+      }
     },
   });
 
@@ -192,6 +251,7 @@ function PmGitHubStarterIssues({
   const matchesIssue = (issue: Pick<StarterIssueItem, "repo" | "number">) =>
     items.some((item) => item.number === issue.number && item.repo === issue.repo);
   const visiblePendingChoice =
+    materialAllowsIssues &&
     !isComposing &&
     pendingChoice !== null &&
     pendingChoice.projectId === project.id &&
@@ -201,17 +261,59 @@ function PmGitHubStarterIssues({
       : null;
   const queryScopeRef = useRef("");
   useLayoutEffect(() => {
-    queryScopeRef.current = `${project.id}:${String(shouldQuery)}`;
+    queryScopeRef.current = `${project.id}:${selectedMaterialKey}:${String(shouldQuery)}`;
     return () => {
       reqSeqRef.current += 1;
     };
-  }, [project.id, shouldQuery]);
+  }, [project.id, selectedMaterialKey, shouldQuery]);
+
+  if (
+    (detailIssue !== null || validatingState !== null) &&
+    (!shouldQuery ||
+      !materialAllowsIssues ||
+      starterIssuesQuery.isError ||
+      (detailIssue !== null &&
+        (detailIssue.projectId !== project.id ||
+          detailIssue.materialKey !== selectedMaterialKey)) ||
+      (validatingState !== null &&
+        (validatingState.projectId !== project.id ||
+          validatingState.materialKey !== selectedMaterialKey)))
+  ) {
+    reqSeqRef.current += 1;
+    if (detailIssue !== null) setDetailIssue(null);
+    if (validatingState !== null) setValidatingState(null);
+  }
+
+  if (
+    detailBlocked !== null &&
+    (!materialAllowsIssues ||
+      detailBlocked.projectId !== project.id ||
+      detailBlocked.materialKey !== selectedMaterialKey ||
+      locked)
+  ) {
+    setDetailBlocked(null);
+  }
+
+  if (pendingChoice !== null && (!materialAllowsIssues || locked || isComposing)) {
+    setPendingChoice(null);
+  }
+
   const activeDetail =
-    detailIssue && detailIssue.projectId === project.id && matchesIssue(detailIssue.item)
+    materialAllowsIssues &&
+    detailIssue &&
+    detailIssue.projectId === project.id &&
+    detailIssue.materialKey === selectedMaterialKey &&
+    matchesIssue(detailIssue.item)
       ? detailIssue.item
       : null;
   const visibleDetailBlocked =
-    detailBlocked && detailBlocked.projectId === project.id ? detailBlocked : null;
+    materialAllowsIssues &&
+    !locked &&
+    detailBlocked &&
+    detailBlocked.projectId === project.id &&
+    detailBlocked.materialKey === selectedMaterialKey
+      ? detailBlocked
+      : null;
 
   const queryUnsupported =
     shouldQuery &&
@@ -220,6 +322,7 @@ function PmGitHubStarterIssues({
 
   const noticeKind = resolveStarterIssueNoticeKind({
     project,
+    materialAllowsIssues,
     offline,
     blockKind: locked ? "auth_locked" : null,
     capabilityAvailable: starterIssuesSupported,
@@ -249,6 +352,7 @@ function PmGitHubStarterIssues({
     expectedDraftKey: string,
   ) => {
     if (
+      !materialAllowsIssuesRef.current ||
       isComposing ||
       !draftActionAllowed(epoch) ||
       expectedProjectId !== project.id ||
@@ -278,7 +382,7 @@ function PmGitHubStarterIssues({
   };
 
   const requestIssueDraft = (item: StarterIssueItem, triggerEl: HTMLButtonElement | null) => {
-    if (isComposing || !draftActionAllowed(epoch)) return;
+    if (!materialAllowsIssuesRef.current || isComposing || !draftActionAllowed(epoch)) return;
     const prompt = buildStarterIssueDraftPrompt(lang, item.number);
     const issue: StarterIssueDraftRef = {
       repo: item.repo,
@@ -306,17 +410,25 @@ function PmGitHubStarterIssues({
   };
 
   const handleToggleDetail = async (item: StarterIssueItem) => {
+    if (!materialAllowsIssuesRef.current) return;
     if (activeDetail?.number === item.number) {
       setDetailIssue(null);
       return;
     }
     const capturedProjectId = project.id;
+    const capturedMaterialKey = selectedMaterialKey;
+    const capturedEpoch = epoch;
     const seq = ++reqSeqRef.current;
     setDetailBlocked(null);
     if (offline || isClientDisconnected()) {
       setDetailIssue(null);
       setValidatingState((prev) => (prev?.projectId === capturedProjectId ? null : prev));
-      setDetailBlocked({ projectId: capturedProjectId, number: item.number, reason: "offline" });
+      setDetailBlocked({
+        projectId: capturedProjectId,
+        materialKey: capturedMaterialKey,
+        number: item.number,
+        reason: "offline",
+      });
       return;
     }
     if (!starterIssuesSupported || !client.starterIssues) {
@@ -324,17 +436,23 @@ function PmGitHubStarterIssues({
       setValidatingState((prev) => (prev?.projectId === capturedProjectId ? null : prev));
       setDetailBlocked({
         projectId: capturedProjectId,
+        materialKey: capturedMaterialKey,
         number: item.number,
         reason: "unsupported",
       });
       return;
     }
-    if (!draftActionAllowed(epoch)) {
+    if (!draftActionAllowed(capturedEpoch)) {
       setDetailIssue(null);
       setValidatingState((prev) => (prev?.projectId === capturedProjectId ? null : prev));
       return;
     }
-    setValidatingState({ projectId: capturedProjectId, number: item.number, seq });
+    setValidatingState({
+      projectId: capturedProjectId,
+      materialKey: capturedMaterialKey,
+      number: item.number,
+      seq,
+    });
     try {
       const reval = await client.starterIssues.revalidate(capturedProjectId, item.number, {
         repo: item.repo,
@@ -344,7 +462,9 @@ function PmGitHubStarterIssues({
         !mountedRef.current ||
         reqSeqRef.current !== seq ||
         activeProjectIdRef.current !== capturedProjectId ||
-        !draftActionAllowed(epoch)
+        !materialAllowsIssuesRef.current ||
+        selectedMaterialKeyRef.current !== capturedMaterialKey ||
+        !draftActionAllowed(capturedEpoch)
       ) {
         return;
       }
@@ -353,30 +473,49 @@ function PmGitHubStarterIssues({
         setDetailIssue(null);
         setDetailBlocked({
           projectId: capturedProjectId,
+          materialKey: capturedMaterialKey,
           number: item.number,
           reason,
         });
         void queryClient.invalidateQueries({ queryKey: ["pm-starter-issues", capturedProjectId] });
         return;
       }
-      setDetailIssue({ projectId: capturedProjectId, item: reval.item ?? item });
+      setDetailIssue({
+        projectId: capturedProjectId,
+        materialKey: capturedMaterialKey,
+        item: reval.item ?? item,
+      });
     } catch (error) {
+      if (
+        error instanceof ApiRequestError &&
+        error.status === 401 &&
+        capturedEpoch === getComposerDraftAuthEpoch()
+      ) {
+        useConnectionStore.getState().setAuth("unauthorized");
+      }
       if (
         !mountedRef.current ||
         reqSeqRef.current !== seq ||
         activeProjectIdRef.current !== capturedProjectId ||
-        !draftActionAllowed(epoch)
+        !materialAllowsIssuesRef.current ||
+        selectedMaterialKeyRef.current !== capturedMaterialKey ||
+        !draftActionAllowed(capturedEpoch)
       ) {
         return;
       }
       setDetailIssue(null);
       let reason: StarterIssueSendBlockReason = "request_failed";
       if (error instanceof ApiRequestError) {
-        if (error.status === 403) reason = "permission_denied";
+        if (error.status === 401 || error.status === 403) reason = "permission_denied";
         else if (isUnsupportedStarterIssuesError(error)) reason = "unsupported";
         else if (error.status === 0) reason = "offline";
       }
-      setDetailBlocked({ projectId: capturedProjectId, number: item.number, reason });
+      setDetailBlocked({
+        projectId: capturedProjectId,
+        materialKey: capturedMaterialKey,
+        number: item.number,
+        reason,
+      });
     } finally {
       setValidatingState((prev) => (prev?.seq === seq ? null : prev));
     }
@@ -386,11 +525,7 @@ function PmGitHubStarterIssues({
   if (items.length === 0 && noticeKind === "none" && !visibleDetailBlocked && !canUndo) return null;
 
   return (
-    <div
-      ref={attachMountRef}
-      className="mt-[var(--s4u)] w-full text-left"
-      data-testid="pm-starter-issues"
-    >
+    <div className="mt-[var(--s4u)] w-full text-left" data-testid="pm-starter-issues">
       {canUndo && (
         <div
           role="status"
@@ -919,6 +1054,7 @@ export function PmPage({ projectId, embedded = false }: { projectId: string; emb
               lang={lang}
               isComposing={isComposing}
               selectedIssueRef={selectedIssue}
+              selectedMaterial={selectedMaterial}
               onSelectIssueRef={setProjectIssue}
             />
             <ProjectMaterialsPanel
