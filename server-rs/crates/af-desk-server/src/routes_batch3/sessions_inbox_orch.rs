@@ -3589,12 +3589,16 @@ async fn handle_queue(
                         ));
                     };
                     let mut response = json!(edited);
-                    response["from"] = json!(match edited.sender.as_deref() {
-                        Some(
-                            sender @ ("orchestrator" | "pm" | "factory" | "automation" | "codeden"),
-                        ) => sender,
-                        _ => "user",
-                    });
+                    response["from"] = json!(
+                        edited
+                            .sender
+                            .as_deref()
+                            .filter(|sender| matches!(
+                                *sender,
+                                "orchestrator" | "pm" | "factory" | "automation" | "codeden"
+                            ))
+                            .unwrap_or("user")
+                    );
                     response["messages"] = json!(messages);
                     json_response_opts(StatusCode::OK, &response, ctx.csp_host, ctx.skip_csp)
                 }
