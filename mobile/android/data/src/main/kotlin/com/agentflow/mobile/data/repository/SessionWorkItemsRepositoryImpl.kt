@@ -1,0 +1,230 @@
+package com.agentflow.mobile.data.repository
+
+import com.agentflow.mobile.core.model.CreateSessionWorkItemRequest
+import com.agentflow.mobile.core.model.MobileScope
+import com.agentflow.mobile.core.model.SessionWorkItem
+import com.agentflow.mobile.core.model.SessionWorkItemConflictException
+import com.agentflow.mobile.core.model.SessionWorkItemForbiddenException
+import com.agentflow.mobile.core.model.SessionWorkItemHistoryEntry
+import com.agentflow.mobile.core.model.SessionWorkItemHistorySnapshot
+import com.agentflow.mobile.core.model.SessionWorkItemStatus
+import com.agentflow.mobile.core.model.SessionWorkItemsSnapshot
+import com.agentflow.mobile.core.model.TransitionSessionWorkItemRequest
+import com.agentflow.mobile.core.network.api.CreateSessionWorkItemBodyDto
+import com.agentflow.mobile.core.network.api.SessionWorkItemDto
+import com.agentflow.mobile.core.network.api.SessionWorkItemHistoryEntryDto
+import com.agentflow.mobile.core.network.api.SessionWorkItemsApi
+import com.agentflow.mobile.core.network.api.SessionWorkItemsResponseDto
+import com.agentflow.mobile.core.network.api.TransitionSessionWorkItemBodyDto
+import com.agentflow.mobile.domain.repository.HostConnectionRepository
+import com.agentflow.mobile.domain.repository.HostNotConnectedException
+import com.agentflow.mobile.domain.repository.SessionWorkItemsRepository
+import com.agentflow.mobile.domain.repository.UnauthorizedSessionException
+import javax.inject.Inject
+import javax.inject.Singleton
+import kotlinx.coroutines.CancellationException
+import kotlinx.serialization.Serializable
+import kotlinx.serialization.json.Json
+import retrofit2.Response
+
+@Singleton
+class SessionWorkItemsRepositoryImpl @Inject constructor(
+    private val hostRepository: HostConnectionRepository,
+    private val api: SessionWorkItemsApi,
+) : SessionWorkItemsRepository {
+
+    override suspend fun listWorkItems(sessionId: String): Result<SessionWorkItemsSnapshot> = runCatchingSuspend {
+        if (hostRepository.activeProfile.value == null) throw HostNotConnectedException()
+        val response = api.listWorkItems(sessionId)
+        val body = unwrapResponse(response, fallbackMessage = "작업 체크리스트를 불러오지 못했습니다")
+        mapSnapshot(body, sessionId)
+    }
+
+    override suspend fun createWorkItem(
+        sessionId: String,
+        request: CreateSessionWorkItemRequest,
+    ): Result<SessionWorkItemsSnapshot> = runCatchingSuspend {
+        val active = hostRepository.activeProfile.value ?: throw HostNotConnectedException()
+        if (!MobileScope.isMobileOwner(active.scope)) {
+            throw SessionWorkItemForbiddenException(
+                errorCode = "mobile_readonly_forbidden",
+                message = "보기만 권한에서는 작업 항목을 추가할 수 없습니다",
+            )
+        }
+        val trimmedTitle = request.title.trim()
+        if (trimmedTitle.isEmpty()) {
+            throw IllegalArgumentException("작업 제목을 입력해 주세요")
+        }
+        val response = api.createWorkItem(
+            sessionId = sessionId,
+            body = CreateSessionWorkItemBodyDto(
+                title = trimmedTitle,
+                assignee = request.assignee?.trim()?.takeIf { it.isNotEmpty() },
+                dependsOn = request.dependsOn.map { it.trim() }.filter { it.isNotEmpty() }.takeIf { it.isNotEmpty() },
+                verbatimConstraint = request.verbatimConstraint?.trim()?.takeIf { it.isNotEmpty() },
+                idempotencyKey = request.idempotencyKey?.trim()?.takeIf { it.isNotEmpty() },
+            ),
+        )
+        val body = unwrapResponse(response, fallbackMessage = "작업 항목을 저장하지 못했습니다")
+        mapSnapshot(body, sessionId)
+    }
+
+    override suspend fun transitionWorkItem(
+        sessionId: String,
+        itemId: String,
+        request: TransitionSessionWorkItemRequest,
+    ): Result<SessionWorkItemsSnapshot> = runCatchingSuspend {
+        val active = hostRepository.activeProfile.value ?: throw HostNotConnectedException()
+        if (!MobileScope.isMobileOwner(active.scope)) {
+            throw SessionWorkItemForbiddenException(
+                errorCode = "mobile_readonly_forbidden",
+                message = "보기만 권한에서는 작업 상태를 변경할 수 없습니다",
+            )
+        }
+        val trimmedEvidence = request.evidenceRef?.trim()?.takeIf { it.isNotEmpty() }
+        if (request.status == SessionWorkItemStatus.VERIFIED_DONE && trimmedEvidence == null) {
+            throw IllegalArgumentException("완료 확인에는 종결 근거를 입력해 주세요")
+        }
+        val response = api.transitionWorkItem(
+            sessionId = sessionId,
+            itemId = itemId,
+            body = TransitionSessionWorkItemBodyDto(
+                status = request.status.wire,
+                expectedRevision = request.expectedRevision,
+                evidenceRef = trimmedEvidence,
+                idempotencyKey = request.idempotencyKey?.trim()?.takeIf { it.isNotEmpty() },
+                allowReopen = request.allowReopen,
+            ),
+        )
+        val body = unwrapResponse(response, fallbackMessage = "작업 상태를 변경하지 못했습니다")
+        mapSnapshot(body, sessionId)
+    }
+
+    override suspend fun listHistory(
+        sessionId: String,
+        itemId: String?,
+    ): Result<SessionWorkItemHistorySnapshot> = runCatchingSuspend {
+        if (hostRepository.activeProfile.value == null) throw HostNotConnectedException()
+        val response = if (itemId.isNullOrBlank()) {
+            api.listSessionHistory(sessionId)
+        } else {
+            api.listItemHistory(sessionId, itemId)
+        }
+        val body = unwrapResponse(response, fallbackMessage = "작업 변경 이력을 불러오지 못했습니다")
+        SessionWorkItemHistorySnapshot(
+            sessionId = body.sessionId.ifBlank { sessionId },
+            workItemId = body.workItemId ?: itemId,
+            history = body.history.map(::mapHistoryEntry),
+            completionAuthority = body.completionAuthority.ifBlank { SessionWorkItemsSnapshot.DEFAULT_COMPLETION_AUTHORITY },
+            isRunDoneTruth = body.isRunDoneTruth,
+        )
+    }
+
+    private fun <T> unwrapResponse(response: Response<T>, fallbackMessage: String): T {
+        val code = response.code()
+        if (code == 401) throw UnauthorizedSessionException()
+        val body = response.body()
+        if (response.isSuccessful && body != null) return body
+        val rawErr = response.errorBody()?.string()
+        val envelopeErr = parseApiError(rawErr)
+        val parsed = if (envelopeErr != null) {
+            WorkItemErrorBody(code = envelopeErr.code, message = envelopeErr.message)
+        } else {
+            parseErrorBody(rawErr)
+        }
+        val detail = parsed?.message?.takeIf { it.isNotBlank() }
+        if (code == 403) {
+            throw SessionWorkItemForbiddenException(
+                errorCode = parsed?.code,
+                message = detail ?: "권한이 없어 작업 체크리스트를 수정할 수 없습니다 (HTTP 403)",
+            )
+        }
+        if (code == 409) {
+            val conflictMessage = when (parsed?.code) {
+                "work_item_revision_conflict" ->
+                    "다른 기기에서 먼저 변경된 항목입니다. 최신 상태로 다시 동기화합니다 (HTTP 409)"
+                "work_item_terminal_revival_blocked" ->
+                    "이미 종결된 항목은 다시 열 수 없습니다 (HTTP 409)"
+                "work_item_unmet_dependencies" ->
+                    "선행 의존 항목이 아직 완료되지 않았습니다 (HTTP 409)"
+                "work_item_idempotency_conflict" ->
+                    "동일 요청 키로 다른 변경이 감지되었습니다. 새로고침 후 다시 시도해 주세요 (HTTP 409)"
+                else -> detail ?: "작업 항목 상태 충돌이 발생했습니다 (HTTP 409)"
+            }
+            throw SessionWorkItemConflictException(
+                errorCode = parsed?.code,
+                message = conflictMessage,
+            )
+        }
+        throw IllegalStateException(detail ?: "$fallbackMessage (HTTP $code)")
+    }
+
+    private fun mapSnapshot(dto: SessionWorkItemsResponseDto, fallbackSessionId: String): SessionWorkItemsSnapshot =
+        SessionWorkItemsSnapshot(
+            sessionId = dto.sessionId.ifBlank { fallbackSessionId },
+            workItems = dto.workItems.map { mapItem(it, fallbackSessionId) },
+            completionAuthority = dto.completionAuthority.ifBlank { SessionWorkItemsSnapshot.DEFAULT_COMPLETION_AUTHORITY },
+            isRunDoneTruth = dto.isRunDoneTruth,
+            deduplicated = dto.deduplicated,
+            seq = dto.seq,
+        )
+
+    private fun mapItem(dto: SessionWorkItemDto, fallbackSessionId: String): SessionWorkItem = SessionWorkItem(
+        id = dto.id,
+        sessionId = dto.sessionId.ifBlank { fallbackSessionId },
+        projectId = dto.projectId,
+        originTurnSeq = dto.originTurnSeq,
+        title = dto.title,
+        assignee = dto.assignee,
+        dependsOn = dto.dependsOn,
+        verbatimConstraint = dto.verbatimConstraint,
+        status = SessionWorkItemStatus.fromWire(dto.status),
+        evidenceRef = dto.evidenceRef,
+        revision = dto.revision,
+        createdAt = dto.createdAt,
+        updatedAt = dto.updatedAt,
+    )
+
+    private fun mapHistoryEntry(dto: SessionWorkItemHistoryEntryDto): SessionWorkItemHistoryEntry =
+        SessionWorkItemHistoryEntry(
+            id = dto.id,
+            sessionId = dto.sessionId,
+            workItemId = dto.workItemId,
+            revision = dto.revision,
+            action = dto.action,
+            actor = dto.actor,
+            fromStatus = dto.fromStatus?.let(SessionWorkItemStatus::fromWire),
+            toStatus = SessionWorkItemStatus.fromWire(dto.toStatus),
+            title = dto.title,
+            assignee = dto.assignee,
+            dependsOn = dto.dependsOn,
+            verbatimConstraint = dto.verbatimConstraint,
+            evidenceRef = dto.evidenceRef,
+            idempotencyKey = dto.idempotencyKey,
+            createdAt = dto.createdAt,
+        )
+
+    private fun parseErrorBody(raw: String?): WorkItemErrorBody? {
+        if (raw.isNullOrBlank()) return null
+        return runCatching { errorJson.decodeFromString<WorkItemErrorBody>(raw) }.getOrNull()
+    }
+
+    private inline fun <T> runCatchingSuspend(block: () -> T): Result<T> = try {
+        Result.success(block())
+    } catch (e: CancellationException) {
+        throw e
+    } catch (e: Throwable) {
+        Result.failure(e)
+    }
+
+    @Serializable
+    private data class WorkItemErrorBody(
+        val error: String? = null,
+        val code: String? = null,
+        val message: String? = null,
+    )
+
+    private companion object {
+        val errorJson = Json { ignoreUnknownKeys = true }
+    }
+}

@@ -961,6 +961,27 @@ impl DeskDb {
         })
     }
 
+    pub fn list_pm_batches(
+        &self,
+        project: &str,
+        limit: usize,
+    ) -> Result<Vec<PmSwarmPlan>, DbError> {
+        let clamped = crate::validation::clamp_page_limit(limit);
+        self.with_conn(|conn| {
+            let mut stmt = conn.prepare(&format!(
+                "SELECT {PLAN_COLUMNS} FROM pm_swarm_notes AS n \
+                 WHERE n.project_id = ?1 AND n.kind = 'plan' \
+                 AND (SELECT count(*) FROM pm_swarm_slices s \
+                      WHERE s.project_id = n.project_id AND s.plan_id = n.plan_id \
+                      AND s.provenance = 'user') >= 2 \
+                 ORDER BY n.updated_at DESC, n.created_at DESC, n.plan_id DESC LIMIT ?2"
+            ))?;
+            Ok(stmt
+                .query_map(params![project, clamped as i64], row_to_plan)?
+                .collect::<Result<Vec<_>, _>>()?)
+        })
+    }
+
     pub fn get_pm_plan(&self, plan_id: &str) -> Result<Option<PmSwarmPlan>, DbError> {
         self.with_conn(|conn| load_plan(conn, plan_id))
     }
@@ -995,6 +1016,98 @@ impl DeskDb {
                 params![plan_id, new_plan_sha, body_json, now_iso()],
             )?;
             require_plan(conn, plan_id)
+        })
+    }
+
+    pub fn revise_pm_plan_with_scoped_slices(
+        &self,
+        project_id: &str,
+        plan_id: &str,
+        expected_plan_sha: Option<&str>,
+        new_plan_sha: &str,
+        body_json: &str,
+        slices: Vec<NewPmSwarmSlice>,
+    ) -> Result<(PmSwarmPlan, Vec<PmSwarmSlice>), DbError> {
+        if slices.len() < 2 {
+            return Err(conflict(
+                "batch_not_proposed",
+                "A revised batch requires at least two slices",
+            ));
+        }
+        for slice in &slices {
+            validate_new_slice(slice)?;
+            if slice.project_id != project_id
+                || slice.mode != SliceMode::Plan
+                || slice.plan_id.as_deref() != Some(plan_id)
+                || slice.plan_sha.as_deref() != Some(new_plan_sha)
+                || slice.provenance != SliceProvenance::User
+            {
+                return Err(conflict(
+                    "batch_plan_mismatch",
+                    "Revised slice does not match target plan",
+                ));
+            }
+        }
+        self.with_write_tx(|conn| {
+            let plan = require_plan(conn, plan_id)?;
+            if plan.project_id != project_id {
+                return Err(conflict("plan_not_found", "PM plan not found"));
+            }
+            if plan.consumed_at.is_some() {
+                return Err(conflict("plan_already_consumed", "PM plan was consumed"));
+            }
+            if let Some(want) = expected_plan_sha
+                && plan.plan_sha != want
+            {
+                return Err(conflict("plan_sha_mismatch", "Plan hash differs"));
+            }
+            if is_estop_on_conn(conn)? {
+                return Err(DbError::Forbidden {
+                    code: "estop_active",
+                    message: "Desk emergency stop is active".to_string(),
+                });
+            }
+            let epoch = estop_epoch_on_conn(conn)?;
+            let mut stmt = conn.prepare(&format!(
+                "SELECT {SLICE_COLUMNS} FROM pm_swarm_slices \
+                 WHERE project_id = ?1 AND plan_id = ?2 ORDER BY rowid ASC"
+            ))?;
+            let existing = stmt
+                .query_map(params![project_id, plan_id], row_to_slice)?
+                .collect::<Result<Vec<_>, _>>()?;
+            if existing.len() < 2
+                || existing.iter().any(|s| {
+                    s.mode != SliceMode::Plan
+                        || s.state != SliceState::Scoped
+                        || s.plan_sha.as_deref() != Some(plan.plan_sha.as_str())
+                })
+            {
+                return Err(conflict("batch_not_proposed", "Batch is no longer proposed"));
+            }
+            conn.execute(
+                "DELETE FROM pm_swarm_slices WHERE project_id = ?1 AND plan_id = ?2 AND state = 'scoped'",
+                params![project_id, plan_id],
+            )?;
+            let now = now_iso();
+            conn.execute(
+                "UPDATE pm_swarm_notes SET plan_sha = ?2, body_json = ?3, approved_at = NULL, \
+                 approved_estop_epoch = NULL, updated_at = ?4 \
+                 WHERE kind = 'plan' AND plan_id = ?1 AND consumed_at IS NULL",
+                params![plan_id, new_plan_sha, body_json, now],
+            )?;
+            let mut out = Vec::with_capacity(slices.len());
+            for mut input in slices {
+                input.authorized_estop_epoch = epoch;
+                let created = insert_slice_on_conn(conn, &input)?;
+                out.push(transition_slice_on_conn(
+                    conn,
+                    &created.slice_id,
+                    SliceState::Draft,
+                    SliceState::Scoped,
+                )?);
+            }
+            let updated = require_plan(conn, plan_id)?;
+            Ok((updated, out))
         })
     }
 

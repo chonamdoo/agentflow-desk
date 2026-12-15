@@ -83,8 +83,6 @@ export const SessionResult = z.object({
 });
 export type SessionResult = z.infer<typeof SessionResult>;
 
-// ---------------------------------------------------------------------------- diffs
-
 /**
  * What a diff covers: the whole session, one turn, uncommitted changes in the worktree, or
  * `compare`: another session's latest checkpoint against this session's working tree (§12.3),
@@ -160,14 +158,13 @@ export const RestoreFilesResponse = z.object({
 });
 export type RestoreFilesResponse = z.infer<typeof RestoreFilesResponse>;
 
-// ---------------------------------------------------------------------------- git
-
 /** `GET /api/sessions/:id/git/status`. */
 export const GitStatusResponse = z.object({
   branch: z.string().nullable(),
   baseBranch: z.string().nullable(),
   ahead: z.int().nonnegative(),
   behind: z.int().nonnegative(),
+  pathEncoding: z.enum(["raw", "git-quoted"]).optional(),
   files: z.array(z.object({ path: z.string(), status: z.string() })),
 });
 export type GitStatusResponse = z.infer<typeof GitStatusResponse>;
@@ -192,8 +189,6 @@ export type GitPushRequest = z.infer<typeof GitPushRequest>;
 
 export const GitPushResponse = z.object({ remote: z.string(), branch: z.string() });
 export type GitPushResponse = z.infer<typeof GitPushResponse>;
-
-// ---------------------------------------------------------------------------- terminal
 
 /**
  * `GET /ws/pty?sessionId=&ptyId=&command=&cols=&rows=` opens (or, with `ptyId`, attaches to)
@@ -235,8 +230,6 @@ export type TerminalServerMessage = z.infer<typeof TerminalServerMessage>;
 
 /** Prefix that marks a terminal control frame. */
 export const TERMINAL_CONTROL_PREFIX = "\u0000";
-
-// ---------------------------------------------------------------------------- utility
 
 /** `POST /api/utility/speech-summary`: compress a final message for read-aloud (§11.3). */
 export const SpeechSummaryRequest = z.object({ text: z.string().min(1).max(200_000) });

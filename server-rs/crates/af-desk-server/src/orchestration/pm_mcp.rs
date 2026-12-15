@@ -329,6 +329,16 @@ pub trait PmMcpBackend: Send + Sync {
         project_id: String,
         owned_paths: Vec<String>,
     ) -> BoxBackendFuture<'_, Result<PmSliceVerdict, PmToolError>>;
+
+    fn notify_swarm_batch<'a>(
+        &'a self,
+        _action: &'static str,
+        _plan_id: &'a str,
+        _plan_sha: &'a str,
+        _state: &'static str,
+    ) -> BoxBackendFuture<'a, ()> {
+        Box::pin(async {})
+    }
 }
 
 /// Everything one PM role turn needs to serve `afdesk_pm`; provenance comes from `grant` only.
@@ -674,6 +684,8 @@ pub fn pm_tool_definitions() -> Vec<Value> {
         object_schema(
             json!({
                 "baseOid": string_schema("Base commit the slices are planned against.", 64),
+                "planId": string_schema("Optional existing unconsumed plan id to revise in place.", MAX_ID_LEN),
+                "expectedPlanSha": string_schema("Optional current plan sha for CAS when revising an existing plan.", 64),
                 "slices": {
                     "type": "array",
                     "items": object_schema(
@@ -1555,8 +1567,13 @@ impl PmShared {
     }
 
     async fn plan_slices(&self, args: &Map<String, Value>) -> Result<Value, PmToolError> {
-        reject_unknown_keys(args, &["baseOid", "slices"])?;
+        reject_unknown_keys(args, &["baseOid", "slices", "planId", "expectedPlanSha"])?;
         let base_oid = req_str(args, "baseOid", 64)?;
+        let target_plan_id = opt_str(args, "planId", MAX_ID_LEN)?;
+        let expected_plan_sha = opt_str(args, "expectedPlanSha", 64)?;
+        if expected_plan_sha.is_some() && target_plan_id.is_none() {
+            return Err(PmToolError::invalid("`expectedPlanSha` requires `planId`"));
+        }
         let Some(raw_slices) = args.get("slices").and_then(Value::as_array) else {
             return Err(PmToolError::invalid("`slices` must be an array"));
         };
@@ -1703,6 +1720,109 @@ impl PmShared {
         });
         self.record_decision(&decision).await?;
 
+        if let Some(existing_plan_id) = target_plan_id {
+            let project_id = self.turn.project_id.clone();
+            let check_plan_id = existing_plan_id.clone();
+            let existing = self
+                .db(move |db| db.get_pm_plan(&check_plan_id))
+                .await?
+                .filter(|plan| plan.project_id == project_id)
+                .ok_or_else(|| PmToolError::new("plan_not_found", "PM plan not found"))?;
+            if existing.consumed_at.is_some() {
+                return Err(PmToolError::new(
+                    "plan_already_consumed",
+                    "PM plan was consumed",
+                ));
+            }
+            if let Some(ref want_sha) = expected_plan_sha
+                && existing.plan_sha != *want_sha
+            {
+                return Err(PmToolError::new("plan_sha_mismatch", "Plan hash differs"));
+            }
+            if accepted.len() < 2 {
+                return Err(PmToolError::new(
+                    "batch_not_proposed",
+                    "A revised batch requires at least two accepted slices",
+                ));
+            }
+            let body = json!({
+                "baseOid": base_oid,
+                "slices": accepted.iter().map(|slice| json!({
+                    "ref": slice.slice_ref,
+                    "task": slice.task,
+                    "ownedPaths": normalized_paths(&verdicts, slice),
+                    "acceptanceCommand": slice.acceptance_command,
+                    "provider": slice.provider,
+                    "model": slice.model,
+                    "effort": slice.effort,
+                })).collect::<Vec<_>>(),
+            })
+            .to_string();
+            let plan_sha = af_redact::sha256_hex(body.as_bytes());
+            let project_id = self.turn.project_id.clone();
+            let stored_plan_id = existing_plan_id.clone();
+            let stored_sha = plan_sha.clone();
+            let expected_sha = expected_plan_sha;
+            let new_slices: Vec<NewPmSwarmSlice> = accepted
+                .iter()
+                .map(|slice| NewPmSwarmSlice {
+                    slice_id: Uuid::new_v4().to_string(),
+                    project_id: project_id.clone(),
+                    mode: SliceMode::Plan,
+                    provenance,
+                    declared_owned_paths_json: json!(normalized_paths(&verdicts, slice))
+                        .to_string(),
+                    plan_id: Some(stored_plan_id.clone()),
+                    plan_sha: Some(stored_sha.clone()),
+                    authorized_estop_epoch: estop_epoch,
+                    request_id: af_desk_db::plan_slice_request_id(
+                        &stored_plan_id,
+                        &slice.slice_ref,
+                        0,
+                    ),
+                    pinned_provider: slice.provider.clone(),
+                    pinned_model: slice.model.clone(),
+                    pinned_effort: slice.effort.clone(),
+                })
+                .collect();
+            let refs: Vec<String> = accepted
+                .iter()
+                .map(|slice| slice.slice_ref.clone())
+                .collect();
+            let (_, created) = self
+                .db(move |db| {
+                    db.revise_pm_plan_with_scoped_slices(
+                        &project_id,
+                        &stored_plan_id,
+                        expected_sha.as_deref(),
+                        &stored_sha,
+                        &body,
+                        new_slices,
+                    )
+                })
+                .await?;
+            self.turn
+                .backend
+                .notify_swarm_batch("revised", &existing_plan_id, &plan_sha, "proposed")
+                .await;
+            let stored: Vec<(String, String)> = refs
+                .into_iter()
+                .zip(created.into_iter().map(|slice| slice.slice_id))
+                .collect();
+            let accepted_json: Vec<Value> = stored
+                .into_iter()
+                .map(|(slice_ref, slice_id)| json!({ "ref": slice_ref, "slice_id": slice_id }))
+                .collect();
+            return Ok(redact_data(json!({
+                "plan_id": existing_plan_id,
+                "plan_sha": plan_sha,
+                "accepted": accepted_json,
+                "rejected": rejected_json,
+                "started": false,
+                "stage": decision.stage.as_str(),
+            })));
+        }
+
         if accepted.is_empty() {
             return Ok(redact_data(json!({
                 "plan_id": Value::Null,
@@ -1764,6 +1884,12 @@ impl PmShared {
                 )
             })
             .await?;
+        if created.len() >= 2 {
+            self.turn
+                .backend
+                .notify_swarm_batch("proposed", &plan_id, &plan_sha, "proposed")
+                .await;
+        }
         let stored: Vec<(String, String)> = refs
             .into_iter()
             .zip(created.into_iter().map(|slice| slice.slice_id))

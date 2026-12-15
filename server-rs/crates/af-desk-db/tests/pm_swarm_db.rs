@@ -1181,3 +1181,170 @@ fn c53_retry_suffix_slice_ref_stays_distinct_from_base_ref() {
         Some(("a:retry-1", 0))
     );
 }
+
+#[test]
+fn c21_list_pm_batches_and_revise_plan_with_scoped_slices_cas() {
+    let db = open_memory();
+    let p1_slices = vec![
+        NewPmSwarmSlice {
+            mode: SliceMode::Plan,
+            plan_id: Some("plan-rev".to_string()),
+            plan_sha: Some("sha-v1".to_string()),
+            ..new_slice(
+                "rev-a-1",
+                &af_desk_db::plan_slice_request_id("plan-rev", "a", 0),
+                0,
+            )
+        },
+        NewPmSwarmSlice {
+            mode: SliceMode::Plan,
+            plan_id: Some("plan-rev".to_string()),
+            plan_sha: Some("sha-v1".to_string()),
+            ..new_slice(
+                "rev-b-1",
+                &af_desk_db::plan_slice_request_id("plan-rev", "b", 0),
+                0,
+            )
+        },
+    ];
+    db.create_pm_plan_with_scoped_slices("proj-a", "plan-rev", "sha-v1", "{\"v\":1}", p1_slices)
+        .expect("create plan-rev");
+
+    let one_err = db
+        .revise_pm_plan_with_scoped_slices(
+            "proj-a",
+            "plan-rev",
+            Some("sha-v1"),
+            "sha-v2-bad",
+            "{\"v\":2}",
+            vec![NewPmSwarmSlice {
+                mode: SliceMode::Plan,
+                plan_id: Some("plan-rev".to_string()),
+                plan_sha: Some("sha-v2-bad".to_string()),
+                ..new_slice(
+                    "rev-only-one",
+                    &af_desk_db::plan_slice_request_id("plan-rev", "a", 0),
+                    0,
+                )
+            }],
+        )
+        .expect_err("revision with < 2 slices must fail");
+    assert_eq!(code_of(&one_err), "batch_not_proposed");
+
+    let stale_err = db
+        .revise_pm_plan_with_scoped_slices(
+            "proj-a",
+            "plan-rev",
+            Some("sha-stale"),
+            "sha-v2",
+            "{\"v\":2}",
+            vec![
+                NewPmSwarmSlice {
+                    mode: SliceMode::Plan,
+                    plan_id: Some("plan-rev".to_string()),
+                    plan_sha: Some("sha-v2".to_string()),
+                    ..new_slice(
+                        "rev-a-2",
+                        &af_desk_db::plan_slice_request_id("plan-rev", "a", 0),
+                        0,
+                    )
+                },
+                NewPmSwarmSlice {
+                    mode: SliceMode::Plan,
+                    plan_id: Some("plan-rev".to_string()),
+                    plan_sha: Some("sha-v2".to_string()),
+                    ..new_slice(
+                        "rev-c-2",
+                        &af_desk_db::plan_slice_request_id("plan-rev", "c", 0),
+                        0,
+                    )
+                },
+            ],
+        )
+        .expect_err("stale expected sha must fail");
+    assert_eq!(code_of(&stale_err), "plan_sha_mismatch");
+
+    let (revised_plan, revised_slices) = db
+        .revise_pm_plan_with_scoped_slices(
+            "proj-a",
+            "plan-rev",
+            Some("sha-v1"),
+            "sha-v2",
+            "{\"v\":2}",
+            vec![
+                NewPmSwarmSlice {
+                    mode: SliceMode::Plan,
+                    plan_id: Some("plan-rev".to_string()),
+                    plan_sha: Some("sha-v2".to_string()),
+                    ..new_slice(
+                        "rev-a-2",
+                        &af_desk_db::plan_slice_request_id("plan-rev", "a", 0),
+                        0,
+                    )
+                },
+                NewPmSwarmSlice {
+                    mode: SliceMode::Plan,
+                    plan_id: Some("plan-rev".to_string()),
+                    plan_sha: Some("sha-v2".to_string()),
+                    ..new_slice(
+                        "rev-c-2",
+                        &af_desk_db::plan_slice_request_id("plan-rev", "c", 0),
+                        0,
+                    )
+                },
+            ],
+        )
+        .expect("revise plan-rev");
+    assert_eq!(revised_plan.plan_sha, "sha-v2");
+    assert_eq!(revised_slices.len(), 2);
+    assert!(revised_slices.iter().all(|s| s.state == SliceState::Scoped));
+
+    let old_approve = db
+        .decide_pm_batch("proj-a", "plan-rev", "sha-v1", true, |_, _| Ok(()))
+        .expect_err("old plan_sha approve must fail");
+    assert_eq!(code_of(&old_approve), "plan_sha_mismatch");
+
+    let approved = db
+        .decide_pm_batch("proj-a", "plan-rev", "sha-v2", true, |_, _| Ok(()))
+        .expect("latest plan_sha approve must succeed");
+    assert_eq!(approved.len(), 2);
+
+    let after_consumed = db
+        .revise_pm_plan_with_scoped_slices(
+            "proj-a",
+            "plan-rev",
+            Some("sha-v2"),
+            "sha-v3",
+            "{\"v\":3}",
+            vec![
+                NewPmSwarmSlice {
+                    mode: SliceMode::Plan,
+                    plan_id: Some("plan-rev".to_string()),
+                    plan_sha: Some("sha-v3".to_string()),
+                    ..new_slice(
+                        "rev-a-3",
+                        &af_desk_db::plan_slice_request_id("plan-rev", "a", 0),
+                        0,
+                    )
+                },
+                NewPmSwarmSlice {
+                    mode: SliceMode::Plan,
+                    plan_id: Some("plan-rev".to_string()),
+                    plan_sha: Some("sha-v3".to_string()),
+                    ..new_slice(
+                        "rev-c-3",
+                        &af_desk_db::plan_slice_request_id("plan-rev", "c", 0),
+                        0,
+                    )
+                },
+            ],
+        )
+        .expect_err("consumed plan cannot be revised");
+    assert_eq!(code_of(&after_consumed), "plan_already_consumed");
+
+    assert!(db.proposed_pm_batches("proj-a").unwrap().is_empty());
+    let all_batches = db.list_pm_batches("proj-a", 50).unwrap();
+    assert_eq!(all_batches.len(), 1);
+    assert_eq!(all_batches[0].plan_id, "plan-rev");
+    assert!(all_batches[0].approved_at.is_some());
+}

@@ -184,6 +184,11 @@ path = "tests/entrypoints/run_af_review_status_open_gate.rs"
 harness = false
 
 [[test]]
+name = "c58_context_compaction_real_server_journey"
+path = "tests/entrypoints/run_c58_context_compaction_real_server_journey.rs"
+harness = false
+
+[[test]]
 name = "ds3_spacing_real_server_journey"
 path = "tests/entrypoints/run_ds3_spacing_real_server_journey.rs"
 harness = false

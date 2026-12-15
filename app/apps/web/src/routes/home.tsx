@@ -1,5 +1,6 @@
 import type { Project } from "@codeden/contracts";
-import { useRouter } from "@tanstack/react-router";
+import { useQuery } from "@tanstack/react-query";
+import { Link, useRouter } from "@tanstack/react-router";
 import {
   ArrowRight,
   FolderOpen,
@@ -9,8 +10,14 @@ import {
   PenLine,
   RotateCcw,
   Search,
+  ShieldAlert,
 } from "lucide-react";
 import { useMemo, useRef, useState } from "react";
+import {
+  prioritizeActionableItems,
+  resolveSafeApprovalTarget,
+  shouldDeferSuggestionsForDraft,
+} from "@/components/inbox/approval-review-model";
 import {
   type HomeProjectRequestController,
   useHomeProjectRequestController,
@@ -20,6 +27,11 @@ import { MaterialDraftBanner, ProjectMaterialsPanel } from "@/components/project
 import { RequestExample, RequestHeading } from "@/components/request-example";
 import { ProjectTile } from "@/components/shell/sidebar/project-group";
 import { StarterOverwriteDialog } from "@/components/starter-overwrite-dialog";
+import {
+  fetchPendingToolApprovals,
+  pendingToolApprovalsKey,
+  sessionToolApprovalToInboxItem,
+} from "@/components/thread/session-tool-approvals";
 import { Button } from "@/components/ui/button";
 import {
   Dialog,
@@ -30,6 +42,7 @@ import {
   DialogTitle,
 } from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
+import { isMockMode } from "@/lib/api";
 import { useI18n } from "@/lib/i18n";
 import {
   applySuggestionDraftText,
@@ -441,6 +454,29 @@ function OrchestratorEmpty({
   const pickerTriggerRef = useRef<HTMLButtonElement | null>(null);
   const isLoading = snapshot === undefined;
   const projects = snapshot?.projects ?? [];
+  const sessions = snapshot?.sessions ?? [];
+  const { data: pendingToolApprovals = [] } = useQuery({
+    queryKey: pendingToolApprovalsKey(),
+    queryFn: fetchPendingToolApprovals,
+    enabled: !isMockMode,
+    retry: false,
+    refetchOnWindowFocus: true,
+  });
+  const draft = useComposerStore((s) => getDraft(s, draftKey));
+  const draftProtected = shouldDeferSuggestionsForDraft(draft.text, draft.attachments.length);
+  const pendingApprovals = useMemo(() => {
+    const sessionProjectById = new Map(sessions.map((s) => [s.id, s.projectId]));
+    return prioritizeActionableItems([
+      ...(snapshot?.inbox ?? []),
+      ...pendingToolApprovals.map((rec) =>
+        sessionToolApprovalToInboxItem(rec, sessionProjectById.get(rec.sessionId) ?? null),
+      ),
+    ]).filter(
+      (item) =>
+        item.status === "open" && (item.kind === "approval" || item.kind === "spec_approval"),
+    );
+  }, [pendingToolApprovals, sessions, snapshot?.inbox]);
+  const projectById = useMemo(() => new Map(projects.map((p) => [p.id, p])), [projects]);
   const selectedProject = useMemo(
     () =>
       homeController.selectedProjectId
@@ -496,6 +532,63 @@ function OrchestratorEmpty({
           </div>
         ) : (
           <>
+            {pendingApprovals.length > 0 && (
+              <section
+                data-testid="home-pending-approvals"
+                aria-label="확인이 필요한 요청"
+                className="mb-4 rounded-[var(--r-xl)] border border-[var(--needs,var(--border))]/40 bg-[var(--s1,var(--card))] p-[var(--s4u)]"
+              >
+                <div className="mb-[var(--s2u)] flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex items-center gap-2 text-xs font-semibold text-[var(--fg,var(--foreground))]">
+                    <ShieldAlert className="size-4 shrink-0 text-[var(--needs,var(--status-waiting))]" />
+                    <span>확인이 필요한 요청 · {pendingApprovals.length}</span>
+                  </div>
+                  <Link
+                    to="/inbox"
+                    data-testid="home-pending-approvals-all-link"
+                    className="inline-flex min-h-11 items-center gap-1 rounded-[var(--r-md)] px-2 text-xs font-medium text-[var(--fg2,var(--muted-foreground))] underline-offset-4 hover:text-[var(--fg,var(--foreground))] hover:underline focus-visible:outline-2 focus-visible:outline-[var(--ring)]"
+                  >
+                    <span>전체 확인 목록</span>
+                    <ArrowRight className="size-3.5" />
+                  </Link>
+                </div>
+                <div className="flex flex-col gap-[var(--s2u)]">
+                  {pendingApprovals.slice(0, 5).map((item) => {
+                    const target = resolveSafeApprovalTarget(item, sessions);
+                    const targetProject =
+                      target.kind === "detail" && target.projectId
+                        ? projectById.get(target.projectId)
+                        : item.projectId
+                          ? projectById.get(item.projectId)
+                          : undefined;
+                    return (
+                      <Link
+                        key={item.id}
+                        to="/inbox"
+                        search={target.kind === "detail" ? { item: item.id } : undefined}
+                        data-testid={`home-pending-approval-row-${item.id}`}
+                        className="flex min-h-11 flex-wrap items-center justify-between gap-2 rounded-[var(--r-md)] border border-[var(--line,var(--border))] bg-[var(--bg,var(--background))] px-3 py-2 text-left text-xs text-[var(--fg,var(--foreground))] transition-colors hover:bg-[var(--s2,var(--accent))] focus-visible:outline-2 focus-visible:outline-[var(--ring)]"
+                      >
+                        <span className="min-w-0 flex-1 truncate font-medium">{item.title}</span>
+                        <span className="shrink-0 font-mono text-3xs text-[var(--fg3,var(--muted-foreground))]">
+                          {target.kind === "detail"
+                            ? `${targetProject?.name ?? target.projectId ?? "전역"} · ${target.requestId}`
+                            : "목록에서 확인"}
+                        </span>
+                      </Link>
+                    );
+                  })}
+                </div>
+              </section>
+            )}
+            {draftProtected && (
+              <p
+                data-testid="home-draft-protected-notice"
+                className="mb-3 text-2xs text-[var(--fg3,var(--muted-foreground))]"
+              >
+                작성 중인 초안이 보호되고 있습니다. 새 제안은 확인 없이 초안을 덮어쓰지 않습니다.
+              </p>
+            )}
             {selectedProject && (
               <ProjectMaterialsPanel
                 project={selectedProject}

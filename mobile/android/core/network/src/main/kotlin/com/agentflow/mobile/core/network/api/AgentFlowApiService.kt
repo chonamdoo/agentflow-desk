@@ -8,6 +8,7 @@ import com.agentflow.mobile.core.network.dto.BiometricChallengeRequestDto
 import com.agentflow.mobile.core.network.dto.BiometricKeyRequestDto
 import com.agentflow.mobile.core.network.dto.BiometricChallengeResponseDto
 import com.agentflow.mobile.core.network.dto.EstopReleaseChallengeResponseDto
+import com.agentflow.mobile.core.network.dto.BotGenUiBlocksResponseDto
 import com.agentflow.mobile.core.network.dto.GenUiSubmitRequestDto
 import com.agentflow.mobile.core.network.dto.GenUiSubmitResponseDto
 import com.agentflow.mobile.core.network.dto.MobileDevicesResponseDto
@@ -341,6 +342,11 @@ interface AgentFlowApiService {
 
     @GET("/api/af/incidents")
     suspend fun getIncidents(): Response<IncidentsOverviewDto>
+
+    @GET("/api/bots/{botId}/genui")
+    suspend fun getBotGenUiBlocks(
+        @Path("botId") botId: String,
+    ): Response<BotGenUiBlocksResponseDto>
 
     @POST("/api/bots/{botId}/genui/{blockId}/submit")
     suspend fun submitGenUiBlock(

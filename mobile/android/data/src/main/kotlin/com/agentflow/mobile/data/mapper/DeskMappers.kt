@@ -109,7 +109,6 @@ import com.agentflow.mobile.core.network.dto.BudgetsDto
 import com.agentflow.mobile.core.network.dto.ExternalConnectorStatusDto
 import com.agentflow.mobile.core.network.dto.HostResumeResponseDto
 import com.agentflow.mobile.core.network.dto.HostStatusDto
-import com.agentflow.mobile.core.network.dto.IncidentDraftDto
 import com.agentflow.mobile.core.network.dto.IncidentsOverviewDto
 import com.agentflow.mobile.core.network.dto.InboxItemDto
 import com.agentflow.mobile.core.network.dto.McpPreviewServerDto
@@ -1364,34 +1363,8 @@ object DeskMappers {
         )
     }
 
-    fun mapIncidents(dto: IncidentsOverviewDto): IncidentOverview = IncidentOverview(
-        shareable = dto.drafts.map { mapDraft(it, private = false) },
-        privateDrafts = dto.privateDrafts.map { mapDraft(it, private = true) },
-        unobservedCount = dto.unobserved.size,
-        envOnlyCount = dto.envOnly.size,
-        publishSupported = dto.publishSupported,
-    )
-
-    private fun mapDraft(dto: IncidentDraftDto, private: Boolean): IncidentDraftRow = IncidentDraftRow(
-        draftId = dto.draftId,
-        contractId = dto.contractId,
-        reasonCode = dto.reasonCode,
-        ownerRepoLabel = when (dto.ownerRepo) {
-            "core" -> "agentflow-core"
-            "desk" -> "agentflow-desk"
-            "both" -> "agentflow-core · desk"
-            else -> dto.ownerRepo
-        },
-        occurrenceCount = dto.uniqueOccurrenceCount,
-        statusLabel = when {
-            dto.linkedIssue != null -> "이슈 연결"
-            dto.status == "confirmed" -> "확인됨"
-            dto.status == "investigating" -> "조사 중"
-            else -> "미분류"
-        },
-        linkedIssue = dto.linkedIssue,
-        isPrivate = private,
-    )
+    fun mapIncidents(dto: IncidentsOverviewDto): IncidentOverview =
+        IncidentOverviewParser.parse(dto)
 
     fun parseInstantMs(raw: String?): Long? =
         raw?.trim()?.takeIf { it.isNotEmpty() }?.let { text ->

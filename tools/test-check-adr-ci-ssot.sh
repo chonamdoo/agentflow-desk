@@ -160,6 +160,8 @@ node -e '
     [hasTarget(serverMeta, "af-desk-server", "c48_project_agents_hooks_compaction_e2e", "test"), "af-desk-server::c48_project_agents_hooks_compaction_e2e test"],
     [hasTarget(serverMeta, "af-desk-server", "lsp_manager_ls1_e2e", "test"), "af-desk-server::lsp_manager_ls1_e2e test"],
     [hasTarget(serverMeta, "af-desk-server", "lsp_manager_ls2_e2e", "test"), "af-desk-server::lsp_manager_ls2_e2e test"],
+    [hasTarget(serverMeta, "af-desk-server", "lsp_manager_ls3_e2e", "test"), "af-desk-server::lsp_manager_ls3_e2e test"],
+    [hasTarget(serverMeta, "af-desk-server", "lsp_swarm_advisory_ls8_e2e", "test"), "af-desk-server::lsp_swarm_advisory_ls8_e2e test"],
     [hasTarget(serverMeta, "af-desk-server", "incidents_c36_e2e", "test"), "af-desk-server::incidents_c36_e2e test"],
     [hasTarget(serverMeta, "af-desk-server", "bot_dashboard_n01_e2e", "test"), "af-desk-server::bot_dashboard_n01_e2e test"],
     [hasTarget(serverMeta, "af-desk-server", "routine_boundaries_n03_e2e", "test"), "af-desk-server::routine_boundaries_n03_e2e test"],

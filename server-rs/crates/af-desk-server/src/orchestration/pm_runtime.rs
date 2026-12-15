@@ -802,11 +802,17 @@ impl DeskPmBackend {
         }
         let project_id = self.project_id.clone();
         if !approve {
+            let reject_plan_id = plan_id.clone();
+            let reject_sha = sha.clone();
             let slices = run_db(&self.db, move |db| {
-                db.decide_pm_batch(&project_id, &plan_id, &sha, false, |_, _| Ok(()))
+                db.decide_pm_batch(&project_id, &reject_plan_id, &reject_sha, false, |_, _| {
+                    Ok(())
+                })
             })
             .await
             .map_err(db_error)?;
+            self.publish_swarm_batch_frame("rejected", &plan_id, &sha, "rejected")
+                .await;
             return Ok(json!({"slices": slices}));
         }
         let body: StoredPlanBody = serde_json::from_str(&plan.body_json)
@@ -829,6 +835,7 @@ impl DeskPmBackend {
             .map(|s| (s.slice_ref.clone(), s.task.clone()))
             .collect();
         let dispatch_plan_id = plan_id.clone();
+        let dispatch_sha = sha.clone();
         let slices = run_db(&self.db, move |db| {
             let tracked = crate::swarm_scope_core::list_tracked_files_at_oid(&root, &body.base_oid);
             db.decide_pm_batch(&project_id, &plan_id, &sha, true, |project, estop| {
@@ -966,13 +973,409 @@ impl DeskPmBackend {
                     })
                     .await
                     .map_err(db_error)?;
+                    self.publish_swarm_batch_frame(
+                        "approved",
+                        &dispatch_plan_id,
+                        &dispatch_sha,
+                        "partial_failure",
+                    )
+                    .await;
                     return Ok(
                         json!({"slices":outcomes,"dispatchError":{"code":err.code,"message":err.message}}),
                     );
                 }
             }
         }
+        self.publish_swarm_batch_frame("approved", &dispatch_plan_id, &dispatch_sha, "active")
+            .await;
         Ok(json!({"slices":submitted}))
+    }
+
+    async fn publish_swarm_batch_frame(
+        &self,
+        action: &'static str,
+        batch_id: &str,
+        plan_sha: &str,
+        state: &str,
+    ) {
+        let mut public_id = self.project_id.clone();
+        if let Ok(registry) = run_db(
+            &self.db,
+            crate::features::read_api::registry::Registry::aliases,
+        )
+        .await
+        {
+            registry.public_id(&mut public_id);
+        }
+        self.realtime.publish_frame(json!({
+            "type": "swarm_batch",
+            "action": action,
+            "projectId": public_id,
+            "batchId": batch_id,
+            "planSha": plan_sha,
+            "state": state,
+            "at": chrono::Utc::now().to_rfc3339(),
+        }));
+    }
+
+    pub async fn revise_batch(
+        &self,
+        plan_id: String,
+        expected_plan_sha: String,
+        base_oid_override: Option<String>,
+        mut slices: Vec<PmPlanSlice>,
+    ) -> Result<serde_json::Value, PmToolError> {
+        if slices.len() < 2 || slices.len() > 16 {
+            return Err(PmToolError::new(
+                "invalid_request",
+                "A revised batch requires 2..=16 slices",
+            ));
+        }
+        let mut seen_refs = BTreeSet::new();
+        for slice in &mut slices {
+            slice.slice_ref = slice.slice_ref.trim().to_string();
+            if slice.slice_ref.is_empty()
+                || slice.slice_ref.len() > 64
+                || slice.slice_ref.contains('\0')
+            {
+                return Err(PmToolError::new(
+                    "invalid_request",
+                    "Each slice ref must be 1..=64 characters",
+                ));
+            }
+            if !seen_refs.insert(slice.slice_ref.clone()) {
+                return Err(PmToolError::new(
+                    "invalid_request",
+                    "Slice ref values must be unique",
+                ));
+            }
+            slice.task = slice.task.trim().to_string();
+            if slice.task.is_empty()
+                || slice.task.len() > 8000
+                || slice.task.starts_with('-')
+                || slice.task.contains('\0')
+            {
+                return Err(PmToolError::new(
+                    "invalid_request",
+                    "Each slice task must be non-empty and cannot start with a dash or contain NUL",
+                ));
+            }
+            for path in &mut slice.owned_paths {
+                *path = path.trim().to_string();
+            }
+            if slice.owned_paths.is_empty()
+                || slice.owned_paths.len() > 64
+                || slice
+                    .owned_paths
+                    .iter()
+                    .any(|p| p.is_empty() || p.len() > 512 || p.contains('\0'))
+            {
+                return Err(PmToolError::new(
+                    "invalid_request",
+                    "Each slice requires 1..=64 non-empty ownedPaths",
+                ));
+            }
+            slice.acceptance_command = slice.acceptance_command.trim().to_string();
+            if slice.acceptance_command.is_empty()
+                || slice.acceptance_command.len() > 512
+                || slice.acceptance_command.contains('\0')
+            {
+                return Err(PmToolError::new(
+                    "invalid_request",
+                    "Each slice requires a non-empty acceptanceCommand",
+                ));
+            }
+            let official = match SupportedProvider::from_id(slice.provider.trim()) {
+                Ok(official) if official.descriptor().capabilities.af_coding_delegation => official,
+                _ => {
+                    return Err(PmToolError::new(
+                        "unsupported_af_coding_provider",
+                        "af coding workers support only claude or codex; the pinned provider is never substituted",
+                    ));
+                }
+            };
+            slice.provider = official.id().to_string();
+            slice.model = slice.model.trim().to_string();
+            if slice.model.is_empty() || slice.model.len() > 128 || slice.model.contains('\0') {
+                return Err(PmToolError::new(
+                    "invalid_request",
+                    "Each slice requires a non-empty model",
+                ));
+            }
+            slice.effort = match slice.effort.take() {
+                Some(raw) => {
+                    let trimmed = raw.trim().to_string();
+                    if trimmed.is_empty() || trimmed.len() > 32 || trimmed.contains('\0') {
+                        return Err(PmToolError::new(
+                            "invalid_request",
+                            "Slice effort must be non-empty when provided",
+                        ));
+                    }
+                    Some(trimmed)
+                }
+                None => None,
+            };
+        }
+        let lookup = plan_id.clone();
+        let existing = run_db(&self.db, move |db| db.get_pm_plan(&lookup))
+            .await
+            .map_err(db_error)?
+            .filter(|plan| plan.project_id == self.project_id)
+            .ok_or_else(|| PmToolError::new("plan_not_found", "PM plan not found"))?;
+        if existing.consumed_at.is_some() {
+            return Err(PmToolError::new(
+                "plan_already_consumed",
+                "PM plan was consumed",
+            ));
+        }
+        if expected_plan_sha != existing.plan_sha {
+            return Err(PmToolError::new("plan_sha_mismatch", "Plan hash differs"));
+        }
+        let existing_body: StoredPlanBody = serde_json::from_str(&existing.body_json)
+            .map_err(|_| PmToolError::new("invalid_plan", "Stored plan is invalid"))?;
+        let base_oid = match base_oid_override {
+            Some(raw) => {
+                let trimmed = raw.trim().to_string();
+                if trimmed.is_empty() || trimmed.len() > 64 || trimmed.contains('\0') {
+                    return Err(PmToolError::new(
+                        "invalid_request",
+                        "baseOid must be 1..=64 characters when provided",
+                    ));
+                }
+                trimmed
+            }
+            None => existing_body.base_oid,
+        };
+        let host_mode = self.state.current_host_mode();
+        run_db(&self.db, move |db| {
+            let (estop, _, _) = db.get_estop_state()?;
+            crate::policy_shadow::enforce_stop_with_input(af_protocol::policy::StopInput {
+                host_mode,
+                estop,
+                scope_paused: false,
+                project_paused: false,
+            })
+            .map_err(crate::policy_shadow::stop_deny_db_error)
+        })
+        .await
+        .map_err(db_error)?;
+        if self
+            .state
+            .orchestration()
+            .fleet
+            .with_projector(|p| p.hold_gate().is_active())
+        {
+            return Err(PmToolError::new(
+                "global_hold_active",
+                "Global hold is active",
+            ));
+        }
+        let root = self.project_root().await?;
+        let board = self.read_board(&root).await.ok();
+        let scope_measure = compute_project_scope_status_for_board(
+            &self.db,
+            &self.project_id,
+            &root,
+            board.as_ref(),
+            &BTreeSet::new(),
+        )
+        .await
+        .map_err(db_error)?;
+        if let Some(reason) = scope_measure.status.degraded.as_deref() {
+            return Err(PmToolError::new(
+                "scope_measurement_degraded",
+                format!("Cannot revise batch while scope measurement is degraded: {reason}"),
+            ));
+        }
+        let project_id_for_check = self.project_id.clone();
+        let existing_project_slices = run_db(&self.db, move |db| {
+            db.list_pm_swarm_slices(&project_id_for_check)
+        })
+        .await
+        .map_err(db_error)?;
+        let candidates: Vec<CandidateSliceScope> = slices
+            .iter()
+            .map(|s| CandidateSliceScope {
+                slice_id: s.slice_ref.clone(),
+                owned_paths: s.owned_paths.clone(),
+            })
+            .collect();
+        let tracked_root = root.clone();
+        let tracked_oid = base_oid.clone();
+        let tracked = tokio::task::spawn_blocking(move || {
+            crate::swarm_scope_core::list_tracked_files_at_oid(&tracked_root, &tracked_oid)
+        })
+        .await
+        .map_err(|_| PmToolError::new("invalid_base_oid", "Cannot resolve the plan base"))?
+        .map_err(|_| PmToolError::new("invalid_base_oid", "Cannot resolve the plan base"))?;
+        let mut active_leases = active_leases_from_slices_excluding_runs(
+            &existing_project_slices,
+            &scope_measure.released_run_ids,
+        );
+        active_leases.extend(live_dirty_leases(&scope_measure.dirty_by_run));
+        let verdicts = crate::swarm_scope_core::plan_slices_scope_check(
+            &candidates,
+            &active_leases,
+            &super::scope_runtime::default_frozen_for_tree(&tracked),
+            &tracked,
+        );
+        if verdicts.iter().any(|v| !v.accepted) {
+            return Err(PmToolError::new(
+                "scope_rejected",
+                "Revised paths overlap sibling slices, active leases, live dirty worktrees, or frozen paths",
+            ));
+        }
+        let normalized_by_ref: BTreeMap<String, Vec<String>> = verdicts
+            .into_iter()
+            .map(|v| (v.slice_id, v.normalized_owned_paths))
+            .collect();
+        let stored_slices_json: Vec<serde_json::Value> = slices
+            .iter()
+            .map(|slice| {
+                let owned = normalized_by_ref
+                    .get(&slice.slice_ref)
+                    .cloned()
+                    .unwrap_or_else(|| slice.owned_paths.clone());
+                json!({
+                    "ref": slice.slice_ref,
+                    "task": slice.task,
+                    "ownedPaths": owned,
+                    "acceptanceCommand": slice.acceptance_command,
+                    "provider": slice.provider,
+                    "model": slice.model,
+                    "effort": slice.effort,
+                })
+            })
+            .collect();
+        let body_json = json!({
+            "baseOid": base_oid,
+            "slices": stored_slices_json,
+        })
+        .to_string();
+        let new_plan_sha = af_redact::sha256_hex(body_json.as_bytes());
+        let new_slices: Vec<NewPmSwarmSlice> = slices
+            .iter()
+            .map(|slice| {
+                let owned = normalized_by_ref
+                    .get(&slice.slice_ref)
+                    .cloned()
+                    .unwrap_or_else(|| slice.owned_paths.clone());
+                NewPmSwarmSlice {
+                    slice_id: Uuid::new_v4().to_string(),
+                    project_id: self.project_id.clone(),
+                    mode: SliceMode::Plan,
+                    provenance: SliceProvenance::User,
+                    declared_owned_paths_json: json!(owned).to_string(),
+                    plan_id: Some(plan_id.clone()),
+                    plan_sha: Some(new_plan_sha.clone()),
+                    authorized_estop_epoch: 0,
+                    request_id: plan_slice_request_id(&plan_id, &slice.slice_ref, 0),
+                    pinned_provider: slice.provider.clone(),
+                    pinned_model: slice.model.clone(),
+                    pinned_effort: slice.effort.clone(),
+                }
+            })
+            .collect();
+        let db_project = self.project_id.clone();
+        let db_plan_id = plan_id.clone();
+        let db_expected_sha = expected_plan_sha.clone();
+        let db_new_sha = new_plan_sha.clone();
+        let db_body = body_json.clone();
+        run_db(&self.db, move |db| {
+            db.revise_pm_plan_with_scoped_slices(
+                &db_project,
+                &db_plan_id,
+                Some(&db_expected_sha),
+                &db_new_sha,
+                &db_body,
+                new_slices,
+            )
+        })
+        .await
+        .map_err(db_error)?;
+        self.publish_swarm_batch_frame("revised", &plan_id, &new_plan_sha, "proposed")
+            .await;
+        Ok(json!({
+            "batchId": plan_id,
+            "planSha": new_plan_sha,
+            "previousPlanSha": expected_plan_sha,
+            "state": "proposed",
+            "baseOid": base_oid,
+            "slices": stored_slices_json,
+        }))
+    }
+
+    pub async fn list_batches(
+        &self,
+        state_filter: Option<&str>,
+        limit: usize,
+    ) -> Result<serde_json::Value, PmToolError> {
+        let effective_limit = af_desk_db::clamp_page_limit(limit);
+        let fetch_limit = if state_filter.is_some() {
+            af_desk_db::MAX_PAGE_LIMIT
+        } else {
+            effective_limit
+        };
+        let project_id = self.project_id.clone();
+        let plans = run_db(&self.db, move |db| {
+            db.list_pm_batches(&project_id, fetch_limit)
+        })
+        .await
+        .map_err(db_error)?;
+        let root = self.project_root().await?;
+        let board = self.read_board(&root).await.ok();
+        let mut prepared = Vec::with_capacity(plans.len());
+        for plan in plans {
+            let Ok(body) = serde_json::from_str::<StoredPlanBody>(&plan.body_json) else {
+                continue;
+            };
+            let slices = match board.as_ref() {
+                Some(snapshot) if plan.consumed_at.is_some() => {
+                    self.reconcile_plan_slices_against_board(&plan.plan_id, snapshot, false)
+                        .await?
+                }
+                _ => {
+                    let project_id = self.project_id.clone();
+                    let lookup_plan = plan.plan_id.clone();
+                    run_db(&self.db, move |db| {
+                        db.list_pm_plan_slices(&project_id, &lookup_plan)
+                    })
+                    .await
+                    .map_err(db_error)?
+                }
+            };
+            prepared.push((plan, body, slices));
+        }
+        let scope_measure = compute_project_scope_status_for_board(
+            &self.db,
+            &self.project_id,
+            &root,
+            board.as_ref(),
+            &BTreeSet::new(),
+        )
+        .await
+        .map_err(db_error)?;
+        let mut batches = Vec::with_capacity(effective_limit.min(prepared.len()));
+        for (plan, body, slices) in prepared {
+            let detail = build_batch_detail_view(
+                &self.project_id,
+                &plan,
+                &body,
+                &slices,
+                board.as_ref(),
+                &scope_measure,
+            );
+            if let Some(want) = state_filter
+                && detail["state"].as_str() != Some(want)
+            {
+                continue;
+            }
+            batches.push(detail);
+            if batches.len() >= effective_limit {
+                break;
+            }
+        }
+        Ok(json!({ "batches": batches }))
     }
 
     async fn reconcile_plan_slices_against_board(
@@ -1075,149 +1478,14 @@ impl DeskPmBackend {
         )
         .await
         .map_err(db_error)?;
-        let latest = latest_slices_by_ref(&plan_id, &slices);
-        let mut slice_views = Vec::with_capacity(body.slices.len());
-        let mut included_slice_ids = Vec::new();
-        let mut excluded_cancelled_slice_ids = Vec::new();
-        let mut running_slice_ids = Vec::new();
-        let mut failed_slice_ids = Vec::new();
-        let mut unknown_slice_ids = Vec::new();
-        for planned in &body.slices {
-            let Some((slice, attempts)) = latest.get(planned.slice_ref.as_str()).copied() else {
-                continue;
-            };
-            let evidence = board
-                .as_ref()
-                .map(|b| find_board_evidence_for_slice(b, &self.project_id, slice));
-            let status = slice_board_status(slice, evidence.as_ref());
-            let (board_run, board_card) = match &evidence {
-                Some(SliceBoardMatch::ConfirmedRun { run, card, .. }) => (*run, *card),
-                _ => (None, None),
-            };
-            let run_key = slice
-                .af_run_id
-                .as_deref()
-                .unwrap_or(slice.slice_id.as_str());
-            let actual_changed_paths = if status == "cancelled" {
-                Vec::new()
-            } else {
-                scope_measure
-                    .dirty_by_run
-                    .get(run_key)
-                    .cloned()
-                    .unwrap_or_default()
-            };
-            let slice_drifts: Vec<_> = scope_measure
-                .status
-                .scope_drift
-                .iter()
-                .filter(|d| {
-                    d.slice_id.as_deref() == Some(slice.slice_id.as_str()) || d.run_id == run_key
-                })
-                .cloned()
-                .collect();
-            let scope_degraded = scope_measure.status.degraded.is_some();
-            let scope_matches_approved = !scope_degraded && slice_drifts.is_empty();
-            let included_in_integration = matches!(status, "done" | "merged")
-                && !scope_measure.status.completion_withheld
-                && !scope_degraded
-                && slice_drifts.is_empty();
-            match status {
-                "done" | "merged" => {
-                    if included_in_integration {
-                        included_slice_ids.push(slice.slice_id.clone());
-                    }
-                }
-                "cancelled" => excluded_cancelled_slice_ids.push(slice.slice_id.clone()),
-                "failed" | "withdrawn" => failed_slice_ids.push(slice.slice_id.clone()),
-                "unknown" => unknown_slice_ids.push(slice.slice_id.clone()),
-                "running" => running_slice_ids.push(slice.slice_id.clone()),
-                _ => {}
-            }
-            let retryable = plan.approved_at.is_some()
-                && match status {
-                    "failed" | "withdrawn" => true,
-                    "unknown" => matches!(evidence, Some(SliceBoardMatch::ConfirmedAbsent)),
-                    _ => false,
-                };
-            slice_views.push(json!({
-                "ref": planned.slice_ref,
-                "sliceId": slice.slice_id,
-                "attemptCount": attempts,
-                "state": slice.state.as_str(),
-                "status": status,
-                "provider": slice.pinned_provider,
-                "model": slice.pinned_model,
-                "observedModel": board_run.and_then(|r| r.model_observed.as_deref()),
-                "modelObservationStatus": slice.model_observation_status,
-                "effort": slice.pinned_effort,
-                "afRunId": slice.af_run_id,
-                "boardProvider": board_run
-                    .and_then(|r| r.provider.as_deref())
-                    .or_else(|| board_card.and_then(|c| c.provider.as_deref())),
-                "boardCardState": board_run
-                    .and_then(|r| r.card_state.as_deref())
-                    .or_else(|| board_card.map(|c| c.card_state.as_str())),
-                "boardDesired": board_run.and_then(|r| r.desired.as_deref()),
-                "completedAt": board_run.and_then(|r| r.completed_at.as_deref()),
-                "declaredOwnedPaths": planned.owned_paths,
-                "actualChangedPaths": actual_changed_paths,
-                "scopeMatchesApproved": scope_matches_approved,
-                "scopeDrift": slice_drifts,
-                "includedInIntegration": included_in_integration,
-                "retryable": retryable,
-            }));
-        }
-        let scope_degraded = scope_measure.status.degraded.is_some();
-        let integration_ready = plan.approved_at.is_some()
-            && !scope_measure.status.completion_withheld
-            && !scope_degraded
-            && scope_measure.status.scope_drift.is_empty()
-            && unknown_slice_ids.is_empty()
-            && failed_slice_ids.is_empty()
-            && running_slice_ids.is_empty()
-            && !included_slice_ids.is_empty();
-        let batch_state = if plan.consumed_at.is_none() {
-            "proposed"
-        } else if plan.approved_at.is_none() {
-            "rejected"
-        } else if scope_measure.status.completion_withheld
-            || scope_degraded
-            || !scope_measure.status.scope_drift.is_empty()
-        {
-            "conflict"
-        } else if !failed_slice_ids.is_empty() || !unknown_slice_ids.is_empty() {
-            "partial_failure"
-        } else if integration_ready {
-            "completed"
-        } else {
-            "active"
-        };
-        Ok(json!({
-            "batchId": plan.plan_id,
-            "planSha": plan.plan_sha,
-            "state": batch_state,
-            "baseOid": body.base_oid,
-            "boardAvailable": board.is_some(),
-            "approvedAt": plan.approved_at,
-            "consumedAt": plan.consumed_at,
-            "slices": slice_views,
-            "scope": {
-                "conflicts": scope_measure.status.conflicts,
-                "scopeDrift": scope_measure.status.scope_drift,
-                "completionWithheld": scope_measure.status.completion_withheld,
-                "degraded": scope_measure.status.degraded,
-            },
-            "integration": {
-                "ready": integration_ready,
-                "completionWithheld": scope_measure.status.completion_withheld,
-                "includedSliceIds": included_slice_ids,
-                "excludedCancelledSliceIds": excluded_cancelled_slice_ids,
-                "runningSliceIds": running_slice_ids,
-                "failedSliceIds": failed_slice_ids,
-                "unknownSliceIds": unknown_slice_ids,
-            }
-        }))
+        Ok(build_batch_detail_view(
+            &self.project_id,
+            &plan,
+            &body,
+            &slices,
+            board.as_ref(),
+            &scope_measure,
+        ))
     }
 
     pub async fn retry_batch_failed(
@@ -1417,9 +1685,10 @@ impl DeskPmBackend {
         let project_id = self.project_id.clone();
         let base_oid = body.base_oid.clone();
         let retry_plan_id = plan_id.clone();
-        let created = run_db(&self.db, move |db| {
+        let retry_sha = sha.clone();
+        let (created, scope_measure) = run_db(&self.db, move |db| {
             let tracked = crate::swarm_scope_core::list_tracked_files_at_oid(&root, &base_oid);
-            db.prepare_pm_batch_retry(
+            let created = db.prepare_pm_batch_retry(
                 &project_id,
                 &retry_plan_id,
                 &sha,
@@ -1481,7 +1750,8 @@ impl DeskPmBackend {
                     }
                     Ok(())
                 },
-            )
+            )?;
+            Ok((created, scope_measure))
         })
         .await
         .map_err(db_error)?;
@@ -1523,6 +1793,33 @@ impl DeskPmBackend {
                     })
                     .await
                     .map_err(db_error)?;
+                    let lookup_project = self.project_id.clone();
+                    let lookup_plan = plan_id.clone();
+                    let authoritative_state = run_db(&self.db, move |db| {
+                        db.list_pm_plan_slices(&lookup_project, &lookup_plan)
+                    })
+                    .await
+                    .ok()
+                    .and_then(|all_slices| {
+                        build_batch_detail_view(
+                            &self.project_id,
+                            &plan,
+                            &body,
+                            &all_slices,
+                            Some(&board),
+                            &scope_measure,
+                        )["state"]
+                            .as_str()
+                            .map(ToString::to_string)
+                    })
+                    .unwrap_or_else(|| "partial_failure".to_string());
+                    self.publish_swarm_batch_frame(
+                        "retried",
+                        &plan_id,
+                        &retry_sha,
+                        &authoritative_state,
+                    )
+                    .await;
                     return Ok(json!({
                         "slices": outcomes,
                         "retried": retried,
@@ -1534,6 +1831,28 @@ impl DeskPmBackend {
                 }
             }
         }
+        let lookup_project = self.project_id.clone();
+        let lookup_plan = plan_id.clone();
+        let authoritative_state = run_db(&self.db, move |db| {
+            db.list_pm_plan_slices(&lookup_project, &lookup_plan)
+        })
+        .await
+        .ok()
+        .and_then(|all_slices| {
+            build_batch_detail_view(
+                &self.project_id,
+                &plan,
+                &body,
+                &all_slices,
+                Some(&board),
+                &scope_measure,
+            )["state"]
+                .as_str()
+                .map(ToString::to_string)
+        })
+        .unwrap_or_else(|| "active".to_string());
+        self.publish_swarm_batch_frame("retried", &plan_id, &retry_sha, &authoritative_state)
+            .await;
         Ok(json!({
             "slices": retried,
             "retried": retried,
@@ -1945,6 +2264,171 @@ impl PmMcpBackend for DeskPmBackend {
     ) -> BoxBackendFuture<'_, Result<PmSliceVerdict, PmToolError>> {
         Box::pin(self.check_start_scope(project_id, owned_paths))
     }
+
+    fn notify_swarm_batch<'a>(
+        &'a self,
+        action: &'static str,
+        plan_id: &'a str,
+        plan_sha: &'a str,
+        state: &'static str,
+    ) -> BoxBackendFuture<'a, ()> {
+        Box::pin(self.publish_swarm_batch_frame(action, plan_id, plan_sha, state))
+    }
+}
+
+fn build_batch_detail_view(
+    project_id: &str,
+    plan: &af_desk_db::PmSwarmPlan,
+    body: &StoredPlanBody,
+    slices: &[PmSwarmSlice],
+    board: Option<&BoardSnapshot>,
+    scope_measure: &super::scope_runtime::ProjectBoardScopeMeasurement,
+) -> serde_json::Value {
+    let latest = latest_slices_by_ref(&plan.plan_id, slices);
+    let mut slice_views = Vec::with_capacity(body.slices.len());
+    let mut included_slice_ids = Vec::new();
+    let mut excluded_cancelled_slice_ids = Vec::new();
+    let mut running_slice_ids = Vec::new();
+    let mut failed_slice_ids = Vec::new();
+    let mut unknown_slice_ids = Vec::new();
+    let scope_degraded = scope_measure.status.degraded.is_some();
+    for planned in &body.slices {
+        let Some((slice, attempts)) = latest.get(planned.slice_ref.as_str()).copied() else {
+            continue;
+        };
+        let evidence = board.map(|b| find_board_evidence_for_slice(b, project_id, slice));
+        let status = slice_board_status(slice, evidence.as_ref());
+        let (board_run, board_card) = match &evidence {
+            Some(SliceBoardMatch::ConfirmedRun { run, card, .. }) => (*run, *card),
+            _ => (None, None),
+        };
+        let run_key = slice
+            .af_run_id
+            .as_deref()
+            .unwrap_or(slice.slice_id.as_str());
+        let actual_changed_paths = if status == "cancelled" {
+            Vec::new()
+        } else {
+            scope_measure
+                .dirty_by_run
+                .get(run_key)
+                .cloned()
+                .unwrap_or_default()
+        };
+        let slice_drifts: Vec<_> = scope_measure
+            .status
+            .scope_drift
+            .iter()
+            .filter(|d| {
+                d.slice_id.as_deref() == Some(slice.slice_id.as_str()) || d.run_id == run_key
+            })
+            .cloned()
+            .collect();
+        let scope_matches_approved = !scope_degraded && slice_drifts.is_empty();
+        let included_in_integration = matches!(status, "done" | "merged")
+            && !scope_measure.status.completion_withheld
+            && !scope_degraded
+            && slice_drifts.is_empty();
+        match status {
+            "done" | "merged" => {
+                if included_in_integration {
+                    included_slice_ids.push(slice.slice_id.clone());
+                }
+            }
+            "cancelled" => excluded_cancelled_slice_ids.push(slice.slice_id.clone()),
+            "failed" | "withdrawn" => failed_slice_ids.push(slice.slice_id.clone()),
+            "unknown" => unknown_slice_ids.push(slice.slice_id.clone()),
+            "running" => running_slice_ids.push(slice.slice_id.clone()),
+            _ => {}
+        }
+        let retryable = plan.approved_at.is_some()
+            && match status {
+                "failed" | "withdrawn" => true,
+                "unknown" => matches!(evidence, Some(SliceBoardMatch::ConfirmedAbsent)),
+                _ => false,
+            };
+        slice_views.push(json!({
+            "ref": planned.slice_ref,
+            "sliceId": slice.slice_id,
+            "attemptCount": attempts,
+            "state": slice.state.as_str(),
+            "status": status,
+            "task": planned.task,
+            "ownedPaths": planned.owned_paths,
+            "acceptanceCommand": planned.acceptance_command,
+            "provider": slice.pinned_provider,
+            "model": slice.pinned_model,
+            "observedModel": board_run.and_then(|r| r.model_observed.as_deref()),
+            "modelObservationStatus": slice.model_observation_status,
+            "effort": slice.pinned_effort,
+            "afRunId": slice.af_run_id,
+            "boardProvider": board_run
+                .and_then(|r| r.provider.as_deref())
+                .or_else(|| board_card.and_then(|c| c.provider.as_deref())),
+            "boardCardState": board_run
+                .and_then(|r| r.card_state.as_deref())
+                .or_else(|| board_card.map(|c| c.card_state.as_str())),
+            "boardDesired": board_run.and_then(|r| r.desired.as_deref()),
+            "completedAt": board_run.and_then(|r| r.completed_at.as_deref()),
+            "declaredOwnedPaths": planned.owned_paths,
+            "actualChangedPaths": actual_changed_paths,
+            "scopeMatchesApproved": scope_matches_approved,
+            "scopeDrift": slice_drifts,
+            "includedInIntegration": included_in_integration,
+            "retryable": retryable,
+        }));
+    }
+    let integration_ready = plan.approved_at.is_some()
+        && !scope_measure.status.completion_withheld
+        && !scope_degraded
+        && scope_measure.status.scope_drift.is_empty()
+        && unknown_slice_ids.is_empty()
+        && failed_slice_ids.is_empty()
+        && running_slice_ids.is_empty()
+        && !included_slice_ids.is_empty();
+    let batch_state = if plan.consumed_at.is_none() {
+        "proposed"
+    } else if plan.approved_at.is_none() {
+        "rejected"
+    } else if scope_measure.status.completion_withheld
+        || scope_degraded
+        || !scope_measure.status.scope_drift.is_empty()
+    {
+        "conflict"
+    } else if !failed_slice_ids.is_empty() || !unknown_slice_ids.is_empty() {
+        "partial_failure"
+    } else if integration_ready {
+        "completed"
+    } else {
+        "active"
+    };
+    json!({
+        "batchId": plan.plan_id,
+        "planSha": plan.plan_sha,
+        "state": batch_state,
+        "baseOid": body.base_oid,
+        "boardAvailable": board.is_some(),
+        "approvedAt": plan.approved_at,
+        "consumedAt": plan.consumed_at,
+        "createdAt": plan.created_at,
+        "updatedAt": plan.updated_at,
+        "slices": slice_views,
+        "scope": {
+            "conflicts": scope_measure.status.conflicts,
+            "scopeDrift": scope_measure.status.scope_drift,
+            "completionWithheld": scope_measure.status.completion_withheld,
+            "degraded": scope_measure.status.degraded,
+        },
+        "integration": {
+            "ready": integration_ready,
+            "completionWithheld": scope_measure.status.completion_withheld,
+            "includedSliceIds": included_slice_ids,
+            "excludedCancelledSliceIds": excluded_cancelled_slice_ids,
+            "runningSliceIds": running_slice_ids,
+            "failedSliceIds": failed_slice_ids,
+            "unknownSliceIds": unknown_slice_ids,
+        }
+    })
 }
 
 /// Running per-turn `afdesk_pm` server; dropping it ends the turn's tool access.

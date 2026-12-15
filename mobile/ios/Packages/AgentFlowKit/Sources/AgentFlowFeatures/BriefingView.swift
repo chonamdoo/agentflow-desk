@@ -39,6 +39,7 @@ public struct BriefingView: View {
     @State private var pendingDeviceUpdateAction: PendingDeviceUpdateAction?
     @State private var pendingOpenUpdatesAfterQuickAccess = false
     @State private var choosingTarget = false
+    @State private var browsingMaterials = false
     @State private var focusComposerAfterTargetDismiss = false
     @State private var focusComposerAfterDraftSheetDismiss = false
     @State private var searching = false
@@ -146,7 +147,7 @@ public struct BriefingView: View {
             .background(palette.bg)
         }
         .safeAreaInset(edge: .bottom, spacing: 0) {
-            VStack(spacing: AgentFlowSpace.u1) {
+            VStack(spacing: AgentFlowSpace.u0_5) {
                 HomeProjectRequestCardView(
                     state: state.projectRequestState,
                     onConfirmCandidate: { candidate in
@@ -156,6 +157,24 @@ public struct BriefingView: View {
                     onDismiss: { orchestrator.send(.dismissProjectRequestCard) },
                     onOpenSession: onOpenProjectSession
                 )
+
+                if let attachedMaterial = state.attachedMaterial {
+                    AttachedMaterialBar(
+                        material: attachedMaterial,
+                        refusal: state.materialSendRefusal,
+                        onRefreshMaterial: projects?.state.serverCapabilities.supportsProjectsMaterials == true ? {
+                            browsingMaterials = true
+                        } : nil,
+                        onSwitchTarget: {
+                            composerFocused = false
+                            choosingTarget = true
+                        },
+                        onUnlink: {
+                            orchestrator.send(.clearAttachedMaterial)
+                        }
+                    )
+                    .padding(.horizontal, AgentFlowSpace.u4)
+                }
 
                 if state.canUndoStarter {
                     HomeStarterUndoStrip(
@@ -168,7 +187,7 @@ public struct BriefingView: View {
                 }
 
                 if isConnected, let projects {
-                    HStack {
+                    HStack(spacing: AgentFlowSpace.u1) {
                         Button {
                             composerFocused = false
                             focusComposerAfterTargetDismiss = false
@@ -176,9 +195,11 @@ public struct BriefingView: View {
                         } label: {
                             HStack(spacing: AgentFlowSpace.u1) {
                                 Label(needsTarget ? "받는 곳 다시 선택" : state.selectedProjectName ?? "홈 전체", systemImage: state.selectedProjectId == nil ? "house" : "folder")
+                                    .font(AgentFlowFont.xxs.weight(.medium))
                                     .multilineTextAlignment(.leading)
-                                    .lineLimit(2)
+                                    .lineLimit(1)
                                 Image(systemName: "chevron.up.chevron.down")
+                                    .font(AgentFlowFont.xxxs.weight(.semibold))
                             }
                             .frame(minWidth: 44, minHeight: 44, alignment: .leading)
                             .contentShape(Rectangle())
@@ -186,7 +207,21 @@ public struct BriefingView: View {
                         .disabled(state.isSending)
                         .accessibilityFocused($targetButtonFocused)
                         .accessibilityIdentifier("home-project-target")
-                        Spacer()
+                        Spacer(minLength: AgentFlowSpace.u1)
+                        if state.selectedProjectId != nil,
+                           projects.state.serverCapabilities.supportsProjectsMaterials {
+                            Button {
+                                composerFocused = false
+                                browsingMaterials = true
+                            } label: {
+                                Label("최근 자료", systemImage: "doc.text")
+                                    .font(AgentFlowFont.xxs.weight(.medium))
+                                    .frame(minWidth: 44, minHeight: 44)
+                                    .contentShape(Rectangle())
+                            }
+                            .disabled(state.isSending)
+                            .accessibilityIdentifier("home-project-materials-button")
+                        }
                         Button { searching = true } label: {
                             Label("전체 검색", systemImage: "magnifyingglass")
                                 .labelStyle(.iconOnly)
@@ -271,6 +306,25 @@ public struct BriefingView: View {
                 )
             }
             .background(palette.bg)
+            .sheet(isPresented: $browsingMaterials) {
+                if let projects,
+                   let materialProjectId = state.selectedProjectId ?? state.attachedMaterial?.ref.projectId {
+                    let materialProjectName = projects.state.projects.first(where: { $0.id == materialProjectId })?.name
+                        ?? state.selectedProjectName
+                        ?? materialProjectId
+                    ProjectMaterialsBrowserSheet(
+                        projectId: materialProjectId,
+                        projectName: materialProjectName,
+                        projects: projects,
+                        canAttachForSend: projects.state.serverCapabilities.supportsMaterialRefGuard
+                            && connection.state.canEditWorkspace
+                            && !estopActive,
+                        onAttachMaterial: { draft in
+                            orchestrator.send(.attachMaterial(draft))
+                        }
+                    )
+                }
+            }
             .sheet(
                 isPresented: Binding(
                     get: { orchestrator.state.pendingStarterConfirmation != nil },
@@ -320,6 +374,7 @@ public struct BriefingView: View {
             deviceUpdateMenuPresented = false
             pendingDeviceUpdateAction = nil
             choosingTarget = false
+            browsingMaterials = false
             focusComposerAfterTargetDismiss = false
             focusComposerAfterDraftSheetDismiss = false
             searching = false
@@ -414,8 +469,8 @@ public struct BriefingView: View {
             pendingConfirmations: boardState.titleCount
         )
 
-        return VStack(spacing: AgentFlowSpace.u4) {
-            Spacer(minLength: AgentFlowSpace.u5)
+        return VStack(spacing: AgentFlowSpace.u3) {
+            Spacer(minLength: AgentFlowSpace.u7)
 
             HomeStartSection(
                 items: HomeStarterItem.defaultItems,
@@ -438,7 +493,7 @@ public struct BriefingView: View {
                 RefusalNoticeBanner(title: "지시를 보내지 못했습니다", detail: error)
             }
 
-            Spacer(minLength: AgentFlowSpace.u3)
+            Spacer(minLength: AgentFlowSpace.u2)
 
             if isConnected,
                let latest = HomeRecentSessionResolver.latestNonArchived(
@@ -466,7 +521,7 @@ public struct BriefingView: View {
             }
         }
         .padding(.horizontal, AgentFlowSpace.u4)
-        .padding(.bottom, AgentFlowSpace.u4)
+        .padding(.bottom, AgentFlowSpace.u2)
         .frame(maxWidth: .infinity, minHeight: minHeight)
     }
 

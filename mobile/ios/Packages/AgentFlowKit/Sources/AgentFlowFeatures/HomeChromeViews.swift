@@ -20,87 +20,88 @@ struct HomeTopChrome: View {
             ? palette.fg2
             : palette.badgeTextColor(for: pillState.tone, isDark: isDark)
 
-        HStack(spacing: AgentFlowSpace.u2) {
-            Button(action: onOpenDrawer) {
-                ZStack(alignment: .topTrailing) {
-                    Circle()
-                        .fill(palette.s1)
-                        .overlay(TopHighlightOverlay(cornerRadius: AgentFlowRadius.pill, color: palette.hl))
-                        .overlay(Circle().strokeBorder(palette.line, lineWidth: 1))
-                        .frame(width: 44, height: 44)
-                        .overlay {
-                            VStack(alignment: .leading, spacing: 4.5) {
-                                Capsule(style: .continuous)
-                                    .fill(palette.fg)
-                                    .frame(width: 15, height: 1.8)
-                                Capsule(style: .continuous)
-                                    .fill(palette.fg)
-                                    .frame(width: 11, height: 1.8)
-                            }
-                        }
-                    if hasAttentionDot || estopActive {
-                        Circle()
-                            .fill(estopActive ? palette.failed : palette.needs)
-                            .frame(width: 8, height: 8)
-                            .overlay(Circle().strokeBorder(palette.bg, lineWidth: 1.5))
-                            .offset(x: -1, y: 1)
-                    }
-                }
-                .frame(minWidth: 44, minHeight: 44)
-                .contentShape(Circle())
-            }
-            .buttonStyle(TactilePillButtonStyle())
-            .accessibilityLabel("빠른 메뉴 열기")
-            .accessibilityIdentifier("home-drawer-button")
-
-            Spacer(minLength: AgentFlowSpace.u1)
-
+        ZStack {
             Text(title)
                 .font(AgentFlowFont.title.weight(.bold))
                 .foregroundStyle(palette.fg)
                 .lineLimit(1)
                 .truncationMode(.tail)
-                .layoutPriority(1)
+                .padding(.horizontal, AgentFlowSpace.u9 + AgentFlowSpace.u8)
+                .frame(maxWidth: .infinity, alignment: .center)
                 .accessibilityAddTraits(.isHeader)
                 .accessibilityIdentifier("home-header-title")
 
-            Spacer(minLength: AgentFlowSpace.u1)
-
-            Button(action: onTapPill) {
-                HStack(spacing: 6) {
-                    Circle()
-                        .fill(estopActive ? palette.failed : pillTint)
-                        .frame(width: 7, height: 7)
-                    Text(pillState.title)
-                        .font(AgentFlowFont.xxs.weight(.semibold))
-                        .foregroundStyle(pillTextColor)
-                        .lineLimit(1)
-                        .truncationMode(.tail)
+            HStack(spacing: AgentFlowSpace.u2) {
+                Button(action: onOpenDrawer) {
+                    ZStack(alignment: .topTrailing) {
+                        Circle()
+                            .fill(palette.s1)
+                            .overlay(TopHighlightOverlay(cornerRadius: AgentFlowRadius.pill, color: palette.hl))
+                            .overlay(Circle().strokeBorder(palette.line, lineWidth: AgentFlowBorder.hairline))
+                            .frame(width: 44, height: 44)
+                            .overlay {
+                                VStack(alignment: .leading, spacing: AgentFlowSpace.u1) {
+                                    Capsule(style: .continuous)
+                                        .fill(palette.fg)
+                                        .frame(width: 15, height: 1.8)
+                                    Capsule(style: .continuous)
+                                        .fill(palette.fg)
+                                        .frame(width: 11, height: 1.8)
+                                }
+                            }
+                        if hasAttentionDot || estopActive {
+                            Circle()
+                                .fill(estopActive ? palette.failed : palette.needs)
+                                .frame(width: 8, height: 8)
+                                .overlay(Circle().strokeBorder(palette.bg, lineWidth: AgentFlowBorder.thick))
+                                .offset(x: -1, y: 1)
+                        }
+                    }
+                    .frame(minWidth: 44, minHeight: 44)
+                    .contentShape(Circle())
                 }
-                .padding(.horizontal, 12)
-                .frame(minHeight: 36)
-                .background(
-                    Capsule(style: .continuous)
-                        .fill(
-                            pillState.tone == .needs
-                                ? pillTint.opacity(0.14)
-                                : palette.s2.opacity(isDark ? 0.92 : 0.96)
-                        )
-                )
-                .overlay(TopHighlightOverlay(cornerRadius: AgentFlowRadius.pill, color: palette.hl))
-                .overlay(
-                    Capsule(style: .continuous)
-                        .strokeBorder(
-                            pillState.tone == .needs ? pillTint.opacity(0.34) : palette.line2,
-                            lineWidth: 1
-                        )
-                )
-                .frame(minHeight: 44)
-                .contentShape(Capsule(style: .continuous))
+                .buttonStyle(TactilePillButtonStyle())
+                .accessibilityLabel("빠른 메뉴 열기")
+                .accessibilityIdentifier("home-drawer-button")
+
+                Spacer(minLength: AgentFlowSpace.u2)
+
+                Button(action: onTapPill) {
+                    HStack(spacing: AgentFlowSpace.u1_5) {
+                        Circle()
+                            .fill(estopActive ? palette.failed : pillTint)
+                            .frame(width: 7, height: 7)
+                        Text(pillState.title)
+                            .font(AgentFlowFont.xxs.weight(.semibold))
+                            .foregroundStyle(pillTextColor)
+                            .lineLimit(1)
+                            .truncationMode(.tail)
+                    }
+                    .padding(.horizontal, AgentFlowSpace.u3)
+                    .frame(minHeight: 36)
+                    .background(
+                        Capsule(style: .continuous)
+                            .fill(
+                                pillState.tone == .needs
+                                    ? pillTint.opacity(0.14)
+                                    : palette.s2.opacity(isDark ? 0.92 : 0.96)
+                            )
+                    )
+                    .overlay(TopHighlightOverlay(cornerRadius: AgentFlowRadius.pill, color: palette.hl))
+                    .overlay(
+                        Capsule(style: .continuous)
+                            .strokeBorder(
+                                pillState.tone == .needs ? pillTint.opacity(0.34) : palette.line2,
+                                lineWidth: AgentFlowBorder.hairline
+                            )
+                    )
+                    .frame(minHeight: 44)
+                    .contentShape(Capsule(style: .continuous))
+                }
+                .buttonStyle(TactilePillButtonStyle())
+                .accessibilityLabel(pillState.accessibilityLabel)
+                .accessibilityIdentifier("home-status-pill")
             }
-            .buttonStyle(TactilePillButtonStyle())
-            .accessibilityLabel(pillState.accessibilityLabel)
-            .accessibilityIdentifier("home-status-pill")
         }
         .padding(.horizontal, AgentFlowSpace.u4)
         .padding(.top, AgentFlowSpace.u1)
@@ -129,10 +130,21 @@ struct HomeStartSection: View {
         let isDark = colorScheme == .dark
         let containerShape = RoundedRectangle(cornerRadius: AgentFlowRadius.xl, style: .continuous)
 
-        VStack(spacing: AgentFlowSpace.u5) {
+        VStack(spacing: AgentFlowSpace.u4) {
             VStack(spacing: AgentFlowSpace.u2) {
-                BrandLogoView(size: 42, showTile: false)
+                RoundedRectangle(cornerRadius: AgentFlowRadius.lg, style: .continuous)
+                    .fill(palette.s2)
+                    .frame(width: 48, height: 48)
+                    .overlay(TopHighlightOverlay(cornerRadius: AgentFlowRadius.lg, color: palette.hl))
+                    .overlay(
+                        RoundedRectangle(cornerRadius: AgentFlowRadius.lg, style: .continuous)
+                            .strokeBorder(palette.line, lineWidth: AgentFlowBorder.hairline)
+                    )
+                    .overlay {
+                        BrandLogoView(size: 28, showTile: false)
+                    }
                     .padding(.bottom, AgentFlowSpace.u1)
+                    .accessibilityIdentifier("home-start-emblem")
                 Text(HomeStartCopy.title)
                     .font(AgentFlowFont.display)
                     .foregroundStyle(palette.fg)
@@ -157,7 +169,7 @@ struct HomeStartSection: View {
                 Button {
                     onTapPill(idlePill.action)
                 } label: {
-                    HStack(spacing: 6) {
+                    HStack(spacing: AgentFlowSpace.u1_5) {
                         Circle()
                             .fill(tint)
                             .frame(width: 7, height: 7)
@@ -474,7 +486,7 @@ struct HomeIdleHero: View {
                 Button {
                     onTapPill(idlePill.action)
                 } label: {
-                    HStack(spacing: 6) {
+                    HStack(spacing: AgentFlowSpace.u1_5) {
                         Circle()
                             .fill(tint)
                             .frame(width: 7, height: 7)

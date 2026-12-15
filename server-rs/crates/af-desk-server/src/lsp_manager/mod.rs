@@ -4,7 +4,9 @@ pub mod install;
 pub mod jsonrpc;
 pub mod path_guard;
 pub mod process;
+pub mod proposal_card;
 pub mod routes;
+pub mod swarm_advisory;
 
 #[cfg(test)]
 mod tests;

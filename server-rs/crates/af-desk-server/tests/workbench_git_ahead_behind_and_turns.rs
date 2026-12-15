@@ -404,3 +404,120 @@ async fn diff_endpoints_populate_per_turn_selector_turns_and_roundtrip_turn_diff
     server.shutdown().await;
     let _ = fs::remove_dir_all(&root);
 }
+
+#[tokio::test]
+async fn git_status_expands_untracked_dirs_preserves_utf8_arrows_renames_caps_bulk_and_hides_sensitive_paths()
+ {
+    let root = unique_temp_dir("git-status-porcelain-z");
+    let repo = root.join("repo");
+    fs::create_dir_all(&repo).expect("mkdir repo");
+    run_git_sync(&repo, &["init", "-b", "main"]);
+    configure_git_identity(&repo);
+    fs::write(repo.join(".gitignore"), "ignored.log\nignored-dir/\n").expect("write gitignore");
+    fs::write(repo.join("old-name.txt"), "rename source\n").expect("write old");
+    run_git_sync(&repo, &["add", "-A"]);
+    run_git_sync(&repo, &["commit", "-m", "init"]);
+
+    fs::create_dir_all(repo.join("dir-a/sub")).expect("mkdir dir-a");
+    fs::write(repo.join("dir-a/sub/nested.txt"), "nested\n").expect("write nested");
+    fs::write(repo.join("dir-a/.env"), "SECRET=1\n").expect("write env");
+    fs::write(repo.join("dir-a/server.pem"), "PEM\n").expect("write pem");
+    fs::create_dir_all(repo.join(".ssh")).expect("mkdir ssh");
+    fs::write(repo.join(".ssh/id_rsa"), "KEY\n").expect("write key");
+    fs::create_dir_all(repo.join(".agent-flow")).expect("mkdir af");
+    fs::write(repo.join(".agent-flow/state.json"), "{}\n").expect("write af state");
+
+    fs::create_dir_all(repo.join("한글 폴더")).expect("mkdir korean");
+    fs::write(repo.join("한글 폴더/파일 -> 이름 .txt"), "korean\n").expect("write korean");
+
+    fs::write(repo.join("ignored.log"), "skip\n").expect("write ignored");
+    fs::create_dir_all(repo.join("ignored-dir")).expect("mkdir ignored-dir");
+    fs::write(repo.join("ignored-dir/skip.txt"), "skip\n").expect("write ignored nested");
+
+    fs::create_dir_all(repo.join("renamed-dir")).expect("mkdir renamed-dir");
+    run_git_sync(&repo, &["mv", "old-name.txt", "renamed-dir/new name.txt"]);
+
+    let server = start_test_server(&root).await;
+    let (st_s, s_resp) = http_req(
+        server.port(),
+        Method::POST,
+        "/api/sessions",
+        Some(json!({
+            "role": "worker",
+            "cwd": repo.to_str().expect("repo path")
+        })),
+    )
+    .await;
+    assert_eq!(st_s, StatusCode::CREATED, "{s_resp}");
+    let sid = s_resp["session"]["id"].as_str().expect("sid").to_string();
+
+    let (st, body) = http_req(
+        server.port(),
+        Method::GET,
+        &format!("/api/sessions/{sid}/git/status"),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{body}");
+    assert_eq!(body["branch"], "main");
+    assert_eq!(body["clean"], false);
+    assert_eq!(body["truncated"], false);
+    let files = body["files"].as_array().expect("files array");
+    let paths: Vec<&str> = files.iter().filter_map(|f| f["path"].as_str()).collect();
+    assert!(
+        paths.contains(&"dir-a/sub/nested.txt"),
+        "expected expanded untracked file, got {paths:?}"
+    );
+    assert!(
+        !paths.contains(&"dir-a/"),
+        "untracked directory must not collapse to dir-a/: {paths:?}"
+    );
+    assert!(
+        paths.contains(&"한글 폴더/파일 -> 이름 .txt"),
+        "expected exact UTF-8 + spaces + arrow path, got {paths:?}"
+    );
+    let rename_entry = files
+        .iter()
+        .find(|f| f["path"] == "renamed-dir/new name.txt")
+        .unwrap_or_else(|| panic!("missing rename entry in {files:?}"));
+    assert_eq!(rename_entry["status"], "R ");
+    assert_eq!(rename_entry["origPath"], "old-name.txt");
+
+    for forbidden in [
+        "ignored.log",
+        "ignored-dir/skip.txt",
+        "dir-a/.env",
+        "dir-a/server.pem",
+        ".ssh/id_rsa",
+        ".agent-flow/state.json",
+    ] {
+        assert!(
+            !paths.contains(&forbidden),
+            "forbidden or ignored path leaked: {forbidden} in {paths:?}"
+        );
+    }
+
+    let bulk_dir = repo.join("bulk-untracked");
+    fs::create_dir_all(&bulk_dir).expect("mkdir bulk");
+    for i in 0..1_050usize {
+        fs::write(bulk_dir.join(format!("f-{i:04}.txt")), "x").expect("write bulk file");
+    }
+    let (st_bulk, bulk_body) = http_req(
+        server.port(),
+        Method::GET,
+        &format!("/api/sessions/{sid}/git/status"),
+        None,
+    )
+    .await;
+    assert_eq!(st_bulk, StatusCode::OK, "{bulk_body}");
+    assert_eq!(bulk_body["clean"], false);
+    assert_eq!(bulk_body["truncated"], true);
+    assert_eq!(
+        bulk_body["files"].as_array().map(Vec::len),
+        Some(1_000),
+        "bulk untracked directory must be capped at 1000 files"
+    );
+
+    server.shutdown().await;
+    let _ = fs::remove_dir_all(&root);
+}

@@ -8,7 +8,14 @@ import type { Draft } from "@/stores/composer";
 
 export const UPSTREAM_UPDATE_POLICY_DEPENDENCY = "UP0-1044" as const;
 
-export type WebUpdatePhase = "checking" | "available" | "current" | "error" | "disabled";
+export type WebUpdatePhase =
+  | "checking"
+  | "available"
+  | "current"
+  | "unverified"
+  | "offline"
+  | "error"
+  | "disabled";
 
 export type WebUpdateSourceKind = "official-feed" | "unverified" | "disabled";
 
@@ -248,7 +255,7 @@ export function evaluateWebUpdate(input: WebUpdateEvaluationInput): WebUpdateEva
   if (!online) {
     return {
       ...base,
-      phase: "error",
+      phase: "offline",
       targetVersion: null,
       sourceKind: "unverified",
       isDeferred: false,
@@ -274,7 +281,7 @@ export function evaluateWebUpdate(input: WebUpdateEvaluationInput): WebUpdateEva
   if (!status) {
     return {
       ...base,
-      phase: "error",
+      phase: "unverified",
       targetVersion: null,
       sourceKind: "unverified",
       isDeferred: false,
@@ -304,7 +311,7 @@ export function evaluateWebUpdate(input: WebUpdateEvaluationInput): WebUpdateEva
   ) {
     return {
       ...base,
-      phase: "error",
+      phase: "unverified",
       targetVersion: null,
       sourceKind: "unverified",
       isDeferred: false,

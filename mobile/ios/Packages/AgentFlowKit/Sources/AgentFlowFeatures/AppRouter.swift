@@ -128,7 +128,7 @@ public final class BotLiveStreamViewModel {
                     }
                     self.sessionState.connectionStatus = status
                     if isReconnect {
-                        self.sessionState.botChatRevision += 1
+                        self.sessionState.requestBotResync()
                     }
                 case .event(let event):
                     self.sessionState = AgUiStateReducer.apply(event, to: self.sessionState)

@@ -549,7 +549,7 @@ describe("Track 2A BotsPage Live Hydration, Tickets, Callbacks, E-Stop, Packs & 
     });
 
     const onTicketDispatched = vi.fn();
-    renderWithClient(<BotsPage onTicketDispatched={onTicketDispatched} />);
+    const { rerender } = renderWithClient(<BotsPage onTicketDispatched={onTicketDispatched} />);
 
     await waitFor(() => {
       expect(screen.getByTestId("bot-inline-approvals")).toBeTruthy();
@@ -726,6 +726,12 @@ describe("Track 2A BotsPage Live Hydration, Tickets, Callbacks, E-Stop, Packs & 
             (c.body as { slug?: string })?.slug === "finance-ops",
         ),
       ).toBe(true);
+    });
+
+    expect(screen.queryByText("Daily Ops Report")).toBeNull();
+    rerender(<BotsPage routeBotId="bot-chief" onTicketDispatched={onTicketDispatched} />);
+    await waitFor(() => {
+      expect(screen.getByText("Daily Ops Report")).toBeTruthy();
     });
 
     expect(screen.queryByTestId("walkthrough-svg")).toBeNull();

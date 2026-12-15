@@ -18,8 +18,8 @@ import com.agentflow.mobile.core.network.dto.AfProjectStateDto
 import com.agentflow.mobile.core.network.dto.AfRunDto
 import com.agentflow.mobile.core.network.dto.AfStateDto
 import com.agentflow.mobile.core.network.dto.AfWaitingDto
+import com.agentflow.mobile.core.model.IncidentVisibility
 import com.agentflow.mobile.core.network.dto.BotDto
-import com.agentflow.mobile.core.network.dto.IncidentDraftDto
 import com.agentflow.mobile.core.network.dto.InboxItemDto
 import com.agentflow.mobile.core.network.dto.IncidentsOverviewDto
 import com.agentflow.mobile.core.network.dto.RateLimitsDto
@@ -194,14 +194,219 @@ class DeskMappersTest {
         assertEquals(BotCharacterState.ESTOPPED, halted.characterState)
     }
 
+    private fun incidents(body: String) =
+        DeskMappers.mapIncidents(Json.decodeFromString(IncidentsOverviewDto.serializer(), body))
+
+    @Test
+    fun rawMergePreservesExplicitReasonAndPrivacyWhenTitleOnlyDraftOverlapsPrivateIncident() {
+        val sameAuthorityPrivate = incidents(
+            """{"privateDrafts":[{"id":"inc-r3","title":"제목만 있는 비공개 초안"}],
+                "incidents":[{"id":"inc-r3","private":true,"contract_id":"C26A","reason_code":"PRIVATE_TOKEN_LEAK","unique_occurrence_count":4}]}""",
+        )
+        assertTrue(sameAuthorityPrivate.shareable.isEmpty())
+        val r3Row = sameAuthorityPrivate.privateDrafts.single()
+        assertEquals("inc-r3", r3Row.draftId)
+        assertTrue(r3Row.isPrivate)
+        assertEquals(IncidentVisibility.PRIVATE, r3Row.visibility)
+        assertEquals("PRIVATE_TOKEN_LEAK", r3Row.reasonCode)
+        assertEquals("PRIVATE_TOKEN_LEAK", r3Row.explicitReasonCode)
+        assertEquals("제목만 있는 비공개 초안", r3Row.title)
+        assertEquals("C26A", r3Row.contractId)
+        assertEquals(4, r3Row.occurrenceCount)
+
+        val crossAuthorityOverlap = incidents(
+            """{"drafts":{"inc-cross":{"id":"inc-cross","title":"공개 초안 제목만 있음","owner_repo":"desk"}},
+                "incidents":[{"id":"inc-cross","private":true,"reason_code":"EXPLICIT_PRIVATE_REASON","status":"confirmed","unique_occurrence_count":2}]}""",
+        )
+        assertTrue(crossAuthorityOverlap.shareable.isEmpty())
+        val crossRow = crossAuthorityOverlap.privateDrafts.single()
+        assertEquals("inc-cross", crossRow.draftId)
+        assertTrue(crossRow.isPrivate)
+        assertEquals(IncidentVisibility.PRIVATE, crossRow.visibility)
+        assertEquals("EXPLICIT_PRIVATE_REASON", crossRow.reasonCode)
+        assertEquals("EXPLICIT_PRIVATE_REASON", crossRow.explicitReasonCode)
+        assertEquals("공개 초안 제목만 있음", crossRow.title)
+        assertEquals("agentflow-desk", crossRow.ownerRepoLabel)
+        assertEquals("확인됨", crossRow.statusLabel)
+        assertEquals(2, crossRow.occurrenceCount)
+    }
+
+    @Test
+    fun sameAuthorityRawMergeResolvesExplicitReasonOverTitleAndSummaryBeforeDisplay() {
+        val shareableMerged = incidents(
+            """{"drafts":{"s-1":{"title":"초안 제목","summary":"초안 요약"}},
+                "incidents":[{"id":"s-1","reason_code":"NET_TIMEOUT"}]}""",
+        )
+        val shareableRow = shareableMerged.shareable.single()
+        assertFalse(shareableRow.isPrivate)
+        assertEquals(IncidentVisibility.SHAREABLE, shareableRow.visibility)
+        assertEquals("NET_TIMEOUT", shareableRow.reasonCode)
+        assertEquals("NET_TIMEOUT", shareableRow.explicitReasonCode)
+        assertEquals("초안 제목", shareableRow.title)
+        assertEquals("초안 요약", shareableRow.summary)
+
+        val privateSummaryVsPublicTitle = incidents(
+            """{"privateDrafts":[{"id":"p-1","summary":"비공개 요약"}],
+                "drafts":{"p-1":{"title":"오래된 공개 제목"}}}""",
+        )
+        assertTrue(privateSummaryVsPublicTitle.shareable.isEmpty())
+        val privateRow = privateSummaryVsPublicTitle.privateDrafts.single()
+        assertTrue(privateRow.isPrivate)
+        assertEquals("비공개 요약", privateRow.reasonCode)
+        assertNull(privateRow.explicitReasonCode)
+
+        val privateSummaryAndPrivateTitle = incidents(
+            """{"privateDrafts":[{"id":"p-2","summary":"비공개 요약"}],
+                "incidents":[{"id":"p-2","private":true,"title":"비공개 제목"}]}""",
+        )
+        assertTrue(privateSummaryAndPrivateTitle.shareable.isEmpty())
+        assertEquals("비공개 제목", privateSummaryAndPrivateTitle.privateDrafts.single().reasonCode)
+    }
+
+    @Test
+    fun incidentStoreUsesDraftDetailsWithoutCountingTheProjectionTwice() {
+        val overview = incidents(
+            """{"drafts":{"a":{"id":"a","data":{"summary":"timeout","ownerRepo":"desk","uniqueOccurrenceCount":3}},
+                "b":{"data":{"visibility":"private"}}},"incidents":[{"id":"a"},{"id":"b"},{"id":"c","data":{"isPrivate":true}}]}""",
+        )
+        val draft = overview.shareable.single()
+        assertEquals("a", draft.draftId)
+        assertEquals("timeout", draft.reasonCode)
+        assertEquals("agentflow-desk", draft.ownerRepoLabel)
+        assertEquals(3, draft.occurrenceCount)
+        assertEquals(listOf("b", "c"), overview.privateDrafts.map { it.draftId })
+        assertNull(overview.privateDrafts.first().occurrenceCount)
+        assertEquals("발생 횟수 미확인", overview.privateDrafts.first().formatMetaLabel())
+    }
+
+    @Test
+    fun emptyDraftStoreIsValidButMalformedRowsFailClosed() {
+        val empty = incidents("""{"drafts":{},"incidents":[]}""")
+        assertTrue(empty.shareable.isEmpty() && empty.privateDrafts.isEmpty())
+        assertEquals("x", incidents("""{"incidents":[{"id":"x"}]}""").shareable.single().draftId)
+        val malformedPayloads = listOf(
+            """{}""",
+            """{"drafts":5}""",
+            """{"drafts":{"a":false}}""",
+            """{"drafts":{"   ":{}}}""",
+            """{"drafts":{"a":{"id":"   "}}}""",
+            """{"drafts":[{}]}""",
+            """{"drafts":{"a":{"id":"b"}}}""",
+            """{"incidents":{}}""",
+            """{"drafts":{},"unobserved":"bad"}""",
+            """{"drafts":{},"publishSupported":"true"}""",
+            """{"drafts":{"a":{"private":"false"}}}""",
+            """{"drafts":{"a":{"visibility":123}}}""",
+            """{"drafts":{"a":{"unique_occurrence_count":-1}}}""",
+            """{"drafts":{"a":{"unique_occurrence_count":3.5}}}""",
+        )
+        for (body in malformedPayloads) {
+            assertTrue(
+                "Expected failure for $body",
+                runCatching { incidents(body) }.exceptionOrNull() is IllegalArgumentException,
+            )
+        }
+    }
+
+    @Test
+    fun privateProjectionCannotEscapeThroughAnOlderPublicCopyOrNullPrivacyFlag() {
+        val draft = """{"drafts":{"x":{"owner_repo":null,"data":{"ownerRepo":"desk"},"unique_occurrence_count":3,"linked_issue":"desk#12"}}"""
+        val privateProjections = listOf(
+            """"incidents":[{"id":"x","private":true}]""",
+            """"privateDrafts":[{"id":"x","visibility":"shareable","private":false}]""",
+            """"incidents":[{"id":"x","visibility":null}]""",
+            """"incidents":[{"id":"x","private":null}]""",
+            """"incidents":[{"id":"x","visibility":"restricted"}]""",
+        )
+        for (other in privateProjections) {
+            val overview = incidents("$draft,$other}")
+            assertTrue("Leaked shareable for $other", overview.shareable.isEmpty())
+            val row = overview.privateDrafts.single()
+            assertEquals("x", row.draftId)
+            assertTrue(row.isPrivate)
+            assertEquals(3, row.occurrenceCount)
+            assertEquals("desk#12", row.linkedIssue)
+            assertEquals("이슈 연결", row.statusLabel)
+            assertEquals("agentflow-desk", row.ownerRepoLabel)
+        }
+    }
+
+    @Test
+    fun explicitPrivateFieldsWinBeforePublicFallbackRegardlessOfProjectionOrder() {
+        val overview = incidents(
+            """{"privateDrafts":[{"id":"x","status":"confirmed","contract_id":"C26"}],
+                "drafts":{"x":{"status":"investigating","contract_id":"C01","title":"old","unique_occurrence_count":1},
+                          "y":{"owner_repo":"core","unique_occurrence_count":1,"status":"investigating"}},
+                "incidents":[{"id":"x","private":true,"reason_code":"E","unique_occurrence_count":3},
+                             {"id":"y","private":true,"owner_repo":"desk","unique_occurrence_count":5,"status":"confirmed"}]}""",
+        )
+        assertTrue(overview.shareable.isEmpty())
+        val x = overview.privateDrafts.single { it.draftId == "x" }
+        assertEquals("확인됨", x.statusLabel)
+        assertEquals("C26", x.contractId)
+        assertEquals("E", x.reasonCode)
+        assertEquals(3, x.occurrenceCount)
+        val y = overview.privateDrafts.single { it.draftId == "y" }
+        assertEquals("agentflow-desk", y.ownerRepoLabel)
+        assertEquals(5, y.occurrenceCount)
+        assertEquals("확인됨", y.statusLabel)
+    }
+
+    @Test
+    fun nullDraftFieldsRemainUnknownDistinctFromZeroAndConflictingIdentitiesFailClosed() {
+        val unknown = incidents("""{"drafts":{"x":{"data":null,"unique_occurrence_count":null}}}""").shareable.single()
+        assertNull(unknown.occurrenceCount)
+        assertEquals("발생 횟수 미확인", unknown.formatMetaLabel())
+
+        val zero = incidents("""{"drafts":{"z":{"unique_occurrence_count":0}}}""").shareable.single()
+        assertEquals(0, zero.occurrenceCount)
+        assertEquals("발생 0건", zero.formatMetaLabel())
+
+        for (other in listOf("""{"id":"i","draft_id":"x","private":true}""", """{"id":"x","data":{"draftId":"i"}}""", """{"id":"x","unique_occurrence_count":"3"}""")) {
+            assertTrue(runCatching { incidents("""{"drafts":{"x":{}},"incidents":[$other]}""") }.exceptionOrNull() is IllegalArgumentException)
+        }
+    }
+
+    @Test
+    fun trimsWhitespacePaddedIdentitiesWithoutPublicLeak() {
+        val paddedOverlap = incidents(
+            """{"drafts":{"inc-1":{"id":"inc-1","title":"제목만 있는 초안"}},
+                "incidents":[{"id":" inc-1 ","private":true,"reason_code":"TRIM_PRIVACY_GUARD"}]}""",
+        )
+        assertTrue(paddedOverlap.shareable.isEmpty())
+        val row = paddedOverlap.privateDrafts.single()
+        assertEquals("inc-1", row.draftId)
+        assertTrue(row.isPrivate)
+        assertEquals("TRIM_PRIVACY_GUARD", row.reasonCode)
+
+        val paddedServerRecord = incidents(
+            """{"drafts":{"  inc-2  ":{"id":"inc-2","data":{"draftId":" inc-2 ","reason_code":"SERVER_TRIM_OK"}}}}""",
+        )
+        assertEquals("inc-2", paddedServerRecord.shareable.single().draftId)
+        assertEquals("SERVER_TRIM_OK", paddedServerRecord.shareable.single().reasonCode)
+    }
+
+    @Test
+    fun rejectsMalformedPrivacyFieldsEvenWhenEarlierFlagOrContainerAlreadyMarksPrivate() {
+        val shortCircuitPayloads = listOf(
+            """{"privateDrafts":[{"id":"p1","visibility":123}]}""",
+            """{"privateDrafts":[{"id":"p2","data":{"private":"false"}}]}""",
+            """{"drafts":{"p3":{"visibility":"private","private":"false"}}}""",
+            """{"drafts":{"p4":{"private":true,"data":{"visibility":999}}}}""",
+        )
+        for (body in shortCircuitPayloads) {
+            assertTrue(
+                "Expected fail-closed rejection for $body",
+                runCatching { incidents(body) }.exceptionOrNull() is IllegalArgumentException,
+            )
+        }
+    }
+
     @Test
     fun incidentsKeepPrivateDraftsApartAndCountUnobserved() {
-        val overview = DeskMappers.mapIncidents(
-            IncidentsOverviewDto(
-                drafts = listOf(IncidentDraftDto(draftId = "drf_1", ownerRepo = "core", linkedIssue = "agentflow-core#12", uniqueOccurrenceCount = 12)),
-                privateDrafts = listOf(IncidentDraftDto(draftId = "drf_2")),
-                publishSupported = false,
-            ),
+        val overview = incidents(
+            """{"drafts":[{"draft_id":"drf_1","owner_repo":"core","linked_issue":"agentflow-core#12","unique_occurrence_count":12}],
+                "privateDrafts":[{"draft_id":"drf_2"}],"publishSupported":false}""",
         )
         assertEquals("이슈 연결", overview.shareable.single().statusLabel)
         assertEquals("agentflow-core", overview.shareable.single().ownerRepoLabel)

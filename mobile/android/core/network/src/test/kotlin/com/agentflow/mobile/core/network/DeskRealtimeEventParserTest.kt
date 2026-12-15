@@ -601,4 +601,43 @@ class DeskRealtimeEventParserTest {
         assertEquals("idle", sessionUpdated.status)
         assertTrue(sessionUpdated.isTerminal)
     }
+
+    @Test
+    fun parsesSessionWorkItemsUpdatedFromPayloadAndEnvelope() {
+        val raw = """
+            {
+              "type": "events",
+              "events": [
+                {
+                  "seq": 930,
+                  "type": "session.work_items.updated",
+                  "ts": 1732902000000,
+                  "payload": {
+                    "sessionId": "sess-wi-1"
+                  }
+                },
+                {
+                  "seq": 931,
+                  "sessionId": "sess-wi-2",
+                  "type": "session.work_items.updated",
+                  "ts": 1732902005000,
+                  "payload": {}
+                },
+                {
+                  "seq": 932,
+                  "type": "session.work_items.updated",
+                  "ts": 1732902006000,
+                  "payload": {}
+                }
+              ]
+            }
+        """.trimIndent()
+
+        val events = DeskRealtimeEventParser.parseFrame(raw, fallbackNowMs = 100L)
+        assertEquals(2, events.size)
+        val first = events[0] as DeskRealtimeEvent.SessionWorkItemsUpdated
+        val second = events[1] as DeskRealtimeEvent.SessionWorkItemsUpdated
+        assertEquals("sess-wi-1", first.sessionId)
+        assertEquals("sess-wi-2", second.sessionId)
+    }
 }

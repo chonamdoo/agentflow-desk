@@ -14,6 +14,9 @@ pub mod bot_genui_skills_g66_g67_real_server;
 #[cfg(unix)]
 #[path = "../bot_write_scope_real_server_journey.rs"]
 pub mod bot_write_scope_real_server_journey;
+#[cfg(unix)]
+#[path = "../c58_context_compaction_real_server_journey.rs"]
+pub mod c58_context_compaction_real_server_journey;
 #[path = "../channels_agents_layout.rs"]
 pub mod channels_agents_layout;
 #[path = "../channels_ops_real_server_journey.rs"]
