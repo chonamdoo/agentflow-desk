@@ -131,21 +131,24 @@ for fd in os.listdir("/dev/fd"):
                         won = API["acquire_any"]([wait_first, wait_second], "rust", 0.1)
                 self.assertIs(won, wait_second)
 
-    def test_admission_and_shared_waits_block_without_polling(self):
-        gate = self.folder / f"af-desk-{os.getuid()}-admission.lock"
-        with lock_handle(gate) as gate_holder, lock_handle(self.legacy) as legacy_holder:
-            fcntl.flock(gate_holder, fcntl.LOCK_EX)
-            fcntl.flock(legacy_holder, fcntl.LOCK_EX)
-            timers = [threading.Timer(0.4, gate_holder.close), threading.Timer(0.05, legacy_holder.close)]
-            for timer in timers:
-                timer.start()
-                self.addCleanup(timer.cancel)
+    def assert_admit_blocks_on(self, held):
+        with lock_handle(held) as holder:
+            fcntl.flock(holder, fcntl.LOCK_EX)
+            timer = threading.Timer(0.3, holder.close)
+            timer.start()
+            self.addCleanup(timer.cancel)
             started = time.monotonic()
             with patch.dict(API, pressure=lambda: 1), contextlib.ExitStack() as stack:
                 with patch.object(API["time"], "sleep", side_effect=AssertionError("polled")):
                     level, shared = API["admit"](stack, self.folder, "client", True, started + 5)
-            self.assertGreaterEqual(time.monotonic() - started, 0.35)
+            self.assertGreaterEqual(time.monotonic() - started, 0.25)
             self.assertEqual((level, shared), (1, True))
+
+    def test_admission_wait_blocks_without_polling(self):
+        self.assert_admit_blocks_on(self.folder / f"af-desk-{os.getuid()}-admission.lock")
+
+    def test_shared_wait_blocks_without_polling(self):
+        self.assert_admit_blocks_on(self.legacy)
 
     def test_blocking_wait_ends_at_its_deadline(self):
         script = (
@@ -156,8 +159,8 @@ for fd in os.listdir("/dev/fd"):
             "try:\n"
             "    api['acquire_blocking'](handle, fcntl.LOCK_EX, 'af-heavy', started + 0.2)\n"
             "except TimeoutError as exc:\n"
-            "    late = time.monotonic() - started > 1\n"
-            "    sys.exit(0 if str(exc) == 'af-heavy' and not late else 3)\n"
+            "    waited = time.monotonic() - started\n"
+            "    sys.exit(0 if str(exc) == 'af-heavy' and 0.18 <= waited <= 1 else 3)\n"
             "sys.exit(4)\n"
         )
         with lock_handle(self.legacy) as holder:
