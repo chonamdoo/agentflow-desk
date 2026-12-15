@@ -1,6 +1,6 @@
 use std::fs;
 use std::io::Read;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 use af_desk_db::DbError;
 use bytes::Bytes;
@@ -10,9 +10,9 @@ use hyper::Response;
 use serde_json::{Value, json};
 
 use super::projects::{list_folder_tree, read_slash_commands_for_context};
-use crate::routes_batch1::{
-    Batch1Context, db_error_response, parse_query_map, resolve_contained_path, run_db,
-};
+#[cfg(windows)]
+use crate::routes_batch1::resolve_contained_path;
+use crate::routes_batch1::{Batch1Context, db_error_response, parse_query_map, run_db};
 use crate::routes_wave0::{json_error_opts, json_response_opts};
 
 use super::registry::Registry;
@@ -426,13 +426,58 @@ async fn handle_nested_thread_or_item(
     None
 }
 
+#[cfg(not(windows))]
+fn resolve_session_file_contained_path(
+    root: &Path,
+    rel: &str,
+) -> Result<PathBuf, (&'static str, String)> {
+    if rel.contains('\0') {
+        return Err(("invalid_path", "Path contains null byte".to_string()));
+    }
+    let canon_root = fs::canonicalize(root).map_err(|_| {
+        (
+            "folder_not_found",
+            format!("Folder not found: {}", root.display()),
+        )
+    })?;
+    let rel_path = Path::new(rel.trim_start_matches('/'));
+    let mut joined = canon_root.clone();
+    for comp in rel_path.components() {
+        match comp {
+            Component::Normal(seg) => joined.push(seg),
+            Component::CurDir => {}
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
+                return Err(("invalid_path", "Path escapes root directory".to_string()));
+            }
+        }
+    }
+    if joined.exists() {
+        let canon_target = fs::canonicalize(&joined)
+            .map_err(|_| ("file_not_found", "No such file".to_string()))?;
+        if !canon_target.starts_with(&canon_root) {
+            return Err(("invalid_path", "Path escapes root directory".to_string()));
+        }
+        Ok(canon_target)
+    } else {
+        Ok(joined)
+    }
+}
+
+#[cfg(windows)]
+fn resolve_session_file_contained_path(
+    root: &Path,
+    rel: &str,
+) -> Result<PathBuf, (&'static str, String)> {
+    resolve_contained_path(root, rel)
+}
+
 fn read_session_file_content(
     root: &Path,
     req_path: &str,
     csp_host: Option<&str>,
     skip_csp: bool,
 ) -> Response<Full<Bytes>> {
-    let target = match resolve_contained_path(root, req_path) {
+    let target = match resolve_session_file_contained_path(root, req_path) {
         Ok(p) => p,
         Err((code, msg)) => {
             let status = if code == "invalid_path" {
@@ -480,9 +525,12 @@ fn read_session_file_content(
     } else {
         String::from_utf8_lossy(&buf).into_owned()
     };
-    let normalized_path = req_path.replace('\\', "/");
+    #[cfg(windows)]
+    let response_path = req_path.replace('\\', "/");
+    #[cfg(not(windows))]
+    let response_path = req_path.to_string();
     let payload = json!({
-        "path": normalized_path,
+        "path": response_path,
         "content": content,
         "sizeBytes": size_bytes,
         "binary": binary,

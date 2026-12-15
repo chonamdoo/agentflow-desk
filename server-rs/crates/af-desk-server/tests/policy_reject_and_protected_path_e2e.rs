@@ -1602,6 +1602,27 @@ async fn git_status_real_server_expands_untracked_dirs_hides_sensitive_paths_and
     fs::write(repo.join(".ssh/id_rsa"), "KEY\n").expect("write key");
     fs::create_dir_all(repo.join("한글 폴더")).expect("mkdir korean");
     fs::write(repo.join("한글 폴더/파일 -> 이름 .txt"), "ko\n").expect("write korean");
+    fs::write(repo.join(" leading-space.txt"), "lead\n").expect("write leading space");
+    fs::write(repo.join("report.md"), "plain report\n").expect("write plain report");
+    fs::create_dir_all(repo.join("back")).expect("mkdir back");
+    fs::write(repo.join("back/slash.txt"), "NESTED_SLASH_BODY\n").expect("write nested slash");
+    let outside_secret = root.join("outside-escape.txt");
+    fs::write(&outside_secret, "OUTSIDE_SECRET\n").expect("write outside");
+    #[cfg(unix)]
+    {
+        fs::write(repo.join("\"report.md\""), "quoted report\n").expect("write quoted report");
+        fs::write(repo.join("\\report.md"), "LEADING_BACKSLASH_REPORT_BODY\n")
+            .expect("write leading backslash report");
+        fs::write(repo.join("back\\slash.txt"), "LITERAL_BACKSLASH_BODY\n")
+            .expect("write root literal backslash");
+        fs::write(repo.join("a\\b.txt"), "bs-root\n").expect("write root backslash");
+        fs::write(repo.join("dir-a/back\\slash.txt"), "bs\n").expect("write backslash");
+        fs::write(repo.join("dir-a/*"), "literal glob\n").expect("write literal star");
+        fs::write(repo.join("dir-a/bracket[1].txt"), "bracket\n").expect("write bracket");
+        fs::write(repo.join(":(top)literal.txt"), "magic prefix\n").expect("write magic prefix");
+        std::os::unix::fs::symlink(&outside_secret, repo.join("escape-link.txt"))
+            .expect("symlink escape");
+    }
     fs::write(repo.join("ignored.log"), "skip\n").expect("write ignored");
     run_git(&["mv", "orig.txt", "renamed -> target.txt"]);
 
@@ -1629,6 +1650,7 @@ async fn git_status_real_server_expands_untracked_dirs_hides_sensitive_paths_and
     assert_eq!(body["branch"], "main");
     assert_eq!(body["clean"], false);
     assert_eq!(body["truncated"], false);
+    assert_eq!(body["pathEncoding"], "raw");
     let paths: Vec<&str> = body["files"]
         .as_array()
         .expect("files array")
@@ -1638,10 +1660,154 @@ async fn git_status_real_server_expands_untracked_dirs_hides_sensitive_paths_and
     assert!(paths.contains(&"dir-a/sub/visible.txt"), "{paths:?}");
     assert!(!paths.contains(&"dir-a/"), "{paths:?}");
     assert!(paths.contains(&"한글 폴더/파일 -> 이름 .txt"), "{paths:?}");
+    assert!(paths.contains(&" leading-space.txt"), "{paths:?}");
+    assert!(paths.contains(&"report.md"), "{paths:?}");
+    assert!(paths.contains(&"back/slash.txt"), "{paths:?}");
     assert!(paths.contains(&"renamed -> target.txt"), "{paths:?}");
+    #[cfg(unix)]
+    {
+        assert!(paths.contains(&"\"report.md\""), "{paths:?}");
+        assert!(paths.contains(&"\\report.md"), "{paths:?}");
+        assert!(paths.contains(&"back\\slash.txt"), "{paths:?}");
+        assert!(paths.contains(&"a\\b.txt"), "{paths:?}");
+        assert!(paths.contains(&"dir-a/back\\slash.txt"), "{paths:?}");
+        assert!(paths.contains(&"dir-a/*"), "{paths:?}");
+        assert!(paths.contains(&"dir-a/bracket[1].txt"), "{paths:?}");
+        assert!(paths.contains(&":(top)literal.txt"), "{paths:?}");
+    }
     assert!(!paths.contains(&"dir-a/.env"), "{paths:?}");
     assert!(!paths.contains(&".ssh/id_rsa"), "{paths:?}");
     assert!(!paths.contains(&"ignored.log"), "{paths:?}");
+
+    let (st_files, files_body) = http_req(
+        srv.port(),
+        Method::GET,
+        &format!("/api/sessions/{sid}/files"),
+        None,
+    )
+    .await;
+    assert_eq!(st_files, StatusCode::OK, "{files_body}");
+    let listed_paths: Vec<&str> = files_body["entries"]
+        .as_array()
+        .expect("entries array")
+        .iter()
+        .filter_map(|e| e["path"].as_str())
+        .collect();
+    assert!(listed_paths.contains(&"back/slash.txt"), "{listed_paths:?}");
+    assert!(listed_paths.contains(&"report.md"), "{listed_paths:?}");
+    assert!(
+        listed_paths.contains(&" leading-space.txt"),
+        "{listed_paths:?}"
+    );
+    #[cfg(unix)]
+    {
+        assert!(
+            listed_paths.contains(&"back\\slash.txt"),
+            "{listed_paths:?}"
+        );
+        assert!(listed_paths.contains(&"\\report.md"), "{listed_paths:?}");
+        assert!(listed_paths.contains(&"\"report.md\""), "{listed_paths:?}");
+    }
+
+    let (st_nested, nested_body) = http_req(
+        srv.port(),
+        Method::GET,
+        &format!("/api/sessions/{sid}/files/content?path=back%2Fslash.txt"),
+        None,
+    )
+    .await;
+    assert_eq!(st_nested, StatusCode::OK, "{nested_body}");
+    assert_eq!(nested_body["path"], "back/slash.txt");
+    assert_eq!(nested_body["content"], "NESTED_SLASH_BODY\n");
+
+    let (st_plain, plain_body) = http_req(
+        srv.port(),
+        Method::GET,
+        &format!("/api/sessions/{sid}/files/content?path=report.md"),
+        None,
+    )
+    .await;
+    assert_eq!(st_plain, StatusCode::OK, "{plain_body}");
+    assert_eq!(plain_body["path"], "report.md");
+    assert_eq!(plain_body["content"], "plain report\n");
+
+    let (st_lead, lead_body) = http_req(
+        srv.port(),
+        Method::GET,
+        &format!("/api/sessions/{sid}/files/content?path=%20leading-space.txt"),
+        None,
+    )
+    .await;
+    assert_eq!(st_lead, StatusCode::OK, "{lead_body}");
+    assert_eq!(lead_body["path"], " leading-space.txt");
+    assert_eq!(lead_body["content"], "lead\n");
+
+    let (st_trav, trav_body) = http_req(
+        srv.port(),
+        Method::GET,
+        &format!("/api/sessions/{sid}/files/content?path=..%2Foutside-escape.txt"),
+        None,
+    )
+    .await;
+    assert_eq!(st_trav, StatusCode::BAD_REQUEST, "{trav_body}");
+    assert_eq!(trav_body["error"]["code"], "invalid_path");
+
+    #[cfg(unix)]
+    {
+        let (st_bs, bs_body) = http_req(
+            srv.port(),
+            Method::GET,
+            &format!("/api/sessions/{sid}/files/content?path=back%5Cslash.txt"),
+            None,
+        )
+        .await;
+        assert_eq!(st_bs, StatusCode::OK, "{bs_body}");
+        assert_eq!(bs_body["path"], "back\\slash.txt");
+        assert_eq!(bs_body["content"], "LITERAL_BACKSLASH_BODY\n");
+
+        let (st_quoted, quoted_body) = http_req(
+            srv.port(),
+            Method::GET,
+            &format!("/api/sessions/{sid}/files/content?path=%22report.md%22"),
+            None,
+        )
+        .await;
+        assert_eq!(st_quoted, StatusCode::OK, "{quoted_body}");
+        assert_eq!(quoted_body["path"], "\"report.md\"");
+        assert_eq!(quoted_body["content"], "quoted report\n");
+
+        let (st_lead_bs, lead_bs_body) = http_req(
+            srv.port(),
+            Method::GET,
+            &format!("/api/sessions/{sid}/files/content?path=%5Creport.md"),
+            None,
+        )
+        .await;
+        assert_eq!(st_lead_bs, StatusCode::OK, "{lead_bs_body}");
+        assert_eq!(lead_bs_body["path"], "\\report.md");
+        assert_eq!(lead_bs_body["content"], "LEADING_BACKSLASH_REPORT_BODY\n");
+
+        let (st_no_fallback, _) = http_req(
+            srv.port(),
+            Method::GET,
+            &format!("/api/sessions/{sid}/files/content?path=%5C%20leading-space.txt"),
+            None,
+        )
+        .await;
+        assert_eq!(st_no_fallback, StatusCode::NOT_FOUND);
+
+        let (st_sym, sym_body) = http_req(
+            srv.port(),
+            Method::GET,
+            &format!("/api/sessions/{sid}/files/content?path=escape-link.txt"),
+            None,
+        )
+        .await;
+        assert_eq!(st_sym, StatusCode::BAD_REQUEST, "{sym_body}");
+        assert_eq!(sym_body["error"]["code"], "invalid_path");
+
+        fs::remove_file(repo.join("escape-link.txt")).expect("remove symlink before commit");
+    }
 
     let (st_commit, commit_body) = http_req(
         srv.port(),
@@ -1668,6 +1834,41 @@ async fn git_status_real_server_expands_untracked_dirs_hides_sensitive_paths_and
         committed.iter().any(|p| p == "dir-a/sub/visible.txt"),
         "expected visible file committed: {committed:?}"
     );
+    assert!(
+        committed.iter().any(|p| p == " leading-space.txt"),
+        "expected leading-space file committed: {committed:?}"
+    );
+    assert!(
+        committed.iter().any(|p| p == "report.md"),
+        "expected plain report committed: {committed:?}"
+    );
+    #[cfg(unix)]
+    {
+        assert!(
+            committed.iter().any(|p| p == "\"report.md\""),
+            "expected literal quoted report committed: {committed:?}"
+        );
+        assert!(
+            committed.iter().any(|p| p == "a\\b.txt"),
+            "expected literal root backslash file committed: {committed:?}"
+        );
+        assert!(
+            committed.iter().any(|p| p == "dir-a/back\\slash.txt"),
+            "expected literal backslash file committed: {committed:?}"
+        );
+        assert!(
+            committed.iter().any(|p| p == "dir-a/*"),
+            "expected literal star pathspec file committed: {committed:?}"
+        );
+        assert!(
+            committed.iter().any(|p| p == "dir-a/bracket[1].txt"),
+            "expected literal bracket pathspec file committed: {committed:?}"
+        );
+        assert!(
+            committed.iter().any(|p| p == ":(top)literal.txt"),
+            "expected literal magic-prefix pathspec file committed: {committed:?}"
+        );
+    }
     assert!(
         !committed.iter().any(|p| p == "dir-a/.env"),
         "sensitive .env must never be staged/committed by stageAll: {committed:?}"

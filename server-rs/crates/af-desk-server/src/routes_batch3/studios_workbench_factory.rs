@@ -1481,7 +1481,8 @@ async fn handle_workbench(
                     "ahead": ahead,
                     "behind": behind,
                     "files": files,
-                    "truncated": truncated
+                    "truncated": truncated,
+                    "pathEncoding": "raw"
                 }),
                 ctx.csp_host,
                 ctx.skip_csp,
@@ -1730,7 +1731,8 @@ async fn workbench_git_commit(ctx: &Batch3Context<'_>, workdir: &Path) -> Respon
         "git_commit_failed",
         move |workdir| async move {
             if !paths.is_empty() {
-                let mut add_args: Vec<&str> = Vec::with_capacity(paths.len() + 2);
+                let mut add_args: Vec<&str> = Vec::with_capacity(paths.len() + 3);
+                add_args.push("--literal-pathspecs");
                 add_args.push("add");
                 add_args.push("--");
                 for p in &paths {
@@ -1789,7 +1791,8 @@ async fn workbench_git_commit(ctx: &Batch3Context<'_>, workdir: &Path) -> Respon
                     .map(ToString::to_string)
                     .collect();
                 for chunk in safe_untracked.chunks(100) {
-                    let mut add_args: Vec<&str> = Vec::with_capacity(chunk.len() + 2);
+                    let mut add_args: Vec<&str> = Vec::with_capacity(chunk.len() + 3);
+                    add_args.push("--literal-pathspecs");
                     add_args.push("add");
                     add_args.push("--");
                     for p in chunk {
