@@ -4,6 +4,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import type { BotRunSummaryRow } from "@/components/bots/bots-api";
 import { dispatchBotEvent } from "@/lib/realtime";
 import { BotsPage } from "@/routes/bots";
+import { useConnectionStore } from "@/stores/connection";
 import { renderWithClient } from "./utils";
 
 const HEX_A = "a".repeat(64);
@@ -313,6 +314,58 @@ describe("BotsPage Direct Execution & Routine Toggle", () => {
       expect(screen.getByTestId("bots-dispatch-error").textContent).toBe("Bot run rejected");
     });
     expect(promptInput.value).toBe("Run diagnostics");
+  });
+
+  it("locks the session instead of falling back when the 1:1 send answers 401", async () => {
+    const posts: string[] = [];
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      const method = init?.method ?? "GET";
+      const path = new URL(String(input), "http://127.0.0.1:4317").pathname;
+      if (method === "POST") posts.push(path);
+      if (method === "GET" && path === "/api/bots") {
+        return jsonResponse({
+          bots: [
+            {
+              botId: "bot-revoked",
+              slug: "revoked",
+              displayName: "Revoked",
+              kind: "specialist",
+              role: "QA Bot",
+              soulSha256: HEX_A,
+              autonomyLevel: 1,
+              execTier: 1,
+              policyEpoch: 1,
+              state: "active",
+            },
+          ],
+        });
+      }
+      if (method === "GET" && path === "/api/bots/bot-revoked/runs") {
+        return jsonResponse({ runs: [] });
+      }
+      if (method === "POST" && path === "/api/bots/bot-revoked/messages") {
+        return jsonResponse({ error: { code: "unauthorized", message: "Unauthorized" } }, 401);
+      }
+      return jsonResponse({});
+    });
+    const initialConnection = useConnectionStore.getState();
+    useConnectionStore.setState({ auth: "ok" });
+    try {
+      renderWithClient(<BotsPage />);
+      const promptInput = (await screen.findByTestId(
+        "bot-run-prompt-input",
+      )) as HTMLTextAreaElement;
+      fireEvent.change(promptInput, { target: { value: "revoked send" } });
+      fireEvent.click(screen.getByTestId("bot-run-submit-btn"));
+
+      await waitFor(() => {
+        expect(useConnectionStore.getState().auth).toBe("unauthorized");
+      });
+      expect(posts).toEqual(["/api/bots/bot-revoked/messages"]);
+      expect(screen.queryByTestId("bots-dispatch-error")).toBeNull();
+    } finally {
+      useConnectionStore.setState(initialConnection, true);
+    }
   });
 
   it("ignores stale pre-commit hydration responses so newly installed pack bot selection is never reverted", async () => {
