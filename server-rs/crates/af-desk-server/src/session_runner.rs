@@ -8916,6 +8916,14 @@ pub fn spawn_session_turn_with_provenance(
             TurnExecutionEvidence::for_turn(session.resume_token.is_some()),
         ));
         let cancel_timeout = cancel_timeout_duration();
+        let tool_approval_live = permission.policy() == TurnPermissionPolicy::Supervised
+            && !permission.rejects_interactive_prompts();
+        let public_project_id = if tool_approval_live {
+            crate::tool_approvals::resolve_public_project_id(&db, session.project_id.as_deref())
+                .await
+        } else {
+            None
+        };
         let mut turn_started_at_ms = chrono::Utc::now().timestamp_millis();
         let _write_lease = if permission.is_workspace_writable() {
             let lease_outcome =
@@ -8970,14 +8978,6 @@ pub fn spawn_session_turn_with_provenance(
         } else {
             None
         };
-        let tool_approval_live = permission.policy() == TurnPermissionPolicy::Supervised
-            && !permission.rejects_interactive_prompts();
-        let public_project_id = if tool_approval_live {
-            crate::tool_approvals::resolve_public_project_id(&db, session.project_id.as_deref())
-                .await
-        } else {
-            None
-        };
         let tool_approval_ctx =
             tool_approval_live.then(|| crate::tool_approvals::TurnToolApprovalContext {
                 broker: Arc::clone(&state.tool_approvals),
@@ -8986,7 +8986,7 @@ pub fn spawn_session_turn_with_provenance(
                 session_id: session.id.clone(),
                 turn_id: turn_id.clone(),
                 provider: provider.id().to_string(),
-                public_project_id,
+                public_project_id: public_project_id.clone(),
                 cwd: Some(cli.cwd.clone()),
                 execution_cwd: None,
             });
@@ -9567,6 +9567,7 @@ pub fn spawn_session_turn_with_provenance(
                 effective_model: model_executed.as_deref(),
                 first_limit_scope: &first_limit_scope,
                 first_zero_side_effects,
+                public_project_id: public_project_id.as_deref(),
             };
             let cancel_failover_turn = |cancelled_files: Option<Value>, sess: &SessionRecord| {
                 let (s_id, t_id, th_id) = (sess.id.clone(), turn_id.clone(), thread_id.clone());
@@ -10610,6 +10611,7 @@ struct SessionFailoverContext<'a> {
     effective_model: Option<&'a str>,
     first_limit_scope: &'a crate::account_failover::RateLimitScope,
     first_zero_side_effects: bool,
+    public_project_id: Option<&'a str>,
 }
 
 struct SwitchedSessionFailover {
@@ -11079,15 +11081,6 @@ async fn execute_session_failover_attempt(
         };
         let fo_tool_approval_live = attempt_permission.policy() == TurnPermissionPolicy::Supervised
             && !attempt_permission.rejects_interactive_prompts();
-        let fo_public_project_id = if fo_tool_approval_live {
-            crate::tool_approvals::resolve_public_project_id(
-                ctx.db,
-                attempt_session.project_id.as_deref(),
-            )
-            .await
-        } else {
-            None
-        };
         let fo_tool_approval =
             fo_tool_approval_live.then(|| crate::tool_approvals::TurnToolApprovalContext {
                 broker: Arc::clone(&ctx.state.tool_approvals),
@@ -11096,7 +11089,7 @@ async fn execute_session_failover_attempt(
                 session_id: attempt_session.id.clone(),
                 turn_id: ctx.turn_id.to_string(),
                 provider: ctx.provider.id().to_string(),
-                public_project_id: fo_public_project_id,
+                public_project_id: ctx.public_project_id.map(str::to_owned),
                 cwd: Some(ctx.cli.cwd.clone()),
                 execution_cwd: None,
             });
@@ -17119,6 +17112,7 @@ python3 -c 'import sys; sys.stderr.buffer.write(b\"E\" * 98304)'\n",
                 effective_model: None,
                 first_limit_scope: &crate::account_failover::RateLimitScope::AccountWide,
                 first_zero_side_effects: true,
+                public_project_id: None,
             },
             &mut session,
             &mut resolved_account_id,
@@ -17897,6 +17891,7 @@ python3 -c 'import sys; sys.stderr.buffer.write(b\"E\" * 98304)'\n",
                 effective_model: None,
                 first_limit_scope: &crate::account_failover::RateLimitScope::AccountWide,
                 first_zero_side_effects: true,
+                public_project_id: None,
             },
             &mut session,
             &mut resolved_account_id,

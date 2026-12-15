@@ -330,6 +330,7 @@ impl TurnToolApprovalContext {
                     .execution_cwd
                     .as_deref()
                     .and_then(Path::to_str)
+                    .filter(|cwd| !cwd.is_empty())
                     .map(str::to_owned),
             },
         );
