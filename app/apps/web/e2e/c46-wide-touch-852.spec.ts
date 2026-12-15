@@ -1,4 +1,14 @@
+import { mkdirSync } from "node:fs";
+import { join } from "node:path";
 import { type Browser, expect, type Page, test } from "@playwright/test";
+
+const EVIDENCE = process.env.AF_EVIDENCE_DIR ?? "";
+
+async function capture(page: Page, name: string) {
+  if (!EVIDENCE) return;
+  mkdirSync(EVIDENCE, { recursive: true });
+  await page.screenshot({ path: join(EVIDENCE, `${name}.png`) });
+}
 
 const env = (name: string) => {
   const value = process.env[name];
@@ -61,6 +71,7 @@ async function touchContext(
     isMobile: viewport.width < 768,
     hasTouch: true,
     extraHTTPHeaders: headers,
+    recordVideo: EVIDENCE ? { dir: join(EVIDENCE, "video"), size: viewport } : undefined,
   });
   const page = await context.newPage();
   if (!headers) await page.goto(env("CODEDEN_E2E_LAUNCH_URL"));
@@ -182,6 +193,7 @@ test("reload after each width and keyboard transition keeps the run, draft and f
       await expect(page.getByLabel(MESSAGE), label).toHaveValue(draft);
       await expect.poll(() => isFocused(page), `${label} focus after reload`).toBe(true);
       await expectNoHorizontalScroll(page, label);
+      await capture(page, `1-reload-${label.replaceAll(" ", "-")}`);
     }
 
     await page.getByLabel(MESSAGE).blur();
@@ -190,6 +202,7 @@ test("reload after each width and keyboard transition keeps the run, draft and f
     await expect(page.getByLabel(MESSAGE)).toHaveValue(draft);
     await page.waitForTimeout(500);
     expect(await isFocused(page), "an unfocused composer stays unfocused after reload").toBe(false);
+    await capture(page, "1-reload-unfocused-360x740");
   } finally {
     await context.close();
   }
@@ -206,18 +219,22 @@ test("drawer, rail and side panel all reach the same run (#852)", async ({ brows
     await page.getByTestId("mobile-nav-button").tap();
     const drawer = page.getByTestId("mobile-nav");
     await expect(drawer).toBeVisible();
+    await capture(page, "2-drawer-390-open");
     await drawer.locator(`[data-session-id="${sessionId}"] a`).first().tap();
     await expect(drawer).toBeHidden();
     await expect(page).toHaveURL(target);
     await expect(page.getByLabel(MESSAGE)).toBeVisible();
+    await capture(page, "2-drawer-390-target");
     reached.push(new URL(page.url()).pathname);
 
     await page.goto(`${env("CODEDEN_E2E_URL")}/sessions/${forkId}`);
     const sheet = await openDetailsTab(page);
+    await capture(page, "2-side-panel-390-details");
     await sheet.locator(`a[href="/sessions/${sessionId}"]`).tap();
     await expect(page).toHaveURL(target);
     await expect(page.getByLabel(MESSAGE)).toBeVisible();
     await expectNoHorizontalScroll(page, "side panel target");
+    await capture(page, "2-side-panel-390-target");
     reached.push(new URL(page.url()).pathname);
   } finally {
     await phone.context.close();
@@ -233,10 +250,12 @@ test("drawer, rail and side panel all reach the same run (#852)", async ({ brows
     await rail.getByRole("button", { name: /^(Expand sidebar|사이드바 펼치기)$/ }).tap();
     const drawer = page.getByTestId("mobile-nav");
     await expect(drawer).toBeVisible();
+    await capture(page, "2-rail-1180-expanded");
     await drawer.locator(`[data-session-id="${sessionId}"] a`).first().tap();
     await expect(drawer).toBeHidden();
     await expect(page).toHaveURL(target);
     await expect(page.getByLabel(MESSAGE)).toBeVisible();
+    await capture(page, "2-rail-1180-target");
     reached.push(new URL(page.url()).pathname);
   } finally {
     await landscape.context.close();
@@ -270,10 +289,13 @@ test("clicking a run link with the new-tab gesture opens the detail in its own t
 
     await expect(page).toHaveURL(new RegExp(`/sessions/${forkId}$`));
     await expect(page.getByLabel(MESSAGE)).toHaveValue(draft);
+    await capture(page, "3-new-tab-source-1280");
+    await capture(detail, "3-new-tab-detail-1280");
 
     await detail.setViewportSize(PHONE);
     await expect(detail).toHaveURL(new RegExp(`/sessions/${sessionId}$`));
     await expectNoHorizontalScroll(detail, "new tab detail at 390");
+    await capture(detail, "3-new-tab-detail-390");
     await detail.close();
   } finally {
     await context.close();
@@ -323,6 +345,7 @@ test("back navigation keeps a read-only device read-only with no side effects (#
     expect(res.status(), label).toBe(403);
     await expect(sheet.getByTestId("work-items-readonly-banner")).toBeVisible();
     await expect(sheet.getByTestId("work-item-create-btn")).toBeDisabled();
+    await capture(page, `4-readonly-${label.replaceAll(" ", "-")}`);
     await sheet.getByRole("button", { name: "Close panel" }).tap();
     await expect(sheet).toBeHidden();
   };
@@ -375,6 +398,7 @@ test("every visible control on the touch screens is at least 44px (#852)", async
         await page.waitForTimeout(300);
         await expectNoHorizontalScroll(page, `${label} ${size}`);
         undersized.push(...(await undersizedTargets(page, `${label} ${size}`)));
+        await capture(page, `5-touch-${label}-${size}`);
       }
 
       await page.goto(`${env("CODEDEN_E2E_URL")}/sessions/${sessionId}`);
@@ -383,6 +407,7 @@ test("every visible control on the touch screens is at least 44px (#852)", async
       await expect(sheet).toBeVisible();
       await page.waitForTimeout(300);
       undersized.push(...(await undersizedTargets(page, `right sheet ${size}`)));
+      await capture(page, `5-touch-right-sheet-${size}`);
       await sheet.getByRole("button", { name: "Close panel" }).tap();
       await expect(sheet).toBeHidden();
 
@@ -396,6 +421,7 @@ test("every visible control on the touch screens is at least 44px (#852)", async
       await expect(page.getByTestId("mobile-nav")).toBeVisible();
       await page.waitForTimeout(300);
       undersized.push(...(await undersizedTargets(page, `drawer ${size}`)));
+      await capture(page, `5-touch-drawer-${size}`);
     } finally {
       await context.close();
     }
