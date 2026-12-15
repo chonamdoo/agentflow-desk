@@ -8,6 +8,7 @@ import { StartComposer } from "@/components/orchestration/role-chat";
 import { createMockClient } from "@/lib/api/mock";
 import { dispatchBotEvent } from "@/lib/realtime";
 import { BotsPage } from "@/routes/bots";
+import { useBotDraftStore } from "@/stores/bot-drafts";
 import { purgePersistedComposerDrafts, useComposerStore } from "@/stores/composer";
 import { useConnectionStore } from "@/stores/connection";
 import { renderWithClient } from "./utils";
@@ -383,6 +384,10 @@ describe("Direct bot prompt boundaries", () => {
     deviceId: "device-a",
   };
 
+  function botPrompt() {
+    return screen.getByTestId<HTMLTextAreaElement>("bot-run-prompt-input");
+  }
+
   function renderBotPrompt() {
     useConnectionStore.setState({ auth: "ok", draftScope: scope });
     const bots = [
@@ -398,7 +403,7 @@ describe("Direct bot prompt boundaries", () => {
         onToggleBotState={onToggleBotState}
       />,
     );
-    const input = screen.getByTestId("bot-run-prompt-input") as HTMLTextAreaElement;
+    const input = botPrompt();
     const submit = screen.getByTestId("bot-run-submit-btn") as HTMLButtonElement;
     const form = screen.getByTestId("bot-run-form");
     return { input, submit, form, onRunBot, onToggleBotState };
@@ -438,18 +443,90 @@ describe("Direct bot prompt boundaries", () => {
   });
 
   it("hides the prompt and overwrite preview while verifying, then resumes only same-owner work", () => {
-    const { input } = renderBotPrompt();
-    fireEvent.change(input, { target: { value: "private prompt" } });
+    renderBotPrompt();
+    fireEvent.change(botPrompt(), { target: { value: "private prompt" } });
     fireEvent.click(screen.getByTestId("bot-starter-chip-0"));
     expect(screen.getByTestId("starter-overwrite-preview").textContent).toBe("private prompt");
     act(() => useConnectionStore.setState({ checkingDrafts: true, draftScope: null }));
-    expect(input.disabled).toBe(true);
-    expect(input.value).toBe("");
+    expect(botPrompt().disabled).toBe(true);
+    expect(botPrompt().value).toBe("");
     expect(screen.queryByTestId("starter-overwrite-dialog")).toBeNull();
-    fireEvent.change(input, { target: { value: "blocked edit" } });
+    fireEvent.change(botPrompt(), { target: { value: "blocked edit" } });
+    expect(botPrompt().value).toBe("");
+    fireEvent.compositionStart(botPrompt());
+    fireEvent.compositionUpdate(botPrompt(), { data: "가" });
+    fireEvent.compositionEnd(botPrompt(), { data: "가" });
+    expect(useBotDraftStore.getState().hasPendingComposition()).toBe(false);
+    expect(botPrompt().value).toBe("");
     act(() => useConnectionStore.setState({ checkingDrafts: false, draftScope: { ...scope } }));
-    expect(input.value).toBe("private prompt");
+    expect(botPrompt().value).toBe("private prompt");
     expect(screen.queryByTestId("starter-overwrite-dialog")).toBeNull();
+  });
+
+  it("commits Korean input to its original bot only after composition ends", () => {
+    const { onRunBot } = renderBotPrompt();
+    fireEvent.compositionStart(botPrompt());
+    fireEvent.compositionUpdate(botPrompt(), { data: "가", target: { value: "가" } });
+    expect(useBotDraftStore.getState().hasPendingComposition()).toBe(true);
+    fireEvent.keyDown(botPrompt(), { key: "Enter" });
+    expect(onRunBot).not.toHaveBeenCalled();
+    fireEvent.compositionEnd(botPrompt(), { data: "가", target: { value: "가" } });
+    expect(useBotDraftStore.getState().hasPendingComposition()).toBe(false);
+    expect(botPrompt().value).toBe("가");
+    fireEvent.keyDown(botPrompt(), { key: "Enter" });
+    expect(onRunBot).toHaveBeenCalledExactlyOnceWith("bot-a", "가");
+  });
+
+  it("ends in-progress Korean input during account checks and resumes Enter for its owner", () => {
+    const { onRunBot } = renderBotPrompt();
+    fireEvent.change(botPrompt(), { target: { value: "초안" } });
+    fireEvent.compositionStart(botPrompt());
+    fireEvent.keyDown(botPrompt(), { key: "Enter" });
+    expect(onRunBot).not.toHaveBeenCalled();
+    act(() => useConnectionStore.setState({ checkingDrafts: true, draftScope: null }));
+    fireEvent.compositionEnd(botPrompt(), { data: "가" });
+    expect(useBotDraftStore.getState().hasPendingComposition()).toBe(false);
+    expect(botPrompt().value).toBe("");
+    act(() => useConnectionStore.setState({ checkingDrafts: false, draftScope: { ...scope } }));
+    expect(botPrompt().value).toBe("초안");
+    fireEvent.keyDown(botPrompt(), { key: "Enter" });
+    expect(onRunBot).toHaveBeenCalledExactlyOnceWith("bot-a", "초안");
+  });
+
+  it("resets IME when verification starts and ends in the same render batch", () => {
+    const { onRunBot } = renderBotPrompt();
+    fireEvent.change(botPrompt(), { target: { value: "확인" } });
+    fireEvent.compositionStart(botPrompt());
+    act(() => {
+      useConnectionStore.setState({ checkingDrafts: true, draftScope: null });
+      fireEvent.compositionEnd(botPrompt(), { data: "가", target: { value: "확인가" } });
+      useConnectionStore.setState({ checkingDrafts: false, draftScope: { ...scope } });
+    });
+    expect(botPrompt().value).toBe("확인");
+    expect(useBotDraftStore.getState().hasPendingComposition()).toBe(false);
+    fireEvent.keyDown(botPrompt(), { key: "Enter" });
+    expect(onRunBot).toHaveBeenCalledExactlyOnceWith("bot-a", "확인");
+  });
+
+  it("discards a late composition end from a previous owner", () => {
+    const { onRunBot } = renderBotPrompt();
+    fireEvent.change(botPrompt(), { target: { value: "owner A" } });
+    fireEvent.compositionStart(botPrompt());
+    act(() => useConnectionStore.setState({ checkingDrafts: true, draftScope: null }));
+    act(() =>
+      useConnectionStore.setState({
+        checkingDrafts: false,
+        draftScope: { ...scope, accountScope: "owner-b" },
+      }),
+    );
+    expect(botPrompt().value).toBe("");
+    fireEvent.change(botPrompt(), { target: { value: "owner B" } });
+    fireEvent.compositionUpdate(botPrompt(), { data: "가", target: { value: "owner A가" } });
+    fireEvent.compositionEnd(botPrompt(), { data: "가", target: { value: "owner A가" } });
+    expect(useBotDraftStore.getState().hasPendingComposition()).toBe(false);
+    expect(botPrompt().value).toBe("owner B");
+    fireEvent.keyDown(botPrompt(), { key: "Enter" });
+    expect(onRunBot).toHaveBeenCalledExactlyOnceWith("bot-a", "owner B");
   });
 
   it("hides room drafts during verification and discards them when the owner changes", async () => {
@@ -510,22 +587,24 @@ describe("Direct bot prompt boundaries", () => {
   });
 
   it("discards all bots' local prompts and ignores a late failure after account replacement", async () => {
-    const { input, onRunBot } = renderBotPrompt();
+    const { onRunBot } = renderBotPrompt();
     const pending = Promise.withResolvers<boolean>();
     onRunBot.mockReturnValueOnce(pending.promise);
-    fireEvent.change(input, { target: { value: "sent by owner A" } });
-    fireEvent.keyDown(input, { key: "Enter" });
+    fireEvent.change(botPrompt(), { target: { value: "sent by owner A" } });
+    fireEvent.keyDown(botPrompt(), { key: "Enter" });
     expect(onRunBot).toHaveBeenCalledWith("bot-a", "sent by owner A");
     fireEvent.click(screen.getByTestId("select-b"));
-    fireEvent.change(input, { target: { value: "unsent by owner A" } });
+    fireEvent.change(botPrompt(), { target: { value: "unsent by owner A" } });
+    expect(botPrompt().value).toBe("unsent by owner A");
     act(() => useConnectionStore.setState({ draftScope: { ...scope, accountScope: "owner-b" } }));
-    expect(input.value).toBe("");
+    expect(botPrompt().value).toBe("");
     await act(async () => {
       pending.resolve(false);
       await pending.promise;
     });
+    expect(botPrompt().value).toBe("");
     fireEvent.click(screen.getByTestId("select-a"));
-    expect(input.value).toBe("");
+    expect(botPrompt().value).toBe("");
   });
 
   it("recovers a failure held during identity checks and keeps offline edits for manual retry", async () => {

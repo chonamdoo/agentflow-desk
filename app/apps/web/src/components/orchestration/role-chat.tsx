@@ -17,8 +17,7 @@ import {
   suggestionOptionId,
   suggestionStatus,
 } from "@/components/composer/suggestion-menu";
-import { applyTrigger } from "@/components/composer/trigger";
-import { useSuggestions } from "@/components/composer/use-suggestions";
+import { useComposerSuggestions } from "@/components/composer/use-composer-suggestions";
 import { MobileNavButton } from "@/components/shell/mobile-nav";
 import { ThreadView } from "@/components/thread/thread-view";
 import { WorkingCard } from "@/components/thread/working-card";
@@ -103,8 +102,6 @@ export function StartComposer({
   const effectiveProjectId = projectId ?? activeHomeController?.selectedProjectId ?? null;
   const key = roleDraftKey(role, projectId);
   const draft = useComposerStore((s) => getDraft(s, key));
-  const { setText } = useComposerStore.getState();
-  const ref = useRef<HTMLTextAreaElement>(null);
   const sendTokenRef = useRef(0);
   const inFlightDraftKeysRef = useRef<Set<string>>(new Set());
   const activeProjectIdRef = useRef(projectId);
@@ -120,15 +117,16 @@ export function StartComposer({
     readonly projectId: string | null;
     readonly role: OrchestrationRole;
   } | null>(null);
-  const [caret, setCaret] = useState(0);
   const listId = useId();
   const provider = project?.defaultProvider ?? defaultProvider;
   const sideChatDisabledReason = t("composer.sideChatNeedsReply");
-  const suggestions = useSuggestions(
-    { kind: "role", role, projectId: effectiveProjectId, provider, sideChatDisabledReason },
-    draft.text,
-    caret,
-  );
+  const { ref, setCaret, suggestions, pick } = useComposerSuggestions(key, draft.text, {
+    kind: "role",
+    role,
+    projectId: effectiveProjectId,
+    provider,
+    sideChatDisabledReason,
+  });
   const activeItem = suggestions.items[suggestions.active];
   const [startedAt, setStartedAt] = useState<number | null>(null);
   const send = useMutation({
@@ -304,15 +302,6 @@ export function StartComposer({
       delivered: onSendSuccess,
       epoch,
       submittedDraft: draft,
-    });
-  };
-  const pick = (insert: string) => {
-    if (!suggestions.trigger) return;
-    const next = applyTrigger(draft.text, caret, suggestions.trigger, insert);
-    setText(key, next.text);
-    requestAnimationFrame(() => {
-      ref.current?.setSelectionRange(next.caret, next.caret);
-      setCaret(next.caret);
     });
   };
   const onKeyDown = (e: KeyboardEvent<HTMLTextAreaElement>) => {

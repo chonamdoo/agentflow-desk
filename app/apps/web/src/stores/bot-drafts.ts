@@ -96,6 +96,7 @@ interface BotDraftStoreState {
   beginComposition: (handle: BotDraftHandle | null, text: string, caret: number) => boolean;
   updateComposition: (handle: BotDraftHandle | null, text: string, caret: number) => boolean;
   endComposition: (handle: BotDraftHandle | null, text: string, caret: number) => boolean;
+  discardComposition: (handle: BotDraftHandle) => void;
   flushComposition: (handle: BotDraftHandle | null) => boolean;
   beginSubmit: (handle: BotDraftHandle | null) => BotDraftSubmitToken | null;
   restoreFailedSubmit: (token: BotDraftSubmitToken | null) => boolean;
@@ -282,6 +283,9 @@ export const useBotDraftStore = create<BotDraftStoreState>()((set, get) => ({
       },
     }));
     return true;
+  },
+  discardComposition: (handle) => {
+    if (composingSlot?.handle === handle) composingSlot = null;
   },
   flushComposition: (handle) => {
     if (!handle || !composingSlot || composingSlot.handle !== handle) return false;
