@@ -386,6 +386,46 @@ class BiometricPromptCoordinatorContractTest {
     }
 
     @Test
+    fun replacementWaitsForPromptDismissalAndUsesOnlyTheLatestGeneration() {
+        val host = SimulatedAndroidXBiometricActivityHost(deferMainPosts = true)
+        val coordinator = ActivityBiometricCoordinator()
+        val results = mutableListOf<Triple<String, Long, Boolean>>()
+        coordinator.attachHost(host.currentActivityToken(), host.factoryForCurrentActivity()) { ok, _, id, generation ->
+            results += Triple(id, generation, ok)
+        }
+
+        coordinator.requestDeepLinkAuth("A", 1L, "A", "")
+        coordinator.requestDeepLinkAuth("B", 2L, "B", "")
+        host.simulateOsPromptError()
+        assertEquals(1, host.authenticateCalls)
+        assertEquals(null, coordinator.activeDeepLinkGenerationForTest())
+
+        coordinator.requestDeepLinkAuth("A", 3L, "A", "")
+        assertEquals(1, host.authenticateCalls)
+        host.drainMainPosts()
+        assertEquals(2, host.authenticateCalls)
+        assertEquals("A" to 3L, coordinator.activeDeepLinkGenerationForTest())
+        host.simulateOsPromptSucceeded()
+        assertEquals(listOf(Triple("A", 1L, false), Triple("A", 3L, true)), results)
+    }
+
+    @Test
+    fun leavingTheActivityDuringPromptDismissalDropsPendingAuthentication() {
+        val host = SimulatedAndroidXBiometricActivityHost(deferMainPosts = true)
+        val coordinator = ActivityBiometricCoordinator()
+        coordinator.attachHost(host.currentActivityToken(), host.factoryForCurrentActivity()) { ok, _, _, _ ->
+            assertFalse(ok)
+        }
+        coordinator.requestDeepLinkAuth("A", 1L, "A", "")
+        coordinator.requestDeepLinkAuth("B", 2L, "B", "")
+        host.simulateOsPromptSucceeded()
+        coordinator.onHostBackgrounded()
+        host.drainMainPosts()
+        assertEquals(1, host.authenticateCalls)
+        assertEquals(null, coordinator.activeDeepLinkGenerationForTest())
+    }
+
+    @Test
     fun rotationPreservesInFlightAAndRebindsSingleCallbackWithoutLeakingToB() = runTest(testDispatcher) {
         val host = SimulatedAndroidXBiometricActivityHost()
         val vm = createViewModel()
