@@ -330,13 +330,14 @@ pub trait PmMcpBackend: Send + Sync {
         owned_paths: Vec<String>,
     ) -> BoxBackendFuture<'_, Result<PmSliceVerdict, PmToolError>>;
 
-    fn notify_swarm_batch(
-        &self,
+    fn notify_swarm_batch<'a>(
+        &'a self,
         _action: &'static str,
-        _plan_id: &str,
-        _plan_sha: &str,
+        _plan_id: &'a str,
+        _plan_sha: &'a str,
         _state: &'static str,
-    ) {
+    ) -> BoxBackendFuture<'a, ()> {
+        Box::pin(async {})
     }
 }
 
@@ -1719,18 +1720,25 @@ impl PmShared {
         });
         self.record_decision(&decision).await?;
 
-        if accepted.is_empty() {
-            return Ok(redact_data(json!({
-                "plan_id": Value::Null,
-                "plan_sha": Value::Null,
-                "accepted": [],
-                "rejected": rejected_json,
-                "started": false,
-                "stage": decision.stage.as_str(),
-            })));
-        }
-
         if let Some(existing_plan_id) = target_plan_id {
+            let project_id = self.turn.project_id.clone();
+            let check_plan_id = existing_plan_id.clone();
+            let existing = self
+                .db(move |db| db.get_pm_plan(&check_plan_id))
+                .await?
+                .filter(|plan| plan.project_id == project_id)
+                .ok_or_else(|| PmToolError::new("plan_not_found", "PM plan not found"))?;
+            if existing.consumed_at.is_some() {
+                return Err(PmToolError::new(
+                    "plan_already_consumed",
+                    "PM plan was consumed",
+                ));
+            }
+            if let Some(ref want_sha) = expected_plan_sha
+                && existing.plan_sha != *want_sha
+            {
+                return Err(PmToolError::new("plan_sha_mismatch", "Plan hash differs"));
+            }
             if accepted.len() < 2 {
                 return Err(PmToolError::new(
                     "batch_not_proposed",
@@ -1793,12 +1801,10 @@ impl PmShared {
                     )
                 })
                 .await?;
-            self.turn.backend.notify_swarm_batch(
-                "revised",
-                &existing_plan_id,
-                &plan_sha,
-                "proposed",
-            );
+            self.turn
+                .backend
+                .notify_swarm_batch("revised", &existing_plan_id, &plan_sha, "proposed")
+                .await;
             let stored: Vec<(String, String)> = refs
                 .into_iter()
                 .zip(created.into_iter().map(|slice| slice.slice_id))
@@ -1811,6 +1817,17 @@ impl PmShared {
                 "plan_id": existing_plan_id,
                 "plan_sha": plan_sha,
                 "accepted": accepted_json,
+                "rejected": rejected_json,
+                "started": false,
+                "stage": decision.stage.as_str(),
+            })));
+        }
+
+        if accepted.is_empty() {
+            return Ok(redact_data(json!({
+                "plan_id": Value::Null,
+                "plan_sha": Value::Null,
+                "accepted": [],
                 "rejected": rejected_json,
                 "started": false,
                 "stage": decision.stage.as_str(),
@@ -1870,7 +1887,8 @@ impl PmShared {
         if created.len() >= 2 {
             self.turn
                 .backend
-                .notify_swarm_batch("proposed", &plan_id, &plan_sha, "proposed");
+                .notify_swarm_batch("proposed", &plan_id, &plan_sha, "proposed")
+                .await;
         }
         let stored: Vec<(String, String)> = refs
             .into_iter()

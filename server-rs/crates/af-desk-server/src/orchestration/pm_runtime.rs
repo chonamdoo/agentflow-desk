@@ -996,7 +996,7 @@ impl DeskPmBackend {
         action: &'static str,
         batch_id: &str,
         plan_sha: &str,
-        state: &'static str,
+        state: &str,
     ) {
         let mut public_id = self.project_id.clone();
         if let Ok(registry) = run_db(
@@ -1033,20 +1033,24 @@ impl DeskPmBackend {
         }
         let mut seen_refs = BTreeSet::new();
         for slice in &mut slices {
-            let slice_ref = slice.slice_ref.trim();
-            if slice_ref.is_empty() || slice_ref.len() > 64 {
+            slice.slice_ref = slice.slice_ref.trim().to_string();
+            if slice.slice_ref.is_empty()
+                || slice.slice_ref.len() > 64
+                || slice.slice_ref.contains('\0')
+            {
                 return Err(PmToolError::new(
                     "invalid_request",
                     "Each slice ref must be 1..=64 characters",
                 ));
             }
-            if !seen_refs.insert(slice_ref.to_string()) {
+            if !seen_refs.insert(slice.slice_ref.clone()) {
                 return Err(PmToolError::new(
                     "invalid_request",
                     "Slice ref values must be unique",
                 ));
             }
-            if slice.task.trim().is_empty()
+            slice.task = slice.task.trim().to_string();
+            if slice.task.is_empty()
                 || slice.task.len() > 8000
                 || slice.task.starts_with('-')
                 || slice.task.contains('\0')
@@ -1056,19 +1060,26 @@ impl DeskPmBackend {
                     "Each slice task must be non-empty and cannot start with a dash or contain NUL",
                 ));
             }
+            for path in &mut slice.owned_paths {
+                *path = path.trim().to_string();
+            }
             if slice.owned_paths.is_empty()
                 || slice.owned_paths.len() > 64
                 || slice
                     .owned_paths
                     .iter()
-                    .any(|p| p.trim().is_empty() || p.len() > 512)
+                    .any(|p| p.is_empty() || p.len() > 512 || p.contains('\0'))
             {
                 return Err(PmToolError::new(
                     "invalid_request",
                     "Each slice requires 1..=64 non-empty ownedPaths",
                 ));
             }
-            if slice.acceptance_command.trim().is_empty() || slice.acceptance_command.len() > 512 {
+            slice.acceptance_command = slice.acceptance_command.trim().to_string();
+            if slice.acceptance_command.is_empty()
+                || slice.acceptance_command.len() > 512
+                || slice.acceptance_command.contains('\0')
+            {
                 return Err(PmToolError::new(
                     "invalid_request",
                     "Each slice requires a non-empty acceptanceCommand",
@@ -1084,22 +1095,26 @@ impl DeskPmBackend {
                 }
             };
             slice.provider = official.id().to_string();
-            if slice.model.trim().is_empty() || slice.model.len() > 128 {
+            slice.model = slice.model.trim().to_string();
+            if slice.model.is_empty() || slice.model.len() > 128 || slice.model.contains('\0') {
                 return Err(PmToolError::new(
                     "invalid_request",
                     "Each slice requires a non-empty model",
                 ));
             }
-            if slice
-                .effort
-                .as_deref()
-                .is_some_and(|e| e.trim().is_empty() || e.len() > 32)
-            {
-                return Err(PmToolError::new(
-                    "invalid_request",
-                    "Slice effort must be non-empty when provided",
-                ));
-            }
+            slice.effort = match slice.effort.take() {
+                Some(raw) => {
+                    let trimmed = raw.trim().to_string();
+                    if trimmed.is_empty() || trimmed.len() > 32 || trimmed.contains('\0') {
+                        return Err(PmToolError::new(
+                            "invalid_request",
+                            "Slice effort must be non-empty when provided",
+                        ));
+                    }
+                    Some(trimmed)
+                }
+                None => None,
+            };
         }
         let lookup = plan_id.clone();
         let existing = run_db(&self.db, move |db| db.get_pm_plan(&lookup))
@@ -1121,7 +1136,7 @@ impl DeskPmBackend {
         let base_oid = match base_oid_override {
             Some(raw) => {
                 let trimmed = raw.trim().to_string();
-                if trimmed.is_empty() || trimmed.len() > 64 {
+                if trimmed.is_empty() || trimmed.len() > 64 || trimmed.contains('\0') {
                     return Err(PmToolError::new(
                         "invalid_request",
                         "baseOid must be 1..=64 characters when provided",
@@ -1295,22 +1310,21 @@ impl DeskPmBackend {
         state_filter: Option<&str>,
         limit: usize,
     ) -> Result<serde_json::Value, PmToolError> {
+        let effective_limit = af_desk_db::clamp_page_limit(limit);
+        let fetch_limit = if state_filter.is_some() {
+            af_desk_db::MAX_PAGE_LIMIT
+        } else {
+            effective_limit
+        };
         let project_id = self.project_id.clone();
-        let plans = run_db(&self.db, move |db| db.list_pm_batches(&project_id, limit))
-            .await
-            .map_err(db_error)?;
-        let root = self.project_root().await?;
-        let board = self.read_board(&root).await.ok();
-        let scope_measure = compute_project_scope_status_for_board(
-            &self.db,
-            &self.project_id,
-            &root,
-            board.as_ref(),
-            &BTreeSet::new(),
-        )
+        let plans = run_db(&self.db, move |db| {
+            db.list_pm_batches(&project_id, fetch_limit)
+        })
         .await
         .map_err(db_error)?;
-        let mut batches = Vec::with_capacity(plans.len());
+        let root = self.project_root().await?;
+        let board = self.read_board(&root).await.ok();
+        let mut prepared = Vec::with_capacity(plans.len());
         for plan in plans {
             let Ok(body) = serde_json::from_str::<StoredPlanBody>(&plan.body_json) else {
                 continue;
@@ -1330,6 +1344,19 @@ impl DeskPmBackend {
                     .map_err(db_error)?
                 }
             };
+            prepared.push((plan, body, slices));
+        }
+        let scope_measure = compute_project_scope_status_for_board(
+            &self.db,
+            &self.project_id,
+            &root,
+            board.as_ref(),
+            &BTreeSet::new(),
+        )
+        .await
+        .map_err(db_error)?;
+        let mut batches = Vec::with_capacity(effective_limit.min(prepared.len()));
+        for (plan, body, slices) in prepared {
             let detail = build_batch_detail_view(
                 &self.project_id,
                 &plan,
@@ -1344,6 +1371,9 @@ impl DeskPmBackend {
                 continue;
             }
             batches.push(detail);
+            if batches.len() >= effective_limit {
+                break;
+            }
         }
         Ok(json!({ "batches": batches }))
     }
@@ -1656,9 +1686,9 @@ impl DeskPmBackend {
         let base_oid = body.base_oid.clone();
         let retry_plan_id = plan_id.clone();
         let retry_sha = sha.clone();
-        let created = run_db(&self.db, move |db| {
+        let (created, scope_measure) = run_db(&self.db, move |db| {
             let tracked = crate::swarm_scope_core::list_tracked_files_at_oid(&root, &base_oid);
-            db.prepare_pm_batch_retry(
+            let created = db.prepare_pm_batch_retry(
                 &project_id,
                 &retry_plan_id,
                 &sha,
@@ -1720,7 +1750,8 @@ impl DeskPmBackend {
                     }
                     Ok(())
                 },
-            )
+            )?;
+            Ok((created, scope_measure))
         })
         .await
         .map_err(db_error)?;
@@ -1762,11 +1793,31 @@ impl DeskPmBackend {
                     })
                     .await
                     .map_err(db_error)?;
+                    let lookup_project = self.project_id.clone();
+                    let lookup_plan = plan_id.clone();
+                    let authoritative_state = run_db(&self.db, move |db| {
+                        db.list_pm_plan_slices(&lookup_project, &lookup_plan)
+                    })
+                    .await
+                    .ok()
+                    .and_then(|all_slices| {
+                        build_batch_detail_view(
+                            &self.project_id,
+                            &plan,
+                            &body,
+                            &all_slices,
+                            Some(&board),
+                            &scope_measure,
+                        )["state"]
+                            .as_str()
+                            .map(ToString::to_string)
+                    })
+                    .unwrap_or_else(|| "partial_failure".to_string());
                     self.publish_swarm_batch_frame(
                         "retried",
                         &plan_id,
                         &retry_sha,
-                        "partial_failure",
+                        &authoritative_state,
                     )
                     .await;
                     return Ok(json!({
@@ -1780,7 +1831,27 @@ impl DeskPmBackend {
                 }
             }
         }
-        self.publish_swarm_batch_frame("retried", &plan_id, &retry_sha, "active")
+        let lookup_project = self.project_id.clone();
+        let lookup_plan = plan_id.clone();
+        let authoritative_state = run_db(&self.db, move |db| {
+            db.list_pm_plan_slices(&lookup_project, &lookup_plan)
+        })
+        .await
+        .ok()
+        .and_then(|all_slices| {
+            build_batch_detail_view(
+                &self.project_id,
+                &plan,
+                &body,
+                &all_slices,
+                Some(&board),
+                &scope_measure,
+            )["state"]
+                .as_str()
+                .map(ToString::to_string)
+        })
+        .unwrap_or_else(|| "active".to_string());
+        self.publish_swarm_batch_frame("retried", &plan_id, &retry_sha, &authoritative_state)
             .await;
         Ok(json!({
             "slices": retried,
@@ -2194,35 +2265,14 @@ impl PmMcpBackend for DeskPmBackend {
         Box::pin(self.check_start_scope(project_id, owned_paths))
     }
 
-    fn notify_swarm_batch(
-        &self,
+    fn notify_swarm_batch<'a>(
+        &'a self,
         action: &'static str,
-        plan_id: &str,
-        plan_sha: &str,
+        plan_id: &'a str,
+        plan_sha: &'a str,
         state: &'static str,
-    ) {
-        let db = Arc::clone(&self.db);
-        let realtime = Arc::clone(&self.realtime);
-        let project_id = self.project_id.clone();
-        let batch_id = plan_id.to_string();
-        let sha = plan_sha.to_string();
-        tokio::spawn(async move {
-            let mut public_id = project_id;
-            if let Ok(registry) =
-                run_db(&db, crate::features::read_api::registry::Registry::aliases).await
-            {
-                registry.public_id(&mut public_id);
-            }
-            realtime.publish_frame(json!({
-                "type": "swarm_batch",
-                "action": action,
-                "projectId": public_id,
-                "batchId": batch_id,
-                "planSha": sha,
-                "state": state,
-                "at": chrono::Utc::now().to_rfc3339(),
-            }));
-        });
+    ) -> BoxBackendFuture<'a, ()> {
+        Box::pin(self.publish_swarm_batch_frame(action, plan_id, plan_sha, state))
     }
 }
 

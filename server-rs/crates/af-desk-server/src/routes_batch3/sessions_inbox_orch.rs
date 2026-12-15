@@ -1267,10 +1267,12 @@ pub async fn handle(
         match state_param {
             None | Some("proposed") => {
                 let mut id = project.to_string();
+                let clamped = af_desk_db::clamp_page_limit(limit);
                 let result = run_db(ctx.db, move |db| {
                     Registry::aliases(db)?.storage_id(&mut id);
                     db.proposed_pm_batches(&id)?
                         .into_iter()
+                        .take(clamped)
                         .map(|plan| {
                             let body: Value = serde_json::from_str(&plan.body_json)?;
                             Ok(json!({
@@ -1359,10 +1361,22 @@ pub async fn handle(
         }
         #[derive(serde::Deserialize)]
         #[serde(rename_all = "camelCase", deny_unknown_fields)]
+        struct BatchReviseSliceRequest {
+            #[serde(rename = "ref")]
+            slice_ref: String,
+            task: String,
+            owned_paths: Vec<String>,
+            acceptance_command: String,
+            provider: String,
+            model: String,
+            effort: Option<String>,
+        }
+        #[derive(serde::Deserialize)]
+        #[serde(rename_all = "camelCase", deny_unknown_fields)]
         struct BatchReviseRequest {
             plan_sha: String,
             base_oid: Option<String>,
-            slices: Vec<crate::orchestration::pm_mcp::PmPlanSlice>,
+            slices: Vec<BatchReviseSliceRequest>,
         }
         let Ok(body) = serde_json::from_slice::<BatchReviseRequest>(ctx.body) else {
             return Some(ctx.err(
@@ -1371,6 +1385,19 @@ pub async fn handle(
                 "Expected planSha, optional baseOid, and slices",
             ));
         };
+        let slices: Vec<crate::orchestration::pm_mcp::PmPlanSlice> = body
+            .slices
+            .into_iter()
+            .map(|slice| crate::orchestration::pm_mcp::PmPlanSlice {
+                slice_ref: slice.slice_ref,
+                task: slice.task,
+                owned_paths: slice.owned_paths,
+                acceptance_command: slice.acceptance_command,
+                provider: slice.provider,
+                model: slice.model,
+                effort: slice.effort,
+            })
+            .collect();
         let mut id = project.to_string();
         match run_db(ctx.db, Registry::aliases).await {
             Ok(registry) => registry.storage_id(&mut id),
@@ -1387,7 +1414,7 @@ pub async fn handle(
         let batch_id = batch.to_string();
         let outcome = tokio::spawn(async move {
             backend
-                .revise_batch(batch_id, body.plan_sha, body.base_oid, body.slices)
+                .revise_batch(batch_id, body.plan_sha, body.base_oid, slices)
                 .await
         })
         .await
