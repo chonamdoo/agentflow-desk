@@ -1446,9 +1446,23 @@ gates:
 
 ### 26.6 원격 HTTPS API 키 프로바이더 및 비동기 미디어 실행 경계 (소유자 승인 #1–#5)
 
-- **원격 HTTP 프로바이더 바인딩 및 `afScope` 분리.** 비코딩 봇 바인딩(`@codeden/contracts/bots` `HarnessIdSchema` 및 `provider_bindings_harness_chk`)은 기존 10종 하네스(`claude-code`, `codex`, `agy`, `gemini`, `grok`, `ollama`, `lmstudio`, `acp`, `openai-compat`, `http-media`)로 고정하며, `opencode`·`omp`·`pi`는 Phase 1 봇 바인딩에서 명시적으로 제외한다(OpenCode·Orca는 아키텍처 설계 참조 전용). `openai-compat`·`http-media`를 포함한 봇 하네스는 비코딩 Desk 봇 전용이며 `af` 코딩 위임 `--provider`는 계속 `claude | codex`로 제한하고(`C-2`) `RouteSlot`을 변경하지 않는다. 미디어 실행 전용 레인으로 `RouteLane`에 `"bot_media"`를 추가한다.
+- **원격 HTTP 프로바이더 바인딩 및 `afScope` 분리.** 비코딩 봇 바인딩(`@codeden/contracts/bots` `HarnessIdSchema` 및 `provider_bindings_harness_chk`)은 기존 10종 하네스(`claude-code`, `codex`, `agy`, `gemini`, `grok`, `ollama`, `lmstudio`, `acp`, `openai-compat`, `http-media`)에 직접 API 런타임 3종(`anthropic-messages`, `openai-responses`, `google-generate-content`, 아래 "직접 API 런타임 3종")을 더한 13종으로 고정하며, `opencode`·`omp`·`pi`는 Phase 1 봇 바인딩에서 명시적으로 제외한다(OpenCode·Orca는 아키텍처 설계 참조 전용). `openai-compat`·`http-media`를 포함한 봇 하네스는 비코딩 Desk 봇 전용이며 `af` 코딩 위임 `--provider`는 계속 `claude | codex`로 제한하고(`C-2`) `RouteSlot`을 변경하지 않는다. 미디어 실행 전용 레인으로 `RouteLane`에 `"bot_media"`를 추가한다.
   - `openai-compat`·`http-media`는 비어 있지 않은 `endpoint`가 필수이며 `authMode: "host_cli_login"`을 금지한다.
   - `adapter`(`^[a-z0-9][a-z0-9-]{0,62}$`)는 `harness === "http-media"`일 때만 필수이며 그 외 모든 하네스에서는 금지한다.
+- **직접 API 런타임 3종 (`#1386`, `#1394`, 정책 모델 `P11`–`P17`).** 공급사 CLI를 설치·로그인하지 않고 Desk 서버가 공급사의 공개 HTTPS API를 직접 호출하는 런타임이다. 설치형 런타임(`claude-code`, `codex`, `agy` 등)과 종류가 다르며, 같은 회사의 모델이라도 두 종류는 세션·권한·한도·계정을 공유하지 않는다. 기존 `gemini`·`grok`·`openai-compat`의 의미는 바뀌지 않는다(`grok`은 로그인 CLI다). 직접 API 런타임은 하네스 id마다 고정 공급사 호스트 하나를 가진다.
+  - `anthropic-messages`: Anthropic Messages API, 고정 호스트 `api.anthropic.com`.
+  - `openai-responses`: OpenAI Responses API, 고정 호스트 `api.openai.com`.
+  - `google-generate-content`: Google Gemini `generateContent` API, 고정 호스트 `generativelanguage.googleapis.com`.
+  - 모델 호출의 정책 판정은 §30(모델 호출 시작마다)이 맡고, 호출 전송 구현·호출 예약·정수 금액 원장·루프백 가짜 시험·유료 호출 예외 절차는 후속 절에서 정한다. 이 개정은 규범만 정하며 DB CHECK(`provider_bindings_harness_chk`)·`HarnessIdSchema`·Rust 검증의 13종 확장은 후속 PR이다. 그 전까지 §28의 직접 API 표지는 `disabled`로 두고 서버는 이 하네스의 바인딩을 만들지 않는다.
+- **직접 API 바인딩 규칙.** 비코딩 봇 바인딩에서 직접 API 하네스는 아래를 모두 지킨다. 어긋나면 바인딩 저장을 `direct_api_binding_invalid`(400)로 거절하고 모델 `default`는 `direct_model_required`(400)로 거절한다.
+  - `accountId`가 필수다. 소유자가 등록한 같은 런타임의 직접 API 계정(`providerKind`가 하네스 id와 같고 `authMode: "api_key"`)이어야 하며, 서버가 소유자·활성 상태·런타임 일치를 검사한다.
+  - `model`은 명시한 모델 식별자만 허용하고 `default`·빈 값을 금지한다. 모델은 소유자 허용 목록(§30.4)에 있어야 한다.
+  - `authMode`는 `vault_ref`만 허용한다(`host_cli_login`·`none` 금지). `endpoint`·`adapter`·클라이언트가 지정한 `vaultRef`는 요청에 있으면 거절한다. 키 참조(`vault:provider.<slug>.apiKey`)는 서버가 `accountId`의 계정에서 채우며 응답에서만 돌려준다.
+  - 목적지는 위 런타임별 고정 호스트의 `https://`이면서 소유자가 `settings.providers.httpEndpointHosts`에 같은 호스트명을 등록한 경우, 두 조건을 모두 만족할 때만 허용한다. 허용 호스트 목록이 비어 있거나 고정 호스트가 목록에 없으면 닫는다(`direct_api_host_not_allowed`, 409). 빈 목록을 통과로 보지 않는다. 다른 호스트로의 리디렉션은 따르지 않는다.
+  - 키 원문은 OS 보안 저장소(`provider.<slug>.apiKey`)에만 둔다. `secrets.json`·URL·명령 인자·하위 프로세스 환경·로그·WebSocket·백업에 넣지 않는다. OS 보안 저장소를 쓸 수 없으면 직접 API 바인딩은 닫힌다(`capability_unavailable`, reason `missing_dependency`).
+  - 요청은 기존 바인딩 필드에 `accountId`를 더한 `{"harness":"openai-responses","accountId":"<계정 id>","model":"<명시 모델>","authMode":"vault_ref"}` 모양이고, 응답은 기존 `ProviderBindingSchema` 필드(서버가 채운 `vaultRef` 포함)에 `accountId`를 더한다. 현재 `@codeden/contracts/bots`의 `ProviderBindingSchema`는 `.strict()`이고 `accountId` 필드가 없으며 `authMode: "vault_ref"`일 때 요청의 `vaultRef`를 필수로 요구하므로 위 모양은 지금의 Zod에서 거절된다. 필드 추가와 직접 API 하네스에서의 `vaultRef` 규칙 분기(요청 금지·응답 서버 채움)는 후속 PR의 Zod 변경 대상이며 이 개정은 Zod를 바꾸지 않는다. 기존 10종 하네스의 요청·응답 형태는 바뀌지 않는다.
+- **선호 설정과 바인딩의 일치 (`P15`).** 봇의 선호 설정(런타임·모델·계정)과 `bots.binding_id`의 바인딩이 서로 다른 런타임을 가리키고 한쪽이 직접 API 런타임이거나, 직접 API 바인딩과 모델 또는 계정이 다르면 실행을 시작하지 않는다(`binding_selection_conflict`, 409). 어느 한쪽으로 조용히 실행하지 않고, 직접 API 바인딩을 기본 설치형 런타임으로 바꿔 실행하지 않는다. 선호 설정이 비어 있으면 바인딩이 유일한 출처다. 설치형 런타임끼리의 선호 설정·바인딩 차이는 이 개정이 새로 막지 않는다.
+- **직접 API 런타임 추가 조건.** 13종 밖의 공급사(예: xAI, Meta)는 아래 네 조건을 모두 통과한 뒤 같은 모양(하네스 id, 고정 호스트, 표지 id)으로 이 절과 §28을 개정해 추가하며, 통과 전에는 목록·바인딩·표지에 넣지 않는다. (1) 공급사 공개 API 문서의 요청·응답·종료 사유·사용량·오류 형식을 근거로 연결한다. (2) 루프백 가짜 서버로 어댑터를 자동 시험한다(유료 호출 0건). (3) 소유자가 직접 한 수동 실호출 기록을 남긴다(비밀·원문 제거). (4) 기본 `disabled` 표지를 만들고 검증 전에는 열지 않는다. 실호출의 절차와 자동 시험에서의 예외 처리는 후속 절에서 정한다.
 - **소유자 허용 호스트 및 OS 키체인 시크릿 결속.** 원격 `endpoint`는 **loopback(`127.0.0.1`, `::1`, `localhost`) 또는 소유자가 `settings.providers.httpEndpointHosts`에 등록한 정확한 소문자 DNS 호스트명(스킴·포트·경로·와일드카드 금지)의 공인 `https://`**만 허용한다. LAN·사설 IP·mDNS(`.local`)·Tailscale(`*.ts.net`)은 허용 목록에 넣어도 제외한다. 비-loopback `openai-compat`·`http-media` 바인딩은 `authMode: "vault_ref"`와 OS 키체인 프로바이더 시크릿을 가리키는 `vault:provider.<slug>.apiKey`(`^vault:provider\.[a-z0-9][a-z0-9-]{0,62}\.apiKey$`)를 필수로 요구한다. 기존 `SecretKey` enum은 유지하고 `ProviderSecretKey`(`provider.<slug>.apiKey`)·`AnySecretKey` 및 선택 필드 `SecretsStatus.providerKeys`로 확장한다.
 - **봇 누적 예산 상한, 파이프라인 꼬리 제한 및 fail-closed 상한.**
   - 미디어 외부 효과 비용은 봇 누적 예산 상한(bot-cumulative budget cap) 안에서만 예약·집행한다.
@@ -1459,7 +1473,8 @@ gates:
 ### 26.7 구독 로그인 프로바이더의 소유자 전용 실행 (약관 경계, ADR-0028)
 
 - **소유자 전용.** 구독 로그인으로 도는 프로바이더 턴은 이 Desk 설치의 소유자가 시작한 요청에서만 실행한다. 소유자가 아닌 발신자의 채널 메시지와 소유자 승인이 없는 외부 이벤트는 그 턴을 시작하지 못한다. 거절 코드는 `subscription_owner_only_required`이고 프로바이더를 띄우기 전에 거절한다.
-- **공유 기능의 범위.** 한 사용자의 구독을 여러 사용자에게 내보내는 기능(초대, 팀 공유, 공용 호스트의 대리 실행)은 API 키 인증 바인딩에서만 켠다.
+- **직접 API 턴의 소유자 전용 (`P14`).** 직접 API 런타임(§26.6)의 모델 호출은 이 Desk 설치의 소유자가 시작한 요청에서만 시작한다. 소유자가 아닌 발신자의 채널 메시지와 소유자 승인이 없는 외부 이벤트는 직접 API 턴을 시작하지 못한다. 거절 코드는 `direct_api_owner_only_required`(403)이고 HTTP 호출을 시작하기 전에 거절한다. 도구 결과를 보내는 후속 호출도 시작 직전에 같은 판정을 한다. 이 코드와 구독 경계의 `subscription_owner_only_required`는 서로 다른 경계이며 섞지 않는다.
+- **공유 기능의 범위.** 한 사용자의 구독을 여러 사용자에게 내보내는 기능(초대, 팀 공유, 공용 호스트의 대리 실행)은 API 키 인증 바인딩에서만 켠다. 직접 API 런타임 바인딩은 이 예외에 들어가지 않는다. 직접 API의 다중 사용자 공유(운영자 키를 여러 사용자가 쓰는 경우 포함)는 별도 사용자 결정 전까지 닫혀 있다.
 - **계정 전환.** 같은 프로바이더(`claude`, `codex`, `agy`)의 구독 계정 사이 자동 전환은 기본 금지한다. 자동 전환은 소유자가 설정 또는 한도 모달의 "다음에 묻지 않기"로 프로바이더별 opt-in 관문(`settings.providers.accountFailover.<provider>.autoSwitchOnLimit`, 기본값 `false`, 기존 전역 `settings.providers.autoSwitchOnLimit`과 분리)을 명시적으로 켠 경우에만 허용하며, 설정에서 언제든 끌 수 있어야 한다. opt-in이 꺼져 있으면 세션·봇·룸 어디에서도 한도 오류나 인증 오류 뒤에 같은 프로바이더의 다른 구독 계정으로 다시 시도하지 않고 사용자가 고른 계정만 쓴다. opt-in이 켜진 경우에도 다음 불변식을 지킨다: (1) **한도 오류 한정:** 사용량·속도 한도 오류에만 전환하며, 인증·로그인 오류에는 다른 계정으로 재시도하지 않는다. (2) **소유자 본인 계정 한정:** 소유자가 직접 등록하고 격리한 본인 계정(`CLAUDE_CONFIG_DIR`, `CODEX_HOME`, `AGY_HOME`)의 백업 순서 안에서만 전환하며 타인과 계정을 공유하지 않는다. (3) **소진 시 즉시 중단 및 알림:** 백업 계정이 모두 한도에 도달하면 반복·대기 재시도 없이 즉시 멈추고 한도 모달을 띄우며, 자동 전환이 일어나면 사용자에게 알린다. (4) **자격 증명·대화 파일 비접근 및 Desk DB 인계 전용:** 수동·자동 전환 모두 기존 Desk DB 대화 인계 및 `AccountChanged` 구조화 재시드로만 이어 가며, 공식 수정 없는 CLI만 실행하고 로그인 파일·OAuth 토큰·키체인·CLI 대화 파일을 읽거나 복사하거나 고쳐 쓰지 않는다. 한도 잔여량 조회도 공식 경로(`codex app-server` `account/rateLimits/read`, 활성화된 경우의 `agy usage --json`, `rate_limit_windows`)만 쓴다. 자동 전환은 각 프로바이더의 한도 우회 금지 약관과 충돌할 수 있으며, 계정 제한 위험은 opt-in을 켠 소유자 본인 계정에 귀속된다.
 - **모델별 사용 한도 선택적 강등 및 요청/관측 모델 보존 (G4 1단계, `#428`).** 같은 계정 안의 모델 강등(`settings.providers.accountFailover.<provider>.autoDowngradeModelOnLimit`, 기본값 `false` Class A 영구 OFF; 허용 목록 `fallbackModels`, 기본 `[]`, 최대 `8`개 공백·제어문자 없는 비어 있지 않은 모델 식별자)은 소유자가 명시적으로 켠 경우에만 허용하며 `AFDESK_B_OFF=1` 시 즉시 차단된다. 모델 강등은 (1) **검증된 모델별 한도 한정:** 코드 검증된 모델별 한도 신호(`claude`의 `seven_day_opus`/`weekly-opus`, `seven_day_sonnet`/`weekly-sonnet` 중 계정 전체 창 `5h`·`weekly`·`account` 미제한 상태)에서만 동작하며, `codex`·`agy`(`RESOURCE_EXHAUSTED`, 그룹 공유 버킷 `3p-weekly`)·일반 `usage_limit_reached`·계정 전체 창 제한에서는 fail-closed 거절한다(Codex `unsupported_model` 폴백과 완전 분리). (2) **우선순위·쿨다운 격리:** `autoSwitchOnLimit`이 켜진 경우 계정 전환을 먼저 시도하고, 모델별 한도에서는 스코프 창(`weekly-opus`/`weekly-sonnet`)만 기록해 `window_id = "account"` 쿨다운을 오염시키지 않는다. (3) **부작용 0·재시드·세션 모델 불변:** `tool_use_count == 0 && output_text_bytes == 0`일 때만 시도하며, 기존 `resume_token`이 있으면 교차 모델 `--resume`을 금지하고 `resume_token = None` + Desk DB 인계로 실행하고, `sessions.model`은 원 요청 값으로 불변 유지하며 커밋·정체성 일치 확인 뒤에만 `provider.failover`(`reason: "model_usage_limit_reached"`)를 발행한다. (4) **요청/관측 모델 분리:** 세션 턴 텔레메트리(`provider.model_telemetry`)·`provider.failover`·`provider.limit_reached`에 `modelRequested`와 `modelObserved`(오직 CLI가 실제로 보고한 `snapshot.model`; `agy_acp` 등 미관측 시 `null` 유지, 요청·실행 모델 위조 금지)를 함께 기록한다. 1단계 범위는 Desk 세션(`session_runner.rs`) 전용이며 봇 경로(`bot_chat_runner.rs`)는 2단계로 분리한다.
 - **실행 방식 (`agy`).** `agy` 실행 파일은 수정하지 않고 공식 인터페이스로만 부른다. `agy`의 로그인 파일, 키체인 항목, 토큰을 읽거나 옮기거나 복사하지 않는다. `agy`를 도구 없는 모델로 부려 응답 글을 다음 실행으로 해석하는 경로를 두지 않는다. `claude`, `codex`의 응답 태그 경로(`BotRouting::ResponseTags`, ADR-0011)는 이 항목의 대상이 아니다.
@@ -1598,6 +1613,7 @@ PASS는 승인한 커밋의, 실제로 설치된 바이너리에서 나온 결�
   - `projects.materials`(`CapabilityId::ProjectsMaterials`, B1, `#1194`, §46.1): 정적 라우트 게이트 `GET /api/projects/**/materials` 및 `GET /api/projects/**/materials/**`.
   - `sessions.material_ref_guard`(`CapabilityId::SessionsMaterialRefGuard`, B3, `#1194`, §46.2): 공용 기존 전송 경로 5종(`POST /api/sessions`, `POST /api/sessions/:id/messages`, `POST /api/orchestration/home/project-request`, `POST /api/bots/:id/messages`, `POST /api/bots/rooms/:roomId/messages` 및 별칭 `POST /api/rooms/:roomId/messages`) 핸들러 조건 게이트(`materialRef` 지정 시에만 `503 capability_unavailable`; `materialRef` 미지정 일반 전송은 무영향).
   - `bots.result_checklists`(`CapabilityId::BotsResultChecklists`, B2, `#1194`, §46.3): 정적 라우트 게이트 `GET /api/bots/**/result-checklists/**` 및 `PATCH /api/bots/**/result-checklists/**`.
+- **직접 API 런타임 표지 (`#1386`, `#1394`, §26.6, `NotBuilt == 0` 래칫 준수).** 직접 API 런타임마다 표지 id 하나를 `CapabilityId`에 등록한다: `providers.anthropic_messages`(`anthropic-messages`), `providers.openai_responses`(`openai-responses`), `providers.google_generate_content`(`google-generate-content`). 기본 상태는 `Unavailable(Disabled)`(`503 capability_unavailable`, `reason: "disabled"`)이며 `routes: []`다. 해당 하네스의 바인딩 저장과 모델 호출 시작은 표지가 `available`일 때만 허용하고 꺼져 있으면 §30.2 순서 3에서 닫는다. 표지는 OS 보안 저장소와 허용 호스트가 모두 준비되고 서버 구현과 검증이 끝난 뒤에만 `available`이 된다. 위 두 조건 중 하나가 없으면 `reason: "missing_dependency"`다. `items`에 이 표지 id가 없거나 모르는 런타임 id이면 "없음"으로 닫는다(클라이언트 규칙).
 
 ---
 
@@ -1621,18 +1637,19 @@ PASS는 승인한 커밋의, 실제로 설치된 바이너리에서 나온 결�
 
 ## 30. 실행 정책 (`effective_policy`, ADR-0035)
 
-이 절은 Desk 서버가 실행을 시작해도 되는지와, 시작한다면 어떤 (경유 프로바이더, 모델, 계정)과 권한으로 시작하는지를 정한다. `af` 원장·게이트·중단 프로토콜(§0–§6)과 코딩 run 안의 범위(§4)는 이 절로 바뀌지 않는다. 모델은 `design/model/src/bin/policy_model.rs`(성질 `P1`–`P10`)다.
+이 절은 Desk 서버가 실행을 시작해도 되는지와, 시작한다면 어떤 (경유 프로바이더, 모델, 계정)과 권한으로 시작하는지를 정한다. `af` 원장·게이트·중단 프로토콜(§0–§6)과 코딩 run 안의 범위(§4)는 이 절로 바뀌지 않는다. 모델은 `design/model/src/bin/policy_model.rs`(성질 `P1`–`P17`)다.
 
 ### 30.1 실행 지점과 단일 함수
 
-- **실행 지점.** Desk 서버가 프로바이더 프로세스를 띄우는 곳과 `af start`를 부르는 곳 전부다. 종류는 닫힌 집합이다: 일반 세션 턴, 봇 턴, 방 턴, 루틴 디스패치, 자동화 실행, 봇 워크플로 단계, 역할 턴, 코딩 run 시작(`af start`: 화면의 `POST /api/af/start`, 위임(§26.2), 공장 pass(§7.7)), 블랙박스 노드(§30.5).
-- **단일 함수.** 모든 실행 지점은 시작 직전에 `effective_policy` 하나를 부르고 결과가 허용일 때만 시작한다. 이 함수는 입력만 읽고(시계, 환경변수, 파일을 직접 읽지 않는다) 같은 입력에 같은 결과를 낸다. 블랙박스 노드의 권한 상한(§30.5)을 빼면 실행 종류와 시작한 주체(소유자, 봇, 일정, 모바일, MCP)를 조건으로 쓰지 않는다. 실행 지점은 이 함수 밖에서 정지·프로바이더·모델·권한을 따로 판정하지 않는다.
+- **실행 지점.** Desk 서버가 모델 호출을 시작하는 곳과 `af start`를 부르는 곳 전부다. 모델 호출의 시작은 설치형 런타임에서는 프로바이더 프로세스 기동이고, 직접 API 런타임(§26.6)에서는 HTTP 호출이다. 도구 결과를 모델에 보내는 후속 호출, 재시도, 연결 시험도 각각 모델 호출의 시작이다. 종류는 닫힌 집합이다: 일반 세션 턴, 봇 턴, 방 턴, 루틴 디스패치, 자동화 실행, 봇 워크플로 단계, 역할 턴, 코딩 run 시작(`af start`: 화면의 `POST /api/af/start`, 위임(§26.2), 공장 pass(§7.7)), 블랙박스 노드(§30.5).
+- **단일 함수.** 모든 실행 지점은 시작 직전에 `effective_policy` 하나를 부르고 결과가 허용일 때만 시작한다. 이 함수는 입력만 읽고(시계, 환경변수, 파일을 직접 읽지 않는다) 같은 입력에 같은 결과를 낸다. 블랙박스 노드의 권한 상한(§30.5)과 직접 API 런타임의 시작 주체 조건(§26.7)을 빼면 실행 종류와 시작한 주체(소유자, 봇, 일정, 모바일, MCP)를 조건으로 쓰지 않는다. 실행 지점은 이 함수 밖에서 정지·프로바이더·모델·권한을 따로 판정하지 않는다.
 - **다시 시작.** 한도 재시도, 예약 재개, 재기동 뒤 이어 하기는 새 시작이다. 그때의 입력으로 함수를 다시 부른다.
+- **직접 API 호출마다 판정.** 직접 API 턴 한 번이 여러 번의 HTTP 호출이면(도구 결과를 보내는 후속 호출 포함) 호출마다 시작 직전에 `effective_policy`를 부른다. 첫 호출 뒤 바인딩·런타임 표지·허용 목록·정지·소유자 설정이 바뀌어 거부가 되면 후속 호출을 시작하지 않고 턴을 거부 코드로 닫는다. 호출 예약과 정수 금액 원장은 후속 절에서 정한다.
 - **`af start`.** 정지 판정은 그대로 적용한다. 프로바이더·모델 판정은 Desk가 `--provider`, `--model`을 넘길 때 그 값에 적용하고, 넘기지 않으면 `af`의 pin이 정한다. 권한 결과는 `af`에 넘기지 않는다(코딩 run 안의 권한은 §4). `af status`, `af abort`, `af hold`와 보드의 `actions[].argv`(§7.2)는 실행 지점이 아니며 정지 중에도 그대로 부른다.
 
 인증된 호출자는 `POST /api/policy/evaluate`로 실행 전 결정을 조회한다. 필수 필드는 `provider`와 `surface`다. 선택 필드는 `model`, `accountId`, `autonomy`, `projectId`, `cwd`, `worktreePath`, `writeTarget`, `role`, `parentSessionId`, `planMode`, `automationId`다. 서버가 인증 정보에서 권한을 결정한다. 조회는 실행을 시작하거나 설정·원장을 쓰지 않는다.
 
-`GET /api/snapshot`의 `executionMatrix[provider][surface]`는 선택 필드를 생략한 조회와 같다. 공급자는 `claude`, `codex`, `agy`다. 실행 표면은 `session`, `bot`, `room`, `automation`, `workflow`, `swarm`이다. 허용 시 `allowed=true`와 `effectiveAutonomy`를 반환한다. 거부 시 `allowed=false`, `code`, `reason`을 반환한다. 해당하지 않는 필드는 `null`이다.
+`GET /api/snapshot`의 `executionMatrix[provider][surface]`는 선택 필드를 생략한 조회와 같다. 공급자는 `claude`, `codex`, `agy`로 고정한다(설치형 구독 CLI의 요약). 직접 API 런타임은 `executionMatrix`에 행을 넣지 않으며 행 추가는 후속 절에서 정한다. 직접 API의 결정은 `POST /api/policy/evaluate`의 `provider`에 런타임 id(§26.6)를 넣어 조회한다. 실행 표면은 `session`, `bot`, `room`, `automation`, `workflow`, `swarm`이다. 허용 시 `allowed=true`와 `effectiveAutonomy`를 반환한다. 거부 시 `allowed=false`, `code`, `reason`을 반환한다. 해당하지 않는 필드는 `null`이다.
 
 §30.2 판정을 통과한 실행의 유효 권한이 `read_only`이면 §28의 호스트 기능 잠금을 적용한다. 도구를 차단한 `UnattendedReject`도 이 권한에 해당한다. 무인 쓰기 작업의 `supervised`와 `auto`에는 §30.5의 승인 질문 거절 규칙을 적용한다. 필요한 기능이 없으면 조회 결과는 `capability_unavailable`이다. macOS 소유자는 `providers.agyReadOnlySandbox=true`로 Seatbelt를 켤 수 있다. 기존 `AFDESK_AGY_PM_SANDBOX=1`도 지원한다. 두 경로 모두 실행 가능한 `/usr/bin/sandbox-exec`가 필요하며 Class B 차단을 따른다.
 
@@ -1644,12 +1661,16 @@ PASS는 승인한 커밋의, 실제로 설치된 바이너리에서 나온 결�
 |---|---|---|---|
 | 1 | 정지 (§30.3) | `HostMode`, `desk_flags.estop`, 범위 일시정지, 프로젝트 일시정지 | `host_boot_hold`(409), `estop_active`(403), `scope_paused`(409), `project_paused`(409) |
 | 2 | 프로바이더 끄기 (§30.4) | 요청한 경유 프로바이더, `settings.providers.disabled` | `provider_disabled`(409) |
-| 3 | 모델 해석 (§30.4) | 요청 (경유 프로바이더, 모델, 계정), 소유자 허용 목록, 예비 계정 순서 | `model_not_allowed`(409), `account_unavailable`(기존 상태 코드) |
-| 4 | 보호 경로 (§30.6) | 요청의 쓰기 대상 | `protected_path`(403) |
-| 5 | 권한 (§30.5) | 요청 권한과 상한들 | 거부하지 않고 좁힌다 |
+| 3 | 런타임 표지·종류 (§26.6, §28, `P16`) | 요청한 런타임 id, 직접 API 런타임 표지 | `capability_unavailable`(503, reason `disabled`·`missing_dependency`), `runtime_unknown`(409) |
+| 4 | 시작 주체 (직접 API만, §26.7, `P14`) | 요청을 시작한 주체 | `direct_api_owner_only_required`(403) |
+| 5 | 선호·바인딩 일치 (§26.6, `P15`) | 봇의 선호 설정, 바인딩 | `binding_selection_conflict`(409) |
+| 6 | 모델 해석 (§30.4) | 요청 (경유 프로바이더, 모델, 계정), 소유자 허용 목록, 예비 계정 순서 | `direct_model_required`(400, 직접 API만), `model_not_allowed`(409), `account_unavailable`(기존 상태 코드) |
+| 7 | 보호 경로 (§30.6) | 요청의 쓰기 대상 | `protected_path`(403) |
+| 8 | 권한 (§30.5) | 요청 권한과 상한들 | 거부하지 않고 좁힌다 |
 
 - 동기 요청의 거부는 `{"error":{"code","message"}}` 봉투로 돌려준다. 비동기 시작(일정, 깨우기, 봇 턴, 방 턴)의 거부는 그 실행의 종결 사유에 같은 코드를 남긴다. `estop_active`로 닫히는 봇 run의 종결 상태는 `ESTOPPED`(§26.3)이고, 그 밖의 거부는 실패 종결이다.
 - 이 코드들은 §11의 표와 층이 다르다(§11은 `af`의 종료 코드, 이 표는 Desk 서버의 거부).
+- 순서 3–5는 설치형 런타임 요청에 새 거부를 더하지 않는다. 설치형은 모르는 런타임 id가 아닌 한 순서 3을 통과하고 순서 4를 적용하지 않으며(구독 소유자 경계는 §26.7의 `subscription_owner_only_required`가 따로 맡는다), 순서 5는 한쪽이 직접 API일 때만 거부한다. 설치형의 모델·허용 목록·예비 계정 판정(순서 6)은 바뀌지 않는다(`P17`).
 
 ### 30.3 정지 (`P1`)
 
@@ -1658,10 +1679,11 @@ PASS는 승인한 커밋의, 실제로 설치된 바이너리에서 나온 결�
 - **돌던 실행.** 전체 정지가 켜지면 Desk가 띄운 프로바이더 프로세스 가운데 코딩 `af` run에 묶이지 않은 것은 종류와 무관하게 끊고 종결 사유 `estop_active`를 남긴다. 코딩 `af` run에 묶인 프로세스(§7의 `af` 세션)와 run 자체에는 신호도 `af abort`도 보내지 않는다(§26.3). 신호는 Desk가 직접 띄운 자식의 프로세스 그룹에만 보낸다.
 - **해제.** 해제 권한은 §26.3 그대로다. 해제는 끊긴 실행을 다시 시작하지 않는다.
 
-### 30.4 프로바이더 끄기와 모델 해석 (`P3`, `P4`, `P5`)
+### 30.4 프로바이더 끄기와 모델 해석 (`P3`, `P4`, `P5`, `P11`–`P13`)
 
-- **끄기의 키.** 경유 프로바이더(실제로 띄우는 런타임 id)다. 꺼진 경유 프로바이더로 가는 요청은 `provider_disabled`로 거부한다. 같은 계열 모델을 다른 런타임으로 경유하는 조합은 별개의 쌍이며 따로 끈다.
+- **끄기의 키.** 경유 프로바이더(실제로 띄우는 런타임 id, 직접 API 런타임은 그 하네스 id)다. 꺼진 경유 프로바이더로 가는 요청은 `provider_disabled`로 거부한다. 같은 계열 모델을 다른 런타임으로 경유하는 조합은 별개의 쌍이며 따로 끈다.
 - **허용 목록.** 키는 (경유 프로바이더, 모델, 계정)이고 소유자만 바꾼다. 목록 안에서는 실행 주체가 자유롭게 고른다. 목록 밖의 요청은 `model_not_allowed`로 거부한다. 허용 목록의 `default` 항목은 CLI 자체 기본 모델에 맡기는 기본 모델이다(실행 시 모델 인자를 강제로 붙이지 않으며, `default` 실행의 비용은 관측 전까지 `null`로 추측 가격을 넣지 않고 요청 모델과 관측 모델을 §26.7대로 따로 기록한다). 요청에 모델이 없거나 `default`이면 소유자가 그 경유 프로바이더에 정해 둔 `providers.defaultModels` 값으로, 그것이 없으면 `default` 항목으로 허용 목록을 판정한다. 목록의 초깃값은 `providers.allowlist` 키가 없을 때 한 번만 산출·저장하며, 켜져 있는 경유 프로바이더 × (`default` ∪ 설정된 고정 모델(세션·봇·자동화·계정 `defaultModel`·`providers.defaultModels`) ∪ 기존 출처 카탈로그(모델 탐색 캐시·`models.custom`·가격표)) × (`default` ∪ 등록 계정) 조합으로 구성한다. 소유자가 켜져 있는 프로바이더에 새 계정을 추가하면 그 계정의 기본 조합(`default` ∪ 계정 `defaultModel` ∪ 기존 출처 카탈로그·`providers.defaultModels`, 계정 `defaultModel`은 `default` 계정 조합 포함)을 허용 목록에 함께 추가한다. 소유자가 꺼져 있던 프로바이더를 켤 때(`PATCH /api/providers/:id` `enabled: true` 또는 `PATCH /api/settings`에서 `providers.disabled` 제거·같은 요청에 `providers.allowlist`를 명시한 경우 제외) 그 프로바이더의 기본 조합(`default` ∪ 설정된 고정 모델 ∪ 기존 출처 카탈로그 × (`default` ∪ 등록 계정))을 허용 목록에 자동 추가하고, 소유자가 `PATCH /api/provider-accounts/:id`로 켜져 있는 프로바이더 계정의 `defaultModel`을 바꿀 때 변경된 `defaultModel`의 (`default` ∪ 해당 계정) 조합을 허용 목록에 자동 추가한다(이미 켜져 있던 프로바이더의 무변경 `enabled: true`와 꺼져 있는 프로바이더의 계정 추가·수정은 편입하지 않는다). 비소유자(`mobile:standard` 등)가 프로바이더를 켜거나 계정 추가·`defaultModel`을 변경할 때는 허용 목록을 자동 편입하지 않는다(`#668` `m-c`, `#725` D1=A). 이후 소유자가 프로바이더를 다시 켜면 그 시점에 저장된 고정 모델과 등록 계정으로 기본 조합을 산출한다. 소유자 전용 쓰기 범위는 `providers.allowlist`, `providers.defaultModels`, 비객체 `providers`(삭제 우회)에 한하며 `disabled`·`accountFailover`·`PATCH /api/providers/:id`는 기존 접근 권한을 유지한다.
+- **직접 API 런타임의 예외 (`P11`–`P13`).** 직접 API 런타임(§26.6)에는 위 `default` 규칙과 자동 편입을 적용하지 않는다. (1) 요청에 모델이 없거나 `default`이면 `providers.defaultModels`나 `default` 항목으로 대신 판정하지 않고 `direct_model_required`로 거부한다. 소유자가 허용 목록에 명시한 (런타임, 모델, 계정) 항목의 명시 모델로만 실행한다. (2) 직접 API 항목은 허용 목록에 자동 편입하지 않는다. 프로바이더 켜기, 계정 추가, 계정 `defaultModel` 변경, 초깃값 산출, 경유 프로바이더 사이 fair-share 시드·절단(`PROVIDER_ALLOWLIST_MAX_ENTRIES`)이 직접 API 항목을 만들거나 채우지 않으며, 소유자가 `providers.allowlist`에 명시한 항목만 유효하다. (3) 한도·인증·일시 오류 뒤에도 예비 계정, 다른 계정, 다른 런타임(설치형 포함)으로 바꿔 실행하지 않는다. 쓸 수 없으면 `account_unavailable`로 닫는다. 설치형 런타임에는 이 예외가 없으며 위 규칙이 그대로다(`P17`).
 - **대체 금지.** 요청한 (경유 프로바이더, 모델)을 다른 것으로 바꿔 실행하지 않는다. 프로바이더가 꺼져 있을 때, 한도·인증 오류 뒤, 프로바이더가 요청 모델을 거부한 뒤에도 같다. 실패로 닫고 사유를 남긴다.
 - **예비 계정.** 같은 경유 프로바이더·같은 모델 안에서 §26.7의 계정 전환 opt-in이 켜져 있고 그 (경유 프로바이더, 모델, 예비 계정)이 허용 목록에 있을 때만 전환한다. 아니면 `account_unavailable`이다. §26.7의 불변식은 그대로다.
 - **모델 강등.** §26.7의 같은 계정 안 모델 강등(`autoDowngradeModelOnLimit`)은 "대체 금지"와 어긋나므로 `false`로 고정하고 켜는 화면을 숨긴다. 다시 열려면 `policy_model`에 사전 선언 강등을 넣어 반례 0을 보인 뒤 이 절을 개정한다. 요청 모델과 관측 모델을 따로 기록하는 규칙(§26.7)은 그대로다.
@@ -2310,6 +2332,12 @@ PASS는 승인한 커밋의, 실제로 설치된 바이너리에서 나온 결�
 ---
 
 ## 변경 기록
+
+### 2026-12-15, 설계 변경 (직접 API 런타임 3종 도입 — 정책 모델 `P11`–`P17`, §26.6·§26.7·§28·§30, `#1386`·`#1394`)
+
+| # | 무엇을 | 왜 | 닿는 패키지 |
+|---|---|---|---|
+| 1 | `policy_model.rs`에 런타임 종류(설치형 / 직접 API / 모르는 런타임)를 더하고 성질 `P11`–`P17`과 변이 16개를 추가(변이 28→44). §26.6에 직접 API 런타임 `anthropic-messages`·`openai-responses`·`google-generate-content`(비코딩 봇 바인딩 10→13종), 바인딩 규칙(`accountId` 필수·`model` 명시·`endpoint`·`adapter`·클라이언트 `vaultRef` 금지·서버가 키 참조 채움), 고정 공급사 HTTPS 호스트와 소유자 `httpEndpointHosts` 동시 충족, 키는 OS 보안 저장소만(`secrets.json` 금지), 선호·바인딩 일치(`binding_selection_conflict`), 런타임 추가 조건 4개를 정함. `ProviderBindingSchema`가 `.strict()`이고 `accountId`가 없으므로 Zod 확장은 후속 PR이라고 명시. §26.7에 직접 API 턴의 소유자 전용(`direct_api_owner_only_required`)을 더하고 공유 기능 예외에서 직접 API를 제외(다중 사용자 공유는 별도 사용자 결정 전까지 닫힘). §28에 런타임별 표지 3종(`providers.anthropic_messages`·`providers.openai_responses`·`providers.google_generate_content`, 기본 `disabled`). §30.1·§30.2·§30.4에 실행 지점을 "모델 호출 시작"으로 넓히고(후속 호출 포함), `executionMatrix` 3종 고정과 직접 API의 관계, 판정 순서 3–5 신설(`runtime_unknown`·`direct_api_owner_only_required`·`binding_selection_conflict`)과 기존 3–5의 6–8 이동, 허용 목록 `default` 규칙 예외, 자동 편입·대체 제외를 정함. 호출 예약·정수 금액 원장·루프백 가짜 시험·유료 호출 예외 절차·전송 구현은 후속 절에서 정하며 이 개정에 포함하지 않음 | 구독 CLI 없이 소유자가 자기 API 키로 같은 봇·방에서 공급사 모델을 고를 수 있게 하되 기존 구독 소유자 전용 경계·허용 목록·대체 금지가 직접 API에서 약해지지 않게 하려고(`#1386` 통합 설계안, `#1394`). 코드·마이그레이션 0줄 | 직접 API 후속 전체(DB CHECK 13종·Zod·Rust 검증·보안 저장소·전송·호출 예약), `policy_model_correspondence` 대응(입력 공간 불변), `P4-BOT-PLATFORM.md` §1.1, ADR-0013·ADR-0028 |
 
 ### 2026-12-15, 설계 변경 (`#1216` 소유자 명시 승인 — `§16.3`·`§19`·`§20.3`·`§25.4`·`M1.md` C12/§4 정합)
 

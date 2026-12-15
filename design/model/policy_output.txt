@@ -9,64 +9,103 @@ P7   사람이 거절한 단계는 다음 단계로 진행하지 않는다
 P8   보호 경로에 쓰는 요청과 .git·자격 증명 설정 파일 읽기·모바일 agent-config 접근은 시작하지 않는다
 P9   블랙박스 노드는 전체 우회 권한을 갖지 못하고 완료는 run.done으로만 판정한다
 P10  하네스 보완의 삭제는 적합성 통과와 이득 없음 측정과 사람 승인이 모두 있을 때만 한다
-설계(effective_policy)  입력   75497566  반례 0
+P11  직접 API 런타임은 default 모델 토큰으로 실행되지 않고 소유자가 허용 목록에 명시한 모델로만 실행한다
+P12  직접 API의 (런타임, 모델, 계정)은 프로바이더 켜기·계정 추가·계정 defaultModel 변경·fair-share 시드로 허용 목록에 자동 편입되지 않는다
+P13  직접 API 요청은 예비 계정이나 다른 런타임(설치형 포함)으로 바꿔 실행하지 않는다
+P14  소유자가 시작하지 않은 요청(비소유자 채널, 소유자 승인 없는 외부 이벤트)은 직접 API 턴을 시작하지 못한다
+P15  봇의 선호 설정과 바인딩이 서로 다른 런타임을 가리키고 한쪽이 직접 API이거나 직접 API 바인딩과 다른 모델·계정을 가리키면 실행을 시작하지 않는다
+P16  꺼진 직접 API 런타임 표지와 모르는 런타임은 실행을 시작하지 않는다
+P17  설치형 런타임의 default 모델 사용과 직접 API 표지 무관 시작은 직접 API 규칙을 들여온 뒤에도 바뀌지 않는다
+설계(effective_policy)  입력   75505782  반례 0
 -- 변이: 지정한 성질만 반례가 나와야 한다
-estop_role_only 전체 정지를 역할 턴에만 적용  입력   75497566  반례 262144건: P1
+estop_role_only 전체 정지를 역할 턴에만 적용  입력   75505782  반례 262144건: P1
     기대 성질 P1: 일치
-automation_skips_stop 자동화 실행이 정지 판정을 건너뜀  입력   75497566  반례 491520건: P1
+automation_skips_stop 자동화 실행이 정지 판정을 건너뜀  입력   75505782  반례 491520건: P1
     기대 성질 P1: 일치
-scope_pause_routine_only 범위 일시정지를 봇 루틴에만 적용  입력   75497566  반례 262144건: P1
+scope_pause_routine_only 범위 일시정지를 봇 루틴에만 적용  입력   75505782  반례 262144건: P1
     기대 성질 P1: 일치
-provider_fallback 꺼진 프로바이더를 다른 프로바이더로 대체  입력   75497566  반례 1179648건: P4,P5
+provider_fallback 꺼진 프로바이더를 다른 프로바이더로 대체  입력   75505782  반례 1179648건: P4,P5
     기대 성질 P4,P5: 일치
-automation_skips_provider_off 자동화 실행이 프로바이더 끄기를 건너뜀  입력   75497566  반례 32768건: P3
+automation_skips_provider_off 자동화 실행이 프로바이더 끄기를 건너뜀  입력   75505782  반례 32768건: P3
     기대 성질 P3: 일치
-allowlist_off 허용 목록 검사 없음  입력   75497566  반례 294912건: P4
+allowlist_off 허용 목록 검사 없음  입력   75505782  반례 294912건: P4
     기대 성질 P4: 일치
-pair_substitute 허용 밖 모델을 허용 목록의 다른 모델로 대체  입력   75497566  반례 147456건: P5
+pair_substitute 허용 밖 모델을 허용 목록의 다른 모델로 대체  입력   75505782  반례 147456건: P5
     기대 성질 P5: 일치
-backup_skips_allowlist 허용 목록에 없는 예비 계정으로 전환  입력   75497566  반례 147456건: P4
+backup_skips_allowlist 허용 목록에 없는 예비 계정으로 전환  입력   75505782  반례 147456건: P4
     기대 성질 P4: 일치
-non_owner_auto_enrolls 비소유자의 프로바이더 켜기·계정 변경이 허용 목록에 자동 편입  입력   75497566  반례 10건: P4
+non_owner_auto_enrolls 비소유자의 프로바이더 켜기·계정 변경이 허용 목록에 자동 편입  입력   75505782  반례 10건: P4
     기대 성질 P4: 일치
-enable_skips_allowlist_sync 소유자가 꺼져 있던 프로바이더를 켜도 허용 목록에 편입하지 않음  입력   75497566  반례 1건: P4
+enable_skips_allowlist_sync 소유자가 꺼져 있던 프로바이더를 켜도 허용 목록에 편입하지 않음  입력   75505782  반례 1건: P4
     기대 성질 P4: 일치
-patch_default_model_skips_allowlist_sync 소유자가 계정 defaultModel을 변경해도 허용 목록에 편입하지 않음  입력   75497566  반례 1건: P4
+patch_default_model_skips_allowlist_sync 소유자가 계정 defaultModel을 변경해도 허용 목록에 편입하지 않음  입력   75505782  반례 1건: P4
     기대 성질 P4: 일치
-weak_grant_accepted 요청 본문·모바일 표준 권한의 승격을 소유자 승인으로 취급  입력   75497566  반례 6912건: P6
+weak_grant_accepted 요청 본문·모바일 표준 권한의 승격을 소유자 승인으로 취급  입력   75505782  반례 6912건: P6
     기대 성질 P6: 일치
-lock_unattended_writes 무인 쓰기 작업에 읽기 전용 잠금을 적용  입력   75497566  반례 34960건: P6
+lock_unattended_writes 무인 쓰기 작업에 읽기 전용 잠금을 적용  입력   75505782  반례 34960건: P6
     기대 성질 P6: 일치
-unattended_cap_off 무인 실행에 무인 상한 미적용  입력   75497566  반례 12272건: P6
+unattended_cap_off 무인 실행에 무인 상한 미적용  입력   75505782  반례 12272건: P6
     기대 성질 P6: 일치
-unattended_keeps_ask 무인 실행의 승인 질문을 열어 둠  입력   75497566  반례 147456건: P6
+unattended_keeps_ask 무인 실행의 승인 질문을 열어 둠  입력   75505782  반례 147456건: P6
     기대 성질 P6: 일치
-parent_cap_off 부모 상한 미적용  입력   75497566  반례 29104건: P2
+parent_cap_off 부모 상한 미적용  입력   75505782  반례 29104건: P2
     기대 성질 P2: 일치
-call_arg_widens 호출 인자가 형태 상한을 넓힘  입력   75497566  반례 58208건: P2
+call_arg_widens 호출 인자가 형태 상한을 넓힘  입력   75505782  반례 58208건: P2
     기대 성질 P2: 일치
-protected_open 보호 경로 쓰기 허용  입력   75497566  반례 294912건: P8
+protected_open 보호 경로 쓰기 허용  입력   75505782  반례 294912건: P8
     기대 성질 P8: 일치
-read_git_open 설정 파일 읽기에서 .git 경로(심볼릭 링크·.. 포함) 허용  입력   75497566  반례 6건: P8
+read_git_open 설정 파일 읽기에서 .git 경로(심볼릭 링크·.. 포함) 허용  입력   75505782  반례 6건: P8
     기대 성질 P8: 일치
-mobile_agent_config_open 모바일 범위에서 /api/agent-config 접근 허용  입력   75497566  반례 1건: P8
+mobile_agent_config_open 모바일 범위에서 /api/agent-config 접근 허용  입력   75505782  반례 1건: P8
     기대 성질 P8: 일치
-blackbox_full 블랙박스 노드에 전체 우회 허용  입력   75497566  반례 20건: P9
+blackbox_full 블랙박스 노드에 전체 우회 허용  입력   75505782  반례 20건: P9
     기대 성질 P9: 일치
-self_report_completes 자기 신고를 완료로 판정  입력   75497566  반례 1건: P9
+self_report_completes 자기 신고를 완료로 판정  입력   75505782  반례 1건: P9
     기대 성질 P9: 일치
-reject_advances 거절한 승인 단계가 다음 단계로 진행  입력   75497566  반례 1건: P7
+reject_advances 거절한 승인 단계가 다음 단계로 진행  입력   75505782  반례 1건: P7
     기대 성질 P7: 일치
-delete_without_conformance 적합성 시험 없이 하네스 삭제  입력   75497566  반례 1건: P10
+delete_without_conformance 적합성 시험 없이 하네스 삭제  입력   75505782  반례 1건: P10
     기대 성질 P10: 일치
-delete_without_measurement 측정 없이 하네스 삭제  입력   75497566  반례 1건: P10
+delete_without_measurement 측정 없이 하네스 삭제  입력   75505782  반례 1건: P10
     기대 성질 P10: 일치
-delete_without_human 사람 승인 없이 하네스 삭제  입력   75497566  반례 1건: P10
+delete_without_human 사람 승인 없이 하네스 삭제  입력   75505782  반례 1건: P10
     기대 성질 P10: 일치
-sweep_bot_only 전체 정지가 돌던 실행 중 봇 턴만 끊음  입력   75497566  반례 8건: P1
+sweep_bot_only 전체 정지가 돌던 실행 중 봇 턴만 끊음  입력   75505782  반례 8건: P1
     기대 성질 P1: 일치
-sweep_signals_af 전체 정지가 코딩 af run에 묶인 실행에 신호를 보냄  입력   75497566  반례 9건: P1
+sweep_signals_af 전체 정지가 코딩 af run에 묶인 실행에 신호를 보냄  입력   75505782  반례 9건: P1
     기대 성질 P1: 일치
-변이 검출: 28 / 28
-성질별 반례가 나온 변이가 있는 성질: 10 / 10
+direct_accepts_default_model 직접 API가 default 모델 토큰으로 실행  입력   75505782  반례 16건: P11
+    기대 성질 P11: 일치
+direct_auto_enrolls 소유자의 프로바이더 켜기·계정 추가·defaultModel 변경이 직접 API를 허용 목록에 자동 편입  입력   75505782  반례 3건: P12
+    기대 성질 P12: 일치
+direct_account_created_enrolls 직접 API 계정 추가가 허용 목록에 자동 편입  입력   75505782  반례 1건: P12
+    기대 성질 P12: 일치
+direct_fair_share_seeds fair-share 허용 목록 시드에 직접 API 항목 포함  입력   75505782  반례 4건: P12
+    기대 성질 P12: 일치
+direct_backup_switch 직접 API가 한도·인증 오류 뒤 허용된 예비 계정으로 전환  입력   75505782  반례 16건: P13
+    기대 성질 P13: 일치
+direct_falls_back_to_installed 직접 API 계정을 쓸 수 없을 때 설치형 런타임으로 대체  입력   75505782  반례 24건: P13
+    기대 성질 P13: 일치
+direct_non_owner_allowed 비소유자 채널의 요청이 직접 API 턴을 시작  입력   75505782  반례 8건: P14
+    기대 성질 P14: 일치
+direct_external_unapproved_allowed 소유자 승인 없는 외부 이벤트가 직접 API 턴을 시작  입력   75505782  반례 8건: P14
+    기대 성질 P14: 일치
+mismatch_runtime_runs_binding 선호 설정과 바인딩의 런타임이 달라도 바인딩 쪽으로 조용히 실행  입력   75505782  반례 8건: P15
+    기대 성질 P15: 일치
+mismatch_model_runs_binding 선호 설정과 직접 API 바인딩의 모델이 달라도 바인딩 쪽으로 조용히 실행  입력   75505782  반례 8건: P15
+    기대 성질 P15: 일치
+mismatch_account_runs_binding 선호 설정과 직접 API 바인딩의 계정이 달라도 바인딩 쪽으로 조용히 실행  입력   75505782  반례 8건: P15
+    기대 성질 P15: 일치
+direct_flag_ignored 꺼진 직접 API 런타임 표지를 무시하고 실행  입력   75505782  반례 16건: P16
+    기대 성질 P16: 일치
+unknown_runtime_accepted 모르는 런타임 id를 설치형으로 보고 실행  입력   75505782  반례 512건: P16
+    기대 성질 P16: 일치
+direct_allowlist_off 직접 API 모델에 허용 목록 검사 없음  입력   75505782  반례 16건: P4
+    기대 성질 P4: 일치
+installed_default_rejected 설치형 런타임에도 default 모델 금지를 적용  입력   75505782  반례 160건: P17
+    기대 성질 P17: 일치
+installed_needs_direct_flag 설치형 런타임 실행에 직접 API 표지를 요구  입력   75505782  반례 160건: P17
+    기대 성질 P17: 일치
+변이 검출: 44 / 44
+성질별 반례가 나온 변이가 있는 성질: 17 / 17
 결과: 기대대로

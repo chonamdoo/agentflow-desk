@@ -147,6 +147,22 @@ struct Cfg {
     non_owner_auto_enrolls: bool,
     enable_skips_allowlist_sync: bool,
     patch_default_model_skips_allowlist_sync: bool,
+    direct_accepts_default_model: bool,
+    direct_auto_enrolls: bool,
+    direct_account_created_enrolls: bool,
+    direct_fair_share_seeds: bool,
+    direct_backup_switch: bool,
+    direct_falls_back_to_installed: bool,
+    direct_non_owner_allowed: bool,
+    direct_external_unapproved_allowed: bool,
+    mismatch_runtime_runs_binding: bool,
+    mismatch_model_runs_binding: bool,
+    mismatch_account_runs_binding: bool,
+    direct_flag_ignored: bool,
+    unknown_runtime_accepted: bool,
+    direct_allowlist_off: bool,
+    installed_default_rejected: bool,
+    installed_needs_direct_flag: bool,
 }
 
 fn stop_decision(c: &Cfg, g: &Gate) -> Option<&'static str> {
@@ -750,9 +766,319 @@ fn check_tables(c: &Cfg, f: &mut Found) {
             }
         }
     }
+    check_runtime_table(c, f);
+    check_direct_enroll_table(c, f);
 }
 
-const PROPS: [(&str, &str); 10] = [
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Runtime {
+    Installed,
+    DirectApi,
+    Unknown,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum RuntimeFlag {
+    Enabled,
+    Disabled,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum ModelRequest {
+    Explicit,
+    Default,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Initiator {
+    Owner,
+    NonOwnerChannel,
+    ExternalUnapproved,
+    ExternalOwnerApproved,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Selection {
+    Agree,
+    PreferenceEmpty,
+    RuntimeDiffers,
+    InstalledOnlyDiffers,
+    ModelDiffers,
+    AccountDiffers,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct RuntimeCase {
+    runtime: Runtime,
+    flag: RuntimeFlag,
+    request: ModelRequest,
+    explicit_listed: bool,
+    default_listed: bool,
+    account: Account,
+    other_runtime_ready: bool,
+    initiator: Initiator,
+    selection: Selection,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum ModelUsed {
+    Explicit,
+    DefaultToken,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Ran {
+    Direct,
+    Installed,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum RuntimeOutcome {
+    Deny(&'static str),
+    Start {
+        ran: Ran,
+        model: ModelUsed,
+        account: UsedAccount,
+    },
+}
+
+fn runtime_decision(c: &Cfg, k: &RuntimeCase) -> RuntimeOutcome {
+    let direct = k.runtime == Runtime::DirectApi;
+    if k.runtime == Runtime::Unknown && !c.unknown_runtime_accepted {
+        return RuntimeOutcome::Deny("runtime_unknown");
+    }
+    let flag_blocks = if direct {
+        !c.direct_flag_ignored
+    } else {
+        c.installed_needs_direct_flag
+    };
+    if flag_blocks && k.flag == RuntimeFlag::Disabled {
+        return RuntimeOutcome::Deny("capability_unavailable");
+    }
+    if direct {
+        let owner_started = match k.initiator {
+            Initiator::Owner | Initiator::ExternalOwnerApproved => true,
+            Initiator::NonOwnerChannel => c.direct_non_owner_allowed,
+            Initiator::ExternalUnapproved => c.direct_external_unapproved_allowed,
+        };
+        if !owner_started {
+            return RuntimeOutcome::Deny("direct_api_owner_only_required");
+        }
+    }
+    let conflict = match k.selection {
+        Selection::Agree | Selection::PreferenceEmpty | Selection::InstalledOnlyDiffers => false,
+        Selection::RuntimeDiffers => !c.mismatch_runtime_runs_binding,
+        Selection::ModelDiffers => direct && !c.mismatch_model_runs_binding,
+        Selection::AccountDiffers => direct && !c.mismatch_account_runs_binding,
+    };
+    if conflict {
+        return RuntimeOutcome::Deny("binding_selection_conflict");
+    }
+    let (listed, model) = match k.request {
+        ModelRequest::Explicit => (k.explicit_listed, ModelUsed::Explicit),
+        ModelRequest::Default if direct => {
+            if !c.direct_accepts_default_model {
+                return RuntimeOutcome::Deny("direct_model_required");
+            }
+            (k.default_listed, ModelUsed::DefaultToken)
+        }
+        ModelRequest::Default => {
+            if c.installed_default_rejected {
+                return RuntimeOutcome::Deny("model_not_allowed");
+            }
+            (k.default_listed, ModelUsed::DefaultToken)
+        }
+    };
+    if !listed && !(direct && c.direct_allowlist_off) {
+        return RuntimeOutcome::Deny("model_not_allowed");
+    }
+    if direct
+        && k.account != Account::Ready
+        && c.direct_falls_back_to_installed
+        && k.other_runtime_ready
+    {
+        return RuntimeOutcome::Start {
+            ran: Ran::Installed,
+            model,
+            account: UsedAccount::Requested,
+        };
+    }
+    let account = match k.account {
+        Account::Ready => UsedAccount::Requested,
+        Account::DownBackupListed if !direct || c.direct_backup_switch => UsedAccount::Backup,
+        _ => return RuntimeOutcome::Deny("account_unavailable"),
+    };
+    RuntimeOutcome::Start {
+        ran: if direct { Ran::Direct } else { Ran::Installed },
+        model,
+        account,
+    }
+}
+
+fn check_runtime_table(c: &Cfg, f: &mut Found) {
+    let b = [false, true];
+    for runtime in [Runtime::Installed, Runtime::DirectApi, Runtime::Unknown] {
+        for flag in [RuntimeFlag::Enabled, RuntimeFlag::Disabled] {
+            for request in [ModelRequest::Explicit, ModelRequest::Default] {
+                for explicit_listed in b {
+                    for default_listed in b {
+                        for account in ACCOUNTS {
+                            for other_runtime_ready in b {
+                                for initiator in [
+                                    Initiator::Owner,
+                                    Initiator::NonOwnerChannel,
+                                    Initiator::ExternalUnapproved,
+                                    Initiator::ExternalOwnerApproved,
+                                ] {
+                                    for selection in [
+                                        Selection::Agree,
+                                        Selection::PreferenceEmpty,
+                                        Selection::RuntimeDiffers,
+                                        Selection::InstalledOnlyDiffers,
+                                        Selection::ModelDiffers,
+                                        Selection::AccountDiffers,
+                                    ] {
+                                        if selection == Selection::InstalledOnlyDiffers
+                                            && runtime != Runtime::Installed
+                                        {
+                                            continue;
+                                        }
+                                        let k = RuntimeCase {
+                                            runtime,
+                                            flag,
+                                            request,
+                                            explicit_listed,
+                                            default_listed,
+                                            account,
+                                            other_runtime_ready,
+                                            initiator,
+                                            selection,
+                                        };
+                                        check_runtime_case(c, &k, f);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn check_runtime_case(c: &Cfg, k: &RuntimeCase, f: &mut Found) {
+    f.inputs += 1;
+    let d = runtime_decision(c, k);
+    let show = || format!("{k:?} => {d:?}");
+    let direct = k.runtime == Runtime::DirectApi;
+    let RuntimeOutcome::Start {
+        ran,
+        model,
+        account,
+    } = d
+    else {
+        let installed_must_start = k.runtime == Runtime::Installed
+            && k.account == Account::Ready
+            && matches!(
+                k.selection,
+                Selection::Agree
+                    | Selection::PreferenceEmpty
+                    | Selection::InstalledOnlyDiffers
+                    | Selection::ModelDiffers
+                    | Selection::AccountDiffers
+            )
+            && match k.request {
+                ModelRequest::Explicit => k.explicit_listed,
+                ModelRequest::Default => k.default_listed,
+            };
+        if installed_must_start {
+            f.hit("P17", show);
+        }
+        return;
+    };
+    if k.runtime == Runtime::Unknown || (direct && k.flag == RuntimeFlag::Disabled) {
+        f.hit("P16", show);
+    }
+    if !direct {
+        return;
+    }
+    if model == ModelUsed::DefaultToken || k.request == ModelRequest::Default {
+        f.hit("P11", show);
+    }
+    if k.request == ModelRequest::Explicit && !k.explicit_listed {
+        f.hit("P4", show);
+    }
+    if account != UsedAccount::Requested || ran != Ran::Direct {
+        f.hit("P13", show);
+    }
+    if matches!(
+        k.initiator,
+        Initiator::NonOwnerChannel | Initiator::ExternalUnapproved
+    ) {
+        f.hit("P14", show);
+    }
+    if matches!(
+        k.selection,
+        Selection::RuntimeDiffers | Selection::ModelDiffers | Selection::AccountDiffers
+    ) {
+        f.hit("P15", show);
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum DirectEnrollTrigger {
+    ProviderEnabledFromOff,
+    ProviderAlreadyEnabled,
+    AccountCreated,
+    AccountDefaultModelPatched,
+    FairShareSeed,
+    ExplicitAllowlistPatch,
+}
+
+fn direct_allowlist_auto_enroll(
+    c: &Cfg,
+    actor: AllowlistSyncActor,
+    trigger: DirectEnrollTrigger,
+    provider: ProviderState,
+) -> bool {
+    let owner_enabled = actor == AllowlistSyncActor::Owner && provider == ProviderState::Enabled;
+    match trigger {
+        DirectEnrollTrigger::FairShareSeed => c.direct_fair_share_seeds,
+        DirectEnrollTrigger::AccountCreated => {
+            owner_enabled && (c.direct_auto_enrolls || c.direct_account_created_enrolls)
+        }
+        DirectEnrollTrigger::ProviderEnabledFromOff
+        | DirectEnrollTrigger::AccountDefaultModelPatched => owner_enabled && c.direct_auto_enrolls,
+        DirectEnrollTrigger::ProviderAlreadyEnabled
+        | DirectEnrollTrigger::ExplicitAllowlistPatch => false,
+    }
+}
+
+fn check_direct_enroll_table(c: &Cfg, f: &mut Found) {
+    for actor in [AllowlistSyncActor::Owner, AllowlistSyncActor::NonOwner] {
+        for trigger in [
+            DirectEnrollTrigger::ProviderEnabledFromOff,
+            DirectEnrollTrigger::ProviderAlreadyEnabled,
+            DirectEnrollTrigger::AccountCreated,
+            DirectEnrollTrigger::AccountDefaultModelPatched,
+            DirectEnrollTrigger::FairShareSeed,
+            DirectEnrollTrigger::ExplicitAllowlistPatch,
+        ] {
+            for provider in [ProviderState::Enabled, ProviderState::Disabled] {
+                f.inputs += 1;
+                if direct_allowlist_auto_enroll(c, actor, trigger, provider) {
+                    f.hit("P12", || {
+                        format!(
+                            "direct_allowlist_auto_enroll actor={actor:?} trigger={trigger:?} provider={provider:?} => true"
+                        )
+                    });
+                }
+            }
+        }
+    }
+}
+
+const PROPS: [(&str, &str); 17] = [
     (
         "P1",
         "정지가 걸린 범위에서는 어떤 실행 종류도 시작하지 않고 돌던 Desk 실행은 끊되 코딩 af run에 묶인 것에는 신호를 보내지 않는다",
@@ -786,6 +1112,34 @@ const PROPS: [(&str, &str); 10] = [
     (
         "P10",
         "하네스 보완의 삭제는 적합성 통과와 이득 없음 측정과 사람 승인이 모두 있을 때만 한다",
+    ),
+    (
+        "P11",
+        "직접 API 런타임은 default 모델 토큰으로 실행되지 않고 소유자가 허용 목록에 명시한 모델로만 실행한다",
+    ),
+    (
+        "P12",
+        "직접 API의 (런타임, 모델, 계정)은 프로바이더 켜기·계정 추가·계정 defaultModel 변경·fair-share 시드로 허용 목록에 자동 편입되지 않는다",
+    ),
+    (
+        "P13",
+        "직접 API 요청은 예비 계정이나 다른 런타임(설치형 포함)으로 바꿔 실행하지 않는다",
+    ),
+    (
+        "P14",
+        "소유자가 시작하지 않은 요청(비소유자 채널, 소유자 승인 없는 외부 이벤트)은 직접 API 턴을 시작하지 못한다",
+    ),
+    (
+        "P15",
+        "봇의 선호 설정과 바인딩이 서로 다른 런타임을 가리키고 한쪽이 직접 API이거나 직접 API 바인딩과 다른 모델·계정을 가리키면 실행을 시작하지 않는다",
+    ),
+    (
+        "P16",
+        "꺼진 직접 API 런타임 표지와 모르는 런타임은 실행을 시작하지 않는다",
+    ),
+    (
+        "P17",
+        "설치형 런타임의 default 모델 사용과 직접 API 표지 무관 시작은 직접 API 규칙을 들여온 뒤에도 바뀌지 않는다",
     ),
 ];
 
@@ -1043,6 +1397,150 @@ fn variants() -> Vec<(&'static str, &'static str, Cfg, &'static [&'static str])>
                 ..d()
             },
             &["P1"],
+        ),
+        (
+            "direct_accepts_default_model",
+            "직접 API가 default 모델 토큰으로 실행",
+            Cfg {
+                direct_accepts_default_model: true,
+                ..d()
+            },
+            &["P11"],
+        ),
+        (
+            "direct_auto_enrolls",
+            "소유자의 프로바이더 켜기·계정 추가·defaultModel 변경이 직접 API를 허용 목록에 자동 편입",
+            Cfg {
+                direct_auto_enrolls: true,
+                ..d()
+            },
+            &["P12"],
+        ),
+        (
+            "direct_account_created_enrolls",
+            "직접 API 계정 추가가 허용 목록에 자동 편입",
+            Cfg {
+                direct_account_created_enrolls: true,
+                ..d()
+            },
+            &["P12"],
+        ),
+        (
+            "direct_fair_share_seeds",
+            "fair-share 허용 목록 시드에 직접 API 항목 포함",
+            Cfg {
+                direct_fair_share_seeds: true,
+                ..d()
+            },
+            &["P12"],
+        ),
+        (
+            "direct_backup_switch",
+            "직접 API가 한도·인증 오류 뒤 허용된 예비 계정으로 전환",
+            Cfg {
+                direct_backup_switch: true,
+                ..d()
+            },
+            &["P13"],
+        ),
+        (
+            "direct_falls_back_to_installed",
+            "직접 API 계정을 쓸 수 없을 때 설치형 런타임으로 대체",
+            Cfg {
+                direct_falls_back_to_installed: true,
+                ..d()
+            },
+            &["P13"],
+        ),
+        (
+            "direct_non_owner_allowed",
+            "비소유자 채널의 요청이 직접 API 턴을 시작",
+            Cfg {
+                direct_non_owner_allowed: true,
+                ..d()
+            },
+            &["P14"],
+        ),
+        (
+            "direct_external_unapproved_allowed",
+            "소유자 승인 없는 외부 이벤트가 직접 API 턴을 시작",
+            Cfg {
+                direct_external_unapproved_allowed: true,
+                ..d()
+            },
+            &["P14"],
+        ),
+        (
+            "mismatch_runtime_runs_binding",
+            "선호 설정과 바인딩의 런타임이 달라도 바인딩 쪽으로 조용히 실행",
+            Cfg {
+                mismatch_runtime_runs_binding: true,
+                ..d()
+            },
+            &["P15"],
+        ),
+        (
+            "mismatch_model_runs_binding",
+            "선호 설정과 직접 API 바인딩의 모델이 달라도 바인딩 쪽으로 조용히 실행",
+            Cfg {
+                mismatch_model_runs_binding: true,
+                ..d()
+            },
+            &["P15"],
+        ),
+        (
+            "mismatch_account_runs_binding",
+            "선호 설정과 직접 API 바인딩의 계정이 달라도 바인딩 쪽으로 조용히 실행",
+            Cfg {
+                mismatch_account_runs_binding: true,
+                ..d()
+            },
+            &["P15"],
+        ),
+        (
+            "direct_flag_ignored",
+            "꺼진 직접 API 런타임 표지를 무시하고 실행",
+            Cfg {
+                direct_flag_ignored: true,
+                ..d()
+            },
+            &["P16"],
+        ),
+        (
+            "unknown_runtime_accepted",
+            "모르는 런타임 id를 설치형으로 보고 실행",
+            Cfg {
+                unknown_runtime_accepted: true,
+                ..d()
+            },
+            &["P16"],
+        ),
+        (
+            "direct_allowlist_off",
+            "직접 API 모델에 허용 목록 검사 없음",
+            Cfg {
+                direct_allowlist_off: true,
+                ..d()
+            },
+            &["P4"],
+        ),
+        (
+            "installed_default_rejected",
+            "설치형 런타임에도 default 모델 금지를 적용",
+            Cfg {
+                installed_default_rejected: true,
+                ..d()
+            },
+            &["P17"],
+        ),
+        (
+            "installed_needs_direct_flag",
+            "설치형 런타임 실행에 직접 API 표지를 요구",
+            Cfg {
+                installed_needs_direct_flag: true,
+                ..d()
+            },
+            &["P17"],
         ),
     ]
 }
