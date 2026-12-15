@@ -96,9 +96,17 @@ class UnifiedChatComposerLayoutTest {
             assertTrue("$label width=${chip.right - chip.left}", chip.right - chip.left >= AgentFlowComponentSize.controlMd)
             assertTrue(chip.left >= previousRight)
             previousRight = chip.right
-            val arrow = arrows[index].assertIsDisplayed().getUnclippedBoundsInRoot()
+            val icon = arrows[index].assertIsDisplayed().fetchSemanticsNode()
+            val visible = icon.boundsInRoot
+            val text = composeRule.onNodeWithText(label, useUnmergedTree = true)
+                .assertIsDisplayed().fetchSemanticsNode().boundsInRoot
+            assertTrue("$label icon clipped horizontally", visible.width + 0.5f >= icon.size.width)
+            assertTrue("$label icon clipped vertically", visible.height + 0.5f >= icon.size.height)
+            assertTrue("$label text and icon overlap", text.right <= visible.left)
+            val arrow = arrows[index].getUnclippedBoundsInRoot()
             val pill = pills[index].assertIsDisplayed().getUnclippedBoundsInRoot()
             println("LAYOUT_MEASURE picker chip=$chip pill=$pill arrow=$arrow")
+            assertTrue("$label icon outside pill", arrow.top >= pill.top && arrow.bottom <= pill.bottom)
             val inset = pill.right - arrow.right - AgentFlowBorder.hairline
             assertEquals(AgentFlowSpacing.s3u, inset)
             assertEquals(AgentFlowComponentSize.iconSm, arrow.right - arrow.left)
