@@ -26,6 +26,12 @@
 
 기본 시안은 작업 120건, 이슈 170건, PR 70건을 구분합니다. 상단에서 현행과 개선안을 비교하고, 하단에서 합성 데이터 규모를 바꿉니다.
 
+## 개인 대화에서 내 말투로 답장하기
+
+[제안 · 예문 선택 · 미리보기](suggestions/index.html) · [설계 이슈 #1082](https://github.com/chonamdoo/agentflow-desk/issues/1082)
+
+개인 답장 초안을 완성한 뒤에만 말투 만들기를 제안합니다. 세 시안은 단계별 예시입니다. 실제 메일을 조회하거나 보내지 않습니다.
+
 ## 앱 업데이트와 답장 입력창
 
 [업데이트 48장](journeys.html?section=updates) · [전체 시안 196장](journeys.html) · [입력창 수정 전](journeys/reply-before.jpg) · [수정 후](journeys/reply-after.jpg)

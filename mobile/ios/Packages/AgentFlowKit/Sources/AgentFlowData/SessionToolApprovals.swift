@@ -6,23 +6,6 @@ struct PendingToolApprovals: Decodable, Sendable {
     let approvals: [SessionToolRecord]
 }
 
-private struct ToolProjects: Decodable {
-    struct Session: Decodable { let id: String; let projectId: String?; let cwd: String? }
-    struct Project: Decodable { let id: String; let name: String; let path: String }
-    let sessions: [Session]
-    let projects: [Project]
-
-    func targets() -> [String: String] {
-        let byId = Dictionary(grouping: projects, by: \.id)
-        return sessions.reduce(into: [:]) { targets, session in
-            guard let id = session.projectId, let matches = byId[id], matches.count == 1,
-                  let project = matches.first, !project.name.isEmpty,
-                  !project.path.isEmpty, let cwd = session.cwd, !cwd.isEmpty else { return }
-            targets[session.id] = "\(project.name) · \(id)\n\(project.path)\n\(cwd)"
-        }
-    }
-}
-
 private extension JsonValue {
     var hasReliableToolPreview: Bool {
         switch self {
@@ -57,10 +40,12 @@ struct SessionToolRecord: Decodable, Sendable {
     let status: String
     let decision: String?
     let actionHash: String
+    let projectId: String?
+    let executionCwd: String?
     let createdAt: FlexibleTimestamp
     let expiresAt: FlexibleTimestamp
 
-    func pending(for profile: RemoteHostProfile, target: String?) throws -> ApprovalRequest {
+    func pending(for profile: RemoteHostProfile) throws -> ApprovalRequest {
         guard status == "pending", decision == nil,
               [sessionId, approvalId, turnId, provider, requestId, toolName].allSatisfy({ !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }),
               let created = createdAt.date, let expires = expiresAt.date, expires > created,
@@ -71,15 +56,23 @@ struct SessionToolRecord: Decodable, Sendable {
         encoder.outputFormatting = [.sortedKeys, .prettyPrinted, .withoutEscapingSlashes]
         let reliable = toolInput != .null && toolInput.hasReliableToolPreview
         let input = reliable ? String(decoding: try encoder.encode(toolInput), as: UTF8.self) : "입력 원문을 정확히 표시할 수 없습니다. 데스크톱에서 확인하세요."
+        func displayable(_ value: String?) -> String? {
+            guard let value, !value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+                  value.rangeOfCharacter(from: .controlCharacters) == nil else { return nil }
+            return value
+        }
+        let project = displayable(projectId)
+        let cwd = displayable(executionCwd)
+        let target = "프로젝트: \(project ?? "확인할 수 없음")\n실행 폴더: \(cwd ?? "확인할 수 없음")"
         let binding = SessionToolBinding(
             host: profile, approvalId: approvalId, turnId: turnId, risk: riskLevel,
-            mobileApprovable: mobileApprovable && reliable && target != nil
+            mobileApprovable: mobileApprovable && reliable && project != nil && cwd != nil
         )
         return ApprovalRequest(
             id: "tool-approval:\(approvalId)", cardId: nil, source: .sessionTool,
             botId: sessionId, botName: provider, runId: sessionId, actionId: requestId,
             actionClass: ["bash", "execute", "shell", "terminal", "run_command"].contains(toolName.lowercased()) ? .shell : .writeLocal,
-            title: "\(toolName) (\(riskLevel))", authorityTool: toolName, authorityTarget: target ?? "프로젝트 경로를 확인할 수 없습니다.",
+            title: "\(toolName) (\(riskLevel))", authorityTool: toolName, authorityTarget: target,
             payloadSha256: actionHash, botExplanation: input, reversible: false, tainted: false,
             policyEpoch: 0, createdAt: created, expiresAt: expires, sessionTool: binding
         )
@@ -99,13 +92,7 @@ extension LiveAgentFlowRepository {
         guard Set(list.approvals.map(\.approvalId)).count == list.approvals.count else {
             throw DomainError.invalidInput("도구 요청이 중복되었습니다. 목록을 다시 확인하세요.")
         }
-        guard !list.approvals.isEmpty else { return [] }
-        let snapshot: ToolProjects = try await apiClient.get(
-            baseURL: context.profile.baseURL, path: "/api/snapshot", bearerToken: context.token
-        )
-        try await profileStore.verifyContextActive(context)
-        let targets = snapshot.targets()
-        return try list.approvals.map { try $0.pending(for: context.profile, target: targets[$0.sessionId]) }
+        return try list.approvals.map { try $0.pending(for: context.profile) }
     }
 
     func submitToolDecision(
@@ -121,7 +108,12 @@ extension LiveAgentFlowRepository {
         let context = try await profileStore.boundRequestContext(for: binding.host, requireWrite: true)
         return try await profileStore.executeIsolated(context: context) { pinned in
             let pending = try await pendingTools(in: pinned, sessionId: item.runId)
-            guard pending.first(where: { $0.id == item.id }) == item, !item.isExpired(at: Date()) else {
+            guard let current = pending.first(where: { $0.id == item.id }),
+                  !item.isExpired(at: Date()), !current.isExpired(at: Date()),
+                  current.runId == item.runId, current.sessionTool?.turnId == binding.turnId,
+                  current.botName == item.botName, current.actionId == item.actionId,
+                  current.payloadSha256 == item.payloadSha256,
+                  decision == .deny || current == item else {
                 throw DomainError.serverRefused(code: "approval_changed", message: "요청이 변경되거나 만료됐습니다. 목록을 다시 확인하세요.")
             }
             try Task.checkCancellation()

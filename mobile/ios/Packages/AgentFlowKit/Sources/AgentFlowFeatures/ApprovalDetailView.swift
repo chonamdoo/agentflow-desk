@@ -50,7 +50,12 @@ public struct ApprovalDetailView: View {
                 } else if state.isLoading || requestedId != approvalId {
                     ProgressView()
                 } else {
-                    EmptyStateCard(title: "확인 요청이 없습니다", detail: "이미 처리됐거나 만료된 요청입니다.")
+                    if let message = state.errorMessage {
+                        InlineNotice(tone: .failed, icon: "exclamationmark.triangle", title: "요청을 불러오지 못했습니다", detail: message)
+                    } else {
+                        EmptyStateCard(title: "요청을 찾을 수 없습니다", detail: "현재 확인 목록에 이 요청이 없습니다.")
+                    }
+                    Button("다시 불러오기") { inbox.send(.load) }
                 }
                 if let message = state.decisionErrors[approvalId] {
                     InlineNotice(tone: .failed, icon: "exclamationmark.triangle", title: "처리 상태를 확인하세요", detail: message)
@@ -315,7 +320,8 @@ public struct ApprovalDetailView: View {
                 .accessibilityFocused($cancelFocused)
         }
         .buttonStyle(.plain)
-        .padding(AgentFlowSpace.u5)
+        .padding(.horizontal, AgentFlowSpace.u5)
+        .padding(.top, AgentFlowSpace.u5)
 
         return GeometryReader { geometry in
             ZStack(alignment: .bottom) {
@@ -324,22 +330,25 @@ public struct ApprovalDetailView: View {
                     .onTapGesture { confirmation = nil }
                     .accessibilityHidden(true)
                 ViewThatFits(in: .vertical) {
-                    controls.fixedSize(horizontal: false, vertical: true)
-                    ScrollView { controls }
+                    controls.padding(.bottom, max(0, AgentFlowSpace.u5 - geometry.safeAreaInsets.bottom))
+                        .fixedSize(horizontal: false, vertical: true)
+                    ScrollView { controls.padding(.bottom, max(0, AgentFlowSpace.u5 - geometry.safeAreaInsets.bottom)) }
                 }
-                .frame(maxWidth: .infinity)
+                .frame(maxWidth: 480)
                 .background(palette.s1)
                 .clipShape(UnevenRoundedRectangle(topLeadingRadius: 26, topTrailingRadius: 26))
                 .frame(maxHeight: geometry.size.height * 0.95, alignment: .bottom)
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottom)
             .overlay(alignment: .bottom) {
-                palette.s1.frame(height: geometry.safeAreaInsets.bottom).offset(y: geometry.safeAreaInsets.bottom)
+                palette.s1.frame(maxWidth: 480).frame(height: geometry.safeAreaInsets.bottom).offset(y: geometry.safeAreaInsets.bottom)
                     .allowsHitTesting(false)
             }
         }
         .tint(palette.ring)
         .presentationBackground(.clear)
+        .accessibilityAddTraits(.isModal)
+        .accessibilityAction(.escape) { confirmation = nil }
         .onAppear { cancelFocused = true }
     }
 

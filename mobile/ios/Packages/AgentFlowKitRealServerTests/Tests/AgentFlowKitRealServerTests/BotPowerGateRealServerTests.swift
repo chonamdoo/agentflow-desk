@@ -93,7 +93,10 @@ final class RealAfDeskServerHandle {
         self.stderrHandle = stderrHandle
     }
 
-    static func start(serverBinPath: String, migrationsDir: URL, providerScriptOverride: String? = nil) throws -> RealAfDeskServerHandle {
+    static func start(
+        serverBinPath: String, migrationsDir: URL, providerScriptOverride: String? = nil,
+        prepare: (@Sendable (URL, URL) throws -> Void)? = nil
+    ) throws -> sending RealAfDeskServerHandle {
         let fm = FileManager.default
         let rootDir = fm.temporaryDirectory.appendingPathComponent("af-ios-410-\(UUID().uuidString)", isDirectory: true)
         let homeDir = rootDir.appendingPathComponent("home", isDirectory: true)
@@ -197,6 +200,7 @@ final class RealAfDeskServerHandle {
         env["XDG_CONFIG_HOME"] = rootDir.appendingPathComponent("xdg-config").path
         env["XDG_STATE_HOME"] = rootDir.appendingPathComponent("xdg-state").path
         env["XDG_CACHE_HOME"] = rootDir.appendingPathComponent("xdg-cache").path
+        try prepare?(rootDir, homeDir)
         process.environment = env
 
         let stdoutPipe = Pipe()
@@ -343,6 +347,84 @@ final class BotPowerGateRealServerTests: XCTestCase {
         XCTAssertLessThan(status, 300, "POST \(url.path) failed with HTTP \(status): \(String(data: data, encoding: .utf8) ?? "")")
         let decoded = try JSONSerialization.jsonObject(with: data) as? [String: Any]
         return decoded ?? [:]
+    }
+
+    @MainActor
+    func testLateInboxSnapshotCannotResubmitAcceptedDecision() async throws {
+        let server = try RealAfDeskServerHandle.start(
+            serverBinPath: try XCTUnwrap(ProcessInfo.processInfo.environment["AFDESK_SERVER_BIN"]),
+            migrationsDir: repoRootFromTestFile().appendingPathComponent("server-rs/crates/af-desk-db/migrations")
+        )
+        var caughtError: Error?
+        do {
+            try await verifyLateInboxSnapshot(baseURL: server.baseURL, rootDir: server.rootDir, token: server.token)
+        } catch {
+            caughtError = error
+        }
+        await server.stop()
+        if let caughtError { throw caughtError }
+    }
+
+    @MainActor
+    private func verifyLateInboxSnapshot(baseURL: URL, rootDir: URL, token: String) async throws {
+        func post(_ path: String, _ body: sending [String: Any]) async throws -> [String: Any] {
+            try await Self.postJSON(url: baseURL.appendingPathComponent(path), token: token, body: body)
+        }
+        _ = try await post("/api/setup/complete", [:])
+        _ = try await post("/api/bots", ["botId": "reviewer", "displayName": "Reviewer", "role": "reviewer", "kind": "assistant", "autonomyLevel": 1])
+        let dir = rootDir.appendingPathComponent("project", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        let project = try await post("/api/projects", ["name": "Review", "path": dir.path])
+        let projectId = try XCTUnwrap((project["project"] as? [String: Any])?["id"] as? String)
+        var ids: [String] = []
+        for step in ["first", "second"] {
+            let created = try await post("/api/bots/reviewer/approvals", [
+                "runId": "run-\(step)", "stepId": step, "actionClass": "af_delegate", "repoId": projectId, "task": step
+            ])
+            ids.append(try XCTUnwrap(created["approvalId"] as? String))
+        }
+
+        let profiles = RemoteProfileStore(tokenStore: RealServerTokenStore())
+        let profile = RemoteHostProfile(id: baseURL.absoluteString, label: "Approval test", baseURL: baseURL, scope: .standard)
+        try await profiles.saveProfile(profile, bearerToken: token)
+        addTeardownBlock { try await profiles.deleteProfile(id: profile.id) }
+        _ = try await profiles.selectProfile(id: profile.id)
+        let repo = LiveAgentFlowRepository(apiClient: AgentFlowAPIClient(), profileStore: profiles, signer: SecureEnclaveBiometricSigner())
+        let load = LoadPendingApprovalsUseCase(repository: repo)
+        let reducer = InboxReducer()
+        var state = InboxState()
+        func send(_ intent: InboxIntent) -> [InboxEffect] {
+            let result = reducer.reduce(state: state, intent: intent)
+            state = result.state
+            return result.effects
+        }
+        func readSnapshot(_ effects: [InboxEffect]) async throws -> InboxIntent {
+            guard case .fetchApprovals(let generation) = try XCTUnwrap(effects.first) else {
+                throw DomainError.invalidInput("확인 목록 조회 효과 없음")
+            }
+            return .loaded(try await load.execute(), generation: generation)
+        }
+        func deny(_ id: String) async throws -> [InboxEffect] {
+            let effects = send(.decide(approvalId: id, decision: .deny, reason: "Cancel"))
+            guard case .executeDecision(let approval, let decision, let reason) = try XCTUnwrap(effects.first) else {
+                throw DomainError.invalidInput("거절 효과 없음")
+            }
+            let outcome = try await repo.submitApprovalDecision(approval: approval, decision: decision, biometricAttested: false, denialReason: reason)
+            XCTAssertTrue(outcome.acceptedByServer)
+            XCTAssertNil(outcome.refusalCode)
+            return send(.decisionSubmitted(outcome))
+        }
+
+        _ = send(try await readSnapshot(send(.load)))
+        XCTAssertEqual(Set(state.approvals.map(\.id)), Set(ids))
+        let delayed = try await readSnapshot(send(.load))
+        let fresh = try await readSnapshot(deny(ids[0]))
+        _ = send(fresh)
+        XCTAssertEqual(state.approvals.map(\.id), [ids[1]])
+        XCTAssertTrue(send(delayed).isEmpty)
+        XCTAssertTrue(send(.decide(approvalId: ids[0], decision: .deny)).isEmpty)
+        _ = send(try await readSnapshot(deny(ids[1])))
+        XCTAssertTrue(state.approvals.isEmpty)
     }
 
     @MainActor

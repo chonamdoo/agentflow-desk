@@ -1883,7 +1883,7 @@ extension LiveRepositoryContractTests {
 extension LiveRepositoryContractTests {
     private func toolFixture(risk: String = "medium", mobile: Bool = true, status: String = "pending", decision: String? = nil, hash: String = String(repeating: "a", count: 64)) -> String {
         """
-        {"approvalId":"a1","sessionId":"s1","turnId":"t1","provider":"claude","requestId":"r1","toolName":"Bash","toolInput":{"command":"pwd"},"riskLevel":"\(risk)","mobileApprovable":\(mobile),"actionHash":"\(hash)","status":"\(status)","decision":\(decision.map { "\"\($0)\"" } ?? "null"),"createdAt":"2026-01-01T00:00:00Z","expiresAt":"2099-01-01T00:00:00Z"}
+        {"approvalId":"a1","sessionId":"s1","turnId":"t1","provider":"claude","requestId":"r1","toolName":"Bash","toolInput":{"command":"pwd"},"projectId":"public-first","executionCwd":"/work/first/src","riskLevel":"\(risk)","mobileApprovable":\(mobile),"actionHash":"\(hash)","status":"\(status)","decision":\(decision.map { "\"\($0)\"" } ?? "null"),"createdAt":"2026-01-01T00:00:00Z","expiresAt":"2099-01-01T00:00:00Z"}
         """
     }
 
@@ -1896,7 +1896,7 @@ extension LiveRepositoryContractTests {
             case "/api/inbox": body = "[]"
             case "/api/tool-approvals": body = "{\"approvals\":[\(row)]}"
             case "/api/snapshot":
-                body = #"{"sessions":[{"id":"s1","projectId":"p","cwd":"/work/first/src"}],"projects":[{"id":"p","name":"First","path":"/work/first"}]}"#
+                return (HTTPURLResponse(url: url, statusCode: 503, httpVersion: nil, headerFields: nil)!, Data())
             case "/api/sessions/s1/tool-approvals/a1/decision": body = "{\"approval\":\(response)}"
             default: throw URLError(.badURL)
             }
@@ -1918,8 +1918,14 @@ extension LiveRepositoryContractTests {
             _ = try await repo.submitApprovalDecision(approval: item, decision: .approve, biometricAttested: false, denialReason: nil)
             XCTFail("승인에 필요한 생체 인증이 누락되었습니다.")
         } catch DomainError.biometricRequired {}
+        let noProject = toolFixture().replacingOccurrences(of: #""projectId":"public-first","#, with: "")
+        serveTool(noProject, response: toolFixture(status: "denied", decision: "deny"))
+        let denyOnly = try await repo.fetchPendingApprovals()
+        XCTAssertEqual(denyOnly.first?.orderedActionButtons, [.deny])
+        XCTAssertTrue(denyOnly.first?.authorityTarget.contains("/work/first/src") == true)
         let result = try await repo.submitApprovalDecision(approval: item, decision: .deny, biometricAttested: false, denialReason: "수정 요청")
         XCTAssertTrue(result.acceptedByServer)
+        XCTAssertFalse(MockDeskURLProtocol.recordedRequests().contains { $0.url?.path == "/api/snapshot" })
         let posts = MockDeskURLProtocol.recordedRequests().filter { $0.httpMethod == "POST" }
         XCTAssertEqual(posts.map { $0.url?.path }, ["/api/sessions/s1/tool-approvals/a1/decision"])
         let body = try XCTUnwrap(JSONSerialization.jsonObject(with: readBody(try XCTUnwrap(posts.first))) as? [String: String])

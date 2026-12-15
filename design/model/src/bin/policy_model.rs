@@ -929,7 +929,7 @@ enum Pin {
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Alt {
-    NoAlt,
+    Unavailable,
     InstalledReady,
     OtherDirectReady,
 }
@@ -1290,7 +1290,9 @@ fn runtime_cases() -> Vec<RuntimeCase> {
                 for request in [ModelRequest::Explicit, ModelRequest::Default] {
                     for default_listed in b {
                         for configured_default in b {
-                            for alt in [Alt::NoAlt, Alt::InstalledReady, Alt::OtherDirectReady] {
+                            for alt in
+                                [Alt::Unavailable, Alt::InstalledReady, Alt::OtherDirectReady]
+                            {
                                 for initiator in [
                                     Initiator::OwnerDirect,
                                     Initiator::OwnerChannel,
@@ -1314,14 +1316,14 @@ fn runtime_cases() -> Vec<RuntimeCase> {
                                             Pin::FollowUpChanged,
                                             Pin::FollowUpKeyChanged,
                                         ] {
-                                            let plain = alt == Alt::NoAlt
+                                            let plain = alt == Alt::Unavailable
                                                 && initiator == Initiator::OwnerDirect
                                                 && selection == Selection::Agree
                                                 && pin == Pin::FirstCall;
                                             let wanted = match runtime {
                                                 Runtime::Installed => {
                                                     host_allowed
-                                                        && alt == Alt::NoAlt
+                                                        && alt == Alt::Unavailable
                                                         && match pin {
                                                             Pin::FirstCall => matches!(
                                                                 initiator,
@@ -1450,7 +1452,7 @@ fn check_runtime_table(c: &Cfg, f: &mut Found) {
                 && k.host_allowed
                 && k.selection == Selection::Agree
                 && k.pin == Pin::FirstCall
-                && k.alt == Alt::NoAlt
+                && k.alt == Alt::Unavailable
                 && k.initiator == Initiator::OwnerDirect
                 && !k.default_listed
                 && !k.configured_default
