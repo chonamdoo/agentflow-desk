@@ -108,7 +108,9 @@ const release = (stub: HoldStub, tag: string) =>
   writeFileSync(join(stub.dir, `release-${tag}`), "");
 const providerAlive = (stub: HoldStub, tag: string) => {
   const pid = readFileSync(join(stub.dir, `pid-${tag}`), "utf8").trim();
-  return spawnSync("ps", ["-p", pid], { stdio: "ignore" }).status === 0;
+  const { status } = spawnSync("ps", ["-p", pid], { stdio: "ignore" });
+  if (status === null) throw new Error(`ps -p ${pid} did not run`);
+  return status === 0;
 };
 
 async function api<T>(
@@ -162,8 +164,9 @@ async function serverTurns(request: APIRequestContext, server: E2eServer, sessio
 
 interface StreamLink {
   offline: boolean;
-  live: Set<WebSocketRoute>;
-  hellos: number;
+  live: Map<WebSocketRoute, WebSocketRoute>;
+  ready: number;
+  lastFromSeq: number;
   refused: number;
 }
 
@@ -175,13 +178,28 @@ interface Screen {
   interrupts: string[];
 }
 
+function frameType(message: string | Buffer): { type?: string; fromSeq?: number } {
+  if (typeof message !== "string") return {};
+  try {
+    return JSON.parse(message) as { type?: string; fromSeq?: number };
+  } catch {
+    return {};
+  }
+}
+
 async function openScreen(
   context: BrowserContext,
   server: E2eServer,
   sessionId: string,
 ): Promise<Screen> {
   const page = await context.newPage();
-  const link: StreamLink = { offline: false, live: new Set(), hellos: 0, refused: 0 };
+  const link: StreamLink = {
+    offline: false,
+    live: new Map(),
+    ready: 0,
+    lastFromSeq: -1,
+    refused: 0,
+  };
   await page.routeWebSocket(/\/ws$/, (ws) => {
     if (link.offline) {
       link.refused += 1;
@@ -189,12 +207,28 @@ async function openScreen(
       return;
     }
     const upstream = ws.connectToServer();
-    link.live.add(ws);
+    link.live.set(ws, upstream);
+    let hello = false;
+    let subscribed = false;
+    const markReady = () => {
+      if (hello && subscribed && link.live.has(ws)) link.ready += 1;
+    };
     upstream.onMessage((message) => {
-      if (typeof message === "string" && /"type"\s*:\s*"hello"/.test(message)) link.hellos += 1;
       ws.send(message);
+      if (!hello && frameType(message).type === "hello") {
+        hello = true;
+        markReady();
+      }
     });
-    ws.onMessage((message) => upstream.send(message));
+    ws.onMessage((message) => {
+      upstream.send(message);
+      const frame = frameType(message);
+      if (!subscribed && frame.type === "subscribe" && typeof frame.fromSeq === "number") {
+        subscribed = true;
+        link.lastFromSeq = frame.fromSeq;
+        markReady();
+      }
+    });
     upstream.onClose(() => {
       link.live.delete(ws);
       void ws.close();
@@ -212,31 +246,39 @@ async function openScreen(
     if (INTERRUPT_URL.test(req.url())) interrupts.push(req.url());
   });
   await page.goto(server.launchUrl);
+  const ready = link.ready;
   await page.goto(`${server.url}/sessions/${sessionId}`);
-  await expect.poll(() => link.hellos, { timeout: 30_000 }).toBeGreaterThan(0);
+  await expect.poll(() => link.ready, { timeout: 30_000 }).toBeGreaterThan(ready);
+  await expect.poll(() => link.live.size).toBe(1);
   return { context, page, link, sends, interrupts };
 }
 
 async function dropStream(screen: Screen) {
   const { link } = screen;
+  expect(link.live.size).toBe(1);
+  const refused = link.refused;
   link.offline = true;
   await screen.context.setOffline(true);
-  for (const ws of [...link.live]) await ws.close({ code: 4000, reason: "offline" });
-  link.live.clear();
-  const refused = link.refused;
+  for (const [ws, upstream] of [...link.live]) {
+    link.live.delete(ws);
+    await ws.close({ code: 4000, reason: "offline" });
+    await upstream.close({ code: 4000, reason: "offline" });
+  }
   await expect.poll(() => link.refused, { timeout: 20_000 }).toBeGreaterThan(refused);
 }
 
 async function restoreStream(screen: Screen) {
   const { link, page } = screen;
-  const hellos = link.hellos;
+  const ready = link.ready;
   const healthy = page.waitForResponse(
     (res) => new URL(res.url()).pathname === "/api/health" && res.ok(),
     { timeout: 30_000 },
   );
   link.offline = false;
   await screen.context.setOffline(false);
-  await expect.poll(() => link.hellos, { timeout: 30_000 }).toBeGreaterThan(hellos);
+  await expect.poll(() => link.ready, { timeout: 30_000 }).toBeGreaterThan(ready);
+  expect(link.live.size).toBe(1);
+  expect(link.lastFromSeq).toBeGreaterThan(0);
   await healthy;
   await expect(composer(page)).toBeEditable();
   await page.waitForTimeout(1000);
@@ -393,6 +435,7 @@ test("C03 #822 two screens on one session: a dropped stream sends nothing, each 
       expect(a.interrupts).toHaveLength(0);
       expect(b.interrupts).toHaveLength(1);
       expect(providerRuns(stub)).toEqual(["q822-t0-hold", "q822-t1", "q822-t2", "q822-t3-hold"]);
+      expect(providerLog(stub)).not.toContain("done q822-t3-hold");
       expect(await serverTurns(request, server, sessionId)).toHaveLength(4);
     });
   } finally {
@@ -507,6 +550,7 @@ test("C03 #822 queue order after a dropped stream and cancel: cancelled queued t
       expect(o.sends).toHaveLength(0);
       expect(o.interrupts).toHaveLength(0);
       expect(providerRuns(stub)).toEqual(["q822-b0-hold", "q822-b3-hold", "q822-c1", "q822-c2"]);
+      expect(providerLog(stub)).not.toContain("done q822-b0-hold");
       expect(await serverTurns(request, server, sessionId)).toHaveLength(6);
     });
   } finally {
