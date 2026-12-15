@@ -83,7 +83,7 @@ describe("web-update-policy", () => {
       webBundleVersion: "0.7.10",
       status: makeStatus({ current: "0.7.14", latest: null, updateAvailable: false }),
     });
-    expect(behindWithoutFeed.phase).toBe("error");
+    expect(behindWithoutFeed.phase).toBe("unverified");
     expect(behindWithoutFeed.serverVersion).toBe("0.7.14");
     expect(behindWithoutFeed.webBundleVersion).toBe("0.7.10");
     expect(behindWithoutFeed.versionMismatch).toBe(true);
@@ -106,13 +106,21 @@ describe("web-update-policy", () => {
     expect(matchingFeed.canShowRefreshGuide).toBe(false);
   });
 
-  it("never misclassifies unconfigured feed, disabled checks, offline, or errors as current", () => {
+  it("separates unverified, disabled, offline, and server error states without misclassifying as current", () => {
     const unconfigured = evaluateWebUpdate({
       webBundleVersion: "0.7.14",
-      status: makeStatus({ current: "0.7.14", latest: null, updateAvailable: false }),
+      status: makeStatus({
+        current: "0.7.14",
+        checkedAt: null,
+        latest: null,
+        error: null,
+        updateAvailable: false,
+      }),
     });
-    expect(unconfigured.phase).toBe("error");
+    expect(unconfigured.phase).toBe("unverified");
+    expect(unconfigured.sourceKind).toBe("unverified");
     expect(unconfigured.canShowRefreshGuide).toBe(false);
+    expect(unconfigured.canShowSidebarNotice).toBe(false);
 
     const disabled = evaluateWebUpdate({
       webBundleVersion: "0.7.14",
@@ -139,8 +147,9 @@ describe("web-update-policy", () => {
         serverVersion: "0.7.14",
       },
     });
-    expect(offline.phase).toBe("error");
+    expect(offline.phase).toBe("offline");
     expect(offline.lastKnownLatest).toBe("0.7.14");
+    expect(offline.lastCheckedAt).toBe("2026-12-13T02:00:00.000Z");
 
     const statusFallbackError = evaluateWebUpdate({
       webBundleVersion: "0.7.14",
@@ -633,7 +642,7 @@ describe("strict SemVer validation, release URL sanitization, and offline paused
         webBundleVersion: "0.7.14",
         status: makeStatus({ current: "0.7.14", latest: bad, updateAvailable: true }),
       });
-      expect(res.phase).toBe("error");
+      expect(res.phase).toBe("unverified");
       expect(res.sourceKind).toBe("unverified");
       expect(res.targetVersion).toBeNull();
       expect(res.canShowRefreshGuide).toBe(false);
@@ -644,7 +653,7 @@ describe("strict SemVer validation, release URL sanitization, and offline paused
       webBundleVersion: "dev",
       status: makeStatus({ current: "0.7.14", latest: "0.7.15", updateAvailable: true }),
     });
-    expect(badBundle.phase).toBe("error");
+    expect(badBundle.phase).toBe("unverified");
     expect(badBundle.sourceKind).toBe("unverified");
     expect(badBundle.canShowRefreshGuide).toBe(false);
     expect(badBundle.canShowSidebarNotice).toBe(false);
@@ -684,7 +693,9 @@ describe("strict SemVer validation, release URL sanitization, and offline paused
       );
 
       const card = await screen.findByTestId("web-update-card");
-      expect(card.dataset.phase).toBe("error");
+      expect(card.dataset.phase).toBe("offline");
+      expect(screen.getByTestId("web-update-title").textContent).toBe("오프라인 상태예요");
+      expect(screen.getByTestId("web-update-copy").textContent).toContain("네트워크 연결을 확인");
       expect(screen.queryByTestId("web-update-checking")).toBeNull();
       expect(screen.getByTestId("web-update-check-btn").textContent).toBe("다시 시도");
       expect(screen.queryByTestId("sidebar-update-notice")).toBeNull();
@@ -744,5 +755,128 @@ describe("strict SemVer validation, release URL sanitization, and offline paused
     expect(check.textContent).toContain("git pull && pnpm build");
     expect(check.textContent).not.toContain("Update checks are off");
     expect(check.textContent).not.toContain("Update this source build");
+  });
+
+  it("separates unchecked initial entry, server error without offline wording, prior-success preservation, disabled, and offline across WebUpdateCard and UpdateCheck", async () => {
+    const client = createMockClient();
+    const initialUnchecked = makeStatus({
+      current: "0.7.14",
+      checkedAt: null,
+      latest: null,
+      error: null,
+      updateAvailable: false,
+      source: "source",
+    });
+    const manualUnconfiguredError = makeStatus({
+      current: "0.7.14",
+      checkedAt: null,
+      latest: null,
+      error:
+        "원격 업데이트 피드(AFDESK_UPDATE_CHECK_URL)가 설정되지 않았습니다; 소스 빌드는 git pull로 업데이트하세요",
+      updateAvailable: false,
+      source: "source",
+    });
+    const priorSuccessWithError = makeStatus({
+      current: "0.7.14",
+      checkedAt: "2026-12-14T10:00:00.000Z",
+      latest: "0.7.15",
+      error: "HTTP 503",
+      updateAvailable: false,
+      source: "packaged",
+    });
+
+    vi.spyOn(client, "getUpdates")
+      .mockResolvedValueOnce(initialUnchecked)
+      .mockResolvedValueOnce(manualUnconfiguredError);
+
+    const view = renderWithClient(
+      <>
+        <WebUpdateCard webBundleVersion="0.7.10" />
+        <UpdateCheck webBundleVersion="0.7.10" />
+      </>,
+      client,
+      { withRouter: true },
+    );
+
+    await waitFor(() => {
+      expect(screen.getByTestId("web-update-card").dataset.phase).toBe("unverified");
+      expect(screen.getByTestId("update-check").dataset.phase).toBe("unverified");
+    });
+    expect(screen.getByTestId("web-update-title").textContent).toBe(
+      "아직 버전을 확인하지 않았어요",
+    );
+    expect(screen.getByTestId("web-update-copy").textContent).not.toContain("연결을 확인");
+    expect(screen.getByTestId("web-update-check-btn").textContent).toBe("업데이트 확인");
+    expect(screen.getByTestId("update-check-status-text").textContent).toBe(
+      "아직 확인하지 않았습니다.",
+    );
+
+    fireEvent.click(screen.getByTestId("web-update-check-btn"));
+
+    await waitFor(() => {
+      expect(screen.getByTestId("web-update-card").dataset.phase).toBe("error");
+      expect(screen.getByTestId("update-check").dataset.phase).toBe("error");
+    });
+    expect(screen.getByTestId("web-update-copy").textContent).not.toContain("연결을 확인");
+    expect(screen.getByTestId("web-update-error-detail").textContent).toContain(
+      "AFDESK_UPDATE_CHECK_URL",
+    );
+    expect(screen.getByTestId("update-check-status-text").textContent).toContain(
+      "AFDESK_UPDATE_CHECK_URL",
+    );
+    expect(screen.queryByTestId("web-update-guide-btn")).toBeNull();
+
+    view.unmount();
+
+    const priorClient = createMockClient();
+    vi.spyOn(priorClient, "getUpdates").mockResolvedValue(priorSuccessWithError);
+    const priorView = renderWithClient(
+      <>
+        <WebUpdateCard webBundleVersion="0.7.14" />
+        <UpdateCheck webBundleVersion="0.7.14" />
+      </>,
+      priorClient,
+      { withRouter: true },
+    );
+
+    await waitFor(() => {
+      expect(screen.getByTestId("web-update-card").dataset.phase).toBe("error");
+      expect(screen.getByTestId("update-check").dataset.phase).toBe("error");
+    });
+    expect(screen.getByTestId("web-update-last-success").textContent).toContain("0.7.15");
+    expect(screen.getByTestId("update-check-last-success").textContent).toContain("0.7.15");
+    expect(screen.queryByTestId("web-update-guide-btn")).toBeNull();
+
+    priorView.unmount();
+
+    const offlineClient = createMockClient();
+    vi.spyOn(offlineClient, "getUpdates").mockResolvedValue(
+      makeStatus({ current: "0.7.14", latest: "0.7.15", updateAvailable: true }),
+    );
+    onlineManager.setOnline(false);
+    const onLineSpy = vi.spyOn(window.navigator, "onLine", "get").mockReturnValue(false);
+    try {
+      const offlineView = renderWithClient(
+        <>
+          <WebUpdateCard webBundleVersion="0.7.14" />
+          <UpdateCheck webBundleVersion="0.7.14" />
+        </>,
+        offlineClient,
+        { withRouter: true },
+      );
+
+      await waitFor(() => {
+        expect(screen.getByTestId("web-update-card").dataset.phase).toBe("offline");
+        expect(screen.getByTestId("update-check").dataset.phase).toBe("offline");
+      });
+      expect(screen.getByTestId("web-update-copy").textContent).toContain("네트워크 연결을 확인");
+      expect(screen.getByTestId("update-check-status-text").textContent).toContain(
+        "오프라인 상태예요",
+      );
+      offlineView.unmount();
+    } finally {
+      onLineSpy.mockRestore();
+      onlineManager.setOnline(true);
+    }
   });
 });
