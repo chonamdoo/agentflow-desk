@@ -534,6 +534,48 @@ async fn desk_reconcile_limits_project_selectors_to_registered_repositories() {
 }
 
 #[tokio::test]
+async fn desk_reconcile_matches_aliases_once_and_rejects_duplicate_registered_roots() {
+    let (h, id) = registered_project("pinned-reconcile-alias").await;
+    let (af, _, _) = verified_af(&h.root);
+    let mut board: Value =
+        serde_json::from_str(&run(&h, &af, &["status", "--all", "--board"], 0)).unwrap();
+    let repo = h.repo_dir.canonicalize().unwrap();
+    let alias = h.root.join("repo-alias");
+    std::os::unix::fs::symlink(&repo, &alias).unwrap();
+    let mut other = board["projects"][0].clone();
+    assert_eq!(other["id"], id);
+    other["id"] = json!("second-project");
+    board["projects"][0]["path"] = json!(alias);
+    let projection = af_desk_db::ProjectionWriter::for_data_dir(&h.data_dir);
+    assert!(
+        projection
+            .apply_snapshot_json(&board.to_string())
+            .unwrap()
+            .is_complete()
+    );
+    let request = json!({"project":repo,"argv":["--all"]});
+    let (status, response) = h
+        .request(Method::POST, "/api/af/reconcile", Some(request.clone()))
+        .await;
+    assert_eq!(status, StatusCode::OK, "{response}");
+    assert_eq!(response["code"], 0, "{response}");
+    board["projects"].as_array_mut().unwrap().push(other);
+    assert!(
+        projection
+            .apply_snapshot_json(&board.to_string())
+            .unwrap()
+            .is_complete()
+    );
+    let before = count_af_calls(&h.data_dir);
+    let (status, response) = h
+        .request(Method::POST, "/api/af/reconcile", Some(request))
+        .await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{response}");
+    assert_eq!(count_af_calls(&h.data_dir), before);
+    h.shutdown().await;
+}
+
+#[tokio::test]
 async fn desk_diagnostics_argv_reads_pinned_board() {
     let (h, id) = registered_project("pinned-board").await;
     for (endpoint, body) in [

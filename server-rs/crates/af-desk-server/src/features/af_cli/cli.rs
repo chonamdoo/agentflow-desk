@@ -1528,13 +1528,20 @@ fn resolve_reconcile_cwd(data_dir: &Path, argv: &mut [String]) -> Option<PathBuf
     let canonical = fs::canonicalize(path).ok()?;
     let root = crate::workspace_isolation::canonical_workspace_lease_key(&canonical);
     let conn = ProjectionReader::for_data_dir(data_dir).open_readonly()?;
-    *selector = conn
-        .query_row(
-            "SELECT MIN(id) FROM projects WHERE path = ?1 HAVING COUNT(*) = 1",
-            [root.to_str()?],
-            |row| row.get(0),
-        )
-        .ok()?;
+    let mut statement = conn.prepare("SELECT id, path FROM projects").ok()?;
+    let mut rows = statement.query([]).ok()?;
+    let mut matched = None;
+    while let Some(row) = rows.next().ok()? {
+        let registered = PathBuf::from(row.get::<_, String>(1).ok()?);
+        if !registered.is_absolute() || fs::canonicalize(registered).ok().as_ref() != Some(&root) {
+            continue;
+        }
+        if matched.is_some() || !root.is_dir() {
+            return None;
+        }
+        matched = Some(row.get::<_, String>(0).ok()?);
+    }
+    *selector = matched?;
     Some(root)
 }
 

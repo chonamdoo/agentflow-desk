@@ -5309,13 +5309,6 @@ impl DeskDb {
         self.get_bot_page(&prepared.bot_id, &prepared.page_id)
     }
 
-    pub fn commit_bot_page_upsert(
-        &self,
-        prepared: &PreparedBotPageUpsert,
-    ) -> Result<Value, DbError> {
-        self.commit_bot_page_upsert_with_publish(prepared, || Ok(()))
-    }
-
     pub fn backfill_legacy_bot_page_hashes(
         &self,
         bot_id: &str,
@@ -5361,11 +5354,6 @@ impl DeskDb {
             })
         })?;
         self.get_bot_page(&bid, page_id)
-    }
-
-    pub fn upsert_bot_page(&self, bot_id: &str, body: &Value) -> Result<Value, DbError> {
-        let prepared = self.prepare_bot_page_upsert(bot_id, body)?;
-        self.commit_bot_page_upsert(&prepared)
     }
 
     pub fn create_workflow_run(&self, bot_id: &str, body: &Value) -> Result<Value, DbError> {
