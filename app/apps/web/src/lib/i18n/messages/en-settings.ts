@@ -173,16 +173,22 @@ export const enSettings = {
   "settings.updates.titleAvailable": "A new version is available",
   "settings.updates.titleChecking": "Checking for updates",
   "settings.updates.titleCurrent": "You're up to date",
+  "settings.updates.titleUnverified": "Version not checked yet",
+  "settings.updates.titleOffline": "You're offline",
   "settings.updates.titleError": "Couldn't check version",
   "settings.updates.titleDisabled": "Update checks are off",
   "settings.updates.currentPrefix": "Current {version}",
   "settings.updates.serverSeparate": "Server {version}",
   "settings.updates.copyChecking": "Please wait a moment.",
   "settings.updates.copyCurrent": "Checked just now.",
+  "settings.updates.copyUnverified":
+    "You can keep using the current version. Check for updates to look up the latest release.",
+  "settings.updates.copyOffline":
+    "You can keep using the current version. Check your connection and try again.",
   "settings.updates.copyAvailable":
     "Review what changed, save your work, and refresh this tab when ready.",
   "settings.updates.copyError":
-    "You can keep using the current version. Check your connection and try again.",
+    "You can keep using the current version. Review the details below and try again if needed.",
   "settings.updates.copyDisabled": "Turn on new version notices below to check for updates.",
   "settings.updates.lastSuccessHint": "Last verified release: {version}",
   "settings.updates.notesSummary": "What's changed",

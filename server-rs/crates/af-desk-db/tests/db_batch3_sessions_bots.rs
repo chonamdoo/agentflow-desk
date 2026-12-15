@@ -661,11 +661,11 @@ fn prior_flag_narrowing_commits_only_when_the_append_adds_a_turn() {
         key: &key,
         narrow: &narrow,
     };
-    let append = |body: serde_json::Value| {
+    let append = |body: &serde_json::Value| {
         db.append_session_turn_narrowing_prior(
             &session.id,
             "messages",
-            &body,
+            body,
             (None, &TurnEffortPatch::Unchanged),
             (None, &prior, None),
             TurnOrigin::Owner,
@@ -673,11 +673,12 @@ fn prior_flag_narrowing_commits_only_when_the_append_adds_a_turn() {
     };
     let flag = || db.get_policy_flag(&key).expect("read flag");
 
-    append(json!({ "text": "first", "clientMessageId": "cm-prior" })).expect("first turn");
+    let original = json!({ "text": "first", "clientMessageId": "cm-prior" });
+    append(&original).expect("first turn");
     assert_eq!(flag(), None);
 
     db.set_policy_flag(&key, "owner:1").expect("seed flag");
-    let rejected = append(json!({ "text": "busy", "whenBusy": "reject" }))
+    let rejected = append(&json!({ "text": "busy", "whenBusy": "reject" }))
         .expect_err("reject while a turn is active");
     assert!(matches!(
         rejected,
@@ -688,12 +689,22 @@ fn prior_flag_narrowing_commits_only_when_the_append_adds_a_turn() {
     ));
     assert_eq!(flag().as_deref(), Some("owner:1"));
 
-    let duplicate = append(json!({ "text": "again", "clientMessageId": "cm-prior" }))
-        .expect("duplicate message");
+    let conflict = append(&json!({ "text": "again", "clientMessageId": "cm-prior" }))
+        .expect_err("same key with different text");
+    assert!(matches!(
+        conflict,
+        DbError::Conflict {
+            code: "idempotency_key_conflict",
+            ..
+        }
+    ));
+    assert_eq!(flag().as_deref(), Some("owner:1"));
+
+    let duplicate = append(&original).expect("duplicate message");
     assert_eq!(duplicate["duplicate"], true);
     assert_eq!(flag().as_deref(), Some("owner:1"));
 
-    append(json!({ "text": "accepted" })).expect("accepted turn");
+    append(&json!({ "text": "accepted" })).expect("accepted turn");
     assert_eq!(flag().as_deref(), Some("owner:1+narrowed"));
 }
 

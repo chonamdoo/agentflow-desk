@@ -63,6 +63,7 @@ import com.agentflow.mobile.core.designsystem.components.SectionLabel
 import com.agentflow.mobile.core.designsystem.components.StatusPill
 import com.agentflow.mobile.core.designsystem.components.innerTopHighlight
 import com.agentflow.mobile.core.designsystem.icons.DsIcons
+import com.agentflow.mobile.core.designsystem.theme.AgentFlowLightColors
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowMotion
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowRadius
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowTokens
@@ -109,7 +110,7 @@ private fun Modifier.lift1Shadow(
     scale: Float = 1f,
     elevation: Dp = 2.dp,
 ): Modifier {
-    val shadowColor = if (isDark) Color.Black.copy(alpha = 0.55f) else Color(0xFF12151B).copy(alpha = 0.14f)
+    val shadowColor = if (isDark) Color.Black.copy(alpha = 0.55f) else AgentFlowLightColors.fg.copy(alpha = 0.14f)
     return graphicsLayer {
         scaleX = scale
         scaleY = scale

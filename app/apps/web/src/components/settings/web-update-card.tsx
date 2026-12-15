@@ -1,6 +1,14 @@
 import { CODEDEN_VERSION, type UpdateStatus } from "@codeden/contracts";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
-import { AlertTriangle, Check, ChevronRight, Download, ExternalLink } from "lucide-react";
+import {
+  AlertTriangle,
+  Check,
+  ChevronRight,
+  Download,
+  ExternalLink,
+  Info,
+  WifiOff,
+} from "lucide-react";
 import { useCallback, useRef, useState } from "react";
 import { useSettings } from "@/components/settings/settings-ui";
 import { Button } from "@/components/ui/button";
@@ -134,29 +142,40 @@ export function WebUpdateCard({
 
   const isAvailable = evaluation.phase === "available";
   const isCurrent = evaluation.phase === "current";
+  const isUnverified = evaluation.phase === "unverified";
+  const isOffline = evaluation.phase === "offline";
   const isError = evaluation.phase === "error";
   const isDisabled = evaluation.phase === "disabled";
   const isBusy = evaluation.phase === "checking";
+  const isNeutralMark = isError || isOffline || isUnverified || isDisabled;
 
   const title = isBusy
     ? t("settings.updates.titleChecking")
-    : isError
-      ? t("settings.updates.titleError")
-      : isDisabled
-        ? t("settings.updates.titleDisabled")
-        : isCurrent
-          ? t("settings.updates.titleCurrent")
-          : t("settings.updates.titleAvailable");
+    : isOffline
+      ? t("settings.updates.titleOffline")
+      : isError
+        ? t("settings.updates.titleError")
+        : isUnverified
+          ? t("settings.updates.titleUnverified")
+          : isDisabled
+            ? t("settings.updates.titleDisabled")
+            : isCurrent
+              ? t("settings.updates.titleCurrent")
+              : t("settings.updates.titleAvailable");
 
   const copy = isBusy
     ? t("settings.updates.copyChecking")
-    : isError
-      ? t("settings.updates.copyError")
-      : isDisabled
-        ? t("settings.updates.copyDisabled")
-        : isCurrent
-          ? t("settings.updates.copyCurrent")
-          : t("settings.updates.copyAvailable");
+    : isOffline
+      ? t("settings.updates.copyOffline")
+      : isError
+        ? t("settings.updates.copyError")
+        : isUnverified
+          ? t("settings.updates.copyUnverified")
+          : isDisabled
+            ? t("settings.updates.copyDisabled")
+            : isCurrent
+              ? t("settings.updates.copyCurrent")
+              : t("settings.updates.copyAvailable");
 
   const sourceBadge =
     status?.source === "source"
@@ -198,19 +217,23 @@ export function WebUpdateCard({
             data-testid="web-update-mark"
             className={cn(
               "flex size-[var(--s8u)] shrink-0 items-center justify-center rounded-[var(--r-lg)]",
-              isError || isDisabled
+              isNeutralMark
                 ? "bg-[var(--s2,var(--muted))] text-[var(--fg,var(--foreground))]"
                 : "bg-[color-mix(in_oklch,var(--ember)_15%,transparent)] text-[var(--ember)]",
             )}
           >
             {isCurrent ? (
               <Check className="size-[var(--sz-icon-lg)]" strokeWidth={1.8} aria-hidden="true" />
-            ) : isError || isDisabled ? (
+            ) : isOffline ? (
+              <WifiOff className="size-[var(--sz-icon-lg)]" strokeWidth={1.8} aria-hidden="true" />
+            ) : isError ? (
               <AlertTriangle
                 className="size-[var(--sz-icon-lg)]"
                 strokeWidth={1.8}
                 aria-hidden="true"
               />
+            ) : isUnverified || isDisabled ? (
+              <Info className="size-[var(--sz-icon-lg)]" strokeWidth={1.8} aria-hidden="true" />
             ) : (
               <Download className="size-[var(--sz-icon-lg)]" strokeWidth={1.8} aria-hidden="true" />
             )}
@@ -249,7 +272,7 @@ export function WebUpdateCard({
 
         <div data-testid="web-update-copy" className="text-[var(--fg3,var(--muted-foreground))]">
           {copy}
-          {isError && evaluation.errorMessage && (
+          {(isError || isOffline) && evaluation.errorMessage && (
             <div
               data-testid="web-update-error-detail"
               className="mt-[var(--s1u)] text-[length:var(--t-2xs)] text-[var(--fg3,var(--muted-foreground))]"
@@ -257,7 +280,7 @@ export function WebUpdateCard({
               {evaluation.errorMessage}
             </div>
           )}
-          {isError && evaluation.lastKnownLatest && (
+          {(isError || isOffline || isUnverified) && evaluation.lastKnownLatest && (
             <div
               data-testid="web-update-last-success"
               className="mt-[var(--s1u)] text-[length:var(--t-2xs)] text-[var(--fg3,var(--muted-foreground))] tabular-nums"
@@ -361,7 +384,9 @@ export function WebUpdateCard({
               onClick={() => void handleCheckUpdates()}
               className="min-h-[var(--sz-control-lg)] gap-[var(--s2_5u)] rounded-[var(--r-lg)] px-[var(--s4u)] text-[length:var(--t-body)] font-semibold"
             >
-              {isError ? t("settings.updates.retryBtn") : t("settings.updates.checkBtn")}
+              {isError || isOffline
+                ? t("settings.updates.retryBtn")
+                : t("settings.updates.checkBtn")}
             </Button>
           )}
         </div>
