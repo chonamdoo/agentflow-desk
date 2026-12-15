@@ -210,6 +210,39 @@ describe("D2-B BotRoutingPanel UX overhaul", () => {
     expect(saved?.model).toBe("gpt-6.3");
   });
 
+  it("drops the account link when the binding id or the harness changes", async () => {
+    const client = createMockClient();
+    await client.upsertProviderBinding("linked-codex", {
+      harness: "codex",
+      model: "gpt-6.2",
+      authMode: "host_cli_login",
+      accountId: "acc-linked",
+    });
+    const upsertSpy = vi.spyOn(client, "upsertProviderBinding");
+
+    renderWithClient(<BotRoutingPanel botId="bot-linked-drop" />, client);
+    const panel = await openRoutingPanel("en");
+    const form = () => within(panel).getByTestId("binding-model-input").closest("form") as Element;
+
+    fireEvent.click(within(panel).getByText("linked-codex"));
+    fireEvent.change(within(panel).getByTestId("binding-id-input"), {
+      target: { value: "linked-codex-renamed" },
+    });
+    fireEvent.submit(form());
+    await waitFor(() => expect(upsertSpy).toHaveBeenCalledTimes(1));
+    expect(upsertSpy.mock.calls[0]?.[0]).toBe("linked-codex-renamed");
+    expect(upsertSpy.mock.calls[0]?.[1]).not.toHaveProperty("accountId");
+
+    fireEvent.click(within(panel).getByText("linked-codex"));
+    fireEvent.change(within(panel).getByTestId("binding-harness-select"), {
+      target: { value: "claude-code" },
+    });
+    fireEvent.submit(form());
+    await waitFor(() => expect(upsertSpy).toHaveBeenCalledTimes(2));
+    expect(upsertSpy.mock.calls[1]?.[1].harness).toBe("claude-code");
+    expect(upsertSpy.mock.calls[1]?.[1]).not.toHaveProperty("accountId");
+  });
+
   it("applies quick role presets cleanly with empty bindings and keeps existing testids intact", async () => {
     act(() => useLocaleStore.getState().setLanguage("ko"));
     const client = createMockClient();

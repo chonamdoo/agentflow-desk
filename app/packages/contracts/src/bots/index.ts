@@ -83,6 +83,7 @@ export {
   GuardModeSchema,
   type HarnessId,
   HarnessIdSchema,
+  isDirectApiHarness,
   isHighRiskGuardKey,
   isValidIanaTimeZone,
   P45_ACTION_CLASSES,

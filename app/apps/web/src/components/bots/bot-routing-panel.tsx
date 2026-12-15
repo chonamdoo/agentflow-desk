@@ -373,7 +373,7 @@ export function BotRoutingPanel({ botId, estopActive = false }: BotRoutingPanelP
   const [adapter, setAdapter] = useState("");
   const [endpoint, setEndpoint] = useState("");
   const [vaultRef, setVaultRef] = useState("");
-  const [accountId, setAccountId] = useState<string | null>(null);
+  const [editSource, setEditSource] = useState<ProviderBinding | null>(null);
   const [bindingBusy, setBindingBusy] = useState(false);
   const [bindingError, setBindingError] = useState<LocalizedMessage | null>(null);
   const [bindingNotice, setBindingNotice] = useState<BindingNoticeState | null>(null);
@@ -478,7 +478,7 @@ export function BotRoutingPanel({ botId, estopActive = false }: BotRoutingPanelP
     setAdapter(binding.adapter ?? "");
     setEndpoint(binding.endpoint ?? "");
     setVaultRef(binding.vaultRef ?? "");
-    setAccountId(binding.accountId ?? null);
+    setEditSource(binding);
     setBindingError(null);
     setBindingNotice(null);
     setLastSavedCopyId(null);
@@ -495,7 +495,12 @@ export function BotRoutingPanel({ botId, estopActive = false }: BotRoutingPanelP
       adapter: adapter.trim(),
       endpoint: endpoint.trim(),
       vaultRef: vaultRef.trim(),
-      accountId,
+      accountId:
+        editSource !== null &&
+        editSource.bindingId === targetBindingId &&
+        editSource.harness === harness
+          ? (editSource.accountId ?? null)
+          : null,
     });
     if (!validation.ok) {
       setBindingError(validation.error);
@@ -516,6 +521,7 @@ export function BotRoutingPanel({ botId, estopActive = false }: BotRoutingPanelP
           ? { adapter: validation.binding.adapter }
           : {}),
       });
+      setEditSource(saved);
       setBindings((prev) =>
         [...prev.filter((item) => item.bindingId !== saved.bindingId), saved].sort((a, b) =>
           a.bindingId.localeCompare(b.bindingId),

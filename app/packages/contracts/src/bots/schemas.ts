@@ -122,6 +122,9 @@ const DIRECT_API_HARNESS_IDS = [
   "google-generate-content",
 ] as const;
 const DIRECT_API_HARNESSES = new Set<string>(DIRECT_API_HARNESS_IDS);
+export function isDirectApiHarness(harness: string): boolean {
+  return DIRECT_API_HARNESSES.has(harness);
+}
 
 export const HarnessIdSchema = z.enum([
   "claude-code",

@@ -15,6 +15,7 @@ import {
 } from "@codeden/contracts/bots";
 import type { BotRouteStepRecord, CodeDenClient } from "../client";
 import { mockAuthApi, mockNetworkApi } from "../network-api";
+import { providerBindingRequestBody } from "../provider-binding-body";
 import { mockUpdatesApi } from "../updates-api";
 import { mockTerminal } from "./channels";
 import { ciFailureShot, contrastComparison, generatedIllustration } from "./fixtures/images";
@@ -331,16 +332,9 @@ export function workbenchApi(world: MockWorld): WorkbenchApi {
     listProviderBindings: () =>
       delay([...providerBindings.values()].sort((a, b) => a.bindingId.localeCompare(b.bindingId))),
     async upsertProviderBinding(bindingId, body) {
-      const parsed = ProviderBindingRequestSchema.parse({
-        bindingId,
-        harness: body.harness,
-        model: body.model,
-        authMode: body.authMode,
-        ...(body.accountId != null ? { accountId: body.accountId } : {}),
-        vaultRef: body.vaultRef ?? null,
-        endpoint: body.endpoint ?? null,
-        ...(body.adapter !== undefined ? { adapter: body.adapter } : {}),
-      });
+      const parsed = ProviderBindingRequestSchema.parse(
+        providerBindingRequestBody(bindingId, body),
+      );
       const endpointErr = validateProviderEndpoint(
         parsed.harness,
         parsed.endpoint ?? null,
