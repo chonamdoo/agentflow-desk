@@ -105,6 +105,21 @@ pm_never_ends 깨어난 PM 턴이 끝나지 않음               상태      140
     기대 성질 R4: 나옴  그 밖의 성질·순환: 안 나옴
 no_target_epoch 전달 때 target_epoch 비교 끔       상태      363  전이       684  반례: R5
     기대 성질 R5: 나옴  그 밖의 성질·순환: 안 나옴
-변이 검출: 47 / 47
-성질별 반례가 나온 설정이 있는 성질: 20 / 20
+== 17d: LS8 Swarm 읽기 전용 충돌 경고 (Class B 비간섭 · AfWorker 미첨부) ==
+설계(LS8 읽기 전용 경고·AfWorker 미첨부)                상태      257  전이       256  반례 0
+-- 변이: 지정한 성질만 반례가 나와야 한다
+attach_af_worker_lsp AfWorker에 LSP 부착 허용     상태      257  전이       384  반례: L1
+    기대 성질 L1: 나옴  그 밖의 성질·순환: 안 나옴
+advisory_mutates_ledger 경고가 af 원장·run.done·병합을 변경 상태      257  전이       266  반례: L2
+    기대 성질 L2: 나옴  그 밖의 성질·순환: 안 나옴
+stale_or_diverged_reports_unrelated 기준 불일치·stale을 무관 수정으로 오분류 상태      257  전이       304  반례: L3
+    기대 성질 L3: 나옴  그 밖의 성질·순환: 안 나옴
+partial_reports_unrelated LSP 비활성·부분 분석을 무관 수정으로 오분류 상태      257  전이       260  반례: L3
+    기대 성질 L3: 나옴  그 밖의 성질·순환: 안 나옴
+advisory_clears_class_a_hold 무관 수정 경고가 Class A 보류를 해제 상태      257  전이       257  반례: L3
+    기대 성질 L3: 나옴  그 밖의 성질·순환: 안 나옴
+spawn_lsp_under_estop_or_b_off E-Stop·AFDESK_B_OFF 상태에서 LSP 기동 상태      257  전이       324  반례: L4
+    기대 성질 L4: 나옴  그 밖의 성질·순환: 안 나옴
+변이 검출: 53 / 53
+성질별 반례가 나온 설정이 있는 성질: 24 / 24
 결과: 기대대로
