@@ -1,9 +1,11 @@
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex as StdMutex, OnceLock};
 
+use af_desk_db::migrate::{DbError, DeskDb};
+use af_desk_db::qa_oncall_repro::OncallReproDispatch;
 use af_redact::{
     inspect_text_clean, redact_sensitive_text_untruncated, redact_url_value, sha256_hex,
     sha256_short_hex,
@@ -44,11 +46,8 @@ const MAX_SIGNALS_PER_KIND: usize = 12;
 const ONCALL_SUBDIR: &str = "oncall-repro";
 const ONCALL_ARTIFACTS_SUBDIR: &str = "artifacts";
 const REPRO_RUNS_FILE: &str = "runs.json";
-const DEFAULT_REPRO_LEASE_TTL_MS: i64 = 60_000;
-const MIN_REPRO_LEASE_TTL_MS: i64 = 50;
-const MAX_REPRO_LEASE_TTL_MS: i64 = 3_600_000;
 const MAX_DEDUPE_KEY_CHARS: usize = 128;
-const MAX_DEVICE_ID_CHARS: usize = 128;
+const MAX_NODE_ID_CHARS: usize = 128;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -77,44 +76,6 @@ pub enum ReproApprovalStatus {
     Rejected,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum ReproLeaseStatus {
-    Active,
-    Completed,
-    Failed,
-    TimedOut,
-    Cleaned,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ReproLeaseBinding {
-    pub lease_id: String,
-    pub generation: u64,
-    pub device_id: String,
-    pub execution_id: String,
-    pub claimed_at: String,
-    pub expires_at_ms: i64,
-    pub status: ReproLeaseStatus,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub reassign_reason: Option<String>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct ReproExecutionResult {
-    pub lease_id: String,
-    pub generation: u64,
-    pub device_id: String,
-    pub execution_id: String,
-    pub outcome: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub summary: Option<String>,
-    pub recorded_at: String,
-    pub not_af_run_done: bool,
-}
-
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ReproCleanupReceipt {
@@ -126,6 +87,10 @@ pub struct ReproCleanupReceipt {
     pub device_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub execution_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub qa_request_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lease_state: Option<String>,
     pub artifacts_removed: usize,
 }
 
@@ -192,17 +157,77 @@ pub struct OncallReproPlan {
     pub evidence_receipt: ReproEvidenceReceipt,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dedupe_key: Option<String>,
-    #[serde(default)]
-    pub lease_generation: u64,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub active_lease: Option<ReproLeaseBinding>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub execution_result: Option<ReproExecutionResult>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cleanup_receipt: Option<ReproCleanupReceipt>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OncallReproPlanView {
+    #[serde(flatten)]
+    pub plan: OncallReproPlan,
+    pub lease_generation: i64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub active_lease: Option<serde_json::Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub execution_result: Option<serde_json::Value>,
+}
+
+impl OncallReproPlanView {
+    fn from_binding(plan: OncallReproPlan, binding: Option<&serde_json::Value>) -> Self {
+        let sanitized = binding.map(sanitize_binding);
+        let binding = sanitized.as_ref();
+        let lease_generation = binding
+            .and_then(|b| b.get("generation"))
+            .and_then(serde_json::Value::as_i64)
+            .unwrap_or(0);
+        let active_lease = binding.filter(|_| lease_generation > 0).cloned();
+        let execution_result = binding.and_then(|b| {
+            let outcome = b.get("outcome").and_then(serde_json::Value::as_str)?;
+            Some(json!({
+                "qaRequestId": b["requestId"],
+                "generation": b["generation"],
+                "nodeId": b["nodeId"],
+                "deviceId": b["deviceId"],
+                "executionId": b["executionId"],
+                "leaseId": b["leaseId"],
+                "verdict": b["verdict"],
+                "code": b["code"],
+                "outcome": outcome,
+                "recordedAt": b["updatedAt"],
+                "notAfRunDone": true,
+            }))
+        });
+        Self {
+            plan,
+            lease_generation,
+            active_lease,
+            execution_result,
+        }
+    }
+}
+
+fn sanitize_binding(binding: &serde_json::Value) -> serde_json::Value {
+    let mut clean = binding.clone();
+    if let Some(map) = clean.as_object_mut() {
+        for key in [
+            "code",
+            "reasonCode",
+            "verdict",
+            "deviceId",
+            "nodeId",
+            "targetNodeId",
+        ] {
+            if let Some(serde_json::Value::String(raw)) = map.get(key) {
+                let bounded = redact_and_bound_text(raw, MAX_NODE_ID_CHARS).0;
+                map.insert(key.to_string(), json!(bounded));
+            }
+        }
+    }
+    clean
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct OncallReproRunsResponse {
     pub schema_version: String,
@@ -211,7 +236,7 @@ pub struct OncallReproRunsResponse {
     pub awaiting_approval: usize,
     pub approved: usize,
     pub rejected: usize,
-    pub runs: Vec<OncallReproPlan>,
+    pub runs: Vec<OncallReproPlanView>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -243,21 +268,9 @@ struct ReproDecisionRequest {
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct ReproLeaseRequest {
-    device_id: String,
-    ttl_ms: Option<i64>,
+    node_id: String,
+    project_id: String,
     force_reassign: Option<bool>,
-    reassign_reason: Option<String>,
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct ReproResultRequest {
-    lease_id: String,
-    generation: u64,
-    device_id: String,
-    execution_id: String,
-    outcome: String,
-    summary: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -281,6 +294,14 @@ struct OncallError {
 }
 
 impl OncallError {
+    fn qa_db_unavailable() -> Self {
+        Self {
+            status: StatusCode::SERVICE_UNAVAILABLE,
+            code: "qa_db_unavailable",
+            message: "The QA lease store is not available on this server.".to_string(),
+        }
+    }
+
     fn bad_request(code: &'static str, message: impl Into<String>) -> Self {
         Self {
             status: StatusCode::BAD_REQUEST,
@@ -328,10 +349,26 @@ impl OncallError {
             message: message.into(),
         }
     }
+
+    fn from_db(err: DbError) -> Self {
+        match err {
+            DbError::NotFound { code, message } => Self::not_found(code, message),
+            DbError::InvalidInput { code, message } => Self::bad_request(code, message),
+            DbError::Conflict { code, message } => Self::conflict(code, message),
+            DbError::Forbidden { code, message } => Self::forbidden(code, message),
+            DbError::Gone { code, message } => Self {
+                status: StatusCode::GONE,
+                code,
+                message,
+            },
+            other => Self::internal("qa_lease_store_failed", other.to_string()),
+        }
+    }
 }
 
 pub struct OncallReproContext<'a> {
     pub data_dir: &'a Path,
+    pub db: Option<&'a Arc<DeskDb>>,
     pub host_mode: HostMode,
     pub actor: &'a str,
     pub raw_query: Option<&'a str>,
@@ -433,19 +470,6 @@ pub async fn try_handle_oncall_repro(
             ctx.csp_host,
             ctx.skip_csp,
         )),
-        (&Method::POST, ["repro-runs", plan_id, "result"]) => {
-            if ctx.host_mode == HostMode::BootHold {
-                return Some(boot_hold_response(ctx.csp_host, ctx.skip_csp));
-            }
-            Some(handle_record_repro_result(plan_id, ctx).await)
-        }
-        (_, ["repro-runs", _, "result"]) => Some(json_error_opts(
-            StatusCode::METHOD_NOT_ALLOWED,
-            "method_not_allowed",
-            "POST is required for /api/oncall/repro-runs/{planId}/result",
-            ctx.csp_host,
-            ctx.skip_csp,
-        )),
         (&Method::POST, ["repro-runs", plan_id, "cleanup"]) => {
             if ctx.host_mode == HostMode::BootHold {
                 return Some(boot_hold_response(ctx.csp_host, ctx.skip_csp));
@@ -502,29 +526,86 @@ async fn handle_create_repro_plan(ctx: &OncallReproContext<'_>) -> Response<Full
         return error_response(err, ctx);
     }
 
-    let lock = lock_for_data_dir(ctx.data_dir);
-    let _guard = lock.lock().await;
+    let guard = lock_for_data_dir(ctx.data_dir).lock_owned().await;
+    let bindings = match load_qa_bindings(ctx.db).await {
+        Ok(b) => b,
+        Err(err) => return error_response(err, ctx),
+    };
+    let protected: HashSet<String> = bindings
+        .iter()
+        .filter(|(_, b)| binding_has_open_attempt(b))
+        .map(|(plan_id, _)| plan_id.clone())
+        .collect();
+    let reserved: HashSet<String> = bindings.keys().cloned().collect();
     let data_dir = ctx.data_dir.to_path_buf();
     let plan_to_store = plan.clone();
-    let persist_res =
-        tokio::task::spawn_blocking(move || persist_new_plan(&data_dir, plan_to_store))
-            .await
-            .map_err(|err| OncallError::internal("task_join_failed", err.to_string()))
-            .and_then(|inner| inner);
+    let evict_db = ctx.db.map(Arc::clone);
+    let persist_res = tokio::task::spawn_blocking(move || {
+        let _held = guard;
+        let stored = persist_new_plan(
+            &data_dir,
+            plan_to_store,
+            &PlanGuards {
+                protected: &protected,
+                reserved: &reserved,
+            },
+        )?;
+        if let (Some(evicted), Some(db)) = (stored.2.as_deref(), evict_db.as_ref())
+            && let Err(err) = db.close_oncall_repro_request(evicted)
+        {
+            eprintln!(
+                "oncall repro: closing the QA request of evicted plan {evicted} failed: {err}"
+            );
+        }
+        Ok(stored)
+    })
+    .await
+    .map_err(|err| OncallError::internal("task_join_failed", err.to_string()))
+    .and_then(|inner| inner);
 
     match persist_res {
-        Ok((stored_plan, deduplicated)) => json_response_opts(
-            if deduplicated {
-                StatusCode::OK
-            } else {
-                StatusCode::CREATED
-            },
-            &json!({ "plan": stored_plan, "deduplicated": deduplicated }),
-            ctx.csp_host,
-            ctx.skip_csp,
-        ),
+        Ok((stored_plan, deduplicated, _)) => {
+            let binding = bindings.get(&stored_plan.plan_id).cloned();
+            let view = OncallReproPlanView::from_binding(stored_plan, binding.as_ref());
+            json_response_opts(
+                if deduplicated {
+                    StatusCode::OK
+                } else {
+                    StatusCode::CREATED
+                },
+                &json!({ "plan": view, "deduplicated": deduplicated }),
+                ctx.csp_host,
+                ctx.skip_csp,
+            )
+        }
         Err(err) => error_response(err, ctx),
     }
+}
+
+fn binding_has_open_attempt(binding: &serde_json::Value) -> bool {
+    binding
+        .get("requestState")
+        .and_then(serde_json::Value::as_str)
+        != Some("closed")
+        && matches!(
+            binding
+                .get("attemptState")
+                .and_then(serde_json::Value::as_str),
+            Some("queued" | "leased" | "running")
+        )
+}
+
+async fn load_qa_bindings(
+    db: Option<&Arc<DeskDb>>,
+) -> Result<HashMap<String, serde_json::Value>, OncallError> {
+    let Some(db) = db else {
+        return Ok(HashMap::new());
+    };
+    let db = Arc::clone(db);
+    tokio::task::spawn_blocking(move || db.oncall_repro_bindings())
+        .await
+        .map_err(|err| OncallError::internal("task_join_failed", err.to_string()))?
+        .map_err(OncallError::from_db)
 }
 
 async fn handle_list_repro_runs(ctx: &OncallReproContext<'_>) -> Response<Full<Bytes>> {
@@ -546,6 +627,10 @@ async fn handle_list_repro_runs(ctx: &OncallReproContext<'_>) -> Response<Full<B
         Ok(runs) => runs,
         Err(err) => return error_response(err, ctx),
     };
+    let bindings = match load_qa_bindings(ctx.db).await {
+        Ok(b) => b,
+        Err(err) => return error_response(err, ctx),
+    };
 
     for plan in &mut runs {
         sanitize_loaded_plan(plan);
@@ -564,7 +649,14 @@ async fn handle_list_repro_runs(ctx: &OncallReproContext<'_>) -> Response<Full<B
         .filter(|r| r.approval_status == ReproApprovalStatus::Rejected)
         .count();
     let total = runs.len();
-    let limited_runs = runs.into_iter().take(limit).collect();
+    let limited_runs = runs
+        .into_iter()
+        .take(limit)
+        .map(|plan| {
+            let binding = bindings.get(&plan.plan_id).cloned();
+            OncallReproPlanView::from_binding(plan, binding.as_ref())
+        })
+        .collect();
 
     let payload = OncallReproRunsResponse {
         schema_version: ONCALL_REPRO_SCHEMA_VERSION.to_string(),
@@ -645,11 +737,11 @@ async fn handle_decide_repro_run(
         .filter(|s| !s.is_empty());
     let clean_actor = redact_and_bound_text(ctx.actor, 120).0;
 
-    let lock = lock_for_data_dir(ctx.data_dir);
-    let _guard = lock.lock().await;
+    let guard = lock_for_data_dir(ctx.data_dir).lock_owned().await;
     let data_dir = ctx.data_dir.to_path_buf();
     let owned_plan_id = plan_id.to_string();
     let update_res = tokio::task::spawn_blocking(move || {
+        let _held = guard;
         apply_plan_decision(
             &data_dir,
             &owned_plan_id,
@@ -663,12 +755,18 @@ async fn handle_decide_repro_run(
     .and_then(|inner| inner);
 
     match update_res {
-        Ok(updated) => json_response_opts(
-            StatusCode::OK,
-            &json!({ "plan": updated }),
-            ctx.csp_host,
-            ctx.skip_csp,
-        ),
+        Ok(updated) => {
+            let binding = match load_qa_bindings(ctx.db).await {
+                Ok(b) => b.get(&updated.plan_id).cloned(),
+                Err(err) => return error_response(err, ctx),
+            };
+            json_response_opts(
+                StatusCode::OK,
+                &json!({ "plan": OncallReproPlanView::from_binding(updated, binding.as_ref()) }),
+                ctx.csp_host,
+                ctx.skip_csp,
+            )
+        }
         Err(err) => error_response(err, ctx),
     }
 }
@@ -715,58 +813,134 @@ async fn handle_claim_repro_lease(
             );
         }
     };
-    let device_id = req.device_id.trim().to_string();
-    if !is_valid_safe_identifier(&device_id, MAX_DEVICE_ID_CHARS) {
+    let node_id = req.node_id.trim().to_string();
+    if !is_valid_safe_identifier(&node_id, MAX_NODE_ID_CHARS) {
         return error_response(
             OncallError::bad_request(
-                "invalid_device_id",
-                "deviceId must be 1..=128 safe ASCII characters.",
+                "invalid_node_id",
+                "nodeId must be 1..=128 safe ASCII characters.",
             ),
             ctx,
         );
     }
-    let ttl_ms = req.ttl_ms.unwrap_or(DEFAULT_REPRO_LEASE_TTL_MS);
-    if !(MIN_REPRO_LEASE_TTL_MS..=MAX_REPRO_LEASE_TTL_MS).contains(&ttl_ms) {
+    let project_id = req.project_id.trim().to_string();
+    if !is_valid_safe_identifier(&project_id, MAX_NODE_ID_CHARS) {
         return error_response(
             OncallError::bad_request(
-                "invalid_ttl_ms",
-                format!(
-                    "ttlMs must be between {MIN_REPRO_LEASE_TTL_MS} and {MAX_REPRO_LEASE_TTL_MS}."
-                ),
+                "invalid_project_id",
+                "projectId must be 1..=128 safe ASCII characters.",
             ),
             ctx,
         );
     }
     let force_reassign = req.force_reassign.unwrap_or(false);
-    let reassign_reason = req
-        .reassign_reason
-        .map(|raw| redact_and_bound_text(&raw, MAX_REASON_CHARS).0)
-        .filter(|s| !s.is_empty());
+    let Some((approved_by, approved_by_kind)) = approver_label_and_kind(ctx.actor) else {
+        return error_response(
+            OncallError::forbidden(
+                "owner_approval_required",
+                "Only a desktop owner or ssh-attach session may claim or reassign repro leases.",
+            ),
+            ctx,
+        );
+    };
 
-    let lock = lock_for_data_dir(ctx.data_dir);
-    let _guard = lock.lock().await;
+    let guard = lock_for_data_dir(ctx.data_dir).lock_owned().await;
     let data_dir = ctx.data_dir.to_path_buf();
     let owned_plan_id = plan_id.to_string();
-    let res = tokio::task::spawn_blocking(move || {
-        claim_plan_lease(
-            &data_dir,
-            &owned_plan_id,
-            device_id,
-            ttl_ms,
-            force_reassign,
-            reassign_reason,
-        )
+    let plan = match tokio::task::spawn_blocking(move || {
+        load_plan_for_dispatch(&data_dir, &owned_plan_id)
     })
     .await
     .map_err(|err| OncallError::internal("task_join_failed", err.to_string()))
-    .and_then(|inner| inner);
+    .and_then(|inner| inner)
+    {
+        Ok(plan) => plan,
+        Err(err) => return error_response(err, ctx),
+    };
+    let platform = match plan.surface {
+        ReproSurface::Android => "android",
+        ReproSurface::Ios => "ios",
+        ReproSurface::Web | ReproSurface::Gpui | ReproSurface::Api => {
+            return crate::capability::unavailable_response_with_message(
+                crate::capability::Capability::OncallRepro,
+                crate::capability::Reason::UnsupportedPlatform,
+                "Only android and ios repro plans run on a real QA lease.",
+                ctx.csp_host,
+                ctx.skip_csp,
+            );
+        }
+    };
+    let Some(db) = ctx.db else {
+        return error_response(OncallError::qa_db_unavailable(), ctx);
+    };
+    let pinned_commit = match load_qa_bindings(ctx.db).await {
+        Ok(b) => b
+            .get(&plan.plan_id)
+            .and_then(|binding| binding.get("commitSha"))
+            .and_then(serde_json::Value::as_str)
+            .map(ToString::to_string),
+        Err(err) => return error_response(err, ctx),
+    };
+    let resolved = match pinned_commit {
+        Some(sha) => Some(sha),
+        None if plan.target_ref.trim().is_empty() || plan.target_ref.trim().starts_with('-') => {
+            None
+        }
+        None => {
+            let project_db = Arc::clone(db);
+            let lookup_project_id = project_id.clone();
+            let project_path = match tokio::task::spawn_blocking(move || {
+                project_db.get_project(&lookup_project_id)
+            })
+            .await
+            .map_err(|err| OncallError::internal("task_join_failed", err.to_string()))
+            .and_then(|inner| inner.map_err(OncallError::from_db))
+            {
+                Ok(project) => PathBuf::from(project.path),
+                Err(err) => return error_response(err, ctx),
+            };
+            crate::routes_batch3::derived_sessions::git_resolve_commit(
+                &project_path,
+                &plan.target_ref,
+            )
+            .await
+        }
+    };
+    let Some(commit_sha) = resolved else {
+        return error_response(
+            OncallError::conflict(
+                "repro_ref_unresolved",
+                "The repro targetRef could not be resolved to a commit in the project repository.",
+            ),
+            ctx,
+        );
+    };
+    let dispatch = OncallReproDispatch {
+        plan_id: plan.plan_id.clone(),
+        project_id,
+        platform: platform.to_string(),
+        commit_sha,
+        suite_version: plan.evidence_receipt.spec_sha256.clone(),
+        target_node_id: node_id,
+        approved_by,
+        approved_by_kind,
+        force_reassign,
+    };
+    let dispatch_db = Arc::clone(db);
+    let res = tokio::task::spawn_blocking(move || {
+        let _held = guard;
+        dispatch_db.dispatch_oncall_repro_attempt(&dispatch)
+    })
+    .await
+    .map_err(|err| OncallError::internal("task_join_failed", err.to_string()))
+    .and_then(|inner| inner.map_err(OncallError::from_db));
 
     match res {
-        Ok(updated) => {
-            let lease = updated.active_lease.clone();
+        Ok(binding) => {
+            let view = OncallReproPlanView::from_binding(plan, Some(&binding));
             json_response_opts(
                 StatusCode::OK,
-                &json!({ "plan": updated, "lease": lease }),
+                &json!({ "plan": view, "lease": sanitize_binding(&binding) }),
                 ctx.csp_host,
                 ctx.skip_csp,
             )
@@ -775,89 +949,19 @@ async fn handle_claim_repro_lease(
     }
 }
 
-async fn handle_record_repro_result(
-    plan_id: &str,
-    ctx: &OncallReproContext<'_>,
-) -> Response<Full<Bytes>> {
-    if !is_owner_approval_actor(ctx.actor) {
-        return error_response(
-            OncallError::forbidden(
-                "owner_approval_required",
-                "Only a desktop owner or ssh-attach session may record repro execution results.",
-            ),
-            ctx,
-        );
+fn approver_label_and_kind(actor: &str) -> Option<(String, String)> {
+    if actor.starts_with("desktop_owner:") {
+        return Some(("local-human".to_string(), "desktop_owner".to_string()));
     }
-    if !is_valid_plan_id(plan_id) {
-        return error_response(
-            OncallError::bad_request("invalid_plan_id", "Invalid repro plan identifier."),
-            ctx,
-        );
-    }
-    if ctx.body.len() > MAX_INCIDENT_TEXT_BYTES {
-        return error_response(
-            OncallError::bad_request("payload_too_large", "Result payload is too large."),
-            ctx,
-        );
-    }
-    let req: ReproResultRequest = match serde_json::from_slice(ctx.body) {
-        Ok(parsed) => parsed,
-        Err(_) => {
-            return error_response(
-                OncallError::bad_request("invalid_json", "Request body must be valid JSON."),
-                ctx,
-            );
-        }
-    };
-    let outcome = req.outcome.trim().to_ascii_lowercase();
-    if !matches!(
-        outcome.as_str(),
-        "reproduced" | "not_reproduced" | "failed" | "timed_out"
-    ) {
-        return error_response(
-            OncallError::bad_request(
-                "invalid_outcome",
-                "outcome must be one of reproduced, not_reproduced, failed, or timed_out.",
-            ),
-            ctx,
-        );
-    }
-    let summary = req
-        .summary
-        .map(|raw| redact_and_bound_text(&raw, MAX_SUMMARY_CHARS).0)
-        .filter(|s| !s.is_empty());
-
-    let lock = lock_for_data_dir(ctx.data_dir);
-    let _guard = lock.lock().await;
-    let data_dir = ctx.data_dir.to_path_buf();
-    let owned_plan_id = plan_id.to_string();
-    let res = tokio::task::spawn_blocking(move || {
-        record_plan_execution_result(
-            &data_dir,
-            &owned_plan_id,
-            ReproExecutionResultInput {
-                lease_id: req.lease_id.trim().to_string(),
-                generation: req.generation,
-                device_id: req.device_id.trim().to_string(),
-                execution_id: req.execution_id.trim().to_string(),
-                outcome,
-                summary,
-            },
-        )
+    actor.strip_prefix("ssh_attach:").map(|label| {
+        let clean = redact_and_bound_text(label, 120).0;
+        let shown = if clean.is_empty() {
+            "ssh-attach".to_string()
+        } else {
+            format!("ssh-attach:{clean}")
+        };
+        (shown, "ssh_attach".to_string())
     })
-    .await
-    .map_err(|err| OncallError::internal("task_join_failed", err.to_string()))
-    .and_then(|inner| inner);
-
-    match res {
-        Ok(updated) => json_response_opts(
-            StatusCode::OK,
-            &json!({ "plan": updated }),
-            ctx.csp_host,
-            ctx.skip_csp,
-        ),
-        Err(err) => error_response(err, ctx),
-    }
 }
 
 async fn handle_cleanup_repro_run(
@@ -902,25 +1006,65 @@ async fn handle_cleanup_repro_run(
             .filter(|s| !s.is_empty())
     };
 
-    let lock = lock_for_data_dir(ctx.data_dir);
-    let _guard = lock.lock().await;
+    let Some(close_db) = ctx.db.map(Arc::clone) else {
+        return error_response(OncallError::qa_db_unavailable(), ctx);
+    };
+    let guard = lock_for_data_dir(ctx.data_dir).lock_owned().await;
     let data_dir = ctx.data_dir.to_path_buf();
     let owned_plan_id = plan_id.to_string();
-    let res =
-        tokio::task::spawn_blocking(move || cleanup_plan_run(&data_dir, &owned_plan_id, reason))
-            .await
-            .map_err(|err| OncallError::internal("task_join_failed", err.to_string()))
-            .and_then(|inner| inner);
+    let res = tokio::task::spawn_blocking(move || {
+        let _held = guard;
+        cleanup_plan_run(&data_dir, &owned_plan_id, reason, |id| {
+            close_db
+                .close_oncall_repro_request(id)
+                .map_err(OncallError::from_db)
+        })
+    })
+    .await
+    .map_err(|err| OncallError::internal("task_join_failed", err.to_string()))
+    .and_then(|inner| inner);
 
     match res {
-        Ok(updated) => json_response_opts(
-            StatusCode::OK,
-            &json!({ "plan": updated, "cleanupReceipt": updated.cleanup_receipt }),
-            ctx.csp_host,
-            ctx.skip_csp,
-        ),
+        Ok((updated, binding)) => {
+            let receipt = updated.cleanup_receipt.clone();
+            let view = OncallReproPlanView::from_binding(updated, binding.as_ref());
+            json_response_opts(
+                StatusCode::OK,
+                &json!({ "plan": view, "cleanupReceipt": receipt }),
+                ctx.csp_host,
+                ctx.skip_csp,
+            )
+        }
         Err(err) => error_response(err, ctx),
     }
+}
+
+fn load_plan_for_dispatch(data_dir: &Path, plan_id: &str) -> Result<OncallReproPlan, OncallError> {
+    let mut runs = load_repro_runs(data_dir)?;
+    let Some(mut plan) = runs
+        .iter()
+        .position(|r| r.plan_id == plan_id)
+        .map(|idx| runs.swap_remove(idx))
+    else {
+        return Err(OncallError::not_found(
+            "plan_not_found",
+            format!("Repro plan '{plan_id}' was not found."),
+        ));
+    };
+    sanitize_loaded_plan(&mut plan);
+    if plan.approval_status != ReproApprovalStatus::ApprovedForSandbox {
+        return Err(OncallError::conflict(
+            "repro_not_approved",
+            "Repro plan must be owner-approved before claiming a QA execution lease.",
+        ));
+    }
+    if plan.cleanup_receipt.is_some() {
+        return Err(OncallError::conflict(
+            "plan_already_cleaned",
+            "Cleaned repro plan cannot claim a new execution lease.",
+        ));
+    }
+    Ok(plan)
 }
 
 fn parse_limit_param(raw: Option<&str>, max_limit: usize) -> Result<usize, OncallError> {
@@ -1117,20 +1261,6 @@ fn sanitize_loaded_plan(plan: &mut OncallReproPlan) {
     for step in &mut plan.steps {
         step.title = redact_and_bound_text(&step.title, MAX_TITLE_CHARS).0;
         step.action_summary = redact_and_bound_text(&step.action_summary, MAX_SUMMARY_CHARS).0;
-    }
-    if let Some(lease) = &mut plan.active_lease {
-        lease.reassign_reason = lease
-            .reassign_reason
-            .as_deref()
-            .map(|s| redact_and_bound_text(s, MAX_REASON_CHARS).0)
-            .filter(|s| !s.is_empty());
-    }
-    if let Some(result) = &mut plan.execution_result {
-        result.summary = result
-            .summary
-            .as_deref()
-            .map(|s| redact_and_bound_text(s, MAX_SUMMARY_CHARS).0)
-            .filter(|s| !s.is_empty());
     }
     if let Some(receipt) = &mut plan.cleanup_receipt {
         receipt.reason = receipt
@@ -1359,9 +1489,6 @@ fn build_repro_plan(req: ReproPlanRequest) -> Result<OncallReproPlan, OncallErro
         steps,
         evidence_receipt,
         dedupe_key,
-        lease_generation: 0,
-        active_lease: None,
-        execution_result: None,
         cleanup_receipt: None,
     })
 }
@@ -1975,16 +2102,16 @@ fn count_dir_entries(dir: &Path) -> usize {
     total
 }
 
-fn has_unexpired_active_lease(plan: &OncallReproPlan, now_ms: i64) -> bool {
-    plan.active_lease.as_ref().is_some_and(|lease| {
-        lease.status == ReproLeaseStatus::Active && now_ms < lease.expires_at_ms
-    })
+struct PlanGuards<'a> {
+    protected: &'a HashSet<String>,
+    reserved: &'a HashSet<String>,
 }
 
 fn persist_new_plan(
     data_dir: &Path,
     plan: OncallReproPlan,
-) -> Result<(OncallReproPlan, bool), OncallError> {
+    guards: &PlanGuards<'_>,
+) -> Result<(OncallReproPlan, bool, Option<String>), OncallError> {
     let mut runs = load_repro_runs(data_dir)?;
     for existing in &mut runs {
         sanitize_loaded_plan(existing);
@@ -1999,21 +2126,20 @@ fn persist_new_plan(
             (None, None) => r.evidence_receipt.spec_sha256 == plan.evidence_receipt.spec_sha256,
         }
     }) {
-        return Ok((existing.clone(), true));
+        return Ok((existing.clone(), true, None));
     }
-    let now_ms = Utc::now().timestamp_millis();
     let mut evicted_plan_id: Option<String> = None;
     if runs.len() >= MAX_REPRO_RUNS_STORED {
         let evict_idx = runs
             .iter()
             .rposition(|r| {
                 (r.cleanup_receipt.is_some() || r.approval_status == ReproApprovalStatus::Rejected)
-                    && !has_unexpired_active_lease(r, now_ms)
+                    && !guards.protected.contains(&r.plan_id)
             })
             .or_else(|| {
                 runs.iter().rposition(|r| {
                     r.approval_status != ReproApprovalStatus::AwaitingOwnerApproval
-                        && !has_unexpired_active_lease(r, now_ms)
+                        && !guards.protected.contains(&r.plan_id)
                 })
             });
         if let Some(idx) = evict_idx {
@@ -2027,17 +2153,18 @@ fn persist_new_plan(
         }
     }
     let mut stored = plan;
-    if runs.iter().any(|r| r.plan_id == stored.plan_id) {
+    if runs.iter().any(|r| r.plan_id == stored.plan_id) || guards.reserved.contains(&stored.plan_id)
+    {
         let suffix = &Uuid::new_v4().simple().to_string()[..8];
         stored.plan_id = format!("{}-{suffix}", stored.plan_id);
     }
     let created = stored.clone();
     runs.insert(0, stored);
     save_repro_runs(data_dir, &runs)?;
-    if let Some(evicted_id) = evicted_plan_id {
-        let _ = remove_plan_artifacts_dir(data_dir, &evicted_id);
+    if let Some(evicted_id) = evicted_plan_id.as_deref() {
+        let _ = remove_plan_artifacts_dir(data_dir, evicted_id);
     }
-    Ok((created, false))
+    Ok((created, false, evicted_plan_id))
 }
 
 fn apply_plan_decision(
@@ -2088,189 +2215,12 @@ fn apply_plan_decision(
     Ok(updated)
 }
 
-fn claim_plan_lease(
-    data_dir: &Path,
-    plan_id: &str,
-    device_id: String,
-    ttl_ms: i64,
-    force_reassign: bool,
-    reassign_reason: Option<String>,
-) -> Result<OncallReproPlan, OncallError> {
-    let mut runs = load_repro_runs(data_dir)?;
-    for existing in &mut runs {
-        sanitize_loaded_plan(existing);
-    }
-    let Some(entry) = runs.iter_mut().find(|r| r.plan_id == plan_id) else {
-        return Err(OncallError::not_found(
-            "plan_not_found",
-            format!("Repro plan '{plan_id}' was not found."),
-        ));
-    };
-    if entry.approval_status != ReproApprovalStatus::ApprovedForSandbox {
-        return Err(OncallError::conflict(
-            "repro_not_approved",
-            "Repro plan must be owner-approved before claiming a QA execution lease.",
-        ));
-    }
-    if entry.cleanup_receipt.is_some() {
-        return Err(OncallError::conflict(
-            "plan_already_cleaned",
-            "Cleaned repro plan cannot claim a new execution lease.",
-        ));
-    }
-    if entry
-        .active_lease
-        .as_ref()
-        .is_some_and(|lease| lease.status == ReproLeaseStatus::Completed)
-        || entry
-            .execution_result
-            .as_ref()
-            .is_some_and(|res| matches!(res.outcome.as_str(), "reproduced" | "not_reproduced"))
-    {
-        return Err(OncallError::conflict(
-            "repro_already_completed",
-            "Completed repro plan cannot claim a new execution lease.",
-        ));
-    }
-    let now = Utc::now();
-    let now_ms = now.timestamp_millis();
-    if let Some(active) = &entry.active_lease
-        && active.status == ReproLeaseStatus::Active
-        && now_ms < active.expires_at_ms
-        && !force_reassign
-    {
-        return Err(OncallError::conflict(
-            "lease_already_active",
-            "An unexpired QA execution lease is already active for this repro plan.",
-        ));
-    }
-    let next_gen = entry.lease_generation.saturating_add(1);
-    entry.lease_generation = next_gen;
-    let lease_id = format!("lease-{plan_id}-g{next_gen}");
-    let execution_id = format!(
-        "exec-{}-g{next_gen}",
-        &Uuid::new_v4().simple().to_string()[..12]
-    );
-    let now_rfc3339 = now.to_rfc3339();
-    entry.active_lease = Some(ReproLeaseBinding {
-        lease_id,
-        generation: next_gen,
-        device_id,
-        execution_id,
-        claimed_at: now_rfc3339.clone(),
-        expires_at_ms: now_ms.saturating_add(ttl_ms),
-        status: ReproLeaseStatus::Active,
-        reassign_reason,
-    });
-    entry.updated_at = now_rfc3339;
-    let updated = entry.clone();
-    verify_plan_clean_of_secrets(&updated)?;
-    save_repro_runs(data_dir, &runs)?;
-    Ok(updated)
-}
-
-struct ReproExecutionResultInput {
-    lease_id: String,
-    generation: u64,
-    device_id: String,
-    execution_id: String,
-    outcome: String,
-    summary: Option<String>,
-}
-
-fn record_plan_execution_result(
-    data_dir: &Path,
-    plan_id: &str,
-    input: ReproExecutionResultInput,
-) -> Result<OncallReproPlan, OncallError> {
-    let mut runs = load_repro_runs(data_dir)?;
-    for existing in &mut runs {
-        sanitize_loaded_plan(existing);
-    }
-    let Some(entry) = runs.iter_mut().find(|r| r.plan_id == plan_id) else {
-        return Err(OncallError::not_found(
-            "plan_not_found",
-            format!("Repro plan '{plan_id}' was not found."),
-        ));
-    };
-    if entry.approval_status != ReproApprovalStatus::ApprovedForSandbox {
-        return Err(OncallError::conflict(
-            "repro_not_approved",
-            "Repro plan is not approved for sandbox execution.",
-        ));
-    }
-    if entry.cleanup_receipt.is_some() {
-        return Err(OncallError::conflict(
-            "plan_already_cleaned",
-            "Repro plan has already been cleaned up; late result rejected.",
-        ));
-    }
-    let Some(active) = entry.active_lease.as_mut() else {
-        return Err(OncallError::conflict(
-            "no_active_lease",
-            "No QA execution lease is bound to this repro plan.",
-        ));
-    };
-    if input.generation != entry.lease_generation || input.generation != active.generation {
-        return Err(OncallError::conflict(
-            "stale_lease_generation",
-            format!(
-                "Stale lease generation {}; current generation is {}.",
-                input.generation, entry.lease_generation
-            ),
-        ));
-    }
-    if input.lease_id != active.lease_id
-        || input.device_id != active.device_id
-        || input.execution_id != active.execution_id
-    {
-        return Err(OncallError::conflict(
-            "lease_binding_mismatch",
-            "Result leaseId, deviceId, or executionId does not match the active QA lease.",
-        ));
-    }
-    if active.status != ReproLeaseStatus::Active {
-        return Err(OncallError::conflict(
-            "lease_not_active",
-            "Active lease has already finalized; duplicate or late result rejected.",
-        ));
-    }
-    let now = Utc::now();
-    let now_ms = now.timestamp_millis();
-    let now_rfc3339 = now.to_rfc3339();
-    if now_ms >= active.expires_at_ms {
-        return Err(OncallError::conflict(
-            "lease_expired",
-            "QA execution lease timed out before result arrived; late result rejected.",
-        ));
-    }
-    active.status = match input.outcome.as_str() {
-        "reproduced" | "not_reproduced" => ReproLeaseStatus::Completed,
-        "timed_out" => ReproLeaseStatus::TimedOut,
-        _ => ReproLeaseStatus::Failed,
-    };
-    entry.execution_result = Some(ReproExecutionResult {
-        lease_id: active.lease_id.clone(),
-        generation: active.generation,
-        device_id: active.device_id.clone(),
-        execution_id: active.execution_id.clone(),
-        outcome: input.outcome,
-        summary: input.summary,
-        recorded_at: now_rfc3339.clone(),
-        not_af_run_done: true,
-    });
-    entry.updated_at = now_rfc3339;
-    let updated = entry.clone();
-    verify_plan_clean_of_secrets(&updated)?;
-    save_repro_runs(data_dir, &runs)?;
-    Ok(updated)
-}
-
 fn cleanup_plan_run(
     data_dir: &Path,
     plan_id: &str,
     reason: Option<String>,
-) -> Result<OncallReproPlan, OncallError> {
+    close_qa_request: impl FnOnce(&str) -> Result<Option<serde_json::Value>, OncallError>,
+) -> Result<(OncallReproPlan, Option<serde_json::Value>), OncallError> {
     let mut runs = load_repro_runs(data_dir)?;
     for existing in &mut runs {
         sanitize_loaded_plan(existing);
@@ -2281,34 +2231,50 @@ fn cleanup_plan_run(
             format!("Repro plan '{plan_id}' was not found."),
         ));
     };
+    let binding = close_qa_request(plan_id)?.map(|b| sanitize_binding(&b));
     let artifacts_removed = remove_plan_artifacts_dir(data_dir, plan_id)?;
     if entry.cleanup_receipt.is_some() {
-        return Ok(entry.clone());
+        return Ok((entry.clone(), binding));
     }
     let now = Utc::now().to_rfc3339();
-    let (device_id, execution_id) = match entry.active_lease.as_mut() {
-        Some(active) => {
-            active.status = ReproLeaseStatus::Cleaned;
-            (
-                Some(active.device_id.clone()),
-                Some(active.execution_id.clone()),
-            )
-        }
-        None => (None, None),
+    let text = |key: &str| {
+        binding
+            .as_ref()
+            .and_then(|b| b.get(key))
+            .and_then(serde_json::Value::as_str)
+            .map(ToString::to_string)
     };
     entry.cleanup_receipt = Some(ReproCleanupReceipt {
         cleaned_at: now.clone(),
-        reason,
-        generation: entry.lease_generation,
-        device_id,
-        execution_id,
+        reason: reason
+            .map(|raw| redact_and_bound_text(&raw, MAX_REASON_CHARS).0)
+            .filter(|s| !s.is_empty()),
+        generation: binding
+            .as_ref()
+            .and_then(|b| b.get("generation"))
+            .and_then(serde_json::Value::as_u64)
+            .unwrap_or(0),
+        device_id: text("deviceId"),
+        execution_id: binding
+            .as_ref()
+            .filter(|b| {
+                b.get("generation")
+                    .and_then(serde_json::Value::as_u64)
+                    .unwrap_or(0)
+                    > 0
+            })
+            .and_then(|b| b.get("executionId"))
+            .and_then(serde_json::Value::as_str)
+            .map(ToString::to_string),
+        qa_request_id: text("requestId"),
+        lease_state: text("leaseState"),
         artifacts_removed,
     });
     entry.updated_at = now;
     let updated = entry.clone();
     verify_plan_clean_of_secrets(&updated)?;
     save_repro_runs(data_dir, &runs)?;
-    Ok(updated)
+    Ok((updated, binding))
 }
 
 #[cfg(test)]
@@ -2373,6 +2339,35 @@ mod tests {
         );
     }
 
+    fn no_guards(empty: &HashSet<String>) -> PlanGuards<'_> {
+        PlanGuards {
+            protected: empty,
+            reserved: empty,
+        }
+    }
+
+    #[test]
+    fn plan_id_held_by_a_qa_request_is_never_reused_after_eviction() {
+        let data_dir = unit_temp_dir("reserved-plan-id");
+        let first = sample_plan("Reserved id incident", Some("k-reserved"));
+        let reused_id = first.plan_id.clone();
+        let none = HashSet::new();
+        let reserved: HashSet<String> = [reused_id.clone()].into_iter().collect();
+        let (stored, dup, _) = persist_new_plan(
+            &data_dir,
+            first,
+            &PlanGuards {
+                protected: &none,
+                reserved: &reserved,
+            },
+        )
+        .expect("persist with reserved id");
+        assert!(!dup);
+        assert_ne!(stored.plan_id, reused_id);
+        assert!(stored.plan_id.starts_with(&reused_id));
+        let _ = fs::remove_dir_all(&data_dir);
+    }
+
     fn unit_temp_dir(label: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!(
             "af-oncall-unit-{label}-{}-{}",
@@ -2430,8 +2425,11 @@ mod tests {
             plan_a.evidence_receipt.spec_sha256,
             plan_b.evidence_receipt.spec_sha256
         );
-        let (stored_a, dup_a) = persist_new_plan(&data_dir, plan_a).expect("store a");
-        let (stored_b, dup_b) = persist_new_plan(&data_dir, plan_b).expect("store b");
+        let none = HashSet::new();
+        let (stored_a, dup_a, _) =
+            persist_new_plan(&data_dir, plan_a, &no_guards(&none)).expect("store a");
+        let (stored_b, dup_b, _) =
+            persist_new_plan(&data_dir, plan_b, &no_guards(&none)).expect("store b");
         assert!(!dup_a);
         assert!(!dup_b);
         assert_ne!(stored_a.plan_id, stored_b.plan_id);
@@ -2439,46 +2437,62 @@ mod tests {
     }
 
     #[test]
-    fn sanitize_loaded_plan_redacts_lease_result_cleanup_and_rejects_decision_after_cleanup() {
-        let data_dir = unit_temp_dir("sanitize-cleaned");
-        let (created, _) =
-            persist_new_plan(&data_dir, sample_plan("Cleanup guard", Some("k-clean")))
-                .expect("persist");
-        let mut plan = created.clone();
+    fn legacy_file_lease_fields_are_ignored_and_never_rewritten_and_cleanup_blocks_decision() {
+        let data_dir = unit_temp_dir("legacy-lease-ignored");
+        let (created, _, _) = persist_new_plan(
+            &data_dir,
+            sample_plan("Cleanup guard", Some("k-clean")),
+            &no_guards(&HashSet::new()),
+        )
+        .expect("persist");
         let secret = "sk-ant-api03-ZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZ";
-        plan.active_lease = Some(ReproLeaseBinding {
-            lease_id: "lease-1".to_string(),
-            generation: 1,
-            device_id: "dev-1".to_string(),
-            execution_id: "exec-1".to_string(),
-            claimed_at: Utc::now().to_rfc3339(),
-            expires_at_ms: Utc::now().timestamp_millis() + 10_000,
-            status: ReproLeaseStatus::Active,
-            reassign_reason: Some(format!("reason {secret}")),
+        let store_path = repro_store_path(&data_dir);
+        let mut legacy: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&store_path).expect("read store"))
+                .expect("parse store");
+        legacy["runs"][0]["leaseGeneration"] = json!(3);
+        legacy["runs"][0]["activeLease"] = json!({
+            "leaseId": "lease-legacy-g3",
+            "generation": 3,
+            "deviceId": "dev-legacy",
+            "executionId": "exec-legacy",
+            "claimedAt": Utc::now().to_rfc3339(),
+            "expiresAtMs": Utc::now().timestamp_millis() + 600_000,
+            "status": "active",
+            "reassignReason": format!("reason {secret}")
         });
-        plan.execution_result = Some(ReproExecutionResult {
-            lease_id: "lease-1".to_string(),
-            generation: 1,
-            device_id: "dev-1".to_string(),
-            execution_id: "exec-1".to_string(),
-            outcome: "reproduced".to_string(),
-            summary: Some(format!("summary {secret}")),
-            recorded_at: Utc::now().to_rfc3339(),
-            not_af_run_done: true,
-        });
-        plan.cleanup_receipt = Some(ReproCleanupReceipt {
-            cleaned_at: Utc::now().to_rfc3339(),
-            reason: Some(format!("cleanup {secret}")),
-            generation: 1,
-            device_id: Some("dev-1".to_string()),
-            execution_id: Some("exec-1".to_string()),
-            artifacts_removed: 0,
-        });
-        sanitize_loaded_plan(&mut plan);
-        let serialized = serde_json::to_string(&plan).expect("serialize sanitized plan");
-        assert!(!serialized.contains(secret));
+        legacy["runs"][0]["executionResult"] = json!({ "summary": format!("summary {secret}") });
+        fs::write(
+            &store_path,
+            serde_json::to_string(&legacy).expect("encode legacy"),
+        )
+        .expect("write legacy store");
 
-        cleanup_plan_run(&data_dir, &created.plan_id, Some("done".to_string())).expect("cleanup");
+        let loaded = load_repro_runs(&data_dir).expect("legacy store must still load");
+        assert_eq!(loaded.len(), 1);
+        let view = OncallReproPlanView::from_binding(loaded[0].clone(), None);
+        assert_eq!(view.lease_generation, 0);
+        assert!(view.active_lease.is_none());
+        assert!(view.execution_result.is_none());
+
+        let (cleaned, binding) = cleanup_plan_run(
+            &data_dir,
+            &created.plan_id,
+            Some(format!("cleanup {secret}")),
+            |_| Ok(None),
+        )
+        .expect("cleanup");
+        assert!(binding.is_none());
+        assert_eq!(
+            cleaned.cleanup_receipt.as_ref().map(|r| r.generation),
+            Some(0)
+        );
+        let rewritten = fs::read_to_string(&store_path).expect("read rewritten store");
+        assert!(!rewritten.contains(secret));
+        assert!(!rewritten.contains("activeLease"));
+        assert!(!rewritten.contains("leaseGeneration"));
+        assert!(!rewritten.contains("executionResult"));
+
         let dec_err = apply_plan_decision(
             &data_dir,
             &created.plan_id,
@@ -2536,17 +2550,12 @@ mod tests {
         let active_plan_id = initial_runs[MAX_REPRO_RUNS_STORED - 1].plan_id.clone();
         initial_runs[MAX_REPRO_RUNS_STORED - 1].approval_status =
             ReproApprovalStatus::ApprovedForSandbox;
-        initial_runs[MAX_REPRO_RUNS_STORED - 1].lease_generation = 1;
-        initial_runs[MAX_REPRO_RUNS_STORED - 1].active_lease = Some(ReproLeaseBinding {
-            lease_id: "lease-active-g1".to_string(),
-            generation: 1,
-            device_id: "qa-dev-1".to_string(),
-            execution_id: "exec-active-g1".to_string(),
-            claimed_at: Utc::now().to_rfc3339(),
-            expires_at_ms: Utc::now().timestamp_millis() + 60_000,
-            status: ReproLeaseStatus::Active,
-            reassign_reason: None,
-        });
+        let protected: HashSet<String> = [active_plan_id.clone()].into_iter().collect();
+        let none = HashSet::new();
+        let guards = PlanGuards {
+            protected: &protected,
+            reserved: &none,
+        };
         let active_art_dir = plan_artifacts_dir(&data_dir, &active_plan_id).expect("art dir");
         fs::create_dir_all(&active_art_dir).expect("mkdir active art");
         fs::write(active_art_dir.join("active.log"), "running").expect("write active art");
@@ -2559,10 +2568,14 @@ mod tests {
         fs::write(evictable_art_dir.join("stale.log"), "stale").expect("write stale art");
         save_repro_runs(&data_dir, &initial_runs).expect("save 100 runs");
 
-        let (inserted_101, dup_101) =
-            persist_new_plan(&data_dir, sample_plan("incident-101", Some("k-101")))
-                .expect("101st plan must evict rejected plan while protecting active lease");
+        let (inserted_101, dup_101, evicted_101) = persist_new_plan(
+            &data_dir,
+            sample_plan("incident-101", Some("k-101")),
+            &guards,
+        )
+        .expect("101st plan must evict rejected plan while protecting active lease");
         assert!(!dup_101);
+        assert_eq!(evicted_101.as_deref(), Some(evictable_plan_id.as_str()));
         assert!(active_art_dir.join("active.log").is_file());
         assert!(!evictable_art_dir.exists());
         let after_101 = load_repro_runs(&data_dir).expect("reload");
@@ -2571,45 +2584,32 @@ mod tests {
         assert!(after_101.iter().any(|r| r.plan_id == inserted_101.plan_id));
         assert!(!after_101.iter().any(|r| r.plan_id == evictable_plan_id));
 
-        let full_err = persist_new_plan(&data_dir, sample_plan("incident-102", Some("k-102")))
-            .expect_err("all 100 plans are now pending or active-leased; must return queue full");
+        let full_err = persist_new_plan(
+            &data_dir,
+            sample_plan("incident-102", Some("k-102")),
+            &guards,
+        )
+        .expect_err("all 100 plans are now pending or active-leased; must return queue full");
         assert_eq!(full_err.code, "repro_queue_full");
         assert!(active_art_dir.join("active.log").is_file());
         let after_full = load_repro_runs(&data_dir).expect("reload after full");
         assert_eq!(after_full.len(), MAX_REPRO_RUNS_STORED);
         assert!(after_full.iter().any(|r| r.plan_id == active_plan_id));
 
-        let recorded = record_plan_execution_result(
-            &data_dir,
-            &active_plan_id,
-            ReproExecutionResultInput {
-                lease_id: "lease-active-g1".to_string(),
-                generation: 1,
-                device_id: "qa-dev-1".to_string(),
-                execution_id: "exec-active-g1".to_string(),
-                outcome: "reproduced".to_string(),
-                summary: Some("still accepted after 101st plan".to_string()),
-            },
-        )
-        .expect("active lease result must succeed after queue pressure");
-        assert_eq!(
-            recorded
-                .execution_result
-                .as_ref()
-                .map(|r| r.outcome.as_str()),
-            Some("reproduced")
-        );
-
         let cleaned_pending_id = "plan-000";
         cleanup_plan_run(
             &data_dir,
             cleaned_pending_id,
             Some("obsolete pending".to_string()),
+            |_| Ok(None),
         )
         .expect("clean pending plan");
-        let (inserted_after_clean, dup_after_clean) =
-            persist_new_plan(&data_dir, sample_plan("incident-103", Some("k-103")))
-                .expect("cleaned pending plan must be evictable");
+        let (inserted_after_clean, dup_after_clean, _) = persist_new_plan(
+            &data_dir,
+            sample_plan("incident-103", Some("k-103")),
+            &guards,
+        )
+        .expect("cleaned pending plan must be evictable");
         assert!(!dup_after_clean);
         let after_clean_evict = load_repro_runs(&data_dir).expect("reload after cleaned evict");
         assert_eq!(after_clean_evict.len(), MAX_REPRO_RUNS_STORED);

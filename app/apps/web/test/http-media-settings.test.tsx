@@ -917,7 +917,7 @@ describe("HTTP client routes for dynamic secrets, bindings, and route steps", ()
         return jsonResponse({ bindings: [sampleBinding] });
       }
       if (url.endsWith("/api/bots/provider-bindings/venice-media") && method === "PUT") {
-        return jsonResponse({ binding: sampleBinding });
+        return jsonResponse({ ...sampleBinding, affectedBots: [] });
       }
       if (url.includes("/api/bots/bot-1/route-steps")) {
         return jsonResponse({ steps: [sampleStep] });

@@ -92,6 +92,7 @@ import { httpGithubApi, httpOrchestrationApi, httpSessionConflictApi } from "./h
 import { httpIncidentsApi } from "./incidents-api";
 import { httpAuthApi, httpDraftIdentity, httpNetworkApi } from "./network-api";
 import { createHttpProviderAccountsApi } from "./provider-accounts-api";
+import { providerBindingRequestBody } from "./provider-binding-body";
 import { httpQaApi } from "./qa-api";
 import { httpQueueApi } from "./queue-api";
 import { RealtimeSocket } from "./realtime-socket";
@@ -103,9 +104,9 @@ const ProviderBindingsListResponse = z.object({
   bindings: z.array(ProviderBindingSchema),
 });
 
-const ProviderBindingResponse = z.object({
-  binding: ProviderBindingSchema,
-});
+const ProviderBindingSaveResponse = z
+  .looseObject({ affectedBots: z.array(z.string()).optional() })
+  .transform(({ affectedBots: _affectedBots, ...binding }) => ProviderBindingSchema.parse(binding));
 
 const BotRouteStepSlotSchema = z.enum(["bot_turn", "bot_draft", "bot_polish", "bot_media"]);
 
@@ -537,16 +538,8 @@ export function createHttpClient(origin: string, opts: HttpClientOptions = {}): 
       call(
         "PUT",
         `/bots/provider-bindings/${enc(bindingId)}`,
-        {
-          bindingId,
-          harness: body.harness,
-          model: body.model,
-          authMode: body.authMode,
-          vaultRef: body.vaultRef ?? null,
-          endpoint: body.endpoint ?? null,
-          ...(body.adapter !== undefined ? { adapter: body.adapter } : {}),
-        },
-        (v) => ProviderBindingResponse.parse(v).binding,
+        providerBindingRequestBody(bindingId, body),
+        (v) => ProviderBindingSaveResponse.parse(v),
       ),
     listBotRouteSteps: (botId, routineKey): Promise<BotRouteStepRecord[]> => {
       const qs = routineKey ? `?${new URLSearchParams({ routineKey })}` : "";

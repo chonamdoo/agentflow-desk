@@ -1560,8 +1560,10 @@ async fn ls2_r2_rediscover_operational_gates_zero_probes_and_non_blocking_status
             ),
         );
         let (_tx, rx) = watch::channel(false);
-        let mut cfg = LspManagerConfig::default();
-        cfg.path_override = Some(OsString::from(fake_bin.as_os_str()));
+        let cfg = LspManagerConfig {
+            path_override: Some(OsString::from(fake_bin.as_os_str())),
+            ..Default::default()
+        };
         let mgr = LspManager::start_with_options(
             data.clone(),
             format!("host-r2-{mode}"),
@@ -1620,10 +1622,12 @@ async fn ls2_r2_rediscover_operational_gates_zero_probes_and_non_blocking_status
     let db = open_test_db(&root);
 
     let (_tx_pol, rx_pol) = watch::channel(false);
-    let mut pol_cfg = LspManagerConfig::default();
-    pol_cfg.path_override = Some(path_override.clone());
-    pol_cfg.memory_policy = MemoryEnforcementPolicy::RequireHardCap;
-    pol_cfg.enforcement_grade_override = Some(EnforcementGrade::MacOsBestEffortPgid);
+    let pol_cfg = LspManagerConfig {
+        path_override: Some(path_override.clone()),
+        memory_policy: MemoryEnforcementPolicy::RequireHardCap,
+        enforcement_grade_override: Some(EnforcementGrade::MacOsBestEffortPgid),
+        ..Default::default()
+    };
     let pol_mgr = LspManager::start_with_options(
         data.clone(),
         "host-r2-policy".into(),
@@ -1643,8 +1647,10 @@ async fn ls2_r2_rediscover_operational_gates_zero_probes_and_non_blocking_status
     pol_mgr.shutdown().await;
 
     let (_tx, rx) = watch::channel(false);
-    let mut cfg = LspManagerConfig::default();
-    cfg.path_override = Some(path_override);
+    let cfg = LspManagerConfig {
+        path_override: Some(path_override),
+        ..Default::default()
+    };
     let mgr = LspManager::start_with_options(
         data.clone(),
         "host-r2-op".into(),
