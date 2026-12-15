@@ -3942,16 +3942,34 @@ fn needs_server_review_home(policy: TurnPermissionPolicy) -> bool {
 }
 
 fn prepare_review_home(data_dir: &Path) -> std::io::Result<PathBuf> {
+    if !data_dir.is_absolute() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "server data dir must be an absolute path",
+        ));
+    }
     let home = data_dir.join(REVIEW_HOME_DIR);
     let app_dir = home.join(REVIEW_APP_DATA_DIR);
     std::fs::create_dir_all(&app_dir)?;
+    for dir in [&home, &app_dir] {
+        if !std::fs::symlink_metadata(dir)?.file_type().is_dir() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!("{} must be a real directory", dir.display()),
+            ));
+        }
+    }
     let staged = app_dir.join(format!(
         "{REVIEW_SETTINGS_FILE}.{}.tmp",
         uuid::Uuid::new_v4()
     ));
-    std::fs::write(&staged, REVIEW_SETTINGS_JSON)?;
-    std::fs::rename(&staged, app_dir.join(REVIEW_SETTINGS_FILE))?;
-    Ok(home)
+    let written = std::fs::write(&staged, REVIEW_SETTINGS_JSON)
+        .and_then(|()| std::fs::rename(&staged, app_dir.join(REVIEW_SETTINGS_FILE)));
+    if let Err(err) = written {
+        let _ = std::fs::remove_file(&staged);
+        return Err(err);
+    }
+    std::fs::canonicalize(&home)
 }
 
 fn filter_sandbox_work_items_mcp(
@@ -5876,7 +5894,8 @@ done
                 "{policy:?}: {:?}",
                 result.err().map(|e| e.message)
             );
-            let review_home = data_dir.join(REVIEW_HOME_DIR);
+            let review_home = std::fs::canonicalize(data_dir.join(REVIEW_HOME_DIR))
+                .expect("canonical review home");
             assert_eq!(
                 argv.as_deref().map(str::trim),
                 Some(
@@ -5932,6 +5951,69 @@ done
         let (result, dir, argv) =
             run_review_home_turn(TurnPermissionPolicy::Supervised, None).await;
         let err = result.err().expect("missing data dir must fail closed");
+        assert_eq!(err.code, crate::providers::CAPABILITY_UNAVAILABLE_CODE);
+        assert!(argv.is_none(), "agy must not be spawned: {argv:?}");
+        std::fs::remove_dir_all(dir).expect("cleanup");
+    }
+
+    #[test]
+    fn review_home_rejects_relative_data_dir_and_redirected_folders() {
+        assert!(prepare_review_home(Path::new("")).is_err());
+        assert!(prepare_review_home(Path::new("relative/data")).is_err());
+
+        let root =
+            std::env::temp_dir().join(format!("af-acp-review-guard-{}", uuid::Uuid::new_v4()));
+        let outside = root.join("outside");
+        std::fs::create_dir_all(&outside).expect("outside dir");
+        let redirected_home = root.join("data-home");
+        std::fs::create_dir_all(&redirected_home).expect("data dir");
+        std::os::unix::fs::symlink(&outside, redirected_home.join(REVIEW_HOME_DIR))
+            .expect("symlink home");
+        assert!(prepare_review_home(&redirected_home).is_err());
+
+        let redirected_app = root.join("data-app");
+        std::fs::create_dir_all(redirected_app.join(REVIEW_HOME_DIR)).expect("home dir");
+        std::os::unix::fs::symlink(
+            &outside,
+            redirected_app
+                .join(REVIEW_HOME_DIR)
+                .join(REVIEW_APP_DATA_DIR),
+        )
+        .expect("symlink app dir");
+        assert!(prepare_review_home(&redirected_app).is_err());
+        assert!(
+            std::fs::read_dir(&outside)
+                .expect("outside")
+                .next()
+                .is_none(),
+            "a redirected review folder must not receive any write"
+        );
+
+        let real = root.join("data-real");
+        std::fs::create_dir_all(&real).expect("real data dir");
+        let home = prepare_review_home(&real).expect("real review home");
+        assert!(home.is_absolute());
+        assert_eq!(
+            home,
+            std::fs::canonicalize(real.join(REVIEW_HOME_DIR)).expect("canonical home")
+        );
+        let leftovers: Vec<_> = std::fs::read_dir(home.join(REVIEW_APP_DATA_DIR))
+            .expect("app dir")
+            .filter_map(Result::ok)
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(leftovers, vec![REVIEW_SETTINGS_FILE.to_string()]);
+        std::fs::remove_dir_all(root).expect("cleanup");
+    }
+
+    #[tokio::test]
+    async fn relative_server_data_dir_fails_closed_before_spawn() {
+        let (result, dir, argv) = run_review_home_turn(
+            TurnPermissionPolicy::Supervised,
+            Some(PathBuf::from("relative-data")),
+        )
+        .await;
+        let err = result.err().expect("relative data dir must fail closed");
         assert_eq!(err.code, crate::providers::CAPABILITY_UNAVAILABLE_CODE);
         assert!(argv.is_none(), "agy must not be spawned: {argv:?}");
         std::fs::remove_dir_all(dir).expect("cleanup");

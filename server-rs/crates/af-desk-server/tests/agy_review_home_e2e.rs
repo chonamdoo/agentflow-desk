@@ -325,7 +325,8 @@ impl Fixture {
     }
 
     fn review_home(&self) -> PathBuf {
-        self.data_dir.join("agy-gated")
+        let home = self.data_dir.join("agy-gated");
+        fs::canonicalize(&home).unwrap_or(home)
     }
 
     async fn create_session(&self, autonomy: &str) -> String {
