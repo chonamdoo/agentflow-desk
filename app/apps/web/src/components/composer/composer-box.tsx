@@ -24,6 +24,12 @@ import {
   getComposerDraftAuthEpoch,
   useComposerDraftAuthEpoch,
 } from "@/stores/composer-draft-storage";
+import {
+  consumeReloadFocus,
+  forgetComposerFocus,
+  reloadFocusPending,
+  rememberComposerFocus,
+} from "@/stores/composer-reload-focus";
 import { draftsLocked, useConnectionStore } from "@/stores/connection";
 import {
   AttachmentStrip,
@@ -32,12 +38,6 @@ import {
   toInputAttachments,
 } from "./attachments";
 import { DictationStrip } from "./dictation-strip";
-import {
-  consumeReloadFocus,
-  forgetComposerFocus,
-  reloadFocusPending,
-  rememberComposerFocus,
-} from "./reload-focus";
 import { useDictation } from "./use-dictation";
 import { VoiceButton } from "./voice-button";
 
@@ -131,7 +131,7 @@ export function ComposerBox({
     (node: HTMLTextAreaElement | null) => {
       ref.current = node;
       if (!node || locked || initialFocusDoneRef.current) return;
-      const reloadFocus = !focusOnMount && reloadFocusPending(draftKey);
+      const reloadFocus = reloadFocusPending(draftKey);
       if (!focusOnMount && !reloadFocus) return;
       if (
         node.disabled ||
@@ -141,6 +141,7 @@ export function ComposerBox({
         return;
       }
       if (composingRef.current) return;
+      if (reloadFocus) consumeReloadFocus();
       const active = document.activeElement;
       if (active && active !== document.body && active !== document.documentElement) {
         initialFocusDoneRef.current = true;
@@ -151,7 +152,6 @@ export function ComposerBox({
         return;
       }
       initialFocusDoneRef.current = true;
-      if (reloadFocus) consumeReloadFocus();
       node.focus({ preventScroll: true });
     },
     [draftKey, focusOnMount, locked, ref],

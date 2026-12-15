@@ -1,6 +1,6 @@
 import { mkdirSync } from "node:fs";
 import { join } from "node:path";
-import { type Browser, expect, type Page, test } from "@playwright/test";
+import { type Browser, type BrowserContext, expect, type Page, test } from "@playwright/test";
 
 const EVIDENCE = process.env.AF_EVIDENCE_DIR ?? "";
 
@@ -80,6 +80,14 @@ async function touchContext(
 
 async function isFocused(page: Page) {
   return page.getByLabel(MESSAGE).evaluate((el) => document.activeElement === el);
+}
+
+async function expectUsableTarget(page: Page, target: RegExp) {
+  await expect(page).toHaveURL(target);
+  await expect(page.getByTestId("right-sheet")).toHaveCount(0);
+  await expect(page.getByTestId("mobile-nav")).toHaveCount(0);
+  await page.getByLabel(MESSAGE).click();
+  await expect.poll(() => isFocused(page)).toBe(true);
 }
 
 async function openDetailsTab(page: Page) {
@@ -222,8 +230,7 @@ test("drawer, rail and side panel all reach the same run (#852)", async ({ brows
     await capture(page, "2-drawer-390-open");
     await drawer.locator(`[data-session-id="${sessionId}"] a`).first().tap();
     await expect(drawer).toBeHidden();
-    await expect(page).toHaveURL(target);
-    await expect(page.getByLabel(MESSAGE)).toBeVisible();
+    await expectUsableTarget(page, target);
     await capture(page, "2-drawer-390-target");
     reached.push(new URL(page.url()).pathname);
 
@@ -231,8 +238,8 @@ test("drawer, rail and side panel all reach the same run (#852)", async ({ brows
     const sheet = await openDetailsTab(page);
     await capture(page, "2-side-panel-390-details");
     await sheet.locator(`a[href="/sessions/${sessionId}"]`).tap();
-    await expect(page).toHaveURL(target);
-    await expect(page.getByLabel(MESSAGE)).toBeVisible();
+    await expect(sheet).toBeHidden();
+    await expectUsableTarget(page, target);
     await expectNoHorizontalScroll(page, "side panel target");
     await capture(page, "2-side-panel-390-target");
     reached.push(new URL(page.url()).pathname);
@@ -253,15 +260,31 @@ test("drawer, rail and side panel all reach the same run (#852)", async ({ brows
     await capture(page, "2-rail-1180-expanded");
     await drawer.locator(`[data-session-id="${sessionId}"] a`).first().tap();
     await expect(drawer).toBeHidden();
-    await expect(page).toHaveURL(target);
-    await expect(page.getByLabel(MESSAGE)).toBeVisible();
+    await expectUsableTarget(page, target);
     await capture(page, "2-rail-1180-target");
     reached.push(new URL(page.url()).pathname);
   } finally {
     await landscape.context.close();
   }
 
-  expect(reached).toEqual(Array(3).fill(`/sessions/${sessionId}`));
+  const mouse = await browser.newContext({ viewport: LANDSCAPE });
+  try {
+    const page = await mouse.newPage();
+    await page.goto(env("CODEDEN_E2E_LAUNCH_URL"));
+    await page.goto(`${env("CODEDEN_E2E_URL")}/inbox`);
+    await expect(page.getByTestId("app-sidebar-rail")).toHaveCount(0);
+    await expect(page.getByTestId("mobile-nav-button")).toHaveCount(0);
+    const sidebar = page.getByTestId("app-sidebar");
+    await expect(sidebar).toBeVisible();
+    await sidebar.locator(`[data-session-id="${sessionId}"] a`).first().click();
+    await expectUsableTarget(page, target);
+    await capture(page, "2-mouse-1180-sidebar-target");
+    reached.push(new URL(page.url()).pathname);
+  } finally {
+    await mouse.close();
+  }
+
+  expect(reached).toEqual(Array(4).fill(`/sessions/${sessionId}`));
 });
 
 test("clicking a run link with the new-tab gesture opens the detail in its own tab and keeps the source (#852)", async ({
@@ -306,50 +329,57 @@ test("back navigation keeps a read-only device read-only with no side effects (#
   browser,
 }) => {
   const owner = await browser.newPage();
-  const { code } = await api<{ code: string }>(owner, "POST", "/network/mobile-pair", {
-    scope: "mobile:readonly",
-    allowLoopback: true,
-  });
-  const exchange = await owner.request.post(`${env("CODEDEN_E2E_URL")}/api/auth/pair/exchange`, {
-    data: { code, scope: "mobile:readonly", deviceName: "c46-readonly-852" },
-  });
-  expect(exchange.ok(), await exchange.text()).toBe(true);
-  const device = (await exchange.json()) as {
-    sessionId: string;
-    sessionToken: string;
-    scope: string;
-    boundHost: string;
-  };
-  expect(device.scope).toBe("mobile:readonly");
-  const workItems = async () =>
-    (await api<{ workItems: unknown[] }>(owner, "GET", `/sessions/${sessionId}/work-items`))
-      .workItems.length;
-  const before = await workItems();
-
-  const { context, page } = await touchContext(browser, PHONE, {
-    authorization: `Bearer ${device.sessionToken}`,
-  });
-  const base = `http://${device.boundHost}`;
-  const attemptCreate = async (label: string) => {
-    await page.getByRole("button", { name: TOGGLE_PANEL }).tap();
-    const sheet = page.getByTestId("right-sheet");
-    await sheet.getByRole("tab", { name: /^(작업 항목|Work Items)$/ }).tap();
-    await sheet.getByTestId("work-item-title-input").fill(label);
-    const [res] = await Promise.all([
-      page.waitForResponse(
-        (r) =>
-          r.url().endsWith(`/sessions/${sessionId}/work-items`) && r.request().method() === "POST",
-      ),
-      sheet.getByTestId("work-item-create-btn").tap(),
-    ]);
-    expect(res.status(), label).toBe(403);
-    await expect(sheet.getByTestId("work-items-readonly-banner")).toBeVisible();
-    await expect(sheet.getByTestId("work-item-create-btn")).toBeDisabled();
-    await capture(page, `4-readonly-${label.replaceAll(" ", "-")}`);
-    await sheet.getByRole("button", { name: "Close panel" }).tap();
-    await expect(sheet).toBeHidden();
-  };
+  let deviceId = "";
+  let context: BrowserContext | null = null;
   try {
+    const { code } = await api<{ code: string }>(owner, "POST", "/network/mobile-pair", {
+      scope: "mobile:readonly",
+      allowLoopback: true,
+    });
+    const exchange = await owner.request.post(`${env("CODEDEN_E2E_URL")}/api/auth/pair/exchange`, {
+      data: { code, scope: "mobile:readonly", deviceName: "c46-readonly-852" },
+    });
+    expect(exchange.ok(), await exchange.text()).toBe(true);
+    const device = (await exchange.json()) as {
+      sessionId: string;
+      sessionToken: string;
+      scope: string;
+      boundHost: string;
+    };
+    deviceId = device.sessionId;
+    expect(device.scope).toBe("mobile:readonly");
+    const workItems = async () =>
+      (await api<{ workItems: unknown[] }>(owner, "GET", `/sessions/${sessionId}/work-items`))
+        .workItems.length;
+    const before = await workItems();
+
+    const opened = await touchContext(browser, PHONE, {
+      authorization: `Bearer ${device.sessionToken}`,
+    });
+    context = opened.context;
+    const { page } = opened;
+    const base = `http://${device.boundHost}`;
+    const attemptCreate = async (label: string) => {
+      await page.getByRole("button", { name: TOGGLE_PANEL }).tap();
+      const sheet = page.getByTestId("right-sheet");
+      await sheet.getByRole("tab", { name: /^(작업 항목|Work Items)$/ }).tap();
+      await sheet.getByTestId("work-item-title-input").fill(label);
+      const [res] = await Promise.all([
+        page.waitForResponse(
+          (r) =>
+            r.url().endsWith(`/sessions/${sessionId}/work-items`) &&
+            r.request().method() === "POST",
+        ),
+        sheet.getByTestId("work-item-create-btn").tap(),
+      ]);
+      expect(res.status(), label).toBe(403);
+      await expect(sheet.getByTestId("work-items-readonly-banner")).toBeVisible();
+      await expect(sheet.getByTestId("work-item-create-btn")).toBeDisabled();
+      await capture(page, `4-readonly-${label.replaceAll(" ", "-")}`);
+      await sheet.getByRole("button", { name: "Close panel" }).tap();
+      await expect(sheet).toBeHidden();
+    };
+
     await page.goto(`${base}/sessions/${sessionId}`);
     await expect(page.getByLabel(MESSAGE)).toBeVisible();
     await attemptCreate("c46 readonly first");
@@ -370,13 +400,12 @@ test("back navigation keeps a read-only device read-only with no side effects (#
 
     expect(await workItems()).toBe(before);
   } finally {
-    await context.close();
-    await owner.request.delete(
-      `${env("CODEDEN_E2E_URL")}/api/network/devices/${device.sessionId}`,
-      {
+    await context?.close();
+    if (deviceId) {
+      await owner.request.delete(`${env("CODEDEN_E2E_URL")}/api/network/devices/${deviceId}`, {
         headers: { authorization: `Bearer ${env("CODEDEN_E2E_TOKEN")}` },
-      },
-    );
+      });
+    }
     await owner.close();
   }
 });

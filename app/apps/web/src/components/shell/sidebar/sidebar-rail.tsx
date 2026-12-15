@@ -30,7 +30,7 @@ function RailItem({
       <TooltipTrigger asChild>
         <div
           className={cn(
-            "relative flex size-9 pointer-coarse:size-11 items-center justify-center rounded-[var(--r-md,9px)] text-muted-foreground transition-colors hover:bg-[var(--s2,var(--sidebar-accent))] hover:text-foreground [&>a]:flex [&>a]:size-full [&>a]:items-center [&>a]:justify-center [&>button]:flex [&>button]:size-full [&>button]:items-center [&>button]:justify-center",
+            "relative flex size-9 shrink-0 pointer-coarse:size-11 items-center justify-center rounded-[var(--r-md,9px)] text-muted-foreground transition-colors hover:bg-[var(--s2,var(--sidebar-accent))] hover:text-foreground [&>a]:flex [&>a]:size-full [&>a]:items-center [&>a]:justify-center [&>button]:flex [&>button]:size-full [&>button]:items-center [&>button]:justify-center",
             active &&
               "bg-[var(--s2,var(--sidebar-accent))] text-foreground shadow-[inset_0_1px_0_var(--hl,oklch(1_0_0/7%)),inset_0_0_0_1px_var(--line,var(--sidebar-border))]",
           )}

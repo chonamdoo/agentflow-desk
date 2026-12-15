@@ -150,7 +150,7 @@ export function ThreadHeader({ session, running }: { session: Session; running: 
           <Link
             to="/projects/$projectId"
             params={{ projectId: project.id }}
-            className="hidden shrink-0 items-center gap-1 text-[length:var(--t-ui)] text-muted-foreground hover:text-foreground pointer-coarse:min-h-11 @[48rem]:inline-flex"
+            className="hidden shrink-0 items-center gap-1 text-[length:var(--t-ui)] text-muted-foreground hover:text-foreground pointer-coarse:min-h-11 pointer-coarse:min-w-11 @[48rem]:inline-flex"
           >
             {project.name}
             <span className="text-muted-foreground/50">/</span>
