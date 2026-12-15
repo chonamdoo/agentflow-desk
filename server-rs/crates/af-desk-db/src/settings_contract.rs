@@ -303,6 +303,10 @@ pub(crate) fn is_disable_target(id: &str) -> bool {
     crate::settings::is_known_provider_id(id) || crate::settings::is_direct_api_runtime_id(id)
 }
 
+fn is_stored_disable_target(id: &str) -> bool {
+    is_valid_provider_id(id) && is_disable_target(crate::settings::normalize_provider_id(id))
+}
+
 fn validate_providers_contract(
     providers: &Value,
     allow_map_null_deletes: bool,
@@ -386,7 +390,7 @@ fn validate_providers_contract(
         };
         if !arr
             .iter()
-            .all(|v| v.as_str().is_some_and(is_disable_target))
+            .all(|v| v.as_str().is_some_and(is_stored_disable_target))
         {
             return Err(invalid_patch("Invalid entry in providers.disabled"));
         }
@@ -1237,7 +1241,7 @@ fn sanitize_providers(root: &mut Map<String, Value>) {
             let mut seen = HashSet::with_capacity(arr.len());
             arr.retain(|v| {
                 v.as_str()
-                    .filter(|s| is_disable_target(s))
+                    .filter(|s| is_stored_disable_target(s))
                     .is_some_and(|s| seen.insert(s.to_owned()))
             });
         } else {
