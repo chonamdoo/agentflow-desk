@@ -9,6 +9,7 @@ import { z } from "zod";
 import { create } from "zustand";
 import webPackage from "../../package.json" with { type: "json" };
 import type { ComposerAttachment, Draft } from "./composer";
+import { forgetAllComposerFocus } from "./composer-reload-focus";
 import { type DraftScope, useConnectionStore } from "./connection";
 import type { NewSessionDraft } from "./new-session";
 
@@ -126,6 +127,7 @@ export function clearScopedComposerDraftStorage(): void {
   useComposerDraftAuthEpoch.setState((epoch) => epoch + 1);
   clearLegacyComposerLocalStorage();
   removeEnvelope();
+  forgetAllComposerFocus();
 }
 
 function attachmentBytes(data: string | undefined): number {
