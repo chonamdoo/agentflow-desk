@@ -2359,11 +2359,7 @@ impl SettingsPane {
             .rounded(px(radius::MD))
             .bg(rgb(palette.s2))
             .border_1()
-            .border_color(if is_active && is_focused {
-                palette.active_border()
-            } else {
-                rgba(palette.line2)
-            })
+            .border_color(palette.field_border(is_active && is_focused))
             .cursor_text()
             .on_mouse_down(
                 MouseButton::Left,

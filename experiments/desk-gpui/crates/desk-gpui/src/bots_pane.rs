@@ -49,7 +49,7 @@ use crate::composer::{
     clamp_composer_scroll, cleanup_clipboard_temp_attachment, clipboard_item_images,
     compose_prompt_with_attachments, compute_wrapped_caret, hit_test_wrapped_lines,
     paint_wrapped_selection, remove_composer_attachment, render_attach_button,
-    render_attachment_chips, visual_vertical_move_utf8,
+    render_attachment_chips, render_composer_card, visual_vertical_move_utf8,
 };
 use crate::connections_pane::connector_kind_label;
 use crate::evidence_decision_card::BlockProvenance;
@@ -9777,11 +9777,7 @@ impl BotsPane {
                             .rounded(px(radius::MD))
                             .bg(rgb(palette.s2))
                             .border_1()
-                            .border_color(if self.search_focused {
-                                palette.active_border()
-                            } else {
-                                rgba(palette.line2)
-                            })
+                            .border_color(palette.field_border(self.search_focused))
                             .flex()
                             .items_center()
                             .gap(px(8.0))
@@ -12554,31 +12550,18 @@ impl BotsPane {
         let drop_border = palette.active_border();
         let drop_bg = palette.tint_bg(palette.ember);
         let pane_for_room_remove = cx.entity().clone();
-        let mut composer_card = div()
-            .id("bots-room-composer-card")
-            .relative()
-            .w_full()
-            .rounded(px(radius::XL))
-            .bg(rgb(palette.s1))
-            .border_1()
-            .border_color(if is_focused && !disabled {
-                rgb(palette.merged).into()
-            } else {
-                rgba(palette.line2)
-            })
-            .shadow(palette.lift_2())
-            .flex()
-            .flex_col()
-            .drag_over::<ExternalPaths>(move |style, _, _, _| {
-                if disabled {
-                    style
-                } else {
-                    style.border_color(drop_border).bg(drop_bg)
-                }
-            })
-            .on_drop::<ExternalPaths>(cx.listener(|this, paths: &ExternalPaths, _, cx| {
-                this.add_attachment_paths(paths.paths(), cx);
-            }));
+        let mut composer_card =
+            render_composer_card("bots-room-composer-card", palette, is_focused && !disabled)
+                .drag_over::<ExternalPaths>(move |style, _, _, _| {
+                    if disabled {
+                        style
+                    } else {
+                        style.border_color(drop_border).bg(drop_bg)
+                    }
+                })
+                .on_drop::<ExternalPaths>(cx.listener(|this, paths: &ExternalPaths, _, cx| {
+                    this.add_attachment_paths(paths.paths(), cx);
+                }));
 
         if let Some(chips) = render_attachment_chips(
             "bots-room-attach",
@@ -13470,21 +13453,7 @@ impl BotsPane {
         let drop_border = palette.active_border();
         let drop_bg = palette.tint_bg(palette.ember);
         let pane_for_remove = cx.entity().clone();
-        let mut card = div()
-            .id("bots-composer-card")
-            .relative()
-            .w_full()
-            .flex()
-            .flex_col()
-            .rounded(px(radius::XL))
-            .bg(rgb(palette.s1))
-            .border_1()
-            .border_color(if is_focused && !disabled {
-                rgb(palette.merged).into()
-            } else {
-                rgba(palette.line2)
-            })
-            .shadow(palette.lift_2())
+        let mut card = render_composer_card("bots-composer-card", palette, is_focused && !disabled)
             .drag_over::<ExternalPaths>(move |style, _, _, _| {
                 if disabled {
                     style
