@@ -17,13 +17,14 @@ import { act, fireEvent, render, screen, waitFor, within } from "@testing-librar
 import { StrictMode } from "react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { TooltipProvider } from "@/components/ui/tooltip";
-import { ClientProvider } from "@/lib/api";
+import { ApiRequestError, ClientProvider } from "@/lib/api";
 import type { CodeDenClient } from "@/lib/api/client";
 import { createMockClient } from "@/lib/api/mock";
 import {
   canApplyUndoDraft,
   getStarterCopy,
   hasLatestTurnFailed,
+  isStarterIssuesAllowedForMaterial,
   resolveStarterBlockKind,
   resolveStarterIssueNoticeKind,
   selectProjectFailedSession,
@@ -1305,5 +1306,215 @@ describe("NewSessionPage SC2 starters, guide, draft protection, and lifecycle gu
     });
 
     expect(screen.queryByTestId("starter-last-failure-link")).toBeNull();
+  });
+
+  it("suppresses starter issues and discards late in-flight list and detail responses on code -> manuscript switch", async () => {
+    expect(isStarterIssuesAllowedForMaterial(null)).toBe(true);
+    expect(isStarterIssuesAllowedForMaterial({ kind: "code" })).toBe(true);
+    expect(isStarterIssuesAllowedForMaterial({ kind: "document" })).toBe(false);
+    expect(isStarterIssuesAllowedForMaterial({ kind: "notes" })).toBe(false);
+    expect(isStarterIssuesAllowedForMaterial({ kind: "data" })).toBe(false);
+    expect(isStarterIssuesAllowedForMaterial({ kind: "other" })).toBe(false);
+
+    const { client: baseClient, listResult, detailResult } = createIssueClient();
+    const item = listResult.items[0];
+    if (!item) throw new Error("expected starter issue item");
+    const baseSnap = await baseClient.getSnapshot();
+    const ghProject = baseSnap.projects.find((p) => p.id === GITHUB_PROJECT);
+    if (!ghProject) throw new Error("expected github project");
+    expect(
+      resolveStarterIssueNoticeKind({
+        project: ghProject,
+        materialAllowsIssues: false,
+        offline: false,
+        blockKind: null,
+        capabilityAvailable: true,
+        loading: true,
+        queryError: false,
+        responseStatus: "ok",
+        itemCount: 1,
+      }),
+    ).toBe("none");
+
+    let resolveLateList: ((value: StarterIssuesListResponse) => void) | null = null;
+    let resolveLateDetail: ((value: StarterIssueRevalidationResponse) => void) | null = null;
+    let listCallCount = 0;
+
+    const listSpy = vi.fn<NonNullable<CodeDenClient["starterIssues"]>["list"]>(() => {
+      listCallCount += 1;
+      if (listCallCount === 1) {
+        return Promise.resolve(listResult);
+      }
+      return new Promise((resolve) => {
+        resolveLateList = resolve;
+      });
+    });
+    const revalidateSpy = vi.fn<NonNullable<CodeDenClient["starterIssues"]>["revalidate"]>(
+      () =>
+        new Promise((resolve) => {
+          resolveLateDetail = resolve;
+        }),
+    );
+
+    const { client, startSession } = createSpiedClient({
+      starterIssues: {
+        list: listSpy,
+        revalidate: revalidateSpy,
+      },
+    });
+
+    const codeMaterial = {
+      id: "mat-code-1",
+      projectId: GITHUB_PROJECT,
+      sha256: "a".repeat(64),
+      kind: "code" as const,
+      relPath: "src/app.ts",
+      title: "app.ts",
+    };
+    const manuscriptMaterial = {
+      id: "mat-doc-1",
+      projectId: GITHUB_PROJECT,
+      sha256: "b".repeat(64),
+      kind: "document" as const,
+      relPath: "docs/manuscript.md",
+      title: "manuscript.md",
+    };
+
+    act(() => {
+      useNewSessionStore.getState().setMaterialRef(GITHUB_PROJECT, codeMaterial);
+    });
+
+    renderWithClient(<NewSessionPage projectId={GITHUB_PROJECT} />, client, { withRouter: true });
+    await screen.findByTestId(`starter-issue-card-${item.number}`);
+
+    fireEvent.click(screen.getByTestId(`starter-issue-view-${item.number}`));
+    await waitFor(() => expect(resolveLateDetail).not.toBeNull());
+
+    act(() => {
+      useNewSessionStore.getState().setMaterialRef(GITHUB_PROJECT, manuscriptMaterial);
+    });
+
+    await waitFor(() => {
+      expect(screen.queryByTestId("starter-issues-section")).toBeNull();
+      expect(screen.queryByTestId("starter-issue-detail")).toBeNull();
+      expect(screen.queryByTestId("starter-issue-status")).toBeNull();
+      expect(screen.queryByTestId("starter-issue-detail-blocked")).toBeNull();
+    });
+
+    await act(async () => {
+      resolveLateDetail?.(detailResult);
+    });
+    expect(screen.queryByTestId("starter-issues-section")).toBeNull();
+    expect(screen.queryByTestId("starter-issue-detail")).toBeNull();
+
+    const codeMaterialV2 = { ...codeMaterial, id: "mat-code-2", sha256: "c".repeat(64) };
+    act(() => {
+      useNewSessionStore.getState().setMaterialRef(GITHUB_PROJECT, codeMaterialV2);
+    });
+    await waitFor(() => expect(resolveLateList).not.toBeNull());
+
+    act(() => {
+      useNewSessionStore.getState().setMaterialRef(GITHUB_PROJECT, manuscriptMaterial);
+    });
+
+    await act(async () => {
+      resolveLateList?.(listResult);
+    });
+
+    expect(screen.queryByTestId("starter-issues-section")).toBeNull();
+    expect(screen.queryByTestId("starter-issue-detail")).toBeNull();
+    expect(screen.queryByTestId("starter-issue-status")).toBeNull();
+    expect(startSession).not.toHaveBeenCalled();
+  });
+
+  it("clears starter issues and detail immediately on 401 permission revocation with zero session posts", async () => {
+    const { listResult } = createIssueClient();
+    const item = listResult.items[0];
+    if (!item) throw new Error("expected starter issue item");
+    const { client, startSession } = createSpiedClient({
+      starterIssues: {
+        list: vi.fn(async () => listResult),
+        revalidate: vi.fn(async () => {
+          throw new ApiRequestError(401, "unauthorized", "Session expired");
+        }),
+      },
+    });
+
+    renderWithClient(<NewSessionPage projectId={GITHUB_PROJECT} />, client, { withRouter: true });
+    await screen.findByTestId(`starter-issue-card-${item.number}`);
+
+    fireEvent.click(screen.getByTestId(`starter-issue-view-${item.number}`));
+
+    await waitFor(() => {
+      expect(useConnectionStore.getState().auth).toBe("unauthorized");
+      expect(screen.queryByTestId("starter-issues-section")).toBeNull();
+      expect(screen.queryByTestId("starter-issue-detail")).toBeNull();
+      expect(screen.queryByTestId("starter-issue-detail-blocked")).toBeNull();
+    });
+    expect(startSession).not.toHaveBeenCalled();
+  });
+
+  it("preserves raw trailing whitespace and attachments across issue draft append and undo with zero session posts", async () => {
+    const { listResult, detailResult } = createIssueClient();
+    const item = listResult.items[0];
+    if (!item) throw new Error("expected starter issue item");
+    const { client, startSession } = createSpiedClient({
+      starterIssues: {
+        list: vi.fn(async () => listResult),
+        revalidate: vi.fn(async () => detailResult),
+      },
+    });
+
+    const draftKey = newSessionDraftKey(GITHUB_PROJECT);
+    act(() => {
+      useComposerStore.getState().setText(draftKey, "원고 초안 메모   ");
+      useComposerStore.getState().addAttachments(draftKey, [
+        {
+          id: "att-spec",
+          type: "file",
+          name: "spec.md",
+          path: "spec.md",
+          mediaType: "text/markdown",
+          data: btoa("# Spec\n"),
+        },
+      ]);
+    });
+
+    renderWithClient(<NewSessionPage projectId={GITHUB_PROJECT} />, client, { withRouter: true });
+    const reopen = await screen.findByTestId("starter-reopen");
+    fireEvent.click(reopen);
+    await screen.findByTestId(`starter-issue-draft-${item.number}`);
+
+    fireEvent.click(screen.getByTestId(`starter-issue-draft-${item.number}`));
+    const dialog = await screen.findByTestId("starter-overwrite-dialog");
+    expect(within(dialog).getByTestId("starter-overwrite-preview").textContent).toBe(
+      "원고 초안 메모   ",
+    );
+    expect(within(dialog).getByTestId("starter-overwrite-attachments").textContent).toContain(
+      "1개",
+    );
+
+    fireEvent.click(within(dialog).getByTestId("starter-overwrite-append"));
+    await waitFor(() => {
+      const live = getDraft(useComposerStore.getState(), draftKey);
+      expect(live.text.startsWith("원고 초안 메모   \n")).toBe(true);
+      expect(live.text).toContain(`#${item.number}`);
+      expect(live.attachments).toHaveLength(1);
+      expect(live.attachments[0]?.name).toBe("spec.md");
+      expect(useNewSessionStore.getState().drafts[GITHUB_PROJECT]?.starterIssue?.number).toBe(
+        item.number,
+      );
+    });
+
+    const undoBtn = await screen.findByTestId("starter-undo-replace");
+    fireEvent.click(undoBtn);
+    await waitFor(() => {
+      const restored = getDraft(useComposerStore.getState(), draftKey);
+      expect(restored.text).toBe("원고 초안 메모   ");
+      expect(restored.attachments).toHaveLength(1);
+      expect(restored.attachments[0]?.name).toBe("spec.md");
+      expect(useNewSessionStore.getState().drafts[GITHUB_PROJECT]?.starterIssue).toBeUndefined();
+    });
+    expect(startSession).not.toHaveBeenCalled();
   });
 });
