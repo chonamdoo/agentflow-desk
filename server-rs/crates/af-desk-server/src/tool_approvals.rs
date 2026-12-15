@@ -137,9 +137,31 @@ pub struct ClaudeCanUseToolRequest {
     pub tool_input: Value,
 }
 
+#[derive(Clone, Default, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+struct LiveTarget {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    project_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    execution_cwd: Option<String>,
+}
+
+struct ApprovalWaiter {
+    tx: oneshot::Sender<()>,
+    target: LiveTarget,
+}
+
+#[derive(serde::Serialize)]
+struct ListedApproval {
+    #[serde(flatten)]
+    record: SessionToolApprovalRecord,
+    #[serde(flatten)]
+    target: LiveTarget,
+}
+
 #[derive(Default)]
 pub struct ToolApprovalBroker {
-    waiters: Mutex<HashMap<String, oneshot::Sender<()>>>,
+    waiters: Mutex<HashMap<String, ApprovalWaiter>>,
     ttl_override_ms: Mutex<Option<u64>>,
 }
 
@@ -177,16 +199,31 @@ impl ToolApprovalBroker {
 
     pub fn notify_decided(&self, approval_id: &str) {
         if let Ok(mut guard) = self.waiters.lock()
-            && let Some(tx) = guard.remove(approval_id)
+            && let Some(waiter) = guard.remove(approval_id)
         {
-            let _ = tx.send(());
+            let _ = waiter.tx.send(());
         }
     }
 
-    fn register_waiter(&self, approval_id: &str) -> oneshot::Receiver<()> {
+    fn listed(&self, records: Vec<SessionToolApprovalRecord>) -> Vec<ListedApproval> {
+        let waiters = self.waiters.lock().unwrap_or_else(|e| e.into_inner());
+        records
+            .into_iter()
+            .map(|record| {
+                let target = (record.status == TOOL_APPROVAL_STATUS_PENDING)
+                    .then(|| waiters.get(&record.approval_id))
+                    .flatten()
+                    .map(|waiter| waiter.target.clone())
+                    .unwrap_or_default();
+                ListedApproval { record, target }
+            })
+            .collect()
+    }
+
+    fn register_waiter(&self, approval_id: &str, target: LiveTarget) -> oneshot::Receiver<()> {
         let (tx, rx) = oneshot::channel();
         if let Ok(mut guard) = self.waiters.lock() {
-            guard.insert(approval_id.to_string(), tx);
+            guard.insert(approval_id.to_string(), ApprovalWaiter { tx, target });
         }
         rx
     }
@@ -206,7 +243,9 @@ pub struct TurnToolApprovalContext {
     pub session_id: String,
     pub turn_id: String,
     pub provider: String,
+    pub project_id: Option<String>,
     pub cwd: Option<PathBuf>,
+    pub execution_cwd: Option<PathBuf>,
 }
 
 pub struct LiveToolApprovalInput<'a> {
@@ -249,7 +288,17 @@ impl TurnToolApprovalContext {
             + ChronoDuration::milliseconds(i64::try_from(ttl.as_millis()).unwrap_or(120_000)))
         .to_rfc3339();
         let approval_id = format!("tapp-{}", new_uuid());
-        let waiter_rx = self.broker.register_waiter(&approval_id);
+        let waiter_rx = self.broker.register_waiter(
+            &approval_id,
+            LiveTarget {
+                project_id: self.project_id.clone(),
+                execution_cwd: self
+                    .execution_cwd
+                    .as_deref()
+                    .and_then(Path::to_str)
+                    .map(str::to_owned),
+            },
+        );
 
         let (aid_c, sid_c, tid_c, prov_c, req_c, tname_c, tinput_c, hash_c, cat_c, eat_c) = (
             approval_id.clone(),
@@ -883,12 +932,15 @@ pub async fn handle_route(
         })
         .await;
         return Some(match res {
-            Ok(list) => json_response_opts(
-                StatusCode::OK,
-                &json!({ "approvals": list, "items": list }),
-                ctx.csp_host,
-                ctx.skip_csp,
-            ),
+            Ok(list) => {
+                let list = ctx.state.tool_approvals.listed(list);
+                json_response_opts(
+                    StatusCode::OK,
+                    &json!({ "approvals": list, "items": list }),
+                    ctx.csp_host,
+                    ctx.skip_csp,
+                )
+            }
             Err(err) => db_error_response(err, &b1),
         });
     }
@@ -934,12 +986,15 @@ pub async fn handle_route(
             })
             .await;
             return Some(match res {
-                Ok(list) => json_response_opts(
-                    StatusCode::OK,
-                    &json!({ "approvals": list, "items": list }),
-                    ctx.csp_host,
-                    ctx.skip_csp,
-                ),
+                Ok(list) => {
+                    let list = ctx.state.tool_approvals.listed(list);
+                    json_response_opts(
+                        StatusCode::OK,
+                        &json!({ "approvals": list, "items": list }),
+                        ctx.csp_host,
+                        ctx.skip_csp,
+                    )
+                }
                 Err(err) => db_error_response(err, &b1),
             });
         }
@@ -1327,7 +1382,9 @@ mod tests {
             session_id: sess.id.clone(),
             turn_id: "turn-1".to_string(),
             provider: "claude".to_string(),
+            project_id: None,
             cwd: Some(std::env::temp_dir()),
+            execution_cwd: None,
         };
         let verdict = ctx
             .request_approval(

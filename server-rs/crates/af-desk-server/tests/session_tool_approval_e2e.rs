@@ -145,7 +145,7 @@ if "--settings" in argv:
 
 init_line = sys.stdin.readline().strip()
 with open(__ARGV_LOG__, "w", encoding="utf-8") as f:
-    json.dump({"argv": argv, "settings": settings_val, "init_line": init_line}, f)
+    json.dump({"argv": argv, "settings": settings_val, "init_line": init_line, "cwd": os.getcwd()}, f)
 
 steps = json.loads(__STEPS__)
 results = []
@@ -360,6 +360,15 @@ impl ApprovalFixture {
     }
 
     async fn create_supervised_session(&self, provider: &str) -> String {
+        self.create_supervised_session_for_project(provider, None)
+            .await
+    }
+
+    async fn create_supervised_session_for_project(
+        &self,
+        provider: &str,
+        project_id: Option<&str>,
+    ) -> String {
         let (st, created) = send_json(
             self.port,
             "POST",
@@ -372,6 +381,7 @@ impl ApprovalFixture {
                 "autonomy": "supervised",
                 "cwd": self.workspace.to_str().unwrap(),
                 "title": format!("G1 supervised {provider}"),
+                "projectId": project_id,
             })),
         )
         .await;
@@ -490,12 +500,31 @@ async fn claude_supervised_stdio_approve_executes_and_deny_blocks_with_permissio
     );
 
     let fx = ApprovalFixture::start("claude-approve-deny", fake_claude, None).await;
-    let sid = fx.create_supervised_session("claude").await;
+    let (status, project) = send_json(
+        fx.port,
+        "POST",
+        "/api/projects",
+        None,
+        Some(TEST_TOKEN),
+        Some(&json!({ "source": { "type": "local", "path": fx.workspace } })),
+    )
+    .await;
+    assert!(status.is_success(), "{project}");
+    let project_id = project["project"]["id"].as_str().unwrap();
+    let sid = fx
+        .create_supervised_session_for_project("claude", Some(project_id))
+        .await;
+    fs::rename(&fx.workspace, fx.root.join("moved")).unwrap();
     fx.send_message(&sid, "run two tools").await;
 
     let edit_card = fx.wait_pending_approval(&sid, "Edit").await;
     assert_eq!(edit_card["riskLevel"], "medium");
     assert_eq!(edit_card["mobileApprovable"], true);
+    assert_eq!(edit_card["projectId"], project_id);
+    let process: Value = serde_json::from_slice(&fs::read(&argv_log).unwrap()).unwrap();
+    let effective_cwd = fs::canonicalize(edit_card["executionCwd"].as_str().unwrap()).unwrap();
+    assert_eq!(effective_cwd, Path::new(process["cwd"].as_str().unwrap()));
+    assert_ne!(effective_cwd, fx.workspace);
     let edit_aid = edit_card["approvalId"].as_str().unwrap();
     let edit_hash = edit_card["actionHash"].as_str().unwrap();
     assert_eq!(edit_hash.len(), 64);
@@ -576,6 +605,8 @@ async fn claude_supervised_stdio_approve_executes_and_deny_blocks_with_permissio
     let cards = all_body["approvals"].as_array().unwrap();
     let edit_final = cards.iter().find(|c| c["approvalId"] == edit_aid).unwrap();
     assert_eq!(edit_final["status"], "consumed");
+    assert!(edit_final.get("executionCwd").is_none());
+    assert!(edit_final.get("projectId").is_none());
     assert!(edit_final["consumedAt"].is_string());
     let bash_final = cards.iter().find(|c| c["approvalId"] == bash_aid).unwrap();
     assert_eq!(bash_final["status"], "denied");
@@ -1022,6 +1053,21 @@ async fn mobile_tailscale_approval_journey_enforces_w11_risk_filter_and_readonly
     .await;
     assert_eq!(st_ro_get, StatusCode::OK, "{ro_list}");
     assert_eq!(ro_list["approvals"][0]["approvalId"], edit_aid);
+    assert_eq!(
+        ro_list["approvals"][0]["executionCwd"],
+        edit_card["executionCwd"]
+    );
+    let (anonymous_status, anonymous) = send_json(
+        ingress_port,
+        "GET",
+        "/api/tool-approvals?status=pending",
+        Some(TS_HOST),
+        None,
+        None,
+    )
+    .await;
+    assert!(!anonymous_status.is_success());
+    assert!(anonymous.get("approvals").is_none());
 
     let (st_ro_post, ro_deny_body) = send_json(
         ingress_port,

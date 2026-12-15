@@ -2130,7 +2130,9 @@ mod c19_estop_hold_resume {
             session_id: sess.id.clone(),
             turn_id: "turn-epoch".to_string(),
             provider: "claude".to_string(),
+            project_id: sess.project_id.clone(),
             cwd: Some(repo_dir.clone()),
+            execution_cwd: None,
         };
         let tool_input = json!({ "file_path": "src/main.rs" });
         let req_task = tokio::spawn({
@@ -2232,7 +2234,9 @@ mod c19_estop_hold_resume {
             session_id: sess.id.clone(),
             turn_id: "turn-af-estop".to_string(),
             provider: "claude".to_string(),
+            project_id: sess.project_id.clone(),
             cwd: Some(repo_dir.clone()),
+            execution_cwd: None,
         };
         let tool_input = json!({ "file_path": "src/main.rs" });
         let req_task = tokio::spawn({
@@ -2539,7 +2543,9 @@ mod c19_estop_hold_resume {
             session_id: sess.id.clone(),
             turn_id: "turn-rb".to_string(),
             provider: "claude".to_string(),
+            project_id: sess.project_id.clone(),
             cwd: Some(repo_dir.clone()),
+            execution_cwd: None,
         };
         let tool_input = json!({ "command": "echo rollback" });
         let mut req_task = tokio::spawn({
@@ -2682,7 +2688,9 @@ mod c19_estop_hold_resume {
             session_id: sess.id.clone(),
             turn_id: "turn-wake".to_string(),
             provider: "claude".to_string(),
+            project_id: sess.project_id.clone(),
             cwd: Some(repo_dir.clone()),
+            execution_cwd: None,
         };
         let tool_input = json!({ "command": "echo wake" });
         let req_task = tokio::spawn({

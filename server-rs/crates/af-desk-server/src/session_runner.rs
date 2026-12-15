@@ -8969,7 +8969,9 @@ pub fn spawn_session_turn_with_provenance(
             session_id: session.id.clone(),
             turn_id: turn_id.clone(),
             provider: provider.id().to_string(),
+            project_id: session.project_id.clone(),
             cwd: Some(cli.cwd.clone()),
+            execution_cwd: None,
         });
         let attempt_ctx = GatedSessionAttemptCtx {
             db: &db,
@@ -11062,7 +11064,9 @@ async fn execute_session_failover_attempt(
             session_id: attempt_session.id.clone(),
             turn_id: ctx.turn_id.to_string(),
             provider: ctx.provider.id().to_string(),
+            project_id: attempt_session.project_id.clone(),
             cwd: Some(ctx.cli.cwd.clone()),
+            execution_cwd: None,
         });
         let (fut_cli, fut_transport) = ctx.role_extras.exec_target(ctx.cli, &transport);
         let initial_todos = load_latest_session_todos(ctx.db, &attempt_session.id).await;
