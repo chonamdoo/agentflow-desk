@@ -1,6 +1,6 @@
 import type { AfCard, AfProjectState, Snapshot } from "@codeden/contracts";
 import { useQueryClient } from "@tanstack/react-query";
-import { ChevronDown, GitBranch, Plus, Search, ShieldAlert, X } from "lucide-react";
+import { GitBranch, Plus, Search, ShieldAlert, X } from "lucide-react";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { toast } from "sonner";
 import { useHostControlLocks } from "@/components/shell/host-mode-banner";
@@ -802,7 +802,7 @@ export function AfCardList({
                   data-testid="af-task-state-filter"
                   value={stateFilter}
                   onChange={(event) => handleStateFilterChange(event.target.value)}
-                  className="min-h-11 w-full cursor-pointer appearance-none rounded-[var(--r-md)] border border-[var(--line)] bg-[var(--bg)] pl-[var(--s3u)] pr-9 text-xs text-[var(--fg)] transition-colors focus-visible:border-[var(--ember)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[color-mix(in_oklch,var(--ember)_28%,transparent)] md:min-h-9"
+                  className="min-h-11 w-full cursor-pointer rounded-[var(--r-md)] border border-[var(--line)] bg-[var(--bg)] pl-[var(--s3u)] text-xs text-[var(--fg)] transition-colors focus-visible:border-[var(--ember)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[color-mix(in_oklch,var(--ember)_28%,transparent)] md:min-h-9"
                 >
                   <option value="">모든 상태</option>
                   {stateOptions.map((state) => (
@@ -811,10 +811,6 @@ export function AfCardList({
                     </option>
                   ))}
                 </select>
-                <ChevronDown
-                  className="pointer-events-none absolute top-1/2 right-[var(--s3u)] size-3.5 -translate-y-1/2 text-[var(--fg3)]"
-                  aria-hidden="true"
-                />
               </div>
               {keyboardHint && (
                 <p
