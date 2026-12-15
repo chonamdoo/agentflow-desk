@@ -452,6 +452,7 @@ function ScopedBotsPage({
     releaseRoomCreate.current?.();
     releaseRoomCreate.current = null;
     roomCreateAttempt.current++;
+    setRoomCreateBusy(false);
     setRoomCreateError(null);
     setRoomCreateOpen(false);
   }, []);
@@ -1562,6 +1563,7 @@ function ScopedBotsPage({
     const attempt = ++roomCreateAttempt.current;
     const location = routerRef.current?.history.location;
     const epoch = getComposerDraftAuthEpoch();
+    const start = useConnectionStore.getState();
     setRoomCreateBusy(true);
     setRoomCreateError(null);
     try {
@@ -1571,14 +1573,24 @@ function ScopedBotsPage({
         mode: "pipeline",
         autoRun: false,
       });
+      const current = useConnectionStore.getState();
       if (
         !mountedRef.current ||
-        attempt !== roomCreateAttempt.current ||
-        location !== routerRef.current?.history.location ||
         epoch !== getComposerDraftAuthEpoch() ||
-        useConnectionStore.getState().auth === "unauthorized"
+        current.auth === "unauthorized" ||
+        current.hostInstanceId !== start.hostInstanceId ||
+        current.accountScope !== start.accountScope ||
+        (start.draftScope &&
+          (!current.draftScope || !sameDraftScope(start.draftScope, current.draftScope)))
       )
         return;
+      if (
+        attempt !== roomCreateAttempt.current ||
+        location !== routerRef.current?.history.location
+      ) {
+        if (result.ok) void loadHydration();
+        return;
+      }
       if (!result.ok) {
         setRoomCreateError(result.error);
         return;
@@ -1603,9 +1615,16 @@ function ScopedBotsPage({
       }
       triggerRefresh();
     } finally {
-      setRoomCreateBusy(false);
+      if (attempt === roomCreateAttempt.current && mountedRef.current) setRoomCreateBusy(false);
     }
-  }, [closeRoomCreate, roomCreateBusy, roomCreateMembers, roomCreateName, triggerRefresh]);
+  }, [
+    closeRoomCreate,
+    loadHydration,
+    roomCreateBusy,
+    roomCreateMembers,
+    roomCreateName,
+    triggerRefresh,
+  ]);
 
   return (
     <div
