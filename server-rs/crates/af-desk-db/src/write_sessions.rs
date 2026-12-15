@@ -393,6 +393,10 @@ pub fn is_retryable_failure_code(error_code: &str) -> bool {
             | "model_not_allowed"
             | "protected_path"
             | "account_unavailable"
+            | "credential_forwarding_forbidden"
+            | "completion_spoofing_forbidden"
+            | "permission_escalation_denied"
+            | "provider_contract_unsupported"
     )
 }
 
@@ -6850,6 +6854,10 @@ mod tests {
             "model_not_allowed",
             "protected_path",
             "account_unavailable",
+            "credential_forwarding_forbidden",
+            "completion_spoofing_forbidden",
+            "permission_escalation_denied",
+            "provider_contract_unsupported",
             " auth_required ",
         ] {
             assert!(!super::is_retryable_failure_code(code), "{code}");

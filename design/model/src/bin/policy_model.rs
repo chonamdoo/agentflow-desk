@@ -209,6 +209,7 @@ struct Cfg {
     contract_before_stop: bool,
     contract_after_model: bool,
     contract_escalation_rejects: bool,
+    contract_order_swapped: bool,
 }
 
 fn stop_decision(c: &Cfg, g: &Gate) -> Option<&'static str> {
@@ -1320,6 +1321,9 @@ fn contract_deny(c: &Cfg, cc: &ContractCase) -> Option<&'static str> {
     if cc.forwards_credentials && !c.contract_forwarding_allowed {
         return Some("credential_forwarding_forbidden");
     }
+    if c.contract_order_swapped && cc.cross_parent && !c.contract_cross_parent_allowed {
+        return Some("permission_escalation_denied");
+    }
     if cc.completion_spoofing && !c.contract_spoofing_allowed {
         return Some("completion_spoofing_forbidden");
     }
@@ -1362,7 +1366,17 @@ fn contract_expected_deny(base: Decision, cc: &ContractCase) -> Option<&'static 
     {
         return Some(reason);
     }
-    contract_deny(&Cfg::default(), cc).or(match base {
+    const ORDER_2A: [(&str, fn(&ContractCase) -> bool); 4] = [
+        ("credential_forwarding_forbidden", |cc| cc.forwards_credentials),
+        ("completion_spoofing_forbidden", |cc| cc.completion_spoofing),
+        ("permission_escalation_denied", |cc| cc.cross_parent),
+        ("provider_contract_unsupported", |cc| cc.unsupported),
+    ];
+    let first = ORDER_2A
+        .iter()
+        .find(|(_, holds)| holds(cc))
+        .map(|(code, _)| *code);
+    first.or(match base {
         Decision::Deny(reason) => Some(reason),
         Decision::Allow { .. } => None,
     })
@@ -2786,6 +2800,15 @@ fn variants() -> Vec<(&'static str, &'static str, Cfg, &'static [&'static str])>
                 ..d()
             },
             &["P24", "P25"],
+        ),
+        (
+            "contract_order_swapped",
+            "다른 부모 소유자 판정을 완료 위조 판정보다 앞에 둠",
+            Cfg {
+                contract_order_swapped: true,
+                ..d()
+            },
+            &["P24"],
         ),
     ]
 }

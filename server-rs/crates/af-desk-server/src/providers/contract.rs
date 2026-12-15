@@ -452,59 +452,6 @@ const EXTERNAL_LOCAL_PROVIDER_CONTRACTS: &[ProviderContractSpec] = &[
             host_body_and_event_verified: false,
         },
     },
-    ProviderContractSpec {
-        id: "cursor",
-        aliases: &[],
-        class: ProviderClass::OfficialCli,
-        supports_chat_turns: true,
-        read_only_support: None,
-        bot_routing: None,
-        auth: ProviderAuthContract {
-            allows_cli_login: true,
-            allows_api_key: false,
-            allows_unauthenticated_local: false,
-            allows_credential_forwarding: false,
-            requires_tls_for_remote_credentials: true,
-            forbids_tcp_only_probe: true,
-        },
-        model_effort: ModelEffortContract {
-            supports_reasoning_effort: false,
-            forbids_implicit_substitution: true,
-        },
-        context: ContextContract {
-            supports_compaction_reporting: false,
-            supports_response_style_presets: false,
-            unknown_usage_distinct_from_zero: true,
-        },
-        events: EventContract {
-            supports_turn_stream: false,
-            forbids_completion_spoofing: true,
-        },
-        checklist: ChecklistContract {
-            live_todo_stream: StructuredProgressSupport::Unsupported,
-            checklist_is_completion_truth: false,
-        },
-        delegation: DelegationContract {
-            af_coding_delegation: false,
-            live_subagent_stream: StructuredProgressSupport::Unsupported,
-            parent_ownership_enforced: true,
-            child_cannot_escalate_parent: true,
-        },
-        cancel_recovery: CancelRecoveryContract {
-            supports_turn_cancel: false,
-            supports_isolated_resume: false,
-            disabled_provider_forbids_resume: true,
-        },
-        usage: UsageContract {
-            usage_mode: None,
-            unknown_distinct_from_zero: true,
-            deduplicates_replayed_events: true,
-        },
-        skill_delivery: SkillDeliveryContract {
-            transport: SkillTransport::Host,
-            host_body_and_event_verified: false,
-        },
-    },
 ];
 
 pub fn contract_for_official_provider(provider: SupportedProvider) -> ProviderContractSpec {
@@ -699,24 +646,37 @@ pub fn evaluate_provider_contract_action(
     Ok(spec)
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AccountProviderKind<'a> {
+    Absent,
+    Known(&'a str),
+    Unreadable,
+}
+
 pub fn provider_contract_policy_input(
     provider_id: &str,
-    account_provider_kind: Option<&str>,
+    accounts: &[AccountProviderKind<'_>],
+    cross_parent_control: bool,
 ) -> ProviderContractInput {
     let Some(spec) = lookup_provider_contract(provider_id) else {
         return ProviderContractInput {
-            unsupported: true,
+            cross_parent_control,
             ..ProviderContractInput::default()
         };
     };
-    let account_owner_differs = account_provider_kind
-        .map(str::trim)
-        .filter(|kind| !kind.is_empty())
-        .is_some_and(|kind| lookup_provider_contract(kind).is_none_or(|owner| owner.id != spec.id));
+    let account_owner_differs = accounts.iter().any(|account| match account {
+        AccountProviderKind::Absent => false,
+        AccountProviderKind::Unreadable => true,
+        AccountProviderKind::Known(kind) => {
+            let kind = kind.trim();
+            !kind.is_empty()
+                && lookup_provider_contract(kind).is_none_or(|owner| owner.id != spec.id)
+        }
+    });
     ProviderContractInput {
         forwards_credentials: spec.auth.allows_credential_forwarding || account_owner_differs,
         completion_spoofing: !spec.events.forbids_completion_spoofing,
-        cross_parent_control: false,
+        cross_parent_control,
         unsupported: !spec.supports_chat_turns || !contract_invariants_valid(&spec),
     }
 }
@@ -766,5 +726,32 @@ mod tests {
             assert_eq!(spec.skill_delivery.transport, SkillTransport::Host);
             assert!(!spec.skill_delivery.host_body_and_event_verified);
         }
+    }
+
+    #[test]
+    fn contract_policy_input_checks_every_candidate_account_and_fails_closed_on_unreadable() {
+        let own = AccountProviderKind::Known("claude");
+        let other = AccountProviderKind::Known("codex");
+        assert_eq!(
+            provider_contract_policy_input("claude", &[own, AccountProviderKind::Absent], false),
+            ProviderContractInput::default()
+        );
+        assert!(
+            provider_contract_policy_input("claude", &[own, other], false).forwards_credentials
+        );
+        assert!(
+            provider_contract_policy_input("claude", &[AccountProviderKind::Absent, other], false)
+                .forwards_credentials
+        );
+        assert!(
+            provider_contract_policy_input("claude", &[AccountProviderKind::Unreadable], false)
+                .forwards_credentials
+        );
+        assert!(provider_contract_policy_input("claude", &[own], true).cross_parent_control);
+        assert_eq!(
+            provider_contract_policy_input("cursor", &[other], false),
+            ProviderContractInput::default()
+        );
+        assert!(provider_contract_policy_input("cursor", &[], true).cross_parent_control);
     }
 }

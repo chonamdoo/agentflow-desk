@@ -455,10 +455,20 @@ async fn dispatch_session_turn_action_locked(
                 .as_ref()
                 .map(|s| s.model.as_str())
                 .or(current.model.as_deref());
-            let req_account = selection
-                .as_ref()
-                .and_then(|s| s.account_id.as_deref())
-                .or(current.account_id.as_deref());
+            let req_account = match selection.as_ref() {
+                Some(s) if s.account_id.is_some() => s.account_id.as_deref(),
+                Some(s)
+                    if s.preserve_account_if_same_provider && s.provider == current.provider =>
+                {
+                    current.account_id.as_deref()
+                }
+                Some(_) => None,
+                None => current.account_id.as_deref(),
+            };
+            let cross_parent_control = crate::policy_shadow::claimed_parent_differs(
+                body.get("parentSessionId").and_then(Value::as_str),
+                current.parent_session_id.as_deref(),
+            );
             let settings = af_desk_db::read_settings_json(&data_dir_for_db);
             let raw_autonomy =
                 crate::session_runner::resolve_raw_session_autonomy_on_db(db, &settings, &current);
@@ -472,7 +482,7 @@ async fn dispatch_session_turn_action_locked(
             );
             let write_targets =
                 crate::policy_shadow::resolve_session_write_targets_on_db(db, &current, &autonomy);
-            if let Err(reason) = crate::policy_shadow::enforce_provider_policy(
+            if let Err(reason) = crate::policy_shadow::enforce_provider_policy_for_parent(
                 crate::policy_shadow::ProviderPolicyParams {
                     db,
                     data_dir: &data_dir_for_db,
@@ -487,6 +497,7 @@ async fn dispatch_session_turn_action_locked(
                     write_targets,
                     autonomy,
                 },
+                cross_parent_control,
             ) {
                 return Err(crate::policy_shadow::stop_deny_db_error(reason));
             }

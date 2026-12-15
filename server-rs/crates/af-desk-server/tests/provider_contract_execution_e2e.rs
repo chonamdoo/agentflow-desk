@@ -477,3 +477,48 @@ async fn n02_provider_switch_then_follow_up_turn_is_rejected_before_spawn_and_co
     assert_eq!(turn_count(&fx), turns_before + 1);
     fx.shutdown().await;
 }
+
+#[tokio::test]
+async fn n02_follow_up_turn_claiming_another_parent_is_rejected_before_spawn() {
+    let fx = ProviderPolicyFx::start(DEFAULT_FAKE_SCRIPT).await;
+    create_claude_account(&fx, "acc-n02-parent").await;
+
+    let (st, created) =
+        start_session(&fx, "claude", Some("acc-n02-parent"), "N02_PARENT_FIRST").await;
+    assert_eq!(st, StatusCode::CREATED, "{created}");
+    let sid = created["sessionId"].as_str().expect("sid").to_string();
+    fx.wait_session_terminal(&sid).await;
+    assert_eq!(fx.invocation_lines().len(), 1);
+
+    let turns_before = turn_count(&fx);
+    let (st, denied_body) = fx
+        .req(
+            Method::POST,
+            &format!("/api/sessions/{sid}/messages"),
+            Some(json!({ "text": "N02_PARENT_CLAIM", "parentSessionId": "n02-other-parent" })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::FORBIDDEN, "{denied_body}");
+    assert_eq!(
+        denied_body["error"]["code"], "permission_escalation_denied",
+        "{denied_body}"
+    );
+    assert_eq!(fx.invocation_lines().len(), 1);
+    assert_eq!(turn_count(&fx), turns_before);
+
+    let (st, accepted) = fx
+        .req(
+            Method::POST,
+            &format!("/api/sessions/{sid}/messages"),
+            Some(json!({ "text": "N02_PARENT_OWN" })),
+        )
+        .await;
+    assert!(st.is_success(), "{st} {accepted}");
+    let deadline = Instant::now() + POLL_TIMEOUT;
+    while fx.invocation_lines().len() < 2 {
+        assert!(Instant::now() < deadline, "own follow-up did not spawn");
+        tokio::time::sleep(Duration::from_millis(40)).await;
+    }
+    assert_eq!(turn_count(&fx), turns_before + 1);
+    fx.shutdown().await;
+}

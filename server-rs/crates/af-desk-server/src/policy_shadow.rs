@@ -2179,13 +2179,64 @@ pub(crate) fn provider_policy_input(
     }
 }
 
-pub fn account_provider_kind_on_db(db: &DeskDb, account_id: Option<&str>) -> Option<String> {
-    let id = account_id.map(str::trim).filter(|s| !s.is_empty())?;
-    let account = db.get_provider_account(id).ok()?;
-    account
-        .get("providerKind")
-        .and_then(Value::as_str)
-        .map(str::to_string)
+fn account_provider_kind_on_db(db: &DeskDb, account_id: Option<&str>) -> AccountKindOnDb {
+    let Some(id) = account_id.map(str::trim).filter(|s| !s.is_empty()) else {
+        return AccountKindOnDb::Absent;
+    };
+    match db.get_provider_account(id) {
+        Ok(account) => account
+            .get("providerKind")
+            .and_then(Value::as_str)
+            .map_or(AccountKindOnDb::Unreadable, |kind| {
+                AccountKindOnDb::Known(kind.to_string())
+            }),
+        Err(af_desk_db::DbError::NotFound { .. }) => AccountKindOnDb::Absent,
+        Err(_) => AccountKindOnDb::Unreadable,
+    }
+}
+
+enum AccountKindOnDb {
+    Absent,
+    Known(String),
+    Unreadable,
+}
+
+impl AccountKindOnDb {
+    fn as_contract_kind(&self) -> crate::providers::contract::AccountProviderKind<'_> {
+        use crate::providers::contract::AccountProviderKind;
+        match self {
+            Self::Absent => AccountProviderKind::Absent,
+            Self::Known(kind) => AccountProviderKind::Known(kind),
+            Self::Unreadable => AccountProviderKind::Unreadable,
+        }
+    }
+}
+
+pub fn claimed_parent_differs(claimed_parent: Option<&str>, actual_parent: Option<&str>) -> bool {
+    let claimed = claimed_parent.map(str::trim).filter(|s| !s.is_empty());
+    let actual = actual_parent.map(str::trim).filter(|s| !s.is_empty());
+    claimed.is_some_and(|claimed| actual != Some(claimed))
+}
+
+pub fn provider_contract_input_for_accounts_on_db(
+    db: &DeskDb,
+    requested_provider: &str,
+    accounts: &[Option<&str>],
+    cross_parent_control: bool,
+) -> ProviderContractInput {
+    let kinds: Vec<AccountKindOnDb> = accounts
+        .iter()
+        .map(|account| account_provider_kind_on_db(db, *account))
+        .collect();
+    let contract_kinds: Vec<_> = kinds
+        .iter()
+        .map(AccountKindOnDb::as_contract_kind)
+        .collect();
+    crate::providers::contract::provider_contract_policy_input(
+        requested_provider,
+        &contract_kinds,
+        cross_parent_control,
+    )
 }
 
 pub fn provider_contract_input_on_db(
@@ -2193,22 +2244,35 @@ pub fn provider_contract_input_on_db(
     requested_provider: &str,
     requested_account: Option<&str>,
 ) -> ProviderContractInput {
-    crate::providers::contract::provider_contract_policy_input(
-        requested_provider,
-        account_provider_kind_on_db(db, requested_account).as_deref(),
-    )
+    provider_contract_input_for_accounts_on_db(db, requested_provider, &[requested_account], false)
 }
 
 pub fn enforce_provider_policy(
     params: ProviderPolicyParams<'_>,
 ) -> Result<EnforcedProviderPolicy, PolicyDenyReason> {
+    enforce_provider_policy_for_parent(params, false)
+}
+
+pub fn enforce_provider_policy_for_parent(
+    params: ProviderPolicyParams<'_>,
+    cross_parent_control: bool,
+) -> Result<EnforcedProviderPolicy, PolicyDenyReason> {
     seed_provider_policy_logged(params.db, params.data_dir, "provider_policy");
+    let mut accounts: Vec<Option<&str>> = vec![params.requested_account];
+    accounts.extend(
+        params
+            .backup_accounts
+            .iter()
+            .map(|candidate| Some(candidate.account.as_str())),
+    );
+    let provider_contract = provider_contract_input_for_accounts_on_db(
+        params.db,
+        params.requested_provider,
+        &accounts,
+        cross_parent_control,
+    );
     enforce_provider_policy_with_stop(ProviderPolicyStopParams {
-        provider_contract: provider_contract_input_on_db(
-            params.db,
-            params.requested_provider,
-            params.requested_account,
-        ),
+        provider_contract,
         stop: StopInput {
             host_mode: params.host_mode,
             estop: read_estop_fail_closed(params.db),
@@ -2600,6 +2664,15 @@ pub async fn activate_estop_and_sweep(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn claimed_parent_differs_only_when_body_names_another_parent() {
+        assert!(!super::claimed_parent_differs(None, Some("p1")));
+        assert!(!super::claimed_parent_differs(Some(" "), None));
+        assert!(!super::claimed_parent_differs(Some("p1"), Some(" p1 ")));
+        assert!(super::claimed_parent_differs(Some("p2"), Some("p1")));
+        assert!(super::claimed_parent_differs(Some("p2"), None));
+    }
 
     #[test]
     fn encoded_narrowing_keeps_the_narrower_previous_turn_and_skips_undecodable_records() {
