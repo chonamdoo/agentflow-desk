@@ -207,17 +207,29 @@ fn evidence(lease: &str, rid: &str, attempt: i64, verdict: &str, code: &str) -> 
     })
 }
 
-fn attach_evidence_file(db: &DeskDb, rid: &str, attempt: i64) {
+fn attach_evidence_file(db: &DeskDb, rid: &str, attempt: i64) -> std::path::PathBuf {
+    use sha2::{Digest, Sha256};
+    let root = std::env::temp_dir().join(format!(
+        "af-qa-oncall-attach-{}-{rid}-{attempt}-{}",
+        std::process::id(),
+        chrono::Utc::now().timestamp_nanos_opt().unwrap_or_default()
+    ));
+    let rel = format!("{rid}/android/{attempt}/repro-shot.png");
+    let file = root.join(&rel);
+    std::fs::create_dir_all(file.parent().expect("parent")).expect("mkdir evidence");
+    let bytes = format!("evidence {rid} {attempt}");
+    std::fs::write(&file, &bytes).expect("write evidence");
     db.record_qa_artifact_idempotent(af_desk_db::write::QaArtifactInput {
         request_id: rid,
         platform: "android",
         attempt,
         artifact_id: "repro-shot.png",
-        rel_path: &format!("{rid}/android/{attempt}/repro-shot.png"),
-        sha256: &"d".repeat(64),
-        bytes: 12,
+        rel_path: &rel,
+        sha256: &format!("{:x}", Sha256::digest(bytes.as_bytes())),
+        bytes: i64::try_from(bytes.len()).expect("len"),
     })
     .expect("record evidence file");
+    root
 }
 
 fn claim_and_start(db: &DeskDb, rid: &str, attempt: i64) -> String {
@@ -283,7 +295,8 @@ fn oncall_repro_outcomes_require_the_pinned_commit_binding_chain() {
         db.oncall_repro_bindings().expect("bindings")["p3"]["attemptState"],
         "running"
     );
-    attach_evidence_file(&db, "oncall-p3", 3);
+    let p3_root3 = attach_evidence_file(&db, "oncall-p3", 3);
+    std::fs::remove_dir_all(&p3_root3).expect("cleanup p3 attempt 3 evidence");
     let pass = db
         .report_qa_attempt_with_evidence(
             Some("oncall-p3"),
@@ -298,15 +311,26 @@ fn oncall_repro_outcomes_require_the_pinned_commit_binding_chain() {
     db.dispatch_oncall_repro_attempt(&dispatch("p3", "android", "node-a", false))
         .expect("fourth generation");
     let lease4 = claim_and_start(&db, "oncall-p3", 4);
-    attach_evidence_file(&db, "oncall-p3", 4);
-    let bound = db
+    let p3_root4 = attach_evidence_file(&db, "oncall-p3", 4);
+    let rootless = db
         .report_qa_attempt_with_evidence(
             Some("oncall-p3"),
             Some("android"),
             Some(4),
             &evidence(&lease4, "oncall-p3", 4, "FAIL", "repro_reproduced"),
         )
+        .expect_err("a repro FAIL is never accepted without checking files on disk");
+    assert_eq!(code(rootless), "evidence_missing");
+    let bound = db
+        .report_qa_attempt_with_evidence_files(
+            Some("oncall-p3"),
+            Some("android"),
+            Some(4),
+            &evidence(&lease4, "oncall-p3", 4, "FAIL", "repro_reproduced"),
+            &p3_root4,
+        )
         .expect("bound FAIL");
+    std::fs::remove_dir_all(&p3_root4).expect("cleanup p3 attempt 4 evidence");
     assert_eq!(bound["verdict"], "FAIL");
     assert_eq!(bound["bindingChain"]["matched"], true);
     let done = db.oncall_repro_bindings().expect("bindings")["p3"].clone();
@@ -490,7 +514,7 @@ fn repro_fail_needs_intact_evidence_files_under_the_server_root() {
     .expect("record evidence row");
     let report = evidence(&lease, "oncall-p8", 1, "FAIL", "repro_reproduced");
 
-    std::fs::write(&file, b"tampered evidence bytes").expect("tamper");
+    std::fs::write(&file, b"repro evidence bytez").expect("tamper with same size");
     let tampered = db
         .report_qa_attempt_with_evidence_files(
             Some("oncall-p8"),
@@ -549,7 +573,8 @@ fn each_single_binding_link_mismatch_blocks_the_repro_outcome() {
         db.dispatch_oncall_repro_attempt(&dispatch("p9", "android", "node-a", false))
             .expect("dispatch p9");
         let lease = claim_and_start(&db, "oncall-p9", generation);
-        attach_evidence_file(&db, "oncall-p9", generation);
+        let root = attach_evidence_file(&db, "oncall-p9", generation);
+        std::fs::remove_dir_all(&root).expect("cleanup p9 evidence");
         let mut report = evidence(&lease, "oncall-p9", generation, "FAIL", "repro_reproduced");
         report[field] = value;
         match db.report_qa_attempt_with_evidence(

@@ -1276,7 +1276,7 @@ fn verify_attempt_evidence_files(
         })?
         .collect::<Result<Vec<_>, _>>()?;
     let intact = |(rel, sha, bytes): &(String, String, i64)| {
-        evidence_root.is_none_or(|root| {
+        evidence_root.is_some_and(|root| {
             std::fs::read(root.join(rel)).is_ok_and(|data| {
                 i64::try_from(data.len()).is_ok_and(|len| len == *bytes)
                     && format!("{:x}", Sha256::digest(&data)).eq_ignore_ascii_case(sha)
