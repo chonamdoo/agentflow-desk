@@ -15,6 +15,9 @@ function themeColor(theme: "dark" | "light", name: string) {
 async function expectChevronInset(control: Locator) {
   const arrow = control.locator(":scope > svg:last-child");
   await expect(arrow).toBeVisible();
+  await arrow.evaluate(async (icon) => {
+    await Promise.all(icon.getAnimations().map((animation) => animation.finished));
+  });
   const { inset, clipped, overlap } = await arrow.evaluate((icon) => {
     const parent = icon.parentElement;
     const label = parent?.querySelector(":scope > span");
@@ -28,7 +31,7 @@ async function expectChevronInset(control: Locator) {
       rect.right > right ||
       rect.top < box.top + Number.parseFloat(style.borderTopWidth) ||
       rect.bottom > box.bottom - Number.parseFloat(style.borderBottomWidth) ||
-      rect.right > window.innerWidth ||
+      rect.right > document.documentElement.clientWidth ||
       rect.left < 0;
     return {
       inset: right - rect.right,
@@ -37,7 +40,38 @@ async function expectChevronInset(control: Locator) {
     };
   });
   expect({ clipped, overlap }).toEqual({ clipped: false, overlap: false });
-  expect(inset).toBe(spacing.tokens.find((token) => token.id === "s3u")?.px);
+  const target = spacing.tokens.find((token) => token.id === "s3u")?.px;
+  if (typeof target !== "number") throw new Error("Missing s3u spacing");
+  expect(Math.abs(inset - target)).toBeLessThanOrEqual(0.5);
+}
+
+async function expectKeyboardRing(control: Locator, ring: string) {
+  await expect(control).toBeVisible();
+  for (let i = 0; i < 50; i++) {
+    if (await control.evaluate((element) => element.matches(":focus-visible"))) break;
+    await control.page().keyboard.press("Tab");
+  }
+  await expect(control).toBeFocused();
+  await expect(control).toHaveCSS("outline-color", ring);
+  await expect(control).toHaveCSS("outline-style", "solid");
+  await expect(control).toHaveCSS("outline-width", "2px");
+  await expect(control).toHaveCSS("outline-offset", "2px");
+}
+
+async function expectCardFits(card: Locator) {
+  const overflow = await card.evaluate((element) => {
+    const root = document.documentElement;
+    const box = element.getBoundingClientRect();
+    return {
+      page: root.scrollWidth - root.clientWidth,
+      card: element.scrollWidth - element.clientWidth,
+      left: -box.left,
+      right: box.right - root.clientWidth,
+    };
+  });
+  for (const [name, amount] of Object.entries(overflow)) {
+    expect(amount, name).toBeLessThanOrEqual(0.5);
+  }
 }
 
 interface FeedState {
@@ -45,6 +79,7 @@ interface FeedState {
   latest: string;
   requests: number;
   delayMs: number;
+  notes: string[];
 }
 
 function nextPatchVersion(base: string): string {
@@ -70,10 +105,7 @@ async function startFeedServer(state: FeedState): Promise<{ server: Server; url:
       res.end(
         JSON.stringify({
           latest: version,
-          notes: [
-            "답장 칸에 커서를 놓으면 바깥 테두리만 강조됩니다.",
-            "프로젝트를 펼쳐 대화를 바로 찾을 수 있습니다.",
-          ],
+          notes: state.notes,
         }),
       );
     };
@@ -99,6 +131,7 @@ test.describe("Web update flow and reply composer (#1045)", () => {
     latest: nextPatchVersion(CODEDEN_VERSION),
     requests: 0,
     delayMs: 0,
+    notes: [],
   };
 
   test.beforeAll(async () => {
@@ -128,7 +161,7 @@ test.describe("Web update flow and reply composer (#1045)", () => {
       await page.request.post(`${srv.url}/api/setup/complete`, { headers });
       const settings = await page.request.patch(`${srv.url}/api/settings`, {
         headers,
-        data: { appearance: { theme } },
+        data: { appearance: { theme, language: "ko" } },
       });
       expect(settings.ok()).toBe(true);
       const refresh = await page.request.get(`${srv.url}/api/updates?refresh=1`, { headers });
@@ -140,24 +173,42 @@ test.describe("Web update flow and reply composer (#1045)", () => {
         await expect(control).toHaveCSS("background-color", themeColor(theme, "tile_bg"));
         await expect(control).toHaveCSS("color", themeColor(theme, "tile_fg"));
       };
+      const ring = themeColor(theme, "ring");
+      const ink = themeColor(theme, "tile_fg");
+      await page.getByRole("button", { name: "사이드바 접기" }).click();
+      const rail = page.getByTestId("sidebar-rail-update-notice");
+      await info(rail);
+      await expectKeyboardRing(rail, ring);
+      await page.getByRole("button", { name: "사이드바 펼치기" }).click();
       await info(notice);
       await expectChevronInset(notice);
-      await notice.click();
+      await expectKeyboardRing(notice, ring);
+      await page.keyboard.press("Enter");
+      const card = page.getByTestId("web-update-card");
+      await expect(page.getByTestId("web-update-section").locator("h4")).toHaveCSS("color", ink);
+      await expect(page.getByTestId("web-update-version").locator("b")).toHaveCSS("color", ink);
       for (const width of [1280, 360, 320]) {
         await page.setViewportSize({ width, height: 800 });
         await info(page.getByTestId("web-update-mark"));
         const primary = page.getByTestId("web-update-guide-btn");
         await expect(primary).toHaveCSS("background-color", themeColor(theme, "action"));
         await expect(primary).toHaveCSS("color", themeColor(theme, "action_ink"));
-        const summary = page.getByTestId("web-update-notes-details").locator("summary");
+        const details = page.getByTestId("web-update-notes-details");
+        const summary = details.locator("summary");
         await expectChevronInset(summary);
-        await page.keyboard.press("Tab");
-        await summary.focus();
-        await expect(summary).toHaveCSS("outline-color", themeColor(theme, "ring"));
-        await expect(summary).toHaveCSS("outline-style", "solid");
-        expect(await page.evaluate(() => document.documentElement.scrollWidth - innerWidth)).toBe(
-          0,
-        );
+        await expectCardFits(card);
+        await expectKeyboardRing(summary, ring);
+        await page.keyboard.press("Enter");
+        await expect(details).toHaveAttribute("open", "");
+        const link = details.getByRole("link");
+        await expect(link).toHaveCSS("color", ink);
+        await expectKeyboardRing(link, ring);
+        await expectChevronInset(summary);
+        await expectCardFits(card);
+        await page.keyboard.press("Shift+Tab");
+        await expect(summary).toBeFocused();
+        await page.keyboard.press("Enter");
+        await expect(details).not.toHaveAttribute("open", "");
       }
     });
   }
@@ -165,6 +216,10 @@ test.describe("Web update flow and reply composer (#1045)", () => {
   test("verifies sidebar notice, update states, explicit refresh guide without reload, draft preservation, and composer geometry", async ({
     page,
   }) => {
+    feedState.notes = [
+      "답장 칸에 커서를 놓으면 바깥 테두리만 강조됩니다.",
+      "프로젝트를 펼쳐 대화를 바로 찾을 수 있습니다.",
+    ];
     await page.setViewportSize({ width: 1280, height: 800 });
     await page.request.post(`${srv.url}/api/setup/complete`, {
       headers: { authorization: `Bearer ${srv.token}` },

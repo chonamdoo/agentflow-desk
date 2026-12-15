@@ -356,6 +356,7 @@ describe("WebUpdateCard, WebUpdateSection, and SidebarUpdateNotice", () => {
       expect(screen.getByTestId("web-update-card").dataset.phase).toBe("error");
       const mark = screen.getByTestId("web-update-mark");
       expect(mark.classList.contains("bg-[var(--s2,var(--muted))]")).toBe(true);
+      expect(mark.classList.contains("bg-[var(--tile-bg)]")).toBe(false);
       expect(mark.classList.contains("text-[var(--tile-fg)]")).toBe(false);
     });
     expect(screen.getByTestId("web-update-title").textContent).toBe("버전을 확인하지 못했어요");
