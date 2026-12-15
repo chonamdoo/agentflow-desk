@@ -22,6 +22,7 @@ struct ChildServerFixture {
     port: u16,
     root: PathBuf,
     bin_dir: PathBuf,
+    extra_env: Vec<(String, String)>,
 }
 
 impl Drop for ChildServerFixture {
@@ -72,6 +73,10 @@ impl ChildServerFixture {
             port,
             root,
             bin_dir,
+            extra_env: extra_env
+                .iter()
+                .map(|(k, v)| (k.to_string(), v.to_string()))
+                .collect(),
         };
         fixture.wait_healthy().await;
         fixture
@@ -150,7 +155,12 @@ impl ChildServerFixture {
         let old_pid = self.child.id();
         self.child.kill().expect("kill af-desk-server process");
         self.child.wait().expect("reap af-desk-server process");
-        let (child, port) = Self::spawn_server(&self.root, &[]);
+        let env: Vec<(&str, &str)> = self
+            .extra_env
+            .iter()
+            .map(|(k, v)| (k.as_str(), v.as_str()))
+            .collect();
+        let (child, port) = Self::spawn_server(&self.root, &env);
         self.child = child;
         self.port = port;
         self.wait_healthy().await;
@@ -1626,6 +1636,10 @@ async fn assert_no_relaunch_during(child_pids: &Path, expected: &[String], windo
     }
 }
 
+fn pid_of(entry: &str) -> &str {
+    entry.rsplit(':').next().expect("pid entry")
+}
+
 fn read_pids(path: &Path) -> Vec<String> {
     fs::read_to_string(path)
         .unwrap_or_default()
@@ -1679,6 +1693,7 @@ async fn c56_parent_turn_cancel_stops_turn_scoped_subagents_while_detached_hando
                  case \"$*\" in\n\
                *\"클로드 하위\"*) ;;\n\
                *c56-detached*)\n\
+                 printf '%s\\n' \"$$\" >> \"{detached}.launches\"\n\
                  printf '%s\\n' \"$$\" > \"{detached}.tmp\"\n\
                  mv \"{detached}.tmp\" \"{detached}\"\n\
                  i=0\n\
@@ -1691,7 +1706,7 @@ async fn c56_parent_turn_cancel_stops_turn_scoped_subagents_while_detached_hando
                  exit 0 ;;\n\
                *) exit 0 ;;\n\
              esac\n\
-             printf '%s\\n' \"$$\" >> \"{pids}\"\n\
+             printf 'claude:%s\\n' \"$$\" >> \"{pids}\"\n\
              i=0\n\
              while [ \"$i\" -lt 600 ]; do /bin/sleep 0.05; i=$((i + 1)); done\n",
             detached = detached_pid.display(),
@@ -1709,7 +1724,7 @@ async fn c56_parent_turn_cancel_stops_turn_scoped_subagents_while_detached_hando
                *\"커서 하위\"*) ;;\n\
                *) exit 0 ;;\n\
              esac\n\
-             printf '%s\\n' \"$$\" >> \"{pids}\"\n\
+             printf 'cursor:%s\\n' \"$$\" >> \"{pids}\"\n\
              i=0\n\
              while [ \"$i\" -lt 600 ]; do /bin/sleep 0.05; i=$((i + 1)); done\n",
             pids = child_pids.display()
@@ -1812,8 +1827,13 @@ async fn c56_parent_turn_cancel_stops_turn_scoped_subagents_while_detached_hando
     })
     .await;
     let turn_children = read_pids(&child_pids);
-    assert_eq!(turn_children.len(), 2, "{turn_children:?}");
-    for pid in &turn_children {
+    let mut slots: Vec<&str> = turn_children
+        .iter()
+        .map(|e| e.split(':').next().expect("slot tag"))
+        .collect();
+    slots.sort_unstable();
+    assert_eq!(slots, ["claude", "cursor"], "{turn_children:?}");
+    for pid in turn_children.iter().map(|e| pid_of(e)) {
         assert!(process_alive(pid), "subagent {pid} must run before cancel");
     }
 
@@ -1827,7 +1847,7 @@ async fn c56_parent_turn_cancel_stops_turn_scoped_subagents_while_detached_hando
     assert_eq!(st, StatusCode::OK, "{int_resp}");
     let parent_after_cancel = fx.wait_session_idle(&parent_sid, 2).await;
     wait_until("turn-scoped subagents stopped after parent cancel", || {
-        turn_children.iter().all(|pid| !process_alive(pid))
+        turn_children.iter().all(|e| !process_alive(pid_of(e)))
     })
     .await;
     let parent_statuses = turn_statuses(&parent_after_cancel);
@@ -1851,7 +1871,10 @@ async fn c56_parent_turn_cancel_stops_turn_scoped_subagents_while_detached_hando
         .await;
     assert_eq!(st, StatusCode::OK, "{detached_live}");
     assert_ne!(
-        detached_live["session"]["status"], "idle",
+        detached_live["session"]["status"]
+            .as_str()
+            .expect("detached session status"),
+        "idle",
         "detached handoff must still be running: {detached_live}"
     );
 
@@ -1892,9 +1915,6 @@ async fn c56_parent_turn_cancel_stops_turn_scoped_subagents_while_detached_hando
     assert!(server_pid_after > 0);
 
     assert_no_relaunch_during(&child_pids, &turn_children, Duration::from_millis(1500)).await;
-    for pid in &turn_children {
-        assert!(!process_alive(pid), "subagent {pid} must stay stopped");
-    }
     let parent_restored = fx.wait_session_idle(&parent_sid, 2).await;
     assert_eq!(
         turn_statuses(&parent_restored),
@@ -1927,6 +1947,11 @@ async fn c56_parent_turn_cancel_stops_turn_scoped_subagents_while_detached_hando
     assert_eq!(st, StatusCode::OK, "{parent_usage_restored}");
     assert_eq!(parent_usage_restored["totals"], parent_usage["totals"]);
     assert_no_relaunch_during(&child_pids, &turn_children, Duration::from_millis(300)).await;
+    assert_eq!(
+        read_pids(&fx.root.join("detached.pid.launches")),
+        vec![detached_provider_pid.clone()],
+        "restart must not relaunch the completed detached handoff"
+    );
 
     fx.finish();
 }
