@@ -1417,21 +1417,38 @@ async fn g3_version_schema_guard_controls_read_and_patch() {
         json!({ "version": 0 }),
         json!({ "version": "1" }),
         json!({ "version": Value::Null }),
+        json!({ "schemaVersion": 2, "theme": "light" }),
+        json!({ "schemaVersion": "1" }),
+        json!({ "schemaVersion": Value::Null }),
+        json!({ "version": 1, "schemaVersion": 2 }),
+        json!({ "version": 2, "schemaVersion": 1 }),
     ] {
         let (st_bad, err) = http_req(port, Method::PATCH, "/api/settings", Some(bad_patch)).await;
         assert_eq!(st_bad, StatusCode::BAD_REQUEST, "{err}");
         assert_eq!(err["error"]["code"], "invalid_settings_patch");
     }
 
-    fs::write(
-        data_dir.join("settings.json"),
+    let file = data_dir.join("settings.json");
+    for unsupported in [
         r#"{"version":2,"theme":"light"}"#,
-    )
-    .expect("write unsupported schema version");
-    let (st_fail_settings, _) = http_req(port, Method::GET, "/api/settings", None).await;
-    assert_eq!(st_fail_settings, StatusCode::INTERNAL_SERVER_ERROR);
-    let (st_fail_snap, _) = http_req(port, Method::GET, "/api/snapshot", None).await;
-    assert_eq!(st_fail_snap, StatusCode::INTERNAL_SERVER_ERROR);
+        r#"{"schemaVersion":2,"theme":"light"}"#,
+        r#"{"version":1,"schemaVersion":2}"#,
+    ] {
+        fs::write(&file, unsupported).expect("write unsupported schema version");
+        let (st_fail_settings, _) = http_req(port, Method::GET, "/api/settings", None).await;
+        assert_eq!(st_fail_settings, StatusCode::INTERNAL_SERVER_ERROR);
+        let (st_fail_snap, _) = http_req(port, Method::GET, "/api/snapshot", None).await;
+        assert_eq!(st_fail_snap, StatusCode::INTERNAL_SERVER_ERROR);
+        let (st_fail_patch, _) = http_req(
+            port,
+            Method::PATCH,
+            "/api/settings",
+            Some(json!({ "theme": "dark" })),
+        )
+        .await;
+        assert_eq!(st_fail_patch, StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(fs::read_to_string(&file).expect("read"), unsupported);
+    }
 
     fs::write(data_dir.join("settings.json"), r#"{"theme":"light"}"#)
         .expect("write legacy unversioned settings");
@@ -1722,5 +1739,316 @@ async fn g3_projects_override_controls_session_provider_and_autonomy() {
     assert_eq!(sess_a3["session"]["autonomy"], json!("auto"));
 
     srv2.shutdown().await;
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
+async fn g3_corrupted_model_history_syncs_all_profiles_and_guards_concurrent_patch() {
+    for provider in ["claude", "codex", "agy"] {
+        for profile in ["desktop", "mobile"] {
+            let root = unique_temp_dir(&format!("g3-corrupt-{provider}-{profile}"));
+            let data_dir = root.join("data");
+            let lock_dir = root.join("lock");
+            fs::create_dir_all(&data_dir).expect("data");
+            fs::create_dir_all(&lock_dir).expect("lock");
+            let file = data_dir.join("settings.json");
+            let legacy = json!({
+                "version": 1,
+                "theme": "dark",
+                "setupCompleted": true,
+                "providers": {
+                    "orchestrator": { "provider": provider, "model": 7, "effort": "high" }
+                },
+                "utilityModel": {
+                    "provider": provider,
+                    "model": 7,
+                    "jobs": { "followups": false }
+                },
+                "models": {
+                    "custom": { provider: ["legacy-str", { "id": "keep-obj", "label": "Keep" }] },
+                    "hidden": { provider: [7, "hidden-ok"] },
+                    "favorites": [
+                        { "provider": provider, "model": "fav-ok", "effort": "high" },
+                        { "provider": provider, "model": "" }
+                    ]
+                }
+            });
+            fs::write(&file, legacy.to_string()).expect("seed corrupted settings");
+
+            let srv = spawn_server(test_config(data_dir.clone(), lock_dir.clone()), None)
+                .await
+                .expect("spawn server");
+            let port = srv.port();
+
+            let disk_after_boot: Value =
+                serde_json::from_slice(&fs::read(&file).expect("read after boot")).expect("json");
+            assert_eq!(disk_after_boot["utilityModel"]["model"], json!(7));
+            assert_eq!(
+                disk_after_boot["models"]["custom"][provider][0],
+                json!("legacy-str")
+            );
+            let raw_after_boot = fs::read_to_string(&file).expect("raw after boot");
+
+            let (st_snap, snap) = http_req(port, Method::GET, "/api/snapshot", None).await;
+            assert_eq!(st_snap, StatusCode::OK, "{snap}");
+            assert_eq!(
+                snap["settings"]["utilityModel"]["provider"],
+                json!(provider)
+            );
+            assert_eq!(snap["settings"]["utilityModel"]["model"], Value::Null);
+            assert_eq!(
+                snap["settings"]["utilityModel"]["jobs"]["followups"],
+                json!(false)
+            );
+            assert_eq!(
+                snap["settings"]["providers"]["orchestrator"]["model"],
+                Value::Null
+            );
+            assert_eq!(
+                snap["settings"]["models"]["custom"][provider],
+                json!([{ "id": "legacy-str" }, { "id": "keep-obj", "label": "Keep" }])
+            );
+            assert_eq!(
+                snap["settings"]["models"]["hidden"][provider],
+                json!(["hidden-ok"])
+            );
+            assert_eq!(
+                snap["settings"]["models"]["favorites"],
+                json!([{ "provider": provider, "model": "fav-ok", "effort": "high" }])
+            );
+            assert_eq!(
+                fs::read_to_string(&file).expect("disk unchanged after read"),
+                raw_after_boot
+            );
+
+            let (st_partial, err_partial) = http_req(
+                port,
+                Method::PATCH,
+                "/api/settings",
+                Some(json!({ "utilityModel": { "jobs": { "sessionTitles": false } } })),
+            )
+            .await;
+            assert_eq!(st_partial, StatusCode::BAD_REQUEST, "{err_partial}");
+            assert_eq!(err_partial["error"]["code"], "invalid_settings_patch");
+            assert_eq!(
+                fs::read_to_string(&file).expect("disk unchanged after rejected partial patch"),
+                raw_after_boot
+            );
+
+            let (st_repair, repaired) = http_req(
+                port,
+                Method::PATCH,
+                "/api/settings",
+                Some(json!({
+                    "version": 1,
+                    "schemaVersion": 1,
+                    "providers": { "orchestrator": { "model": null } },
+                    "utilityModel": { "model": null },
+                    "models": {
+                        "custom": { provider: [{ "id": "repaired-id", "label": "Repaired" }] },
+                        "hidden": { provider: ["hidden-ok"] },
+                        "favorites": [{ "provider": provider, "model": "fav-ok", "effort": "high" }]
+                    }
+                })),
+            )
+            .await;
+            assert_eq!(st_repair, StatusCode::OK, "{repaired}");
+            assert_eq!(repaired["utilityModel"]["jobs"]["followups"], json!(false));
+
+            let (r_bad1, r_bad2, r_good, r_snap) = tokio::join!(
+                http_req(
+                    port,
+                    Method::PATCH,
+                    "/api/settings",
+                    Some(json!({ "utilityModel": { "model": 7 } })),
+                ),
+                http_req(
+                    port,
+                    Method::PATCH,
+                    "/api/settings",
+                    Some(json!({ "models": { "custom": { provider: ["bad-race"] } } })),
+                ),
+                http_req(
+                    port,
+                    Method::PATCH,
+                    "/api/settings",
+                    Some(json!({ "utilityModel": { "jobs": { "sessionTitles": false } } })),
+                ),
+                http_req(port, Method::GET, "/api/snapshot", None),
+            );
+            assert_eq!(r_bad1.0, StatusCode::BAD_REQUEST, "{:?}", r_bad1.1);
+            assert_eq!(r_bad2.0, StatusCode::BAD_REQUEST, "{:?}", r_bad2.1);
+            assert_eq!(r_good.0, StatusCode::OK, "{:?}", r_good.1);
+            assert_eq!(r_snap.0, StatusCode::OK, "{:?}", r_snap.1);
+
+            srv.shutdown().await;
+            let _ = fs::remove_dir_all(&root);
+        }
+    }
+}
+
+#[tokio::test]
+async fn g3_r2_canonical_normalization_map_null_delete_and_bom_guard() {
+    let root = unique_temp_dir("g3-r2-regressions");
+    let data_dir = root.join("data");
+    let lock_dir = root.join("lock");
+    fs::create_dir_all(&data_dir).expect("data");
+    fs::create_dir_all(&lock_dir).expect("lock");
+    let file = data_dir.join("settings.json");
+
+    let srv = spawn_server(test_config(data_dir.clone(), lock_dir), None)
+        .await
+        .expect("spawn server");
+    let port = srv.port();
+
+    let (st_norm, patched) = http_req(
+        port,
+        Method::PATCH,
+        "/api/settings",
+        Some(json!({
+            "autonomy": { "default": " read-only ", "ownerCap": " FULL " },
+            "tokenSaver": {
+                "default": " FULL ",
+                "roles": { "pm": " LITE " },
+                "projects": { "p1": { "level": " Ultra " } }
+            },
+            "providers": {
+                "fallbacks": {
+                    "orchestrator": [{ "provider": "claude", "model": "claude-sonnet-4" }]
+                }
+            }
+        })),
+    )
+    .await;
+    assert_eq!(st_norm, StatusCode::OK, "{patched}");
+    assert_eq!(patched["autonomy"]["default"], json!("read_only"));
+    assert_eq!(patched["autonomy"]["ownerCap"], json!("full"));
+    assert_eq!(patched["tokenSaver"]["default"], json!("full"));
+    assert_eq!(patched["tokenSaver"]["roles"]["pm"], json!("lite"));
+    assert_eq!(
+        patched["tokenSaver"]["projects"]["p1"]["level"],
+        json!("ultra")
+    );
+
+    let (st_del, cleared) = http_req(
+        port,
+        Method::PATCH,
+        "/api/settings",
+        Some(json!({ "providers": { "fallbacks": { "orchestrator": null } } })),
+    )
+    .await;
+    assert_eq!(st_del, StatusCode::OK, "{cleared}");
+    assert!(
+        cleared["providers"]["fallbacks"]
+            .get("orchestrator")
+            .is_none()
+    );
+
+    let (st_lvl_null, err_lvl_null) = http_req(
+        port,
+        Method::PATCH,
+        "/api/settings",
+        Some(json!({ "tokenSaver": { "projects": { "p1": { "level": null } } } })),
+    )
+    .await;
+    assert_eq!(st_lvl_null, StatusCode::BAD_REQUEST, "{err_lvl_null}");
+    assert_eq!(err_lvl_null["error"]["code"], "invalid_settings_patch");
+
+    let (st_bom, err_bom) = http_req(
+        port,
+        Method::PATCH,
+        "/api/settings",
+        Some(json!({
+            "af": { "workflowDefaults": { "wf1": { "provider": "claude", "model": "\u{feff} " } } }
+        })),
+    )
+    .await;
+    assert_eq!(st_bom, StatusCode::BAD_REQUEST, "{err_bom}");
+    assert_eq!(err_bom["error"]["code"], "invalid_settings_patch");
+
+    fs::write(
+        &file,
+        json!({
+            "version": 1,
+            "factory": { "enabled": false, "killSwitch": false, "killSwitchRevision": 9007199254740992u64 }
+        })
+        .to_string(),
+    )
+    .expect("seed unsafe revision");
+    let (st_unsafe_get, _) = http_req(port, Method::GET, "/api/settings", None).await;
+    assert_eq!(st_unsafe_get, StatusCode::INTERNAL_SERVER_ERROR);
+    let (st_unsafe_snap, _) = http_req(port, Method::GET, "/api/snapshot", None).await;
+    assert_eq!(st_unsafe_snap, StatusCode::INTERNAL_SERVER_ERROR);
+
+    srv.shutdown().await;
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
+async fn g3_r3_map_null_delete_idempotent_on_default_and_corrupted_containers() {
+    let root = unique_temp_dir("g3-r3-map-null-idempotent");
+    let data_dir = root.join("data");
+    let lock_dir = root.join("lock");
+    fs::create_dir_all(&data_dir).expect("data");
+    fs::create_dir_all(&lock_dir).expect("lock");
+    let file = data_dir.join("settings.json");
+
+    let srv = spawn_server(test_config(data_dir.clone(), lock_dir), None)
+        .await
+        .expect("spawn server");
+    let port = srv.port();
+
+    let delete_all = json!({
+        "projects": { "p-missing": null },
+        "providers": {
+            "fallbacks": { "orchestrator": null },
+            "projects": {
+                "p-missing": null,
+                "p-slot": { "orchestrator": null }
+            }
+        },
+        "imageGeneration": { "projects": { "p-missing": null } },
+        "tokenSaver": { "projects": { "p-missing": null } },
+        "af": { "workflowDefaults": { "wf-missing": null } }
+    });
+    let (st_fresh, fresh) = http_req(
+        port,
+        Method::PATCH,
+        "/api/settings",
+        Some(delete_all.clone()),
+    )
+    .await;
+    assert_eq!(st_fresh, StatusCode::OK, "{fresh}");
+    assert_eq!(fresh["projects"], json!({}));
+    assert_eq!(fresh["providers"]["fallbacks"], json!({}));
+    assert_eq!(fresh["providers"]["projects"], json!({ "p-slot": {} }));
+    assert_eq!(fresh["imageGeneration"]["projects"], json!({}));
+    assert_eq!(fresh["tokenSaver"]["projects"], json!({}));
+    assert_eq!(fresh["af"]["workflowDefaults"], json!({}));
+
+    fs::write(
+        &file,
+        json!({
+            "version": 1,
+            "projects": 7,
+            "providers": { "fallbacks": 7, "projects": 7 },
+            "imageGeneration": { "projects": 7 },
+            "tokenSaver": { "projects": 7 },
+            "af": { "workflowDefaults": 7 }
+        })
+        .to_string(),
+    )
+    .expect("seed corrupted parent containers");
+    let (st_corrupt, repaired) =
+        http_req(port, Method::PATCH, "/api/settings", Some(delete_all)).await;
+    assert_eq!(st_corrupt, StatusCode::OK, "{repaired}");
+    assert_eq!(repaired["projects"], json!({}));
+    assert_eq!(repaired["providers"]["fallbacks"], json!({}));
+    assert_eq!(repaired["providers"]["projects"], json!({ "p-slot": {} }));
+    assert_eq!(repaired["imageGeneration"]["projects"], json!({}));
+    assert_eq!(repaired["tokenSaver"]["projects"], json!({}));
+    assert_eq!(repaired["af"]["workflowDefaults"], json!({}));
+
+    srv.shutdown().await;
     let _ = fs::remove_dir_all(&root);
 }

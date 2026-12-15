@@ -16,7 +16,10 @@ use crate::qa_nodes_leases::{
     is_any_qa_node_online_for_request, now_mono_ms, sweep_expired_qa_leases_on_conn,
 };
 use crate::read::get_project_on_conn;
-use crate::settings::{disabled_providers_from_settings, try_read_settings_json};
+use crate::settings::{
+    disabled_providers_from_settings, project_settings_for_read, try_read_persisted_settings_json,
+    try_read_settings_json,
+};
 use crate::write_bots::{
     ensure_open_channel_bindings_allow_disabled_providers_on_conn,
     ensure_open_channel_bindings_for_account_change_on_conn,
@@ -711,7 +714,13 @@ impl DeskDb {
         }
         self.with_conn(|conn| {
             with_write_tx(conn, |tx| {
-                ensure_initial_provider_policy_seeded_on_conn(tx, data_dir, SeedAnnounce::Event)
+                let mut seed = ensure_initial_provider_policy_seeded_on_conn(
+                    tx,
+                    data_dir,
+                    SeedAnnounce::Event,
+                )?;
+                seed.settings = project_settings_for_read(&seed.settings);
+                Ok(seed)
             })
         })
     }
@@ -722,7 +731,13 @@ impl DeskDb {
     ) -> Result<crate::settings::ProviderPolicySeed, DbError> {
         self.with_conn(|conn| {
             with_write_tx(conn, |tx| {
-                ensure_initial_provider_policy_seeded_on_conn(tx, data_dir, SeedAnnounce::Silent)
+                let mut seed = ensure_initial_provider_policy_seeded_on_conn(
+                    tx,
+                    data_dir,
+                    SeedAnnounce::Silent,
+                )?;
+                seed.settings = project_settings_for_read(&seed.settings);
+                Ok(seed)
             })
         })
     }
@@ -802,7 +817,7 @@ impl DeskDb {
         command: GlobalFactoryCommand,
     ) -> Result<GlobalFactoryState, DbError> {
         self.with_write_tx(|tx| {
-            let mut settings = try_read_settings_json(data_dir)?;
+            let mut settings = try_read_persisted_settings_json(data_dir)?;
             let mut state = GlobalFactoryState::from_settings(&settings)?;
             state.kill_switch =
                 match command {
@@ -4363,7 +4378,7 @@ fn ensure_initial_provider_policy_seeded_on_conn(
     data_dir: &Path,
     announce: SeedAnnounce,
 ) -> Result<crate::settings::ProviderPolicySeed, DbError> {
-    let mut base = try_read_settings_json(data_dir)?;
+    let mut base = try_read_persisted_settings_json(data_dir)?;
     if crate::settings::read_provider_allowlist(&base).is_some() {
         return Ok(crate::settings::ProviderPolicySeed {
             settings: base,
@@ -4529,9 +4544,12 @@ fn apply_settings_patch_on_conn(
     crate::settings::validate_response_style_patch(patch)?;
     crate::settings::validate_account_failover_patch(patch)?;
     validate_account_failover_accounts_on_conn(tx, patch)?;
-    let mut base = try_read_settings_json(data_dir)?;
+    let mut base = try_read_persisted_settings_json(data_dir)?;
     let prev_disabled = disabled_providers_from_settings(&base);
     merge_settings_value(&mut base, patch);
+    crate::settings::sync_patch_touched_aliases(&mut base, patch);
+    crate::settings::validate_merged_settings(&base)?;
+    crate::settings_contract::normalize_validated_settings_fields_in_place(&mut base);
     crate::settings::sync_setup_completion_fields(&mut base, Some(patch), true);
     crate::settings::sync_appearance_fields(&mut base, Some(patch));
     crate::settings::sync_compaction_fields(&mut base, Some(patch));
@@ -4596,29 +4614,63 @@ fn persist_settings_on_conn(
     struct SettingsUpdated<'a> {
         settings: &'a Value,
     }
-    append_serialized_event_on_conn(tx, None, "settings.updated", &SettingsUpdated { settings })?;
+    let projected = project_settings_for_read(settings);
+    append_serialized_event_on_conn(
+        tx,
+        None,
+        "settings.updated",
+        &SettingsUpdated {
+            settings: &projected,
+        },
+    )?;
     write_atomic_json_file(&data_dir.join("settings.json"), settings, true)
 }
 
+fn is_map_delete_container(path: &[&str]) -> bool {
+    matches!(
+        path,
+        ["projects"]
+            | ["providers", "fallbacks"]
+            | ["providers", "projects"]
+            | ["providers", "projects", _]
+            | ["imageGeneration", "projects"]
+            | ["tokenSaver", "projects"]
+            | ["af", "workflowDefaults"]
+    )
+}
+
 fn merge_settings_value(base: &mut Value, patch: &Value) {
+    let mut path = Vec::new();
+    merge_settings_value_at_path(base, patch, &mut path);
+}
+
+fn merge_settings_value_at_path<'a>(base: &mut Value, patch: &'a Value, path: &mut Vec<&'a str>) {
     match (base, patch) {
         (Value::Object(b), Value::Object(p)) => {
+            let delete_on_null = is_map_delete_container(path);
             for (k, v) in p {
                 if v.is_null() {
-                    if b.get(k).is_some_and(Value::is_object) || !b.contains_key(k) {
+                    if delete_on_null
+                        || b.get(k).is_some_and(Value::is_object)
+                        || !b.contains_key(k)
+                    {
                         b.remove(k);
                         continue;
                     }
                     b.insert(k.clone(), Value::Null);
                     continue;
                 }
-                match b.get_mut(k) {
-                    Some(existing) if existing.is_object() && v.is_object() => {
-                        merge_settings_value(existing, v);
+                if v.is_object() {
+                    if !b.get(k).is_some_and(Value::is_object) {
+                        b.insert(k.clone(), Value::Object(serde_json::Map::new()));
                     }
-                    _ => {
-                        b.insert(k.clone(), v.clone());
+                    if let Some(existing) = b.get_mut(k) {
+                        path.push(k.as_str());
+                        merge_settings_value_at_path(existing, v, path);
+                        path.pop();
                     }
+                } else {
+                    b.insert(k.clone(), v.clone());
                 }
             }
         }
