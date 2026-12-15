@@ -235,7 +235,11 @@ data class HomeInstructionReceipt(
     val sessionId: String? = null,
 )
 
+enum class RecentSessionLogin { REQUIRED, EXPIRED }
+
 interface QuickInstructionRepository {
+    suspend fun recentSessionLogin(host: HostProfile, session: ProjectSessionSummary): Result<RecentSessionLogin?> =
+        Result.success(null)
     suspend fun resolveSession(): Result<ProjectSessionSummary>
     suspend fun loadSession(sessionId: String): Result<ProjectSessionDetail>
     suspend fun loadModels(sessionId: String): Result<List<ChatModelOption>> = Result.success(emptyList())

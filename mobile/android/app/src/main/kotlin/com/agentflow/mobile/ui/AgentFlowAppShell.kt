@@ -625,6 +625,7 @@ fun AgentFlowAppShell(
                             showFollowUps = prefs.followUps,
                             onOpenBots = { selectTab(TopLevelTab.BOTS) },
                             onLoadModels = briefingViewModel::loadModels,
+                            onRecentSessionLogin = briefingViewModel::recentSessionLogin,
                             onSelectModel = briefingViewModel::selectModel,
                             projects = activeProjects,
                             onSelectProjectTarget = briefingViewModel::selectProjectTarget,
