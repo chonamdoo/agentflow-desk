@@ -11,7 +11,9 @@ use gpui::{
 };
 
 use crate::icons::{IconName, icon_svg};
-use crate::theme::{ThemePalette, primary_action_style, radius, space, type_scale};
+use crate::theme::{
+    ThemePalette, border, primary_action_style, radius, space, transparent, type_scale,
+};
 
 pub type AppUpdateLayoutProbe = Arc<Mutex<BTreeMap<&'static str, Bounds<Pixels>>>>;
 
@@ -578,7 +580,13 @@ fn release_control(id: &'static str, palette: &ThemePalette) -> Stateful<Div> {
     div()
         .id(id)
         .tab_index(0)
-        .focus(|s| s.border_1().border_color(rgb(palette.ring)))
+        .focus(|s| s.border_color(rgb(palette.ring)))
+}
+
+fn release_button_control(id: &'static str, palette: &ThemePalette) -> Stateful<Div> {
+    release_control(id, palette)
+        .border(px(border::HAIRLINE))
+        .border_color(transparent())
 }
 
 fn button_min_height() -> f32 {
@@ -613,14 +621,14 @@ fn render_release_button(
     } else {
         (rgb(palette.surface_elevated), rgb(palette.text_primary))
     };
-    release_control(id, palette)
+    release_button_control(id, palette)
         .min_h(px(button_min_height()))
-        .px(px(space::S4U))
+        .px(px(space::S4U - border::HAIRLINE))
         .rounded(px(radius::LG))
         .bg(bg)
         .hover(|s| {
             if primary {
-                s.border_1().border_color(rgb(palette.ring))
+                s.border_color(rgb(palette.ring))
             } else {
                 s.bg(rgb(palette.surface_popover))
             }
@@ -648,10 +656,10 @@ fn release_notice_button(
     on_open: impl Fn() + Send + Sync + 'static,
 ) -> Stateful<Div> {
     let label = format!("새 버전 {version}");
-    release_control("sidebar-update-notice", palette)
+    release_button_control("sidebar-update-notice", palette)
         .w_full()
         .min_h(px(button_min_height()))
-        .px(px(space::S3U))
+        .px(px(space::S3U - border::HAIRLINE))
         .rounded(px(radius::LG))
         .bg(rgb(palette.surface_elevated))
         .hover(|s| s.bg(rgb(palette.surface_popover)))
@@ -1183,7 +1191,7 @@ pub fn render_mac_manual_install_guide_modal(
                         .child("Mac 앱 설치"),
                 )
                 .child(
-                    release_control("mac-update-guide-close", palette)
+                    release_button_control("mac-update-guide-close", palette)
                         .size(px(space::S7U))
                         .rounded(px(radius::MD))
                         .hover(|s| s.bg(rgb(palette.surface_elevated)))
@@ -1297,6 +1305,25 @@ mod tests {
                 let style = button.style();
                 assert_eq!(style.background, Some(rgb(bg).into()));
                 assert_eq!(style.text.as_ref().unwrap().color, Some(rgb(fg).into()));
+            }
+        }
+    }
+
+    #[test]
+    fn release_controls_reserve_their_focus_border_in_both_modes() {
+        for palette in [&crate::theme::DARK_PALETTE, &crate::theme::LIGHT_PALETTE] {
+            for mut button in [
+                render_release_button("primary", "확인", true, palette, |_, _, _| {}),
+                render_release_button("secondary", "나중에", false, palette, |_, _, _| {}),
+                release_notice_button("1.1.0", palette, || {}),
+                release_button_control("mac-update-guide-close", palette),
+            ] {
+                let style = button.style();
+                let widths = &style.border_widths;
+                for width in [widths.top, widths.right, widths.bottom, widths.left] {
+                    assert_eq!(width, Some(px(border::HAIRLINE).into()));
+                }
+                assert_eq!(style.border_color, Some(transparent().into()));
             }
         }
     }

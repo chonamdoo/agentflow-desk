@@ -1720,6 +1720,17 @@ mod tests {
     }
 
     #[test]
+    fn update_guide_text_and_icons_are_legible_in_both_modes() {
+        for p in [DARK_PALETTE, LIGHT_PALETTE] {
+            assert!(contrast_ratio(rgb(p.ring), rgb(p.surface_popover)) >= 4.5);
+            for bg in [p.brand_tile_bg, p.surface_elevated, p.surface_popover] {
+                assert!(contrast_ratio(rgb(p.ring), rgb(bg)) >= 3.0);
+            }
+            assert_ne!(p.surface_elevated, p.surface_popover);
+        }
+    }
+
+    #[test]
     fn brand_mark_actions_and_focus_are_legible_in_both_modes() {
         for p in [DARK_PALETTE, LIGHT_PALETTE] {
             assert!(contrast_ratio(rgb(p.brand_amber), rgb(p.brand_tile_bg)) >= 4.5);
