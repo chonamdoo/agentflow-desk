@@ -1143,10 +1143,40 @@ impl DeskDb {
     }
 
     pub fn reorder_provider_accounts(&self, ids: &[String]) -> Result<Vec<Value>, DbError> {
+        self.reorder_provider_accounts_for_actor(ids, true)
+    }
+
+    pub fn reorder_provider_accounts_for_actor(
+        &self,
+        ids: &[String],
+        is_owner: bool,
+    ) -> Result<Vec<Value>, DbError> {
         let now = now_iso();
         let list = ids.to_vec();
         self.with_conn(|conn| {
             with_write_tx(conn, |tx| {
+                if !is_owner {
+                    for aid in &list {
+                        let kind: Option<String> = tx
+                            .query_row(
+                                "SELECT provider_kind FROM provider_accounts WHERE id = ?1",
+                                [aid],
+                                |row| row.get(0),
+                            )
+                            .optional()?;
+                        if kind.as_deref().is_some_and(|k| {
+                            af_protocol::capabilities::CapabilityId::for_direct_api_runtime(k)
+                                .is_some()
+                        }) {
+                            return Err(DbError::Forbidden {
+                                code: "owner_required",
+                                message:
+                                    "Only the Desk owner can manage direct API provider accounts."
+                                        .to_string(),
+                            });
+                        }
+                    }
+                }
                 for (idx, aid) in list.iter().enumerate() {
                     tx.execute(
                         "UPDATE provider_accounts SET priority = ?1, updated_at = ?2 WHERE id = ?3",
