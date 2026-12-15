@@ -78,7 +78,7 @@ export function resolveShellRoute(
   if (path === "/bots") {
     const inGroupRoom = hasRoomSearchParam(search);
     return {
-      titleKey: "nav.bots",
+      titleKey: inGroupRoom ? "nav.groupRooms" : "project.tab.chat",
       customTitle: null,
       showMobileBottomNav: !inGroupRoom,
       mobileTab: inGroupRoom ? null : "bots",
@@ -87,7 +87,7 @@ export function resolveShellRoute(
 
   if (path.startsWith("/bots/")) {
     return {
-      titleKey: "nav.bots",
+      titleKey: "project.tab.chat",
       customTitle: null,
       showMobileBottomNav: false,
       mobileTab: null,
