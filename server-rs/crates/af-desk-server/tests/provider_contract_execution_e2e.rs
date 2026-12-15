@@ -506,6 +506,33 @@ async fn n02_follow_up_turn_claiming_another_parent_is_rejected_before_spawn() {
     assert_eq!(fx.invocation_lines().len(), 1);
     assert_eq!(turn_count(&fx), turns_before);
 
+    let (st, queued) = fx
+        .req(
+            Method::POST,
+            &format!("/api/sessions/{sid}/queue"),
+            Some(json!({
+                "input": { "text": "N02_PARENT_QUEUED", "parentSessionId": "n02-other-parent" },
+                "sender": "human"
+            })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CREATED, "{queued}");
+    let qid = queued["message"]["id"].as_str().expect("qid").to_string();
+    let (st, send_now) = fx
+        .req(
+            Method::POST,
+            &format!("/api/sessions/{sid}/queue/{qid}/send-now"),
+            None,
+        )
+        .await;
+    assert_eq!(st, StatusCode::FORBIDDEN, "{send_now}");
+    assert_eq!(
+        send_now["error"]["code"], "permission_escalation_denied",
+        "{send_now}"
+    );
+    assert_eq!(fx.invocation_lines().len(), 1);
+    assert_eq!(turn_count(&fx), turns_before);
+
     let (st, accepted) = fx
         .req(
             Method::POST,
@@ -520,5 +547,41 @@ async fn n02_follow_up_turn_claiming_another_parent_is_rejected_before_spawn() {
         tokio::time::sleep(Duration::from_millis(40)).await;
     }
     assert_eq!(turn_count(&fx), turns_before + 1);
+    fx.shutdown().await;
+}
+
+#[tokio::test]
+async fn n02_model_selection_switch_without_account_drops_previous_account_and_runs() {
+    let fx = ProviderPolicyFx::start(DEFAULT_FAKE_SCRIPT).await;
+    create_claude_account(&fx, "acc-n02-select").await;
+
+    let (st, created) =
+        start_session(&fx, "claude", Some("acc-n02-select"), "N02_SELECT_FIRST").await;
+    assert_eq!(st, StatusCode::CREATED, "{created}");
+    let sid = created["sessionId"].as_str().expect("sid").to_string();
+    fx.wait_session_terminal(&sid).await;
+    assert_eq!(fx.invocation_lines().len(), 1);
+
+    let turns_before = turn_count(&fx);
+    let (st, accepted) = fx
+        .req(
+            Method::POST,
+            &format!("/api/sessions/{sid}/messages"),
+            Some(json!({
+                "text": "N02_SELECT_SWITCH",
+                "modelSelection": { "provider": "codex", "model": "default" }
+            })),
+        )
+        .await;
+    assert!(st.is_success(), "{st} {accepted}");
+    let deadline = Instant::now() + POLL_TIMEOUT;
+    while fx.invocation_lines().len() < 2 {
+        assert!(Instant::now() < deadline, "switched turn did not spawn");
+        tokio::time::sleep(Duration::from_millis(40)).await;
+    }
+    assert_eq!(turn_count(&fx), turns_before + 1);
+    let session = fx.db().get_session(&sid).expect("session");
+    assert_eq!(session.provider, "codex");
+    assert_eq!(session.account_id, None);
     fx.shutdown().await;
 }

@@ -423,9 +423,9 @@ async fn dispatch_session_turn_action_locked(
 ) -> Result<Value, SessionTurnDispatchError> {
     let is_control = matches!(action.as_str(), "interrupt" | "stop" | "compact");
     let interrupts_queued = action_interrupts_queued_turns(&action, &body);
-    env.state.bump_session_limit_retry_epoch(&sid);
 
     if is_control {
+        env.state.bump_session_limit_retry_epoch(&sid);
         cancel_active_turn(env.state, &sid);
         env.state.clear_queued_turn_wakes(&sid);
     }
@@ -466,7 +466,9 @@ async fn dispatch_session_turn_action_locked(
                 None => current.account_id.as_deref(),
             };
             let cross_parent_control = crate::policy_shadow::claimed_parent_differs(
-                body.get("parentSessionId").and_then(Value::as_str),
+                body.get("parentSessionId")
+                    .or_else(|| body.get("input").and_then(|i| i.get("parentSessionId")))
+                    .and_then(Value::as_str),
                 current.parent_session_id.as_deref(),
             );
             let settings = af_desk_db::read_settings_json(&data_dir_for_db);
@@ -646,6 +648,9 @@ async fn dispatch_session_turn_action_locked(
     })
     .await?
     .map_err(SessionTurnDispatchError::Recall)?;
+    if !is_control {
+        env.state.bump_session_limit_retry_epoch(&sid);
+    }
 
     if val.get("duplicate").and_then(Value::as_bool) != Some(true) {
         if interrupts_queued {

@@ -1642,6 +1642,19 @@ pub fn evaluate_provider_site_shadow(params: ProviderShadowParams<'_>) -> Option
             .unwrap_or_else(|| read_settings_json(params.data_dir));
         let disabled = read_disabled_providers(params.data_dir);
         let estop = read_estop_fail_closed(params.db);
+        let mut contract_accounts: Vec<Option<&str>> = vec![params.requested_account];
+        contract_accounts.extend(
+            params
+                .backup_accounts
+                .iter()
+                .map(|candidate| Some(candidate.account.as_str())),
+        );
+        let provider_contract = provider_contract_input_for_accounts_on_db(
+            params.db,
+            &norm_provider,
+            &contract_accounts,
+            false,
+        );
         let model_input = build_model_resolution_input(
             &settings,
             &norm_provider,
@@ -1674,11 +1687,7 @@ pub fn evaluate_provider_site_shadow(params: ProviderShadowParams<'_>) -> Option
                 attended: params.attended,
                 is_blackbox: params.is_blackbox,
             },
-            provider_contract: provider_contract_input_on_db(
-                params.db,
-                &norm_provider,
-                params.requested_account,
-            ),
+            provider_contract,
         };
         evaluate_and_record_shadow(
             params.db,
@@ -2187,6 +2196,8 @@ fn account_provider_kind_on_db(db: &DeskDb, account_id: Option<&str>) -> Account
         Ok(account) => account
             .get("providerKind")
             .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|kind| !kind.is_empty())
             .map_or(AccountKindOnDb::Unreadable, |kind| {
                 AccountKindOnDb::Known(kind.to_string())
             }),

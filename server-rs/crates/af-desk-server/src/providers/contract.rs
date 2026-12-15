@@ -669,8 +669,8 @@ pub fn provider_contract_policy_input(
         AccountProviderKind::Unreadable => true,
         AccountProviderKind::Known(kind) => {
             let kind = kind.trim();
-            !kind.is_empty()
-                && lookup_provider_contract(kind).is_none_or(|owner| owner.id != spec.id)
+            kind.is_empty()
+                || lookup_provider_contract(kind).is_none_or(|owner| owner.id != spec.id)
         }
     });
     ProviderContractInput {
@@ -748,6 +748,10 @@ mod tests {
                 .forwards_credentials
         );
         assert!(provider_contract_policy_input("claude", &[own], true).cross_parent_control);
+        assert!(
+            provider_contract_policy_input("claude", &[AccountProviderKind::Known(" ")], false)
+                .forwards_credentials
+        );
         assert_eq!(
             provider_contract_policy_input("cursor", &[other], false),
             ProviderContractInput::default()

@@ -2352,7 +2352,14 @@ fn resolve_session_account_id(
     default_account_id: Option<&str>,
 ) -> Option<String> {
     let norm_provider = normalize_provider_id(provider);
-    let accounts = db.list_provider_accounts().unwrap_or_default();
+    let explicit = body
+        .get("accountId")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let Ok(accounts) = db.list_provider_accounts() else {
+        return explicit.map(ToString::to_string);
+    };
     let matching_enabled: Vec<&Value> = accounts
         .iter()
         .filter(|acc| {
@@ -2367,18 +2374,15 @@ fn resolve_session_account_id(
         .first()
         .and_then(|acc| acc.get("id").and_then(Value::as_str))
         .map(ToString::to_string);
-    let explicit = body
-        .get("accountId")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty());
     if let Some(req_id) = explicit
         && accounts.iter().any(|acc| {
             acc.get("id").and_then(Value::as_str) == Some(req_id)
                 && acc
                     .get("providerKind")
                     .and_then(Value::as_str)
-                    .is_some_and(|pk| normalize_provider_id(pk) != norm_provider)
+                    .map(str::trim)
+                    .filter(|pk| !pk.is_empty())
+                    .is_none_or(|pk| normalize_provider_id(pk) != norm_provider)
         })
     {
         return Some(req_id.to_string());
