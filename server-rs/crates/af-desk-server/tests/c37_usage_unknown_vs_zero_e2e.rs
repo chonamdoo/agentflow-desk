@@ -2097,3 +2097,324 @@ async fn c58_pm_gpt54_default_threshold_aligns_reporting_and_runtime_policy() {
 
     fx.finish().await;
 }
+
+fn write_c58_threshold_fake_cli(path: &Path, args_log: &Path) {
+    let log_path = args_log.display();
+    let script = format!(
+        r#"#!/bin/sh
+set -eu
+case "$*" in
+  *exec*)
+    flat_args=$(printf '%s' "$*" | tr '\n' ' ')
+    printf 'CALL:%s\n' "$flat_args" >> "{log_path}"
+    case "$*" in
+      *"[USAGE:compact-follow]"*)
+        printf '%s\n' '{{"type":"thread.started","thread_id":"cx-c58-2"}}'
+        printf '%s\n' '{{"type":"item.completed","item":{{"id":"cx-cf","type":"agent_message","text":"codex compact follow ok"}}}}'
+        printf '%s\n' '{{"type":"turn.completed","usage":{{"input_tokens":20000,"output_tokens":400}}}}'
+        ;;
+      *"[USAGE:high]"*)
+        printf '%s\n' '{{"type":"thread.started","thread_id":"cx-c58-1"}}'
+        printf '%s\n' '{{"type":"item.completed","item":{{"id":"cx-h","type":"agent_message","text":"codex high reply"}}}}'
+        printf '%s\n' '{{"type":"turn.completed","usage":{{"input_tokens":50000,"output_tokens":500}}}}'
+        ;;
+      *)
+        printf '%s\n' '{{"type":"thread.started","thread_id":"cx-c58-1"}}'
+        printf '%s\n' '{{"type":"item.completed","item":{{"id":"cx-u","type":"agent_message","text":"codex unknown reply"}}}}'
+        printf '%s\n' '{{"type":"turn.completed"}}'
+        ;;
+    esac
+    ;;
+  acp\ --stdio\ --process-per-session*)
+    while IFS= read -r line; do
+      id=$(printf '%s' "$line" | sed -n 's/^{{"jsonrpc":"2.0","id":\([0-9]*\),.*/\1/p')
+      method=$(printf '%s' "$line" | sed -n 's/.*"method":"\([^"]*\)".*/\1/p')
+      sid=$(printf '%s' "$line" | sed -n 's/.*"sessionId":"\([^"]*\)".*/\1/p')
+      case "$method" in
+        session/new|session/load|session/resume|session/prompt)
+          printf 'RPC:%s:%s\n' "$method" "$sid" >> "{log_path}" ;;
+      esac
+      case "$line" in
+        *'"method":"initialize"'*)
+          printf '{{"jsonrpc":"2.0","id":%s,"result":{{"protocolVersion":1,"agentCapabilities":{{"loadSession":true,"sessionCapabilities":{{"resume":{{}},"close":{{}}}}}}}}}}\n' "$id" ;;
+        *'"method":"session/new"'*)
+          n=$(grep -c '^RPC:session/new:' "{log_path}" || true)
+          printf '{{"jsonrpc":"2.0","id":%s,"result":{{"sessionId":"agy-c58-%s","modes":{{"availableModes":[{{"id":"default"}}]}},"models":{{"currentModelId":"gemini-2.5-pro"}}}}}}\n' "$id" "$n" ;;
+        *'"method":"session/load"'*|*'"method":"session/resume"'*)
+          printf '{{"jsonrpc":"2.0","id":%s,"result":{{"sessionId":"%s"}}}}\n' "$id" "$sid" ;;
+        *'"method":"session/prompt"'*)
+          case "$line" in
+            *"[USAGE:compact-follow]"*)
+              printf '{{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":"%s","update":{{"sessionUpdate":"agent_message_chunk","content":{{"type":"text","text":"agy compact follow ok"}}}}}}}}\n' "$sid"
+              printf '{{"jsonrpc":"2.0","id":%s,"result":{{"stopReason":"end_turn","usage":{{"inputTokens":60000,"outputTokens":400}}}}}}\n' "$id" ;;
+            *"[USAGE:high]"*)
+              printf '{{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":"%s","update":{{"sessionUpdate":"agent_message_chunk","content":{{"type":"text","text":"agy high reply"}}}}}}}}\n' "$sid"
+              printf '{{"jsonrpc":"2.0","id":%s,"result":{{"stopReason":"end_turn","usage":{{"inputTokens":150000,"outputTokens":500}}}}}}\n' "$id" ;;
+            *)
+              printf '{{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":"%s","update":{{"sessionUpdate":"agent_message_chunk","content":{{"type":"text","text":"agy unknown reply"}}}}}}}}\n' "$sid"
+              printf '{{"jsonrpc":"2.0","id":%s,"result":{{"stopReason":"end_turn"}}}}\n' "$id" ;;
+          esac ;;
+        *'"method":"session/close"'*)
+          printf '{{"jsonrpc":"2.0","id":%s,"result":{{}}}}\n' "$id"
+          exit 0 ;;
+        *)
+          if [ -n "$id" ]; then
+            printf '{{"jsonrpc":"2.0","id":%s,"result":{{}}}}\n' "$id"
+          fi ;;
+      esac
+    done
+    ;;
+esac
+"#
+    );
+    fs::write(path, script).expect("write c58 threshold fake cli");
+    fs::set_permissions(path, fs::Permissions::from_mode(0o755))
+        .expect("chmod c58 threshold fake cli");
+}
+
+fn c58_read_calls(args_log: &Path, prefix: &str) -> Vec<String> {
+    fs::read_to_string(args_log)
+        .unwrap_or_default()
+        .lines()
+        .filter(|line| line.starts_with(prefix))
+        .filter(|line| !line.starts_with("RPC:session/prompt"))
+        .map(ToString::to_string)
+        .collect()
+}
+
+#[tokio::test]
+async fn c58_threshold_compaction_call_counts_and_resume_for_codex_and_agy_e2e() {
+    let cases = [
+        (
+            "codex",
+            "gpt-5.4",
+            "CALL:",
+            200_000i64,
+            40_000i64,
+            ["exec resume cx-c58-1", "exec resume cx-c58-2"],
+        ),
+        (
+            "agy",
+            "gemini-2.5-pro",
+            "RPC:",
+            500_000i64,
+            100_000i64,
+            ["session/resume:agy-c58-1", "session/resume:agy-c58-2"],
+        ),
+    ];
+
+    for (provider, model, prefix, global_tokens, override_tokens, resume_marks) in cases {
+        let fx = ServerFixture::start(&format!("c58-threshold-{provider}")).await;
+        let fake_cli = fx.root.join("c58-threshold-cli.sh");
+        let args_log = fx.root.join("c58-threshold-args.log");
+        write_c58_threshold_fake_cli(&fake_cli, &args_log);
+        fx.server.set_test_provider_bin(Some(fake_cli));
+
+        let ws = fx.root.join("ws");
+        fs::create_dir_all(&ws).expect("mkdir ws");
+        let (st, proj) = fx
+            .req_json(
+                Method::POST,
+                "/api/projects",
+                Some(json!({ "name": "C58 Threshold Proj", "path": ws.to_string_lossy() })),
+            )
+            .await;
+        assert_eq!(st, StatusCode::CREATED, "{proj}");
+        let pid = proj["project"]["id"].as_str().expect("pid").to_string();
+
+        let (st, sess) = fx
+            .req_json(
+                Method::POST,
+                "/api/sessions",
+                Some(json!({
+                    "projectId": pid,
+                    "provider": provider,
+                    "model": model,
+                    "role": "worker",
+                    "autonomy": "full",
+                    "cwd": ws.display().to_string()
+                })),
+            )
+            .await;
+        assert_eq!(st, StatusCode::CREATED, "{provider} create: {sess}");
+        let sid = sess["sessionId"]
+            .as_str()
+            .or_else(|| sess["session"]["id"].as_str())
+            .expect("sid")
+            .to_string();
+
+        let (st, _) = fx
+            .req_json(
+                Method::PATCH,
+                "/api/settings",
+                Some(json!({ "compaction": { "autoCompactThresholdPercent": 50 } })),
+            )
+            .await;
+        assert_eq!(st, StatusCode::OK);
+
+        let (st, u_global) = fx
+            .req_json(Method::GET, &format!("/api/usage/sessions/{sid}"), None)
+            .await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(u_global["contextUsage"]["compaction"]["owner"], "user");
+        assert_eq!(
+            u_global["contextUsage"]["compaction"]["thresholdTokens"], global_tokens,
+            "{provider} global threshold tokens"
+        );
+
+        let turns = [
+            "[USAGE:unknown] turn 1",
+            "[USAGE:high] turn 2 after unknown",
+            "[USAGE:high] turn 3 below global threshold",
+        ];
+        for (idx, text) in turns.iter().enumerate() {
+            let (st, msg) = fx
+                .req_json(
+                    Method::POST,
+                    &format!("/api/sessions/{sid}/messages"),
+                    Some(json!({ "text": text })),
+                )
+                .await;
+            assert_eq!(st, StatusCode::OK, "{provider} {text}: {msg}");
+            fx.wait_session_idle(&sid, idx + 1).await;
+        }
+
+        let calls_3 = c58_read_calls(&args_log, prefix);
+        assert_eq!(
+            calls_3.len(),
+            3,
+            "{provider} calls after 3 turns: {calls_3:?}"
+        );
+        assert!(
+            !calls_3[0].contains("resume"),
+            "{provider} first turn must open a new session: {}",
+            calls_3[0]
+        );
+        assert!(
+            calls_3[1].contains(resume_marks[0]),
+            "{provider} unknown usage must NOT trigger premature compaction: {}",
+            calls_3[1]
+        );
+        assert!(
+            calls_3[2].contains(resume_marks[0]),
+            "{provider} usage below global threshold must keep resume: {}",
+            calls_3[2]
+        );
+
+        let (st, u_below) = fx
+            .req_json(Method::GET, &format!("/api/usage/sessions/{sid}"), None)
+            .await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(
+            u_below["contextUsage"]["compaction"]["wouldTrigger"], false,
+            "{provider} below global threshold: {u_below}"
+        );
+        assert_eq!(u_below["contextUsage"]["compaction"]["autoCompactCount"], 0);
+
+        let (st, _) = fx
+            .req_json(
+                Method::PATCH,
+                &format!("/api/sessions/{sid}"),
+                Some(json!({ "autoCompactThresholdPercent": 10 })),
+            )
+            .await;
+        assert_eq!(st, StatusCode::OK);
+
+        let (st, u_override) = fx
+            .req_json(Method::GET, &format!("/api/usage/sessions/{sid}"), None)
+            .await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(u_override["contextUsage"]["compaction"]["owner"], "session");
+        assert_eq!(
+            u_override["contextUsage"]["compaction"]["thresholdTokens"], override_tokens,
+            "{provider} override threshold tokens"
+        );
+        assert_eq!(
+            u_override["contextUsage"]["compaction"]["wouldTrigger"], true,
+            "{provider} override wouldTrigger: {u_override}"
+        );
+
+        let (st, msg4) = fx
+            .req_json(
+                Method::POST,
+                &format!("/api/sessions/{sid}/messages"),
+                Some(json!({ "text": "[USAGE:compact-follow] turn 4 exceeds 10pct" })),
+            )
+            .await;
+        assert_eq!(st, StatusCode::OK, "{provider} turn 4: {msg4}");
+        fx.wait_session_idle(&sid, 4).await;
+
+        let calls_4 = c58_read_calls(&args_log, prefix);
+        assert_eq!(
+            calls_4.len(),
+            4,
+            "{provider} calls after 4 turns: {calls_4:?}"
+        );
+        assert!(
+            !calls_4[3].contains("resume") && !calls_4[3].contains("session/load"),
+            "{provider} exceeding session threshold must reseed without resume: {}",
+            calls_4[3]
+        );
+
+        let (st, u_after_compact) = fx
+            .req_json(Method::GET, &format!("/api/usage/sessions/{sid}"), None)
+            .await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(
+            u_after_compact["contextUsage"]["compaction"]["autoCompactCount"], 1,
+            "{provider} autoCompactCount after reseed"
+        );
+        assert_eq!(
+            u_after_compact["contextUsage"]["compaction"]["manualCompactCount"],
+            0
+        );
+        assert_eq!(
+            u_after_compact["contextUsage"]["compaction"]["totalCompactCount"],
+            1
+        );
+
+        let (st, _) = fx
+            .req_json(
+                Method::PATCH,
+                &format!("/api/sessions/{sid}"),
+                Some(json!({ "autoCompactThresholdPercent": null })),
+            )
+            .await;
+        assert_eq!(st, StatusCode::OK);
+
+        let (st, msg5) = fx
+            .req_json(
+                Method::POST,
+                &format!("/api/sessions/{sid}/messages"),
+                Some(json!({ "text": "[USAGE:compact-follow] turn 5 below global" })),
+            )
+            .await;
+        assert_eq!(st, StatusCode::OK, "{provider} turn 5: {msg5}");
+        fx.wait_session_idle(&sid, 5).await;
+
+        let calls_5 = c58_read_calls(&args_log, prefix);
+        assert_eq!(
+            calls_5.len(),
+            5,
+            "{provider} calls after 5 turns: {calls_5:?}"
+        );
+        assert!(
+            calls_5[4].contains(resume_marks[1]),
+            "{provider} after clearing override must resume the reseeded session: {}",
+            calls_5[4]
+        );
+        let fresh_opens = calls_5.iter().filter(|c| !c.contains("resume")).count();
+        assert_eq!(fresh_opens, 2, "{provider} fresh opens: {calls_5:?}");
+
+        let (st, u_final) = fx
+            .req_json(Method::GET, &format!("/api/usage/sessions/{sid}"), None)
+            .await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(
+            u_final["contextUsage"]["compaction"]["autoCompactCount"], 1,
+            "{provider} autoCompactCount must not grow on resumed turn"
+        );
+
+        fx.finish().await;
+    }
+}
