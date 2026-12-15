@@ -2,14 +2,26 @@ package com.agentflow.mobile.e2e
 
 import android.content.Context
 import android.content.Intent
+import android.content.res.Configuration
+import android.graphics.Bitmap
 import android.net.Uri
 import android.util.Log
+import androidx.compose.ui.graphics.asAndroidBitmap
+import androidx.compose.ui.graphics.toArgb
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.SemanticsNode
 import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.semantics.getOrNull
+import androidx.compose.ui.test.SemanticsMatcher
 import androidx.compose.ui.test.SemanticsNodeInteraction
 import androidx.compose.ui.test.assertCountEquals
 import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.assertIsFocused
+import androidx.compose.ui.test.assertIsNotFocused
+import androidx.compose.ui.test.assertIsSelected
+import androidx.compose.ui.test.captureToImage
+import androidx.compose.ui.test.click
+import androidx.compose.ui.test.getUnclippedBoundsInRoot
 import androidx.compose.ui.test.hasScrollAction
 import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.junit4.createEmptyComposeRule
@@ -28,10 +40,18 @@ import androidx.compose.ui.test.swipeUp
 import androidx.compose.ui.text.TextRange
 import androidx.test.core.app.ApplicationProvider
 import androidx.test.platform.app.InstrumentationRegistry
+import androidx.core.view.ViewCompat
+import androidx.core.view.WindowCompat
+import androidx.core.view.WindowInsetsCompat
 import androidx.test.runner.lifecycle.ActivityLifecycleMonitorRegistry
 import androidx.test.runner.lifecycle.Stage
 import com.agentflow.mobile.MainActivity
+import com.agentflow.mobile.core.designsystem.theme.AgentFlowDarkColors
+import com.agentflow.mobile.core.designsystem.theme.AgentFlowLightColors
+import com.agentflow.mobile.prefs.DisplayMode
+import java.io.File
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
 
@@ -39,8 +59,7 @@ class ProjectHome1193RealServerE2eTest {
     @get:Rule
     val composeRule = createEmptyComposeRule()
 
-    @Test
-    fun homeNeutralStartersDraftConflictAndUndoKeepZeroSendsAgainstRealServer() {
+    private fun withPairedHome(checkHome: (MainActivity) -> Unit) {
         val args = InstrumentationRegistry.getArguments()
         val pairUri = args.getString("afdesk_pair_uri")?.trim().orEmpty()
         require(pairUri.isNotEmpty()) {
@@ -56,6 +75,74 @@ class ProjectHome1193RealServerE2eTest {
             completeInitialPairing()
 
             waitForTag("home-starter-list", timeoutMs = 20_000L)
+            checkHome(launchedActivity)
+        } finally {
+            finishAllMainActivities(launchedActivity)
+        }
+    }
+
+    private fun composerShowsTheThemeRingOnlyOnFocusAndKeepsKoreanInput(activity: MainActivity) {
+        val dark = when (activity.devicePrefs.state.value.displayMode) {
+            DisplayMode.SYSTEM ->
+                (activity.resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK) == Configuration.UI_MODE_NIGHT_YES
+            DisplayMode.LIGHT -> false
+            DisplayMode.DARK -> true
+        }
+        val colors = if (dark) AgentFlowDarkColors else AgentFlowLightColors
+        val ring = colors.ring.toArgb()
+        val merged = colors.merged.toArgb()
+        val input = composeRule.onNodeWithTag("composer-input")
+        val card = composeRule.onNodeWithTag("composer-container")
+
+        fun checkBorder(focused: Boolean) {
+            val image = card.assertIsDisplayed().captureToImage().asAndroidBitmap()
+            val columns = image.width / 4 until image.width * 3 / 4
+            assertTrue(!columns.isEmpty() && image.height > 1)
+            val ringCount = columns.count { image.getPixel(it, 1) == ring }
+            val mergedCount = columns.count { image.getPixel(it, 1) == merged }
+            val sample = "dark=$dark focused=$focused ring=$ringCount merged=$mergedCount columns=${columns.count()}"
+            Log.i("HomeFocus", sample)
+            assertEquals(sample, 0, mergedCount)
+            assertEquals(sample, if (focused) columns.count() else 0, ringCount)
+            if (InstrumentationRegistry.getArguments().getString("afdesk_capture") == "true") {
+                val file = File(activity.cacheDir, if (focused) "focused.png" else "unfocused.png")
+                file.outputStream().use { assertTrue(image.compress(Bitmap.CompressFormat.PNG, 100, it)) }
+            }
+        }
+
+        input.assertIsDisplayed().assertIsNotFocused()
+        checkBorder(false)
+        input.performTouchInput { click() }
+        input.assertIsFocused()
+        input.performTextReplacement("  포커스 링 점검  ")
+        input.assertIsFocused()
+        assertEquals("  포커스 링 점검  ", composerText())
+        checkBorder(true)
+        assertZeroSends()
+    }
+
+    private fun fourTabsReturnToHomeWithReachableQuickMenu() {
+        val tab = SemanticsMatcher.expectValue(SemanticsProperties.Role, Role.Tab)
+        composeRule.onAllNodes(tab).assertCountEquals(4)
+        for (label in listOf("확인", "프로젝트", "봇", "홈")) {
+            val target = composeRule.onNode(tab and hasText(label))
+            target.assertIsDisplayed().performClick()
+            target.assertIsSelected()
+        }
+        waitForTag("home-drawer-button", timeoutMs = 10_000L)
+        val drawer = composeRule.onNodeWithTag("home-drawer-button").assertIsDisplayed()
+        val bounds = drawer.getUnclippedBoundsInRoot()
+        assertTrue((bounds.right - bounds.left).value >= 48f && (bounds.bottom - bounds.top).value >= 48f)
+        drawer.performTouchInput { click() }
+        waitForText("빠른 이동", timeoutMs = 10_000L)
+        composeRule.onNodeWithText("전체 대화 검색").assertIsDisplayed()
+    }
+
+    @Test
+    fun homeNeutralStartersDraftConflictAndUndoKeepZeroSendsAgainstRealServer() {
+        withPairedHome { activity ->
+            composerShowsTheThemeRingOnlyOnFocusAndKeepsKoreanInput(activity)
+            resetComposer(activity)
             composeRule.onNodeWithTag("home-starter-group").assertIsDisplayed()
             composeRule.onNodeWithTag("home-starter-row-polish-writing").performScrollTo().assertIsDisplayed()
             composeRule.onNodeWithTag("home-starter-row-organize-todos").performScrollTo().assertIsDisplayed()
@@ -126,9 +213,31 @@ class ProjectHome1193RealServerE2eTest {
             assertEquals(existingDraft, composerText())
             composeRule.onAllNodesWithTag("home-starter-undo-banner").assertCountEquals(0)
             assertZeroSends()
-        } finally {
-            finishAllMainActivities(launchedActivity)
+            resetComposer(activity)
+            fourTabsReturnToHomeWithReachableQuickMenu()
+            assertZeroSends()
         }
+    }
+
+    private fun resetComposer(activity: MainActivity) {
+        val input = composeRule.onNodeWithTag("composer-input")
+        input.performTextReplacement("")
+        composeRule.waitForIdle()
+        val ime = WindowInsetsCompat.Type.ime()
+        runOnMain {
+            val window = activity.window
+            WindowCompat.getInsetsController(window, window.decorView).hide(ime)
+            activity.currentFocus?.clearFocus()
+        }
+        composeRule.waitUntil(timeoutMillis = 10_000L) {
+            var hidden = false
+            runOnMain {
+                hidden = ViewCompat.getRootWindowInsets(activity.window.decorView)?.isVisible(ime) == false
+            }
+            hidden
+        }
+        input.assertIsNotFocused()
+        assertEquals("", composerText())
     }
 
     private fun runOnMain(block: () -> Unit) {

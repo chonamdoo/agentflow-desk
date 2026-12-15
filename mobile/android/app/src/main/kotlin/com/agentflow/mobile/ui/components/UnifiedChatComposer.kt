@@ -74,54 +74,6 @@ import com.agentflow.mobile.core.designsystem.theme.AgentFlowSpacing
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowTokens
 import com.agentflow.mobile.core.model.ChatAttachmentDraft
 import com.agentflow.mobile.core.model.ChatModelOption
-import kotlin.math.abs
-
-data class BorderRingCoverage(
-    val matchedColumns: Int,
-    val totalColumns: Int,
-) {
-    val ratio: Float
-        get() = if (totalColumns <= 0) 0f else matchedColumns.toFloat() / totalColumns.toFloat()
-}
-
-fun measureTopBorderRingCoverage(
-    pixels: IntArray,
-    width: Int,
-    height: Int,
-    expectedRingArgb: Int,
-    maxChannelDiff: Int = 32,
-    maxManhattanDiff: Int = 72,
-): BorderRingCoverage {
-    if (width <= 0 || height <= 0 || pixels.size < width * height) {
-        return BorderRingCoverage(matchedColumns = 0, totalColumns = 0)
-    }
-    val targetR = (expectedRingArgb shr 16) and 0xff
-    val targetG = (expectedRingArgb shr 8) and 0xff
-    val targetB = expectedRingArgb and 0xff
-    var matchedColumns = 0
-    for (x in 0 until width) {
-        var columnMatched = false
-        for (y in 0 until height) {
-            val pixel = pixels[y * width + x]
-            val dr = abs(((pixel shr 16) and 0xff) - targetR)
-            val dg = abs(((pixel shr 8) and 0xff) - targetG)
-            val db = abs((pixel and 0xff) - targetB)
-            if (
-                dr <= maxChannelDiff &&
-                dg <= maxChannelDiff &&
-                db <= maxChannelDiff &&
-                dr + dg + db <= maxManhattanDiff
-            ) {
-                columnMatched = true
-                break
-            }
-        }
-        if (columnMatched) {
-            matchedColumns += 1
-        }
-    }
-    return BorderRingCoverage(matchedColumns = matchedColumns, totalColumns = width)
-}
 
 internal enum class ComposerPrimaryActionMode {
     SENDING,
@@ -281,8 +233,8 @@ internal fun UnifiedChatComposer(
                 .then(
                     if (isInputFocused) {
                         Modifier.border(
-                            width = 1.5.dp,
-                            color = tokens.merged,
+                            width = AgentFlowBorder.focus,
+                            color = tokens.ring,
                             shape = cardShape,
                         )
                     } else {
@@ -438,7 +390,7 @@ internal fun UnifiedChatComposer(
                             ),
                             color = tokens.fg,
                         ),
-                        cursorBrush = SolidColor(tokens.merged),
+                        cursorBrush = SolidColor(tokens.ring),
                         maxLines = 4,
                         keyboardOptions = KeyboardOptions(imeAction = ImeAction.Send),
                         keyboardActions = KeyboardActions(onSend = { if (canSend) handleSend() }),
@@ -473,7 +425,7 @@ internal fun UnifiedChatComposer(
                         -> tokens.fg4
                     }
                     val actionBorderColor = when {
-                        actionFocused -> tokens.merged
+                        actionFocused -> tokens.ring
                         primaryAction == ComposerPrimaryActionMode.STOP && tokens.isDark -> tokens.line2
                         else -> null
                     }
@@ -490,7 +442,7 @@ internal fun UnifiedChatComposer(
                             .then(
                                 if (actionBorderColor != null) {
                                     Modifier.border(
-                                        width = if (actionFocused) 2.dp else AgentFlowBorder.hairline,
+                                        width = if (actionFocused) AgentFlowBorder.thick else AgentFlowBorder.hairline,
                                         color = actionBorderColor,
                                         shape = CircleShape,
                                     )
@@ -579,7 +531,7 @@ private fun PlusActionButton(onClick: () -> Unit) {
             .clip(CircleShape)
             .then(
                 if (focused) {
-                    Modifier.border(2.dp, tokens.merged, CircleShape)
+                    Modifier.border(AgentFlowBorder.thick, tokens.ring, CircleShape)
                 } else {
                     Modifier
                 },
@@ -646,7 +598,7 @@ private fun ComposerAttachmentChip(
                     .clip(CircleShape)
                     .then(
                         if (removeFocused) {
-                            Modifier.border(2.dp, tokens.merged, CircleShape)
+                            Modifier.border(AgentFlowBorder.thick, tokens.ring, CircleShape)
                         } else {
                             Modifier
                         },
