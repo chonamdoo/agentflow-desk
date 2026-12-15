@@ -87,7 +87,7 @@ fn write_turnless_claude_stub(home: &Path, data_dir: &Path) -> PathBuf {
     claude_bin
 }
 
-fn start_isolated_desk_server(root: &Path, token: &str) -> (String, ChildGuard) {
+fn start_isolated_desk_server(root: &Path, token: &str, port: u16) -> (String, ChildGuard) {
     let bin = crate::test_server_bin::af_desk_server_bin();
     let migrations_dir = crate::test_server_bin::migrations_dir();
     assert!(
@@ -141,7 +141,7 @@ fn start_isolated_desk_server(root: &Path, token: &str) -> (String, ChildGuard) 
         .arg("--host")
         .arg("127.0.0.1")
         .arg("--port")
-        .arg("0")
+        .arg(port.to_string())
         .arg("--lock-home")
         .arg(&lock_dir)
         .arg("--data-dir")
@@ -503,13 +503,13 @@ pub fn run() {
         return;
     }
     let token = format!("af-1242-gpui-token-s1-{nanos}");
-    let (base_url, server_guard) = start_isolated_desk_server(&root, &token);
+    let (base_url, server_guard) = start_isolated_desk_server(&root, &token, 0);
     let server_guard = Arc::new(Mutex::new(Some(server_guard)));
 
     let root_s2 = root.join("server2");
     std::fs::create_dir_all(&root_s2).expect("create server2 root");
     let token_s2 = format!("af-1242-gpui-token-s2-{nanos}");
-    let (base_url_s2, server2_guard) = start_isolated_desk_server(&root_s2, &token_s2);
+    let (base_url_s2, server2_guard) = start_isolated_desk_server(&root_s2, &token_s2, 0);
     let server2_guard = Arc::new(Mutex::new(Some(server2_guard)));
 
     let panic_server_guard = Arc::clone(&server_guard);
@@ -852,7 +852,7 @@ pub fn run() {
                 assert_eq!(sess_a_text, "세션 A 초안");
                 assert_eq!(sess_a_files, vec!["task-a.txt".to_string()]);
 
-                let _ = ui_tx_flow.try_send(BackendMsg::NavigateHome);
+                win.update(cx, |app, window, cx| app.switch_session_submode(CenterMode::Home, window, cx)).expect("invoke Home keyboard-navigator action");
                 wait_for_ui(cx, &app_entity, "Home shortcut from session A", |cx| {
                     app_entity
                         .read_with(cx, |app, _| app.center_mode == CenterMode::Home)
@@ -977,13 +977,12 @@ pub fn run() {
 
                 app_entity
                     .update(cx, |app, cx| {
-                        app.rooms_snapshot = vec![room_summary.clone()];
                         app.bots_pane.update(cx, |pane, cx| {
                             pane.set_rooms(Vec::new(), cx);
                             pane.select_room(Some(room_id.clone()), cx);
                         });
                     })
-                    .expect("select unloaded room while rooms_snapshot has room");
+                    .expect("select unloaded room with a previously selected private bot");
                 settle_and_draw(cx, any_win).await;
                 let unloaded_summary = app_entity
                     .read_with(cx, |app, cx| app.current_bots_pre_send_target_summary(cx))
@@ -1254,9 +1253,7 @@ pub fn run() {
                                 .rooms
                                 .iter()
                                 .any(|r| r.room_id == archived_room_id),
-                            app.rooms_snapshot
-                                .iter()
-                                .any(|r| r.room_id == archived_room_id),
+                            app.bots_pane.read(cx).room_summary_by_id(&archived_room_id).is_some(),
                         )
                     })
                     .expect("read state after late RoomDetailLoaded and stale RoomsLoaded");
@@ -2353,12 +2350,16 @@ pub fn run() {
                 wait_for_ui(cx, &app_entity, "detach keeps user new draft intact", |cx| {
                     app_entity
                         .read_with(cx, |app, cx| {
-                            app.home_project_request_state == HomeProjectRequestUiState::Idle
+                            matches!(&app.home_project_request_state, HomeProjectRequestUiState::Ambiguous { content, .. } if content == "세 번째 요청")
                                 && app.thread_pane.read(cx).composer.text() == "사용자 새 초안"
                         })
                         .expect("read new draft preserved")
                 })
                 .await;
+                ui_tx_flow.try_send(BackendMsg::DismissHomeProjectRequest).expect("dismiss the retained request");
+                wait_for_ui(cx, &app_entity, "cancel retained request without touching new draft", |cx| {
+                    app_entity.read_with(cx, |app,cx| app.home_project_request_state == HomeProjectRequestUiState::Idle && app.thread_pane.read(cx).composer.text() == "사용자 새 초안").expect("old request dismissed independently")
+                }).await;
 
                 app_entity
                     .update(cx, |app, cx| {
@@ -2564,13 +2565,10 @@ pub fn run() {
                     .read_with(cx, |app, _| app.active_session_id.clone())
                     .expect("read orch sid");
                 let count_orch_user_turns = |sid_opt: &Option<String>| -> usize {
-                    let Some(sid) = sid_opt.as_deref() else {
-                        return 0;
-                    };
+                    let sid = sid_opt.as_deref().expect("live Home session id");
                     runtime_flow
                         .block_on(client_flow.get_session_snapshot(sid, None))
-                        .map(|snap| snap.turns.len())
-                        .unwrap_or(0)
+                        .expect("live session snapshot for turn count").turns.len()
                 };
                 let orch_turns_before = count_orch_user_turns(&orch_sid_900);
 
@@ -2626,10 +2624,10 @@ pub fn run() {
                     .expect("starter + Korean input");
                 settle_and_draw(cx, narrow_any_win).await;
                 let (ko_draft, _) = read_thread_draft(cx, &narrow_app);
-                assert!(
-                    ko_draft.contains("글이나 메모") && ko_draft.contains("한글 추가 입력"),
-                    "starter + Korean typing must both remain in composer: {ko_draft:?}"
-                );
+                let StarterAction::FillDraft { prompt } = home_starter_cards()[0].action else {
+                    panic!("writing starter must populate a draft");
+                };
+                assert_eq!(ko_draft, format!("{prompt} 한글 추가 입력"), "Korean typing must append to, not replace, the selected starter");
                 assert_eq!(
                     count_orch_user_turns(&orch_sid_900),
                     orch_turns_before,
@@ -2718,6 +2716,36 @@ pub fn run() {
                 narrow_backend.shutdown();
                 println!("NARROW_900X640_COMPOSER_AND_AMBIGUOUS_BANNER_VERIFIED");
 
+                ui_tx_flow.try_send(BackendMsg::SelectRoom(room_id.clone())).expect("select room for transport outage");
+                wait_for_ui(cx, &app_entity, "live sendable room before outage", |cx| app_entity.read_with(cx, |app,cx| {
+                    let pane = app.bots_pane.read(cx);
+                    pane.active_room_id() == Some(room_id.as_str()) && !pane.is_input_disabled()
+                }).expect("room selection")).await;
+                drop(server_guard_exit.lock().expect("server process").take().expect("running server"));
+                assert!(runtime_flow.block_on(client_flow.get_room(&room_id)).is_err(), "server must really be offline");
+                let queued_text = "실제 전송 중단 후 한 번만 도착할 요청";
+                set_bots_draft(cx, &app_entity, queued_text, None);
+                app_entity.update(cx, |app,cx| app.bots_pane.update(cx, |pane,cx| pane.trigger_submit(cx))).expect("send during actual outage");
+                wait_for_ui(cx, &app_entity, "durable offline request", |cx| app_entity.read_with(cx, |app,cx| app.bots_pane.read(cx).pending_room_request(&room_id).is_some()).expect("pending room request")).await;
+                let port = client_flow.config().base_url().port().expect("explicit loopback port");
+                let (_, restarted) = start_isolated_desk_server(&root_flow, client_flow.config().token(), port);
+                *server_guard_exit.lock().expect("server process") = Some(restarted);
+                backend_flow.connect_client(client_flow.clone());
+                backend_flow.load_room(room_id.clone());
+                wait_for_ui(cx, &app_entity, "online room with persisted request", |cx| app_entity.read_with(cx, |app,cx| {
+                    let pane = app.bots_pane.read(cx);
+                    app.surface_state.connection.connected && pane.active_room_id() == Some(room_id.as_str()) && pane.pending_room_request(&room_id).is_some()
+                }).expect("reconnected room")).await;
+                let delivered_count = || runtime_flow.block_on(client_flow.get_room(&room_id)).expect("room after server restart").messages.iter().filter(|m| m.content == queued_text).count();
+                assert_eq!(delivered_count(), 0, "reconnect must not send without confirmation");
+                app_entity.update(cx, |app,cx| app.bots_pane.update(cx, |pane,cx| {
+                    let id = pane.pending_room_request(&room_id).expect("saved request").id.clone();
+                    for _ in 0..2 { pane.submit_room_action(room_id.clone(), crate::room_outbox::Action::Retry(id.clone())); }
+                    cx.notify();
+                })).expect("double tap the same pending request");
+                wait_for_ui(cx, &app_entity, "deduplicated retry reaches server", |cx| delivered_count() == 1 && app_entity.read_with(cx, |app,cx| app.bots_pane.read(cx).pending_room_request(&room_id).is_none()).expect("saved request consumed")).await;
+                assert_eq!(delivered_count(), 1);
+                println!("REAL_ROOM_OUTAGE_RETRY verified: no auto-send; double retry delivered once");
                 backend_flow.shutdown();
                 if let Ok(mut guard) = server_guard_exit.lock() {
                     drop(guard.take());

@@ -443,7 +443,7 @@ pub enum BackendMsg {
         fallback_bot_id: Option<String>,
         result: Result<Box<RoomCardCommitResult>, String>,
     },
-    RoomArchived(Result<String, String>),
+    RoomArchived { generation: u64, result: Result<String, String> },
     RoomMessageEvent {
         room_id: String,
         chain_id: Option<String>,
@@ -8181,21 +8181,19 @@ impl BackendController {
     }
 
     pub fn archive_room(&self, room_id: String) {
-        let Some(client) = self.client_slot.lock().expect("client").clone() else {
+        let generation = self.connection_generation();
+        let Some(client) = self.client_for_view(generation) else {
             return;
         };
         let tx = self.ui_tx.clone();
         self.runtime.spawn(async move {
             match client.archive_room(&room_id).await {
                 Ok(()) => {
-                    let _ = tx.send(BackendMsg::RoomArchived(Ok(room_id))).await;
-                    if let Ok(rooms) = client.list_rooms(None).await {
-                        let _ = tx.send(BackendMsg::RoomsLoaded(Ok(rooms))).await;
-                    }
+                    let _ = tx.send(BackendMsg::RoomArchived {generation, result: Ok(room_id)}).await;
                 }
                 Err(err) => {
                     let _ = tx
-                        .send(BackendMsg::RoomArchived(Err(err.to_string())))
+                        .send(BackendMsg::RoomArchived {generation, result: Err(err.to_string())})
                         .await;
                 }
             }

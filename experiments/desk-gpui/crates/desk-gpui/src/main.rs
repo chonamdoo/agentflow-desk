@@ -2189,6 +2189,7 @@ pub struct DeskApp {
     pub(crate) connections_pane: Entity<ConnectionsPane>,
     agent_config_pane: Entity<AgentConfigPane>,
     pub(crate) diff_pane: Entity<DiffPane>,
+    evidence_window: Option<gpui::WindowHandle<DiffPane>>,
     qa_pane: Entity<QaPane>,
     new_session_modal: Entity<NewSessionModal>,
     connect_wizard_modal: Entity<ConnectWizardModal>,
@@ -2343,7 +2344,6 @@ pub struct DeskApp {
     pending_starter_focus_handle: FocusHandle,
     starter_undo_snapshot: Option<project_home_starters::DraftUndoSnapshot>,
     pending_target_suggestion: Option<project_home_confirm::TargetSuggestion>,
-    rooms_snapshot: Vec<desk_protocol::RoomSummary>,
     pending_delete_confirm: Option<PendingDeleteConfirm>,
     pending_delete_confirm_focus: bool,
     delete_confirm_focus_handle: FocusHandle,
@@ -4970,6 +4970,7 @@ impl DeskApp {
             connections_pane,
             agent_config_pane,
             diff_pane,
+            evidence_window: None,
             qa_pane,
             new_session_modal,
             connect_wizard_modal,
@@ -5131,7 +5132,6 @@ impl DeskApp {
             pending_starter_focus_handle: cx.focus_handle(),
             starter_undo_snapshot: None,
             pending_target_suggestion: None,
-            rooms_snapshot: Vec::new(),
             pending_delete_confirm: None,
             pending_delete_confirm_focus: false,
             delete_confirm_focus_handle: cx.focus_handle(),
@@ -6209,7 +6209,7 @@ impl DeskApp {
 
     fn refresh_active_workspace_inspector(&mut self, sid: &str, cx: &mut Context<Self>) {
         if !SecondaryHydrationTracker::should_hydrate_diff_now(
-            self.right_panel.diff_open,
+            self.right_panel.diff_open || self.evidence_window.is_some_and(|w| w.read(cx).is_ok()),
             self.bench_enabled,
         ) {
             self.hydration.pending_diff_session_id = Some(sid.to_string());
@@ -6261,7 +6261,7 @@ impl DeskApp {
         });
         self.sync_thread_model_picker(cx);
         if SecondaryHydrationTracker::should_hydrate_diff_now(
-            self.right_panel.diff_open,
+            self.right_panel.diff_open || self.evidence_window.is_some_and(|w| w.read(cx).is_ok()),
             self.bench_enabled,
         ) {
             self.hydration.pending_diff_session_id = None;
@@ -6335,6 +6335,19 @@ impl DeskApp {
                 self.backend.load_global_slash_commands(key, None);
             }
         }
+    }
+
+    fn navigate_home(&mut self, session_slot: &Arc<Mutex<Option<String>>>, cx: &mut Context<Self>) {
+        self.pending_starter_prompt = None;
+        self.pending_target_suggestion = None;
+        self.checkpoint_thread_draft(cx);
+        self.center_mode = CenterMode::Home;
+        self.last_workspace_mode = CenterMode::Home;
+        self.activate_home_session(session_slot, cx);
+        self.settle_thread_draft_owner(None, cx);
+        self.sync_pre_send_readiness_slot();
+        self.sync_status_bar_usage(false);
+        cx.notify();
     }
 
     fn activate_home_session(
@@ -8109,18 +8122,7 @@ impl DeskApp {
                 self.refresh_thread_slash_commands(cx);
                 cx.notify();
             }
-            BackendMsg::NavigateHome => {
-                self.pending_starter_prompt = None;
-                self.pending_target_suggestion = None;
-                self.checkpoint_thread_draft(cx);
-                self.center_mode = CenterMode::Home;
-                self.last_workspace_mode = CenterMode::Home;
-                self.activate_home_session(session_slot, cx);
-                self.settle_thread_draft_owner(None, cx);
-                self.sync_pre_send_readiness_slot();
-                self.sync_status_bar_usage(false);
-                cx.notify();
-            }
+            BackendMsg::NavigateHome => self.navigate_home(session_slot, cx),
             BackendMsg::NavigateConfirm => {
                 self.center_mode = CenterMode::Confirm;
                 self.sync_sidebar_selection(cx);
@@ -8789,6 +8791,7 @@ impl DeskApp {
                                     intent.content.text.as_ref(),
                                 );
                                 pane.pending_attachments = intent.content.files.clone();
+                                pane.forget_restored_send(request);
                                 cx.notify();
                             }
                         });
@@ -9412,7 +9415,6 @@ impl DeskApp {
                             })
                             .collect()
                     };
-                    self.rooms_snapshot = filtered_rooms.clone();
                     let sidebar_rooms: Vec<RoomSidebarItem> = filtered_rooms
                         .iter()
                         .map(room_summary_to_sidebar_item)
@@ -9470,7 +9472,6 @@ impl DeskApp {
                         let archived = self.bots_pane.read(cx).is_room_archived(&rid)
                             || detail.room.state.trim().eq_ignore_ascii_case("ARCHIVED");
                         if archived {
-                            self.rooms_snapshot.retain(|r| r.room_id != rid);
                             self.task_pane.update(cx, |pane, cx| {
                                 pane.rooms.retain(|r| r.room_id != rid);
                                 cx.notify();
@@ -9787,10 +9788,15 @@ impl DeskApp {
                 }
                 cx.notify();
             }
-            BackendMsg::RoomArchived(result) => {
+            BackendMsg::RoomArchived {
+                generation: issued,
+                result,
+            } => {
+                if issued != generation {
+                    return;
+                }
                 match result {
                     Ok(room_id) => {
-                        self.rooms_snapshot.retain(|r| r.room_id != room_id);
                         self.task_pane.update(cx, |pane, cx| {
                             pane.rooms.retain(|r| r.room_id != room_id);
                             cx.notify();
@@ -9911,7 +9917,6 @@ impl DeskApp {
                     .read(cx)
                     .room_summary_by_id(&room_id)
                     .map(room_summary_to_sidebar_item);
-                let updated_missing = updated_item.is_none();
                 self.task_pane.update(cx, |pane, cx| {
                     if let Some(item) = updated_item {
                         if let Some(slot) =
@@ -9926,9 +9931,6 @@ impl DeskApp {
                     }
                     cx.notify();
                 });
-                if updated_missing {
-                    self.rooms_snapshot.retain(|r| r.room_id != room_id);
-                }
                 let room_archived = self.bots_pane.read(cx).is_room_archived(&room_id);
                 self.sync_sidebar_selection(cx);
                 if !was_known && !room_archived {
@@ -13878,6 +13880,9 @@ impl DeskApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if target == CenterMode::Home && self.center_mode != CenterMode::Home {
+            self.navigate_home(&self.session_slot.clone(), cx);
+        }
         self.center_mode = target;
         if matches!(
             target,
@@ -13981,6 +13986,46 @@ impl DeskApp {
             CenterMode::WorkspaceEmpty => {}
         }
         self.sync_status_bar_usage(false);
+        cx.notify();
+    }
+
+    fn project_evidence_open(&self, cx: &App) -> bool {
+        self.evidence_window
+            .is_some_and(|open| open.read(cx).is_ok())
+            || (self.right_panel.diff_open && self.right_panel.image_preview.is_none())
+    }
+
+    fn toggle_project_evidence(
+        &mut self,
+        workspace_width: f32,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(open) = self.evidence_window.take()
+            && open.update(cx, |_, w, _| w.remove_window()).is_ok()
+        {
+            cx.notify();
+            return;
+        }
+        if !project_home_starters::should_use_modal_evidence_fallback(workspace_width) {
+            self.toggle_diff_pane(window, cx);
+            return;
+        }
+        let pane = self.diff_pane.clone();
+        match cx.open_window(WindowOptions::default(), move |w, cx| {
+            w.set_window_title("프로젝트 근거");
+            pane.read(cx).focus_handle.focus(w);
+            pane
+        }) {
+            Ok(handle) => {
+                self.evidence_window = Some(handle);
+                self.right_panel.set_diff_open(false);
+                self.hydrate_diff_if_needed(cx);
+            }
+            Err(error) => {
+                self.action_notice = Some((format!("근거 창을 열지 못했어요: {error}"), true))
+            }
+        }
         cx.notify();
     }
 
@@ -15088,18 +15133,17 @@ impl DeskApp {
         next_project_id: Option<&str>,
         cx: &mut Context<Self>,
     ) {
+        let pane = self.thread_pane.read(cx);
+        if !pane.composer.text().is_empty() || !pane.pending_attachments.is_empty() {
+            return;
+        }
         if let Some(restored) = self
             .home_project_request_state
             .reconcile_target_change(next_project_id)
         {
             self.thread_pane.update(cx, |pane, cx| {
-                if pane.composer.text().trim().is_empty() && pane.pending_attachments.is_empty() {
-                    project_home_starters::set_composer_text_cursor_end(
-                        &mut pane.composer,
-                        &restored,
-                    );
-                    cx.notify();
-                }
+                project_home_starters::set_composer_text_cursor_end(&mut pane.composer, &restored);
+                cx.notify();
             });
         }
     }
@@ -15391,6 +15435,18 @@ impl DeskApp {
             self.bots_estop,
             &summary,
         );
+        let readiness = if readiness == project_home_confirm::PreSendReadiness::BlockedOffline
+            && matches!(
+                summary.target,
+                project_home_confirm::PreSendTargetKind::GroupRoom { .. }
+            )
+            && !self.bots_estop
+            && !self.bots_pane.read(cx).is_input_disabled()
+        {
+            project_home_confirm::PreSendReadiness::OfflineRoomQueue
+        } else {
+            readiness
+        };
         Some(project_home_confirm::render_pre_send_target_bar(
             &summary,
             readiness,
@@ -15611,7 +15667,7 @@ impl DeskApp {
             self.bots_estop,
             &home_summary,
         );
-        let evidence_open = self.right_panel.diff_open && self.right_panel.image_preview.is_none();
+        let evidence_open = self.project_evidence_open(cx);
         let app_change_home = cx.entity();
         let app_clear_home = cx.entity();
         let app_add_proj_home = cx.entity();
@@ -15652,7 +15708,7 @@ impl DeskApp {
                 })),
                 on_toggle_evidence_panel: Some(Arc::new(move |window, cx| {
                     app_panel_home.update(cx, |this, cx| {
-                        this.toggle_diff_pane(window, cx);
+                        this.toggle_project_evidence(workspace_width, window, cx);
                     });
                 })),
                 on_apply_suggestion: Some(Arc::new(move |_, cx| {
@@ -15771,24 +15827,13 @@ impl DeskApp {
         }
 
         if let Some(status_wrap) = status_card_wrap {
-            let banner_cap = if project_home_starters::resolve_starter_grid_layout(workspace_width)
-                == project_home_starters::StarterGridLayout::SingleColumn
-            {
-                theme::space::S9U + theme::space::S9U + theme::space::S8U + theme::space::S7U
-            } else {
-                theme::space::S9U
-                    + theme::space::S9U
-                    + theme::space::S9U
-                    + theme::space::S9U
-                    + theme::space::S9U
-            };
             col = col.child(
                 div()
                     .id("home-request-banner-scroll")
                     .block()
                     .flex_shrink_0()
                     .w_full()
-                    .max_h(px(banner_cap))
+                    .max_h(gpui::relative(0.28))
                     .overflow_y_scroll()
                     .track_scroll(&self.home_request_banner_scroll)
                     .child(
@@ -16354,8 +16399,7 @@ impl DeskApp {
                         self.bots_estop,
                         &project_summary,
                     );
-                    let evidence_open =
-                        self.right_panel.diff_open && self.right_panel.image_preview.is_none();
+                    let evidence_open = self.project_evidence_open(cx);
                     let app_switch_proj = cx.entity();
                     let app_panel_proj = cx.entity();
                     chat_col = chat_col.child(project_home_confirm::render_pre_send_target_bar(
@@ -16375,7 +16419,7 @@ impl DeskApp {
                             on_add_project: None,
                             on_toggle_evidence_panel: Some(Arc::new(move |window, cx| {
                                 app_panel_proj.update(cx, |this, cx| {
-                                    this.toggle_diff_pane(window, cx);
+                                    this.toggle_project_evidence(workspace_width, window, cx);
                                 });
                             })),
                             on_apply_suggestion: None,

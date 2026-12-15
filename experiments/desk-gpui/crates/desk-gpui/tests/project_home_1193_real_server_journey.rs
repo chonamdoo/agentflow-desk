@@ -121,6 +121,7 @@ fn spawn_real_server_with_provider_stub(provider_stub: bool) -> TempServer {
     };
 
     let mut child = Command::new(&bin)
+        .env("AFDESK_TEST_PROVIDER_BIN", &claude_stub)
         .env("HOME", &home)
         .env("AFDESK_HOME", &home)
         .env("AF_DESK_HOME", &home)

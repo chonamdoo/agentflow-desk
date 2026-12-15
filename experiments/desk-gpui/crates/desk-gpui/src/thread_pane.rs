@@ -4162,6 +4162,10 @@ impl ThreadPane {
         }
     }
 
+    pub(crate) fn forget_restored_send(&mut self, id: u64) {
+        self.outbox.entries.remove(&id);
+    }
+
     pub fn finish_send(
         &mut self,
         id: u64,

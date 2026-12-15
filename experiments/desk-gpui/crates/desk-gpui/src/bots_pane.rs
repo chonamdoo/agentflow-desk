@@ -4979,7 +4979,11 @@ impl BotsPane {
         discard_previous_draft: bool,
         mutate: impl FnOnce(&mut bot_selection::BotSelection, &mut Vec<BotListItemView>) -> R,
     ) -> R {
+        let previous = self.composer_owner();
         let out = mutate(&mut self.selection, &mut self.bots);
+        if self.composer.is_composing() && self.composer_owner() != previous {
+            self.composer.unmark_text();
+        }
         self.sync_composer_owner(discard_previous_draft);
         self.restore_room_draft();
         out
@@ -5025,14 +5029,21 @@ impl BotsPane {
         &mut self,
         next_scope: crate::project_home_starters::DraftConnectionScope,
     ) -> bool {
-        if self.composer_drafts.current_scope() != &next_scope {
-            self.archived_room_ids.clear();
-        }
-        self.composer_drafts.on_connection_scope_changed(
+        let reset = self.composer_drafts.on_connection_scope_changed(
             next_scope,
             &mut self.composer,
             &mut self.pending_attachments,
-        )
+        );
+        if reset {
+            self.archived_room_ids.clear();
+            self.rooms.clear();
+            self.room_details.clear();
+            self.update_selection(false, |selection, _| {
+                selection.set_active_room_id(None);
+                selection.set_selected_bot_id(None);
+            });
+        }
+        reset
     }
 
     #[cfg(any(test, feature = "test-support"))]
@@ -6210,7 +6221,18 @@ impl BotsPane {
         self.submit_room_action(room_id, crate::room_outbox::Action::Send(req, Vec::new()));
     }
 
-    fn submit_room_action(&mut self, room_id: String, action: crate::room_outbox::Action) {
+    pub(crate) fn pending_room_request(
+        &self,
+        room_id: &str,
+    ) -> Option<&crate::room_outbox::Preview> {
+        self.room_deliveries.get(room_id)?.pending.as_ref()
+    }
+
+    pub(crate) fn submit_room_action(
+        &mut self,
+        room_id: String,
+        action: crate::room_outbox::Action,
+    ) {
         if self.host_mode != HostMode::Normal
             || self.estop_active
             || self.busy
@@ -7246,7 +7268,7 @@ impl BotsPane {
             .unwrap_or(&[])
     }
 
-    fn is_input_disabled(&self) -> bool {
+    pub(crate) fn is_input_disabled(&self) -> bool {
         match self.resolved_composer_target() {
             ResolvedBotsComposerTarget::Room(room) => {
                 self.host_mode != HostMode::Normal
@@ -13284,7 +13306,7 @@ impl BotsPane {
                 .text_color(rgb(palette.fg2));
             if delivery.sending {
                 row = row.child("그룹 요청 처리 중…");
-            } else if let Some(pending) = &delivery.pending {
+            } else if let Some(pending) = self.pending_room_request(&room.room_id) {
                 row = row
                     .when_some(self.layout_probe.clone(), |el, probe| {
                         el.on_children_prepainted(move |children, _, _| {

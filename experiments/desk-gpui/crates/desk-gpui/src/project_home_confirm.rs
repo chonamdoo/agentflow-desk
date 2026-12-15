@@ -220,6 +220,7 @@ impl TargetSuggestion {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PreSendReadiness {
     Ready,
+    OfflineRoomQueue,
     BlockedOffline,
     BlockedEstop,
     BlockedStaleTarget,
@@ -230,6 +231,9 @@ impl PreSendReadiness {
     pub fn notice_message(self) -> Option<&'static str> {
         match self {
             Self::Ready => None,
+            Self::OfflineRoomQueue => Some(
+                "오프라인이에요. 보내기를 누르면 기기에 보관해요. 다시 연결한 뒤 전송을 확인하세요.",
+            ),
             Self::BlockedOffline => {
                 Some("오프라인 상태예요. 다시 연결한 뒤 보내 주세요. 초안은 그대로 유지돼요.")
             }
@@ -397,7 +401,11 @@ pub(crate) fn render_pre_send_target_bar(
 
     if let Some(on_toggle_panel) = callbacks.on_toggle_evidence_panel {
         let panel_label = if evidence_panel_open {
-            "작업 패널 닫기"
+            if should_use_modal_evidence_fallback(workspace_width) {
+                "근거 창 닫기"
+            } else {
+                "작업 패널 닫기"
+            }
         } else if should_use_modal_evidence_fallback(workspace_width) {
             "근거 창 열기"
         } else {

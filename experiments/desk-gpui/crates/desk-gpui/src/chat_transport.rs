@@ -52,7 +52,7 @@ impl BackendController {
         let config = client.config();
         let digest = SCOPE_KEY.hash_one((
             server_identity.as_ref(),
-            config.base_url().as_str(),
+            (!mode.is_remote()).then(|| config.base_url().as_str()),
             config.token(),
         ));
         Some(Arc::from(format!("{server_identity}#acct:{digest:016x}")))

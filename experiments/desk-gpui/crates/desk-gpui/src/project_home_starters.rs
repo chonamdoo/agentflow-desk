@@ -228,6 +228,7 @@ pub struct IsolatedDraftStore {
 pub enum PaneDraftChange {
     Unchanged,
     FromDraft(Option<IsolatedComposerDraft>),
+    BetweenNewDrafts(Option<IsolatedComposerDraft>),
     FromSession(Option<IsolatedComposerDraft>),
     ServerChanged,
 }
@@ -247,6 +248,9 @@ pub fn classify_pane_draft_change(
         return PaneDraftChange::ServerChanged;
     }
     match synced.chat {
+        Chat::New(_) if matches!(now.chat, Chat::New(_)) => {
+            PaneDraftChange::BetweenNewDrafts(outgoing(synced))
+        }
         Chat::New(_) => PaneDraftChange::FromDraft(outgoing(synced)),
         Chat::Existing(_) => PaneDraftChange::FromSession(outgoing(synced)),
     }
@@ -325,7 +329,7 @@ impl IsolatedDraftStore {
         composer: &mut ComposerBuffer,
         attachments: &mut Vec<ComposerAttachment>,
     ) -> bool {
-        if self.current_scope == next_scope {
+        if next_scope == DraftConnectionScope::Disconnected || self.current_scope == next_scope {
             return false;
         }
         if self.current_scope == DraftConnectionScope::InitialUnbound
@@ -572,7 +576,10 @@ impl IsolatedDraftStore {
                 None => OwnerSettle::RestoreOrKeep,
                 Some(_) => OwnerSettle::Keep,
             },
-            PaneDraftChange::FromDraft(outgoing) => {
+            PaneDraftChange::BetweenNewDrafts(_) if prev.as_ref() == Some(&next) => {
+                OwnerSettle::Keep
+            }
+            PaneDraftChange::FromDraft(outgoing) | PaneDraftChange::BetweenNewDrafts(outgoing) => {
                 if let Some(prev) = prev {
                     if discard_previous {
                         self.drafts.remove(&prev);
@@ -923,7 +930,8 @@ fn render_starter_cards_grid(
         StarterGridLayout::SingleColumn => div().w_full().flex().flex_col().gap(px(space::S2U)),
     };
 
-    for starter in cards.iter() {
+    grid = grid.tab_group();
+    for (index, starter) in cards.iter().enumerate() {
         let on_select = on_select.clone();
         let trailing_icon = match starter.action {
             StarterAction::OpenProjectResumePicker => IconName::ChevronRight,
@@ -933,6 +941,8 @@ fn render_starter_cards_grid(
             StarterGridLayout::ThreeColumn => div().id(starter.id).flex_1().min_w_0(),
             StarterGridLayout::SingleColumn => div().id(starter.id).w_full(),
         }
+        .tab_index(index as isize)
+        .focus(|s| s.border_color(rgb(palette.brand_amber)))
         .p(px(space::S3_5U))
         .rounded(px(radius::LG))
         .bg(rgb(palette.s1))
@@ -1290,6 +1300,15 @@ pub(crate) fn render_project_starter_surface(
                 .flex()
                 .flex_col()
                 .gap(px(space::S1_5U))
+                .when_some(layout_probe, |el, probe| {
+                    el.on_children_prepainted(record_children(
+                        probe,
+                        &[
+                            "project-problem-heading",
+                            "project-starter-problem-session-row",
+                        ],
+                    ))
+                })
                 .child(
                     div()
                         .text_size(px(type_scale::XS2))
@@ -1300,12 +1319,6 @@ pub(crate) fn render_project_starter_surface(
                 )
                 .child(
                     div()
-                        .when_some(layout_probe, |el, probe| {
-                            el.on_children_prepainted(record_children(
-                                probe,
-                                &["project-starter-problem-session-row"],
-                            ))
-                        })
                         .id("project-starter-problem-session-row")
                         .w_full()
                         .px(px(space::S3_5U))
@@ -1407,6 +1420,7 @@ pub(crate) fn render_draft_protection_modal(
     let mut dialog = div()
         .id("starter-draft-protection-dialog")
         .track_focus(focus_handle)
+        .tab_group()
         .on_key_down(move |event: &KeyDownEvent, window, cx| {
             if event.keystroke.key == "escape" {
                 cancel_on_key(window, cx);
@@ -1517,17 +1531,20 @@ pub(crate) fn render_draft_protection_modal(
         .gap(px(space::S2U))
         .child(
             render_secondary_button("starter-draft-cancel", "취소", palette)
+                .tab_index(0)
                 .on_click(move |_, window, cx| cancel_on_click(window, cx)),
         );
     if show_append {
         actions = actions
             .child(
                 render_secondary_button("starter-draft-overwrite", "덮어쓰기", palette)
+                    .tab_index(1)
                     .on_click(move |_, window, cx| overwrite_on_click(window, cx)),
             )
             .child(
                 div()
                     .id("starter-draft-append")
+                    .tab_index(2)
                     .flex_shrink_0()
                     .whitespace_nowrap()
                     .px(px(space::S3_5U))
@@ -1547,6 +1564,7 @@ pub(crate) fn render_draft_protection_modal(
         actions = actions.child(
             div()
                 .id("starter-draft-overwrite")
+                .tab_index(1)
                 .flex_shrink_0()
                 .whitespace_nowrap()
                 .px(px(space::S3_5U))
