@@ -226,6 +226,41 @@ describe("web-update-policy", () => {
 });
 
 describe("WebUpdateCard, WebUpdateSection, and SidebarUpdateNotice", () => {
+  it("uses shared information and focus colors without recoloring the refresh action", async () => {
+    const client = createMockClient();
+    vi.spyOn(client, "getUpdates").mockResolvedValue(makeStatus());
+    vi.spyOn(client.updates, "notes").mockResolvedValue({
+      version: "0.7.15",
+      body: "",
+      url: "https://example.invalid/releases/v0.7.15",
+    });
+    renderWithClient(
+      <>
+        <SidebarUpdateNotice compact webBundleVersion="0.7.14" />
+        <WebUpdateCard webBundleVersion="0.7.14" />
+      </>,
+      client,
+      { withRouter: true },
+    );
+
+    const rail = await screen.findByTestId("sidebar-rail-update-notice");
+    for (const tile of [rail, screen.getByTestId("web-update-mark")]) {
+      expect(tile.classList.contains("bg-[var(--tile-bg)]")).toBe(true);
+      expect(tile.classList.contains("text-[var(--tile-fg)]")).toBe(true);
+    }
+    const summary = screen.getByText("변경 내용");
+    expect(rail.classList.contains("focus-visible:outline-[var(--ring)]")).toBe(true);
+    expect(
+      summary.closest("summary")?.classList.contains("focus-visible:outline-[var(--ring)]"),
+    ).toBe(true);
+    expect(screen.getByTestId("web-update-guide-btn").dataset.variant).toBe("action");
+    expect(screen.getByText("0.7.15").classList.contains("text-[var(--tile-fg)]")).toBe(true);
+    fireEvent.click(summary);
+    const notes = await screen.findByRole("link", { name: "릴리스 페이지 보기" });
+    expect(notes.classList.contains("text-[var(--tile-fg)]")).toBe(true);
+    expect(notes.classList.contains("focus-visible:outline-[var(--ring)]")).toBe(true);
+  });
+
   it("supports notice -> release notes -> explicit refresh guide without auto-reload, plus defer/undo", async () => {
     const client = createMockClient();
     const status = makeStatus({ current: "0.7.14", latest: "0.7.15", updateAvailable: true });
@@ -256,6 +291,9 @@ describe("WebUpdateCard, WebUpdateSection, and SidebarUpdateNotice", () => {
 
     const notice = await screen.findByTestId("sidebar-update-notice");
     expect(notice.textContent).toContain("새 버전 0.7.15");
+    expect(notice.classList.contains("bg-[var(--tile-bg)]")).toBe(true);
+    expect(notice.classList.contains("text-[var(--tile-fg)]")).toBe(true);
+    expect(notice.classList.contains("focus-visible:outline-[var(--ring)]")).toBe(true);
 
     const card = screen.getByTestId("web-update-card");
     expect(card.dataset.phase).toBe("available");
@@ -316,6 +354,10 @@ describe("WebUpdateCard, WebUpdateSection, and SidebarUpdateNotice", () => {
 
     await waitFor(() => {
       expect(screen.getByTestId("web-update-card").dataset.phase).toBe("error");
+      const mark = screen.getByTestId("web-update-mark");
+      expect(mark.classList.contains("bg-[var(--s2,var(--muted))]")).toBe(true);
+      expect(mark.classList.contains("bg-[var(--tile-bg)]")).toBe(false);
+      expect(mark.classList.contains("text-[var(--tile-fg)]")).toBe(false);
     });
     expect(screen.getByTestId("web-update-title").textContent).toBe("버전을 확인하지 못했어요");
     expect(screen.queryByTestId("web-update-guide-btn")).toBeNull();
