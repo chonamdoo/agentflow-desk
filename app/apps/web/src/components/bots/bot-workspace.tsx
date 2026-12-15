@@ -1399,6 +1399,7 @@ export function BotWorkspace({
     Boolean(controlledBotId && controlledBotId !== activeBotId);
 
   const prevFocusBotTriggerRef = useRef(focusBotTrigger);
+  const wasStopped = useRef(estopActive);
   const blurRafRef = useRef<number | null>(null);
 
   useLayoutEffect(() => {
@@ -1411,6 +1412,9 @@ export function BotWorkspace({
   useEffect(() => {
     const triggerChanged = focusBotTrigger !== prevFocusBotTriggerRef.current;
     prevFocusBotTriggerRef.current = focusBotTrigger;
+    const resuming = wasStopped.current && !estopActive;
+    wasStopped.current = estopActive;
+    if (resuming && !triggerChanged) return;
     if (selectedView !== "bot" || !activeHandle || runPromptInputDisabled) return;
     const saved = useBotDraftStore.getState().readDraft(activeHandle);
     const shouldFocus = triggerChanged || saved?.wasFocused !== false;
@@ -1423,7 +1427,7 @@ export function BotWorkspace({
         el.setSelectionRange(pos, pos);
       }
     }
-  }, [selectedView, activeHandle, focusBotTrigger, runPromptInputDisabled]);
+  }, [selectedView, activeHandle, focusBotTrigger, runPromptInputDisabled, estopActive]);
 
   const subscribeFramesRef = useRef(onSubscribeComputerFrames);
   subscribeFramesRef.current = onSubscribeComputerFrames;
@@ -4777,7 +4781,7 @@ export function BotWorkspace({
                       size="sm"
                       className="max-md:h-[var(--sz-control-lg)]"
                     >
-                      <summary className="cursor-pointer list-none">
+                      <summary className="cursor-pointer list-none [&::-webkit-details-marker]:hidden">
                         상태 안내
                         <ChevronDown aria-hidden="true" className="group-open:rotate-180" />
                       </summary>
