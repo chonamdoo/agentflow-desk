@@ -130,17 +130,24 @@ final class MviReducersTests: XCTestCase {
         )
         XCTAssertEqual(listFailure.state.errorMessage, "HTTP 503")
         XCTAssertEqual(listFailure.state.decisionErrors[highRisk.id], "Offline")
+        let inFlight = reducer.reduce(state: failed.state, intent: .load).state
         let revoked = reducer.reduce(
-            state: failed.state,
-            intent: .loadFailed("Unauthorized", generation: failed.state.loadGeneration, unauthorized: true)
+            state: inFlight,
+            intent: .loadFailed("Unauthorized", generation: inFlight.loadGeneration, unauthorized: true)
         )
         XCTAssertTrue(revoked.state.approvals.isEmpty)
         XCTAssertTrue(revoked.state.decisionErrors.isEmpty)
         XCTAssertEqual(revoked.effects, [.sessionUnauthorized])
-        let scopeLost = reducer.reduce(
+        let settledRevocation = reducer.reduce(
             state: failed.state,
             intent: .accessLost("mobile_scope_denied", generation: failed.state.loadGeneration)
         )
+        XCTAssertEqual(settledRevocation.state, failed.state)
+        let scopeLost = reducer.reduce(
+            state: inFlight,
+            intent: .accessLost("mobile_scope_denied", generation: inFlight.loadGeneration)
+        )
+        XCTAssertFalse(scopeLost.state.isLoading)
         XCTAssertTrue(scopeLost.state.approvals.isEmpty)
         XCTAssertEqual(scopeLost.state.errorMessage, "mobile_scope_denied")
         XCTAssertTrue(scopeLost.effects.isEmpty)
@@ -163,11 +170,36 @@ final class MviReducersTests: XCTestCase {
         XCTAssertTrue(decisionRevoked.state.pendingSubmissionIds.isEmpty)
         XCTAssertNil(decisionRevoked.state.selectedApprovalId)
         let reauthorized = reducer.reduce(
-            state: newerLoad,
+            state: olderRevoked.state,
             intent: .loaded([highRisk], generation: newerLoad.loadGeneration)
         )
         XCTAssertEqual(reauthorized.state.approvals.map(\.id), [highRisk.id])
+        XCTAssertNil(reauthorized.state.errorMessage)
+        let lateRevocation = reducer.reduce(
+            state: reauthorized.state,
+            intent: .accessLost("mobile_scope_denied", generation: olderLoad.loadGeneration)
+        )
+        XCTAssertEqual(lateRevocation.state.approvals.map(\.id), [highRisk.id])
+        let lateUnauthorized = reducer.reduce(
+            state: reauthorized.state,
+            intent: .loadFailed("Unauthorized", generation: olderLoad.loadGeneration, unauthorized: true)
+        )
+        XCTAssertEqual(lateUnauthorized.state.approvals.map(\.id), [highRisk.id])
+        XCTAssertTrue(lateUnauthorized.effects.isEmpty)
+        let olderUnauthorized = reducer.reduce(
+            state: newerLoad,
+            intent: .loadFailed("Unauthorized", generation: olderLoad.loadGeneration, unauthorized: true)
+        )
+        XCTAssertTrue(olderUnauthorized.state.approvals.isEmpty)
+        XCTAssertEqual(olderUnauthorized.effects, [.sessionUnauthorized])
+        let offlineAfterUnauthorized = reducer.reduce(
+            state: olderUnauthorized.state,
+            intent: .loadFailed("Offline", generation: newerLoad.loadGeneration, unauthorized: false)
+        )
+        XCTAssertTrue(offlineAfterUnauthorized.state.approvals.isEmpty)
         let switched = reducer.reduce(state: failed.state, intent: .resetForConnectionChange)
+        let previousHost = reducer.reduce(state: switched.state, intent: .accessLost("No profile", generation: failed.state.loadGeneration))
+        XCTAssertNil(previousHost.state.errorMessage)
         XCTAssertTrue(switched.state.approvals.isEmpty)
         XCTAssertNil(switched.state.selectedApprovalId)
         let lateLoad = reducer.reduce(

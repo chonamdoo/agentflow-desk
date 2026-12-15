@@ -117,9 +117,13 @@ final class MobileDesignTests: XCTestCase {
             state: BoardState(),
             intent: .loaded(BoardSnapshot(cards: [approval, card("blocked", state: .blocked, kind: .controller)]))
         )
-        let revoked = reducer.reduce(state: withApproval.state, intent: .approvalAccessLost("mobile_scope_denied"))
+        let humanOnly = reducer.reduce(state: withApproval.state, intent: .select(.kind(.human)))
+        let revoked = reducer.reduce(state: humanOnly.state, intent: .approvalAccessLost("mobile_scope_denied"))
         XCTAssertEqual(revoked.state.cards.map(\.id), ["blocked"])
         XCTAssertEqual(revoked.state.errorMessage, "mobile_scope_denied")
+        XCTAssertEqual(revoked.state.filter, .all)
+        let restored = reducer.reduce(state: revoked.state, intent: .loaded(BoardSnapshot(cards: [approval])))
+        XCTAssertNil(restored.state.errorMessage)
     }
 
     func testBoardCardMetaLineShowsTtlBiometricWaitAndRetryTime() {

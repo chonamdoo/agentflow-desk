@@ -307,6 +307,7 @@ public struct BoardReducer: MviReducer {
         case .loaded(let snapshot):
             next.isLoading = false
             next.hasLoaded = true
+            next.errorMessage = nil
             next.cards = BoardState.ordered(snapshot.cards)
             next.pullRequests = snapshot.pullRequests
             if !next.visibleFilters.contains(next.filter) {
@@ -324,6 +325,9 @@ public struct BoardReducer: MviReducer {
             next.cards = next.cards.filter {
                 if case .approval = $0.origin { return false }
                 return true
+            }
+            if !next.visibleFilters.contains(next.filter) {
+                next.filter = .all
             }
             next.errorMessage = message
             return ReduceResult(state: next)

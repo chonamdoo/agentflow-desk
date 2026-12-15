@@ -41,6 +41,11 @@ struct BotConnectionScope: Equatable {
 private final class ConnectionEpoch {
     var current = 0
 }
+
+@MainActor
+private final class ApprovalAccessRelay {
+    var clearBoardApprovals: (String) -> Void = { _ in }
+}
 public typealias ProjectSessionStore = MviStore<ProjectSessionState, ProjectSessionIntent, ProjectSessionEffect>
 public typealias AccountFailoverStore = MviStore<AccountFailoverState, AccountFailoverIntent, AccountFailoverEffect>
 
@@ -52,6 +57,7 @@ public final class AppStores {
     public let roomDetail: RoomDetailStore
     private let roomConnection = ConnectionEpoch()
     private let checklistConnection = ConnectionEpoch()
+    private let approvalConnection = ConnectionEpoch()
 
     func resetBotConnection() {
         checklistConnection.current += 1
@@ -224,7 +230,10 @@ public final class AppStores {
             }
         }
 
+        let approvalEpoch = approvalConnection
+        let accessRelay = ApprovalAccessRelay()
         let inbox = InboxStore(initialState: InboxState(), reducer: InboxReducer()) { effect, dispatch in
+            let startedEpoch = approvalEpoch.current
             Task {
                 switch effect {
                 case .fetchApprovals(let generation):
@@ -233,7 +242,9 @@ public final class AppStores {
                     } catch DomainError.unauthorized {
                         dispatch(.loadFailed(DomainError.unauthorized.localizedDescription, generation: generation, unauthorized: true))
                     } catch let error as DomainError where error.revokesApprovalAccess {
+                        guard startedEpoch == approvalEpoch.current else { return }
                         dispatch(.accessLost(error.localizedDescription, generation: generation))
+                        accessRelay.clearBoardApprovals(error.localizedDescription)
                     } catch {
                         dispatch(.loadFailed(error.localizedDescription, generation: generation, unauthorized: false))
                     }
@@ -245,8 +256,10 @@ public final class AppStores {
                     do {
                         dispatch(.decisionSubmitted(try await resolveApproval.execute(approval: approval, decision: decision, denialReason: reason)))
                     } catch let error as DomainError where error.revokesApprovalAccess {
+                        guard startedEpoch == approvalEpoch.current else { return }
                         notifyIfUnauthorized(error)
                         dispatch(.accessLost(error.localizedDescription, generation: nil))
+                        accessRelay.clearBoardApprovals(error.localizedDescription)
                     } catch {
                         notifyIfUnauthorized(error)
                         if approval.source == .sessionTool { dispatch(.load) }
@@ -258,12 +271,17 @@ public final class AppStores {
         self.inbox = inbox
 
         let board = BoardStore(initialState: BoardState(), reducer: BoardReducer()) { effect, dispatch in
+            let startedEpoch = approvalEpoch.current
             Task {
                 switch effect {
                 case .fetchBoard:
                     do {
                         dispatch(.loaded(try await boardRepo.fetchBoard()))
                     } catch let error as DomainError where error.revokesApprovalAccess {
+                        guard startedEpoch == approvalEpoch.current else {
+                            dispatch(.load)
+                            return
+                        }
                         notifyIfUnauthorized(error)
                         inbox.send(.accessLost(error.localizedDescription, generation: nil))
                         dispatch(.approvalAccessLost(error.localizedDescription))
@@ -275,6 +293,9 @@ public final class AppStores {
             }
         }
         self.board = board
+        accessRelay.clearBoardApprovals = { [weak board] message in
+            board?.send(.approvalAccessLost(message))
+        }
 
         let checklistEpoch = checklistConnection
         self.bots = BotsStore(initialState: BotsState(), reducer: BotsReducer()) { effect, dispatch in
@@ -1309,6 +1330,7 @@ public final class AppStores {
         ].joined(separator: "\u{1F}")
         defer { inboxBoundaryKey = key }
         guard let previous = inboxBoundaryKey, previous != key else { return }
+        approvalConnection.current += 1
         inbox.send(.resetForConnectionChange)
         if profile != nil, !state.requiresRepair { inbox.send(.load) }
     }

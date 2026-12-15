@@ -18,6 +18,7 @@ public struct InboxState: Sendable, Equatable {
     /// Server-accepted decisions still waiting for the next authoritative snapshot to drop them.
     public var acceptedMessages: [String: String]
     public fileprivate(set) var loadGeneration = 0
+    public fileprivate(set) var settledGeneration = 0
     public var refusals: [String: ApprovalRefusal]
     public var decisionErrors: [String: String] = [:]
     public var refusalBanner: String?
@@ -41,6 +42,13 @@ public struct InboxState: Sendable, Equatable {
         self.refusals = refusals
         self.refusalBanner = refusalBanner
         self.errorMessage = errorMessage
+    }
+
+    fileprivate func clearedForAccessLoss(_ message: String, generation: Int?) -> InboxState {
+        var cleared = InboxState(isLoading: isLoading && generation != loadGeneration, errorMessage: message)
+        cleared.loadGeneration = loadGeneration
+        cleared.settledGeneration = max(settledGeneration, generation ?? settledGeneration)
+        return cleared
     }
 
     fileprivate mutating func fetchApprovals() -> InboxEffect {
@@ -84,6 +92,8 @@ public struct InboxReducer: MviReducer {
         case .loaded(let items, let generation):
             guard generation == next.loadGeneration else { return ReduceResult(state: next) }
             next.isLoading = false
+            next.settledGeneration = generation
+            next.errorMessage = nil
             next.approvals = ApprovalRequest.sortNarrowFirst(items)
             let liveIds = Set(next.approvals.map(\.id))
             next.acceptedMessages = next.acceptedMessages.filter { liveIds.contains($0.key) }
@@ -95,12 +105,11 @@ public struct InboxReducer: MviReducer {
             return ReduceResult(state: next, effects: [.observeApprovals(items)])
 
         case .loadFailed(let message, let generation, let unauthorized):
-            guard generation == next.loadGeneration else { return ReduceResult(state: next) }
-            guard !unauthorized else {
-                var cleared = InboxState(errorMessage: message)
-                cleared.loadGeneration = next.loadGeneration
-                return ReduceResult(state: cleared, effects: [.sessionUnauthorized])
+            if unauthorized {
+                guard generation > next.settledGeneration else { return ReduceResult(state: next) }
+                return ReduceResult(state: next.clearedForAccessLoss(message, generation: generation), effects: [.sessionUnauthorized])
             }
+            guard generation == next.loadGeneration else { return ReduceResult(state: next) }
             next.isLoading = false
             next.errorMessage = message
             return ReduceResult(state: next)
@@ -153,13 +162,13 @@ public struct InboxReducer: MviReducer {
             return ReduceResult(state: next)
 
         case .accessLost(let message, let generation):
-            var cleared = InboxState(isLoading: next.isLoading && generation != next.loadGeneration, errorMessage: message)
-            cleared.loadGeneration = next.loadGeneration
-            return ReduceResult(state: cleared)
+            if let generation, generation <= next.settledGeneration { return ReduceResult(state: next) }
+            return ReduceResult(state: next.clearedForAccessLoss(message, generation: generation))
 
         case .resetForConnectionChange:
             var cleared = InboxState()
             cleared.loadGeneration = next.loadGeneration + 1
+            cleared.settledGeneration = cleared.loadGeneration
             return ReduceResult(state: cleared)
         }
     }
