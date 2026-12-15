@@ -93,7 +93,10 @@ final class RealAfDeskServerHandle {
         self.stderrHandle = stderrHandle
     }
 
-    static func start(serverBinPath: String, migrationsDir: URL, providerScriptOverride: String? = nil) throws -> RealAfDeskServerHandle {
+    static func start(
+        serverBinPath: String, migrationsDir: URL, providerScriptOverride: String? = nil,
+        prepare: (@Sendable (URL, URL) throws -> Void)? = nil
+    ) throws -> sending RealAfDeskServerHandle {
         let fm = FileManager.default
         let rootDir = fm.temporaryDirectory.appendingPathComponent("af-ios-410-\(UUID().uuidString)", isDirectory: true)
         let homeDir = rootDir.appendingPathComponent("home", isDirectory: true)
@@ -197,6 +200,7 @@ final class RealAfDeskServerHandle {
         env["XDG_CONFIG_HOME"] = rootDir.appendingPathComponent("xdg-config").path
         env["XDG_STATE_HOME"] = rootDir.appendingPathComponent("xdg-state").path
         env["XDG_CACHE_HOME"] = rootDir.appendingPathComponent("xdg-cache").path
+        try prepare?(rootDir, homeDir)
         process.environment = env
 
         let stdoutPipe = Pipe()

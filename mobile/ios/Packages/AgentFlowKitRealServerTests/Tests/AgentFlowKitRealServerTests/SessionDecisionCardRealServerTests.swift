@@ -351,7 +351,8 @@ final class SessionDecisionCardRealServerTests: XCTestCase {
         providerScript: String,
         label: String,
         pairMobile: Bool = false,
-        body: (RealAfDeskServerHandle, LiveAgentFlowRepository) async throws -> Void
+        prepare: (@Sendable (URL, URL) throws -> Void)? = nil,
+        body: @MainActor (RealAfDeskServerHandle, LiveAgentFlowRepository) async throws -> Void
     ) async throws {
         guard let rawServerBin = ProcessInfo.processInfo.environment["AFDESK_SERVER_BIN"]?
             .trimmingCharacters(in: .whitespacesAndNewlines),
@@ -366,7 +367,8 @@ final class SessionDecisionCardRealServerTests: XCTestCase {
         let server = try RealAfDeskServerHandle.start(
             serverBinPath: rawServerBin,
             migrationsDir: migrationsDir,
-            providerScriptOverride: providerScript
+            providerScriptOverride: providerScript,
+            prepare: prepare
         )
         let profileStore = RemoteProfileStore(tokenStore: RealServerTokenStore())
         let profile = RemoteHostProfile(
@@ -410,6 +412,34 @@ final class SessionDecisionCardRealServerTests: XCTestCase {
         if let caughtError { throw caughtError }
     }
 
+    private static func prepareToolProjects(root: URL, home: URL) throws {
+        let server = URL(fileURLWithPath: try XCTUnwrap(ProcessInfo.processInfo.environment["AFDESK_SERVER_BIN"]))
+        let runner = server.deletingLastPathComponent().appendingPathComponent("af-journey-runner")
+        guard FileManager.default.isExecutableFile(atPath: runner.path) else {
+            throw NSError(domain: "AgentFlowJourney", code: 1, userInfo: [
+                NSLocalizedDescriptionKey: "Build af-journey-runner alongside af-desk-server before running this journey."
+            ])
+        }
+        let projects: [[String: Any]] = try ["first", "other"].map { name in
+            let dir = root.appendingPathComponent(name, isDirectory: true)
+            try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+            try "Draft".write(to: dir.appendingPathComponent("README.md"), atomically: true, encoding: .utf8)
+            return ["id": name, "path": dir.path, "board": ["runs": [] as [String]]]
+        }
+        func json(_ object: [String: Any], to url: URL) throws {
+            try JSONSerialization.data(withJSONObject: object).write(to: url)
+        }
+        try json(["sandboxRoot": root.path, "providers": [:] as [String: String], "auditEnv": false],
+                 to: root.appendingPathComponent("state.json"))
+        try json(["schema": "af-board/1", "projects": projects], to: root.appendingPathComponent("af-all-board.json"))
+        func quote(_ value: String) -> String { "'" + value.replacingOccurrences(of: "'", with: "'\\''") + "'" }
+        let af = root.appendingPathComponent("af")
+        try "#!/bin/sh\nexec \(quote(runner.path)) fake-af --state-dir \(quote(root.path)) -- \"$@\"\n"
+            .write(to: af, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: af.path)
+        try json(["schema": 1, "af": ["path": af.path]], to: home.appendingPathComponent("tools.lock.json"))
+    }
+
     @MainActor
     func testToolDecisionAffectsOnlyItsBoundSession() async throws {
         let provider = """
@@ -427,22 +457,31 @@ final class SessionDecisionCardRealServerTests: XCTestCase {
           case "$response" in *'"type":"control_response"'*) ;; *) continue ;; esac
           case "$response" in
             *'"behavior":"allow"'*) printf 'Updated' > README.md; break ;;
-            *'"behavior":"deny"'*) break ;;
+            *'"behavior":"deny"'*) printf 'deny' > .decision-receipt; break ;;
           esac
         done
         echo '{"type":"result","subtype":"success","session_id":"local-fixture","result":"done"}'
         """
-        try await withRealServer(providerScript: provider, label: "Tool decision", pairMobile: true) { server, repo in
+        try await withRealServer(
+            providerScript: provider, label: "Tool decision", pairMobile: true, prepare: Self.prepareToolProjects
+        ) { server, repo in
+            let baseURL = server.baseURL
+            let token = server.token
+            func get(_ path: String) async throws -> (Data, Int) {
+                var request = URLRequest(url: baseURL.appendingPathComponent(path))
+                request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+                let (data, response) = try await URLSession.shared.data(for: request)
+                return (data, try XCTUnwrap(response as? HTTPURLResponse).statusCode)
+            }
+            try await waitUntil(description: "projector published both registered projects") {
+                let (data, status) = try await get("/api/projects")
+                guard status == 200, let rows = try JSONSerialization.jsonObject(with: data) as? [[String: Any]] else { return false }
+                return Set(rows.compactMap { $0["id"] as? String }) == Set(["first", "other"])
+            }
             var sessions: [String] = []
             for name in ["first", "other"] {
                 let dir = server.rootDir.appendingPathComponent(name, isDirectory: true)
-                try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-                try "Draft".write(to: dir.appendingPathComponent("README.md"), atomically: true, encoding: .utf8)
-                let project = try await Self.postJSON(
-                    url: server.baseURL.appendingPathComponent("/api/projects"), token: server.token,
-                    body: ["source": ["type": "local", "path": dir.path]]
-                )
-                let projectId = try XCTUnwrap((project["project"] as? [String: Any])?["id"] as? String)
+                let projectId = name
                 let session = try await Self.postJSON(
                     url: server.baseURL.appendingPathComponent("/api/sessions"), token: server.token,
                     body: ["projectId": projectId, "provider": "claude", "autonomy": "supervised", "role": "worker",
@@ -473,8 +512,19 @@ final class SessionDecisionCardRealServerTests: XCTestCase {
             XCTAssertEqual(try String(contentsOf: server.rootDir.appendingPathComponent("other/README.md"), encoding: .utf8), "Draft")
             let remaining = try await repo.fetchPendingApprovals().filter { $0.source == .sessionTool }
             XCTAssertEqual(remaining.map(\.id), [other.id])
+            let projection = server.homeDir.appendingPathComponent("projection.db")
+            try FileManager.default.moveItem(at: projection, to: server.rootDir.appendingPathComponent("saved-projection.db"))
+            try FileManager.default.createDirectory(at: projection, withIntermediateDirectories: false)
+            let (_, snapshotStatus) = try await get("/api/snapshot")
+            XCTAssertTrue((500..<600).contains(snapshotStatus), "expected a real snapshot outage, got \(snapshotStatus)")
             let denied = try await repo.submitApprovalDecision(approval: other, decision: .deny, biometricAttested: false, denialReason: "Cancel")
             XCTAssertTrue(denied.acceptedByServer)
+            let receipt = server.rootDir.appendingPathComponent("other/.decision-receipt")
+            try await waitUntil(description: "the intended provider received the deny decision") {
+                (try? String(contentsOf: receipt, encoding: .utf8)) == "deny"
+            }
+            XCTAssertEqual(try String(contentsOf: server.rootDir.appendingPathComponent("other/README.md"), encoding: .utf8), "Draft")
+            XCTAssertFalse(FileManager.default.fileExists(atPath: server.rootDir.appendingPathComponent("first/.decision-receipt").path))
         }
     }
 
