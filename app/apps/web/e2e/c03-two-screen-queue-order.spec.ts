@@ -174,7 +174,17 @@ async function openScreen(
 const composer = (page: Page) => page.getByLabel(/^(Message|메시지)$/);
 const stopButton = (page: Page) => page.getByRole("button", { name: /^(답변 멈추기|Stop)$/ });
 
+async function pressSend(page: Page) {
+  await expect(page.locator("[data-composer-submit]")).toBeEnabled();
+  await composer(page).press("Enter");
+}
+
 async function submit(page: Page, text: string) {
+  await composer(page).fill(text);
+  await pressSend(page);
+}
+
+async function submitOffline(page: Page, text: string) {
   await composer(page).fill(text);
   await composer(page).press("Enter");
 }
@@ -204,7 +214,7 @@ test("C03 #822 two screens on one session: offline screen sends nothing, each ex
 
     await test.step("screen A offline: Enter sends nothing and screen B sees nothing", async () => {
       await contextA.setOffline(true);
-      await submit(pageA, "q822-t1 from screen A");
+      await submitOffline(pageA, "q822-t1 from screen A");
       await expect(composer(pageA)).toHaveValue("q822-t1 from screen A");
       expect(reqA.sends).toHaveLength(0);
       await reconnect(contextA, pageA);
@@ -218,7 +228,7 @@ test("C03 #822 two screens on one session: offline screen sends nothing, each ex
     });
 
     await test.step("explicit sends from both screens queue once each, in send order", async () => {
-      await composer(pageA).press("Enter");
+      await pressSend(pageA);
       await expect.poll(() => reqA.sends.length).toBe(1);
       await expect(pageB.getByText("q822-t1 from screen A")).toHaveCount(1, { timeout: 15_000 });
       await submit(pageB, "q822-t2 from screen B");
@@ -357,7 +367,7 @@ test("C03 #822 queue order after cancel and reconnect: cancelled queued turns ne
 
     await test.step("an offline retry keeps its draft, and reconnecting does not send it", async () => {
       await context.setOffline(true);
-      await submit(page, "q822-b3-hold retry after cancel");
+      await submitOffline(page, "q822-b3-hold retry after cancel");
       expect(req.sends).toHaveLength(2);
       await reconnect(context, page);
       expect(req.sends).toHaveLength(2);
@@ -366,7 +376,7 @@ test("C03 #822 queue order after cancel and reconnect: cancelled queued turns ne
     });
 
     await test.step("the retry and two new messages run once each, in send order", async () => {
-      await composer(page).press("Enter");
+      await pressSend(page);
       await expect.poll(() => req.sends.length).toBe(3);
       await expect(stopButton(page)).toBeVisible({ timeout: 30_000 });
       await submit(page, "q822-c1 after retry");
