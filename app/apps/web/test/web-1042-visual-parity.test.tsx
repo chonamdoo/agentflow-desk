@@ -151,6 +151,32 @@ function InPlaceBotSwitchHarness() {
   );
 }
 
+function HydrationFocusHarness({ keepFocus }: { keepFocus: boolean }) {
+  const [bots, setBots] = useState<BotRosterItem[]>([]);
+  const stop = (
+    <button type="button" data-testid="hydrate-stop" onClick={() => setBots([SAMPLE_BOT])}>
+      stop
+    </button>
+  );
+  return (
+    <div>
+      {keepFocus ? <div data-keep-focus>{stop}</div> : stop}
+      <BotWorkspace
+        bots={bots}
+        rooms={[]}
+        needsYouCards={[]}
+        studios={[]}
+        afProjects={[]}
+        onDispatchTicket={() => {}}
+        selectedBotId={bots[0]?.botId}
+        onSelectBot={() => {}}
+        selectedRoomId={null}
+        onSelectRoom={() => {}}
+      />
+    </div>
+  );
+}
+
 function renderBotsWithRoutes(
   initialPath: string,
   bots: BotRosterItem[] = [SAMPLE_BOT, SECOND_BOT],
@@ -700,4 +726,21 @@ describe("web #1042 visual parity & Option A handle-owned 1:1 bot drafts", () =>
       view.unmount();
     }
   });
+  it.each([
+    [true, "hydrate-stop"],
+    [false, "bot-run-prompt-input"],
+  ])(
+    "keeps operator focus when late hydration activates a bot (keep-focus=%s)",
+    async (keepFocus, focusedId) => {
+      renderWithClient(<HydrationFocusHarness keepFocus={keepFocus} />, createMockClient(), {
+        withRouter: true,
+      });
+      const stop = await screen.findByTestId("hydrate-stop");
+      stop.focus();
+      fireEvent.click(stop);
+      const input = await screen.findByTestId("bot-run-prompt-input");
+      await waitFor(() => expect(document.activeElement).toBe(screen.getByTestId(focusedId)));
+      expect((input as HTMLTextAreaElement).disabled).toBe(false);
+    },
+  );
 });

@@ -15,6 +15,7 @@ import { startE2eServer } from "./support/server";
 interface AckDropProxy {
   readonly url: string;
   armDropOnce(pathSuffix: string): void;
+  holdUnavailable(message?: string): { firstPost: string | null; restore(): void };
   getDropped(): { readonly requestBody: string; readonly firstId: string | undefined };
   stop(): Promise<void>;
 }
@@ -22,6 +23,12 @@ interface AckDropProxy {
 async function startAckDropProxy(targetOrigin: string): Promise<AckDropProxy> {
   const upstream = new URL(targetOrigin);
   let armedSuffix: string | null = null;
+  let outage: {
+    released: Promise<void>;
+    restore(): void;
+    firstPost: string | null;
+    message: string | undefined;
+  } | null = null;
   let droppedRequestBody = "";
   let droppedFirstId: string | undefined;
   let proxyHost = "";
@@ -52,6 +59,16 @@ async function startAckDropProxy(targetOrigin: string): Promise<AckDropProxy> {
   };
 
   const server: Server = createServer((clientReq, clientRes) => {
+    if (outage) {
+      if (clientReq.method === "POST") outage.firstPost ??= clientReq.url ?? "/";
+      const { message, released } = outage;
+      void released.then(() => {
+        if (clientRes.destroyed) return;
+        clientRes.writeHead(503, { "Content-Type": message ? "application/json" : "text/plain" });
+        clientRes.end(message ? JSON.stringify({ error: { message } }) : undefined);
+      });
+      return;
+    }
     const reqUrl = clientReq.url ?? "/";
     const shouldDrop =
       armedSuffix !== null && clientReq.method === "POST" && reqUrl.endsWith(armedSuffix);
@@ -158,6 +175,19 @@ async function startAckDropProxy(targetOrigin: string): Promise<AckDropProxy> {
   proxyHost = `127.0.0.1:${addr.port}`;
   return {
     url: `http://${proxyHost}`,
+    holdUnavailable(message) {
+      const release = Promise.withResolvers<void>();
+      outage = {
+        released: release.promise,
+        firstPost: null,
+        message,
+        restore() {
+          outage = null;
+          release.resolve();
+        },
+      };
+      return outage;
+    },
     armDropOnce(pathSuffix: string) {
       droppedRequestBody = "";
       droppedFirstId = undefined;
@@ -167,6 +197,7 @@ async function startAckDropProxy(targetOrigin: string): Promise<AckDropProxy> {
       return { requestBody: droppedRequestBody, firstId: droppedFirstId };
     },
     stop() {
+      outage?.restore();
       return new Promise<void>((resolve) => {
         for (const sock of sockets) sock.destroy();
         sockets.clear();
@@ -204,6 +235,144 @@ async function countOutboxEntries(page: Page): Promise<number> {
         };
       }),
   );
+}
+
+for (const [width, height] of [
+  [320, 320],
+  [390, 844],
+  [1440, 900],
+] as const) {
+  test(`bot stop retries in place after gateway 503 at ${width}x${height}`, async ({ page }) => {
+    const server = await startE2eServer({ legacyFixture: true });
+    try {
+      const headers = { authorization: `Bearer ${server.token}` };
+      const post = (path: string, data: object) =>
+        page.request.post(`${server.url}/api/${path}`, { headers, data });
+      expect((await post("setup/complete", {})).ok()).toBe(true);
+      expect(
+        (
+          await post("bots", {
+            botId: "retry-focus",
+            slug: "retry-focus",
+            displayName: "Retry focus",
+            role: "writer",
+            instructionsMd: "Answer briefly.",
+          })
+        ).ok(),
+      ).toBe(true);
+      const proxy = await startAckDropProxy(server.url);
+      try {
+        await page.setViewportSize({ width, height });
+        await page.goto(server.launchUrl.replace(server.url, proxy.url));
+        await page.goto(`${proxy.url}/bots/retry-focus`);
+        const input = page.getByTestId("bot-run-prompt-input");
+        const more = page.getByLabel("운영 상태 더보기");
+        const stop = page.getByTestId("estop-toggle-btn");
+        await expect(input).toBeEnabled();
+        await input.fill("유지할 초안");
+        await more.press("Enter");
+        if (height === 320) await stop.scrollIntoViewIfNeeded();
+        else await expect(stop).toBeInViewport({ ratio: 1 });
+        const estopPosts: string[] = [];
+        page.on("request", (req) => {
+          if (req.method() === "POST" && req.url().endsWith("/api/bots/estop")) {
+            estopPosts.push(req.url());
+          }
+        });
+        const bounds = await stop.boundingBox();
+        if (!bounds) throw new Error("Missing stop control");
+        const pointer = { x: bounds.x + bounds.width / 2, y: bounds.y + bounds.height / 2 };
+        await page.mouse.move(pointer.x, pointer.y);
+        await page.mouse.down();
+        await page.keyboard.press("Shift+Tab");
+        await expect(more).toBeFocused();
+        const pressed = await stop.boundingBox();
+        if (!pressed) throw new Error("Missing pressed stop control");
+        expect(pointer.x).toBeGreaterThan(pressed.x);
+        expect(pointer.x).toBeLessThan(pressed.x + pressed.width);
+        expect(pointer.y).toBeGreaterThan(pressed.y);
+        expect(pointer.y).toBeLessThan(pressed.y + pressed.height);
+        const longError =
+          height === 320 ? "게이트웨이에서 응답을 받을 수 없습니다. ".repeat(40) : undefined;
+        const outage = proxy.holdUnavailable(longError);
+        await page.mouse.up();
+        await expect.poll(() => outage.firstPost, { timeout: 3_000 }).toBe("/api/bots/estop");
+        await expect(stop).toHaveAttribute("aria-busy", "true");
+        await expect(stop).toBeFocused();
+        await expect(input).toBeEnabled();
+        await expect(page.getByTestId("bots-status-bar")).toContainText("정상 동작 중");
+        const failure = page.waitForResponse((res) => res.url().endsWith("/api/bots/estop"), {
+          timeout: 5_000,
+        });
+        outage.restore();
+        expect((await failure).status()).toBe(503);
+        const alert = page.getByTestId("bots-dispatch-error");
+        await expect(alert).toBeInViewport({ ratio: 1 });
+        if (longError) {
+          await expect(alert).toContainText(longError.trim());
+          const content = page.getByTestId("bots-content-scroll");
+          const contentBox = await content.boundingBox();
+          if (!contentBox) throw new Error("Missing content scroll");
+          const visibleContent =
+            Math.min(height, contentBox.y + contentBox.height) - Math.max(0, contentBox.y);
+          expect(visibleContent).toBeGreaterThanOrEqual(64);
+          const showAll = page.getByTestId("bots-dispatch-error-more");
+          await page.keyboard.press("Tab");
+          await expect(showAll).toBeFocused();
+          await page.keyboard.press("Enter");
+          const alertText = page.getByTestId("bots-dispatch-error-text");
+          await expect(alertText).toHaveValue(longError);
+          await expect(page.getByTestId("action-sheet-close-btn")).toBeFocused();
+          await page.keyboard.press("Tab");
+          await expect(alertText).toBeFocused();
+          expect(
+            await alertText.evaluate((el) => el.scrollHeight - el.clientHeight - el.scrollTop),
+          ).toBeGreaterThan(0);
+          await expect
+            .poll(async () => {
+              await page.keyboard.press("PageDown");
+              return alertText.evaluate((el) => el.scrollHeight - el.clientHeight - el.scrollTop);
+            })
+            .toBeLessThanOrEqual(1);
+          await page.keyboard.press("Escape");
+          await expect(showAll).toBeFocused();
+          await page.keyboard.press("Shift+Tab");
+        } else {
+          await expect(page.getByTestId("bots-dispatch-error-more")).toHaveCount(0);
+        }
+        await expect(stop).toBeFocused();
+        await expect(stop).toBeEnabled();
+        await expect(input).toBeEnabled();
+        await expect(input).toHaveValue("유지할 초안");
+        const postsBeforeRetry = estopPosts.length;
+        await page.keyboard.down("Enter");
+        await expect(stop).toHaveAccessibleName("전체 봇 다시 켜기");
+        await expect(stop).toBeEnabled();
+        await page.keyboard.down("Enter");
+        await page.keyboard.up("Enter");
+        await expect(stop).toHaveAccessibleName("전체 봇 다시 켜기");
+        await expect(stop).toBeFocused();
+        await expect(input).toBeDisabled();
+        expect(estopPosts.length - postsBeforeRetry).toBe(1);
+        await page.keyboard.press("Enter");
+        await expect(more).toBeFocused();
+        await expect(input).toBeEnabled();
+
+        await more.press("Enter");
+        await page.keyboard.press("Tab");
+        await expect(stop).toBeFocused();
+        expect((await post("bots/estop", { active: true })).ok()).toBe(true);
+        await expect(stop).toHaveAccessibleName("전체 봇 다시 켜기");
+        await expect(stop).toBeFocused();
+        expect((await post("bots/estop", { active: false })).ok()).toBe(true);
+        await expect(more).toBeFocused();
+      } finally {
+        await proxy.stop();
+      }
+    } finally {
+      await server.stop();
+    }
+  });
 }
 
 for (const width of [390, 1440]) {
