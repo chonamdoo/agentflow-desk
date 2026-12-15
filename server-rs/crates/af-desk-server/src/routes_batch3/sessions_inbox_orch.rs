@@ -2146,64 +2146,9 @@ pub async fn handle(
                     }
                 }
             }
-            if ["model", "provider", "accountId", "account_id"]
+            let touches_target = ["model", "provider", "accountId", "account_id"]
                 .iter()
-                .any(|key| body.get(*key).is_some())
-            {
-                let sid_probe = sid.clone();
-                let probe_body = body.clone();
-                let data_dir_probe = ctx.data_dir.to_path_buf();
-                let denied = run_db(ctx.db, move |db| {
-                    let current = db.get_session(&sid_probe)?;
-                    let provider = match probe_body.get("provider") {
-                        None | Some(Value::Null) => Some(current.provider.clone()),
-                        Some(Value::String(raw)) => normalize_session_provider_id(raw),
-                        Some(_) => None,
-                    };
-                    let model = match probe_body.get("model") {
-                        Some(Value::Null) => None,
-                        Some(Value::String(raw)) => {
-                            Some(raw.trim().to_string()).filter(|m| !m.is_empty())
-                        }
-                        _ => current.model.clone(),
-                    };
-                    let account_value = probe_body
-                        .get("accountId")
-                        .or_else(|| probe_body.get("account_id"));
-                    let account = match account_value {
-                        None => Some(current.account_id.clone()),
-                        Some(Value::Null) => Some(None),
-                        Some(Value::String(raw)) => {
-                            Some(Some(raw.trim().to_string()).filter(|a| !a.is_empty()))
-                        }
-                        Some(_) => None,
-                    };
-                    let (Some(provider), Some(account)) = (provider, account) else {
-                        return Ok(false);
-                    };
-                    Ok(crate::policy_shadow::session_patch_model_not_allowed(
-                        db,
-                        &data_dir_probe,
-                        &provider,
-                        model.as_deref(),
-                        account.as_deref(),
-                    ))
-                })
-                .await;
-                match denied {
-                    Ok(false) => {}
-                    Ok(true) => {
-                        return Some(db_error_response(
-                            DbError::Conflict {
-                                code: "model_not_allowed",
-                                message: "Model is not allowed.".to_string(),
-                            },
-                            &b1,
-                        ));
-                    }
-                    Err(err) => return Some(db_error_response(err, &b1)),
-                }
-            }
+                .any(|key| body.get(*key).is_some());
             let disabled = read_disabled_providers(ctx.data_dir);
             let data_dir_patch = ctx.data_dir.to_path_buf();
             let patch_actor_grant = crate::policy_shadow::elevation_grant_for_actor(ctx.actor);
@@ -2310,8 +2255,36 @@ pub async fn handle(
                     return Err(agy_ro_conflict_err());
                 }
                 let registry = session_registry(db, &current)?;
-                let (mut session, _) =
-                    db.update_session_with_policy_meta(&sid, &patch_body, policy_meta.as_ref())?;
+                if touches_target {
+                    crate::policy_shadow::seed_provider_policy_logged(
+                        db,
+                        &data_dir_patch,
+                        "session_patch",
+                    );
+                }
+                let target_settings =
+                    touches_target.then(|| af_desk_db::read_settings_json(&data_dir_patch));
+                let (mut session, _) = db.update_session_with_target_check(
+                    &sid,
+                    &patch_body,
+                    policy_meta.as_ref(),
+                    |target| match &target_settings {
+                        Some(settings)
+                            if crate::policy_shadow::session_target_model_not_allowed(
+                                settings,
+                                target.provider,
+                                target.model,
+                                target.account_id,
+                            ) =>
+                        {
+                            Err(DbError::Conflict {
+                                code: "model_not_allowed",
+                                message: "Model is not allowed.".to_string(),
+                            })
+                        }
+                        _ => Ok(()),
+                    },
+                )?;
                 registry.session(&mut session);
                 Ok(session)
             })

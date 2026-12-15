@@ -2178,7 +2178,8 @@ async fn session_patch_refuses_model_outside_allowlist_and_keeps_saved_model() {
                 "allowlist": [
                     { "provider": "claude", "model": "claude-sonnet-4-6", "account": "default" },
                     { "provider": "claude", "model": "claude-haiku-4-5", "account": "default" },
-                    { "provider": "claude", "model": "claude-opus-4-6", "account": "acct-b" }
+                    { "provider": "claude", "model": "claude-opus-4-6", "account": "acct-b" },
+                    { "provider": "codex", "model": "default", "account": "acct-b" }
                 ]
             }
         })),
@@ -2275,6 +2276,18 @@ async fn session_patch_refuses_model_outside_allowlist_and_keeps_saved_model() {
     let saved = fx.db().get_session(&sid).expect("read session");
     assert_eq!(saved.account_id.as_deref(), Some("acct-b"));
 
+    let (st, cleared_snake_account) = fx
+        .req(
+            Method::PATCH,
+            &format!("/api/sessions/{sid}"),
+            Some(json!({ "account_id": null })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CONFLICT, "{cleared_snake_account}");
+    assert_eq!(cleared_snake_account["error"]["code"], "model_not_allowed");
+    let saved = fx.db().get_session(&sid).expect("read session");
+    assert_eq!(saved.account_id.as_deref(), Some("acct-b"));
+
     let (st, non_string_model) = fx
         .req(
             Method::PATCH,
@@ -2286,6 +2299,8 @@ async fn session_patch_refuses_model_outside_allowlist_and_keeps_saved_model() {
     assert_eq!(non_string_model["error"]["code"], "model_not_allowed");
     let saved = fx.db().get_session(&sid).expect("read session");
     assert_eq!(saved.provider, "claude");
+    assert_eq!(saved.model.as_deref(), Some("claude-opus-4-6"));
+    assert_eq!(saved.account_id.as_deref(), Some("acct-b"));
 
     let (st, title_only) = fx
         .req(
@@ -2316,5 +2331,50 @@ async fn session_patch_refuses_model_outside_allowlist_and_keeps_saved_model() {
     assert_eq!(saved.model.as_deref(), Some("claude-opus-4-6"));
 
     assert_eq!(fx.invocation_lines().len(), 0);
+    fx.shutdown().await;
+}
+
+#[tokio::test]
+async fn session_patch_to_disabled_provider_reports_provider_disabled_first() {
+    let fx = ProviderPolicyFx::start_with_settings(
+        DEFAULT_FAKE_SCRIPT,
+        Some(json!({
+            "providers": {
+                "disabled": ["codex"],
+                "allowlist": [
+                    { "provider": "claude", "model": "claude-sonnet-4-6", "account": "default" }
+                ]
+            }
+        })),
+    )
+    .await;
+    let (st, created) = fx
+        .req(
+            Method::POST,
+            "/api/sessions",
+            Some(json!({
+                "provider": "claude",
+                "model": "claude-sonnet-4-6",
+                "cwd": fx.repo.display().to_string()
+            })),
+        )
+        .await;
+    assert!(st.is_success(), "{created}");
+    let sid = created["session"]["id"]
+        .as_str()
+        .or_else(|| created["id"].as_str())
+        .expect("session id")
+        .to_string();
+    let (st, denied) = fx
+        .req(
+            Method::PATCH,
+            &format!("/api/sessions/{sid}"),
+            Some(json!({ "provider": "codex" })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CONFLICT, "{denied}");
+    assert_eq!(denied["error"]["code"], "provider_disabled");
+    let saved = fx.db().get_session(&sid).expect("read session");
+    assert_eq!(saved.provider, "claude");
     fx.shutdown().await;
 }
