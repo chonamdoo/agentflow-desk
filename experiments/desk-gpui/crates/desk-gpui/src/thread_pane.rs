@@ -1957,6 +1957,7 @@ pub struct ThreadPane {
     pub(crate) streaming_md_cache: Arc<Mutex<StreamingMarkdownCache>>,
     pub layout_probe: Option<crate::bots_pane::LayoutProbe>,
     pub work_items_layout_probe: Option<ChildLayoutProbe>,
+    suppress_empty_placeholder: bool,
 }
 
 impl ThreadPane {
@@ -2139,7 +2140,12 @@ impl ThreadPane {
             streaming_md_cache: Arc::new(Mutex::new(StreamingMarkdownCache::default())),
             layout_probe: None,
             work_items_layout_probe: None,
+            suppress_empty_placeholder: false,
         }
+    }
+
+    pub fn set_suppress_empty_placeholder(&mut self, suppress: bool) {
+        self.suppress_empty_placeholder = suppress;
     }
 
     pub fn set_on_transition_work_item(&mut self, handler: WorkItemTransitionHandler) {
@@ -3654,6 +3660,23 @@ impl ThreadPane {
     ) {
         self.on_open_new_session = on_open_new_session;
         self.on_toggle_diff = on_toggle_diff;
+    }
+
+    pub fn draft_origin(&self) -> Option<Origin> {
+        self.outbox.active.clone()
+    }
+
+    pub fn saved_draft_for(
+        &self,
+        origin: &Origin,
+    ) -> Option<crate::project_home_starters::IsolatedComposerDraft> {
+        self.saved_inputs.get(origin).map(|saved| {
+            crate::project_home_starters::IsolatedComposerDraft {
+                text: saved.composer.text().to_string(),
+                cursor_utf8: saved.composer.cursor_utf8(),
+                attachments: saved.files.clone(),
+            }
+        })
     }
 
     pub fn begin_new_task_draft(&mut self, project_name: Option<String>) {
@@ -6676,6 +6699,10 @@ impl Render for ThreadPane {
             .as_deref()
             .and_then(|sel| self.items.iter().find(|it| it.id == sel).cloned());
 
+        let compact_starter_composer = self.suppress_empty_placeholder
+            && !self.loading
+            && item_count == 0
+            && !self.is_search_filtering();
         let mut root = div()
             .id("thread-pane")
             .key_context("ThreadPane")
@@ -6693,9 +6720,10 @@ impl Render for ThreadPane {
             }))
             .flex()
             .flex_col()
-            .min_h_0()
-            .size_full()
-            .overflow_hidden()
+            .when(compact_starter_composer, |d| d.w_full().flex_shrink_0())
+            .when(!compact_starter_composer, |d| {
+                d.flex_1().min_h_0().size_full().overflow_hidden()
+            })
             .bg(rgb(palette.bg));
 
         if self.show_header {
@@ -7077,6 +7105,7 @@ impl Render for ThreadPane {
                 .flex_1()
                 .w_full()
                 .min_h_0()
+                .overflow_hidden()
                 .when_some(self.layout_probe.clone(), |el, probe| {
                     el.on_children_prepainted(move |children, _, _| {
                         if let Ok(mut map) = probe.lock() {
@@ -7303,7 +7332,11 @@ impl Render for ThreadPane {
                 })
         };
 
-        let mut root = root.child(body);
+        let mut root = if compact_starter_composer {
+            root
+        } else {
+            root.child(body)
+        };
         if let Some(working_card) = self.build_working_card_data(Instant::now()) {
             let callbacks = Self::build_working_card_callbacks(cx.entity().clone());
             root = root.child(

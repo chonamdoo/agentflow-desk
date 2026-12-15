@@ -1,35 +1,78 @@
 use super::{BackendController, BackendMsg, ConnectionMode, refresh_connection_snapshot};
 use crate::composer::{ComposerAttachment, build_protocol_attachments};
 use crate::thread_pane::chat_send::{Chat, SendFailure, SendIntent};
-use desk_protocol::{DeskError, MessageAttachment, SendMessageStatus, StartSessionOutcome, WhenBusy};
+use desk_protocol::{
+    DeskError, MessageAttachment, SendMessageStatus, StartSessionOutcome, WhenBusy,
+};
 use std::hash::{BuildHasher, RandomState};
 use std::sync::{Arc, LazyLock};
 
 impl BackendController {
-    pub(crate) fn chat_server_identity(&self, generation: u64, mode: &ConnectionMode) -> Option<Arc<str>> {
+    pub(crate) fn chat_server_identity(
+        &self,
+        generation: u64,
+        mode: &ConnectionMode,
+    ) -> Option<Arc<str>> {
         let slot = self.client_slot.lock().expect("client slot");
-        if self.connection_generation() != generation { return None; }
+        if self.connection_generation() != generation {
+            return None;
+        }
         let client = slot.as_ref()?;
         Some(match mode {
-            ConnectionMode::Local { identity: Some(identity), .. } => Arc::clone(identity),
+            ConnectionMode::Local {
+                identity: Some(identity),
+                ..
+            } => Arc::clone(identity),
             ConnectionMode::Local { identity: None, .. } => {
                 static KEY: LazyLock<RandomState> = LazyLock::new(RandomState::new);
                 let config = client.config();
                 let installation = KEY.hash_one((config.base_url().as_str(), config.token()));
                 Arc::from(format!("local-installation:{installation:016x}"))
             }
-            ConnectionMode::Remote { destination, instance_id, .. } => Arc::from(format!("ssh:{destination}/{instance_id}")),
+            ConnectionMode::Remote {
+                destination,
+                instance_id,
+                ..
+            } => Arc::from(format!("ssh:{destination}/{instance_id}")),
         })
+    }
+
+    pub(crate) fn draft_connection_scope(
+        &self,
+        generation: u64,
+        mode: &ConnectionMode,
+    ) -> Option<Arc<str>> {
+        let server_identity = self.chat_server_identity(generation, mode)?;
+        let slot = self.client_slot.lock().expect("client slot");
+        if self.connection_generation() != generation {
+            return None;
+        }
+        let client = slot.as_ref()?;
+        static SCOPE_KEY: LazyLock<RandomState> = LazyLock::new(RandomState::new);
+        let config = client.config();
+        let digest = SCOPE_KEY.hash_one((
+            server_identity.as_ref(),
+            config.base_url().as_str(),
+            config.token(),
+        ));
+        Some(Arc::from(format!("{server_identity}#acct:{digest:016x}")))
     }
 
     pub(crate) fn send_chat(self: &Arc<Self>, intent: Arc<SendIntent>) {
         self.send_chat_with(intent, build_protocol_attachments);
     }
 
-    fn send_chat_with(self: &Arc<Self>, intent: Arc<SendIntent>, prepare: impl FnOnce(&[ComposerAttachment]) -> Result<Vec<MessageAttachment>, String> + Send + 'static) {
+    fn send_chat_with(
+        self: &Arc<Self>,
+        intent: Arc<SendIntent>,
+        prepare: impl FnOnce(&[ComposerAttachment]) -> Result<Vec<MessageAttachment>, String>
+        + Send
+        + 'static,
+    ) {
         let cycle = {
             let slot = self.client_slot.lock().expect("client slot");
-            slot.as_ref().filter(|_| self.connection_generation() == intent.generation)
+            slot.as_ref()
+                .filter(|_| self.connection_generation() == intent.generation)
                 .map(|client| client.gate().connection_cycle())
         };
         let backend = Arc::clone(self);
@@ -40,15 +83,26 @@ impl BackendController {
                     Vec::new()
                 } else {
                     let content = Arc::clone(&intent.content);
-                    tokio::task::spawn_blocking(move || prepare(&content.files)).await
-                        .map_err(|_| SendFailure::Files("파일을 준비하지 못했어요. 파일을 다시 선택하세요.".into()))?
+                    tokio::task::spawn_blocking(move || prepare(&content.files))
+                        .await
+                        .map_err(|_| {
+                            SendFailure::Files(
+                                "파일을 준비하지 못했어요. 파일을 다시 선택하세요.".into(),
+                            )
+                        })?
                         .map_err(SendFailure::Files)?
                 };
                 let client = {
                     let slot = backend.client_slot.lock().expect("client slot");
-                    slot.as_ref().filter(|client| backend.connection_generation() == intent.generation
-                        && client.gate().connection_cycle() == cycle && !client.gate().is_revoked()).cloned()
-                }.ok_or(SendFailure::ConnectionChanged)?;
+                    slot.as_ref()
+                        .filter(|client| {
+                            backend.connection_generation() == intent.generation
+                                && client.gate().connection_cycle() == cycle
+                                && !client.gate().is_revoked()
+                        })
+                        .cloned()
+                }
+                .ok_or(SendFailure::ConnectionChanged)?;
                 match &intent.origin.chat {
                     Chat::Existing(sid) => {
                         let response = match client
@@ -62,12 +116,14 @@ impl BackendController {
                             .await
                         {
                             Ok(response) => response,
-                            Err(DeskError::HttpStatus { status: 400, ref message })
-                                if intent.content.model_selection.is_some()
-                                    && (message.contains("model_unavailable")
-                                        || message.contains("invalid_model_selection")
-                                        || message.contains("invalid_effort")
-                                        || message.contains("subscription model")) =>
+                            Err(DeskError::HttpStatus {
+                                status: 400,
+                                ref message,
+                            }) if intent.content.model_selection.is_some()
+                                && (message.contains("model_unavailable")
+                                    || message.contains("invalid_model_selection")
+                                    || message.contains("invalid_effort")
+                                    || message.contains("subscription model")) =>
                             {
                                 client
                                     .send_session_message_with_options(
@@ -83,25 +139,53 @@ impl BackendController {
                             Err(err) => return Err(classify_send_error(err)),
                         };
                         match response.status {
-                            SendMessageStatus::Sent | SendMessageStatus::Steered | SendMessageStatus::Queued => Ok(None),
+                            SendMessageStatus::Sent
+                            | SendMessageStatus::Steered
+                            | SendMessageStatus::Queued => Ok(None),
                             SendMessageStatus::Unknown => Err(SendFailure::Unknown),
                         }
                     }
                     Chat::New(_) => {
-                        let start = intent.content.start.as_ref().expect("new chat start options");
-                        match client.start_session_with_input(start, Some(&intent.content.text), &files).await.map_err(classify_send_error)? {
-                            StartSessionOutcome::Started { session_id, .. } | StartSessionOutcome::Queued { session_id, .. }
-                                | StartSessionOutcome::Joined { session_id } => Ok(Some(session_id)),
-                            StartSessionOutcome::Conflict { .. } => Err(SendFailure::Rejected("겹치는 작업이 있어 새 대화를 시작하지 못했어요.".into())),
-                            StartSessionOutcome::Skipped => Err(SendFailure::Rejected("서버에서 새 대화를 시작하지 않았어요.".into())),
+                        let start = intent
+                            .content
+                            .start
+                            .as_ref()
+                            .expect("new chat start options");
+                        match client
+                            .start_session_with_input(start, Some(&intent.content.text), &files)
+                            .await
+                            .map_err(classify_send_error)?
+                        {
+                            StartSessionOutcome::Started { session_id, .. }
+                            | StartSessionOutcome::Queued { session_id, .. }
+                            | StartSessionOutcome::Joined { session_id } => Ok(Some(session_id)),
+                            StartSessionOutcome::Conflict { .. } => Err(SendFailure::Rejected(
+                                "겹치는 작업이 있어 새 대화를 시작하지 못했어요.".into(),
+                            )),
+                            StartSessionOutcome::Skipped => Err(SendFailure::Rejected(
+                                "서버에서 새 대화를 시작하지 않았어요.".into(),
+                            )),
                         }
                     }
                 }
-            }.await;
+            }
+            .await;
             let created = matches!(result, Ok(Some(_)));
-            let _ = backend.ui_tx.send(BackendMsg::ChatSendFinished { request: intent.id, result }).await;
+            let _ = backend
+                .ui_tx
+                .send(BackendMsg::ChatSendFinished {
+                    request: intent.id,
+                    result,
+                })
+                .await;
             if created && let Some(client) = backend.client_for_view(intent.generation) {
-                refresh_connection_snapshot(&client, &backend.realtime_slot, &backend.ui_tx, Some((&backend.realtime_gen, intent.generation))).await;
+                refresh_connection_snapshot(
+                    &client,
+                    &backend.realtime_slot,
+                    &backend.ui_tx,
+                    Some((&backend.realtime_gen, intent.generation)),
+                )
+                .await;
             }
         });
     }
@@ -110,10 +194,19 @@ impl BackendController {
 fn classify_send_error(error: DeskError) -> SendFailure {
     match error {
         DeskError::InvalidConfig(_) | DeskError::SessionRevoked => SendFailure::ConnectionChanged,
-        DeskError::HttpStatus { status: 401 | 403, .. } => SendFailure::Rejected("이 대화에 메시지를 보낼 권한이 없어요.".into()),
-        DeskError::HttpStatus { status: 404, .. } => SendFailure::Rejected("서버에서 이 대화를 찾지 못했어요.".into()),
-        DeskError::HttpStatus { status: 413, .. } => SendFailure::Files("첨부 파일이 너무 커요. 더 작은 파일을 선택하세요.".into()),
-        DeskError::HttpStatus { status: 415, message } => {
+        DeskError::HttpStatus {
+            status: 401 | 403, ..
+        } => SendFailure::Rejected("이 대화에 메시지를 보낼 권한이 없어요.".into()),
+        DeskError::HttpStatus { status: 404, .. } => {
+            SendFailure::Rejected("서버에서 이 대화를 찾지 못했어요.".into())
+        }
+        DeskError::HttpStatus { status: 413, .. } => {
+            SendFailure::Files("첨부 파일이 너무 커요. 더 작은 파일을 선택하세요.".into())
+        }
+        DeskError::HttpStatus {
+            status: 415,
+            message,
+        } => {
             let detail = message.trim();
             if detail.is_empty() {
                 SendFailure::Files("지원하지 않는 첨부 파일 형식이에요.".into())
@@ -121,7 +214,10 @@ fn classify_send_error(error: DeskError) -> SendFailure {
                 SendFailure::Files(format!("지원하지 않는 첨부 파일 형식이에요: {detail}"))
             }
         }
-        DeskError::HttpStatus { status: 400, message } if is_attachment_http_error(&message) => {
+        DeskError::HttpStatus {
+            status: 400,
+            message,
+        } if is_attachment_http_error(&message) => {
             let detail = message.trim();
             if detail.is_empty() {
                 SendFailure::Files("첨부 파일을 확인해 주세요.".into())

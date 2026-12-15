@@ -1,0 +1,979 @@
+#![forbid(unsafe_code)]
+
+#[path = "../src/test_server_bin.rs"]
+mod test_server_bin;
+
+use std::io::BufRead;
+use std::os::unix::fs::PermissionsExt;
+use std::path::PathBuf;
+use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+static TEMP_SEQ: AtomicU64 = AtomicU64::new(1);
+
+use desk_gpui::project_home_confirm::{
+    PreSendReadiness, build_group_room_target_summary, build_home_target_summary,
+    build_personal_bot_target_summary, build_project_target_summary, evaluate_pre_send_readiness,
+};
+use desk_gpui::project_home_starters::{
+    Chat, ComposerAttachment, ComposerAttachmentKind, ComposerBuffer, DraftTargetKey,
+    IsolatedComposerDraft, IsolatedDraftStore, Origin, PaneDraftChange, StarterModalResolveOutcome,
+    StarterResolutionMode, StarterTapOutcome, classify_pane_draft_change, handle_starter_tap,
+    home_starter_cards, project_neutral_starter_cards, resolve_pending_starter_slot,
+    resolve_project_thread_target, resolve_thread_draft_owner, should_show_append_action,
+    undo_last_starter_apply,
+};
+use desk_protocol::{
+    CreateBotRequest, CreateRoomRequest, DeskClient, DeskConfig, StartSessionOutcome,
+    StartSessionRequest,
+};
+
+struct TempServer {
+    child: Child,
+    home: PathBuf,
+    url: String,
+    token: String,
+}
+
+impl Drop for TempServer {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+        let _ = std::fs::remove_dir_all(&self.home);
+    }
+}
+
+fn spawn_real_server() -> TempServer {
+    spawn_real_server_with_provider_stub(false)
+}
+
+fn write_turnless_claude_stub(home: &std::path::Path, data_dir: &std::path::Path) -> PathBuf {
+    let bin_dir = home.join("bin");
+    std::fs::create_dir_all(&bin_dir).expect("create stub bin dir");
+    let claude_bin = bin_dir.join("claude");
+    let discovery = serde_json::json!({
+        "type": "control_response",
+        "response": {
+            "subtype": "success", "request_id": "req_1",
+            "response": { "models": [{ "value": "claude-stub-1197", "displayName": "Stub" }] }
+        }
+    });
+    std::fs::write(
+        &claude_bin,
+        format!("#!/bin/sh\nread -r line\nprintf '%s\\n' '{discovery}'\n"),
+    )
+    .expect("write turnless claude stub");
+    std::fs::set_permissions(&claude_bin, std::fs::Permissions::from_mode(0o755))
+        .expect("chmod claude stub");
+    std::fs::write(
+        data_dir.join("tools.lock.json"),
+        serde_json::json!({
+            "schema": 1,
+            "providers": { "claude": { "path": claude_bin.display().to_string() } }
+        })
+        .to_string(),
+    )
+    .expect("write tools.lock.json");
+    claude_bin
+}
+
+fn spawn_real_server_with_provider_stub(provider_stub: bool) -> TempServer {
+    let bin = test_server_bin::af_desk_server_bin();
+    let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .expect("clock")
+        .as_nanos();
+    let home = std::env::temp_dir().join(format!(
+        "af-1193-gpui-journey-{}-{seq}-{nanos}",
+        std::process::id()
+    ));
+    let lock_dir = home.join("lock");
+    let data_dir = home.join("data");
+    let xdg_config = home.join(".config");
+    let xdg_data = home.join(".local/share");
+    let xdg_state = home.join(".local/state");
+    let xdg_cache = home.join(".cache");
+    let codeden_home = home.join(".codeden");
+    for dir in [
+        &lock_dir,
+        &data_dir,
+        &xdg_config,
+        &xdg_data,
+        &xdg_state,
+        &xdg_cache,
+        &codeden_home,
+    ] {
+        std::fs::create_dir_all(dir).expect("create isolated server dir");
+    }
+    let migrations_dir = test_server_bin::migrations_dir();
+    assert!(
+        migrations_dir.is_dir(),
+        "migrations_dir missing: {}",
+        migrations_dir.display()
+    );
+    let token = format!("af-1193-gpui-token-{seq}-{nanos}");
+    let claude_stub = if provider_stub {
+        write_turnless_claude_stub(&home, &data_dir)
+    } else {
+        home.join("absent-claude")
+    };
+
+    let mut child = Command::new(&bin)
+        .env("HOME", &home)
+        .env("AFDESK_HOME", &home)
+        .env("AF_DESK_HOME", &home)
+        .env("XDG_CONFIG_HOME", &xdg_config)
+        .env("XDG_DATA_HOME", &xdg_data)
+        .env("XDG_STATE_HOME", &xdg_state)
+        .env("XDG_CACHE_HOME", &xdg_cache)
+        .env("CODEDEN_HOME", &codeden_home)
+        .env(
+            "AFDESK_TAILSCALE_BIN",
+            "/nonexistent/af-privacy-guard-tailscale",
+        )
+        .env("AFDESK_TEST", "1")
+        .env("AFDESK_DISABLE_LIVE_MODEL_DISCOVERY", "1")
+        .env("AFDESK_DISABLE_ROUTINE_SCHEDULER", "1")
+        .env("AFDESK_DISABLE_STORAGE_MAINTENANCE", "1")
+        .env("AFDESK_TEST_DISCOVERY_BIN_CLAUDE", &claude_stub)
+        .env("AFDESK_TEST_DISCOVERY_BIN_CODEX", home.join("absent-codex"))
+        .env("AFDESK_TEST_DISCOVERY_BIN_AGY", home.join("absent-agy"))
+        .env("NO_PROXY", "127.0.0.1,localhost,::1")
+        .env("no_proxy", "127.0.0.1,localhost,::1")
+        .arg("--host")
+        .arg("127.0.0.1")
+        .arg("--port")
+        .arg("0")
+        .arg("--lock-home")
+        .arg(&lock_dir)
+        .arg("--data-dir")
+        .arg(&data_dir)
+        .arg("--migrations-dir")
+        .arg(&migrations_dir)
+        .env("AFDESK_TOKEN", &token)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn af-desk-server");
+
+    let stdout = child.stdout.take().expect("server stdout");
+    let mut reader = std::io::BufReader::new(stdout);
+    let mut line = String::new();
+    let mut bound_url = None;
+    for _ in 0..40 {
+        line.clear();
+        let n = reader.read_line(&mut line).expect("read server ready line");
+        if n == 0 {
+            break;
+        }
+        if let Ok(val) = serde_json::from_str::<serde_json::Value>(line.trim())
+            && val.get("ready").and_then(serde_json::Value::as_bool) == Some(true)
+            && let Some(u) = val.get("url").and_then(serde_json::Value::as_str)
+        {
+            bound_url = Some(u.to_string());
+            break;
+        }
+    }
+    let url = bound_url.expect("af-desk-server did not emit ready JSON");
+    TempServer {
+        child,
+        home,
+        url,
+        token,
+    }
+}
+
+fn sample_attachment(name: &str) -> ComposerAttachment {
+    ComposerAttachment {
+        path: PathBuf::from(format!("/tmp/{name}")),
+        name: name.to_string(),
+        size_bytes: 256,
+        kind: ComposerAttachmentKind::File,
+        media_type: "text/plain".to_string(),
+    }
+}
+
+#[test]
+fn real_server_phase_a_project_home_read_paths_create_zero_sessions() {
+    let srv = spawn_real_server();
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("tokio runtime");
+    let config = DeskConfig::new(srv.url.clone(), srv.token.clone()).expect("desk config");
+    let client = DeskClient::new(config).expect("desk client");
+
+    let initial = rt
+        .block_on(client.get_snapshot())
+        .expect("GET /api/snapshot from real af-desk-server");
+    assert_eq!(initial.sessions.len(), 0);
+
+    let project_dir = srv.home.join("neutral-workspace");
+    std::fs::create_dir_all(&project_dir).expect("create project_dir");
+    let project_path = project_dir.to_str().expect("project path utf8");
+    let create_body = serde_json::json!({
+        "name": "중립 프로젝트",
+        "source": {
+            "type": "local",
+            "path": project_path
+        }
+    })
+    .to_string();
+    let create_out = Command::new("curl")
+        .arg("-fsS")
+        .arg("-X")
+        .arg("POST")
+        .arg("-H")
+        .arg(format!("Authorization: Bearer {}", srv.token))
+        .arg("-H")
+        .arg("Content-Type: application/json")
+        .arg("-d")
+        .arg(&create_body)
+        .arg(format!("{}/api/projects", srv.url))
+        .output()
+        .expect("POST /api/projects via curl");
+    assert!(
+        create_out.status.success(),
+        "POST /api/projects failed: {}",
+        String::from_utf8_lossy(&create_out.stderr)
+    );
+    let created: serde_json::Value =
+        serde_json::from_slice(&create_out.stdout).expect("parse created project JSON");
+    let added_id = created
+        .get("project")
+        .and_then(|p| p.get("id"))
+        .or_else(|| created.get("id"))
+        .and_then(serde_json::Value::as_str)
+        .map(str::to_string)
+        .expect("created project id");
+
+    let reviewer_bot = rt
+        .block_on(client.create_bot(&CreateBotRequest {
+            slug: "phase-a-reviewer".to_string(),
+            display_name: "리뷰 도우미".to_string(),
+            kind: "specialist".to_string(),
+            role: "coding".to_string(),
+            autonomy_level: 1,
+            write_mode: Some("read_only".to_string()),
+            exec_host_id: Some("local".to_string()),
+            ..Default::default()
+        }))
+        .expect("POST /api/bots reviewer");
+    let organizer_bot = rt
+        .block_on(client.create_bot(&CreateBotRequest {
+            slug: "phase-a-organizer".to_string(),
+            display_name: "정리 도우미".to_string(),
+            kind: "specialist".to_string(),
+            role: "coding".to_string(),
+            autonomy_level: 1,
+            write_mode: Some("read_only".to_string()),
+            exec_host_id: Some("local".to_string()),
+            ..Default::default()
+        }))
+        .expect("POST /api/bots organizer");
+    let created_room = rt
+        .block_on(client.create_room(&CreateRoomRequest {
+            room_id: None,
+            name: "Phase A 협업 방".to_string(),
+            mode: "pipeline".to_string(),
+            coordinator_bot_id: Some(reviewer_bot.bot_id.clone()),
+            member_bot_ids: vec![reviewer_bot.bot_id.clone(), organizer_bot.bot_id.clone()],
+            max_hops: Some(4),
+            starter_prompt: None,
+        }))
+        .expect("POST /api/bots/rooms group room");
+
+    let bots = rt
+        .block_on(client.list_bots())
+        .expect("GET /api/bots from real af-desk-server");
+    let rooms = rt
+        .block_on(client.list_rooms(None))
+        .expect("GET /api/bots/rooms from real af-desk-server");
+    let snapshot = rt
+        .block_on(client.get_snapshot())
+        .expect("GET /api/snapshot after neutral project/bot/room creation");
+
+    let live_project = snapshot
+        .projects
+        .iter()
+        .find(|p| p.id == added_id)
+        .expect("created non-GitHub project in live snapshot");
+    assert!(!live_project.is_git_repo);
+
+    let neutral_cards = project_neutral_starter_cards();
+    assert_eq!(neutral_cards.len(), 3);
+    for card in neutral_cards {
+        assert!(!card.title.contains("PR"));
+        assert!(!card.title.contains("코드"));
+    }
+
+    let home_summary = build_home_target_summary(None);
+    assert_eq!(
+        evaluate_pre_send_readiness(true, true, false, &home_summary),
+        PreSendReadiness::Ready
+    );
+    assert_eq!(
+        evaluate_pre_send_readiness(false, true, false, &home_summary),
+        PreSendReadiness::BlockedOffline
+    );
+    assert_eq!(
+        evaluate_pre_send_readiness(true, true, true, &home_summary),
+        PreSendReadiness::BlockedEstop
+    );
+
+    let project_summary = build_project_target_summary(
+        &live_project.id,
+        &live_project.name,
+        live_project.default_branch.as_deref(),
+        false,
+    );
+    assert_eq!(project_summary.recipient_label, live_project.name);
+    assert_eq!(
+        evaluate_pre_send_readiness(true, true, false, &project_summary),
+        PreSendReadiness::Ready
+    );
+
+    let live_reviewer = bots
+        .iter()
+        .find(|b| b.bot_id == reviewer_bot.bot_id)
+        .expect("reviewer bot listed");
+    let bot_summary = build_personal_bot_target_summary(
+        &live_reviewer.bot_id,
+        &live_reviewer.display_name,
+        &live_reviewer.role,
+    );
+    assert_eq!(bot_summary.audience_label, "리뷰 도우미 (1:1 대화)");
+    assert_eq!(bot_summary.replier_label, "답장: 리뷰 도우미");
+
+    let live_room = rooms
+        .iter()
+        .find(|r| r.room_id == created_room.room_id)
+        .expect("group room listed");
+    let readers: Vec<String> = live_room
+        .member_bot_ids()
+        .into_iter()
+        .map(|member_id| {
+            bots.iter()
+                .find(|b| b.bot_id == member_id)
+                .map(|b| b.display_name.clone())
+                .unwrap_or(member_id)
+        })
+        .collect();
+    let replier_name = live_room
+        .coordinator_bot_id
+        .as_deref()
+        .and_then(|cid| bots.iter().find(|b| b.bot_id == cid))
+        .map(|b| b.display_name.clone())
+        .unwrap_or_default();
+    let group_summary =
+        build_group_room_target_summary(&live_room.room_id, &live_room.name, readers, replier_name);
+    assert_eq!(group_summary.recipient_label, "Phase A 협업 방");
+    assert!(group_summary.audience_label.contains("리뷰 도우미"));
+    assert!(group_summary.audience_label.contains("정리 도우미"));
+    assert!(group_summary.audience_label.contains("모두에게 공개"));
+    assert_eq!(group_summary.replier_label, "답장: 리뷰 도우미");
+
+    let project_target = DraftTargetKey::Project(live_project.id.clone());
+    let mut composer = ComposerBuffer::new();
+    let mut attachments: Vec<ComposerAttachment> = Vec::new();
+    let mut undo_slot = None;
+
+    let direct = handle_starter_tap(
+        project_target.clone(),
+        &neutral_cards[0],
+        &mut composer,
+        &attachments,
+        &mut undo_slot,
+    );
+    assert_eq!(direct, StarterTapOutcome::AppliedDirectly);
+    assert!(!composer.text().is_empty());
+    assert!(undo_last_starter_apply(
+        &project_target,
+        &mut composer,
+        &attachments,
+        &mut undo_slot,
+    ));
+    assert_eq!(composer.text(), "");
+
+    composer.replace_text_in_range(None, "기존 메모");
+    attachments.push(sample_attachment("memo.txt"));
+    let confirm = handle_starter_tap(
+        project_target.clone(),
+        &home_starter_cards()[0],
+        &mut composer,
+        &attachments,
+        &mut undo_slot,
+    );
+    let pending = match confirm {
+        StarterTapOutcome::NeedsProtectionConfirm(p) => p,
+        other => panic!("expected protection confirm, got {other:?}"),
+    };
+    assert!(should_show_append_action(&pending));
+
+    let mut pending_slot = Some(pending.clone());
+    let appended = resolve_pending_starter_slot(
+        &mut pending_slot,
+        &project_target,
+        Some(StarterResolutionMode::Append),
+        &mut composer,
+        &attachments,
+        &mut undo_slot,
+    );
+    assert_eq!(appended, StarterModalResolveOutcome::Applied);
+    assert!(pending_slot.is_none());
+    assert!(composer.text().starts_with("기존 메모\n"));
+    assert_eq!(attachments.len(), 1);
+    assert!(undo_last_starter_apply(
+        &project_target,
+        &mut composer,
+        &attachments,
+        &mut undo_slot,
+    ));
+    assert_eq!(composer.text(), "기존 메모");
+
+    let mut overwrite_slot = Some(pending);
+    assert_eq!(
+        resolve_pending_starter_slot(
+            &mut overwrite_slot,
+            &project_target,
+            Some(StarterResolutionMode::Overwrite),
+            &mut composer,
+            &attachments,
+            &mut undo_slot,
+        ),
+        StarterModalResolveOutcome::Applied
+    );
+    composer.replace_text_in_range(None, " 사용자 추가 편집");
+    let edited_after_starter = composer.text().to_string();
+    assert!(!undo_last_starter_apply(
+        &project_target,
+        &mut composer,
+        &attachments,
+        &mut undo_slot,
+    ));
+    assert_eq!(composer.text(), edited_after_starter);
+
+    let mut store = IsolatedDraftStore::new();
+    let mut isolated_composer = ComposerBuffer::new();
+    let mut isolated_attachments = vec![sample_attachment("home-initial.txt")];
+    isolated_composer.replace_text_in_range(None, "초기 홈 초안");
+
+    let session_a = resolve_project_thread_target(
+        Some(live_project.id.as_str()),
+        Some("session-a"),
+        None,
+        false,
+    );
+    let session_b = resolve_project_thread_target(
+        Some(live_project.id.as_str()),
+        Some("session-b"),
+        None,
+        false,
+    );
+    assert!(store.switch_target(
+        project_target.clone(),
+        &mut isolated_composer,
+        &mut isolated_attachments,
+    ));
+    assert_eq!(isolated_composer.text(), "");
+    isolated_composer.replace_text_in_range(None, "프로젝트 초안");
+
+    assert!(store.switch_target(
+        session_a.clone(),
+        &mut isolated_composer,
+        &mut isolated_attachments,
+    ));
+    isolated_composer.replace_text_in_range(None, "세션 A 초안");
+
+    assert!(store.switch_target(
+        session_b.clone(),
+        &mut isolated_composer,
+        &mut isolated_attachments,
+    ));
+    isolated_composer.replace_text_in_range(None, "세션 B 초안");
+
+    assert!(store.switch_target(
+        DraftTargetKey::Bot(live_reviewer.bot_id.clone()),
+        &mut isolated_composer,
+        &mut isolated_attachments,
+    ));
+    isolated_composer.replace_text_in_range(None, "개인 봇 초안");
+
+    assert!(store.switch_target(
+        DraftTargetKey::Room(live_room.room_id.clone()),
+        &mut isolated_composer,
+        &mut isolated_attachments,
+    ));
+    isolated_composer.replace_text_in_range(None, "그룹 방 초안");
+
+    assert!(store.switch_target(
+        DraftTargetKey::Home,
+        &mut isolated_composer,
+        &mut isolated_attachments,
+    ));
+    assert_eq!(isolated_composer.text(), "초기 홈 초안");
+    assert_eq!(isolated_attachments.len(), 1);
+
+    assert!(store.switch_target(
+        project_target,
+        &mut isolated_composer,
+        &mut isolated_attachments,
+    ));
+    assert_eq!(isolated_composer.text(), "프로젝트 초안");
+
+    assert!(store.switch_target(session_a, &mut isolated_composer, &mut isolated_attachments));
+    assert_eq!(isolated_composer.text(), "세션 A 초안");
+
+    assert!(store.switch_target(session_b, &mut isolated_composer, &mut isolated_attachments));
+    assert_eq!(isolated_composer.text(), "세션 B 초안");
+
+    assert!(store.switch_target(
+        DraftTargetKey::Bot(live_reviewer.bot_id.clone()),
+        &mut isolated_composer,
+        &mut isolated_attachments,
+    ));
+    assert_eq!(isolated_composer.text(), "개인 봇 초안");
+
+    assert!(store.switch_target(
+        DraftTargetKey::Room(live_room.room_id.clone()),
+        &mut isolated_composer,
+        &mut isolated_attachments,
+    ));
+    assert_eq!(isolated_composer.text(), "그룹 방 초안");
+
+    let final_snapshot = rt
+        .block_on(client.get_snapshot())
+        .expect("GET /api/snapshot final zero-session check");
+    assert_eq!(final_snapshot.sessions.len(), 0);
+}
+
+fn create_local_project(srv: &TempServer, dir_name: &str, name: &str) -> String {
+    let project_dir = srv.home.join(dir_name);
+    std::fs::create_dir_all(&project_dir).expect("create project_dir");
+    let body = serde_json::json!({
+        "name": name,
+        "source": { "type": "local", "path": project_dir.to_str().expect("project path utf8") }
+    })
+    .to_string();
+    let out = Command::new("curl")
+        .arg("-fsS")
+        .arg("-X")
+        .arg("POST")
+        .arg("-H")
+        .arg(format!("Authorization: Bearer {}", srv.token))
+        .arg("-H")
+        .arg("Content-Type: application/json")
+        .arg("-d")
+        .arg(&body)
+        .arg(format!("{}/api/projects", srv.url))
+        .output()
+        .expect("POST /api/projects via curl");
+    assert!(
+        out.status.success(),
+        "POST /api/projects failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let created: serde_json::Value =
+        serde_json::from_slice(&out.stdout).expect("parse created project JSON");
+    created
+        .get("project")
+        .and_then(|p| p.get("id"))
+        .or_else(|| created.get("id"))
+        .and_then(serde_json::Value::as_str)
+        .map(str::to_string)
+        .expect("created project id")
+}
+
+fn start_turnless_project_session(
+    rt: &tokio::runtime::Runtime,
+    client: &DeskClient,
+    project_id: &str,
+    title: &str,
+) -> String {
+    let outcome = rt
+        .block_on(client.start_session(&StartSessionRequest {
+            project_id: Some(project_id.to_string()),
+            provider: Some("claude".to_string()),
+            title: Some(title.to_string()),
+            create_worktree: Some(false),
+            ..Default::default()
+        }))
+        .expect("POST /api/sessions without a turn");
+    let StartSessionOutcome::Started { session_id, .. } = outcome else {
+        panic!("project session was not created: {outcome:?}");
+    };
+    session_id
+}
+
+#[test]
+fn real_server_home_bot_home_and_same_project_session_switches_restore_owned_drafts() {
+    let srv = spawn_real_server_with_provider_stub(true);
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("tokio runtime");
+    let config = DeskConfig::new(srv.url.clone(), srv.token.clone()).expect("desk config");
+    let client = DeskClient::new(config).expect("desk client");
+
+    let project_id = create_local_project(&srv, "draft-owner-workspace", "초안 소유 프로젝트");
+    let bot = rt
+        .block_on(client.create_bot(&CreateBotRequest {
+            slug: "draft-owner-bot".to_string(),
+            display_name: "초안 확인 도우미".to_string(),
+            kind: "specialist".to_string(),
+            role: "coding".to_string(),
+            autonomy_level: 1,
+            write_mode: Some("read_only".to_string()),
+            exec_host_id: Some("local".to_string()),
+            ..Default::default()
+        }))
+        .expect("POST /api/bots");
+    let session_a = start_turnless_project_session(&rt, &client, &project_id, "작업 A");
+    let session_b = start_turnless_project_session(&rt, &client, &project_id, "작업 B");
+    assert_ne!(session_a, session_b);
+
+    let snapshot = rt
+        .block_on(client.get_snapshot())
+        .expect("GET /api/snapshot after turnless sessions");
+    let live_ids: Vec<&str> = snapshot
+        .sessions
+        .iter()
+        .filter(|s| s.project_id.as_deref() == Some(project_id.as_str()))
+        .map(|s| s.id.as_str())
+        .collect();
+    assert!(live_ids.contains(&session_a.as_str()));
+    assert!(live_ids.contains(&session_b.as_str()));
+    let live_bots = rt.block_on(client.list_bots()).expect("GET /api/bots");
+    let live_bot = live_bots
+        .iter()
+        .find(|b| b.bot_id == bot.bot_id)
+        .expect("created bot listed");
+    let orchestrator = snapshot
+        .sessions
+        .iter()
+        .find(|s| s.project_id.is_none())
+        .map(|s| s.id.clone());
+
+    let mut thread = IsolatedDraftStore::new();
+    let mut bots = IsolatedDraftStore::empty();
+    let mut thread_composer = ComposerBuffer::new();
+    let mut thread_attachments = vec![sample_attachment("home-first.txt")];
+    let mut bot_composer = ComposerBuffer::new();
+    let mut no_attachments: Vec<ComposerAttachment> = Vec::new();
+    let orch = orchestrator.as_deref();
+    let bot_key = DraftTargetKey::Bot(live_bot.bot_id.clone());
+
+    thread_composer.replace_text_in_range(None, "최초 홈 초안");
+    let home_owner = resolve_thread_draft_owner(false, None, orch, orch, false);
+    assert_eq!(home_owner, DraftTargetKey::Home);
+    thread.save_current(home_owner, &thread_composer, &thread_attachments);
+    assert!(bots.switch_target_from(
+        None,
+        bot_key.clone(),
+        &mut bot_composer,
+        &mut no_attachments,
+    ));
+    bot_composer.replace_text_in_range(None, "봇에게 보낼 초안");
+
+    let thread_fallback = thread.active_target().cloned().expect("thread owner");
+    thread.save_current(thread_fallback, &thread_composer, &thread_attachments);
+    bots.save_current(bot_key.clone(), &bot_composer, &no_attachments);
+    assert!(thread.restore_target(
+        DraftTargetKey::Home,
+        &mut thread_composer,
+        &mut thread_attachments,
+    ));
+    assert_eq!(thread_composer.text(), "최초 홈 초안");
+    assert_eq!(thread_attachments.len(), 1);
+    assert_eq!(thread_attachments[0].name, "home-first.txt");
+
+    let owner_a = resolve_thread_draft_owner(
+        true,
+        Some(project_id.as_str()),
+        Some(session_a.as_str()),
+        orch,
+        false,
+    );
+    let owner_b = resolve_thread_draft_owner(
+        true,
+        Some(project_id.as_str()),
+        Some(session_b.as_str()),
+        orch,
+        false,
+    );
+    assert_eq!(owner_a, DraftTargetKey::Session(session_a.clone()));
+    assert_eq!(owner_b, DraftTargetKey::Session(session_b.clone()));
+
+    thread.save_current(
+        resolve_thread_draft_owner(false, None, orch, orch, false),
+        &thread_composer,
+        &thread_attachments,
+    );
+    assert!(thread.restore_target(
+        owner_a.clone(),
+        &mut thread_composer,
+        &mut thread_attachments,
+    ));
+    assert_eq!(thread_composer.text(), "");
+    thread_composer.replace_text_in_range(None, "작업 A 초안");
+    thread_attachments.push(sample_attachment("task-a.txt"));
+
+    thread.save_current(owner_a.clone(), &thread_composer, &thread_attachments);
+    assert!(thread.restore_target(
+        owner_b.clone(),
+        &mut thread_composer,
+        &mut thread_attachments,
+    ));
+    assert_eq!(thread_composer.text(), "");
+    assert!(thread_attachments.is_empty());
+    thread_composer.replace_text_in_range(None, "작업 B 초안");
+
+    thread.save_current(owner_b.clone(), &thread_composer, &thread_attachments);
+    assert!(thread.restore_target(
+        owner_a.clone(),
+        &mut thread_composer,
+        &mut thread_attachments,
+    ));
+    assert_eq!(thread_composer.text(), "작업 A 초안");
+    assert_eq!(thread_attachments.len(), 1);
+    assert_eq!(thread_attachments[0].name, "task-a.txt");
+
+    let owner_after_home_shortcut = resolve_thread_draft_owner(
+        false,
+        Some(project_id.as_str()),
+        Some(session_a.as_str()),
+        orch,
+        false,
+    );
+    assert_eq!(owner_after_home_shortcut, owner_a);
+    thread.save_current(
+        owner_after_home_shortcut,
+        &thread_composer,
+        &thread_attachments,
+    );
+    assert!(thread.restore_target(
+        DraftTargetKey::Home,
+        &mut thread_composer,
+        &mut thread_attachments,
+    ));
+    assert_eq!(thread_composer.text(), "최초 홈 초안");
+    assert_eq!(thread_attachments.len(), 1);
+    assert_eq!(thread_attachments[0].name, "home-first.txt");
+
+    thread.save_current(DraftTargetKey::Home, &thread_composer, &thread_attachments);
+    assert!(thread.restore_target(owner_b, &mut thread_composer, &mut thread_attachments));
+    assert_eq!(thread_composer.text(), "작업 B 초안");
+    assert!(thread_attachments.is_empty());
+    assert!(bots.switch_target_from(
+        Some(bot_key.clone()),
+        bot_key,
+        &mut bot_composer,
+        &mut no_attachments,
+    ));
+    assert_eq!(bot_composer.text(), "봇에게 보낼 초안");
+
+    let final_snapshot = rt
+        .block_on(client.get_snapshot())
+        .expect("GET /api/snapshot final");
+    let final_ids: Vec<&str> = final_snapshot
+        .sessions
+        .iter()
+        .filter(|s| s.project_id.as_deref() == Some(project_id.as_str()))
+        .map(|s| s.id.as_str())
+        .collect();
+    assert_eq!(final_ids.len(), 2, "{final_ids:?}");
+}
+
+fn pane_origin(server: &str, chat: Chat) -> Origin {
+    Origin {
+        server: std::sync::Arc::from(server),
+        chat,
+    }
+}
+
+fn outgoing_draft(
+    composer: &ComposerBuffer,
+    attachments: &[ComposerAttachment],
+) -> IsolatedComposerDraft {
+    IsolatedComposerDraft {
+        text: composer.text().to_string(),
+        cursor_utf8: composer.cursor_utf8(),
+        attachments: attachments.to_vec(),
+    }
+}
+
+#[test]
+fn real_server_bypassed_owner_transitions_keep_drafts_with_their_owner() {
+    let srv = spawn_real_server_with_provider_stub(true);
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("tokio runtime");
+    let config = DeskConfig::new(srv.url.clone(), srv.token.clone()).expect("desk config");
+    let client = DeskClient::new(config).expect("desk client");
+
+    let project_id = create_local_project(&srv, "bypass-owner-workspace", "우회 전환 프로젝트");
+    let session_a = start_turnless_project_session(&rt, &client, &project_id, "보관될 작업");
+    let session_n = start_turnless_project_session(&rt, &client, &project_id, "다음 작업");
+    let home_session = start_turnless_project_session(&rt, &client, &project_id, "홈 대화 대역");
+    let bot = rt
+        .block_on(client.create_bot(&CreateBotRequest {
+            slug: "bypass-owner-bot".to_string(),
+            display_name: "우회 확인 도우미".to_string(),
+            kind: "specialist".to_string(),
+            role: "coding".to_string(),
+            autonomy_level: 1,
+            write_mode: Some("read_only".to_string()),
+            exec_host_id: Some("local".to_string()),
+            ..Default::default()
+        }))
+        .expect("POST /api/bots");
+    let helper = rt
+        .block_on(client.create_bot(&CreateBotRequest {
+            slug: "bypass-owner-helper".to_string(),
+            display_name: "우회 보조 도우미".to_string(),
+            kind: "specialist".to_string(),
+            role: "coding".to_string(),
+            autonomy_level: 1,
+            write_mode: Some("read_only".to_string()),
+            exec_host_id: Some("local".to_string()),
+            ..Default::default()
+        }))
+        .expect("POST /api/bots helper");
+    let room = rt
+        .block_on(client.create_room(&CreateRoomRequest {
+            room_id: None,
+            name: "우회 확인 방".to_string(),
+            mode: "pipeline".to_string(),
+            coordinator_bot_id: Some(bot.bot_id.clone()),
+            member_bot_ids: vec![bot.bot_id.clone(), helper.bot_id.clone()],
+            max_hops: Some(4),
+            starter_prompt: None,
+        }))
+        .expect("POST /api/bots/rooms");
+
+    let origin_a = pane_origin(&srv.url, Chat::Existing(session_a.as_str().into()));
+    let origin_n = pane_origin(&srv.url, Chat::Existing(session_n.as_str().into()));
+    let origin_home = pane_origin(&srv.url, Chat::Existing(home_session.as_str().into()));
+    let fresh = pane_origin(&srv.url, Chat::New(1));
+    let owner_a = DraftTargetKey::Session(session_a.clone());
+    let owner_n = DraftTargetKey::Session(session_n.clone());
+
+    let mut thread = IsolatedDraftStore::new();
+    let mut composer = ComposerBuffer::new();
+    let mut attachments: Vec<ComposerAttachment> = Vec::new();
+
+    composer.replace_text_in_range(None, "연결 전 홈 초안");
+    attachments.push(sample_attachment("home-late.txt"));
+    let late_home_out = outgoing_draft(&composer, &attachments);
+    composer.clear();
+    attachments.clear();
+    let home_owner = resolve_thread_draft_owner(
+        false,
+        None,
+        Some(home_session.as_str()),
+        Some(home_session.as_str()),
+        false,
+    );
+    assert_eq!(home_owner, DraftTargetKey::Home);
+    let change = classify_pane_draft_change(Some(&fresh), Some(&origin_home), |_| {
+        Some(late_home_out.clone())
+    });
+    assert!(matches!(change, PaneDraftChange::FromDraft(_)));
+    assert!(thread.transfer_owner(home_owner, change, &mut composer, &mut attachments));
+    assert_eq!(composer.text(), "연결 전 홈 초안");
+    assert_eq!(attachments[0].name, "home-late.txt");
+
+    let home_out = outgoing_draft(&composer, &attachments);
+    composer.clear();
+    attachments.clear();
+    let change = classify_pane_draft_change(Some(&origin_home), Some(&origin_a), |_| {
+        Some(home_out.clone())
+    });
+    assert!(thread.transfer_owner(owner_a.clone(), change, &mut composer, &mut attachments));
+    assert_eq!(composer.text(), "");
+    composer.replace_text_in_range(None, "보관 전 작업 초안");
+    attachments.push(sample_attachment("archived.txt"));
+
+    rt.block_on(client.archive_session(&session_a, false))
+        .expect("POST archive session A on real server");
+    let after_archive = rt
+        .block_on(client.get_snapshot())
+        .expect("GET /api/snapshot after archive");
+    assert!(
+        after_archive
+            .sessions
+            .iter()
+            .find(|s| s.id == session_a)
+            .is_none_or(|s| s.archived_at.is_some()),
+        "session A must be archived on the real server"
+    );
+    assert!(
+        after_archive
+            .sessions
+            .iter()
+            .any(|s| s.id == session_n && s.archived_at.is_none())
+    );
+
+    let a_out = outgoing_draft(&composer, &attachments);
+    composer.clear();
+    attachments.clear();
+    let change =
+        classify_pane_draft_change(Some(&origin_a), Some(&origin_n), |_| Some(a_out.clone()));
+    assert!(matches!(change, PaneDraftChange::FromSession(_)));
+    assert!(thread.transfer_owner(owner_n.clone(), change, &mut composer, &mut attachments));
+    assert_eq!(composer.text(), "");
+    assert!(attachments.is_empty());
+    composer.replace_text_in_range(None, "다음 작업 초안");
+
+    let n_out = outgoing_draft(&composer, &attachments);
+    composer.clear();
+    let change =
+        classify_pane_draft_change(Some(&origin_n), Some(&origin_a), |_| Some(n_out.clone()));
+    assert!(thread.transfer_owner(owner_a, change, &mut composer, &mut attachments));
+    assert_eq!(composer.text(), "보관 전 작업 초안");
+    assert_eq!(attachments[0].name, "archived.txt");
+
+    let mut bots = IsolatedDraftStore::empty();
+    let mut bot_composer = ComposerBuffer::new();
+    let mut bot_attachments = vec![sample_attachment("bot.png")];
+    bot_composer.replace_text_in_range(None, "봇 선택 전 입력");
+    let bot_key = DraftTargetKey::Bot(bot.bot_id.clone());
+    let room_key = DraftTargetKey::Room(room.room_id.clone());
+    assert!(bots.transfer_owner(
+        bot_key.clone(),
+        PaneDraftChange::Unchanged,
+        &mut bot_composer,
+        &mut bot_attachments,
+    ));
+    assert!(bots.transfer_owner(
+        room_key,
+        PaneDraftChange::Unchanged,
+        &mut bot_composer,
+        &mut bot_attachments,
+    ));
+    assert_eq!(bot_composer.text(), "");
+    assert!(bot_attachments.is_empty());
+    assert!(bots.transfer_owner(
+        bot_key,
+        PaneDraftChange::Unchanged,
+        &mut bot_composer,
+        &mut bot_attachments,
+    ));
+    assert_eq!(bot_composer.text(), "봇 선택 전 입력");
+    assert_eq!(bot_attachments[0].name, "bot.png");
+
+    let final_snapshot = rt
+        .block_on(client.get_snapshot())
+        .expect("GET /api/snapshot final");
+    let live: Vec<&str> = final_snapshot
+        .sessions
+        .iter()
+        .filter(|s| s.project_id.as_deref() == Some(project_id.as_str()))
+        .filter(|s| s.archived_at.is_none())
+        .map(|s| s.id.as_str())
+        .collect();
+    assert_eq!(live.len(), 2, "{live:?}");
+}
