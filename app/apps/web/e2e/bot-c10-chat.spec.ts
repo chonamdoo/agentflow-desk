@@ -250,3 +250,191 @@ test("C10 1:1 bot instructions save/clear, live progress across SPA leave-return
     await server.stop();
   }
 });
+
+test("C10 1:1 offline keeps the draft and sends once on explicit retry; revoked token 401 has zero side effects", async ({
+  page,
+  browser,
+}) => {
+  test.setTimeout(90_000);
+  let promptLogPath = "";
+  const server = await startE2eServer({
+    env: (base, env) => {
+      const withDiscovery = withClaudeDiscovery(base, env);
+      promptLogPath = join(base, "c10-net-prompts.jsonl");
+      const providerScript = join(base, "c10-net-provider.mjs");
+      const providerBin = join(base, "af-bin", "c10-net-provider");
+      const script = [
+        'import { appendFileSync, readFileSync } from "node:fs";',
+        "const args = process.argv.slice(2);",
+        "const stdin = readFileSync(0, 'utf8');",
+        `appendFileSync(${JSON.stringify(promptLogPath)}, JSON.stringify({ args, stdin }) + "\\n");`,
+        'process.stdout.write(JSON.stringify({ type: "result", subtype: "success", session_id: "c10-net-sess", result: "네트워크 응답 완료" }) + "\\n");',
+      ].join("\n");
+      writeFileSync(providerScript, `${script}\n`, "utf8");
+      const escaped = [process.execPath, providerScript]
+        .map((arg) => `'${arg.replaceAll("'", "'\\''")}'`)
+        .join(" ");
+      writeFileSync(providerBin, `#!/bin/sh\nexec ${escaped} "$@"\n`, { mode: 0o755 });
+      return { ...withDiscovery, AFDESK_TEST_PROVIDER_BIN: providerBin };
+    },
+  });
+
+  try {
+    const authHeaders = { authorization: `Bearer ${server.token}` };
+    const api = async (path: string, data: object | undefined, method = "POST") => {
+      const res = await page.request.fetch(`${server.url}/api/${path}`, {
+        method,
+        ...(data !== undefined ? { data } : {}),
+        headers: authHeaders,
+      });
+      expect(res.ok(), `${method} ${path}: ${res.status()}`).toBe(true);
+      return res.json();
+    };
+    const promptLines = () =>
+      existsSync(promptLogPath)
+        ? readFileSync(promptLogPath, "utf8").trim().split("\n").filter(Boolean)
+        : [];
+    const botId = "c10-net-bot";
+    const storedWith = async (marker: string) => {
+      const body = await api(`bots/${botId}/messages?limit=50`, undefined, "GET");
+      return (body.messages as unknown[]).filter((m) => JSON.stringify(m).includes(marker)).length;
+    };
+
+    await api("setup/complete", {});
+    await api(
+      "settings",
+      {
+        providers: {
+          allowlist: [{ provider: "claude", account: "default", model: discoveredModel }],
+        },
+      },
+      "PATCH",
+    );
+    await api("bots", {
+      botId,
+      slug: botId,
+      displayName: "C10 Network",
+      role: "네트워크 검증",
+      agentHarness: "claude",
+      model: discoveredModel,
+      instructionsMd: "짧게 답하세요.",
+    });
+
+    const pageErrors: string[] = [];
+    page.on("pageerror", (err) => pageErrors.push(err.message));
+    const sendPosts: string[] = [];
+    page.on("request", (req) => {
+      const path = new URL(req.url()).pathname;
+      if (
+        req.method() === "POST" &&
+        (path === `/api/bots/${botId}/messages` || path === `/api/bots/${botId}/runs`)
+      ) {
+        sendPosts.push(req.postData() ?? "");
+      }
+    });
+
+    await page.goto(server.launchUrl);
+    await page.goto(`${server.url}/bots/${botId}`);
+    await expect(page.getByTestId("bot-thread-view")).toBeVisible();
+
+    const input = page.getByTestId("bot-run-prompt-input");
+    const submit = page.getByTestId("bot-run-submit-btn");
+    const offlineDraft = "OFFLINE_C10 오프라인 초안";
+    await input.fill(offlineDraft);
+    await expect(submit).toBeEnabled();
+
+    await page.context().setOffline(true);
+    await expect(submit).toBeDisabled();
+    await input.press("Enter");
+    await expect(input).toHaveValue(offlineDraft);
+    await page.waitForLoadState("networkidle");
+    expect(sendPosts).toEqual([]);
+    expect(promptLines()).toEqual([]);
+    expect(await storedWith("OFFLINE_C10")).toBe(0);
+
+    await page.context().setOffline(false);
+    await expect(submit).toBeEnabled();
+    await expect(input).toHaveValue(offlineDraft);
+    expect(sendPosts).toEqual([]);
+
+    const retried = page.waitForResponse(
+      (res) =>
+        res.request().method() === "POST" &&
+        new URL(res.url()).pathname === `/api/bots/${botId}/messages`,
+    );
+    await submit.click();
+    expect((await retried).status()).toBe(201);
+    await expect(page.getByTestId("bot-runs-list")).toContainText("네트워크 응답 완료", {
+      timeout: 20_000,
+    });
+    await expect(input).toHaveValue("");
+    expect(sendPosts).toHaveLength(1);
+    expect(JSON.parse(sendPosts[0] ?? "{}").content).toBe(offlineDraft);
+    expect(await storedWith("OFFLINE_C10")).toBe(1);
+    expect(promptLines().filter((line) => line.includes("OFFLINE_C10"))).toHaveLength(1);
+
+    const { code } = await api("network/mobile-pair", {
+      scope: "mobile:standard",
+      allowLoopback: true,
+    });
+    const { boundHost, sessionToken, sessionId } = await api("auth/pair/exchange", {
+      code,
+      deviceName: "C10Revoked",
+      scope: "mobile:standard",
+    });
+    expect(sessionId).toBeTruthy();
+    const deviceContext = await browser.newContext({
+      extraHTTPHeaders: { authorization: `Bearer ${sessionToken}` },
+    });
+    try {
+      const devicePage = await deviceContext.newPage();
+      const devicePageErrors: string[] = [];
+      devicePage.on("pageerror", (err) => devicePageErrors.push(err.message));
+      const devicePosts: string[] = [];
+      devicePage.on("request", (req) => {
+        const path = new URL(req.url()).pathname;
+        if (
+          req.method() === "POST" &&
+          (path === `/api/bots/${botId}/messages` || path === `/api/bots/${botId}/runs`)
+        ) {
+          devicePosts.push(req.postData() ?? "");
+        }
+      });
+      await devicePage.goto(`http://${boundHost}/bots/${botId}`);
+      await expect(devicePage.getByTestId("bot-thread-view")).toBeVisible({ timeout: 15_000 });
+      const deviceInput = devicePage.getByTestId("bot-run-prompt-input");
+      const deviceSubmit = devicePage.getByTestId("bot-run-submit-btn");
+      await deviceInput.fill("REVOKED_C10 철회 뒤 전송 시도");
+      await expect(deviceSubmit).toBeEnabled();
+
+      const promptCountBeforeRevoke = promptLines().length;
+      await api(`network/devices/${encodeURIComponent(sessionId)}`, undefined, "DELETE");
+
+      const denied = devicePage.waitForResponse(
+        (res) =>
+          res.request().method() === "POST" &&
+          new URL(res.url()).pathname === `/api/bots/${botId}/messages`,
+      );
+      await deviceSubmit.click();
+      expect((await denied).status()).toBe(401);
+      await expect(devicePage.getByTestId("unauthorized")).toBeVisible({ timeout: 10_000 });
+      await expect(devicePage.getByTestId("bot-run-prompt-input")).toHaveCount(0);
+      await expect(devicePage.getByText(/^(오프라인|Offline)$/)).toHaveCount(0);
+      await expect.poll(() => devicePosts.length, { timeout: 2_000 }).toBe(1);
+      await expect(devicePage.getByTestId("unauthorized")).toBeVisible();
+      expect(devicePosts).toHaveLength(1);
+      expect(devicePageErrors).toEqual([]);
+      expect(await storedWith("REVOKED_C10")).toBe(0);
+      expect(promptLines()).toHaveLength(promptCountBeforeRevoke);
+      expect(promptLines().filter((line) => line.includes("REVOKED_C10"))).toEqual([]);
+    } finally {
+      await deviceContext.close();
+    }
+
+    expect(await storedWith("OFFLINE_C10")).toBe(1);
+    expect(sendPosts).toHaveLength(1);
+    expect(pageErrors).toEqual([]);
+  } finally {
+    await server.stop();
+  }
+});

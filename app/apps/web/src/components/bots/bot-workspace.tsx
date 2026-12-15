@@ -1399,6 +1399,7 @@ export function BotWorkspace({
     Boolean(controlledBotId && controlledBotId !== activeBotId);
 
   const prevFocusBotTriggerRef = useRef(focusBotTrigger);
+  const wasStopped = useRef(estopActive);
   const blurRafRef = useRef<number | null>(null);
 
   useLayoutEffect(() => {
@@ -1411,6 +1412,10 @@ export function BotWorkspace({
   useEffect(() => {
     const triggerChanged = focusBotTrigger !== prevFocusBotTriggerRef.current;
     prevFocusBotTriggerRef.current = focusBotTrigger;
+    const resuming = wasStopped.current && !estopActive;
+    wasStopped.current = estopActive;
+    if (!triggerChanged && resuming && document.activeElement !== document.body) return;
+    if (!triggerChanged && document.activeElement?.closest("[data-keep-focus]")) return;
     if (selectedView !== "bot" || !activeHandle || runPromptInputDisabled) return;
     const saved = useBotDraftStore.getState().readDraft(activeHandle);
     const shouldFocus = triggerChanged || saved?.wasFocused !== false;
@@ -1423,7 +1428,7 @@ export function BotWorkspace({
         el.setSelectionRange(pos, pos);
       }
     }
-  }, [selectedView, activeHandle, focusBotTrigger, runPromptInputDisabled]);
+  }, [selectedView, activeHandle, focusBotTrigger, runPromptInputDisabled, estopActive]);
 
   const subscribeFramesRef = useRef(onSubscribeComputerFrames);
   subscribeFramesRef.current = onSubscribeComputerFrames;
@@ -4770,39 +4775,53 @@ export function BotWorkspace({
                     </div>
                   </header>
 
-                  <div
-                    data-testid="room-fsm-states"
-                    className="flex flex-wrap items-center gap-1.5 rounded-[12px] border border-[var(--line,var(--border))] bg-[var(--sunk,var(--panel))] px-3 py-2"
-                  >
-                    {ROOM_STATE_ORDER.map((roomState) => {
-                      const meta = ROOM_STATES[roomState];
-                      const isCurrent = phase === roomState;
-                      return (
-                        <span
-                          key={roomState}
-                          data-active={isCurrent ? "true" : "false"}
-                          style={isCurrent ? tonePillStyle(meta.tone) : undefined}
-                          className={`inline-flex items-center gap-1.5 rounded-full border px-2 py-0.5 text-[10.5px] ${
-                            isCurrent
-                              ? "border-transparent font-bold"
-                              : "border-[var(--line,var(--border))] bg-[var(--s1,var(--card))] text-muted-foreground"
-                          }`}
-                        >
+                  <details className="group">
+                    <Button
+                      asChild
+                      variant="ghost"
+                      size="sm"
+                      className="max-md:h-[var(--sz-control-lg)]"
+                    >
+                      <summary className="cursor-pointer list-none [&::-webkit-details-marker]:hidden">
+                        상태 안내
+                        <ChevronDown aria-hidden="true" className="group-open:rotate-180" />
+                      </summary>
+                    </Button>
+                    <div
+                      data-testid="room-fsm-states"
+                      className="flex flex-wrap items-center gap-1.5 rounded-[var(--r-lg)] border border-[var(--line,var(--border))] bg-[var(--sunk,var(--panel))] px-3 py-2"
+                    >
+                      {ROOM_STATE_ORDER.map((roomState) => {
+                        const meta = ROOM_STATES[roomState];
+                        const isCurrent = phase === roomState;
+                        return (
                           <span
-                            className="size-1.5 rounded-full"
-                            style={{ background: TONE_VARS[meta.tone] }}
-                          />
-                          <span>
-                            {isCurrent &&
-                            roomState === "HALTED_LOOP" &&
-                            activeRoom.haltReason === "manual_halt"
-                              ? activeRoomMeta.label
-                              : meta.labelKo}
+                            key={roomState}
+                            data-active={isCurrent ? "true" : "false"}
+                            aria-current={isCurrent ? "step" : undefined}
+                            style={isCurrent ? tonePillStyle(meta.tone) : undefined}
+                            className={`inline-flex items-center gap-1.5 rounded-full border px-2 py-0.5 text-[length:var(--t-2xs)] ${
+                              isCurrent
+                                ? "border-transparent font-bold"
+                                : "border-[var(--line,var(--border))] bg-[var(--s1,var(--card))] text-muted-foreground"
+                            }`}
+                          >
+                            <span
+                              className="size-1.5 rounded-full"
+                              style={{ background: TONE_VARS[meta.tone] }}
+                            />
+                            <span>
+                              {isCurrent &&
+                              roomState === "HALTED_LOOP" &&
+                              activeRoom.haltReason === "manual_halt"
+                                ? activeRoomMeta.label
+                                : meta.labelKo}
+                            </span>
                           </span>
-                        </span>
-                      );
-                    })}
-                  </div>
+                        );
+                      })}
+                    </div>
+                  </details>
 
                   {roomWorkingItemsResolved.length > 0 ? (
                     <WorkingRoom

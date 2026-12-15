@@ -392,13 +392,44 @@ test("S-03: Bot Platform full flow (pack install, routine toggle, L0->L2, direct
   await test.step("engage and release E-Stop via estop-toggle-btn", async () => {
     const estopBtn = page.getByTestId("estop-toggle-btn");
     const statusBar = page.getByTestId("bots-status-bar");
-    await estopBtn.click();
+    const header = page.getByTestId("bots-page").locator("header").first();
+    await expect(header.getByRole("heading", { level: 1 })).toHaveClass(/sr-only/);
+    await expect(header.getByTestId("estop-toggle-btn")).toHaveCount(0);
+    await expect(estopBtn).toBeHidden();
+    const more = statusBar.getByLabel("운영 상태 더보기");
+    await expect(more).toHaveAccessibleName("운영 상태 더보기");
+    const content = page.getByTestId("bots-content-scroll");
+    await content.evaluate((el) => {
+      el.scrollTop = el.scrollHeight;
+    });
+    await expect.poll(() => content.evaluate((el) => el.scrollTop)).toBeGreaterThan(0);
+    const expectSeparateRegions = async () => {
+      const bar = await statusBar.boundingBox();
+      const pane = await content.boundingBox();
+      if (!bar || !pane) throw new Error("Missing bot page bounds");
+      expect(pane.y).toBeGreaterThanOrEqual(bar.y + bar.height);
+    };
+    await expectSeparateRegions();
+    await expect(more).toBeInViewport();
+    await more.press("Enter");
+    await expect(estopBtn).toHaveAccessibleName("전체 봇 멈춤");
+    await expect(estopBtn).toBeVisible();
+    await page.keyboard.press("Tab");
+    await expect(estopBtn).toBeFocused();
+    await estopBtn.press("Enter");
     await expect(statusBar).toContainText("전체 봇 멈춤 활성");
+    await expect(estopBtn).toHaveAccessibleName("전체 봇 다시 켜기");
+    await expect(estopBtn).toBeVisible();
     await expect(page.getByTestId("open-create-bot-btn")).toBeDisabled();
     await expect(page.getByTestId("bot-run-prompt-input")).toBeDisabled();
 
-    await estopBtn.click();
+    await expectSeparateRegions();
+    await expect(estopBtn).toBeFocused();
+    await expect(estopBtn).toBeEnabled();
+    await estopBtn.press("Enter");
     await expect(statusBar).toContainText("정상 동작 중");
+    await expect(more).toBeFocused();
+    await expect(estopBtn).toBeHidden();
     await expect(page.getByTestId("open-create-bot-btn")).toBeEnabled();
     await expect(page.getByTestId("bot-thread-view")).toContainText("대기");
     await expect(page.getByTestId("bot-run-prompt-input")).toBeEnabled();
