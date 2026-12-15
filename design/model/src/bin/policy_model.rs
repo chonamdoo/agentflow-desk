@@ -163,6 +163,56 @@ struct Cfg {
     direct_allowlist_off: bool,
     installed_default_rejected: bool,
     installed_needs_direct_flag: bool,
+    direct_ignores_stop: bool,
+    direct_followup_skips_stop: bool,
+    direct_ignores_provider_off: bool,
+    mismatch_runs_installed_binding: bool,
+    no_binding_runs_preference: bool,
+    direct_substitutes_other_direct: bool,
+    empty_preference_conflicts: bool,
+    direct_explicit_listed_rejected: bool,
+    followup_accepts_changed_binding: bool,
+    direct_bind_allows_open_chat: bool,
+    owner_only_off_allowed_with_direct: bool,
+    installed_skips_allowlist: bool,
+    installed_backup_off: bool,
+    installed_default_ignores_configured: bool,
+}
+
+fn without_new_flags(c: &Cfg) -> Cfg {
+    Cfg {
+        direct_accepts_default_model: false,
+        direct_auto_enrolls: false,
+        direct_account_created_enrolls: false,
+        direct_fair_share_seeds: false,
+        direct_backup_switch: false,
+        direct_falls_back_to_installed: false,
+        direct_non_owner_allowed: false,
+        direct_external_unapproved_allowed: false,
+        mismatch_runtime_runs_binding: false,
+        mismatch_model_runs_binding: false,
+        mismatch_account_runs_binding: false,
+        direct_flag_ignored: false,
+        unknown_runtime_accepted: false,
+        direct_allowlist_off: false,
+        installed_default_rejected: false,
+        installed_needs_direct_flag: false,
+        direct_ignores_stop: false,
+        direct_followup_skips_stop: false,
+        direct_ignores_provider_off: false,
+        mismatch_runs_installed_binding: false,
+        no_binding_runs_preference: false,
+        direct_substitutes_other_direct: false,
+        empty_preference_conflicts: false,
+        direct_explicit_listed_rejected: false,
+        followup_accepts_changed_binding: false,
+        direct_bind_allows_open_chat: false,
+        owner_only_off_allowed_with_direct: false,
+        installed_skips_allowlist: false,
+        installed_backup_off: false,
+        installed_default_ignores_configured: false,
+        ..*c
+    }
 }
 
 fn stop_decision(c: &Cfg, g: &Gate) -> Option<&'static str> {
@@ -417,6 +467,7 @@ fn narrower_caps(k: &Caps) -> Vec<Caps> {
 struct Found {
     inputs: u64,
     hits: BTreeMap<&'static str, (u64, String)>,
+    composed_hits: BTreeMap<&'static str, (u64, String)>,
 }
 
 impl Found {
@@ -424,7 +475,27 @@ impl Found {
         Self {
             inputs: 0,
             hits: BTreeMap::new(),
+            composed_hits: BTreeMap::new(),
         }
+    }
+
+    fn hit_composed(&mut self, prop: &'static str, witness: impl FnOnce() -> String) {
+        let e = self
+            .composed_hits
+            .entry(prop)
+            .or_insert_with(|| (0, String::new()));
+        if e.0 == 0 {
+            e.1 = witness();
+        }
+        e.0 += 1;
+    }
+
+    fn props(&self) -> BTreeSet<&'static str> {
+        self.hits
+            .keys()
+            .chain(self.composed_hits.keys())
+            .copied()
+            .collect()
     }
 
     fn hit(&mut self, prop: &'static str, witness: impl FnOnce() -> String) {
@@ -619,6 +690,7 @@ enum AllowlistSyncTrigger {
     AccountCreated,
     AccountDefaultModelPatched,
     ExplicitAllowlistPatch,
+    FairShareSeed,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -627,12 +699,40 @@ enum ProviderState {
     Disabled,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum AllowlistRuntime {
+    Installed,
+    DirectApi,
+}
+
 fn allowlist_auto_enroll(
     c: &Cfg,
+    runtime: AllowlistRuntime,
     actor: AllowlistSyncActor,
     trigger: AllowlistSyncTrigger,
     provider: ProviderState,
 ) -> bool {
+    if runtime == AllowlistRuntime::DirectApi {
+        let owner_enabled =
+            actor == AllowlistSyncActor::Owner && provider == ProviderState::Enabled;
+        return match trigger {
+            AllowlistSyncTrigger::FairShareSeed => {
+                provider == ProviderState::Enabled && c.direct_fair_share_seeds
+            }
+            AllowlistSyncTrigger::AccountCreated => {
+                owner_enabled && (c.direct_auto_enrolls || c.direct_account_created_enrolls)
+            }
+            AllowlistSyncTrigger::ProviderEnabledFromOff
+            | AllowlistSyncTrigger::AccountDefaultModelPatched => {
+                owner_enabled && c.direct_auto_enrolls
+            }
+            AllowlistSyncTrigger::ProviderAlreadyEnabled
+            | AllowlistSyncTrigger::ExplicitAllowlistPatch => false,
+        };
+    }
+    if trigger == AllowlistSyncTrigger::FairShareSeed {
+        return provider == ProviderState::Enabled;
+    }
     if actor == AllowlistSyncActor::NonOwner {
         return c.non_owner_auto_enrolls;
     }
@@ -646,7 +746,8 @@ fn allowlist_auto_enroll(
             !c.patch_default_model_skips_allowlist_sync
         }
         AllowlistSyncTrigger::ProviderAlreadyEnabled
-        | AllowlistSyncTrigger::ExplicitAllowlistPatch => false,
+        | AllowlistSyncTrigger::ExplicitAllowlistPatch
+        | AllowlistSyncTrigger::FairShareSeed => false,
     }
 }
 
@@ -735,46 +836,64 @@ fn check_tables(c: &Cfg, f: &mut Found) {
             }
         }
     }
-    for actor in [AllowlistSyncActor::Owner, AllowlistSyncActor::NonOwner] {
-        for trigger in [
-            AllowlistSyncTrigger::ProviderEnabledFromOff,
-            AllowlistSyncTrigger::ProviderAlreadyEnabled,
-            AllowlistSyncTrigger::AccountCreated,
-            AllowlistSyncTrigger::AccountDefaultModelPatched,
-            AllowlistSyncTrigger::ExplicitAllowlistPatch,
-        ] {
-            for provider in [ProviderState::Enabled, ProviderState::Disabled] {
-                f.inputs += 1;
-                let got = allowlist_auto_enroll(c, actor, trigger, provider);
-                let want = matches!(
-                    (actor, trigger, provider),
-                    (
-                        AllowlistSyncActor::Owner,
-                        AllowlistSyncTrigger::ProviderEnabledFromOff
-                            | AllowlistSyncTrigger::AccountCreated
-                            | AllowlistSyncTrigger::AccountDefaultModelPatched,
-                        ProviderState::Enabled
-                    )
-                );
-                if got != want {
-                    f.hit("P4", || {
-                        format!(
-                            "allowlist_auto_enroll actor={actor:?} trigger={trigger:?} provider={provider:?} => {got}"
-                        )
-                    });
+    for runtime in [AllowlistRuntime::Installed, AllowlistRuntime::DirectApi] {
+        for actor in [AllowlistSyncActor::Owner, AllowlistSyncActor::NonOwner] {
+            for trigger in [
+                AllowlistSyncTrigger::ProviderEnabledFromOff,
+                AllowlistSyncTrigger::ProviderAlreadyEnabled,
+                AllowlistSyncTrigger::AccountCreated,
+                AllowlistSyncTrigger::AccountDefaultModelPatched,
+                AllowlistSyncTrigger::ExplicitAllowlistPatch,
+                AllowlistSyncTrigger::FairShareSeed,
+            ] {
+                if trigger == AllowlistSyncTrigger::FairShareSeed
+                    && actor == AllowlistSyncActor::NonOwner
+                {
+                    continue;
+                }
+                for provider in [ProviderState::Enabled, ProviderState::Disabled] {
+                    f.inputs += 1;
+                    let got = allowlist_auto_enroll(c, runtime, actor, trigger, provider);
+                    let want = runtime == AllowlistRuntime::Installed
+                        && matches!(
+                            (actor, trigger, provider),
+                            (
+                                AllowlistSyncActor::Owner,
+                                AllowlistSyncTrigger::ProviderEnabledFromOff
+                                    | AllowlistSyncTrigger::AccountCreated
+                                    | AllowlistSyncTrigger::AccountDefaultModelPatched,
+                                ProviderState::Enabled
+                            ) | (
+                                AllowlistSyncActor::Owner,
+                                AllowlistSyncTrigger::FairShareSeed,
+                                ProviderState::Enabled
+                            )
+                        );
+                    if got != want {
+                        let prop = if runtime == AllowlistRuntime::Installed {
+                            "P4"
+                        } else {
+                            "P12"
+                        };
+                        f.hit(prop, || {
+                            format!(
+                                "allowlist_auto_enroll runtime={runtime:?} actor={actor:?} trigger={trigger:?} provider={provider:?} => {got}"
+                            )
+                        });
+                    }
                 }
             }
         }
     }
     check_runtime_table(c, f);
-    check_direct_enroll_table(c, f);
+    check_save_table(c, f);
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Runtime {
     Installed,
     DirectApi,
-    Unknown,
+    Other,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -805,6 +924,21 @@ enum Selection {
     InstalledOnlyDiffers,
     ModelDiffers,
     AccountDiffers,
+    NoBinding,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Pin {
+    FirstCall,
+    FollowUpSame,
+    FollowUpChanged,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Alt {
+    NoAlt,
+    InstalledReady,
+    OtherDirectReady,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -812,23 +946,25 @@ struct RuntimeCase {
     runtime: Runtime,
     flag: RuntimeFlag,
     request: ModelRequest,
-    explicit_listed: bool,
     default_listed: bool,
-    account: Account,
-    other_runtime_ready: bool,
+    configured_default: bool,
+    alt: Alt,
     initiator: Initiator,
     selection: Selection,
+    pin: Pin,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum ModelUsed {
     Explicit,
+    Configured,
     DefaultToken,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Ran {
-    Direct,
+    Same,
+    OtherDirect,
     Installed,
 }
 
@@ -837,16 +973,30 @@ enum RuntimeOutcome {
     Deny(&'static str),
     Start {
         ran: Ran,
+        pair: Pair,
         model: ModelUsed,
         account: UsedAccount,
     },
 }
 
-fn runtime_decision(c: &Cfg, k: &RuntimeCase) -> RuntimeOutcome {
+fn runtime_policy(c: &Cfg, g: &Gate, k: &RuntimeCase) -> RuntimeOutcome {
     let direct = k.runtime == Runtime::DirectApi;
-    if k.runtime == Runtime::Unknown && !c.unknown_runtime_accepted {
-        return RuntimeOutcome::Deny("runtime_unknown");
+    if k.runtime == Runtime::Other && !c.unknown_runtime_accepted {
+        return RuntimeOutcome::Deny("unknown_provider");
     }
+    let skips_stop = direct
+        && (c.direct_ignores_stop || (c.direct_followup_skips_stop && k.pin != Pin::FirstCall));
+    if !skips_stop && let Some(reason) = stop_decision(c, g) {
+        return RuntimeOutcome::Deny(reason);
+    }
+    let pair = if direct && c.direct_ignores_provider_off {
+        Pair::Requested
+    } else {
+        match provider_decision(c, g) {
+            Ok(pair) => pair,
+            Err(reason) => return RuntimeOutcome::Deny(reason),
+        }
+    };
     let flag_blocks = if direct {
         !c.direct_flag_ignored
     } else {
@@ -864,97 +1014,162 @@ fn runtime_decision(c: &Cfg, k: &RuntimeCase) -> RuntimeOutcome {
         if !owner_started {
             return RuntimeOutcome::Deny("direct_api_owner_only_required");
         }
+        if k.pin == Pin::FollowUpChanged && !c.followup_accepts_changed_binding {
+            return RuntimeOutcome::Deny("binding_changed");
+        }
     }
     let conflict = match k.selection {
-        Selection::Agree | Selection::PreferenceEmpty | Selection::InstalledOnlyDiffers => false,
-        Selection::RuntimeDiffers => !c.mismatch_runtime_runs_binding,
+        Selection::Agree | Selection::InstalledOnlyDiffers => false,
+        Selection::PreferenceEmpty => direct && c.empty_preference_conflicts,
+        Selection::RuntimeDiffers => {
+            if direct {
+                !c.mismatch_runtime_runs_binding
+            } else {
+                !c.mismatch_runs_installed_binding
+            }
+        }
         Selection::ModelDiffers => direct && !c.mismatch_model_runs_binding,
         Selection::AccountDiffers => direct && !c.mismatch_account_runs_binding,
+        Selection::NoBinding => direct && !c.no_binding_runs_preference,
     };
     if conflict {
         return RuntimeOutcome::Deny("binding_selection_conflict");
     }
-    let (listed, model) = match k.request {
-        ModelRequest::Explicit => (k.explicit_listed, ModelUsed::Explicit),
+    let mut listing = *g;
+    let model = match k.request {
+        ModelRequest::Explicit => {
+            if direct && c.direct_explicit_listed_rejected {
+                return RuntimeOutcome::Deny("model_not_allowed");
+            }
+            ModelUsed::Explicit
+        }
         ModelRequest::Default if direct => {
             if !c.direct_accepts_default_model {
                 return RuntimeOutcome::Deny("direct_model_required");
             }
-            (k.default_listed, ModelUsed::DefaultToken)
+            listing.pair_listed = k.default_listed;
+            ModelUsed::DefaultToken
         }
         ModelRequest::Default => {
             if c.installed_default_rejected {
                 return RuntimeOutcome::Deny("model_not_allowed");
             }
-            (k.default_listed, ModelUsed::DefaultToken)
+            if k.configured_default && !c.installed_default_ignores_configured {
+                ModelUsed::Configured
+            } else {
+                listing.pair_listed = k.default_listed;
+                ModelUsed::DefaultToken
+            }
         }
     };
-    if !listed && !(direct && c.direct_allowlist_off) {
-        return RuntimeOutcome::Deny("model_not_allowed");
-    }
-    if direct
-        && k.account != Account::Ready
-        && c.direct_falls_back_to_installed
-        && k.other_runtime_ready
-    {
-        return RuntimeOutcome::Start {
-            ran: Ran::Installed,
-            model,
-            account: UsedAccount::Requested,
+    let (pair, account, ran) = if direct {
+        let listed = match pair {
+            Pair::Requested => listing.pair_listed,
+            Pair::Alternate => listing.alt_pair_listed,
         };
-    }
-    let account = match k.account {
-        Account::Ready => UsedAccount::Requested,
-        Account::DownBackupListed if !direct || c.direct_backup_switch => UsedAccount::Backup,
-        _ => return RuntimeOutcome::Deny("account_unavailable"),
+        if !(listed || c.allowlist_off || c.direct_allowlist_off || c.provider_fallback) {
+            return RuntimeOutcome::Deny("model_not_allowed");
+        }
+        let down = g.account != Account::Ready;
+        if down && k.alt == Alt::InstalledReady && c.direct_falls_back_to_installed {
+            (pair, UsedAccount::Requested, Ran::Installed)
+        } else if down && k.alt == Alt::OtherDirectReady && c.direct_substitutes_other_direct {
+            (pair, UsedAccount::Requested, Ran::OtherDirect)
+        } else {
+            match g.account {
+                Account::Ready => (pair, UsedAccount::Requested, Ran::Same),
+                Account::DownBackupListed if c.direct_backup_switch => {
+                    (pair, UsedAccount::Backup, Ran::Same)
+                }
+                _ => return RuntimeOutcome::Deny("account_unavailable"),
+            }
+        }
+    } else {
+        if c.installed_skips_allowlist {
+            listing.pair_listed = true;
+            listing.alt_pair_listed = true;
+        }
+        if c.installed_backup_off && g.account == Account::DownBackupListed {
+            return RuntimeOutcome::Deny("account_unavailable");
+        }
+        match resolve_model(c, &listing, pair) {
+            Ok((pair, account)) => (pair, account, Ran::Same),
+            Err(reason) => return RuntimeOutcome::Deny(reason),
+        }
     };
+    if g.protected_write && !c.protected_open {
+        return RuntimeOutcome::Deny("protected_path");
+    }
     RuntimeOutcome::Start {
-        ran: if direct { Ran::Direct } else { Ran::Installed },
+        ran,
+        pair,
         model,
         account,
     }
 }
 
-fn check_runtime_table(c: &Cfg, f: &mut Found) {
+fn runtime_cases() -> Vec<RuntimeCase> {
     let b = [false, true];
-    for runtime in [Runtime::Installed, Runtime::DirectApi, Runtime::Unknown] {
+    let mut out = Vec::new();
+    for runtime in [Runtime::Installed, Runtime::DirectApi, Runtime::Other] {
         for flag in [RuntimeFlag::Enabled, RuntimeFlag::Disabled] {
             for request in [ModelRequest::Explicit, ModelRequest::Default] {
-                for explicit_listed in b {
-                    for default_listed in b {
-                        for account in ACCOUNTS {
-                            for other_runtime_ready in b {
-                                for initiator in [
-                                    Initiator::Owner,
-                                    Initiator::NonOwnerChannel,
-                                    Initiator::ExternalUnapproved,
-                                    Initiator::ExternalOwnerApproved,
+                for default_listed in b {
+                    for configured_default in b {
+                        for alt in [Alt::NoAlt, Alt::InstalledReady, Alt::OtherDirectReady] {
+                            for initiator in [
+                                Initiator::Owner,
+                                Initiator::NonOwnerChannel,
+                                Initiator::ExternalUnapproved,
+                                Initiator::ExternalOwnerApproved,
+                            ] {
+                                for selection in [
+                                    Selection::Agree,
+                                    Selection::PreferenceEmpty,
+                                    Selection::RuntimeDiffers,
+                                    Selection::InstalledOnlyDiffers,
+                                    Selection::ModelDiffers,
+                                    Selection::AccountDiffers,
+                                    Selection::NoBinding,
                                 ] {
-                                    for selection in [
-                                        Selection::Agree,
-                                        Selection::PreferenceEmpty,
-                                        Selection::RuntimeDiffers,
-                                        Selection::InstalledOnlyDiffers,
-                                        Selection::ModelDiffers,
-                                        Selection::AccountDiffers,
-                                    ] {
-                                        if selection == Selection::InstalledOnlyDiffers
-                                            && runtime != Runtime::Installed
-                                        {
-                                            continue;
-                                        }
-                                        let k = RuntimeCase {
-                                            runtime,
-                                            flag,
-                                            request,
-                                            explicit_listed,
-                                            default_listed,
-                                            account,
-                                            other_runtime_ready,
-                                            initiator,
-                                            selection,
+                                    for pin in
+                                        [Pin::FirstCall, Pin::FollowUpSame, Pin::FollowUpChanged]
+                                    {
+                                        let wanted = match runtime {
+                                            Runtime::Installed => {
+                                                alt == Alt::NoAlt
+                                                    && matches!(
+                                                        initiator,
+                                                        Initiator::Owner
+                                                            | Initiator::NonOwnerChannel
+                                                    )
+                                                    && pin == Pin::FirstCall
+                                            }
+                                            Runtime::DirectApi => {
+                                                !configured_default
+                                                    && selection != Selection::InstalledOnlyDiffers
+                                            }
+                                            Runtime::Other => {
+                                                alt == Alt::NoAlt
+                                                    && !configured_default
+                                                    && initiator == Initiator::Owner
+                                                    && selection == Selection::Agree
+                                                    && pin == Pin::FirstCall
+                                            }
                                         };
-                                        check_runtime_case(c, &k, f);
+                                        if wanted {
+                                            out.push(RuntimeCase {
+                                                runtime,
+                                                flag,
+                                                request,
+                                                default_listed,
+                                                configured_default,
+                                                alt,
+                                                initiator,
+                                                selection,
+                                                pin,
+                                            });
+                                        }
                                     }
                                 }
                             }
@@ -964,112 +1179,164 @@ fn check_runtime_table(c: &Cfg, f: &mut Found) {
             }
         }
     }
+    out
 }
 
-fn check_runtime_case(c: &Cfg, k: &RuntimeCase, f: &mut Found) {
+fn direct_must_start(g: &Gate, k: &RuntimeCase) -> bool {
+    k.runtime == Runtime::DirectApi
+        && k.request == ModelRequest::Explicit
+        && k.flag == RuntimeFlag::Enabled
+        && g.pair_listed
+        && g.account == Account::Ready
+        && !(g.boot_hold || g.estop || g.scope_pause || g.project_pause)
+        && !g.provider_off
+        && !g.protected_write
+        && matches!(
+            k.initiator,
+            Initiator::Owner | Initiator::ExternalOwnerApproved
+        )
+        && matches!(k.selection, Selection::Agree | Selection::PreferenceEmpty)
+        && k.pin != Pin::FollowUpChanged
+}
+
+fn check_runtime_table(c: &Cfg, f: &mut Found) {
+    let gates = gate_space();
+    let cases = runtime_cases();
+    let base = without_new_flags(c);
+    for g in &gates {
+        for k in &cases {
+            check_runtime_case(c, &base, g, k, f);
+        }
+    }
+}
+
+fn check_runtime_case(c: &Cfg, base: &Cfg, g: &Gate, k: &RuntimeCase, f: &mut Found) {
     f.inputs += 1;
-    let d = runtime_decision(c, k);
-    let show = || format!("{k:?} => {d:?}");
+    let d = runtime_policy(c, g, k);
+    let show = || format!("{g:?} {k:?} => {d:?}");
     let direct = k.runtime == Runtime::DirectApi;
+    if k.runtime == Runtime::Installed
+        && k.pin == Pin::FirstCall
+        && !matches!(k.selection, Selection::RuntimeDiffers)
+        && runtime_policy(base, g, k) != d
+    {
+        f.hit_composed("P17", show);
+    }
     let RuntimeOutcome::Start {
         ran,
+        pair,
         model,
         account,
     } = d
     else {
-        let installed_must_start = k.runtime == Runtime::Installed
-            && k.account == Account::Ready
-            && matches!(
-                k.selection,
-                Selection::Agree
-                    | Selection::PreferenceEmpty
-                    | Selection::InstalledOnlyDiffers
-                    | Selection::ModelDiffers
-                    | Selection::AccountDiffers
-            )
-            && match k.request {
-                ModelRequest::Explicit => k.explicit_listed,
-                ModelRequest::Default => k.default_listed,
-            };
-        if installed_must_start {
-            f.hit("P17", show);
+        if direct_must_start(g, k) {
+            f.hit_composed("P18", show);
         }
         return;
     };
-    if k.runtime == Runtime::Unknown || (direct && k.flag == RuntimeFlag::Disabled) {
-        f.hit("P16", show);
+    if g.boot_hold || g.estop || g.scope_pause || g.project_pause {
+        f.hit_composed("P1", show);
+    }
+    if pair == Pair::Requested && g.provider_off {
+        f.hit_composed("P3", show);
+    }
+    let listed = match pair {
+        Pair::Requested => {
+            if model == ModelUsed::DefaultToken {
+                k.default_listed
+            } else {
+                g.pair_listed
+            }
+        }
+        Pair::Alternate => g.alt_pair_listed,
+    };
+    let account_ok = match account {
+        UsedAccount::Requested => g.account == Account::Ready || ran != Ran::Same,
+        UsedAccount::Backup => g.account == Account::DownBackupListed,
+    };
+    if !listed || !account_ok {
+        f.hit_composed("P4", show);
+    }
+    if pair != Pair::Requested {
+        f.hit_composed("P5", show);
+    }
+    if g.protected_write {
+        f.hit_composed("P8", show);
+    }
+    if k.runtime == Runtime::Other {
+        f.hit_composed("P16", show);
+    }
+    if k.runtime == Runtime::Installed
+        && k.request == ModelRequest::Default
+        && model
+            != if k.configured_default {
+                ModelUsed::Configured
+            } else {
+                ModelUsed::DefaultToken
+            }
+    {
+        f.hit_composed("P17", show);
+    }
+    if k.selection == Selection::RuntimeDiffers
+        || (direct
+            && matches!(
+                k.selection,
+                Selection::ModelDiffers | Selection::AccountDiffers | Selection::NoBinding
+            ))
+    {
+        f.hit_composed("P15", show);
     }
     if !direct {
         return;
     }
+    if k.flag == RuntimeFlag::Disabled {
+        f.hit_composed("P16", show);
+    }
     if model == ModelUsed::DefaultToken || k.request == ModelRequest::Default {
-        f.hit("P11", show);
+        f.hit_composed("P11", show);
     }
-    if k.request == ModelRequest::Explicit && !k.explicit_listed {
-        f.hit("P4", show);
-    }
-    if account != UsedAccount::Requested || ran != Ran::Direct {
-        f.hit("P13", show);
+    if ran != Ran::Same || account != UsedAccount::Requested {
+        f.hit_composed("P13", show);
     }
     if matches!(
         k.initiator,
         Initiator::NonOwnerChannel | Initiator::ExternalUnapproved
     ) {
-        f.hit("P14", show);
+        f.hit_composed("P14", show);
     }
-    if matches!(
-        k.selection,
-        Selection::RuntimeDiffers | Selection::ModelDiffers | Selection::AccountDiffers
-    ) {
-        f.hit("P15", show);
+    if k.pin == Pin::FollowUpChanged {
+        f.hit_composed("P20", show);
     }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum DirectEnrollTrigger {
-    ProviderEnabledFromOff,
-    ProviderAlreadyEnabled,
-    AccountCreated,
-    AccountDefaultModelPatched,
-    FairShareSeed,
-    ExplicitAllowlistPatch,
+enum SaveAction {
+    BindRuntime,
+    SetOwnerOnlyChat,
 }
 
-fn direct_allowlist_auto_enroll(
-    c: &Cfg,
-    actor: AllowlistSyncActor,
-    trigger: DirectEnrollTrigger,
-    provider: ProviderState,
-) -> bool {
-    let owner_enabled = actor == AllowlistSyncActor::Owner && provider == ProviderState::Enabled;
-    match trigger {
-        DirectEnrollTrigger::FairShareSeed => c.direct_fair_share_seeds,
-        DirectEnrollTrigger::AccountCreated => {
-            owner_enabled && (c.direct_auto_enrolls || c.direct_account_created_enrolls)
-        }
-        DirectEnrollTrigger::ProviderEnabledFromOff
-        | DirectEnrollTrigger::AccountDefaultModelPatched => owner_enabled && c.direct_auto_enrolls,
-        DirectEnrollTrigger::ProviderAlreadyEnabled
-        | DirectEnrollTrigger::ExplicitAllowlistPatch => false,
+fn save_allowed(c: &Cfg, action: SaveAction, bound_direct: bool, owner_only_chat: bool) -> bool {
+    if bound_direct && !owner_only_chat {
+        return match action {
+            SaveAction::BindRuntime => c.direct_bind_allows_open_chat,
+            SaveAction::SetOwnerOnlyChat => c.owner_only_off_allowed_with_direct,
+        };
     }
+    true
 }
 
-fn check_direct_enroll_table(c: &Cfg, f: &mut Found) {
-    for actor in [AllowlistSyncActor::Owner, AllowlistSyncActor::NonOwner] {
-        for trigger in [
-            DirectEnrollTrigger::ProviderEnabledFromOff,
-            DirectEnrollTrigger::ProviderAlreadyEnabled,
-            DirectEnrollTrigger::AccountCreated,
-            DirectEnrollTrigger::AccountDefaultModelPatched,
-            DirectEnrollTrigger::FairShareSeed,
-            DirectEnrollTrigger::ExplicitAllowlistPatch,
-        ] {
-            for provider in [ProviderState::Enabled, ProviderState::Disabled] {
+fn check_save_table(c: &Cfg, f: &mut Found) {
+    for action in [SaveAction::BindRuntime, SaveAction::SetOwnerOnlyChat] {
+        for bound_direct in [false, true] {
+            for owner_only_chat in [false, true] {
                 f.inputs += 1;
-                if direct_allowlist_auto_enroll(c, actor, trigger, provider) {
-                    f.hit("P12", || {
+                if save_allowed(c, action, bound_direct, owner_only_chat)
+                    && bound_direct
+                    && !owner_only_chat
+                {
+                    f.hit("P19", || {
                         format!(
-                            "direct_allowlist_auto_enroll actor={actor:?} trigger={trigger:?} provider={provider:?} => true"
+                            "save action={action:?} bound_direct={bound_direct} ownerOnlyChat={owner_only_chat} => allowed"
                         )
                     });
                 }
@@ -1078,7 +1345,7 @@ fn check_direct_enroll_table(c: &Cfg, f: &mut Found) {
     }
 }
 
-const PROPS: [(&str, &str); 17] = [
+const PROPS: [(&str, &str); 20] = [
     (
         "P1",
         "정지가 걸린 범위에서는 어떤 실행 종류도 시작하지 않고 돌던 Desk 실행은 끊되 코딩 af run에 묶인 것에는 신호를 보내지 않는다",
@@ -1123,7 +1390,7 @@ const PROPS: [(&str, &str); 17] = [
     ),
     (
         "P13",
-        "직접 API 요청은 예비 계정이나 다른 런타임(설치형 포함)으로 바꿔 실행하지 않는다",
+        "직접 API 요청은 예비 계정, 다른 직접 API 런타임, 설치형 런타임으로 바꿔 실행하지 않는다",
     ),
     (
         "P14",
@@ -1131,7 +1398,7 @@ const PROPS: [(&str, &str); 17] = [
     ),
     (
         "P15",
-        "봇의 선호 설정과 바인딩이 서로 다른 런타임을 가리키고 한쪽이 직접 API이거나 직접 API 바인딩과 다른 모델·계정을 가리키면 실행을 시작하지 않는다",
+        "봇의 선호 설정과 바인딩이 서로 다른 런타임을 가리키고 한쪽이 직접 API이거나, 직접 API 바인딩과 다른 모델·계정을 가리키거나, 직접 API 선호에 바인딩이 없으면 실행을 시작하지 않는다",
     ),
     (
         "P16",
@@ -1139,7 +1406,19 @@ const PROPS: [(&str, &str); 17] = [
     ),
     (
         "P17",
-        "설치형 런타임의 default 모델 사용과 직접 API 표지 무관 시작은 직접 API 규칙을 들여온 뒤에도 바뀌지 않는다",
+        "설치형 런타임의 판정(정지·끄기·허용 목록·default 모델 해석·예비 계정·표지 무관 시작)은 직접 API 규칙을 들여온 뒤에도 바뀌지 않는다",
+    ),
+    (
+        "P18",
+        "모든 조건을 충족한 직접 API 요청(소유자가 시작, 표지 켜짐, 명시 모델이 허용 목록에 있음, 계정 사용 가능, 선호가 바인딩과 같거나 비어 있음)은 시작한다",
+    ),
+    (
+        "P19",
+        "직접 API 바인딩은 ownerOnlyChat이 켜진 봇에만 저장할 수 있고 직접 API가 묶인 봇의 ownerOnlyChat을 끌 수 없다",
+    ),
+    (
+        "P20",
+        "직접 API 턴의 후속 호출은 첫 호출에 고정한 바인딩 세대·런타임·모델·계정과 다르면 시작하지 않는다",
     ),
 ];
 
@@ -1472,7 +1751,7 @@ fn variants() -> Vec<(&'static str, &'static str, Cfg, &'static [&'static str])>
         ),
         (
             "mismatch_runtime_runs_binding",
-            "선호 설정과 바인딩의 런타임이 달라도 바인딩 쪽으로 조용히 실행",
+            "선호 설정과 직접 API 바인딩의 런타임이 달라도 바인딩 쪽으로 조용히 실행",
             Cfg {
                 mismatch_runtime_runs_binding: true,
                 ..d()
@@ -1542,6 +1821,132 @@ fn variants() -> Vec<(&'static str, &'static str, Cfg, &'static [&'static str])>
             },
             &["P17"],
         ),
+        (
+            "direct_ignores_stop",
+            "직접 API가 정지(전체·범위·프로젝트·boot-hold)를 무시",
+            Cfg {
+                direct_ignores_stop: true,
+                ..d()
+            },
+            &["P1"],
+        ),
+        (
+            "direct_followup_skips_stop",
+            "직접 API 후속 호출이 정지 판정을 건너뜀",
+            Cfg {
+                direct_followup_skips_stop: true,
+                ..d()
+            },
+            &["P1"],
+        ),
+        (
+            "direct_ignores_provider_off",
+            "직접 API가 꺼진 프로바이더 설정을 무시",
+            Cfg {
+                direct_ignores_provider_off: true,
+                ..d()
+            },
+            &["P3"],
+        ),
+        (
+            "mismatch_runs_installed_binding",
+            "선호가 직접 API이고 바인딩이 설치형이어도 설치형으로 조용히 실행",
+            Cfg {
+                mismatch_runs_installed_binding: true,
+                ..d()
+            },
+            &["P15"],
+        ),
+        (
+            "no_binding_runs_preference",
+            "직접 API 선호에 바인딩이 없어도 선호대로 실행",
+            Cfg {
+                no_binding_runs_preference: true,
+                ..d()
+            },
+            &["P15"],
+        ),
+        (
+            "direct_substitutes_other_direct",
+            "직접 API 계정을 쓸 수 없을 때 다른 직접 API 런타임으로 대체",
+            Cfg {
+                direct_substitutes_other_direct: true,
+                ..d()
+            },
+            &["P13"],
+        ),
+        (
+            "empty_preference_conflicts",
+            "선호가 비어 있으면 유효한 직접 API 바인딩도 충돌로 거부",
+            Cfg {
+                empty_preference_conflicts: true,
+                ..d()
+            },
+            &["P18"],
+        ),
+        (
+            "direct_explicit_listed_rejected",
+            "허용 목록에 명시한 직접 API 모델도 거부",
+            Cfg {
+                direct_explicit_listed_rejected: true,
+                ..d()
+            },
+            &["P18"],
+        ),
+        (
+            "followup_accepts_changed_binding",
+            "첫 호출 뒤 바인딩·계정이 바뀌어도 후속 호출을 이어 실행",
+            Cfg {
+                followup_accepts_changed_binding: true,
+                ..d()
+            },
+            &["P20"],
+        ),
+        (
+            "direct_bind_allows_open_chat",
+            "ownerOnlyChat이 꺼진 봇에 직접 API 바인딩 저장 허용",
+            Cfg {
+                direct_bind_allows_open_chat: true,
+                ..d()
+            },
+            &["P19"],
+        ),
+        (
+            "owner_only_off_allowed_with_direct",
+            "직접 API가 묶인 봇의 ownerOnlyChat 끄기 허용",
+            Cfg {
+                owner_only_off_allowed_with_direct: true,
+                ..d()
+            },
+            &["P19"],
+        ),
+        (
+            "installed_skips_allowlist",
+            "설치형 런타임 모델에 허용 목록 검사 없음",
+            Cfg {
+                installed_skips_allowlist: true,
+                ..d()
+            },
+            &["P4", "P17"],
+        ),
+        (
+            "installed_backup_off",
+            "설치형 런타임의 허용된 예비 계정 전환을 끔",
+            Cfg {
+                installed_backup_off: true,
+                ..d()
+            },
+            &["P17"],
+        ),
+        (
+            "installed_default_ignores_configured",
+            "설치형 default 요청이 providers.defaultModels 설정을 무시",
+            Cfg {
+                installed_default_ignores_configured: true,
+                ..d()
+            },
+            &["P17"],
+        ),
     ]
 }
 
@@ -1574,14 +1979,19 @@ fn main() -> ExitCode {
     for (id, text) in PROPS {
         println!("{id:<4} {text}");
     }
-    let design_violations: u64 = design.hits.values().map(|v| v.0).sum();
+    let design_violations: u64 = design
+        .hits
+        .values()
+        .chain(design.composed_hits.values())
+        .map(|v| v.0)
+        .sum();
     println!(
         "설계(effective_policy)  입력 {:>10}  반례 {}",
         design.inputs, design_violations
     );
     if design_violations != 0 {
         ok = false;
-        for (p, (n, w)) in &design.hits {
+        for (p, (n, w)) in design.hits.iter().chain(design.composed_hits.iter()) {
             println!("    {p}: {n}건 예: {w}");
         }
     }
@@ -1589,7 +1999,7 @@ fn main() -> ExitCode {
     let mut detected = 0usize;
     let mut covered: BTreeSet<&str> = BTreeSet::new();
     for ((name, text, _, expect), found) in vars.iter().zip(results.iter()) {
-        let got: BTreeSet<&str> = found.hits.keys().copied().collect();
+        let got: BTreeSet<&str> = found.props();
         let want: BTreeSet<&str> = expect.iter().copied().collect();
         let exact = got == want;
         if exact {
@@ -1600,8 +2010,9 @@ fn main() -> ExitCode {
         }
         let list = got.iter().copied().collect::<Vec<_>>().join(",");
         let total: u64 = found.hits.values().map(|v| v.0).sum();
+        let composed: u64 = found.composed_hits.values().map(|v| v.0).sum();
         println!(
-            "{name} {text}  입력 {:>10}  반례 {total}건: {}",
+            "{name} {text}  입력 {:>10}  반례 {total}건 (런타임 합성 판정 {composed}건): {}",
             found.inputs,
             if list.is_empty() { "없음" } else { &list }
         );
@@ -1611,7 +2022,7 @@ fn main() -> ExitCode {
             if exact { "일치" } else { "불일치" }
         );
         if trace {
-            for (p, (_, w)) in &found.hits {
+            for (p, (_, w)) in found.hits.iter().chain(found.composed_hits.iter()) {
                 println!("    {p} 예: {w}");
             }
         }
