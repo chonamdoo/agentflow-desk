@@ -976,6 +976,11 @@ data class AfOperationResponseDto(
 )
 
 @Serializable
+data class BotGenUiBlocksResponseDto(
+    val blocks: List<JsonObject> = emptyList(),
+)
+
+@Serializable
 data class GenUiSubmitRequestDto(
     val values: Map<String, String>,
 )
