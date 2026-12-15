@@ -1611,8 +1611,12 @@ async fn git_status_real_server_expands_untracked_dirs_hides_sensitive_paths_and
     #[cfg(unix)]
     {
         fs::write(repo.join("\"report.md\""), "quoted report\n").expect("write quoted report");
-        fs::write(repo.join("\\report.md"), "LEADING_BACKSLASH_REPORT_BODY\n")
-            .expect("write leading backslash report");
+        let leading_bs_name = format!("{}{}", '\\', "report.md");
+        fs::write(
+            repo.join(&leading_bs_name),
+            "LEADING_BACKSLASH_REPORT_BODY\n",
+        )
+        .expect("write leading backslash report");
         fs::write(repo.join("back\\slash.txt"), "LITERAL_BACKSLASH_BODY\n")
             .expect("write root literal backslash");
         fs::write(repo.join("a\\b.txt"), "bs-root\n").expect("write root backslash");
