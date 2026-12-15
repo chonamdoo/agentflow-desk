@@ -2,6 +2,80 @@ import XCTest
 
 final class ApprovalRealServerUITests: XCTestCase {
     @MainActor
+    func testToolApprovalVisualEvidence() throws {
+        continueAfterFailure = false
+        let app = XCUIApplication()
+        app.launchArguments = ["-AppleLanguages", "(ko)", "-AppleLocale", "ko_KR"]
+        let device = XCUIDevice.shared
+        let initialOrientation = device.orientation
+        defer { device.orientation = initialOrientation }
+        device.orientation = .portrait
+        app.launch()
+        let home = app.buttons.matching(NSPredicate(format: "label CONTAINS %@", "확인 필요")).firstMatch
+        if home.waitForExistence(timeout: 5), home.isHittable {
+            home.tap()
+        } else {
+            let tab = app.buttons.matching(NSPredicate(format: "label BEGINSWITH %@", "확인")).firstMatch
+            XCTAssertTrue(tab.waitForExistence(timeout: 5) && tab.isHittable)
+            tab.tap()
+        }
+        let row = app.buttons.matching(NSPredicate(format: "label CONTAINS %@", "Edit (medium)")).firstMatch
+        XCTAssertTrue(row.waitForExistence(timeout: 14))
+        func capture(_ name: String, controls: [XCUIElement] = []) {
+            let width = Int(app.frame.width.rounded())
+            let attachment = XCTAttachment(screenshot: XCUIScreen.main.screenshot())
+            attachment.name = "\(width)-\(name)"
+            attachment.lifetime = .keepAlways
+            add(attachment)
+            for e in controls {
+                print("AF1405_METRIC \(width) \(name) \(e.label) \(e.frame) hittable=\(e.isHittable)")
+            }
+        }
+        capture("inbox", controls: [row])
+        row.tap()
+        let approve = app.buttons.matching(NSPredicate(format: "label CONTAINS %@", "이번만 승인")).firstMatch
+        let reject = app.buttons["deny-open"].firstMatch
+        XCTAssertTrue(approve.waitForExistence(timeout: 6))
+        capture("detail", controls: [approve, reject])
+        if !approve.isHittable { app.swipeUp() }
+        approve.tap()
+        let once = app.buttons["이번 한 번 승인"].firstMatch
+        let cancel = app.buttons["취소"].firstMatch
+        XCTAssertTrue(cancel.waitForExistence(timeout: 5))
+        for orientation in [UIDeviceOrientation.portrait, .landscapeLeft] {
+            device.orientation = orientation
+            let rotated = NSPredicate { _, _ in (app.frame.width > app.frame.height) == orientation.isLandscape }
+            XCTAssertEqual(XCTWaiter.wait(for: [XCTNSPredicateExpectation(predicate: rotated, object: app)], timeout: 7), .completed)
+            capture("sheet-top", controls: [once, cancel])
+            if !cancel.isHittable { app.swipeUp() }
+            capture("sheet-actions", controls: [once, cancel])
+            XCTAssertTrue(cancel.isHittable)
+            if #available(iOS 17.0, *) {
+                try app.performAccessibilityAudit(for: [.sufficientElementDescription, .hitRegion, .textClipped])
+            }
+        }
+        cancel.tap()
+        XCTAssertTrue(cancel.waitForNonExistence(timeout: 5))
+        device.orientation = .portrait
+        if !reject.isHittable { app.swipeUp() }
+        reject.tap()
+        let field = app.descendants(matching: .any)["deny-reason-field"].firstMatch
+        XCTAssertTrue(field.waitForExistence(timeout: 5))
+        capture("deny")
+        field.tap()
+        field.typeText("QA")
+        let send = app.buttons["deny-send"].firstMatch
+        let dismiss = app.buttons["deny-cancel"].firstMatch
+        for orientation in [UIDeviceOrientation.portrait, .landscapeLeft] {
+            device.orientation = orientation
+            let keyboard = app.keyboards.firstMatch
+            XCTAssertTrue(keyboard.waitForExistence(timeout: 5))
+            capture("deny-keyboard", controls: [send, dismiss, keyboard])
+        }
+        device.orientation = .portrait
+    }
+
+    @MainActor
     func testDenialRemainsReachableWithKeyboard() throws {
         continueAfterFailure = false
         let app = XCUIApplication()
