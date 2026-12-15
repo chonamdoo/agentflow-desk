@@ -395,8 +395,12 @@ class BiometricPromptCoordinatorContractTest {
         }
 
         coordinator.requestDeepLinkAuth("A", 1L, "A", "")
+        assertEquals("A", host.activeOsPromptTitle)
+        assertEquals(0, host.postToMainCalls)
         coordinator.requestDeepLinkAuth("B", 2L, "B", "")
+        assertEquals(1, host.cancelCalls)
         host.simulateOsPromptError()
+        assertEquals(1, host.postToMainCalls)
         assertEquals(1, host.authenticateCalls)
         assertEquals(null, coordinator.activeDeepLinkGenerationForTest())
 
@@ -423,6 +427,44 @@ class BiometricPromptCoordinatorContractTest {
         host.drainMainPosts()
         assertEquals(1, host.authenticateCalls)
         assertEquals(null, coordinator.activeDeepLinkGenerationForTest())
+        coordinator.requestDeepLinkAuth("C", 3L, "C", "")
+        assertEquals(2, host.authenticateCalls)
+        assertEquals("C" to 3L, coordinator.activeDeepLinkGenerationForTest())
+        host.simulateOsPromptError()
+        assertEquals(null, coordinator.activeDeepLinkGenerationForTest())
+    }
+
+    @Test
+    fun pendingReplacementSurvivesRotationAndRejectsCompetingPrompts() {
+        val host = SimulatedAndroidXBiometricActivityHost(deferMainPosts = true)
+        val coordinator = ActivityBiometricCoordinator()
+        val completed = mutableListOf<String>()
+        fun attach() {
+            coordinator.attachHost(host.currentActivityToken(), host.factoryForCurrentActivity()) { ok, _, id, _ ->
+                if (ok) completed += id
+            }
+        }
+        attach()
+        coordinator.requestDeepLinkAuth("A", 1L, "A", "")
+        coordinator.requestDeepLinkAuth("B", 2L, "B", "")
+        host.simulateOsPromptError()
+        var shellResult: Boolean? = null
+        coordinator.requestShellAuth("Shell", "") { shellResult = it }
+        assertEquals(false, shellResult)
+        var signingFailed = false
+        val token = coordinator.requestHardwareSign("Sign", "", dummyCryptoObject()) { signingFailed = it.isFailure }
+        assertTrue(signingFailed)
+        assertEquals(null, token)
+        assertEquals(1, host.authenticateCalls)
+        coordinator.detachHost(host.currentActivityToken(), changingConfigurations = true)
+        host.rotateToNextActivity()
+        attach()
+        assertEquals("B" to 2L, coordinator.activeDeepLinkGenerationForTest())
+        host.drainMainPosts()
+        assertEquals(2, host.authenticateCalls)
+        assertEquals("B", host.activeOsPromptTitle)
+        host.simulateOsPromptSucceeded()
+        assertEquals(listOf("B"), completed)
     }
 
     @Test
