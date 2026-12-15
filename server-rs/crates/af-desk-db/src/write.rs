@@ -4630,6 +4630,8 @@ fn is_map_delete_container(path: &[&str]) -> bool {
     matches!(
         path,
         ["projects"]
+            | ["models", "custom"]
+            | ["models", "hidden"]
             | ["providers", "fallbacks"]
             | ["providers", "projects"]
             | ["providers", "projects", _]
@@ -4651,6 +4653,7 @@ fn merge_settings_value_at_path<'a>(base: &mut Value, patch: &'a Value, path: &m
             for (k, v) in p {
                 if v.is_null() {
                     if delete_on_null
+                        || (path.is_empty() && k == "appearance")
                         || b.get(k).is_some_and(Value::is_object)
                         || !b.contains_key(k)
                     {

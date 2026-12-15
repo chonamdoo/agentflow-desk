@@ -1911,7 +1911,7 @@ pub fn validate_settings_patch(patch: &Value) -> Result<(), DbError> {
                         message: "providers.disabled entries must be strings".to_string(),
                     });
                 };
-                if !is_known_provider_id(id) && !is_direct_api_runtime_id(id) {
+                if !crate::settings_contract::is_disable_target(id) {
                     return Err(DbError::InvalidInput {
                         code: "invalid_provider_id",
                         message: format!("Invalid provider ID in providers.disabled: {id}"),
@@ -2726,6 +2726,79 @@ mod tests {
 
     fn migrations_dir() -> PathBuf {
         crate::test_support::migrations_dir()
+    }
+
+    #[test]
+    fn malformed_map_keys_can_be_explicitly_removed_without_losing_siblings() {
+        let dir = temp_dir("settings-explicit-key-repair");
+        let db = DeskDb::open(&dir.join("agentflow.db"), Some(&migrations_dir())).unwrap();
+        let file = dir.join("settings.json");
+        let raw = json!({
+            "version":1, "appearance":7,
+            "models":{"custom":{"Bad Key":[], "agy":[{"id":"keep"}]},"hidden":{"Bad Key":[], "codex":["keep"]}},
+            "providers":{"fallbacks":{"bad_slot":[], "orchestrator":[]}, "projects":{"p":{"bad_slot":7}}}
+        });
+        let original = serde_json::to_vec(&raw).unwrap();
+        std::fs::write(&file, &original).unwrap();
+        assert!(
+            db.patch_settings_json(&dir, &json!({"theme":"light"}))
+                .is_err()
+        );
+        assert_eq!(std::fs::read(&file).unwrap(), original);
+        let repair = json!({
+            "appearance":null,
+            "models":{"custom":{"Bad Key":null},"hidden":{"Bad Key":null}},
+            "providers":{"fallbacks":{"bad_slot":null},"projects":{"p":{"bad_slot":null}}}
+        });
+        for _ in 0..2 {
+            db.patch_settings_json(&dir, &repair).unwrap();
+            let saved: Value = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+            assert_eq!(saved["models"]["custom"], json!({"agy":[{"id":"keep"}]}));
+            assert_eq!(saved["models"]["hidden"], json!({"codex":["keep"]}));
+            assert_eq!(saved["providers"]["fallbacks"], json!({"orchestrator":[]}));
+            assert_eq!(saved["providers"]["projects"]["p"], json!({}));
+            assert!(saved["appearance"].is_object());
+        }
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn damaged_limits_are_restrictive_and_direct_api_disables_round_trip() {
+        let ids = json!([
+            "anthropic-messages",
+            "openai-responses",
+            "google-generate-content"
+        ]);
+        let patch = json!({"providers":{"disabled":ids}});
+        validate_settings_patch(&patch).unwrap();
+        validate_merged_settings(&patch).unwrap();
+        assert_eq!(
+            project_settings_for_read(&patch)["providers"]["disabled"],
+            ids
+        );
+        let raw = json!({
+            "autonomy":{"ownerCap":7,"default":"invalid","unattendedCap":false},
+            "tokenSaver":{"roles":{"reviewer":"bad","agent":"lite"}},
+            "usage":{"prices":[1],"budgets":"bad"},
+            "providers":{"disabled":["unknown-slug","openai-responses"]}
+        });
+        let view = project_settings_for_read(&raw);
+        assert_eq!(read_owner_autonomy_cap(&view), Some("read_only"));
+        assert_eq!(read_unattended_autonomy_cap(&view), Some("read_only"));
+        assert_eq!(view["autonomy"]["default"], "read_only");
+        assert_eq!(
+            view["tokenSaver"]["roles"],
+            json!({"reviewer":null,"agent":"lite"})
+        );
+        assert_eq!(view["usage"], json!({"prices":[1],"budgets":[]}));
+        assert_eq!(view["providers"]["disabled"], json!(["openai-responses"]));
+        assert!(validate_merged_settings(&raw).is_err());
+        let scalar = project_settings_for_read(&json!({"autonomy":7}));
+        assert_eq!(read_owner_autonomy_cap(&scalar), Some("read_only"));
+        let reset =
+            project_settings_for_read(&json!({"autonomy":{"ownerCap":null,"default":"auto"}}));
+        assert_eq!(read_owner_autonomy_cap(&reset), None);
+        assert_eq!(reset["autonomy"]["default"], "auto");
     }
 
     #[test]

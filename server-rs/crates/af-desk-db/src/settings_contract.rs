@@ -299,6 +299,10 @@ fn validate_provider_slot_override(val: &Value, path: &str) -> Result<(), DbErro
     Ok(())
 }
 
+pub(crate) fn is_disable_target(id: &str) -> bool {
+    crate::settings::is_known_provider_id(id) || crate::settings::is_direct_api_runtime_id(id)
+}
+
 fn validate_providers_contract(
     providers: &Value,
     allow_map_null_deletes: bool,
@@ -311,13 +315,13 @@ fn validate_providers_contract(
     }
     if let Some(fallbacks) = obj.get("fallbacks") {
         for (slot, list) in require_object(fallbacks, "providers.fallbacks")? {
+            if allow_map_null_deletes && list.is_null() {
+                continue;
+            }
             if !is_valid_route_slot(slot) {
                 return Err(invalid_patch(format!(
                     "Invalid route slot in providers.fallbacks: '{slot}'"
                 )));
-            }
-            if allow_map_null_deletes && list.is_null() {
-                continue;
             }
             validate_model_ref_list(list, &format!("providers.fallbacks.{slot}"), 6)?;
         }
@@ -328,13 +332,13 @@ fn validate_providers_contract(
                 continue;
             }
             for (slot, slot_val) in require_object(entry, &format!("providers.projects.{pid}"))? {
+                if allow_map_null_deletes && slot_val.is_null() {
+                    continue;
+                }
                 if !is_valid_route_slot(slot) {
                     return Err(invalid_patch(format!(
                         "Invalid route slot in providers.projects.{pid}: '{slot}'"
                     )));
-                }
-                if allow_map_null_deletes && slot_val.is_null() {
-                    continue;
                 }
                 validate_provider_slot_override(
                     slot_val,
@@ -382,7 +386,7 @@ fn validate_providers_contract(
         };
         if !arr
             .iter()
-            .all(|v| v.as_str().is_some_and(is_valid_provider_id))
+            .all(|v| v.as_str().is_some_and(is_disable_target))
         {
             return Err(invalid_patch("Invalid entry in providers.disabled"));
         }
@@ -431,9 +435,12 @@ fn validate_utility_model_contract(val: &Value) -> Result<(), DbError> {
     Ok(())
 }
 
-fn validate_custom_models(custom: &Value) -> Result<(), DbError> {
+fn validate_custom_models(custom: &Value, allow_map_null_deletes: bool) -> Result<(), DbError> {
     for (provider, entries) in require_object(custom, "models.custom")? {
         if !is_valid_provider_id(provider) {
+            if allow_map_null_deletes && entries.is_null() {
+                continue;
+            }
             return Err(invalid_patch(format!(
                 "Invalid provider ID in models.custom: '{provider}'"
             )));
@@ -472,7 +479,7 @@ fn validate_custom_models(custom: &Value) -> Result<(), DbError> {
     Ok(())
 }
 
-fn validate_models_contract(val: &Value) -> Result<(), DbError> {
+fn validate_models_contract(val: &Value, allow_map_null_deletes: bool) -> Result<(), DbError> {
     let obj = require_object(val, "models")?;
     if let Some(favorites) = obj.get("favorites") {
         let Some(arr) = favorites.as_array() else {
@@ -485,6 +492,9 @@ fn validate_models_contract(val: &Value) -> Result<(), DbError> {
     if let Some(hidden) = obj.get("hidden") {
         for (provider, ids) in require_object(hidden, "models.hidden")? {
             if !is_valid_provider_id(provider) {
+                if allow_map_null_deletes && ids.is_null() {
+                    continue;
+                }
                 return Err(invalid_patch(format!(
                     "Invalid provider ID in models.hidden: '{provider}'"
                 )));
@@ -502,7 +512,7 @@ fn validate_models_contract(val: &Value) -> Result<(), DbError> {
         }
     }
     if let Some(custom) = obj.get("custom") {
-        validate_custom_models(custom)?;
+        validate_custom_models(custom, allow_map_null_deletes)?;
     }
     Ok(())
 }
@@ -942,7 +952,7 @@ fn validate_settings_contract_inner(
         validate_utility_model_contract(utility)?;
     }
     if let Some(models) = root.get("models") {
-        validate_models_contract(models)?;
+        validate_models_contract(models, allow_map_null_deletes)?;
     }
     if let Some(followups) = root.get("followups") {
         validate_followups_contract(followups)?;
@@ -1227,7 +1237,7 @@ fn sanitize_providers(root: &mut Map<String, Value>) {
             let mut seen = HashSet::with_capacity(arr.len());
             arr.retain(|v| {
                 v.as_str()
-                    .filter(|s| is_valid_provider_id(s))
+                    .filter(|s| is_disable_target(s))
                     .is_some_and(|s| seen.insert(s.to_owned()))
             });
         } else {
@@ -1507,16 +1517,11 @@ fn sanitize_token_saver(root: &mut Map<String, Value>) {
     }
     if let Some(roles) = obj.get_mut("roles") {
         if let Some(r_obj) = roles.as_object_mut() {
-            for key in ["orchestrator", "pm", "agent"] {
-                if let Some(v) = r_obj.get(key)
-                    && !v.is_null()
-                {
-                    if let Some(level) = v.as_str().and_then(TokenSaverLevel::parse) {
-                        r_obj.insert(key.to_string(), Value::String(level.as_str().into()));
-                    } else {
-                        r_obj.insert(key.to_string(), Value::Null);
-                    }
-                }
+            for value in r_obj.values_mut() {
+                *value = value
+                    .as_str()
+                    .and_then(TokenSaverLevel::parse)
+                    .map_or(Value::Null, |level| Value::String(level.as_str().into()));
             }
         } else {
             obj.remove("roles");
@@ -1609,34 +1614,30 @@ pub(crate) fn sanitize_settings_contract_for_read(settings: &mut Value) {
     };
     if let Some(autonomy) = root.get_mut("autonomy") {
         if let Some(obj) = autonomy.as_object_mut() {
-            if let Some(def) = obj.get("default")
-                && def
-                    .as_str()
-                    .and_then(|s| normalize_autonomy_level(Some(s)))
-                    .is_none()
-            {
-                obj.insert("default".to_string(), Value::String("auto".to_string()));
-            } else if let Some(norm) = obj
-                .get("default")
-                .and_then(Value::as_str)
-                .and_then(|s| normalize_autonomy_level(Some(s)))
-            {
-                obj.insert("default".to_string(), Value::String(norm.to_string()));
-            }
-            for field in ["ownerCap", "unattendedCap"] {
-                if let Some(val) = obj.get(field)
-                    && !val.is_null()
+            for field in ["default", "ownerCap", "unattendedCap"] {
+                if let Some(val) = obj.get_mut(field)
+                    && (field == "default" || !val.is_null())
                 {
-                    if let Some(norm) = val.as_str().and_then(|s| normalize_autonomy_level(Some(s)))
-                    {
-                        obj.insert(field.to_string(), Value::String(norm.to_string()));
-                    } else {
-                        obj.remove(field);
-                    }
+                    let level = normalize_autonomy_level(val.as_str()).unwrap_or("read_only");
+                    *val = Value::String(level.into());
                 }
             }
         } else {
-            root.insert("autonomy".to_string(), json!({ "default": "auto" }));
+            *autonomy =
+                json!({"default":"read_only","ownerCap":"read_only","unattendedCap":"read_only"});
+        }
+    }
+    if let Some(usage) = root.get_mut("usage") {
+        if let Some(obj) = usage.as_object_mut() {
+            for field in ["budgets", "prices"] {
+                if let Some(v) = obj.get_mut(field)
+                    && !v.is_array()
+                {
+                    *v = json!([]);
+                }
+            }
+        } else {
+            *usage = json!({"budgets":[], "prices":[]});
         }
     }
     sanitize_providers(root);

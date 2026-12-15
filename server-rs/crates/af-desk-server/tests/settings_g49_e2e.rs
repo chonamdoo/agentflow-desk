@@ -1743,147 +1743,150 @@ async fn g3_projects_override_controls_session_provider_and_autonomy() {
 }
 
 #[tokio::test]
-async fn g3_corrupted_model_history_syncs_all_profiles_and_guards_concurrent_patch() {
+async fn g3_corrupted_model_history_syncs_each_provider_and_guards_concurrent_patch() {
     for provider in ["claude", "codex", "agy"] {
-        for profile in ["desktop", "mobile"] {
-            let root = unique_temp_dir(&format!("g3-corrupt-{provider}-{profile}"));
-            let data_dir = root.join("data");
-            let lock_dir = root.join("lock");
-            fs::create_dir_all(&data_dir).expect("data");
-            fs::create_dir_all(&lock_dir).expect("lock");
-            let file = data_dir.join("settings.json");
-            let legacy = json!({
+        let root = unique_temp_dir(&format!("g3-corrupt-{provider}"));
+        let data_dir = root.join("data");
+        let lock_dir = root.join("lock");
+        fs::create_dir_all(&data_dir).expect("data");
+        fs::create_dir_all(&lock_dir).expect("lock");
+        let file = data_dir.join("settings.json");
+        let legacy = json!({
+            "version": 1,
+            "theme": "dark",
+            "setupCompleted": true,
+            "providers": {
+                "orchestrator": { "provider": provider, "model": 7, "effort": "high" }
+            },
+            "utilityModel": {
+                "provider": provider,
+                "model": 7,
+                "jobs": { "followups": false }
+            },
+            "models": {
+                "custom": { provider: ["legacy-str", { "id": "keep-obj", "label": "Keep" }] },
+                "hidden": { provider: [7, "hidden-ok"] },
+                "favorites": [
+                    { "provider": provider, "model": "fav-ok", "effort": "high" },
+                    { "provider": provider, "model": "" }
+                ]
+            }
+        });
+        fs::write(&file, legacy.to_string()).expect("seed corrupted settings");
+
+        let srv = spawn_server(test_config(data_dir.clone(), lock_dir.clone()), None)
+            .await
+            .expect("spawn server");
+        let port = srv.port();
+
+        let disk_after_boot: Value =
+            serde_json::from_slice(&fs::read(&file).expect("read after boot")).expect("json");
+        assert_eq!(disk_after_boot["utilityModel"]["model"], json!(7));
+        assert_eq!(
+            disk_after_boot["models"]["custom"][provider][0],
+            json!("legacy-str")
+        );
+        let raw_after_boot = fs::read_to_string(&file).expect("raw after boot");
+
+        let (st_snap, snap) = http_req(port, Method::GET, "/api/snapshot", None).await;
+        assert_eq!(st_snap, StatusCode::OK, "{snap}");
+        assert_eq!(
+            snap["settings"]["utilityModel"]["provider"],
+            json!(provider)
+        );
+        assert_eq!(snap["settings"]["utilityModel"]["model"], Value::Null);
+        assert_eq!(
+            snap["settings"]["utilityModel"]["jobs"]["followups"],
+            json!(false)
+        );
+        assert_eq!(
+            snap["settings"]["providers"]["orchestrator"]["model"],
+            Value::Null
+        );
+        assert_eq!(
+            snap["settings"]["models"]["custom"][provider],
+            json!([{ "id": "legacy-str" }, { "id": "keep-obj", "label": "Keep" }])
+        );
+        assert_eq!(
+            snap["settings"]["models"]["hidden"][provider],
+            json!(["hidden-ok"])
+        );
+        assert_eq!(
+            snap["settings"]["models"]["favorites"],
+            json!([{ "provider": provider, "model": "fav-ok", "effort": "high" }])
+        );
+        assert_eq!(
+            fs::read_to_string(&file).expect("disk unchanged after read"),
+            raw_after_boot
+        );
+
+        let (st_partial, err_partial) = http_req(
+            port,
+            Method::PATCH,
+            "/api/settings",
+            Some(json!({ "utilityModel": { "jobs": { "sessionTitles": false } } })),
+        )
+        .await;
+        assert_eq!(st_partial, StatusCode::BAD_REQUEST, "{err_partial}");
+        assert_eq!(err_partial["error"]["code"], "invalid_settings_patch");
+        assert_eq!(
+            fs::read_to_string(&file).expect("disk unchanged after rejected partial patch"),
+            raw_after_boot
+        );
+
+        let (st_repair, repaired) = http_req(
+            port,
+            Method::PATCH,
+            "/api/settings",
+            Some(json!({
                 "version": 1,
-                "theme": "dark",
-                "setupCompleted": true,
-                "providers": {
-                    "orchestrator": { "provider": provider, "model": 7, "effort": "high" }
-                },
-                "utilityModel": {
-                    "provider": provider,
-                    "model": 7,
-                    "jobs": { "followups": false }
-                },
+                "schemaVersion": 1,
+                "providers": { "orchestrator": { "model": null } },
+                "utilityModel": { "model": null },
                 "models": {
-                    "custom": { provider: ["legacy-str", { "id": "keep-obj", "label": "Keep" }] },
-                    "hidden": { provider: [7, "hidden-ok"] },
-                    "favorites": [
-                        { "provider": provider, "model": "fav-ok", "effort": "high" },
-                        { "provider": provider, "model": "" }
-                    ]
+                    "custom": { provider: [{ "id": "repaired-id", "label": "Repaired" }] },
+                    "hidden": { provider: ["hidden-ok"] },
+                    "favorites": [{ "provider": provider, "model": "fav-ok", "effort": "high" }]
                 }
-            });
-            fs::write(&file, legacy.to_string()).expect("seed corrupted settings");
+            })),
+        )
+        .await;
+        assert_eq!(st_repair, StatusCode::OK, "{repaired}");
+        assert_eq!(repaired["utilityModel"]["jobs"]["followups"], json!(false));
 
-            let srv = spawn_server(test_config(data_dir.clone(), lock_dir.clone()), None)
-                .await
-                .expect("spawn server");
-            let port = srv.port();
-
-            let disk_after_boot: Value =
-                serde_json::from_slice(&fs::read(&file).expect("read after boot")).expect("json");
-            assert_eq!(disk_after_boot["utilityModel"]["model"], json!(7));
-            assert_eq!(
-                disk_after_boot["models"]["custom"][provider][0],
-                json!("legacy-str")
-            );
-            let raw_after_boot = fs::read_to_string(&file).expect("raw after boot");
-
-            let (st_snap, snap) = http_req(port, Method::GET, "/api/snapshot", None).await;
-            assert_eq!(st_snap, StatusCode::OK, "{snap}");
-            assert_eq!(
-                snap["settings"]["utilityModel"]["provider"],
-                json!(provider)
-            );
-            assert_eq!(snap["settings"]["utilityModel"]["model"], Value::Null);
-            assert_eq!(
-                snap["settings"]["utilityModel"]["jobs"]["followups"],
-                json!(false)
-            );
-            assert_eq!(
-                snap["settings"]["providers"]["orchestrator"]["model"],
-                Value::Null
-            );
-            assert_eq!(
-                snap["settings"]["models"]["custom"][provider],
-                json!([{ "id": "legacy-str" }, { "id": "keep-obj", "label": "Keep" }])
-            );
-            assert_eq!(
-                snap["settings"]["models"]["hidden"][provider],
-                json!(["hidden-ok"])
-            );
-            assert_eq!(
-                snap["settings"]["models"]["favorites"],
-                json!([{ "provider": provider, "model": "fav-ok", "effort": "high" }])
-            );
-            assert_eq!(
-                fs::read_to_string(&file).expect("disk unchanged after read"),
-                raw_after_boot
-            );
-
-            let (st_partial, err_partial) = http_req(
+        let (r_bad1, r_bad2, r_good, r_snap) = tokio::join!(
+            http_req(
+                port,
+                Method::PATCH,
+                "/api/settings",
+                Some(json!({ "utilityModel": { "model": 7 } })),
+            ),
+            http_req(
+                port,
+                Method::PATCH,
+                "/api/settings",
+                Some(json!({ "models": { "custom": { provider: ["bad-race"] } } })),
+            ),
+            http_req(
                 port,
                 Method::PATCH,
                 "/api/settings",
                 Some(json!({ "utilityModel": { "jobs": { "sessionTitles": false } } })),
-            )
-            .await;
-            assert_eq!(st_partial, StatusCode::BAD_REQUEST, "{err_partial}");
-            assert_eq!(err_partial["error"]["code"], "invalid_settings_patch");
-            assert_eq!(
-                fs::read_to_string(&file).expect("disk unchanged after rejected partial patch"),
-                raw_after_boot
-            );
+            ),
+            http_req(port, Method::GET, "/api/snapshot", None),
+        );
+        assert_eq!(r_bad1.0, StatusCode::BAD_REQUEST, "{:?}", r_bad1.1);
+        assert_eq!(r_bad2.0, StatusCode::BAD_REQUEST, "{:?}", r_bad2.1);
+        assert_eq!(r_good.0, StatusCode::OK, "{:?}", r_good.1);
+        assert_eq!(r_snap.0, StatusCode::OK, "{:?}", r_snap.1);
 
-            let (st_repair, repaired) = http_req(
-                port,
-                Method::PATCH,
-                "/api/settings",
-                Some(json!({
-                    "version": 1,
-                    "schemaVersion": 1,
-                    "providers": { "orchestrator": { "model": null } },
-                    "utilityModel": { "model": null },
-                    "models": {
-                        "custom": { provider: [{ "id": "repaired-id", "label": "Repaired" }] },
-                        "hidden": { provider: ["hidden-ok"] },
-                        "favorites": [{ "provider": provider, "model": "fav-ok", "effort": "high" }]
-                    }
-                })),
-            )
-            .await;
-            assert_eq!(st_repair, StatusCode::OK, "{repaired}");
-            assert_eq!(repaired["utilityModel"]["jobs"]["followups"], json!(false));
-
-            let (r_bad1, r_bad2, r_good, r_snap) = tokio::join!(
-                http_req(
-                    port,
-                    Method::PATCH,
-                    "/api/settings",
-                    Some(json!({ "utilityModel": { "model": 7 } })),
-                ),
-                http_req(
-                    port,
-                    Method::PATCH,
-                    "/api/settings",
-                    Some(json!({ "models": { "custom": { provider: ["bad-race"] } } })),
-                ),
-                http_req(
-                    port,
-                    Method::PATCH,
-                    "/api/settings",
-                    Some(json!({ "utilityModel": { "jobs": { "sessionTitles": false } } })),
-                ),
-                http_req(port, Method::GET, "/api/snapshot", None),
-            );
-            assert_eq!(r_bad1.0, StatusCode::BAD_REQUEST, "{:?}", r_bad1.1);
-            assert_eq!(r_bad2.0, StatusCode::BAD_REQUEST, "{:?}", r_bad2.1);
-            assert_eq!(r_good.0, StatusCode::OK, "{:?}", r_good.1);
-            assert_eq!(r_snap.0, StatusCode::OK, "{:?}", r_snap.1);
-
-            srv.shutdown().await;
-            let _ = fs::remove_dir_all(&root);
-        }
+        let saved: Value = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
+        assert_eq!(saved["models"]["custom"][provider][0]["id"], "repaired-id");
+        assert_eq!(saved["utilityModel"]["model"], Value::Null);
+        assert_eq!(saved["utilityModel"]["jobs"]["sessionTitles"], false);
+        assert_eq!(saved["utilityModel"]["jobs"]["followups"], false);
+        srv.shutdown().await;
+        let _ = fs::remove_dir_all(&root);
     }
 }
 
