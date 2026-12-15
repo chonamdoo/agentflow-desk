@@ -2407,6 +2407,29 @@ struct RoomDelivery {
     pending: Option<crate::room_outbox::Preview>,
     error: Option<String>,
     draft: Option<(String, Vec<ComposerAttachment>)>,
+    submitted: Option<(String, Vec<ComposerAttachment>)>,
+}
+
+impl RoomDelivery {
+    fn settle_submitted(
+        &mut self,
+        saved: bool,
+        pending_attachments: &[ComposerAttachment],
+        last_working_attachments_by_bot: &HashMap<String, Vec<ComposerAttachment>>,
+    ) {
+        let Some(submitted) = self.submitted.take() else {
+            return;
+        };
+        if !saved && self.draft.is_none() {
+            self.draft = Some(submitted);
+            return;
+        }
+        cleanup_unreferenced_clipboard_attachments(
+            &submitted.1,
+            pending_attachments,
+            last_working_attachments_by_bot,
+        );
+    }
 }
 pub type RoomHaltBotHandler = Arc<dyn Fn(String, Option<String>) + Send + Sync>;
 
@@ -5945,15 +5968,11 @@ impl BotsPane {
         {
             delivery.sending = false;
             delivery.suspended = true;
-            if issued.saved
-                && let Some((_, files)) = delivery.draft.take()
-            {
-                cleanup_unreferenced_clipboard_attachments(
-                    &files,
-                    &self.pending_attachments,
-                    &self.last_working_attachments_by_bot,
-                );
-            }
+            delivery.settle_submitted(
+                issued.saved,
+                &self.pending_attachments,
+                &self.last_working_attachments_by_bot,
+            );
         }
     }
 
@@ -5999,7 +6018,10 @@ impl BotsPane {
                         &self.last_working_attachments_by_bot,
                     );
                 }
-                if let Some((_, files)) = delivery.draft.take() {
+                for (_, files) in [delivery.draft.take(), delivery.submitted.take()]
+                    .into_iter()
+                    .flatten()
+                {
                     cleanup_unreferenced_clipboard_attachments(
                         &files,
                         &self.pending_attachments,
@@ -6027,13 +6049,11 @@ impl BotsPane {
                 delivery.pending = None;
             }
         }
-        if consumed && let Some((_, attachments)) = delivery.draft.take() {
-            cleanup_unreferenced_clipboard_attachments(
-                &attachments,
-                &self.pending_attachments,
-                &self.last_working_attachments_by_bot,
-            );
-        }
+        delivery.settle_submitted(
+            consumed,
+            &self.pending_attachments,
+            &self.last_working_attachments_by_bot,
+        );
         self.restore_room_draft();
         cx.notify();
     }
@@ -7215,9 +7235,10 @@ impl BotsPane {
             let send_attachments = attachments.clone();
             let (send_mode, turn_seq) =
                 take_room_send_request_params(&mut self.room_send_mode_by_room, &room, is_running);
-            if let Some(delivery) = self.room_deliveries.get_mut(&room_id) {
-                delivery.draft = Some((raw, attachments));
-            }
+            let was_sending = self
+                .room_deliveries
+                .get(&room_id)
+                .is_some_and(|delivery| delivery.sending);
             self.composer_scroll_y = px(0.0);
             self.error_message = None;
             self.pending_scroll_to_bottom = true;
@@ -7226,7 +7247,7 @@ impl BotsPane {
             let reply_target = self.effective_room_reply_target(&room);
             self.room_reply_picker_open = false;
             self.submit_room_action(
-                room_id,
+                room_id.clone(),
                 crate::room_outbox::Action::Send(
                     SendRoomMessageRequest {
                         content: outgoing,
@@ -7241,6 +7262,13 @@ impl BotsPane {
                     send_attachments,
                 ),
             );
+            if let Some(delivery) = self.room_deliveries.get_mut(&room_id) {
+                if !was_sending && delivery.sending {
+                    delivery.submitted = Some((raw, attachments));
+                } else {
+                    delivery.draft = Some((raw, attachments));
+                }
+            }
             cx.notify();
             return;
         }
@@ -25607,5 +25635,56 @@ mod bot_tone_picker_tests {
         assert!(!zip_b64.is_empty());
 
         let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn settling_a_room_send_keeps_drafts_that_were_not_submitted() {
+        let none = HashMap::new();
+        let parked = ("아직 보내지 않은 초안".to_string(), Vec::new());
+        let sent = ("보낸 메시지".to_string(), Vec::new());
+
+        let mut inline_choice = RoomDelivery {
+            draft: Some(parked.clone()),
+            ..Default::default()
+        };
+        inline_choice.settle_submitted(true, &[], &none);
+        assert_eq!(
+            inline_choice.draft.as_ref().map(|d| d.0.as_str()),
+            Some("아직 보내지 않은 초안")
+        );
+
+        let mut saved = RoomDelivery {
+            draft: Some(parked.clone()),
+            submitted: Some(sent.clone()),
+            ..Default::default()
+        };
+        saved.settle_submitted(true, &[], &none);
+        assert_eq!(
+            saved.draft.as_ref().map(|d| d.0.as_str()),
+            Some("아직 보내지 않은 초안")
+        );
+        assert!(saved.submitted.is_none());
+
+        let mut failed = RoomDelivery {
+            submitted: Some(sent.clone()),
+            ..Default::default()
+        };
+        failed.settle_submitted(false, &[], &none);
+        assert_eq!(
+            failed.draft.as_ref().map(|d| d.0.as_str()),
+            Some("보낸 메시지")
+        );
+        assert!(failed.submitted.is_none());
+
+        let mut failed_after_parking = RoomDelivery {
+            draft: Some(parked),
+            submitted: Some(sent),
+            ..Default::default()
+        };
+        failed_after_parking.settle_submitted(false, &[], &none);
+        assert_eq!(
+            failed_after_parking.draft.as_ref().map(|d| d.0.as_str()),
+            Some("아직 보내지 않은 초안")
+        );
     }
 }
