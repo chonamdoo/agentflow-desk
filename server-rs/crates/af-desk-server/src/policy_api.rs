@@ -357,39 +357,3 @@ pub(crate) fn evaluate(
     let settings = settings::try_read_settings_json(data_dir)?;
     context(db, data_dir, &settings, mode, grant).evaluate(target)
 }
-
-pub(crate) struct SessionModelProbe<'a> {
-    pub(crate) provider: &'a str,
-    pub(crate) model: Option<&'a str>,
-    pub(crate) account_id: Option<&'a str>,
-    pub(crate) project_id: Option<&'a str>,
-    pub(crate) role: &'a str,
-}
-
-pub(crate) fn session_model_not_allowed(
-    db: &DeskDb,
-    data_dir: &Path,
-    mode: HostMode,
-    grant: ElevationGrant,
-    probe: &SessionModelProbe<'_>,
-) -> Result<bool, DbError> {
-    let target = Target {
-        provider: probe.provider.to_string(),
-        surface: Surface::Session,
-        model: probe.model.map(str::to_string),
-        account_id: probe.account_id.map(str::to_string),
-        autonomy: None,
-        project_id: probe.project_id.map(str::to_string),
-        write_target: None,
-        cwd: None,
-        worktree_path: None,
-        role: Some(probe.role.to_string()),
-        parent_session_id: None,
-        plan_mode: None,
-        automation_id: None,
-    };
-    Ok(match evaluate(db, data_dir, mode, grant, &target)? {
-        Evaluation::Slot(slot) => slot["code"] == PolicyDenyReason::ModelNotAllowed.as_str(),
-        Evaluation::CapabilityUnavailable(..) => false,
-    })
-}

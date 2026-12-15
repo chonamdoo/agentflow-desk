@@ -2169,6 +2169,22 @@ pub(crate) fn provider_policy_input(
     }
 }
 
+pub(crate) fn session_patch_model_not_allowed(
+    db: &DeskDb,
+    data_dir: &Path,
+    provider: &str,
+    model: Option<&str>,
+    account: Option<&str>,
+) -> bool {
+    seed_provider_policy_logged(db, data_dir, "session_patch");
+    let settings = read_settings_json(data_dir);
+    let input = build_model_resolution_input(&settings, provider, model, account, true, Vec::new());
+    matches!(
+        af_protocol::policy::resolve_model(&input),
+        Err(PolicyDenyReason::ModelNotAllowed)
+    )
+}
+
 pub fn enforce_provider_policy(
     params: ProviderPolicyParams<'_>,
 ) -> Result<EnforcedProviderPolicy, PolicyDenyReason> {
