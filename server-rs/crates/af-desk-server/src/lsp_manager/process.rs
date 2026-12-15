@@ -190,6 +190,45 @@ fn run_ps_rss(args: &[&str]) -> Option<u64> {
     saw_any.then(|| total_kib.saturating_mul(1024))
 }
 
+pub(crate) const SAFE_LSP_CHILD_ENV_KEYS: [&str; 9] = [
+    "PATH",
+    "HOME",
+    "USER",
+    "LANG",
+    "RUSTUP_HOME",
+    "CARGO_HOME",
+    "JAVA_HOME",
+    "NODE_PATH",
+    "DEVELOPER_DIR",
+];
+
+pub(crate) fn apply_safe_std_child_env(
+    cmd: &mut std::process::Command,
+    path_override: Option<&std::ffi::OsString>,
+) {
+    cmd.env_clear().env("LC_ALL", "C");
+    for inherited in SAFE_LSP_CHILD_ENV_KEYS {
+        if inherited == "PATH"
+            && let Some(override_path) = path_override
+        {
+            cmd.env("PATH", override_path);
+            continue;
+        }
+        if let Some(val) = env::var_os(inherited) {
+            cmd.env(inherited, val);
+        }
+    }
+}
+
+pub(crate) fn apply_safe_tokio_child_env(cmd: &mut Command) {
+    cmd.env_clear().env("LC_ALL", "C");
+    for inherited in SAFE_LSP_CHILD_ENV_KEYS {
+        if let Some(val) = env::var_os(inherited) {
+            cmd.env(inherited, val);
+        }
+    }
+}
+
 pub struct LspChildProcess {
     child: Child,
     pid: u32,
@@ -216,28 +255,10 @@ impl LspChildProcess {
         })?;
 
         let mut cmd = Command::new(binary);
-        cmd.args(args)
-            .current_dir(worktree_root.path())
-            .env_clear()
-            .env("XDG_CACHE_HOME", &cache_dir)
-            .env("TMPDIR", &tmp_dir)
-            .env("LC_ALL", "C");
-
-        for inherited in [
-            "PATH",
-            "HOME",
-            "USER",
-            "LANG",
-            "RUSTUP_HOME",
-            "CARGO_HOME",
-            "JAVA_HOME",
-            "NODE_PATH",
-            "DEVELOPER_DIR",
-        ] {
-            if let Some(val) = env::var_os(inherited) {
-                cmd.env(inherited, val);
-            }
-        }
+        cmd.args(args).current_dir(worktree_root.path());
+        apply_safe_tokio_child_env(&mut cmd);
+        cmd.env("XDG_CACHE_HOME", &cache_dir)
+            .env("TMPDIR", &tmp_dir);
 
         #[cfg(unix)]
         cmd.process_group(0);

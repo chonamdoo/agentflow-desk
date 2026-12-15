@@ -3,11 +3,14 @@ import {
   BOT_BROWSER_READ_CAPABILITY,
   type BotRealtimeEvent,
   isBotEnvelope,
+  type MaterialRef,
+  type PatchBotResultChecklistItemRequest,
   type StopReason,
   type VerifiedScopeReceipt,
   type WorkBoardSnapshot,
   type WorkBoardStreamMessage,
 } from "@codeden/contracts";
+import { QueryClient, QueryClientContext, useQueries } from "@tanstack/react-query";
 import { useRouter } from "@tanstack/react-router";
 import { ArrowUp, ChevronDown, Plus, Square } from "lucide-react";
 import {
@@ -16,6 +19,7 @@ import {
   type FormEvent,
   type KeyboardEvent,
   useCallback,
+  useContext,
   useEffect,
   useId,
   useLayoutEffect,
@@ -25,6 +29,7 @@ import {
   useSyncExternalStore,
 } from "react";
 import { toast } from "sonner";
+import { MaterialDraftBanner } from "@/components/project-materials-panel";
 import { StarterOverwriteDialog } from "@/components/starter-overwrite-dialog";
 import { Markdown } from "@/components/thread/markdown";
 import { WorkingCard, WorkingRoom, type WorkingRoomItem } from "@/components/thread/working-card";
@@ -54,10 +59,19 @@ import {
 } from "@/components/ui/fsm";
 import { GenUiSurface, normalizeServerGenUiBlock } from "@/components/ui/genui";
 import type { CodeDenClient } from "@/lib/api";
+import { isCapabilityAvailable } from "@/lib/capabilities";
 import { useCommitRoomCardMutation } from "@/lib/decision-queries";
 import { useI18n } from "@/lib/i18n";
 import { applySuggestionDraftText, getStarterCopy } from "@/lib/new-session-starters";
 import { isClientDisconnected, offlineActionErrorMessage } from "@/lib/offline-guard";
+import {
+  type BlockedMaterialSend,
+  classifyMaterialApiError,
+  formatChecklistErrorMessage,
+  getProjectMaterialsCopy,
+  type MaterialDraftRef,
+  toWireMaterialRef,
+} from "@/lib/project-materials";
 import { useOptionalSnapshotData } from "@/lib/queries";
 import { onBotEvent, onLiveEvent } from "@/lib/realtime";
 import { type BotDraftHandle, useBotDraftStore } from "@/stores/bot-drafts";
@@ -137,15 +151,19 @@ import {
 import {
   type BotChatMessageRow,
   type BotGenUiBlockRow,
+  type BotResultChecklistResult,
   type BotRoomMessageRow,
   type BotRunSummaryRow,
   type BotWriteMode,
   type CommitRoomCardPayload,
   type CommitRoomCardResult,
+  checkRoomDelivery,
   commitRoomCard,
+  fetchBotResultChecklist,
   type PostBotRoomMessagePayload,
   type PostBotRoomMessageResult,
   patchBot,
+  patchBotResultChecklistItem,
   postBotRoomMessage,
   postResolveBotBrowserWall,
   type RoomActionKind,
@@ -162,6 +180,10 @@ import { useRoomOutbox } from "./use-room-outbox";
 import { WorkflowBuilder } from "./workflow-builder";
 
 export type BotInspectorTab = "overview" | "permissions" | "history";
+
+const fallbackChecklistQueryClient = new QueryClient({
+  defaultOptions: { queries: { retry: false } },
+});
 
 export interface LiveComputerFrame {
   readonly seq?: number;
@@ -365,14 +387,35 @@ export interface BotWorkspaceProps {
   readonly roomWorkingItems?: readonly WorkingRoomItem[];
   readonly onStopRoom?: (roomId: string, turnSeq?: number) => void;
   readonly genUiBlocks?: readonly BotGenUiBlockRow[];
+  readonly activeConversationId?: string | null;
   readonly onSubmitGenUiForm?: (
     botId: string,
     blockId: string,
     values: Record<string, string>,
   ) => Promise<void> | void;
+  readonly onLoadResultChecklist?: (
+    botId: string,
+    blockId: string,
+    signal?: AbortSignal,
+  ) => Promise<BotResultChecklistResult>;
+  readonly onToggleResultChecklistItem?: (
+    botId: string,
+    blockId: string,
+    itemId: string,
+    body: PatchBotResultChecklistItemRequest,
+  ) => Promise<BotResultChecklistResult>;
+  readonly botMaterialRef?: MaterialDraftRef | null;
+  readonly onChangeBotMaterialRef?: (material: MaterialDraftRef | null) => void;
+  readonly roomMaterialRef?: MaterialDraftRef | null;
+  readonly onChangeRoomMaterialRef?: (material: MaterialDraftRef | null) => void;
   readonly runBusy?: boolean;
   readonly estopActive?: boolean;
-  readonly onRunBot?: (botId: string, prompt: string, projectId?: string) => unknown;
+  readonly onRunBot?: (
+    botId: string,
+    prompt: string,
+    projectId?: string,
+    materialRef?: MaterialRef,
+  ) => unknown;
   readonly onToggleRoutine?: (botId: string, routineId: string, paused: boolean) => void;
   readonly onOpenCreateBot?: () => void;
   readonly boardSnapshot?: WorkBoardSnapshot | null;
@@ -467,6 +510,28 @@ export function isHaltedRoom(room: Pick<BotRoomSummary, "activeChainStatus" | "s
     normalizedState === "HALTED_BUDGET" ||
     normalizedState === "ESTOPPED" ||
     normalizedState === "HALTED"
+  );
+}
+
+function matchesRoomAttachments(
+  draft: ComposerAttachment[],
+  sent: NonNullable<PostBotRoomMessagePayload["attachments"]>,
+) {
+  return (
+    draft.length === sent.length &&
+    toInputAttachments(draft).every((item, index) => {
+      const other = sent[index];
+      return (
+        item.type === other?.type &&
+        item.name === other.name &&
+        item.mediaType === other.mediaType &&
+        ((!item.source && !other.source) ||
+          (item.source?.type === "base64" &&
+            other.source?.type === "base64" &&
+            item.source.data === other.source.data)) &&
+        (item.type !== "file" || (other.type === "file" && item.path === other.path))
+      );
+    })
   );
 }
 
@@ -1019,7 +1084,14 @@ export function BotWorkspace({
   roomWorkingItems,
   onStopRoom,
   genUiBlocks = [],
+  activeConversationId = null,
   onSubmitGenUiForm,
+  onLoadResultChecklist,
+  onToggleResultChecklistItem,
+  botMaterialRef = null,
+  onChangeBotMaterialRef,
+  roomMaterialRef = null,
+  onChangeRoomMaterialRef,
   runBusy = false,
   estopActive = false,
   onRunBot,
@@ -1053,6 +1125,7 @@ export function BotWorkspace({
   const mentionListId = useId();
   const runPromptRef = useRef<HTMLTextAreaElement>(null);
   const roomPromptRef = useRef<HTMLTextAreaElement>(null);
+  const roomPromptRevision = useRef(0);
   const roomFileInputRef = useRef<HTMLInputElement>(null);
   const roomReplyTriggerRef = useRef<HTMLButtonElement>(null);
   const botRunsListRef = useRef<HTMLDivElement>(null);
@@ -1140,7 +1213,7 @@ export function BotWorkspace({
   const promptLocked = authLocked || promptEpoch !== draftEpoch;
   const [pendingStarter, setPendingStarter] = useState<string | null>(null);
   const [starterUndo, setStarterUndo] = useState<{ before: string; after: string } | null>(null);
-  const composingPrompt = useRef(false);
+  const composingPrompt = useRef<BotDraftHandle | null>(null);
   const [slashDismissedAt, setSlashDismissedAt] = useState<number | null>(null);
   const [slashActive, setSlashActive] = useState(0);
   const [mentionDismissedAt, setMentionDismissedAt] = useState<number | null>(null);
@@ -1306,7 +1379,7 @@ export function BotWorkspace({
     void selectedView;
     void promptLocked;
     setPendingStarter(null);
-    composingPrompt.current = false;
+    composingPrompt.current = null;
     setRoomReplyMenuOpen(false);
     setRoomDragging(false);
   }, [activeBotId, selectedView, promptLocked]);
@@ -1317,6 +1390,7 @@ export function BotWorkspace({
   );
 
   const runPromptInputDisabled = promptLocked || estopActive || runBusy;
+  const canEditRunPrompt = () => !promptLocked && canEditBotPrompt(draftEpoch);
   const directSendDisabled =
     botSendLocked ||
     disconnected ||
@@ -1694,6 +1768,193 @@ export function BotWorkspace({
       .map((row) => normalizeServerGenUiBlock(row.content, row.blockId));
   }, [genUiBlocks]);
 
+  const capabilities = useOptionalSnapshotData((s) => s.capabilities, undefined);
+  const resultChecklistsSupported = isCapabilityAvailable(capabilities, "bots.result_checklists");
+  const materialsCopy = useMemo(() => getProjectMaterialsCopy(lang), [lang]);
+  const ambientQueryClient = useContext(QueryClientContext);
+  const checklistQueryClient = ambientQueryClient ?? fallbackChecklistQueryClient;
+
+  type ChecklistBlockState = {
+    readonly items: Record<string, boolean>;
+    readonly conversationId: string | null;
+    readonly readOnly: boolean;
+    readonly pendingItemId: string | null;
+    readonly error: { readonly code?: string; readonly message: string } | null;
+  };
+  const [checklistOverrideByKey, setChecklistOverrideByKey] = useState<
+    Record<string, ChecklistBlockState>
+  >({});
+  const [botMaterialBlocked, setBotMaterialBlocked] = useState<BlockedMaterialSend | null>(null);
+  const [roomMaterialBlocked, setRoomMaterialBlocked] = useState<BlockedMaterialSend | null>(null);
+  const botMaterialRefRef = useRef(botMaterialRef);
+  botMaterialRefRef.current = botMaterialRef;
+  const roomMaterialRefRef = useRef(roomMaterialRef);
+  roomMaterialRefRef.current = roomMaterialRef;
+
+  const toggleBlockIds = useMemo(() => {
+    if (!activeBot || !resultChecklistsSupported) return [];
+    return normalizedGenUiBlocks
+      .filter((b) => b.kind === "toggle_group")
+      .map((b) => b.id ?? b.blockId)
+      .filter((id): id is string => Boolean(id));
+  }, [activeBot, normalizedGenUiBlocks, resultChecklistsSupported]);
+
+  const checklistLoader = onLoadResultChecklist ?? fetchBotResultChecklist;
+  const checklistQueries = useQueries(
+    {
+      queries: toggleBlockIds.map((blockId) => ({
+        queryKey: ["bot-result-checklist", activeBot?.botId ?? "", blockId, disconnected ? 0 : 1],
+        enabled: Boolean(
+          ambientQueryClient && activeBot && resultChecklistsSupported && !disconnected,
+        ),
+        staleTime: 0,
+        gcTime: 0,
+        retry: false,
+        networkMode: "always" as const,
+        queryFn: ({ signal }: { signal: AbortSignal }) =>
+          checklistLoader(activeBot?.botId ?? "", blockId, signal),
+      })),
+    },
+    checklistQueryClient,
+  );
+
+  const checklistStateByKey = useMemo(() => {
+    const out: Record<string, ChecklistBlockState> = { ...checklistOverrideByKey };
+    if (!activeBot || !resultChecklistsSupported) return out;
+    toggleBlockIds.forEach((blockId, index) => {
+      const stateKey = `${activeBot.botId}:${blockId}`;
+      if (out[stateKey]) return;
+      const result = checklistQueries[index]?.data;
+      if (!result) return;
+      if (result.ok) {
+        const itemMap: Record<string, boolean> = {};
+        for (const item of result.checklist.items) {
+          itemMap[item.itemId] = item.checked;
+        }
+        out[stateKey] = {
+          items: itemMap,
+          conversationId: result.checklist.conversationId,
+          readOnly: false,
+          pendingItemId: null,
+          error: null,
+        };
+        return;
+      }
+      if (result.statusCode === 404) return;
+      const formatted = formatChecklistErrorMessage(lang, result.code, result.statusCode);
+      out[stateKey] = {
+        items: {},
+        conversationId: activeConversationId,
+        readOnly: formatted.readOnly,
+        pendingItemId: null,
+        error: { code: result.code, message: formatted.message },
+      };
+    });
+    return out;
+  }, [
+    activeBot,
+    activeConversationId,
+    checklistOverrideByKey,
+    checklistQueries,
+    lang,
+    resultChecklistsSupported,
+    toggleBlockIds,
+  ]);
+  const checklistStateRef = useRef(checklistStateByKey);
+  checklistStateRef.current = checklistStateByKey;
+  const checklistSeqRef = useRef(0);
+  const checklistItemSeqRef = useRef<Record<string, number>>({});
+  const checklistPendingItemsRef = useRef<Record<string, Set<string>>>({});
+
+  const handleToggleChecklistItem = useCallback(
+    async (botId: string, blockId: string, itemId: string, nextChecked: boolean) => {
+      if (!resultChecklistsSupported) return;
+      const stateKey = `${botId}:${blockId}`;
+      const itemKey = `${stateKey}:${itemId}`;
+      const reqSeq = ++checklistSeqRef.current;
+      checklistItemSeqRef.current[itemKey] = reqSeq;
+      let pendingSet = checklistPendingItemsRef.current[stateKey];
+      if (!pendingSet) {
+        pendingSet = new Set<string>();
+        checklistPendingItemsRef.current[stateKey] = pendingSet;
+      }
+      pendingSet.add(itemId);
+      const prevBlock = checklistStateRef.current[stateKey];
+      const baseItems = prevBlock?.items ?? {};
+      const prevChecked = baseItems[itemId] ?? !nextChecked;
+      const effectiveConversationId =
+        prevBlock?.conversationId ?? activeConversationId ?? undefined;
+      setChecklistOverrideByKey((prev) => ({
+        ...prev,
+        [stateKey]: {
+          items: { ...baseItems, ...(prev[stateKey]?.items ?? {}), [itemId]: nextChecked },
+          conversationId:
+            prev[stateKey]?.conversationId ?? prevBlock?.conversationId ?? activeConversationId,
+          readOnly: prev[stateKey]?.readOnly ?? prevBlock?.readOnly ?? false,
+          pendingItemId: itemId,
+          error: null,
+        },
+      }));
+      const patcher = onToggleResultChecklistItem ?? patchBotResultChecklistItem;
+      const result = await patcher(botId, blockId, itemId, {
+        checked: nextChecked,
+        ...(effectiveConversationId ? { conversationId: effectiveConversationId } : {}),
+      });
+      const isLatestForItem = checklistItemSeqRef.current[itemKey] === reqSeq;
+      if (isLatestForItem) {
+        pendingSet.delete(itemId);
+      }
+      const nextPendingItemId = pendingSet.size > 0 ? (Array.from(pendingSet)[0] ?? null) : null;
+      if (result.ok) {
+        setChecklistOverrideByKey((prev) => {
+          const mergedItems: Record<string, boolean> = {
+            ...baseItems,
+            ...(prev[stateKey]?.items ?? {}),
+          };
+          for (const item of result.checklist.items) {
+            const otherKey = `${stateKey}:${item.itemId}`;
+            const otherSeq = checklistItemSeqRef.current[otherKey] ?? 0;
+            if (item.itemId === itemId) {
+              if (isLatestForItem) {
+                mergedItems[item.itemId] = item.checked;
+              }
+            } else if (!pendingSet.has(item.itemId) && otherSeq <= reqSeq) {
+              mergedItems[item.itemId] = item.checked;
+            }
+          }
+          return {
+            ...prev,
+            [stateKey]: {
+              items: mergedItems,
+              conversationId: result.checklist.conversationId,
+              readOnly: false,
+              pendingItemId: nextPendingItemId,
+              error: prev[stateKey]?.error ?? null,
+            },
+          };
+        });
+        return;
+      }
+      if (!isLatestForItem) {
+        return;
+      }
+      const formatted = formatChecklistErrorMessage(lang, result.code, result.statusCode);
+      setChecklistOverrideByKey((prev) => ({
+        ...prev,
+        [stateKey]: {
+          items: { ...baseItems, ...(prev[stateKey]?.items ?? {}), [itemId]: prevChecked },
+          conversationId:
+            prev[stateKey]?.conversationId ?? prevBlock?.conversationId ?? activeConversationId,
+          readOnly:
+            formatted.readOnly || (prev[stateKey]?.readOnly ?? prevBlock?.readOnly ?? false),
+          pendingItemId: nextPendingItemId,
+          error: { code: result.code, message: formatted.message },
+        },
+      }));
+    },
+    [activeConversationId, lang, onToggleResultChecklistItem, resultChecklistsSupported],
+  );
+
   const selectBot = (botId: string) => {
     setInternalSelectedBotId(botId);
     setInternalSelectedRoomId(null);
@@ -1816,7 +2077,23 @@ export function BotWorkspace({
     const draftKey = room.roomSendScope ?? room.roomId;
     const pending = roomOutbox.getPending(draftKey);
     if (pending && pending.deliveryState !== "retryable") return;
-    const retry = pending?.payload;
+    const attachedRoomMaterial = roomMaterialRef;
+    const expectedWireMaterial = attachedRoomMaterial
+      ? toWireMaterialRef(attachedRoomMaterial)
+      : undefined;
+    const pendingMaterial = pending?.payload.materialRef;
+    const pendingMaterialMatches =
+      (!pendingMaterial && !expectedWireMaterial) ||
+      (Boolean(pendingMaterial) &&
+        Boolean(expectedWireMaterial) &&
+        pendingMaterial?.id === expectedWireMaterial?.id &&
+        pendingMaterial?.projectId === expectedWireMaterial?.projectId &&
+        pendingMaterial?.sha256 === expectedWireMaterial?.sha256 &&
+        pendingMaterial?.kind === expectedWireMaterial?.kind);
+    if (pending && !pendingMaterialMatches) {
+      roomOutbox.cancelPending(draftKey, pending.payload.clientMessageId);
+    }
+    const retry = pending && pendingMaterialMatches ? pending.payload : undefined;
     const resume = retry ? retry.resume === true : action === "resume";
     const mode = roomComposerMode(room);
     if (
@@ -1851,6 +2128,7 @@ export function BotWorkspace({
       ...(currentAttachments.length > 0
         ? { attachments: toInputAttachments(currentAttachments) }
         : {}),
+      ...(expectedWireMaterial ? { materialRef: expectedWireMaterial } : {}),
     };
     const ticket = roomOutbox.beginSend(draftKey, payload.clientMessageId);
     if (!ticket) return;
@@ -1889,6 +2167,15 @@ export function BotWorkspace({
         settled = true;
         roomOutbox.failSend(ticket, payload, result);
         if (draftEpoch !== getComposerDraftAuthEpoch()) return;
+        const materialReason = attachedRoomMaterial ? classifyMaterialApiError(result) : null;
+        if (attachedRoomMaterial && materialReason) {
+          setRoomMaterialBlocked({
+            projectId: attachedRoomMaterial.projectId,
+            reason: materialReason,
+            material: attachedRoomMaterial,
+            serverMessage: result.error,
+          });
+        }
         if (
           replyTarget?.mode === "bot" &&
           (result.code === "invalid_reply_target" ||
@@ -1906,6 +2193,19 @@ export function BotWorkspace({
       settled = true;
       roomOutbox.completeSend(ticket);
       if (draftEpoch !== getComposerDraftAuthEpoch()) return;
+      if (attachedRoomMaterial) {
+        setRoomMaterialBlocked(null);
+        const liveRoomMaterial = roomMaterialRefRef.current;
+        if (
+          liveRoomMaterial &&
+          liveRoomMaterial.id === attachedRoomMaterial.id &&
+          liveRoomMaterial.projectId === attachedRoomMaterial.projectId &&
+          liveRoomMaterial.sha256 === attachedRoomMaterial.sha256 &&
+          liveRoomMaterial.kind === attachedRoomMaterial.kind
+        ) {
+          onChangeRoomMaterialRef?.(null);
+        }
+      }
       if (result.queued) toast.success("대기열에 추가했어요.");
       else if (payload.sendMode === "stop_and_send" && result.message)
         toast.success("이전 답변을 중단하고 새 요청을 보냈어요.");
@@ -1936,40 +2236,128 @@ export function BotWorkspace({
     }
   };
 
+  const deliveryRequest = useRef<AbortController | null>(null);
+  const [checkingDelivery, setCheckingDelivery] = useState(false);
+  const [resumeOffer, setResumeOffer] = useState<{
+    payload: PostBotRoomMessagePayload;
+    token: string;
+  } | null>(null);
+  const deliveryLocked = botSendLocked || promptLocked || disconnected || estopActive;
+  const deliveryOwner = JSON.stringify([effectiveRoomId, scope, draftEpoch, deliveryLocked]);
+  useLayoutEffect(() => {
+    void deliveryOwner;
+    setResumeOffer(null);
+    setCheckingDelivery(false);
+    return () => {
+      deliveryRequest.current?.abort();
+      deliveryRequest.current = null;
+    };
+  }, [deliveryOwner]);
+
   const handleRecheckBlockedRoomDelivery = async (
     room: BotRoomSummary,
     pending: PendingRoomRetry,
+    confirmResume = false,
   ) => {
-    const draftKey = room.roomSendScope ?? room.roomId;
-    onRefreshRoom?.(room.roomId);
-    if (!onRecheckRoomDelivery) return;
-    const outcome = await roomOutbox.recheckBlockedDelivery(
-      draftKey,
-      pending.payload.clientMessageId,
-      (requestId) => onRecheckRoomDelivery(room.roomId, requestId),
-    );
-    if (!outcome) return;
-    if (outcome.status === "accepted") {
-      setRoomPromptByRoomId((prev) => ({ ...prev, [draftKey]: "" }));
-      setRoomAttachmentsByRoomId((prev) => {
-        const nextMap = { ...prev, [draftKey]: [] };
-        roomAttachmentsRef.current = nextMap;
-        return nextMap;
-      });
-      onRefreshRoom?.(room.roomId);
-      onRefreshWorkspace?.();
-      return;
-    }
+    const draftKey = room.roomSendScope;
+    const payload = pending.payload;
     if (
-      (outcome.status === "unknown" ||
-        outcome.status === "reserved" ||
-        outcome.status === "lookup_failed") &&
-      outcome.statusMessage
-    ) {
-      setRoomSendErrorByRoomId((prev) => ({
-        ...prev,
-        [draftKey]: outcome.statusMessage ?? prev[draftKey] ?? null,
-      }));
+      !draftKey ||
+      draftKey !== payload.roomSendScope ||
+      deliveryLocked ||
+      deliveryRequest.current ||
+      roomOutbox.getPending(draftKey) !== pending ||
+      !canEditBotPrompt(draftEpoch) ||
+      isClientDisconnected() ||
+      useConnectionStore.getState().hostMode !== "normal"
+    )
+      return;
+    if (
+      confirmResume &&
+      (!resumeOffer || resumeOffer.payload !== payload || roomComposerMode(room) === "blocked")
+    )
+      return;
+    const promptRevision = roomPromptRevision.current;
+    const resumeToken = confirmResume ? resumeOffer?.token : undefined;
+    const controller = new AbortController();
+    const current = () =>
+      !controller.signal.aborted &&
+      deliveryRequest.current === controller &&
+      canEditBotPrompt(draftEpoch) &&
+      roomTarget.current.activeRoom?.roomId === room.roomId &&
+      roomTarget.current.activeRoom.roomSendScope === draftKey;
+    deliveryRequest.current = controller;
+    setCheckingDelivery(true);
+    setResumeOffer(null);
+    try {
+      const outcome = await roomOutbox.recheckBlockedDelivery(
+        draftKey,
+        payload.clientMessageId,
+        async (id) => {
+          try {
+            const result =
+              onRecheckRoomDelivery && !confirmResume
+                ? await onRecheckRoomDelivery(room.roomId, id)
+                : await checkRoomDelivery(
+                    room.roomId,
+                    draftKey,
+                    id,
+                    controller.signal,
+                    resumeToken,
+                  );
+            if (!current()) return null;
+            if (confirmResume && result.status !== "accepted") return { status: "lookup_failed" };
+            return result;
+          } catch {
+            return current() ? { status: "lookup_failed" } : null;
+          }
+        },
+      );
+      if (!outcome || !current()) return;
+      if (outcome.status === "accepted") {
+        const prompt = roomPromptByRoomId[draftKey] ?? "";
+        const attachments = roomAttachmentsByRoomId[draftKey];
+        if (
+          roomPromptRevision.current === promptRevision &&
+          roomPromptRef.current?.value === prompt &&
+          prompt.trim() === payload.content &&
+          roomAttachmentsRef.current[draftKey] === attachments &&
+          matchesRoomAttachments(attachments ?? [], payload.attachments ?? [])
+        ) {
+          setRoomPromptByRoomId((prev) =>
+            prev[draftKey] === prompt ? { ...prev, [draftKey]: "" } : prev,
+          );
+          setRoomAttachmentsByRoomId((prev) => {
+            if (prev[draftKey] !== attachments) return prev;
+            const nextMap = { ...prev, [draftKey]: [] };
+            roomAttachmentsRef.current = nextMap;
+            return nextMap;
+          });
+        }
+        toast.success("요청이 접수됐어요. 답변은 이 대화에 표시됩니다.");
+        onRefreshRoom?.(room.roomId);
+        onRefreshWorkspace?.();
+        return;
+      }
+      if (outcome.status === "resumable") {
+        setResumeOffer({ payload, token: outcome.resumeToken });
+      }
+      const message =
+        outcome.status === "resumable"
+          ? null
+          : outcome.status === "reserved"
+            ? "원래 요청이 대기 중이거나 실행을 준비하고 있어요."
+            : outcome.status === "unknown"
+              ? "아직 실행 여부를 확인할 수 없어요. 잠시 후 다시 확인해 주세요."
+              : confirmResume
+                ? "재개 여부를 확인할 수 없어요. 전송 상태를 다시 확인해 주세요."
+                : "전송 결과를 확인할 수 없어요. 잠시 후 다시 확인해 주세요.";
+      setRoomSendErrorByRoomId((prev) => ({ ...prev, [draftKey]: message }));
+    } finally {
+      if (deliveryRequest.current === controller) {
+        deliveryRequest.current = null;
+        setCheckingDelivery(false);
+      }
     }
   };
 
@@ -2507,26 +2895,6 @@ export function BotWorkspace({
     schedulePromptSelection(next.text, next.caret);
   };
 
-  const handleOpenSlashMenu = () => {
-    if (runPromptInputDisabled) return;
-    let nextText: string;
-    let nextCaret: number;
-    if (runPrompt.trim() === "") {
-      nextText = "/";
-      nextCaret = 1;
-    } else if (runPrompt.startsWith("/")) {
-      nextText = runPrompt;
-      nextCaret = !/\s/.test(runPrompt) ? runPrompt.length : 1;
-    } else {
-      nextText = `/${runPrompt.trimStart()}`;
-      nextCaret = 1;
-    }
-    setRunPrompt(nextText, nextCaret);
-    setSlashDismissedAt(null);
-    setSlashActive(0);
-    schedulePromptSelection(nextText, nextCaret);
-  };
-
   const clearRunPromptInput = useCallback(() => {
     useBotDraftStore.getState().clearDraftWithHandle(activeHandle);
     setSlashDismissedAt(null);
@@ -2643,12 +3011,19 @@ export function BotWorkspace({
     scrollBotChatToBottom();
     requestAnimationFrame(scrollBotChatToBottom);
     const submittedBotId = activeBot.botId;
-    const submitToken = useBotDraftStore.getState().beginSubmit(activeHandle);
+    const submittedHandle = activeHandle;
+    const submittedDraft = runPrompt;
+    const attachedBotMaterial = botMaterialRef;
+    setBotMaterialBlocked(null);
+    const submitToken = attachedBotMaterial
+      ? null
+      : useBotDraftStore.getState().beginSubmit(activeHandle);
     setPendingStarter(null);
     setStarterUndo(null);
     setSlashDismissedAt(null);
     const restoreSubmittedDraft = () => {
       if (
+        !submitToken ||
         draftEpoch !== getComposerDraftAuthEpoch() ||
         useConnectionStore.getState().auth === "unauthorized"
       ) {
@@ -2656,27 +3031,68 @@ export function BotWorkspace({
       }
       useBotDraftStore.getState().restoreFailedSubmit(submitToken);
     };
-    const result = onRunBot(submittedBotId, trimmed);
-    if (result && typeof (result as PromiseLike<unknown>).then === "function") {
-      void (result as PromiseLike<unknown>).then(
-        (ok) => {
-          if (ok === false) {
-            restoreSubmittedDraft();
-          }
-        },
-        () => {
+    const handleSendOutcome = (outcome: unknown) => {
+      if (outcome === false) {
+        restoreSubmittedDraft();
+        return;
+      }
+      if (outcome && typeof outcome === "object" && "ok" in outcome) {
+        const res = outcome as {
+          ok: boolean;
+          error?: string;
+          code?: string;
+          statusCode?: number;
+        };
+        if (!res.ok) {
           restoreSubmittedDraft();
-        },
-      );
-    } else if (result === false) {
-      restoreSubmittedDraft();
+          const materialReason = attachedBotMaterial ? classifyMaterialApiError(res) : null;
+          if (attachedBotMaterial && materialReason) {
+            setBotMaterialBlocked({
+              projectId: attachedBotMaterial.projectId,
+              reason: materialReason,
+              material: attachedBotMaterial,
+              serverMessage: res.error,
+            });
+          }
+          return;
+        }
+      }
+      if (attachedBotMaterial) {
+        const currentEntry = useBotDraftStore.getState().readDraft(submittedHandle);
+        if (currentEntry?.text === submittedDraft) {
+          useBotDraftStore.getState().clearDraftWithHandle(submittedHandle);
+        }
+        setBotMaterialBlocked(null);
+        const liveBotMaterial = botMaterialRefRef.current;
+        if (
+          liveBotMaterial &&
+          liveBotMaterial.id === attachedBotMaterial.id &&
+          liveBotMaterial.projectId === attachedBotMaterial.projectId &&
+          liveBotMaterial.sha256 === attachedBotMaterial.sha256 &&
+          liveBotMaterial.kind === attachedBotMaterial.kind
+        ) {
+          onChangeBotMaterialRef?.(null);
+        }
+      }
+    };
+    const result = attachedBotMaterial
+      ? onRunBot(submittedBotId, trimmed, undefined, toWireMaterialRef(attachedBotMaterial))
+      : onRunBot(submittedBotId, trimmed);
+    if (result && typeof (result as PromiseLike<unknown>).then === "function") {
+      void (result as PromiseLike<unknown>).then(handleSendOutcome, () => {
+        restoreSubmittedDraft();
+      });
+    } else {
+      handleSendOutcome(result);
     }
   }, [
     activeBot,
     activeHandle,
+    botMaterialRef,
     clearRunPromptInput,
     directSendDisabled,
     draftEpoch,
+    onChangeBotMaterialRef,
     onRunBot,
     onToggleBotState,
     runPrompt,
@@ -3667,20 +4083,71 @@ export function BotWorkspace({
 
               {normalizedGenUiBlocks.length > 0 ? (
                 <div data-testid="bot-genui-mount" className="flex flex-col gap-2.5 pt-1">
-                  {normalizedGenUiBlocks.map((block) => (
-                    <GenUiSurface
-                      key={block.id}
-                      agentName={activeBot.name}
-                      block={block}
-                      locale={lang}
-                      onSubmitReview={({ blockId, values }) => {
-                        const targetId = blockId ?? block.id;
-                        if (targetId) {
-                          void onSubmitGenUiForm?.(activeBot.botId, targetId, values);
+                  {normalizedGenUiBlocks.map((block) => {
+                    const resolvedBlockId = block.id ?? block.blockId;
+                    const isChecklistBlock =
+                      block.kind === "toggle_group" && Boolean(resolvedBlockId);
+                    const checklistState =
+                      isChecklistBlock && resolvedBlockId
+                        ? checklistStateByKey[`${activeBot.botId}:${resolvedBlockId}`]
+                        : undefined;
+                    return (
+                      <GenUiSurface
+                        key={block.id}
+                        agentName={activeBot.name}
+                        block={block}
+                        locale={lang}
+                        onSubmitReview={({ blockId, values }) => {
+                          const targetId = blockId ?? block.id;
+                          if (targetId) {
+                            void onSubmitGenUiForm?.(activeBot.botId, targetId, values);
+                          }
+                        }}
+                        onToggle={
+                          isChecklistBlock && resultChecklistsSupported && resolvedBlockId
+                            ? (itemId, enabled) => {
+                                void handleToggleChecklistItem(
+                                  activeBot.botId,
+                                  resolvedBlockId,
+                                  itemId,
+                                  enabled,
+                                );
+                              }
+                            : undefined
                         }
-                      }}
-                    />
-                  ))}
+                        toggleStates={
+                          isChecklistBlock && resultChecklistsSupported
+                            ? (checklistState?.items ?? {})
+                            : undefined
+                        }
+                        toggleDisabled={
+                          isChecklistBlock && resultChecklistsSupported
+                            ? Boolean(checklistState?.readOnly)
+                            : undefined
+                        }
+                        togglePendingItemId={
+                          isChecklistBlock && resultChecklistsSupported
+                            ? (checklistState?.pendingItemId ?? null)
+                            : undefined
+                        }
+                        toggleStatusNote={
+                          isChecklistBlock && resultChecklistsSupported
+                            ? materialsCopy.checklistNonTruthNote
+                            : undefined
+                        }
+                        toggleError={
+                          isChecklistBlock && resultChecklistsSupported
+                            ? (checklistState?.error ?? null)
+                            : undefined
+                        }
+                        toggleMeta={
+                          isChecklistBlock && resultChecklistsSupported
+                            ? { isRunDoneTruth: false, createsApproval: false }
+                            : undefined
+                        }
+                      />
+                    );
+                  })}
                 </div>
               ) : null}
 
@@ -3714,20 +4181,26 @@ export function BotWorkspace({
               onSubmit={handleDirectRunSubmit}
               className="mt-3 flex flex-col rounded-[16px] border border-[var(--line-2,var(--border))] bg-[var(--s1,var(--card))] shadow-[var(--lift-2,inset_0_1px_0_oklch(1_0_0/9%),0_4px_12px_-2px_oklch(0_0_0/36%))] transition-[border-color,box-shadow,transform] duration-[var(--dur-2)] ease-[var(--e-spring)] focus-within:border-[color-mix(in_oklch,var(--fg,var(--foreground))_28%,transparent)] focus-within:shadow-[0_0_0_3px_color-mix(in_oklch,var(--ring)_22%,transparent),var(--lift-2,inset_0_1px_0_oklch(1_0_0/9%),0_4px_12px_-2px_oklch(0_0_0/36%))]"
             >
+              {(botMaterialRef || botMaterialBlocked) && (
+                <div className="border-b border-[var(--line,var(--border))]">
+                  <MaterialDraftBanner
+                    lang={lang}
+                    material={botMaterialRef}
+                    blocked={botMaterialBlocked}
+                    busy={runBusy}
+                    onUnlink={() => {
+                      setBotMaterialBlocked(null);
+                      onChangeBotMaterialRef?.(null);
+                    }}
+                    testIdPrefix="bot-material"
+                  />
+                </div>
+              )}
               <div className="flex items-center justify-between gap-2 px-3.5 pt-3 pb-2">
                 <div className="flex items-center gap-2">
                   <p className="min-w-0 break-all text-xs font-semibold text-foreground">
                     {t("bots.workspace.toBot", { name: activeBot.name })}
                   </p>
-                  <button
-                    type="button"
-                    data-testid="bot-run-slash-trigger-btn"
-                    disabled={runPromptInputDisabled}
-                    onClick={handleOpenSlashMenu}
-                    className="ds-press inline-flex items-center gap-1 rounded-full border border-[var(--line,var(--border))] bg-[var(--s2,var(--secondary))] px-2 py-0.5 font-mono text-[10.5px] font-medium text-muted-foreground hover:text-foreground disabled:opacity-50"
-                  >
-                    / 스킬
-                  </button>
                   {runPrompt.length > 0 ? (
                     <button
                       type="button"
@@ -3867,6 +4340,7 @@ export function BotWorkspace({
                     rows={4}
                     value={runPrompt}
                     onChange={(event) => {
+                      if (!canEditRunPrompt()) return;
                       setStarterUndo(null);
                       if (selectionRafRef.current !== null) {
                         cancelAnimationFrame(selectionRafRef.current);
@@ -3911,7 +4385,8 @@ export function BotWorkspace({
                       });
                     }}
                     onCompositionStart={(event) => {
-                      composingPrompt.current = true;
+                      if (!activeHandle || !canEditRunPrompt()) return;
+                      composingPrompt.current = activeHandle;
                       const target = event.currentTarget;
                       useBotDraftStore
                         .getState()
@@ -3922,6 +4397,12 @@ export function BotWorkspace({
                         );
                     }}
                     onCompositionUpdate={(event) => {
+                      if (
+                        !activeHandle ||
+                        composingPrompt.current !== activeHandle ||
+                        !canEditRunPrompt()
+                      )
+                        return;
                       const target = event.currentTarget;
                       useBotDraftStore
                         .getState()
@@ -3932,8 +4413,14 @@ export function BotWorkspace({
                         );
                     }}
                     onCompositionEnd={(event) => {
-                      composingPrompt.current = false;
                       const target = event.currentTarget;
+                      const owned = activeHandle && composingPrompt.current === activeHandle;
+                      if (owned) composingPrompt.current = null;
+                      if (!owned || !canEditRunPrompt()) {
+                        if (owned) useBotDraftStore.getState().discardComposition(activeHandle);
+                        if (target === runPromptRef.current) target.value = runPrompt;
+                        return;
+                      }
                       useBotDraftStore
                         .getState()
                         .endComposition(
@@ -3950,7 +4437,7 @@ export function BotWorkspace({
                     placeholder={
                       activeBot.status === "paused"
                         ? "이 봇이 멈췄습니다. /resume 으로 다시 켤 수 있습니다."
-                        : `${activeBot.name}에게 바로 말해보세요… (Enter 전송 · Shift+Enter 줄바꿈 · / 스킬)`
+                        : `${activeBot.name}에게 바로 말해보세요… (Enter 전송 · Shift+Enter 줄바꿈)`
                     }
                     className="block min-h-[104px] max-h-64 w-full resize-y rounded-[11px] border border-[var(--line-2,var(--input))] bg-[var(--sunk,var(--panel))] px-3.5 py-2.5 text-[13.5px] leading-relaxed text-foreground placeholder:text-muted-foreground/70 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--ring)] disabled:opacity-45"
                   />
@@ -4156,6 +4643,10 @@ export function BotWorkspace({
               const retry = pendingRetry?.payload;
               const retryBlockedByLaunchState =
                 pendingRetry !== null && pendingRetry.deliveryState !== "retryable";
+              const canResumeDelivery =
+                retryBlockedByLaunchState &&
+                resumeOffer?.payload === retry &&
+                composerMode !== "blocked";
               const draftLocked =
                 promptLocked ||
                 roomOutbox.restoring ||
@@ -4610,6 +5101,33 @@ export function BotWorkspace({
                           : "border-[var(--line,var(--border))]"
                       }`}
                     >
+                      {(roomMaterialRef || roomMaterialBlocked) && (
+                        <div className="border-b border-[var(--line,var(--border))]">
+                          <MaterialDraftBanner
+                            lang={lang}
+                            material={roomMaterialRef}
+                            blocked={roomMaterialBlocked}
+                            busy={activeRoomSendBusy}
+                            onUnlink={() => {
+                              setRoomMaterialBlocked(null);
+                              const retryablePending = roomOutbox.getPending(draftKey);
+                              if (
+                                retryablePending &&
+                                retryablePending.deliveryState === "retryable" &&
+                                retryablePending.payload.materialRef &&
+                                !roomOutbox.isSendingSync(draftKey)
+                              ) {
+                                roomOutbox.cancelPending(
+                                  draftKey,
+                                  retryablePending.payload.clientMessageId,
+                                );
+                              }
+                              onChangeRoomMaterialRef?.(null);
+                            }}
+                            testIdPrefix="room-material"
+                          />
+                        </div>
+                      )}
                       <input
                         ref={roomFileInputRef}
                         type="file"
@@ -4639,6 +5157,7 @@ export function BotWorkspace({
                           onChange={(event) => {
                             if (draftLocked || !canEditBotPrompt(draftEpoch)) return;
                             const nextVal = event.target.value;
+                            roomPromptRevision.current += 1;
                             roomOutbox.dismissRecoveryNotice(draftKey);
                             setRoomPromptByRoomId((prev) => ({
                               ...prev,
@@ -4690,28 +5209,60 @@ export function BotWorkspace({
                       </div>
                       {pendingRetry ? (
                         <div className="flex flex-wrap items-center gap-2 px-3.5 pt-2 text-xs">
-                          <span>
-                            {pendingRetry.deliveryState === "unknown"
-                              ? "이전 요청의 실행 여부를 서버에서 확인하고 있어요."
-                              : pendingRetry.deliveryState === "reserved"
-                                ? "예약된 요청이 서버에서 진행 중이에요."
-                                : "이전 요청의 결과를 확인하지 못했어요."}
+                          <span role="status">
+                            {checkingDelivery
+                              ? "서버 응답을 기다리고 있어요."
+                              : canResumeDelivery
+                                ? "처음 보낸 내용과 첨부로 대기 중인 요청을 재개할까요?"
+                                : retryBlockedByLaunchState
+                                  ? "기존 요청의 상태를 먼저 확인해 주세요."
+                                  : "이전 요청의 결과를 확인하지 못했어요."}
                           </span>
-                          <button
-                            type="button"
-                            disabled={activeRoomSendBusy}
-                            className="rounded-lg border px-2 py-1.5 disabled:opacity-45"
-                            onClick={() => {
-                              if (!roomOutbox.isSendingSync(draftKey)) {
-                                roomOutbox.cancelPending(
-                                  draftKey,
-                                  pendingRetry.payload.clientMessageId,
-                                );
-                              }
-                            }}
-                          >
-                            새 요청으로 편집
-                          </button>
+                          {canResumeDelivery ? (
+                            <fieldset
+                              aria-label="원본 요청 재개 확인"
+                              className="flex min-w-0 flex-wrap items-center gap-2"
+                            >
+                              <button
+                                type="button"
+                                className="rounded-lg border px-3 py-2"
+                                onClick={() => setResumeOffer(null)}
+                              >
+                                취소
+                              </button>
+                              <button
+                                type="button"
+                                data-testid="room-delivery-confirm"
+                                disabled={activeRoomSendBusy || deliveryLocked || checkingDelivery}
+                                onClick={() =>
+                                  void handleRecheckBlockedRoomDelivery(
+                                    activeRoom,
+                                    pendingRetry,
+                                    true,
+                                  )
+                                }
+                                className="ds-press rounded-lg bg-[var(--action,var(--foreground))] px-3 py-2 font-medium text-[var(--action-ink,var(--background))] disabled:opacity-40"
+                              >
+                                원본 요청 재개
+                              </button>
+                            </fieldset>
+                          ) : (
+                            <button
+                              type="button"
+                              disabled={activeRoomSendBusy || checkingDelivery}
+                              className="rounded-lg border px-2 py-1.5 disabled:opacity-45"
+                              onClick={() => {
+                                if (!roomOutbox.isSendingSync(draftKey)) {
+                                  roomOutbox.cancelPending(
+                                    draftKey,
+                                    pendingRetry.payload.clientMessageId,
+                                  );
+                                }
+                              }}
+                            >
+                              새 요청으로 편집
+                            </button>
+                          )}
                         </div>
                       ) : responding &&
                         (activeRoomPrompt.trim() || activeRoomAttachments.length > 0) ? (
@@ -4917,7 +5468,12 @@ export function BotWorkspace({
                           <button
                             type="button"
                             data-testid="room-composer-recheck-btn"
-                            disabled={activeRoomSendBusy}
+                            disabled={
+                              activeRoomSendBusy ||
+                              deliveryLocked ||
+                              checkingDelivery ||
+                              canResumeDelivery
+                            }
                             onClick={() =>
                               void handleRecheckBlockedRoomDelivery(activeRoom, pendingRetry)
                             }

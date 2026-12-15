@@ -313,6 +313,7 @@ public struct BotSummary: Identifiable, Codable, Sendable, Equatable, Hashable {
     public let displayName: String
     public let role: String
     public let state: BotCharacterState
+    public let serverState: String?
     public let cardState: CardState
     public let autonomyLevel: Int
     public let policyEpoch: Int
@@ -328,6 +329,7 @@ public struct BotSummary: Identifiable, Codable, Sendable, Equatable, Hashable {
         displayName: String,
         role: String,
         state: BotCharacterState,
+        serverState: String? = nil,
         cardState: CardState,
         autonomyLevel: Int,
         policyEpoch: Int,
@@ -342,6 +344,7 @@ public struct BotSummary: Identifiable, Codable, Sendable, Equatable, Hashable {
         self.displayName = displayName
         self.role = role
         self.state = state
+        self.serverState = serverState
         self.cardState = cardState
         self.autonomyLevel = autonomyLevel
         self.policyEpoch = policyEpoch

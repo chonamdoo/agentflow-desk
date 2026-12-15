@@ -416,7 +416,7 @@ describe("RoomOutboxCoordinator (Choice A single-owner serialized coordinator)",
     expect(thirdCoordinator.beginSend(SCOPE_A, msgReserved.clientMessageId)).toBeNull();
   });
 
-  it("reconciles blocked delivery status via server lookup outcomes: accepted clears, not_executed unlocks retryable, unknown/reserved/failure stay fail-closed", async () => {
+  it("reconciles blocked delivery status via server lookup outcomes: accepted clears, not_executed, resumable, unknown, reserved and failure stay fail-closed", async () => {
     const outbox = createControllableOutbox();
     const onClearError = vi.fn();
     const coordinator = new RoomOutboxCoordinator({
@@ -477,14 +477,25 @@ describe("RoomOutboxCoordinator (Choice A single-owner serialized coordinator)",
     await coordinator.recheckBlockedDelivery(SCOPE_A, msg2.clientMessageId, async () => ({
       status: "not_executed",
     }));
-    expect(coordinator.getPending(SCOPE_A)).toEqual({
+    expect(coordinator.getPending(SCOPE_A)).toMatchObject({
       payload: msg2,
-      deliveryState: "retryable",
+      deliveryState: "unknown",
     });
-    expect(outbox.saveSpy).toHaveBeenLastCalledWith(msg2, "retryable");
-    const retryTicket = coordinator.beginSend(SCOPE_A, msg2.clientMessageId);
-    expect(retryTicket).not.toBeNull();
-    if (retryTicket) await coordinator.completeSend(retryTicket);
+    expect(outbox.saveSpy).toHaveBeenLastCalledWith(msg2, "unknown");
+    expect(coordinator.beginSend(SCOPE_A, msg2.clientMessageId)).toBeNull();
+    const offer = await coordinator.recheckBlockedDelivery(
+      SCOPE_A,
+      msg2.clientMessageId,
+      async () => ({
+        status: "resumable",
+        resumeToken: "once",
+      }),
+    );
+    expect(offer?.status).toBe("resumable");
+    expect(coordinator.getPending(SCOPE_A)).not.toHaveProperty("resumeToken");
+    expect(coordinator.beginSend(SCOPE_A, msg2.clientMessageId)).toBeNull();
+    expect(outbox.stored.get(msg2.clientMessageId)).toEqual(msg2);
+    await coordinator.cancelPending(SCOPE_A, msg2.clientMessageId);
 
     const msg3 = makePayload(SCOPE_A, "조회 중 취소 무효화");
     const t3 = coordinator.beginSend(SCOPE_A, msg3.clientMessageId);

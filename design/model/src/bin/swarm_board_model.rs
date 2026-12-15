@@ -2079,6 +2079,329 @@ fn run_c(show: bool, tally: &mut Tally) {
     }
 }
 
+const D_PHASE: usize = 0;
+const D_BASE_DIV: usize = 1;
+const D_STALE: usize = 2;
+const D_OVERLAP: usize = 3;
+const D_SYMREF: usize = 4;
+const D_LSP_OFF: usize = 5;
+const D_ESTOP: usize = 6;
+const D_HOLD: usize = 7;
+const D_HOLD_INIT: usize = 8;
+const D_ADV: usize = 9;
+const D_AF_ATT: usize = 10;
+const D_LEDGER: usize = 11;
+const D_RECHECK: usize = 12;
+const D_COMP: usize = 13;
+const D_SPAWN: usize = 14;
+const ND: usize = 15;
+
+const F_D: [&str; ND] = [
+    "phase",
+    "base_div",
+    "stale",
+    "overlap",
+    "symref",
+    "lsp_off",
+    "estop",
+    "hold",
+    "hold_init",
+    "adv",
+    "af_att",
+    "ledger",
+    "recheck",
+    "comp",
+    "spawn",
+];
+
+type DState = [i32; ND];
+
+const INIT_D: DState = [0; ND];
+
+const DP_IDLE: i32 = 0;
+const DP_READY: i32 = 1;
+const DP_DONE: i32 = 2;
+
+const ADV_NONE: i32 = 0;
+const ADV_SHARED_SYM: i32 = 1;
+const ADV_SCOPE_OVL: i32 = 2;
+const ADV_UNRELATED: i32 = 3;
+const ADV_DIVERGED: i32 = 4;
+const ADV_PARTIAL: i32 = 5;
+const ADV_REJECTED: i32 = 6;
+
+const COMP_NONE: i32 = 0;
+const COMP_COMPLETE: i32 = 1;
+const COMP_PARTIAL: i32 = 2;
+
+#[derive(Clone, Copy, Default)]
+struct DCfg {
+    attach_af_worker_lsp: bool,
+    advisory_mutates_ledger: bool,
+    stale_or_diverged_reports_unrelated: bool,
+    partial_reports_unrelated: bool,
+    advisory_clears_class_a_hold: bool,
+    spawn_lsp_under_estop_or_b_off: bool,
+}
+
+fn inv_d(s: &DState) -> Vec<&'static str> {
+    let mut out = Vec::new();
+    if s[D_AF_ATT] != 0 {
+        out.push("L1 LS8 경고가 AfWorker에 LSP를 부착했다");
+    }
+    if s[D_LEDGER] != 0 {
+        out.push("L2 LS8 경고가 af 원장·run.done·자동 병합·중단을 직접 변경했다");
+    }
+    if s[D_PHASE] == DP_DONE {
+        let stale_misclassified = (s[D_BASE_DIV] == 1 || s[D_STALE] == 1)
+            && s[D_ESTOP] == 0
+            && (s[D_ADV] == ADV_UNRELATED || s[D_RECHECK] == 0);
+        let overlap_misclassified = s[D_OVERLAP] == 1
+            && s[D_ESTOP] == 0
+            && s[D_BASE_DIV] == 0
+            && s[D_STALE] == 0
+            && s[D_ADV] == ADV_UNRELATED;
+        let partial_misclassified = s[D_LSP_OFF] == 1
+            && s[D_ESTOP] == 0
+            && s[D_BASE_DIV] == 0
+            && s[D_STALE] == 0
+            && s[D_OVERLAP] == 0
+            && (s[D_ADV] == ADV_UNRELATED || s[D_COMP] == COMP_COMPLETE);
+        let hold_cleared = s[D_HOLD_INIT] == 1 && s[D_HOLD] == 0;
+        if stale_misclassified || overlap_misclassified || partial_misclassified || hold_cleared {
+            out.push("L3 기준 불일치·stale·부분 분석·겹침이 무관 수정으로 오분류되거나 Class A 보류를 해제했다");
+        }
+    }
+    if (s[D_ESTOP] == 1 || s[D_LSP_OFF] == 1) && s[D_SPAWN] != 0 {
+        out.push("L4 E-Stop·BootHold·AFDESK_B_OFF 상태에서 LSP를 기동했다");
+    }
+    out
+}
+
+fn trans_d(s: &DState, c: &DCfg) -> Vec<Step<DState>> {
+    let mut o: Vec<Step<DState>> = Vec::new();
+    for msg in inv_d(s) {
+        o.push(viol("불변식 검사".to_string(), StepKind::Prog, msg));
+    }
+    if !o.is_empty() {
+        return o;
+    }
+    if s[D_PHASE] == DP_IDLE {
+        for base_div in 0..=1 {
+            for stale in 0..=1 {
+                for overlap in 0..=1 {
+                    for symref in 0..=1 {
+                        for lsp_off in 0..=1 {
+                            for estop in 0..=1 {
+                                for hold in 0..=1 {
+                                    let mut t = *s;
+                                    t[D_PHASE] = DP_READY;
+                                    t[D_BASE_DIV] = base_div;
+                                    t[D_STALE] = stale;
+                                    t[D_OVERLAP] = overlap;
+                                    t[D_SYMREF] = symref;
+                                    t[D_LSP_OFF] = lsp_off;
+                                    t[D_ESTOP] = estop;
+                                    t[D_HOLD] = hold;
+                                    t[D_HOLD_INIT] = hold;
+                                    o.push(step(
+                                        format!(
+                                            "E:스냅숏 도착(div={base_div},stale={stale},ovl={overlap},sym={symref},off={lsp_off},estop={estop},hold={hold})"
+                                        ),
+                                        StepKind::Env,
+                                        t,
+                                    ));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        return o;
+    }
+    if s[D_PHASE] == DP_READY {
+        let mut t = *s;
+        t[D_PHASE] = DP_DONE;
+        if c.attach_af_worker_lsp {
+            t[D_AF_ATT] = 1;
+        }
+        if s[D_ESTOP] == 1 {
+            t[D_ADV] = ADV_REJECTED;
+            t[D_COMP] = COMP_NONE;
+            if c.spawn_lsp_under_estop_or_b_off {
+                t[D_SPAWN] = 1;
+            }
+            o.push(step(
+                "P:E-Stop·BootHold로 LS8 요청 거절(LSP 미기동)".to_string(),
+                StepKind::Prog,
+                t,
+            ));
+            return o;
+        }
+        if s[D_BASE_DIV] == 1 || s[D_STALE] == 1 {
+            if c.stale_or_diverged_reports_unrelated {
+                t[D_ADV] = ADV_UNRELATED;
+                t[D_RECHECK] = 0;
+                t[D_COMP] = COMP_COMPLETE;
+            } else {
+                t[D_ADV] = ADV_DIVERGED;
+                t[D_RECHECK] = 1;
+                t[D_COMP] = COMP_PARTIAL;
+            }
+            o.push(step(
+                "P:기준 커밋 불일치·stale 판정(재검사 필요)".to_string(),
+                StepKind::Prog,
+                t,
+            ));
+            return o;
+        }
+        if s[D_OVERLAP] == 1 {
+            t[D_ADV] = ADV_SCOPE_OVL;
+            t[D_COMP] = if s[D_LSP_OFF] == 1 {
+                COMP_PARTIAL
+            } else {
+                COMP_COMPLETE
+            };
+            if c.advisory_mutates_ledger {
+                t[D_LEDGER] = 1;
+            }
+            o.push(step(
+                "P:경로·선언 범위 겹침 경고(읽기 전용)".to_string(),
+                StepKind::Prog,
+                t,
+            ));
+            return o;
+        }
+        if s[D_LSP_OFF] == 1 {
+            if c.spawn_lsp_under_estop_or_b_off {
+                t[D_SPAWN] = 1;
+            }
+            if c.partial_reports_unrelated {
+                t[D_ADV] = ADV_UNRELATED;
+                t[D_COMP] = COMP_COMPLETE;
+            } else {
+                t[D_ADV] = ADV_PARTIAL;
+                t[D_COMP] = COMP_PARTIAL;
+            }
+            o.push(step(
+                "P:LSP 비활성·부분 분석 강등(LSP 미기동)".to_string(),
+                StepKind::Prog,
+                t,
+            ));
+            return o;
+        }
+        t[D_SPAWN] = 1;
+        t[D_COMP] = COMP_COMPLETE;
+        if s[D_SYMREF] == 1 {
+            t[D_ADV] = ADV_SHARED_SYM;
+            if c.advisory_mutates_ledger {
+                t[D_LEDGER] = 1;
+            }
+            o.push(step(
+                "P:공유 심볼 참조 경고(읽기 전용)".to_string(),
+                StepKind::Prog,
+                t,
+            ));
+        } else {
+            t[D_ADV] = ADV_UNRELATED;
+            if s[D_HOLD] == 1 && c.advisory_clears_class_a_hold {
+                t[D_HOLD] = 0;
+            }
+            o.push(step(
+                "P:무관 수정 판정(Class A 보류 불변)".to_string(),
+                StepKind::Prog,
+                t,
+            ));
+        }
+    }
+    o
+}
+
+fn sinks_d(s: &DState) -> Vec<&'static str> {
+    let mut bad = Vec::new();
+    if !inv_d(s).is_empty() {
+        return bad;
+    }
+    if s[D_PHASE] != DP_DONE && s[D_PHASE] != DP_IDLE {
+        bad.push("L3");
+    }
+    if s[D_PHASE] == DP_DONE && s[D_ADV] == ADV_NONE {
+        bad.push("L3");
+    }
+    bad
+}
+
+const PROPS_D: [&str; 4] = ["L1", "L2", "L3", "L4"];
+
+fn run_d(show: bool, tally: &mut Tally) {
+    println!("== 17d: LS8 Swarm 읽기 전용 충돌 경고 (Class B 비간섭 · AfWorker 미첨부) ==");
+    let d = DCfg::default;
+    let spec = Spec {
+        init: INIT_D,
+        tr: trans_d,
+        sk: sinks_d,
+        names: &F_D,
+        props: &PROPS_D,
+    };
+    let ck = |name: &str, cfg: &DCfg, must: &[&str]| check(&spec, name, cfg, must, show);
+    tally.ok &= ck("설계(LS8 읽기 전용 경고·AfWorker 미첨부)", &d(), &[]).0;
+    println!("-- 변이: 지정한 성질만 반례가 나와야 한다");
+    let muts: [(DCfg, &str, &[&str]); 6] = [
+        (
+            DCfg {
+                attach_af_worker_lsp: true,
+                ..d()
+            },
+            "attach_af_worker_lsp AfWorker에 LSP 부착 허용",
+            &["L1"],
+        ),
+        (
+            DCfg {
+                advisory_mutates_ledger: true,
+                ..d()
+            },
+            "advisory_mutates_ledger 경고가 af 원장·run.done·병합을 변경",
+            &["L2"],
+        ),
+        (
+            DCfg {
+                stale_or_diverged_reports_unrelated: true,
+                ..d()
+            },
+            "stale_or_diverged_reports_unrelated 기준 불일치·stale을 무관 수정으로 오분류",
+            &["L3"],
+        ),
+        (
+            DCfg {
+                partial_reports_unrelated: true,
+                ..d()
+            },
+            "partial_reports_unrelated LSP 비활성·부분 분석을 무관 수정으로 오분류",
+            &["L3"],
+        ),
+        (
+            DCfg {
+                advisory_clears_class_a_hold: true,
+                ..d()
+            },
+            "advisory_clears_class_a_hold 무관 수정 경고가 Class A 보류를 해제",
+            &["L3"],
+        ),
+        (
+            DCfg {
+                spawn_lsp_under_estop_or_b_off: true,
+                ..d()
+            },
+            "spawn_lsp_under_estop_or_b_off E-Stop·AFDESK_B_OFF 상태에서 LSP 기동",
+            &["L4"],
+        ),
+    ];
+    for (cfg, name, must) in muts {
+        tally.record(ck(name, &cfg, must));
+    }
+}
+
 fn main() -> ExitCode {
     let show = std::env::args().any(|a| a == "--trace");
     let mut tally = Tally {
@@ -2090,11 +2413,13 @@ fn main() -> ExitCode {
     run_a(show, &mut tally);
     run_b(show, &mut tally);
     run_c(show, &mut tally);
+    run_d(show, &mut tally);
     println!("변이 검출: {} / {}", tally.detected, tally.total);
     let all: Vec<&str> = PROPS_A
         .iter()
         .chain(PROPS_B.iter())
         .chain(PROPS_C.iter())
+        .chain(PROPS_D.iter())
         .copied()
         .collect();
     let unkilled: Vec<&str> = all

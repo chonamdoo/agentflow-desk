@@ -48,6 +48,74 @@ object GenUiActivityMapper {
             .mapNotNull { toRequest(botDisplayName, it) }
             .map(GenUiPolicyGate::evaluate)
 
+    fun evaluateStoredBlocks(botDisplayName: String, rawBlocks: List<JsonObject>): List<GenUiGateResult> =
+        evaluate(
+            botDisplayName = botDisplayName,
+            activities = rawBlocks.mapIndexedNotNull { index, block ->
+                val blockId = block["blockId"]?.jsonPrimitive?.contentOrNull?.trim()?.takeIf { it.isNotEmpty() }
+                    ?: return@mapIndexedNotNull null
+                AgUiActivity(
+                    messageId = "$MESSAGE_ID_PREFIX$blockId",
+                    activityType = ACTIVITY_TYPE,
+                    content = block,
+                    updatedAt = index.toLong(),
+                )
+            },
+        )
+
+    fun mergeMonotonic(
+        existing: List<GenUiGateResult>,
+        incoming: List<GenUiGateResult>,
+        activeConversationId: String?,
+    ): List<GenUiGateResult> {
+        val normalizedConv = activeConversationId?.trim()?.takeIf { it.isNotEmpty() }
+        val byKey = LinkedHashMap<String, GenUiGateResult>()
+
+        fun accept(result: GenUiGateResult) {
+            val blockConv = when (result) {
+                is GenUiGateResult.Allowed -> result.conversationId
+                is GenUiGateResult.DegradedToProse -> result.conversationId
+            }?.trim()?.takeIf { it.isNotEmpty() }
+            if (normalizedConv != null && blockConv != null && blockConv != normalizedConv) {
+                return
+            }
+            val key = when (result) {
+                is GenUiGateResult.Allowed -> result.blockId
+                is GenUiGateResult.DegradedToProse -> result.id.removePrefix(MESSAGE_ID_PREFIX)
+            }
+            val prev = byKey[key]
+            when {
+                prev is GenUiGateResult.Allowed && result is GenUiGateResult.Allowed -> {
+                    val prevRank = GenUiStatus.rank(prev.status)
+                    val nextRank = GenUiStatus.rank(result.status)
+                    byKey[key] = if (prevRank > nextRank) {
+                        prev.copy(
+                            approvalId = prev.approvalId ?: result.approvalId,
+                            conversationId = prev.conversationId ?: result.conversationId,
+                        )
+                    } else {
+                        result.copy(
+                            approvalId = result.approvalId ?: prev.approvalId,
+                            conversationId = result.conversationId ?: prev.conversationId,
+                        )
+                    }
+                }
+                prev is GenUiGateResult.Allowed &&
+                    GenUiStatus.rank(prev.status) >= GenUiStatus.rank(GenUiStatus.SUBMITTED) &&
+                    result is GenUiGateResult.DegradedToProse -> {
+                    byKey[key] = prev
+                }
+                else -> {
+                    byKey[key] = result
+                }
+            }
+        }
+
+        existing.forEach(::accept)
+        incoming.forEach(::accept)
+        return byKey.values.toList()
+    }
+
     fun evaluateCoreBlocks(botDisplayName: String, itemId: String, item: JsonObject, updatedAt: Long): List<CoreGenUiBlock> =
         (item["genuiBlocks"] as? JsonArray).orEmpty().mapNotNull { entry ->
             val entryObj = entry as? JsonObject ?: return@mapNotNull null
@@ -67,6 +135,8 @@ object GenUiActivityMapper {
         val blockId = content["blockId"]?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotBlank() }
             ?: activity.messageId.removePrefix(MESSAGE_ID_PREFIX)
         val status = content["status"]?.jsonPrimitive?.contentOrNull?.lowercase() ?: GenUiStatus.OPEN
+        val conversationId = content["conversationId"]?.jsonPrimitive?.contentOrNull?.trim()?.takeIf { it.isNotEmpty() }
+        val approvalId = content["approvalId"]?.jsonPrimitive?.contentOrNull?.trim()?.takeIf { it.isNotEmpty() }
         val rawComponentType = (content["componentType"] ?: content["kind"])?.jsonPrimitive?.contentOrNull
 
         val a2uiSource = (content["a2ui"] as? JsonObject)
@@ -83,6 +153,8 @@ object GenUiActivityMapper {
                         payload = GenUiPayload(fallbackText = validated.fallbackText),
                         blockId = blockId,
                         status = status,
+                        conversationId = conversationId,
+                        approvalId = approvalId,
                     )
                 }
                 is A2UiValidationResult.Valid -> {
@@ -104,6 +176,8 @@ object GenUiActivityMapper {
                             status = status,
                             submitLabel = content["submitLabel"]?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotBlank() }
                                 ?: validated.submitLabel,
+                            conversationId = conversationId,
+                            approvalId = approvalId,
                         )
                     }
                 }
@@ -114,7 +188,7 @@ object GenUiActivityMapper {
         val title = content["title"]?.jsonPrimitive?.contentOrNull.orEmpty()
         val nestedContent = content["content"] as? JsonObject
         val payloadObj = content["payload"] as? JsonObject
-        val basePayloadObj = (nestedContent?.get("payload") as? JsonObject) ?: payloadObj ?: nestedContent
+        val basePayloadObj = (nestedContent?.get("payload") as? JsonObject) ?: payloadObj ?: nestedContent ?: content
         val basePayload = decodeBasePayload(basePayloadObj)
         val allowOptions = GenUiAllowedKind.fromWire(componentType) == GenUiAllowedKind.SELECT_LIST
         val payload = attachDecisionEvidence(
@@ -132,6 +206,8 @@ object GenUiActivityMapper {
             blockId = blockId,
             status = status,
             submitLabel = content["submitLabel"]?.jsonPrimitive?.contentOrNull?.takeIf { it.isNotBlank() },
+            conversationId = conversationId,
+            approvalId = approvalId,
         )
     }
 

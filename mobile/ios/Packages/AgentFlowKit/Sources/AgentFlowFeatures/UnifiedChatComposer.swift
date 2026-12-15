@@ -87,8 +87,7 @@ enum ComposerLayoutMetrics {
     static let inputMaxHeight = inputMinHeight * CGFloat(visibleLines)
     static let buttonTouchTarget: CGFloat = 44
     static let buttonTextGap: CGFloat = 10
-    static let modelChevronRightInset: CGFloat = 10
-    static let permissionChevronRightInset: CGFloat = AgentFlowSpace.u3
+    static let chevronRightInset: CGFloat = AgentFlowSpace.u3
 }
 
 private struct ComposerTypography: ViewModifier {
@@ -126,6 +125,65 @@ struct ComposerFallbackTypography: ViewModifier {
     }
 }
 
+struct ComposerCandidate: Identifiable {
+    let id: String
+    let prefix: String
+    let title: String
+    let detail: String
+    let select: () -> Void
+}
+
+struct ComposerCandidateList: View {
+    @Environment(\.colorScheme) private var colorScheme
+    let title: String?
+    let items: [ComposerCandidate]
+
+    var body: some View {
+        let palette = AgentFlowPalette.resolved(for: colorScheme)
+        let rowHeight = AgentFlowComponentSize.controlLg
+        AgentFlowGroupedBox {
+            if let title, !title.isEmpty {
+                Text(title)
+                    .font(AgentFlowFont.ui.weight(.semibold))
+                    .foregroundStyle(palette.fg2)
+                    .padding(.horizontal, AgentFlowSpace.u3)
+                    .frame(minHeight: AgentFlowComponentSize.controlSm)
+                    .accessibilityAddTraits(.isHeader)
+            }
+            ScrollView(.vertical) {
+                LazyVStack(spacing: 0) {
+                    ForEach(items) { item in
+                        Button(action: item.select) {
+                            HStack(spacing: AgentFlowSpace.u2_5) {
+                                Text(item.prefix)
+                                    .font(AgentFlowFont.title)
+                                    .foregroundStyle(palette.fg2)
+                                    .accessibilityHidden(true)
+                                Text(item.title)
+                                    .font(AgentFlowFont.body)
+                                    .foregroundStyle(palette.fg)
+                                    .lineLimit(1)
+                                Spacer(minLength: 0)
+                                Text(item.detail)
+                                    .font(AgentFlowFont.ui)
+                                    .foregroundStyle(palette.fg3)
+                                    .lineLimit(1)
+                                    .truncationMode(.middle)
+                            }
+                            .padding(.horizontal, AgentFlowSpace.u3)
+                            .frame(maxWidth: .infinity, minHeight: rowHeight)
+                            .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityIdentifier(item.id)
+                    }
+                }
+            }
+            .frame(height: CGFloat(min(items.count, 3)) * rowHeight)
+        }
+    }
+}
+
 struct UnifiedChatComposer: View {
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.scenePhase) private var scenePhase
@@ -145,6 +203,8 @@ struct UnifiedChatComposer: View {
     let isStopping: Bool
     let onStop: (() -> Void)?
     var isFocused: FocusState<Bool>.Binding
+    let candidateTitle: String?
+    let candidates: [ComposerCandidate]
     let quickActions: [HomeComposerQuickAction]
     let onQuickAction: ((HomeComposerQuickAction.Destination) -> Void)?
     let attachments: Binding<[ChatAttachmentDraft]>?
@@ -170,6 +230,8 @@ struct UnifiedChatComposer: View {
         isStopping: Bool = false,
         onStop: (() -> Void)? = nil,
         isFocused: FocusState<Bool>.Binding,
+        candidateTitle: String? = nil,
+        candidates: [ComposerCandidate] = [],
         quickActions: [HomeComposerQuickAction] = [],
         onQuickAction: ((HomeComposerQuickAction.Destination) -> Void)? = nil,
         attachments: Binding<[ChatAttachmentDraft]>? = nil,
@@ -194,6 +256,8 @@ struct UnifiedChatComposer: View {
         self.isStopping = isStopping
         self.onStop = onStop
         self.isFocused = isFocused
+        self.candidateTitle = candidateTitle
+        self.candidates = candidates
         self.quickActions = quickActions
         self.onQuickAction = onQuickAction
         self.attachments = attachments
@@ -225,7 +289,7 @@ struct UnifiedChatComposer: View {
         let palette = AgentFlowPalette.resolved(for: colorScheme)
         let isDark = colorScheme == .dark
         let shape = RoundedRectangle(cornerRadius: 24, style: .continuous)
-        let cardFill = isDark ? palette.s2 : palette.s1
+        let cardFill = palette.composerColors.surface
         let chipFill = isDark ? palette.s3 : palette.s2
         let shadowColor = AgentFlowElevation.lift2.shadowColor(isDark: isDark)
         let shadowRadius = AgentFlowElevation.lift2.shadowRadius(isDark: isDark)
@@ -241,6 +305,10 @@ struct UnifiedChatComposer: View {
                 onOpenSettings: { voiceController.openSettings() },
                 onDismiss: { voiceController.dismissBanner() }
             )
+
+            if !candidates.isEmpty {
+                ComposerCandidateList(title: candidateTitle, items: candidates)
+            }
 
             VStack(alignment: .leading, spacing: AgentFlowSpace.u1) {
                 if voiceController.state.isListening {
@@ -312,8 +380,8 @@ struct UnifiedChatComposer: View {
                                     )
                             }
                             .padding(.leading, AgentFlowSpace.u1)
-                            .padding(.trailing, ComposerLayoutMetrics.permissionChevronRightInset)
-                            .frame(minHeight: 40)
+                            .padding(.trailing, ComposerLayoutMetrics.chevronRightInset)
+                            .frame(minHeight: ComposerLayoutMetrics.buttonTouchTarget)
                             .background(
                                 GeometryReader { proxy in
                                     Color.clear.preference(
@@ -322,7 +390,6 @@ struct UnifiedChatComposer: View {
                                     )
                                 }
                             )
-                            .frame(minHeight: ComposerLayoutMetrics.buttonTouchTarget)
                             .contentShape(Rectangle())
                         }
                         .composerDisabled(replyTargetConfig.isDisabled)
@@ -484,7 +551,7 @@ struct UnifiedChatComposer: View {
             .overlay(TopHighlightOverlay(cornerRadius: 24, color: palette.hl))
             .overlay(
                 shape.strokeBorder(
-                    isFocused.wrappedValue ? palette.ring : palette.line2,
+                    palette.fieldBorder(focused: isFocused.wrappedValue),
                     lineWidth: isFocused.wrappedValue ? 1.5 : 1
                 )
             )
@@ -779,7 +846,7 @@ struct UnifiedChatComposer: View {
         ) {
             Button {} label: {
                 Circle()
-                    .fill(isDark ? palette.s3 : palette.action.opacity(0.28))
+                    .fill(palette.composerColors.stoppingFill)
                     .overlay(
                         Circle()
                             .strokeBorder(isDark ? palette.line2 : Color.clear, lineWidth: 1)
@@ -788,7 +855,7 @@ struct UnifiedChatComposer: View {
                     .overlay {
                         ProgressView()
                             .controlSize(.small)
-                            .tint(isDark ? palette.fg : palette.actionInk)
+                            .tint(palette.composerColors.stoppingInk)
                     }
                     .frame(minWidth: 44, minHeight: 44)
                     .contentShape(Circle())

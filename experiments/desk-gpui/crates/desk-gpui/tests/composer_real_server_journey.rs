@@ -978,6 +978,12 @@ pub(super) fn http_post_json(base_url: &str, token: &str, path: &str, body: &Val
         .trim_end_matches('/');
     let body_bytes = serde_json::to_vec(body).expect("serialize request body");
     let mut stream = TcpStream::connect(host_port).expect("connect local af-desk-server");
+    stream
+        .set_read_timeout(Some(Duration::from_secs(30)))
+        .expect("set HTTP read timeout");
+    stream
+        .set_write_timeout(Some(Duration::from_secs(30)))
+        .expect("set HTTP write timeout");
     let req = format!(
         "POST {path} HTTP/1.1\r\nHost: {host_port}\r\nAuthorization: Bearer {token}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
         body_bytes.len()
@@ -1223,7 +1229,7 @@ fn verify_thread_recovery_dismiss_persistence(
     );
 }
 
-pub fn run() {
+fn isolated_workspace() -> (TempDirGuard, PathBuf, PathBuf) {
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
@@ -1236,7 +1242,138 @@ pub fn run() {
     let fake_host_home = root.join("fake-host-home");
     std::fs::create_dir_all(&data_dir).expect("create data_dir");
     std::fs::create_dir_all(&fake_host_home).expect("create fake_host_home");
-    let tmp_guard_slot = std::cell::RefCell::new(Some(TempDirGuard(root.clone())));
+    (TempDirGuard(root), data_dir, fake_host_home)
+}
+
+#[test]
+fn typed_triggers_select_server_skill_and_room_member_without_starting_a_run() {
+    use crate::thread_pane::slash_commands::{
+        apply_slash_command, build_slash_suggestions, extract_slash_command_query,
+    };
+    use crate::ui_components::{
+        apply_at_mention, extract_at_mention_query, filter_mention_candidates,
+    };
+
+    let (root, data, home) = isolated_workspace();
+    let (fixture, _server) = hydrate_from_real_server(&root.0, &data, &home);
+    let config = DeskConfig::new(fixture.base_url, fixture.token).expect("local server config");
+    let client = DeskClient::new(config).expect("desktop client");
+    let skill = data.join("skills").join("composer-review");
+    std::fs::create_dir_all(&skill).expect("skill directory");
+    std::fs::write(
+        skill.join("SKILL.md"),
+        "---\nname: composer-review\ndescription: Review draft\n---\n\nReview draft.\n",
+    )
+    .expect("local skill");
+    let runtime = tokio::runtime::Runtime::new().expect("runtime");
+    let commands = runtime
+        .block_on(client.list_global_slash_commands(None))
+        .expect("server slash commands");
+    let (range, query) = extract_slash_command_query("/", 1).expect("slash query");
+    let items = build_slash_suggestions(&commands, &query, None, None, false);
+    let skill = items
+        .iter()
+        .find(|item| item.name == "composer-review")
+        .expect("skill listed");
+    assert!(skill.disabled_reason.is_none());
+    let (picked, cursor) = apply_slash_command("/", range, &skill.insert);
+    assert_eq!(picked, "/skill:composer-review ");
+    assert_eq!(cursor, picked.len());
+
+    let bot = BotListItemView::from_summary(fixture.bot);
+    let member = crate::bot_mention_candidate(&bot);
+    let scoped = bots_pane::scope_mention_candidates_for_room(&[member], Some(&fixture.room));
+    let (range, query) = extract_at_mention_query("@", 1).expect("mention query");
+    let choices = filter_mention_candidates(&scoped, &query);
+    assert_eq!(choices.len(), 1);
+    assert_eq!(choices[0].bot_id, bot.bot_id);
+    assert_ne!(bot.name, bot.slug);
+    for (home, expected) in [(true, &bot.slug), (false, &bot.name)] {
+        let name = crate::thread_pane::thread_mention_name(choices[0], home);
+        let (text, end) = apply_at_mention("@", range.clone(), name);
+        assert_eq!(text, format!("@{expected} "));
+        assert_eq!(end, text.len());
+    }
+    let (picked, cursor) = apply_at_mention("@", range, choices[0].mention_name());
+    assert_eq!(picked, format!("@{} ", bot.name));
+    assert_eq!(cursor, picked.len());
+    assert!(
+        runtime
+            .block_on(client.list_bot_runs(&bot.bot_id))
+            .expect("bot runs")
+            .is_empty()
+    );
+}
+
+#[test]
+fn settings_stop_and_release_preserve_individual_pause_without_new_runs() {
+    use crate::backend::{BackendController, BackendMsg};
+
+    let (root, data, home) = isolated_workspace();
+    let (fixture, _server) = hydrate_from_real_server(&root.0, &data, &home);
+    let config = DeskConfig::new(fixture.base_url, fixture.token).expect("local server config");
+    let client = DeskClient::new(config).expect("desktop client");
+    let runtime = Arc::new(tokio::runtime::Runtime::new().expect("runtime"));
+    let (tx, rx) = async_channel::unbounded();
+    let backend = BackendController::new(runtime.clone(), tx);
+    backend.connect_client(client.clone());
+    runtime.block_on(async {
+        assert_eq!(fixture.bot.state, "active");
+        let bot_id = fixture.bot.bot_id;
+        for (global_stop, expected_stop, expected_state) in [
+            (Some(true), true, "estopped"),
+            (Some(false), false, "active"),
+            (None, false, "paused"),
+            (Some(true), true, "paused"),
+            (Some(false), false, "paused"),
+        ] {
+            match global_stop {
+                Some(active) => backend.toggle_bots_estop(active),
+                None => backend.toggle_bot_state(bot_id.clone(), "paused".to_string()),
+            }
+            tokio::time::timeout(Duration::from_secs(15), async {
+                let mut refreshed = false;
+                loop {
+                    match rx.recv().await.expect("desktop update") {
+                        BackendMsg::BotsLoaded { estop, bots, .. } => {
+                            assert_eq!(estop, expected_stop);
+                            let bot = bots
+                                .iter()
+                                .find(|b| b.bot_id == bot_id)
+                                .expect("existing bot");
+                            assert_eq!(bot.state, expected_state);
+                            refreshed = true;
+                        }
+                        BackendMsg::BotsActionResult(result) => {
+                            result.expect("settings stop toggle");
+                            assert!(refreshed);
+                            break;
+                        }
+                        _ => {}
+                    }
+                }
+            })
+            .await
+            .expect("desktop stop result");
+            assert_eq!(
+                client.get_bots_status().await.expect("stop status").estop,
+                expected_stop
+            );
+            assert!(
+                client
+                    .list_bot_runs(&bot_id)
+                    .await
+                    .expect("bot runs")
+                    .is_empty()
+            );
+        }
+    });
+}
+
+pub fn run() {
+    let (guard, data_dir, fake_host_home) = isolated_workspace();
+    let root = guard.0.clone();
+    let tmp_guard_slot = std::cell::RefCell::new(Some(guard));
 
     let head_sha = current_head_sha();
     let (fixture, server_guard) = hydrate_from_real_server(&root, &data_dir, &fake_host_home);
@@ -1270,6 +1407,15 @@ pub fn run() {
         let room = fixture.room.clone();
         let room_id = room.room_id.clone();
         let room_detail = fixture.room_detail.clone();
+        let room_session = crate::room_outbox::Session::new(
+            &DeskClient::new(
+                DeskConfig::new(fixture.base_url.clone(), fixture.token.clone())
+                    .expect("room DeskConfig"),
+            )
+            .expect("room DeskClient"),
+            room_detail.room.room_send_scope.clone().unwrap_or_default(),
+            1,
+        );
 
         let bots_pane = cx.new(|cx| {
             let mut pane = BotsPane::new(cx, noop_callbacks());
@@ -1347,6 +1493,7 @@ pub fn run() {
             bots_pane.update(cx, |pane, cx| {
                 pane.composer.clear();
                 pane.select_room(Some(room_id.clone()), cx);
+                pane.room_delivery_changed(room_id.clone(), room_session.clone(), Ok(None), None, cx);
             });
             verify_bots_composer_surface(
                 "bots_room_composer",

@@ -15,6 +15,8 @@ public struct EvidenceListView: View {
     private let qaPendingCount: Int
     private let onOpen: (BoardCard) -> Void
     private let onOpenSession: ((ProjectSessionSummary, ProjectSummary) -> Void)?
+    private let onAttachMaterialToHome: ((ProjectSummary, AttachedMaterialDraft) -> Void)?
+    private let onNewSession: ((ProjectSummary) -> Void)?
     private let onOpenQa: (() -> Void)?
     private let onPair: () -> Void
     @State private var selectedProjectId: String?
@@ -31,6 +33,8 @@ public struct EvidenceListView: View {
         qaPendingCount: Int = 0,
         onOpen: @escaping (BoardCard) -> Void,
         onOpenSession: ((ProjectSessionSummary, ProjectSummary) -> Void)? = nil,
+        onAttachMaterialToHome: ((ProjectSummary, AttachedMaterialDraft) -> Void)? = nil,
+        onNewSession: ((ProjectSummary) -> Void)? = nil,
         onOpenQa: (() -> Void)? = nil,
         onPair: @escaping () -> Void
     ) {
@@ -40,6 +44,8 @@ public struct EvidenceListView: View {
         self.qaPendingCount = qaPendingCount
         self.onOpen = onOpen
         self.onOpenSession = onOpenSession
+        self.onAttachMaterialToHome = onAttachMaterialToHome
+        self.onNewSession = onNewSession
         self.onOpenQa = onOpenQa
         self.onPair = onPair
     }
@@ -220,7 +226,15 @@ public struct EvidenceListView: View {
                                         .truncationMode(.middle)
                                 }
                                 if let projects {
-                                    ProjectWorkspace(project: project, store: projects, connection: connection, open: onOpenSession, page: $page)
+                                    ProjectWorkspace(
+                                        project: project,
+                                        store: projects,
+                                        connection: connection,
+                                        open: onOpenSession,
+                                        onAttachMaterialToHome: onAttachMaterialToHome,
+                                        onNewSession: onNewSession,
+                                        page: $page
+                                    )
                                 }
                                 if page == .tasks && projectRuns.isEmpty && issues.isEmpty {
                                     Text("표시할 작업이나 PR이 없습니다.").foregroundStyle(.secondary)

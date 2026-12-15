@@ -1,8 +1,11 @@
 import { useNavigate } from "@tanstack/react-router";
+import { X } from "lucide-react";
 import { useEffect } from "react";
 import { Hotkey } from "@/components/common/bits";
+import { Button } from "@/components/ui/button";
 import {
   Dialog,
+  DialogClose,
   DialogContent,
   DialogDescription,
   DialogHeader,
@@ -117,11 +120,23 @@ export function ShortcutsDialog() {
   const { t } = useI18n();
   return (
     <Dialog open={open} onOpenChange={setOpen}>
-      <DialogContent className="max-h-[85dvh] overflow-y-auto sm:max-w-3xl">
-        <DialogHeader>
+      <DialogContent showCloseButton={false} className="max-h-[85dvh] overflow-y-auto sm:max-w-3xl">
+        <DialogHeader className="pr-12">
           <DialogTitle>{t("shortcuts.title")}</DialogTitle>
           <DialogDescription>{t("shortcuts.description")}</DialogDescription>
         </DialogHeader>
+        <DialogClose asChild>
+          <Button
+            type="button"
+            variant="ghost"
+            size="icon"
+            data-testid="shortcuts-dialog-close-btn"
+            className="absolute top-2 right-2 size-11 min-h-11 min-w-11"
+          >
+            <X className="size-4" />
+            <span className="sr-only">Close</span>
+          </Button>
+        </DialogClose>
         <ShortcutList />
       </DialogContent>
     </Dialog>

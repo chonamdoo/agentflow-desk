@@ -32,6 +32,7 @@ import com.agentflow.mobile.core.network.dto.AfOperationRequestDto
 import com.agentflow.mobile.core.network.dto.AfOperationResponseDto
 import com.agentflow.mobile.core.network.dto.AuthStatusDto
 import com.agentflow.mobile.core.network.dto.BotApprovalsResponseDto
+import com.agentflow.mobile.core.network.dto.BotGenUiBlocksResponseDto
 import com.agentflow.mobile.core.network.dto.ChatModelsResponseDto
 import com.agentflow.mobile.core.network.dto.BotChatMessagesResponseDto
 import com.agentflow.mobile.core.network.dto.BotChatSendRequestDto
@@ -154,6 +155,7 @@ open class StubApiService : AgentFlowApiService {
     override suspend fun getSessionDiff(sessionId: String, request: DiffRequestDto): Response<DiffResultDto> = unused()
     override suspend fun getHarnessProgress(runId: String): Response<HarnessRunProgressDto> = unused()
     override suspend fun getQaEvidence(runId: String): Response<QaEvidenceListDto> = unused()
+    override suspend fun getRecentSessionTurn(sessionId: String, binding: HostBinding): Response<SessionDetailResponseDto> = unused()
     override suspend fun getSessionDetail(sessionId: String): Response<SessionDetailResponseDto> = unused()
     override suspend fun sendSessionMessage(sessionId: String, request: SendMessageRequestDto): Response<SendMessageResponseDto> = unused()
     override suspend fun interruptSession(sessionId: String, body: EmptyJsonBodyDto): Response<SendMessageResponseDto> = unused()
@@ -168,6 +170,8 @@ open class StubApiService : AgentFlowApiService {
     override suspend fun signOut(): Response<SignOutResponseDto> = unused()
     override suspend fun requestBiometricChallenge(request: BiometricChallengeRequestDto): Response<BiometricChallengeResponseDto> = unused()
     override suspend fun requestEstopReleaseChallenge(): Response<EstopReleaseChallengeResponseDto> = unused()
+    override suspend fun getBotGenUiBlocks(botId: String): Response<BotGenUiBlocksResponseDto> =
+        Response.success(BotGenUiBlocksResponseDto())
     override suspend fun submitGenUiBlock(botId: String, blockId: String, request: GenUiSubmitRequestDto): Response<GenUiSubmitResponseDto> = unused()
     override suspend fun getBotChatModels(botId: String): Response<ChatModelsResponseDto> = unused()
     override suspend fun getSessionChatModels(sessionId: String): Response<ChatModelsResponseDto> = unused()

@@ -171,6 +171,9 @@ SERVER_TEST_TARGETS=(
   "provider_contract_n02_e2e"
   "c48_project_agents_hooks_compaction_e2e"
   "lsp_manager_ls1_e2e"
+  "lsp_manager_ls2_e2e"
+  "lsp_manager_ls3_e2e"
+  "lsp_swarm_advisory_ls8_e2e"
   "incidents_c36_e2e"
   "bot_dashboard_n01_e2e"
   "routine_boundaries_n03_e2e"
@@ -178,6 +181,8 @@ SERVER_TEST_TARGETS=(
   "review_quota_db_adapter"
   "project_materials_e2e"
   "review_entitlement_race"
+  "review_round_parallel_merge_gate"
+  "lsp_manager_ls7_e2e"
 )
 
 SERVER_LIB_TEST_FILTERS=(
@@ -512,6 +517,11 @@ run_stage_10() {
     -p "$DESK_TOOLS_PKG" --bin "$DESK_TOOLS_PKG" -- gen-design-tokens \
     --repo-root "$REPO_ROOT" --check; then
     echo "check-adr-ci.sh: Stage 10 failed (generated design tokens drifted; run af-desk-tools gen-design-tokens --write)" >&2
+    exit 1
+  fi
+
+  if ! node "$REPO_ROOT/docs/design/agentflow-1215/generate-tokens.mjs" --check; then
+    echo "check-adr-ci.sh: Stage 10 failed (run node docs/design/agentflow-1215/generate-tokens.mjs)" >&2
     exit 1
   fi
 

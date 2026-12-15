@@ -139,6 +139,33 @@ class DomainUseCasesAndReducersTest {
     }
 
     @Test
+    fun inboxDecisionRequiresOneCurrentUnchangedItem() {
+        val item = sampleApproval("same-id", ActionClass.SEND)
+        val other = item.copy(approvalId = "other")
+        val changed = item.copy(descriptor = item.descriptor.copy(payloadSha256 = "b".repeat(64)))
+        val current = InboxUiState(approvals = listOf(item, other))
+        for (scope in listOf(ApprovalScopeChoice.ONCE, ApprovalScopeChoice.REJECT)) {
+            val request = InboxUiIntent.RequestDecision(item, scope)
+            for (stale in listOf(
+                current.copy(approvals = listOf(other)),
+                current.copy(approvals = listOf(changed, other)),
+                current.copy(approvals = listOf(item, changed)),
+                current.copy(approvals = listOf(item.copy(cardId = "replacement"))),
+                current.copy(approvals = listOf(item.copy(descriptor = item.descriptor.copy(policyEpoch = 8)))),
+                current.copy(isLoading = true),
+                current.copy(readState = com.agentflow.mobile.core.model.ApprovalScreenReadState.AuthExpired),
+            )) {
+                val blocked = InboxReducer.reduce(stale, request)
+                assertEquals(stale, blocked.state)
+                assertTrue(blocked.effects.single() is InboxUiEffect.ShowMessage)
+            }
+            val refreshed = current.copy(approvals = listOf(other, item.copy()))
+            val allowed = InboxReducer.reduce(refreshed, request)
+            assertTrue(allowed.effects.single() is InboxUiEffect.ExecuteDecision)
+        }
+    }
+
+    @Test
     fun inboxReducerExecutesDecisionsWithPendingLockAndNeverOptimisticallyDeletes() {
         val destructive = sampleApproval("a-del", ActionClass.DESTRUCTIVE, reversible = false)
         val standardSend = sampleApproval("a-send", ActionClass.SEND, reversible = true)

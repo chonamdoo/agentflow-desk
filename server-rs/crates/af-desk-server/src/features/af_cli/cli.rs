@@ -341,6 +341,19 @@ pub async fn handle(
                     Ok((_, root)) => root,
                     Err(resp) => return Some(resp),
                 }
+            } else if op == "reconcile" {
+                match resolve_reconcile_cwd(ctx.data_dir, &mut argv) {
+                    Some(p) => p,
+                    None => {
+                        return Some(json_error_opts(
+                            StatusCode::NOT_FOUND,
+                            "project_not_found",
+                            "요청한 AF 프로젝트를 찾을 수 없어 reconcile을 실행하지 않았습니다.",
+                            ctx.csp_host,
+                            ctx.skip_csp,
+                        ));
+                    }
+                }
             } else {
                 match resolve_af_project_cwd(ctx.data_dir, pid) {
                     Some(p) => p,
@@ -930,6 +943,9 @@ fn extract_live_needs_you_run(
     Some(run_val.clone())
 }
 
+type ValidatedActCommand = (Vec<String>, Option<String>);
+type ActRejection = (StatusCode, &'static str, &'static str);
+
 fn resolve_validated_act_command(
     run_id: &str,
     op: &str,
@@ -937,7 +953,7 @@ fn resolve_validated_act_command(
     action_key: &str,
     body: &Value,
     run_json: &Value,
-) -> Result<(Vec<String>, Option<String>), (StatusCode, &'static str, &'static str)> {
+) -> Result<ValidatedActCommand, ActRejection> {
     if run_json.get("card_state").and_then(Value::as_str) != Some("NEEDS_YOU") {
         return Err((
             StatusCode::CONFLICT,
@@ -1498,6 +1514,247 @@ fn project_remove_result_response(
     json_response_opts(status, &payload, ctx.csp_host, ctx.skip_csp)
 }
 
+fn resolve_reconcile_cwd(data_dir: &Path, argv: &mut [String]) -> Option<PathBuf> {
+    let [_, flag, selector, ..] = argv else {
+        return None;
+    };
+    if flag != "--project" {
+        return None;
+    }
+    let path = Path::new(selector);
+    if !path.is_absolute() {
+        return resolve_af_project_cwd(data_dir, selector);
+    }
+    let canonical = fs::canonicalize(path).ok()?;
+    let root = crate::workspace_isolation::canonical_workspace_lease_key(&canonical);
+    let conn = ProjectionReader::for_data_dir(data_dir).open_readonly()?;
+    let mut statement = conn.prepare("SELECT id, path FROM projects").ok()?;
+    let mut rows = statement.query([]).ok()?;
+    let mut matched = None;
+    while let Some(row) = rows.next().ok()? {
+        let registered = PathBuf::from(row.get::<_, String>(1).ok()?);
+        if !registered.is_absolute() || fs::canonicalize(registered).ok().as_ref() != Some(&root) {
+            continue;
+        }
+        if matched.is_some() || !root.is_dir() {
+            return None;
+        }
+        matched = Some(row.get::<_, String>(0).ok()?);
+    }
+    *selector = matched?;
+    Some(root)
+}
+
+fn validate_reconcile_run_id(raw: &str) -> Result<String, (&'static str, String)> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.starts_with('-')
+        || trimmed.contains("..")
+        || trimmed.contains('/')
+        || trimmed.contains('\\')
+        || trimmed.chars().any(|c| c.is_whitespace() || c.is_control())
+    {
+        return Err(("invalid_request", format!("Invalid reconcile run: {raw}")));
+    }
+    Ok(trimmed.to_string())
+}
+
+fn validate_reconcile_project_id(raw: &str) -> Result<String, (&'static str, String)> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.starts_with('-') || trimmed.contains('\0') {
+        return Err((
+            "invalid_request",
+            "Project must be a non-empty identifier when specified.".to_string(),
+        ));
+    }
+    Ok(trimmed.to_string())
+}
+
+type ScreenAfOpTarget = (Vec<String>, bool);
+type ScreenAfOpError = (&'static str, String);
+
+fn build_reconcile_argv(body: &Value) -> Result<Option<ScreenAfOpTarget>, ScreenAfOpError> {
+    let mut target_project: Option<String> = match body.get("project") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(s)) => Some(validate_reconcile_project_id(s)?),
+        Some(_) => {
+            return Err((
+                "invalid_request",
+                "Project must be a string when specified.".to_string(),
+            ));
+        }
+    };
+    let mut target_run: Option<String> = match body.get("run") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(s)) => Some(validate_reconcile_run_id(s)?),
+        Some(_) => {
+            return Err((
+                "invalid_request",
+                "Run must be a string when specified.".to_string(),
+            ));
+        }
+    };
+    let mut has_all = false;
+    let mut timeout: Option<String> = None;
+    let mut end_workers = false;
+    let mut rearm = false;
+
+    if let Some(raw_argv) = body.get("argv")
+        && !raw_argv.is_null()
+    {
+        let Some(items) = raw_argv.as_array() else {
+            return Err((
+                "invalid_request",
+                "argv must be an array of strings.".to_string(),
+            ));
+        };
+        let mut idx = 0;
+        while idx < items.len() {
+            let Some(token) = items[idx].as_str() else {
+                return Err(("invalid_request", "argv items must be strings.".to_string()));
+            };
+            if token == "--all" {
+                if has_all {
+                    return Err((
+                        "invalid_request",
+                        "Duplicate --all flag in reconcile request.".to_string(),
+                    ));
+                }
+                has_all = true;
+                idx += 1;
+            } else if token == "--project" {
+                let Some(val) = items.get(idx + 1).and_then(Value::as_str) else {
+                    return Err((
+                        "invalid_request",
+                        "Missing value for --project in reconcile request.".to_string(),
+                    ));
+                };
+                if target_project.is_some() {
+                    return Err((
+                        "invalid_request",
+                        "Duplicate or conflicting --project target in reconcile request."
+                            .to_string(),
+                    ));
+                }
+                target_project = Some(validate_reconcile_project_id(val)?);
+                idx += 2;
+            } else if let Some(val) = token.strip_prefix("--project=") {
+                if target_project.is_some() {
+                    return Err((
+                        "invalid_request",
+                        "Duplicate or conflicting --project target in reconcile request."
+                            .to_string(),
+                    ));
+                }
+                target_project = Some(validate_reconcile_project_id(val)?);
+                idx += 1;
+            } else if token == "--run" {
+                let Some(val) = items.get(idx + 1).and_then(Value::as_str) else {
+                    return Err((
+                        "invalid_request",
+                        "Missing value for --run in reconcile request.".to_string(),
+                    ));
+                };
+                if target_run.is_some() {
+                    return Err((
+                        "invalid_request",
+                        "Duplicate or conflicting --run target in reconcile request.".to_string(),
+                    ));
+                }
+                target_run = Some(validate_reconcile_run_id(val)?);
+                idx += 2;
+            } else if let Some(val) = token.strip_prefix("--run=") {
+                if target_run.is_some() {
+                    return Err((
+                        "invalid_request",
+                        "Duplicate or conflicting --run target in reconcile request.".to_string(),
+                    ));
+                }
+                target_run = Some(validate_reconcile_run_id(val)?);
+                idx += 1;
+            } else if token == "--timeout" {
+                let Some(val) = items.get(idx + 1).and_then(Value::as_str) else {
+                    return Err((
+                        "invalid_request",
+                        "Missing value for --timeout in reconcile request.".to_string(),
+                    ));
+                };
+                if timeout.is_some() || val.is_empty() || !val.chars().all(|c| c.is_ascii_digit()) {
+                    return Err((
+                        "invalid_request",
+                        "Invalid or duplicate --timeout in reconcile request.".to_string(),
+                    ));
+                }
+                timeout = Some(val.to_string());
+                idx += 2;
+            } else if let Some(val) = token.strip_prefix("--timeout=") {
+                if timeout.is_some() || val.is_empty() || !val.chars().all(|c| c.is_ascii_digit()) {
+                    return Err((
+                        "invalid_request",
+                        "Invalid or duplicate --timeout in reconcile request.".to_string(),
+                    ));
+                }
+                timeout = Some(val.to_string());
+                idx += 1;
+            } else if token == "--end-workers" {
+                if end_workers {
+                    return Err((
+                        "invalid_request",
+                        "Duplicate --end-workers flag in reconcile request.".to_string(),
+                    ));
+                }
+                end_workers = true;
+                idx += 1;
+            } else if token == "--rearm" {
+                if rearm {
+                    return Err((
+                        "invalid_request",
+                        "Duplicate --rearm flag in reconcile request.".to_string(),
+                    ));
+                }
+                rearm = true;
+                idx += 1;
+            } else {
+                return Err((
+                    "invalid_request",
+                    format!("Unsupported reconcile argument: {token}"),
+                ));
+            }
+        }
+    }
+
+    if has_all && target_run.is_some() {
+        return Err((
+            "invalid_request",
+            "reconcile cannot combine --run and --all.".to_string(),
+        ));
+    }
+
+    let mut out = vec!["reconcile".to_string()];
+    let needs_project = target_project.is_some();
+    if let Some(pid) = target_project {
+        out.push("--project".to_string());
+        out.push(pid);
+    }
+    if has_all {
+        out.push("--all".to_string());
+    } else if let Some(run) = target_run {
+        out.push("--run".to_string());
+        out.push(run);
+    }
+    if let Some(secs) = timeout {
+        out.push("--timeout".to_string());
+        out.push(secs);
+    }
+    if end_workers {
+        out.push("--end-workers".to_string());
+    }
+    if rearm {
+        out.push("--rearm".to_string());
+    }
+    Ok(Some((out, needs_project)))
+}
+
 fn non_empty_body_str<'a>(body: &'a Value, keys: &[&str]) -> Option<&'a str> {
     for key in keys {
         if let Some(s) = body
@@ -1732,7 +1989,8 @@ fn build_af_op_argv_with_mode(
             }
         }
         "board" => vec!["status".to_string(), "--board".to_string()],
-        "reconcile" | "doctor" => {
+        "reconcile" => return build_reconcile_argv(body),
+        "doctor" => {
             needs_project = false;
             vec![op.to_string()]
         }
@@ -5884,5 +6142,89 @@ mod tests {
             super::extract_live_needs_you_run(&mismatched_root, "p1", "run-1", Some("/tmp/state"))
                 .is_none()
         );
+    }
+
+    #[test]
+    fn reconcile_enforces_project_scope_isolation_and_rejects_conflicts() {
+        let resolve = |_: SupportedProvider, _: &str| None;
+        let (argv, needs_project) = build_screen_af_op_argv(
+            "reconcile",
+            &json!({"project": "proj-c13", "run": "orphan-term"}),
+            &resolve,
+        )
+        .expect("project reconcile ok")
+        .expect("some argv");
+        assert_eq!(
+            argv,
+            vec!["reconcile", "--project", "proj-c13", "--run", "orphan-term"]
+        );
+        assert!(needs_project);
+
+        let (argv_scoped_all, needs_project_scoped_all) = build_screen_af_op_argv(
+            "reconcile",
+            &json!({"project": "proj-c13", "argv": ["--all"]}),
+            &resolve,
+        )
+        .expect("scoped --all ok")
+        .expect("some argv");
+        assert_eq!(
+            argv_scoped_all,
+            vec!["reconcile", "--project", "proj-c13", "--all"]
+        );
+        assert!(needs_project_scoped_all);
+
+        let (argv_all, needs_project_all) =
+            build_screen_af_op_argv("reconcile", &json!({"argv": ["--all"]}), &resolve)
+                .expect("global reconcile ok")
+                .expect("some argv");
+        assert_eq!(argv_all, vec!["reconcile", "--all"]);
+        assert!(!needs_project_all);
+
+        let (argv_empty, needs_project_empty) =
+            build_screen_af_op_argv("reconcile", &json!({}), &resolve)
+                .expect("empty reconcile ok")
+                .expect("some argv");
+        assert_eq!(argv_empty, vec!["reconcile"]);
+        assert!(!needs_project_empty);
+
+        let (argv_from_flag, needs_project_from_flag) = build_screen_af_op_argv(
+            "reconcile",
+            &json!({"argv": ["--project", "proj-c13", "--all"]}),
+            &resolve,
+        )
+        .expect("argv --project ok")
+        .expect("some argv");
+        assert_eq!(
+            argv_from_flag,
+            vec!["reconcile", "--project", "proj-c13", "--all"]
+        );
+        assert!(needs_project_from_flag);
+
+        for invalid in [
+            json!({"project": "proj-a", "argv": ["--project", "proj-b", "--all"]}),
+            json!({"project": "proj-a", "argv": ["--project=proj-b", "--all"]}),
+            json!({"project": "proj-a", "argv": ["--project", "proj-a", "--all"]}),
+            json!({"argv": ["--project", "proj-a", "--project", "proj-b", "--all"]}),
+            json!({"project": "proj-a", "run": "orphan-term", "argv": ["--all"]}),
+            json!({"project": "proj-a", "argv": ["--run", "orphan-term", "--all"]}),
+            json!({"project": "proj-a", "run": "r1", "argv": ["--run", "r2"]}),
+            json!({"argv": ["--run", "r1", "--run", "r2"]}),
+            json!({"project": "   ", "argv": ["--all"]}),
+            json!({"project": "proj-a", "argv": ["--unknown-flag"]}),
+        ] {
+            let err = build_screen_af_op_argv("reconcile", &invalid, &resolve)
+                .expect_err("must fail closed");
+            assert_eq!(err.0, "invalid_request", "{invalid}");
+        }
+
+        let (argv_doctor, needs_project_doctor) = build_screen_af_op_argv(
+            "doctor",
+            &json!({"project": "proj-c13", "argv": ["--project", "proj-c13"]}),
+            &resolve,
+        )
+        .expect("doctor ok")
+        .expect("some argv");
+        assert_eq!(argv_doctor, vec!["doctor", "--project", "proj-c13"]);
+        assert!(!needs_project_doctor);
     }
 }

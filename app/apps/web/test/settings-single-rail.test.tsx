@@ -40,7 +40,9 @@ function mockDesktopViewport(width = 1280) {
   );
 }
 
-function renderSettingsInShell(initialEntries: string[]) {
+async function renderSettingsInShell(initialEntries: string[]) {
+  const client = createMockClient();
+  await client.updateSettings({ appearance: { language: "ko" } });
   const root = createRootRoute({ component: AppShell });
   const inboxRoute = createRoute({
     getParentRoute: () => root,
@@ -68,7 +70,7 @@ function renderSettingsInShell(initialEntries: string[]) {
     }),
   });
   const view = render(
-    <ClientProvider client={createMockClient()}>
+    <ClientProvider client={client}>
       <QueryClientProvider
         client={new QueryClient({ defaultOptions: { queries: { retry: false } } })}
       >
@@ -95,7 +97,7 @@ describe("Canonical single-sidebar Settings shell (#1042)", () => {
 
   it("renders strictly 1 <aside> on desktop /settings/* with breadcrumb, canonical H1, search filter, and exits cleanly back to workspace", async () => {
     mockDesktopViewport(1280);
-    const { container } = renderSettingsInShell(["/inbox", "/settings/about"]);
+    const { container } = await renderSettingsInShell(["/inbox", "/settings/about"]);
 
     const rail = await screen.findByTestId("settings-rail");
     expect(container.querySelectorAll("aside")).toHaveLength(1);
@@ -141,7 +143,7 @@ describe("Canonical single-sidebar Settings shell (#1042)", () => {
 
   it("exits /settings/* directly after multiple mobile section-picker switches", async () => {
     mockDesktopViewport(360);
-    renderSettingsInShell(["/inbox", "/settings/general"]);
+    await renderSettingsInShell(["/inbox", "/settings/general"]);
 
     const picker = (await screen.findByTestId("settings-section-picker")) as HTMLSelectElement;
     expect(picker.value).toBe("general");
@@ -159,5 +161,37 @@ describe("Canonical single-sidebar Settings shell (#1042)", () => {
 
     fireEvent.click(screen.getByTestId("settings-mobile-back-btn"));
     await waitFor(() => expect(screen.getByTestId("workspace-surface")).toBeTruthy());
+  });
+
+  it("unifies updates and network under Device & updates while preserving /settings/network deep links and scrolling active rail item into view", async () => {
+    mockDesktopViewport(1280);
+    const scrollIntoViewSpy = vi.fn();
+    Object.defineProperty(HTMLElement.prototype, "scrollIntoView", {
+      configurable: true,
+      writable: true,
+      value: scrollIntoViewSpy,
+    });
+
+    const first = await renderSettingsInShell(["/", "/settings/updates"]);
+    const rail = await screen.findByTestId("settings-rail");
+    expect(screen.getByTestId("settings-section-heading").textContent).toBe("기기 · 업데이트");
+    expect(screen.getByTestId("settings-section-subtitle").textContent).toBe(
+      "연결된 기기, 네트워크와 업데이트",
+    );
+    expect(screen.getByTestId("web-update-section")).toBeTruthy();
+    expect(await screen.findByTestId("network-settings")).toBeTruthy();
+    const updatesNav = rail.querySelector('[data-section="updates"]');
+    expect(updatesNav?.getAttribute("aria-current")).toBe("page");
+    expect(scrollIntoViewSpy).toHaveBeenCalledWith({ block: "nearest" });
+    first.unmount();
+
+    await renderSettingsInShell(["/", "/settings/network"]);
+    const deepRail = await screen.findByTestId("settings-rail");
+    expect(screen.getByTestId("settings-section-heading").textContent).toBe("기기 · 업데이트");
+    expect(screen.getByTestId("web-update-section")).toBeTruthy();
+    expect(await screen.findByTestId("network-settings")).toBeTruthy();
+    expect(deepRail.querySelector('[data-section="updates"]')?.getAttribute("aria-current")).toBe(
+      "page",
+    );
   });
 });

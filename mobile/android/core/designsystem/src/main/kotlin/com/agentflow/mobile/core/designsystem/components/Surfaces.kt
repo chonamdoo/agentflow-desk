@@ -83,8 +83,11 @@ import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.agentflow.mobile.core.designsystem.icons.DsIcons
+import com.agentflow.mobile.core.designsystem.theme.AgentFlowBorder
+import com.agentflow.mobile.core.designsystem.theme.AgentFlowComponentSize
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowDockMetrics
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowMotion
+import com.agentflow.mobile.core.designsystem.theme.AgentFlowOpacity
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowRadius
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowSpacing
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowTokens
@@ -151,7 +154,7 @@ fun BackHeader(
     ) {
         Row(
             modifier = Modifier
-                .heightIn(min = 48.dp)
+                .heightIn(min = AgentFlowComponentSize.controlMd)
                 .clickable(role = Role.Button, onClick = onBack)
                 .padding(end = AgentFlowSpacing.s3u),
             verticalAlignment = Alignment.CenterVertically,
@@ -213,7 +216,7 @@ fun BackHeader(
 fun TextAction(label: String, onClick: () -> Unit, modifier: Modifier = Modifier) {
     Box(
         modifier = modifier
-            .heightIn(min = 48.dp)
+            .heightIn(min = AgentFlowComponentSize.controlMd)
             .clickable(role = Role.Button, onClick = onClick)
             .padding(horizontal = AgentFlowSpacing.s2u),
         contentAlignment = Alignment.Center,
@@ -492,8 +495,8 @@ private fun StatusPillInternal(
         style = MaterialTheme.typography.labelLarge,
         color = textColor,
         modifier = modifier
-            .background(containerTone.copy(alpha = 0.15f), pillShape)
-            .border(1.dp, containerTone.copy(alpha = 0.30f), pillShape)
+            .background(containerTone.copy(alpha = AgentFlowOpacity.TINT_BG), pillShape)
+            .border(AgentFlowBorder.hairline, containerTone.copy(alpha = AgentFlowOpacity.TINT_BORDER), pillShape)
             .padding(horizontal = AgentFlowSpacing.s2_5u, vertical = AgentFlowSpacing.s1u),
     )
 }
@@ -542,7 +545,7 @@ fun CollapsibleDiagnosticsCard(
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .heightIn(min = 48.dp)
+                .heightIn(min = AgentFlowComponentSize.controlMd)
                 .clickable(role = Role.Button) { expanded = !expanded }
                 .padding(horizontal = 14.dp, vertical = 10.dp),
             verticalAlignment = Alignment.CenterVertically,
@@ -896,7 +899,7 @@ fun SnackbarSurface(
         if (actionLabel != null) {
             Box(
                 modifier = Modifier
-                    .heightIn(min = 48.dp)
+                    .heightIn(min = AgentFlowComponentSize.controlMd)
                     .clickable(role = Role.Button, onClick = onAction)
                     .padding(horizontal = AgentFlowSpacing.s3u),
                 contentAlignment = Alignment.Center,

@@ -82,10 +82,12 @@ import com.agentflow.mobile.core.designsystem.components.CardStateBadge
 import com.agentflow.mobile.core.designsystem.components.DsCard
 import com.agentflow.mobile.core.designsystem.components.NoticeBox
 import com.agentflow.mobile.core.designsystem.components.NoticeTone
+import com.agentflow.mobile.core.designsystem.components.SectionLabel
 import com.agentflow.mobile.core.designsystem.components.StatusPill
 import com.agentflow.mobile.core.designsystem.components.innerTopHighlight
 import com.agentflow.mobile.core.designsystem.icons.DsIcons
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowBorder
+import com.agentflow.mobile.core.designsystem.theme.AgentFlowComponentSize
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowMotion
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowRadius
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowSpacing
@@ -96,8 +98,10 @@ import com.agentflow.mobile.core.model.ChatModelOption
 import com.agentflow.mobile.core.model.HomeProjectCandidate
 import com.agentflow.mobile.core.model.HomeProjectRequestUiState
 import com.agentflow.mobile.core.model.HostMode
+import com.agentflow.mobile.core.model.HostProfile
 import com.agentflow.mobile.core.model.HostStatus
 import com.agentflow.mobile.core.model.MobileScope
+import com.agentflow.mobile.core.model.ProjectSessionSummary
 import com.agentflow.mobile.core.model.RegisteredProject
 import com.agentflow.mobile.core.model.StatusTone
 import com.agentflow.mobile.core.model.homeProjectAmbiguityMessage
@@ -108,7 +112,9 @@ import com.agentflow.mobile.domain.mvi.HomeChatMessage
 import com.agentflow.mobile.domain.mvi.HomeChatRole
 import com.agentflow.mobile.domain.mvi.HomeContentState
 import com.agentflow.mobile.domain.mvi.HomeUiState
+import com.agentflow.mobile.domain.mvi.RoomThreadReducer
 import com.agentflow.mobile.domain.mvi.StarterDraftApplyMode
+import com.agentflow.mobile.domain.repository.RecentSessionLogin
 import com.agentflow.mobile.ui.components.ChatScreenList
 import com.agentflow.mobile.ui.components.UnifiedChatComposer
 import com.agentflow.mobile.ui.components.rememberChatAttachmentPicker
@@ -164,6 +170,7 @@ fun BriefingScreen(
     onDismissUndo: () -> Unit = {},
     onChoiceSelected: (String) -> Unit = {},
     onOpenProjectSession: (projectId: String, projectName: String, sessionId: String) -> Unit = { _, _, _ -> },
+    onRecentSessionLogin: suspend (HostProfile, ProjectSessionSummary) -> RecentSessionLogin? = { _, _ -> null },
     modifier: Modifier = Modifier,
 ) {
     val tokens = AgentFlowTokens.colors
@@ -178,7 +185,16 @@ fun BriefingScreen(
         MobileScope.isMobileOwner(activeScope) && MobileScope.isMobileOwner(home.activeHost?.scope)
     val targetAvailable = state.selectedProjectId == null || projects.any { it.projectId == state.selectedProjectId }
     val selectedProject = state.selectedProjectId?.let { id -> projects.firstOrNull { it.projectId == id } }
-    val canSend = writable && targetAvailable && BriefingReducer.canSend(state, sessionId)
+    val bots = home.snapshot?.bots.orEmpty()
+    val mentionable = remember(bots) { HomeBriefingHelpers.mentionableBots(bots) }
+    var pickedBotId by rememberSaveable(home.activeHost?.id) { mutableStateOf<String?>(null) }
+    var pickedSlug by rememberSaveable(home.activeHost?.id) { mutableStateOf<String?>(null) }
+    val botAvailable = !estopActive && (hostStatus == null || hostStatus.mode == HostMode.NORMAL)
+    val pickedInDraft = !BriefingReducer.isProjectTargetedInput(state) &&
+        pickedSlug?.let { HomeBriefingHelpers.containsMention(state.input, it) } == true
+    val botUnavailable = pickedInDraft && (!botAvailable || mentionable.none { it.botId == pickedBotId && it.slug == pickedSlug })
+    val canEditDraft = writable && targetAvailable && BriefingReducer.canSend(state, sessionId)
+    val canSend = canEditDraft && !botUnavailable
     val topStatusPill = HomeBriefingHelpers.resolveTopStatusPill(
         contentState = contentState,
         estopActive = estopActive,
@@ -344,6 +360,8 @@ fun BriefingScreen(
                     onOpenApprovals = onOpenApprovals,
                     onOpenQaList = onOpenQaList,
                     onOpenProjectSession = onOpenProjectSession,
+                    activeHost = home.activeHost,
+                    onRecentSessionLogin = onRecentSessionLogin,
                     onClickHeroPill = { heroStatusPill?.let { handlePillAction(it.action) } },
                     onSelectStarter = handleStarterSelected,
                 )
@@ -393,12 +411,17 @@ fun BriefingScreen(
 
         val canSelectModel = writable && !BriefingReducer.isProjectTargetedInput(state)
         val showHeaderContext = isConnected && (projects.isNotEmpty() || state.selectedProjectId != null)
+        val matches = if (canEditDraft && botAvailable && canSelectModel) {
+            HomeBriefingHelpers.mentionSuggestions(state.input, mentionable)
+        } else {
+            emptyList()
+        }
         UnifiedChatComposer(
             modifier = if (showStarters) {
                 Modifier
                     .layout { measurable, constraints ->
                         val starterHeight = AgentFlowSpacing.s8u + AgentFlowSpacing.s4u * 2
-                        val reserved = minOf(starterHeight.roundToPx(), constraints.maxHeight / 2)
+                        val reserved = if (matches.isEmpty()) minOf(starterHeight.roundToPx(), constraints.maxHeight / 2) else 0
                         val composer = measurable.measure(constraints.copy(maxHeight = constraints.maxHeight - reserved))
                         layout(composer.width, composer.height) { composer.placeRelative(0, 0) }
                     }
@@ -425,6 +448,30 @@ fun BriefingScreen(
             onRemoveAttachment = onRemoveAttachment,
             focusRequester = composerFocus,
             cursorToEndRevision = state.cursorToEndRevision,
+            suggestionsSlot = if (matches.isEmpty()) null else {
+                {
+                    SectionLabel("봇", Modifier.semantics { heading() })
+                    androidx.compose.foundation.lazy.LazyColumn(
+                        modifier = Modifier.fillMaxWidth().heightIn(max = AgentFlowSpacing.s8u * 3)
+                            .testTag("home-bot-mentions"),
+                        verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s1u),
+                    ) {
+                        items(matches, key = { it.botId }) { bot ->
+                            QuickMenuSheetRow(
+                                title = bot.displayName,
+                                subtitle = "@${bot.slug}",
+                                icon = DsIcons.TabBots,
+                                onClick = {
+                                    pickedBotId = bot.botId
+                                    pickedSlug = bot.slug
+                                    onEdit(RoomThreadReducer.applyAtMention(state.input, bot.slug))
+                                    composerFocus.requestFocus()
+                                },
+                            )
+                        }
+                    }
+                }
+            },
             headerContextSlot = if (showHeaderContext) {
                 {
                     HomeComposerContextRow(
@@ -441,7 +488,9 @@ fun BriefingScreen(
             } else {
                 null
             },
-            errorBanner = if (state.resultIsError && !state.resultMessage.isNullOrBlank()) {
+            errorBanner = if (botUnavailable) {
+                { NoticeBox(title = "선택한 봇을 사용할 수 없습니다. 멘션을 다시 선택하세요.", body = "", tone = NoticeTone.DANGER) }
+            } else if (state.resultIsError && !state.resultMessage.isNullOrBlank()) {
                 {
                     NoticeBox(
                         title = HomeBriefingHelpers.formatUserFacingError(state.resultMessage.orEmpty()),
@@ -751,6 +800,8 @@ private fun HomeIdleCanvas(
     onOpenApprovals: () -> Unit,
     onOpenQaList: () -> Unit,
     onOpenProjectSession: (projectId: String, projectName: String, sessionId: String) -> Unit,
+    activeHost: HostProfile?,
+    onRecentSessionLogin: suspend (HostProfile, ProjectSessionSummary) -> RecentSessionLogin?,
     onClickHeroPill: () -> Unit,
     onSelectStarter: (HomeStarterItem, FocusRequester) -> Unit,
     modifier: Modifier = Modifier,
@@ -870,7 +921,18 @@ private fun HomeIdleCanvas(
 
             if (showStarters && recentSession != null) {
                 val (project, session) = recentSession
-                val failed = session.statusTone == StatusTone.FAILED
+                val loginState = remember(activeHost, project.projectId, session.sessionId, session.updatedAtEpochMs, session.status) {
+                    mutableStateOf<RecentSessionLogin?>(null)
+                }
+                LaunchedEffect(loginState) {
+                    if (activeHost != null && session.sessionId.isNotBlank() &&
+                        (session.statusTone == StatusTone.IDLE || session.statusTone == StatusTone.FAILED)
+                    ) {
+                        loginState.value = onRecentSessionLogin(activeHost, session)
+                    }
+                }
+                val login = loginState.value
+                val failed = login != null || session.statusTone == StatusTone.FAILED
                 val shape = RoundedCornerShape(AgentFlowRadius.lg)
                 Row(
                     modifier = Modifier
@@ -888,10 +950,14 @@ private fun HomeIdleCanvas(
                     horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s3u),
                 ) {
                     Icon(
-                        imageVector = if (failed) DsIcons.Warning else DsIcons.TabThreads,
+                        imageVector = when {
+                            login != null -> DsIcons.Lock
+                            failed -> DsIcons.Warning
+                            else -> DsIcons.TabThreads
+                        },
                         contentDescription = null,
                         tint = if (failed) tokens.needs else tokens.accent,
-                        modifier = Modifier.size(20.dp),
+                        modifier = Modifier.size(AgentFlowComponentSize.iconLg),
                     )
                     Column(
                         modifier = Modifier.weight(1f),
@@ -905,12 +971,23 @@ private fun HomeIdleCanvas(
                             overflow = TextOverflow.Ellipsis,
                         )
                         Text(
-                            text = "${project.name} · ${session.statusLabelKo}",
+                            text = if (login == null) "${project.name} · ${session.statusLabelKo}" else project.name,
                             style = MaterialTheme.typography.labelMedium,
                             color = tokens.fg3,
                             maxLines = 2,
                             overflow = TextOverflow.Ellipsis,
                         )
+                        if (login != null) {
+                            Text(
+                                text = when (login) {
+                                    RecentSessionLogin.EXPIRED -> "로그인 만료로 중단 · 이전 대화 열기"
+                                    RecentSessionLogin.REQUIRED -> "로그인 필요 · 이전 대화 열기"
+                                },
+                                modifier = Modifier.fillMaxWidth(),
+                                style = MaterialTheme.typography.labelMedium,
+                                color = tokens.fg2,
+                            )
+                        }
                     }
                     Icon(
                         imageVector = DsIcons.Chevron,
@@ -1840,7 +1917,6 @@ private fun HomeComposerContextRow(
         }
     }
     val selected = selectedProjectId?.let { id -> projects.firstOrNull { it.projectId == id } }
-    val label = selected?.let { "${it.name} · PM 직접 요청" } ?: if (selectedProjectId == null) "홈 전체" else "받는 곳 다시 선택"
     val permissionMode = resolveHomeComposerPermissionMode(
         writable = writable,
         selectedProject = selected,
@@ -1859,6 +1935,7 @@ private fun HomeComposerContextRow(
             Row(
                 modifier = Modifier
                     .weight(1f, fill = false)
+                    .widthIn(min = AgentFlowSpacing.s8u)
                     .heightIn(min = AgentFlowSpacing.s8u)
                     .clip(RoundedCornerShape(AgentFlowRadius.md))
                     .focusRequester(opener)
@@ -1868,28 +1945,30 @@ private fun HomeComposerContextRow(
                     }
                     .padding(horizontal = AgentFlowSpacing.s1u)
                     .testTag("home-project-target-picker"),
-                horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s1u),
+                horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s1u, Alignment.CenterHorizontally),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 Icon(
                     imageVector = DsIcons.Folder,
-                    contentDescription = null,
+                    contentDescription = if (selectedProjectId == null) "프로젝트 선택" else null,
                     tint = if (disabled) tokens.fg3 else tokens.accent,
                     modifier = Modifier.size(AgentFlowSpacing.s4u),
                 )
-                Text(
-                    text = label,
-                    style = MaterialTheme.typography.labelLarge,
-                    color = if (disabled) tokens.fg3 else tokens.accent,
-                    modifier = Modifier.weight(1f, fill = false),
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                )
+                if (selectedProjectId != null) {
+                    Text(
+                        text = selected?.let { "${it.name} · PM 직접 요청" } ?: "받는 곳 다시 선택",
+                        style = MaterialTheme.typography.labelLarge,
+                        color = if (disabled) tokens.fg3 else tokens.accent,
+                        modifier = Modifier.weight(1f, fill = false),
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
                 Icon(
                     imageVector = DsIcons.ChevronDown,
                     contentDescription = null,
                     tint = if (disabled) tokens.fg3 else tokens.accent,
-                    modifier = Modifier.size(14.dp),
+                    modifier = Modifier.size(AgentFlowSpacing.s3_5u),
                 )
             }
 
@@ -1908,7 +1987,7 @@ private fun HomeComposerContextRow(
                         imageVector = Icons.Rounded.Close,
                         contentDescription = "프로젝트 지정 해제",
                         tint = tokens.fg3,
-                        modifier = Modifier.size(14.dp),
+                        modifier = Modifier.size(AgentFlowSpacing.s3_5u),
                     )
                 }
             }
@@ -1916,6 +1995,7 @@ private fun HomeComposerContextRow(
 
         Row(
             modifier = Modifier
+                .widthIn(min = AgentFlowSpacing.s8u)
                 .heightIn(min = AgentFlowSpacing.s8u)
                 .clip(RoundedCornerShape(AgentFlowRadius.md))
                 .clickable(role = Role.Button, onClickLabel = "파일 변경 권한 확인") {
@@ -1923,22 +2003,24 @@ private fun HomeComposerContextRow(
                 }
                 .padding(horizontal = AgentFlowSpacing.s1u)
                 .testTag("home-composer-permission-mode"),
-            horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s1u),
+            horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s1u, Alignment.CenterHorizontally),
             verticalAlignment = Alignment.CenterVertically,
         ) {
             Icon(
                 imageVector = if (permissionMode.isReadOnly) DsIcons.Lock else DsIcons.Shield,
-                contentDescription = null,
+                contentDescription = permissionMode.label.takeIf { permissionMode.isReadOnly },
                 tint = tokens.fg3,
-                modifier = Modifier.size(14.dp),
+                modifier = Modifier.size(AgentFlowSpacing.s3_5u),
             )
-            Text(
-                text = permissionMode.label,
-                style = MaterialTheme.typography.labelMedium,
-                color = tokens.fg3,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-            )
+            if (!permissionMode.isReadOnly) {
+                Text(
+                    text = permissionMode.label,
+                    style = MaterialTheme.typography.labelMedium,
+                    color = tokens.fg3,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
         }
     }
 

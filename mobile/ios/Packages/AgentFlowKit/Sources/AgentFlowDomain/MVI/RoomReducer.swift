@@ -34,6 +34,10 @@ public struct RoomDetailState: Sendable, Equatable {
     public var room: RoomSummary?
     public var composerText: String
     public var attachments: [ChatAttachmentDraft]
+    public var attachedMaterial: AttachedMaterialDraft?
+    public var attachedMaterialByRoomId: [String: AttachedMaterialDraft]
+    public var inFlightMaterialRefByRoomId: [String: MaterialRef]
+    public var materialSendRefusal: MaterialSendRefusalKind?
     public var isLoading: Bool
     public var isSending: Bool
     public var sendingAttachmentCount: Int
@@ -72,6 +76,10 @@ public struct RoomDetailState: Sendable, Equatable {
         room: RoomSummary? = nil,
         composerText: String = "",
         attachments: [ChatAttachmentDraft] = [],
+        attachedMaterial: AttachedMaterialDraft? = nil,
+        attachedMaterialByRoomId: [String: AttachedMaterialDraft] = [:],
+        inFlightMaterialRefByRoomId: [String: MaterialRef] = [:],
+        materialSendRefusal: MaterialSendRefusalKind? = nil,
         isLoading: Bool = false,
         isSending: Bool = false,
         sendingAttachmentCount: Int = 0,
@@ -106,6 +114,10 @@ public struct RoomDetailState: Sendable, Equatable {
         self.room = room
         self.composerText = composerText
         self.attachments = attachments
+        self.attachedMaterial = attachedMaterial
+        self.attachedMaterialByRoomId = attachedMaterialByRoomId
+        self.inFlightMaterialRefByRoomId = inFlightMaterialRefByRoomId
+        self.materialSendRefusal = materialSendRefusal
         self.isLoading = isLoading
         self.isSending = isSending
         self.sendingAttachmentCount = sendingAttachmentCount
@@ -155,6 +167,7 @@ public enum RoomDetailIntent: Sendable, Equatable {
     case resetForConnectionChange
     case open(roomId: String)
     case refresh
+    case completedUsageLoaded(RoomSummary)
     case loaded(RoomSummary)
     case loadedPage(room: RoomSummary, page: RoomMessagesPage)
     case loadFailed(String, roomId: String? = nil)
@@ -163,6 +176,9 @@ public enum RoomDetailIntent: Sendable, Equatable {
     case olderMessagesLoadFailed(roomId: String, message: String, requestToken: Int = 0)
     case updateComposer(String)
     case updateAttachments([ChatAttachmentDraft])
+    case attachMaterial(AttachedMaterialDraft)
+    case clearAttachedMaterial
+    case dismissMaterialRefusal
     case reportAttachmentError(String)
     case insertMention(token: String)
     case selectSendMode(RoomSendMode)
@@ -206,6 +222,7 @@ public enum RoomDetailIntent: Sendable, Equatable {
 }
 
 public enum RoomDetailEffect: Sendable, Equatable {
+    case fetchCompletedUsage(roomId: String)
     case fetchRoom(roomId: String)
     case fetchOlderMessages(roomId: String, beforeSeq: String, limit: Int, requestToken: Int = 0)
     case postMessage(
@@ -218,6 +235,19 @@ public enum RoomDetailEffect: Sendable, Equatable {
         resume: Bool = false,
         deepDrill: Bool? = nil,
         replyTarget: RoomReplyTarget? = nil,
+        delivery: RoomDeliveryContext? = nil
+    )
+    case postMessageWithMaterial(
+        roomId: String,
+        content: String,
+        turnSeq: Int?,
+        targetBotId: String?,
+        attachments: [ChatAttachmentDraft] = [],
+        sendMode: RoomSendMode? = nil,
+        resume: Bool = false,
+        deepDrill: Bool? = nil,
+        replyTarget: RoomReplyTarget? = nil,
+        materialRef: MaterialRef,
         delivery: RoomDeliveryContext? = nil
     )
     case retryDelivery(RoomDeliveryContext, PendingRoomDelivery)
@@ -257,6 +287,11 @@ public struct RoomDetailReducer: MviReducer {
                         attachments: next.attachments,
                         in: &next.draftsByRoomId
                     )
+                    if let currentMaterial = next.attachedMaterial {
+                        next.attachedMaterialByRoomId[previousRoomId] = currentMaterial
+                    } else {
+                        next.attachedMaterialByRoomId.removeValue(forKey: previousRoomId)
+                    }
                 }
                 let restored = next.draftsByRoomId[roomId] ?? RoomComposerDraft()
                 next.room = nil
@@ -264,6 +299,8 @@ public struct RoomDetailReducer: MviReducer {
                 next.pending = nil
                 next.composerText = restored.composerText
                 next.attachments = restored.attachments
+                next.attachedMaterial = next.attachedMaterialByRoomId[roomId]
+                next.materialSendRefusal = nil
                 next.replyTarget = restored.replyTarget
                 next.isSending = next.sendingRoomIds.contains(roomId)
                 next.sendingAttachmentCount = next.inFlightSendDraftsByRoomId[roomId]?.attachments.count ?? 0
@@ -295,6 +332,11 @@ public struct RoomDetailReducer: MviReducer {
             next.deepDrill = false
             next.errorMessage = nil
             return ReduceResult(state: next, effects: [.fetchRoom(roomId: roomId)])
+
+        case .completedUsageLoaded(let snapshot):
+            guard next.roomId == snapshot.id else { return ReduceResult(state: next) }
+            next.room?.refreshCompletedUsage(from: snapshot)
+            return ReduceResult(state: next)
 
         case .loaded(let room):
             if let currentRoomId = next.roomId, currentRoomId != room.id {
@@ -468,6 +510,28 @@ public struct RoomDetailReducer: MviReducer {
 
         case .reportAttachmentError(let message):
             next.errorMessage = message
+            return ReduceResult(state: next)
+
+        case .attachMaterial(let material):
+            next.attachedMaterial = material
+            next.materialSendRefusal = nil
+            next.errorMessage = nil
+            if let roomId = next.roomId {
+                next.attachedMaterialByRoomId[roomId] = material
+            }
+            return ReduceResult(state: next)
+
+        case .clearAttachedMaterial:
+            next.attachedMaterial = nil
+            next.materialSendRefusal = nil
+            if let roomId = next.roomId {
+                next.attachedMaterialByRoomId.removeValue(forKey: roomId)
+            }
+            return ReduceResult(state: next)
+
+        case .dismissMaterialRefusal:
+            next.materialSendRefusal = nil
+            next.errorMessage = nil
             return ReduceResult(state: next)
 
         case .insertMention(let token):
@@ -666,9 +730,12 @@ public struct RoomDetailReducer: MviReducer {
                 explicitPrompt = ""
             }
             let useDraft = explicitPrompt.isEmpty
-            let text = useDraft ? next.composerText.trimmingCharacters(in: .whitespacesAndNewlines) : explicitPrompt
+            let rawText = useDraft ? next.composerText : explicitPrompt
+            let trimmed = rawText.trimmingCharacters(in: .whitespacesAndNewlines)
+            let hasText = !trimmed.isEmpty
             let attachments = useDraft ? next.attachments : []
-            guard resume || !text.isEmpty || !attachments.isEmpty else { return ReduceResult(state: next) }
+            let attachedMaterialRef = useDraft ? next.attachedMaterial?.ref : nil
+            guard resume || hasText || !attachments.isEmpty else { return ReduceResult(state: next) }
             if useDraft {
                 next.replyTarget = Self.reconcileReplyTarget(next.replyTarget, against: room)
                 next.inFlightSendDraftsByRoomId[roomId] = RoomComposerDraft(
@@ -676,6 +743,11 @@ public struct RoomDetailReducer: MviReducer {
                     replyTarget: next.replyTarget,
                     attachments: attachments
                 )
+                if let attachedMaterialRef {
+                    next.inFlightMaterialRefByRoomId[roomId] = attachedMaterialRef
+                } else {
+                    next.inFlightMaterialRefByRoomId.removeValue(forKey: roomId)
+                }
                 next.composerText = ""
                 next.attachments = []
                 Self.syncDraft(
@@ -689,31 +761,56 @@ public struct RoomDetailReducer: MviReducer {
             next.sendingRoomIds.insert(roomId)
             next.isSending = true
             next.sendingAttachmentCount = attachments.count
+            next.materialSendRefusal = nil
             next.errorMessage = nil
             next.progressStartedAt = now
             next.lastProgressAt = now
-            return ReduceResult(
-                state: next,
-                effects: [
-                    .postMessage(
-                        roomId: roomId,
-                        content: resume && text.isEmpty ? "계속 진행해 주세요." : text,
-                        turnSeq: room.turnSeq,
-                        targetBotId: nil,
-                        attachments: attachments,
-                        sendMode: room.isActive ? next.selectedSendMode : nil,
-                        resume: resume,
-                        deepDrill: useDraft && next.deepDrill ? true : nil,
-                        replyTarget: useDraft && next.replyTarget != .auto ? next.replyTarget : nil,
-                        delivery: next.delivery
-                    )
-                ]
-            )
+            let effect: RoomDetailEffect
+            if let attachedMaterialRef {
+                let resolvedContent = resume && !hasText ? "계속 진행해 주세요." : rawText
+                effect = .postMessageWithMaterial(
+                    roomId: roomId,
+                    content: resolvedContent,
+                    turnSeq: room.turnSeq,
+                    targetBotId: nil,
+                    attachments: attachments,
+                    sendMode: room.isActive ? next.selectedSendMode : nil,
+                    resume: resume,
+                    deepDrill: useDraft && next.deepDrill ? true : nil,
+                    replyTarget: useDraft && next.replyTarget != .auto ? next.replyTarget : nil,
+                    materialRef: attachedMaterialRef,
+                    delivery: next.delivery
+                )
+            } else {
+                let resolvedContent = resume && !hasText ? "계속 진행해 주세요." : trimmed
+                effect = .postMessage(
+                    roomId: roomId,
+                    content: resolvedContent,
+                    turnSeq: room.turnSeq,
+                    targetBotId: nil,
+                    attachments: attachments,
+                    sendMode: room.isActive ? next.selectedSendMode : nil,
+                    resume: resume,
+                    deepDrill: useDraft && next.deepDrill ? true : nil,
+                    replyTarget: useDraft && next.replyTarget != .auto ? next.replyTarget : nil,
+                    delivery: next.delivery
+                )
+            }
+            return ReduceResult(state: next, effects: [effect])
 
         case .messageSent(let updatedRoom, let explicitRoomId):
             let targetRoomId = explicitRoomId ?? updatedRoom.id
             next.sendingRoomIds.remove(targetRoomId)
             next.inFlightSendDraftsByRoomId.removeValue(forKey: targetRoomId)
+            if let sentMaterialRef = next.inFlightMaterialRefByRoomId.removeValue(forKey: targetRoomId) {
+                if next.attachedMaterialByRoomId[targetRoomId]?.ref == sentMaterialRef {
+                    next.attachedMaterialByRoomId.removeValue(forKey: targetRoomId)
+                }
+                if next.roomId == targetRoomId && next.attachedMaterial?.ref == sentMaterialRef {
+                    next.attachedMaterial = nil
+                    next.materialSendRefusal = nil
+                }
+            }
             next.pendingByRoomId.removeValue(forKey: targetRoomId)
             guard next.roomId == targetRoomId else {
                 return ReduceResult(state: next)
@@ -753,6 +850,7 @@ public struct RoomDetailReducer: MviReducer {
             let targetRoomId = explicitRoomId ?? next.roomId
             if let targetRoomId {
                 next.sendingRoomIds.remove(targetRoomId)
+                next.inFlightMaterialRefByRoomId.removeValue(forKey: targetRoomId)
                 let failedDraft = next.inFlightSendDraftsByRoomId.removeValue(forKey: targetRoomId)
                 if next.roomId != targetRoomId {
                     if let failedDraft, !failedDraft.isEmpty {
@@ -784,6 +882,7 @@ public struct RoomDetailReducer: MviReducer {
             next.isSending = false
             next.sendingAttachmentCount = 0
             next.awaitingReplySince = nil
+            next.materialSendRefusal = MaterialSendRefusalKind.parse(code: code)
             next.errorMessage = message
             if let targetRoomId,
                code == "room_not_active" || code == "turn_seq_conflict" || code == "room_sender_changed" {
@@ -1051,7 +1150,19 @@ public struct RoomDetailReducer: MviReducer {
             guard let currentRoomId = next.roomId, event.roomId == currentRoomId else {
                 return ReduceResult(state: next)
             }
+            if case .roomCompleted(_, let chainId, _, let sequence, _) = event, let room = next.room {
+                if let sequence, sequence < room.turnSeq {
+                    return ReduceResult(state: next)
+                }
+                if let chainId, let current = room.activeChainId, chainId != current,
+                   (sequence ?? room.turnSeq) <= room.turnSeq {
+                    return ReduceResult(state: next)
+                }
+            }
             applyRealtimeEvent(event, receivedAt: receivedAt, to: &next)
+            if case .roomCompleted = event, next.room?.isCompleted == true {
+                return ReduceResult(state: next, effects: [.fetchCompletedUsage(roomId: currentRoomId)])
+            }
             if case .roomHalted = event {
                 next.isLoading = true
                 return ReduceResult(state: next, effects: [.fetchRoom(roomId: currentRoomId)])

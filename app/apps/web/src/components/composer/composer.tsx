@@ -1,6 +1,7 @@
 import {
   isEverydaySession,
   isSideChatSession,
+  type MaterialRef,
   type Session,
   type UserInputInit,
 } from "@codeden/contracts";
@@ -11,20 +12,11 @@ import {
   FolderTree,
   GitBranch,
   ListPlus,
-  Lock,
   Shield,
   Square,
   Zap,
 } from "lucide-react";
-import {
-  type KeyboardEvent,
-  type ReactNode,
-  useCallback,
-  useId,
-  useLayoutEffect,
-  useRef,
-  useState,
-} from "react";
+import { type KeyboardEvent, type ReactNode, useCallback, useId, useRef, useState } from "react";
 import { toast } from "sonner";
 import {
   formatHomeProjectRequestError,
@@ -64,8 +56,8 @@ import { SessionOptions } from "./session-options";
 import { hasCompletedAssistantReply, parseSideChatDraft } from "./side-chat-command";
 import { clearSubmittedDraft } from "./submitted-draft";
 import { SuggestionMenu, suggestionOptionId, suggestionStatus } from "./suggestion-menu";
-import { applyTrigger } from "./trigger";
-import { type SuggestionSource, useSuggestions } from "./use-suggestions";
+import { useComposerSuggestions } from "./use-composer-suggestions";
+import type { SuggestionSource } from "./use-suggestions";
 
 /**
  * The composer (§13): text, attachments, `@` mentions, `/` commands, the options slot (pickers),
@@ -104,42 +96,15 @@ export function Composer({
 }) {
   const { t } = useI18n();
   const draft = useComposerStore((s) => getDraft(s, draftKey));
-  const { setText } = useComposerStore.getState();
-  const ref = useRef<HTMLTextAreaElement>(null);
-  const pendingCaretRef = useRef<{ text: string; caret: number } | null>(null);
-  const [caret, setCaret] = useState(0);
   const [mode, setMode] = useState<Exclude<SendMode, "send">>("queue");
-  const suggestions = useSuggestions(source, draft.text, caret);
+  const { ref, setCaret, suggestions, pick } = useComposerSuggestions(draftKey, draft.text, source);
   const listId = useId();
   const activeItem = suggestions.items[suggestions.active];
-
-  useLayoutEffect(() => {
-    const pending = pendingCaretRef.current;
-    if (!pending) return;
-    pendingCaretRef.current = null;
-    const el = ref.current;
-    if (el && draft.text === pending.text && el.value === pending.text) {
-      el.setSelectionRange(pending.caret, pending.caret);
-    }
-  }, [draft.text]);
 
   const canSend = canSendDraft(draft);
   const submit = (override?: SendMode) => {
     if (!canSend || sending) return;
     onSend(draftInput(draft), override ?? (running ? (canSteer ? mode : "queue") : "send"));
-  };
-
-  const pick = (insert: string) => {
-    if (!suggestions.trigger) return;
-    const next = applyTrigger(draft.text, caret, suggestions.trigger, insert);
-    if (next.text === draft.text) {
-      pendingCaretRef.current = null;
-      ref.current?.setSelectionRange(next.caret, next.caret);
-    } else {
-      pendingCaretRef.current = next;
-      setText(draftKey, next.text);
-    }
-    setCaret(next.caret);
   };
 
   const onKeyDown = (e: KeyboardEvent<HTMLTextAreaElement>) => {
@@ -148,6 +113,16 @@ export function Composer({
     if (suggestions.open && e.key === "Escape") {
       e.preventDefault();
       suggestions.dismiss();
+      return;
+    }
+    if (
+      suggestions.open &&
+      e.key === "Enter" &&
+      unmodified &&
+      suggestions.trigger?.kind === "mention" &&
+      !suggestions.items.length
+    ) {
+      e.preventDefault();
       return;
     }
     if (suggestions.open && suggestions.items.length > 0) {
@@ -188,13 +163,6 @@ export function Composer({
       onCaret={setCaret}
       onOpenSuggestions={suggestions.reopen}
       textareaRef={ref}
-      shortcuts={
-        source.kind === "project" && !source.provider
-          ? "mentions"
-          : source.kind === "role" && !source.projectId
-            ? "commands"
-            : "all"
-      }
       combobox={{
         listId,
         open: suggestions.open,
@@ -293,25 +261,13 @@ function ExecutionLocationBar({ session }: { session: Session }) {
   const everyday = isEverydaySession(session);
   const worktreeName = session.worktreePath?.split(/[\\/]/).at(-1);
   const folderName = session.cwd?.split(/[\\/]/).at(-1);
-  const readOnly =
-    session.role === "orchestrator" || session.role === "pm" || session.autonomy === "read_only";
+  const showWorkspace = session.role !== "orchestrator" && session.role !== "pm";
   return (
     <div
       className="flex min-w-0 flex-1 flex-wrap items-center gap-1.5"
       data-testid="execution-location-bar"
     >
-      {readOnly ? (
-        <span className="inline-flex items-center gap-1 rounded-full bg-[color-mix(in_oklch,var(--human,var(--status-running))_12%,transparent)] px-2 py-0.5 font-medium text-[var(--human,var(--status-running))]">
-          <Lock className="size-2.5" />
-          {session.role === "orchestrator"
-            ? t("role.readonlyNoWorktree")
-            : session.role === "pm"
-              ? t("role.readonlyProjectScope")
-              : everyday
-                ? t("role.readonlyScratch")
-                : t("role.readonly")}
-        </span>
-      ) : (
+      {showWorkspace && (
         <span className="inline-flex max-w-48 items-center gap-1 rounded-full bg-[var(--s2,var(--muted))] px-2 py-0.5 font-mono text-[var(--fg2,var(--foreground))]">
           <FolderTree className="size-2.5 shrink-0 text-[var(--fg3,var(--muted-foreground))]" />
           <span className="truncate">
@@ -354,10 +310,13 @@ export function SessionComposer({
   onMessageSent,
   beforeSend,
   onSendSuccess,
+  onSendError,
+  materialRef,
   checkInterceptSend,
   onInterceptBlocked,
   onInterceptSend,
   interceptSending = false,
+  deferClearOnIntercept = false,
 }: {
   session: Session;
   running: boolean;
@@ -369,10 +328,13 @@ export function SessionComposer({
   onMessageSent?: () => void;
   beforeSend?: (input: UserInputInit) => Promise<boolean>;
   onSendSuccess?: (projectId: string | null) => void;
+  onSendError?: (error: unknown) => void;
+  materialRef?: MaterialRef | null;
   checkInterceptSend?: (input: UserInputInit) => HomeProjectInterceptDecision;
   onInterceptBlocked?: (targetLabel: string, content: string, message: string) => void;
   onInterceptSend?: (input: UserInputInit) => Promise<unknown>;
   interceptSending?: boolean;
+  deferClearOnIntercept?: boolean;
 }) {
   const client = useClient();
   const { lang, t } = useI18n();
@@ -384,6 +346,9 @@ export function SessionComposer({
   const switchingAccount = useIsMutating({ mutationKey: ["session-account", session.id] }) > 0;
   const recovery = useAccountRecovery(session.id);
   const accountLocked = switchingAccount || recovery.data === true;
+  const homeMentions = useComposerStore(
+    (s) => session.role === "orchestrator" && !getDraft(s, session.id).recipient,
+  );
   const missingContext = useComposerStore((s) => {
     const { recipient, pmIssue } = getDraft(s, session.id);
     if (recipient && !(checkInterceptSend && onInterceptSend)) return "composer.reviewHomeTarget";
@@ -413,6 +378,8 @@ export function SessionComposer({
   activeSessionIdRef.current = session.id;
   const activeProjectIdRef = useRef(session.projectId);
   activeProjectIdRef.current = session.projectId;
+  const onSendErrorRef = useRef(onSendError);
+  onSendErrorRef.current = onSendError;
   const inFlightSendSessionsRef = useRef<Set<string>>(new Set());
   const inFlightStopSessionsRef = useRef<Set<string>>(new Set());
   const provider = providers.find((p) => p.id === session.provider);
@@ -433,6 +400,7 @@ export function SessionComposer({
       sendMode,
       input,
       targetSession,
+      attachedMaterialRef,
     }: {
       sendMode: SendMode;
       input: UserInputInit;
@@ -442,22 +410,45 @@ export function SessionComposer({
       targetSession: Session;
       epoch: number;
       submittedDraft: Draft;
+      attachedMaterialRef?: MaterialRef | null;
+      deferClear: boolean;
     }) => {
       if (!draftActionAllowed(epoch) || isClientDisconnected()) {
         return Promise.reject(createOfflineApiError(lang));
       }
-      return sendToSession(client, targetSession, input, sendMode);
+      return sendToSession(
+        client,
+        targetSession,
+        input,
+        sendMode,
+        attachedMaterialRef ? { materialRef: attachedMaterialRef } : undefined,
+      );
     },
-    onMutate: ({ sessionId: targetSessionId, submittedDraft, epoch }) =>
-      clearSubmittedDraft(targetSessionId, submittedDraft, epoch),
-    onSuccess: (_d, { sendMode, targetProjectId, delivered, epoch }) => {
+    onMutate: ({ sessionId: targetSessionId, submittedDraft, epoch, deferClear }) =>
+      deferClear ? undefined : clearSubmittedDraft(targetSessionId, submittedDraft, epoch),
+    onSuccess: (
+      _d,
+      {
+        sendMode,
+        targetProjectId,
+        sessionId: targetSessionId,
+        submittedDraft,
+        delivered,
+        epoch,
+        deferClear,
+      },
+    ) => {
       if (epoch !== getComposerDraftAuthEpoch()) return;
+      if (deferClear) {
+        clearSubmittedDraft(targetSessionId, submittedDraft, epoch);
+      }
       if (sendMode === "steer") toast(t("composer.sentToRunningTurn"));
       delivered?.(targetProjectId);
     },
-    onError: (e, { epoch }, restore) => {
+    onError: (e, { epoch, deferClear }, restore) => {
       if (epoch !== getComposerDraftAuthEpoch()) return;
-      restore?.(e);
+      if (!deferClear) restore?.(e);
+      onSendErrorRef.current?.(e);
       toast.error(t("role.sendError"), { description: e.message });
     },
     onSettled: (_d, _e, { sessionId: targetSessionId }) => {
@@ -479,6 +470,7 @@ export function SessionComposer({
       delivered: typeof onSendSuccess;
       epoch: number;
       submittedDraft: Draft;
+      deferClear: boolean;
     }) => {
       if (!draftActionAllowed(epoch) || isClientDisconnected()) {
         return Promise.reject(createOfflineApiError(lang));
@@ -488,15 +480,22 @@ export function SessionComposer({
         return result;
       });
     },
-    onMutate: ({ sessionId: targetSessionId, submittedDraft, epoch }) =>
-      clearSubmittedDraft(targetSessionId, submittedDraft, epoch),
-    onSuccess: (_d, { targetProjectId, delivered, epoch }) => {
+    onMutate: ({ sessionId: targetSessionId, submittedDraft, epoch, deferClear }) =>
+      deferClear ? undefined : clearSubmittedDraft(targetSessionId, submittedDraft, epoch),
+    onSuccess: (
+      _d,
+      { targetProjectId, sessionId: targetSessionId, submittedDraft, delivered, epoch, deferClear },
+    ) => {
       if (epoch !== getComposerDraftAuthEpoch()) return;
+      if (deferClear) {
+        clearSubmittedDraft(targetSessionId, submittedDraft, epoch);
+      }
       delivered?.(targetProjectId);
     },
-    onError: (e, { epoch }, restore) => {
+    onError: (e, { epoch, deferClear }, restore) => {
       if (epoch !== getComposerDraftAuthEpoch()) return;
-      restore?.(e);
+      if (!deferClear) restore?.(e);
+      onSendErrorRef.current?.(e);
       if (!wasHomeProjectErrorShownInline(e)) {
         toast.error(t("role.sendError"), { description: formatHomeProjectRequestError(e) });
       }
@@ -633,6 +632,7 @@ export function SessionComposer({
         delivered: onSendSuccess,
         epoch,
         submittedDraft,
+        deferClear: deferClearOnIntercept,
       });
       return;
     }
@@ -646,6 +646,8 @@ export function SessionComposer({
       targetSession,
       epoch,
       submittedDraft,
+      attachedMaterialRef: materialRef ?? null,
+      deferClear: Boolean(materialRef),
     });
   };
 
@@ -679,7 +681,7 @@ export function SessionComposer({
     <div ref={attachMountRef} className="contents">
       <Composer
         draftKey={session.id}
-        source={{ kind: "session", sessionId: session.id, sideChatDisabledReason }}
+        source={{ kind: "session", sessionId: session.id, sideChatDisabledReason, homeMentions }}
         placeholder={
           compact
             ? t("composer.sideChatPlaceholder")
@@ -693,7 +695,13 @@ export function SessionComposer({
         }
         options={
           compact ? null : (
-            <div className="flex flex-wrap items-center gap-1.5">
+            <div
+              className={cn(
+                "flex flex-wrap items-center gap-1.5",
+                (session.role === "pm" || session.role === "orchestrator") &&
+                  "message-role-options",
+              )}
+            >
               {extraOptions}
               <SessionOptions
                 session={session}
@@ -730,7 +738,14 @@ export function SessionComposer({
             pinnedBanner
           )
         }
-        footer={compact ? undefined : <ExecutionLocationBar session={session} />}
+        footer={
+          compact ||
+          ((session.role === "orchestrator" || session.role === "pm") &&
+            !session.branch &&
+            !session.scope.paths?.length) ? undefined : (
+            <ExecutionLocationBar session={session} />
+          )
+        }
         running={running}
         stoppable={checking}
         stopping={stop.isPending}

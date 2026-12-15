@@ -519,6 +519,10 @@ pub struct ThemePalette {
     pub agents: [u32; 7],
 }
 
+const fn rgba_hex(rgb: u32, alpha: u8) -> u32 {
+    (rgb << 8) | alpha as u32
+}
+
 pub const DARK_PALETTE: ThemePalette = ThemePalette {
     mode: ThemeMode::Dark,
     bg: generated_tokens::palette::DARK.bg,
@@ -550,7 +554,7 @@ pub const DARK_PALETTE: ThemePalette = ThemePalette {
     shadow_lift1: 0x00000047,
     shadow_lift2: 0x00000075,
     shadow_lift3: 0x00000099,
-    scrim: 0x10101e99,
+    scrim: rgba_hex(generated_tokens::palette::DARK.sunk, 0x99),
     ember: generated_tokens::palette::DARK.ember,
     ember_ink: generated_tokens::palette::DARK.ember_ink,
     brand_amber: generated_tokens::palette::DARK.brand_amber,
@@ -572,9 +576,9 @@ pub const DARK_PALETTE: ThemePalette = ThemePalette {
     diff_del: generated_tokens::palette::DARK.diff_del,
     diff_add_bg: 0x1e352dff,
     diff_del_bg: 0x422b33ff,
-    diff_hunk_bg: 0x42365e55,
-    ime_bg: 0xc5adff38,
-    text_selection_bg: 0xc5adff44,
+    diff_hunk_bg: generated_tokens::palette::DARK.hl,
+    ime_bg: rgba_hex(generated_tokens::palette::DARK.ring, 0x38),
+    text_selection_bg: rgba_hex(generated_tokens::palette::DARK.ring, 0x44),
     on_danger_fg: 0x211838,
     term_cursor: generated_tokens::palette::DARK.ember,
     ansi_16: [
@@ -612,10 +616,10 @@ pub const LIGHT_PALETTE: ThemePalette = ThemePalette {
     card_border: generated_tokens::palette::LIGHT.line,
     pill_bg: generated_tokens::palette::LIGHT.s2,
     pill_border: generated_tokens::palette::LIGHT.line,
-    shadow_lift1: 0x19182b0a,
-    shadow_lift2: 0x19182b18,
-    shadow_lift3: 0x110f1c3d,
-    scrim: 0x10101e50,
+    shadow_lift1: rgba_hex(generated_tokens::palette::LIGHT.fg, 0x0a),
+    shadow_lift2: rgba_hex(generated_tokens::palette::LIGHT.fg, 0x18),
+    shadow_lift3: rgba_hex(generated_tokens::palette::LIGHT.fg, 0x3d),
+    scrim: rgba_hex(generated_tokens::palette::DARK.sunk, 0x50),
     ember: generated_tokens::palette::LIGHT.ember,
     ember_ink: generated_tokens::palette::LIGHT.ember_ink,
     brand_amber: generated_tokens::palette::LIGHT.brand_amber,
@@ -637,9 +641,9 @@ pub const LIGHT_PALETTE: ThemePalette = ThemePalette {
     diff_del: generated_tokens::palette::LIGHT.diff_del,
     diff_add_bg: 0xebf8f2ff,
     diff_del_bg: 0xffefeaff,
-    diff_hunk_bg: 0xebe5fd88,
-    ime_bg: 0x6442ba24,
-    text_selection_bg: 0x6442ba33,
+    diff_hunk_bg: generated_tokens::palette::LIGHT.hl,
+    ime_bg: rgba_hex(generated_tokens::palette::LIGHT.ring, 0x24),
+    text_selection_bg: rgba_hex(generated_tokens::palette::LIGHT.ring, 0x33),
     on_danger_fg: 0xffffff,
     term_cursor: generated_tokens::palette::LIGHT.ember,
     ansi_16: [
@@ -703,6 +707,14 @@ impl ThemePalette {
             ThemeMode::Light => 0x4a,
         };
         rgba((self.failed << 8) | alpha)
+    }
+
+    pub fn field_border(&self, focused: bool) -> Rgba {
+        if focused {
+            rgb(self.ring)
+        } else {
+            rgba(self.line2)
+        }
     }
 
     pub fn active_border(&self) -> Rgba {
@@ -794,7 +806,7 @@ impl ThemePalette {
     }
 
     pub fn selection_bg(&self) -> Rgba {
-        rgba((self.ember << 8) | 0x4d)
+        rgba(self.text_selection_bg)
     }
 
     pub fn inline_code_bg(&self) -> Rgba {
@@ -852,7 +864,7 @@ pub fn transparent() -> Rgba {
 }
 
 pub fn with_alpha(hex: u32, alpha: u8) -> Rgba {
-    rgba((hex << 8) | u32::from(alpha))
+    rgba(rgba_hex(hex, alpha))
 }
 
 pub fn top_highlight_hairline(_palette: &ThemePalette, _strong: bool) -> Div {
@@ -1265,19 +1277,27 @@ mod tests {
             assert_eq!(palette.text_secondary, palette.fg2);
             assert_eq!(palette.text_tertiary, palette.fg3);
             assert_eq!(palette.text_disabled, palette.fg4);
-            assert_eq!(palette.brand_amber, generated_tokens::BRAND_AMBER_HEX);
-            assert_eq!(
-                palette.brand_tile_bg,
-                match mode {
-                    ThemeMode::Dark => generated_tokens::palette::DARK.brand_tile_bg,
-                    ThemeMode::Light => generated_tokens::palette::LIGHT.brand_tile_bg,
-                }
-            );
+            let tokens = match mode {
+                ThemeMode::Dark => generated_tokens::palette::DARK,
+                ThemeMode::Light => generated_tokens::palette::LIGHT,
+            };
+            assert_eq!(palette.brand_amber, tokens.brand_amber);
+            assert_eq!(palette.brand_tile_bg, tokens.brand_tile_bg);
+            assert_eq!(palette.hl, tokens.hl);
+            assert_eq!(palette.hl2, tokens.hl2);
+            assert_eq!(palette.diff_hunk_bg, tokens.hl);
+            assert_eq!(palette.ring, tokens.ring);
+            assert_eq!(palette.ime_bg >> 8, tokens.ring);
+            assert_eq!(palette.text_selection_bg >> 8, tokens.ring);
+            assert_eq!(palette.selection_bg(), rgba(palette.text_selection_bg));
+            assert_eq!(palette.agents, tokens.agents);
             assert_eq!(palette.lift_1().len(), 1);
             assert_eq!(palette.lift_2().len(), 1);
             assert_eq!(palette.lift_3().len(), 1);
         }
 
+        assert_eq!(DARK_PALETTE.brand_amber, generated_tokens::BRAND_AMBER_HEX);
+        assert_ne!(DARK_PALETTE.brand_amber, LIGHT_PALETTE.brand_amber);
         assert_eq!(space::S1U, 4.0);
         assert_eq!(space::S4U, 16.0);
         assert_eq!(spacing::CHAT_TAIL_BREATHING_PX, 28.0);
@@ -1639,8 +1659,7 @@ mod tests {
         }
     }
 
-    #[test]
-    fn inline_code_bg_is_transparent_and_not_ember_in_dark_and_light_themes() {
+    fn contrast_ratio(a: Rgba, b: Rgba) -> f32 {
         fn channel_lin(v: f32) -> f32 {
             if v <= 0.03928 {
                 v / 12.92
@@ -1651,13 +1670,80 @@ mod tests {
         fn rel_luminance(c: Rgba) -> f32 {
             0.2126 * channel_lin(c.r) + 0.7152 * channel_lin(c.g) + 0.0722 * channel_lin(c.b)
         }
-        fn contrast_ratio(a: Rgba, b: Rgba) -> f32 {
-            let la = rel_luminance(a);
-            let lb = rel_luminance(b);
-            let (hi, lo) = if la >= lb { (la, lb) } else { (lb, la) };
-            (hi + 0.05) / (lo + 0.05)
-        }
+        let la = rel_luminance(a);
+        let lb = rel_luminance(b);
+        let (hi, lo) = if la >= lb { (la, lb) } else { (lb, la) };
+        (hi + 0.05) / (lo + 0.05)
+    }
 
+    #[test]
+    fn status_badges_and_chips_are_legible_on_every_surface() {
+        for p in [DARK_PALETTE, LIGHT_PALETTE] {
+            for tone in [
+                StatusTone::Running,
+                StatusTone::Needs,
+                StatusTone::Done,
+                StatusTone::Failed,
+                StatusTone::Idle,
+                StatusTone::Refusal,
+                StatusTone::Sealed,
+                StatusTone::Human,
+                StatusTone::Merged,
+            ] {
+                for (fg, tint, _) in [p.badge_colors(tone), p.chip_tone_colors(tone)] {
+                    for surface in [p.bg, p.sunk, p.s1, p.s2, p.s3] {
+                        let ratio = contrast_ratio(fg.into(), rgb(surface).blend(tint));
+                        assert!(
+                            ratio >= 4.5,
+                            "{:?} {tone:?} over {surface:06x}: {ratio:.2}",
+                            p.mode
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn composer_and_search_focus_use_ring_without_recoloring_idle_borders_or_badges() {
+        for p in [DARK_PALETTE, LIGHT_PALETTE] {
+            assert_eq!(p.field_border(true), rgb(p.ring));
+            assert_eq!(p.field_border(false), rgba(p.line2));
+            assert_ne!(p.field_border(true), rgb(p.merged));
+            assert_eq!(p.tone_hex(StatusTone::Merged), p.merged);
+            let (text, surface, _) = p.chip_colors();
+            assert!(contrast_ratio(text, surface) >= 4.5);
+            for background in [p.s1, p.s2] {
+                assert!(contrast_ratio(p.field_border(true), rgb(background)) >= 3.0);
+            }
+        }
+    }
+
+    #[test]
+    fn update_guide_text_and_icons_are_legible_in_both_modes() {
+        for p in [DARK_PALETTE, LIGHT_PALETTE] {
+            assert!(contrast_ratio(rgb(p.ring), rgb(p.surface_popover)) >= 4.5);
+            for bg in [p.brand_tile_bg, p.surface_elevated, p.surface_popover] {
+                assert!(contrast_ratio(rgb(p.ring), rgb(bg)) >= 3.0);
+            }
+            assert_ne!(p.surface_elevated, p.surface_popover);
+        }
+    }
+
+    #[test]
+    fn brand_mark_actions_and_focus_are_legible_in_both_modes() {
+        for p in [DARK_PALETTE, LIGHT_PALETTE] {
+            assert!(contrast_ratio(rgb(p.brand_amber), rgb(p.brand_tile_bg)) >= 4.5);
+            assert!(contrast_ratio(rgb(p.action_fg), rgb(p.action_bg)) >= 4.5);
+            for bg in [p.bg, p.sunk, p.s1, p.s2, p.s3] {
+                assert!(contrast_ratio(rgb(p.ring), rgb(bg)) >= 3.0);
+                assert!(contrast_ratio(rgb(p.fg3), rgb(bg)) >= 4.5);
+            }
+        }
+    }
+
+    #[test]
+    fn inline_code_bg_is_transparent_and_not_ember_in_dark_and_light_themes() {
         for mode in [ThemeMode::Dark, ThemeMode::Light] {
             let p = ThemePalette::for_mode(mode);
             let code_bg = p.inline_code_bg();

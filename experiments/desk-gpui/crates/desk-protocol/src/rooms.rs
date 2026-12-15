@@ -905,6 +905,8 @@ pub struct RoomChainSummaryResponse {
 #[serde(rename_all = "camelCase")]
 pub struct RoomSummary {
     pub room_id: String,
+    #[serde(skip)]
+    pub room_send_scope: Option<String>,
     pub name: String,
     pub mode: String,
     pub state: String,
@@ -945,6 +947,7 @@ pub struct RoomSummary {
 #[serde(rename_all = "camelCase")]
 struct RoomSummaryWire {
     room_id: String,
+    room_send_scope: Option<String>,
     #[serde(default, deserialize_with = "null_as_default")]
     name: String,
     #[serde(default, deserialize_with = "null_as_default")]
@@ -1015,6 +1018,7 @@ impl<'de> Deserialize<'de> for RoomSummary {
         let raw = RoomSummaryWire::deserialize(deserializer)?;
         Ok(Self {
             room_id: raw.room_id,
+            room_send_scope: raw.room_send_scope,
             name: raw.name,
             mode: raw.mode,
             state: raw.state,
@@ -1374,6 +1378,8 @@ impl RoomOrEnvelope {
 enum RoomDetailOrEnvelope {
     Wrapped {
         room: RoomSummary,
+        #[serde(rename = "roomSendScope")]
+        scope: Option<String>,
         #[serde(default, deserialize_with = "null_as_default")]
         messages: Vec<RoomMessage>,
         #[serde(default, rename = "ownerCards", deserialize_with = "null_as_default")]
@@ -1391,11 +1397,13 @@ impl RoomDetailOrEnvelope {
         match self {
             Self::Wrapped {
                 mut room,
+                scope,
                 messages,
                 owner_cards,
                 workspace_path,
                 workspace_label,
             } => {
+                room.room_send_scope = scope.or(room.room_send_scope);
                 if room.owner_cards.is_empty() && !owner_cards.is_empty() {
                     room.owner_cards = owner_cards;
                 }
@@ -1564,15 +1572,24 @@ impl DeskClient {
         &self,
         room_id: &str,
         req: &SendRoomMessageRequest,
+        client_message_id: &str,
+        room_send_scope: &str,
     ) -> Result<RoomDetail, DeskError> {
+        if client_message_id.is_empty() || room_send_scope.is_empty() {
+            return Err(DeskError::InvalidConfig(
+                "그룹 전송 식별자가 없습니다.".to_string(),
+            ));
+        }
         if req.content.trim().is_empty() && req.attachments.is_empty() {
             return Err(DeskError::InvalidConfig(
                 "send_room_message requires non-empty content or attachments".to_string(),
             ));
         }
-        let body = serde_json::to_value(req).map_err(|err| {
+        let mut body = serde_json::to_value(req).map_err(|err| {
             DeskError::InvalidConfig(format!("invalid send_room_message payload: {err}"))
         })?;
+        body["clientMessageId"] = Value::String(client_message_id.to_owned());
+        body["roomSendScope"] = Value::String(room_send_scope.to_owned());
         let env: RoomDetailOrEnvelope = self
             .send_room_request(
                 Method::POST,
@@ -1582,7 +1599,14 @@ impl DeskClient {
                 Some(&body),
             )
             .await?;
-        Ok(env.into_detail())
+        let mut detail = env.into_detail();
+        if detail.room.room_id != room_id {
+            return Err(DeskError::Protocol(
+                "그룹 전송 응답의 대화방이 다릅니다.".to_string(),
+            ));
+        }
+        detail.room.room_send_scope = Some(room_send_scope.to_owned());
+        Ok(detail)
     }
 
     /// Calls `POST /api/rooms/:roomId/advance`.

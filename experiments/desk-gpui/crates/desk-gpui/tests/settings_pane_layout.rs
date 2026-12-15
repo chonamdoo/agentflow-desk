@@ -1231,6 +1231,21 @@ fn verify_mac_app_update_layout_and_flows(window: &mut Window, cx: &mut App) -> 
                     f32::from(primary.size.height)
                 ));
             }
+            if matches!(state_name, "updates" | "release" | "install") {
+                let toggle = map.get("mac-update-notes-toggle").ok_or_else(|| {
+                    format!("1440-{theme_tag}-{state_name}: notes toggle missing")
+                })?;
+                let arrow = map
+                    .get("mac-update-notes-arrow")
+                    .ok_or_else(|| format!("1440-{theme_tag}-{state_name}: notes arrow missing"))?;
+                let inset = f32::from(toggle.right() - arrow.right());
+                println!("GPUI_ARROW|1440-{theme_tag}-{state_name}|inset={inset:.2}");
+                if inset != crate::theme::space::S3U {
+                    return Err(format!(
+                        "1440-{theme_tag}-{state_name}: notes arrow inset {inset:.2} != S3U"
+                    ));
+                }
+            }
             if state_name == "current" && map.contains_key("mac-update-secondary-btn") {
                 return Err(format!(
                     "1440-{theme_tag}-current: unexpected secondary/apply button in current state"

@@ -1,7 +1,9 @@
 import { execFileSync } from "node:child_process";
-import { mkdirSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { expect, type Page, test } from "@playwright/test";
+import { makeTempRepo, startE2eServer } from "./support/server";
 
 const env = (name: string) => {
   const value = process.env[name];
@@ -459,6 +461,487 @@ test("local project touch web (390x844, hasTouch: true): compact priority view, 
     expect(sessionPosts).toEqual([]);
     expect(githubIssueCalls).toEqual([]);
   } finally {
+    await context.close();
+  }
+});
+
+test("project failed-session link (#1009/#1193): scopes to active project, preserves draft & attachment with 0 POSTs, clears on switch/401, and holds 360px/1280px dark/light bounds", async ({
+  browser,
+}) => {
+  test.setTimeout(90_000);
+  const stubRoot = mkdtempSync(join(tmpdir(), "af-1009-fail-stub-"));
+  const fakeBin = join(stubRoot, "bin");
+  mkdirSync(fakeBin, { recursive: true });
+  const stubScript = join(stubRoot, "claude-fail-stub.mjs");
+  const stubModePath = join(stubRoot, "stub-mode.txt");
+  writeFileSync(stubModePath, "fail", "utf8");
+  writeFileSync(
+    stubScript,
+    `import { readFileSync } from "node:fs";
+const args = process.argv.slice(2);
+if (args[0] === "--version") { console.log("2.1.300 (Claude Code)"); process.exit(0); }
+if (args[0] === "auth") { console.log(JSON.stringify({ loggedIn: true, authMethod: "oauth", email: "qa-stub@example.invalid" })); process.exit(0); }
+const mode = readFileSync(${JSON.stringify(stubModePath)}, "utf8").trim();
+if (mode === "ok") {
+  console.log(JSON.stringify({ type: "assistant", message: { id: "msg-ok-1", role: "assistant", content: [{ type: "text", text: "recovered ok" }] }, session_id: "stub-ok-1" }));
+  console.log(JSON.stringify({ type: "result", subtype: "success", is_error: false, result: "recovered ok", session_id: "stub-ok-1" }));
+  process.exit(0);
+}
+console.log(JSON.stringify({ type: "result", subtype: "error_during_execution", is_error: true, result: "Simulated failure for #1009 link verification", session_id: "stub-fail-1" }));
+process.exit(1);
+`,
+    "utf8",
+  );
+  const claudeBin = join(fakeBin, "claude");
+  writeFileSync(
+    claudeBin,
+    `#!/bin/sh\nexec '${process.execPath.replaceAll("'", "'\\''")}' '${stubScript.replaceAll("'", "'\\''")}' "$@"\n`,
+    "utf8",
+  );
+  chmodSync(claudeBin, 0o755);
+
+  const otherRepoDir = join(stubRoot, "other-repo");
+  mkdirSync(otherRepoDir, { recursive: true });
+  const otherRepo = makeTempRepo(otherRepoDir);
+
+  const server = await startE2eServer({
+    env: (_base, baseEnv) => ({
+      ...baseEnv,
+      AFDESK_TEST_PROVIDER_BIN: claudeBin,
+      AFDESK_DISABLE_LIVE_MODEL_DISCOVERY: "1",
+    }),
+  });
+
+  const evidenceDir = process.env.AF_1009_EVIDENCE_DIR ?? "";
+  if (evidenceDir) mkdirSync(evidenceDir, { recursive: true });
+
+  const srvApi = async <T>(method: string, path: string, body?: unknown): Promise<T> => {
+    const headers: Record<string, string> = { authorization: `Bearer ${server.token}` };
+    if (body !== undefined) headers["content-type"] = "application/json";
+    const res = await fetch(`${server.url}/api${path}`, {
+      method,
+      headers,
+      body: body !== undefined ? JSON.stringify(body) : undefined,
+    });
+    expect(res.ok, `${method} ${path} -> ${res.status}`).toBe(true);
+    return (await res.json()) as T;
+  };
+
+  try {
+    await srvApi("POST", "/setup/complete", {});
+    const { project: projectA } = await srvApi<{ project: { id: string } }>("POST", "/projects", {
+      source: { type: "local", path: server.repo },
+    });
+    const { project: projectB } = await srvApi<{ project: { id: string } }>("POST", "/projects", {
+      source: { type: "local", path: otherRepo },
+    });
+
+    const created = await srvApi<{ session?: { id: string }; sessionId?: string }>(
+      "POST",
+      "/sessions",
+      {
+        projectId: projectA.id,
+        role: "agent",
+        provider: "claude",
+        purpose: "결제 회귀 실패 작업",
+        workKey: "task:fail-link-1009",
+      },
+    );
+    const failedSessionId = created.session?.id ?? created.sessionId ?? "";
+    expect(failedSessionId).toBeTruthy();
+
+    await srvApi("POST", `/sessions/${failedSessionId}/messages`, {
+      text: "trigger deterministic failure",
+    });
+
+    await expect
+      .poll(
+        async () => {
+          const detail = await srvApi<{ turns: { status: string }[] }>(
+            "GET",
+            `/sessions/${failedSessionId}/snapshot?turns=1`,
+          );
+          return detail.turns.at(-1)?.status;
+        },
+        { timeout: 15_000 },
+      )
+      .toBe("failed");
+
+    const measurements: Record<string, unknown> = {};
+    for (const theme of ["dark", "light"] as const) {
+      await srvApi("PATCH", "/settings", { appearance: { theme, language: "ko" } });
+      for (const vp of [
+        { name: "1280x800", width: 1280, height: 800, hasTouch: false },
+        { name: "360x740", width: 360, height: 740, hasTouch: true },
+      ]) {
+        const ctx = await browser.newContext({
+          viewport: { width: vp.width, height: vp.height },
+          hasTouch: vp.hasTouch,
+          colorScheme: theme,
+          locale: "ko-KR",
+        });
+        const page = await ctx.newPage();
+        try {
+          await page.goto(server.launchUrl, { waitUntil: "domcontentloaded" });
+          await page.goto(`${server.url}/projects/${projectA.id}/new`, {
+            waitUntil: "networkidle",
+          });
+          const link = page.getByTestId("starter-last-failure-link");
+          await expect(link).toBeVisible();
+          await expect(link).toHaveAttribute("data-session-id", failedSessionId);
+          await expect(link).toHaveAttribute("data-project-id", projectA.id);
+          await expect(page.getByTestId("starter-issues-section")).toHaveCount(0);
+          await expectNoHorizontalScroll(page, `${theme} ${vp.name}`);
+          await expectSymmetricPadding(page, "starter-last-failure-link");
+          const box = await link.boundingBox();
+          expect(box?.height ?? 0, `${theme} ${vp.name} min height`).toBeGreaterThanOrEqual(43.5);
+          measurements[`${theme}-${vp.name}`] = {
+            overflowX: await page.evaluate(
+              () => document.documentElement.scrollWidth - window.innerWidth,
+            ),
+            rect: box,
+          };
+          if (evidenceDir) {
+            await link.scrollIntoViewIfNeeded();
+            await page.screenshot({
+              path: join(evidenceDir, `failed-link-${theme}-${vp.name}.png`),
+              animations: "disabled",
+            });
+          }
+
+          if (theme === "dark" && vp.name === "1280x800") {
+            const sessionPosts: string[] = [];
+            page.on("request", (req) => {
+              if (req.method() === "POST" && /\/api\/sessions(\b|\/)/.test(req.url())) {
+                sessionPosts.push(req.url());
+              }
+            });
+            const ta = page.locator("textarea").first();
+            await ta.fill("실패 대화 이동 전 유지 초안");
+            await page
+              .locator('input[type="file"]')
+              .first()
+              .setInputFiles({
+                name: "draft-keep.txt",
+                mimeType: "text/plain",
+                buffer: Buffer.from("keep-before-nav-1009", "utf8"),
+              });
+            await expect(page.getByRole("button", { name: "Remove draft-keep.txt" })).toBeVisible();
+            await expect(link).toBeVisible();
+
+            await link.click();
+            await page.waitForURL(new RegExp(`/sessions/${failedSessionId}`), { timeout: 10_000 });
+            expect(sessionPosts).toEqual([]);
+
+            await page.goto(`${server.url}/projects/${projectA.id}/new`, {
+              waitUntil: "networkidle",
+            });
+            await expect(page.locator("textarea").first()).toHaveValue(
+              "실패 대화 이동 전 유지 초안",
+            );
+            await expect(page.getByRole("button", { name: "Remove draft-keep.txt" })).toBeVisible();
+
+            await page.goto(`${server.url}/projects/${projectB.id}/new`, {
+              waitUntil: "networkidle",
+            });
+            await expect(page.getByTestId("new-session")).toHaveAttribute(
+              "data-project-id",
+              projectB.id,
+            );
+            await expect(page.getByTestId("starter-last-failure-link")).toHaveCount(0);
+
+            await page.goto(`${server.url}/projects/${projectA.id}/new`, {
+              waitUntil: "networkidle",
+            });
+            await expect(page.getByTestId("starter-last-failure-link")).toBeVisible();
+            await ctx.clearCookies();
+            await page.reload({ waitUntil: "domcontentloaded" });
+            await expect(page.getByTestId("starter-last-failure-link")).toHaveCount(0);
+          }
+        } finally {
+          await ctx.close();
+        }
+      }
+    }
+    writeFileSync(stubModePath, "ok", "utf8");
+    await srvApi("POST", `/sessions/${failedSessionId}/messages`, {
+      text: "succeed on subsequent turn",
+    });
+    await expect
+      .poll(
+        async () => {
+          const detail = await srvApi<{ turns: { status: string }[] }>(
+            "GET",
+            `/sessions/${failedSessionId}/snapshot?turns=1`,
+          );
+          return detail.turns.at(-1)?.status;
+        },
+        { timeout: 15_000 },
+      )
+      .toBe("completed");
+
+    const recoverCtx = await browser.newContext({
+      viewport: { width: 1280, height: 800 },
+      colorScheme: "dark",
+      locale: "ko-KR",
+    });
+    try {
+      const recoverPage = await recoverCtx.newPage();
+      await recoverPage.goto(server.launchUrl, { waitUntil: "domcontentloaded" });
+      await recoverPage.goto(`${server.url}/projects/${projectA.id}/new`, {
+        waitUntil: "networkidle",
+      });
+      await expect(recoverPage.getByTestId("new-session-starters-panel")).toBeVisible();
+      await expect(recoverPage.getByTestId("starter-last-failure-link")).toHaveCount(0);
+    } finally {
+      await recoverCtx.close();
+    }
+
+    if (evidenceDir) {
+      writeFileSync(
+        join(evidenceDir, "measurements.json"),
+        `${JSON.stringify(measurements, null, 2)}\n`,
+        "utf8",
+      );
+    }
+  } finally {
+    await server.stop();
+    rmSync(stubRoot, { recursive: true, force: true });
+  }
+});
+
+test("github-kind project suppresses starter issues on code -> manuscript material switch, preserves raw draft & attachment across undo, and sends 0 POSTs before explicit send", async ({
+  browser,
+}, testInfo) => {
+  const repoDir = makeTempGithubRemoteRepo(testInfo.outputPath("sc2-gh-materials-repo"));
+  mkdirSync(join(repoDir, "src"), { recursive: true });
+  mkdirSync(join(repoDir, "docs"), { recursive: true });
+  writeFileSync(join(repoDir, "src", "app.ts"), "export const ready = true;\n", "utf8");
+  writeFileSync(join(repoDir, "docs", "manuscript.md"), "# 1장 초고\n본문 초안입니다.\n", "utf8");
+  execFileSync("git", ["add", "src/app.ts", "docs/manuscript.md"], { cwd: repoDir });
+  execFileSync("git", ["commit", "-q", "-m", "add code and manuscript materials"], {
+    cwd: repoDir,
+  });
+
+  const context = await browser.newContext({ viewport: { width: 1440, height: 900 } });
+  const page = await context.newPage();
+  const sessionPosts: string[] = [];
+  const githubMutationPosts: string[] = [];
+  let createdProjectId: string | null = null;
+
+  try {
+    await page.goto(env("CODEDEN_E2E_LAUNCH_URL"));
+    const created = await api<{ project: { id: string; kind: string } }>(
+      page,
+      "POST",
+      "/projects",
+      {
+        source: { type: "local", path: repoDir },
+      },
+    );
+    createdProjectId = created.project.id;
+    expect(created.project.kind).toBe("github");
+
+    const materialsRes = await api<{
+      items: { materialId: string; kind: string; relPath: string }[];
+    }>(page, "GET", `/projects/${createdProjectId}/materials?limit=20`);
+    const codeMat = materialsRes.items.find((m) => m.relPath === "src/app.ts" && m.kind === "code");
+    const docMat = materialsRes.items.find(
+      (m) => m.relPath === "docs/manuscript.md" && m.kind === "document",
+    );
+    expect(codeMat, JSON.stringify(materialsRes.items)).toBeTruthy();
+    expect(docMat, JSON.stringify(materialsRes.items)).toBeTruthy();
+
+    page.on("request", (req) => {
+      if (req.method() === "POST") {
+        if (/\/api\/sessions(\b|\/)/.test(req.url())) {
+          sessionPosts.push(req.url());
+        }
+        if (/\/api\/projects\/[^/]+\/(github|starter-issues)/.test(req.url())) {
+          githubMutationPosts.push(req.url());
+        }
+      }
+    });
+
+    await page.goto(`${env("CODEDEN_E2E_URL")}/projects/${createdProjectId}/new`, {
+      waitUntil: "networkidle",
+    });
+    await expect(page.getByTestId("new-session-starters-panel")).toBeVisible();
+    await expect(page.getByTestId("starter-issue-status")).toBeVisible();
+    await expect(page.getByTestId("new-session-materials")).toBeVisible();
+
+    const ta = page.locator("textarea").first();
+    await page.getByTestId(`new-session-materials-select-${codeMat?.materialId}`).click();
+    await page.getByTestId("starter-reopen").click();
+    await expect(page.getByTestId("new-session-starters-panel")).toBeVisible();
+    await expect(page.getByTestId("starter-issue-status")).toBeVisible();
+
+    await ta.fill("");
+    await page.getByTestId(`new-session-materials-select-${docMat?.materialId}`).click();
+    await page.getByTestId("starter-reopen").click();
+    await expect(page.getByTestId("new-session-starters-panel")).toBeVisible();
+    await expect(page.getByTestId("starter-issues-section")).toHaveCount(0);
+    await expect(page.getByTestId("starter-issue-detail")).toHaveCount(0);
+    await expect(page.getByTestId("starter-issue-status")).toHaveCount(0);
+    await expect(page.getByTestId("starter-issue-detail-blocked")).toHaveCount(0);
+
+    await ta.fill("원고 초안 메모   ");
+    await page
+      .locator('input[type="file"]')
+      .first()
+      .setInputFiles({
+        name: "notes.txt",
+        mimeType: "text/plain",
+        buffer: Buffer.from("raw-attachment-742a", "utf8"),
+      });
+    await expect(page.getByRole("button", { name: "Remove notes.txt" })).toBeVisible();
+
+    await page.getByTestId("starter-reopen").click();
+    await page.getByTestId("starter-card-run_project").click();
+    const dialog = page.getByTestId("starter-overwrite-dialog");
+    await expect(dialog).toBeVisible();
+    await expect(dialog.getByTestId("starter-overwrite-preview")).toHaveText("원고 초안 메모   ");
+    await expect(dialog.getByTestId("starter-overwrite-attachments")).toContainText("1");
+    await dialog.getByTestId("starter-overwrite-append").click();
+    await expect(dialog).toBeHidden();
+
+    const appended = await ta.inputValue();
+    expect(appended.startsWith("원고 초안 메모   \n")).toBe(true);
+    await expect(page.getByRole("button", { name: "Remove notes.txt" })).toBeVisible();
+
+    await page.getByTestId("starter-undo-replace").click();
+    await expect(ta).toHaveValue("원고 초안 메모   ");
+    await expect(page.getByRole("button", { name: "Remove notes.txt" })).toBeVisible();
+
+    await ta.fill("");
+    await page.getByRole("button", { name: "Remove notes.txt" }).click();
+    await page.getByTestId(`new-session-materials-select-${codeMat?.materialId}`).click();
+    await page.getByTestId("starter-reopen").click();
+    await expect(page.getByTestId("starter-issue-status")).toBeVisible();
+
+    await expectNoHorizontalScroll(page, "github material switch 1440");
+    expect(sessionPosts).toEqual([]);
+    expect(githubMutationPosts).toEqual([]);
+  } finally {
+    if (createdProjectId) {
+      await api(page, "DELETE", `/projects/${createdProjectId}`).catch(() => {});
+    }
+    await context.close();
+  }
+});
+
+test("PM GitHub project hides starter issues on manuscript and event-notes switch, restores on code return, and preserves raw draft/attachment with 0 POSTs", async ({
+  browser,
+}) => {
+  const context = await browser.newContext({
+    viewport: { width: 1280, height: 800 },
+  });
+  const page = await context.newPage();
+  const repoDir = makeTempGithubRemoteRepo(
+    mkdtempSync(join(tmpdir(), "codeden-e2e-pm-mat-switch-")),
+  );
+  mkdirSync(join(repoDir, "src"), { recursive: true });
+  mkdirSync(join(repoDir, "docs"), { recursive: true });
+  mkdirSync(join(repoDir, "notes"), { recursive: true });
+  writeFileSync(join(repoDir, "src", "app.ts"), "export const ok = true;\n", "utf8");
+  writeFileSync(join(repoDir, "docs", "manuscript.md"), "# 1장 초고\n본문 원고\n", "utf8");
+  writeFileSync(join(repoDir, "notes", "event-plan.txt"), "행사 일정: 5월 세미나\n", "utf8");
+  execFileSync("git", ["add", "."], { cwd: repoDir });
+  execFileSync("git", ["commit", "-m", "add code manuscript and event notes"], { cwd: repoDir });
+
+  let createdProjectId = "";
+  const sessionPosts: string[] = [];
+  const githubMutationPosts: string[] = [];
+
+  try {
+    await page.goto(env("CODEDEN_E2E_LAUNCH_URL"));
+    const created = await api<{ project: { id: string; kind: string } }>(
+      page,
+      "POST",
+      "/projects",
+      {
+        source: { type: "local", path: repoDir },
+      },
+    );
+    createdProjectId = created.project.id;
+    expect(created.project.kind).toBe("github");
+
+    const materialsRes = await api<{
+      items: { materialId: string; kind: string; relPath: string }[];
+    }>(page, "GET", `/projects/${createdProjectId}/materials?limit=20`);
+    const codeMat = materialsRes.items.find((m) => m.relPath === "src/app.ts" && m.kind === "code");
+    const docMat = materialsRes.items.find(
+      (m) => m.relPath === "docs/manuscript.md" && m.kind === "document",
+    );
+    const eventMat = materialsRes.items.find(
+      (m) => m.relPath === "notes/event-plan.txt" && m.kind === "notes",
+    );
+    expect(codeMat, JSON.stringify(materialsRes.items)).toBeTruthy();
+    expect(docMat, JSON.stringify(materialsRes.items)).toBeTruthy();
+    expect(eventMat, JSON.stringify(materialsRes.items)).toBeTruthy();
+
+    page.on("request", (req) => {
+      if (req.method() === "POST") {
+        if (/\/api\/(sessions|orchestration|projects\/[^/]+\/pm)(\b|\/)/.test(req.url())) {
+          sessionPosts.push(req.url());
+        }
+        if (/\/api\/projects\/[^/]+\/(github|starter-issues)/.test(req.url())) {
+          githubMutationPosts.push(req.url());
+        }
+      }
+    });
+
+    await page.goto(`${env("CODEDEN_E2E_URL")}/projects/${createdProjectId}`, {
+      waitUntil: "networkidle",
+    });
+    await expect(page.getByTestId("pm-d-guide")).toBeVisible();
+    await expect(page.getByTestId("pm-starter-issues")).toHaveCount(1);
+    await expect(page.getByTestId("pm-materials")).toBeVisible();
+
+    const ta = page.locator("textarea").first();
+    await page.getByTestId(`pm-materials-select-${docMat?.materialId}`).click();
+    await expect(page.getByTestId("pm-starter-issues")).toHaveCount(0);
+
+    await ta.fill("");
+    await page.getByTestId(`pm-materials-select-${eventMat?.materialId}`).click();
+    await expect(page.getByTestId("pm-starter-issues")).toHaveCount(0);
+
+    await ta.fill("PM 원고 초안   ");
+    await page
+      .locator('input[type="file"]')
+      .first()
+      .setInputFiles({
+        name: "pm-notes.txt",
+        mimeType: "text/plain",
+        buffer: Buffer.from("raw-pm-attachment-775a", "utf8"),
+      });
+    await expect(page.getByRole("button", { name: "Remove pm-notes.txt" })).toBeVisible();
+
+    await page.getByTestId("pm-starter-writing").click();
+    const dialog = page.getByTestId("starter-overwrite-dialog");
+    await expect(dialog).toBeVisible();
+    await expect(dialog.getByTestId("starter-overwrite-preview")).toHaveText("PM 원고 초안   ");
+    await expect(dialog.getByTestId("starter-overwrite-attachments")).toContainText("1");
+    await dialog.getByTestId("starter-overwrite-append").click();
+    await expect(dialog).toBeHidden();
+
+    const appended = await ta.inputValue();
+    expect(appended.startsWith("PM 원고 초안   \n")).toBe(true);
+    await expect(page.getByRole("button", { name: "Remove pm-notes.txt" })).toBeVisible();
+
+    await ta.fill("");
+    await page.getByRole("button", { name: "Remove pm-notes.txt" }).click();
+    await page.getByTestId(`pm-materials-select-${codeMat?.materialId}`).click();
+    await expect(page.getByTestId("pm-starter-issues")).toHaveCount(1);
+
+    await expectNoHorizontalScroll(page, "pm github material switch 1280");
+    expect(sessionPosts).toEqual([]);
+    expect(githubMutationPosts).toEqual([]);
+  } finally {
+    if (createdProjectId) {
+      await api(page, "DELETE", `/projects/${createdProjectId}`).catch(() => {});
+    }
+    rmSync(repoDir, { recursive: true, force: true });
     await context.close();
   }
 });

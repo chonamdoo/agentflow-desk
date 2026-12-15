@@ -1623,4 +1623,227 @@ describe("Issue #1193 Phase A Web: Project Start (PM + NewSession) & GitHub star
       getDraft(useComposerStore.getState(), emptyPmSession.id).attachments.map((a) => a.name),
     ).toEqual(["session-second.png"]);
   });
+
+  it("hides PM GitHub starter issues and discards late list/detail responses when switching to manuscript or event notes, restores on code return, and preserves raw draft, attachments, and undo with 0 sends", async () => {
+    const base = createMockClient();
+    const send = vi.fn(base.orchestration.send);
+    const codeMaterial = {
+      materialId: "pm-mat-code",
+      projectId: "p-storefront",
+      kind: "code" as const,
+      title: "app.ts",
+      relPath: "src/app.ts",
+      excerpt: "export const ok = true;",
+      sha256: "a".repeat(64),
+      sizeBytes: 24,
+      mtime: "2026-12-14T00:00:00.000Z",
+      truncated: false,
+    };
+    const docMaterial = {
+      materialId: "pm-mat-doc",
+      projectId: "p-storefront",
+      kind: "document" as const,
+      title: "1장 초고",
+      relPath: "docs/manuscript.md",
+      excerpt: "원고 본문",
+      sha256: "b".repeat(64),
+      sizeBytes: 32,
+      mtime: "2026-12-14T00:01:00.000Z",
+      truncated: false,
+    };
+    const eventMaterial = {
+      materialId: "pm-mat-notes",
+      projectId: "p-storefront",
+      kind: "notes" as const,
+      title: "행사 일정",
+      relPath: "notes/event-plan.txt",
+      excerpt: "5월 세미나 메모",
+      sha256: "c".repeat(64),
+      sizeBytes: 28,
+      mtime: "2026-12-14T00:02:00.000Z",
+      truncated: false,
+    };
+
+    const listResp = {
+      status: "ok" as const,
+      repo: "acme/storefront",
+      syncedAt: "2026-12-14T00:05:00.000Z",
+      staleAfterSec: 900,
+      items: [SAMPLE_ISSUE],
+    };
+    type RevalResp = Awaited<ReturnType<NonNullable<CodeDenClient["starterIssues"]>["revalidate"]>>;
+    type ListResp = Awaited<ReturnType<NonNullable<CodeDenClient["starterIssues"]>["list"]>>;
+    let resolveLateDetail: ((v: RevalResp) => void) | null = null;
+    let resolveLateList: ((v: ListResp) => void) | null = null;
+    let listCalls = 0;
+
+    const client: CodeDenClient = {
+      ...base,
+      orchestration: {
+        ...base.orchestration,
+        send,
+      },
+      projectMaterials: {
+        list: vi.fn(async () => ({
+          projectId: "p-storefront",
+          items: [codeMaterial, docMaterial, eventMaterial],
+        })),
+        preview: vi.fn(async (_projectId, materialId) => {
+          const found =
+            [codeMaterial, docMaterial, eventMaterial].find((m) => m.materialId === materialId) ??
+            codeMaterial;
+          return {
+            ...found,
+            content: found.excerpt,
+            previewAvailable: true,
+          };
+        }),
+      },
+      starterIssues: {
+        list: vi.fn<NonNullable<CodeDenClient["starterIssues"]>["list"]>(() => {
+          listCalls += 1;
+          if (listCalls === 1 || listCalls >= 3) {
+            return Promise.resolve(listResp);
+          }
+          return new Promise<ListResp>((resolve) => {
+            resolveLateList = resolve;
+          });
+        }),
+        revalidate: vi.fn<NonNullable<CodeDenClient["starterIssues"]>["revalidate"]>(
+          () =>
+            new Promise<RevalResp>((resolve) => {
+              resolveLateDetail = resolve;
+            }),
+        ),
+      },
+      getSnapshot: async () => {
+        const snap = await base.getSnapshot();
+        return {
+          ...snap,
+          capabilities: {
+            schema: 1,
+            items: {
+              ...makeCapabilities(true).items,
+              "projects.materials": { state: "available" },
+            },
+          },
+          sessions: [],
+          roleSessions: { orchestrator: null, pms: {} },
+        };
+      },
+    };
+
+    renderWithClient(<PmPage projectId="p-storefront" />, client, { withRouter: true });
+    expect(await screen.findByTestId("pm-starter-issue-card-918")).toBeTruthy();
+
+    fireEvent.click(screen.getByTestId("pm-starter-issue-view-918"));
+    await waitFor(() => expect(resolveLateDetail).not.toBeNull());
+
+    fireEvent.click(await screen.findByTestId("pm-materials-select-pm-mat-doc"));
+    await waitFor(() => {
+      expect(screen.queryByTestId("pm-starter-issue-card-918")).toBeNull();
+      expect(screen.queryByTestId("pm-starter-issue-detail")).toBeNull();
+    });
+
+    await act(async () => {
+      resolveLateDetail?.({
+        valid: true,
+        status: "ok",
+        repo: "acme/storefront",
+        number: 918,
+        syncedAt: "2026-12-14T00:05:00.000Z",
+        staleAfterSec: 900,
+        item: SAMPLE_ISSUE,
+      });
+      await Promise.resolve();
+    });
+    expect(screen.queryByTestId("pm-starter-issue-card-918")).toBeNull();
+    expect(screen.queryByTestId("pm-starter-issue-detail")).toBeNull();
+
+    const box = screen.getByRole("textbox", { name: "메시지" }) as HTMLTextAreaElement;
+    fireEvent.change(box, { target: { value: "" } });
+    fireEvent.click(screen.getByTestId("pm-materials-select-pm-mat-code"));
+    await waitFor(() => expect(resolveLateList).not.toBeNull());
+
+    fireEvent.change(box, { target: { value: "" } });
+    fireEvent.click(screen.getByTestId("pm-materials-select-pm-mat-notes"));
+    await act(async () => {
+      resolveLateList?.(listResp);
+      await Promise.resolve();
+    });
+    expect(screen.queryByTestId("pm-starter-issue-card-918")).toBeNull();
+    expect(screen.queryByTestId("pm-starter-issue-detail")).toBeNull();
+
+    fireEvent.change(box, { target: { value: "" } });
+    fireEvent.click(screen.getByTestId("pm-materials-select-pm-mat-code"));
+    expect(await screen.findByTestId("pm-starter-issue-card-918")).toBeTruthy();
+
+    fireEvent.change(box, { target: { value: "PM 원고 초안   " } });
+    pasteImage(box, "pm-keep.png");
+    await screen.findByRole("button", { name: "Remove pm-keep.png" });
+
+    fireEvent.click(screen.getByTestId("pm-starter-issue-draft-918"));
+    const dialog = await screen.findByTestId("starter-overwrite-dialog");
+    expect(within(dialog).getByTestId("starter-overwrite-preview").textContent).toBe(
+      "PM 원고 초안   ",
+    );
+    expect(within(dialog).getByTestId("starter-overwrite-attachments").textContent).toContain("1");
+    fireEvent.click(within(dialog).getByTestId("starter-overwrite-append"));
+
+    await waitFor(() => {
+      expect(box.value.startsWith("PM 원고 초안   \n")).toBe(true);
+      expect(box.value).toContain("#918");
+    });
+    expect(screen.getByRole("button", { name: "Remove pm-keep.png" })).toBeTruthy();
+
+    fireEvent.click(await screen.findByTestId("pm-starter-undo-replace"));
+    await waitFor(() => expect(box.value).toBe("PM 원고 초안   "));
+    expect(screen.getByRole("button", { name: "Remove pm-keep.png" })).toBeTruthy();
+    expect(send).not.toHaveBeenCalled();
+  });
+
+  it("clears PM GitHub starter issues and detail immediately on 401 permission revocation with 0 sends", async () => {
+    const base = createMockClient();
+    const send = vi.fn(base.orchestration.send);
+    const client: CodeDenClient = {
+      ...base,
+      orchestration: {
+        ...base.orchestration,
+        send,
+      },
+      starterIssues: {
+        list: vi.fn(async () => ({
+          status: "ok" as const,
+          repo: "acme/storefront",
+          syncedAt: "2026-12-14T00:05:00.000Z",
+          staleAfterSec: 900,
+          items: [SAMPLE_ISSUE],
+        })),
+        revalidate: vi.fn(async () => {
+          throw new ApiRequestError(401, "unauthorized", "Session expired");
+        }),
+      },
+      getSnapshot: async () => {
+        const snap = await base.getSnapshot();
+        return {
+          ...snap,
+          capabilities: makeCapabilities(true),
+          sessions: [],
+          roleSessions: { orchestrator: null, pms: {} },
+        };
+      },
+    };
+
+    renderWithClient(<PmPage projectId="p-storefront" />, client, { withRouter: true });
+    expect(await screen.findByTestId("pm-starter-issue-card-918")).toBeTruthy();
+
+    fireEvent.click(screen.getByTestId("pm-starter-issue-view-918"));
+    await waitFor(() => {
+      expect(useConnectionStore.getState().auth).toBe("unauthorized");
+      expect(screen.queryByTestId("pm-starter-issue-card-918")).toBeNull();
+      expect(screen.queryByTestId("pm-starter-issue-detail")).toBeNull();
+      expect(screen.queryByTestId("pm-starter-issue-detail-blocked")).toBeNull();
+    });
+    expect(send).not.toHaveBeenCalled();
+  });
 });

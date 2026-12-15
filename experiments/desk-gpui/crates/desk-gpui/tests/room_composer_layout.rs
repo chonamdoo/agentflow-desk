@@ -82,7 +82,7 @@ fn prepaint_sized(element: AnyElement, width: f32, height: f32, window: &mut Win
     );
 }
 
-fn noop_callbacks() -> BotsPaneCallbacks {
+pub(crate) fn noop_callbacks() -> BotsPaneCallbacks {
     BotsPaneCallbacks {
         on_run_prompt: Arc::new(|_, _| {}),
         on_toggle_state: Arc::new(|_, _| {}),
@@ -809,9 +809,34 @@ fn measure_running_room_composer_stop_and_send_matrix(
             for (draft_tag, draft_text, expect_stop) in [
                 ("empty_stop", "", true),
                 ("typed_send", "방향을 수정해 주세요", false),
+                ("retry", "", true),
             ] {
                 probe.lock().expect("clear").clear();
                 bots_pane.update(cx, |pane, cx| {
+                    pane.set_cloud_context(None, desk_protocol::HostMode::Normal, true, cx);
+                    let preview = (draft_tag == "retry").then(|| crate::room_outbox::Preview {
+                        id: "pending-a".into(),
+                        label: "대기 · 전송 결과를 확인하지 못한 메시지와 첨부 파일 · 첨부 1개"
+                            .into(),
+                    });
+                    pane.room_delivery_changed(
+                        room.room_id.clone(),
+                        crate::room_outbox::Session::new(
+                            &desk_protocol::DeskClient::new(
+                                desk_protocol::DeskConfig::new(
+                                    "http://127.0.0.1:7123",
+                                    "t".repeat(32),
+                                )
+                                .unwrap(),
+                            )
+                            .unwrap(),
+                            "a".repeat(64),
+                            1,
+                        ),
+                        Ok(preview),
+                        None,
+                        cx,
+                    );
                     pane.composer.clear();
                     if !draft_text.is_empty() {
                         pane.composer.replace_text_in_range(None, draft_text);
@@ -854,6 +879,23 @@ fn measure_running_room_composer_stop_and_send_matrix(
                     .copied()
                     .unwrap_or_default();
 
+                if draft_tag == "retry" {
+                    let retry = map["room-send-retry"];
+                    let discard = map["room-send-discard"];
+                    check_inside(&tag, "retry", retry, card, failures);
+                    check_inside(&tag, "discard", discard, card, failures);
+                    if rects_overlap(retry, discard)
+                        || rects_overlap(retry, action_btn)
+                        || rects_overlap(discard, action_btn)
+                    {
+                        failures.push(format!("{tag}: retry actions overlap"));
+                    }
+                } else if map.contains_key("room-send-retry") {
+                    failures.push(format!("{tag}: spurious retry"));
+                }
+                for mode in ["room-queue", "room-steer", "room-stop-and-send"] {
+                    check_inside(&tag, mode, map[mode], card, failures);
+                }
                 let stop_rendered = map.contains_key("bots-room-stop-btn");
                 let send_rendered = map.contains_key("bots-room-send-arrow-btn");
                 if expect_stop && (!stop_rendered || send_rendered) {

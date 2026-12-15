@@ -103,18 +103,6 @@ pub fn apply_slash_skill_pick(
     (out, next_cursor)
 }
 
-/// Prepares the composer text and cursor position when the user clicks the `"/ 스킬"` chip.
-pub fn open_slash_skill_draft(text: &str) -> (String, usize) {
-    if text.trim().is_empty() {
-        return ("/".to_string(), 1);
-    }
-    if text.starts_with('/') {
-        let token_end = text.find(char::is_whitespace).unwrap_or(text.len());
-        return (text.to_string(), token_end);
-    }
-    (format!("/{}", text.trim_start()), 1)
-}
-
 pub fn render_bot_slash_skill_popup(
     id_prefix: &'static str,
     skills: &[&BotSkillItem],
@@ -334,9 +322,13 @@ mod tests {
         assert_eq!(picked, "check /skill:write-for-work now");
         assert_eq!(cursor, "check /skill:write-for-work ".len());
 
-        let (draft, draft_cursor) = open_slash_skill_draft("");
-        assert_eq!(draft, "/");
-        assert_eq!(draft_cursor, 1);
+        let draft = "검토 / 다음";
+        let (range, query) = extract_slash_skill_query(draft, "검토 /".len()).unwrap();
+        let choices = filter_slash_skill_candidates(&skills, &query);
+        assert_eq!(choices.len(), 2);
+        let (text, cursor) = apply_slash_skill_pick(draft, range, &choices[0].skill_id);
+        assert_eq!(text, "검토 /skill:qa-summary 다음");
+        assert_eq!(cursor, "검토 /skill:qa-summary ".len());
     }
 
     #[test]

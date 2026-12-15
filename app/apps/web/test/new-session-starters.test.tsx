@@ -17,14 +17,17 @@ import { act, fireEvent, render, screen, waitFor, within } from "@testing-librar
 import { StrictMode } from "react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { TooltipProvider } from "@/components/ui/tooltip";
-import { ClientProvider } from "@/lib/api";
+import { ApiRequestError, ClientProvider } from "@/lib/api";
 import type { CodeDenClient } from "@/lib/api/client";
 import { createMockClient } from "@/lib/api/mock";
 import {
   canApplyUndoDraft,
   getStarterCopy,
+  hasLatestTurnFailed,
+  isStarterIssuesAllowedForMaterial,
   resolveStarterBlockKind,
   resolveStarterIssueNoticeKind,
+  selectProjectFailedSession,
 } from "@/lib/new-session-starters";
 import { NewSessionPage } from "@/routes/new-session";
 import {
@@ -818,6 +821,700 @@ describe("NewSessionPage SC2 starters, guide, draft protection, and lifecycle gu
     expect(
       getDraft(useComposerStore.getState(), newSessionDraftKey(LOCAL_PROJECT)).attachments,
     ).toHaveLength(1);
+    expect(startSession).not.toHaveBeenCalled();
+  });
+
+  it("selects only the latest unarchived failed agent session for the active project and clears on locks or archive", async () => {
+    const baseClient = createMockClient();
+    const snap = await baseClient.getSnapshot();
+    const projectA = snap.projects[0];
+    if (!projectA) throw new Error("expected mock project");
+    const templateSession = snap.sessions[0];
+    if (!templateSession) throw new Error("expected mock session");
+
+    const failedOld = {
+      ...templateSession,
+      id: "sess-a-failed-old",
+      projectId: projectA.id,
+      role: "agent" as const,
+      status: "failed" as const,
+      archivedAt: null,
+      title: "이전 실패 1",
+      updatedAt: "2026-12-14T10:00:00.000Z",
+    };
+    const failedNew = {
+      ...failedOld,
+      id: "sess-a-failed-new",
+      title: "가장 최근 실패",
+      updatedAt: "2026-12-14T12:00:00.000Z",
+    };
+    const otherProjectFailed = {
+      ...failedOld,
+      id: "sess-b-failed",
+      projectId: "other-project-id",
+      title: "다른 프로젝트 실패",
+      updatedAt: "2026-12-14T15:00:00.000Z",
+    };
+    const archivedFailed = {
+      ...failedOld,
+      id: "sess-a-archived",
+      archivedAt: "2026-12-14T16:00:00.000Z",
+      updatedAt: "2026-12-14T16:00:00.000Z",
+    };
+    const newerIdle = {
+      ...failedOld,
+      id: "sess-a-idle",
+      status: "idle" as const,
+      updatedAt: "2026-12-14T13:00:00.000Z",
+    };
+
+    const openGuard = {
+      draftsLocked: false,
+      hostHeld: false,
+      draftAccessAllowed: true,
+      blockKind: null,
+    } as const;
+
+    expect(
+      selectProjectFailedSession(
+        [failedOld, failedNew, otherProjectFailed, archivedFailed],
+        projectA,
+        openGuard,
+      )?.id,
+    ).toBe("sess-a-failed-new");
+
+    expect(selectProjectFailedSession([failedNew, newerIdle], projectA, openGuard)).toBeNull();
+
+    expect(selectProjectFailedSession([otherProjectFailed], projectA, openGuard)).toBeNull();
+
+    expect(
+      selectProjectFailedSession(
+        [failedNew],
+        { ...projectA, archivedAt: "2026-12-14T18:00:00.000Z" },
+        openGuard,
+      ),
+    ).toBeNull();
+
+    expect(
+      selectProjectFailedSession([failedNew], projectA, { ...openGuard, draftsLocked: true }),
+    ).toBeNull();
+
+    expect(
+      selectProjectFailedSession([failedNew], projectA, { ...openGuard, hostHeld: true }),
+    ).toBeNull();
+
+    expect(
+      selectProjectFailedSession([failedNew], projectA, {
+        ...openGuard,
+        blockKind: "auth_locked",
+      }),
+    ).toBeNull();
+
+    expect(
+      selectProjectFailedSession([failedNew], projectA, {
+        ...openGuard,
+        blockKind: "policy_blocked",
+      }),
+    ).toBeNull();
+  });
+
+  it("renders failed-session link separately from #1006 starter issues, preserves draft and attachment with 0 POSTs, and clears on logout or project switch", async () => {
+    const { client, startSession } = createSpiedClient();
+    const baseSnap = await client.getSnapshot();
+    const templateSession = baseSnap.sessions[0];
+    if (!templateSession) throw new Error("expected mock session");
+
+    const failedSession = {
+      ...templateSession,
+      id: "sess-local-failed-1",
+      projectId: LOCAL_PROJECT,
+      role: "agent" as const,
+      status: "failed" as const,
+      archivedAt: null,
+      title: "결제 테스트 실패 세션",
+      updatedAt: "2026-12-14T14:00:00.000Z",
+    };
+    const otherProjectFailedSession = {
+      ...failedSession,
+      id: "sess-other-failed-9",
+      projectId: OTHER_PROJECT,
+      title: "다른 프로젝트 실패 세션",
+      updatedAt: "2026-12-14T15:00:00.000Z",
+    };
+
+    const baseGetSnapshot = client.getSnapshot.bind(client);
+    vi.spyOn(client, "getSnapshot").mockImplementation(async () => {
+      const snap = await baseGetSnapshot();
+      return {
+        ...snap,
+        sessions: [...snap.sessions, failedSession, otherProjectFailedSession],
+      };
+    });
+
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+    const rootRoute = createRootRoute({ component: () => <Outlet /> });
+    const newSessionRoute = createRoute({
+      getParentRoute: () => rootRoute,
+      path: "/projects/$projectId/new",
+      component: () => {
+        const { projectId } = newSessionRoute.useParams();
+        return <NewSessionPage projectId={projectId} />;
+      },
+    });
+    const sessionDetailRoute = createRoute({
+      getParentRoute: () => rootRoute,
+      path: "/sessions/$sessionId",
+      component: () => {
+        const { sessionId } = sessionDetailRoute.useParams();
+        return <div data-testid="navigated-session-view">{sessionId}</div>;
+      },
+    });
+    const router = createRouter({
+      routeTree: rootRoute.addChildren([newSessionRoute, sessionDetailRoute]),
+      history: createMemoryHistory({ initialEntries: [`/projects/${LOCAL_PROJECT}/new`] }),
+    });
+
+    render(
+      <QueryClientProvider client={queryClient}>
+        <ClientProvider client={client}>
+          <TooltipProvider>
+            <RouterProvider router={router} />
+          </TooltipProvider>
+        </ClientProvider>
+      </QueryClientProvider>,
+    );
+
+    const failureLink = await screen.findByTestId("starter-last-failure-link");
+    expect(failureLink.getAttribute("data-session-id")).toBe("sess-local-failed-1");
+    expect(failureLink.getAttribute("data-project-id")).toBe(LOCAL_PROJECT);
+    expect(failureLink.textContent).toContain("결제 테스트 실패 세션");
+    expect(failureLink.textContent).not.toContain("다른 프로젝트 실패 세션");
+    expect(screen.queryByTestId("starter-issues-section")).toBeNull();
+
+    const box = screen.getByRole("combobox", { name: "메시지" }) as HTMLTextAreaElement;
+    fireEvent.change(box, { target: { value: "이동 전 초안 유지 확인" } });
+    pasteImage(box);
+    await screen.findByRole("button", { name: "Remove image.png" });
+    expect(screen.getByTestId("starter-last-failure-link")).toBeTruthy();
+
+    fireEvent.click(screen.getByTestId("starter-last-failure-link"));
+    const sessionView = await screen.findByTestId("navigated-session-view");
+    expect(sessionView.textContent).toBe("sess-local-failed-1");
+    expect(startSession).not.toHaveBeenCalled();
+
+    const preserved = getDraft(useComposerStore.getState(), newSessionDraftKey(LOCAL_PROJECT));
+    expect(preserved.text).toBe("이동 전 초안 유지 확인");
+    expect(preserved.attachments).toHaveLength(1);
+
+    await act(async () => {
+      await router.navigate({
+        to: "/projects/$projectId/new",
+        params: { projectId: GITHUB_PROJECT },
+      });
+    });
+    await waitFor(() =>
+      expect(screen.getByTestId("new-session").getAttribute("data-project-id")).toBe(
+        GITHUB_PROJECT,
+      ),
+    );
+    expect(screen.queryByTestId("starter-last-failure-link")).toBeNull();
+
+    await act(async () => {
+      await router.navigate({
+        to: "/projects/$projectId/new",
+        params: { projectId: LOCAL_PROJECT },
+      });
+    });
+    await screen.findByTestId("starter-last-failure-link");
+
+    act(() => {
+      useConnectionStore.setState({ auth: "unauthorized" });
+    });
+    await waitFor(() => expect(screen.queryByTestId("starter-last-failure-link")).toBeNull());
+  });
+
+  it("detects failed latest turn on an idle real-server session via read-only snapshot probe and hides once a newer turn completes", async () => {
+    const { client, startSession } = createSpiedClient();
+    const baseSnap = await client.getSnapshot();
+    const templateSession = baseSnap.sessions[0];
+    if (!templateSession) throw new Error("expected mock session");
+
+    const idleAfterFailedTurn = {
+      ...templateSession,
+      id: "sess-local-idle-failed-turn",
+      projectId: LOCAL_PROJECT,
+      role: "agent" as const,
+      status: "idle" as const,
+      archivedAt: null,
+      title: "실서버 턴 실패 세션",
+      updatedAt: "2026-12-14T16:00:00.000Z",
+    };
+
+    const baseGetSnapshot = client.getSnapshot.bind(client);
+    vi.spyOn(client, "getSnapshot").mockImplementation(async () => {
+      const snap = await baseGetSnapshot();
+      return {
+        ...snap,
+        sessions: [...snap.sessions, idleAfterFailedTurn],
+      };
+    });
+
+    const baseGetSessionSnapshot = client.getSessionSnapshot.bind(client);
+    const snapshotSpy = vi
+      .spyOn(client, "getSessionSnapshot")
+      .mockImplementation(async (sessionId, query) => {
+        if (sessionId === idleAfterFailedTurn.id) {
+          return {
+            session: { ...idleAfterFailedTurn, rootThreadId: "thread-1" },
+            threads: [
+              {
+                id: "thread-1",
+                sessionId: idleAfterFailedTurn.id,
+                parentThreadId: null,
+                parentItemId: null,
+                title: null,
+                agentType: null,
+                createdAt: "2026-12-14T15:58:00.000Z",
+              },
+              {
+                id: "thread-sub-1",
+                sessionId: idleAfterFailedTurn.id,
+                parentThreadId: "thread-1",
+                parentItemId: "item-sub-1",
+                title: null,
+                agentType: "subagent",
+                createdAt: "2026-12-14T15:59:30.000Z",
+              },
+            ],
+            turns: [
+              {
+                id: "turn-fail-1",
+                threadId: "thread-1",
+                sessionId: idleAfterFailedTurn.id,
+                status: "failed",
+                startedAt: "2026-12-14T15:59:00.000Z",
+                completedAt: "2026-12-14T16:00:00.000Z",
+                error: { code: "provider_error", message: "simulated fail" },
+                rowId: 1,
+              },
+              {
+                id: "turn-subagent-ok",
+                threadId: "thread-sub-1",
+                sessionId: idleAfterFailedTurn.id,
+                status: "completed",
+                startedAt: "2026-12-14T16:00:01.000Z",
+                completedAt: "2026-12-14T16:00:02.000Z",
+                error: null,
+                rowId: 2,
+              },
+            ],
+            items: [],
+            earlierTurns: 0,
+            seq: 1,
+          };
+        }
+        return baseGetSessionSnapshot(sessionId, query);
+      });
+
+    expect(
+      hasLatestTurnFailed([
+        {
+          id: "t1",
+          threadId: "th1",
+          sessionId: "s1",
+          status: "failed",
+          startedAt: "2026-12-14T15:00:00.000Z",
+          completedAt: "2026-12-14T15:01:00.000Z",
+          error: null,
+          rowId: 1,
+        },
+        {
+          id: "t2",
+          threadId: "th1",
+          sessionId: "s1",
+          status: "completed",
+          startedAt: "2026-12-14T15:02:00.000Z",
+          completedAt: "2026-12-14T15:03:00.000Z",
+          error: null,
+          rowId: 2,
+        },
+      ]),
+    ).toBe(false);
+
+    expect(
+      hasLatestTurnFailed(
+        [
+          {
+            id: "root-fail",
+            threadId: "th-root",
+            sessionId: "s1",
+            status: "failed",
+            startedAt: "2026-12-14T15:00:00.000Z",
+            completedAt: "2026-12-14T15:01:00.000Z",
+            error: null,
+            rowId: 1,
+          },
+          {
+            id: "subagent-ok",
+            threadId: "th-sub-1",
+            sessionId: "s1",
+            status: "completed",
+            startedAt: "2026-12-14T15:02:00.000Z",
+            completedAt: "2026-12-14T15:03:00.000Z",
+            error: null,
+            rowId: 2,
+          },
+        ],
+        "th-root",
+      ),
+    ).toBe(true);
+
+    expect(
+      hasLatestTurnFailed(
+        [
+          {
+            id: "root-ok",
+            threadId: "th-root",
+            sessionId: "s1",
+            status: "completed",
+            startedAt: "2026-12-14T15:00:00.000Z",
+            completedAt: "2026-12-14T15:01:00.000Z",
+            error: null,
+            rowId: 1,
+          },
+          {
+            id: "subagent-fail",
+            threadId: "th-sub-1",
+            sessionId: "s1",
+            status: "failed",
+            startedAt: "2026-12-14T15:02:00.000Z",
+            completedAt: "2026-12-14T15:03:00.000Z",
+            error: null,
+            rowId: 2,
+          },
+        ],
+        "th-root",
+      ),
+    ).toBe(false);
+
+    renderWithClient(<NewSessionPage projectId={LOCAL_PROJECT} />, client, { withRouter: true });
+    const link = await screen.findByTestId("starter-last-failure-link");
+    expect(link.getAttribute("data-session-id")).toBe("sess-local-idle-failed-turn");
+    expect(link.textContent).toContain("실서버 턴 실패 세션");
+    expect(snapshotSpy).toHaveBeenCalledWith("sess-local-idle-failed-turn", {
+      turns: 1,
+      countEarlier: false,
+    });
+    expect(startSession).not.toHaveBeenCalled();
+  });
+
+  it("discards delayed out-of-order snapshot responses after switching projects", async () => {
+    const { client } = createSpiedClient();
+    const baseSnap = await client.getSnapshot();
+    const templateSession = baseSnap.sessions[0];
+    if (!templateSession) throw new Error("expected mock session");
+
+    const localIdleSession = {
+      ...templateSession,
+      id: "sess-delayed-local",
+      projectId: LOCAL_PROJECT,
+      role: "agent" as const,
+      status: "idle" as const,
+      archivedAt: null,
+      title: "지연 응답 실패 세션",
+      updatedAt: "2026-12-14T16:10:00.000Z",
+    };
+
+    const baseGetSnapshot = client.getSnapshot.bind(client);
+    vi.spyOn(client, "getSnapshot").mockImplementation(async () => {
+      const snap = await baseGetSnapshot();
+      return { ...snap, sessions: [...snap.sessions, localIdleSession] };
+    });
+
+    let resolveDelayed:
+      | ((value: Awaited<ReturnType<CodeDenClient["getSessionSnapshot"]>>) => void)
+      | null = null;
+    const baseGetSessionSnapshot = client.getSessionSnapshot.bind(client);
+    vi.spyOn(client, "getSessionSnapshot").mockImplementation((sessionId, query) => {
+      if (sessionId === localIdleSession.id) {
+        return new Promise((resolve) => {
+          resolveDelayed = resolve;
+        });
+      }
+      return baseGetSessionSnapshot(sessionId, query);
+    });
+
+    const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const rootRoute = createRootRoute({ component: () => <Outlet /> });
+    const newSessionRoute = createRoute({
+      getParentRoute: () => rootRoute,
+      path: "/projects/$projectId/new",
+      component: () => {
+        const { projectId } = newSessionRoute.useParams();
+        return <NewSessionPage projectId={projectId} />;
+      },
+    });
+    const router = createRouter({
+      routeTree: rootRoute.addChildren([newSessionRoute]),
+      history: createMemoryHistory({ initialEntries: [`/projects/${LOCAL_PROJECT}/new`] }),
+    });
+
+    render(
+      <QueryClientProvider client={queryClient}>
+        <ClientProvider client={client}>
+          <TooltipProvider>
+            <RouterProvider router={router} />
+          </TooltipProvider>
+        </ClientProvider>
+      </QueryClientProvider>,
+    );
+
+    await screen.findByTestId("new-session");
+    await waitFor(() => expect(resolveDelayed).not.toBeNull());
+
+    await act(async () => {
+      await router.navigate({
+        to: "/projects/$projectId/new",
+        params: { projectId: OTHER_PROJECT },
+      });
+    });
+    await waitFor(() =>
+      expect(screen.getByTestId("new-session").getAttribute("data-project-id")).toBe(OTHER_PROJECT),
+    );
+
+    await act(async () => {
+      resolveDelayed?.({
+        session: localIdleSession,
+        threads: [],
+        turns: [
+          {
+            id: "turn-delayed-fail",
+            threadId: "th-delayed",
+            sessionId: localIdleSession.id,
+            status: "failed",
+            startedAt: "2026-12-14T16:09:00.000Z",
+            completedAt: "2026-12-14T16:10:00.000Z",
+            error: { code: "provider_error", message: "late fail" },
+          },
+        ],
+        items: [],
+        earlierTurns: 0,
+        seq: 2,
+      });
+    });
+
+    expect(screen.queryByTestId("starter-last-failure-link")).toBeNull();
+  });
+
+  it("suppresses starter issues and discards late in-flight list and detail responses on code -> manuscript switch", async () => {
+    expect(isStarterIssuesAllowedForMaterial(null)).toBe(true);
+    expect(isStarterIssuesAllowedForMaterial({ kind: "code" })).toBe(true);
+    expect(isStarterIssuesAllowedForMaterial({ kind: "document" })).toBe(false);
+    expect(isStarterIssuesAllowedForMaterial({ kind: "notes" })).toBe(false);
+    expect(isStarterIssuesAllowedForMaterial({ kind: "data" })).toBe(false);
+    expect(isStarterIssuesAllowedForMaterial({ kind: "other" })).toBe(false);
+
+    const { client: baseClient, listResult, detailResult } = createIssueClient();
+    const item = listResult.items[0];
+    if (!item) throw new Error("expected starter issue item");
+    const baseSnap = await baseClient.getSnapshot();
+    const ghProject = baseSnap.projects.find((p) => p.id === GITHUB_PROJECT);
+    if (!ghProject) throw new Error("expected github project");
+    expect(
+      resolveStarterIssueNoticeKind({
+        project: ghProject,
+        materialAllowsIssues: false,
+        offline: false,
+        blockKind: null,
+        capabilityAvailable: true,
+        loading: true,
+        queryError: false,
+        responseStatus: "ok",
+        itemCount: 1,
+      }),
+    ).toBe("none");
+
+    let resolveLateList: ((value: StarterIssuesListResponse) => void) | null = null;
+    let resolveLateDetail: ((value: StarterIssueRevalidationResponse) => void) | null = null;
+    let listCallCount = 0;
+
+    const listSpy = vi.fn<NonNullable<CodeDenClient["starterIssues"]>["list"]>(() => {
+      listCallCount += 1;
+      if (listCallCount === 1) {
+        return Promise.resolve(listResult);
+      }
+      return new Promise((resolve) => {
+        resolveLateList = resolve;
+      });
+    });
+    const revalidateSpy = vi.fn<NonNullable<CodeDenClient["starterIssues"]>["revalidate"]>(
+      () =>
+        new Promise((resolve) => {
+          resolveLateDetail = resolve;
+        }),
+    );
+
+    const { client, startSession } = createSpiedClient({
+      starterIssues: {
+        list: listSpy,
+        revalidate: revalidateSpy,
+      },
+    });
+
+    const codeMaterial = {
+      id: "mat-code-1",
+      projectId: GITHUB_PROJECT,
+      sha256: "a".repeat(64),
+      kind: "code" as const,
+      relPath: "src/app.ts",
+      title: "app.ts",
+    };
+    const manuscriptMaterial = {
+      id: "mat-doc-1",
+      projectId: GITHUB_PROJECT,
+      sha256: "b".repeat(64),
+      kind: "document" as const,
+      relPath: "docs/manuscript.md",
+      title: "manuscript.md",
+    };
+
+    act(() => {
+      useNewSessionStore.getState().setMaterialRef(GITHUB_PROJECT, codeMaterial);
+    });
+
+    renderWithClient(<NewSessionPage projectId={GITHUB_PROJECT} />, client, { withRouter: true });
+    await screen.findByTestId(`starter-issue-card-${item.number}`);
+
+    fireEvent.click(screen.getByTestId(`starter-issue-view-${item.number}`));
+    await waitFor(() => expect(resolveLateDetail).not.toBeNull());
+
+    act(() => {
+      useNewSessionStore.getState().setMaterialRef(GITHUB_PROJECT, manuscriptMaterial);
+    });
+
+    await waitFor(() => {
+      expect(screen.queryByTestId("starter-issues-section")).toBeNull();
+      expect(screen.queryByTestId("starter-issue-detail")).toBeNull();
+      expect(screen.queryByTestId("starter-issue-status")).toBeNull();
+      expect(screen.queryByTestId("starter-issue-detail-blocked")).toBeNull();
+    });
+
+    await act(async () => {
+      resolveLateDetail?.(detailResult);
+    });
+    expect(screen.queryByTestId("starter-issues-section")).toBeNull();
+    expect(screen.queryByTestId("starter-issue-detail")).toBeNull();
+
+    const codeMaterialV2 = { ...codeMaterial, id: "mat-code-2", sha256: "c".repeat(64) };
+    act(() => {
+      useNewSessionStore.getState().setMaterialRef(GITHUB_PROJECT, codeMaterialV2);
+    });
+    await waitFor(() => expect(resolveLateList).not.toBeNull());
+
+    act(() => {
+      useNewSessionStore.getState().setMaterialRef(GITHUB_PROJECT, manuscriptMaterial);
+    });
+
+    await act(async () => {
+      resolveLateList?.(listResult);
+    });
+
+    expect(screen.queryByTestId("starter-issues-section")).toBeNull();
+    expect(screen.queryByTestId("starter-issue-detail")).toBeNull();
+    expect(screen.queryByTestId("starter-issue-status")).toBeNull();
+    expect(startSession).not.toHaveBeenCalled();
+  });
+
+  it("clears starter issues and detail immediately on 401 permission revocation with zero session posts", async () => {
+    const { listResult } = createIssueClient();
+    const item = listResult.items[0];
+    if (!item) throw new Error("expected starter issue item");
+    const { client, startSession } = createSpiedClient({
+      starterIssues: {
+        list: vi.fn(async () => listResult),
+        revalidate: vi.fn(async () => {
+          throw new ApiRequestError(401, "unauthorized", "Session expired");
+        }),
+      },
+    });
+
+    renderWithClient(<NewSessionPage projectId={GITHUB_PROJECT} />, client, { withRouter: true });
+    await screen.findByTestId(`starter-issue-card-${item.number}`);
+
+    fireEvent.click(screen.getByTestId(`starter-issue-view-${item.number}`));
+
+    await waitFor(() => {
+      expect(useConnectionStore.getState().auth).toBe("unauthorized");
+      expect(screen.queryByTestId("starter-issues-section")).toBeNull();
+      expect(screen.queryByTestId("starter-issue-detail")).toBeNull();
+      expect(screen.queryByTestId("starter-issue-detail-blocked")).toBeNull();
+    });
+    expect(startSession).not.toHaveBeenCalled();
+  });
+
+  it("preserves raw trailing whitespace and attachments across issue draft append and undo with zero session posts", async () => {
+    const { listResult, detailResult } = createIssueClient();
+    const item = listResult.items[0];
+    if (!item) throw new Error("expected starter issue item");
+    const { client, startSession } = createSpiedClient({
+      starterIssues: {
+        list: vi.fn(async () => listResult),
+        revalidate: vi.fn(async () => detailResult),
+      },
+    });
+
+    const draftKey = newSessionDraftKey(GITHUB_PROJECT);
+    act(() => {
+      useComposerStore.getState().setText(draftKey, "원고 초안 메모   ");
+      useComposerStore.getState().addAttachments(draftKey, [
+        {
+          id: "att-spec",
+          type: "file",
+          name: "spec.md",
+          path: "spec.md",
+          mediaType: "text/markdown",
+          data: btoa("# Spec\n"),
+        },
+      ]);
+    });
+
+    renderWithClient(<NewSessionPage projectId={GITHUB_PROJECT} />, client, { withRouter: true });
+    const reopen = await screen.findByTestId("starter-reopen");
+    fireEvent.click(reopen);
+    await screen.findByTestId(`starter-issue-draft-${item.number}`);
+
+    fireEvent.click(screen.getByTestId(`starter-issue-draft-${item.number}`));
+    const dialog = await screen.findByTestId("starter-overwrite-dialog");
+    expect(within(dialog).getByTestId("starter-overwrite-preview").textContent).toBe(
+      "원고 초안 메모   ",
+    );
+    expect(within(dialog).getByTestId("starter-overwrite-attachments").textContent).toContain(
+      "1개",
+    );
+
+    fireEvent.click(within(dialog).getByTestId("starter-overwrite-append"));
+    await waitFor(() => {
+      const live = getDraft(useComposerStore.getState(), draftKey);
+      expect(live.text.startsWith("원고 초안 메모   \n")).toBe(true);
+      expect(live.text).toContain(`#${item.number}`);
+      expect(live.attachments).toHaveLength(1);
+      expect(live.attachments[0]?.name).toBe("spec.md");
+      expect(useNewSessionStore.getState().drafts[GITHUB_PROJECT]?.starterIssue?.number).toBe(
+        item.number,
+      );
+    });
+
+    const undoBtn = await screen.findByTestId("starter-undo-replace");
+    fireEvent.click(undoBtn);
+    await waitFor(() => {
+      const restored = getDraft(useComposerStore.getState(), draftKey);
+      expect(restored.text).toBe("원고 초안 메모   ");
+      expect(restored.attachments).toHaveLength(1);
+      expect(restored.attachments[0]?.name).toBe("spec.md");
+      expect(useNewSessionStore.getState().drafts[GITHUB_PROJECT]?.starterIssue).toBeUndefined();
+    });
     expect(startSession).not.toHaveBeenCalled();
   });
 });

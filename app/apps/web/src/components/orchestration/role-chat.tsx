@@ -1,6 +1,6 @@
 import type { Session, UserInputInit } from "@codeden/contracts";
 import { useMutation } from "@tanstack/react-query";
-import { ArrowUp, Lock } from "lucide-react";
+import { ArrowUp } from "lucide-react";
 import { Fragment, type KeyboardEvent, type ReactNode, useId, useRef, useState } from "react";
 import { toast } from "sonner";
 import { toInputAttachments } from "@/components/composer/attachments";
@@ -17,8 +17,7 @@ import {
   suggestionOptionId,
   suggestionStatus,
 } from "@/components/composer/suggestion-menu";
-import { applyTrigger } from "@/components/composer/trigger";
-import { useSuggestions } from "@/components/composer/use-suggestions";
+import { useComposerSuggestions } from "@/components/composer/use-composer-suggestions";
 import { MobileNavButton } from "@/components/shell/mobile-nav";
 import { ThreadView } from "@/components/thread/thread-view";
 import { WorkingCard } from "@/components/thread/working-card";
@@ -103,8 +102,6 @@ export function StartComposer({
   const effectiveProjectId = projectId ?? activeHomeController?.selectedProjectId ?? null;
   const key = roleDraftKey(role, projectId);
   const draft = useComposerStore((s) => getDraft(s, key));
-  const { setText } = useComposerStore.getState();
-  const ref = useRef<HTMLTextAreaElement>(null);
   const sendTokenRef = useRef(0);
   const inFlightDraftKeysRef = useRef<Set<string>>(new Set());
   const activeProjectIdRef = useRef(projectId);
@@ -120,15 +117,16 @@ export function StartComposer({
     readonly projectId: string | null;
     readonly role: OrchestrationRole;
   } | null>(null);
-  const [caret, setCaret] = useState(0);
   const listId = useId();
   const provider = project?.defaultProvider ?? defaultProvider;
   const sideChatDisabledReason = t("composer.sideChatNeedsReply");
-  const suggestions = useSuggestions(
-    { kind: "role", role, projectId: effectiveProjectId, provider, sideChatDisabledReason },
-    draft.text,
-    caret,
-  );
+  const { ref, setCaret, suggestions, pick } = useComposerSuggestions(key, draft.text, {
+    kind: "role",
+    role,
+    projectId: effectiveProjectId,
+    provider,
+    sideChatDisabledReason,
+  });
   const activeItem = suggestions.items[suggestions.active];
   const [startedAt, setStartedAt] = useState<number | null>(null);
   const send = useMutation({
@@ -186,6 +184,7 @@ export function StartComposer({
       delivered: typeof onSendSuccess;
       epoch: number;
       submittedDraft: Draft;
+      deferClear: boolean;
     }) => {
       if (!draftActionAllowed(epoch) || isClientDisconnected()) {
         return Promise.reject(createOfflineApiError(lang));
@@ -195,18 +194,24 @@ export function StartComposer({
         return result;
       });
     },
-    onMutate: ({ draftKey: targetDraftKey, submittedDraft, epoch }) =>
-      clearSubmittedDraft(targetDraftKey, submittedDraft, epoch),
-    onSuccess: (_d, { targetProjectId, delivered, epoch }) => {
+    onMutate: ({ draftKey: targetDraftKey, submittedDraft, epoch, deferClear }) =>
+      deferClear ? undefined : clearSubmittedDraft(targetDraftKey, submittedDraft, epoch),
+    onSuccess: (
+      _d,
+      { targetProjectId, draftKey: targetDraftKey, submittedDraft, delivered, epoch, deferClear },
+    ) => {
       if (epoch !== getComposerDraftAuthEpoch()) return;
+      if (deferClear) {
+        clearSubmittedDraft(targetDraftKey, submittedDraft, epoch);
+      }
       delivered?.(targetProjectId);
     },
     onSettled: (_d, _e, { draftKey: targetDraftKey }) => {
       inFlightDraftKeysRef.current.delete(targetDraftKey);
     },
-    onError: (e, { epoch }, restore) => {
+    onError: (e, { epoch, deferClear }, restore) => {
       if (epoch !== getComposerDraftAuthEpoch()) return;
-      restore?.(e);
+      if (!deferClear) restore?.(e);
       if (!wasHomeProjectErrorShownInline(e)) {
         toast.error(t("role.sendError"), { description: formatHomeProjectRequestError(e) });
       }
@@ -285,6 +290,7 @@ export function StartComposer({
         delivered: onSendSuccess,
         epoch,
         submittedDraft: draft,
+        deferClear: Boolean(activeHomeController?.selectedMaterial),
       });
       return;
     }
@@ -298,21 +304,22 @@ export function StartComposer({
       submittedDraft: draft,
     });
   };
-  const pick = (insert: string) => {
-    if (!suggestions.trigger) return;
-    const next = applyTrigger(draft.text, caret, suggestions.trigger, insert);
-    setText(key, next.text);
-    requestAnimationFrame(() => {
-      ref.current?.setSelectionRange(next.caret, next.caret);
-      setCaret(next.caret);
-    });
-  };
   const onKeyDown = (e: KeyboardEvent<HTMLTextAreaElement>) => {
     if (e.nativeEvent.isComposing || e.keyCode === 229) return;
     const unmodified = !e.shiftKey && !e.ctrlKey && !e.metaKey && !e.altKey;
     if (suggestions.open && e.key === "Escape") {
       e.preventDefault();
       suggestions.dismiss();
+      return;
+    }
+    if (
+      suggestions.open &&
+      e.key === "Enter" &&
+      unmodified &&
+      suggestions.trigger?.kind === "mention" &&
+      !suggestions.items.length
+    ) {
+      e.preventDefault();
       return;
     }
     if (suggestions.open && suggestions.items.length > 0) {
@@ -338,10 +345,6 @@ export function StartComposer({
     e.preventDefault();
     void submit();
   };
-  const projectScope =
-    role === "orchestrator"
-      ? undefined
-      : t("role.readonlyProject", { project: project?.name ?? t("role.projectFallback") });
   return (
     <>
       {activeHomeController ? (
@@ -380,7 +383,6 @@ export function StartComposer({
         onOpenSuggestions={suggestions.reopen}
         textareaRef={ref}
         pinnedBanner={pinnedBanner}
-        shortcuts={projectId ? "all" : "commands"}
         focusOnMount={role === "orchestrator" && !drawerNav}
         combobox={
           suggestions.open
@@ -417,26 +419,21 @@ export function StartComposer({
           </>
         }
         options={
-          <div className="flex min-w-0 flex-1 flex-wrap items-center gap-1.5">
-            {activeHomeController ? (
+          activeHomeController ? (
+            <div className="flex min-w-0 flex-1 items-center">
               <HomeProjectTargetPicker
                 projects={activeHomeController.projects}
                 selectedProjectId={activeHomeController.selectedProjectId}
                 disabled={isBusy}
                 onSelect={activeHomeController.setSelectedProjectId}
               />
-            ) : null}
-            {role === "orchestrator" ? (
-              <span
-                className="inline-flex max-w-full items-center gap-1 rounded-full bg-[color-mix(in_oklch,var(--human,var(--status-running))_12%,transparent)] px-2 py-0.5 text-3xs font-medium text-[var(--human,var(--status-running))]"
-                data-testid="execution-location-bar"
-              >
-                <Lock className="size-2.5 shrink-0" />
-                {t("role.readonlyNoWorktree")}
-              </span>
-            ) : null}
+            </div>
+          ) : undefined
+        }
+        footer={
+          <div className="flex min-w-0 flex-1 flex-wrap items-center justify-between gap-x-[var(--s3u)] gap-y-[var(--s1u)]">
             <span
-              className="min-w-0 break-keep px-1 text-2xs text-muted-foreground [overflow-wrap:anywhere]"
+              className="min-w-0 break-keep text-2xs text-muted-foreground [overflow-wrap:anywhere]"
               data-testid="role-first-message-hint"
             >
               {t("role.firstMessageStarts", {
@@ -444,19 +441,6 @@ export function StartComposer({
               })}
             </span>
           </div>
-        }
-        footer={
-          projectScope ? (
-            <div className="flex min-w-0 flex-1" data-testid="execution-location-bar">
-              <span
-                className="inline-flex min-w-0 max-w-full items-center gap-1 rounded-full bg-[color-mix(in_oklch,var(--human,var(--status-running))_12%,transparent)] px-2 py-0.5 font-medium text-[var(--human,var(--status-running))]"
-                title={projectScope}
-              >
-                <Lock className="size-2.5 shrink-0" />
-                <span className="min-w-0 truncate">{projectScope}</span>
-              </span>
-            </div>
-          ) : undefined
         }
       >
         <Button
@@ -484,6 +468,7 @@ export function RoleChat({
   pinnedBanner,
   beforeSend,
   onSendSuccess,
+  homeController: providedHomeController,
 }: {
   kind: OrchestrationRole;
   projectId: string | null;
@@ -493,13 +478,15 @@ export function RoleChat({
   pinnedBanner?: ReactNode;
   beforeSend?: (input: UserInputInit) => Promise<boolean>;
   onSendSuccess?: (projectId: string | null) => void;
+  homeController?: HomeProjectRequestController;
 }) {
   const session = useRoleSession(role, projectId);
   const project = useProject(projectId);
   const { drawerNav } = useViewport();
   const { t } = useI18n();
   const activeDraftKey = session ? session.id : roleDraftKey(role, projectId);
-  const homeController = useHomeProjectRequestController(activeDraftKey);
+  const fallbackHomeController = useHomeProjectRequestController(activeDraftKey);
+  const homeController = providedHomeController ?? fallbackHomeController;
   const [composingState, setComposingState] = useState<{
     readonly key: string;
     readonly active: boolean;
@@ -550,13 +537,14 @@ export function RoleChat({
           onInterceptBlocked={isHome ? homeController.reportBlocked : undefined}
           onInterceptSend={isHome ? homeController.sendTargeted : undefined}
           interceptSending={isHome ? homeController.isBusy : undefined}
+          deferClearOnIntercept={isHome ? Boolean(homeController.selectedMaterial) : undefined}
         />
       </div>
     );
   }
   return (
     <div
-      className="flex min-h-0 min-w-0 flex-1 flex-col overflow-y-auto scroll-thin"
+      className="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden"
       data-testid="role-chat-start"
       onCompositionStart={() => setComposingState({ key: activeDraftKey, active: true })}
       onCompositionEnd={() => setComposingState({ key: activeDraftKey, active: false })}
@@ -576,7 +564,7 @@ export function RoleChat({
         </header>
       )}
       <div
-        className="flex min-h-28 min-w-0 flex-1 flex-col overflow-y-auto scroll-py-3 scroll-thin"
+        className="flex min-h-0 min-w-0 flex-1 flex-col overflow-y-auto scroll-py-3 scroll-thin sm:min-h-28"
         data-testid="role-chat-starters"
       >
         {starters}

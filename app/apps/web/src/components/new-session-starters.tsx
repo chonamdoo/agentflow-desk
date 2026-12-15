@@ -1,6 +1,6 @@
 import type { Project, StarterIssueItem, UiLanguage } from "@codeden/contracts";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
-import { useNavigate } from "@tanstack/react-router";
+import { Link, useNavigate } from "@tanstack/react-router";
 import {
   AlertCircle,
   ArrowUpRight,
@@ -19,6 +19,7 @@ import {
 } from "lucide-react";
 import { useCallback, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { StarterOverwriteDialog } from "@/components/starter-overwrite-dialog";
+import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { ApiRequestError, useClient } from "@/lib/api";
 import { isCapabilityAvailable } from "@/lib/capabilities";
@@ -30,15 +31,20 @@ import {
   canApplyUndoDraft,
   getStarterCopy,
   hasExistingDraftContent,
+  hasLatestTurnFailed,
   isSameStarterPrompt,
+  isSessionDirectlyFailed,
+  isStarterIssuesAllowedForMaterial,
   resolveStarterIssueNoticeKind,
-  starterIssueFailure,
   type StarterBlockKind,
   type StarterIssueSendBlockReason,
   type StarterUndoSnapshot,
+  selectLatestProjectAgentSession,
   shouldAutoCollapseStarters,
+  starterIssueFailure,
 } from "@/lib/new-session-starters";
 import { isClientDisconnected } from "@/lib/offline-guard";
+import type { MaterialDraftRef } from "@/lib/project-materials";
 import { useSnapshotData } from "@/lib/queries";
 import { cn } from "@/lib/utils";
 import {
@@ -47,7 +53,8 @@ import {
   newSessionDraftKey,
   useComposerStore,
 } from "@/stores/composer";
-import { useConnectionStore } from "@/stores/connection";
+import { getComposerDraftAuthEpoch } from "@/stores/composer-draft-storage";
+import { draftsLocked, useConnectionStore } from "@/stores/connection";
 import {
   getNewSessionDraft,
   type StarterIssueDraftRef,
@@ -68,12 +75,14 @@ interface PendingDraftChoice {
 interface ValidatedIssueDetail {
   readonly projectId: string;
   readonly generation: number;
+  readonly materialKey: string;
   readonly item: StarterIssueItem;
 }
 
 interface DetailBlockedState {
   readonly projectId: string;
   readonly generation: number;
+  readonly materialKey: string;
   readonly number: number;
   readonly reason: StarterIssueSendBlockReason;
 }
@@ -110,6 +119,7 @@ export function NewSessionStarters({
   blockKind,
   draftEpoch,
   liveStarterIssue,
+  selectedMaterial = null,
   permissionGeneration,
   onDraftIssueChanged,
 }: {
@@ -122,6 +132,7 @@ export function NewSessionStarters({
   blockKind: StarterBlockKind | null;
   draftEpoch: number;
   liveStarterIssue: StarterIssueDraftRef | null;
+  selectedMaterial?: MaterialDraftRef | null;
   permissionGeneration: number;
   onDraftIssueChanged?: () => void;
 }) {
@@ -137,6 +148,11 @@ export function NewSessionStarters({
   const draft = useComposerStore((s) => getDraft(s, draftKey));
   const disconnected = useConnectionStore((s) => s.disconnected);
   const hostHeld = useConnectionStore((s) => s.hostMode !== "normal");
+  const authLocked = useConnectionStore((s) => draftsLocked(s) || s.auth !== "ok");
+  const hostInstanceId = useConnectionStore((s) => s.hostInstanceId ?? "");
+  const accountScope = useConnectionStore((s) => s.accountScope ?? "");
+  const sessions = useSnapshotData((s) => s.sessions, []);
+  const inbox = useSnapshotData((s) => s.inbox, []);
   const browserOnline = useBrowserOnline();
   const offline = !browserOnline || disconnected;
 
@@ -149,10 +165,16 @@ export function NewSessionStarters({
   const [validatingDetail, setValidatingDetail] = useState<{
     number: number;
     generation: number;
+    materialKey: string;
   } | null>(null);
   const [mobileExpanded, setMobileExpanded] = useState(false);
   const [pendingChoice, setPendingChoice] = useState<PendingDraftChoice | null>(null);
   const [undoDraft, setUndoDraft] = useState<StarterUndoSnapshot | null>(null);
+
+  const materialAllowsIssues = isStarterIssuesAllowedForMaterial(selectedMaterial);
+  const selectedMaterialKey = selectedMaterial
+    ? `${selectedMaterial.id}:${selectedMaterial.kind}:${selectedMaterial.sha256}`
+    : "";
 
   const mountedRef = useRef(false);
   const focusFrameRef = useRef<number | null>(null);
@@ -164,6 +186,8 @@ export function NewSessionStarters({
   const sendingRef = useRef(sending);
   const hasConflictRef = useRef(hasConflict);
   const permissionGenerationRef = useRef(permissionGeneration);
+  const materialAllowsIssuesRef = useRef(materialAllowsIssues);
+  const selectedMaterialKeyRef = useRef(selectedMaterialKey);
   const guideTriggerRef = useRef<HTMLButtonElement>(null);
   const issueTriggerRefs = useRef<Record<number, HTMLButtonElement | null>>({});
 
@@ -177,16 +201,28 @@ export function NewSessionStarters({
   sendingRef.current = sending;
   hasConflictRef.current = hasConflict;
   permissionGenerationRef.current = permissionGeneration;
+  materialAllowsIssuesRef.current = materialAllowsIssues;
+  selectedMaterialKeyRef.current = selectedMaterialKey;
 
   const hasDraftAccessNow = () => draftActionAllowed(draftEpoch);
   const shouldQueryStarterIssues =
     project.kind === "github" &&
+    materialAllowsIssues &&
     starterIssuesSupported &&
     !offline &&
     !hostHeld &&
+    !authLocked &&
     blockKind !== "auth_locked";
 
-  const starterIssuesKey = ["starter-issues", project.id, draftEpoch, permissionGeneration];
+  const starterIssuesKey = [
+    "starter-issues",
+    project.id,
+    selectedMaterialKey,
+    draftEpoch,
+    permissionGeneration,
+    hostInstanceId,
+    accountScope,
+  ];
   const starterIssuesQuery = useQuery({
     queryKey: starterIssuesKey,
     enabled: () => shouldQueryStarterIssues && hasDraftAccessNow(),
@@ -198,7 +234,32 @@ export function NewSessionStarters({
       if (!client.starterIssues) {
         throw new Error("Starter issues API unavailable");
       }
-      return client.starterIssues.list(project.id, { limit: 3 });
+      const capturedProjectId = project.id;
+      const capturedGeneration = permissionGeneration;
+      const capturedMaterialKey = selectedMaterialKey;
+      try {
+        const res = await client.starterIssues.list(capturedProjectId, { limit: 3 });
+        if (
+          !mountedRef.current ||
+          activeProjectIdRef.current !== capturedProjectId ||
+          permissionGenerationRef.current !== capturedGeneration ||
+          !materialAllowsIssuesRef.current ||
+          selectedMaterialKeyRef.current !== capturedMaterialKey ||
+          !hasDraftAccessNow()
+        ) {
+          return null;
+        }
+        return res;
+      } catch (error) {
+        if (
+          error instanceof ApiRequestError &&
+          error.status === 401 &&
+          draftEpoch === getComposerDraftAuthEpoch()
+        ) {
+          useConnectionStore.getState().setAuth("unauthorized");
+        }
+        throw error;
+      }
     },
   });
 
@@ -209,11 +270,13 @@ export function NewSessionStarters({
   const starterIssuesItems = starterIssuesData?.status === "ok" ? starterIssuesData.items : [];
   const selectedIssue: StarterIssueItem | null =
     selectedIssueNumber === null ||
+    !materialAllowsIssues ||
     starterIssuesData === null ||
     starterIssuesQuery.isError ||
     validatedDetail === null ||
     validatedDetail.projectId !== project.id ||
     validatedDetail.generation !== permissionGeneration ||
+    validatedDetail.materialKey !== selectedMaterialKey ||
     validatedDetail.item.number !== selectedIssueNumber ||
     !starterIssuesItems.some(
       (item) => item.number === selectedIssueNumber && item.repo === validatedDetail.item.repo,
@@ -225,10 +288,14 @@ export function NewSessionStarters({
     (selectedIssueNumber !== null || validatedDetail !== null || validatingDetail !== null) &&
     (starterIssuesQuery.isError ||
       !shouldQueryStarterIssues ||
-      (validatingDetail !== null && validatingDetail.generation !== permissionGeneration) ||
+      !materialAllowsIssues ||
+      (validatingDetail !== null &&
+        (validatingDetail.generation !== permissionGeneration ||
+          validatingDetail.materialKey !== selectedMaterialKey)) ||
       (validatedDetail !== null &&
         (validatedDetail.projectId !== project.id ||
-          validatedDetail.generation !== permissionGeneration)))
+          validatedDetail.generation !== permissionGeneration ||
+          validatedDetail.materialKey !== selectedMaterialKey)))
   ) {
     detailRequestSeqRef.current += 1;
     setSelectedIssueNumber(null);
@@ -236,10 +303,25 @@ export function NewSessionStarters({
     setValidatingDetail(null);
   }
 
+  if (
+    detailBlocked !== null &&
+    (!materialAllowsIssues ||
+      detailBlocked.projectId !== project.id ||
+      detailBlocked.generation !== permissionGeneration ||
+      detailBlocked.materialKey !== selectedMaterialKey ||
+      authLocked ||
+      blockKind === "auth_locked")
+  ) {
+    setDetailBlocked(null);
+  }
+
   const visibleDetailBlocked =
     detailBlocked !== null &&
+    materialAllowsIssues &&
     detailBlocked.projectId === project.id &&
     detailBlocked.generation === permissionGeneration &&
+    detailBlocked.materialKey === selectedMaterialKey &&
+    !authLocked &&
     blockKind !== "auth_locked"
       ? detailBlocked
       : null;
@@ -251,7 +333,8 @@ export function NewSessionStarters({
       blockKind !== null ||
       isComposing ||
       pendingChoice.projectId !== project.id ||
-      pendingChoice.generation !== permissionGeneration)
+      pendingChoice.generation !== permissionGeneration ||
+      (pendingChoice.starterIssue !== null && !materialAllowsIssues))
   ) {
     setPendingChoice(null);
   }
@@ -427,6 +510,7 @@ export function NewSessionStarters({
     item: StarterIssueItem,
     triggerEl: HTMLButtonElement | null = null,
   ) => {
+    if (!materialAllowsIssuesRef.current) return;
     const prompt = buildStarterIssueDraftPrompt(lang, item.number);
     const issueRef: StarterIssueDraftRef = {
       repo: item.repo,
@@ -514,6 +598,7 @@ export function NewSessionStarters({
   };
 
   const handleToggleIssueDetail = async (item: StarterIssueItem) => {
+    if (!materialAllowsIssuesRef.current) return;
     if (!isCurrentPermission(project.id, permissionGeneration)) return;
     if (selectedIssue?.number === item.number) {
       handleCloseIssueDetail(item.number);
@@ -521,6 +606,7 @@ export function NewSessionStarters({
     }
     const capturedProjectId = project.id;
     const capturedGeneration = permissionGeneration;
+    const capturedMaterialKey = selectedMaterialKey;
     const reqSeq = ++detailRequestSeqRef.current;
     setDetailBlocked(null);
 
@@ -531,6 +617,7 @@ export function NewSessionStarters({
       setDetailBlocked({
         projectId: capturedProjectId,
         generation: capturedGeneration,
+        materialKey: capturedMaterialKey,
         number: item.number,
         reason: "offline",
       });
@@ -543,19 +630,30 @@ export function NewSessionStarters({
       setDetailBlocked({
         projectId: capturedProjectId,
         generation: capturedGeneration,
+        materialKey: capturedMaterialKey,
         number: item.number,
         reason: "unsupported",
       });
       return;
     }
 
-    setValidatingDetail({ number: item.number, generation: capturedGeneration });
+    setValidatingDetail({
+      number: item.number,
+      generation: capturedGeneration,
+      materialKey: capturedMaterialKey,
+    });
     try {
       const reval = await client.starterIssues.revalidate(capturedProjectId, item.number, {
         repo: item.repo,
         forSend: false,
       });
-      if (!isCurrentPermission(capturedProjectId, capturedGeneration, reqSeq)) return;
+      if (
+        !isCurrentPermission(capturedProjectId, capturedGeneration, reqSeq) ||
+        !materialAllowsIssuesRef.current ||
+        selectedMaterialKeyRef.current !== capturedMaterialKey
+      ) {
+        return;
+      }
       setValidatingDetail(null);
       const reason = starterIssueFailure(item, reval);
       if (reason) {
@@ -564,6 +662,7 @@ export function NewSessionStarters({
         setDetailBlocked({
           projectId: capturedProjectId,
           generation: capturedGeneration,
+          materialKey: capturedMaterialKey,
           number: item.number,
           reason,
         });
@@ -574,23 +673,38 @@ export function NewSessionStarters({
       setValidatedDetail({
         projectId: capturedProjectId,
         generation: capturedGeneration,
+        materialKey: capturedMaterialKey,
         item: reval.item ?? item,
       });
       setSelectedIssueNumber(item.number);
     } catch (error) {
-      if (!isCurrentPermission(capturedProjectId, capturedGeneration, reqSeq)) return;
+      if (
+        error instanceof ApiRequestError &&
+        error.status === 401 &&
+        draftEpoch === getComposerDraftAuthEpoch()
+      ) {
+        useConnectionStore.getState().setAuth("unauthorized");
+      }
+      if (
+        !isCurrentPermission(capturedProjectId, capturedGeneration, reqSeq) ||
+        !materialAllowsIssuesRef.current ||
+        selectedMaterialKeyRef.current !== capturedMaterialKey
+      ) {
+        return;
+      }
       setValidatingDetail(null);
       setSelectedIssueNumber(null);
       setValidatedDetail(null);
       let reason: StarterIssueSendBlockReason = "request_failed";
       if (error instanceof ApiRequestError) {
-        if (error.status === 403) reason = "permission_denied";
+        if (error.status === 401 || error.status === 403) reason = "permission_denied";
         else if (isUnsupportedStarterIssuesError(error)) reason = "unsupported";
         else if (error.status === 0) reason = "offline";
       }
       setDetailBlocked({
         projectId: capturedProjectId,
         generation: capturedGeneration,
+        materialKey: capturedMaterialKey,
         number: item.number,
         reason,
       });
@@ -610,6 +724,7 @@ export function NewSessionStarters({
 
   const issueNoticeKind = resolveStarterIssueNoticeKind({
     project,
+    materialAllowsIssues,
     offline,
     blockKind,
     capabilityAvailable: starterIssuesSupported,
@@ -623,6 +738,54 @@ export function NewSessionStarters({
     issueNoticeKind === "none" ? null : copy.issueStatusNotices[issueNoticeKind];
 
   const remainingMobileCount = Math.max(0, copy.examples.length - 1);
+  const latestAgentSession = useMemo(
+    () =>
+      selectLatestProjectAgentSession(sessions, project, {
+        draftsLocked: authLocked,
+        hostHeld,
+        draftAccessAllowed: draftActionAllowed(draftEpoch),
+        blockKind,
+      }),
+    [sessions, project, authLocked, hostHeld, draftEpoch, blockKind],
+  );
+  const directlyFailed = useMemo(
+    () => (latestAgentSession ? isSessionDirectlyFailed(latestAgentSession, inbox) : false),
+    [latestAgentSession, inbox],
+  );
+  const shouldProbeLatestTurn =
+    latestAgentSession !== null &&
+    !directlyFailed &&
+    latestAgentSession.status === "idle" &&
+    !offline;
+  const latestTurnQuery = useQuery({
+    queryKey: [
+      "starter-failed-session",
+      project.id,
+      latestAgentSession?.id ?? "",
+      latestAgentSession?.updatedAt ?? "",
+      draftEpoch,
+      hostInstanceId,
+      accountScope,
+    ],
+    queryFn: () =>
+      client.getSessionSnapshot(latestAgentSession?.id ?? "", { turns: 1, countEarlier: false }),
+    enabled: shouldProbeLatestTurn,
+    staleTime: 30_000,
+    retry: false,
+  });
+  const latestRootThreadId =
+    latestTurnQuery.data?.session.rootThreadId ??
+    latestTurnQuery.data?.threads.find((thread) => thread.parentThreadId === null)?.id ??
+    null;
+  const probedTurnFailed =
+    shouldProbeLatestTurn &&
+    latestTurnQuery.data !== undefined &&
+    latestTurnQuery.data.session.id === latestAgentSession.id &&
+    latestTurnQuery.data.session.projectId === project.id &&
+    latestTurnQuery.data.session.updatedAt === latestAgentSession.updatedAt &&
+    hasLatestTurnFailed(latestTurnQuery.data.turns, latestRootThreadId);
+  const lastFailure =
+    latestAgentSession && (directlyFailed || probedTurnFailed) ? latestAgentSession : null;
 
   return (
     <section
@@ -631,6 +794,42 @@ export function NewSessionStarters({
       aria-label={copy.heading}
       className="mt-[var(--s4u)] w-full text-left sm:mt-[var(--s6u)]"
     >
+      {lastFailure && (
+        <div
+          data-testid="starter-failed-session-section"
+          data-project-id={project.id}
+          data-session-id={lastFailure.id}
+          className="mb-[var(--s3u)]"
+        >
+          <Link
+            to="/sessions/$sessionId"
+            params={{ sessionId: lastFailure.id }}
+            data-testid="starter-last-failure-link"
+            data-project-id={project.id}
+            data-session-id={lastFailure.id}
+            className="flex min-h-[var(--sz-control-lg)] w-full flex-wrap items-center justify-between gap-x-[var(--s3u)] gap-y-[var(--s1_5u)] rounded-[var(--r-xl)] border border-[color-mix(in_oklch,var(--failed)_34%,var(--line))] bg-[var(--s1)] px-[var(--s4u)] py-[var(--s3u)] text-left text-[var(--fg)] shadow-[var(--lift-1)] transition-colors hover:border-[var(--line-2)] hover:bg-[var(--s2)] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--ring)]"
+          >
+            <span className="flex min-w-0 flex-1 flex-wrap items-center gap-[var(--s2u)]">
+              <Badge tone="failed" icon="blocked">
+                {copy.previousFailureBadge}
+              </Badge>
+              <span
+                data-testid="starter-last-failure-title"
+                className="min-w-0 flex-1 truncate text-[length:var(--t-ui)] font-medium leading-[var(--lh-ui)] text-[var(--fg)]"
+              >
+                {lastFailure.title || lastFailure.purpose}
+              </span>
+            </span>
+            <span className="inline-flex shrink-0 items-center gap-[var(--s1u)] text-[length:var(--t-2xs)] leading-[var(--lh-2xs)] font-medium text-[var(--fg2)]">
+              <span>{copy.previousFailureAction}</span>
+              <ArrowUpRight
+                className="size-[var(--sz-icon-sm)] shrink-0 text-[var(--fg3)]"
+                aria-hidden="true"
+              />
+            </span>
+          </Link>
+        </div>
+      )}
       {canUndo && (
         <div
           role="status"

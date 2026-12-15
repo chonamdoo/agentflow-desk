@@ -475,6 +475,7 @@ public struct HomeProjectRequestInput: Sendable, Equatable, Hashable {
     public let homeMessageId: String?
     public let requestId: String?
     public let whenBusy: String?
+    public let materialRef: MaterialRef?
 
     public init(
         content: String,
@@ -483,7 +484,8 @@ public struct HomeProjectRequestInput: Sendable, Equatable, Hashable {
         targetEpoch: String? = nil,
         homeMessageId: String? = nil,
         requestId: String? = nil,
-        whenBusy: String? = nil
+        whenBusy: String? = nil,
+        materialRef: MaterialRef? = nil
     ) {
         self.content = content
         self.targetProjectId = targetProjectId
@@ -492,6 +494,7 @@ public struct HomeProjectRequestInput: Sendable, Equatable, Hashable {
         self.homeMessageId = homeMessageId
         self.requestId = requestId
         self.whenBusy = whenBusy
+        self.materialRef = materialRef
     }
 }
 

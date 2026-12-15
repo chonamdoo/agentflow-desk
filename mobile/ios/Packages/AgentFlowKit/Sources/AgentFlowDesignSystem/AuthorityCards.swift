@@ -181,15 +181,17 @@ public struct CopyTextButton: View {
             Text(copied ? "복사됨" : "복사")
                 .font(AgentFlowFont.xxxs.weight(.semibold))
                 .foregroundStyle(copied ? palette.done : palette.fg2)
-                .padding(.horizontal, 8)
-                .padding(.vertical, 4)
+                .padding(.horizontal, AgentFlowSpace.u2)
+                .padding(.vertical, AgentFlowSpace.u1)
                 .background(shape.fill(palette.s2))
                 .overlay(
                     shape.strokeBorder(
                         copied ? palette.done.opacity(0.45) : palette.line,
-                        lineWidth: 1
+                        lineWidth: AgentFlowBorder.hairline
                     )
                 )
+                .frame(minWidth: AgentFlowLayout.controlMinHeight, minHeight: AgentFlowLayout.controlMinHeight)
+                .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
         .accessibilityLabel(copied ? "복사됨" : "복사")

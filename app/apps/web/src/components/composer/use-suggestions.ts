@@ -1,7 +1,9 @@
 import { useQuery } from "@tanstack/react-query";
 import { useEffect, useMemo, useRef, useState } from "react";
-import { useClient } from "@/lib/api";
+import { z } from "zod";
+import { serverOrigin, useClient } from "@/lib/api";
 import { useI18n } from "@/lib/i18n";
+import { useComposerDraftAuthEpoch } from "@/stores/composer-draft-storage";
 import { type SideChatSlashCommand, withSideChatCommands } from "./side-chat-command";
 import { orderSuggestions, type Suggestion } from "./suggestion-menu";
 import { detectTrigger, rankCommands, type Trigger } from "./trigger";
@@ -12,7 +14,12 @@ import { detectTrigger, rankCommands, type Trigger } from "./trigger";
  * ready: no `/` entries).
  */
 export type SuggestionSource =
-  | { kind: "session"; sessionId: string; sideChatDisabledReason?: string | null }
+  | {
+      kind: "session";
+      sessionId: string;
+      homeMentions?: boolean;
+      sideChatDisabledReason?: string | null;
+    }
   | { kind: "project"; projectId: string; provider: string | null }
   | {
       kind: "role";
@@ -36,6 +43,20 @@ export function useSuggestions(source: SuggestionSource, text: string, caret: nu
         ? ["project", source.projectId, source.provider]
         : ["role", source.role, source.projectId, source.provider];
 
+  const epoch = useComposerDraftAuthEpoch();
+  const home = source.kind === "role" && source.role === "orchestrator" && !source.projectId;
+  const allowBots = home || (source.kind === "session" && source.homeMentions === true);
+  const bots = useQuery({
+    queryKey: ["composer-bots", epoch],
+    enabled: allowBots && trigger?.kind === "mention",
+    queryFn: async ({ signal }) => {
+      const response = await fetch(`${serverOrigin}/api/bots`, { credentials: "include", signal });
+      if (!response.ok) throw new Error("Bot list unavailable");
+      return roster.parse(await response.json()).bots;
+    },
+    retry: false,
+    gcTime: 0,
+  });
   const mentions = useQuery({
     queryKey: ["mentions", ...sourceKey, trigger?.kind === "mention" ? trigger.query : null],
     queryFn: () => {
@@ -72,12 +93,15 @@ export function useSuggestions(source: SuggestionSource, text: string, caret: nu
   const items: Suggestion[] = useMemo(() => {
     if (!trigger) return [];
     if (trigger.kind === "mention") {
-      return (mentions.data ?? []).map((m) => ({
+      const files: Suggestion[] = (mentions.data ?? []).map((m) => ({
         id: m.path,
         label: m.path,
         icon: m.kind,
         insert: `@${m.path}`,
       }));
+      if (!allowBots) return files;
+      if (bots.isFetching || (!home && mentions.isFetching)) return [];
+      return [...botSuggestions(bots.isError ? [] : (bots.data ?? []), trigger.query), ...files];
     }
     const rawCommands: SideChatSlashCommand[] =
       source.kind === "session" || source.kind === "role"
@@ -105,7 +129,19 @@ export function useSuggestions(source: SuggestionSource, text: string, caret: nu
     const commandItems = ranked.filter((c) => c.kind !== "skill").map(toSuggestion);
     const skillItems = ranked.filter((c) => c.kind === "skill").map(toSuggestion);
     return orderSuggestions([...commandItems, ...skillItems]);
-  }, [trigger, mentions.data, commands.data, source, lang]);
+  }, [
+    trigger,
+    allowBots,
+    home,
+    bots.isFetching,
+    bots.isError,
+    bots.data,
+    mentions.isFetching,
+    mentions.data,
+    commands.data,
+    source,
+    lang,
+  ]);
 
   const resetKey = `${trigger ? `${trigger.kind}:${trigger.query}` : ""}\0${sourceKey.join("\0")}`;
   const prevResetKeyRef = useRef(resetKey);
@@ -122,18 +158,69 @@ export function useSuggestions(source: SuggestionSource, text: string, caret: nu
 
   const safeActive = items.length > 0 ? Math.min(active, items.length - 1) : 0;
   const open = Boolean(trigger) && dismissedAt !== trigger?.start;
-  const query = trigger?.kind === "mention" ? mentions : commands;
+  const loading =
+    trigger?.kind === "mention"
+      ? (allowBots && bots.isFetching) || (!home && mentions.isFetching)
+      : commands.isFetching;
   return {
     trigger,
     items,
     open,
     /** The active trigger's results have not arrived yet. */
-    loading: Boolean(trigger) && query.isPending,
+    loading: Boolean(trigger) && loading,
     active: safeActive,
     setActive,
     dismiss: () => setDismissedAt(trigger?.start ?? null),
     reopen: () => setDismissedAt(null),
     title:
-      trigger?.kind === "mention" ? t("composer.filesTitle") : t("composer.commandsAndSkillsTitle"),
+      trigger?.kind === "mention"
+        ? home
+          ? t("nav.bots")
+          : allowBots
+            ? lang === "ko"
+              ? "봇 및 파일"
+              : "Bots and files"
+            : t("composer.filesTitle")
+        : t("composer.commandsAndSkillsTitle"),
   };
+}
+
+const roster = z.object({
+  bots: z.array(
+    z.object({
+      botId: z.string().min(1),
+      slug: z.string().min(1),
+      displayName: z.string().min(1),
+      state: z.string(),
+    }),
+  ),
+});
+
+export function botSuggestions(rows: z.infer<typeof roster>["bots"], query: string): Suggestion[] {
+  const term = query.toLowerCase();
+  const active = rows.filter((b) => b.state === "active");
+  const owners = new Map<string, Set<string>>();
+  for (const bot of active) {
+    for (const name of [bot.slug, bot.displayName]) {
+      const key = name.replace(/\s/g, "").toLowerCase();
+      const ids = owners.get(key) ?? new Set<string>();
+      ids.add(bot.botId);
+      owners.set(key, ids);
+    }
+  }
+  return active
+    .filter((bot) => {
+      const slug = bot.slug.toLowerCase();
+      return (
+        owners.get(slug)?.size === 1 &&
+        (bot.displayName.replace(/\s/g, "").toLowerCase().includes(term) || slug.includes(term))
+      );
+    })
+    .map((bot) => ({
+      id: bot.botId,
+      label: bot.displayName,
+      icon: "bot",
+      description: `@${bot.slug}`,
+      insert: `@${bot.slug}`,
+    }));
 }

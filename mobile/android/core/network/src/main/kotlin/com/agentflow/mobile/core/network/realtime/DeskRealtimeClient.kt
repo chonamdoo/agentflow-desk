@@ -171,6 +171,19 @@ object DeskRealtimeEventParser {
                 }
             }
 
+            "session.work_items.updated" -> {
+                val sessionId = payload.optionalString("sessionId")
+                    ?: envelopeSessionId.orEmpty()
+                if (sessionId.isEmpty()) {
+                    null
+                } else {
+                    DeskRealtimeEvent.SessionWorkItemsUpdated(
+                        sessionId = sessionId,
+                        timestampEpochMs = timestampMs,
+                    )
+                }
+            }
+
             "bot.chat.progress" -> DeskRealtimeEvent.BotChatProgress(
                 botId = payload.optionalString("botId").orEmpty(),
                 conversationId = payload.optionalString("conversationId").orEmpty(),

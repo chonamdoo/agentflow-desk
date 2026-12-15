@@ -1,5 +1,6 @@
 @testable import AgentFlowDesignSystem
 import AgentFlowDomain
+import AgentFlowFeatures
 import SwiftUI
 import XCTest
 #if canImport(AppKit)
@@ -112,6 +113,34 @@ final class CommonDesignTokensWiringTests: XCTestCase {
             return
         }
         try data.write(to: url)
+    }
+
+    @MainActor
+    func testUpdateNoticeAndPrimaryActionColorsAcrossThemes() throws {
+        let installed = InstalledAppIdentity(version: "1.0.0", build: "20", channel: .appStore)
+        for scheme in [ColorScheme.light, .dark] {
+            let palette = AgentFlowPalette.resolved(for: scheme)
+            let notice = AppUpdateNoticeBanner(version: "1.1.0") {}.frame(width: 350)
+            let noticeImage = try XCTUnwrap(renderImage(notice, colorScheme: scheme))
+            XCTAssertEqual(sampleHex(noticeImage, x: 200, y: noticeImage.height / 2), hex(palette.tileBg))
+
+            let retry = AppUpdateCardView(
+                state: AppUpdateState(installed: installed, phase: .error(.offline)),
+                onToggleReleaseNotes: {},
+                onOpenGuide: {},
+                onToggleDefer: {},
+                onCheckForUpdates: {}
+            ).frame(width: 350)
+            let retryImage = try XCTUnwrap(renderImage(retry, colorScheme: scheme))
+            let retryY = retryImage.height - Int(AgentFlowSpace.u5 + AgentFlowSpace.u8 / 2)
+            XCTAssertEqual(sampleHex(retryImage, x: 60, y: retryY), hex(palette.action))
+
+            let guide = AppUpdateGuideSheet(channel: .appStore, targetVersion: "1.1.0", onClose: {})
+                .frame(width: 390, height: 420)
+            let guideImage = try XCTUnwrap(renderImage(guide, colorScheme: scheme))
+            let guideY = guideImage.height - Int(AgentFlowSpace.u4 + AgentFlowSpace.u8 / 2)
+            XCTAssertEqual(sampleHex(guideImage, x: 60, y: guideY), hex(palette.action))
+        }
     }
 
     @MainActor

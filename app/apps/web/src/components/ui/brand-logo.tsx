@@ -4,6 +4,20 @@ import type * as React from "react";
 const BRAND_A_PATH =
   "M478 190h68a44 44 0 0 1 41 28l196 520a40 40 0 0 1-37 54h-40a44 44 0 0 1-41-28L512 400 359 764a44 44 0 0 1-41 28h-40a40 40 0 0 1-37-54l196-520a44 44 0 0 1 41-28Z";
 
+export function BrandMark({ small, fill }: { small: boolean; fill: string }) {
+  return small ? (
+    <g fill={fill} stroke={fill} strokeLinejoin="round">
+      <path d={BRAND_A_PATH} strokeWidth={36} />
+      <rect x="358" y="574" width="308" height="118" rx="59" stroke="none" />
+    </g>
+  ) : (
+    <g fill={fill}>
+      <path d={BRAND_A_PATH} />
+      <rect x="372" y="588" width="280" height="90" rx="45" />
+    </g>
+  );
+}
+
 export type BrandLogoVariant = "ember" | "mono" | "inverted" | "tile";
 
 export interface BrandLogoProps extends Omit<React.SVGProps<SVGSVGElement>, "children"> {
@@ -27,7 +41,7 @@ export function BrandLogo({
       : variant === "inverted"
         ? "var(--bg)"
         : variant === "tile"
-          ? "#F5A93C"
+          ? "var(--tile-fg)"
           : "var(--ember)";
 
   const svg = (
@@ -47,17 +61,7 @@ export function BrandLogo({
       {...props}
     >
       {!decorative && <title>{label}</title>}
-      {isSmallMaster ? (
-        <g fill={fill} stroke={fill} strokeLinejoin="round">
-          <path d={BRAND_A_PATH} strokeWidth={36} />
-          <rect x="358" y="574" width="308" height="118" rx="59" stroke="none" />
-        </g>
-      ) : (
-        <g fill={fill}>
-          <path d={BRAND_A_PATH} />
-          <rect x="372" y="588" width="280" height="90" rx="45" />
-        </g>
-      )}
+      <BrandMark small={isSmallMaster} fill={fill} />
     </svg>
   );
 
@@ -70,7 +74,7 @@ export function BrandLogo({
         className={cn(
           "inline-grid shrink-0 place-items-center rounded-[var(--r-lg)]",
           variant === "tile"
-            ? "bg-[#0b0d12] shadow-[inset_0_1px_0_var(--hl),inset_0_0_0_1px_var(--line-2)]"
+            ? "bg-[var(--tile-bg)] shadow-[inset_0_1px_0_var(--hl),inset_0_0_0_1px_var(--line-2)]"
             : "bg-fg",
           className,
         )}

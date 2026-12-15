@@ -1,0 +1,330 @@
+import {
+  type BotLibraryEntry,
+  type CompiledPageBundle,
+  PAGE_COMPILER_VERSION,
+} from "@codeden/contracts/bots";
+import { cleanup, fireEvent, screen, waitFor } from "@testing-library/react";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import type { BotRosterItem } from "@/components/bots/bot-workspace";
+import { BotsPage } from "@/routes/bots";
+import { renderWithClient } from "./utils";
+
+const HEX_A = "a".repeat(64);
+const HEX_B = "b".repeat(64);
+
+function jsonResponse(payload: unknown, status = 200): Response {
+  return new Response(JSON.stringify(payload), {
+    status,
+    headers: { "content-type": "application/json" },
+  });
+}
+
+function deferred<T>() {
+  let resolve!: (value: T) => void;
+  let reject!: (reason?: unknown) => void;
+  const promise = new Promise<T>((res, rej) => {
+    resolve = res;
+    reject = rej;
+  });
+  return { promise, resolve, reject };
+}
+
+function makeRosterBot(
+  botId: string,
+  name: string,
+  role: string,
+  isPrimary: boolean,
+  soulSha256: string,
+): BotRosterItem {
+  return {
+    botId,
+    name,
+    role,
+    isPrimary,
+    status: "idle",
+    autonomyLevel: 1,
+    writeMode: "read_only",
+    soulSha256,
+    modelLabel: "claude-sonnet-4-6",
+    harnessLabel: "claude",
+    ephemeralSessions: [],
+    computerState: "idle",
+    memoryNotes: [],
+    guards: [],
+    capabilities: [],
+    routines: [],
+    deliverables: [],
+    vaultCredentialRefs: [],
+    usageSummary: { tokens24h: 0, costUsd24h: 0 },
+    skills: [],
+  };
+}
+
+const BOT_A: BotRosterItem = makeRosterBot("bot-a", "Alpha Ops", "Alpha monitoring", true, HEX_A);
+const BOT_B: BotRosterItem = makeRosterBot(
+  "bot-b",
+  "Beta Ledger",
+  "Beta ledger checks",
+  false,
+  HEX_B,
+);
+
+const ENTRY_A: BotLibraryEntry = {
+  id: "page-a-1",
+  botId: "bot-a",
+  category: "pages",
+  subtype: "bot_page",
+  title: "Alpha Only Report",
+  integrity: "SEALED",
+  expectedSha256: HEX_A,
+  observedSha256: HEX_A,
+  updatedAt: 2000,
+};
+
+const ENTRY_B: BotLibraryEntry = {
+  id: "page-b-1",
+  botId: "bot-b",
+  category: "pages",
+  subtype: "bot_page",
+  title: "Beta Only Report",
+  integrity: "SEALED",
+  expectedSha256: HEX_B,
+  observedSha256: HEX_B,
+  updatedAt: 2001,
+};
+
+function makePageBundleResponse(botId: string, pageId: string, title: string): Response {
+  const bundle: CompiledPageBundle = {
+    pageId,
+    botId,
+    version: 1,
+    compilerVersion: PAGE_COMPILER_VERSION,
+    sourceKind: "page_blocks_v1",
+    title,
+    html: "<!DOCTYPE html><html><body><h1>Bundle</h1></body></html>",
+    css: "body{margin:0}",
+    cspHeader: "default-src 'none'",
+    sandboxAttr: "",
+    sourceSha256: HEX_A,
+    dataSnapshotSha256: HEX_A,
+    compiledSha256: HEX_A,
+    assetsSha256: HEX_A,
+    styleSha256: "abc",
+    inertLinks: [],
+    dataSnapshot: { columns: [], rows: [], declaredKpis: [] },
+    assets: [],
+  };
+  const response = jsonResponse({
+    page: {
+      ...bundle,
+      currentVersion: 1,
+      ownerId: "local-human",
+      approvedVersion: null,
+      visibility: "private",
+      allowedReaders: [],
+      shareApprovalId: null,
+      shareApprovalDigest: null,
+      bundlePath: `pages/${pageId}`,
+      expiresAt: null,
+      revokedAt: null,
+      createdAt: 1,
+      updatedAt: 1,
+    },
+    bundle,
+  });
+  response.headers.set("date", new Date(123000).toUTCString());
+  return response;
+}
+
+describe("C13-DEFECT-2 (#979 / #1333): Bot-scoped libraryEntries ownership and generation guard", () => {
+  afterEach(() => {
+    cleanup();
+    vi.restoreAllMocks();
+  });
+
+  it("blocks delayed global loadHydration from overwriting Bot B scoped libraryEntries", async () => {
+    const globalLibDeferred = deferred<Response>();
+
+    vi.spyOn(globalThis, "fetch").mockImplementation((input) => {
+      const url =
+        typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      const path = new URL(url, "http://localhost").pathname;
+      if (path === "/api/bots/status") {
+        return Promise.resolve(
+          jsonResponse({ estop: false, estopEpoch: 1, runDriverRunning: true }),
+        );
+      }
+      if (path === "/api/bots") {
+        return Promise.resolve(jsonResponse({ bots: [BOT_A, BOT_B] }));
+      }
+      if (path === "/api/bots/library") {
+        return globalLibDeferred.promise;
+      }
+      if (path === "/api/bots/bot-a/library") {
+        return Promise.resolve(jsonResponse({ entries: [ENTRY_A], total: 1 }));
+      }
+      if (path === "/api/bots/bot-b/library") {
+        return Promise.resolve(jsonResponse({ entries: [ENTRY_B], total: 1 }));
+      }
+      if (path.endsWith("/messages")) {
+        return Promise.resolve(jsonResponse({ messages: [], hasMore: false, nextBeforeSeq: null }));
+      }
+      if (path.endsWith("/runs") || path.endsWith("/genui")) {
+        return Promise.resolve(jsonResponse({ runs: [], blocks: [] }));
+      }
+      return Promise.resolve(jsonResponse({}));
+    });
+
+    renderWithClient(<BotsPage initialBots={[BOT_A, BOT_B]} routeBotId="bot-b" />);
+
+    await waitFor(() => {
+      expect(screen.getByText("Beta Only Report")).toBeTruthy();
+    });
+    expect(screen.queryByText("Alpha Only Report")).toBeNull();
+
+    globalLibDeferred.resolve(jsonResponse({ entries: [ENTRY_A, ENTRY_B], total: 2 }));
+    await new Promise((resolve) => setTimeout(resolve, 40));
+
+    expect(screen.getByText("Beta Only Report")).toBeTruthy();
+    expect(screen.queryByText("Alpha Only Report")).toBeNull();
+  });
+
+  it("rejects delayed Bot A scoped response arriving after Bot B scoped response", async () => {
+    const botALibDeferred = deferred<Response>();
+
+    vi.spyOn(globalThis, "fetch").mockImplementation((input) => {
+      const url =
+        typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      const path = new URL(url, "http://localhost").pathname;
+      if (path === "/api/bots/status") {
+        return Promise.resolve(
+          jsonResponse({ estop: false, estopEpoch: 1, runDriverRunning: true }),
+        );
+      }
+      if (path === "/api/bots") {
+        return Promise.resolve(jsonResponse({ bots: [BOT_A, BOT_B] }));
+      }
+      if (path === "/api/bots/library") {
+        return Promise.resolve(jsonResponse({ entries: [ENTRY_A, ENTRY_B], total: 2 }));
+      }
+      if (path === "/api/bots/bot-a/library") {
+        return botALibDeferred.promise;
+      }
+      if (path === "/api/bots/bot-b/library") {
+        return Promise.resolve(jsonResponse({ entries: [ENTRY_B], total: 1 }));
+      }
+      if (path.endsWith("/messages")) {
+        return Promise.resolve(jsonResponse({ messages: [], hasMore: false, nextBeforeSeq: null }));
+      }
+      if (path.endsWith("/runs") || path.endsWith("/genui")) {
+        return Promise.resolve(jsonResponse({ runs: [], blocks: [] }));
+      }
+      return Promise.resolve(jsonResponse({}));
+    });
+
+    const { rerender } = renderWithClient(
+      <BotsPage initialBots={[BOT_A, BOT_B]} routeBotId="bot-a" />,
+    );
+
+    await new Promise((resolve) => setTimeout(resolve, 20));
+
+    rerender(<BotsPage initialBots={[BOT_A, BOT_B]} routeBotId="bot-b" />);
+
+    await waitFor(() => {
+      expect(screen.getByText("Beta Only Report")).toBeTruthy();
+    });
+
+    botALibDeferred.resolve(jsonResponse({ entries: [ENTRY_A], total: 1 }));
+    await new Promise((resolve) => setTimeout(resolve, 40));
+
+    expect(screen.getByText("Beta Only Report")).toBeTruthy();
+    expect(screen.queryByText("Alpha Only Report")).toBeNull();
+  });
+
+  it("clears Bot A entries immediately on switch to empty/failing Bot B even with non-empty initialLibrary and makes 0 cross-bot /bundle calls", async () => {
+    const botBLibDeferred = deferred<Response>();
+    const bundleCalls: string[] = [];
+    let botBMode: "delayed" | "error" | "empty" = "delayed";
+
+    vi.spyOn(globalThis, "fetch").mockImplementation((input) => {
+      const url =
+        typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      const path = new URL(url, "http://localhost").pathname;
+      if (path.includes("/bundle")) {
+        bundleCalls.push(path);
+        if (path === "/api/bots/bot-a/pages/page-a-1/bundle") {
+          return Promise.resolve(makePageBundleResponse("bot-a", "page-a-1", "Alpha Only Report"));
+        }
+        return Promise.resolve(jsonResponse({ error: "cross_bot_bundle_forbidden" }, 404));
+      }
+      if (path === "/api/bots/status") {
+        return Promise.resolve(
+          jsonResponse({ estop: false, estopEpoch: 1, runDriverRunning: true }),
+        );
+      }
+      if (path === "/api/bots") {
+        return Promise.resolve(jsonResponse({ bots: [BOT_A, BOT_B] }));
+      }
+      if (path === "/api/bots/library") {
+        return Promise.resolve(jsonResponse({ entries: [ENTRY_A], total: 1 }));
+      }
+      if (path === "/api/bots/bot-a/library") {
+        return Promise.resolve(jsonResponse({ entries: [ENTRY_A], total: 1 }));
+      }
+      if (path === "/api/bots/bot-b/library") {
+        if (botBMode === "delayed") return botBLibDeferred.promise;
+        if (botBMode === "error") return Promise.resolve(jsonResponse({ error: "boom" }, 500));
+        return Promise.resolve(jsonResponse({ entries: [], total: 0 }));
+      }
+      if (path.endsWith("/messages")) {
+        return Promise.resolve(jsonResponse({ messages: [], hasMore: false, nextBeforeSeq: null }));
+      }
+      if (path.endsWith("/runs") || path.endsWith("/genui")) {
+        return Promise.resolve(jsonResponse({ runs: [], blocks: [] }));
+      }
+      return Promise.resolve(jsonResponse({}));
+    });
+
+    const { rerender } = renderWithClient(
+      <BotsPage initialBots={[BOT_A, BOT_B]} initialLibrary={[ENTRY_A]} routeBotId="bot-a" />,
+    );
+
+    await waitFor(() => {
+      expect(screen.getByText("Alpha Only Report")).toBeTruthy();
+    });
+
+    fireEvent.click(screen.getByText("Alpha Only Report"));
+    await waitFor(() => {
+      expect(bundleCalls).toEqual(["/api/bots/bot-a/pages/page-a-1/bundle"]);
+    });
+
+    rerender(
+      <BotsPage initialBots={[BOT_A, BOT_B]} initialLibrary={[ENTRY_A]} routeBotId="bot-b" />,
+    );
+
+    expect(screen.queryByText("Alpha Only Report")).toBeNull();
+    expect(screen.queryByTestId("bot-pages-viewer")).toBeNull();
+
+    botBLibDeferred.resolve(jsonResponse({ error: "upstream_fail" }, 500));
+    await new Promise((resolve) => setTimeout(resolve, 40));
+    expect(screen.queryByText("Alpha Only Report")).toBeNull();
+
+    botBMode = "empty";
+    rerender(
+      <BotsPage initialBots={[BOT_A, BOT_B]} initialLibrary={[ENTRY_A]} routeBotId="bot-a" />,
+    );
+    await waitFor(() => {
+      expect(screen.getByText("Alpha Only Report")).toBeTruthy();
+    });
+
+    rerender(
+      <BotsPage initialBots={[BOT_A, BOT_B]} initialLibrary={[ENTRY_A]} routeBotId="bot-b" />,
+    );
+    expect(screen.queryByText("Alpha Only Report")).toBeNull();
+    await new Promise((resolve) => setTimeout(resolve, 40));
+    expect(screen.queryByText("Alpha Only Report")).toBeNull();
+
+    expect(bundleCalls.filter((p) => p.includes("/api/bots/bot-b/"))).toEqual([]);
+    expect(bundleCalls).toEqual(["/api/bots/bot-a/pages/page-a-1/bundle"]);
+  });
+});

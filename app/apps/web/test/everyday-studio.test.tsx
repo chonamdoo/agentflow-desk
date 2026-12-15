@@ -72,7 +72,7 @@ describe("Everyday / Think Studio UI", () => {
 
   it.each([
     ["supervised", "Scratch workspace"],
-    ["read_only", "Scratch workspace · Read-only"],
+    ["read_only", "Scratch workspace"],
   ] as const)("labels the scratch workspace for %s autonomy", async (autonomy, label) => {
     const session = { ...makeEverydaySession(), autonomy };
     renderWithClient(<SessionComposer session={session} running={false} />);

@@ -22,11 +22,7 @@ object BiometricAuthGate {
             override fun isStrongAvailable(): Boolean = BiometricAuthGate.isStrongAvailable(activity)
 
             override fun postToMain(action: () -> Unit) {
-                if (Looper.myLooper() == Looper.getMainLooper()) {
-                    action()
-                } else {
-                    mainExecutor.execute(action)
-                }
+                mainExecutor.execute(action)
             }
 
             override fun createChannel(
@@ -68,7 +64,11 @@ object BiometricAuthGate {
                     }
 
                     override fun cancelAuthentication() {
-                        postToMain { prompt.cancelAuthentication() }
+                        if (Looper.myLooper() == Looper.getMainLooper()) {
+                            prompt.cancelAuthentication()
+                        } else {
+                            postToMain { prompt.cancelAuthentication() }
+                        }
                     }
                 }
             }

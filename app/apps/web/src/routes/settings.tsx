@@ -15,17 +15,18 @@ import {
   type LucideIcon,
   MessageSquare,
   Mic,
+  RefreshCw,
   Search,
   Settings2,
   ShieldAlert,
   ShieldCheck,
   SlidersHorizontal,
-  Smartphone,
   Sparkles,
   X,
 } from "lucide-react";
-import { type ReactNode, useState } from "react";
+import { type ReactNode, useCallback, useState } from "react";
 import { AfWorkflowDialog } from "@/components/af/af-workflow-dialog";
+import { CodeReviewSettings } from "@/components/settings/code-review-settings";
 import {
   AutonomySettings,
   GeneralSettings,
@@ -41,6 +42,7 @@ import { VoiceSettings } from "@/components/settings/sections-voice";
 import { SettingRow, SettingsSection } from "@/components/settings/settings-ui";
 import { SettingsShortcuts } from "@/components/settings/shortcuts-section";
 import { UpdateCheck } from "@/components/settings/update-check";
+import { WebUpdateSection } from "@/components/settings/web-update-card";
 import { Logo } from "@/components/shell/logo";
 import { MobileNavButton } from "@/components/shell/mobile-nav";
 import { Button } from "@/components/ui/button";
@@ -243,6 +245,15 @@ const SECTIONS: SettingsSectionDef[] = [
     render: () => <AutonomySettings />,
   },
   {
+    id: "code-review",
+    group: "workspace",
+    labelKey: "settings.nav.codeReview",
+    descKey: "settings.desc.codeReview",
+    keywords: "코드 리뷰 병렬 리뷰어 슬롯 라운드 대체 정책 code review parallel slots rounds",
+    icon: GitPullRequest,
+    render: () => <CodeReviewSettings />,
+  },
+  {
     id: "github",
     group: "workspace",
     labelKey: "settings.nav.github",
@@ -270,13 +281,19 @@ const SECTIONS: SettingsSectionDef[] = [
     render: () => <UtilitySettings />,
   },
   {
-    id: "network",
+    id: "updates",
     group: "system",
-    labelKey: "settings.nav.network",
-    descKey: "settings.desc.network",
-    keywords: "네트워크 페어링 모바일 원격 기기 tailscale network pairing remote devices",
-    icon: Smartphone,
-    render: () => <NetworkSettings />,
+    labelKey: "settings.nav.updates",
+    descKey: "settings.desc.updates",
+    keywords:
+      "기기 업데이트 네트워크 페어링 모바일 원격 tailscale 버전 릴리스 노트 새로고침 devices updates network pairing remote version release notes refresh",
+    icon: RefreshCw,
+    render: () => (
+      <>
+        <WebUpdateSection />
+        <NetworkSettings />
+      </>
+    ),
   },
   ...(platform.capabilities.osIntegration
     ? [
@@ -387,14 +404,23 @@ function SettingsCrossNavLink({ link, label }: { link: SettingsCrossLink; label:
 export function SettingsPage({ section }: { section: string }) {
   const capabilities = useOptionalSnapshotData((s) => s.capabilities, undefined);
   const utilityModelAvailable = isCapabilityAvailable(capabilities, "settings.utility_model");
-  const visibleSections = utilityModelAvailable
-    ? SECTIONS
-    : SECTIONS.filter((s) => s.id !== "utility");
-  const active = visibleSections.find((s) => s.id === section) ?? visibleSections[0];
+  const parallelReviewAvailable = isCapabilityAvailable(capabilities, "af.parallel_review");
+  const visibleSections = SECTIONS.filter((s) => {
+    if (s.id === "utility" && !utilityModelAvailable) return false;
+    if (s.id === "code-review" && !parallelReviewAvailable) return false;
+    return true;
+  });
+  const resolvedSectionId = section === "network" ? "updates" : section;
+  const active = visibleSections.find((s) => s.id === resolvedSectionId) ?? visibleSections[0];
   const [searchQuery, setSearchQuery] = useState("");
   const navigate = useNavigate();
   const router = useRouter({ warn: false });
   const { t } = useI18n();
+  const scrollActiveNavIntoView = useCallback((node: HTMLElement | null) => {
+    if (node && typeof node.scrollIntoView === "function") {
+      node.scrollIntoView({ block: "nearest" });
+    }
+  }, []);
   const handleBack = () => {
     if (router?.history?.canGoBack()) {
       router.history.back();
@@ -467,6 +493,7 @@ export function SettingsPage({ section }: { section: string }) {
                   return (
                     <Link
                       key={s.id}
+                      ref={current ? scrollActiveNavIntoView : undefined}
                       to="/settings/$section"
                       params={{ section: s.id }}
                       replace
@@ -475,13 +502,13 @@ export function SettingsPage({ section }: { section: string }) {
                       className={cn(
                         "set-row ds-press hover:bg-[var(--s1)] hover:text-foreground pointer-coarse:min-h-[var(--sz-control-lg)]",
                         current &&
-                          "bg-[var(--s2)] font-semibold text-foreground shadow-[inset_0_1px_0_var(--hl),inset_0_0_0_1px_var(--line),var(--lift-1)]",
+                          "bg-[color-mix(in_oklch,var(--ember)_15%,transparent)] font-semibold text-[var(--ember)]",
                       )}
                     >
                       <s.icon
                         className={cn(
                           "size-[var(--sz-icon-md)] shrink-0",
-                          current ? "text-[var(--action)]" : "text-[var(--fg3)]",
+                          current ? "text-[var(--ember)]" : "text-[var(--fg3)]",
                         )}
                       />
                       <span>{t(s.labelKey)}</span>

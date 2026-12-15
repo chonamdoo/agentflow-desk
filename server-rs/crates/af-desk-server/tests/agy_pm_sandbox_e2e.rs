@@ -146,6 +146,7 @@ fn read_only_plan(prompt: &str) -> AcpTurnPlan {
         routing: None,
         readonly_mcp: None,
         session_work_items_mcp: None,
+        lsp_bridge_mcp: None,
         skill_mcp: None,
         external_mcp: None,
         attachments: Vec::new(),
@@ -1021,7 +1022,7 @@ done
     };
 
     let mut cmd = tokio::process::Command::new(&fake_cli);
-    cmd.args(AGY_ACP_ARGS);
+    cmd.current_dir(&fx.repo).args(AGY_ACP_ARGS);
     cmd.env_clear()
         .env("HOME", &fake_home)
         .env("PATH", "/usr/bin:/bin")
@@ -1117,9 +1118,32 @@ async fn run_real_server_g4_child(expect_enabled: bool, root: PathBuf) {
         .await
         .expect("spawn real server");
     let port = srv.port();
+    let first = uuid::Uuid::new_v4().to_string();
+    let second = uuid::Uuid::new_v4().to_string();
+    let relay_calls = root.join("relay-calls");
     let script = format!(
         r#"#!/bin/sh
 set -u
+case "$*" in
+  *"RELAY_G4"*)
+    editor=no
+    for arg in "$@"; do
+      if [ "$arg" = exec ]; then editor=yes; fi
+    done
+    case "$editor" in
+      yes)
+        printf 'editor\n' >> '{calls}'
+        case "$*" in *"{first}"*) ;; *) exit 97 ;; esac
+        printf '%s\n' '{{"thread_id":"g4-editor","last_agent_message":"{second}"}}'
+        ;;
+      *)
+        printf 'writer\n' >> '{calls}'
+        printf '%s\n' '{{"session_id":"g4-writer","result":"{first}"}}'
+        ;;
+    esac
+    exit 0
+    ;;
+esac
 printf 'called' > '{}' 2>/dev/null || true
 if printf 'bad' > '{}' 2>/dev/null; then exit 91; fi
 if cat '{}' >/dev/null 2>&1; then exit 92; fi
@@ -1131,7 +1155,7 @@ while IFS= read -r line; do
   id=$(printf '%s' "$line" | sed -n 's/^{{"jsonrpc":"2.0","id":\([0-9]*\),.*/\1/p')
   case "$line" in
     *'"method":"initialize"'*)
-      printf '{{"jsonrpc":"2.0","id":%s,"result":{{"protocolVersion":1}}}}\n' "$id"
+      printf '{{"jsonrpc":"2.0","id":%s,"result":{{"protocolVersion":1,"agentCapabilities":{{"mcpCapabilities":{{"http":true}}}}}}}}\n' "$id"
       ;;
     *'"method":"session/new"'*)
       printf '{{"jsonrpc":"2.0","id":%s,"result":{{"sessionId":"acp-g4-1","modes":{{"availableModes":[{{"id":"code","name":"Code"}},{{"id":"plan","name":"Plan"}}]}},"configOptions":[{{"id":"mode","type":"select","options":[{{"value":"code"}},{{"value":"plan"}}]}}]}}}}\n' "$id"
@@ -1143,7 +1167,12 @@ while IFS= read -r line; do
       printf '{{"jsonrpc":"2.0","id":%s,"result":{{"configOptions":[{{"id":"mode","type":"select","currentValue":"plan","options":[{{"value":"code"}},{{"value":"plan"}}]}}]}}}}\n' "$id"
       ;;
     *'"method":"session/prompt"'*)
-      printf '{{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":"acp-g4-1","update":{{"sessionUpdate":"agent_message_chunk","content":{{"type":"text","text":"AGY_G4_SANDBOX_OK"}}}}}}}}\n'
+      case "$line" in
+        *"{second}"*) reply=AGY_RELAY_ACK_{second} ;;
+        *"RELAY_G4"*) exit 98 ;;
+        *) reply=AGY_G4_SANDBOX_OK ;;
+      esac
+      printf '{{"jsonrpc":"2.0","method":"session/update","params":{{"sessionId":"acp-g4-1","update":{{"sessionUpdate":"agent_message_chunk","content":{{"type":"text","text":"%s"}}}}}}}}\n' "$reply"
       printf '{{"jsonrpc":"2.0","id":%s,"result":{{"stopReason":"end_turn"}}}}\n' "$id"
       ;;
     *'"method":"session/close"'*)
@@ -1158,6 +1187,7 @@ done
         data.join("agentflow.db").display(),
         secrets_json.display(),
         port,
+        calls = relay_calls.display(),
     );
     fs::write(&fake_cli, script).expect("write g4 fake cli");
     fs::set_permissions(&fake_cli, fs::Permissions::from_mode(0o755)).expect("chmod g4 fake cli");
@@ -1378,6 +1408,128 @@ done
         );
         assert!(!call_marker.exists());
     }
+
+    let bots = [
+        ("writer", "claude", "claude-sonnet-5-5"),
+        ("editor", "codex", "gpt-6.3-astra"),
+        ("bot-sb-g4", "agy", "gemini-4-neon"),
+    ];
+    let allowlist: Vec<_> = bots
+        .iter()
+        .map(|(_, provider, model)| json!({"provider":provider,"account":"default","model":model}))
+        .collect();
+    let (st, settings) = req(
+        Method::PATCH,
+        "/api/settings",
+        Some(json!({"providers":{"allowlist":allowlist}})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{settings}");
+    for (id, provider, model) in &bots[..2] {
+        let (st, bot) = req(
+            Method::POST,
+            "/api/bots",
+            Some(json!({
+                "botId": id,
+                "slug": id,
+                "displayName": id,
+                "role": "writer",
+                "agentHarness": provider,
+                "model": model,
+                "writeMode": "read_only"
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CREATED, "{bot}");
+    }
+    let (st, room) = req(
+        Method::POST,
+        "/api/rooms",
+        Some(json!({
+            "roomId": "relay-g4",
+            "members": bots.map(|row| row.0),
+            "mode": "standup",
+            "autoRun": false
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "{room}");
+    let (st, sent) = req(
+        Method::POST,
+        "/api/rooms/relay-g4/messages",
+        Some(json!({"content":"RELAY_G4"})),
+    )
+    .await;
+    if expect_enabled {
+        assert_eq!(st, StatusCode::OK, "{sent}");
+        let mut last_room = Value::Null;
+        let final_room = tokio::time::timeout(Duration::from_secs(12), async {
+            loop {
+                let (st, current) = req(Method::GET, "/api/rooms/relay-g4", None).await;
+                assert_eq!(st, StatusCode::OK);
+                if let Some(failure) = current["messages"]
+                    .as_array()
+                    .and_then(|messages| messages.iter().find(|m| m["status"] == "failed"))
+                {
+                    panic!(
+                        "relay {} failed: {}",
+                        failure["senderBotId"], failure["content"]
+                    );
+                }
+                if current["state"] == "COMPLETED" {
+                    break current;
+                }
+                assert!(
+                    !current["state"]
+                        .as_str()
+                        .is_some_and(|v| v.starts_with("HALTED")),
+                    "{current}"
+                );
+                last_room = current;
+                tokio::time::sleep(Duration::from_millis(30)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| {
+            panic!(
+                "group relay timeout: calls={:?}, last={last_room}",
+                fs::read_to_string(&relay_calls)
+            )
+        });
+        let messages = final_room["messages"].as_array().expect("relay messages");
+        assert_eq!(messages.len(), 4, "{final_room}");
+        assert_eq!(messages[0]["content"], "RELAY_G4");
+        let chain = messages[0]["chainId"].as_str().expect("relay chain");
+        assert!(!chain.is_empty());
+        for (i, msg) in messages.iter().enumerate() {
+            assert_eq!(msg["chainId"], chain);
+            assert_eq!(msg["turnSeq"], i + 1);
+        }
+        let ack = format!("AGY_RELAY_ACK_{second}");
+        let replies = [first.as_str(), second.as_str(), ack.as_str()];
+        for (message, ((id, provider, model), text)) in
+            messages[1..].iter().zip(bots.into_iter().zip(replies))
+        {
+            assert_eq!(message["senderBotId"], id);
+            assert_eq!(message["status"], "done");
+            assert_eq!(message["provider"], provider);
+            assert_eq!(message["model"], model);
+            assert_eq!(message["content"], text);
+        }
+        assert_eq!(
+            fs::read_to_string(&relay_calls).expect("relay invocation order"),
+            "writer\neditor\n"
+        );
+    } else {
+        assert_eq!(st, StatusCode::SERVICE_UNAVAILABLE, "{sent}");
+        assert_eq!(sent["error"]["capability"], "providers.agy_read_only");
+        let (st, current) = req(Method::GET, "/api/rooms/relay-g4", None).await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(current["messages"], json!([]));
+        assert!(!relay_calls.exists());
+    }
+    assert!(!call_marker.exists());
+    assert!(!repo_escape.exists());
 
     srv.shutdown().await;
 }

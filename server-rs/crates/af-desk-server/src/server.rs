@@ -495,6 +495,7 @@ impl ServerState {
                         opened.seed_initial_provider_policy_before_clients(dir),
                     );
                     crate::work_items::cleanup_stale_session_work_items_mcp_files(dir);
+                    crate::lsp_manager::bridge::cleanup_stale_lsp_bridge_mcp_files(dir);
                     crate::mcp_marketplace_runtime::cleanup_stale_external_mcp_files(dir);
                     if config.host_mode == HostMode::Normal
                         && let Err(err) =
@@ -655,6 +656,7 @@ impl ServerState {
         batch2_state.set_power_gate(Some(Arc::clone(&power_gate)));
         batch3_state.set_power_gate(Some(Arc::clone(&power_gate)));
         batch3_state.set_live_browser(live_browser.clone());
+        batch3_state.set_lsp_manager(Some(Arc::clone(&lsp_manager)));
         if config.legacy_upstream.is_none() {
             power_gate.refresh().await;
             power_gate.spawn_poller(shutdown_tx.subscribe());
@@ -3521,6 +3523,9 @@ fn capability_probe(state: &ServerState) -> ProbeCtx<'_> {
         .with_data_dir(state.data_dir.as_deref())
         .with_qa_browser(state.qa_browser.as_deref())
         .with_live_browser(state.live_browser.as_deref())
+        .with_lsp_runtime_disabled(
+            state.lsp_manager.is_disabled() || state.lsp_manager.is_policy_disabled(),
+        )
 }
 
 fn is_bot_workflow_run_path(method: &Method, decoded_path: &str) -> bool {
@@ -3752,6 +3757,7 @@ async fn dispatch_authenticated(
             &LspRouteContext {
                 manager: &state.lsp_manager,
                 host_mode: state.host_state.current_mode(),
+                ingress_mode: &ingress_mode,
                 actor: &actor,
                 body: &body_bytes,
                 csp_host: csp_host_ref,

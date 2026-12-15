@@ -11,6 +11,7 @@ import type {
   ArchivedSessionsPage,
   ArchivedSessionsQueryInit,
   ArchiveSessionResponse,
+  BotResultChecklistResponse,
   ClaudeSdkStatus,
   CloneProjectRequest,
   CloneProjectResponse,
@@ -41,8 +42,12 @@ import type {
   InboxItem,
   LoginCommandResponse,
   LoginToolId,
+  MaterialRef,
+  PatchBotResultChecklistItemRequest,
   Project,
   ProjectCheck,
+  ProjectMaterialPreviewResponse,
+  ProjectMaterialsListResponse,
   PromoteSessionRequestInit,
   PromoteSessionResponse,
   ProviderCliUpdateStatus,
@@ -235,7 +240,12 @@ export interface CodeDenClient extends AfCompositionsApi {
    * (`output.truncated`): large outputs are fetched on demand, not pushed (§6).
    */
   getToolOutput(sessionId: string, itemId: string): Promise<ToolOutputResponse>;
-  sendMessage(sessionId: string, input: UserInputInit, mode: SendMode): Promise<void>;
+  sendMessage(
+    sessionId: string,
+    input: UserInputInit,
+    mode: SendMode,
+    opts?: { materialRef?: MaterialRef },
+  ): Promise<void>;
   interrupt(sessionId: string): Promise<void>;
   /**
    * "Compact now": the provider compacts the conversation as a turn of its own
@@ -260,6 +270,26 @@ export interface CodeDenClient extends AfCompositionsApi {
       issueNumber: number,
       opts?: { repo?: string; forSend?: boolean },
     ): Promise<StarterIssueRevalidationResponse>;
+  };
+  projectMaterials?: {
+    list(
+      projectId: string,
+      opts?: { limit?: number; q?: string },
+    ): Promise<ProjectMaterialsListResponse>;
+    preview(
+      projectId: string,
+      materialId: string,
+      opts?: { forSend?: boolean },
+    ): Promise<ProjectMaterialPreviewResponse>;
+  };
+  botResultChecklists?: {
+    get(botId: string, blockId: string): Promise<BotResultChecklistResponse>;
+    patchItem(
+      botId: string,
+      blockId: string,
+      itemId: string,
+      body: PatchBotResultChecklistItemRequest,
+    ): Promise<BotResultChecklistResponse>;
   };
   stopSession(sessionId: string): Promise<"pending" | undefined>;
   /**

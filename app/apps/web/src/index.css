@@ -131,6 +131,13 @@
 }
 
 :root,
+.dark,
+[data-theme="light"],
+[data-theme="dark"] {
+  --brand-accent: var(--ember);
+}
+
+:root,
 [data-theme="light"] {
   color-scheme: light;
 
@@ -1830,12 +1837,9 @@
   }
   .set-row[aria-current="page"],
   .set-row[aria-current="true"] {
-    background: var(--s2);
-    color: var(--fg);
+    background: color-mix(in oklch, var(--ember) 15%, transparent);
+    color: var(--ember);
     font-weight: 620;
-    box-shadow:
-      inset 0 var(--border-hairline) 0 var(--hl),
-      inset 0 0 0 var(--border-hairline) var(--line);
   }
   .set-workspace {
     display: flex;
@@ -3027,6 +3031,23 @@
   color: var(--fg3);
 }
 
+@media (forced-colors: none) {
+  select:not([multiple], [aria-hidden="true"], .appearance-none):is(:not([size]), [size="1"]) {
+    appearance: none;
+    padding-inline-end: calc(var(--s3u) + var(--s4u) + var(--s2_5u));
+    text-overflow: ellipsis;
+    background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' style='color-scheme:light dark'%3E%3Cpath d='m6 9 6 6 6-6' fill='none' stroke='CanvasText' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E");
+    background-position: right var(--s3u) center;
+    background-repeat: no-repeat;
+    background-size: var(--s4u) var(--s4u);
+
+    &[dir="rtl"],
+    [dir="rtl"] &:not([dir="ltr"]) {
+      background-position: left var(--s3u) center;
+    }
+  }
+}
+
 @media (pointer: coarse) {
   [data-slot="button"],
   button[data-variant][data-size],
@@ -3151,16 +3172,6 @@
   flex-shrink: 0;
 }
 
-.request-example:nth-child(2) .request-example-icon {
-  color: var(--running);
-  background: color-mix(in oklch, var(--running) 12%, transparent);
-}
-
-.request-example:nth-child(3) .request-example-icon {
-  color: var(--done);
-  background: color-mix(in oklch, var(--done) 12%, transparent);
-}
-
 .request-example-arrow {
   grid-row: 1;
   grid-column: 2;
@@ -3219,7 +3230,7 @@
     margin-top: var(--s3u);
   }
   .project-request-guide .request-example {
-    padding-block: var(--s2u);
+    padding-block: var(--s1_5u);
   }
   .project-request-guide .request-hint {
     margin-top: var(--s2u);
@@ -3305,7 +3316,7 @@
   --halt-line: color-mix(in oklch, var(--failed) 38%, transparent);
   --aqua: var(--running);
   --composer-bg: var(--s1);
-  --composer-line: var(--line);
+  --composer-line: color-mix(in srgb, var(--fg4) 80%, var(--composer-bg));
   --r-composer: var(--r-2xl);
   --composer-shadow: var(--lift-1);
   --mobile-nav-bg: var(--s1);
@@ -3397,13 +3408,14 @@
 
   .message-box {
     --box-inset: var(--s4u);
+    --box-inset-y: var(--box-inset);
     --box-stroke: var(--border-hairline);
     --control-gap: var(--s2_5u);
     display: grid;
     grid-template-columns: minmax(0, 1fr);
     gap: var(--control-gap);
     min-width: 0;
-    padding: calc(var(--box-inset) - var(--box-stroke)) var(--box-inset) var(--box-inset);
+    padding: calc(var(--box-inset-y) - var(--box-stroke)) var(--box-inset) var(--box-inset-y);
     border: var(--box-stroke) solid var(--composer-line);
     border-radius: var(--r-composer);
     background: var(--composer-bg);
@@ -3411,7 +3423,7 @@
   }
 
   .message-footer {
-    margin: 0 calc(-1 * var(--box-inset)) calc(-1 * var(--box-inset));
+    margin: 0 calc(-1 * var(--box-inset)) calc(-1 * var(--box-inset-y));
     border-end-start-radius: calc(var(--r-composer) - var(--box-stroke));
     border-end-end-radius: calc(var(--r-composer) - var(--box-stroke));
   }
@@ -3422,7 +3434,7 @@
 
   .message-box:has(.message-body:focus-visible) {
     outline: var(--border-thick) solid var(--ring);
-    outline-offset: var(--border-hairline);
+    outline-offset: calc(-1 * var(--box-stroke));
   }
 
   .message-body {
@@ -3465,13 +3477,75 @@
   @container writing (width <= 760px) {
     .message-box {
       --box-inset: var(--s3u);
-      padding: var(--box-inset);
+      padding: var(--box-inset-y) var(--box-inset);
       gap: var(--s2u);
     }
   }
 }
 
 @layer utilities {
+  @media (width < 48rem) and (max-height: 540px) {
+    [data-slot="page-header"]:has(~ [data-testid="project-chat-view"] .message-dock) {
+      flex-wrap: nowrap;
+      overflow-x: auto;
+
+      & > div {
+        flex-wrap: nowrap;
+        flex-shrink: 0;
+        max-width: none;
+      }
+    }
+
+    [data-testid="project-chat-view"] .message-dock .candidate-title {
+      padding-block: var(--s0_5u);
+    }
+
+    [data-testid="project-chat-view"] .message-dock [role="listbox"] {
+      max-height: min(25dvh, calc(var(--sz-control-lg) * 2 + var(--s1u)));
+      scroll-padding-block: var(--s1u);
+    }
+  }
+
+  .message-role-options .home-target[data-selected="false"] {
+    flex-shrink: 0;
+  }
+
+  .home-target[data-selected="false"] label {
+    position: relative;
+    justify-content: center;
+    width: var(--sz-control-lg);
+    height: var(--sz-control-lg);
+    padding: 0;
+    background: transparent;
+    border: none;
+  }
+
+  .home-target[data-selected="false"] svg {
+    width: var(--s4u);
+    height: var(--s4u);
+  }
+
+  .home-target[data-selected="false"] select {
+    position: absolute;
+    inset: 0;
+    width: 100%;
+    height: 100%;
+    opacity: 0;
+  }
+
+  .home-target label:focus-within {
+    outline: var(--border-thick) solid var(--ring);
+  }
+
+  .home-target[data-selected="true"] label {
+    min-width: 0;
+    padding-block: 0;
+  }
+
+  .home-target[data-selected="true"] select {
+    min-width: 0;
+  }
+
   .message-tools button[data-size] {
     min-width: var(--sz-control-lg);
     min-height: var(--sz-control-lg);
@@ -3493,7 +3567,20 @@
   .message-tools button[data-composer-picker="model"] {
     max-width: min(206px, 100%);
     gap: calc(var(--s2u) - var(--box-stroke));
-    padding-inline: var(--control-gap);
+    padding-inline: var(--control-gap) var(--s3u);
+  }
+
+  .message-role-options {
+    flex: 1;
+    flex-wrap: nowrap;
+    min-width: 0;
+    container: role-model / inline-size;
+  }
+
+  @container role-model (width < 12rem) {
+    [data-model-meta] {
+      display: none;
+    }
   }
 
   .message-tools button[data-composer-picker="permissions"] {
@@ -3547,7 +3634,9 @@
     }
 
     .message-box {
-      padding: var(--s2u) var(--s2_5u);
+      --box-inset: var(--s2_5u);
+      --box-inset-y: var(--s2u);
+      padding: var(--box-inset-y) var(--box-inset);
       gap: var(--s1_5u);
       border-radius: var(--r-composer);
     }

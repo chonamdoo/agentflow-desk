@@ -4553,83 +4553,807 @@ impl DeskDb {
     pub fn reconcile_orphaned_bot_messages_on_boot(&self) -> Result<usize, DbError> {
         self.with_conn(|conn| with_write_tx(conn, reconcile_open_bot_messages_on_conn))
     }
+}
 
-    pub fn upsert_bot_page(&self, bot_id: &str, body: &Value) -> Result<Value, DbError> {
+const BOT_PAGE_CSP_HEADER: &str = "default-src 'none'; sandbox";
+const MAX_BOT_PAGE_TITLE_CHARS: usize = 200;
+const MAX_BOT_PAGE_SUBTITLE_CHARS: usize = 400;
+const MAX_BOT_PAGE_SOURCE_BYTES: usize = 524_288;
+const MAX_BOT_PAGE_DATA_SNAPSHOT_BYTES: usize = 1_048_576;
+const MAX_BOT_PAGE_BLOCKS: usize = 32;
+const MAX_BOT_PAGE_COLUMNS: usize = 24;
+const MAX_BOT_PAGE_ROWS: usize = 5_000;
+const MAX_BOT_PAGE_KPIS: usize = 16;
+
+pub struct BotPageHashes {
+    pub compiled_sha256: String,
+    pub source_sha256: String,
+    pub data_snapshot_sha256: String,
+    pub assets_sha256: String,
+    pub style_sha256: String,
+}
+
+pub fn legacy_bot_page_metadata_sha256(
+    bot_id: &str,
+    page_id: &str,
+    title: &str,
+    source_kind: &str,
+) -> String {
+    sha256_lower_hex(format!("{bot_id}:{page_id}:{title}:{source_kind}").as_bytes())
+}
+
+pub fn compute_bot_page_hashes_from_stored_bundle(
+    raw_bytes: &[u8],
+    bundle: &Value,
+    subtitle: Option<&str>,
+) -> BotPageHashes {
+    let compiled_sha256 = sha256_lower_hex(raw_bytes);
+    let source_canonical = canonical_json_string(&json!({
+        "sourceKind": bundle.get("sourceKind").cloned().unwrap_or(Value::Null),
+        "title": bundle.get("title").cloned().unwrap_or(Value::Null),
+        "subtitle": subtitle,
+        "content": bundle.get("content").cloned().unwrap_or(Value::Null),
+        "blocks": bundle.get("blocks").cloned().unwrap_or_else(|| json!([])),
+    }));
+    let source_sha256 = sha256_lower_hex(source_canonical.as_bytes());
+    let data_snapshot_canonical = match bundle.get("dataSnapshot").filter(|v| !v.is_null()) {
+        Some(ds) => canonical_json_string(ds),
+        None => canonical_json_string(&json!({
+            "columns": [],
+            "rows": [],
+            "declaredKpis": []
+        })),
+    };
+    let data_snapshot_sha256 = sha256_lower_hex(data_snapshot_canonical.as_bytes());
+    let assets_sha256 = sha256_lower_hex(b"[]");
+    let style_sha256 = sha256_lower_hex(format!("v1:{BOT_PAGE_CSP_HEADER}").as_bytes());
+    BotPageHashes {
+        compiled_sha256,
+        source_sha256,
+        data_snapshot_sha256,
+        assets_sha256,
+        style_sha256,
+    }
+}
+
+pub fn validate_stored_bot_page_bundle_for_legacy_upgrade(
+    bundle: &Value,
+    expected_page_id: &str,
+    expected_title: &str,
+    expected_source_kind: &str,
+) -> bool {
+    let Some(obj) = bundle.as_object() else {
+        return false;
+    };
+    for key in obj.keys() {
+        if !matches!(
+            key.as_str(),
+            "pageId" | "title" | "sourceKind" | "cspHeader" | "blocks" | "content" | "dataSnapshot"
+        ) {
+            return false;
+        }
+    }
+    if obj.get("pageId").and_then(Value::as_str) != Some(expected_page_id)
+        || obj.get("title").and_then(Value::as_str) != Some(expected_title)
+        || obj.get("sourceKind").and_then(Value::as_str) != Some(expected_source_kind)
+        || obj.get("cspHeader").and_then(Value::as_str) != Some(BOT_PAGE_CSP_HEADER)
+    {
+        return false;
+    }
+    match obj.get("content") {
+        None | Some(Value::Null) => {}
+        Some(Value::String(s)) if s.len() <= MAX_BOT_PAGE_SOURCE_BYTES => {}
+        _ => return false,
+    }
+    match obj.get("blocks") {
+        None => {}
+        Some(v) => {
+            let Ok(blocks) = validate_bot_page_blocks(v, 0) else {
+                return false;
+            };
+            if expected_source_kind == "html_subset" && !blocks.is_empty() {
+                return false;
+            }
+        }
+    }
+    if let Some(ds) = obj.get("dataSnapshot").filter(|v| !v.is_null())
+        && validate_bot_page_data_snapshot(ds).is_err()
+    {
+        return false;
+    }
+    true
+}
+
+pub struct PreparedBotPageUpsert {
+    pub page_id: String,
+    pub bot_id: String,
+    pub title: String,
+    pub source_kind: String,
+    pub expires_at: Option<i64>,
+    pub bundle_bytes: Vec<u8>,
+    pub compiled_sha256: String,
+    pub source_sha256: String,
+    pub data_snapshot_sha256: String,
+    pub assets_sha256: String,
+    pub style_sha256: String,
+    pub updated_at: i64,
+}
+
+fn is_valid_bot_page_safe_id(s: &str) -> bool {
+    let bytes = s.as_bytes();
+    if bytes.is_empty() || bytes.len() > 128 {
+        return false;
+    }
+    if !bytes[0].is_ascii_alphanumeric() {
+        return false;
+    }
+    bytes[1..]
+        .iter()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(*b, b'.' | b'_' | b':' | b'-'))
+}
+
+fn invalid_bot_page_input(code: &'static str, message: impl Into<String>) -> DbError {
+    DbError::InvalidInput {
+        code,
+        message: message.into(),
+    }
+}
+
+fn validate_bot_page_blocks(raw: &Value, min_len: usize) -> Result<Vec<Value>, DbError> {
+    let arr = raw
+        .as_array()
+        .ok_or_else(|| invalid_bot_page_input("invalid_page_payload", "blocks must be an array"))?;
+    if arr.len() < min_len || arr.len() > MAX_BOT_PAGE_BLOCKS {
+        return Err(invalid_bot_page_input(
+            "invalid_page_payload",
+            format!("blocks count must be between {min_len} and {MAX_BOT_PAGE_BLOCKS}"),
+        ));
+    }
+    for item in arr {
+        let obj = item.as_object().ok_or_else(|| {
+            invalid_bot_page_input("invalid_page_payload", "each block must be a JSON object")
+        })?;
+        let kind = obj
+            .get("kind")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .unwrap_or("");
+        if kind.is_empty() || kind.len() > 64 {
+            return Err(invalid_bot_page_input(
+                "invalid_page_payload",
+                "each block must have a non-empty string kind",
+            ));
+        }
+    }
+    Ok(arr.clone())
+}
+
+fn validate_bot_page_data_snapshot(raw: &Value) -> Result<Value, DbError> {
+    let obj = raw.as_object().ok_or_else(|| {
+        invalid_bot_page_input("invalid_data_snapshot", "dataSnapshot must be an object")
+    })?;
+    for key in obj.keys() {
+        if !matches!(
+            key.as_str(),
+            "dateColumn" | "columns" | "rows" | "declaredKpis"
+        ) {
+            return Err(invalid_bot_page_input(
+                "invalid_data_snapshot",
+                format!("unexpected dataSnapshot key: {key}"),
+            ));
+        }
+    }
+    let date_column = match obj.get("dateColumn") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(s)) if !s.is_empty() && s.chars().count() <= 80 => Some(s.clone()),
+        _ => {
+            return Err(invalid_bot_page_input(
+                "invalid_data_snapshot",
+                "dateColumn must be a string of 1..=80 characters",
+            ));
+        }
+    };
+    let mut normalized_columns = Vec::new();
+    if let Some(cols_val) = obj.get("columns") {
+        let cols = cols_val.as_array().ok_or_else(|| {
+            invalid_bot_page_input("invalid_data_snapshot", "columns must be an array")
+        })?;
+        if cols.len() > MAX_BOT_PAGE_COLUMNS {
+            return Err(invalid_bot_page_input(
+                "invalid_data_snapshot",
+                format!("columns cannot exceed {MAX_BOT_PAGE_COLUMNS}"),
+            ));
+        }
+        for col in cols {
+            let cobj = col.as_object().ok_or_else(|| {
+                invalid_bot_page_input("invalid_data_snapshot", "column must be an object")
+            })?;
+            let key = cobj
+                .get("key")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty() && s.chars().count() <= 80)
+                .ok_or_else(|| {
+                    invalid_bot_page_input(
+                        "invalid_data_snapshot",
+                        "column.key must be a string of 1..=80 characters",
+                    )
+                })?;
+            let label = cobj
+                .get("label")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty() && s.chars().count() <= 120)
+                .ok_or_else(|| {
+                    invalid_bot_page_input(
+                        "invalid_data_snapshot",
+                        "column.label must be a string of 1..=120 characters",
+                    )
+                })?;
+            let data_type = cobj
+                .get("dataType")
+                .and_then(Value::as_str)
+                .filter(|s| matches!(*s, "string" | "number" | "date"))
+                .ok_or_else(|| {
+                    invalid_bot_page_input(
+                        "invalid_data_snapshot",
+                        "column.dataType must be string, number, or date",
+                    )
+                })?;
+            let filterable = match cobj.get("filterable") {
+                None => true,
+                Some(Value::Bool(b)) => *b,
+                _ => {
+                    return Err(invalid_bot_page_input(
+                        "invalid_data_snapshot",
+                        "column.filterable must be a boolean",
+                    ));
+                }
+            };
+            let sortable = match cobj.get("sortable") {
+                None => true,
+                Some(Value::Bool(b)) => *b,
+                _ => {
+                    return Err(invalid_bot_page_input(
+                        "invalid_data_snapshot",
+                        "column.sortable must be a boolean",
+                    ));
+                }
+            };
+            normalized_columns.push(json!({
+                "key": key,
+                "label": label,
+                "dataType": data_type,
+                "filterable": filterable,
+                "sortable": sortable
+            }));
+        }
+    }
+    let mut normalized_rows = Vec::new();
+    if let Some(rows_val) = obj.get("rows") {
+        let rows = rows_val.as_array().ok_or_else(|| {
+            invalid_bot_page_input("invalid_data_snapshot", "rows must be an array")
+        })?;
+        if rows.len() > MAX_BOT_PAGE_ROWS {
+            return Err(invalid_bot_page_input(
+                "invalid_data_snapshot",
+                format!("rows cannot exceed {MAX_BOT_PAGE_ROWS}"),
+            ));
+        }
+        for row in rows {
+            let robj = row.as_object().ok_or_else(|| {
+                invalid_bot_page_input("invalid_data_snapshot", "each row must be an object")
+            })?;
+            for (rk, rv) in robj {
+                if rk.is_empty() || rk.chars().count() > 80 {
+                    return Err(invalid_bot_page_input(
+                        "invalid_data_snapshot",
+                        "row key must be 1..=80 characters",
+                    ));
+                }
+                match rv {
+                    Value::Null | Value::Bool(_) => {}
+                    Value::Number(n) => {
+                        if !n.as_f64().is_some_and(f64::is_finite) {
+                            return Err(invalid_bot_page_input(
+                                "invalid_data_snapshot",
+                                "row numeric values must be finite",
+                            ));
+                        }
+                    }
+                    Value::String(s) if s.chars().count() <= 1_000 => {}
+                    _ => {
+                        return Err(invalid_bot_page_input(
+                            "invalid_data_snapshot",
+                            "row values must be string(<=1000), finite number, boolean, or null",
+                        ));
+                    }
+                }
+            }
+            normalized_rows.push(row.clone());
+        }
+    }
+    let mut normalized_kpis = Vec::new();
+    if let Some(kpis_val) = obj.get("declaredKpis") {
+        let kpis = kpis_val.as_array().ok_or_else(|| {
+            invalid_bot_page_input("invalid_data_snapshot", "declaredKpis must be an array")
+        })?;
+        if kpis.len() > MAX_BOT_PAGE_KPIS {
+            return Err(invalid_bot_page_input(
+                "invalid_data_snapshot",
+                format!("declaredKpis cannot exceed {MAX_BOT_PAGE_KPIS}"),
+            ));
+        }
+        for kpi in kpis {
+            let kobj = kpi.as_object().ok_or_else(|| {
+                invalid_bot_page_input("invalid_data_snapshot", "declaredKpi must be an object")
+            })?;
+            let id = kobj
+                .get("id")
+                .and_then(Value::as_str)
+                .filter(|s| is_valid_bot_page_safe_id(s))
+                .ok_or_else(|| {
+                    invalid_bot_page_input("invalid_data_snapshot", "declaredKpi.id is invalid")
+                })?;
+            let label = kobj
+                .get("label")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty() && s.chars().count() <= 120)
+                .ok_or_else(|| {
+                    invalid_bot_page_input("invalid_data_snapshot", "declaredKpi.label is invalid")
+                })?;
+            let column = kobj
+                .get("column")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty() && s.chars().count() <= 80)
+                .ok_or_else(|| {
+                    invalid_bot_page_input("invalid_data_snapshot", "declaredKpi.column is invalid")
+                })?;
+            let op = kobj
+                .get("op")
+                .and_then(Value::as_str)
+                .filter(|s| matches!(*s, "sum" | "count" | "avg" | "min" | "max"))
+                .ok_or_else(|| {
+                    invalid_bot_page_input("invalid_data_snapshot", "declaredKpi.op is invalid")
+                })?;
+            let expected = kobj
+                .get("expectedValue")
+                .and_then(Value::as_f64)
+                .filter(|n| n.is_finite())
+                .ok_or_else(|| {
+                    invalid_bot_page_input(
+                        "invalid_data_snapshot",
+                        "declaredKpi.expectedValue must be a finite number",
+                    )
+                })?;
+            let tolerance = match kobj.get("tolerance") {
+                None => 0.01_f64,
+                Some(v) => v
+                    .as_f64()
+                    .filter(|n| n.is_finite() && *n >= 0.0)
+                    .ok_or_else(|| {
+                        invalid_bot_page_input(
+                            "invalid_data_snapshot",
+                            "declaredKpi.tolerance must be a non-negative finite number",
+                        )
+                    })?,
+            };
+            normalized_kpis.push(json!({
+                "id": id,
+                "label": label,
+                "column": column,
+                "op": op,
+                "expectedValue": expected,
+                "tolerance": tolerance
+            }));
+        }
+    }
+    let mut normalized = serde_json::Map::new();
+    if let Some(dc) = date_column {
+        normalized.insert("dateColumn".to_string(), Value::String(dc));
+    }
+    normalized.insert("columns".to_string(), Value::Array(normalized_columns));
+    normalized.insert("rows".to_string(), Value::Array(normalized_rows));
+    normalized.insert("declaredKpis".to_string(), Value::Array(normalized_kpis));
+    let out = Value::Object(normalized);
+    if serde_json::to_vec(&out)?.len() > MAX_BOT_PAGE_DATA_SNAPSHOT_BYTES {
+        return Err(invalid_bot_page_input(
+            "invalid_data_snapshot",
+            "dataSnapshot exceeds maximum allowed byte size",
+        ));
+    }
+    Ok(out)
+}
+
+fn check_existing_bot_page_update_guard(
+    tx: &Connection,
+    page_id: &str,
+    bid: &str,
+    source_kind: &str,
+) -> Result<bool, DbError> {
+    let existing: Option<(String, String, Option<i64>)> = tx
+        .query_row(
+            "SELECT bot_id, source_kind, revoked_at FROM bot_pages WHERE page_id = ?1 LIMIT 1",
+            params![page_id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .optional()?;
+    let Some((owner_bot, existing_kind, revoked_at)) = existing else {
+        return Ok(false);
+    };
+    if owner_bot != bid {
+        return Err(DbError::Conflict {
+            code: "page_id_owned_by_other_bot",
+            message: "Page ID already belongs to another bot".to_string(),
+        });
+    }
+    if revoked_at.is_some() {
+        return Err(DbError::Conflict {
+            code: "page_revoked",
+            message: "Revoked page cannot be updated".to_string(),
+        });
+    }
+    if existing_kind != source_kind {
+        return Err(DbError::Conflict {
+            code: "page_source_kind_mismatch",
+            message: format!("Cannot change page sourceKind from {existing_kind} to {source_kind}"),
+        });
+    }
+    Ok(true)
+}
+
+impl DeskDb {
+    pub fn prepare_bot_page_upsert(
+        &self,
+        bot_id: &str,
+        body: &Value,
+    ) -> Result<PreparedBotPageUpsert, DbError> {
+        let obj = body.as_object().ok_or_else(|| {
+            invalid_bot_page_input(
+                "invalid_page_payload",
+                "page request body must be an object",
+            )
+        })?;
         let bot = self.get_bot(bot_id)?;
         let bid = bot
             .get("botId")
             .and_then(Value::as_str)
             .unwrap_or(bot_id)
             .to_string();
-        let page_id = body
-            .get("pageId")
-            .and_then(Value::as_str)
-            .filter(|s| !s.is_empty())
-            .map(ToString::to_string)
-            .unwrap_or_else(new_uuid);
-        let title = body
-            .get("title")
-            .and_then(Value::as_str)
-            .unwrap_or("Bot Page")
-            .to_string();
-        let source_kind = body
-            .get("sourceKind")
-            .and_then(Value::as_str)
-            .filter(|k| *k == "html_subset" || *k == "page_blocks_v1")
-            .unwrap_or("page_blocks_v1")
-            .to_string();
+        let page_id = match obj.get("pageId") {
+            None | Some(Value::Null) => new_uuid(),
+            Some(Value::String(s)) if is_valid_bot_page_safe_id(s) => s.clone(),
+            _ => {
+                return Err(invalid_bot_page_input(
+                    "invalid_page_id",
+                    "pageId must match safe entity ID pattern",
+                ));
+            }
+        };
+        let source_kind = match obj.get("sourceKind") {
+            None | Some(Value::Null) => "page_blocks_v1".to_string(),
+            Some(Value::String(k)) if *k == "html_subset" || *k == "page_blocks_v1" => k.clone(),
+            _ => {
+                return Err(invalid_bot_page_input(
+                    "invalid_source_kind",
+                    "sourceKind must be html_subset or page_blocks_v1",
+                ));
+            }
+        };
+        let mut blocks_spec_title: Option<String> = None;
+        let mut blocks_spec_subtitle: Option<String> = None;
+        let mut blocks_from_spec: Option<Vec<Value>> = None;
+        if let Some(spec_val) = obj.get("blocksSpec").filter(|v| !v.is_null()) {
+            if source_kind != "page_blocks_v1" {
+                return Err(invalid_bot_page_input(
+                    "invalid_page_payload",
+                    "blocksSpec is only allowed for page_blocks_v1",
+                ));
+            }
+            let spec_obj = spec_val.as_object().ok_or_else(|| {
+                invalid_bot_page_input("invalid_page_payload", "blocksSpec must be an object")
+            })?;
+            if spec_obj.get("schemaVersion").and_then(Value::as_str) != Some("page_blocks_v1") {
+                return Err(invalid_bot_page_input(
+                    "invalid_page_payload",
+                    "blocksSpec.schemaVersion must be page_blocks_v1",
+                ));
+            }
+            let stitle = spec_obj
+                .get("title")
+                .and_then(Value::as_str)
+                .filter(|s| !s.trim().is_empty() && s.chars().count() <= MAX_BOT_PAGE_TITLE_CHARS)
+                .ok_or_else(|| {
+                    invalid_bot_page_input(
+                        "invalid_page_title",
+                        "blocksSpec.title must be 1..=200 characters",
+                    )
+                })?;
+            blocks_spec_title = Some(stitle.to_string());
+            if let Some(sub) = spec_obj.get("subtitle").filter(|v| !v.is_null()) {
+                let s = sub
+                    .as_str()
+                    .filter(|s| s.chars().count() <= MAX_BOT_PAGE_SUBTITLE_CHARS)
+                    .ok_or_else(|| {
+                        invalid_bot_page_input(
+                            "invalid_page_payload",
+                            "blocksSpec.subtitle must be a string up to 400 characters",
+                        )
+                    })?;
+                blocks_spec_subtitle = Some(s.to_string());
+            }
+            let spec_blocks_val = spec_obj.get("blocks").ok_or_else(|| {
+                invalid_bot_page_input("invalid_page_payload", "blocksSpec.blocks is required")
+            })?;
+            blocks_from_spec = Some(validate_bot_page_blocks(spec_blocks_val, 1)?);
+        }
+        let title = match obj.get("title") {
+            None | Some(Value::Null) => blocks_spec_title.unwrap_or_else(|| "Bot Page".to_string()),
+            Some(Value::String(s))
+                if !s.trim().is_empty() && s.chars().count() <= MAX_BOT_PAGE_TITLE_CHARS =>
+            {
+                s.clone()
+            }
+            _ => {
+                return Err(invalid_bot_page_input(
+                    "invalid_page_title",
+                    "title must be a non-empty string up to 200 characters",
+                ));
+            }
+        };
+        let html_source = match obj.get("htmlSource") {
+            None | Some(Value::Null) => None,
+            Some(Value::String(s)) if s.len() <= MAX_BOT_PAGE_SOURCE_BYTES => Some(s.clone()),
+            _ => {
+                return Err(invalid_bot_page_input(
+                    "invalid_page_payload",
+                    "htmlSource must be a string up to 524288 bytes",
+                ));
+            }
+        };
+        if html_source.is_some() && source_kind != "html_subset" {
+            return Err(invalid_bot_page_input(
+                "invalid_page_payload",
+                "htmlSource is only allowed for html_subset",
+            ));
+        }
+        let raw_content = match obj.get("content") {
+            None | Some(Value::Null) => None,
+            Some(Value::String(s)) if s.len() <= MAX_BOT_PAGE_SOURCE_BYTES => Some(s.clone()),
+            _ => {
+                return Err(invalid_bot_page_input(
+                    "invalid_page_payload",
+                    "content must be null or a string up to 524288 bytes",
+                ));
+            }
+        };
+        let content = match (raw_content, html_source) {
+            (Some(c), Some(h)) if c != h => {
+                return Err(invalid_bot_page_input(
+                    "invalid_page_payload",
+                    "content and htmlSource must match when both are provided",
+                ));
+            }
+            (Some(c), _) => Some(c),
+            (None, Some(h)) => Some(h),
+            (None, None) => None,
+        };
+        let raw_blocks = match obj.get("blocks") {
+            None | Some(Value::Null) => None,
+            Some(v) => Some(validate_bot_page_blocks(v, 0)?),
+        };
+        let blocks = if source_kind == "html_subset" {
+            if raw_blocks.as_ref().is_some_and(|b| !b.is_empty()) {
+                return Err(invalid_bot_page_input(
+                    "invalid_page_payload",
+                    "html_subset pages cannot contain non-empty blocks",
+                ));
+            }
+            Vec::new()
+        } else {
+            match (raw_blocks, blocks_from_spec) {
+                (Some(b), Some(sb)) if b != sb => {
+                    return Err(invalid_bot_page_input(
+                        "invalid_page_payload",
+                        "blocks and blocksSpec.blocks must match when both are provided",
+                    ));
+                }
+                (Some(b), _) => b,
+                (None, Some(sb)) => sb,
+                (None, None) => Vec::new(),
+            }
+        };
+        let data_snapshot = match obj.get("dataSnapshot") {
+            None | Some(Value::Null) => None,
+            Some(v) => Some(validate_bot_page_data_snapshot(v)?),
+        };
         let now = now_millis();
-        let expires_at = body.get("expiresAt").and_then(Value::as_i64).or_else(|| {
-            body.get("ttlSeconds")
-                .and_then(Value::as_i64)
-                .filter(|s| *s > 0)
-                .map(|s| now.saturating_add(s.saturating_mul(1000)))
-        });
-        let sha = sha256_lower_hex(format!("{bid}:{page_id}:{title}:{source_kind}").as_bytes());
+        let expires_at = match obj.get("expiresAt") {
+            Some(Value::Number(n)) => {
+                let ts = n.as_i64().ok_or_else(|| {
+                    invalid_bot_page_input("invalid_page_expiry", "expiresAt must be an integer")
+                })?;
+                Some(ts)
+            }
+            Some(Value::Null) | None => match obj.get("ttlSeconds") {
+                None | Some(Value::Null) => None,
+                Some(Value::Number(n)) => {
+                    let secs = n.as_i64().filter(|s| *s > 0).ok_or_else(|| {
+                        invalid_bot_page_input(
+                            "invalid_page_expiry",
+                            "ttlSeconds must be a positive integer",
+                        )
+                    })?;
+                    Some(now.saturating_add(secs.saturating_mul(1_000)))
+                }
+                Some(_) => {
+                    return Err(invalid_bot_page_input(
+                        "invalid_page_expiry",
+                        "ttlSeconds must be a positive integer",
+                    ));
+                }
+            },
+            Some(_) => {
+                return Err(invalid_bot_page_input(
+                    "invalid_page_expiry",
+                    "expiresAt must be an integer",
+                ));
+            }
+        };
+        self.with_conn(|conn| {
+            let _ = check_existing_bot_page_update_guard(conn, &page_id, &bid, &source_kind)?;
+            Ok(())
+        })?;
+        let mut bundle_map = serde_json::Map::new();
+        bundle_map.insert("pageId".to_string(), Value::String(page_id.clone()));
+        bundle_map.insert("title".to_string(), Value::String(title.clone()));
+        bundle_map.insert("sourceKind".to_string(), Value::String(source_kind.clone()));
+        bundle_map.insert(
+            "cspHeader".to_string(),
+            Value::String(BOT_PAGE_CSP_HEADER.to_string()),
+        );
+        bundle_map.insert("blocks".to_string(), Value::Array(blocks.clone()));
+        bundle_map.insert(
+            "content".to_string(),
+            content.clone().map_or(Value::Null, Value::String),
+        );
+        if let Some(ref ds) = data_snapshot {
+            bundle_map.insert("dataSnapshot".to_string(), ds.clone());
+        }
+        let bundle_value = Value::Object(bundle_map);
+        let bundle_bytes = serde_json::to_vec_pretty(&bundle_value)?;
+        let hashes = compute_bot_page_hashes_from_stored_bundle(
+            &bundle_bytes,
+            &bundle_value,
+            blocks_spec_subtitle.as_deref(),
+        );
+        Ok(PreparedBotPageUpsert {
+            page_id,
+            bot_id: bid,
+            title,
+            source_kind,
+            expires_at,
+            bundle_bytes,
+            compiled_sha256: hashes.compiled_sha256,
+            source_sha256: hashes.source_sha256,
+            data_snapshot_sha256: hashes.data_snapshot_sha256,
+            assets_sha256: hashes.assets_sha256,
+            style_sha256: hashes.style_sha256,
+            updated_at: now,
+        })
+    }
+
+    pub fn commit_bot_page_upsert_with_publish<F>(
+        &self,
+        prepared: &PreparedBotPageUpsert,
+        publish: F,
+    ) -> Result<Value, DbError>
+    where
+        F: FnOnce() -> Result<(), DbError>,
+    {
         self.with_conn(|conn| {
             with_write_tx(conn, |tx| {
-                let existing_owner: Option<String> = tx
-                    .query_row(
-                        "SELECT bot_id FROM bot_pages WHERE page_id = ?1 LIMIT 1",
-                        params![page_id],
-                        |r| r.get(0),
-                    )
-                    .optional()?;
-                if let Some(owner_bot) = existing_owner
-                    && owner_bot != bid
-                {
-                    return Err(DbError::Conflict {
-                        code: "page_id_owned_by_other_bot",
-                        message: "Page ID already belongs to another bot".to_string(),
-                    });
-                }
+                let existed = check_existing_bot_page_update_guard(
+                    tx,
+                    &prepared.page_id,
+                    &prepared.bot_id,
+                    &prepared.source_kind,
+                )?;
+                let action = if existed { "updated" } else { "created" };
                 tx.execute(
                     "INSERT INTO bot_pages (page_id, bot_id, owner_id, title, source_kind, current_version, \
                      visibility, allowed_readers_json, bundle_path, compiled_sha256, source_sha256, \
                      data_snapshot_sha256, assets_sha256, style_sha256, compiler_version, expires_at, created_at, updated_at) \
-                     VALUES (?1, ?2, 'local-human', ?3, ?4, 1, 'private', '[]', ?5, ?6, ?6, ?6, ?6, ?6, 'v1', ?7, ?8, ?8) \
-                     ON CONFLICT(page_id) DO UPDATE SET title = excluded.title, source_kind = excluded.source_kind, \
+                     VALUES (?1, ?2, 'local-human', ?3, ?4, 1, 'private', '[]', ?5, ?6, ?7, ?8, ?9, ?10, 'v1', ?11, ?12, ?12) \
+                     ON CONFLICT(page_id) DO UPDATE SET title = excluded.title, \
+                     compiled_sha256 = excluded.compiled_sha256, \
+                     source_sha256 = excluded.source_sha256, \
+                     data_snapshot_sha256 = excluded.data_snapshot_sha256, \
+                     assets_sha256 = excluded.assets_sha256, \
+                     style_sha256 = excluded.style_sha256, \
+                     approved_version = NULL, share_approval_id = NULL, share_approval_digest = NULL, \
+                     visibility = 'private', \
                      expires_at = COALESCE(excluded.expires_at, bot_pages.expires_at), \
                      current_version = current_version + 1, updated_at = excluded.updated_at",
-                    params![page_id, bid, title, source_kind, format!("pages/{page_id}"), sha, expires_at, now],
+                    params![
+                        prepared.page_id,
+                        prepared.bot_id,
+                        prepared.title,
+                        prepared.source_kind,
+                        format!("pages/{}", prepared.page_id),
+                        prepared.compiled_sha256,
+                        prepared.source_sha256,
+                        prepared.data_snapshot_sha256,
+                        prepared.assets_sha256,
+                        prepared.style_sha256,
+                        prepared.expires_at,
+                        prepared.updated_at
+                    ],
                 )?;
                 append_event_on_conn(
                     tx,
                     None,
-                    "bot.page.updated",
-                    &json!({ "botId": bid, "pageId": page_id }),
+                    "bot.page_updated",
+                    &json!({
+                        "pageId": prepared.page_id,
+                        "botId": prepared.bot_id,
+                        "title": prepared.title,
+                        "visibility": "private",
+                        "action": action,
+                        "bundleSha256": prepared.compiled_sha256,
+                        "updatedAt": prepared.updated_at
+                    }),
                 )?;
-                Ok(json!({
-                    "pageId": page_id,
-                    "botId": bid,
-                    "title": title,
-                    "sourceKind": source_kind,
-                    "visibility": "private",
-                    "expiresAt": expires_at,
-                    "updatedAt": now
-                }))
+                publish()?;
+                Ok(())
             })
-        })
+        })?;
+        self.get_bot_page(&prepared.bot_id, &prepared.page_id)
+    }
+
+    pub fn backfill_legacy_bot_page_hashes(
+        &self,
+        bot_id: &str,
+        page_id: &str,
+        expected_legacy_sha256: &str,
+        hashes: &BotPageHashes,
+    ) -> Result<Value, DbError> {
+        let bot = self.get_bot(bot_id)?;
+        let bid = bot
+            .get("botId")
+            .and_then(Value::as_str)
+            .unwrap_or(bot_id)
+            .to_string();
+        self.with_conn(|conn| {
+            with_write_tx(conn, |tx| {
+                tx.execute(
+                    "UPDATE bot_pages \
+                     SET compiled_sha256 = ?1, \
+                         source_sha256 = ?2, \
+                         data_snapshot_sha256 = ?3, \
+                         assets_sha256 = ?4, \
+                         style_sha256 = ?5 \
+                     WHERE page_id = ?6 \
+                       AND bot_id = ?7 \
+                       AND compiler_version = 'v1' \
+                       AND compiled_sha256 = ?8 \
+                       AND source_sha256 = ?8 \
+                       AND data_snapshot_sha256 = ?8 \
+                       AND assets_sha256 = ?8 \
+                       AND style_sha256 = ?8",
+                    params![
+                        hashes.compiled_sha256,
+                        hashes.source_sha256,
+                        hashes.data_snapshot_sha256,
+                        hashes.assets_sha256,
+                        hashes.style_sha256,
+                        page_id,
+                        bid,
+                        expected_legacy_sha256
+                    ],
+                )?;
+                Ok(())
+            })
+        })?;
+        self.get_bot_page(&bid, page_id)
     }
 
     pub fn create_workflow_run(&self, bot_id: &str, body: &Value) -> Result<Value, DbError> {
@@ -5333,19 +6057,19 @@ impl DeskDb {
         let now = now_millis();
         self.with_conn(|conn| {
             with_write_tx(conn, |tx| {
-                let exists: Option<i64> = tx
+                let existing: Option<(String, String)> = tx
                     .query_row(
-                        "SELECT 1 FROM bot_pages WHERE page_id = ?1 AND bot_id = ?2 LIMIT 1",
+                        "SELECT title, compiled_sha256 FROM bot_pages WHERE page_id = ?1 AND bot_id = ?2 LIMIT 1",
                         params![page_id, bid],
-                        |r| r.get(0),
+                        |r| Ok((r.get(0)?, r.get(1)?)),
                     )
                     .optional()?;
-                if exists.is_none() {
+                let Some((title, compiled_sha256)) = existing else {
                     return Err(DbError::NotFound {
                         code: "page_not_found",
                         message: format!("Page {page_id} not found"),
                     });
-                }
+                };
                 tx.execute(
                     "UPDATE bot_pages \
                      SET visibility = 'private', approved_version = NULL, share_approval_id = NULL, \
@@ -5356,8 +6080,16 @@ impl DeskDb {
                 append_event_on_conn(
                     tx,
                     None,
-                    "bot.page.revoked",
-                    &json!({ "botId": bid, "pageId": page_id, "revokedAt": now }),
+                    "bot.page_updated",
+                    &json!({
+                        "pageId": page_id,
+                        "botId": bid,
+                        "title": title,
+                        "visibility": "private",
+                        "action": "revoked",
+                        "bundleSha256": compiled_sha256,
+                        "updatedAt": now
+                    }),
                 )?;
                 Ok(())
             })

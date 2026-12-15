@@ -13,9 +13,11 @@ import com.agentflow.mobile.core.model.HomeProjectRequestInput
 import com.agentflow.mobile.core.model.HomeProjectRequestResult
 import com.agentflow.mobile.core.model.IncidentOverview
 import com.agentflow.mobile.core.model.MobileScope
+import com.agentflow.mobile.core.model.HostProfile
 import com.agentflow.mobile.core.model.ProjectSessionDetail
 import com.agentflow.mobile.core.model.ProjectSessionSummary
 import com.agentflow.mobile.core.model.ResumableSession
+import com.agentflow.mobile.core.model.StatusTone
 import com.agentflow.mobile.core.model.ResumeRecoveryResult
 import com.agentflow.mobile.core.model.RunDiffFile
 import com.agentflow.mobile.core.model.RunDoneFacts
@@ -34,6 +36,7 @@ import com.agentflow.mobile.core.network.dto.HomeProjectRequestResponseDto
 import com.agentflow.mobile.core.network.dto.SendMessageInputDto
 import com.agentflow.mobile.core.network.dto.SendMessageRequestDto
 import com.agentflow.mobile.core.network.dto.SendMessageResponseDto
+import com.agentflow.mobile.core.network.interceptor.ActiveHostRegistry
 import com.agentflow.mobile.data.mapper.DeskMappers
 import com.agentflow.mobile.domain.repository.AfActionRepository
 import com.agentflow.mobile.domain.repository.EvidenceRepository
@@ -44,6 +47,7 @@ import com.agentflow.mobile.domain.repository.IncidentRepository
 import com.agentflow.mobile.domain.repository.NotificationReadStore
 import com.agentflow.mobile.domain.repository.ProjectSessionRepository
 import com.agentflow.mobile.domain.repository.QuickInstructionRepository
+import com.agentflow.mobile.domain.repository.RecentSessionLogin
 import com.agentflow.mobile.domain.repository.SessionRecoveryRepository
 import com.agentflow.mobile.domain.repository.UnauthorizedSessionException
 import com.agentflow.mobile.domain.repository.UsageRepository
@@ -56,6 +60,8 @@ import kotlin.coroutines.cancellation.CancellationException
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
 
 private fun HostConnectionRepository.requireHost() {
     if (activeProfile.value == null) throw HostNotConnectedException()
@@ -161,9 +167,11 @@ class IncidentRepositoryImpl @Inject constructor(
     private val api: AgentFlowApiService,
 ) : IncidentRepository {
 
-    override suspend fun load(): Result<IncidentOverview> = runCatching {
+    override suspend fun load(): Result<IncidentOverview> = runSuspendCatching {
         hostRepository.requireHost()
         val response = api.getIncidents()
+        if (response.code() == 401) throw UnauthorizedSessionException()
+        if (response.code() == 403) throw SecurityException()
         val body = response.body()
         if (!response.isSuccessful || body == null) {
             throw IllegalStateException("장애 초안 조회 실패 (HTTP ${response.code()})")
@@ -172,11 +180,51 @@ class IncidentRepositoryImpl @Inject constructor(
     }
 }
 
+private val explicitLoginExpiry = Regex(
+    """(?:^|: )(?:(?:(?:your |oauth |access )?(?:session|token|login) (?:has |is )?expired|expired token)(?=$|[.,!:]| and )""" +
+        """|(?:로그인 |액세스 )?(?:세션|토큰|인증|로그인)[이가]? 만료 ?(?:됐습니다|되었습니다|됐어요|되었어요|됨|되어 |돼 |$))""",
+    RegexOption.IGNORE_CASE,
+)
+
 @Singleton
 class QuickInstructionRepositoryImpl @Inject constructor(
     private val hostRepository: HostConnectionRepository,
     private val api: AgentFlowApiService,
+    private val registry: ActiveHostRegistry,
 ) : QuickInstructionRepository {
+
+    override suspend fun recentSessionLogin(
+        host: HostProfile,
+        session: ProjectSessionSummary,
+    ): Result<RecentSessionLogin?> = runSuspendCatching {
+        val endpoint = registry.snapshot() ?: return@runSuspendCatching null
+        if (hostRepository.activeProfile.value != host || endpoint.isRevoked ||
+            endpoint.hostId != host.id || endpoint.pairedAtEpochMs != host.pairedAtEpochMs || endpoint.baseUrl != host.baseUrl
+        ) return@runSuspendCatching null
+        val response = api.getRecentSessionTurn(session.sessionId, endpoint.binding)
+        if (registry.snapshot() !== endpoint || endpoint.isRevoked ||
+            hostRepository.activeProfile.value != host || !response.isSuccessful
+        ) return@runSuspendCatching null
+        val detail = response.body() ?: return@runSuspendCatching null
+        val current = detail.session?.let { DeskMappers.mapProjectSession(it) } ?: return@runSuspendCatching null
+        if (current.sessionId != session.sessionId || current.projectId != session.projectId ||
+            current.isActiveTurn || current.isArchived || current.statusTone == StatusTone.DONE ||
+            current.updatedAtEpochMs < session.updatedAtEpochMs
+        ) return@runSuspendCatching null
+        val last = detail.items.maxByOrNull { it.position } ?: return@runSuspendCatching null
+        if (last.sessionId.isNotEmpty() && last.sessionId != session.sessionId) return@runSuspendCatching null
+        val item = last.item as? JsonObject ?: return@runSuspendCatching null
+        if ((item["kind"] as? JsonPrimitive)?.content != "error") return@runSuspendCatching null
+        val error = item["error"] as? JsonObject ?: return@runSuspendCatching null
+        val code = (error["code"] as? JsonPrimitive)?.content
+        val message = (error["message"] as? JsonPrimitive)?.content.orEmpty()
+        if (code != "auth_required") return@runSuspendCatching null
+        if (explicitLoginExpiry.containsMatchIn(message.lineSequence().first())) {
+            RecentSessionLogin.EXPIRED
+        } else {
+            RecentSessionLogin.REQUIRED
+        }
+    }
 
     override suspend fun resolveSession(): Result<ProjectSessionSummary> = runSuspendCatching {
         hostRepository.requireHost()

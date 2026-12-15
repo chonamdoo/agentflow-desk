@@ -205,7 +205,9 @@ interface IncidentRepository {
 }
 
 interface GenUiRepository {
-    /** Submits a form block. The host answers with the pending approval it created; nothing is reported before that. */
+    suspend fun loadBlocks(botId: String): Result<List<kotlinx.serialization.json.JsonObject>> =
+        Result.success(emptyList())
+
     suspend fun submit(botId: String, blockId: String, values: Map<String, String>): Result<GenUiSubmission>
 }
 
@@ -233,7 +235,11 @@ data class HomeInstructionReceipt(
     val sessionId: String? = null,
 )
 
+enum class RecentSessionLogin { REQUIRED, EXPIRED }
+
 interface QuickInstructionRepository {
+    suspend fun recentSessionLogin(host: HostProfile, session: ProjectSessionSummary): Result<RecentSessionLogin?> =
+        Result.success(null)
     suspend fun resolveSession(): Result<ProjectSessionSummary>
     suspend fun loadSession(sessionId: String): Result<ProjectSessionDetail>
     suspend fun loadModels(sessionId: String): Result<List<ChatModelOption>> = Result.success(emptyList())

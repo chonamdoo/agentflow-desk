@@ -21,6 +21,10 @@ import {
   resetBotChatProgressStore,
 } from "@/components/bots/bot-chat-progress";
 import { isBotChatRowTerminal } from "@/components/bots/bot-chat-state";
+import {
+  pendingToolApprovalsKey,
+  sessionToolApprovalsKey,
+} from "@/components/thread/session-tool-approvals";
 import { usageKeys } from "@/components/usage/api";
 import {
   sessionWorkItemsHistoryKey,
@@ -152,6 +156,16 @@ function invalidateWorkbench(queryClient: QueryClient, env: EventEnvelope): void
       void queryClient.invalidateQueries({ queryKey: sessionWorkItemsKey(id) });
       void queryClient.invalidateQueries({ queryKey: sessionWorkItemsHistoryKey(id) });
     }
+  }
+  if (
+    env.type === "session.tool_approval.requested" ||
+    env.type === "session.tool_approval.resolved"
+  ) {
+    const id = env.payload.sessionId || env.sessionId;
+    if (id) {
+      void queryClient.invalidateQueries({ queryKey: sessionToolApprovalsKey(id) });
+    }
+    void queryClient.invalidateQueries({ queryKey: pendingToolApprovalsKey() });
   }
 }
 

@@ -16,7 +16,7 @@ export interface Trigger {
  */
 export function detectTrigger(text: string, caret: number): Trigger | null {
   const before = text.slice(0, caret);
-  const mention = /(^|\s)@([\w./\\-]*)$/.exec(before);
+  const mention = /(^|\s)@([\p{L}\p{M}\p{N}_./\\-]*)$/u.exec(before);
   if (mention) {
     const query = mention[2] ?? "";
     return { kind: "mention", query, start: caret - query.length - 1 };

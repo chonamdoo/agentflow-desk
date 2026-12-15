@@ -42,6 +42,9 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.agentflow.mobile.core.designsystem.icons.DsIcons
+import com.agentflow.mobile.core.designsystem.theme.AgentFlowBorder
+import com.agentflow.mobile.core.designsystem.theme.AgentFlowComponentSize
+import com.agentflow.mobile.core.designsystem.theme.AgentFlowOpacity
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowRadius
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowTokens
 import com.agentflow.mobile.core.model.BotToolActivity
@@ -82,7 +85,7 @@ fun AuthoritySummaryCard(
             horizontalArrangement = Arrangement.spacedBy(8.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            Icon(DsIcons.Shield, contentDescription = null, tint = tokens.fg2, modifier = Modifier.size(16.dp))
+            Icon(DsIcons.Shield, contentDescription = null, tint = tokens.fg2, modifier = Modifier.size(AgentFlowComponentSize.iconMd))
             Text(
                 text = headerTitle.uppercase(),
                 style = MaterialTheme.typography.labelLarge.copy(letterSpacing = 1.sp),
@@ -209,7 +212,7 @@ fun CopyTextButton(
         Row(
             modifier = Modifier
                 .background(tokens.s2, chipShape)
-                .border(1.dp, if (copied) tokens.done.copy(alpha = 0.45f) else tokens.line, chipShape)
+                .border(AgentFlowBorder.hairline, if (copied) tokens.done.copy(alpha = AgentFlowOpacity.MUTED) else tokens.line, chipShape)
                 .padding(horizontal = 8.dp, vertical = 4.dp),
             horizontalArrangement = Arrangement.spacedBy(4.dp),
             verticalAlignment = Alignment.CenterVertically,

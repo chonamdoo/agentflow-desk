@@ -1886,6 +1886,38 @@ fn attachment_chip_badge_label(att: &ComposerAttachment) -> Option<&'static str>
     None
 }
 
+pub(crate) fn render_composer_card(
+    id: &'static str,
+    palette: &ThemePalette,
+    focused: bool,
+) -> Stateful<Div> {
+    div()
+        .id(id)
+        .relative()
+        .w_full()
+        .flex()
+        .flex_col()
+        .rounded(px(radius::XL))
+        .bg(rgb(palette.s1))
+        .border_1()
+        .border_color(palette.field_border(focused))
+        .shadow(palette.lift_2())
+}
+
+fn render_attachment_badge(palette: &ThemePalette, label: &'static str) -> Div {
+    let (text, background, _) = palette.chip_colors();
+    div()
+        .flex_shrink_0()
+        .px(px(space::legacy::PX5))
+        .py(px(space::legacy::PX1_5))
+        .rounded(px(radius::XS))
+        .bg(background)
+        .text_size(px(type_scale::legacy::T9_5))
+        .font_weight(FontWeight::BOLD)
+        .text_color(text)
+        .child(label)
+}
+
 pub fn render_attachment_chips(
     id_prefix: &'static str,
     attachments: &[ComposerAttachment],
@@ -1910,24 +1942,7 @@ pub fn render_attachment_chips(
         let remove_path = att.path.clone();
         let remove_cb = on_remove.clone();
         let kind_badge = if let Some(badge_label) = attachment_chip_badge_label(att) {
-            let accent = match badge_label {
-                "IMG" => palette.ember,
-                "VID" | "AUD" => palette.running,
-                "DOC" => palette.merged,
-                "ZIP" => palette.needs,
-                "CODE" => palette.done,
-                _ => palette.fg3,
-            };
-            div()
-                .flex_shrink_0()
-                .px(px(space::legacy::PX5))
-                .py(px(space::legacy::PX1_5))
-                .rounded(px(radius::XS))
-                .bg(palette.tint_bg(accent))
-                .text_size(px(type_scale::legacy::T9_5))
-                .font_weight(FontWeight::BOLD)
-                .text_color(rgb(accent))
-                .child(badge_label)
+            render_attachment_badge(palette, badge_label)
         } else {
             div()
                 .flex_shrink_0()
@@ -2066,6 +2081,25 @@ pub fn render_attach_button(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn composer_cards_and_attachment_badges_share_control_colors() {
+        for palette in [&crate::theme::DARK_PALETTE, &crate::theme::LIGHT_PALETTE] {
+            for (focused, border) in [(true, rgb(palette.ring)), (false, rgba(palette.line2))] {
+                let mut card = render_composer_card("composer-test", palette, focused);
+                let style = card.style();
+                assert_eq!(style.background, Some(rgb(palette.s1).into()));
+                assert_eq!(style.border_color, Some(border.into()));
+            }
+            for label in ["IMG", "VID", "AUD", "DOC", "ZIP", "CODE", "TXT"] {
+                let mut badge = render_attachment_badge(palette, label);
+                let style = badge.style();
+                let (text, background, _) = palette.chip_colors();
+                assert_eq!(style.background, Some(background.into()));
+                assert_eq!(style.text.as_ref().unwrap().color, Some(text.into()));
+            }
+        }
+    }
 
     #[test]
     fn hangul_composition_commit_and_enter_send() {

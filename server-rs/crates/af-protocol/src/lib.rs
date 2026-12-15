@@ -66,4 +66,7 @@ pub use settings::{
     RESPONSE_STYLE_DEFAULT_PRESET, RESPONSE_STYLE_MAX_CUSTOM_CHARS, RESPONSE_STYLE_PRESETS,
     ReadAloudContent, ResponseStylePreset, UiLanguage,
 };
-pub use usage::{AfRunUsageBreakdown, AfRunUsageRow, AfRunUsageSummary, AfTaskUsageRow};
+pub use usage::{
+    AfRunUsageBreakdown, AfRunUsageRow, AfRunUsageSummary, AfTaskUsageRow,
+    SessionCompactionPolicySummary, SessionContextUsageSummary,
+};

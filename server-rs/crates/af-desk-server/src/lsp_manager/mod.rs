@@ -1,8 +1,12 @@
+pub mod bridge;
+pub mod evidence;
 pub mod install;
 pub mod jsonrpc;
 pub mod path_guard;
 pub mod process;
+pub mod proposal_card;
 pub mod routes;
+pub mod swarm_advisory;
 
 #[cfg(test)]
 mod tests;
@@ -20,9 +24,10 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::sync::{Mutex, OnceCell, RwLock, watch};
 
+use evidence::{AdvertisedLspCapabilities, LSP_EVIDENCE_SOURCE, LspCapabilityOp};
 use install::{
-    BinaryOrigin, DiscoveredBinary, InstallArtifactSource, InstallBinding, InstallLifecycleState,
-    LspInstallCoordinator, LspLanguage, StrictOfflineRejectSource, discover_installed_binary,
+    BinaryOrigin, CompatibilityState, InstallArtifactSource, InstallBinding, InstallLifecycleState,
+    LspInstallCoordinator, LspLanguage, ManualInstallGuide, VerifiedHttpsArtifactSource,
     verify_managed_binary_integrity,
 };
 use jsonrpc::{
@@ -152,14 +157,19 @@ pub struct LspReadRequest {
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct LspReadResponse {
+    pub source: &'static str,
     pub language: LspLanguage,
     pub worktree_root: String,
     pub operation: ReadQueryKind,
+    pub supported: bool,
+    pub advertised_capabilities: AdvertisedLspCapabilities,
     pub position_encoding: PositionEncoding,
     pub pid: u32,
     pub locations: Vec<NormalizedLocation>,
     pub symbols: Vec<NormalizedSymbol>,
     pub diagnostics: Vec<NormalizedDiagnostic>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub hover: Option<String>,
     pub diagnostics_generation: Option<u64>,
     pub document_version: Option<i64>,
 }
@@ -175,6 +185,7 @@ pub struct InstanceSnapshot {
     pub active_requests: usize,
     pub idle_ms: u64,
     pub position_encoding: PositionEncoding,
+    pub advertised_capabilities: AdvertisedLspCapabilities,
     pub open_documents: usize,
     pub cache_dir: String,
 }
@@ -186,7 +197,16 @@ pub struct ServerDiscoverySnapshot {
     pub server_name: String,
     pub installed: bool,
     pub binary_path: Option<String>,
+    pub origin: Option<BinaryOrigin>,
+    pub compatibility: CompatibilityState,
+    pub compatibility_reason: Option<String>,
+    pub detected_version: Option<String>,
+    pub required_runtime: Option<String>,
+    pub runtime_available: bool,
+    pub direct_install_supported: bool,
+    pub manual_guide: ManualInstallGuide,
     pub install_state: InstallLifecycleState,
+    pub last_install_error: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -331,7 +351,7 @@ impl LspManager {
             host_id,
             LspManagerConfig::default(),
             Arc::new(SystemRssSampler),
-            Arc::new(StrictOfflineRejectSource),
+            VerifiedHttpsArtifactSource::default_transport(),
             shutdown,
             db,
         )
@@ -457,6 +477,7 @@ impl LspManager {
                 active_requests: inst.active_requests.load(Ordering::Acquire),
                 idle_ms: inst.idle_duration().as_millis() as u64,
                 position_encoding: inst.connection.position_encoding(),
+                advertised_capabilities: inst.connection.effective_capabilities(),
                 open_documents: inst.connection.open_document_count().await,
                 cache_dir: inst.cache_dir.display().to_string(),
             });
@@ -478,32 +499,67 @@ impl LspManager {
             })
             .collect();
 
+        let disabled = self.is_disabled();
+        let policy_disabled = self.is_policy_disabled();
+        let estop_active = self.check_estop_active();
         let servers = LspLanguage::all()
             .iter()
             .map(|&lang| {
-                let discovered = self.resolve_binary_for(lang);
+                if disabled || policy_disabled || estop_active {
+                    return ServerDiscoverySnapshot {
+                        language: lang,
+                        server_name: lang.server_name().to_string(),
+                        installed: false,
+                        binary_path: None,
+                        origin: None,
+                        compatibility: CompatibilityState::NotInstalled,
+                        compatibility_reason: None,
+                        detected_version: None,
+                        required_runtime: lang.required_runtime().map(ToString::to_string),
+                        runtime_available: false,
+                        direct_install_supported: false,
+                        manual_guide: lang.manual_install_guide(),
+                        install_state: InstallLifecycleState::NotInstalled,
+                        last_install_error: self.installs.last_error_for(lang),
+                    };
+                }
+                let override_bin = self
+                    .config
+                    .binary_overrides
+                    .get(&lang)
+                    .map(|spec| spec.binary.as_path());
+                let report = self.installs.discovery_report_for(lang, override_bin);
                 ServerDiscoverySnapshot {
                     language: lang,
                     server_name: lang.server_name().to_string(),
-                    installed: discovered.is_some(),
-                    binary_path: discovered.map(|d| d.path.display().to_string()),
+                    installed: report.installed,
+                    binary_path: report.binary_path,
+                    origin: report.origin,
+                    compatibility: report.compatibility,
+                    compatibility_reason: report.compatibility_reason,
+                    detected_version: report.detected_version,
+                    required_runtime: report.required_runtime,
+                    runtime_available: report.runtime_available,
+                    direct_install_supported: report.direct_install_supported,
+                    manual_guide: report.manual_guide,
                     install_state: self.installs.state_for(lang),
+                    last_install_error: self.installs.last_error_for(lang),
                 }
             })
             .collect();
 
-        let disabled = self.is_disabled();
-        let policy_disabled = self.is_policy_disabled();
         let disabled_reason = if disabled {
             Some("Disabled by AFDESK_B_OFF=1 or AFDESK_LSP_OFF=1".to_string())
         } else if policy_disabled {
             Some("Hard memory enforcement requested but unsupported on this host".to_string())
+        } else if estop_active {
+            Some("Emergency stop is active".to_string())
         } else {
             None
         };
 
         LspManagerStatus {
-            enabled: !disabled && !policy_disabled,
+            enabled: !disabled && !policy_disabled && !estop_active,
             disabled_reason,
             policy_disabled,
             enforcement_grade: self.enforcement_grade,
@@ -528,6 +584,42 @@ impl LspManager {
         }
     }
 
+    pub async fn rediscover(&self) -> Result<LspManagerStatus, LspError> {
+        self.ensure_operational().await?;
+        self.installs.rediscover_all().await;
+        Ok(self.status().await)
+    }
+
+    pub(crate) async fn ensure_operational_for_route(&self) -> Result<(), LspError> {
+        self.ensure_operational().await
+    }
+
+    pub async fn worktree_advertised_capabilities_by_language(
+        &self,
+        worktree_root: &str,
+    ) -> BTreeMap<LspLanguage, AdvertisedLspCapabilities> {
+        let mut by_lang = BTreeMap::new();
+        let Ok(canonical) = CanonicalWorktreeRoot::parse(worktree_root) else {
+            return by_lang;
+        };
+        let target_root = canonical.path();
+        let active: Vec<Arc<ManagedInstance>> = {
+            let guard = self.instances.lock().await;
+            guard
+                .values()
+                .filter(|inst| inst.key.worktree_root == target_root)
+                .cloned()
+                .collect()
+        };
+        for inst in active {
+            if inst.is_exited().await {
+                continue;
+            }
+            by_lang.insert(inst.key.language, inst.connection.effective_capabilities());
+        }
+        by_lang
+    }
+
     pub async fn query(self: &Arc<Self>, req: LspReadRequest) -> Result<LspReadResponse, LspError> {
         if let Some(raw_method) = req.raw_method.as_deref() {
             validate_readonly_method(raw_method)?;
@@ -545,8 +637,33 @@ impl LspManager {
 
         let (instance, _guard) = self.get_or_spawn_with_guard(&key, &root).await?;
         let lang_id = req.language.as_str();
+        let initial_caps = instance.connection.effective_capabilities();
+        let cap_op = LspCapabilityOp::from_read_query_kind(req.operation);
 
         let result: Result<LspReadResponse, LspError> = async {
+            if !matches!(req.operation, ReadQueryKind::Diagnostics)
+                && !initial_caps.supports(cap_op)
+            {
+                if let Some(raw_path) = req.path.as_deref() {
+                    let _ = root.resolve_document(raw_path)?;
+                }
+                return Ok(LspReadResponse {
+                    source: LSP_EVIDENCE_SOURCE,
+                    language: req.language,
+                    worktree_root: root.path().display().to_string(),
+                    operation: req.operation,
+                    supported: false,
+                    advertised_capabilities: initial_caps,
+                    position_encoding: instance.connection.position_encoding(),
+                    pid: instance.pid,
+                    locations: Vec::new(),
+                    symbols: Vec::new(),
+                    diagnostics: Vec::new(),
+                    hover: None,
+                    diagnostics_generation: None,
+                    document_version: None,
+                });
+            }
             match req.operation {
                 ReadQueryKind::Definition => {
                     let raw_path = req.path.as_deref().ok_or_else(|| {
@@ -569,14 +686,18 @@ impl LspManager {
                         })
                         .await?;
                     Ok(LspReadResponse {
+                        source: LSP_EVIDENCE_SOURCE,
                         language: req.language,
                         worktree_root: root.path().display().to_string(),
                         operation: req.operation,
+                        supported: true,
+                        advertised_capabilities: instance.connection.effective_capabilities(),
                         position_encoding: instance.connection.position_encoding(),
                         pid: instance.pid,
                         locations,
                         symbols: Vec::new(),
                         diagnostics: Vec::new(),
+                        hover: None,
                         diagnostics_generation: None,
                         document_version: None,
                     })
@@ -605,14 +726,55 @@ impl LspManager {
                         )
                         .await?;
                     Ok(LspReadResponse {
+                        source: LSP_EVIDENCE_SOURCE,
                         language: req.language,
                         worktree_root: root.path().display().to_string(),
                         operation: req.operation,
+                        supported: true,
+                        advertised_capabilities: instance.connection.effective_capabilities(),
                         position_encoding: instance.connection.position_encoding(),
                         pid: instance.pid,
                         locations,
                         symbols: Vec::new(),
                         diagnostics: Vec::new(),
+                        hover: None,
+                        diagnostics_generation: None,
+                        document_version: None,
+                    })
+                }
+                ReadQueryKind::Hover => {
+                    let raw_path = req.path.as_deref().ok_or_else(|| {
+                        LspError::new(
+                            StatusCode::BAD_REQUEST,
+                            "missing_document_path",
+                            "Document path is required for hover query",
+                        )
+                    })?;
+                    let doc = root.resolve_document(raw_path)?;
+                    let hover = instance
+                        .connection
+                        .hover(DocumentPositionQuery {
+                            canonical_doc: &doc,
+                            language_id: lang_id,
+                            line: req.line.unwrap_or(0),
+                            utf8_character: req.character.unwrap_or(0),
+                            override_text: req.buffer_text.as_deref(),
+                            timeout,
+                        })
+                        .await?;
+                    Ok(LspReadResponse {
+                        source: LSP_EVIDENCE_SOURCE,
+                        language: req.language,
+                        worktree_root: root.path().display().to_string(),
+                        operation: req.operation,
+                        supported: true,
+                        advertised_capabilities: instance.connection.effective_capabilities(),
+                        position_encoding: instance.connection.position_encoding(),
+                        pid: instance.pid,
+                        locations: Vec::new(),
+                        symbols: Vec::new(),
+                        diagnostics: Vec::new(),
+                        hover,
                         diagnostics_generation: None,
                         document_version: None,
                     })
@@ -631,14 +793,18 @@ impl LspManager {
                         .document_symbols(&doc, lang_id, req.buffer_text.as_deref(), timeout)
                         .await?;
                     Ok(LspReadResponse {
+                        source: LSP_EVIDENCE_SOURCE,
                         language: req.language,
                         worktree_root: root.path().display().to_string(),
                         operation: req.operation,
+                        supported: true,
+                        advertised_capabilities: instance.connection.effective_capabilities(),
                         position_encoding: instance.connection.position_encoding(),
                         pid: instance.pid,
                         locations: Vec::new(),
                         symbols,
                         diagnostics: Vec::new(),
+                        hover: None,
                         diagnostics_generation: None,
                         document_version: None,
                     })
@@ -650,14 +816,18 @@ impl LspManager {
                         .workspace_symbols(query, timeout)
                         .await?;
                     Ok(LspReadResponse {
+                        source: LSP_EVIDENCE_SOURCE,
                         language: req.language,
                         worktree_root: root.path().display().to_string(),
                         operation: req.operation,
+                        supported: true,
+                        advertised_capabilities: instance.connection.effective_capabilities(),
                         position_encoding: instance.connection.position_encoding(),
                         pid: instance.pid,
                         locations: Vec::new(),
                         symbols,
                         diagnostics: Vec::new(),
+                        hover: None,
                         diagnostics_generation: None,
                         document_version: None,
                     })
@@ -680,15 +850,20 @@ impl LspManager {
                             timeout,
                         )
                         .await?;
+                    let eff_caps = instance.connection.effective_capabilities();
                     Ok(LspReadResponse {
+                        source: LSP_EVIDENCE_SOURCE,
                         language: req.language,
                         worktree_root: root.path().display().to_string(),
                         operation: req.operation,
+                        supported: eff_caps.diagnostics,
+                        advertised_capabilities: eff_caps,
                         position_encoding: instance.connection.position_encoding(),
                         pid: instance.pid,
                         locations: Vec::new(),
                         symbols: Vec::new(),
                         diagnostics,
+                        hover: None,
                         diagnostics_generation: Some(generation),
                         document_version: doc_version,
                     })
@@ -1187,16 +1362,6 @@ impl LspManager {
             .fetch_add(inst.connection.blocked_server_edits(), Ordering::Relaxed);
     }
 
-    fn resolve_binary_for(&self, language: LspLanguage) -> Option<DiscoveredBinary> {
-        if let Some(spec) = self.config.binary_overrides.get(&language) {
-            return Some(DiscoveredBinary {
-                path: spec.binary.clone(),
-                origin: BinaryOrigin::ConfiguredOverride,
-            });
-        }
-        discover_installed_binary(&self.data_dir, language, self.config.path_override.as_ref())
-    }
-
     fn resolve_launch_command(
         &self,
         language: LspLanguage,
@@ -1204,9 +1369,7 @@ impl LspManager {
         if let Some(spec) = self.config.binary_overrides.get(&language) {
             return Ok((spec.binary.clone(), spec.args.clone()));
         }
-        if let Some(found) =
-            discover_installed_binary(&self.data_dir, language, self.config.path_override.as_ref())
-        {
+        if let Some(found) = self.installs.resolve_launch_binary(language) {
             if found.origin == BinaryOrigin::ManagedToolDir {
                 verify_managed_binary_integrity(&found.path)?;
             }

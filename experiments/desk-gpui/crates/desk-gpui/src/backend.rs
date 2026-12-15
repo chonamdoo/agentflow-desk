@@ -39,21 +39,21 @@ use desk_protocol::{
     RoomCardCommitResult, RoomDetail, RoomMemberRef, RoomMessage, RoomMessagesPage,
     RoomProgressEvent, RoomSummary, RuntimeResponse, ScheduleCalendarResponse, SecretsListResponse,
     SelfImprovementProjectState, SelfImprovementProposalExport, SelfImprovementSettings,
-    SendExecuteRequest, SendRoomMessageRequest, ServerTranscriptSearchQuery,
-    ServerTranscriptSearchResponse, SessionSnapshot, SessionStatus, SessionTranscriptExport,
-    SessionWorkItem, SetNetworkPasswordRequest, SetNetworkPasswordResponse, SettingsDocument,
-    SetupCompleteResponse, SetupLoginCommandResponse, SetupStatusResponse, SlashCommand,
-    StartSessionOutcome, StartSessionRequest, StartSideChatRequest, TailscalePairRequest,
-    TailscalePairResponse, TailscaleStatus, TailscaleVpnProbe, ToolCallItemFields,
-    ToolOutputBlobResponse, TurnStatus, UnifiedConnectorsResponse, UpdateNotesResponse,
-    UpdateProviderAccountRequest, UpdateRoomRequest, UpdateSessionRequest, UpdateStatusResponse,
-    UploadBotToneRequest, UpsertBotBindingRequest, UpsertConnectorRequest, UsageBreakdownRequest,
-    UsageBreakdownResponse, UsageBudgetsResponse, UsageLimitsResponse, UsageProjectSummary,
-    UsageReportQuery, UsageReportResponse, UsageSessionSummary, UsageSettings,
-    UsageSettingsResponse, VoiceInventoryResponse, WorkflowDefinitionRecord,
-    WorkflowDryRunResponse, WorkflowRunRecord, WorkflowRunStepsResponse,
-    classify_project_remove_blocker, classify_project_remove_op, format_attach_retry_cleared,
-    format_attach_retry_error, parse_af_abort_outcome, parse_project_remove_http_blocker,
+    SendExecuteRequest, ServerTranscriptSearchQuery, ServerTranscriptSearchResponse,
+    SessionSnapshot, SessionStatus, SessionTranscriptExport, SessionWorkItem,
+    SetNetworkPasswordRequest, SetNetworkPasswordResponse, SettingsDocument, SetupCompleteResponse,
+    SetupLoginCommandResponse, SetupStatusResponse, SlashCommand, StartSessionOutcome,
+    StartSessionRequest, StartSideChatRequest, TailscalePairRequest, TailscalePairResponse,
+    TailscaleStatus, TailscaleVpnProbe, ToolCallItemFields, ToolOutputBlobResponse, TurnStatus,
+    UnifiedConnectorsResponse, UpdateNotesResponse, UpdateProviderAccountRequest,
+    UpdateRoomRequest, UpdateSessionRequest, UpdateStatusResponse, UploadBotToneRequest,
+    UpsertBotBindingRequest, UpsertConnectorRequest, UsageBreakdownRequest, UsageBreakdownResponse,
+    UsageBudgetsResponse, UsageLimitsResponse, UsageProjectSummary, UsageReportQuery,
+    UsageReportResponse, UsageSessionSummary, UsageSettings, UsageSettingsResponse,
+    VoiceInventoryResponse, WorkflowDefinitionRecord, WorkflowDryRunResponse, WorkflowRunRecord,
+    WorkflowRunStepsResponse, classify_project_remove_blocker, classify_project_remove_op,
+    format_attach_retry_cleared, format_attach_retry_error, parse_af_abort_outcome,
+    parse_project_remove_http_blocker,
     types::{SessionFileContentResponse, SessionFileListResponse, SessionGitStatusResponse},
 };
 use tokio::runtime::Runtime;
@@ -224,8 +224,14 @@ pub enum BackendMsg {
         result: Result<String, String>,
     },
     SessionCompacted {
+        connection: u64,
         session_id: String,
         result: Result<(), String>,
+    },
+    SessionCompactionPolicyPatched {
+        connection: u64,
+        session_id: String,
+        result: Result<UsageSessionSummary, String>,
     },
     SessionExported {
         session_id: String,
@@ -418,6 +424,13 @@ pub enum BackendMsg {
     SelectRoom(String),
     RoomsLoaded(Result<Vec<RoomSummary>, String>),
     RoomDetailLoaded(Result<RoomDetail, String>),
+    RoomDelivery {
+        generation: u64,
+        room_id: String,
+        scope: crate::room_outbox::Session,
+        pending: Result<Option<crate::room_outbox::Preview>, String>,
+        result: Option<Result<Option<RoomDetail>, String>>,
+    },
     RoomMessagesPageLoaded {
         room_id: String,
         before_seq: Option<String>,
@@ -818,6 +831,7 @@ pub enum BackendMsg {
         result: Result<UsageSettingsResponse, String>,
     },
     UsageSessionLoaded {
+        connection: u64,
         session_id: String,
         request_gen: u64,
         from: Option<String>,
@@ -827,6 +841,7 @@ pub enum BackendMsg {
     UsageProjectLoaded(Result<UsageProjectSummary, String>),
     UsageCsvExported(Result<String, String>),
     StatusBarSessionUsageLoaded {
+        connection: u64,
         session_id: String,
         result: Result<UsageSessionSummary, String>,
     },
@@ -874,6 +889,22 @@ impl BackendMsg {
                 ..
             }
             | Self::SessionModelPatchFailed {
+                connection: generation,
+                ..
+            }
+            | Self::SessionCompacted {
+                connection: generation,
+                ..
+            }
+            | Self::UsageSessionLoaded {
+                connection: generation,
+                ..
+            }
+            | Self::StatusBarSessionUsageLoaded {
+                connection: generation,
+                ..
+            }
+            | Self::SessionCompactionPolicyPatched {
                 connection: generation,
                 ..
             }
@@ -2456,8 +2487,10 @@ impl BackendController {
     }
 
     pub fn compact_session(&self, session_id: String) {
-        let Some(client) = self.client_slot.lock().expect("client").clone() else {
+        let connection = self.connection_generation();
+        let Some(client) = self.client_for_view(connection) else {
             let _ = self.ui_tx.try_send(BackendMsg::SessionCompacted {
+                connection,
                 session_id,
                 result: Err("Desk 서버에 연결되지 않았습니다.".to_string()),
             });
@@ -2465,16 +2498,84 @@ impl BackendController {
         };
         let tx = self.ui_tx.clone();
         let rt_slot = self.realtime_slot.clone();
+        let active_connection = self.realtime_gen.clone();
         self.runtime.spawn(async move {
             let result = match client.compact_session(&session_id).await {
                 Ok(()) => {
-                    refresh_snapshot_and_emit(&client, &rt_slot, &tx).await;
+                    refresh_connection_snapshot(
+                        &client,
+                        &rt_slot,
+                        &tx,
+                        Some((&active_connection, connection)),
+                    )
+                    .await;
+                    let usage_result = client
+                        .get_usage_session(&session_id)
+                        .await
+                        .map_err(|err| err.to_string());
+                    let _ = tx
+                        .send(BackendMsg::StatusBarSessionUsageLoaded {
+                            connection,
+                            session_id: session_id.clone(),
+                            result: usage_result,
+                        })
+                        .await;
                     Ok(())
                 }
                 Err(err) => Err(err.to_string()),
             };
             let _ = tx
-                .send(BackendMsg::SessionCompacted { session_id, result })
+                .send(BackendMsg::SessionCompacted {
+                    connection,
+                    session_id,
+                    result,
+                })
+                .await;
+        });
+    }
+
+    pub fn update_session_compaction_policy(
+        &self,
+        connection: u64,
+        session_id: String,
+        request: UpdateSessionRequest,
+    ) {
+        let Some(client) = self.client_for_view(connection) else {
+            let _ = self
+                .ui_tx
+                .try_send(BackendMsg::SessionCompactionPolicyPatched {
+                    connection,
+                    session_id,
+                    result: Err("Desk 서버에 연결되지 않았습니다.".to_string()),
+                });
+            return;
+        };
+        let tx = self.ui_tx.clone();
+        let rt_slot = self.realtime_slot.clone();
+        let active_connection = self.realtime_gen.clone();
+        self.runtime.spawn(async move {
+            let result = match client.update_session(&session_id, &request).await {
+                Ok(_) => {
+                    refresh_connection_snapshot(
+                        &client,
+                        &rt_slot,
+                        &tx,
+                        Some((&active_connection, connection)),
+                    )
+                    .await;
+                    client
+                        .get_usage_session(&session_id)
+                        .await
+                        .map_err(|err| err.to_string())
+                }
+                Err(err) => Err(err.to_string()),
+            };
+            let _ = tx
+                .send(BackendMsg::SessionCompactionPolicyPatched {
+                    connection,
+                    session_id,
+                    result,
+                })
                 .await;
         });
     }
@@ -3253,6 +3354,17 @@ impl BackendController {
                 Some((&active_connection, connection)),
             )
             .await;
+            let usage_result = client
+                .get_usage_session(&session_id)
+                .await
+                .map_err(|err| err.to_string());
+            let _ = tx
+                .send(BackendMsg::StatusBarSessionUsageLoaded {
+                    connection,
+                    session_id: session_id.clone(),
+                    result: usage_result,
+                })
+                .await;
             let _ = tx
                 .send(BackendMsg::SessionModelPatched {
                     connection,
@@ -6458,8 +6570,10 @@ impl BackendController {
     ) {
         let from = query.from.clone();
         let to = query.to.clone();
-        let Some(client) = self.current_desk_client() else {
+        let connection = self.connection_generation();
+        let Some(client) = self.client_for_view(connection) else {
             let _ = self.ui_tx.try_send(BackendMsg::UsageSessionLoaded {
+                connection,
                 session_id,
                 request_gen,
                 from,
@@ -6476,6 +6590,7 @@ impl BackendController {
                 .map_err(|err| err.to_string());
             let _ = tx
                 .send(BackendMsg::UsageSessionLoaded {
+                    connection,
                     session_id,
                     request_gen,
                     from,
@@ -6487,7 +6602,8 @@ impl BackendController {
     }
 
     pub fn refresh_status_bar_session_usage(&self, session_id: String) {
-        let Some(client) = self.current_desk_client() else {
+        let connection = self.connection_generation();
+        let Some(client) = self.client_for_view(connection) else {
             return;
         };
         let tx = self.ui_tx.clone();
@@ -6498,6 +6614,7 @@ impl BackendController {
                 .map_err(|err| err.to_string());
             let _ = tx
                 .send(BackendMsg::StatusBarSessionUsageLoaded {
+                    connection,
                     session_id,
                     result: res,
                 })
@@ -7663,11 +7780,7 @@ impl BackendController {
         self.runtime.spawn(async move {
             match client.create_room(&req).await {
                 Ok(room) => {
-                    let room_id = room.room_id.clone();
                     let _ = tx.send(BackendMsg::RoomCreated(Ok(room))).await;
-                    if let Ok(detail) = client.get_room(&room_id).await {
-                        let _ = tx.send(BackendMsg::RoomDetailLoaded(Ok(detail))).await;
-                    }
                     if let Ok(rooms) = client.list_rooms(None).await {
                         let _ = tx.send(BackendMsg::RoomsLoaded(Ok(rooms))).await;
                     }
@@ -7758,11 +7871,7 @@ impl BackendController {
 
             match client.create_room(&room_req).await {
                 Ok(room) => {
-                    let room_id = room.room_id.clone();
                     let _ = tx.send(BackendMsg::RoomCreated(Ok(room))).await;
-                    if let Ok(detail) = client.get_room(&room_id).await {
-                        let _ = tx.send(BackendMsg::RoomDetailLoaded(Ok(detail))).await;
-                    }
                     if let Ok(rooms) = client.list_rooms(None).await {
                         let _ = tx.send(BackendMsg::RoomsLoaded(Ok(rooms))).await;
                     }
@@ -7775,7 +7884,8 @@ impl BackendController {
     }
 
     pub fn load_room(&self, room_id: String) {
-        let Some(client) = self.client_slot.lock().expect("client").clone() else {
+        let generation = self.connection_generation();
+        let Some(client) = self.client_for_view(generation) else {
             return;
         };
         let tx = self.ui_tx.clone();
@@ -7784,6 +7894,22 @@ impl BackendController {
                 client.get_room(&room_id),
                 client.list_room_messages_page(&room_id, None, 40),
             );
+            if let Ok(detail) = &res {
+                let scope = detail.room.room_send_scope.clone().unwrap_or_default();
+                let scope = crate::room_outbox::Session::new(&client, scope, generation);
+                let pending = crate::room_outbox::preview(scope.clone())
+                    .await
+                    .map_err(|err| err.to_string());
+                let _ = tx
+                    .send(BackendMsg::RoomDelivery {
+                        generation,
+                        room_id: room_id.clone(),
+                        scope,
+                        pending,
+                        result: None,
+                    })
+                    .await;
+            }
             let _ = tx
                 .send(BackendMsg::RoomDetailLoaded(res.map_err(|e| e.to_string())))
                 .await;
@@ -7882,65 +8008,34 @@ impl BackendController {
         });
     }
 
-    pub fn send_room_message(&self, room_id: String, content: String, turn_seq: Option<i64>) {
-        self.send_room_message_with_options(
-            room_id,
-            SendRoomMessageRequest {
-                content,
-                sender_bot_id: None,
-                turn_seq,
-                send_mode: None,
-                resume: None,
-                deep_drill: None,
-                reply_target: None,
-                attachments: Vec::new(),
-            },
-        );
-    }
-
-    pub fn send_room_message_with_options(&self, room_id: String, req: SendRoomMessageRequest) {
-        self.send_room_message_with_options_and_attachments(room_id, req, Vec::new());
-    }
-
-    pub fn send_room_message_with_options_and_attachments(
+    pub fn send_room_message(
         &self,
         room_id: String,
-        mut req: SendRoomMessageRequest,
-        attachments: Vec<crate::composer::ComposerAttachment>,
+        mut scope: crate::room_outbox::Session,
+        action: crate::room_outbox::Action,
     ) {
-        let Some(client) = self.client_slot.lock().expect("client").clone() else {
-            return;
-        };
+        let generation = scope.generation;
+        let client = self.client_for_view(generation);
+        let epoch = self.realtime_gen.clone();
         let tx = self.ui_tx.clone();
         self.runtime.spawn(async move {
-            if !attachments.is_empty() {
-                match tokio::task::spawn_blocking(move || {
-                    crate::composer::build_protocol_attachments(&attachments)
+            let result =
+                crate::room_outbox::deliver(client.as_ref(), &room_id, &mut scope, action, &epoch)
+                    .await
+                    .map_err(|err| err.to_string());
+            let pending = crate::room_outbox::preview(scope.clone())
+                .await
+                .map_err(|err| err.to_string());
+            scope.revision = std::time::Instant::now();
+            let _ = tx
+                .send(BackendMsg::RoomDelivery {
+                    generation,
+                    room_id,
+                    scope,
+                    pending,
+                    result: Some(result),
                 })
-                .await
-                {
-                    Ok(Ok(encoded)) => {
-                        req.attachments = encoded;
-                    }
-                    Ok(Err(err)) => {
-                        let _ = tx.send(BackendMsg::RoomActionResult(Err(err))).await;
-                        return;
-                    }
-                    Err(err) => {
-                        let _ = tx
-                            .send(BackendMsg::RoomActionResult(Err(format!(
-                                "첨부 파일 인코딩에 실패했습니다: {err}"
-                            ))))
-                            .await;
-                        return;
-                    }
-                }
-            }
-            let res = client
-                .send_room_message(&room_id, &req)
-                .await
-                .map_err(|e| e.to_string());
-            let _ = tx.send(BackendMsg::RoomActionResult(res)).await;
+                .await;
         });
     }
 
@@ -11209,6 +11304,29 @@ mod tests {
     #[test]
     fn quota_replies_from_the_previous_connection_are_ignored() {
         for message in [
+            BackendMsg::StatusBarSessionUsageLoaded {
+                connection: 3,
+                session_id: "same-session-id".into(),
+                result: Ok(Default::default()),
+            },
+            BackendMsg::UsageSessionLoaded {
+                connection: 3,
+                session_id: "same-session-id".into(),
+                request_gen: 1,
+                from: None,
+                to: None,
+                result: Ok(Default::default()),
+            },
+            BackendMsg::SessionCompacted {
+                connection: 3,
+                session_id: "same-session-id".into(),
+                result: Ok(()),
+            },
+            BackendMsg::SessionCompactionPolicyPatched {
+                connection: 3,
+                session_id: "same-session-id".into(),
+                result: Ok(Default::default()),
+            },
             BackendMsg::ProviderAccountsLoaded(3, 1, Err("server A".into())),
             BackendMsg::UsageLimitsLoaded(3, 1, Err("server A".into())),
             BackendMsg::UsageServerLimitsLoaded(3, 1, Err("server A".into())),

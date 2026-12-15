@@ -6,8 +6,9 @@ use std::fs::{self, OpenOptions};
 use std::io::{Read, Write};
 use std::net::IpAddr;
 use std::path::{Component, Path, PathBuf};
+use std::process::Stdio;
 use std::sync::{Arc, Mutex};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use af_desk_db::{ConsumeLspInstallCasInput, DeskDb, LspInstallCasOutcome, StoredLspInstallIntent};
 use http::StatusCode;
@@ -21,11 +22,15 @@ use url::{Host, Url};
 use uuid::Uuid;
 
 use super::LspError;
+use crate::vault::scrub_child_command_env;
 
 const INTENT_TTL_MS: u64 = 15 * 60 * 1000;
 const MAX_PENDING_INTENTS: usize = 64;
 const MAX_ARTIFACT_BYTES: u64 = 512 * 1024 * 1024;
 const HASH_STREAM_CHUNK_BYTES: usize = 64 * 1024;
+const VERSION_PROBE_TIMEOUT_MS: u64 = 2_000;
+const DIRECT_DOWNLOAD_ENV: &str = "AFDESK_LSP_DIRECT_DOWNLOAD";
+pub const LSP_REDISCOVER_ENDPOINT: &str = "/api/lsp/rediscover";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -102,6 +107,89 @@ impl LspLanguage {
     pub fn all() -> &'static [Self] {
         &[Self::Rust, Self::TypeScript, Self::Kotlin, Self::Swift]
     }
+
+    pub fn required_runtime(self) -> Option<&'static str> {
+        match self {
+            Self::Rust => Some("rustup/cargo"),
+            Self::TypeScript => Some("node"),
+            Self::Kotlin => Some("java"),
+            Self::Swift => Some("xcode-clt/swift"),
+        }
+    }
+
+    pub fn manual_install_guide(self) -> ManualInstallGuide {
+        match self {
+            Self::Rust => ManualInstallGuide {
+                official_url: "https://rust-analyzer.github.io/manual.html#installation".to_string(),
+                recommended_command: "rustup component add rust-analyzer".to_string(),
+                reason: "Install rust-analyzer via rustup or an approved pinned GitHub release"
+                    .to_string(),
+                rediscover_endpoint: LSP_REDISCOVER_ENDPOINT.to_string(),
+            },
+            Self::TypeScript => ManualInstallGuide {
+                official_url:
+                    "https://github.com/typescript-language-server/typescript-language-server#installing"
+                        .to_string(),
+                recommended_command: "npm install -g typescript typescript-language-server"
+                    .to_string(),
+                reason: "Requires Node.js runtime; Desk never runs global package installs automatically"
+                    .to_string(),
+                rediscover_endpoint: LSP_REDISCOVER_ENDPOINT.to_string(),
+            },
+            Self::Kotlin => ManualInstallGuide {
+                official_url: "https://github.com/Kotlin/kotlin-lsp".to_string(),
+                recommended_command: "Install JDK and official Kotlin/kotlin-lsp release"
+                    .to_string(),
+                reason: "Requires a compatible Java runtime (JDK/JBR) and official Kotlin LSP release"
+                    .to_string(),
+                rediscover_endpoint: LSP_REDISCOVER_ENDPOINT.to_string(),
+            },
+            Self::Swift => ManualInstallGuide {
+                official_url: "https://www.swift.org/install/".to_string(),
+                recommended_command: if cfg!(target_os = "macos") {
+                    "xcode-select --install".to_string()
+                } else {
+                    "Install the official Swift toolchain from swift.org".to_string()
+                },
+                reason: "sourcekit-lsp is distributed with Xcode Command Line Tools / Swift toolchain and is not redistributed directly by Desk"
+                    .to_string(),
+                rediscover_endpoint: LSP_REDISCOVER_ENDPOINT.to_string(),
+            },
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CompatibilityState {
+    Compatible,
+    NotInstalled,
+    Incompatible,
+    UnsupportedPlatform,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ManualInstallGuide {
+    pub official_url: String,
+    pub recommended_command: String,
+    pub reason: String,
+    pub rediscover_endpoint: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HostDiscoveryReport {
+    pub installed: bool,
+    pub binary_path: Option<String>,
+    pub origin: Option<BinaryOrigin>,
+    pub compatibility: CompatibilityState,
+    pub compatibility_reason: Option<String>,
+    pub detected_version: Option<String>,
+    pub required_runtime: Option<String>,
+    pub runtime_available: bool,
+    pub direct_install_supported: bool,
+    pub manual_guide: ManualInstallGuide,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -124,25 +212,490 @@ pub fn discover_installed_binary(
     language: LspLanguage,
     path_override: Option<&OsString>,
 ) -> Option<DiscoveredBinary> {
-    if let Some(path_var) = path_override.cloned().or_else(|| env::var_os("PATH")) {
-        let bin_name = language.server_name();
-        for dir in env::split_paths(&path_var) {
-            if !dir.is_absolute() {
-                continue;
-            }
-            let candidate = dir.join(bin_name);
-            if is_valid_executable_binary(&candidate) {
-                return Some(DiscoveredBinary {
-                    path: candidate,
-                    origin: BinaryOrigin::HostPath,
-                });
-            }
-        }
+    if let Some(host_bin) = find_host_binary(language, path_override) {
+        return Some(DiscoveredBinary {
+            path: host_bin,
+            origin: BinaryOrigin::HostPath,
+        });
     }
     find_managed_binary(data_dir, language).map(|managed| DiscoveredBinary {
         path: managed,
         origin: BinaryOrigin::ManagedToolDir,
     })
+}
+
+fn find_host_binary(language: LspLanguage, path_override: Option<&OsString>) -> Option<PathBuf> {
+    if let Some(found) = find_executable_in_path(language.server_name(), path_override) {
+        return Some(found);
+    }
+    if path_override.is_none() && language == LspLanguage::Swift && cfg!(target_os = "macos") {
+        let clt = PathBuf::from("/Library/Developer/CommandLineTools/usr/bin/sourcekit-lsp");
+        if is_valid_executable_binary(&clt) {
+            return Some(clt);
+        }
+    }
+    None
+}
+
+fn find_executable_in_path(bin_name: &str, path_override: Option<&OsString>) -> Option<PathBuf> {
+    let path_var = path_override.cloned().or_else(|| env::var_os("PATH"))?;
+    for dir in env::split_paths(&path_var) {
+        if !dir.is_absolute() {
+            continue;
+        }
+        let candidate = dir.join(bin_name);
+        if is_valid_executable_binary(&candidate) {
+            return Some(candidate);
+        }
+    }
+    None
+}
+
+pub fn check_host_runtime_available(
+    language: LspLanguage,
+    path_override: Option<&OsString>,
+) -> bool {
+    match language {
+        LspLanguage::Rust => {
+            find_executable_in_path("cargo", path_override).is_some()
+                || find_executable_in_path("rustc", path_override).is_some()
+        }
+        LspLanguage::TypeScript => find_executable_in_path("node", path_override).is_some(),
+        LspLanguage::Kotlin => {
+            if find_executable_in_path("java", path_override).is_some() {
+                return true;
+            }
+            if path_override.is_none()
+                && let Some(java_home) = env::var_os("JAVA_HOME")
+            {
+                let candidate = PathBuf::from(java_home).join("bin").join("java");
+                if is_valid_executable_binary(&candidate) {
+                    return true;
+                }
+            }
+            false
+        }
+        LspLanguage::Swift => {
+            if cfg!(not(target_os = "macos")) {
+                return false;
+            }
+            find_executable_in_path("swift", path_override).is_some()
+                || find_host_binary(LspLanguage::Swift, path_override).is_some()
+        }
+    }
+}
+
+pub fn is_direct_install_supported_for_host(
+    language: LspLanguage,
+    runtime_available: bool,
+) -> bool {
+    match language {
+        LspLanguage::Rust => cfg!(any(target_os = "macos", target_os = "linux")),
+        LspLanguage::TypeScript => runtime_available,
+        LspLanguage::Kotlin => runtime_available,
+        LspLanguage::Swift => false,
+    }
+}
+
+fn drain_bounded_pipe<R: Read + Send + 'static>(
+    mut reader: R,
+    cap: usize,
+) -> std::thread::JoinHandle<Vec<u8>> {
+    std::thread::spawn(move || {
+        let mut out = Vec::new();
+        let mut chunk = [0u8; 4096];
+        loop {
+            match reader.read(&mut chunk) {
+                Ok(0) | Err(_) => break,
+                Ok(n) => {
+                    if out.len() < cap {
+                        let take = (cap - out.len()).min(n);
+                        out.extend_from_slice(&chunk[..take]);
+                    }
+                }
+            }
+        }
+        out
+    })
+}
+
+fn probe_binary_compatibility(
+    language: LspLanguage,
+    binary: &Path,
+    path_override: Option<&OsString>,
+) -> Result<Option<String>, String> {
+    let mut cmd = std::process::Command::new(binary);
+    cmd.arg("--version")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    super::process::apply_safe_std_child_env(&mut cmd, path_override);
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        cmd.process_group(0);
+    }
+    let Ok(mut child) = cmd.spawn() else {
+        return Err("binary_probe_spawn_failed".to_string());
+    };
+    let mut pgid_guard = crate::providers::drivers::ProcessGroupGuard::new(
+        Some(child.id()),
+        Duration::from_millis(200),
+    );
+    let out_handle = child
+        .stdout
+        .take()
+        .map(|stdout| drain_bounded_pipe(stdout, 4096));
+    let err_handle = child
+        .stderr
+        .take()
+        .map(|stderr| drain_bounded_pipe(stderr, 4096));
+    let deadline = std::time::Instant::now() + Duration::from_millis(VERSION_PROBE_TIMEOUT_MS);
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                pgid_guard.disarm();
+                let out_buf = out_handle.and_then(|h| h.join().ok()).unwrap_or_default();
+                let err_buf = err_handle.and_then(|h| h.join().ok()).unwrap_or_default();
+                let combined = format!(
+                    "{}\n{}",
+                    String::from_utf8_lossy(&out_buf),
+                    String::from_utf8_lossy(&err_buf)
+                );
+                let lower = combined.to_ascii_lowercase();
+                if language == LspLanguage::Rust
+                    && (lower.contains("unknown binary")
+                        || lower.contains("no default toolchain")
+                        || lower.contains("not installed"))
+                {
+                    return Err("broken_rustup_proxy".to_string());
+                }
+                if !status.success() {
+                    return Err(format!(
+                        "binary_probe_failed:exit_{}",
+                        status.code().unwrap_or(-1)
+                    ));
+                }
+                let first_line = String::from_utf8_lossy(&out_buf)
+                    .lines()
+                    .find(|l| !l.trim().is_empty())
+                    .map(|l| l.trim().chars().take(120).collect::<String>());
+                return Ok(first_line);
+            }
+            Ok(None) => {
+                if std::time::Instant::now() >= deadline {
+                    drop(pgid_guard);
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    let _ = out_handle.map(|h| h.join());
+                    let _ = err_handle.map(|h| h.join());
+                    return Err("binary_probe_timeout".to_string());
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            Err(_) => {
+                drop(pgid_guard);
+                let _ = child.kill();
+                let _ = child.wait();
+                let _ = out_handle.map(|h| h.join());
+                let _ = err_handle.map(|h| h.join());
+                return Err("binary_probe_wait_failed".to_string());
+            }
+        }
+    }
+}
+
+fn fast_stat_discovery_report(
+    language: LspLanguage,
+    path_override: Option<&OsString>,
+    discovered: Option<DiscoveredBinary>,
+) -> HostDiscoveryReport {
+    let manual_guide = language.manual_install_guide();
+    let required_runtime = language.required_runtime().map(ToString::to_string);
+    let runtime_available = check_host_runtime_available(language, path_override);
+    let direct_install_supported =
+        is_direct_install_supported_for_host(language, runtime_available);
+
+    if language == LspLanguage::Swift && cfg!(not(target_os = "macos")) {
+        return HostDiscoveryReport {
+            installed: false,
+            binary_path: None,
+            origin: None,
+            compatibility: CompatibilityState::UnsupportedPlatform,
+            compatibility_reason: Some("unsupported_platform:sourcekit_macos_only".to_string()),
+            detected_version: None,
+            required_runtime,
+            runtime_available: false,
+            direct_install_supported: false,
+            manual_guide,
+        };
+    }
+
+    if let Some(found) = discovered {
+        if matches!(language, LspLanguage::TypeScript | LspLanguage::Kotlin) && !runtime_available {
+            let missing_rt = if language == LspLanguage::TypeScript {
+                "missing_runtime:node"
+            } else {
+                "missing_runtime:java"
+            };
+            return HostDiscoveryReport {
+                installed: false,
+                binary_path: Some(found.path.display().to_string()),
+                origin: Some(found.origin),
+                compatibility: CompatibilityState::Incompatible,
+                compatibility_reason: Some(missing_rt.to_string()),
+                detected_version: None,
+                required_runtime,
+                runtime_available,
+                direct_install_supported: false,
+                manual_guide,
+            };
+        }
+        return HostDiscoveryReport {
+            installed: true,
+            binary_path: Some(found.path.display().to_string()),
+            origin: Some(found.origin),
+            compatibility: CompatibilityState::Compatible,
+            compatibility_reason: None,
+            detected_version: None,
+            required_runtime,
+            runtime_available,
+            direct_install_supported,
+            manual_guide,
+        };
+    }
+
+    HostDiscoveryReport {
+        installed: false,
+        binary_path: None,
+        origin: None,
+        compatibility: CompatibilityState::NotInstalled,
+        compatibility_reason: None,
+        detected_version: None,
+        required_runtime,
+        runtime_available,
+        direct_install_supported,
+        manual_guide,
+    }
+}
+
+pub fn probe_server_host(
+    data_dir: &Path,
+    language: LspLanguage,
+    path_override: Option<&OsString>,
+    override_binary: Option<&Path>,
+) -> HostDiscoveryReport {
+    let manual_guide = language.manual_install_guide();
+    let required_runtime = language.required_runtime().map(ToString::to_string);
+    let runtime_available = check_host_runtime_available(language, path_override);
+    let direct_install_supported =
+        is_direct_install_supported_for_host(language, runtime_available);
+
+    if let Some(bin) = override_binary {
+        return HostDiscoveryReport {
+            installed: true,
+            binary_path: Some(bin.display().to_string()),
+            origin: Some(BinaryOrigin::ConfiguredOverride),
+            compatibility: CompatibilityState::Compatible,
+            compatibility_reason: None,
+            detected_version: None,
+            required_runtime,
+            runtime_available,
+            direct_install_supported,
+            manual_guide,
+        };
+    }
+
+    if language == LspLanguage::Swift && cfg!(not(target_os = "macos")) {
+        return HostDiscoveryReport {
+            installed: false,
+            binary_path: None,
+            origin: None,
+            compatibility: CompatibilityState::UnsupportedPlatform,
+            compatibility_reason: Some("unsupported_platform:sourcekit_macos_only".to_string()),
+            detected_version: None,
+            required_runtime,
+            runtime_available: false,
+            direct_install_supported: false,
+            manual_guide,
+        };
+    }
+
+    if let Some(host_bin) = find_host_binary(language, path_override) {
+        if matches!(language, LspLanguage::TypeScript | LspLanguage::Kotlin) && !runtime_available {
+            let missing_rt = if language == LspLanguage::TypeScript {
+                "missing_runtime:node"
+            } else {
+                "missing_runtime:java"
+            };
+            return HostDiscoveryReport {
+                installed: false,
+                binary_path: Some(host_bin.display().to_string()),
+                origin: Some(BinaryOrigin::HostPath),
+                compatibility: CompatibilityState::Incompatible,
+                compatibility_reason: Some(missing_rt.to_string()),
+                detected_version: None,
+                required_runtime,
+                runtime_available,
+                direct_install_supported: false,
+                manual_guide,
+            };
+        }
+        match probe_binary_compatibility(language, &host_bin, path_override) {
+            Ok(version) => {
+                return HostDiscoveryReport {
+                    installed: true,
+                    binary_path: Some(host_bin.display().to_string()),
+                    origin: Some(BinaryOrigin::HostPath),
+                    compatibility: CompatibilityState::Compatible,
+                    compatibility_reason: None,
+                    detected_version: version,
+                    required_runtime,
+                    runtime_available,
+                    direct_install_supported,
+                    manual_guide,
+                };
+            }
+            Err(reason) => {
+                if let Some(managed) = find_managed_binary(data_dir, language) {
+                    let managed_ver = managed
+                        .parent()
+                        .and_then(|p| p.file_name())
+                        .and_then(|s| s.to_str())
+                        .map(ToString::to_string);
+                    return HostDiscoveryReport {
+                        installed: true,
+                        binary_path: Some(managed.display().to_string()),
+                        origin: Some(BinaryOrigin::ManagedToolDir),
+                        compatibility: CompatibilityState::Compatible,
+                        compatibility_reason: None,
+                        detected_version: managed_ver,
+                        required_runtime,
+                        runtime_available,
+                        direct_install_supported,
+                        manual_guide,
+                    };
+                }
+                return HostDiscoveryReport {
+                    installed: false,
+                    binary_path: Some(host_bin.display().to_string()),
+                    origin: Some(BinaryOrigin::HostPath),
+                    compatibility: CompatibilityState::Incompatible,
+                    compatibility_reason: Some(reason),
+                    detected_version: None,
+                    required_runtime,
+                    runtime_available,
+                    direct_install_supported,
+                    manual_guide,
+                };
+            }
+        }
+    }
+
+    if let Some(managed) = find_managed_binary(data_dir, language) {
+        if matches!(language, LspLanguage::TypeScript | LspLanguage::Kotlin) && !runtime_available {
+            let missing_rt = if language == LspLanguage::TypeScript {
+                "missing_runtime:node"
+            } else {
+                "missing_runtime:java"
+            };
+            return HostDiscoveryReport {
+                installed: false,
+                binary_path: Some(managed.display().to_string()),
+                origin: Some(BinaryOrigin::ManagedToolDir),
+                compatibility: CompatibilityState::Incompatible,
+                compatibility_reason: Some(missing_rt.to_string()),
+                detected_version: None,
+                required_runtime,
+                runtime_available,
+                direct_install_supported: false,
+                manual_guide,
+            };
+        }
+        let managed_ver = managed
+            .parent()
+            .and_then(|p| p.file_name())
+            .and_then(|s| s.to_str())
+            .map(ToString::to_string);
+        return HostDiscoveryReport {
+            installed: true,
+            binary_path: Some(managed.display().to_string()),
+            origin: Some(BinaryOrigin::ManagedToolDir),
+            compatibility: CompatibilityState::Compatible,
+            compatibility_reason: None,
+            detected_version: managed_ver,
+            required_runtime,
+            runtime_available,
+            direct_install_supported,
+            manual_guide,
+        };
+    }
+
+    if has_corrupted_managed_binary(data_dir, language) {
+        return HostDiscoveryReport {
+            installed: false,
+            binary_path: None,
+            origin: Some(BinaryOrigin::ManagedToolDir),
+            compatibility: CompatibilityState::Incompatible,
+            compatibility_reason: Some("integrity_pin_invalid".to_string()),
+            detected_version: None,
+            required_runtime,
+            runtime_available,
+            direct_install_supported,
+            manual_guide,
+        };
+    }
+
+    let missing_reason = if matches!(language, LspLanguage::TypeScript | LspLanguage::Kotlin)
+        && !runtime_available
+    {
+        Some(if language == LspLanguage::TypeScript {
+            "missing_runtime:node".to_string()
+        } else {
+            "missing_runtime:java".to_string()
+        })
+    } else {
+        None
+    };
+
+    HostDiscoveryReport {
+        installed: false,
+        binary_path: None,
+        origin: None,
+        compatibility: CompatibilityState::NotInstalled,
+        compatibility_reason: missing_reason,
+        detected_version: None,
+        required_runtime,
+        runtime_available,
+        direct_install_supported,
+        manual_guide,
+    }
+}
+
+fn has_corrupted_managed_binary(data_dir: &Path, language: LspLanguage) -> bool {
+    let server_root = data_dir
+        .join("tools")
+        .join("lsp")
+        .join(language.server_name());
+    let Ok(entries) = fs::read_dir(&server_root) else {
+        return false;
+    };
+    for entry in entries.filter_map(Result::ok) {
+        let path = entry.path();
+        if !fs::symlink_metadata(&path)
+            .map(|m| !m.file_type().is_symlink() && m.is_dir())
+            .unwrap_or(false)
+        {
+            continue;
+        }
+        let candidate = path.join(language.server_name());
+        if is_valid_executable_binary(&candidate)
+            && verify_managed_binary_integrity(&candidate).is_err()
+        {
+            return true;
+        }
+    }
+    false
 }
 
 fn find_managed_binary(data_dir: &Path, language: LspLanguage) -> Option<PathBuf> {
@@ -165,11 +718,97 @@ fn find_managed_binary(data_dir: &Path, language: LspLanguage) -> Option<PathBuf
     versions.sort_by(|a, b| compare_version_desc(&a.0, &b.0));
     for (_, version_dir) in versions {
         let candidate = version_dir.join(language.server_name());
-        if is_valid_executable_binary(&candidate) {
-            return Some(candidate);
+        if !is_valid_executable_binary(&candidate) {
+            continue;
         }
+        if verify_managed_binary_integrity(&candidate).is_err() {
+            continue;
+        }
+        return Some(candidate);
     }
     None
+}
+
+pub fn cleanup_stale_partials_on_boot(data_dir: &Path) -> usize {
+    let tools_root = data_dir.join("tools").join("lsp");
+    let Ok(servers) = fs::read_dir(&tools_root) else {
+        return 0;
+    };
+    let mut removed = 0usize;
+    for server_entry in servers.filter_map(Result::ok) {
+        let server_dir = server_entry.path();
+        if !fs::symlink_metadata(&server_dir)
+            .map(|m| !m.file_type().is_symlink() && m.is_dir())
+            .unwrap_or(false)
+        {
+            continue;
+        }
+        let Ok(versions) = fs::read_dir(&server_dir) else {
+            continue;
+        };
+        for ver_entry in versions.filter_map(Result::ok) {
+            let ver_dir = ver_entry.path();
+            if !fs::symlink_metadata(&ver_dir)
+                .map(|m| !m.file_type().is_symlink() && m.is_dir())
+                .unwrap_or(false)
+            {
+                continue;
+            }
+            if let Ok(files) = fs::read_dir(&ver_dir) {
+                for file_entry in files.filter_map(Result::ok) {
+                    let file_path = file_entry.path();
+                    if file_path
+                        .file_name()
+                        .and_then(|s| s.to_str())
+                        .is_some_and(|name| name.ends_with(".partial"))
+                        && fs::remove_file(&file_path).is_ok()
+                    {
+                        removed = removed.saturating_add(1);
+                    }
+                }
+            }
+            if let Ok(mut remaining) = fs::read_dir(&ver_dir)
+                && remaining.next().is_none()
+            {
+                let _ = fs::remove_dir(&ver_dir);
+            }
+        }
+    }
+    removed
+}
+
+pub fn validate_archive_entry_path(
+    rel_path: &Path,
+    is_symlink: bool,
+    extracted_bytes: u64,
+) -> Result<(), LspError> {
+    if is_symlink {
+        return Err(LspError::new(
+            StatusCode::FORBIDDEN,
+            "archive_symlink_forbidden",
+            "Archive entries containing symbolic links are forbidden",
+        ));
+    }
+    if extracted_bytes > MAX_ARTIFACT_BYTES {
+        return Err(LspError::new(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "archive_size_limit_exceeded",
+            "Archive decompression size exceeds allowed artifact byte budget",
+        ));
+    }
+    if rel_path.is_absolute()
+        || rel_path
+            .components()
+            .any(|c| !matches!(c, Component::Normal(_)))
+        || rel_path.components().next().is_none()
+    {
+        return Err(LspError::new(
+            StatusCode::FORBIDDEN,
+            "archive_path_traversal_forbidden",
+            "Archive entry escapes isolated extraction directory",
+        ));
+    }
+    Ok(())
 }
 
 fn compare_version_desc(a: &str, b: &str) -> CmpOrdering {
@@ -350,14 +989,222 @@ impl InstallArtifactSource for StrictOfflineRejectSource {
     }
 }
 
+pub struct VerifiedHttpsArtifactSource;
+
+impl VerifiedHttpsArtifactSource {
+    pub fn default_transport() -> Arc<dyn InstallArtifactSource> {
+        if env::var(DIRECT_DOWNLOAD_ENV).ok().as_deref().map(str::trim) == Some("1") {
+            Arc::new(Self)
+        } else {
+            Arc::new(StrictOfflineRejectSource)
+        }
+    }
+}
+
+impl InstallArtifactSource for VerifiedHttpsArtifactSource {
+    fn fetch_to_partial<'a>(
+        &'a self,
+        source: &'a InstallSourceSpec,
+        partial_path: &'a Path,
+        cancel_rx: &'a mut watch::Receiver<bool>,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<u64, LspError>> + Send + 'a>>
+    {
+        let source = source.clone();
+        let partial = partial_path.to_path_buf();
+        Box::pin(async move {
+            let allowed_any = LspLanguage::all()
+                .iter()
+                .any(|&lang| validate_official_source(lang, &source).is_ok());
+            if !allowed_any {
+                return Err(LspError::new(
+                    StatusCode::FORBIDDEN,
+                    "untrusted_source_host",
+                    "Artifact URL failed official allowlist re-validation before download",
+                ));
+            }
+            if *cancel_rx.borrow() {
+                return Err(LspError::new(
+                    StatusCode::CONFLICT,
+                    "install_cancelled",
+                    "LSP installation cancelled before download started",
+                ));
+            }
+            let mut cmd = tokio::process::Command::new("curl");
+            let max_filesize = MAX_ARTIFACT_BYTES.to_string();
+            cmd.args([
+                "--proto",
+                "=https",
+                "--proto-redir",
+                "=https",
+                "--max-redirs",
+                "0",
+                "--connect-timeout",
+                "10",
+                "--max-time",
+                "120",
+                "--max-filesize",
+                max_filesize.as_str(),
+                "--fail",
+                "--silent",
+                "--show-error",
+                "--output",
+            ])
+            .arg(&partial)
+            .arg("--")
+            .arg(source.https_url.trim())
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .kill_on_drop(true);
+            scrub_child_command_env(&mut cmd);
+            #[cfg(unix)]
+            {
+                cmd.process_group(0);
+            }
+            let mut child = cmd.spawn().map_err(|_| {
+                LspError::new(
+                    StatusCode::BAD_GATEWAY,
+                    "download_transport_unavailable",
+                    "Could not start verified HTTPS download transport",
+                )
+            })?;
+            let child_pid = child.id();
+            let status = tokio::select! {
+                res = child.wait() => res.map_err(|_| {
+                    LspError::new(
+                        StatusCode::BAD_GATEWAY,
+                        "download_failed",
+                        "Failed waiting for verified HTTPS download",
+                    )
+                })?,
+                _ = cancel_rx.changed() => {
+                    reap_download_child(&mut child, child_pid).await;
+                    let _ = fs::remove_file(&partial);
+                    return Err(LspError::new(
+                        StatusCode::CONFLICT,
+                        "install_cancelled",
+                        "LSP installation cancelled during HTTPS download",
+                    ));
+                }
+            };
+            if !status.success() {
+                let _ = fs::remove_file(&partial);
+                return Err(LspError::new(
+                    StatusCode::BAD_GATEWAY,
+                    "download_failed",
+                    format!(
+                        "Verified HTTPS download exited with status {}",
+                        status.code().unwrap_or(-1)
+                    ),
+                ));
+            }
+            let meta = fs::metadata(&partial).map_err(|_| {
+                LspError::new(
+                    StatusCode::BAD_GATEWAY,
+                    "install_artifact_missing",
+                    "Downloaded partial artifact is missing",
+                )
+            })?;
+            Ok(meta.len())
+        })
+    }
+}
+
+async fn reap_download_child(child: &mut tokio::process::Child, pid: Option<u32>) {
+    let pgid = pid.filter(|&p| p > 1);
+    crate::providers::drivers::reap_child_process_group(pgid, Duration::from_millis(500)).await;
+    let _ = child.kill().await;
+    let _ = tokio::time::timeout(Duration::from_millis(500), child.wait()).await;
+}
+
+struct InProgressInstallGuard<'a> {
+    coord: &'a LspInstallCoordinator,
+    language: LspLanguage,
+    approval_id: String,
+    completed: bool,
+}
+
+impl<'a> InProgressInstallGuard<'a> {
+    fn try_acquire(
+        coord: &'a LspInstallCoordinator,
+        language: LspLanguage,
+        approval_id: String,
+    ) -> Result<Self, LspError> {
+        let mut guard = coord
+            .in_progress_servers
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if !guard.insert(language) {
+            return Err(LspError::new(
+                StatusCode::CONFLICT,
+                "install_already_in_progress",
+                "An installation for this language server is already in progress",
+            ));
+        }
+        Ok(Self {
+            coord,
+            language,
+            approval_id,
+            completed: false,
+        })
+    }
+
+    fn mark_completed(&mut self) {
+        self.completed = true;
+    }
+}
+
+impl Drop for InProgressInstallGuard<'_> {
+    fn drop(&mut self) {
+        self.coord
+            .active_cancels
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&self.approval_id);
+        self.coord
+            .in_progress_servers
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&self.language);
+        if !self.completed {
+            let mut states = self.coord.states.lock().unwrap_or_else(|e| e.into_inner());
+            if states.get(&self.language) == Some(&InstallLifecycleState::Installing) {
+                let fallback = if find_managed_binary(&self.coord.data_dir, self.language).is_some()
+                {
+                    InstallLifecycleState::Installed
+                } else {
+                    InstallLifecycleState::NotInstalled
+                };
+                states.insert(self.language, fallback);
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct IssuedProposalSurface {
+    pub surface_id: String,
+    pub template_id: String,
+    pub approval_id: String,
+    pub owner: String,
+    pub host: String,
+    pub root: String,
+    pub policy_generation: u64,
+    pub expires_at_ms: u64,
+    pub replay_only: bool,
+}
+
 pub struct LspInstallCoordinator {
     data_dir: PathBuf,
     db: Option<Arc<DeskDb>>,
     path_override: Option<OsString>,
     intents: Mutex<HashMap<String, PendingInstallIntent>>,
+    surface_issuances: Mutex<HashMap<String, IssuedProposalSurface>>,
     active_cancels: Mutex<HashMap<String, watch::Sender<bool>>>,
     in_progress_servers: Mutex<HashSet<LspLanguage>>,
     states: Mutex<BTreeMap<LspLanguage, InstallLifecycleState>>,
+    last_errors: Mutex<BTreeMap<LspLanguage, String>>,
+    discovery_cache: Mutex<BTreeMap<LspLanguage, HostDiscoveryReport>>,
     source: Arc<dyn InstallArtifactSource>,
 }
 
@@ -368,16 +1215,234 @@ impl LspInstallCoordinator {
         path_override: Option<OsString>,
         source: Arc<dyn InstallArtifactSource>,
     ) -> Self {
+        let _ = cleanup_stale_partials_on_boot(&data_dir);
         Self {
             data_dir,
             db,
             path_override,
             intents: Mutex::new(HashMap::new()),
+            surface_issuances: Mutex::new(HashMap::new()),
             active_cancels: Mutex::new(HashMap::new()),
             in_progress_servers: Mutex::new(HashSet::new()),
             states: Mutex::new(BTreeMap::new()),
+            last_errors: Mutex::new(BTreeMap::new()),
+            discovery_cache: Mutex::new(BTreeMap::new()),
             source,
         }
+    }
+
+    pub fn register_issued_surface(&self, surface: IssuedProposalSurface) {
+        let now = now_ms();
+        let mut guard = self
+            .surface_issuances
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        guard.retain(|_, existing| existing.expires_at_ms > now);
+        while guard.len() >= MAX_PENDING_INTENTS {
+            let Some(oldest) = guard
+                .iter()
+                .min_by_key(|(_, item)| item.expires_at_ms)
+                .map(|(k, _)| k.clone())
+            else {
+                break;
+            };
+            guard.remove(&oldest);
+        }
+        guard.insert(surface.surface_id.clone(), surface);
+    }
+
+    pub fn lookup_issued_surface(&self, surface_id: &str) -> Option<IssuedProposalSurface> {
+        self.surface_issuances
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(surface_id)
+            .cloned()
+    }
+
+    pub fn mark_surface_replay_only(&self, surface_id: &str) -> bool {
+        let mut guard = self
+            .surface_issuances
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some(surface) = guard.get_mut(surface_id) {
+            surface.replay_only = true;
+            return true;
+        }
+        false
+    }
+
+    pub fn mark_approval_surfaces_replay_only(&self, approval_id: &str) {
+        let mut guard = self
+            .surface_issuances
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        for surface in guard.values_mut() {
+            if surface.approval_id == approval_id {
+                surface.replay_only = true;
+            }
+        }
+    }
+
+    pub fn last_error_for(&self, language: LspLanguage) -> Option<String> {
+        self.last_errors
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&language)
+            .cloned()
+    }
+
+    pub fn discovery_report_for(
+        &self,
+        language: LspLanguage,
+        override_binary: Option<&Path>,
+    ) -> HostDiscoveryReport {
+        if override_binary.is_some() {
+            return probe_server_host(
+                &self.data_dir,
+                language,
+                self.path_override.as_ref(),
+                override_binary,
+            );
+        }
+        let host_bin = find_host_binary(language, self.path_override.as_ref());
+        let managed_bin = find_managed_binary(&self.data_dir, language);
+        let host_str = host_bin.as_ref().map(|p| p.display().to_string());
+        let managed_str = managed_bin.as_ref().map(|p| p.display().to_string());
+        if let Some(cached) = self
+            .discovery_cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&language)
+            .cloned()
+        {
+            let matches_disk = match cached.origin {
+                Some(BinaryOrigin::ManagedToolDir) => cached.binary_path == managed_str,
+                Some(BinaryOrigin::HostPath) => cached.binary_path == host_str,
+                _ => cached.binary_path.is_none() && host_str.is_none() && managed_str.is_none(),
+            };
+            if matches_disk {
+                return cached;
+            }
+        }
+        let discovered = match (host_bin, managed_bin) {
+            (Some(path), _) => Some(DiscoveredBinary {
+                path,
+                origin: BinaryOrigin::HostPath,
+            }),
+            (None, Some(path)) => Some(DiscoveredBinary {
+                path,
+                origin: BinaryOrigin::ManagedToolDir,
+            }),
+            (None, None) => None,
+        };
+        fast_stat_discovery_report(language, self.path_override.as_ref(), discovered)
+    }
+
+    pub async fn rediscover_all(&self) {
+        let data_dir = self.data_dir.clone();
+        let path_override = self.path_override.clone();
+        let probed = tokio::task::spawn_blocking(move || {
+            LspLanguage::all()
+                .iter()
+                .map(|&lang| {
+                    let report = probe_server_host(&data_dir, lang, path_override.as_ref(), None);
+                    (lang, report)
+                })
+                .collect::<Vec<_>>()
+        })
+        .await
+        .unwrap_or_default();
+        if !probed.is_empty() {
+            self.commit_rediscovered_reports(probed);
+        }
+    }
+
+    fn commit_rediscovered_reports(&self, probed: Vec<(LspLanguage, HostDiscoveryReport)>) {
+        self.last_errors
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
+        let mut cache = self
+            .discovery_cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        cache.clear();
+        let mut states = self.states.lock().unwrap_or_else(|e| e.into_inner());
+        for (lang, report) in probed {
+            let installed = report.installed;
+            cache.insert(lang, report);
+            let current = states.get(&lang).copied();
+            if matches!(
+                current,
+                Some(InstallLifecycleState::PendingApproval | InstallLifecycleState::Installing)
+            ) {
+                continue;
+            }
+            if installed {
+                states.insert(lang, InstallLifecycleState::Installed);
+            } else {
+                states.insert(lang, InstallLifecycleState::NotInstalled);
+            }
+        }
+    }
+
+    pub fn resolve_launch_binary(&self, language: LspLanguage) -> Option<DiscoveredBinary> {
+        let host_bin = find_host_binary(language, self.path_override.as_ref());
+        let managed_bin = find_managed_binary(&self.data_dir, language);
+        if let Some(host) = host_bin {
+            let host_str = host.display().to_string();
+            let cached = self
+                .discovery_cache
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(&language)
+                .cloned();
+            if let Some(report) = cached {
+                if report.origin == Some(BinaryOrigin::ManagedToolDir)
+                    && report.installed
+                    && let Some(managed) = managed_bin
+                {
+                    return Some(DiscoveredBinary {
+                        path: managed,
+                        origin: BinaryOrigin::ManagedToolDir,
+                    });
+                }
+                if report.origin == Some(BinaryOrigin::HostPath)
+                    && report.binary_path.as_deref() == Some(host_str.as_str())
+                    && report.compatibility == CompatibilityState::Incompatible
+                {
+                    return managed_bin.map(|managed| DiscoveredBinary {
+                        path: managed,
+                        origin: BinaryOrigin::ManagedToolDir,
+                    });
+                }
+                if report.origin == Some(BinaryOrigin::HostPath)
+                    && report.binary_path.as_deref() == Some(host_str.as_str())
+                    && report.installed
+                {
+                    return Some(DiscoveredBinary {
+                        path: host,
+                        origin: BinaryOrigin::HostPath,
+                    });
+                }
+            }
+            if managed_bin.is_some()
+                && probe_binary_compatibility(language, &host, self.path_override.as_ref()).is_err()
+            {
+                return managed_bin.map(|managed| DiscoveredBinary {
+                    path: managed,
+                    origin: BinaryOrigin::ManagedToolDir,
+                });
+            }
+            return Some(DiscoveredBinary {
+                path: host,
+                origin: BinaryOrigin::HostPath,
+            });
+        }
+        managed_bin.map(|managed| DiscoveredBinary {
+            path: managed,
+            origin: BinaryOrigin::ManagedToolDir,
+        })
     }
 
     pub fn state_for(&self, language: LspLanguage) -> InstallLifecycleState {
@@ -389,6 +1454,18 @@ impl LspInstallCoordinator {
             .copied()
         {
             return explicit;
+        }
+        if let Some(cached) = self
+            .discovery_cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&language)
+        {
+            return if cached.installed {
+                InstallLifecycleState::Installed
+            } else {
+                InstallLifecycleState::NotInstalled
+            };
         }
         if discover_installed_binary(&self.data_dir, language, self.path_override.as_ref())
             .is_some()
@@ -423,6 +1500,21 @@ impl LspInstallCoordinator {
                 StatusCode::NOT_IMPLEMENTED,
                 "unsupported_platform",
                 "sourcekit-lsp with Apple SDK requires macOS Xcode Command Line Tools",
+            ));
+        }
+        let runtime_ok = check_host_runtime_available(input.language, self.path_override.as_ref());
+        if !is_direct_install_supported_for_host(input.language, runtime_ok) {
+            let guide = input.language.manual_install_guide();
+            return Err(LspError::new(
+                StatusCode::UNPROCESSABLE_ENTITY,
+                "manual_install_required",
+                format!(
+                    "{}; follow {} ({}) then call {}",
+                    guide.reason,
+                    guide.official_url,
+                    guide.recommended_command,
+                    guide.rediscover_endpoint
+                ),
             ));
         }
         validate_pinned_version(&input.version)?;
@@ -513,6 +1605,7 @@ impl LspInstallCoordinator {
     }
 
     pub fn cancel_install(&self, approval_id: &str) -> Result<InstallLifecycleState, LspError> {
+        self.mark_approval_surfaces_replay_only(approval_id);
         let removed_db = self
             .db
             .as_deref()
@@ -534,12 +1627,16 @@ impl LspInstallCoordinator {
             return Ok(InstallLifecycleState::Cancelled);
         }
         if let Some(intent) = removed_mem {
-            self.set_state(intent.language, InstallLifecycleState::Cancelled);
+            self.restore_state_after_abort(intent.language, InstallLifecycleState::Cancelled, None);
             return Ok(InstallLifecycleState::Cancelled);
         }
         if let Some(stored) = removed_db {
             if let Ok(intent) = serde_json::from_str::<PendingInstallIntent>(&stored.payload_json) {
-                self.set_state(intent.language, InstallLifecycleState::Cancelled);
+                self.restore_state_after_abort(
+                    intent.language,
+                    InstallLifecycleState::Cancelled,
+                    None,
+                );
             }
             return Ok(InstallLifecycleState::Cancelled);
         }
@@ -569,21 +1666,25 @@ impl LspInstallCoordinator {
         request: InstallApprovalRequest,
     ) -> Result<InstallExecutionResult, LspError> {
         validate_owner_approval(&binding.owner, request.origin)?;
-        let intent =
-            self.consume_intent_cas(binding, &request.approval_id, &request.intent_hash)?;
-        {
-            let mut active = self
+        let preview_lang = self.peek_intent_language(&request.approval_id);
+        if let Some(lang) = preview_lang
+            && self
                 .in_progress_servers
                 .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            if !active.insert(intent.language) {
-                return Err(LspError::new(
-                    StatusCode::CONFLICT,
-                    "install_already_in_progress",
-                    "An installation for this language server is already in progress",
-                ));
-            }
+                .unwrap_or_else(|e| e.into_inner())
+                .contains(&lang)
+        {
+            return Err(LspError::new(
+                StatusCode::CONFLICT,
+                "install_already_in_progress",
+                "An installation for this language server is already in progress",
+            ));
         }
+        let intent =
+            self.consume_intent_cas(binding, &request.approval_id, &request.intent_hash)?;
+        self.mark_approval_surfaces_replay_only(&intent.approval_id);
+        let mut in_progress =
+            InProgressInstallGuard::try_acquire(self, intent.language, intent.approval_id.clone())?;
         let (cancel_tx, mut cancel_rx) = watch::channel(false);
         self.active_cancels
             .lock()
@@ -593,23 +1694,172 @@ impl LspInstallCoordinator {
 
         let result = self.execute_verified_install(&intent, &mut cancel_rx).await;
 
-        self.active_cancels
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove(&intent.approval_id);
-        self.in_progress_servers
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove(&intent.language);
+        in_progress.mark_completed();
+        drop(in_progress);
 
         match &result {
-            Ok(_) => self.set_state(intent.language, InstallLifecycleState::Installed),
-            Err(err) if err.code == "install_cancelled" => {
-                self.set_state(intent.language, InstallLifecycleState::Cancelled)
+            Ok(_) => {
+                self.last_errors
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .remove(&intent.language);
+                self.discovery_cache
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .remove(&intent.language);
+                self.set_state(intent.language, InstallLifecycleState::Installed);
             }
-            Err(_) => self.set_state(intent.language, InstallLifecycleState::NotInstalled),
+            Err(err) if err.code == "install_cancelled" => {
+                self.restore_state_after_abort(
+                    intent.language,
+                    InstallLifecycleState::Cancelled,
+                    Some(err.message.clone()),
+                );
+            }
+            Err(err) => {
+                self.restore_state_after_abort(
+                    intent.language,
+                    InstallLifecycleState::NotInstalled,
+                    Some(err.message.clone()),
+                );
+            }
         }
         result
+    }
+
+    pub fn peek_pending_intent(&self, approval_id: &str) -> Option<PendingInstallIntent> {
+        if let Some(intent) = self
+            .intents
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(approval_id)
+            .cloned()
+        {
+            return Some(intent);
+        }
+        if let Some(db) = &self.db
+            && let Ok(Some(stored)) = db.get_lsp_install_intent(approval_id)
+            && let Ok(intent) = serde_json::from_str::<PendingInstallIntent>(&stored.payload_json)
+        {
+            return Some(intent);
+        }
+        None
+    }
+
+    pub fn defer_install(
+        &self,
+        binding: &InstallBinding,
+        approval_id: &str,
+    ) -> Result<InstallLifecycleState, LspError> {
+        if !is_local_desktop_owner_actor(&binding.owner) {
+            return Err(LspError::new(
+                StatusCode::FORBIDDEN,
+                "owner_approval_required",
+                "Only the local desktop owner may defer LSP install proposals",
+            ));
+        }
+        let Some(intent) = self.peek_pending_intent(approval_id) else {
+            return Err(LspError::new(
+                StatusCode::NOT_FOUND,
+                "install_intent_not_found",
+                "No pending LSP install matches this approval ID",
+            ));
+        };
+        if intent.owner != binding.owner
+            || intent.host != binding.host
+            || intent.root != binding.root
+            || intent.policy_generation != binding.policy_generation
+        {
+            return Err(LspError::new(
+                StatusCode::CONFLICT,
+                "install_binding_mismatch",
+                "Install approval owner, host, root, or policy generation changed since preview",
+            ));
+        }
+        if intent.expires_at_ms <= now_ms() {
+            return Err(LspError::new(
+                StatusCode::CONFLICT,
+                "install_intent_expired_or_used",
+                "Install approval intent has expired",
+            ));
+        }
+        Ok(self.state_for(intent.language))
+    }
+
+    pub fn continue_without_lsp(
+        &self,
+        binding: &InstallBinding,
+        approval_id: Option<&str>,
+        language: Option<LspLanguage>,
+    ) -> Result<InstallLifecycleState, LspError> {
+        if !is_local_desktop_owner_actor(&binding.owner) {
+            return Err(LspError::new(
+                StatusCode::FORBIDDEN,
+                "owner_approval_required",
+                "Only the local desktop owner may dismiss LSP install proposals",
+            ));
+        }
+        if let Some(id) = approval_id.map(str::trim).filter(|s| !s.is_empty()) {
+            if let Some(intent) = self.peek_pending_intent(id) {
+                if intent.owner != binding.owner
+                    || intent.host != binding.host
+                    || intent.root != binding.root
+                    || intent.policy_generation != binding.policy_generation
+                {
+                    return Err(LspError::new(
+                        StatusCode::CONFLICT,
+                        "install_binding_mismatch",
+                        "Install approval owner, host, root, or policy generation changed since preview",
+                    ));
+                }
+                let _ = self.cancel_install(id);
+                let lang = intent.language;
+                if self.state_for(lang) == InstallLifecycleState::Installed
+                    || self.resolve_launch_binary(lang).is_some()
+                {
+                    self.set_state(lang, InstallLifecycleState::Installed);
+                } else {
+                    self.restore_state_after_abort(lang, InstallLifecycleState::NotInstalled, None);
+                }
+                return Ok(self.state_for(lang));
+            }
+            let _ = self.cancel_install(id);
+            if let Some(lang) = language {
+                return Ok(self.state_for(lang));
+            }
+            return Ok(InstallLifecycleState::NotInstalled);
+        }
+        if let Some(lang) = language {
+            return Ok(self.state_for(lang));
+        }
+        Ok(InstallLifecycleState::NotInstalled)
+    }
+
+    fn peek_intent_language(&self, approval_id: &str) -> Option<LspLanguage> {
+        self.peek_pending_intent(approval_id).map(|i| i.language)
+    }
+
+    fn restore_state_after_abort(
+        &self,
+        language: LspLanguage,
+        fallback_state: InstallLifecycleState,
+        error_msg: Option<String>,
+    ) {
+        if let Some(msg) = error_msg {
+            self.last_errors
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(language, msg);
+        }
+        self.discovery_cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&language);
+        if find_managed_binary(&self.data_dir, language).is_some() {
+            self.set_state(language, InstallLifecycleState::Installed);
+        } else {
+            self.set_state(language, fallback_state);
+        }
     }
 
     fn consume_intent_cas(
@@ -744,11 +1994,11 @@ impl LspInstallCoordinator {
             .fetch_to_partial(&intent.source, &partial, cancel_rx)
             .await;
         if let Err(err) = fetch_res {
-            cleanup_failed_install(&partial, &pin, &pin_partial, parent);
+            cleanup_failed_install(&partial, &pin_partial, parent);
             return Err(err);
         }
         if *cancel_rx.borrow() {
-            cleanup_failed_install(&partial, &pin, &pin_partial, parent);
+            cleanup_failed_install(&partial, &pin_partial, parent);
             return Err(LspError::new(
                 StatusCode::CONFLICT,
                 "install_cancelled",
@@ -760,15 +2010,27 @@ impl LspInstallCoordinator {
             match verify_partial_file(&partial, &intent.source.sha256, intent.source.size_bytes) {
                 Ok(verified) => verified,
                 Err(err) => {
-                    cleanup_failed_install(&partial, &pin, &pin_partial, parent);
+                    cleanup_failed_install(&partial, &pin_partial, parent);
                     return Err(err);
                 }
             };
 
+        let target_rel = intent
+            .target_path
+            .strip_prefix(parent)
+            .unwrap_or_else(|_| Path::new(&intent.server_name));
+        let partial_is_symlink = fs::symlink_metadata(&partial)
+            .map(|m| m.file_type().is_symlink())
+            .unwrap_or(true);
+        if let Err(err) = validate_archive_entry_path(target_rel, partial_is_symlink, actual_len) {
+            cleanup_failed_install(&partial, &pin_partial, parent);
+            return Err(err);
+        }
+
         if let Ok(existing_meta) = fs::symlink_metadata(&intent.target_path)
             && existing_meta.file_type().is_symlink()
         {
-            cleanup_failed_install(&partial, &pin, &pin_partial, parent);
+            cleanup_failed_install(&partial, &pin_partial, parent);
             return Err(LspError::new(
                 StatusCode::FORBIDDEN,
                 "symlink_target_forbidden",
@@ -776,20 +2038,11 @@ impl LspInstallCoordinator {
             ));
         }
 
-        if write_sha256_pin_sidecar_atomic(&pin, &pin_partial, &actual_sha).is_err() {
-            cleanup_failed_install(&partial, &pin, &pin_partial, parent);
-            return Err(LspError::new(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "install_pin_write_failed",
-                "Could not persist SHA-256 verification pin for installed LSP binary",
-            ));
-        }
-
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
             fs::set_permissions(&partial, fs::Permissions::from_mode(0o755)).map_err(|_| {
-                cleanup_failed_install(&partial, &pin, &pin_partial, parent);
+                cleanup_failed_install(&partial, &pin_partial, parent);
                 LspError::new(
                     StatusCode::INTERNAL_SERVER_ERROR,
                     "install_chmod_failed",
@@ -798,8 +2051,17 @@ impl LspInstallCoordinator {
             })?;
         }
 
+        if write_sha256_pin_sidecar_atomic(&pin, &pin_partial, &actual_sha).is_err() {
+            cleanup_failed_install(&partial, &pin_partial, parent);
+            return Err(LspError::new(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "install_pin_write_failed",
+                "Could not persist SHA-256 verification pin for installed LSP binary",
+            ));
+        }
+
         fs::rename(&partial, &intent.target_path).map_err(|_| {
-            cleanup_failed_install(&partial, &pin, &pin_partial, parent);
+            cleanup_failed_install(&partial, &pin_partial, parent);
             LspError::new(
                 StatusCode::INTERNAL_SERVER_ERROR,
                 "install_rename_failed",
@@ -1246,10 +2508,9 @@ fn verify_partial_file(
     Ok((actual_sha, actual_len))
 }
 
-fn cleanup_failed_install(partial: &Path, pin: &Path, pin_partial: &Path, parent_dir: &Path) {
+fn cleanup_failed_install(partial: &Path, pin_partial: &Path, parent_dir: &Path) {
     let _ = fs::remove_file(partial);
     let _ = fs::remove_file(pin_partial);
-    let _ = fs::remove_file(pin);
     if let Ok(mut entries) = fs::read_dir(parent_dir)
         && entries.next().is_none()
     {

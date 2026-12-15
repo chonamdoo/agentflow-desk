@@ -1,8 +1,9 @@
-import type { UpdateStatus } from "@codeden/contracts";
+import { CODEDEN_VERSION, type UpdateStatus } from "@codeden/contracts";
 import { screen } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { UpdateBanner } from "@/components/shell/update-banner";
 import { createMockClient } from "@/lib/api/mock";
+import { formatComboParts, SHORTCUTS } from "@/lib/shortcuts";
 import { SettingsPage } from "@/routes/settings";
 import { renderWithClient } from "./utils";
 
@@ -95,8 +96,36 @@ describe("update banner on a phone (#296)", () => {
 });
 
 describe("Settings > About on a phone (#296)", () => {
+  it("keeps the install button hidden when the reported update matches the web bundle", async () => {
+    const client = createMockClient();
+    vi.spyOn(client, "getUpdates").mockResolvedValue({ ...available, latest: CODEDEN_VERSION });
+    renderWithClient(<SettingsPage section="about" />, client, { withRouter: true });
+    expect(await screen.findByText("You're on the latest version.")).toBeTruthy();
+    expect(screen.getByTestId("update-check").dataset.phase).toBe("current");
+    expect(screen.queryByRole("button", { name: "Update now" })).toBeNull();
+    expect(screen.getByRole("button", { name: /Check now/ })).toBeTruthy();
+  });
+
   it("puts the logo above the text and wraps the update buttons together", async () => {
-    renderWithClient(<SettingsPage section="about" />, clientWithUpdate(), { withRouter: true });
+    const client = createMockClient();
+    const [major, minor, patch] = CODEDEN_VERSION.replace(/^[vV]/, "")
+      .split(/[.+-]/, 3)
+      .map(Number);
+    if (
+      major == null ||
+      minor == null ||
+      patch == null ||
+      ![major, minor, patch].every(Number.isInteger)
+    ) {
+      throw new Error(`Invalid web version ${CODEDEN_VERSION}`);
+    }
+    const latest = `${major}.${minor}.${patch + 1}`;
+    vi.spyOn(client, "getUpdates").mockResolvedValue({
+      ...available,
+      current: CODEDEN_VERSION,
+      latest,
+    });
+    renderWithClient(<SettingsPage section="about" />, client, { withRouter: true });
     const update = await screen.findByRole("button", { name: "Update now" });
     const about = screen.getByRole("heading", { name: "About" }).closest("section");
     // The logo had a column of its own beside the text, which squeezed the text on a phone.
@@ -105,12 +134,14 @@ describe("Settings > About on a phone (#296)", () => {
     // group, which starts with the filled "Update now" in line with the text.
     const check = screen.getByRole("button", { name: /Check now/ });
     expect(update.parentElement).toBe(check.parentElement);
-    expect(update.parentElement?.textContent).not.toContain("Version 0.7.2 is available.");
+    const message = `Version ${latest} is available.`;
+    expect(screen.getByTestId("update-check-status-text").textContent).toBe(message);
+    expect(update.parentElement?.textContent).not.toContain(message);
   });
 });
 
-describe("Settings layout, autonomy pick cards, and 19-shortcut table", () => {
-  it("renders the 212px settings rail, 4-level autonomy pick cards, and 19-shortcut dt tables", async () => {
+describe("Settings layout, autonomy pick cards, and shortcut table", () => {
+  it("renders the settings rail, four autonomy choices, and every registered shortcut", async () => {
     const client = createMockClient();
     const { unmount } = renderWithClient(<SettingsPage section="autonomy" />, client, {
       withRouter: true,
@@ -127,6 +158,35 @@ describe("Settings layout, autonomy pick cards, and 19-shortcut table", () => {
     const shortcuts = await screen.findByTestId("settings-shortcuts");
     const tables = shortcuts.querySelectorAll("table.dt");
     expect(tables).toHaveLength(4);
-    expect(shortcuts.querySelectorAll("table.dt tbody tr")).toHaveLength(19);
+    const rows = Array.from(shortcuts.querySelectorAll("table.dt tbody tr"));
+    expect(SHORTCUTS.map((item) => item.id)).toEqual(
+      expect.arrayContaining([
+        "palette",
+        "help",
+        "theme",
+        "settings",
+        "orchestrator",
+        "inbox",
+        "filterSidebar",
+        "sidebar",
+        "rightPanel",
+        "tab1",
+        "tab2",
+        "tab3",
+        "tab5",
+        "tab6",
+        "focusComposer",
+        "send",
+        "newline",
+        "stop",
+        "dictate",
+        "modelPicker",
+      ]),
+    );
+    expect(rows).toHaveLength(SHORTCUTS.length);
+    const filter = rows.find((row) => row.textContent?.includes("Focus sidebar filter"));
+    expect(Array.from(filter?.querySelectorAll("kbd") ?? [], (key) => key.textContent)).toEqual(
+      formatComboParts("mod+1"),
+    );
   });
 });

@@ -97,6 +97,14 @@ pub struct UpdateSessionRequest {
         deserialize_with = "crate::bots::deserialize_double_option"
     )]
     pub account_id: Option<Option<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auto_compact_mode: Option<String>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::bots::deserialize_double_option"
+    )]
+    pub auto_compact_threshold_percent: Option<Option<u8>>,
 }
 
 #[derive(Serialize)]
@@ -351,6 +359,7 @@ mod tests {
             model: Some(Some("gpt-6.2-sol".to_string())),
             effort: Some(Some("high".to_string())),
             account_id: Some(Some("codex-primary".to_string())),
+            ..Default::default()
         };
         let value = serde_json::to_value(&req).unwrap();
         assert_eq!(
@@ -368,6 +377,7 @@ mod tests {
             model: Some(None),
             effort: None,
             account_id: Some(None),
+            ..Default::default()
         };
         let cleared_val = serde_json::to_value(&cleared_account).unwrap();
         assert_eq!(
@@ -380,5 +390,43 @@ mod tests {
         );
         let decoded: UpdateSessionRequest = serde_json::from_value(cleared_val).unwrap();
         assert_eq!(decoded, cleared_account);
+    }
+
+    #[test]
+    fn update_session_request_serializes_auto_compact_modes() {
+        let custom = UpdateSessionRequest {
+            auto_compact_mode: Some("custom".to_string()),
+            auto_compact_threshold_percent: Some(Some(35)),
+            ..Default::default()
+        };
+        assert_eq!(
+            serde_json::to_value(&custom).unwrap(),
+            serde_json::json!({
+                "autoCompactMode": "custom",
+                "autoCompactThresholdPercent": 35,
+            })
+        );
+
+        let provider = UpdateSessionRequest {
+            auto_compact_mode: Some("provider".to_string()),
+            ..Default::default()
+        };
+        assert_eq!(
+            serde_json::to_value(&provider).unwrap(),
+            serde_json::json!({
+                "autoCompactMode": "provider",
+            })
+        );
+
+        let inherit = UpdateSessionRequest {
+            auto_compact_mode: Some("inherit".to_string()),
+            ..Default::default()
+        };
+        assert_eq!(
+            serde_json::to_value(&inherit).unwrap(),
+            serde_json::json!({
+                "autoCompactMode": "inherit",
+            })
+        );
     }
 }

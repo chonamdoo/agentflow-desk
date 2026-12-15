@@ -689,7 +689,7 @@ public struct RoomMessage: Identifiable, Codable, Sendable, Equatable, Hashable 
     public var durationBadgeKo: String? {
         guard let durationMs, durationMs > 0 else { return nil }
         let seconds = max(1, Int((Double(durationMs) / 1000.0).rounded()))
-        return "\(seconds)s 작업 완료"
+        return "\(seconds)초 소요"
     }
 
     public func withToolEvents(_ nextToolEvents: [BotToolActivity]) -> RoomMessage {
@@ -1248,8 +1248,8 @@ public struct RoomSummary: Identifiable, Sendable, Equatable, Hashable {
     public let members: [String]
     public let memberDetails: [RoomMemberDetail]
     public let messages: [RoomMessage]
-    public let activeChainTokensUsed: Int
-    public let activeChainTokenBudget: Int
+    public private(set) var activeChainTokensUsed: Int
+    public private(set) var activeChainTokenBudget: Int
     public let ownerCards: [RoomOwnerCard]
     public let workspacePath: String?
     public let workspaceLabel: String?
@@ -1363,6 +1363,14 @@ public struct RoomSummary: Identifiable, Sendable, Equatable, Hashable {
 
     public var isArchived: Bool {
         normalizedState == "ARCHIVED" || normalizedState == "CLOSED"
+    }
+
+    mutating func refreshCompletedUsage(from snapshot: RoomSummary) {
+        guard isCompleted, snapshot.isCompleted, id == snapshot.id,
+              activeChainId == snapshot.activeChainId, turnSeq == snapshot.turnSeq,
+              snapshot.hasTokenBudget else { return }
+        activeChainTokensUsed = snapshot.activeChainTokensUsed
+        activeChainTokenBudget = snapshot.activeChainTokenBudget
     }
 
     public var hasTokenBudget: Bool {
@@ -1671,6 +1679,40 @@ public enum RoomMentionParser {
                 || candidate.displayName.lowercased().contains(needle)
                 || candidate.botId.lowercased().contains(needle)
         }
+    }
+
+    private static let particles = [
+        "님에게", "님께", "님은", "님이", "에게", "에서", "으로", "한테", "이랑",
+        "님", "씨", "야", "아", "을", "를", "이", "가", "은", "는", "에", "로", "와", "과", "도", "만", "께", "의", "랑"
+    ]
+
+    private static func isPrefixBoundary(_ ch: Character) -> Bool {
+        ch.isWhitespace || "([\"'“‘「『".contains(ch)
+    }
+
+    private static func isSuffixBoundary(_ ch: Character) -> Bool {
+        if ch.isWhitespace { return true }
+        if ch.isASCII, ch.isPunctuation || ch.isSymbol { return !"_-@".contains(ch) }
+        return "。、，！？：；…—–·”’）」』〉》".contains(ch)
+    }
+
+    private static func endsMention(_ rest: Substring) -> Bool {
+        guard let first = rest.first, !isSuffixBoundary(first) else { return true }
+        return particles.contains { particle in
+            guard rest.hasPrefix(particle) else { return false }
+            return rest.dropFirst(particle.count).first.map(isSuffixBoundary) ?? true
+        }
+    }
+
+    public static func containsMention(slug: String, in text: String) -> Bool {
+        let token = "@" + slug
+        var searchStart = text.startIndex
+        while let found = text.range(of: token, options: .caseInsensitive, range: searchStart..<text.endIndex) {
+            let prefixOk = found.lowerBound == text.startIndex || isPrefixBoundary(text[text.index(before: found.lowerBound)])
+            if prefixOk && endsMention(text[found.upperBound...]) { return true }
+            searchStart = text.index(after: found.lowerBound)
+        }
+        return false
     }
 
     /// Replaces a trailing `@query` (or appends `@token `) with the chosen bot mention.

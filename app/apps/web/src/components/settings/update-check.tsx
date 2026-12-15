@@ -1,15 +1,25 @@
-import type { UpdateStatus } from "@codeden/contracts";
+import { CODEDEN_VERSION, type UpdateStatus } from "@codeden/contracts";
 import { useMutation, useQueryClient } from "@tanstack/react-query";
 import { RefreshCw, RotateCcw } from "lucide-react";
+import { useCallback, useRef } from "react";
 import { canUpdate } from "@/components/shell/update-banner";
 import { Button } from "@/components/ui/button";
 import { useClient } from "@/lib/api";
 import { installSelfUpdate, rollbackSelfUpdate } from "@/lib/api/updates-api";
 import { isCapabilityAvailable } from "@/lib/capabilities";
-import { useSnapshotData } from "@/lib/queries";
+import { useI18n } from "@/lib/i18n";
+import { useOptionalSnapshotData, useSnapshotData } from "@/lib/queries";
 import { updatesKey, useUpdates } from "@/lib/updates";
+import {
+  createUpdateCheckCoordinator,
+  evaluateWebUpdate,
+  isStrictSemver,
+  useBrowserOnline,
+  useUpdateNoticeStore,
+} from "@/lib/web-update-policy";
 
 function UpdateInstallButton({ busy }: { busy: boolean }) {
+  const { t } = useI18n();
   const client = useClient();
   const queryClient = useQueryClient();
   const install = useMutation({
@@ -18,7 +28,7 @@ function UpdateInstallButton({ busy }: { busy: boolean }) {
   });
   return (
     <Button size="xs" onClick={() => install.mutate()} disabled={busy}>
-      Update now
+      {t("settings.updateCheck.updateNow")}
     </Button>
   );
 }
@@ -45,77 +55,205 @@ function UpdateRollbackAction({ busy, rollbackLabel }: { busy: boolean; rollback
   );
 }
 
-export function UpdateCheck() {
+export function UpdateCheck({
+  webBundleVersion = CODEDEN_VERSION,
+}: {
+  webBundleVersion?: string;
+} = {}) {
+  const { t } = useI18n();
   const client = useClient();
   const queryClient = useQueryClient();
-  const { data } = useUpdates();
+  const { data, fetchStatus, error: queryError } = useUpdates();
   const capabilities = useSnapshotData((s) => s.capabilities, undefined);
+  const snapshotServerVersion = useOptionalSnapshotData((s) => s.serverVersion, null);
+  const settingsMode = useOptionalSnapshotData((s) => s.settings.updates.mode, "notify");
+  const online = useBrowserOnline();
+  const deferredVersion = useUpdateNoticeStore((s) => s.deferredVersion);
+  const lastSuccess = useUpdateNoticeStore((s) => s.lastSuccess);
+  const checkFailure = useUpdateNoticeStore((s) => s.checkFailure);
+  const recordSuccess = useUpdateNoticeStore((s) => s.recordSuccess);
+  const recordFailure = useUpdateNoticeStore((s) => s.recordFailure);
+  const clearFailure = useUpdateNoticeStore((s) => s.clearFailure);
   const selfUpdateAvailable = isCapabilityAvailable(capabilities, "app.self_update");
+  const coordinatorRef = useRef(createUpdateCheckCoordinator());
+  const rootRef = useCallback((_node: HTMLElement | null) => {
+    const coordinator = coordinatorRef.current;
+    return () => {
+      coordinator.invalidate();
+    };
+  }, []);
+
   const refresh = useMutation({
-    mutationFn: () => client.getUpdates({ refresh: true }),
-    onSuccess: (status) => queryClient.setQueryData(updatesKey, status),
+    mutationFn: async (token: number) => {
+      clearFailure();
+      await queryClient.cancelQueries({ queryKey: updatesKey });
+      const status = await client.getUpdates({ refresh: true });
+      return { token, status };
+    },
+    onSuccess: ({ token, status }) => {
+      if (!coordinatorRef.current.finish(token)) return;
+      queryClient.setQueryData(updatesKey, status);
+      if (!status.error && status.latest !== null && isStrictSemver(status.latest)) {
+        recordSuccess({
+          latest: status.latest,
+          checkedAt: status.checkedAt,
+          serverVersion: status.current,
+        });
+      }
+    },
+    onError: (err, token) => {
+      if (!coordinatorRef.current.finish(token)) return;
+      recordFailure(err instanceof Error ? err.message : String(err), data?.checkedAt ?? null);
+    },
   });
-  if (!data) return null;
-  const busy = data.state === "installing" || data.state === "restarting";
+
+  const queryErrorMessage =
+    queryError instanceof Error ? queryError.message : queryError ? String(queryError) : null;
+  const evaluation = evaluateWebUpdate({
+    webBundleVersion,
+    snapshotServerVersion,
+    status: data,
+    lastSuccess,
+    checkError: queryErrorMessage,
+    checkFailure,
+    isChecking: refresh.isPending || fetchStatus === "fetching",
+    online,
+    deferredVersion,
+    noticesEnabled: settingsMode !== "off",
+  });
+
+  if (!data && online && !queryErrorMessage && !checkFailure) return null;
+
+  const busy = data?.state === "installing" || data?.state === "restarting";
   let text: string;
-  if (!data.enabled) text = "Update checks are off (Settings > General).";
-  else if (data.state === "installing") text = `Installing ${data.target}...`;
-  else if (data.state === "restarting") text = `Restarting into ${data.target}...`;
-  else if (data.state === "installed") text = `Version ${data.target} is installed.`;
-  else if (data.updateAvailable) text = `Version ${data.latest} is available.`;
-  else if (data.error) text = `Couldn't check for updates: ${data.error}`;
-  else if (data.latest) text = "You're on the latest version.";
-  else text = "Not checked yet.";
-  const rollbackLabel = data.rollbackTo
-    ? `Roll back to ${data.rollbackTo}`
-    : "Roll back to the previous version";
-  const showInstall = data.updateAvailable && canUpdate(data) && data.state === "idle";
+  if (evaluation.phase === "disabled") {
+    text = t("settings.updateCheck.checksOff");
+  } else if (data?.state === "installing") {
+    text = t("settings.updateCheck.installing", { version: data.target ?? "" });
+  } else if (data?.state === "restarting") {
+    text = t("settings.updateCheck.restarting", { version: data.target ?? "" });
+  } else if (data?.state === "installed") {
+    text = t("settings.updateCheck.installedVersion", { version: data.target ?? "" });
+  } else if (evaluation.phase === "checking") {
+    text = t("settings.updates.titleChecking");
+  } else if (evaluation.phase === "offline") {
+    text = `${t("settings.updates.titleOffline")} · ${t("settings.updates.copyOffline")}`;
+  } else if (evaluation.phase === "error") {
+    text = evaluation.errorMessage
+      ? t("settings.updateCheck.checkError", { error: evaluation.errorMessage })
+      : t("settings.updates.titleError");
+  } else if (evaluation.phase === "available" && evaluation.targetVersion) {
+    text = t("settings.updateCheck.available", { version: evaluation.targetVersion });
+  } else if (evaluation.phase === "current") {
+    text = t("settings.updateCheck.latest");
+  } else {
+    text = t("settings.updateCheck.notChecked");
+  }
+
+  const rollbackLabel = data?.rollbackTo
+    ? t("settings.updateCheck.rollbackTo", { version: data.rollbackTo })
+    : t("settings.updateCheck.rollbackPrevious");
+  const showInstall =
+    evaluation.phase === "available" &&
+    Boolean(data?.updateAvailable) &&
+    Boolean(data && canUpdate(data)) &&
+    data?.state === "idle";
+  const showCheckButton = evaluation.phase !== "disabled" && (data ? data.enabled : true);
+  const triggerRefresh = () => {
+    if (refresh.isPending || fetchStatus === "fetching") return;
+    const token = coordinatorRef.current.start();
+    if (token === null) return;
+    refresh.mutate(token);
+  };
+  const sourceAfter = t("settings.updateCheck.sourceUpdateAfter");
 
   return (
-    <div className="mt-2 space-y-1.5 text-2xs" data-testid="update-check">
-      <div className="flex flex-wrap items-center gap-2">
-        <span className={data.updateAvailable ? "text-status-waiting" : "text-muted-foreground"}>
+    <div
+      ref={rootRef}
+      className="mt-[var(--s2u)] space-y-[var(--s1_5u)] text-[length:var(--t-2xs)]"
+      data-testid="update-check"
+      data-phase={evaluation.phase}
+    >
+      <div className="flex flex-wrap items-center gap-[var(--s2u)]">
+        <span
+          data-testid="update-check-status-text"
+          className={
+            evaluation.phase === "available"
+              ? "text-status-waiting"
+              : "text-[var(--fg3,var(--muted-foreground))]"
+          }
+        >
           {text}
         </span>
-        {/* One group, so on a narrow card the buttons wrap together under the text. */}
-        {((selfUpdateAvailable && showInstall) || data.enabled) && (
-          <div className="flex flex-wrap items-center gap-2">
+        {((selfUpdateAvailable && showInstall) || showCheckButton) && (
+          <div className="flex flex-wrap items-center gap-[var(--s2u)]">
             {selfUpdateAvailable ? showInstall ? <UpdateInstallButton busy={busy} /> : null : null}
-            {data.enabled && (
+            {showCheckButton && (
               <Button
                 size="xs"
                 variant="ghost"
-                onClick={() => refresh.mutate()}
+                onClick={triggerRefresh}
                 disabled={refresh.isPending}
               >
-                <RefreshCw className={refresh.isPending ? "animate-spin" : undefined} /> Check now
+                <RefreshCw className={refresh.isPending ? "animate-spin" : undefined} />{" "}
+                {evaluation.phase === "error" || evaluation.phase === "offline"
+                  ? t("settings.updates.retryBtn")
+                  : t("settings.updateCheck.checkNow")}
               </Button>
             )}
           </div>
         )}
       </div>
-      {data.source === "source" ? (
-        <p className="text-muted-foreground">
-          Update this source build with <code className="font-mono">{data.command}</code>.
+      {(evaluation.phase === "error" ||
+        evaluation.phase === "offline" ||
+        evaluation.phase === "unverified") &&
+        evaluation.lastKnownLatest && (
+          <p
+            className="text-[var(--fg3,var(--muted-foreground))] tabular-nums"
+            data-testid="update-check-last-success"
+          >
+            {t("settings.updates.lastSuccessHint", { version: evaluation.lastKnownLatest })}
+          </p>
+        )}
+      {evaluation.versionMismatch && evaluation.serverVersion && (
+        <p
+          className="text-[var(--fg3,var(--muted-foreground))] tabular-nums"
+          data-testid="update-check-version-split"
+        >
+          {t("settings.updateCheck.versionSplit", {
+            web: evaluation.webBundleVersion,
+            server: evaluation.serverVersion,
+          })}
+        </p>
+      )}
+      {data?.source === "source" ? (
+        <p className="text-[var(--fg3,var(--muted-foreground))]">
+          {t("settings.updateCheck.sourceUpdateBefore")}{" "}
+          <code className="font-mono">{data.command}</code>
+          {sourceAfter === "." ? sourceAfter : ` ${sourceAfter}`}
         </p>
       ) : (
+        data &&
         data.installed.length > 0 && (
-          <p className="text-muted-foreground" data-testid="installed-versions">
-            Installed:{" "}
+          <p className="text-[var(--fg3,var(--muted-foreground))]" data-testid="installed-versions">
+            {t("settings.updateCheck.installedPrefix")}{" "}
             {data.installed
               .map(
-                (v) => `${v.version}${v.current ? " (current)" : ""}${v.valid ? "" : " (broken)"}`,
+                (v) =>
+                  `${v.version}${v.current ? t("settings.updateCheck.currentTag") : ""}${v.valid ? "" : t("settings.updateCheck.brokenTag")}`,
               )
               .join(", ")}
           </p>
         )
       )}
-      {data.state === "failed" && data.installError && (
-        <p className="text-status-failed">Last update failed: {data.installError}</p>
+      {data?.state === "failed" && data.installError && (
+        <p className="text-status-failed">
+          {t("settings.updateCheck.lastUpdateFailed", { error: data.installError })}
+        </p>
       )}
-      {data.warning && <p className="text-status-failed">{data.warning}</p>}
+      {data?.warning && <p className="text-status-failed">{data.warning}</p>}
       {selfUpdateAvailable ? (
-        data.canRollback ? (
+        data?.canRollback ? (
           <UpdateRollbackAction busy={busy} rollbackLabel={rollbackLabel} />
         ) : null
       ) : null}

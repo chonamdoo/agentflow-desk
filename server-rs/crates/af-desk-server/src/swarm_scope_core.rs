@@ -948,27 +948,69 @@ fn parse_nul_path_list(bytes: &[u8]) -> BTreeSet<String> {
     out
 }
 
-fn parse_porcelain_v1_z(bytes: &[u8]) -> BTreeSet<String> {
+pub(crate) struct PorcelainV1ZEntry {
+    pub index: char,
+    pub working_tree: char,
+    pub path: String,
+    pub orig_path: Option<String>,
+}
+
+pub(crate) struct PorcelainV1ZParsed {
+    pub branch_header: Option<String>,
+    pub entries: Vec<PorcelainV1ZEntry>,
+}
+
+pub(crate) fn parse_porcelain_v1_z_entries(bytes: &[u8]) -> PorcelainV1ZParsed {
     let tokens: Vec<&[u8]> = bytes.split(|&b| b == 0).collect();
-    let mut out = BTreeSet::new();
+    let mut branch_header: Option<String> = None;
+    let mut entries = Vec::new();
     let mut i = 0usize;
     while i < tokens.len() {
         let tok = tokens[i];
         i += 1;
+        if let Some(rest) = tok.strip_prefix(b"## ") {
+            if branch_header.is_none() {
+                branch_header = Some(String::from_utf8_lossy(rest).into_owned());
+            }
+            continue;
+        }
         if tok.len() < 4 || tok[2] != b' ' {
             continue;
         }
         let x = tok[0];
         let y = tok[1];
-        let path_raw = String::from_utf8_lossy(&tok[3..]);
-        let path = normalize_concrete_path(&path_raw).unwrap_or_else(|_| path_raw.into_owned());
+        let path = String::from_utf8_lossy(&tok[3..]).into_owned();
+        let orig_path =
+            if (matches!(x, b'R' | b'C') || matches!(y, b'R' | b'C')) && i < tokens.len() {
+                let orig_tok = tokens[i];
+                i += 1;
+                (!orig_tok.is_empty()).then(|| String::from_utf8_lossy(orig_tok).into_owned())
+            } else {
+                None
+            };
+        entries.push(PorcelainV1ZEntry {
+            index: x as char,
+            working_tree: y as char,
+            path,
+            orig_path,
+        });
+    }
+    PorcelainV1ZParsed {
+        branch_header,
+        entries,
+    }
+}
+
+fn parse_porcelain_v1_z(bytes: &[u8]) -> BTreeSet<String> {
+    let parsed = parse_porcelain_v1_z_entries(bytes);
+    let mut out = BTreeSet::new();
+    for entry in parsed.entries {
+        let path = normalize_concrete_path(&entry.path).unwrap_or(entry.path);
         if !path.is_empty() {
             out.insert(path);
         }
-        if (matches!(x, b'R' | b'C') || matches!(y, b'R' | b'C')) && i < tokens.len() {
-            let orig_raw = String::from_utf8_lossy(tokens[i]);
-            i += 1;
-            let orig = normalize_concrete_path(&orig_raw).unwrap_or_else(|_| orig_raw.into_owned());
+        if let Some(orig_raw) = entry.orig_path {
+            let orig = normalize_concrete_path(&orig_raw).unwrap_or(orig_raw);
             if !orig.is_empty() {
                 out.insert(orig);
             }

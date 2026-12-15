@@ -16,6 +16,7 @@ import { DetailsPanel } from "@/components/workbench/details-panel";
 import { createMockClient } from "@/lib/api/mock";
 import { makeSession } from "@/lib/api/mock/fixtures/helpers";
 import { emptyTranscript } from "@/lib/transcript/reducer";
+import { useLocaleStore } from "@/stores/locale";
 import { useTranscriptsStore } from "@/stores/transcripts";
 import { renderWithClient } from "./utils";
 
@@ -553,5 +554,58 @@ describe("DetailsPanel context window (§12.6: cost sources are labelled honestl
 
     expect(updateSessionSpy).not.toHaveBeenCalled();
     expect(updateSettingsSpy).not.toHaveBeenCalled();
+  });
+});
+
+describe("manual compaction", () => {
+  const originalLanguage = useLocaleStore.getState().language;
+  afterEach(() => {
+    useLocaleStore.setState({ language: originalLanguage });
+  });
+
+  it("confirms the active conversation in Korean and never submits a cancelled request", async () => {
+    useLocaleStore.setState({ language: "ko" });
+    const client = createMockClient();
+    const compact = vi
+      .spyOn(client, "compactSession")
+      .mockImplementation(() => new Promise(() => {}));
+    renderWithClient(
+      <DetailsPanel session={session({ provider: "claude", resumeToken: "ready" })} />,
+      client,
+      { withRouter: true },
+    );
+    expect(await screen.findByText("대화 문맥")).toBeTruthy();
+    fireEvent.click(await screen.findByRole("button", { name: "문맥 압축" }));
+    fireEvent.click(await screen.findByRole("button", { name: "취소" }));
+    expect(compact).not.toHaveBeenCalled();
+    fireEvent.click(await screen.findByRole("button", { name: "문맥 압축" }));
+    fireEvent.click(await screen.findByRole("button", { name: "지금 압축" }));
+    await waitFor(() => expect(compact).toHaveBeenCalledTimes(1));
+    expect(compact).toHaveBeenCalledWith(ID);
+    expect(((await screen.findByTestId("compact-now")) as HTMLButtonElement).disabled).toBe(true);
+  });
+
+  it("closes the confirmation on session switch and blocks a running turn", async () => {
+    const client = createMockClient();
+    const compact = vi.spyOn(client, "compactSession");
+    const a = session({ provider: "claude", resumeToken: "ready" });
+    renderWithClient(
+      <CompactionSwitchHarness
+        sessionA={a}
+        sessionB={{ ...a, id: "s-other", status: "running" }}
+      />,
+      client,
+      { withRouter: true },
+    );
+    fireEvent.click(await screen.findByTestId("compact-now"));
+    expect(await screen.findByRole("dialog")).toBeTruthy();
+    fireEvent.click(screen.getByTestId("switch-to-b"));
+    expect(screen.queryByRole("dialog")).toBeNull();
+    const button = (await screen.findByTestId("compact-now")) as HTMLButtonElement;
+    expect(button.disabled).toBe(true);
+    const reason = document.getElementById(button.getAttribute("aria-describedby") ?? "");
+    expect(reason?.textContent).toBeTruthy();
+    expect(reason?.textContent).toBe(button.title);
+    expect(compact).not.toHaveBeenCalled();
   });
 });

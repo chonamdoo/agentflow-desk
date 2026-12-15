@@ -381,7 +381,7 @@ export function BotCreateModal({
                     `추천 시작: ${chip.suggestedTrigger} · 권한(${CREATE_AUTONOMY_BADGES[autonomyLevel]})은 자동으로 올라가지 않습니다.`,
                   );
                 }}
-                className="rounded-full border border-[var(--line,var(--border))] bg-[var(--s2,var(--secondary))] px-2.5 py-0.5 text-[10.5px] text-muted-foreground hover:border-[var(--accent)] hover:text-foreground"
+                className="rounded-full border border-[var(--line,var(--border))] bg-[var(--s2,var(--secondary))] px-2.5 py-0.5 text-[length:var(--t-2xs)] text-muted-foreground hover:border-[var(--brand-accent)] hover:text-foreground"
               >
                 {chip.label}
               </button>
@@ -399,7 +399,7 @@ export function BotCreateModal({
                   type="button"
                   data-testid="bot-nl-permission-chip"
                   onClick={() => setAutonomyLevel(nlSuggestedPermission)}
-                  className="rounded-full border border-[var(--accent)] bg-[var(--s2,var(--secondary))] px-2.5 py-0.5 text-[10.5px] font-medium text-foreground hover:opacity-90"
+                  className="rounded-full border border-[var(--brand-accent)] bg-[var(--s2,var(--secondary))] px-2.5 py-0.5 text-[length:var(--t-2xs)] font-medium text-foreground hover:opacity-90"
                 >
                   제안 권한 적용: {CREATE_AUTONOMY_BADGES[nlSuggestedPermission]}
                 </button>
@@ -424,11 +424,12 @@ export function BotCreateModal({
                 <button
                   key={salt}
                   type="button"
+                  aria-pressed={avatarStyleSalt === salt}
                   aria-label={`아바타 ${salt}`}
                   onClick={() => setAvatarStyleSalt(salt)}
                   className={`rounded-[9px] border p-1 ${
                     avatarStyleSalt === salt
-                      ? "border-[var(--accent)] bg-[var(--s2,var(--secondary))]"
+                      ? "border-[var(--brand-accent)] bg-[var(--s2,var(--secondary))]"
                       : "border-[var(--line,var(--border))]"
                   }`}
                 >

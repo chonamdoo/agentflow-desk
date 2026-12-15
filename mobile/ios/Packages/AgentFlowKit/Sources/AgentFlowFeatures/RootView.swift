@@ -30,6 +30,8 @@ public struct RootView: View {
                         BriefingView(
                             board: stores.board,
                             orchestrator: stores.orchestrator,
+                            bots: stores.bots,
+                            hostMode: stores.hostMode.state.status?.mode,
                             connection: stores.connection,
                             projects: stores.projects,
                             modelRepository: stores.composerModelRepository,
@@ -89,6 +91,20 @@ public struct RootView: View {
                                         sessionId: session.id,
                                         projectName: project.name,
                                         initialTitle: session.title
+                                    )
+                                )
+                            },
+                            onAttachMaterialToHome: stores.halt.state.estop.active ? nil : { project, draft in
+                                guard !stores.halt.state.estop.active, stores.connection.state.canEditWorkspace else { return }
+                                stores.orchestrator.send(.selectProjectTarget(id: project.id, name: project.name))
+                                stores.orchestrator.send(.attachMaterial(draft))
+                                router.selectedTab = .home
+                            },
+                            onNewSession: { project in
+                                router.push(
+                                    .newProjectSession(
+                                        projectId: project.id,
+                                        projectName: project.name
                                     )
                                 )
                             },
@@ -222,6 +238,10 @@ public struct RootView: View {
             if old?.id != new?.id || old?.baseURL != new?.baseURL || old?.environmentId != new?.environmentId {
                 stores.resetRoomConnection()
             }
+            if old?.id == new?.id, old?.environmentId == new?.environmentId, old?.baseURL != new?.baseURL {
+                stores.resetBotConnection()
+                stores.bots.send(.load)
+            }
         }
         .onChange(of: stores.connection.state.activeProfile?.id) { _, nextProfileId in
             stores.projects.send(.loaded([]))
@@ -231,6 +251,9 @@ public struct RootView: View {
                 stores.orchestrator.send(.load)
                 stores.bots.send(.load)
             }
+        }
+        .onChange(of: stores.connection.state.activeProfile?.environmentId) { _, _ in
+            stores.syncConnectionBoundary()
         }
         .onChange(of: stores.connection.state.requiresRepair) { _, _ in
             stores.syncConnectionBoundary()
@@ -327,7 +350,42 @@ public struct RootView: View {
                 cachedSession: cached,
                 sessionScope: stores.connection.state.activeProfile?.scope,
                 estopActive: stores.halt.state.estop.active,
-                hostMode: stores.hostMode.state.status?.mode
+                hostMode: stores.hostMode.state.status?.mode,
+                hostId: stores.connection.state.activeProfile?.id,
+                workItemsAuthContextKey: "\(stores.connection.state.activeProfile?.id ?? "offline"):\(stores.connection.state.pairedGeneration):\(stores.connection.state.activeProfile?.scope.rawValue ?? "none"):\(stores.connection.state.shouldPollInForeground ? "1" : "0")",
+                workItemsRepository: stores.connection.state.workspace?.workItemsRepository()
+            )
+        case .newProjectSession(let projectId, let projectName):
+            NewProjectSessionView(
+                projectId: projectId,
+                projectName: projectName,
+                connection: stores.connection,
+                estopActive: stores.halt.state.estop.active,
+                hostMode: stores.hostMode.state.status?.mode,
+                onCreatedSession: { created in
+                    stores.projects.send(.load)
+                    if router.projectsPath.last == .newProjectSession(projectId: projectId, projectName: projectName) {
+                        router.projectsPath.removeLast()
+                    }
+                    router.push(
+                        .projectSession(
+                            sessionId: created.id,
+                            projectName: projectName,
+                            initialTitle: created.title
+                        )
+                    )
+                },
+                onOpenExistingSession: { existingProjectId, existingProjectName, sessionId, fallbackTitle in
+                    let project = stores.projects.state.projects.first { $0.id == existingProjectId }
+                    let session = project?.sessions.first { $0.id == sessionId }
+                    router.push(
+                        .projectSession(
+                            sessionId: sessionId,
+                            projectName: existingProjectName,
+                            initialTitle: session?.title ?? fallbackTitle ?? existingProjectName
+                        )
+                    )
+                }
             )
         case .botThread(let botId, let botName, let runId):
             let sessionScope = stores.connection.state.activeProfile?.scope
@@ -369,6 +427,31 @@ public struct RootView: View {
                 acceptedSubmissions: stores.bots.state.acceptedSubmissions,
                 failedSubmissions: stores.bots.state.failedSubmissions,
                 pendingSubmissions: stores.bots.state.pendingSubmissions,
+                resultChecklistsByKey: stores.bots.state.resultChecklistsByKey,
+                checklistBusyKeys: stores.bots.state.checklistBusyKeys,
+                checklistErrorsByKey: stores.bots.state.checklistErrorsByKey,
+                botsResultChecklistsSupported: stores.projects.state.serverCapabilities.supportsBotsResultChecklists,
+                attachedMaterial: stores.bots.state.attachedMaterialByBotId[botId],
+                materialSendRefusal: stores.bots.state.materialRefusalByBotId[botId],
+                onClearAttachedMaterial: {
+                    stores.bots.send(.clearAttachedMaterial(botId: botId))
+                },
+                onLoadResultChecklist: { blockId in
+                    guard stores.projects.state.serverCapabilities.supportsBotsResultChecklists else { return }
+                    stores.bots.send(.loadResultChecklist(botId: botId, blockId: blockId))
+                },
+                onToggleResultChecklistItem: { blockId, itemId, checked, conversationId in
+                    guard stores.projects.state.serverCapabilities.supportsBotsResultChecklists else { return }
+                    stores.bots.send(
+                        .toggleResultChecklistItem(
+                            botId: botId,
+                            blockId: blockId,
+                            itemId: itemId,
+                            checked: checked,
+                            conversationId: conversationId
+                        )
+                    )
+                },
                 mcpInstalls: stores.bots.state.mcpInstalls,
                 canToggleMcp: canToggleMcp,
                 mcpBusyInstallIds: stores.bots.state.mcpBusyInstallIds,

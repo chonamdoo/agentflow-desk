@@ -3,6 +3,7 @@ import { useMutation } from "@tanstack/react-query";
 import { toast } from "sonner";
 import { useTranscriptsStore } from "@/stores/transcripts";
 import { useClient } from "./api";
+import { useI18n } from "./i18n";
 import { useSnapshotData } from "./queries";
 import { checksRunning } from "./transcript/checks";
 
@@ -25,12 +26,20 @@ export const compactSupported = (
 export function compactBlocked(
   session: Pick<Session, "status" | "resumeToken">,
   checking = false,
+  isKo = false,
 ): string | null {
-  if (session.status === "waiting") return "Answer what it's waiting on first";
-  if (session.status === "running") return "Wait for the running turn to finish";
-  if (NOT_STARTED.has(session.status)) return "The session hasn't started yet";
-  if (!session.resumeToken) return "No conversation to compact yet";
-  if (checking) return "Wait for the project's checks to finish";
+  if (session.status === "waiting")
+    return isKo ? "대기 중인 질문에 먼저 답해 주세요" : "Answer what it's waiting on first";
+  if (session.status === "running")
+    return isKo ? "답변을 마친 뒤 압축할 수 있습니다" : "Wait for the running turn to finish";
+  if (NOT_STARTED.has(session.status))
+    return isKo ? "대화가 아직 시작되지 않았습니다" : "The session hasn't started yet";
+  if (!session.resumeToken)
+    return isKo ? "압축할 대화가 없습니다" : "No conversation to compact yet";
+  if (checking)
+    return isKo
+      ? "프로젝트 검사가 끝난 뒤 압축할 수 있습니다"
+      : "Wait for the project's checks to finish";
   return null;
 }
 
@@ -42,6 +51,8 @@ const message = (error: unknown) => (error instanceof Error ? error.message : St
  * `blocked` why it can't run right now (null when it can).
  */
 export function useCompactSession(session: Session) {
+  const { lang } = useI18n();
+  const isKo = lang === "ko";
   const client = useClient();
   const provider = useSnapshotData(
     (s) => s.runner.providers.find((p) => p.id === session.provider),
@@ -54,20 +65,21 @@ export function useCompactSession(session: Session) {
   });
   const compact = useMutation({
     mutationFn: () => client.compactSession(session.id),
-    onSuccess: () =>
-      toast("Compacting the conversation", {
-        description: "Messages you send meanwhile wait until it's done.",
-      }),
+    onSuccess: () => toast(isKo ? "문맥 압축을 요청했습니다" : "Compaction requested"),
     onError: (error) =>
-      toast.error("Couldn't compact the session", { description: message(error) }),
+      toast.error(isKo ? "문맥 압축을 요청하지 못했습니다" : "Couldn't compact the session", {
+        description: message(error),
+      }),
   });
   const supported = compactSupported(session, provider);
   return {
     supported,
     blocked: supported
       ? compact.isPending
-        ? "Compacting…"
-        : compactBlocked(session, checking)
+        ? isKo
+          ? "압축 요청 중…"
+          : "Requesting compaction…"
+        : compactBlocked(session, checking, isKo)
       : null,
     pending: compact.isPending,
     compact: () => compact.mutate(),

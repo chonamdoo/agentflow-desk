@@ -8,6 +8,7 @@ import com.agentflow.mobile.core.network.dto.BiometricChallengeRequestDto
 import com.agentflow.mobile.core.network.dto.BiometricKeyRequestDto
 import com.agentflow.mobile.core.network.dto.BiometricChallengeResponseDto
 import com.agentflow.mobile.core.network.dto.EstopReleaseChallengeResponseDto
+import com.agentflow.mobile.core.network.dto.BotGenUiBlocksResponseDto
 import com.agentflow.mobile.core.network.dto.GenUiSubmitRequestDto
 import com.agentflow.mobile.core.network.dto.GenUiSubmitResponseDto
 import com.agentflow.mobile.core.network.dto.MobileDevicesResponseDto
@@ -291,6 +292,12 @@ interface AgentFlowApiService {
     @GET("/api/bots/{botId}/chat-models")
     suspend fun getBotChatModels(@Path("botId") botId: String): Response<ChatModelsResponseDto>
 
+    @GET("/api/sessions/{id}/snapshot?turns=1&countEarlier=false")
+    suspend fun getRecentSessionTurn(
+        @Path("id") sessionId: String,
+        @Tag binding: HostBinding,
+    ): Response<SessionDetailResponseDto>
+
     @GET("/api/sessions/{id}")
     suspend fun getSessionDetail(
         @Path("id") sessionId: String,
@@ -341,6 +348,11 @@ interface AgentFlowApiService {
 
     @GET("/api/af/incidents")
     suspend fun getIncidents(): Response<IncidentsOverviewDto>
+
+    @GET("/api/bots/{botId}/genui")
+    suspend fun getBotGenUiBlocks(
+        @Path("botId") botId: String,
+    ): Response<BotGenUiBlocksResponseDto>
 
     @POST("/api/bots/{botId}/genui/{blockId}/submit")
     suspend fun submitGenUiBlock(

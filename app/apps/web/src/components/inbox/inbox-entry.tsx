@@ -1,5 +1,5 @@
 import { type InboxItem, type InboxItemKind, InboxSettlement } from "@codeden/contracts";
-import { Link } from "@tanstack/react-router";
+import { Link, useRouter } from "@tanstack/react-router";
 import { ArrowUpRight, CircleDot, GitPullRequest } from "lucide-react";
 import type * as React from "react";
 import { AfInboxCard } from "@/components/af/af-inbox-card";
@@ -14,6 +14,7 @@ import {
   type BotCharacterState,
   type BotSilhouette,
 } from "@/components/ui/bot-character";
+import { Button } from "@/components/ui/button";
 import type { KeyValueItem } from "@/components/ui/card";
 import type { DsIconName } from "@/components/ui/ds-icon";
 import { Skeleton } from "@/components/ui/skeleton";
@@ -41,6 +42,7 @@ function planBefore(transcript: TranscriptState, itemId: string): string | undef
 }
 
 function MirroredRequest({ item }: { item: InboxItem }) {
+  const router = useRouter({ warn: false });
   const { transcript, focusedTranscript } = useTranscript(item.sessionId ?? undefined, {
     turns: 1,
     ...(item.itemId ? { item: item.itemId } : {}),
@@ -57,7 +59,21 @@ function MirroredRequest({ item }: { item: InboxItem }) {
       mirrored.action === "plan" && item.itemId && source
         ? planBefore(source, item.itemId)
         : undefined;
-    return <ApprovalCard item={mirrored} sessionId={item.sessionId} compact plan={plan} />;
+    return (
+      <ApprovalCard
+        item={mirrored}
+        sessionId={item.sessionId}
+        compact
+        plan={plan}
+        scopeRevision={item.updatedAt}
+        onRevisionDraftReady={(targetSessionId) => {
+          void router?.navigate({
+            to: "/sessions/$sessionId",
+            params: { sessionId: targetSessionId },
+          });
+        }}
+      />
+    );
   }
   if (mirrored?.kind === "user_question")
     return <QuestionCard item={mirrored} sessionId={item.sessionId} />;
@@ -226,12 +242,14 @@ export function InboxEntry({
   selected = false,
   staggerIndex,
   onSelect,
+  onOpenDetail,
 }: {
   item: InboxItem;
   focused?: boolean;
   selected?: boolean;
   staggerIndex?: number;
   onSelect?: () => void;
+  onOpenDetail?: () => void;
 }) {
   const project = useProject(item.projectId);
   const { t } = useI18n();
@@ -304,6 +322,21 @@ export function InboxEntry({
         </span>
         {item.priority === "high" && <Badge tone="failed">{t("inbox.high")}</Badge>}
         <span className="ml-auto flex items-center gap-2">
+          {onOpenDetail && (
+            <Button
+              type="button"
+              size="xs"
+              variant="outline"
+              data-testid={`inbox-open-detail-${item.id}`}
+              onClick={(e) => {
+                e.stopPropagation();
+                onOpenDetail();
+              }}
+              className="min-h-11 xl:hidden"
+            >
+              상세 검토
+            </Button>
+          )}
           {item.issue && (
             <button
               type="button"

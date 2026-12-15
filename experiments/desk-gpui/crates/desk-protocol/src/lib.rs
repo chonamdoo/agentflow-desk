@@ -323,7 +323,8 @@ pub use sessions::{
     WorkSummary, WorktreeCleanupOutcome, WorktreeCleanupStatus,
 };
 pub use settings_ext::{
-    ActiveImageEngine, AppearanceSettings, AutomationsSettings, AutonomySettings, CustomModelEntry,
+    ActiveImageEngine, AppearanceSettings, AutomationsSettings, AutonomySettings,
+    CompactionSettings, CustomModelEntry,
     DeleteSecretResponse, DictationSettings, FollowupsSettings, GitHubConnectionResponse,
     ImageArtifactRef, ImageEngineInfo, ImageEnginesResponse, ImageGenerationOverride,
     ImageGenerationSettings, ImageTestError, ImageTestResponse, ImageUsageSummary,
@@ -378,7 +379,8 @@ pub use types::{
 };
 pub use usage::{
     AfRunUsageRow, AfRunUsageSummary, AfTaskUsageRow, ServerTranscriptSearchHit,
-    ServerTranscriptSearchQuery, ServerTranscriptSearchResponse, TokenCountsSummary,
+    ServerTranscriptSearchQuery, ServerTranscriptSearchResponse, SessionCompactionPolicySummary,
+    SessionContextUsageSummary, TokenCountsSummary,
     UsageBreakdownDimension, UsageBreakdownRequest, UsageBreakdownResponse, UsageBucket,
     UsageBudget, UsageBudgetEntry, UsageBudgetsResponse, UsageLimitsResponse, UsageModelPrice,
     UsageProjectSummary, UsageRateLimitWindowRecord, UsageReportQuery, UsageReportResponse,

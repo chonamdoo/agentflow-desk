@@ -50,6 +50,7 @@ pub(crate) mod provider_accounts_view;
 mod realtime_sync_regressions;
 pub(crate) mod remote_attach;
 pub(crate) mod reports_pane;
+pub(crate) mod room_outbox;
 pub(crate) mod routine_modal;
 #[cfg(feature = "test-support")]
 #[path = "../tests/scenarios/mod.rs"]
@@ -707,6 +708,12 @@ impl BoundedSessionUsageCache {
             order: VecDeque::new(),
             max_entries: max_entries.max(1),
         }
+    }
+
+    fn clear(&mut self) {
+        self.entries.clear();
+        self.latest_turn_context.clear();
+        self.order.clear();
     }
 
     fn get(&self, session_id: &str) -> Option<&UsageSessionSummary> {
@@ -3523,6 +3530,7 @@ impl DeskApp {
                     )
                 },
             );
+            pane.home_mode_active = home_mode_active_slot.clone();
             pane.set_recovery_handlers(
                 Arc::new(move |sid| {
                     backend_for_recovery.resume_session_recovery(sid);
@@ -3532,8 +3540,17 @@ impl DeskApp {
             pane.set_on_side_chat(Arc::new(move |sid, question| {
                 backend_for_side_chat.start_side_chat(sid, question);
             }));
+            let backend_for_compaction_policy = backend_for_compact.clone();
+            let compaction_policy_connection = model_connection.clone();
             pane.set_on_compact_session(Arc::new(move |sid| {
                 backend_for_compact.compact_session(sid);
+            }));
+            pane.set_on_update_compaction_policy(Arc::new(move |sid, request| {
+                backend_for_compaction_policy.update_session_compaction_policy(
+                    compaction_policy_connection.load(Ordering::Acquire),
+                    sid,
+                    request,
+                );
             }));
             pane.set_on_export_thread(Arc::new(move |sid, format| {
                 backend_for_export.export_session(sid, format);
@@ -3584,6 +3601,7 @@ impl DeskApp {
                             model: Some(selection.model),
                             effort: Some(selection.effort),
                             account_id: next_account_id,
+                            ..Default::default()
                         },
                         None,
                         registry,
@@ -3933,8 +3951,8 @@ impl DeskApp {
                     on_open_task_qa: Arc::new(move |af_run| {
                         let _ = bot_open_qa_tx.try_send(BackendMsg::OpenTaskQa(af_run));
                     }),
-                    on_send_room_message: Arc::new(move |room_id, content, turn_seq| {
-                        backend_for_room_send.send_room_message(room_id, content, turn_seq);
+                    on_send_room_message: Arc::new(move |room_id, scope, action| {
+                        backend_for_room_send.send_room_message(room_id, scope, action);
                     }),
                     on_advance_room: Arc::new(move |room_id, turn_seq| {
                         backend_for_room_advance.advance_room(room_id, turn_seq);
@@ -3965,12 +3983,10 @@ impl DeskApp {
                     },
                 },
             );
-            let backend_for_room_send_opts = backend.clone();
             let backend_for_bot_prompt_opts = backend.clone();
             let backend_for_bot_prompt_attachments = backend.clone();
             let backend_for_bot_write_mode = backend.clone();
             let backend_for_bot_stop_conv = backend.clone();
-            let backend_for_room_send_attachments = backend.clone();
             let backend_for_room_halt_bot = backend.clone();
             let backend_for_room_card_commit = backend.clone();
             let backend_for_bot_page = backend.clone();
@@ -4021,14 +4037,6 @@ impl DeskApp {
             pane.on_stop_bot_conversation = Some(Arc::new(move |bot_id, conv_id| {
                 backend_for_bot_stop_conv.stop_bot_conversation(bot_id, conv_id);
             }));
-            pane.on_send_room_message_options = Some(Arc::new(move |room_id, req| {
-                backend_for_room_send_opts.send_room_message_with_options(room_id, req);
-            }));
-            pane.on_send_room_message_with_attachments =
-                Some(Arc::new(move |room_id, req, attachments| {
-                    backend_for_room_send_attachments
-                        .send_room_message_with_options_and_attachments(room_id, req, attachments);
-                }));
             pane.on_halt_room_bot = Some(Arc::new(move |room_id, bot_id| {
                 backend_for_room_halt_bot.halt_room_bot(room_id, bot_id);
             }));
@@ -5464,6 +5472,15 @@ impl DeskApp {
         }
     }
 
+    fn sync_thread_mentions(&self, cx: &mut Context<Self>) {
+        let bots = self.bots_pane.read(cx).bots();
+        let candidates = bots.iter().map(bot_mention_candidate).collect();
+        let home_candidates = home_mention_candidates(bots);
+        self.thread_pane.update(cx, |pane, cx| {
+            pane.set_mention_candidates(candidates, home_candidates, cx);
+        });
+    }
+
     fn open_bot_delete_confirm(&mut self, bot_id: &str, cx: &mut Context<Self>) {
         let bot_name = self
             .bots_pane
@@ -6049,7 +6066,7 @@ impl DeskApp {
             return;
         }
         let now = Instant::now();
-        if self.center_mode == CenterMode::Project
+        if (force || matches!(self.center_mode, CenterMode::Project | CenterMode::Home))
             && let Some(sid) = self.active_session_id.as_deref()
         {
             let recently_fetched = !force
@@ -6708,13 +6725,20 @@ impl DeskApp {
     ) {
         let generation = self.backend.connection_generation();
         if self.quota_connection_generation.load(Ordering::Acquire) != generation {
+            self.bots_pane
+                .update(cx, |pane, cx| pane.reset_room_delivery(cx));
             self.quota_connection_generation
                 .store(generation, Ordering::Release);
             self.state_revision_guard
                 .reset_for_connection_epoch(generation);
             self.host_status_revision_guard
                 .reset_for_connection_epoch(generation);
-            self.thread_pane.update(cx, |pane, _| {
+            self.status_bar_session_usage_cache.clear();
+            self.status_bar_last_session_usage_fetch = None;
+            self.thread_pane.update(cx, |pane, cx| {
+                pane.compaction_policy_pending = false;
+                pane.compaction_threshold_draft_percent = None;
+                pane.set_session_context_usage(None, None, cx);
                 pane.archive_project_id = None;
                 pane.suspend_send();
             });
@@ -7660,7 +7684,9 @@ impl DeskApp {
                 }
                 cx.notify();
             }
-            BackendMsg::SessionCompacted { session_id, result } => {
+            BackendMsg::SessionCompacted {
+                session_id, result, ..
+            } => {
                 match result {
                     Ok(()) => {
                         if self.active_session_id.as_deref() == Some(session_id.as_str()) {
@@ -7673,6 +7699,33 @@ impl DeskApp {
                             self.thread_pane.update(cx, |pane, cx| {
                                 pane.error_message = Some(err);
                                 cx.notify();
+                            });
+                        }
+                    }
+                }
+                cx.notify();
+            }
+            BackendMsg::SessionCompactionPolicyPatched {
+                connection: _,
+                session_id,
+                result,
+            } => {
+                match result {
+                    Ok(summary) => {
+                        let context_usage = summary.context_usage.clone();
+                        self.status_bar_session_usage_cache
+                            .insert(session_id.clone(), summary);
+                        if self.active_session_id.as_deref() == Some(session_id.as_str()) {
+                            self.thread_pane.update(cx, |pane, cx| {
+                                pane.apply_compaction_policy_result(Ok(context_usage), cx);
+                            });
+                            self.sync_thread_context_tokens(cx);
+                        }
+                    }
+                    Err(err) => {
+                        if self.active_session_id.as_deref() == Some(session_id.as_str()) {
+                            self.thread_pane.update(cx, |pane, cx| {
+                                pane.apply_compaction_policy_result(Err(err), cx);
                             });
                         }
                     }
@@ -8770,15 +8823,13 @@ impl DeskApp {
                     let subagent_config = created.subagent_config.clone();
                     let view = BotListItemView::from_summary(*created);
                     let candidate = bot_mention_candidate(&view);
-                    self.thread_pane.update(cx, |pane, cx| {
-                        pane.upsert_mention_candidate(candidate.clone(), cx);
-                    });
                     self.bots_pane.update(cx, |pane, cx| {
                         let bot_id = view.bot_id.clone();
                         pane.upsert_created_bot(view, candidate, cx);
                         pane.set_bot_subagent_config(&bot_id, subagent_config, cx);
                         pane.select_bot_external(bot_id, cx);
                     });
+                    self.sync_thread_mentions(cx);
                     self.sync_sidebar_selection(cx);
                     cx.notify();
                 }
@@ -9146,6 +9197,41 @@ impl DeskApp {
                     cx.notify();
                 }
             }
+            BackendMsg::RoomDelivery {
+                generation: issued,
+                room_id,
+                scope,
+                pending,
+                result,
+            } => {
+                if generation != issued {
+                    if result.is_some() {
+                        self.bots_pane
+                            .update(cx, |pane, _| pane.retire_room_send(&room_id, &scope));
+                        if self.bots_pane.read(cx).active_room_id() == Some(room_id.as_str()) {
+                            self.backend.load_room(room_id);
+                        }
+                    }
+                    return;
+                }
+                self.bots_pane.update(cx, |pane, cx| {
+                    pane.room_delivery_changed(
+                        room_id,
+                        scope,
+                        pending,
+                        result.as_ref().map(|value| value.as_ref().err().cloned()),
+                        cx,
+                    );
+                });
+                if let Some(Ok(Some(detail))) = result {
+                    self.handle_backend_msg(
+                        BackendMsg::RoomActionResult(Ok(detail)),
+                        session_slot,
+                        cx,
+                    );
+                }
+                cx.notify();
+            }
             BackendMsg::RoomDetailLoaded(result) | BackendMsg::RoomActionResult(result) => {
                 match result {
                     Ok(detail) => {
@@ -9443,6 +9529,7 @@ impl DeskApp {
                             pane.set_room_detail(detail, cx);
                             pane.select_room(Some(room_id.clone()), cx);
                         });
+                        self.backend.load_room(room_id);
                         self.sync_sidebar_selection(cx);
                     }
                     Err(err) => {
@@ -9741,12 +9828,10 @@ impl DeskApp {
                             pane.set_bot_subagent_config(&bot_id, cfg, cx);
                         }
                     }
-                    pane.set_mention_candidates(mention_candidates.clone(), cx);
+                    pane.set_mention_candidates(mention_candidates, cx);
                     pane.set_error(None, cx);
                 });
-                self.thread_pane.update(cx, |pane, cx| {
-                    pane.set_mention_candidates(mention_candidates, cx);
-                });
+                self.sync_thread_mentions(cx);
                 let bot_ids: Vec<&str> =
                     self.bot_options.iter().map(|(id, _)| id.as_str()).collect();
                 prune_pending_bot_delete_confirm(&mut self.pending_delete_confirm, &bot_ids);
@@ -9799,12 +9884,10 @@ impl DeskApp {
                         .map(bot_mention_candidate)
                         .collect();
                     self.bots_pane.update(cx, |pane, cx| {
-                        pane.set_mention_candidates(remaining_mentions.clone(), cx);
+                        pane.set_mention_candidates(remaining_mentions, cx);
                         pane.set_error(None, cx);
                     });
-                    self.thread_pane.update(cx, |pane, cx| {
-                        pane.set_mention_candidates(remaining_mentions, cx);
-                    });
+                    self.sync_thread_mentions(cx);
                     let picker_snapshot = self.bots_pane.read(cx).picker_snapshot();
                     self.add_bot_modal.update(cx, |modal, cx| {
                         modal.sync_picker_bots(picker_snapshot, cx);
@@ -11834,16 +11917,24 @@ impl DeskApp {
                         .store(connection, Ordering::Release);
                     self.setup_state.settings_setup_completed = doc.is_setup_completed();
                     let response_style = doc.response_style.clone();
-                    self.settings_pane.update(cx, |p, cx| {
+                    let policy_changed = self.settings_pane.update(cx, |p, cx| {
+                        let previous = p.confirmed_compaction_threshold();
                         p.apply_settings_document(*doc, from_patch, cx);
                         p.notify_sidebar_update_notice();
                         if !from_patch {
                             let _ = p.maybe_trigger_initial_app_update_check(cx);
                         }
+                        previous != p.confirmed_compaction_threshold()
                     });
                     self.agent_config_pane.update(cx, |p, cx| {
                         p.set_response_style(response_style, cx);
                     });
+                    if policy_changed {
+                        self.status_bar_session_usage_cache.clear();
+                        self.status_bar_last_session_usage_fetch = None;
+                        self.sync_thread_context_tokens(cx);
+                        self.sync_status_bar_usage(true);
+                    }
                 }
                 Err(err) => {
                     self.settings_pane.update(cx, |p, cx| {
@@ -12121,6 +12212,7 @@ impl DeskApp {
                 });
             }
             BackendMsg::UsageSessionLoaded {
+                connection: _,
                 session_id,
                 request_gen,
                 from,
@@ -12155,7 +12247,9 @@ impl DeskApp {
                     pane.apply_csv_export_result(result, cx);
                 });
             }
-            BackendMsg::StatusBarSessionUsageLoaded { session_id, result } => {
+            BackendMsg::StatusBarSessionUsageLoaded {
+                session_id, result, ..
+            } => {
                 if let Ok(summary) = result {
                     self.status_bar_session_usage_cache
                         .insert(session_id, summary);
@@ -13268,6 +13362,17 @@ where
         .collect()
 }
 
+fn settings_estop_control(surface: &SurfaceState, active: bool) -> (bool, &'static str) {
+    let enabled = surface.can_mutate();
+    let label = match (active, enabled) {
+        (false, true) => "전체 정지",
+        (true, true) => "전체 정지 해제",
+        (false, false) => "전체 정지 불가",
+        (true, false) => "전체 정지 해제 불가",
+    };
+    (enabled, label)
+}
+
 fn build_bot_sidebar_items(views: &[BotListItemView], estop: bool) -> Vec<BotSidebarItem> {
     let distinct_levels = {
         let mut levels: Vec<u8> = views.iter().map(|b| b.autonomy_level).collect();
@@ -13302,6 +13407,33 @@ fn build_bot_sidebar_items(views: &[BotListItemView], estop: bool) -> Vec<BotSid
             }),
             avatar_seed: bot.avatar_seed.clone(),
         })
+        .collect()
+}
+
+fn home_mention_candidates(bots: &[BotListItemView]) -> Vec<BotMentionCandidate> {
+    let mut owners = HashMap::new();
+    let active = bots.iter().filter(|bot| bot.state == "active");
+    for bot in active.clone() {
+        for alias in [&bot.slug, &bot.name] {
+            let compact: String = alias.split_whitespace().collect();
+            for key in [alias, &compact] {
+                owners
+                    .entry(key.to_lowercase())
+                    .and_modify(|owner| {
+                        if *owner != Some(&bot.bot_id) {
+                            *owner = None;
+                        }
+                    })
+                    .or_insert(Some(&bot.bot_id));
+            }
+        }
+    }
+    active
+        .filter(|bot| {
+            !bot.slug.trim().is_empty()
+                && owners.get(&bot.slug.to_lowercase()) == Some(&Some(&bot.bot_id))
+        })
+        .map(bot_mention_candidate)
         .collect()
 }
 
@@ -13415,12 +13547,22 @@ impl DeskApp {
     }
 
     fn sync_thread_context_tokens(&self, cx: &mut Context<Self>) {
-        let tokens = self.active_session_id.as_deref().and_then(|sid| {
-            self.status_bar_session_usage_cache
-                .latest_context_tokens(sid)
-        });
+        let (tokens, context_usage) = self
+            .active_session_id
+            .as_deref()
+            .map(|sid| {
+                let tokens = self
+                    .status_bar_session_usage_cache
+                    .latest_context_tokens(sid);
+                let context_usage = self
+                    .status_bar_session_usage_cache
+                    .get(sid)
+                    .and_then(|summary| summary.context_usage.clone());
+                (tokens, context_usage)
+            })
+            .unwrap_or((None, None));
         self.thread_pane.update(cx, |pane, cx| {
-            pane.set_session_context_tokens(tokens, cx);
+            pane.set_session_context_usage(tokens, context_usage, cx);
         });
     }
 
@@ -13839,7 +13981,6 @@ impl DeskApp {
         let in_project = self.center_mode == CenterMode::Project;
         let in_workspace = in_home || in_project;
         let show_diff_btn = in_workspace || self.center_mode == CenterMode::WorkspaceEmpty;
-        let (danger_fg, danger_bg, danger_border) = danger_pill_colors(palette);
         let (action_bg, action_fg) = primary_action_style(palette, true);
 
         let (thread_ready, thread_status) = {
@@ -13917,7 +14058,8 @@ impl DeskApp {
                     .id("header-target-switcher-btn")
                     .flex_shrink_0()
                     .max_w(px(target_switcher::PILL_MAX_WIDTH_PX))
-                    .px(px(space::S2U))
+                    .pl(px(space::S2U))
+                    .pr(px(space::S3U))
                     .py(px(space::legacy::PX4_5))
                     .rounded(px(radius::SM))
                     .bg(if is_cloud_target {
@@ -14254,7 +14396,6 @@ impl DeskApp {
             });
         }
 
-        let estop_active = self.bots_estop;
         let has_unread_dot =
             has_unread_confirm_notifications(confirm_count, &self.inbox_pane.read(cx).open_items);
         right = right
@@ -14340,49 +14481,6 @@ impl DeskApp {
                             .text_color(rgb(palette.fg2))
                             .child(crate::theme::SHORTCUT_SEARCH_HINT),
                     ),
-            )
-            .child(
-                div()
-                    .id("header-global-stop-btn")
-                    .flex()
-                    .items_center()
-                    .gap(px(space::S1_5U))
-                    .px(px(space::legacy::PX11))
-                    .py(px(space::legacy::PX5))
-                    .rounded(px(radius::MD))
-                    .bg(if estop_active {
-                        rgb(palette.failed)
-                    } else {
-                        danger_bg
-                    })
-                    .hover(|s| s.shadow(palette.lift_2()))
-                    .active(|s| s.shadow(palette.lift_1()))
-                    .border_1()
-                    .border_color(if estop_active {
-                        rgb(palette.failed)
-                    } else {
-                        danger_border
-                    })
-                    .shadow(palette.lift_1())
-                    .text_size(px(type_scale::legacy::T11_5))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(if estop_active {
-                        rgb(palette.bg)
-                    } else {
-                        danger_fg
-                    })
-                    .whitespace_nowrap()
-                    .cursor_pointer()
-                    .on_click(cx.listener(move |this, _, _, _| {
-                        if this.surface_state.can_mutate() {
-                            this.backend.toggle_bots_estop(!estop_active);
-                        }
-                    }))
-                    .child(if estop_active {
-                        "⊘ 전체 정지 해제"
-                    } else {
-                        "■ 전체 정지"
-                    }),
             );
 
         let header_pad_left = if self.show_sidebar || crate::theme::TRAFFIC_LIGHT_INSET_PX == 0.0 {
@@ -14653,35 +14751,35 @@ impl DeskApp {
             .expect("home_project_target")
             .clone();
         if !self.projects.is_empty() || recipient.is_some() {
-            let label = match &recipient {
-                Some(target)
-                    if self.project_target_epochs.get(&target.project_id)
-                        != target.target_epoch.as_ref()
-                        || !self.has_project(&target.project_id) =>
+            let label = recipient.as_ref().map(|target| {
+                if self.project_target_epochs.get(&target.project_id)
+                    != target.target_epoch.as_ref()
+                    || !self.has_project(&target.project_id)
                 {
                     format!("다시 선택하세요 · {}", target.project_name)
+                } else {
+                    target.project_name.clone()
                 }
-                Some(target) => target.project_name.clone(),
-                None => "홈 전체".to_owned(),
-            };
+            });
             let target_bar = div()
                 .w_full()
                 .flex()
                 .items_center()
                 .gap(px(space::S2U))
                 .child(
-                    div()
-                        .flex_shrink_0()
-                        .text_size(px(type_scale::XS2))
-                        .text_color(rgb(palette.fg2))
-                        .child("받는 곳"),
-                )
-                .child(
                     ui_components::render_secondary_button_frame("home-pick-recipient", palette)
-                        .min_w_0()
-                        .flex_1()
-                        .child(div().flex_1().min_w_0().truncate().child(label))
-                        .child("변경")
+                        .tooltip(bots_pane::build_room_hint_tooltip("받는 곳 선택", palette))
+                        .child(icon_svg(
+                            IconName::Folder,
+                            theme::workspace_empty::BUTTON_ICON_PX,
+                            Hsla::from(rgb(palette.fg2)),
+                        ))
+                        .when_some(label, |button, name| {
+                            button
+                                .min_w_0()
+                                .flex_1()
+                                .child(div().flex_1().min_w_0().truncate().child(name))
+                        })
                         .on_click(cx.listener(|this, _, _, cx| {
                             this.pick_project(ProjectPicker::Recipient, cx);
                         })),
@@ -14839,6 +14937,7 @@ impl DeskApp {
         self.sync_thread_resumable_session(cx);
         self.sync_thread_side_chat_context(cx);
         self.refresh_thread_slash_commands(cx);
+        self.sync_status_bar_usage(true);
         cx.notify();
     }
 
@@ -16202,6 +16301,7 @@ impl DeskApp {
             ThemeMode::Light => "라이트 모드",
         };
         let estop_active = self.bots_estop;
+        let (can_toggle, estop_label) = settings_estop_control(&self.surface_state, estop_active);
         let estop_badge = if estop_active {
             status_pill(palette, "●", "중지됨", StatusTone::Failed)
         } else {
@@ -16968,39 +17068,47 @@ impl DeskApp {
                         .child(
                             div()
                                 .id("settings-toggle-estop")
+                                .flex_shrink_0()
                                 .px(px(space::S3U))
                                 .py(px(space::S1_5U))
                                 .rounded(px(radius::MD))
-                                .bg(if estop_active {
+                                .bg(if !can_toggle {
+                                    rgb(palette.surface_sunk)
+                                } else if estop_active {
                                     rgb(palette.surface_elevated)
                                 } else {
                                     danger_bg
                                 })
-                                .hover(|s| s.shadow(palette.lift_2()))
-                                .active(|s| s.shadow(palette.lift_1()))
                                 .border_1()
-                                .border_color(if estop_active {
+                                .border_color(if !can_toggle {
+                                    rgba(palette.border_subtle)
+                                } else if estop_active {
                                     rgba(palette.border_strong)
                                 } else {
                                     danger_border
                                 })
-                                .shadow(palette.lift_1())
                                 .text_size(px(type_scale::legacy::T11_5))
                                 .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(if estop_active {
+                                .text_color(if !can_toggle {
+                                    rgb(palette.text_disabled)
+                                } else if estop_active {
                                     rgb(palette.text_primary)
                                 } else {
                                     danger_fg
                                 })
-                                .cursor_pointer()
-                                .on_click(cx.listener(move |this, _, _, _| {
-                                    this.backend.toggle_bots_estop(!estop_active);
-                                }))
-                                .child(if estop_active {
-                                    "전체 정지 해제"
-                                } else {
-                                    "전체 정지"
-                                }),
+                                .when(can_toggle, |button| {
+                                    button
+                                        .cursor_pointer()
+                                        .hover(|s| s.shadow(palette.lift_2()))
+                                        .active(|s| s.shadow(palette.lift_1()))
+                                        .shadow(palette.lift_1())
+                                        .on_click(cx.listener(move |this, _, _, _| {
+                                            if this.surface_state.can_mutate() {
+                                                this.backend.toggle_bots_estop(!estop_active);
+                                            }
+                                        }))
+                                })
+                                .child(div().id("header-global-stop-btn").child(estop_label)),
                         ),
                 )
             })
@@ -17915,7 +18023,7 @@ fn resolve_context_label(
         CenterMode::Bots => bot_title
             .map(str::trim)
             .filter(|t| !t.is_empty())
-            .unwrap_or("봇")
+            .unwrap_or("대화")
             .to_string(),
         CenterMode::Connections => "연결 · 채널".to_string(),
         CenterMode::Schedule => "일정".to_string(),
@@ -18243,7 +18351,7 @@ pub(crate) fn render_workspace_empty_surface(
                     div()
                         .size(px(crate::theme::workspace_empty::BRAND_TILE_SIZE_PX))
                         .rounded(px(radius::XL))
-                        .bg(rgb(palette.surface_elevated))
+                        .bg(rgb(palette.brand_tile_bg))
                         .border_1()
                         .border_color(rgba(palette.border_subtle))
                         .shadow(palette.lift_2())
@@ -18253,7 +18361,7 @@ pub(crate) fn render_workspace_empty_surface(
                         .child(icon_svg(
                             IconName::BrandMark,
                             crate::theme::workspace_empty::BRAND_MARK_ICON_PX,
-                            Hsla::from(rgb(palette.fg)),
+                            Hsla::from(rgb(palette.brand_amber)),
                         )),
                 )
                 .child(
@@ -19791,6 +19899,36 @@ mod tests {
     use super::*;
 
     #[test]
+    fn settings_estop_button_and_label_follow_connection_and_host_mode() {
+        let mut surface = SurfaceState::default();
+        for mode in [
+            HostMode::Normal,
+            HostMode::BootHold,
+            HostMode::Quarantine,
+            HostMode::Adopting,
+        ] {
+            surface.set_host_mode(mode, true, None);
+            surface.on_heartbeat_ok("09:00:00");
+            for connected in [true, false] {
+                if !connected {
+                    surface.on_transport_closed("offline");
+                }
+                let enabled = connected && matches!(mode, HostMode::Normal | HostMode::BootHold);
+                for (active, action, unavailable) in [
+                    (false, "전체 정지", "전체 정지 불가"),
+                    (true, "전체 정지 해제", "전체 정지 해제 불가"),
+                ] {
+                    assert_eq!(
+                        settings_estop_control(&surface, active),
+                        (enabled, if enabled { action } else { unavailable }),
+                        "{mode:?} connected={connected} active={active}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
     fn filters_session_pending_approvals_to_active_session_only() {
         let make = |id: &str, kind: &str, status: &str, sid: Option<&str>| InboxItemView {
             id: id.to_string(),
@@ -19860,10 +19998,17 @@ mod tests {
             resolve_context_label(CenterMode::Bots, None, Some("보안 봇"), Some(uuid), None, 3),
             "보안 봇"
         );
-        assert_eq!(
-            resolve_context_label(CenterMode::Bots, None, None, None, None, 0),
-            "봇"
-        );
+        for (title, expected) in [
+            (None, "대화"),
+            (Some("   "), "대화"),
+            (Some("봇"), "봇"),
+            (Some("그룹 대화 · 주간 리뷰"), "그룹 대화 · 주간 리뷰"),
+        ] {
+            assert_eq!(
+                resolve_context_label(CenterMode::Bots, None, title, None, None, 0),
+                expected
+            );
+        }
         assert_eq!(
             resolve_context_label(CenterMode::Connections, None, None, None, None, 0),
             "연결 · 채널"
@@ -21544,6 +21689,7 @@ mod tests {
             },
             turns: 4,
             latest_turn_context_tokens: None,
+            context_usage: None,
         };
         let today_usage = TokenCountsSummary {
             total_tokens: 1_250_000,
@@ -21756,6 +21902,7 @@ mod tests {
                 },
                 turns: 1,
                 latest_turn_context_tokens: None,
+                context_usage: None,
             },
         );
         let missing_ctx = ctx_cache.latest_context_tokens("missing-context-large-cumulative");
@@ -21780,6 +21927,7 @@ mod tests {
                 },
                 turns: 10,
                 latest_turn_context_tokens: Some(30_000),
+                context_usage: None,
             },
         );
         let ten_turn_ctx = ctx_cache.latest_context_tokens("ten-short-turns");
@@ -21804,6 +21952,7 @@ mod tests {
                 },
                 turns: 1,
                 latest_turn_context_tokens: Some(165_000),
+                context_usage: None,
             },
         );
         let single_turn_ctx = ctx_cache.latest_context_tokens("single-large-turn");
@@ -21828,6 +21977,7 @@ mod tests {
                 },
                 turns: 11,
                 latest_turn_context_tokens: None,
+                context_usage: None,
             },
         );
         let omitted_after_update = ctx_cache.latest_context_tokens("ten-short-turns");
@@ -21861,6 +22011,7 @@ mod tests {
             },
             turns: 1,
             latest_turn_context_tokens: None,
+            context_usage: None,
         };
         assert_eq!(estimate_latest_turn_context_tokens(&legacy_or_agy), None);
 

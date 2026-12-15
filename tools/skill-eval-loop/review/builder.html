@@ -1,0 +1,78 @@
+<!doctype html>
+<html lang="ko" data-theme="dark">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; base-uri 'none'; form-action 'none'">
+<title>코드 리뷰 평가 빌더 · AgentFlow</title>
+<style>
+@@style@@
+*{box-sizing:border-box}
+body{background:var(--bg);color:var(--fg);font:var(--t-body)/1.65 system-ui,sans-serif;word-break:keep-all;overflow-wrap:anywhere;margin:0;color-scheme:dark}
+main{max-width:72rem;margin:auto;padding:var(--s7u) var(--s4u) var(--s9u)}
+header,nav,.row,footer{display:flex;gap:var(--s2u);align-items:center;flex-wrap:wrap}
+header,footer,.row{justify-content:space-between}
+header{padding-bottom:var(--s4u);border-bottom:var(--border-hairline) solid var(--line)}
+small,span,summary{color:var(--fg3);font-size:var(--t-ui)}
+em{font-style:normal;color:var(--ring)}
+h1{font-size:var(--t-display);margin:var(--s7u) 0 var(--s1u)}
+h2{font-size:var(--t-title);margin:0}
+p{color:var(--fg2);margin:var(--s2u) 0 var(--s5u)}
+section,details{background:var(--s1);border:var(--border-hairline) solid var(--line);border-radius:var(--r-lg);padding:var(--s4u);min-width:0}
+summary{cursor:pointer;font-size:var(--t-body);color:var(--fg);padding:var(--s1u) var(--s2u)}
+label{display:grid;gap:var(--s1u);margin:var(--s3u) 0;color:var(--fg2);min-width:0}
+button,input,textarea,select{border:var(--border-hairline) solid var(--line-2);border-radius:var(--r-md);background:var(--sunk);color:var(--fg);font:inherit;padding:var(--s2u) var(--s3u);min-width:0;max-width:100%}
+textarea,input,select{width:100%}
+select{appearance:none;background-image:linear-gradient(45deg,transparent 50%,var(--fg3) 50%),linear-gradient(135deg,var(--fg3) 50%,transparent 50%);background-size:var(--s1_5u) var(--s1_5u);background-position:right var(--s5u) center,right var(--s3_5u) center;background-repeat:no-repeat;padding-right:var(--s8u);text-overflow:ellipsis}
+textarea,code,pre{font:var(--t-ui)/1.55 ui-monospace,monospace;white-space:pre-wrap;overflow-wrap:anywhere;resize:vertical;tab-size:2}
+button{background:var(--s2);cursor:pointer;min-height:var(--sz-control-lg)}
+button:disabled{color:var(--fg3);cursor:default;background:var(--s1)}
+button:not(:disabled):hover{border-color:var(--fg)}
+button[aria-pressed=true],button.primary:not(:disabled){background:var(--action);color:var(--action-ink)}
+:focus-visible{outline:var(--border-thick) solid var(--ring);outline-offset:var(--s0_5u)}
+.grid{display:grid;grid-template-columns:minmax(0,2fr) minmax(0,3fr);gap:var(--s4u);align-items:start}
+#cases,.stack{display:grid;gap:var(--s3u);min-width:0}
+.stack>button{text-align:left}
+footer{margin-top:var(--s5u)}
+#status{color:var(--ring);min-height:var(--s6u);margin:var(--s3u) 0}
+@media(max-width:48rem){.grid{grid-template-columns:minmax(0,1fr)}main{padding-top:var(--s4u)}section,details{padding:var(--s3u)}}
+</style>
+<main>
+<header><b>AgentFlow　<em>/</em>　코드 리뷰</b><small>오프라인 · 모델 호출 없음</small></header>
+<h1>코드 리뷰 평가 빌더</h1>
+<p>같은 변경을 지침 한 줄만 다르게 검토합니다. 중요 결함을 놓쳤는지, 수정한 코드에도 불필요한 지적을 남겼는지 비교합니다.</p>
+<nav><button id="edit" aria-pressed="true">1　시험 구성</button><button id="label" aria-pressed="false">2　리뷰 분류</button></nav>
+<div id="status" role="status"></div>
+<section id="result" hidden></section><div id="setup">
+<div class="grid">
+<section><h2>비교 조건</h2>
+<label>평가 이름<input id="name" required></label>
+<label>모델 식별자<input id="model" required></label>
+<label>추론 강도<input id="effort" required></label>
+<label>기본 리뷰 지침<textarea id="baseline" rows="8"></textarea></label>
+<label>비교할 때 뺄 한 줄<select id="remove"></select></label>
+<small>선택한 줄은 비교 조건에서만 빠집니다. 저장소의 REVIEW.md는 그대로 유지됩니다.</small>
+</section>
+<div class="stack"><div class="row"><h2>변경 사례</h2><button id="add">＋ 사례 추가</button></div>
+<div id="cases"></div>
+<section><h2>검토용 파일 만들기</h2>
+<p>시험 구성에는 정답이 들어 있습니다. 검토자에게는 과제 파일에서 한 번에 한 요청의 prompt만 전달하세요. 두 파일 모두 소스 코드가 들어 있습니다.</p>
+<nav><button id="save" class="primary">시험 구성 저장</button><button id="tasks">과제 저장</button></nav>
+<p id="steps"></p>
+<code>af-skill-eval-loop review-plan suite.json &gt; plan.json</code>
+</section></div></div></div>
+<div id="mark" hidden>
+<section><h2>완료한 리뷰 분류</h2>
+<p>검토가 끝난 과제만 선택하세요. 각 지적이 어떤 결함을 찾았는지 연결합니다. 지적이 없는 리뷰도 한 번씩 확인해야 합니다.</p>
+<label>과제 선택<select id="task"></select></label>
+<details><summary>대상 코드와 알려진 결함</summary><pre id="source"></pre></details>
+<div id="comments"></div>
+<footer><button id="more">＋ 지적 추가</button><button id="done" class="primary">이 리뷰 확인</button></footer>
+</section>
+<footer><b id="count"></b><button id="rows" disabled>채점 자료 저장</button></footer>
+<p>모든 리뷰를 확인하면 rows.json을 저장할 수 있습니다. 창을 닫으면 작성 중인 내용이 사라집니다.</p>
+<code>af-skill-eval-loop review-score suite.json rows.json &gt; report.json</code>
+</div>
+</main>
+<script type="application/json" id="data">@@data@@</script>
+<script>@@logic@@</script>
+</html>

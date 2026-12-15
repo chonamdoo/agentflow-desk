@@ -1,10 +1,9 @@
-const {devices,read,page,snap,chromium,write}=require('./base.cjs'),assert=require('node:assert/strict')
-const fixture=(d,s)=>read('home.html').replace('window.options||location.search',JSON.stringify('d='+d+'&s='+s))
+const {devices,homeURL,page,snap,chromium,write}=require('./base.cjs'),assert=require('node:assert/strict')
 ;(async()=>{
 const b=await chromium.launch(),results={},errors=[]
 try{await Promise.all(Object.entries(devices).map(async([d,size])=>{
 let p,key,log=results[d]={}
-const start=async s=>{if(p)await p.close();key=s;p=await page(b,size,fixture(d,s));p.on('pageerror',e=>errors.push(e.message))}
+const start=async s=>{const [scene,...options]=s.split('&');const url=homeURL(d,scene);for(const [k,v] of new URLSearchParams(options.join('&')))url.searchParams.set(k,v);if(p)await p.close();key=s;p=await page(b,size,url);p.on('pageerror',e=>errors.push(e.message))}
 const id=k=>p.locator('[data-k="'+k+'"]:visible').last()
 const click=async(...ks)=>{for(const k of ks)await id(k).click()}
 const shot=async n=>{await p.mouse.move(0,0);await snap(p,d+'-'+n)}
@@ -27,13 +26,13 @@ await start('event&t=light&zoom');await shot('16')
 await start('writing&t=light&wire');await shot('17')
 await start('writing');await click('idea0','send','device','loss');assert(await id('confirm').isDisabled());await click('device');assert.equal((await trace()).length,0);await p.keyboard.press('Escape');assert((await input().inputValue()).includes('원고'));await click('send','confirm');await saved('recover','빵집','글 다듬기')
 await p.close()
-p=await b.newPage({offline:true,viewport:{width:1440,height:980}});p.on('pageerror',e=>errors.push(e.message));p.setDefaultTimeout(3000);await p.goto('file://'+process.cwd()+'/index.html');await p.getByRole('button',{name:d,exact:true}).click()
+p=await b.newPage({offline:true,viewport:{width:1440,height:980}});p.on('pageerror',e=>errors.push(e.message));p.setDefaultTimeout(3000);await p.goto('file://'+__dirname+'/index.html');await p.getByRole('button',{name:d,exact:true}).click()
 for(const v of ['확정안과 비교','직전안과 비교','최종 D안']){
 await p.getByRole('button',{name:v,exact:true}).click();await p.waitForTimeout(200)
-for(let f of p.frames().slice(1))assert((await f.locator('body').innerText()).length>30)
-await p.frames().at(-1).locator('[data-k=idea0]').click();assert((await p.frames().at(-1).locator('textarea').inputValue()).includes('원고'))
+for(const f of p.mainFrame().childFrames().slice(0,-1))assert((await f.locator('body').innerText()).length>30)
+const live=p.frameLocator('main iframe').last().frameLocator('#stage iframe');await live.locator('[data-k=idea0]').click();assert((await live.locator('textarea').first().inputValue()).includes('원고'))
 }
-await p.goto('file://'+process.cwd()+'/report.html')
+await p.goto('file://'+__dirname+'/report.html')
 await p.getByRole('button',{name:d,exact:true}).click()
 assert.equal(await p.evaluate(async()=>{await Promise.all([...document.images].map(i=>i.decode()));return document.images.length}),20)
 await p.close();console.log(d,Object.keys(log).length)

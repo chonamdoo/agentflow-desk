@@ -16,6 +16,9 @@ public struct ProjectSessionView: View {
     private let sessionScope: MobileScope?
     private let estopActive: Bool
     private let hostMode: HostMode?
+    private let hostId: String?
+    private let workItemsAuthContextKey: String?
+    private let workItemsRepository: (any SessionWorkItemsRepository)?
     @FocusState private var composerFocused: Bool
 
     public init(
@@ -28,7 +31,10 @@ public struct ProjectSessionView: View {
         cachedSession: ProjectSessionSummary? = nil,
         sessionScope: MobileScope? = .standard,
         estopActive: Bool = false,
-        hostMode: HostMode? = nil
+        hostMode: HostMode? = nil,
+        hostId: String? = nil,
+        workItemsAuthContextKey: String? = nil,
+        workItemsRepository: (any SessionWorkItemsRepository)? = nil
     ) {
         self.sessionId = sessionId
         self.projectName = projectName
@@ -40,10 +46,14 @@ public struct ProjectSessionView: View {
         self.sessionScope = sessionScope
         self.estopActive = estopActive
         self.hostMode = hostMode
+        self.hostId = hostId
+        self.workItemsAuthContextKey = workItemsAuthContextKey
+        self.workItemsRepository = workItemsRepository
     }
 
     @State private var submittedChoiceBlockIds: Set<String> = []
     @State private var pendingChoiceBlockId: String?
+    @State private var workItemsRefreshToken: UInt64 = 0
 
     private var canCompose: Bool {
         sessionScope != .readonly
@@ -83,11 +93,28 @@ public struct ProjectSessionView: View {
                     }
                 }
 
+                if workItemsRepository != nil {
+                    SessionWorkItemsSectionView(
+                        sessionId: sessionId,
+                        hostId: hostId,
+                        authContextKey: workItemsAuthContextKey,
+                        canMutate: SessionWorkItemsPolicy.canMutate(
+                            scope: sessionScope,
+                            estopActive: estopActive,
+                            hostMode: hostMode,
+                            isConnected: hostId != nil
+                        ),
+                        refreshTrigger: workItemsRefreshToken,
+                        repository: workItemsRepository
+                    )
+                }
+
                 if let errorMessage = state.errorMessage {
                     RefusalNoticeBanner(title: "대화를 불러오지 못했습니다", detail: errorMessage)
                     if state.messages.isEmpty {
                         Button("다시 시도") {
                             store.send(.refresh)
+                            workItemsRefreshToken &+= 1
                         }
                         .buttonStyle(SurfaceSecondaryButtonStyle())
                     }
@@ -164,6 +191,7 @@ public struct ProjectSessionView: View {
         }
         .refreshable {
             store.send(.forceRefresh)
+            workItemsRefreshToken &+= 1
         }
         .scrollDismissesKeyboard(.immediately)
         .screenBackground(palette)
@@ -182,21 +210,28 @@ public struct ProjectSessionView: View {
             pendingChoiceBlockId = nil
         }
         .onChange(of: scenePhase) { oldPhase, newPhase in
-            Self.handleScenePhaseChange(from: oldPhase, to: newPhase, store: store)
+            Self.handleScenePhaseChange(from: oldPhase, to: newPhase, store: store) {
+                workItemsRefreshToken &+= 1
+            }
         }
         .task(id: "\(sessionId)-\(scenePhase == .active)-\(state.isTurnInFlight || (state.session == nil && cachedSession?.isActiveTurn == true))") {
             guard scenePhase == .active else { return }
             await Self.runSyncLoop(
                 sessionId: sessionId,
                 store: store,
-                cachedSession: cachedSession
+                cachedSession: cachedSession,
+                onRefresh: {
+                    workItemsRefreshToken &+= 1
+                }
             )
         }
         .task(id: "rt-\(sessionId)-\(scenePhase == .active)") {
             guard scenePhase == .active, let realtimeClient else { return }
             for await event in realtimeClient.streamSessionEvents(sessionId: sessionId) {
                 if Task.isCancelled { break }
-                Self.handleRealtimeEvent(event, store: store)
+                Self.handleRealtimeEvent(event, store: store) {
+                    workItemsRefreshToken &+= 1
+                }
             }
         }
     }
@@ -205,24 +240,29 @@ public struct ProjectSessionView: View {
     public static func handleScenePhaseChange(
         from oldPhase: ScenePhase,
         to newPhase: ScenePhase,
-        store: ProjectSessionStore
+        store: ProjectSessionStore,
+        onRefresh: (@MainActor () -> Void)? = nil
     ) {
         guard newPhase == .active, oldPhase != .active else { return }
         store.send(.forceRefresh)
+        onRefresh?()
     }
 
     @MainActor
     public static func handleRealtimeEvent(
         _ event: DeskSessionEvent,
-        store: ProjectSessionStore
+        store: ProjectSessionStore,
+        onRefresh: (@MainActor () -> Void)? = nil
     ) {
         switch event {
         case .progress(_, let turnId, let label):
             store.send(.realtimeProgress(turnId: turnId, label: label))
         case .terminal(_, let turnId):
             store.send(.realtimeTerminal(turnId: turnId))
+            onRefresh?()
         case .resync:
             store.send(.realtimeResync)
+            onRefresh?()
         }
     }
 
@@ -234,7 +274,8 @@ public struct ProjectSessionView: View {
         policy: ProjectSessionPollPolicy = .default,
         sleep: @escaping @Sendable (TimeInterval) async throws -> Void = { seconds in
             try await Task.sleep(for: .seconds(seconds))
-        }
+        },
+        onRefresh: (@MainActor () -> Void)? = nil
     ) async {
         var activePolls = 0
         while !Task.isCancelled {
@@ -254,6 +295,7 @@ public struct ProjectSessionView: View {
             guard store.state.sessionId == sessionId else { break }
             if !store.state.isLoading && !store.state.isFetching {
                 store.send(.refresh)
+                onRefresh?()
             }
         }
     }
@@ -356,43 +398,55 @@ public struct ProjectSessionView: View {
             let session = state.session ?? cachedSession
             let isTurnInFlight = state.isTurnInFlight
                 || (state.session == nil && cachedSession?.isActiveTurn == true)
-            UnifiedChatComposer(
-                text: Binding(
-                    get: { state.composerText },
-                    set: { store.send(.updateComposer($0)) }
-                ),
-                placeholder: "프로젝트 대화에 메시지 보내기",
-                isSending: state.isSending,
-                canSend: canSend,
-                isRunning: isTurnInFlight,
-                isStopping: state.isInterrupting,
-                onStop: (canCompose && !state.isInterrupting) ? { store.send(.interruptSession) } : nil,
-                isFocused: $composerFocused,
-                attachments: Binding(
-                    get: { store.state.attachments },
-                    set: { store.send(.updateAttachments($0)) }
-                ),
-                onAttachmentError: { store.send(.reportAttachmentError($0)) },
-                modelConfig: modelRepository.map { repo in
-                    UnifiedComposerModelConfig(
-                        repository: repo,
-                        target: .session(sessionId),
-                        currentModel: session?.model,
-                        selection: Binding(
-                            get: { store.state.selectedModel },
-                            set: { store.send(.selectModel($0)) }
-                        ),
-                        isDisabled: state.isSending
+            VStack(spacing: AgentFlowSpace.u1) {
+                if let attachedMaterial = state.attachedMaterial {
+                    AttachedMaterialBar(
+                        material: attachedMaterial,
+                        refusal: state.materialSendRefusal,
+                        onRefreshMaterial: nil,
+                        onSwitchTarget: nil,
+                        onUnlink: { store.send(.clearAttachedMaterial) }
                     )
-                },
-                textFieldIdentifier: "project-composer-field",
-                sendButtonIdentifier: "project-composer-send",
-                onSubmit: {
-                    guard canSend else { return }
-                    store.send(.sendMessage)
-                    composerFocused = false
+                    .padding(.horizontal, AgentFlowSpace.u4)
                 }
-            )
+                UnifiedChatComposer(
+                    text: Binding(
+                        get: { state.composerText },
+                        set: { store.send(.updateComposer($0)) }
+                    ),
+                    placeholder: "프로젝트 대화에 메시지 보내기",
+                    isSending: state.isSending,
+                    canSend: canSend,
+                    isRunning: isTurnInFlight,
+                    isStopping: state.isInterrupting,
+                    onStop: (canCompose && !state.isInterrupting) ? { store.send(.interruptSession) } : nil,
+                    isFocused: $composerFocused,
+                    attachments: Binding(
+                        get: { store.state.attachments },
+                        set: { store.send(.updateAttachments($0)) }
+                    ),
+                    onAttachmentError: { store.send(.reportAttachmentError($0)) },
+                    modelConfig: modelRepository.map { repo in
+                        UnifiedComposerModelConfig(
+                            repository: repo,
+                            target: .session(sessionId),
+                            currentModel: session?.model,
+                            selection: Binding(
+                                get: { store.state.selectedModel },
+                                set: { store.send(.selectModel($0)) }
+                            ),
+                            isDisabled: state.isSending
+                        )
+                    },
+                    textFieldIdentifier: "project-composer-field",
+                    sendButtonIdentifier: "project-composer-send",
+                    onSubmit: {
+                        guard canSend else { return }
+                        store.send(.sendMessage)
+                        composerFocused = false
+                    }
+                )
+            }
         }
     }
 }

@@ -3031,6 +3031,7 @@ mod tests {
                     model: Some(Some("opus".to_string())),
                     effort: Some(Some("high".to_string())),
                     account_id: None,
+                    ..Default::default()
                 },
             )
             .await

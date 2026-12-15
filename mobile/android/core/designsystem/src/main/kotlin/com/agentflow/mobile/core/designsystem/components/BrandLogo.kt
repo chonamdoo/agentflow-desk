@@ -36,7 +36,7 @@ fun BrandLogo(
     tint: Color? = null,
 ) {
     val tokens = AgentFlowTokens.colors
-    val markColor = tint ?: if (withTileBackground) tokens.tileFg else tokens.ember
+    val markColor = tint ?: tokens.tileFg
     val tileBg = tokens.tileBg
     val opticalSmall = !withTileBackground && size <= 22.dp
     val tilePath = remember { PathParser().parsePathString(LOGO_TILE_SQUIRCLE_PATH).toPath() }

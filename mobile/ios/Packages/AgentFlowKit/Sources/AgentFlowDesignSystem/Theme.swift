@@ -64,6 +64,18 @@ public struct AgentFlowPalette: Sendable {
         }
     }
 
+    public var composerColors: (surface: Color, stoppingFill: Color, stoppingInk: Color) {
+        (s1, s3, fg)
+    }
+
+    public func fieldBorder(focused: Bool) -> Color {
+        focused ? ring : line2
+    }
+
+    public func selectionMark(selected: Bool) -> Color {
+        selected ? ring : fg4
+    }
+
     public func agentColor(index: Int) -> Color {
         let clamped = max(1, min(index, agents.count))
         return agents[clamped - 1]
@@ -100,13 +112,13 @@ public struct AgentFlowPalette: Sendable {
         emberInk: GeneratedAgentFlowDarkColors.emberInk,
         tileBg: GeneratedAgentFlowDarkColors.tileBg,
         tileFg: GeneratedAgentFlowDarkColors.tileFg,
-        accent: GeneratedAgentFlowDarkColors.tileFg,
-        accentTint: Color(red: 64.0 / 255.0, green: 51.0 / 255.0, blue: 89.0 / 255.0),
+        accent: GeneratedAgentFlowDarkColors.ring,
+        accentTint: GeneratedAgentFlowDarkColors.tileBg,
         accentTintInk: GeneratedAgentFlowDarkColors.tileFg,
         action: GeneratedAgentFlowDarkColors.action,
         actionInk: GeneratedAgentFlowDarkColors.actionInk,
-        userBubbleBg: Color(red: 72.0 / 255.0, green: 54.0 / 255.0, blue: 101.0 / 255.0),
-        userBubbleFg: Color(red: 249.0 / 255.0, green: 245.0 / 255.0, blue: 255.0 / 255.0),
+        userBubbleBg: GeneratedAgentFlowDarkColors.s2,
+        userBubbleFg: GeneratedAgentFlowDarkColors.fg,
         stopBg: Color(red: 69.0 / 255.0, green: 47.0 / 255.0, blue: 56.0 / 255.0),
         stopFg: Color(red: 255.0 / 255.0, green: 195.0 / 255.0, blue: 190.0 / 255.0),
         running: GeneratedAgentFlowDarkColors.running,
@@ -152,12 +164,12 @@ public struct AgentFlowPalette: Sendable {
         tileBg: GeneratedAgentFlowLightColors.tileBg,
         tileFg: GeneratedAgentFlowLightColors.tileFg,
         accent: GeneratedAgentFlowLightColors.ring,
-        accentTint: Color(red: 226.0 / 255.0, green: 214.0 / 255.0, blue: 252.0 / 255.0),
-        accentTintInk: Color(red: 76.0 / 255.0, green: 46.0 / 255.0, blue: 134.0 / 255.0),
+        accentTint: GeneratedAgentFlowLightColors.tileBg,
+        accentTintInk: GeneratedAgentFlowLightColors.tileFg,
         action: GeneratedAgentFlowLightColors.action,
         actionInk: GeneratedAgentFlowLightColors.actionInk,
-        userBubbleBg: Color(red: 72.0 / 255.0, green: 54.0 / 255.0, blue: 101.0 / 255.0),
-        userBubbleFg: Color.white,
+        userBubbleBg: GeneratedAgentFlowLightColors.s2,
+        userBubbleFg: GeneratedAgentFlowLightColors.fg,
         stopBg: Color(red: 246.0 / 255.0, green: 226.0 / 255.0, blue: 228.0 / 255.0),
         stopFg: GeneratedAgentFlowLightColors.failed,
         running: GeneratedAgentFlowLightColors.running,

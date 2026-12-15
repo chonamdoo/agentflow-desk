@@ -1435,6 +1435,7 @@ dependencies = [
  "desk-protocol",
  "gpui",
  "image",
+ "ring",
  "serde",
  "serde_json",
  "signal-hook",

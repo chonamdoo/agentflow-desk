@@ -56,6 +56,7 @@ import androidx.compose.ui.graphics.vector.ImageVector
 import android.content.ClipData
 import android.content.ClipboardManager
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.Placeholder
 import androidx.compose.ui.text.PlaceholderVerticalAlign
@@ -70,9 +71,11 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.agentflow.mobile.core.designsystem.icons.DsIcons
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowColors
+import com.agentflow.mobile.core.designsystem.theme.AgentFlowComponentSize
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowRadius
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowSpacing
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowTokens
+import com.agentflow.mobile.core.designsystem.theme.AgentFlowWorkingCardMetrics
 import com.agentflow.mobile.core.model.AgentHueSlot
 import com.agentflow.mobile.core.model.BotCharacterState
 import com.agentflow.mobile.core.model.BotIdentity
@@ -397,9 +400,9 @@ fun WorkingCard(
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(horizontal = 15.dp, vertical = 10.dp),
+                    .padding(horizontal = AgentFlowWorkingCardMetrics.horizontalInset, vertical = AgentFlowSpacing.s2_5u),
                 verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(11.dp),
+                horizontalArrangement = Arrangement.spacedBy(AgentFlowWorkingCardMetrics.headerGap),
             ) {
                 if (model.isBotHeader && model.bot != null) {
                     BotCharacter(
@@ -485,9 +488,9 @@ fun WorkingCard(
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .padding(horizontal = 15.dp, vertical = 11.dp),
+                        .padding(horizontal = AgentFlowWorkingCardMetrics.horizontalInset, vertical = AgentFlowWorkingCardMetrics.compactVerticalInset),
                     verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2_5u),
                 ) {
                     WorkingSpinnerRing(size = 14.dp)
                     Text(
@@ -683,7 +686,7 @@ private fun WorkingCompactButton(
 
     Box(
         modifier = modifier
-            .heightIn(min = 48.dp)
+            .heightIn(min = AgentFlowComponentSize.controlMd)
             .clickable(role = Role.Button, onClick = onClick),
         contentAlignment = Alignment.Center,
     ) {
@@ -746,9 +749,9 @@ private fun WorkingStepsList(steps: List<WorkingStep>) {
                 modifier = Modifier
                     .fillMaxWidth()
                     .alpha(if (isSkipped) WORKING_SKIPPED_STEP_ALPHA else 1f)
-                    .padding(horizontal = 15.dp, vertical = 10.dp),
+                    .padding(horizontal = AgentFlowWorkingCardMetrics.horizontalInset, vertical = AgentFlowSpacing.s2_5u),
                 verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2_5u),
             ) {
                 Icon(
                     imageVector = iconVector,
@@ -820,7 +823,7 @@ private fun WorkingStreamingProse(text: String) {
         color = tokens.fg2,
         modifier = Modifier
             .fillMaxWidth()
-            .padding(horizontal = 15.dp, vertical = 13.dp),
+            .padding(horizontal = AgentFlowWorkingCardMetrics.horizontalInset, vertical = AgentFlowWorkingCardMetrics.detailVerticalInset),
     )
 }
 
@@ -846,15 +849,17 @@ private fun WorkingNoteRow(note: WorkingNote) {
     Row(
         modifier = Modifier
             .fillMaxWidth()
-            .padding(horizontal = AgentFlowSpacing.s4u, vertical = AgentFlowSpacing.s3u),
+            .testTag("working-note-row")
+            .padding(horizontal = AgentFlowWorkingCardMetrics.horizontalInset, vertical = AgentFlowSpacing.s3u),
         verticalAlignment = Alignment.Top,
-        horizontalArrangement = Arrangement.spacedBy(10.dp),
+        horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2_5u),
     ) {
         Icon(
             imageVector = icon,
             contentDescription = null,
             tint = iconTint,
             modifier = Modifier
+                .testTag("working-note-icon")
                 .padding(top = 1.dp)
                 .size(15.dp),
         )
@@ -865,7 +870,9 @@ private fun WorkingNoteRow(note: WorkingNote) {
                 lineHeight = 18.sp,
             ),
             color = tokens.fg3,
-            modifier = Modifier.weight(1f),
+            modifier = Modifier
+                .weight(1f)
+                .testTag("working-note-text"),
         )
     }
 }
@@ -881,8 +888,8 @@ private fun WorkingDetailDrawer(
     Column(
         modifier = Modifier
             .fillMaxWidth()
-            .padding(horizontal = 15.dp, vertical = 13.dp),
-        verticalArrangement = Arrangement.spacedBy(13.dp),
+            .padding(horizontal = AgentFlowWorkingCardMetrics.horizontalInset, vertical = AgentFlowWorkingCardMetrics.detailVerticalInset),
+        verticalArrangement = Arrangement.spacedBy(AgentFlowWorkingCardMetrics.detailVerticalInset),
     ) {
         details.fullCommand?.takeIf { it.isNotBlank() }?.let { command ->
             Column(verticalArrangement = Arrangement.spacedBy(7.dp)) {

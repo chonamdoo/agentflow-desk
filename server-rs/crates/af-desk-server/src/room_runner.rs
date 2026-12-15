@@ -190,6 +190,14 @@ pub fn cancel_all_active_room_runs(state: &Batch3State) -> usize {
 
 /// Registers cancellation tracking synchronously and spawns the multi-bot room runner task.
 pub fn spawn_room_run(runtime: RoomRunnerRuntime, req: RoomRunRequest) {
+    spawn_room_run_with_queue(runtime, req, None);
+}
+
+pub(crate) fn spawn_room_run_with_queue(
+    runtime: RoomRunnerRuntime,
+    req: RoomRunRequest,
+    queue_seq: Option<i64>,
+) {
     let run_id = format!("rrun_{}", new_uuid());
     let (cancel_tx, mut cancel_rx) = oneshot::channel::<()>();
     let (activity_tx, activity_rx) = tokio::sync::watch::channel(0u64);
@@ -225,7 +233,15 @@ pub fn spawn_room_run(runtime: RoomRunnerRuntime, req: RoomRunRequest) {
         if cancel_rx.try_recv().is_ok() {
             return;
         }
-        execute_room_chain(&runtime, &req, &exec_run_id, &mut cancel_rx, &activity_tx).await;
+        execute_room_chain(
+            &runtime,
+            &req,
+            &exec_run_id,
+            &mut cancel_rx,
+            &activity_tx,
+            queue_seq,
+        )
+        .await;
     });
 }
 
@@ -1556,7 +1572,7 @@ pub fn write_room_queue_launch_receipt(
     af_desk_db::write::write_json_atomic(&path, &val)
 }
 
-fn read_room_queue_launch_receipt(
+pub(crate) fn read_room_queue_launch_receipt(
     data_dir: &Path,
     room_id: &str,
     request_id: &str,
@@ -2097,6 +2113,7 @@ async fn run_room_cli_pass(
                     .as_ref()
                     .map(|session| session.attachment.clone()),
                 session_work_items_mcp: None,
+                lsp_bridge_mcp: None,
                 skill_mcp: skill_context.attachment(),
                 external_mcp: external_mcp_session
                     .as_ref()
@@ -2445,7 +2462,7 @@ async fn run_room_cli_pass(
                                 )
                             })
                             .await;
-                            if abort_res.is_ok() {
+                            if matches!(abort_res, Ok(true)) {
                                 let data_dir = params.runtime.data_dir.clone();
                                 let rid = params.snapshot.room_id.clone();
                                 let _ = tokio::task::spawn_blocking(move || {
@@ -3664,6 +3681,7 @@ async fn execute_room_chain(
     run_id: &str,
     cancel_rx: &mut oneshot::Receiver<()>,
     activity_tx: &tokio::sync::watch::Sender<u64>,
+    mut pending_queue_seq: Option<i64>,
 ) {
     let room_id = req.room_id.clone();
     let init_host_mode = runtime.state.current_host_mode();
@@ -3712,7 +3730,6 @@ async fn execute_room_chain(
         .clone()
         .or_else(|| initial_snapshot.active_chain_id.clone());
     let mut trigger_message_id = req.trigger_message_id.clone();
-    let mut pending_queue_seq = None;
     let mut loaded_message_id: Option<String> = None;
     let mut attachments = Vec::new();
 
@@ -4896,7 +4913,7 @@ async fn commit_room_bot_turn_with_recovery(
     None
 }
 
-fn parse_persisted_reply_target(val: Option<&Value>) -> RoomReplyTarget {
+pub(crate) fn parse_persisted_reply_target(val: Option<&Value>) -> RoomReplyTarget {
     let Some(obj) = val.and_then(Value::as_object) else {
         return RoomReplyTarget::Auto;
     };

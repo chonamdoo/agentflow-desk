@@ -123,7 +123,7 @@ struct WorkspaceSearchField: View {
         .padding(.leading, AgentFlowSpace.u3)
         .frame(minHeight: 46)
         .background(palette.s2, in: RoundedRectangle(cornerRadius: AgentFlowRadius.md))
-        .overlay(RoundedRectangle(cornerRadius: AgentFlowRadius.md).strokeBorder(focused ? palette.ember : palette.line2))
+        .overlay(RoundedRectangle(cornerRadius: AgentFlowRadius.md).strokeBorder(palette.fieldBorder(focused: focused)))
     }
 }
 
