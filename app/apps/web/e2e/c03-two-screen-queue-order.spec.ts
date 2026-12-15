@@ -284,7 +284,8 @@ async function restoreStream(screen: Screen) {
   );
   link.offline = false;
   await screen.context.setOffline(false);
-  await expect.poll(() => readyFromSeq(link, opened) ?? 0, { timeout: 30_000 }).toBeGreaterThan(0);
+  await expect.poll(() => readyFromSeq(link, opened), { timeout: 30_000 }).not.toBeNull();
+  expect(readyFromSeq(link, opened)).toBeGreaterThan(0);
   await healthy;
   await expect(composer(page)).toBeEditable();
   await page.waitForTimeout(1000);
