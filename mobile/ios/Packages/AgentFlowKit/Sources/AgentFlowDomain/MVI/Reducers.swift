@@ -94,7 +94,8 @@ public struct InboxReducer: MviReducer {
             guard let approval = next.approvals.first(where: { $0.id == approvalId }) else {
                 return ReduceResult(state: next)
             }
-            guard !next.pendingSubmissionIds.contains(approvalId) else {
+            guard !next.pendingSubmissionIds.contains(approvalId),
+                  next.acceptedMessages[approvalId] == nil else {
                 return ReduceResult(state: next)
             }
             next.pendingSubmissionIds.insert(approvalId)

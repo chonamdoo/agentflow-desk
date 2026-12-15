@@ -94,6 +94,29 @@ final class MviReducersTests: XCTestCase {
             )
         )
         XCTAssertEqual(acceptedStep.effects, [.fetchApprovals])
+        let repeatDecision = InboxIntent.decide(approvalId: highRisk.id, decision: .deny, reason: "Changed")
+        let stale = reducer.reduce(state: acceptedStep.state, intent: .loaded([highRisk, lowRisk]))
+        let failedRefresh = reducer.reduce(state: stale.state, intent: .loadFailed("Offline"))
+        for state in [decideStep.state, acceptedStep.state, stale.state, failedRefresh.state] {
+            let repeated = reducer.reduce(state: state, intent: repeatDecision)
+            XCTAssertTrue(repeated.effects.isEmpty)
+            XCTAssertEqual(repeated.state, state)
+        }
+
+        let independent = reducer.reduce(
+            state: stale.state,
+            intent: .decide(approvalId: lowRisk.id, decision: .deny)
+        )
+        XCTAssertEqual(independent.effects, [.executeDecision(approval: lowRisk, decision: .deny)])
+        let failed = reducer.reduce(
+            state: decideStep.state,
+            intent: .decisionFailed(approvalId: highRisk.id, message: "Offline")
+        )
+        let retry = reducer.reduce(state: failed.state, intent: repeatDecision)
+        XCTAssertEqual(retry.effects, [.executeDecision(approval: highRisk, decision: .deny, reason: "Changed")])
+        let refreshed = reducer.reduce(state: stale.state, intent: .loaded([lowRisk]))
+        XCTAssertNil(refreshed.state.acceptedMessages[highRisk.id])
+        XCTAssertTrue(reducer.reduce(state: refreshed.state, intent: repeatDecision).effects.isEmpty)
     }
 
     func testGlobalHaltReducerEnforcesTwoStepRelease() {
