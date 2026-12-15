@@ -127,6 +127,7 @@
 | Web (승인·확인·거절) | `testid:approval-allow-once-btn`, `testid:approval-confirm-once-btn`, `testid:approval-confirm-cancel-btn`, `testid:approval-deny-btn` | 대기 중인 승인 요청 카드(`approval-card.tsx`), 근거 차단 사유 없음 | `testid:approval-allow-once-btn` 클릭 시 `file_change`·`outside_worktree` 또는 상세 검토 화면에서는 확인 대화창(`approval-confirm-dialog`)을 열어 `testid:approval-confirm-once-btn`으로 1회 승인을 제출하거나 `testid:approval-confirm-cancel-btn`으로 닫고 트리거로 포커스를 복원한다. `testid:approval-deny-btn`은 거절을 제출해 인박스 항목을 정리하며, 오류 시 `stale_resync` 전환 후 스냅샷·세션을 재조회한다. |
 | Web (수정 제안 초안) | `testid:approval-revision-input`, `testid:approval-revision-fill-btn` | 비압축 승인 카드(`approval-card.tsx`) | `testid:approval-revision-input`에 수정 제안을 입력하고 `testid:approval-revision-fill-btn`을 누르면 원래 세션 컴포저 초안에 `[수정 요청 · {requestId}]` 형식으로 이어 붙여 포커스를 옮긴다(빈 입력 시 비활성, 자동 거절·즉시 전송 없음). |
 | Web (모호 식별자 복귀) | `testid:approval-review-fallback-btn` | 인박스 승인 요청 식별자를 안전하게 확인할 수 없는 상태(`approval-review-detail.tsx`) | `approval-review-ambiguous-fallback` 안내에서 `testid:approval-review-fallback-btn`을 클릭해 안전한 목록 화면으로 돌아간다. |
+| Web (홈 확인 우선 · 좁은 상세 복귀) | `testid:home-pending-approvals-all-link`, `testid:inbox-detail-back-btn` | 열린 승인 요청이 있는 홈(`home.tsx`) 또는 좁은 화면(`<1280px`) 인박스 상세(`inbox.tsx`) | 홈의 확인 필요 우선 섹션에서 `testid:home-pending-approvals-all-link`로 전체 `/inbox` 목록을 열고, 좁은 인박스 상세에서 `testid:inbox-detail-back-btn`으로 목록으로 돌아가며 호출 항목으로 포커스를 복원한다. |
 
 ---
 

@@ -1,6 +1,7 @@
 import {
   type ApprovalDecision,
   DecideSessionToolApprovalResponseSchema,
+  type InboxItem,
   type ItemOf,
   type JsonValue,
   type SessionToolApprovalRecord,
@@ -30,6 +31,8 @@ const COMMAND_KEYS = ["command", "cmd", "script", "shell_command"] as const;
 
 export const sessionToolApprovalsKey = (sessionId: string) =>
   ["session-tool-approvals", sessionId] as const;
+
+export const pendingToolApprovalsKey = () => ["tool-approvals", "pending"] as const;
 
 async function parseToolApprovalResponse<T>(
   res: Response,
@@ -61,7 +64,9 @@ async function parseToolApprovalResponse<T>(
   return parse(json);
 }
 
-async function fetchSessionToolApprovals(sessionId: string): Promise<SessionToolApprovalRecord[]> {
+export async function fetchSessionToolApprovals(
+  sessionId: string,
+): Promise<SessionToolApprovalRecord[]> {
   if (isMockMode) return [];
   const res = await fetch(`/api/sessions/${encodeURIComponent(sessionId)}/tool-approvals`, {
     credentials: "include",
@@ -72,7 +77,52 @@ async function fetchSessionToolApprovals(sessionId: string): Promise<SessionTool
   return parsed.approvals;
 }
 
-async function decideSessionToolApproval(
+export async function fetchPendingToolApprovals(): Promise<SessionToolApprovalRecord[]> {
+  if (isMockMode) return [];
+  const res = await fetch("/api/tool-approvals?status=pending", {
+    credentials: "include",
+  });
+  const parsed = await parseToolApprovalResponse(res, (data) =>
+    SessionToolApprovalsListResponseSchema.parse(data),
+  );
+  return parsed.approvals;
+}
+
+export function sessionToolApprovalToInboxItem(
+  rec: SessionToolApprovalRecord,
+  projectId: string | null = null,
+): InboxItem {
+  const paths = extractPathsFromInput(rec.toolInput);
+  const command = extractCommandFromInput(rec.toolInput);
+  const summaryParts = [rec.decisionReason?.trim(), command, paths.join(", ")].filter(
+    (v): v is string => Boolean(v && v.trim().length > 0),
+  );
+  return {
+    id: `tool-approval:${rec.approvalId}`,
+    kind: "approval",
+    status: rec.status === "pending" ? "open" : "resolved",
+    priority: "high",
+    notify: "needs_you",
+    title: `${rec.toolName} (${rec.riskLevel})`,
+    body: summaryParts[0] ?? null,
+    projectId,
+    sessionId: rec.sessionId,
+    threadId: null,
+    itemId: null,
+    requestId: rec.requestId,
+    issue: null,
+    pr: null,
+    automationRunId: null,
+    createdAt: rec.createdAt,
+    updatedAt: rec.decidedAt ?? rec.createdAt,
+    resolvedAt: rec.decidedAt ?? null,
+    resolution: rec.decision
+      ? { decision: rec.decision, reason: rec.decisionReason ?? null }
+      : null,
+  };
+}
+
+export async function decideSessionToolApproval(
   sessionId: string,
   approvalId: string,
   body: {
@@ -220,6 +270,7 @@ export function SessionToolApprovalsList({
               return updated;
             } finally {
               void queryClient.invalidateQueries({ queryKey: sessionToolApprovalsKey(sessionId) });
+              void queryClient.invalidateQueries({ queryKey: pendingToolApprovalsKey() });
             }
           }}
         />
