@@ -1181,11 +1181,25 @@ impl Drop for InProgressInstallGuard<'_> {
     }
 }
 
+#[derive(Debug, Clone)]
+pub struct IssuedProposalSurface {
+    pub surface_id: String,
+    pub template_id: String,
+    pub approval_id: String,
+    pub owner: String,
+    pub host: String,
+    pub root: String,
+    pub policy_generation: u64,
+    pub expires_at_ms: u64,
+    pub replay_only: bool,
+}
+
 pub struct LspInstallCoordinator {
     data_dir: PathBuf,
     db: Option<Arc<DeskDb>>,
     path_override: Option<OsString>,
     intents: Mutex<HashMap<String, PendingInstallIntent>>,
+    surface_issuances: Mutex<HashMap<String, IssuedProposalSurface>>,
     active_cancels: Mutex<HashMap<String, watch::Sender<bool>>>,
     in_progress_servers: Mutex<HashSet<LspLanguage>>,
     states: Mutex<BTreeMap<LspLanguage, InstallLifecycleState>>,
@@ -1207,12 +1221,65 @@ impl LspInstallCoordinator {
             db,
             path_override,
             intents: Mutex::new(HashMap::new()),
+            surface_issuances: Mutex::new(HashMap::new()),
             active_cancels: Mutex::new(HashMap::new()),
             in_progress_servers: Mutex::new(HashSet::new()),
             states: Mutex::new(BTreeMap::new()),
             last_errors: Mutex::new(BTreeMap::new()),
             discovery_cache: Mutex::new(BTreeMap::new()),
             source,
+        }
+    }
+
+    pub fn register_issued_surface(&self, surface: IssuedProposalSurface) {
+        let now = now_ms();
+        let mut guard = self
+            .surface_issuances
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        guard.retain(|_, existing| existing.expires_at_ms > now);
+        while guard.len() >= MAX_PENDING_INTENTS {
+            let Some(oldest) = guard
+                .iter()
+                .min_by_key(|(_, item)| item.expires_at_ms)
+                .map(|(k, _)| k.clone())
+            else {
+                break;
+            };
+            guard.remove(&oldest);
+        }
+        guard.insert(surface.surface_id.clone(), surface);
+    }
+
+    pub fn lookup_issued_surface(&self, surface_id: &str) -> Option<IssuedProposalSurface> {
+        self.surface_issuances
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(surface_id)
+            .cloned()
+    }
+
+    pub fn mark_surface_replay_only(&self, surface_id: &str) -> bool {
+        let mut guard = self
+            .surface_issuances
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some(surface) = guard.get_mut(surface_id) {
+            surface.replay_only = true;
+            return true;
+        }
+        false
+    }
+
+    pub fn mark_approval_surfaces_replay_only(&self, approval_id: &str) {
+        let mut guard = self
+            .surface_issuances
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        for surface in guard.values_mut() {
+            if surface.approval_id == approval_id {
+                surface.replay_only = true;
+            }
         }
     }
 
@@ -1538,6 +1605,7 @@ impl LspInstallCoordinator {
     }
 
     pub fn cancel_install(&self, approval_id: &str) -> Result<InstallLifecycleState, LspError> {
+        self.mark_approval_surfaces_replay_only(approval_id);
         let removed_db = self
             .db
             .as_deref()
@@ -1614,6 +1682,7 @@ impl LspInstallCoordinator {
         }
         let intent =
             self.consume_intent_cas(binding, &request.approval_id, &request.intent_hash)?;
+        self.mark_approval_surfaces_replay_only(&intent.approval_id);
         let mut in_progress =
             InProgressInstallGuard::try_acquire(self, intent.language, intent.approval_id.clone())?;
         let (cancel_tx, mut cancel_rx) = watch::channel(false);
@@ -1658,23 +1727,116 @@ impl LspInstallCoordinator {
         result
     }
 
-    fn peek_intent_language(&self, approval_id: &str) -> Option<LspLanguage> {
-        if let Some(lang) = self
+    pub fn peek_pending_intent(&self, approval_id: &str) -> Option<PendingInstallIntent> {
+        if let Some(intent) = self
             .intents
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .get(approval_id)
-            .map(|i| i.language)
+            .cloned()
         {
-            return Some(lang);
+            return Some(intent);
         }
         if let Some(db) = &self.db
             && let Ok(Some(stored)) = db.get_lsp_install_intent(approval_id)
             && let Ok(intent) = serde_json::from_str::<PendingInstallIntent>(&stored.payload_json)
         {
-            return Some(intent.language);
+            return Some(intent);
         }
         None
+    }
+
+    pub fn defer_install(
+        &self,
+        binding: &InstallBinding,
+        approval_id: &str,
+    ) -> Result<InstallLifecycleState, LspError> {
+        if !is_local_desktop_owner_actor(&binding.owner) {
+            return Err(LspError::new(
+                StatusCode::FORBIDDEN,
+                "owner_approval_required",
+                "Only the local desktop owner may defer LSP install proposals",
+            ));
+        }
+        let Some(intent) = self.peek_pending_intent(approval_id) else {
+            return Err(LspError::new(
+                StatusCode::NOT_FOUND,
+                "install_intent_not_found",
+                "No pending LSP install matches this approval ID",
+            ));
+        };
+        if intent.owner != binding.owner
+            || intent.host != binding.host
+            || intent.root != binding.root
+            || intent.policy_generation != binding.policy_generation
+        {
+            return Err(LspError::new(
+                StatusCode::CONFLICT,
+                "install_binding_mismatch",
+                "Install approval owner, host, root, or policy generation changed since preview",
+            ));
+        }
+        if intent.expires_at_ms <= now_ms() {
+            return Err(LspError::new(
+                StatusCode::CONFLICT,
+                "install_intent_expired_or_used",
+                "Install approval intent has expired",
+            ));
+        }
+        Ok(self.state_for(intent.language))
+    }
+
+    pub fn continue_without_lsp(
+        &self,
+        binding: &InstallBinding,
+        approval_id: Option<&str>,
+        language: Option<LspLanguage>,
+    ) -> Result<InstallLifecycleState, LspError> {
+        if !is_local_desktop_owner_actor(&binding.owner) {
+            return Err(LspError::new(
+                StatusCode::FORBIDDEN,
+                "owner_approval_required",
+                "Only the local desktop owner may dismiss LSP install proposals",
+            ));
+        }
+        if let Some(id) = approval_id.map(str::trim).filter(|s| !s.is_empty()) {
+            if let Some(intent) = self.peek_pending_intent(id) {
+                if intent.owner != binding.owner
+                    || intent.host != binding.host
+                    || intent.root != binding.root
+                    || intent.policy_generation != binding.policy_generation
+                {
+                    return Err(LspError::new(
+                        StatusCode::CONFLICT,
+                        "install_binding_mismatch",
+                        "Install approval owner, host, root, or policy generation changed since preview",
+                    ));
+                }
+                let _ = self.cancel_install(id);
+                let lang = intent.language;
+                if self.state_for(lang) == InstallLifecycleState::Installed
+                    || self.resolve_launch_binary(lang).is_some()
+                {
+                    self.set_state(lang, InstallLifecycleState::Installed);
+                } else {
+                    self.restore_state_after_abort(lang, InstallLifecycleState::NotInstalled, None);
+                }
+                return Ok(self.state_for(lang));
+            }
+            let _ = self.cancel_install(id);
+            if let Some(lang) = language {
+                return Ok(self.state_for(lang));
+            }
+            return Ok(InstallLifecycleState::NotInstalled);
+        }
+        if let Some(lang) = language {
+            return Ok(self.state_for(lang));
+        }
+        Ok(InstallLifecycleState::NotInstalled)
+    }
+
+    fn peek_intent_language(&self, approval_id: &str) -> Option<LspLanguage> {
+        self.peek_pending_intent(approval_id).map(|i| i.language)
     }
 
     fn restore_state_after_abort(

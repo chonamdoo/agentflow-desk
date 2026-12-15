@@ -1202,6 +1202,7 @@ async fn ls8_http_route_capability_auth_boot_hold_estop_and_validation_gates() {
             &LspRouteContext {
                 manager: &mgr,
                 host_mode: HostMode::Normal,
+                ingress_mode: &af_desk_server::auth::IngressMode::Local,
                 actor: non_owner,
                 body: b"{}",
                 csp_host: None,
@@ -1219,6 +1220,7 @@ async fn ls8_http_route_capability_auth_boot_hold_estop_and_validation_gates() {
         &LspRouteContext {
             manager: &mgr,
             host_mode: HostMode::BootHold,
+            ingress_mode: &af_desk_server::auth::IngressMode::Local,
             actor: "desktop_owner:local",
             body: b"{}",
             csp_host: None,

@@ -284,6 +284,7 @@ pub(super) const ROWS: &[Row] = &[
             route(Verb::Post, "/api/lsp/swarm-advisory"),
             route(Verb::Post, "/api/lsp/rediscover"),
             route(Verb::Post, "/api/lsp/install/preview"),
+            route(Verb::Post, "/api/lsp/install/action"),
             route(Verb::Post, "/api/lsp/install/approve"),
             route(Verb::Post, "/api/lsp/install/cancel"),
         ],
