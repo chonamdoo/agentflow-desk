@@ -96,7 +96,6 @@ bot-nl-permission-chip
 bot-quick-enable-draft-btn
 bot-routing-panel
 bot-run-clear-btn
-bot-run-slash-trigger-btn
 browser-canvas
 bundle-import-form
 catalog-email-body-input
