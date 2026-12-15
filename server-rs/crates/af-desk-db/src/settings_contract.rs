@@ -1317,7 +1317,7 @@ fn sanitize_models(root: &mut Map<String, Value>) {
         }
     }
     if let Some(custom) = obj.get_mut("custom") {
-        if validate_custom_models(custom).is_ok() {
+        if validate_custom_models(custom, false).is_ok() {
             return;
         }
         let Some(custom_map) = custom.as_object_mut() else {
