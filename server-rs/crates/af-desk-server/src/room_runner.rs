@@ -1104,7 +1104,7 @@ fn format_room_transcript_entry(
     Some(format!("[{speaker}]: {neutralized}"))
 }
 
-fn format_shared_room_transcript_with_summary(
+pub(crate) fn format_shared_room_transcript_with_summary(
     messages: &[Value],
     bots_by_id: &HashMap<String, Value>,
     exclude_message_id: Option<&str>,
@@ -1113,7 +1113,9 @@ fn format_shared_room_transcript_with_summary(
     let boundary = messages.iter().rposition(is_chain_summary_message);
     let room_summary_block = boundary
         .and_then(|ix| format_room_transcript_entry(&messages[ix], bots_by_id))
-        .map(|line| truncate_bytes_with_suffix(&line, ROOM_SUMMARY_MAX_BYTES));
+        .map(|line| {
+            crate::routes_batch3::room_summary::bound_chain_summary(&line, ROOM_SUMMARY_MAX_BYTES)
+        });
     let delta = boundary.map_or(messages, |ix| &messages[ix + 1..]);
     let entries: Vec<String> = delta
         .iter()

@@ -781,5 +781,27 @@ async fn idle_summary_chain_carryover_prompt_capture_e2e() {
         .cloned()
         .expect("post owner message");
     assert_eq!(post_owner["chainId"], summary_chain.as_str());
+
+    let long_note = format!("다음 작업 시작 {} 다음 작업 끝", "가".repeat(3_000));
+    let (status, next) = fixture
+        .request(
+            Method::POST,
+            &format!("/api/rooms/{CARRY_ROOM}/chains"),
+            json!({"note": long_note}),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(next["summary"].as_str().unwrap().len() > 8_192);
+    let start = captured_prompts(&fixture.root).len();
+    fixture.run_carry_round("AFTER_LONG_NOTE", 14).await;
+    let captured = captured_prompts(&fixture.root);
+    assert_eq!(captured.len() - start, 2);
+    for (_, prompt) in &captured[start..] {
+        assert_eq!(prompt.matches("다음 작업 시작").count(), 1);
+        assert_eq!(prompt.matches("다음 작업 끝").count(), 1);
+        assert!(prompt.contains("POST_ROUND recall"));
+        assert!(!prompt.contains("]: PRE_ROUND_ONE"));
+        assert!(!prompt.contains(&secret));
+    }
     fixture.finish().await;
 }
