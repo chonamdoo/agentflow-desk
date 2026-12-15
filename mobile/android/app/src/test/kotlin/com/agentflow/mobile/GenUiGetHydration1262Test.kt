@@ -592,12 +592,13 @@ class GenUiTerminalStatusesUi1262Test {
         )
         val bot = BotSummary(
             botId = "bot-a",
+            slug = "ops-bot",
             displayName = "Ops Bot",
             role = "Ops",
-            autonomyLevel = 1,
             cardState = CardState.IDLE,
             characterState = BotCharacterState.IDLE,
-            hueSlot = AgentHueSlot.VIOLET,
+            hueSlot = AgentHueSlot.SLOT_1,
+            policyEpoch = 1,
         )
         composeRule.setContent {
             AgentFlowTheme(darkTheme = true) {
