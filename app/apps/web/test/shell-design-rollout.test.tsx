@@ -37,7 +37,7 @@ describe("D2 Web Shell, Ambient Bar, Palette, Inbox, Search & New Session", () =
     small.unmount();
 
     const tiled = renderWithClient(<Logo className="size-12" tile />);
-    expect(tiled.container.querySelector("span")?.className).toContain("bg-[#0b0d12]");
+    expect(tiled.container.querySelector("span")?.className).toContain("bg-[var(--tile-bg)]");
   });
 
   it("renders AmbientTopBar needs-you pill, opens palette, and enforces 2-step E-Stop release", async () => {

@@ -3165,16 +3165,6 @@
   flex-shrink: 0;
 }
 
-.request-example:nth-child(2) .request-example-icon {
-  color: var(--running);
-  background: color-mix(in oklch, var(--running) 12%, transparent);
-}
-
-.request-example:nth-child(3) .request-example-icon {
-  color: var(--done);
-  background: color-mix(in oklch, var(--done) 12%, transparent);
-}
-
 .request-example-arrow {
   grid-row: 1;
   grid-column: 2;
@@ -3319,7 +3309,7 @@
   --halt-line: color-mix(in oklch, var(--failed) 38%, transparent);
   --aqua: var(--running);
   --composer-bg: var(--s1);
-  --composer-line: var(--line);
+  --composer-line: color-mix(in srgb, var(--fg4) 80%, var(--composer-bg));
   --r-composer: var(--r-2xl);
   --composer-shadow: var(--lift-1);
   --mobile-nav-bg: var(--s1);
@@ -3437,7 +3427,7 @@
 
   .message-box:has(.message-body:focus-visible) {
     outline: var(--border-thick) solid var(--ring);
-    outline-offset: var(--border-hairline);
+    outline-offset: calc(-1 * var(--box-stroke));
   }
 
   .message-body {

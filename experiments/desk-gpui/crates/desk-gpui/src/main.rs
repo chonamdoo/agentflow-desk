@@ -18322,7 +18322,7 @@ pub(crate) fn render_workspace_empty_surface(
                     div()
                         .size(px(crate::theme::workspace_empty::BRAND_TILE_SIZE_PX))
                         .rounded(px(radius::XL))
-                        .bg(rgb(palette.surface_elevated))
+                        .bg(rgb(palette.brand_tile_bg))
                         .border_1()
                         .border_color(rgba(palette.border_subtle))
                         .shadow(palette.lift_2())
@@ -18332,7 +18332,7 @@ pub(crate) fn render_workspace_empty_surface(
                         .child(icon_svg(
                             IconName::BrandMark,
                             crate::theme::workspace_empty::BRAND_MARK_ICON_PX,
-                            Hsla::from(rgb(palette.fg)),
+                            Hsla::from(rgb(palette.brand_amber)),
                         )),
                 )
                 .child(

@@ -66,38 +66,19 @@ describe("AgentFlow v2 CSS design tokens", () => {
 
   it("imports generated-tokens.css and defines exact canonical light/dark surface, ink, status, and agent ramp tokens", () => {
     expect(css).toContain('@import "./styles/generated-tokens.css";');
+    const colors = JSON.parse(
+      readFileSync(resolve(import.meta.dirname, "../../../../design/tokens/colors.json"), "utf8"),
+    );
+    const [light, dark] = generatedTokensCss.split('[data-theme="dark"]');
+    for (const token of colors.tokens) {
+      expect(light).toContain(`${token.symbols.css}: ${token.light.web};`);
+      expect(dark).toContain(`${token.symbols.css}: ${token.dark.web};`);
+    }
     const requiredTokens = [
-      "--bg: #1c1b22;",
-      "--sunk: #22212a;",
-      "--s1: #282731;",
-      "--s2: #353440;",
-      "--s3: #3f3e4d;",
-      "--fg: #f4f2fa;",
-      "--fg2: #d6d3e3;",
-      "--fg3: #b7b4c5;",
-      "--fg4: #8a869c;",
-      "--line: #3d3b49;",
-      "--line-2: #514f61;",
-      "--ember: #c5adff;",
-      "--ring: #c5adff;",
-      "--needs: oklch(0.805 0.155 73);",
-      "--refusal: oklch(0.705 0.05 250);",
-      "--sealed: oklch(0.72 0.17 278);",
-      "--human: oklch(0.735 0.145 212);",
-      "--merged: oklch(0.745 0.14 302);",
-      "--taint: oklch(0.715 0.18 332);",
-      "--bg: #fcfbfd;",
-      "--sunk: #f4f3f8;",
-      "--s1: #ffffff;",
-      "--s2: #efeff5;",
-      "--fg: #222031;",
-      "--fg3: #625f73;",
-      "--line: #dfdfe8;",
-      "--ember: #6442ba;",
-      "--ring: #6442ba;",
-      "--refusal: oklch(0.5 0.05 250);",
-      "--agent-1: oklch(0.78 0.095 265);",
-      "--agent-7: oklch(0.78 0.095 85);",
+      "--bg: #07090f;",
+      "--bg: #f6f7fa;",
+      "--ring: #95bcff;",
+      "--ring: #2a58ae;",
       "--r-xl: 16px;",
       "--r-pill: 999px;",
       "--dur-1: 120ms;",
@@ -108,10 +89,10 @@ describe("AgentFlow v2 CSS design tokens", () => {
     }
   });
 
-  it("maps primary action fill and ink to canonical AgentFlow.html violet primary tokens via SSOT aliases", () => {
-    expect(generatedTokensCss).toContain("--action: #b69af8;");
-    expect(generatedTokensCss).toContain("--action-ink: #211838;");
-    expect(generatedTokensCss).toContain("--action: #6745bf;");
+  it("maps primary action fill and ink to neutral action tokens via SSOT aliases", () => {
+    expect(generatedTokensCss).toContain("--action: #eceef2;");
+    expect(generatedTokensCss).toContain("--action-ink: #12151a;");
+    expect(generatedTokensCss).toContain("--action: #21252b;");
     expect(generatedTokensCss).toContain("--action-ink: #ffffff;");
     expect(css).toContain("--primary: var(--action);");
     expect(css).toContain("--primary-foreground: var(--action-ink);");

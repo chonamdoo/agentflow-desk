@@ -59,7 +59,7 @@ mkdir -p "$ICONSET_DIR"
 MASTER_PNG="$TMP_ICON_DIR/master-1024.png"
 
 # Render vector SVG artwork cleanly to 1024x1024 PNG via CoreGraphics (exact #0B0D12 squircle + #F5A93C chevron)
-swift - "$MASTER_PNG" <<'SWIFT'
+swift - "$MASTER_PNG" "$REPO_ROOT/design/tokens/colors.json" <<'SWIFT'
 import AppKit
 import CoreGraphics
 import Foundation
@@ -67,6 +67,22 @@ import ImageIO
 import UniformTypeIdentifiers
 
 let outPath = CommandLine.arguments[1]
+struct Palette: Decodable {
+    struct Token: Decodable {
+        let id: String
+        let dark: [String: String]
+    }
+    let tokens: [Token]
+
+    func color(_ id: String) -> CGColor {
+        guard let hex = tokens.first(where: { $0.id == id })?.dark["gpui"],
+              hex.count == 7, hex.first == "#", let rgb = UInt32(hex.dropFirst(), radix: 16) else { exit(1) }
+        return CGColor(red: CGFloat(rgb >> 16) / 255, green: CGFloat((rgb >> 8) & 255) / 255,
+                       blue: CGFloat(rgb & 255) / 255, alpha: 1)
+    }
+}
+
+let palette = try JSONDecoder().decode(Palette.self, from: Data(contentsOf: URL(fileURLWithPath: CommandLine.arguments[2])))
 let size = 1024
 let colorSpace = CGColorSpaceCreateDeviceRGB()
 guard let ctx = CGContext(
@@ -83,7 +99,6 @@ ctx.clear(CGRect(x: 0, y: 0, width: size, height: size))
 ctx.translateBy(x: 0, y: CGFloat(size))
 ctx.scaleBy(x: 1, y: -1)
 
-// Rounded squircle tile matching assets/app-icon-macos.svg (#0B0D12)
 let squircle = CGMutablePath()
 squircle.move(to: CGPoint(x: 512, y: 0))
 squircle.addCurve(to: CGPoint(x: 51.2, y: 51.2), control1: CGPoint(x: 204.8, y: 0), control2: CGPoint(x: 102.4, y: 0))
@@ -96,7 +111,7 @@ squircle.addCurve(to: CGPoint(x: 972.8, y: 51.2), control1: CGPoint(x: 1024, y: 
 squircle.addCurve(to: CGPoint(x: 512, y: 0), control1: CGPoint(x: 921.6, y: 0), control2: CGPoint(x: 819.2, y: 0))
 squircle.closeSubpath()
 
-ctx.setFillColor(CGColor(red: 11/255.0, green: 13/255.0, blue: 18/255.0, alpha: 1.0))
+ctx.setFillColor(palette.color("tile_bg"))
 ctx.addPath(squircle)
 ctx.fillPath()
 
@@ -104,7 +119,7 @@ ctx.translateBy(x: 512, y: 512)
 ctx.scaleBy(x: 0.72, y: 0.72)
 ctx.translateBy(x: -512, y: -512)
 
-ctx.setFillColor(CGColor(red: 245/255.0, green: 169/255.0, blue: 60/255.0, alpha: 1.0))
+ctx.setFillColor(palette.color("tile_fg"))
 
 // Emblem A-chevron legs matching assets/app-icon-macos.svg
 let stroke = CGPath(
