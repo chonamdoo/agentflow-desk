@@ -399,6 +399,63 @@ final class SessionDecisionCardRealServerTests: XCTestCase {
     }
 
     @MainActor
+    func testToolDecisionAffectsOnlyItsBoundSession() async throws {
+        let provider = """
+        #!/bin/sh
+        set -eu
+        case "$*" in
+          *--version*) echo 'claude 1.2.3'; exit ;;
+          *"auth status"*) echo '{"loggedIn":true,"authMethod":"claude.ai"}'; exit ;;
+          *--permission-prompt-tool*) ;;
+          *) exit 1 ;;
+        esac
+        read -r prompt
+        echo '{"type":"control_request","request_id":"local-edit","request":{"subtype":"can_use_tool","tool_name":"Edit","input":{"file_path":"README.md","old_string":"Draft","new_string":"Updated"}}}'
+        while read -r response; do
+          case "$response" in *control_response*) break ;; esac
+        done
+        echo '{"type":"result","subtype":"success","session_id":"local-fixture","result":"done"}'
+        """
+        try await withRealServer(providerScript: provider, label: "Tool decision") { server, repo in
+            var sessions: [String] = []
+            for name in ["first", "other"] {
+                let dir = server.rootDir.appendingPathComponent(name, isDirectory: true)
+                try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+                try "Draft".write(to: dir.appendingPathComponent("README.md"), atomically: true, encoding: .utf8)
+                let project = try await Self.postJSON(
+                    url: server.baseURL.appendingPathComponent("/api/projects"), token: server.token,
+                    body: ["source": ["type": "local", "path": dir.path]]
+                )
+                let projectId = try XCTUnwrap((project["project"] as? [String: Any])?["id"] as? String)
+                let session = try await Self.postJSON(
+                    url: server.baseURL.appendingPathComponent("/api/sessions"), token: server.token,
+                    body: ["projectId": projectId, "provider": "claude", "autonomy": "supervised", "role": "worker",
+                           "workKey": "task:\(name)", "cwd": dir.path, "purpose": name, "input": ["text": name]]
+                )
+                sessions.append(try XCTUnwrap(session["sessionId"] as? String))
+            }
+            var pending: [ApprovalRequest] = []
+            try await waitUntil(description: "both sessions require a decision") {
+                pending = try await repo.fetchPendingApprovals().filter { $0.source == .sessionTool }
+                return Set(pending.map(\.runId)) == Set(sessions)
+            }
+            let original = try XCTUnwrap(pending.first { $0.runId == sessions[0] })
+            let other = try XCTUnwrap(pending.first { $0.runId == sessions[1] })
+            let outcome = try await repo.submitApprovalDecision(approval: original, decision: .deny, biometricAttested: false, denialReason: "Cancel")
+            XCTAssertTrue(outcome.acceptedByServer)
+            XCTAssertEqual(outcome.approvalId, original.id)
+            do {
+                _ = try await repo.submitApprovalDecision(approval: original, decision: .deny, biometricAttested: false, denialReason: "Retry")
+                XCTFail("접수된 요청을 다시 전송했습니다.")
+            } catch DomainError.serverRefused(let code, _) {
+                XCTAssertEqual(code, "approval_changed")
+            }
+            let remaining = try await repo.fetchPendingApprovals().filter { $0.source == .sessionTool }
+            XCTAssertEqual(remaining.map(\.id), [other.id])
+        }
+    }
+
+    @MainActor
     func testRealServerConversationRefGroundsOwnerQuoteAndDowngradesForgedQuote() async throws {
         try await withRealServer(
             providerScript: try Self.providerScript(reply: try Self.conversationRefDecisionReply()),

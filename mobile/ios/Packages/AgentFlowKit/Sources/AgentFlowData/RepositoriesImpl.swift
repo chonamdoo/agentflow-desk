@@ -198,8 +198,8 @@ public struct EmptyBody: Encodable, Sendable {
 }
 
 public final class LiveAgentFlowRepository: ComposerModelRepository, BotRepository, InboxRepository, ProjectRepository, EstopRepository, Sendable {
-    private let apiClient: AgentFlowAPIClient
-    private let profileStore: RemoteProfileStore
+    let apiClient: AgentFlowAPIClient
+    let profileStore: RemoteProfileStore
     private let signer: any BiometricSigner
     private let assetGate: BoundedConcurrencyGate
 
@@ -1267,13 +1267,19 @@ public final class LiveAgentFlowRepository: ComposerModelRepository, BotReposito
     }
 
     public func fetchPendingApprovals() async throws -> [ApprovalRequest] {
-        let (profile, token) = try await activeContext()
+        try await profileStore.executeIsolated { context in
+            try await fetchPendingApprovals(in: context)
+        }
+    }
+
+    func fetchPendingApprovals(in context: HostRequestContext) async throws -> [ApprovalRequest] {
         let dto: ApprovalsListResponseDTO = try await apiClient.get(
-            baseURL: profile.baseURL,
+            baseURL: context.profile.baseURL,
             path: "/api/bots/approvals",
             queryItems: [URLQueryItem(name: "status", value: "pending")],
-            bearerToken: token
+            bearerToken: context.token
         )
+        try await profileStore.verifyContextActive(context)
         let cardByApprovalId: [String: ApprovalsListResponseDTO.NeedsYouCardDTO] =
             (dto.cards ?? []).reduce(into: [:]) { acc, card in
                 acc[card.approvalId] = card
@@ -1282,16 +1288,34 @@ public final class LiveAgentFlowRepository: ComposerModelRepository, BotReposito
             DtoMapper.mapApproval(item, card: cardByApprovalId[item.approvalId])
         }
         if let inboxItems: [InboxItemDTO] = try? await apiClient.get(
-            baseURL: profile.baseURL,
+            baseURL: context.profile.baseURL,
             path: "/api/inbox",
             queryItems: [URLQueryItem(name: "status", value: "open")],
-            bearerToken: token
+            bearerToken: context.token
         ) {
+            try await profileStore.verifyContextActive(context)
             let approvalInboxItems = inboxItems
                 .filter { $0.kind == "approval" }
                 .map(DtoMapper.mapInboxApproval)
             results.append(contentsOf: approvalInboxItems)
         }
+        try await profileStore.verifyContextActive(context)
+        do {
+            results += try await pendingTools(in: context)
+        } catch let error as DomainError {
+            switch error {
+            case .networkFailure("HTTP 401"), .networkFailure("HTTP 403"):
+                throw error
+            case .networkFailure, .transportFailure, .invalidInput:
+                break
+            case .serverRefused(let code, _) where ["not_found", "http_404", "http_500", "database_error"].contains(code):
+                break
+            default:
+                throw error
+            }
+        }
+        try Task.checkCancellation()
+        try await profileStore.verifyContextActive(context)
         return results
     }
 
@@ -1303,6 +1327,8 @@ public final class LiveAgentFlowRepository: ComposerModelRepository, BotReposito
     ) async throws -> ApprovalOutcome {
         let (profile, token) = try await activeContext()
         switch approval.source {
+        case .sessionTool:
+            return try await submitToolDecision(approval, decision: decision, reason: Self.cleanedReason(denialReason))
         case .decisionInbox:
             let encodedId = try encodedSegment(approval.id, field: "approvalId")
             let mappedDecision: String

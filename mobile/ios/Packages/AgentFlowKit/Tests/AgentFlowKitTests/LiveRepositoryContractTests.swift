@@ -1879,3 +1879,122 @@ extension LiveRepositoryContractTests {
         }
     }
 }
+
+extension LiveRepositoryContractTests {
+    private func toolFixture(risk: String = "medium", mobile: Bool = true, status: String = "pending", decision: String? = nil, hash: String = String(repeating: "a", count: 64)) -> String {
+        """
+        {"approvalId":"a1","sessionId":"s1","turnId":"t1","provider":"claude","requestId":"r1","toolName":"Bash","toolInput":{"command":"pwd"},"riskLevel":"\(risk)","mobileApprovable":\(mobile),"actionHash":"\(hash)","status":"\(status)","decision":\(decision.map { "\"\($0)\"" } ?? "null"),"createdAt":"2026-01-01T00:00:00Z","expiresAt":"2099-01-01T00:00:00Z"}
+        """
+    }
+
+    private func serveTool(_ row: String, response: String = "") {
+        MockDeskURLProtocol.configure { request in
+            let url = try XCTUnwrap(request.url)
+            let body: String
+            switch url.path {
+            case "/api/bots/approvals": body = #"{"approvals":[]}"#
+            case "/api/inbox": body = "[]"
+            case "/api/tool-approvals": body = "{\"approvals\":[\(row)]}"
+            case "/api/sessions/s1/tool-approvals/a1/decision": body = "{\"approval\":\(response)}"
+            default: throw URLError(.badURL)
+            }
+            return (HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)!, Data(body.utf8))
+        }
+    }
+
+    func testToolApprovalResolvesOnlyTheBoundSession() async throws {
+        let (repo, _) = try await makeRepository()
+        serveTool(toolFixture(), response: toolFixture(status: "denied", decision: "deny"))
+        let items = try await repo.fetchPendingApprovals()
+        let item = try XCTUnwrap(items.first)
+        XCTAssertEqual(item.id, "tool-approval:a1")
+        XCTAssertEqual(item.orderedActionButtons, [.deny, .approve])
+        XCTAssertTrue(item.botExplanation.contains("pwd"))
+        let result = try await repo.submitApprovalDecision(approval: item, decision: .deny, biometricAttested: false, denialReason: "수정 요청")
+        XCTAssertTrue(result.acceptedByServer)
+        let posts = MockDeskURLProtocol.recordedRequests().filter { $0.httpMethod == "POST" }
+        XCTAssertEqual(posts.map { $0.url?.path }, ["/api/sessions/s1/tool-approvals/a1/decision"])
+        let body = try XCTUnwrap(JSONSerialization.jsonObject(with: readBody(try XCTUnwrap(posts.first))) as? [String: String])
+        XCTAssertEqual(body, ["decision": "deny", "reason": "수정 요청", "actionHash": String(repeating: "a", count: 64)])
+    }
+
+    func testToolApprovalBlocksRestrictedRisksAndChangedInputs() async throws {
+        let (repo, _) = try await makeRepository()
+        for row in [toolFixture(risk: "critical"), toolFixture(risk: "high"), toolFixture(mobile: false)] {
+            serveTool(row)
+            let items = try await repo.fetchPendingApprovals()
+            let item = try XCTUnwrap(items.first)
+            XCTAssertEqual(item.orderedActionButtons, [.deny])
+            do {
+                _ = try await repo.submitApprovalDecision(approval: item, decision: .approve, biometricAttested: true, denialReason: nil)
+                XCTFail("Restricted tool was accepted")
+            } catch DomainError.serverRefused(let code, _) {
+                XCTAssertEqual(code, "mobile_tool_risk_blocked")
+            }
+            XCTAssertFalse(MockDeskURLProtocol.recordedRequests().contains { $0.httpMethod == "POST" })
+        }
+        serveTool(toolFixture())
+        let items = try await repo.fetchPendingApprovals()
+        let item = try XCTUnwrap(items.first)
+        serveTool(toolFixture(hash: String(repeating: "b", count: 64)))
+        do {
+            _ = try await repo.submitApprovalDecision(approval: item, decision: .approve, biometricAttested: true, denialReason: nil)
+            XCTFail("Stale approval was accepted")
+        } catch DomainError.serverRefused(let code, _) {
+            XCTAssertEqual(code, "approval_changed")
+        }
+        XCTAssertFalse(MockDeskURLProtocol.recordedRequests().contains { $0.httpMethod == "POST" })
+    }
+
+    func testToolApprovalRejectsMismatchedResponse() async throws {
+        let (repo, _) = try await makeRepository()
+        serveTool(toolFixture(), response: toolFixture(status: "approved", decision: "approve", hash: String(repeating: "c", count: 64)))
+        let items = try await repo.fetchPendingApprovals()
+        let item = try XCTUnwrap(items.first)
+        do {
+            _ = try await repo.submitApprovalDecision(approval: item, decision: .approve, biometricAttested: false, denialReason: nil)
+            XCTFail("Wrong acknowledgement")
+        } catch DomainError.invalidInput(let message) {
+            XCTAssertTrue(message.contains("원래 요청"))
+        }
+        XCTAssertEqual(MockDeskURLProtocol.recordedRequests().filter { $0.httpMethod == "POST" }.count, 1)
+    }
+
+    func testToolApprovalOutagePreservesInboxAndBlocksPost() async throws {
+        let (repo, _) = try await makeRepository()
+        serveTool(toolFixture())
+        let items = try await repo.fetchPendingApprovals()
+        let item = try XCTUnwrap(items.first)
+        for status in [404, 500, 502, 200, 401] {
+            MockDeskURLProtocol.configure { request in
+                let url = try XCTUnwrap(request.url)
+                let code = url.path == "/api/tool-approvals" ? status : 200
+                let body = url.path == "/api/inbox"
+                    ? #"[{"id":"other","kind":"approval","status":"open","title":"Review"}]"#
+                    : url.path == "/api/bots/approvals" ? #"{"approvals":[]}"#
+                    : code == 500 ? #"{"error":{"code":"database_error","message":"unavailable"}}"# : "{}"
+                return (HTTPURLResponse(url: url, statusCode: code, httpVersion: nil, headerFields: nil)!, Data(body.utf8))
+            }
+            do {
+                let existing = try await repo.fetchPendingApprovals()
+                XCTAssertNotEqual(status, 401)
+                XCTAssertEqual(existing.map(\.title), ["Review"])
+            } catch DomainError.unauthorized {
+                XCTAssertEqual(status, 401)
+            }
+            do {
+                _ = try await repo.submitApprovalDecision(approval: item, decision: .approve, biometricAttested: false, denialReason: nil)
+                XCTFail("Tool verification was unavailable")
+            } catch DomainError.serverRefused(let code, _) {
+                XCTAssertEqual(status, 500)
+                XCTAssertEqual(code, "database_error")
+            } catch DomainError.networkFailure {
+                XCTAssertNotEqual(status, 500)
+                XCTAssertNotEqual(status, 401)
+            } catch DomainError.unauthorized {
+                XCTAssertEqual(status, 401)
+            }
+            XCTAssertFalse(MockDeskURLProtocol.recordedRequests().contains { $0.httpMethod == "POST" })
+        }
+    }
+}

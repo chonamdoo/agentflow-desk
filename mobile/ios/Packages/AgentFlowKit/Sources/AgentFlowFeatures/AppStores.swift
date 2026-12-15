@@ -255,6 +255,7 @@ public final class AppStores {
                         dispatch(.decisionSubmitted(try await resolveApproval.execute(approval: approval, decision: decision, denialReason: reason)))
                     } catch {
                         notifyIfUnauthorized(error)
+                        if approval.source == .sessionTool { dispatch(.load) }
                         dispatch(.decisionFailed(approvalId: approval.id, message: error.localizedDescription))
                     }
                 }

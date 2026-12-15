@@ -24,39 +24,12 @@ public final class LiveSurfaceRepository: BoardRepository, NotificationRepositor
     }
 
     private func fetchPinnedPendingApprovals(in context: HostRequestContext) async throws -> [ApprovalRequest] {
-        guard approvals is LiveAgentFlowRepository else {
-            let pending = try await approvals.fetchPendingApprovals()
-            try await profileStore.verifyContextActive(context)
-            return pending
+        if let live = approvals as? LiveAgentFlowRepository {
+            return try await live.fetchPendingApprovals(in: context)
         }
-        let dto: ApprovalsListResponseDTO = try await apiClient.get(
-            baseURL: context.profile.baseURL,
-            path: "/api/bots/approvals",
-            queryItems: [URLQueryItem(name: "status", value: "pending")],
-            bearerToken: context.token
-        )
+        let pending = try await approvals.fetchPendingApprovals()
         try await profileStore.verifyContextActive(context)
-        let cardByApprovalId: [String: ApprovalsListResponseDTO.NeedsYouCardDTO] =
-            (dto.cards ?? []).reduce(into: [:]) { acc, card in
-                acc[card.approvalId] = card
-            }
-        var results = dto.approvals.map { item in
-            DtoMapper.mapApproval(item, card: cardByApprovalId[item.approvalId])
-        }
-        if let inboxItems: [InboxItemDTO] = try? await apiClient.get(
-            baseURL: context.profile.baseURL,
-            path: "/api/inbox",
-            queryItems: [URLQueryItem(name: "status", value: "open")],
-            bearerToken: context.token
-        ) {
-            try await profileStore.verifyContextActive(context)
-            let approvalInboxItems = inboxItems
-                .filter { $0.kind == "approval" }
-                .map(DtoMapper.mapInboxApproval)
-            results.append(contentsOf: approvalInboxItems)
-        }
-        try await profileStore.verifyContextActive(context)
-        return results
+        return pending
     }
 
     public func fetchBoard() async throws -> BoardSnapshot {

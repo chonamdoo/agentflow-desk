@@ -1,0 +1,107 @@
+import AgentFlowAGUI
+import AgentFlowDomain
+import Foundation
+
+struct PendingToolApprovals: Decodable, Sendable {
+    let approvals: [SessionToolRecord]
+}
+
+struct SessionToolDecision: Encodable, Sendable {
+    let decision: String
+    let actionHash: String
+    let reason: String?
+}
+
+struct SessionToolResult: Decodable, Sendable {
+    let approval: SessionToolRecord
+}
+
+struct SessionToolRecord: Decodable, Sendable {
+    let approvalId: String
+    let sessionId: String
+    let turnId: String
+    let requestId: String
+    let provider: String
+    let toolName: String
+    let toolInput: JsonValue
+    let riskLevel: String
+    let mobileApprovable: Bool
+    let status: String
+    let decision: String?
+    let actionHash: String
+    let createdAt: FlexibleTimestamp
+    let expiresAt: FlexibleTimestamp
+
+    func pending(for profile: RemoteHostProfile) throws -> ApprovalRequest {
+        guard status == "pending", decision == nil,
+              [sessionId, approvalId, turnId, provider, requestId, toolName].allSatisfy({ !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }),
+              let created = createdAt.date, let expires = expiresAt.date, expires > created,
+              actionHash.utf8.count == 64, actionHash.allSatisfy({ $0.isASCII && $0.isHexDigit }) else {
+            throw DomainError.invalidInput("도구 요청 정보를 확인할 수 없습니다.")
+        }
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys, .prettyPrinted, .withoutEscapingSlashes]
+        let input = String(decoding: try encoder.encode(toolInput), as: UTF8.self)
+        let binding = SessionToolBinding(
+            host: profile, approvalId: approvalId, turnId: turnId, risk: riskLevel,
+            mobileApprovable: mobileApprovable && toolInput != .null
+        )
+        return ApprovalRequest(
+            id: "tool-approval:\(approvalId)", cardId: nil, source: .sessionTool,
+            botId: sessionId, botName: provider, runId: sessionId, actionId: requestId,
+            actionClass: ["bash", "execute", "shell", "terminal", "run_command"].contains(toolName.lowercased()) ? .shell : .writeLocal,
+            title: "\(toolName) (\(riskLevel))", authorityTool: toolName, authorityTarget: sessionId,
+            payloadSha256: actionHash, botExplanation: input, reversible: false, tainted: false,
+            policyEpoch: 0, createdAt: created, expiresAt: expires, sessionTool: binding
+        )
+    }
+}
+
+extension LiveAgentFlowRepository {
+    func pendingTools(in context: HostRequestContext) async throws -> [ApprovalRequest] {
+        let list: PendingToolApprovals = try await apiClient.get(
+            baseURL: context.profile.baseURL, path: "/api/tool-approvals",
+            queryItems: [URLQueryItem(name: "status", value: "pending")],
+            bearerToken: context.token
+        )
+        try await profileStore.verifyContextActive(context)
+        guard Set(list.approvals.map(\.approvalId)).count == list.approvals.count else {
+            throw DomainError.invalidInput("도구 요청이 중복되었습니다. 목록을 다시 확인하세요.")
+        }
+        return try list.approvals.map { try $0.pending(for: context.profile) }
+    }
+
+    func submitToolDecision(
+        _ item: ApprovalRequest,
+        decision: ApprovalResolution,
+        reason: String?
+    ) async throws -> ApprovalOutcome {
+        guard let binding = item.sessionTool, item.orderedActionButtons.contains(decision),
+              let session = RemoteHostProfile.encodePathSegment(item.runId),
+              let identifier = RemoteHostProfile.encodePathSegment(binding.approvalId) else {
+            throw DomainError.serverRefused(code: "mobile_tool_risk_blocked", message: "이 요청은 데스크톱에서 확인하세요.")
+        }
+        let context = try await profileStore.boundRequestContext(for: binding.host, requireWrite: true)
+        return try await profileStore.executeIsolated(context: context) { pinned in
+            let pending = try await pendingTools(in: pinned)
+            guard pending.first(where: { $0.id == item.id }) == item, !item.isExpired(at: Date()) else {
+                throw DomainError.serverRefused(code: "approval_changed", message: "요청이 변경되거나 만료됐습니다. 목록을 다시 확인하세요.")
+            }
+            try Task.checkCancellation()
+            let result: SessionToolResult = try await apiClient.post(
+                baseURL: pinned.profile.baseURL,
+                path: "/api/sessions/\(session)/tool-approvals/\(identifier)/decision",
+                body: SessionToolDecision(decision: decision.rawValue, actionHash: item.payloadSha256, reason: decision == .deny ? reason : nil),
+                bearerToken: pinned.token
+            )
+            let record = result.approval
+            guard record.approvalId == binding.approvalId, record.sessionId == item.runId,
+                  record.turnId == binding.turnId, record.requestId == item.actionId,
+                  record.actionHash == item.payloadSha256, record.decision == decision.rawValue,
+                  record.status == (decision == .deny ? "denied" : "approved") else {
+                throw DomainError.invalidInput("결과가 원래 요청과 다릅니다. 목록을 다시 확인하세요.")
+            }
+            return ApprovalOutcome(approvalId: item.id, decision: decision, acceptedByServer: true, message: "처리 결과를 접수했습니다.")
+        }
+    }
+}

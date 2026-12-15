@@ -32,6 +32,27 @@ public enum MobileCapabilityAction: String, CaseIterable, Sendable, Equatable, H
 public enum ApprovalSource: String, Codable, Sendable, Equatable, Hashable {
     case botApproval = "bot_approval"
     case decisionInbox = "decision_inbox"
+    case sessionTool = "session_tool"
+}
+
+public struct SessionToolBinding: Codable, Sendable, Equatable, Hashable {
+    public let host: RemoteHostProfile
+    public let approvalId: String
+    public let turnId: String
+    public let risk: String
+    public let mobileApprovable: Bool
+
+    public init(host: RemoteHostProfile, approvalId: String, turnId: String, risk: String, mobileApprovable: Bool) {
+        self.host = host
+        self.approvalId = approvalId
+        self.turnId = turnId
+        self.risk = risk
+        self.mobileApprovable = mobileApprovable
+    }
+
+    public var mayApprove: Bool {
+        mobileApprovable && (risk == "low" || risk == "medium")
+    }
 }
 
 /// An amount the server recorded for an approval. `display` is built server-side (ko-KR).
@@ -149,6 +170,7 @@ public struct ApprovalRequest: Identifiable, Codable, Sendable, Equatable, Hasha
     public let id: String
     public let cardId: String?
     public let source: ApprovalSource
+    public let sessionTool: SessionToolBinding?
     public let botId: String
     public let botName: String
     public let runId: String
@@ -191,11 +213,13 @@ public struct ApprovalRequest: Identifiable, Codable, Sendable, Equatable, Hasha
         expiresAt: Date,
         narrowerOptionLabel: String? = nil,
         summary: ApprovalSummary? = nil,
-        sendPreview: OutboundSendPreview? = nil
+        sendPreview: OutboundSendPreview? = nil,
+        sessionTool: SessionToolBinding? = nil
     ) {
         self.id = id
         self.cardId = cardId
         self.source = source
+        self.sessionTool = sessionTool
         self.botId = botId
         self.botName = botName
         self.runId = runId
@@ -228,10 +252,14 @@ public struct ApprovalRequest: Identifiable, Codable, Sendable, Equatable, Hasha
     }
 
     public var requiresBiometric: Bool {
-        actionClass.requiresBiometricOnMobile || !reversible
+        source != .sessionTool && (actionClass.requiresBiometricOnMobile || !reversible)
     }
 
     public var orderedActionButtons: [ApprovalResolution] {
+        if source == .sessionTool {
+            guard let sessionTool, sessionTool.host.scope == .standard else { return [] }
+            return sessionTool.mayApprove ? [.deny, .approve] : [.deny]
+        }
         if narrowerOptionLabel != nil {
             return [.deny, .narrowScope, .approve]
         }

@@ -10,6 +10,8 @@ public struct ApprovalDetailView: View {
     private let sessionScope: MobileScope?
     private let estopActive: Bool
     private let hostMode: HostMode?
+    @State private var confirmation: ApprovalRequest?
+    @AccessibilityFocusState private var cancelFocused: Bool
     @State private var denial: ApprovalRequest?
     @FocusState private var reasonFocused: Bool
     @State private var reason = ""
@@ -54,7 +56,11 @@ public struct ApprovalDetailView: View {
         }
         .screenBackground(palette)
         .onChange(of: actionable) { _, next in
+            if confirmation != next { confirmation = nil }
             if denial != next { denial = nil }
+        }
+        .sheet(item: $confirmation) { original in
+            confirmationSheet(original)
         }
         .sheet(item: $denial, onDismiss: { reason = "" }) { original in
             denialSheet(original)
@@ -81,12 +87,12 @@ public struct ApprovalDetailView: View {
                     Text(approval.botName)
                         .font(AgentFlowFont.ui.weight(.semibold))
                         .foregroundStyle(palette.fg)
-                    Text("\(approval.actionClass.localizedLabelKo) · \(Self.waitLabel(since: approval.createdAt))")
+                    Text("\(approval.sessionTool == nil ? approval.actionClass.localizedLabelKo : approval.authorityTool) · \(Self.waitLabel(since: approval.createdAt))")
                         .font(AgentFlowFont.xxs)
                         .foregroundStyle(palette.fg3)
                 }
                 Spacer(minLength: 0)
-                if approval.source == .botApproval {
+                if approval.source != .decisionInbox {
                     let ttlTone = approval.requiresBiometric ? palette.failed : palette.needs
                     let ttlTextColor = palette.badgeTextColor(
                         for: approval.requiresBiometric ? .failed : .needs,
@@ -145,7 +151,19 @@ public struct ApprovalDetailView: View {
                 InlineNotice(tone: .failed, icon: "exclamationmark.triangle", title: "외부 입력이 섞인 요청입니다", detail: "봇이 읽은 외부 내용이 영향을 줬을 수 있습니다.")
             }
 
-            BotProseCard(agentName: approval.botName, text: approval.botExplanation)
+            if let tool = approval.sessionTool {
+                Text(verbatim: approval.botExplanation)
+                    .font(AgentFlowFont.ui.monospaced())
+                    .textSelection(.enabled)
+                if tool.host.scope != .standard || !tool.mayApprove {
+                    InlineNotice(tone: .needs, icon: "lock", title: "데스크톱에서 승인해 주세요", detail: "이 기기에서는 이 요청을 승인할 수 없습니다.")
+                }
+                if let message = state.errorMessage {
+                    InlineNotice(tone: .failed, icon: "exclamationmark.triangle", title: "처리 상태를 확인하세요", detail: message)
+                }
+            } else {
+                BotProseCard(agentName: approval.botName, text: approval.botExplanation)
+            }
 
             if approval.requiresBiometric {
                 InlineNotice(
@@ -190,14 +208,16 @@ public struct ApprovalDetailView: View {
     private func button(_ resolution: ApprovalResolution, approval: ApprovalRequest, phase: ResultButtonPhase, palette: AgentFlowPalette) -> some View {
         let send = { inbox.send(.decide(approvalId: approval.id, decision: resolution)) }
         let sendGateBlocked = approval.sendPreview != nil && !MobileBotActionGate.canApproveOutboundSend(scope: sessionScope, estopActive: estopActive, hostMode: hostMode)
-        let readonlyBlocked = sessionScope == .readonly || estopActive
+        let readonlyBlocked = sessionScope == .readonly || estopActive || (approval.sessionTool != nil && sessionScope != .standard)
         switch resolution {
         case .approve:
             ResultButton(
                 title: approval.requiresBiometric ? "Face ID로 이번만 승인" : "이번만 승인",
                 systemImage: approval.requiresBiometric ? "faceid" : "checkmark",
                 phase: phase,
-                action: send
+                action: {
+                    if approval.sessionTool != nil { confirmation = approval } else { send() }
+                }
             )
             .disabled(sendGateBlocked || readonlyBlocked)
         case .deny:
@@ -229,6 +249,68 @@ public struct ApprovalDetailView: View {
         if estopActive { return "전체 봇 멈춤이 켜져 있어 외부 전송을 승인할 수 없습니다." }
         if MobileBotActionGate.isHostBlocked(hostMode) { return "호스트가 재개 대기 상태라 외부 전송을 승인할 수 없습니다." }
         return "승인·검토 권한이 있는 기기에서만 외부 전송을 승인할 수 있습니다."
+    }
+
+    private func canConfirm(_ original: ApprovalRequest) -> Bool {
+        let state = inbox.state
+        return sessionScope == .standard && !estopActive && !MobileBotActionGate.isHostBlocked(hostMode)
+            && original.orderedActionButtons.contains(.approve) && !original.isExpired(at: Date())
+            && original == state.approvals.first(where: { $0.id == approvalId }) && !state.isLoading
+            && !state.pendingSubmissionIds.contains(approvalId) && state.acceptedMessages[approvalId] == nil
+    }
+
+    private func confirmationSheet(_ original: ApprovalRequest) -> some View {
+        let palette = AgentFlowPalette.resolved(for: colorScheme)
+        return ScrollView {
+            VStack(alignment: .leading, spacing: AgentFlowSpace.u3) {
+                Text(english ? "Allow this tool request?" : "이 도구 요청을 승인할까요?")
+                    .font(AgentFlowFont.h2)
+                    .foregroundStyle(palette.fg)
+                    .accessibilityAddTraits(.isHeader)
+                Text(verbatim: "\(original.authorityTool) · \(original.runId)")
+                    .font(AgentFlowFont.ui)
+                    .foregroundStyle(palette.fg3)
+                Text(verbatim: original.botExplanation)
+                    .font(AgentFlowFont.ui.monospaced())
+                    .foregroundStyle(palette.fg)
+                    .textSelection(.enabled)
+                Button {
+                    guard canConfirm(original) else { return }
+                    confirmation = nil
+                    inbox.send(.decide(approvalId: original.id, decision: .approve))
+                } label: {
+                    confirmationLabel(english ? "Allow once" : "이번 한 번 승인")
+                        .foregroundStyle(palette.actionInk)
+                        .background(palette.action)
+                }
+                .disabled(!canConfirm(original))
+                .padding(.top, AgentFlowSpace.u1_5)
+                Button {
+                    confirmation = nil
+                } label: {
+                    confirmationLabel(english ? "Cancel" : "취소")
+                        .foregroundStyle(palette.fg)
+                        .background(palette.s1)
+                        .overlay(Rectangle().strokeBorder(palette.line, lineWidth: AgentFlowBorder.hairline))
+                }
+                .keyboardShortcut(.cancelAction)
+                .accessibilityFocused($cancelFocused)
+            }
+            .buttonStyle(.plain)
+            .padding(AgentFlowSpace.u5)
+        }
+        .tint(palette.ring)
+        .presentationBackground(palette.s1)
+        .presentationDetents([.medium, .large])
+        .onAppear { cancelFocused = true }
+    }
+
+    private func confirmationLabel(_ title: String) -> some View {
+        Text(title)
+            .font(AgentFlowFont.ui.weight(.semibold))
+            .padding(.horizontal, AgentFlowSpace.u3)
+            .padding(.vertical, AgentFlowSpace.u2_5)
+            .frame(maxWidth: .infinity, minHeight: AgentFlowLayout.confirmationHeight)
     }
 
     private func canDeny(_ original: ApprovalRequest) -> Bool {
@@ -284,6 +366,13 @@ public struct ApprovalDetailView: View {
     }
 
     static func verifiedFacts(_ approval: ApprovalRequest) -> [AuthorityFact] {
+        if let tool = approval.sessionTool {
+            return [
+                AuthorityFact(label: "도구", value: approval.authorityTool),
+                AuthorityFact(label: "위험도", value: tool.risk),
+                AuthorityFact(label: "세션", value: approval.runId)
+            ]
+        }
         var facts: [AuthorityFact] = []
         let summary = approval.summary
         facts.append(AuthorityFact(label: "행동", value: approval.actionClass.localizedLabelKo))
@@ -300,6 +389,13 @@ public struct ApprovalDetailView: View {
     }
 
     static func diagnosticFacts(_ approval: ApprovalRequest) -> [AuthorityFact] {
+        if let tool = approval.sessionTool {
+            return [
+                AuthorityFact(label: "요청 ID", value: approval.actionId),
+                AuthorityFact(label: "승인 ID", value: tool.approvalId),
+                AuthorityFact(label: "턴 ID", value: tool.turnId)
+            ]
+        }
         let summary = approval.summary
         return [
             AuthorityFact(label: "도구", value: "\(summary?.tool ?? approval.authorityTool) (\(approval.actionClass.rawValue))"),
