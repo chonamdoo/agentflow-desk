@@ -2146,6 +2146,56 @@ pub async fn handle(
                     }
                 }
             }
+            if body.get("model").is_some() || body.get("provider").is_some() {
+                let sid_probe = sid.clone();
+                let probe_body = body.clone();
+                let data_dir_probe = ctx.data_dir.to_path_buf();
+                let mode_probe = ctx.host_state.current_mode();
+                let grant_probe = crate::policy_shadow::elevation_grant_for_actor(ctx.actor);
+                let denied = run_db(ctx.db, move |db| {
+                    let current = db.get_session(&sid_probe)?;
+                    let provider = match probe_body.get("provider").and_then(Value::as_str) {
+                        Some(raw) => normalize_session_provider_id(raw)
+                            .unwrap_or_else(|| raw.trim().to_string()),
+                        None => normalize_session_provider_id(&current.provider)
+                            .unwrap_or_else(|| current.provider.clone()),
+                    };
+                    let model = match probe_body.get("model") {
+                        Some(Value::String(raw)) => {
+                            Some(raw.trim().to_string()).filter(|m| !m.is_empty())
+                        }
+                        Some(_) => None,
+                        None => current.model.clone(),
+                    };
+                    crate::policy_api::session_model_not_allowed(
+                        db,
+                        &data_dir_probe,
+                        mode_probe,
+                        grant_probe,
+                        &crate::policy_api::SessionModelProbe {
+                            provider: &provider,
+                            model: model.as_deref(),
+                            account_id: current.account_id.as_deref(),
+                            project_id: current.project_id.as_deref(),
+                            role: &current.role,
+                        },
+                    )
+                })
+                .await;
+                match denied {
+                    Ok(false) => {}
+                    Ok(true) => {
+                        return Some(db_error_response(
+                            DbError::Conflict {
+                                code: "model_not_allowed",
+                                message: "Model is not allowed.".to_string(),
+                            },
+                            &b1,
+                        ));
+                    }
+                    Err(err) => return Some(db_error_response(err, &b1)),
+                }
+            }
             let disabled = read_disabled_providers(ctx.data_dir);
             let data_dir_patch = ctx.data_dir.to_path_buf();
             let patch_actor_grant = crate::policy_shadow::elevation_grant_for_actor(ctx.actor);

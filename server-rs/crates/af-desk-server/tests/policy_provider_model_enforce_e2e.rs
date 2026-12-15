@@ -2168,3 +2168,83 @@ async fn login_command_for_direct_api_account_is_closed_without_profile_dir() {
     assert_eq!(st, StatusCode::SERVICE_UNAVAILABLE, "{closed}");
     fx.shutdown().await;
 }
+
+#[tokio::test]
+async fn session_patch_refuses_model_outside_allowlist_and_keeps_saved_model() {
+    let fx = ProviderPolicyFx::start_with_settings(
+        DEFAULT_FAKE_SCRIPT,
+        Some(json!({
+            "providers": {
+                "allowlist": [
+                    { "provider": "claude", "model": "claude-sonnet-4-6", "account": "default" },
+                    { "provider": "claude", "model": "claude-haiku-4-5", "account": "default" }
+                ]
+            }
+        })),
+    )
+    .await;
+
+    let (st, created) = fx
+        .req(
+            Method::POST,
+            "/api/sessions",
+            Some(json!({
+                "provider": "claude",
+                "model": "claude-sonnet-4-6",
+                "cwd": fx.repo.display().to_string()
+            })),
+        )
+        .await;
+    assert!(st.is_success(), "{created}");
+    let sid = created["session"]["id"]
+        .as_str()
+        .or_else(|| created["id"].as_str())
+        .expect("session id")
+        .to_string();
+
+    let (st, denied) = fx
+        .req(
+            Method::PATCH,
+            &format!("/api/sessions/{sid}"),
+            Some(json!({ "model": "claude-opus-4-6" })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CONFLICT, "{denied}");
+    assert_eq!(denied["error"]["code"], "model_not_allowed");
+    let saved = fx.db().get_session(&sid).expect("read session");
+    assert_eq!(saved.model.as_deref(), Some("claude-sonnet-4-6"));
+
+    let (st, switched_provider) = fx
+        .req(
+            Method::PATCH,
+            &format!("/api/sessions/{sid}"),
+            Some(json!({ "provider": "codex", "model": "gpt-6-luna" })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CONFLICT, "{switched_provider}");
+    assert_eq!(switched_provider["error"]["code"], "model_not_allowed");
+    let saved = fx.db().get_session(&sid).expect("read session");
+    assert_eq!(saved.provider, "claude");
+
+    let (st, allowed) = fx
+        .req(
+            Method::PATCH,
+            &format!("/api/sessions/{sid}"),
+            Some(json!({ "model": "claude-haiku-4-5" })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{allowed}");
+    let saved = fx.db().get_session(&sid).expect("read session");
+    assert_eq!(saved.model.as_deref(), Some("claude-haiku-4-5"));
+
+    let (st, title_only) = fx
+        .req(
+            Method::PATCH,
+            &format!("/api/sessions/{sid}"),
+            Some(json!({ "title": "renamed" })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{title_only}");
+    assert_eq!(fx.invocation_lines().len(), 0);
+    fx.shutdown().await;
+}
