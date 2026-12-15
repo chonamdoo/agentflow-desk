@@ -80,6 +80,16 @@ impl PolicyDenyReason {
             Self::HostBootHold | Self::EstopActive | Self::ScopePaused | Self::ProjectPaused
         )
     }
+
+    pub const fn is_provider_contract_reason(self) -> bool {
+        matches!(
+            self,
+            Self::CredentialForwardingForbidden
+                | Self::CompletionSpoofingForbidden
+                | Self::PermissionEscalationDenied
+                | Self::ProviderContractUnsupported
+        )
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]

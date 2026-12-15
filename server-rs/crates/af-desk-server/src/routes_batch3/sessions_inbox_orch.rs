@@ -2364,6 +2364,20 @@ pub async fn handle(
                             autonomy,
                         },
                     ) {
+                        if reason.is_provider_contract_reason()
+                            && !has_live_runner
+                            && let Some((q_thread, q_turn, _, _)) =
+                                db.next_queued_session_turn_with_attachments(&sid_c)?
+                        {
+                            db.fail_session_turn(
+                                &sid_c,
+                                &q_thread,
+                                &q_turn,
+                                reason.as_str(),
+                                crate::policy_shadow::stop_deny_message(reason),
+                                None,
+                            )?;
+                        }
                         return Err(crate::policy_shadow::stop_deny_db_error(reason));
                     }
                     if !current.is_af_bound()
@@ -3416,6 +3430,11 @@ async fn handle_queue(
         let provider_update_peek = Arc::clone(&ctx.state.provider_update);
         let peeked = match run_db(ctx.db, move |db| {
             let current = db.get_session(&sid_peek)?;
+            let queued = db.peek_queued_message(&sid_peek, &mid_peek)?;
+            let cross_parent_control = crate::policy_shadow::claimed_parent_differs(
+                queued.input.get("parentSessionId").and_then(Value::as_str),
+                current.parent_session_id.as_deref(),
+            );
             let settings = af_desk_db::read_settings_json(&data_dir_peek);
             let raw =
                 crate::session_runner::resolve_raw_session_autonomy_on_db(db, &settings, &current);
@@ -3429,7 +3448,7 @@ async fn handle_queue(
             );
             let write_targets =
                 crate::policy_shadow::resolve_session_write_targets_on_db(db, &current, &autonomy);
-            if let Err(reason) = crate::policy_shadow::enforce_provider_policy(
+            if let Err(reason) = crate::policy_shadow::enforce_provider_policy_for_parent(
                 crate::policy_shadow::ProviderPolicyParams {
                     db,
                     data_dir: &data_dir_peek,
@@ -3444,6 +3463,7 @@ async fn handle_queue(
                     write_targets,
                     autonomy,
                 },
+                cross_parent_control,
             ) {
                 return Err(crate::policy_shadow::stop_deny_db_error(reason));
             }
@@ -3455,7 +3475,7 @@ async fn handle_queue(
             if session_violates_agy_read_only(db, &data_dir_peek, &current, None) {
                 return Err(agy_ro_conflict_err());
             }
-            db.peek_queued_message(&sid_peek, &mid_peek)
+            Ok(queued)
         })
         .await
         {

@@ -585,3 +585,144 @@ async fn n02_model_selection_switch_without_account_drops_previous_account_and_r
     assert_eq!(session.account_id, None);
     fx.shutdown().await;
 }
+
+async fn enqueue(fx: &ProviderPolicyFx, sid: &str, input: Value) -> String {
+    let (st, queued) = fx
+        .req(
+            Method::POST,
+            &format!("/api/sessions/{sid}/queue"),
+            Some(json!({ "input": input, "sender": "human" })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CREATED, "{queued}");
+    queued["message"]["id"].as_str().expect("qid").to_string()
+}
+
+#[tokio::test]
+async fn n02_send_now_reports_order_2a_before_model_allowlist() {
+    let fx = ProviderPolicyFx::start(DEFAULT_FAKE_SCRIPT).await;
+    create_claude_account(&fx, "acc-n02-order").await;
+    let (st, created) =
+        start_session(&fx, "claude", Some("acc-n02-order"), "N02_ORDER_FIRST").await;
+    assert_eq!(st, StatusCode::CREATED, "{created}");
+    let sid = created["sessionId"].as_str().expect("sid").to_string();
+    fx.wait_session_terminal(&sid).await;
+
+    let (st, _) = fx
+        .req(
+            Method::PATCH,
+            "/api/settings",
+            Some(json!({ "providers": { "allowlist": [
+                { "provider": "claude", "model": "claude-haiku-4-5", "account": "acc-n02-order" }
+            ] } })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK);
+
+    let turns_before = turn_count(&fx);
+    let claimed = enqueue(
+        &fx,
+        &sid,
+        json!({ "text": "N02_ORDER_CLAIM", "parentSessionId": "n02-other-parent" }),
+    )
+    .await;
+    let (st, body) = fx
+        .req(
+            Method::POST,
+            &format!("/api/sessions/{sid}/queue/{claimed}/send-now"),
+            None,
+        )
+        .await;
+    assert_eq!(st, StatusCode::FORBIDDEN, "{body}");
+    assert_eq!(
+        body["error"]["code"], "permission_escalation_denied",
+        "{body}"
+    );
+
+    let plain = enqueue(&fx, &sid, json!({ "text": "N02_ORDER_PLAIN" })).await;
+    let (st, body) = fx
+        .req(
+            Method::POST,
+            &format!("/api/sessions/{sid}/queue/{plain}/send-now"),
+            None,
+        )
+        .await;
+    assert_eq!(st, StatusCode::CONFLICT, "{body}");
+    assert_eq!(body["error"]["code"], "model_not_allowed", "{body}");
+    assert_eq!(fx.invocation_lines().len(), 1);
+    assert_eq!(turn_count(&fx), turns_before);
+    fx.shutdown().await;
+}
+
+fn turn_status(fx: &ProviderPolicyFx, turn_id: &str) -> String {
+    fx.db()
+        .with_conn(|conn| {
+            Ok(
+                conn.query_row("SELECT status FROM turns WHERE id = ?1", [turn_id], |row| {
+                    row.get::<_, String>(0)
+                })?,
+            )
+        })
+        .expect("turn status")
+}
+
+#[tokio::test]
+async fn n02_resume_recovery_contract_denial_closes_the_orphaned_queued_turn() {
+    let fx = ProviderPolicyFx::start(DEFAULT_FAKE_SCRIPT).await;
+    create_claude_account(&fx, "acc-n02-recover").await;
+    let (st, created) =
+        start_session(&fx, "claude", Some("acc-n02-recover"), "N02_RECOVER_FIRST").await;
+    assert_eq!(st, StatusCode::CREATED, "{created}");
+    let sid = created["sessionId"].as_str().expect("sid").to_string();
+    fx.wait_session_terminal(&sid).await;
+
+    let (st, patched) = fx
+        .req(
+            Method::PATCH,
+            &format!("/api/sessions/{sid}"),
+            Some(json!({ "provider": "codex", "model": null })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{patched}");
+
+    let queued = fx
+        .db()
+        .append_session_turn_message(
+            &sid,
+            "messages",
+            &json!({ "input": { "text": "N02_RECOVER_QUEUED" } }),
+            af_desk_db::write_sessions::TurnOrigin::Owner,
+        )
+        .expect("append queued turn");
+    let q_tid = queued["turnId"].as_str().expect("turn id").to_string();
+    fx.db()
+        .with_write_tx(|tx| {
+            tx.execute(
+                "UPDATE turns SET status = 'queued' WHERE session_id = ?1 AND id = ?2",
+                af_desk_db::rusqlite::params![&sid, &q_tid],
+            )?;
+            tx.execute(
+                "UPDATE sessions SET status = 'interrupted' WHERE id = ?1",
+                af_desk_db::rusqlite::params![&sid],
+            )?;
+            Ok(())
+        })
+        .expect("orphan queued turn");
+
+    let (st, body) = fx
+        .req(
+            Method::POST,
+            &format!("/api/sessions/{sid}/resume-recovery"),
+            Some(json!({})),
+        )
+        .await;
+    assert_eq!(st, StatusCode::FORBIDDEN, "{body}");
+    assert_eq!(
+        body["error"]["code"], "credential_forwarding_forbidden",
+        "{body}"
+    );
+    assert_eq!(turn_status(&fx, &q_tid), "failed");
+    assert!(!fx.db().has_active_session_turn(&sid).expect("active turn"));
+    assert_eq!(fx.invocation_lines().len(), 1);
+    fx.shutdown().await;
+}
