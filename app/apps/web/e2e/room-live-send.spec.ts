@@ -15,6 +15,7 @@ import { startE2eServer } from "./support/server";
 interface AckDropProxy {
   readonly url: string;
   armDropOnce(pathSuffix: string): void;
+  setGatewayAvailable(available: boolean): void;
   getDropped(): { readonly requestBody: string; readonly firstId: string | undefined };
   stop(): Promise<void>;
 }
@@ -22,6 +23,7 @@ interface AckDropProxy {
 async function startAckDropProxy(targetOrigin: string): Promise<AckDropProxy> {
   const upstream = new URL(targetOrigin);
   let armedSuffix: string | null = null;
+  let available = true;
   let droppedRequestBody = "";
   let droppedFirstId: string | undefined;
   let proxyHost = "";
@@ -52,6 +54,11 @@ async function startAckDropProxy(targetOrigin: string): Promise<AckDropProxy> {
   };
 
   const server: Server = createServer((clientReq, clientRes) => {
+    if (!available) {
+      clientRes.writeHead(503);
+      clientRes.end();
+      return;
+    }
     const reqUrl = clientReq.url ?? "/";
     const shouldDrop =
       armedSuffix !== null && clientReq.method === "POST" && reqUrl.endsWith(armedSuffix);
@@ -158,6 +165,9 @@ async function startAckDropProxy(targetOrigin: string): Promise<AckDropProxy> {
   proxyHost = `127.0.0.1:${addr.port}`;
   return {
     url: `http://${proxyHost}`,
+    setGatewayAvailable(next) {
+      available = next;
+    },
     armDropOnce(pathSuffix: string) {
       droppedRequestBody = "";
       droppedFirstId = undefined;
@@ -207,6 +217,69 @@ async function countOutboxEntries(page: Page): Promise<number> {
 }
 
 for (const width of [390, 1440]) {
+  test(`bot stop retries in place after gateway 503 at ${width}px`, async ({ page }) => {
+    const server = await startE2eServer({ legacyFixture: true });
+    try {
+      const headers = { authorization: `Bearer ${server.token}` };
+      const post = (path: string, data: object) =>
+        page.request.post(`${server.url}/api/${path}`, { headers, data });
+      expect((await post("setup/complete", {})).ok()).toBe(true);
+      expect(
+        (
+          await post("bots", {
+            botId: "retry-focus",
+            slug: "retry-focus",
+            displayName: "Retry focus",
+            role: "writer",
+            instructionsMd: "Answer briefly.",
+          })
+        ).ok(),
+      ).toBe(true);
+      const proxy = await startAckDropProxy(server.url);
+      try {
+        await page.setViewportSize({ width, height: 900 });
+        await page.goto(server.launchUrl.replace(server.url, proxy.url));
+        await page.goto(`${proxy.url}/bots/retry-focus`);
+        const input = page.getByTestId("bot-run-prompt-input");
+        const more = page.getByLabel("운영 상태 더보기");
+        const stop = page.getByTestId("estop-toggle-btn");
+        await expect(input).toBeEnabled();
+        await input.fill("유지할 초안");
+        await more.press("Enter");
+        await expect(stop).toBeInViewport();
+        const bounds = await stop.boundingBox();
+        if (!bounds) throw new Error("Missing stop control");
+        await page.mouse.move(bounds.x + bounds.width / 2, bounds.y + bounds.height / 2);
+        await page.mouse.down();
+        await page.keyboard.press("Shift+Tab");
+        await expect(more).toBeFocused();
+        proxy.setGatewayAvailable(false);
+        const [failure] = await Promise.all([
+          page.waitForResponse((res) => res.url().endsWith("/api/bots/estop")),
+          page.mouse.up(),
+        ]);
+        proxy.setGatewayAvailable(true);
+        expect(failure.status()).toBe(503);
+        await expect(page.getByTestId("bots-dispatch-error")).toBeVisible();
+        await expect(stop).toBeFocused();
+        await expect(stop).toBeEnabled();
+        await expect(input).toBeEnabled();
+        await expect(input).toHaveValue("유지할 초안");
+        await page.keyboard.press("Enter");
+        await expect(stop).toHaveAccessibleName("전체 봇 다시 켜기");
+        await expect(stop).toBeFocused();
+        await expect(input).toBeDisabled();
+        await page.keyboard.press("Enter");
+        await expect(more).toBeFocused();
+        await expect(input).toBeEnabled();
+      } finally {
+        await proxy.stop();
+      }
+    } finally {
+      await server.stop();
+    }
+  });
+
   for (const mode of [
     "steer",
     "queue",

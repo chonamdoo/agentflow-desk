@@ -1427,31 +1427,46 @@ function ScopedBotsPage({
     [frameBlobLru],
   );
 
-  const handleToggleEstop = useCallback(() => {
-    if (estopBusy) return;
-    const nextActive = !(status?.estop ?? false);
-    setEstopBusy(true);
-    setDispatchError(null);
-    void postToggleEstop(
-      nextActive,
-      nextActive ? "owner_ui_estop_engage" : "owner_ui_estop_release",
-    ).then((result) => {
-      setEstopBusy(false);
-      if (!result.ok) {
-        setDispatchError(result.error);
-        return;
-      }
-      setStatus((prev) => ({
-        estop: result.estop,
-        estopEpoch: result.estopEpoch ?? prev?.estopEpoch,
-        runDriverRunning: prev?.runDriverRunning ?? false,
-        classBEnabled: prev?.classBEnabled ?? false,
-        arbiterOwner: prev?.arbiterOwner ?? null,
-        takeoverState: prev?.takeoverState ?? null,
-      }));
-      triggerRefresh();
-    });
-  }, [estopBusy, status?.estop, triggerRefresh]);
+  const restoreStopFocus = useRef(false);
+  const stopButtonRef = useCallback((button: HTMLButtonElement | null) => {
+    if (!button || !restoreStopFocus.current) return;
+    restoreStopFocus.current = false;
+    if (document.activeElement !== document.body) return;
+    const menu = button.closest("details");
+    const target = menu && !menu.open ? menu.querySelector("summary") : button;
+    target?.focus();
+  }, []);
+
+  const handleToggleEstop = useCallback(
+    (button: HTMLButtonElement) => {
+      if (estopBusy) return;
+      const nextActive = !(status?.estop ?? false);
+      button.focus({ preventScroll: true });
+      restoreStopFocus.current = true;
+      setEstopBusy(true);
+      setDispatchError(null);
+      void postToggleEstop(
+        nextActive,
+        nextActive ? "owner_ui_estop_engage" : "owner_ui_estop_release",
+      ).then((result) => {
+        setEstopBusy(false);
+        if (!result.ok) {
+          setDispatchError(result.error);
+          return;
+        }
+        setStatus((prev) => ({
+          estop: result.estop,
+          estopEpoch: result.estopEpoch ?? prev?.estopEpoch,
+          runDriverRunning: prev?.runDriverRunning ?? false,
+          classBEnabled: prev?.classBEnabled ?? false,
+          arbiterOwner: prev?.arbiterOwner ?? null,
+          takeoverState: prev?.takeoverState ?? null,
+        }));
+        triggerRefresh();
+      });
+    },
+    [estopBusy, status?.estop, triggerRefresh],
+  );
 
   const handleCreateBot = useCallback(
     (values: CreateBotFormValues) => {
@@ -1626,35 +1641,47 @@ function ScopedBotsPage({
     triggerRefresh,
   ]);
 
-  return (
-    <div
-      ref={pageScrollRef}
-      className="min-h-0 flex-1 overflow-y-auto scroll-pb-14 scroll-thin"
-      data-testid="bots-page"
+  const estopButton = (
+    <Button
+      type="button"
+      size="sm"
+      variant="outline"
+      className="max-md:h-[var(--sz-control-lg)]"
+      ref={stopButtonRef}
+      data-testid="estop-toggle-btn"
+      aria-disabled={estopBusy}
+      aria-busy={estopBusy}
+      onBlur={(event) => {
+        if (event.relatedTarget) restoreStopFocus.current = false;
+      }}
+      onClick={(event) => handleToggleEstop(event.currentTarget)}
     >
-      <div className="flex flex-col gap-4 p-4 pb-14">
-        <header className="sticky top-0 z-20 flex flex-wrap items-center gap-2.5 rounded-[14px] border border-[var(--line,var(--border))] bg-[var(--s1,var(--card))]/95 px-4 py-2.5 shadow-[inset_0_1px_0_var(--hl,oklch(1_0_0/7%))] backdrop-blur">
+      {status?.estop ? "전체 봇 다시 켜기" : "전체 봇 멈춤"}
+    </Button>
+  );
+
+  return (
+    <div className="flex min-h-0 flex-1 flex-col" data-testid="bots-page">
+      <div className="flex max-h-[50%] shrink-0 flex-col gap-[var(--s4u)] overflow-y-auto scroll-thin px-[var(--s4u)] pt-[var(--s4u)]">
+        <header className="flex flex-wrap items-center gap-[var(--s2_5u)] rounded-[var(--r-lg)] border border-[var(--line,var(--border))] bg-[var(--s1,var(--card))]/95 px-[var(--s4u)] py-[var(--s2_5u)] shadow-[inset_0_1px_0_var(--hl)] backdrop-blur">
           <MobileNavButton />
-          <div className="mr-auto flex items-center gap-2">
-            <h1 className="break-keep text-[15px] font-semibold tracking-tight text-foreground">
-              봇
-            </h1>
-            <span className="rounded-full border border-[var(--line,var(--border))] bg-[var(--s2,var(--secondary))] px-2 py-0.5 font-mono text-[11px] text-muted-foreground tabular-nums">
-              {bots.length}
-            </span>
-          </div>
-          <button
+          <h1 className="sr-only">봇</h1>
+          <Button
+            size="sm"
+            variant="outline"
+            className="ml-auto max-md:h-[var(--sz-control-lg)]"
             ref={openCreateRoomTriggerRef}
             type="button"
             data-testid="open-create-room-btn"
             disabled={status?.estop === true || bots.length < 2}
             onClick={openRoomCreate}
-            className="inline-flex items-center justify-center rounded-[var(--r-md)] border border-[var(--line-2,var(--border))] bg-[var(--s2,var(--secondary))] px-[var(--s3u)] py-[var(--s1u)] text-xs font-semibold text-foreground transition-opacity hover:opacity-90 disabled:opacity-45"
           >
-            + 새 그룹
-          </button>
-          <button
+            새 그룹
+          </Button>
+          <Button
+            size="sm"
             type="button"
+            className="max-md:h-[var(--sz-control-lg)]"
             data-testid="open-create-bot-btn"
             disabled={status?.estop === true}
             onClick={() => {
@@ -1663,71 +1690,76 @@ function ScopedBotsPage({
               setCreateNonce((n) => n + 1);
               setCreateModalOpen(true);
             }}
-            className="inline-flex items-center justify-center rounded-[9px] border-0 bg-[var(--action,var(--foreground))] px-3 py-1 text-xs font-semibold text-[var(--action-ink,var(--background))] transition-opacity hover:opacity-90 disabled:opacity-45"
           >
-            + 새 봇 추가
-          </button>
-          <button
-            type="button"
-            data-testid="estop-toggle-btn"
-            disabled={estopBusy}
-            onClick={handleToggleEstop}
-            className={`rounded-[9px] border px-3 py-1 text-xs font-semibold transition-colors disabled:opacity-50 ${
-              status?.estop
-                ? "border-[color-mix(in_oklch,var(--done,var(--status-done))_45%,transparent)] bg-[color-mix(in_oklch,var(--done,var(--status-done))_16%,transparent)] text-[var(--done,var(--status-done))] hover:opacity-90"
-                : "border-[var(--line-2,var(--border))] bg-[var(--s2,var(--secondary))] text-muted-foreground hover:text-foreground"
-            }`}
-          >
-            {status?.estop ? "전체 봇 다시 켜기" : "전체 봇 멈춤"}
-          </button>
+            새 봇 추가
+          </Button>
         </header>
 
-        {status ? (
-          <div
-            className={`flex flex-wrap items-center gap-3 rounded-lg border px-3 py-2 text-xs ${
-              status.estop
-                ? "border-destructive/50 bg-destructive/10 text-destructive"
-                : "border-border bg-surface text-muted-foreground"
-            }`}
-            data-testid="bots-status-bar"
-          >
+        <div
+          className={`flex flex-wrap items-center gap-[var(--s3u)] rounded-[var(--r-md)] border px-[var(--s3u)] py-[var(--s2u)] text-xs ${
+            status?.estop
+              ? "border-destructive/50 bg-destructive/10 text-destructive"
+              : "border-border bg-surface text-muted-foreground"
+          }`}
+          data-testid="bots-status-bar"
+        >
+          <span className="inline-flex items-center gap-[var(--s1u)] tabular-nums">
+            <MessagesSquare aria-hidden="true" className="size-[var(--sz-icon-sm)]" />
+            <span className="sr-only">등록된 봇 수</span>
+            <span>{bots.length}</span>
+          </span>
+          {status ? (
             <span className="font-semibold">
               {status.estop ? "전체 봇 멈춤 활성" : "정상 동작 중"}
             </span>
-            {status.estop ? (
-              <>
-                <span>모든 봇 실행이 멈췄습니다.</span>
-                <details
-                  data-diagnostics-drawer="true"
-                  className="text-[11px] text-muted-foreground"
+          ) : null}
+          {status?.estop ? (
+            <>
+              <span>모든 봇 실행이 멈췄습니다.</span>
+              <details
+                data-diagnostics-drawer="true"
+                className="text-[length:var(--t-2xs)] text-muted-foreground"
+              >
+                <summary className="cursor-pointer select-none font-medium">문제 해결 정보</summary>
+                <div className="mt-1 flex flex-wrap gap-3 font-mono">
+                  <span>Driver: {status.runDriverRunning ? "RUNNING" : "STOPPED"}</span>
+                  <span>Class B: {status.classBEnabled ? "ON" : "OFF"}</span>
+                  {status.arbiterOwner ? <span>Arbiter: {status.arbiterOwner}</span> : null}
+                  {lastDispatchedTicket ? <span>Last Ticket: {lastDispatchedTicket}</span> : null}
+                </div>
+              </details>
+              {estopButton}
+            </>
+          ) : (
+            <details className="group ml-auto text-right">
+              <Button asChild variant="ghost" size="sm" className="max-md:h-[var(--sz-control-lg)]">
+                <summary
+                  className="cursor-pointer list-none [&::-webkit-details-marker]:hidden"
+                  aria-label="운영 상태 더보기"
                 >
-                  <summary className="cursor-pointer select-none font-medium">
-                    문제 해결 정보
-                  </summary>
-                  <div className="mt-1 flex flex-wrap gap-3 font-mono">
-                    <span>Driver: {status.runDriverRunning ? "RUNNING" : "STOPPED"}</span>
-                    <span>Class B: {status.classBEnabled ? "ON" : "OFF"}</span>
-                    {status.arbiterOwner ? <span>Arbiter: {status.arbiterOwner}</span> : null}
-                    {lastDispatchedTicket ? <span>Last Ticket: {lastDispatchedTicket}</span> : null}
-                  </div>
-                </details>
-              </>
-            ) : null}
-            {dispatchError ? (
-              <span data-testid="bots-dispatch-error" className="font-medium text-destructive">
-                {dispatchError}
-              </span>
-            ) : null}
-          </div>
-        ) : dispatchError ? (
-          <div
-            data-testid="bots-dispatch-error"
-            className="rounded-lg border border-destructive/40 bg-destructive/10 px-3 py-2 text-xs text-destructive"
-          >
-            {dispatchError}
-          </div>
-        ) : null}
-
+                  더보기
+                  <ChevronRight aria-hidden="true" className="group-open:rotate-90" />
+                </summary>
+              </Button>
+              <div className="mt-[var(--s2u)]">{estopButton}</div>
+            </details>
+          )}
+          {dispatchError ? (
+            <span
+              role="alert"
+              data-testid="bots-dispatch-error"
+              className="font-medium text-destructive"
+            >
+              {dispatchError}
+            </span>
+          ) : null}
+        </div>
+      </div>
+      <div
+        ref={pageScrollRef}
+        className="flex min-h-0 flex-1 flex-col gap-[var(--s4u)] overflow-y-auto scroll-pb-[calc(var(--s8u)+var(--s2u))] scroll-thin p-[var(--s4u)] pb-[calc(var(--s8u)+var(--s2u))] *:shrink-0"
+        data-testid="bots-content-scroll"
+      >
         {viewport.phone && !routeBotId && !routeRoomId && !selectedRoomId ? (
           <section
             data-testid="mobile-bots-list"
