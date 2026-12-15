@@ -6902,11 +6902,16 @@ impl DeskApp {
             self.pending_starter_prompt = None;
             self.starter_undo_snapshot = None;
             self.pending_target_suggestion = None;
-            let next_scope = self
-                .backend
-                .draft_connection_scope(generation, &self.connection_mode)
-                .map(project_home_starters::DraftConnectionScope::Bound)
-                .unwrap_or(project_home_starters::DraftConnectionScope::Disconnected);
+            let next_scope = match &msg {
+                BackendMsg::ServerReady {
+                    connection_mode, ..
+                } => self
+                    .backend
+                    .draft_connection_scope(generation, connection_mode),
+                _ => None,
+            }
+            .map(project_home_starters::DraftConnectionScope::Bound)
+            .unwrap_or(project_home_starters::DraftConnectionScope::Disconnected);
             let mut drafts = std::mem::take(&mut self.project_home_drafts);
             let thread_scope_reset = self.thread_pane.update(cx, |pane, cx| {
                 let cleared = drafts.on_connection_scope_changed(
@@ -7491,7 +7496,7 @@ impl DeskApp {
                 if bind
                     && let Some(server) = self
                         .backend
-                        .chat_server_identity(connection, &self.connection_mode)
+                        .draft_connection_scope(connection, &self.connection_mode)
                 {
                     self.thread_pane
                         .update(cx, |pane, _| pane.set_send_connection(connection, server));
@@ -9281,11 +9286,8 @@ impl DeskApp {
                             (cc, lc)
                         });
                         self.diff_file_count = changed_count;
-                        self.right_panel.set_diff_open(should_show_diff_after_load(
-                            self.bench_enabled,
-                            self.diff_manual_override,
-                            changed_count,
-                        ));
+                        let open = self.inline_diff_open_after_load(changed_count, cx);
+                        self.right_panel.set_diff_open(open);
                         if !self.diff_loaded_scheduled {
                             self.diff_loaded_scheduled = true;
                             self.pending_diff_loaded = Some((changed_count, line_count));
@@ -9361,11 +9363,8 @@ impl DeskApp {
                     cc
                 });
                 self.diff_file_count = changed_count;
-                self.right_panel.set_diff_open(should_show_diff_after_load(
-                    self.bench_enabled,
-                    self.diff_manual_override,
-                    changed_count,
-                ));
+                let open = self.inline_diff_open_after_load(changed_count, cx);
+                self.right_panel.set_diff_open(open);
                 cx.notify();
             }
             BackendMsg::SelectBot(bot_id) => {
@@ -14001,6 +14000,18 @@ impl DeskApp {
         cx.notify();
     }
 
+    fn inline_diff_open_after_load(&self, changed_count: usize, cx: &App) -> bool {
+        let detached = self
+            .evidence_window
+            .is_some_and(|open| open.read(cx).is_ok());
+        !detached
+            && should_show_diff_after_load(
+                self.bench_enabled,
+                self.diff_manual_override,
+                changed_count,
+            )
+    }
+
     fn root_modal_open(&self) -> bool {
         self.show_new_session_modal
             || self.show_add_bot_modal
@@ -14036,6 +14047,8 @@ impl DeskApp {
         if let Some(open) = self.evidence_window.take()
             && open.update(cx, |_, w, _| w.remove_window()).is_ok()
         {
+            self.diff_manual_override = Some(false);
+            self.right_panel.set_diff_open(false);
             cx.notify();
             return;
         }
@@ -15042,8 +15055,8 @@ impl DeskApp {
             project_home_starters::DraftTargetKey::Session(sid) => self
                 .sessions_meta
                 .get(sid)
-                .and_then(|meta| meta.project_id.clone())
-                .or_else(|| self.active_project_id.clone()),
+                .map(|meta| meta.project_id.clone())
+                .unwrap_or_else(|| self.active_project_id.clone()),
             project_home_starters::DraftTargetKey::Bot(_)
             | project_home_starters::DraftTargetKey::Room(_) => None,
         };

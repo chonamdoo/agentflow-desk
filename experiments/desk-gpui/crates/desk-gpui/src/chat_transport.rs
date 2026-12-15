@@ -43,6 +43,14 @@ fn remote_drafts_follow_device_credentials_not_forwarded_ports() {
         scope(same, 3001, "first"),
         scope("ssh:me@example/instance-b", 3001, "first")
     );
+    let local = |token: &str| {
+        let config = desk_protocol::DeskConfig::new("http://127.0.0.1:4317", token).unwrap();
+        draft_account_scope("local:desk", &config)
+    };
+    let first = "a".repeat(64);
+    let second = "b".repeat(64);
+    assert_eq!(local(&first), local(&first));
+    assert_ne!(local(&first), local(&second));
 }
 
 impl BackendController {
