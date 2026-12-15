@@ -61,10 +61,10 @@ class BuildChecks(unittest.TestCase):
     def test_serial_rust_run_waits_for_a_parallel_rust_run(self):
         with patch.dict(API, pressure=lambda: 1), contextlib.ExitStack() as first:
             self.assertEqual(self.enter(first, "rust"), (1, True))
-            with contextlib.ExitStack() as serial, self.assertRaises(TimeoutError):
+            with contextlib.ExitStack() as serial, self.assertRaisesRegex(TimeoutError, "^rust$"):
                 self.enter(serial, "rust", False)
 
-    def test_legacy_wait_blocks_until_release_and_times_out(self):
+    def test_legacy_wait_blocks_until_release(self):
         holder = lock_handle(self.legacy)
         fcntl.flock(holder, fcntl.LOCK_EX)
         timer = threading.Timer(0.3, holder.close)
@@ -73,12 +73,6 @@ class BuildChecks(unittest.TestCase):
         with lock_handle(self.legacy) as waiter:
             with patch.object(API["time"], "sleep", side_effect=AssertionError("polled")):
                 API["acquire_blocking"](waiter, fcntl.LOCK_EX, "af-heavy", time.monotonic() + 5)
-        with lock_handle(self.legacy) as holder2, lock_handle(self.legacy) as waiter:
-            fcntl.flock(holder2, fcntl.LOCK_EX)
-            started = time.monotonic()
-            with self.assertRaisesRegex(TimeoutError, "af-heavy"):
-                API["acquire_blocking"](waiter, fcntl.LOCK_EX, "af-heavy", started + 0.2)
-            self.assertLess(time.monotonic() - started, 2)
 
     def test_memory_pressure_and_missing_probe_allow_only_exclusive_runs(self):
         for level in (None, 2, 4):
@@ -126,12 +120,46 @@ for fd in os.listdir("/dev/fd"):
         with patch.dict(API, TASKS=tasks), contextlib.redirect_stderr(io.StringIO()):
             self.assertEqual(RUN("trial", [child, str(self.legacy), str(lane)], 0, False, self.folder), 0)
 
-    def test_wait_retries_after_the_final_sleep(self):
-        with self.legacy.open("wb") as holder, self.legacy.open("rb") as waiter:
+    def test_slot_wait_retries_after_the_final_sleep(self):
+        first, second = self.folder / "slot-1.lock", self.folder / "slot-2.lock"
+        with lock_handle(first) as held_first, lock_handle(second) as held_second:
+            fcntl.flock(held_first, fcntl.LOCK_EX)
+            fcntl.flock(held_second, fcntl.LOCK_EX)
+            with lock_handle(first) as wait_first, lock_handle(second) as wait_second:
+                with patch.object(API["time"], "sleep", side_effect=lambda _: held_second.close()):
+                    with patch.object(API["time"], "monotonic", side_effect=[0, 1]):
+                        won = API["acquire_any"]([wait_first, wait_second], "rust", 0.1)
+                self.assertIs(won, wait_second)
+
+    def test_admission_and_shared_waits_block_without_polling(self):
+        gate = self.folder / f"af-desk-{os.getuid()}-admission.lock"
+        with lock_handle(gate) as gate_holder, lock_handle(self.legacy) as legacy_holder:
+            fcntl.flock(gate_holder, fcntl.LOCK_EX)
+            fcntl.flock(legacy_holder, fcntl.LOCK_EX)
+            timers = [threading.Timer(0.2, gate_holder.close), threading.Timer(0.4, legacy_holder.close)]
+            for timer in timers:
+                timer.start()
+                self.addCleanup(timer.cancel)
+            with patch.dict(API, pressure=lambda: 1), contextlib.ExitStack() as stack:
+                with patch.object(API["time"], "sleep", side_effect=AssertionError("polled")):
+                    level, shared = API["admit"](stack, self.folder, "client", True, time.monotonic() + 5)
+            self.assertEqual((level, shared), (1, True))
+
+    def test_blocking_wait_ends_at_its_deadline(self):
+        script = (
+            "import fcntl, runpy, sys, time\n"
+            f"api = runpy.run_path({str(SCRIPT)!r})['run'].__globals__\n"
+            "handle = open(sys.argv[1], 'a+b', buffering=0)\n"
+            "try:\n"
+            "    api['acquire_blocking'](handle, fcntl.LOCK_EX, 'af-heavy', time.monotonic() + 0.2)\n"
+            "except TimeoutError as exc:\n"
+            "    sys.exit(0 if str(exc) == 'af-heavy' else 3)\n"
+            "sys.exit(4)\n"
+        )
+        with lock_handle(self.legacy) as holder:
             fcntl.flock(holder, fcntl.LOCK_EX)
-            with patch.object(API["time"], "sleep", side_effect=lambda _: holder.close()):
-                with patch.object(API["time"], "monotonic", side_effect=[0, 1]):
-                    API["acquire"](waiter, fcntl.LOCK_EX, "af-heavy", 0.1)
+            done = subprocess.run([sys.executable, "-c", script, str(self.legacy)], timeout=10)
+        self.assertEqual(done.returncode, 0)
 
     def test_legacy_exclusion_in_both_directions(self):
         command = ["lockf", "-k", "-t", "0", str(self.legacy), "true"]

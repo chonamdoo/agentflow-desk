@@ -45,18 +45,6 @@ def lock_file(path):
     return handle
 
 
-def acquire(handle, mode, reason, deadline):
-    while True:
-        try:
-            fcntl.flock(handle, mode | fcntl.LOCK_NB)
-            return
-        except BlockingIOError:
-            delay = deadline - time.monotonic()
-            if delay <= 0:
-                raise TimeoutError(reason)
-            time.sleep(min(delay, 0.25))
-
-
 def acquire_blocking(handle, mode, reason, deadline):
     delay = deadline - time.monotonic()
     if delay <= 0:
