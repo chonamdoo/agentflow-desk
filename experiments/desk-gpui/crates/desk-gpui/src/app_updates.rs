@@ -576,15 +576,14 @@ pub fn validated_official_release_url(
     }
 }
 
-fn release_control(id: &'static str, palette: &ThemePalette) -> Stateful<Div> {
-    div()
-        .id(id)
+fn release_control(el: Div, id: &'static str, palette: &ThemePalette) -> Stateful<Div> {
+    el.id(id)
         .tab_index(0)
         .focus(|s| s.border_color(rgb(palette.ring)))
 }
 
 fn release_button_control(id: &'static str, palette: &ThemePalette) -> Stateful<Div> {
-    release_control(id, palette)
+    release_control(div(), id, palette)
         .border(px(border::HAIRLINE))
         .border_color(transparent())
 }
@@ -661,7 +660,7 @@ fn release_notice_button(
         .min_h(px(button_min_height()))
         .px(px(space::S3U - border::HAIRLINE))
         .rounded(px(radius::LG))
-        .bg(rgb(palette.surface_elevated))
+        .bg(rgb(palette.brand_tile_bg))
         .hover(|s| s.bg(rgb(palette.surface_popover)))
         .flex()
         .items_center()
@@ -669,7 +668,7 @@ fn release_notice_button(
         .text_size(px(type_scale::BODY))
         .line_height(px(type_scale::LH_BODY))
         .font_weight(FontWeight::SEMIBOLD)
-        .text_color(rgb(palette.text_primary))
+        .text_color(rgb(palette.brand_amber))
         .cursor_pointer()
         .on_mouse_down(MouseButton::Left, |_, _, cx| {
             cx.stop_propagation();
@@ -678,7 +677,7 @@ fn release_notice_button(
         .child(icon_svg(
             IconName::Download,
             space::S5U,
-            Hsla::from(rgb(palette.ring)),
+            Hsla::from(rgb(palette.brand_amber)),
         ))
         .child(
             div()
@@ -691,7 +690,7 @@ fn release_notice_button(
         .child(icon_svg(
             IconName::ChevronRight,
             space::S5U,
-            Hsla::from(rgb(palette.text_secondary)),
+            Hsla::from(rgb(palette.brand_amber)),
         ))
 }
 
@@ -781,7 +780,7 @@ pub fn render_mac_app_update_card(
     let mark_fg = if is_error_mark {
         rgb(palette.text_primary)
     } else {
-        rgb(palette.ring)
+        rgb(palette.brand_amber)
     };
 
     let mut version_row = div()
@@ -799,7 +798,7 @@ pub fn render_mac_app_update_card(
         version_row = version_row.child("→").child(
             div()
                 .font_weight(FontWeight::BOLD)
-                .text_color(rgb(palette.text_primary))
+                .text_color(rgb(palette.brand_amber))
                 .child(latest.to_string()),
         );
     }
@@ -919,32 +918,44 @@ pub fn render_mac_app_update_card(
                 })
             })
             .child(
-                release_control("mac-update-notes-toggle", palette)
-                    .w_full()
-                    .min_h(px(mark_size()))
-                    .pr(px(space::S1_5U))
-                    .border_t_1()
-                    .border_b_1()
-                    .border_color(rgba(palette.line))
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .gap(px(space::S2_5U))
-                    .text_size(px(type_scale::BODY))
-                    .line_height(px(type_scale::LH_BODY))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(rgb(palette.text_primary))
-                    .cursor_pointer()
-                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
-                        cx.stop_propagation();
-                    })
-                    .on_click(move |_, _, cx| on_toggle_notes(cx))
-                    .child("변경 내용")
-                    .child(icon_svg(
-                        chevron,
-                        space::S5U,
-                        Hsla::from(rgb(palette.text_secondary)),
-                    )),
+                release_control(
+                    div().when_some(probe.clone(), |el, p| {
+                        el.on_children_prepainted(move |children, _, _| {
+                            if let Ok(mut map) = p.lock()
+                                && let Some(arrow) = children.get(1).copied()
+                            {
+                                map.insert("mac-update-notes-arrow", arrow);
+                            }
+                        })
+                    }),
+                    "mac-update-notes-toggle",
+                    palette,
+                )
+                .w_full()
+                .min_h(px(mark_size()))
+                .pr(px(space::S3U))
+                .border_t_1()
+                .border_b_1()
+                .border_color(rgba(palette.line))
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(px(space::S2_5U))
+                .text_size(px(type_scale::BODY))
+                .line_height(px(type_scale::LH_BODY))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(rgb(palette.text_primary))
+                .cursor_pointer()
+                .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                    cx.stop_propagation();
+                })
+                .on_click(move |_, _, cx| on_toggle_notes(cx))
+                .child("변경 내용")
+                .child(icon_svg(
+                    chevron,
+                    space::S5U,
+                    Hsla::from(rgb(palette.text_primary)),
+                )),
             );
 
         if state.notes_expanded {
@@ -1329,14 +1340,14 @@ mod tests {
     }
 
     #[test]
-    fn release_notice_uses_neutral_surface_and_text_in_both_modes() {
+    fn release_notice_uses_shared_tile_colors_in_both_modes() {
         for palette in [&crate::theme::DARK_PALETTE, &crate::theme::LIGHT_PALETTE] {
             let mut button = release_notice_button("1.1.0", palette, || {});
             let style = button.style();
-            assert_eq!(style.background, Some(rgb(palette.surface_elevated).into()));
+            assert_eq!(style.background, Some(rgb(palette.brand_tile_bg).into()));
             assert_eq!(
                 style.text.as_ref().unwrap().color,
-                Some(rgb(palette.text_primary).into())
+                Some(rgb(palette.brand_amber).into())
             );
         }
     }
