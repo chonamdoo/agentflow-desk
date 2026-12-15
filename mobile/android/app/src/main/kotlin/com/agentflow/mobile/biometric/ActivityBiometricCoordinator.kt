@@ -216,7 +216,7 @@ class ActivityBiometricCoordinator @Inject constructor() {
         synchronized(stateLock) {
             val factory = channelFactory
             val channel = activeChannel
-            if (factory == null || channel == null) {
+            if (factory == null || channel == null || (activeAttempt == null && pendingDeepLink != null)) {
                 pendingDeepLink = PendingDeepLinkAuth(deliveryId, authGeneration, title, subtitle)
                 return
             }
@@ -424,7 +424,7 @@ class ActivityBiometricCoordinator @Inject constructor() {
         val current: ActiveAttempt
         val wasCanceled: Boolean
         val sink: ((Boolean, Boolean, String, Long) -> Unit)?
-        val nextAction: StartDeepLinkAction?
+        val pendingFactory: BiometricPromptChannelFactory?
         synchronized(stateLock) {
             if (sourceChannelId != activeChannelId) return
             val active = activeAttempt ?: return
@@ -435,7 +435,7 @@ class ActivityBiometricCoordinator @Inject constructor() {
             activeAttempt = null
             cancelingAttemptToken = null
             cancelDispatchedChannelId = 0L
-            nextAction = popPendingDeepLinkLocked()
+            pendingFactory = channelFactory.takeIf { pendingDeepLink != null }
         }
         val effectiveSuccess = succeeded && !wasCanceled
 
@@ -460,8 +460,12 @@ class ActivityBiometricCoordinator @Inject constructor() {
             }
         }
 
-        if (nextAction != null) {
-            executeStartDeepLink(nextAction)
+        pendingFactory?.postToMain {
+            val nextAction = synchronized(stateLock) {
+                if (activeChannelId != sourceChannelId) return@postToMain
+                popPendingDeepLinkLocked()
+            }
+            if (nextAction != null) executeStartDeepLink(nextAction)
         }
     }
 
