@@ -17,6 +17,7 @@ public struct InboxState: Sendable, Equatable {
     public var pendingSubmissionIds: Set<String>
     /// Server-accepted decisions still waiting for the next authoritative snapshot to drop them.
     public var acceptedMessages: [String: String]
+    public var retiredApprovalIds: Set<String>
     public var refusals: [String: ApprovalRefusal]
     public var refusalBanner: String?
     public var errorMessage: String?
@@ -27,6 +28,7 @@ public struct InboxState: Sendable, Equatable {
         isLoading: Bool = false,
         pendingSubmissionIds: Set<String> = [],
         acceptedMessages: [String: String] = [:],
+        retiredApprovalIds: Set<String> = [],
         refusals: [String: ApprovalRefusal] = [:],
         refusalBanner: String? = nil,
         errorMessage: String? = nil
@@ -36,6 +38,7 @@ public struct InboxState: Sendable, Equatable {
         self.isLoading = isLoading
         self.pendingSubmissionIds = pendingSubmissionIds
         self.acceptedMessages = acceptedMessages
+        self.retiredApprovalIds = retiredApprovalIds
         self.refusals = refusals
         self.refusalBanner = refusalBanner
         self.errorMessage = errorMessage
@@ -71,7 +74,9 @@ public struct InboxReducer: MviReducer {
 
         case .loaded(let items):
             next.isLoading = false
-            next.approvals = ApprovalRequest.sortNarrowFirst(items)
+            let incomingIds = Set(items.map(\.id))
+            next.retiredApprovalIds.formUnion(next.acceptedMessages.keys.filter { !incomingIds.contains($0) })
+            next.approvals = ApprovalRequest.sortNarrowFirst(items.filter { !next.retiredApprovalIds.contains($0.id) })
             let liveIds = Set(next.approvals.map(\.id))
             next.acceptedMessages = next.acceptedMessages.filter { liveIds.contains($0.key) }
             next.refusals = next.refusals.filter { liveIds.contains($0.key) }

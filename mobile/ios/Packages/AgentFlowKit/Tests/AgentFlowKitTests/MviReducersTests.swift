@@ -108,6 +108,14 @@ final class MviReducersTests: XCTestCase {
             intent: .decide(approvalId: lowRisk.id, decision: .deny)
         )
         XCTAssertEqual(independent.effects, [.executeDecision(approval: lowRisk, decision: .deny)])
+        let refused = reducer.reduce(
+            state: decideStep.state,
+            intent: .decisionSubmitted(
+                ApprovalOutcome(approvalId: highRisk.id, decision: .approve, acceptedByServer: false, refusalCode: "stale", message: "Stale")
+            )
+        )
+        let refusedReload = reducer.reduce(state: refused.state, intent: .loaded([highRisk, lowRisk]))
+        XCTAssertEqual(refusedReload.state.approvals.map(\.id), [highRisk.id, lowRisk.id])
         let failed = reducer.reduce(
             state: decideStep.state,
             intent: .decisionFailed(approvalId: highRisk.id, message: "Offline")
@@ -117,6 +125,11 @@ final class MviReducersTests: XCTestCase {
         let refreshed = reducer.reduce(state: stale.state, intent: .loaded([lowRisk]))
         XCTAssertNil(refreshed.state.acceptedMessages[highRisk.id])
         XCTAssertTrue(reducer.reduce(state: refreshed.state, intent: repeatDecision).effects.isEmpty)
+        let lateStale = reducer.reduce(state: refreshed.state, intent: .loaded([highRisk, lowRisk]))
+        XCTAssertEqual(lateStale.state.approvals.map(\.id), [lowRisk.id])
+        XCTAssertTrue(reducer.reduce(state: lateStale.state, intent: repeatDecision).effects.isEmpty)
+        let lateFailure = reducer.reduce(state: lateStale.state, intent: .loadFailed("Offline"))
+        XCTAssertTrue(reducer.reduce(state: lateFailure.state, intent: repeatDecision).effects.isEmpty)
     }
 
     func testGlobalHaltReducerEnforcesTwoStepRelease() {
