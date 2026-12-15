@@ -12,7 +12,6 @@ function git(...args) {
     [
       "--no-pager",
       "--no-replace-objects",
-      "--no-lazy-fetch",
       "--literal-pathspecs",
       "-c",
       "core.fsmonitor=false",
@@ -29,6 +28,7 @@ function git(...args) {
         GIT_CONFIG_GLOBAL: "/dev/null",
         GIT_CONFIG_NOSYSTEM: "1",
         GIT_ALLOW_PROTOCOL: "",
+        GIT_NO_LAZY_FETCH: "1",
       },
       stdio: ["ignore", "pipe", "pipe"],
     },

@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { execFileSync, spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -38,19 +38,51 @@ function repo(t) {
   write(file, "changed\n");
   write("src/other.txt", "do not include this\n");
   const second = commit("fix(input): accept spaces");
-  const run = (...args) =>
+  const runWithPath = (path, ...args) =>
     spawnSync(process.execPath, [script, ...args], {
       cwd: join(cwd, "src"),
       encoding: "utf8",
-      env: { ...env, GIT_DIR: "wrong-directory" },
+      env: { ...env, PATH: path, GIT_DIR: "wrong-directory" },
     });
+  const run = (...args) => runWithPath(env.PATH, ...args);
   const read = (...args) => {
     const result = run(...args);
     assert.equal(result.status, 0, result.stderr);
     return result.stdout;
   };
-  return { cwd, git, write, commit, first, second, run, read };
+  return { cwd, git, write, commit, first, second, run, runWithPath, read };
 }
+
+function gitWithoutLazyFetchOption(t) {
+  const bin = mkdtempSync(join(tmpdir(), "history-old-git-"));
+  t.after(() => rmSync(bin, { recursive: true, force: true }));
+  const real = execFileSync("sh", ["-c", "command -v git"], { encoding: "utf8" }).trim();
+  const fake = join(bin, "git");
+  writeFileSync(
+    fake,
+    [
+      "#!/bin/sh",
+      'for arg in "$@"; do',
+      '  if [ "$arg" = "--no-lazy-fetch" ]; then echo "unknown option: --no-lazy-fetch" >&2; exit 129; fi',
+      "done",
+      `exec "${real}" "$@"`,
+      "",
+    ].join("\n"),
+  );
+  chmodSync(fake, 0o755);
+  return bin + ":" + process.env.PATH;
+}
+
+test("works with Git releases that lack the no-lazy-fetch option", (t) => {
+  const { runWithPath, second } = repo(t);
+  const path = gitWithoutLazyFetchOption(t);
+  const list = runWithPath(path);
+  assert.equal(list.status, 0, list.stderr);
+  assert.match(list.stdout, /^[a-f0-9]+ fix\(input\): accept spaces\n$/);
+  const diff = runWithPath(path, second, file);
+  assert.equal(diff.status, 0, diff.stderr);
+  assert.match(diff.stdout, /-initial\n\+changed\n/);
+});
 
 test("limits recent candidate titles without classifying unrelated commits", (t) => {
   const { write, commit, read } = repo(t);
