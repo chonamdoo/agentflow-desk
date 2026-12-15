@@ -210,15 +210,18 @@ public final class AppStores {
         self.inbox = InboxStore(initialState: InboxState(), reducer: InboxReducer()) { effect, dispatch in
             Task {
                 switch effect {
-                case .fetchApprovals:
+                case .fetchApprovals(let generation):
                     do {
-                        let approvals = try await loadApprovals.execute()
-                        dispatch(.loaded(approvals))
-                        await approvalAlerts.observe(approvals)
+                        dispatch(.loaded(try await loadApprovals.execute(), generation: generation))
+                    } catch DomainError.unauthorized {
+                        dispatch(.loadFailed(DomainError.unauthorized.localizedDescription, generation: generation, unauthorized: true))
                     } catch {
-                        notifyIfUnauthorized(error)
-                        dispatch(.loadFailed(error.localizedDescription))
+                        dispatch(.loadFailed(error.localizedDescription, generation: generation, unauthorized: false))
                     }
+                case .observeApprovals(let approvals):
+                    await approvalAlerts.observe(approvals)
+                case .sessionUnauthorized:
+                    connection.send(.sessionUnauthorized)
                 case .executeDecision(let approval, let decision, let reason):
                     do {
                         dispatch(.decisionSubmitted(try await resolveApproval.execute(approval: approval, decision: decision, denialReason: reason)))

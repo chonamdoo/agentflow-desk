@@ -17,7 +17,7 @@ public struct InboxState: Sendable, Equatable {
     public var pendingSubmissionIds: Set<String>
     /// Server-accepted decisions still waiting for the next authoritative snapshot to drop them.
     public var acceptedMessages: [String: String]
-    public var retiredApprovalIds: Set<String>
+    public private(set) var loadGeneration = 0
     public var refusals: [String: ApprovalRefusal]
     public var refusalBanner: String?
     public var errorMessage: String?
@@ -28,7 +28,6 @@ public struct InboxState: Sendable, Equatable {
         isLoading: Bool = false,
         pendingSubmissionIds: Set<String> = [],
         acceptedMessages: [String: String] = [:],
-        retiredApprovalIds: Set<String> = [],
         refusals: [String: ApprovalRefusal] = [:],
         refusalBanner: String? = nil,
         errorMessage: String? = nil
@@ -38,17 +37,21 @@ public struct InboxState: Sendable, Equatable {
         self.isLoading = isLoading
         self.pendingSubmissionIds = pendingSubmissionIds
         self.acceptedMessages = acceptedMessages
-        self.retiredApprovalIds = retiredApprovalIds
         self.refusals = refusals
         self.refusalBanner = refusalBanner
         self.errorMessage = errorMessage
+    }
+
+    fileprivate mutating func fetchApprovals() -> InboxEffect {
+        loadGeneration += 1
+        return .fetchApprovals(generation: loadGeneration)
     }
 }
 
 public enum InboxIntent: Sendable, Equatable {
     case load
-    case loaded([ApprovalRequest])
-    case loadFailed(String)
+    case loaded([ApprovalRequest], generation: Int)
+    case loadFailed(String, generation: Int, unauthorized: Bool)
     case select(String?)
     case decide(approvalId: String, decision: ApprovalResolution, reason: String? = nil)
     case decisionSubmitted(ApprovalOutcome)
@@ -57,7 +60,9 @@ public enum InboxIntent: Sendable, Equatable {
 }
 
 public enum InboxEffect: Sendable, Equatable {
-    case fetchApprovals
+    case fetchApprovals(generation: Int)
+    case observeApprovals([ApprovalRequest])
+    case sessionUnauthorized
     case executeDecision(approval: ApprovalRequest, decision: ApprovalResolution, reason: String? = nil)
 }
 
@@ -70,13 +75,13 @@ public struct InboxReducer: MviReducer {
         case .load:
             next.isLoading = true
             next.errorMessage = nil
-            return ReduceResult(state: next, effects: [.fetchApprovals])
+            let fetch = next.fetchApprovals()
+            return ReduceResult(state: next, effects: [fetch])
 
-        case .loaded(let items):
+        case .loaded(let items, let generation):
+            guard generation == next.loadGeneration else { return ReduceResult(state: next) }
             next.isLoading = false
-            let incomingIds = Set(items.map(\.id))
-            next.retiredApprovalIds.formUnion(next.acceptedMessages.keys.filter { !incomingIds.contains($0) })
-            next.approvals = ApprovalRequest.sortNarrowFirst(items.filter { !next.retiredApprovalIds.contains($0.id) })
+            next.approvals = ApprovalRequest.sortNarrowFirst(items)
             let liveIds = Set(next.approvals.map(\.id))
             next.acceptedMessages = next.acceptedMessages.filter { liveIds.contains($0.key) }
             next.refusals = next.refusals.filter { liveIds.contains($0.key) }
@@ -84,12 +89,13 @@ public struct InboxReducer: MviReducer {
                !next.approvals.contains(where: { $0.id == selected }) {
                 next.selectedApprovalId = next.approvals.first?.id
             }
-            return ReduceResult(state: next)
+            return ReduceResult(state: next, effects: [.observeApprovals(items)])
 
-        case .loadFailed(let message):
+        case .loadFailed(let message, let generation, let unauthorized):
+            guard generation == next.loadGeneration else { return ReduceResult(state: next) }
             next.isLoading = false
             next.errorMessage = message
-            return ReduceResult(state: next)
+            return ReduceResult(state: next, effects: unauthorized ? [.sessionUnauthorized] : [])
 
         case .select(let id):
             next.selectedApprovalId = id
@@ -121,7 +127,8 @@ public struct InboxReducer: MviReducer {
             }
             next.refusals[outcome.approvalId] = nil
             next.acceptedMessages[outcome.approvalId] = outcome.message
-            return ReduceResult(state: next, effects: [.fetchApprovals])
+            let fetch = next.fetchApprovals()
+            return ReduceResult(state: next, effects: [fetch])
 
         case .decisionFailed(let approvalId, let message):
             next.pendingSubmissionIds.remove(approvalId)
