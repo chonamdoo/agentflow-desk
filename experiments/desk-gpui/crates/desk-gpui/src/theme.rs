@@ -1669,6 +1669,34 @@ mod tests {
     }
 
     #[test]
+    fn status_badges_and_chips_are_legible_on_every_surface() {
+        for p in [DARK_PALETTE, LIGHT_PALETTE] {
+            for tone in [
+                StatusTone::Running,
+                StatusTone::Needs,
+                StatusTone::Done,
+                StatusTone::Failed,
+                StatusTone::Idle,
+                StatusTone::Refusal,
+                StatusTone::Sealed,
+                StatusTone::Human,
+                StatusTone::Merged,
+            ] {
+                for (fg, tint, _) in [p.badge_colors(tone), p.chip_tone_colors(tone)] {
+                    for surface in [p.bg, p.sunk, p.s1, p.s2, p.s3] {
+                        let ratio = contrast_ratio(fg.into(), rgb(surface).blend(tint));
+                        assert!(
+                            ratio >= 4.5,
+                            "{:?} {tone:?} over {surface:06x}: {ratio:.2}",
+                            p.mode
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
     fn brand_mark_actions_and_focus_are_legible_in_both_modes() {
         for p in [DARK_PALETTE, LIGHT_PALETTE] {
             assert!(contrast_ratio(rgb(p.brand_amber), rgb(p.brand_tile_bg)) >= 4.5);
