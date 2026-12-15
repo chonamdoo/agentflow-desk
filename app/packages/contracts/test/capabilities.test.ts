@@ -71,6 +71,9 @@ describe("capability contract", () => {
       "sessions.approved_recall",
       "lsp.manager",
       "lsp.bridge",
+      "providers.anthropic_messages",
+      "providers.openai_responses",
+      "providers.google_generate_content",
     ] as const) {
       expect(capabilityState(known, id)).toEqual(closed);
       expect(capabilityState(undefined, id)).toEqual(closed);
