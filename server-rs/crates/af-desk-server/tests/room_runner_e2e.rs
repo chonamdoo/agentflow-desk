@@ -794,6 +794,13 @@ async fn room_retry_separates_paired_sessions_even_with_the_same_grant() {
             assert_eq!(status, StatusCode::CONFLICT);
             assert_eq!(err["error"]["code"], "room_sender_changed");
         }
+        let lookup = "/api/bots/rooms/pair-retry/delivery-status";
+        let query = json!({"roomSendScope":scope,"clientMessageId":"same"});
+        let (st, empty) = fixture
+            .request_as(token, Method::POST, lookup, query.clone())
+            .await;
+        assert_eq!(st, StatusCode::OK, "{empty}");
+        assert_eq!(empty, json!({"status":"unknown"}));
         scopes.push(scope);
         let body = json!({"content":"hello","clientMessageId":"same"});
         let (status, sent) = fixture
@@ -803,6 +810,9 @@ async fn room_retry_separates_paired_sessions_even_with_the_same_grant() {
         let (_, retry) = fixture.request_as(token, Method::POST, path, body).await;
         assert_eq!(retry["duplicate"], true);
         assert_eq!(retry["message"]["messageId"], sent["message"]["messageId"]);
+        let (st, known) = fixture.request_as(token, Method::POST, lookup, query).await;
+        assert_eq!(st, StatusCode::OK, "{known}");
+        assert_eq!(known, json!({"status":"accepted"}));
         ids.push(sent["message"]["messageId"].as_str().unwrap().to_owned());
     }
     assert_ne!(ids[0], ids[1]);
@@ -1784,7 +1794,14 @@ async fn room_queue_unknown_reconciles_via_production_read_and_restart_without_a
     use af_desk_db::room_summary::QueueLaunchState;
     use af_desk_server::room_runner::{RoomQueueLaunchReceipt, write_room_queue_launch_receipt};
 
-    for scenario in ["still_unknown", "not_executed", "confirmed_executed"] {
+    for scenario in [
+        "still_unknown",
+        "not_executed",
+        "confirmed_executed",
+        "explicit_resume",
+        "spawn_failed",
+        "deleted_before_resume",
+    ] {
         let fixture = Fixture::start().await;
         fixture.create_two_bots().await;
         let room_id = format!("reconcile-{scenario}");
@@ -1877,6 +1894,178 @@ async fn room_queue_unknown_reconciles_via_production_read_and_restart_without_a
             db.recover_p4_room_to_idle_on_commit_failure(&room_id, Some(&cid), "commit_failed")
                 .unwrap()
         );
+        if matches!(scenario, "spawn_failed" | "deleted_before_resume") {
+            assert!(
+                !db.abort_unstarted_room_queue_launch(&room_id, &qid, "another-request")
+                    .unwrap()
+            );
+            assert!(
+                db.abort_unstarted_room_queue_launch(&room_id, &qid, &req_id)
+                    .unwrap()
+            );
+            assert!(
+                !db.abort_unstarted_room_queue_launch(&room_id, &qid, &req_id)
+                    .unwrap()
+            );
+            let path = format!("/api/bots/rooms/{room_id}");
+            let (_, view) = fixture.request(Method::GET, &path, Value::Null).await;
+            let mut query = json!({"roomSendScope":view["roomSendScope"],"clientMessageId":queued_body["clientMessageId"]});
+            let before = fixture.call_count();
+            let (_, status) = fixture
+                .request(
+                    Method::POST,
+                    &format!("{path}/delivery-status"),
+                    query.clone(),
+                )
+                .await;
+            assert_eq!(status["status"], "resumable", "{status}");
+            assert_eq!(fixture.call_count(), before);
+            query["resumeToken"] = status["resumeToken"].clone();
+            if scenario == "deleted_before_resume" {
+                let key = format!("room:{room_id}:queue_not_executed:{qid}");
+                let count = || {
+                    db.with_conn(|conn| {
+                        Ok(conn.query_row(
+                            "SELECT COUNT(*) FROM p4_room_meta WHERE key = ?1",
+                            [&key],
+                            |row| row.get::<_, i64>(0),
+                        )?)
+                    })
+                    .unwrap()
+                };
+                assert_eq!(count(), 1);
+                let (st, removed) = fixture
+                    .request(Method::DELETE, &format!("{queue_url}/{qid}"), Value::Null)
+                    .await;
+                assert_eq!(st, StatusCode::OK, "{removed}");
+                assert_eq!(count(), 0);
+                let (st, _) = fixture
+                    .request(Method::POST, &format!("{path}/resume-delivery"), query)
+                    .await;
+                assert_eq!(st, StatusCode::CONFLICT);
+                assert_eq!(fixture.call_count(), before);
+                drop(db);
+                fixture.finish().await;
+                continue;
+            }
+            let (st, ack) = fixture
+                .request(Method::POST, &format!("{path}/resume-delivery"), query)
+                .await;
+            assert_eq!(st, StatusCode::OK, "{ack}");
+            let done = fixture.wait_for_room_state(&room_id, "COMPLETED").await;
+            assert_eq!(done["queuedCount"], 0);
+            assert_eq!(fixture.call_count(), before + 1);
+            assert_eq!(fixture.invocation(before + 1, "request_id"), req_id);
+            assert_eq!(fixture.invocation(before + 1, "bytes"), "second\n");
+            drop(db);
+            fixture.finish().await;
+            continue;
+        }
+        if scenario == "explicit_resume" {
+            let path = format!("/api/bots/rooms/{room_id}");
+            let lookup = format!("{path}/delivery-status");
+            let resume = format!("{path}/resume-delivery");
+            let (_, view) = fixture.request(Method::GET, &path, Value::Null).await;
+            let query = json!({"roomSendScope":view["roomSendScope"],"clientMessageId":queued_body["clientMessageId"]});
+            let before = fixture.call_count();
+            let (st, status) = fixture.request(Method::POST, &lookup, query.clone()).await;
+            assert_eq!(st, StatusCode::OK, "{status}");
+            assert_eq!(status, json!({"status":"unknown"}));
+            let mut malformed = query.clone();
+            malformed["clientMessageId"] = json!("");
+            let (st, err) = fixture.request(Method::POST, &lookup, malformed).await;
+            assert_eq!(st, StatusCode::BAD_REQUEST);
+            assert_eq!(err["error"]["code"], "invalid_client_message_id");
+            let (st, err) = fixture.request(Method::POST, &resume, query.clone()).await;
+            assert_eq!(st, StatusCode::BAD_REQUEST);
+            assert_eq!(err["error"]["code"], "invalid_room_delivery");
+            let mut other = query.clone();
+            other["roomSendScope"] = json!("another-scope");
+            assert_eq!(
+                fixture.request(Method::POST, &lookup, other).await.0,
+                StatusCode::CONFLICT
+            );
+            let mut missing = query.clone();
+            missing["clientMessageId"] = json!("another-id");
+            assert_eq!(
+                fixture.request(Method::POST, &lookup, missing).await.1,
+                json!({"status":"unknown"})
+            );
+            write_room_queue_launch_receipt(
+                &fixture.data_dir(),
+                &RoomQueueLaunchReceipt {
+                    room_id: room_id.clone(),
+                    queue_id: qid.clone(),
+                    request_id: req_id.clone(),
+                    chain_id: cid.clone(),
+                    bot_id: "bot-b".to_owned(),
+                    turn_seq,
+                    outcome: "not_executed".to_owned(),
+                    external_pid: None,
+                    recorded_at: 1,
+                },
+            )
+            .unwrap();
+            let (st, status) = fixture.request(Method::POST, &lookup, query.clone()).await;
+            assert_eq!(st, StatusCode::OK, "{status}");
+            assert_eq!(status["status"], "resumable", "{status}");
+            assert_eq!(status.as_object().unwrap().len(), 2);
+            assert_eq!(
+                db.get_room_queue_launch_record(&room_id, &qid)
+                    .unwrap()
+                    .unwrap()
+                    .state,
+                QueueLaunchState::Unknown
+            );
+            let mut confirm = query.clone();
+            confirm["resumeToken"] = json!("invalid");
+            assert_eq!(
+                fixture
+                    .request(Method::POST, &resume, confirm.clone())
+                    .await
+                    .0,
+                StatusCode::CONFLICT
+            );
+            assert_eq!(fixture.call_count(), before);
+            confirm["resumeToken"] = status["resumeToken"].clone();
+            let (st, queue_after_check) =
+                fixture.request(Method::GET, &queue_url, Value::Null).await;
+            assert_eq!(st, StatusCode::OK);
+            assert_eq!(queue_after_check["launchStates"][0]["state"], "reserved");
+            assert_eq!(
+                fixture
+                    .request(Method::POST, &resume, confirm.clone())
+                    .await
+                    .0,
+                StatusCode::CONFLICT
+            );
+            assert_eq!(fixture.call_count(), before);
+            let (_, fresh) = fixture.request(Method::POST, &lookup, query.clone()).await;
+            assert_eq!(fresh["status"], "resumable", "{fresh}");
+            assert_ne!(fresh["resumeToken"], confirm["resumeToken"]);
+            confirm["resumeToken"] = fresh["resumeToken"].clone();
+            let (st, ack) = fixture
+                .request(Method::POST, &resume, confirm.clone())
+                .await;
+            assert_eq!(st, StatusCode::OK, "{ack}");
+            assert_eq!(ack, json!({"status":"accepted"}));
+            assert_eq!(
+                fixture.request(Method::POST, &resume, confirm).await.0,
+                StatusCode::CONFLICT
+            );
+            let done = fixture.wait_for_room_state(&room_id, "COMPLETED").await;
+            assert_eq!(done["queuedCount"], 0);
+            assert_eq!(fixture.call_count(), before + 1);
+            assert_eq!(fixture.invocation(before + 1, "request_id"), req_id);
+            assert_eq!(fixture.invocation(before + 1, "bytes"), "second\n");
+            assert_eq!(
+                fixture.request(Method::POST, &lookup, query).await.1,
+                json!({"status":"accepted"})
+            );
+            drop(db);
+            fixture.finish().await;
+            continue;
+        }
         assert!(
             db.pop_next_p4_room_queued_item_and_open_turn(&room_id)
                 .unwrap()

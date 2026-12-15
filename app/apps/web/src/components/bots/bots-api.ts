@@ -5,6 +5,9 @@ import {
   type ParsedBotMessagePhase,
   PatchBotResultChecklistItemRequest,
   parseBotMessagePhase,
+  RoomDeliveryQuery,
+  RoomDeliveryResult,
+  RoomDeliveryResume,
   type StopReason,
   type VerifiedScopeReceipt,
 } from "@codeden/contracts";
@@ -1883,6 +1886,54 @@ export async function fetchBotRoomDetail(
     ...(ownerCards !== undefined ? { ownerCards } : {}),
     ...(ownerCardsParseError ? { ownerCardsParseError } : {}),
   };
+}
+
+const ROOM_DELIVERY_TIMEOUT_MS = 15_000;
+
+export async function checkRoomDelivery(
+  roomId: string,
+  roomSendScope: string,
+  clientMessageId: string,
+  signal: AbortSignal,
+  resumeToken?: string,
+): Promise<RoomDeliveryResult> {
+  const lookup = resumeToken === undefined;
+  const body = lookup
+    ? RoomDeliveryQuery.parse({ roomSendScope, clientMessageId })
+    : RoomDeliveryResume.parse({ roomSendScope, clientMessageId, resumeToken });
+  const path = lookup ? "delivery-status" : "resume-delivery";
+  signal.throwIfAborted();
+  const controller = new AbortController();
+  const cancel = () => controller.abort();
+  signal.addEventListener("abort", cancel, { once: true });
+  const timer = setTimeout(cancel, ROOM_DELIVERY_TIMEOUT_MS);
+  const request = async () => {
+    const response = await fetch(
+      `${serverOrigin}/api/bots/rooms/${encodeURIComponent(roomId)}/${path}`,
+      {
+        method: "POST",
+        credentials: "include",
+        redirect: "error",
+        cache: "no-store",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify(body),
+        signal: controller.signal,
+      },
+    );
+    if (!response.ok) throw new Error("전송 상태를 확인하지 못했어요.");
+    return RoomDeliveryResult.parse(await response.json());
+  };
+  const cancelled = new Promise<never>((_, reject) => {
+    controller.signal.addEventListener("abort", () => reject(controller.signal.reason), {
+      once: true,
+    });
+  });
+  try {
+    return await Promise.race([request(), cancelled]);
+  } finally {
+    clearTimeout(timer);
+    signal.removeEventListener("abort", cancel);
+  }
 }
 
 export async function postBotRoomMessage(

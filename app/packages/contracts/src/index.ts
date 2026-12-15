@@ -17,6 +17,7 @@ export * from "./api";
 export * from "./automations-api";
 export * from "./automations-sharing";
 export * from "./bots/browser";
+export * from "./bots/room-delivery";
 export * from "./bots/tone";
 export * from "./browser-api";
 export * from "./capabilities";

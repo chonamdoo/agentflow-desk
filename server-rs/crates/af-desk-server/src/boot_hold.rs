@@ -140,13 +140,20 @@ pub fn is_boot_hold_blocked_start_path(method: &str, path: &str) -> bool {
                 "bots",
                 "rooms",
                 _,
-                "messages" | "advance" | "chains" | "summary-chain" | "delegate-af" | "queue"
+                "messages"
+                    | "resume-delivery"
+                    | "advance"
+                    | "chains"
+                    | "summary-chain"
+                    | "delegate-af"
+                    | "queue"
             ]
             | ["bots", "rooms", _, "cards", _, "commit"]
             | [
                 "rooms",
                 _,
                 "messages"
+                    | "resume-delivery"
                     | "advance"
                     | "chains"
                     | "summary-chain"
@@ -304,6 +311,8 @@ mod tests {
         for path in [
             "/api/bots/rooms/room-1/messages",
             "/api/bots/rooms/room-1/advance",
+            "/api/bots/rooms/room-1/resume-delivery",
+            "/api/rooms/room-1/resume-delivery",
             "/api/bots/rooms/room-1/cards/card-1/commit",
             "/api/rooms/room-1/messages",
             "/api/rooms/room-1/advance",
