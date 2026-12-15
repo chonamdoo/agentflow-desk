@@ -102,6 +102,8 @@ export {
   type ProviderAuthMode,
   ProviderAuthModeSchema,
   type ProviderBinding,
+  type ProviderBindingRequest,
+  ProviderBindingRequestSchema,
   ProviderBindingSchema,
   type RegisteredTool,
   RegisteredToolSchema,

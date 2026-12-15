@@ -6,7 +6,7 @@ import {
   PROVIDER_VAULT_REF_RE,
   type ProviderAuthMode,
   type ProviderBinding,
-  ProviderBindingSchema,
+  ProviderBindingRequestSchema,
   VAULT_REF_RE,
   validateProviderEndpoint,
 } from "@codeden/contracts/bots";
@@ -271,7 +271,7 @@ function validateBindingInput(input: {
     endpoint: resolvedEndpoint,
     ...(input.harness === "http-media" ? { adapter: input.adapter || null } : {}),
   };
-  const parsed = ProviderBindingSchema.safeParse(candidate);
+  const parsed = ProviderBindingRequestSchema.safeParse(candidate);
   if (!parsed.success) {
     return { ok: false, error: { key: "bots.routing.err.invalidBinding" } };
   }

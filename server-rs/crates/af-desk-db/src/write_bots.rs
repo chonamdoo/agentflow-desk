@@ -5610,6 +5610,12 @@ impl DeskDb {
             .map(str::trim)
             .unwrap_or("codex")
             .to_string();
+        if crate::bot_turn_context::is_direct_api_harness(&harness) {
+            return Err(DbError::InvalidInput {
+                code: "unsupported_harness",
+                message: format!("Harness '{harness}' bindings cannot be stored yet"),
+            });
+        }
         if !matches!(
             harness.as_str(),
             "claude-code"

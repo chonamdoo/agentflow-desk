@@ -116,6 +116,13 @@ export const BotSlugSchema = z.string().regex(BOT_SLUG_RE);
 export const VaultRefSchema = z.string().regex(VAULT_REF_RE);
 export const GuardKeySchema = z.string().regex(GUARD_KEY_RE);
 
+const DIRECT_API_HARNESS_IDS = [
+  "anthropic-messages",
+  "openai-responses",
+  "google-generate-content",
+] as const;
+const DIRECT_API_HARNESSES = new Set<string>(DIRECT_API_HARNESS_IDS);
+
 export const HarnessIdSchema = z.enum([
   "claude-code",
   "codex",
@@ -127,91 +134,177 @@ export const HarnessIdSchema = z.enum([
   "acp",
   "openai-compat",
   "http-media",
+  ...DIRECT_API_HARNESS_IDS,
 ]);
 export type HarnessId = z.infer<typeof HarnessIdSchema>;
 
 export const ProviderAuthModeSchema = z.enum(["host_cli_login", "vault_ref", "none"]);
 export type ProviderAuthMode = z.infer<typeof ProviderAuthModeSchema>;
 
-export const ProviderBindingSchema = z
+const ProviderBindingObjectSchema = z
   .object({
     bindingId: z.string().min(1).max(128),
     harness: HarnessIdSchema,
+    accountId: z.string().min(1).max(128).nullable().optional(),
     model: z.string().min(1).max(128),
     authMode: ProviderAuthModeSchema,
     vaultRef: VaultRefSchema.nullable().default(null),
     endpoint: z.string().max(512).nullable().default(null),
     adapter: z.string().regex(PROVIDER_ADAPTER_ID_RE).nullable().optional(),
   })
-  .strict()
-  .superRefine((val, ctx) => {
-    const needsVault = val.authMode === "vault_ref";
-    const hasVault = val.vaultRef !== null;
-    if (needsVault !== hasVault) {
+  .strict();
+type ProviderBindingShape = z.infer<typeof ProviderBindingObjectSchema>;
+type ProviderBindingRole = "request" | "response";
+
+function checkDirectApiBinding(
+  val: ProviderBindingShape,
+  ctx: z.RefinementCtx,
+  role: ProviderBindingRole,
+): void {
+  if (val.accountId == null) {
+    ctx.addIssue({
+      code: "custom",
+      path: ["accountId"],
+      message: `accountId is required for ${val.harness} harness`,
+    });
+  }
+  if (val.authMode !== "vault_ref") {
+    ctx.addIssue({
+      code: "custom",
+      path: ["authMode"],
+      message: `authMode must be vault_ref for ${val.harness} harness`,
+    });
+  }
+  if (val.model.trim().toLowerCase() === "default") {
+    ctx.addIssue({
+      code: "custom",
+      path: ["model"],
+      message: `model must be explicit for ${val.harness} harness`,
+    });
+  }
+  if (val.endpoint !== null) {
+    ctx.addIssue({
+      code: "custom",
+      path: ["endpoint"],
+      message: `endpoint is not allowed for ${val.harness} harness`,
+    });
+  }
+  if (val.adapter != null) {
+    ctx.addIssue({
+      code: "custom",
+      path: ["adapter"],
+      message: `adapter is not allowed for ${val.harness} harness`,
+    });
+  }
+  if (role === "request") {
+    if (val.vaultRef !== null) {
       ctx.addIssue({
         code: "custom",
         path: ["vaultRef"],
-        message: "vaultRef must be non-null if and only if authMode is vault_ref",
+        message: `vaultRef is filled by the server for ${val.harness} harness`,
       });
     }
-    const isHttpMedia = val.harness === "http-media";
-    const hasAdapter = val.adapter != null;
-    if (isHttpMedia !== hasAdapter) {
-      ctx.addIssue({
-        code: "custom",
-        path: ["adapter"],
-        message: isHttpMedia
-          ? "adapter is required for http-media harness"
-          : "adapter is only allowed for http-media harness",
-      });
-    }
-    const isHttpApi = HTTP_API_HARNESSES.has(val.harness);
-    if (isHttpApi && val.authMode === "host_cli_login") {
-      ctx.addIssue({
-        code: "custom",
-        path: ["authMode"],
-        message: `host_cli_login authMode is not allowed for ${val.harness} harness`,
-      });
-    }
-    const endpointError = validateProviderEndpoint(val.harness, val.endpoint);
-    if (endpointError !== null) {
-      ctx.addIssue({
-        code: "custom",
-        path: ["endpoint"],
-        message: endpointError,
-      });
-      return;
-    }
-    if (isHttpApi && val.endpoint !== null) {
-      const host = new URL(val.endpoint).hostname.toLowerCase();
-      const isLoopback = LOOPBACK_HOSTS.has(host);
-      if (!isLoopback) {
-        if (val.authMode !== "vault_ref") {
-          ctx.addIssue({
-            code: "custom",
-            path: ["authMode"],
-            message: `non-loopback ${val.harness} endpoint requires authMode 'vault_ref'`,
-          });
-        } else if (val.vaultRef !== null && !PROVIDER_VAULT_REF_RE.test(val.vaultRef)) {
-          ctx.addIssue({
-            code: "custom",
-            path: ["vaultRef"],
-            message: "non-loopback HTTP provider vaultRef must match vault:provider.<slug>.apiKey",
-          });
-        }
-      } else if (
-        val.authMode === "vault_ref" &&
-        val.vaultRef !== null &&
-        !PROVIDER_VAULT_REF_RE.test(val.vaultRef)
-      ) {
+  } else if (val.vaultRef === null || !PROVIDER_VAULT_REF_RE.test(val.vaultRef)) {
+    ctx.addIssue({
+      code: "custom",
+      path: ["vaultRef"],
+      message: "vaultRef must match vault:provider.<slug>.apiKey",
+    });
+  }
+}
+
+function checkProviderBinding(
+  val: ProviderBindingShape,
+  ctx: z.RefinementCtx,
+  role: ProviderBindingRole,
+): void {
+  if (DIRECT_API_HARNESSES.has(val.harness)) {
+    checkDirectApiBinding(val, ctx, role);
+    return;
+  }
+  if (role === "request" && val.accountId != null) {
+    ctx.addIssue({
+      code: "custom",
+      path: ["accountId"],
+      message: `accountId is not allowed for ${val.harness} harness`,
+    });
+  }
+  const needsVault = val.authMode === "vault_ref";
+  const hasVault = val.vaultRef !== null;
+  if (needsVault !== hasVault) {
+    ctx.addIssue({
+      code: "custom",
+      path: ["vaultRef"],
+      message: "vaultRef must be non-null if and only if authMode is vault_ref",
+    });
+  }
+  const isHttpMedia = val.harness === "http-media";
+  const hasAdapter = val.adapter != null;
+  if (isHttpMedia !== hasAdapter) {
+    ctx.addIssue({
+      code: "custom",
+      path: ["adapter"],
+      message: isHttpMedia
+        ? "adapter is required for http-media harness"
+        : "adapter is only allowed for http-media harness",
+    });
+  }
+  const isHttpApi = HTTP_API_HARNESSES.has(val.harness);
+  if (isHttpApi && val.authMode === "host_cli_login") {
+    ctx.addIssue({
+      code: "custom",
+      path: ["authMode"],
+      message: `host_cli_login authMode is not allowed for ${val.harness} harness`,
+    });
+  }
+  const endpointError = validateProviderEndpoint(val.harness, val.endpoint);
+  if (endpointError !== null) {
+    ctx.addIssue({
+      code: "custom",
+      path: ["endpoint"],
+      message: endpointError,
+    });
+    return;
+  }
+  if (isHttpApi && val.endpoint !== null) {
+    const host = new URL(val.endpoint).hostname.toLowerCase();
+    const isLoopback = LOOPBACK_HOSTS.has(host);
+    if (!isLoopback) {
+      if (val.authMode !== "vault_ref") {
+        ctx.addIssue({
+          code: "custom",
+          path: ["authMode"],
+          message: `non-loopback ${val.harness} endpoint requires authMode 'vault_ref'`,
+        });
+      } else if (val.vaultRef !== null && !PROVIDER_VAULT_REF_RE.test(val.vaultRef)) {
         ctx.addIssue({
           code: "custom",
           path: ["vaultRef"],
-          message: "HTTP provider vaultRef must match vault:provider.<slug>.apiKey",
+          message: "non-loopback HTTP provider vaultRef must match vault:provider.<slug>.apiKey",
         });
       }
+    } else if (
+      val.authMode === "vault_ref" &&
+      val.vaultRef !== null &&
+      !PROVIDER_VAULT_REF_RE.test(val.vaultRef)
+    ) {
+      ctx.addIssue({
+        code: "custom",
+        path: ["vaultRef"],
+        message: "HTTP provider vaultRef must match vault:provider.<slug>.apiKey",
+      });
     }
-  });
+  }
+}
+
+export const ProviderBindingRequestSchema = ProviderBindingObjectSchema.superRefine((val, ctx) =>
+  checkProviderBinding(val, ctx, "request"),
+);
+export type ProviderBindingRequest = z.infer<typeof ProviderBindingRequestSchema>;
+
+export const ProviderBindingSchema = ProviderBindingObjectSchema.superRefine((val, ctx) =>
+  checkProviderBinding(val, ctx, "response"),
+);
 export type ProviderBinding = z.infer<typeof ProviderBindingSchema>;
 
 export const BotKindSchema = z.enum(["primary", "specialist", "ephemeral"]);

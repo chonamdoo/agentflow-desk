@@ -9,7 +9,7 @@ import {
 import {
   BotMediaStepParamsSchema,
   type ProviderBinding,
-  ProviderBindingSchema,
+  ProviderBindingRequestSchema,
   validateProviderEndpoint,
 } from "@codeden/contracts/bots";
 import type { BotRouteStepRecord, CodeDenClient } from "../client";
@@ -330,7 +330,7 @@ export function workbenchApi(world: MockWorld): WorkbenchApi {
     listProviderBindings: () =>
       delay([...providerBindings.values()].sort((a, b) => a.bindingId.localeCompare(b.bindingId))),
     async upsertProviderBinding(bindingId, body) {
-      const parsed = ProviderBindingSchema.parse({
+      const parsed = ProviderBindingRequestSchema.parse({
         bindingId,
         harness: body.harness,
         model: body.model,
