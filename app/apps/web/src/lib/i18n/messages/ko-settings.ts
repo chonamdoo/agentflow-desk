@@ -175,16 +175,22 @@ export const koSettings: Record<keyof typeof enSettings, string> = {
   "settings.updates.titleAvailable": "새 버전이 있습니다",
   "settings.updates.titleChecking": "새 버전을 확인하고 있어요",
   "settings.updates.titleCurrent": "최신 버전입니다",
+  "settings.updates.titleUnverified": "아직 버전을 확인하지 않았어요",
+  "settings.updates.titleOffline": "오프라인 상태예요",
   "settings.updates.titleError": "버전을 확인하지 못했어요",
   "settings.updates.titleDisabled": "업데이트 확인이 꺼져 있어요",
   "settings.updates.currentPrefix": "현재 {version}",
   "settings.updates.serverSeparate": "서버 {version}",
   "settings.updates.copyChecking": "잠시만 기다려 주세요.",
   "settings.updates.copyCurrent": "방금 확인했어요.",
+  "settings.updates.copyUnverified":
+    "현재 버전을 계속 사용할 수 있어요. 업데이트 확인을 눌러 새 버전을 조회하세요.",
+  "settings.updates.copyOffline":
+    "현재 버전을 계속 사용할 수 있어요. 네트워크 연결을 확인한 뒤 다시 시도하세요.",
   "settings.updates.copyAvailable":
     "변경 내용을 확인한 뒤 작업을 보관하고 준비되면 새로고침하세요.",
   "settings.updates.copyError":
-    "현재 버전을 계속 사용할 수 있어요. 연결을 확인하고 다시 시도하세요.",
+    "현재 버전을 계속 사용할 수 있어요. 아래 사유를 확인한 뒤 필요하면 다시 시도하세요.",
   "settings.updates.copyDisabled": "아래에서 새 버전 알림을 켜면 업데이트를 확인할 수 있어요.",
   "settings.updates.lastSuccessHint": "마지막 확인 버전: {version}",
   "settings.updates.notesSummary": "변경 내용",
