@@ -410,7 +410,7 @@ internal fun UnifiedChatComposer(
                     }
                     val actionBg = when (primaryAction) {
                         ComposerPrimaryActionMode.STOP -> if (tokens.isDark) tokens.s3 else tokens.action
-                        ComposerPrimaryActionMode.SEND_ENABLED -> tokens.merged
+                        ComposerPrimaryActionMode.SEND_ENABLED -> tokens.action
                         ComposerPrimaryActionMode.SENDING,
                         ComposerPrimaryActionMode.STOPPING,
                         ComposerPrimaryActionMode.SEND_DISABLED,
@@ -418,7 +418,7 @@ internal fun UnifiedChatComposer(
                     }
                     val actionFg = when (primaryAction) {
                         ComposerPrimaryActionMode.STOP -> if (tokens.isDark) tokens.fg else tokens.actionInk
-                        ComposerPrimaryActionMode.SEND_ENABLED -> if (tokens.isDark) tokens.bg else tokens.s1
+                        ComposerPrimaryActionMode.SEND_ENABLED -> tokens.actionInk
                         ComposerPrimaryActionMode.SENDING,
                         ComposerPrimaryActionMode.STOPPING,
                         ComposerPrimaryActionMode.SEND_DISABLED,
