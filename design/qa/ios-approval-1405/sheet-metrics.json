@@ -1,0 +1,170 @@
+[
+  {
+    "viewport": {
+      "x": 0,
+      "y": 0,
+      "height": 667,
+      "width": 375
+    },
+    "theme": "light",
+    "scale": 2.0,
+    "approve": {
+      "x": 20,
+      "y": 531,
+      "height": 52,
+      "width": 335
+    },
+    "cancel": {
+      "x": 20,
+      "y": 595,
+      "height": 52,
+      "width": 335
+    },
+    "gapPt": 12,
+    "actionRGB": [
+      33,
+      37,
+      43
+    ]
+  },
+  {
+    "viewport": {
+      "y": 0,
+      "width": 375,
+      "x": 0,
+      "height": 667
+    },
+    "theme": "dark",
+    "scale": 2.0,
+    "approve": {
+      "width": 335,
+      "y": 531,
+      "x": 20,
+      "height": 52
+    },
+    "cancel": {
+      "width": 335,
+      "y": 595,
+      "x": 20,
+      "height": 52
+    },
+    "gapPt": 12,
+    "actionRGB": [
+      236,
+      238,
+      242
+    ]
+  },
+  {
+    "viewport": {
+      "y": 0,
+      "width": 390,
+      "x": 0,
+      "height": 844
+    },
+    "theme": "light",
+    "scale": 3.0,
+    "approve": {
+      "y": 674,
+      "width": 350,
+      "x": 20,
+      "height": 52
+    },
+    "cancel": {
+      "y": 738,
+      "width": 350,
+      "x": 20,
+      "height": 52
+    },
+    "gapPt": 12,
+    "actionRGB": [
+      33,
+      37,
+      43
+    ]
+  },
+  {
+    "viewport": {
+      "x": 0,
+      "y": 0,
+      "width": 390,
+      "height": 844
+    },
+    "theme": "dark",
+    "scale": 3.0,
+    "approve": {
+      "x": 20,
+      "y": 674,
+      "width": 350,
+      "height": 52
+    },
+    "cancel": {
+      "x": 20,
+      "width": 350,
+      "y": 738,
+      "height": 52
+    },
+    "gapPt": 12,
+    "actionRGB": [
+      236,
+      238,
+      242
+    ]
+  },
+  {
+    "viewport": {
+      "x": 0,
+      "y": 0,
+      "height": 932,
+      "width": 430
+    },
+    "theme": "light",
+    "scale": 3.0,
+    "approve": {
+      "y": 762,
+      "height": 52,
+      "x": 20,
+      "width": 390
+    },
+    "cancel": {
+      "height": 52,
+      "y": 826,
+      "x": 20,
+      "width": 390
+    },
+    "gapPt": 12,
+    "actionRGB": [
+      33,
+      37,
+      43
+    ]
+  },
+  {
+    "viewport": {
+      "height": 932,
+      "x": 0,
+      "width": 430,
+      "y": 0
+    },
+    "theme": "dark",
+    "scale": 3.0,
+    "approve": {
+      "x": 20,
+      "width": 390,
+      "height": 52,
+      "y": 762
+    },
+    "cancel": {
+      "x": 20,
+      "width": 390,
+      "height": 52,
+      "y": 826
+    },
+    "gapPt": 12,
+    "actionRGB": [
+      236,
+      238,
+      242
+    ]
+  }
+]
