@@ -245,9 +245,19 @@ class GooglePlayAppReleaseUpdateSource @Inject constructor(
 
     override fun installedBuild(): AppReleaseInstalledBuild = AppReleaseInstalledBuild.current()
 
-    override suspend fun checkForAppUpdate(installed: AppReleaseInstalledBuild): AppReleaseCheckOutcome {
-        if (verifyInstaller(context, installed.packageName, Build.VERSION.SDK_INT) == AppInstallerVerification.NotFromGooglePlay) {
-            return AppReleaseCheckOutcome.Unavailable(detail = NOT_FROM_PLAY_DETAIL)
+    override suspend fun checkForAppUpdate(installed: AppReleaseInstalledBuild): AppReleaseCheckOutcome =
+        checkVerifiedInstall(verifyInstaller(context, installed.packageName, Build.VERSION.SDK_INT), installed)
+
+    internal suspend fun checkVerifiedInstall(
+        verification: AppInstallerVerification,
+        installed: AppReleaseInstalledBuild,
+    ): AppReleaseCheckOutcome {
+        when (verification) {
+            AppInstallerVerification.VerifiedGooglePlay -> Unit
+            AppInstallerVerification.NotFromGooglePlay ->
+                return AppReleaseCheckOutcome.Unavailable(detail = NOT_FROM_PLAY_DETAIL)
+            AppInstallerVerification.UnsupportedSdk ->
+                return AppReleaseCheckOutcome.Unavailable(detail = UNSUPPORTED_SDK_DETAIL)
         }
         val info = try {
             appUpdateManager.appUpdateInfo.awaitResult()
@@ -262,6 +272,7 @@ class GooglePlayAppReleaseUpdateSource @Inject constructor(
     companion object {
         const val GOOGLE_PLAY_PACKAGE = "com.android.vending"
 
+        internal const val UNSUPPORTED_SDK_DETAIL = "Android 11 미만 기기에서는 설치 출처 확인이 제한되어 Google Play 업데이트를 자동 판정할 수 없어요."
         internal const val NOT_FROM_PLAY_DETAIL = "Google Play에서 설치된 빌드가 아니라 스토어 업데이트를 확인할 수 없어요."
         internal const val PLAY_UNAVAILABLE_DETAIL = "이 기기에서 Google Play 업데이트 정보를 사용할 수 없어요."
         internal const val PLAY_UNKNOWN_DETAIL = "Google Play가 이 기기의 업데이트 가능 여부를 알려 주지 않았어요."
@@ -364,7 +375,7 @@ internal suspend fun <T> Task<T>.awaitResult(): T = suspendCancellableCoroutine 
         val failure = task.exception
         when {
             failure != null -> continuation.resumeWithException(failure)
-            task.isCanceled -> continuation.cancel()
+            task.isCanceled -> continuation.resumeWithException(IllegalStateException("Google Play task was canceled"))
             else -> continuation.resume(task.result)
         }
     }

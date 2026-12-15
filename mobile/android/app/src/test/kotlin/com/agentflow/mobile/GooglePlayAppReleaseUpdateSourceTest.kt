@@ -1,14 +1,18 @@
 package com.agentflow.mobile
 
 import android.content.Context
+import android.os.Build
 import androidx.test.core.app.ApplicationProvider
 import com.agentflow.mobile.prefs.DevicePrefs
+import com.agentflow.mobile.update.AppInstallerVerification
 import com.agentflow.mobile.update.AppReleaseCheckOutcome
 import com.agentflow.mobile.update.AppReleaseInstalledBuild
 import com.agentflow.mobile.update.AppReleasePhase
 import com.agentflow.mobile.update.AppReleaseUpdateSource
 import com.agentflow.mobile.update.AppReleaseUpdateViewModel
 import com.agentflow.mobile.update.GooglePlayAppReleaseUpdateSource
+import com.agentflow.mobile.update.awaitResult
+import com.google.android.gms.tasks.Tasks
 import com.google.android.play.core.appupdate.AppUpdateOptions
 import com.google.android.play.core.appupdate.testing.FakeAppUpdateManager
 import com.google.android.play.core.common.IntentSenderForResultStarter
@@ -17,6 +21,7 @@ import com.google.android.play.core.install.model.AppUpdateType
 import com.google.android.play.core.install.model.InstallErrorCode
 import com.google.android.play.core.install.model.InstallStatus
 import com.google.android.play.core.install.model.UpdateAvailability
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
@@ -129,6 +134,39 @@ class GooglePlayAppReleaseUpdateSourceTest {
     }
 
     @Test
+    fun unverifiableInstallerBelowAndroid11NeverQueriesPlay() = runTest {
+        assertEquals(
+            AppInstallerVerification.UnsupportedSdk,
+            GooglePlayAppReleaseUpdateSource.verifyInstaller(context, installed.packageName, Build.VERSION_CODES.Q),
+        )
+        val manager = FakeAppUpdateManager(context)
+        manager.setUpdateAvailable(installed.versionCode.toInt() + 1)
+        val source = sourceWith(manager)
+        assertEquals(
+            GooglePlayAppReleaseUpdateSource.UNSUPPORTED_SDK_DETAIL,
+            unavailableDetail(source.checkVerifiedInstall(AppInstallerVerification.UnsupportedSdk, installed)),
+        )
+        manager.setUpdateNotAvailable()
+        assertEquals(
+            GooglePlayAppReleaseUpdateSource.UNSUPPORTED_SDK_DETAIL,
+            unavailableDetail(source.checkVerifiedInstall(AppInstallerVerification.UnsupportedSdk, installed)),
+        )
+        assertTrue(source.checkVerifiedInstall(AppInstallerVerification.VerifiedGooglePlay, installed) is AppReleaseCheckOutcome.Current)
+    }
+
+    @Test
+    fun canceledPlayTaskBecomesErrorInsteadOfCoroutineCancellation() = runTest {
+        val failure = runCatching { Tasks.forCanceled<Int>().awaitResult() }.exceptionOrNull()
+        assertTrue(failure is IllegalStateException)
+        assertFalse(failure is CancellationException)
+        assertEquals(
+            GooglePlayAppReleaseUpdateSource.PLAY_ERROR_DETAIL,
+            GooglePlayAppReleaseUpdateSource.mapPlayFailure(failure!!).detail,
+        )
+        assertEquals(7, Tasks.forResult(7).awaitResult())
+    }
+
+    @Test
     fun primitiveMappingCoversUnknownInProgressAndForeignPackage() {
         val now = 42L
         val next = installed.versionCode.toInt() + 1
@@ -197,7 +235,7 @@ class GooglePlayAppReleaseUpdateSourceTest {
     }
 
     @Test
-    fun viewModelWithPlaySourceIgnoresDuplicateChecksAndLateResponses() = runTest {
+    fun viewModelWithPlaySourceIgnoresDuplicateChecksWhileOneIsInFlight() = runTest {
         val dispatcher = StandardTestDispatcher(testScheduler)
         Dispatchers.setMain(dispatcher)
         try {
