@@ -16,15 +16,7 @@ import {
   Square,
   Zap,
 } from "lucide-react";
-import {
-  type KeyboardEvent,
-  type ReactNode,
-  useCallback,
-  useId,
-  useLayoutEffect,
-  useRef,
-  useState,
-} from "react";
+import { type KeyboardEvent, type ReactNode, useCallback, useId, useRef, useState } from "react";
 import { toast } from "sonner";
 import {
   formatHomeProjectRequestError,
@@ -64,8 +56,8 @@ import { SessionOptions } from "./session-options";
 import { hasCompletedAssistantReply, parseSideChatDraft } from "./side-chat-command";
 import { clearSubmittedDraft } from "./submitted-draft";
 import { SuggestionMenu, suggestionOptionId, suggestionStatus } from "./suggestion-menu";
-import { applyTrigger } from "./trigger";
-import { type SuggestionSource, useSuggestions } from "./use-suggestions";
+import { useComposerSuggestions } from "./use-composer-suggestions";
+import type { SuggestionSource } from "./use-suggestions";
 
 /**
  * The composer (§13): text, attachments, `@` mentions, `/` commands, the options slot (pickers),
@@ -104,42 +96,15 @@ export function Composer({
 }) {
   const { t } = useI18n();
   const draft = useComposerStore((s) => getDraft(s, draftKey));
-  const { setText } = useComposerStore.getState();
-  const ref = useRef<HTMLTextAreaElement>(null);
-  const pendingCaretRef = useRef<{ text: string; caret: number } | null>(null);
-  const [caret, setCaret] = useState(0);
   const [mode, setMode] = useState<Exclude<SendMode, "send">>("queue");
-  const suggestions = useSuggestions(source, draft.text, caret);
+  const { ref, setCaret, suggestions, pick } = useComposerSuggestions(draftKey, draft.text, source);
   const listId = useId();
   const activeItem = suggestions.items[suggestions.active];
-
-  useLayoutEffect(() => {
-    const pending = pendingCaretRef.current;
-    if (!pending) return;
-    pendingCaretRef.current = null;
-    const el = ref.current;
-    if (el && draft.text === pending.text && el.value === pending.text) {
-      el.setSelectionRange(pending.caret, pending.caret);
-    }
-  }, [draft.text]);
 
   const canSend = canSendDraft(draft);
   const submit = (override?: SendMode) => {
     if (!canSend || sending) return;
     onSend(draftInput(draft), override ?? (running ? (canSteer ? mode : "queue") : "send"));
-  };
-
-  const pick = (insert: string) => {
-    if (!suggestions.trigger) return;
-    const next = applyTrigger(draft.text, caret, suggestions.trigger, insert);
-    if (next.text === draft.text) {
-      pendingCaretRef.current = null;
-      ref.current?.setSelectionRange(next.caret, next.caret);
-    } else {
-      pendingCaretRef.current = next;
-      setText(draftKey, next.text);
-    }
-    setCaret(next.caret);
   };
 
   const onKeyDown = (e: KeyboardEvent<HTMLTextAreaElement>) => {
