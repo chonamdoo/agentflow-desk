@@ -101,6 +101,24 @@ fn bottom_of(b: Bounds<Pixels>) -> f32 {
     px_f(b.origin.y) + px_f(b.size.height)
 }
 
+fn anchored_card(map: &BTreeMap<&str, Bounds<Pixels>>, id: &str) -> Bounds<Pixels> {
+    let card = *map
+        .get(id)
+        .unwrap_or_else(|| panic!("missing GPUI id: {id}"));
+    let width = VIEWPORT_W - 2.0 * space::S6U;
+    let mut bottom = VIEWPORT_H - crate::theme::spacing::COMPOSER_BOTTOM_PAD_PX;
+    if id == "bots-room-composer-card" {
+        bottom -= px_f(map["bots-room-workspace-footer"].size.height) + space::S1_5U;
+    }
+    assert!(
+        card.size.height > px(0.0)
+            && (px_f(card.size.width) - width).abs() <= EPS
+            && (bottom_of(card) - bottom).abs() <= EPS,
+        "{id}: expected width={width}, bottom={bottom}; measured {card:?}"
+    );
+    card
+}
+
 fn rects_overlap(a: Bounds<Pixels>, b: Bounds<Pixels>) -> bool {
     let ax1 = px_f(a.origin.x);
     let ay1 = px_f(a.origin.y);
@@ -551,9 +569,9 @@ fn verify_bots_composer_surface(
         size(px(VIEWPORT_W), px(VIEWPORT_H)),
     );
     let map = draw_focused_bots(any_win, pane, probe, cx);
-    let card = map.get(card_key).copied().unwrap_or_default();
-    if px_f(card.size.width) <= 100.0 || px_f(card.size.height) <= 40.0 {
-        failures.push(format!("{tag}: missing or collapsed {card_key}: {card:?}"));
+    let card = anchored_card(&map, card_key);
+    if px_f(card.size.height) <= 40.0 {
+        failures.push(format!("{tag}: collapsed {card_key}: {card:?}"));
         return;
     }
     check_inside(tag, card_key, card, viewport, failures);
@@ -690,7 +708,7 @@ fn verify_bots_composer_surface(
         window.dispatch_keystroke(keystroke("end"), cx);
     });
     let final_map = draw_focused_bots(any_win, pane, probe, cx);
-    let final_card = final_map.get(card_key).copied().unwrap_or_default();
+    let final_card = anchored_card(&final_map, card_key);
     let final_end_caret = caret_bounds_bots(any_win, pane, cx);
     let final_end_x = verify_caret_clamped(
         tag,
@@ -786,7 +804,7 @@ fn verify_thread_composer_surface(
         size(px(VIEWPORT_W), px(VIEWPORT_H)),
     );
     let map = draw_focused_thread(any_win, pane, probe, cx);
-    let card = map.get("thread-composer-card").copied().unwrap_or_default();
+    let card = anchored_card(&map, "thread-composer-card");
     let input_bounds = map
         .get("thread-composer-input")
         .copied()
@@ -908,10 +926,7 @@ fn verify_thread_composer_surface(
         window.dispatch_keystroke(keystroke("end"), cx);
     });
     let final_map = draw_focused_thread(any_win, pane, probe, cx);
-    let final_card = final_map
-        .get("thread-composer-card")
-        .copied()
-        .unwrap_or_default();
+    let final_card = anchored_card(&final_map, "thread-composer-card");
     let final_input = final_map
         .get("thread-composer-input")
         .copied()
