@@ -90,7 +90,7 @@ const REQUIRED_COMPONENT_SIZE_IDS: [&str; 8] = [
     "avatar_md",
 ];
 
-const VALID_COLOR_GROUPS: [&str; 8] = [
+const VALID_COLOR_GROUPS: [&str; 7] = [
     "surface",
     "foreground",
     "chrome",
@@ -98,7 +98,25 @@ const VALID_COLOR_GROUPS: [&str; 8] = [
     "status",
     "diff",
     "agent",
-    "terminal",
+];
+
+const TERMINAL_ANSI_IDS: [&str; 16] = [
+    "black",
+    "red",
+    "green",
+    "yellow",
+    "blue",
+    "magenta",
+    "cyan",
+    "white",
+    "bright_black",
+    "bright_red",
+    "bright_green",
+    "bright_yellow",
+    "bright_blue",
+    "bright_magenta",
+    "bright_cyan",
+    "bright_white",
 ];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -236,6 +254,24 @@ pub struct ColorToken {
 pub struct ColorsSpec {
     pub schema: String,
     pub tokens: Vec<ColorToken>,
+    #[serde(default)]
+    pub terminal: Vec<TerminalColorToken>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DesktopColorValues {
+    pub web: String,
+    pub gpui: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TerminalColorToken {
+    pub id: String,
+    pub css: String,
+    pub light: DesktopColorValues,
+    pub dark: DesktopColorValues,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
@@ -566,6 +602,38 @@ fn validate_colors(spec: &ColorsSpec) -> Result<(), String> {
         ));
     }
 
+    validate_terminal_colors(&spec.terminal, &seen_css)
+}
+
+fn validate_terminal_colors(
+    terminal: &[TerminalColorToken],
+    color_css: &BTreeSet<&str>,
+) -> Result<(), String> {
+    if terminal.is_empty() {
+        return Ok(());
+    }
+    let ids: Vec<&str> = terminal.iter().map(|t| t.id.as_str()).collect();
+    if ids != TERMINAL_ANSI_IDS {
+        return Err(format!(
+            "terminal colors must be {:?} in order; got {:?}",
+            TERMINAL_ANSI_IDS, ids
+        ));
+    }
+    let mut seen_css = BTreeSet::new();
+    for token in terminal {
+        if !is_valid_css_var(&token.css) {
+            return Err(format!("invalid terminal css var {:?}", token.css));
+        }
+        if color_css.contains(token.css.as_str()) || !seen_css.insert(token.css.as_str()) {
+            return Err(format!("duplicate terminal css var {:?}", token.css));
+        }
+        validate_web_color(&token.light.web, &token.id, "light")?;
+        validate_web_color(&token.dark.web, &token.id, "dark")?;
+        parse_hex_rgb_or_rgba(&token.light.gpui)
+            .map_err(|err| format!("terminal color {:?} light.gpui: {err}", token.id))?;
+        parse_hex_rgb_or_rgba(&token.dark.gpui)
+            .map_err(|err| format!("terminal color {:?} dark.gpui: {err}", token.id))?;
+    }
     Ok(())
 }
 
@@ -1104,6 +1172,9 @@ pub fn owned_web_css_vars(bundle: &DesignTokensBundle) -> BTreeSet<String> {
     for token in &bundle.colors.tokens {
         vars.insert(token.symbols.css.clone());
     }
+    for token in &bundle.colors.terminal {
+        vars.insert(token.css.clone());
+    }
     for token in &bundle.primitives.radii {
         vars.insert(token.symbols.css.clone());
     }
@@ -1131,6 +1202,9 @@ pub fn render_web_css(bundle: &DesignTokensBundle) -> String {
     let mut out = String::from(":root,\n[data-theme=\"light\"] {\n");
     for token in &bundle.colors.tokens {
         out.push_str(&format!("  {}: {};\n", token.symbols.css, token.light.web));
+    }
+    for token in &bundle.colors.terminal {
+        out.push_str(&format!("  {}: {};\n", token.css, token.light.web));
     }
     for token in &bundle.primitives.typography {
         out.push_str(&format!(
@@ -1178,6 +1252,11 @@ pub fn render_web_css(bundle: &DesignTokensBundle) -> String {
     for token in &bundle.colors.tokens {
         if token.dark.web != token.light.web {
             out.push_str(&format!("  {}: {};\n", token.symbols.css, token.dark.web));
+        }
+    }
+    for token in &bundle.colors.terminal {
+        if token.dark.web != token.light.web {
+            out.push_str(&format!("  {}: {};\n", token.css, token.dark.web));
         }
     }
     out.push_str("}\n");
@@ -1316,6 +1395,12 @@ pub fn render_gpui_rs(bundle: &DesignTokensBundle) -> Result<String, String> {
         "        pub agents: [u32; {}],\n",
         agent_colors.len()
     ));
+    if !bundle.colors.terminal.is_empty() {
+        out.push_str(&format!(
+            "        pub ansi: [u32; {}],\n",
+            bundle.colors.terminal.len()
+        ));
+    }
     out.push_str("    }\n\n");
 
     for (const_name, is_dark) in [("DARK", true), ("LIGHT", false)] {
@@ -1346,6 +1431,22 @@ pub fn render_gpui_rs(bundle: &DesignTokensBundle) -> Result<String, String> {
         out.push_str("        agents: [\n");
         out.push_str(&format!("            {},\n", agent_hexes.join(", ")));
         out.push_str("        ],\n");
+        if !bundle.colors.terminal.is_empty() {
+            let mut ansi_hexes = Vec::with_capacity(bundle.colors.terminal.len());
+            for token in &bundle.colors.terminal {
+                let raw = if is_dark {
+                    &token.dark.gpui
+                } else {
+                    &token.light.gpui
+                };
+                ansi_hexes.push(format_gpui_u32_hex(raw)?);
+            }
+            out.push_str("        ansi: [\n");
+            for row in ansi_hexes.chunks(8) {
+                out.push_str(&format!("            {},\n", row.join(", ")));
+            }
+            out.push_str("        ],\n");
+        }
         out.push_str("    };\n");
         if is_dark {
             out.push('\n');
@@ -1944,6 +2045,21 @@ fn check_gpui_wiring(
                     kind: TokenDriftKind::WiringDrift,
                     detail: format!("{palette_header}.agents must delegate to {expected_agents}"),
                 });
+            }
+        }
+        if !bundle.colors.terminal.is_empty() {
+            let expected_ansi = format!("generated_tokens::palette::{palette_const}.ansi");
+            match extract_colon_field_rhs(block, "ansi_16") {
+                Some(rhs) if normalize_ws(rhs) == expected_ansi => {}
+                _ => {
+                    drift.push(TokenDriftEntry {
+                        path: GPUI_WIRING_REL.to_string(),
+                        kind: TokenDriftKind::WiringDrift,
+                        detail: format!(
+                            "{palette_header}.ansi_16 must delegate to {expected_ansi}"
+                        ),
+                    });
+                }
             }
         }
     }
