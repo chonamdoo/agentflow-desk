@@ -201,6 +201,7 @@ pub fn resolve_focus_thread_target(
 pub enum DraftConnectionScope {
     InitialUnbound,
     Disconnected,
+    Pending(u64),
     Bound(Arc<str>),
 }
 
@@ -359,6 +360,11 @@ impl IsolatedDraftStore {
         attachments: &mut Vec<ComposerAttachment>,
     ) -> bool {
         if next_scope == DraftConnectionScope::Disconnected || self.current_scope == next_scope {
+            return false;
+        }
+        if matches!(next_scope, DraftConnectionScope::Pending(_))
+            && !matches!(self.current_scope, DraftConnectionScope::Bound(_))
+        {
             return false;
         }
         if self.current_scope == DraftConnectionScope::InitialUnbound
@@ -1656,6 +1662,79 @@ pub(crate) fn render_draft_protection_modal(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn unverified_connection_hides_previous_scope_until_the_new_scope_binds() {
+        let s1 = DraftConnectionScope::Bound(Arc::from("server-1#acct:aaa"));
+        let s2 = DraftConnectionScope::Bound(Arc::from("server-2#acct:bbb"));
+        let mut store = IsolatedDraftStore::new();
+        let mut composer = ComposerBuffer::new();
+        let mut attachments: Vec<ComposerAttachment> = Vec::new();
+        assert!(!store.on_connection_scope_changed(
+            DraftConnectionScope::Pending(1),
+            &mut composer,
+            &mut attachments,
+        ));
+        assert_eq!(store.current_scope(), &DraftConnectionScope::InitialUnbound);
+        assert!(!store.on_connection_scope_changed(s1.clone(), &mut composer, &mut attachments));
+        let s1_sess = ScopedDraftOwnerKey::new(
+            s1.clone(),
+            Some("proj-1".to_string()),
+            DraftTargetKey::Session("sess-a".to_string()),
+        );
+        assert!(store.transfer_scoped_owner(
+            s1_sess.clone(),
+            PaneDraftChange::Unchanged,
+            false,
+            &mut composer,
+            &mut attachments,
+        ));
+        composer.replace_text_in_range(None, "first account draft");
+        attachments.push(sample_attachment("first.txt"));
+
+        assert!(store.on_connection_scope_changed(
+            DraftConnectionScope::Pending(2),
+            &mut composer,
+            &mut attachments,
+        ));
+        assert_eq!(composer.text(), "");
+        assert!(attachments.is_empty());
+        assert!(store.is_awaiting_scope_confirmation());
+        assert!(!store.on_connection_scope_changed(
+            DraftConnectionScope::Pending(2),
+            &mut composer,
+            &mut attachments,
+        ));
+
+        assert!(store.on_connection_scope_changed(s2.clone(), &mut composer, &mut attachments));
+        store.confirm_connection_scope();
+        let s2_sess = ScopedDraftOwnerKey::new(
+            s2,
+            Some("proj-1".to_string()),
+            DraftTargetKey::Session("sess-a".to_string()),
+        );
+        store.transfer_scoped_owner(
+            s2_sess,
+            PaneDraftChange::ServerChanged,
+            false,
+            &mut composer,
+            &mut attachments,
+        );
+        assert_eq!(composer.text(), "");
+        assert!(attachments.is_empty());
+
+        assert!(store.on_connection_scope_changed(s1, &mut composer, &mut attachments));
+        store.confirm_connection_scope();
+        assert!(store.transfer_scoped_owner(
+            s1_sess,
+            PaneDraftChange::ServerChanged,
+            false,
+            &mut composer,
+            &mut attachments,
+        ));
+        assert_eq!(composer.text(), "first account draft");
+        assert_eq!(attachments.len(), 1);
+    }
+
     #[test]
     fn focus_thread_keeps_projectless_or_foreign_session_out_of_active_project() {
         use super::FocusThreadTarget as T;

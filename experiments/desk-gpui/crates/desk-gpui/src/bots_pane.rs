@@ -1406,6 +1406,12 @@ pub fn build_computer_control_banner(
     })
 }
 
+struct SubmittedDraft {
+    owner: Option<crate::project_home_starters::ScopedDraftOwnerKey>,
+    text: String,
+    attachments: Vec<ComposerAttachment>,
+}
+
 #[derive(Clone)]
 pub struct BotsPaneCallbacks {
     pub on_run_prompt: Arc<dyn Fn(String, String) + Send + Sync>,
@@ -2536,7 +2542,7 @@ pub struct BotsPane {
     pub(crate) composer: ComposerBuffer,
     pub(crate) pending_attachments: Vec<ComposerAttachment>,
     composer_drafts: crate::project_home_starters::IsolatedDraftStore,
-    last_submitted_draft: Option<(String, Vec<ComposerAttachment>)>,
+    last_submitted_draft: Option<SubmittedDraft>,
     last_working_attachments_by_bot: HashMap<String, Vec<ComposerAttachment>>,
     cursor_blink: CursorBlink,
     auto_fill: StarterAutoFillState,
@@ -6690,7 +6696,10 @@ impl BotsPane {
         }
         let now = self.now_ms();
         if let Some(ref err_text) = error {
-            if let Some((orig_text, orig_attachments)) = self.last_submitted_draft.take() {
+            if let Some(submitted) = self.last_submitted_draft.take()
+                && submitted.owner.as_ref() == self.composer_drafts.active_owner()
+            {
+                let (orig_text, orig_attachments) = (submitted.text, submitted.attachments);
                 self.composer.restore_if_empty(&orig_text);
                 if self.pending_attachments.is_empty() && !orig_attachments.is_empty() {
                     self.pending_attachments = orig_attachments;
@@ -6710,9 +6719,9 @@ impl BotsPane {
                 turn.outcome = Some(WorkingVisualState::Failed);
                 turn.error_detail = Some(err_text.clone());
             }
-        } else if let Some((_, prev_attachments)) = self.last_submitted_draft.take() {
+        } else if let Some(submitted) = self.last_submitted_draft.take() {
             cleanup_unreferenced_clipboard_attachments(
-                &prev_attachments,
+                &submitted.attachments,
                 &self.pending_attachments,
                 &self.last_working_attachments_by_bot,
             );
@@ -7333,6 +7342,7 @@ impl BotsPane {
         if self.is_input_disabled() {
             return;
         }
+        let owner = self.composer_drafts.active_owner().cloned();
         let rx = cx.prompt_for_paths(gpui::PathPromptOptions {
             files: true,
             directories: false,
@@ -7347,6 +7357,9 @@ impl BotsPane {
                 return;
             }
             let _ = this.update(cx, |pane, cx| {
+                if pane.composer_drafts.active_owner() != owner.as_ref() {
+                    return;
+                }
                 pane.add_attachment_paths(&paths, cx);
             });
         })
@@ -7490,9 +7503,14 @@ impl BotsPane {
                 &self.last_working_attachments_by_bot,
             );
         }
-        if let Some((_, prev_attachments)) = self.last_submitted_draft.replace((raw, attachments)) {
+        let owner = self.composer_drafts.active_owner().cloned();
+        if let Some(previous) = self.last_submitted_draft.replace(SubmittedDraft {
+            owner,
+            text: raw,
+            attachments,
+        }) {
             cleanup_unreferenced_clipboard_attachments(
-                &prev_attachments,
+                &previous.attachments,
                 &self.pending_attachments,
                 &self.last_working_attachments_by_bot,
             );

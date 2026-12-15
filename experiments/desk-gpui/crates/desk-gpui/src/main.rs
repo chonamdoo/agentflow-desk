@@ -2202,6 +2202,8 @@ pub struct DeskApp {
     latest_gate: ConnectorGateState,
     surface_state: SurfaceState,
     connection_mode: ConnectionMode,
+    connection_mode_generation: u64,
+    deferred_snapshot_bind: Option<u64>,
     cloud_registry_path: Option<std::path::PathBuf>,
     cloud_hosts_registry: CloudHostsRegistry,
     show_target_switcher_menu: bool,
@@ -4985,6 +4987,8 @@ impl DeskApp {
             latest_gate: ConnectorGateState::default(),
             surface_state,
             connection_mode: initial_connection_mode,
+            connection_mode_generation: backend.connection_generation(),
+            deferred_snapshot_bind: None,
             cloud_registry_path: resolve_registry_path(args.home.as_deref()),
             cloud_hosts_registry: resolve_registry_path(args.home.as_deref())
                 .as_deref()
@@ -6902,16 +6906,7 @@ impl DeskApp {
             self.pending_starter_prompt = None;
             self.starter_undo_snapshot = None;
             self.pending_target_suggestion = None;
-            let next_scope = match &msg {
-                BackendMsg::ServerReady {
-                    connection_mode, ..
-                } => self
-                    .backend
-                    .draft_connection_scope(generation, connection_mode),
-                _ => None,
-            }
-            .map(project_home_starters::DraftConnectionScope::Bound)
-            .unwrap_or(project_home_starters::DraftConnectionScope::Disconnected);
+            let next_scope = project_home_starters::DraftConnectionScope::Pending(generation);
             let mut drafts = std::mem::take(&mut self.project_home_drafts);
             let thread_scope_reset = self.thread_pane.update(cx, |pane, cx| {
                 let cleared = drafts.on_connection_scope_changed(
@@ -7039,6 +7034,12 @@ impl DeskApp {
                 );
                 let is_remote = connection_mode.is_remote();
                 self.connection_mode = connection_mode;
+                self.connection_mode_generation = generation;
+                self.apply_verified_draft_scope(generation, false, cx);
+                if self.deferred_snapshot_bind.take() == Some(generation) {
+                    self.bind_snapshot_connection(generation, cx);
+                    self.apply_verified_draft_scope(generation, true, cx);
+                }
                 self.surface_state.on_heartbeat_ok(current_hms());
                 self.sync_factory_stop(cx);
                 if let Some(mode) = initial_host_mode {
@@ -7490,21 +7491,21 @@ impl DeskApp {
                 if !self.state_revision_guard.accept_at_least(stamp) {
                     return;
                 }
-                let bind = state.snapshot.is_some()
+                let mode_verified = self.connection_mode_generation == connection;
+                let has_snapshot = state.snapshot.is_some();
+                let bind = mode_verified
+                    && has_snapshot
                     && self.thread_pane.read(cx).send_connection() != Some(connection);
                 let prior_session = bind.then(|| self.active_session_id.clone()).flatten();
-                if bind
-                    && let Some(server) = self
-                        .backend
-                        .draft_connection_scope(connection, &self.connection_mode)
-                {
-                    self.thread_pane
-                        .update(cx, |pane, _| pane.set_send_connection(connection, server));
+                if bind {
+                    self.bind_snapshot_connection(connection, cx);
                 }
-                let has_snapshot = state.snapshot.is_some();
+                if has_snapshot && !mode_verified {
+                    self.deferred_snapshot_bind = Some(connection);
+                }
                 self.apply_desk_state(*state, session_slot, cx);
-                if has_snapshot {
-                    self.confirm_live_snapshot_draft_scope(connection, cx);
+                if has_snapshot && mode_verified {
+                    self.apply_verified_draft_scope(connection, true, cx);
                 }
                 if let Some(sid) = prior_session
                     && self.active_session_id.as_deref() == Some(&sid)
@@ -7520,7 +7521,11 @@ impl DeskApp {
                 let has_snapshot = state.snapshot.is_some();
                 self.apply_desk_state(*state, session_slot, cx);
                 if has_snapshot {
-                    self.confirm_live_snapshot_draft_scope(generation, cx);
+                    if self.connection_mode_generation == generation {
+                        self.apply_verified_draft_scope(generation, true, cx);
+                    } else {
+                        self.deferred_snapshot_bind = Some(generation);
+                    }
                 }
             }
             BackendMsg::StateError(err) => {
@@ -14012,6 +14017,21 @@ impl DeskApp {
             )
     }
 
+    fn focus_thread_target(&self) -> project_home_starters::FocusThreadTarget {
+        let owner = self.active_session_id.as_deref().and_then(|sid| {
+            self.sessions_meta
+                .get(sid)
+                .map(|meta| meta.project_id.as_deref())
+        });
+        project_home_starters::resolve_focus_thread_target(
+            self.active_project_id.as_deref(),
+            self.active_session_id.as_deref(),
+            self.orchestrator_session_id.as_deref(),
+            self.new_task_draft_mode,
+            owner,
+        )
+    }
+
     fn root_modal_open(&self) -> bool {
         self.show_new_session_modal
             || self.show_add_bot_modal
@@ -15014,7 +15034,25 @@ impl DeskApp {
         )
     }
 
-    fn confirm_live_snapshot_draft_scope(&mut self, connection: u64, cx: &mut Context<Self>) {
+    fn bind_snapshot_connection(&mut self, connection: u64, cx: &mut Context<Self>) {
+        if let Some(server) = self
+            .backend
+            .draft_connection_scope(connection, &self.connection_mode)
+        {
+            self.thread_pane
+                .update(cx, |pane, _| pane.set_send_connection(connection, server));
+        }
+    }
+
+    fn apply_verified_draft_scope(
+        &mut self,
+        connection: u64,
+        confirm: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if self.connection_mode_generation != connection {
+            return;
+        }
         if let Some(scope_id) = self
             .backend
             .draft_connection_scope(connection, &self.connection_mode)
@@ -15032,7 +15070,9 @@ impl DeskApp {
                 }
                 cleared
             });
-            drafts.confirm_connection_scope();
+            if confirm {
+                drafts.confirm_connection_scope();
+            }
             self.project_home_drafts = drafts;
             if cleared {
                 self.thread_draft_origin = None;
@@ -16403,6 +16443,15 @@ impl DeskApp {
             project_header_bar::ProjectHeaderBarActions {
                 on_chat: Box::new(cx.listener(|this, _, window, cx| {
                     this.project_overview = None;
+                    if let (project_home_starters::FocusThreadTarget::Home, Some(pid)) =
+                        (this.focus_thread_target(), this.active_project_id.clone())
+                    {
+                        this.handle_backend_msg(
+                            BackendMsg::SelectProject(pid),
+                            &this.session_slot.clone(),
+                            cx,
+                        );
+                    }
                     this.project_tab = ProjectTab::Chat;
                     this.thread_pane.read(cx).focus_handle.focus(window);
                     cx.notify();
@@ -20125,19 +20174,7 @@ impl Render for DeskApp {
                 cx.notify();
             }))
             .on_action(cx.listener(|this, _: &FocusThread, window, cx| {
-                let owner = this.active_session_id.as_deref().and_then(|sid| {
-                    this.sessions_meta
-                        .get(sid)
-                        .map(|meta| meta.project_id.as_deref())
-                });
-                let resolved = project_home_starters::resolve_focus_thread_target(
-                    this.active_project_id.as_deref(),
-                    this.active_session_id.as_deref(),
-                    this.orchestrator_session_id.as_deref(),
-                    this.new_task_draft_mode,
-                    owner,
-                );
-                let target = match (resolved, this.active_project_id.clone()) {
+                let target = match (this.focus_thread_target(), this.active_project_id.clone()) {
                     (
                         project_home_starters::FocusThreadTarget::Project {
                             reload_orchestrator,

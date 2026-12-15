@@ -4218,6 +4218,13 @@ impl ThreadPane {
         }
         if let Some(intent) = &active {
             if failed {
+                self.working_last_attachments.retain(|kept| {
+                    !intent
+                        .content
+                        .files
+                        .iter()
+                        .any(|file| file.path == kept.path)
+                });
                 self.reset_working_tracking();
                 self.apply_a2ui_send_outcome(true, intent.content.text.as_ref());
             } else {
