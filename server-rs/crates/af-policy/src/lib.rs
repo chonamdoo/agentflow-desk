@@ -26,6 +26,10 @@ pub enum PolicyDenyReason {
     ScopePaused,
     ProjectPaused,
     ProviderDisabled,
+    CredentialForwardingForbidden,
+    CompletionSpoofingForbidden,
+    PermissionEscalationDenied,
+    ProviderContractUnsupported,
     ModelNotAllowed,
     AccountUnavailable,
     ProtectedPath,
@@ -41,6 +45,10 @@ impl PolicyDenyReason {
             Self::ScopePaused => "scope_paused",
             Self::ProjectPaused => "project_paused",
             Self::ProviderDisabled => "provider_disabled",
+            Self::CredentialForwardingForbidden => "credential_forwarding_forbidden",
+            Self::CompletionSpoofingForbidden => "completion_spoofing_forbidden",
+            Self::PermissionEscalationDenied => "permission_escalation_denied",
+            Self::ProviderContractUnsupported => "provider_contract_unsupported",
             Self::ModelNotAllowed => "model_not_allowed",
             Self::AccountUnavailable => "account_unavailable",
             Self::ProtectedPath => "protected_path",
@@ -50,11 +58,16 @@ impl PolicyDenyReason {
 
     pub const fn http_status(self) -> Option<u16> {
         match self {
-            Self::EstopActive | Self::ProtectedPath => Some(403),
+            Self::EstopActive
+            | Self::ProtectedPath
+            | Self::CredentialForwardingForbidden
+            | Self::CompletionSpoofingForbidden
+            | Self::PermissionEscalationDenied => Some(403),
             Self::HostBootHold
             | Self::ScopePaused
             | Self::ProjectPaused
             | Self::ProviderDisabled
+            | Self::ProviderContractUnsupported
             | Self::ModelNotAllowed => Some(409),
             Self::AccountUnavailable => None,
             Self::ReadOnlyUnavailable => Some(503),
@@ -65,6 +78,16 @@ impl PolicyDenyReason {
         matches!(
             self,
             Self::HostBootHold | Self::EstopActive | Self::ScopePaused | Self::ProjectPaused
+        )
+    }
+
+    pub const fn is_provider_contract_reason(self) -> bool {
+        matches!(
+            self,
+            Self::CredentialForwardingForbidden
+                | Self::CompletionSpoofingForbidden
+                | Self::PermissionEscalationDenied
+                | Self::ProviderContractUnsupported
         )
     }
 }
@@ -262,6 +285,15 @@ pub enum PolicyModelTarget {
     },
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProviderContractInput {
+    pub forwards_credentials: bool,
+    pub completion_spoofing: bool,
+    pub cross_parent_control: bool,
+    pub unsupported: bool,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PolicyInput {
@@ -270,6 +302,8 @@ pub struct PolicyInput {
     pub target: PolicyModelTarget,
     pub protected_paths: ProtectedPathInput,
     pub autonomy: AutonomyInput,
+    #[serde(default)]
+    pub provider_contract: ProviderContractInput,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -502,6 +536,20 @@ pub fn effective_autonomy(input: &AutonomyInput) -> (AutonomyLevel, ApprovalAskP
     (level, ask)
 }
 
+pub const fn provider_contract_decision(input: &ProviderContractInput) -> Option<PolicyDenyReason> {
+    if input.forwards_credentials {
+        Some(PolicyDenyReason::CredentialForwardingForbidden)
+    } else if input.completion_spoofing {
+        Some(PolicyDenyReason::CompletionSpoofingForbidden)
+    } else if input.cross_parent_control {
+        Some(PolicyDenyReason::PermissionEscalationDenied)
+    } else if input.unsupported {
+        Some(PolicyDenyReason::ProviderContractUnsupported)
+    } else {
+        None
+    }
+}
+
 pub fn effective_policy(input: &PolicyInput) -> PolicyDecision {
     if let Some(reason) = stop_decision(&input.stop) {
         return PolicyDecision::Deny(reason);
@@ -511,6 +559,9 @@ pub fn effective_policy(input: &PolicyInput) -> PolicyDecision {
         | PolicyModelTarget::ProviderWithoutReadOnly(model_input) => {
             if let Err(reason) = provider_decision(&model_input.provider, &input.disabled_providers)
             {
+                return PolicyDecision::Deny(reason);
+            }
+            if let Some(reason) = provider_contract_decision(&input.provider_contract) {
                 return PolicyDecision::Deny(reason);
             }
             match resolve_model(model_input) {
@@ -604,6 +655,83 @@ mod tests {
             attended: true,
             is_blackbox: false,
         }
+    }
+
+    #[test]
+    fn provider_contract_decision_follows_order_2a_codes_and_statuses() {
+        let all = ProviderContractInput {
+            forwards_credentials: true,
+            completion_spoofing: true,
+            cross_parent_control: true,
+            unsupported: true,
+        };
+        let steps = [
+            (all, "credential_forwarding_forbidden", 403),
+            (
+                ProviderContractInput {
+                    forwards_credentials: false,
+                    ..all
+                },
+                "completion_spoofing_forbidden",
+                403,
+            ),
+            (
+                ProviderContractInput {
+                    forwards_credentials: false,
+                    completion_spoofing: false,
+                    ..all
+                },
+                "permission_escalation_denied",
+                403,
+            ),
+            (
+                ProviderContractInput {
+                    unsupported: true,
+                    ..ProviderContractInput::default()
+                },
+                "provider_contract_unsupported",
+                409,
+            ),
+        ];
+        for (input, code, status) in steps {
+            let reason = provider_contract_decision(&input).expect("contract violation denies");
+            assert_eq!(reason.as_str(), code);
+            assert_eq!(reason.http_status(), Some(status));
+            assert!(!reason.is_stop_reason());
+        }
+        assert_eq!(
+            provider_contract_decision(&ProviderContractInput::default()),
+            None
+        );
+
+        let mut input = PolicyInput {
+            stop: StopInput {
+                host_mode: HostMode::Normal,
+                estop: false,
+                scope_paused: false,
+                project_paused: false,
+            },
+            disabled_providers: vec!["claude".to_string()],
+            target: PolicyModelTarget::Provider(sample_model_input()),
+            protected_paths: ProtectedPathInput::default(),
+            autonomy: sample_autonomy_input(),
+            provider_contract: all,
+        };
+        assert_eq!(
+            effective_policy(&input),
+            PolicyDecision::Deny(PolicyDenyReason::ProviderDisabled)
+        );
+        input.disabled_providers.clear();
+        assert_eq!(
+            effective_policy(&input),
+            PolicyDecision::Deny(PolicyDenyReason::CredentialForwardingForbidden)
+        );
+        input.provider_contract = ProviderContractInput::default();
+        input.autonomy.parent_cap = AutonomyLevel::ReadOnly;
+        let PolicyDecision::Allow { autonomy, .. } = effective_policy(&input) else {
+            panic!("conforming provider above parent cap must narrow, not deny");
+        };
+        assert_eq!(autonomy, AutonomyLevel::ReadOnly);
     }
 
     #[test]
@@ -868,6 +996,7 @@ mod tests {
                 resolution_failed: false,
             },
             autonomy: sample_autonomy_input(),
+            provider_contract: Default::default(),
         };
         assert_eq!(
             effective_policy(&input),
@@ -926,6 +1055,7 @@ mod tests {
             },
             protected_paths: ProtectedPathInput::default(),
             autonomy: sample_autonomy_input(),
+            provider_contract: Default::default(),
         };
         assert_eq!(
             effective_policy(&af_pinned),

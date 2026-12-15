@@ -12,10 +12,11 @@ use af_protocol::host_mode::HostMode;
 use af_protocol::policy::{
     AccountCandidate, AllowlistEntry, ApprovalAskPolicy, AutonomyInput, AutonomyLevel,
     ConfigWritePolicyInput, ConfigWriteRoot, ElevationGrant, ModelResolutionInput, PolicyDecision,
-    PolicyDenyReason, PolicyInput, PolicyModelTarget, ProtectedPathInput, ResolvedModel,
-    STANDARD_PROVIDER_HOME_ENV_VARS, StopInput, collect_protected_login_dirs_from_env,
-    effective_autonomy, effective_policy, has_protected_write_target,
-    is_protected_config_write_target, normalize_provider_key, resolve_path_for_policy_strict,
+    PolicyDenyReason, PolicyInput, PolicyModelTarget, ProtectedPathInput, ProviderContractInput,
+    ResolvedModel, STANDARD_PROVIDER_HOME_ENV_VARS, StopInput,
+    collect_protected_login_dirs_from_env, effective_autonomy, effective_policy,
+    has_protected_write_target, is_protected_config_write_target, normalize_provider_key,
+    resolve_path_for_policy_strict,
 };
 use bytes::Bytes;
 use http::StatusCode;
@@ -1641,6 +1642,19 @@ pub fn evaluate_provider_site_shadow(params: ProviderShadowParams<'_>) -> Option
             .unwrap_or_else(|| read_settings_json(params.data_dir));
         let disabled = read_disabled_providers(params.data_dir);
         let estop = read_estop_fail_closed(params.db);
+        let mut contract_accounts: Vec<Option<&str>> = vec![params.requested_account];
+        contract_accounts.extend(
+            params
+                .backup_accounts
+                .iter()
+                .map(|candidate| Some(candidate.account.as_str())),
+        );
+        let provider_contract = provider_contract_input_for_accounts_on_db(
+            params.db,
+            &norm_provider,
+            &contract_accounts,
+            false,
+        );
         let model_input = build_model_resolution_input(
             &settings,
             &norm_provider,
@@ -1673,6 +1687,7 @@ pub fn evaluate_provider_site_shadow(params: ProviderShadowParams<'_>) -> Option
                 attended: params.attended,
                 is_blackbox: params.is_blackbox,
             },
+            provider_contract,
         };
         evaluate_and_record_shadow(
             params.db,
@@ -1756,6 +1771,7 @@ pub fn evaluate_af_start_site_shadow(params: AfStartShadowParams<'_>) -> Option<
                 attended: true,
                 is_blackbox: false,
             },
+            provider_contract: Default::default(),
         };
         evaluate_and_record_shadow(
             params.db,
@@ -2059,6 +2075,7 @@ pub fn enforce_stop_with_input(stop: StopInput) -> Result<(), PolicyDenyReason> 
             attended: true,
             is_blackbox: false,
         },
+        provider_contract: Default::default(),
     };
     match effective_policy(&input) {
         PolicyDecision::Deny(reason) if reason.is_stop_reason() => Err(reason),
@@ -2090,6 +2107,7 @@ pub struct ProviderPolicyParams<'a> {
 
 pub struct ProviderPolicyStopParams<'a> {
     pub stop: StopInput,
+    pub provider_contract: ProviderContractInput,
     pub data_dir: &'a Path,
     pub requested_provider: &'a str,
     pub requested_model: Option<&'a str>,
@@ -2166,14 +2184,119 @@ pub(crate) fn provider_policy_input(
         target: target(model_input),
         protected_paths,
         autonomy: enforced_autonomy,
+        provider_contract: params.provider_contract,
     }
+}
+
+fn account_provider_kind_on_db(db: &DeskDb, account_id: Option<&str>) -> AccountKindOnDb {
+    let Some(id) = account_id.map(str::trim).filter(|s| !s.is_empty()) else {
+        return AccountKindOnDb::Absent;
+    };
+    match db.get_provider_account(id) {
+        Ok(account) => account
+            .get("providerKind")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|kind| !kind.is_empty())
+            .map_or(AccountKindOnDb::Unreadable, |kind| {
+                AccountKindOnDb::Known(kind.to_string())
+            }),
+        Err(af_desk_db::DbError::NotFound { .. }) => AccountKindOnDb::Absent,
+        Err(_) => AccountKindOnDb::Unreadable,
+    }
+}
+
+enum AccountKindOnDb {
+    Absent,
+    Known(String),
+    Unreadable,
+}
+
+impl AccountKindOnDb {
+    fn as_contract_kind(&self) -> crate::providers::contract::AccountProviderKind<'_> {
+        use crate::providers::contract::AccountProviderKind;
+        match self {
+            Self::Absent => AccountProviderKind::Absent,
+            Self::Known(kind) => AccountProviderKind::Known(kind),
+            Self::Unreadable => AccountProviderKind::Unreadable,
+        }
+    }
+}
+
+pub fn claimed_parent_differs(claimed_parent: Option<&str>, actual_parent: Option<&str>) -> bool {
+    let claimed = claimed_parent.map(str::trim).filter(|s| !s.is_empty());
+    let actual = actual_parent.map(str::trim).filter(|s| !s.is_empty());
+    claimed.is_some_and(|claimed| actual != Some(claimed))
+}
+
+pub fn provider_contract_input_for_accounts_on_db(
+    db: &DeskDb,
+    requested_provider: &str,
+    accounts: &[Option<&str>],
+    cross_parent_control: bool,
+) -> ProviderContractInput {
+    let kinds: Vec<AccountKindOnDb> = accounts
+        .iter()
+        .map(|account| account_provider_kind_on_db(db, *account))
+        .collect();
+    let contract_kinds: Vec<_> = kinds
+        .iter()
+        .map(AccountKindOnDb::as_contract_kind)
+        .collect();
+    crate::providers::contract::provider_contract_policy_input(
+        requested_provider,
+        &contract_kinds,
+        cross_parent_control,
+    )
+}
+
+pub fn provider_contract_input_on_db(
+    db: &DeskDb,
+    requested_provider: &str,
+    requested_account: Option<&str>,
+) -> ProviderContractInput {
+    provider_contract_input_for_accounts_on_db(db, requested_provider, &[requested_account], false)
+}
+
+pub(crate) fn session_target_model_not_allowed(
+    settings: &Value,
+    provider: &str,
+    model: Option<&str>,
+    account: Option<&str>,
+) -> bool {
+    let input = build_model_resolution_input(settings, provider, model, account, true, Vec::new());
+    matches!(
+        af_protocol::policy::resolve_model(&input),
+        Err(PolicyDenyReason::ModelNotAllowed)
+    )
 }
 
 pub fn enforce_provider_policy(
     params: ProviderPolicyParams<'_>,
 ) -> Result<EnforcedProviderPolicy, PolicyDenyReason> {
+    enforce_provider_policy_for_parent(params, false)
+}
+
+pub fn enforce_provider_policy_for_parent(
+    params: ProviderPolicyParams<'_>,
+    cross_parent_control: bool,
+) -> Result<EnforcedProviderPolicy, PolicyDenyReason> {
     seed_provider_policy_logged(params.db, params.data_dir, "provider_policy");
+    let mut accounts: Vec<Option<&str>> = vec![params.requested_account];
+    accounts.extend(
+        params
+            .backup_accounts
+            .iter()
+            .map(|candidate| Some(candidate.account.as_str())),
+    );
+    let provider_contract = provider_contract_input_for_accounts_on_db(
+        params.db,
+        params.requested_provider,
+        &accounts,
+        cross_parent_control,
+    );
     enforce_provider_policy_with_stop(ProviderPolicyStopParams {
+        provider_contract,
         stop: StopInput {
             host_mode: params.host_mode,
             estop: read_estop_fail_closed(params.db),
@@ -2246,6 +2369,7 @@ pub fn enforce_af_start_policy_with_stop(
             attended: true,
             is_blackbox: false,
         },
+        provider_contract: Default::default(),
     };
     match effective_policy(&input) {
         PolicyDecision::Allow { resolved_model, .. } => Ok(resolved_model),
@@ -2397,6 +2521,18 @@ pub const fn stop_deny_message(reason: PolicyDenyReason) -> &'static str {
         PolicyDenyReason::ScopePaused => "Execution scope is paused.",
         PolicyDenyReason::ProjectPaused => "Project execution scope is paused.",
         PolicyDenyReason::ProviderDisabled => "Provider is disabled.",
+        PolicyDenyReason::CredentialForwardingForbidden => {
+            "The selected account belongs to a different provider; credentials are not forwarded."
+        }
+        PolicyDenyReason::CompletionSpoofingForbidden => {
+            "The provider contract would let a provider signal mark work complete."
+        }
+        PolicyDenyReason::PermissionEscalationDenied => {
+            "The requested parent does not own this child execution."
+        }
+        PolicyDenyReason::ProviderContractUnsupported => {
+            "The provider is not registered with a conforming contract for this execution."
+        }
         PolicyDenyReason::ModelNotAllowed => "Model is not allowed.",
         PolicyDenyReason::AccountUnavailable => "Account is unavailable.",
         PolicyDenyReason::ProtectedPath => "Target path is protected.",
@@ -2408,7 +2544,7 @@ pub const fn stop_deny_message(reason: PolicyDenyReason) -> &'static str {
 
 pub fn stop_deny_db_error(reason: PolicyDenyReason) -> DbError {
     match reason {
-        PolicyDenyReason::EstopActive | PolicyDenyReason::ProtectedPath => DbError::Forbidden {
+        _ if reason.http_status() == Some(403) => DbError::Forbidden {
             code: reason.as_str(),
             message: stop_deny_message(reason).to_string(),
         },
@@ -2552,6 +2688,15 @@ pub async fn activate_estop_and_sweep(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn claimed_parent_differs_only_when_body_names_another_parent() {
+        assert!(!super::claimed_parent_differs(None, Some("p1")));
+        assert!(!super::claimed_parent_differs(Some(" "), None));
+        assert!(!super::claimed_parent_differs(Some("p1"), Some(" p1 ")));
+        assert!(super::claimed_parent_differs(Some("p2"), Some("p1")));
+        assert!(super::claimed_parent_differs(Some("p2"), None));
+    }
 
     #[test]
     fn encoded_narrowing_keeps_the_narrower_previous_turn_and_skips_undecodable_records() {

@@ -295,6 +295,21 @@ pub(super) const ROWS: &[Row] = &[
         routes: &[],
         state: lsp_bridge_state,
     },
+    Row {
+        capability: Capability::ProvidersAnthropicMessages,
+        routes: &[],
+        state: disabled,
+    },
+    Row {
+        capability: Capability::ProvidersOpenaiResponses,
+        routes: &[],
+        state: disabled,
+    },
+    Row {
+        capability: Capability::ProvidersGoogleGenerateContent,
+        routes: &[],
+        state: disabled,
+    },
 ];
 
 #[cfg(test)]

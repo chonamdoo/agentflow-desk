@@ -112,6 +112,7 @@ fn property_p01_policy_matrix() {
                 target: PolicyModelTarget::Provider(target),
                 protected_paths: ProtectedPathInput::default(),
                 autonomy,
+                provider_contract: Default::default(),
             };
             let decision = effective_policy(&input);
             if stops != 0 || disabled != 0 {

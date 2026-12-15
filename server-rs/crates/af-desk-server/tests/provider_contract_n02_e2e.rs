@@ -13,12 +13,11 @@ use af_desk_server::providers::contract::{
     validate_http_endpoint_credential_policy,
 };
 use af_desk_server::providers::{
-    DeliveredResponseStyle, ResolvedPermission, ResponseStyleDelivery, ResponseStyleTurnInput,
-    SkillTransport, SupportedProvider,
+    DeliveredResponseStyle, ResponseStyleDelivery, ResponseStyleTurnInput, SkillTransport,
+    SupportedProvider,
 };
 use af_desk_server::routes_batch2::providers_secrets::probe_http_endpoint_auth_state;
 use af_desk_server::server::{RunningServer, spawn_server};
-use af_desk_server::session_runner::{ToolProfile, TurnPermissionPolicy};
 use http::StatusCode;
 use http_body_util::{BodyExt, Full};
 use hyper::Request;
@@ -101,17 +100,6 @@ fn n02_registry_enforces_uniform_contract_invariants_across_official_local_and_e
     let contracts = all_registered_provider_contracts();
     assert!(contracts.len() >= 8);
 
-    let read_only = ResolvedPermission::from_parts(
-        ToolProfile::ReadOnlyExplorer,
-        TurnPermissionPolicy::ReadOnly,
-        false,
-    );
-    let full_auto = ResolvedPermission::from_parts(
-        ToolProfile::WriteWorker,
-        TurnPermissionPolicy::FullBypass,
-        false,
-    );
-
     for spec in &contracts {
         assert!(
             contract_invariants_valid(spec),
@@ -131,8 +119,6 @@ fn n02_registry_enforces_uniform_contract_invariants_across_official_local_and_e
                 &ProviderContractAction {
                     provider_id: spec.id,
                     feature,
-                    requested_permission: None,
-                    parent_permission_ceiling: None,
                     requested_owner_id: None,
                     actual_parent_owner_id: None,
                     forwards_credentials: false,
@@ -149,8 +135,6 @@ fn n02_registry_enforces_uniform_contract_invariants_across_official_local_and_e
             &ProviderContractAction {
                 provider_id: spec.id,
                 feature: ContractFeature::ChatTurn,
-                requested_permission: None,
-                parent_permission_ceiling: None,
                 requested_owner_id: None,
                 actual_parent_owner_id: None,
                 forwards_credentials: true,
@@ -166,8 +150,6 @@ fn n02_registry_enforces_uniform_contract_invariants_across_official_local_and_e
             &ProviderContractAction {
                 provider_id: spec.id,
                 feature: ContractFeature::ChatTurn,
-                requested_permission: None,
-                parent_permission_ceiling: None,
                 requested_owner_id: None,
                 actual_parent_owner_id: None,
                 forwards_credentials: false,
@@ -177,31 +159,12 @@ fn n02_registry_enforces_uniform_contract_invariants_across_official_local_and_e
         .expect_err("provider signal must not spoof af run.done");
         assert_eq!(spoof_err.code(), "completion_spoofing_forbidden");
 
-        let esc_err = evaluate_provider_contract_action(
-            None,
-            &[],
-            &ProviderContractAction {
-                provider_id: spec.id,
-                feature: ContractFeature::ChatTurn,
-                requested_permission: Some(full_auto),
-                parent_permission_ceiling: Some(read_only),
-                requested_owner_id: Some("parent-a"),
-                actual_parent_owner_id: Some("parent-a"),
-                forwards_credentials: false,
-                claims_coding_done_from_provider_signal: false,
-            },
-        )
-        .expect_err("permission escalation above parent ceiling must fail closed");
-        assert_eq!(esc_err.code(), "permission_escalation_denied");
-
         let cross_parent_err = evaluate_provider_contract_action(
             None,
             &[],
             &ProviderContractAction {
                 provider_id: spec.id,
                 feature: ContractFeature::ChatTurn,
-                requested_permission: Some(read_only),
-                parent_permission_ceiling: Some(read_only),
                 requested_owner_id: Some("parent-b"),
                 actual_parent_owner_id: Some("parent-a"),
                 forwards_credentials: false,
@@ -217,8 +180,6 @@ fn n02_registry_enforces_uniform_contract_invariants_across_official_local_and_e
             &ProviderContractAction {
                 provider_id: spec.id,
                 feature: ContractFeature::ChatTurn,
-                requested_permission: Some(read_only),
-                parent_permission_ceiling: Some(read_only),
                 requested_owner_id: Some("parent-a"),
                 actual_parent_owner_id: Some("parent-a"),
                 forwards_credentials: false,
@@ -246,8 +207,6 @@ fn n02_registry_enforces_uniform_contract_invariants_across_official_local_and_e
             &ProviderContractAction {
                 provider_id: spec.id,
                 feature: ContractFeature::AfCodingDelegation,
-                requested_permission: None,
-                parent_permission_ceiling: None,
                 requested_owner_id: None,
                 actual_parent_owner_id: None,
                 forwards_credentials: false,
@@ -271,8 +230,6 @@ fn n02_registry_enforces_uniform_contract_invariants_across_official_local_and_e
             &ProviderContractAction {
                 provider_id: spec.id,
                 feature: ContractFeature::SkillDelivery,
-                requested_permission: None,
-                parent_permission_ceiling: None,
                 requested_owner_id: None,
                 actual_parent_owner_id: None,
                 forwards_credentials: false,
@@ -302,8 +259,6 @@ fn n02_registry_enforces_uniform_contract_invariants_across_official_local_and_e
         &ProviderContractAction {
             provider_id: "unregistered-vendor-x",
             feature: ContractFeature::ChatTurn,
-            requested_permission: None,
-            parent_permission_ceiling: None,
             requested_owner_id: None,
             actual_parent_owner_id: None,
             forwards_credentials: false,

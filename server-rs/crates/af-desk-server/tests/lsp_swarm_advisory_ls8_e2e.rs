@@ -156,7 +156,7 @@ process.stdin.on("data", (chunk) => {
 "#;
 
 fn run_git(dir: &Path, args: &[&str]) -> String {
-    let out = Command::new("git")
+    let out = af_desk_server::git_env::git_std_command()
         .arg("-C")
         .arg(dir)
         .env("GIT_CONFIG_NOSYSTEM", "1")
@@ -241,8 +241,10 @@ fn build_manager_with_fake_lsp(
 ) -> (Arc<LspManager>, watch::Sender<bool>) {
     let data = root.join("data");
     fs::create_dir_all(&data).expect("mkdir data");
-    let mut cfg = LspManagerConfig::default();
-    cfg.path_override = Some(OsString::new());
+    let mut cfg = LspManagerConfig {
+        path_override: Some(OsString::new()),
+        ..Default::default()
+    };
     if with_rust_lsp {
         let script = root.join("fake-swarm-lsp.js");
         fs::write(&script, FAKE_SWARM_LSP_JS).expect("write fake lsp");
@@ -1521,8 +1523,10 @@ process.stdin.on("data", (chunk) => {
     .expect("write slow lsp");
     let slow_data = root.join("slow-data");
     fs::create_dir_all(&slow_data).expect("mkdir slow data");
-    let mut slow_cfg = LspManagerConfig::default();
-    slow_cfg.path_override = Some(OsString::new());
+    let mut slow_cfg = LspManagerConfig {
+        path_override: Some(OsString::new()),
+        ..Default::default()
+    };
     slow_cfg.binary_overrides.insert(
         LspLanguage::Rust,
         BinarySpec {

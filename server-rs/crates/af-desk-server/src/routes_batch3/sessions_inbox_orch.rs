@@ -423,9 +423,9 @@ async fn dispatch_session_turn_action_locked(
 ) -> Result<Value, SessionTurnDispatchError> {
     let is_control = matches!(action.as_str(), "interrupt" | "stop" | "compact");
     let interrupts_queued = action_interrupts_queued_turns(&action, &body);
-    env.state.bump_session_limit_retry_epoch(&sid);
 
     if is_control {
+        env.state.bump_session_limit_retry_epoch(&sid);
         cancel_active_turn(env.state, &sid);
         env.state.clear_queued_turn_wakes(&sid);
     }
@@ -455,10 +455,22 @@ async fn dispatch_session_turn_action_locked(
                 .as_ref()
                 .map(|s| s.model.as_str())
                 .or(current.model.as_deref());
-            let req_account = selection
-                .as_ref()
-                .and_then(|s| s.account_id.as_deref())
-                .or(current.account_id.as_deref());
+            let req_account = match selection.as_ref() {
+                Some(s) if s.account_id.is_some() => s.account_id.as_deref(),
+                Some(s)
+                    if s.preserve_account_if_same_provider && s.provider == current.provider =>
+                {
+                    current.account_id.as_deref()
+                }
+                Some(_) => None,
+                None => current.account_id.as_deref(),
+            };
+            let cross_parent_control = crate::policy_shadow::claimed_parent_differs(
+                body.get("parentSessionId")
+                    .or_else(|| body.get("input").and_then(|i| i.get("parentSessionId")))
+                    .and_then(Value::as_str),
+                current.parent_session_id.as_deref(),
+            );
             let settings = af_desk_db::read_settings_json(&data_dir_for_db);
             let raw_autonomy =
                 crate::session_runner::resolve_raw_session_autonomy_on_db(db, &settings, &current);
@@ -472,7 +484,7 @@ async fn dispatch_session_turn_action_locked(
             );
             let write_targets =
                 crate::policy_shadow::resolve_session_write_targets_on_db(db, &current, &autonomy);
-            if let Err(reason) = crate::policy_shadow::enforce_provider_policy(
+            if let Err(reason) = crate::policy_shadow::enforce_provider_policy_for_parent(
                 crate::policy_shadow::ProviderPolicyParams {
                     db,
                     data_dir: &data_dir_for_db,
@@ -487,6 +499,7 @@ async fn dispatch_session_turn_action_locked(
                     write_targets,
                     autonomy,
                 },
+                cross_parent_control,
             ) {
                 return Err(crate::policy_shadow::stop_deny_db_error(reason));
             }
@@ -635,6 +648,9 @@ async fn dispatch_session_turn_action_locked(
     })
     .await?
     .map_err(SessionTurnDispatchError::Recall)?;
+    if !is_control {
+        env.state.bump_session_limit_retry_epoch(&sid);
+    }
 
     if val.get("duplicate").and_then(Value::as_bool) != Some(true) {
         if interrupts_queued {
@@ -2146,6 +2162,9 @@ pub async fn handle(
                     }
                 }
             }
+            let touches_target = ["model", "provider", "accountId", "account_id"]
+                .iter()
+                .any(|key| body.get(*key).is_some());
             let disabled = read_disabled_providers(ctx.data_dir);
             let data_dir_patch = ctx.data_dir.to_path_buf();
             let patch_actor_grant = crate::policy_shadow::elevation_grant_for_actor(ctx.actor);
@@ -2252,8 +2271,36 @@ pub async fn handle(
                     return Err(agy_ro_conflict_err());
                 }
                 let registry = session_registry(db, &current)?;
-                let (mut session, _) =
-                    db.update_session_with_policy_meta(&sid, &patch_body, policy_meta.as_ref())?;
+                if touches_target {
+                    crate::policy_shadow::seed_provider_policy_logged(
+                        db,
+                        &data_dir_patch,
+                        "session_patch",
+                    );
+                }
+                let target_settings =
+                    touches_target.then(|| af_desk_db::read_settings_json(&data_dir_patch));
+                let (mut session, _) = db.update_session_with_target_check(
+                    &sid,
+                    &patch_body,
+                    policy_meta.as_ref(),
+                    |target| match &target_settings {
+                        Some(settings)
+                            if crate::policy_shadow::session_target_model_not_allowed(
+                                settings,
+                                target.provider,
+                                target.model,
+                                target.account_id,
+                            ) =>
+                        {
+                            Err(DbError::Conflict {
+                                code: "model_not_allowed",
+                                message: "Model is not allowed.".to_string(),
+                            })
+                        }
+                        _ => Ok(()),
+                    },
+                )?;
                 registry.session(&mut session);
                 Ok(session)
             })
@@ -2348,6 +2395,26 @@ pub async fn handle(
                             autonomy,
                         },
                     ) {
+                        if reason.is_provider_contract_reason()
+                            && !has_live_runner
+                            && current.archived_at.is_none()
+                            && current.status != "archived"
+                            && let Some((q_thread, q_turn, _, _)) =
+                                db.next_queued_session_turn_with_attachments(&sid_c)?
+                            && db.turn_subscription_model(&sid_c, &q_turn)?.is_none()
+                        {
+                            crate::policy_shadow::take_queued_turn_provenance_db(
+                                db, &sid_c, &q_turn,
+                            );
+                            db.fail_session_turn(
+                                &sid_c,
+                                &q_thread,
+                                &q_turn,
+                                reason.as_str(),
+                                crate::policy_shadow::stop_deny_message(reason),
+                                None,
+                            )?;
+                        }
                         return Err(crate::policy_shadow::stop_deny_db_error(reason));
                     }
                     if !current.is_af_bound()
@@ -2454,7 +2521,10 @@ pub async fn handle(
                             ctx.skip_csp,
                         )
                     }
-                    Err(err) => db_error_response(err, &b1),
+                    Err(err) => {
+                        sync_db_events_and_notify(ctx.db, ctx.realtime).await;
+                        db_error_response(err, &b1)
+                    }
                 });
             }
             if let Some(qrest) = action.strip_prefix("queue") {
@@ -2793,10 +2863,22 @@ pub async fn handle(
                 Ok(v) => v,
                 Err(r) => return Some(*r),
             };
+            let status = match body.get("status") {
+                None => "resolved",
+                Some(Value::String(status)) if status == "resolved" => "resolved",
+                Some(Value::String(status)) if status == "dismissed" => "dismissed",
+                _ => {
+                    return Some(ctx.err(
+                        StatusCode::BAD_REQUEST,
+                        "invalid_input",
+                        "Invalid inbox status",
+                    ));
+                }
+            };
             let id = iid;
             let res = run_db(ctx.db, move |db| {
                 let ids = vec![id.clone()];
-                let count = db.mutate_inbox_items(&ids, "resolved", Some(&body))?;
+                let count = db.mutate_inbox_items(&ids, status, Some(&body))?;
                 if count == 0 {
                     return Err(af_desk_db::DbError::NotFound {
                         code: "inbox_item_not_found",
@@ -3388,6 +3470,11 @@ async fn handle_queue(
         let provider_update_peek = Arc::clone(&ctx.state.provider_update);
         let peeked = match run_db(ctx.db, move |db| {
             let current = db.get_session(&sid_peek)?;
+            let queued = db.peek_queued_message(&sid_peek, &mid_peek)?;
+            let cross_parent_control = crate::policy_shadow::claimed_parent_differs(
+                queued.input.get("parentSessionId").and_then(Value::as_str),
+                current.parent_session_id.as_deref(),
+            );
             let settings = af_desk_db::read_settings_json(&data_dir_peek);
             let raw =
                 crate::session_runner::resolve_raw_session_autonomy_on_db(db, &settings, &current);
@@ -3401,7 +3488,7 @@ async fn handle_queue(
             );
             let write_targets =
                 crate::policy_shadow::resolve_session_write_targets_on_db(db, &current, &autonomy);
-            if let Err(reason) = crate::policy_shadow::enforce_provider_policy(
+            if let Err(reason) = crate::policy_shadow::enforce_provider_policy_for_parent(
                 crate::policy_shadow::ProviderPolicyParams {
                     db,
                     data_dir: &data_dir_peek,
@@ -3416,6 +3503,7 @@ async fn handle_queue(
                     write_targets,
                     autonomy,
                 },
+                cross_parent_control,
             ) {
                 return Err(crate::policy_shadow::stop_deny_db_error(reason));
             }
@@ -3427,7 +3515,7 @@ async fn handle_queue(
             if session_violates_agy_read_only(db, &data_dir_peek, &current, None) {
                 return Err(agy_ro_conflict_err());
             }
-            db.peek_queued_message(&sid_peek, &mid_peek)
+            Ok(queued)
         })
         .await
         {
@@ -3512,6 +3600,7 @@ async fn handle_queue(
             StatusCode::OK,
             &json!({
                 "ok": true,
+                "status": "steered",
                 "sent": popped,
                 "messages": messages,
                 "turn": dispatched,
@@ -3546,6 +3635,7 @@ async fn handle_queue(
                 }
             };
             let data_dir_for_db = ctx.data_dir.to_path_buf();
+            let edited_id = mid_owned.clone();
             let res = run_db(ctx.db, move |db| {
                 let result = db.update_queued_message(&sid, &mid_owned, &input)?;
                 if !saved_attachments.is_empty() {
@@ -3565,12 +3655,29 @@ async fn handle_queue(
                 sync_db_events_and_notify(ctx.db, ctx.realtime).await;
             }
             return Some(match res {
-                Ok(messages) => json_response_opts(
-                    StatusCode::OK,
-                    &json!({ "messages": messages }),
-                    ctx.csp_host,
-                    ctx.skip_csp,
-                ),
+                Ok(messages) => {
+                    let Some(edited) = messages.iter().find(|message| message.id == edited_id)
+                    else {
+                        return Some(ctx.err(
+                            StatusCode::INTERNAL_SERVER_ERROR,
+                            "internal_error",
+                            "Edited message missing from queue",
+                        ));
+                    };
+                    let mut response = json!(edited);
+                    response["from"] = json!(
+                        edited
+                            .sender
+                            .as_deref()
+                            .filter(|sender| matches!(
+                                *sender,
+                                "orchestrator" | "pm" | "factory" | "automation" | "codeden"
+                            ))
+                            .unwrap_or("user")
+                    );
+                    response["messages"] = json!(messages);
+                    json_response_opts(StatusCode::OK, &response, ctx.csp_host, ctx.skip_csp)
+                }
                 Err(err) => db_error_response(err, &b1),
             });
         }
@@ -3585,7 +3692,7 @@ async fn handle_queue(
             return Some(match res {
                 Ok((_, messages)) => json_response_opts(
                     StatusCode::OK,
-                    &json!({ "messages": messages }),
+                    &json!({ "ok": true, "messages": messages }),
                     ctx.csp_host,
                     ctx.skip_csp,
                 ),

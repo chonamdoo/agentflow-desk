@@ -44,6 +44,54 @@ use crate::setup_status::{
     find_executable, format_run_detail, parse_claude_auth, parse_codex_login,
 };
 
+fn direct_api_account_rejection(
+    kind: Option<&Value>,
+    ctx: &Batch2Context<'_>,
+    owner_only: bool,
+) -> Option<Response<Full<Bytes>>> {
+    let raw = kind?.as_str()?;
+    crate::capability::Capability::for_direct_api_runtime(raw)?;
+    if !crate::oncall_repro::is_owner_approval_actor(ctx.actor) {
+        return Some(json_error_opts(
+            StatusCode::FORBIDDEN,
+            "owner_required",
+            "Only the Desk owner can manage direct API provider accounts.",
+            ctx.csp_host,
+            ctx.skip_csp,
+        ));
+    }
+    if owner_only {
+        return None;
+    }
+    let (capability, reason) = crate::capability::direct_api_runtime_unavailable(raw)?;
+    Some(crate::capability::unavailable_response(
+        capability,
+        reason,
+        ctx.csp_host,
+        ctx.skip_csp,
+    ))
+}
+
+fn direct_api_account_probe_rejection(
+    account: &Value,
+    ctx: &Batch2Context<'_>,
+) -> Option<Response<Full<Bytes>>> {
+    let kind = account["providerKind"].as_str()?;
+    let (capability, reason) = crate::capability::direct_api_runtime_unavailable(kind)?;
+    Some(crate::capability::unavailable_response(
+        capability,
+        reason,
+        ctx.csp_host,
+        ctx.skip_csp,
+    ))
+}
+
+fn is_direct_api_account(account: &Value) -> bool {
+    account["providerKind"]
+        .as_str()
+        .is_some_and(|kind| crate::capability::Capability::for_direct_api_runtime(kind).is_some())
+}
+
 pub async fn handle(
     method: &Method,
     path: &str,
@@ -69,6 +117,11 @@ pub async fn handle(
                     Ok(v) => v,
                     Err(r) => return Some(*r),
                 };
+                if let Some(rejection) =
+                    direct_api_account_rejection(body.get("providerKind"), ctx, false)
+                {
+                    return Some(rejection);
+                }
                 let api_key = extract_non_empty_api_key(&mut body);
                 let requested_auth_mode = body
                     .get("authMode")
@@ -224,7 +277,11 @@ pub async fn handle(
                     .collect()
             })
             .unwrap_or_default();
-        let res = run_db(ctx.db, move |db| db.reorder_provider_accounts(&ids)).await;
+        let is_owner = crate::oncall_repro::is_owner_approval_actor(ctx.actor);
+        let res = run_db(ctx.db, move |db| {
+            db.reorder_provider_accounts_for_actor(&ids, is_owner)
+        })
+        .await;
         return Some(match res {
             Ok(list) => {
                 let status_ctx = load_account_status_context(ctx).await;
@@ -365,6 +422,9 @@ pub async fn handle(
                     let Some(acc_id) = acc.get("id").and_then(Value::as_str) else {
                         continue;
                     };
+                    if is_direct_api_account(acc) {
+                        continue;
+                    }
                     if acc.get("enabled").and_then(Value::as_bool) != Some(true)
                         || !acc["archivedAt"].is_null()
                     {
@@ -425,6 +485,23 @@ pub async fn handle(
                         Ok(v) => v,
                         Err(r) => return Some(*r),
                     };
+                    let existing = {
+                        let lookup_id = id.clone();
+                        match run_db(ctx.db, move |db| db.get_provider_account(&lookup_id)).await {
+                            Ok(acc) => acc,
+                            Err(err) => return Some(db_error_response(err, &b1)),
+                        }
+                    };
+                    if let Some(rejection) = direct_api_account_rejection(
+                        body.get("providerKind"),
+                        ctx,
+                        false,
+                    )
+                    .or_else(|| {
+                        direct_api_account_rejection(Some(&existing["providerKind"]), ctx, false)
+                    }) {
+                        return Some(rejection);
+                    }
                     let api_key = match take_patch_api_key(&mut body) {
                         Ok(PatchApiKey::Omitted) => None,
                         Ok(PatchApiKey::Provided(v)) => Some(v),
@@ -444,83 +521,63 @@ pub async fn handle(
                     let invalidate_probe = api_key.is_some()
                         || body.get("enabled").is_some()
                         || body.get("endpointUrl").is_some();
-                    if let Some(ref key_value) = api_key {
-                        let lookup_id = id.clone();
-                        let existing =
-                            match run_db(ctx.db, move |db| db.get_provider_account(&lookup_id))
-                                .await
-                            {
-                                Ok(acc) => acc,
-                                Err(err) => return Some(db_error_response(err, &b1)),
-                            };
-                        if existing.get("authMode").and_then(Value::as_str) == Some("api_key") {
-                            let Some(secret_key) = account_vault_secret_key(&existing)
-                                .filter(|k| is_valid_secret_key(k))
-                                .map(ToString::to_string)
-                            else {
-                                return Some(json_error_opts(
-                                    StatusCode::BAD_REQUEST,
-                                    "invalid_secret_key",
-                                    "Invalid secret key",
-                                    ctx.csp_host,
-                                    ctx.skip_csp,
-                                ));
-                            };
-                            let (updated_secrets, previous_secret) =
-                                match persist_secret_entry_with_previous(
-                                    ctx,
-                                    &secret_key,
-                                    key_value,
-                                ) {
-                                    Ok(pair) => pair,
-                                    Err(()) => {
-                                        return Some(json_error_opts(
-                                            StatusCode::INTERNAL_SERVER_ERROR,
-                                            "write_failed",
-                                            "Failed to store secret",
-                                            ctx.csp_host,
-                                            ctx.skip_csp,
-                                        ));
-                                    }
-                                };
-                            let res = run_db(ctx.db, move |db| {
-                                db.update_provider_account_for_actor(
-                                    &id,
-                                    &body,
-                                    owner_data_dir.as_deref(),
-                                )
-                            })
-                            .await;
-                            return Some(match res {
-                                Ok(acc) => {
-                                    if invalidate_probe {
-                                        remove_probe_entry(ctx.data_dir, &patch_id);
-                                    }
-                                    let status_ctx = load_account_status_context_with_secrets(
-                                        ctx,
-                                        updated_secrets,
-                                    )
-                                    .await;
-                                    let wrapped =
-                                        wrap_provider_account_with_status(acc, &status_ctx);
-                                    json_response_opts(
-                                        StatusCode::OK,
-                                        &wrapped,
+                    if let Some(ref key_value) = api_key
+                        && existing.get("authMode").and_then(Value::as_str) == Some("api_key")
+                    {
+                        let Some(secret_key) = account_vault_secret_key(&existing)
+                            .filter(|k| is_valid_secret_key(k))
+                            .map(ToString::to_string)
+                        else {
+                            return Some(json_error_opts(
+                                StatusCode::BAD_REQUEST,
+                                "invalid_secret_key",
+                                "Invalid secret key",
+                                ctx.csp_host,
+                                ctx.skip_csp,
+                            ));
+                        };
+                        let (updated_secrets, previous_secret) =
+                            match persist_secret_entry_with_previous(ctx, &secret_key, key_value) {
+                                Ok(pair) => pair,
+                                Err(()) => {
+                                    return Some(json_error_opts(
+                                        StatusCode::INTERNAL_SERVER_ERROR,
+                                        "write_failed",
+                                        "Failed to store secret",
                                         ctx.csp_host,
                                         ctx.skip_csp,
-                                    )
+                                    ));
                                 }
-                                Err(err) => {
-                                    restore_secret_entry(
-                                        ctx,
-                                        &secret_key,
-                                        key_value,
-                                        previous_secret,
-                                    );
-                                    db_error_response(err, &b1)
+                            };
+                        let res = run_db(ctx.db, move |db| {
+                            db.update_provider_account_for_actor(
+                                &id,
+                                &body,
+                                owner_data_dir.as_deref(),
+                            )
+                        })
+                        .await;
+                        return Some(match res {
+                            Ok(acc) => {
+                                if invalidate_probe {
+                                    remove_probe_entry(ctx.data_dir, &patch_id);
                                 }
-                            });
-                        }
+                                let status_ctx =
+                                    load_account_status_context_with_secrets(ctx, updated_secrets)
+                                        .await;
+                                let wrapped = wrap_provider_account_with_status(acc, &status_ctx);
+                                json_response_opts(
+                                    StatusCode::OK,
+                                    &wrapped,
+                                    ctx.csp_host,
+                                    ctx.skip_csp,
+                                )
+                            }
+                            Err(err) => {
+                                restore_secret_entry(ctx, &secret_key, key_value, previous_secret);
+                                db_error_response(err, &b1)
+                            }
+                        });
                     }
                     let res = run_db(ctx.db, move |db| {
                         db.update_provider_account_for_actor(&id, &body, owner_data_dir.as_deref())
@@ -539,6 +596,20 @@ pub async fn handle(
                     });
                 }
                 (&Method::DELETE, None) => {
+                    if !crate::oncall_repro::is_owner_approval_actor(ctx.actor) {
+                        let lookup_id = id.clone();
+                        match run_db(ctx.db, move |db| db.get_provider_account(&lookup_id)).await {
+                            Ok(acc) if is_direct_api_account(&acc) => {
+                                return direct_api_account_rejection(
+                                    Some(&acc["providerKind"]),
+                                    ctx,
+                                    true,
+                                );
+                            }
+                            Ok(_) | Err(DbError::NotFound { .. }) => {}
+                            Err(err) => return Some(db_error_response(err, &b1)),
+                        }
+                    }
                     let delete_id = id.clone();
                     let res = run_db(ctx.db, move |db| {
                         let existing = db.get_provider_account(&id)?;
@@ -635,6 +706,9 @@ pub async fn handle(
                     let res = run_db(ctx.db, move |db| db.get_provider_account(&id)).await;
                     return Some(match res {
                         Ok(acc) => {
+                            if let Some(rejection) = direct_api_account_probe_rejection(&acc, ctx) {
+                                return Some(rejection);
+                            }
                             let acc_id = acc
                                 .get("id")
                                 .and_then(Value::as_str)
@@ -760,6 +834,11 @@ pub async fn handle(
                     let res = run_db(ctx.db, move |db| db.get_provider_account(&id)).await;
                     return Some(match res {
                         Ok(acc) => {
+                            if let Some(rejection) =
+                                direct_api_account_rejection(Some(&acc["providerKind"]), ctx, false)
+                            {
+                                return Some(rejection);
+                            }
                             let validated_profile_dir =
                                 match ensure_isolated_profile_dir(ctx.data_dir, &acc) {
                                     Ok(dir) => dir,
@@ -811,8 +890,6 @@ pub async fn handle(
                         &crate::providers::contract::ProviderContractAction {
                             provider_id: spec.id,
                             feature: crate::providers::contract::ContractFeature::ChatTurn,
-                            requested_permission: None,
-                            parent_permission_ceiling: None,
                             requested_owner_id: None,
                             actual_parent_owner_id: None,
                             forwards_credentials: false,
@@ -826,8 +903,6 @@ pub async fn handle(
                     &crate::providers::contract::ProviderContractAction {
                         provider_id: spec.id,
                         feature: crate::providers::contract::ContractFeature::ReadOnlyPermission,
-                        requested_permission: None,
-                        parent_permission_ceiling: None,
                         requested_owner_id: None,
                         actual_parent_owner_id: None,
                         forwards_credentials: false,
@@ -842,8 +917,6 @@ pub async fn handle(
                         &crate::providers::contract::ProviderContractAction {
                             provider_id: spec.id,
                             feature: crate::providers::contract::ContractFeature::SkillDelivery,
-                            requested_permission: None,
-                            parent_permission_ceiling: None,
                             requested_owner_id: None,
                             actual_parent_owner_id: None,
                             forwards_credentials: false,

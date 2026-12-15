@@ -106,11 +106,37 @@ open experiments/desk-gpui/dist/AgentFlow.app
 
 ```sh
 # GPUI 워크스페이스 단위 테스트
-cargo test --manifest-path experiments/desk-gpui/Cargo.toml
+python3 tools/dev-check.py gpui
 
 # 변경분 ADR·아키텍처 린트 (커밋 전 스테이징 기준)
 sh tools/lint-diff.sh --staged
 ```
+
+<a id="local-dev-check"></a>
+
+#### 개발 빌드와 선별 시험
+
+로컬 macOS에서 Python 3.9 이상을 사용합니다. 데스크톱 실행·번들 스크립트는 Cargo 빌드 단계에서 자동으로 잠금을 잡고 앱 실행 전에 놓습니다. 각 빌드는 최대 120초 동안 입장을 기다립니다. 직접 실행한 Cargo·Gradle·Swift·웹 명령과 기존 외부 스크립트에는 자동으로 적용되지 않습니다.
+
+저장소 루트에서 아래 명령을 사용합니다. 서로 다른 터미널에서 독립적인 Rust와 웹 시험을 함께 실행할 때 양쪽에 `--parallel`을 붙입니다.
+
+```sh
+python3 tools/dev-check.py --parallel server -p af-protocol --test a2ui_express_contract
+python3 tools/dev-check.py --parallel web test/bot-summary-format.test.ts
+python3 tools/dev-check.py android :core:designsystem:testDebugUnitTest
+python3 tools/dev-check.py ios
+python3 tools/dev-check.py server --workspace
+```
+
+- 기본값은 단독 실행입니다. 병렬 실행은 메모리 압력이 정상일 때 Rust 그룹(서버·GPUI·빌드) 두 건과 클라이언트 그룹(Android·iOS·웹) 한 건까지 허용합니다. 두 번째 Rust 실행이 들어올 때 압력이 높으면 단독 실행을 기다립니다. 근거: `af-desk-server` 통합 시험 하나의 증분 재빌드 최대 RSS는 2.9GB이고 장비 메모리는 48GB입니다. 압력이 높거나 조회할 수 없으면 단독 실행합니다. 단독 실행이 공용 잠금을 기다리는 동안 다른 그룹의 새 시험도 기다립니다.
+- Rust 시험과 데스크톱 빌드의 `CARGO_BUILD_JOBS` 기본값은 6입니다. 기존 환경값이 있으면 유지합니다. Android·iOS·웹 시험은 작업자 수를 4로 지정합니다.
+- 공용 잠금과 입장 잠금은 막힌 상태로 기다리다가 마감 시각에 끝납니다. 짧게 다시 확인하는 방식은 `lockf -k` 대기자에게 계속 밀려서 쓰지 않습니다.
+- 기존 `lockf -k /tmp/af-heavy.lock`과 상호 배제합니다. 기존 접두사를 제거한 뒤 호출하세요. 실행기 안에서 다시 실행기를 호출하지 마세요. 파일이 남아 있어도 잠금이 풀릴 수 있으므로 잠금 파일을 지우지 마세요.
+- 외부 포트·서버·기기·공유 캐시를 쓰거나 전체 인수 시험을 돌릴 때는 병렬 옵션을 쓰지 마세요. 서버·GPUI의 병렬 시험은 `--test` 또는 `--lib`로 범위를 지정하세요. `--workspace`, `--all`, `--all-targets`는 단독으로 실행하세요. 선별 시험으로 전체 인수 검사를 대체하지 마세요. 전용 작업 트리와 출력 경로를 사용하세요.
+- 잠금은 실행기만 보유합니다. 중단할 때는 Ctrl+C를 사용하세요. 실행기를 강제 종료(`SIGKILL`)하면 빌드가 남을 수 있으므로 재실행 전에 확인하세요.
+- 명령 앞에 `--wait 60`을 넣으면 최대 대기 시간을 60초로 지정합니다. 기본은 1,800초입니다. 대기가 만료되면 `waiting_for`를 기록하고 75로 종료합니다. 실행을 시작한 명령에는 시간 제한을 걸지 않습니다.
+- 표준 오류의 `af-dev-check` JSON에 대기·실행 시간(초), 종료 코드, `wait4`가 보고한 최대 RSS(바이트)를 남깁니다. RSS는 별도 데몬을 포함한 전체 시스템 메모리 합계와 다릅니다. 실행기는 명령 인수나 환경값을 기록하지 않습니다. 잠금 시험은 `python3 tools/test-dev-check.py`로 실행합니다.
+
 
 ## 주요 기능 (v0.7.14)
 
