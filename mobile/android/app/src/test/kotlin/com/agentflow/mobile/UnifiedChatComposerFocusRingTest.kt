@@ -83,11 +83,26 @@ class UnifiedChatComposerFocusRingTest {
             assertEquals(0f, coverage(opposite.ring.toArgb()), 0f)
             assertEquals(0f, coverage(colors.merged.toArgb()), 0f)
         }
+        fun checkAction(enabled: Boolean) {
+            val action = compose.onNodeWithTag("composer-primary-action").assertIsDisplayed()
+            val bounds = action.fetchSemanticsNode().boundsInRoot
+            val image = compose.runOnIdle { root.drawToBitmap() }
+            val expected = if (enabled) colors.action else colors.s3
+            val columns = bounds.left.roundToInt() until bounds.right.roundToInt()
+            val rows = bounds.top.roundToInt() until bounds.bottom.roundToInt()
+            val hits = rows.sumOf { y -> columns.count { x -> image.getPixel(x, y) == expected.toArgb() } }
+            assertTrue("dark=$dark enabled=$enabled background=$hits", hits > columns.count() * rows.count() / 2)
+            if (enabled) {
+                assertTrue(rows.any { y -> columns.any { x -> image.getPixel(x, y) == colors.actionInk.toArgb() } })
+            }
+        }
         checkRing(false)
+        checkAction(false)
         input.performClick()
         checkRing(true)
         val draft = "  포커스 확인  "
         input.performTextInput(draft)
+        checkAction(true)
         checkRing(true)
         compose.runOnIdle { focus.clearFocus() }
         checkRing(false)
