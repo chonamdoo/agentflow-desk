@@ -1813,3 +1813,64 @@ async fn snapshot_and_preflight_match_policy_for_all_execution_slots() {
     assert!(fx.invocation_lines().is_empty());
     fx.shutdown().await;
 }
+
+#[tokio::test]
+async fn http_endpoint_hosts_setting_is_owner_only_and_mobile_standard_is_refused() {
+    let fx = ProviderPolicyFx::start(DEFAULT_FAKE_SCRIPT).await;
+    let (st, issued) = fx
+        .req(
+            Method::POST,
+            "/api/network/mobile-pair",
+            Some(json!({ "allowLoopback": true, "scope": "mobile:standard" })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{issued}");
+    let (st, exchanged) = fx
+        .req_with_token(
+            Method::POST,
+            "/api/auth/pair/exchange",
+            Some(json!({
+                "code": issued["code"],
+                "env": issued["environmentId"],
+                "deviceId": "hosts-mobile-device",
+                "deviceName": "Hosts Mobile",
+                "platform": "ios"
+            })),
+            "",
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{exchanged}");
+    let mobile_token = exchanged["sessionToken"]
+        .as_str()
+        .expect("token")
+        .to_string();
+    let settings_path = fx.root.join("data/settings.json");
+    let before = fs::read(&settings_path).ok();
+    for body in [
+        json!({"providers": {"httpEndpointHosts": ["api.anthropic.com"]}}),
+        json!({"providers": {"httpEndpointHosts": []}}),
+        json!({"providers": {"disabled": [], "httpEndpointHosts": ["api.openai.com"]}}),
+    ] {
+        let (st, denied) = fx
+            .req_with_token(Method::PATCH, "/api/settings", Some(body), &mobile_token)
+            .await;
+        assert_eq!(st, StatusCode::FORBIDDEN, "{denied}");
+        assert_eq!(denied["error"]["code"], "owner_required", "{denied}");
+    }
+    assert_eq!(fs::read(&settings_path).ok(), before);
+
+    let (st, saved) = fx
+        .req(
+            Method::PATCH,
+            "/api/settings",
+            Some(json!({"providers": {"httpEndpointHosts": ["api.anthropic.com"]}})),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{saved}");
+    assert_eq!(
+        saved["providers"]["httpEndpointHosts"],
+        json!(["api.anthropic.com"]),
+        "{saved}"
+    );
+    fx.shutdown().await;
+}

@@ -2,10 +2,14 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use af_desk_db::{DbError, DeskDb, settings};
-use af_policy::{AutonomyLevel, ElevationGrant, HostMode, PolicyDecision, StopInput};
+use af_policy::{
+    AutonomyLevel, ElevationGrant, HostMode, ModelResolutionInput, PolicyDecision,
+    PolicyDenyReason, PolicyModelTarget, StopInput,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
+use crate::capability::{self, Capability, Reason};
 use crate::features::read_api::registry::Registry;
 use crate::policy_shadow::{self, ExecutionAutonomyKind, ProviderPolicyStopParams};
 use crate::providers::SupportedProvider;
@@ -61,6 +65,52 @@ pub(crate) struct Target {
     automation_id: Option<String>,
 }
 
+pub(crate) enum Evaluation {
+    Slot(Value),
+    CapabilityUnavailable(Capability, Reason),
+}
+
+enum Runtime {
+    Installed(SupportedProvider),
+    DirectApi(Capability, Reason),
+}
+
+impl Runtime {
+    fn resolve(raw: &str) -> Result<Self, DbError> {
+        if let Ok(provider) = SupportedProvider::from_id(raw) {
+            return Ok(Self::Installed(provider));
+        }
+        if let Some((capability, reason)) = capability::direct_api_runtime_unavailable(raw) {
+            return Ok(Self::DirectApi(capability, reason));
+        }
+        Err(DbError::InvalidInput {
+            code: "unknown_provider",
+            message: "Unknown provider".into(),
+        })
+    }
+
+    fn id(&self) -> &'static str {
+        match self {
+            Self::Installed(provider) => provider.id(),
+            Self::DirectApi(capability, _) => {
+                capability.direct_api_runtime_id().unwrap_or_default()
+            }
+        }
+    }
+
+    fn model_target(
+        &self,
+        read_only_support: &[bool],
+    ) -> fn(ModelResolutionInput) -> PolicyModelTarget {
+        match self {
+            Self::Installed(provider) if read_only_support[provider.ordinal()] => {
+                PolicyModelTarget::Provider
+            }
+            _ => PolicyModelTarget::ProviderWithoutReadOnly,
+        }
+    }
+}
+
 struct Context<'a> {
     db: &'a DeskDb,
     data_dir: &'a Path,
@@ -71,12 +121,8 @@ struct Context<'a> {
 }
 
 impl Context<'_> {
-    fn evaluate(&self, target: &Target) -> Result<Value, DbError> {
-        let provider =
-            SupportedProvider::from_id(&target.provider).map_err(|_| DbError::InvalidInput {
-                code: "unknown_provider",
-                message: "Unknown provider".into(),
-            })?;
+    fn evaluate(&self, target: &Target) -> Result<Evaluation, DbError> {
+        let runtime = Runtime::resolve(&target.provider)?;
         let mut body = serde_json::to_value(target)?;
         let project_id = target
             .project_id
@@ -129,7 +175,7 @@ impl Context<'_> {
             .map(str::trim)
             .filter(|role| !role.is_empty())
             .unwrap_or(default_role);
-        if target.surface == Surface::Session {
+        if target.surface == Surface::Session && matches!(runtime, Runtime::Installed(_)) {
             body = settings::resolve_session_body_from_settings(
                 self.db,
                 self.settings,
@@ -155,7 +201,7 @@ impl Context<'_> {
                     self.settings,
                     auto,
                     self.grant,
-                    provider.id(),
+                    runtime.id(),
                     body["model"].as_str(),
                 )
                 .0
@@ -195,17 +241,13 @@ impl Context<'_> {
             },
             ..self.stop
         };
-        let model_target = if self.read_only_support[provider.ordinal()] {
-            af_policy::PolicyModelTarget::Provider
-        } else {
-            af_policy::PolicyModelTarget::ProviderWithoutReadOnly
-        };
+        let model_target = runtime.model_target(&self.read_only_support);
         let input = policy_shadow::provider_policy_input(
             self.settings,
             ProviderPolicyStopParams {
                 stop,
                 data_dir: self.data_dir,
-                requested_provider: provider.id(),
+                requested_provider: runtime.id(),
                 requested_model: body["model"].as_str(),
                 requested_account: body["accountId"].as_str(),
                 account_ready: true,
@@ -215,15 +257,30 @@ impl Context<'_> {
             },
             model_target,
         );
-        Ok(match af_policy::effective_policy(&input) {
+        let decision = af_policy::effective_policy(&input);
+        if let Runtime::DirectApi(capability, reason) = runtime {
+            return Ok(match decision {
+                PolicyDecision::Deny(
+                    deny @ (PolicyDenyReason::HostBootHold
+                    | PolicyDenyReason::EstopActive
+                    | PolicyDenyReason::ScopePaused
+                    | PolicyDenyReason::ProjectPaused
+                    | PolicyDenyReason::ProviderDisabled),
+                ) => Evaluation::Slot(deny_slot(deny)),
+                _ => Evaluation::CapabilityUnavailable(capability, reason),
+            });
+        }
+        Ok(Evaluation::Slot(match decision {
             PolicyDecision::Allow { autonomy, .. } => {
                 json!({"allowed": true, "code": null, "reason": null, "effectiveAutonomy": autonomy.as_str()})
             }
-            PolicyDecision::Deny(reason) => {
-                json!({"allowed": false, "code": reason.as_str(), "reason": policy_shadow::stop_deny_message(reason), "effectiveAutonomy": null})
-            }
-        })
+            PolicyDecision::Deny(reason) => deny_slot(reason),
+        }))
     }
+}
+
+fn deny_slot(reason: PolicyDenyReason) -> Value {
+    json!({"allowed": false, "code": reason.as_str(), "reason": policy_shadow::stop_deny_message(reason), "effectiveAutonomy": null})
 }
 
 fn context<'a>(
@@ -281,7 +338,9 @@ pub(crate) fn execution_matrix(
                 plan_mode: None,
                 automation_id: None,
             };
-            slots.insert(surface, ctx.evaluate(&target)?);
+            if let Evaluation::Slot(slot) = ctx.evaluate(&target)? {
+                slots.insert(surface, slot);
+            }
         }
         matrix.insert(id, slots);
     }
@@ -294,7 +353,7 @@ pub(crate) fn evaluate(
     mode: HostMode,
     grant: ElevationGrant,
     target: &Target,
-) -> Result<Value, DbError> {
+) -> Result<Evaluation, DbError> {
     let settings = settings::try_read_settings_json(data_dir)?;
     context(db, data_dir, &settings, mode, grant).evaluate(target)
 }

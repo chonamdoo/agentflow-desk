@@ -961,3 +961,106 @@ async fn malformed_secrets_json_fails_closed_without_overwriting_and_rolls_back_
 
     srv.shutdown();
 }
+
+const DIRECT_API_KINDS: [(&str, &str); 3] = [
+    ("anthropic-messages", "providers.anthropic_messages"),
+    (" OpenAI-Responses ", "providers.openai_responses"),
+    (
+        "google-generate-content",
+        "providers.google_generate_content",
+    ),
+];
+
+fn secrets_snapshot(data_dir: &Path) -> Option<Vec<u8>> {
+    fs::read(data_dir.join("secrets.json")).ok()
+}
+
+async fn account_rows(srv: &TestServer) -> Vec<Value> {
+    let (status, listed) = srv.send("GET", "/api/provider-accounts", None).await;
+    assert_eq!(status, StatusCode::OK, "{listed}");
+    listed["accounts"]
+        .as_array()
+        .expect("accounts array")
+        .iter()
+        .map(|row| row["account"].clone())
+        .collect()
+}
+
+#[tokio::test]
+async fn post_provider_account_for_direct_api_kind_is_closed_without_writes() {
+    let srv = TestServer::start("direct-post", |_| {}).await;
+    let before = account_rows(&srv).await;
+    let secrets_before = secrets_snapshot(&srv.data_dir);
+    for (kind, capability) in DIRECT_API_KINDS {
+        for auth_mode in ["api_key", "subscription_cli"] {
+            let (status, resp) = srv
+                .send(
+                    "POST",
+                    "/api/provider-accounts",
+                    Some(&json!({
+                        "providerKind": kind,
+                        "label": "Direct API",
+                        "authMode": auth_mode,
+                        "apiKey": "sk-test-direct-api-closed-003",
+                    })),
+                )
+                .await;
+            assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{kind}: {resp}");
+            assert_eq!(resp["error"]["code"], "capability_unavailable", "{resp}");
+            assert_eq!(resp["error"]["capability"], capability, "{resp}");
+            assert_eq!(resp["error"]["reason"], "disabled", "{resp}");
+            assert!(!resp.to_string().contains("sk-test-direct-api-closed-003"));
+        }
+    }
+    assert_eq!(secrets_snapshot(&srv.data_dir), secrets_before);
+    assert_eq!(account_rows(&srv).await, before);
+    let (status, created) = srv
+        .send(
+            "POST",
+            "/api/provider-accounts",
+            Some(&json!({"providerKind": "claude", "label": "Still works"})),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{created}");
+    srv.shutdown();
+}
+
+#[tokio::test]
+async fn patch_provider_account_cannot_turn_into_direct_api_kind() {
+    let srv = TestServer::start("direct-patch", |_| {}).await;
+    let (status, created) = srv
+        .send(
+            "POST",
+            "/api/provider-accounts",
+            Some(&json!({"providerKind": "claude", "label": "Plain", "authMode": "api_key", "apiKey": "sk-test-direct-api-patch-004"})),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{created}");
+    let id = created["account"]["id"].as_str().expect("id").to_string();
+    let before = account_rows(&srv).await;
+    let secrets_before = secrets_snapshot(&srv.data_dir);
+    for (kind, capability) in DIRECT_API_KINDS {
+        let (status, resp) = srv
+            .send(
+                "PATCH",
+                &format!("/api/provider-accounts/{id}"),
+                Some(&json!({"providerKind": kind, "label": "Moved", "apiKey": "sk-test-direct-api-patch-005"})),
+            )
+            .await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{kind}: {resp}");
+        assert_eq!(resp["error"]["code"], "capability_unavailable", "{resp}");
+        assert_eq!(resp["error"]["capability"], capability, "{resp}");
+        assert_eq!(resp["error"]["reason"], "disabled", "{resp}");
+    }
+    assert_eq!(secrets_snapshot(&srv.data_dir), secrets_before);
+    assert_eq!(account_rows(&srv).await, before);
+    let (status, renamed) = srv
+        .send(
+            "PATCH",
+            &format!("/api/provider-accounts/{id}"),
+            Some(&json!({"label": "Renamed"})),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{renamed}");
+    srv.shutdown();
+}

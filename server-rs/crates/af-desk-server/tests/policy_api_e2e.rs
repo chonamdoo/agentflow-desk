@@ -5,6 +5,7 @@ pub mod common {
     pub mod sandbox_env;
 }
 
+use af_desk_server::config::HostMode;
 use common::sandbox_env::SandboxHarness;
 use http::{Method, StatusCode};
 use serde_json::{Value, json};
@@ -126,6 +127,94 @@ async fn preflight_resolves_target_permissions_before_checking_write_paths_and_h
             assert_eq!(denied["error"]["code"], decision["code"]);
             assert_eq!(denied["error"]["reason"], capability["reason"], "{denied}");
         }
+    }
+    fx.shutdown().await;
+}
+
+const DIRECT_API_RUNTIMES: [(&str, &str); 3] = [
+    ("anthropic-messages", "providers.anthropic_messages"),
+    ("openai-responses", "providers.openai_responses"),
+    (
+        "google-generate-content",
+        "providers.google_generate_content",
+    ),
+];
+
+async fn evaluate_raw(fx: &SandboxHarness, provider: &str, surface: &str) -> (StatusCode, Value) {
+    fx.request(
+        Method::POST,
+        "/api/policy/evaluate",
+        Some(json!({"provider": provider, "surface": surface})),
+    )
+    .await
+}
+
+#[tokio::test]
+async fn direct_api_runtimes_close_at_capability_after_stop_and_provider_disabled() {
+    let fx = SandboxHarness::start("policy-direct-api").await;
+    for (runtime, capability) in DIRECT_API_RUNTIMES {
+        for surface in ["session", "bot", "automation"] {
+            let (status, body) = evaluate_raw(&fx, runtime, surface).await;
+            assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{runtime}: {body}");
+            assert_eq!(body["error"]["code"], "capability_unavailable", "{body}");
+            assert_eq!(body["error"]["capability"], capability, "{body}");
+            assert_eq!(body["error"]["reason"], "disabled", "{body}");
+        }
+    }
+    let (status, unknown) = evaluate_raw(&fx, "mystery-runtime", "session").await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{unknown}");
+    assert_eq!(unknown["error"]["code"], "unknown_provider");
+
+    let settings_path = fx.data_dir.join("settings.json");
+    let mut settings: Value = std::fs::read(&settings_path)
+        .ok()
+        .and_then(|raw| serde_json::from_slice(&raw).ok())
+        .unwrap_or_else(|| json!({}));
+    settings["providers"]["disabled"] = json!(["openai-responses"]);
+    std::fs::write(
+        &settings_path,
+        serde_json::to_vec(&settings).expect("encode settings"),
+    )
+    .expect("write settings");
+    let (status, disabled) = evaluate_raw(&fx, "openai-responses", "session").await;
+    assert_eq!(status, StatusCode::OK, "{disabled}");
+    assert_eq!(disabled["allowed"], false);
+    assert_eq!(disabled["code"], "provider_disabled", "{disabled}");
+    let (status, other) = evaluate_raw(&fx, "anthropic-messages", "session").await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{other}");
+
+    let (status, snapshot) = fx.request(Method::GET, "/api/snapshot", None).await;
+    assert_eq!(status, StatusCode::OK, "{snapshot}");
+    for (runtime, _) in DIRECT_API_RUNTIMES {
+        assert!(
+            snapshot["executionMatrix"].get(runtime).is_none(),
+            "{runtime}"
+        );
+    }
+
+    let (status, body) = fx
+        .request(
+            Method::POST,
+            "/api/bots/estop",
+            Some(json!({"active": true})),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    for (runtime, _) in DIRECT_API_RUNTIMES {
+        let (status, stopped) = evaluate_raw(&fx, runtime, "session").await;
+        assert_eq!(status, StatusCode::OK, "{runtime}: {stopped}");
+        assert_eq!(stopped["code"], "estop_active", "{runtime}: {stopped}");
+    }
+    fx.shutdown().await;
+}
+
+#[tokio::test]
+async fn direct_api_runtimes_report_boot_hold_before_capability() {
+    let fx = SandboxHarness::start_with_mode("policy-direct-api-hold", HostMode::BootHold).await;
+    for (runtime, _) in DIRECT_API_RUNTIMES {
+        let (status, held) = evaluate_raw(&fx, runtime, "session").await;
+        assert_eq!(status, StatusCode::OK, "{runtime}: {held}");
+        assert_eq!(held["code"], "host_boot_hold", "{runtime}: {held}");
     }
     fx.shutdown().await;
 }

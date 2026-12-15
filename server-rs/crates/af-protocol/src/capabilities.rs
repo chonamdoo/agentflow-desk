@@ -92,7 +92,31 @@ define_capability_ids!(
     BotsResultChecklists => "bots.result_checklists",
     LspManager => "lsp.manager",
     LspBridge => "lsp.bridge",
+    ProvidersAnthropicMessages => "providers.anthropic_messages",
+    ProvidersOpenaiResponses => "providers.openai_responses",
+    ProvidersGoogleGenerateContent => "providers.google_generate_content",
 );
+
+impl CapabilityId {
+    pub const fn direct_api_runtime_id(self) -> Option<&'static str> {
+        match self {
+            Self::ProvidersAnthropicMessages => Some("anthropic-messages"),
+            Self::ProvidersOpenaiResponses => Some("openai-responses"),
+            Self::ProvidersGoogleGenerateContent => Some("google-generate-content"),
+            _ => None,
+        }
+    }
+
+    pub fn for_direct_api_runtime(raw: &str) -> Option<Self> {
+        let key = raw.trim().to_ascii_lowercase().replace('_', "-");
+        match key.as_str() {
+            "anthropic-messages" => Some(Self::ProvidersAnthropicMessages),
+            "openai-responses" => Some(Self::ProvidersOpenaiResponses),
+            "google-generate-content" => Some(Self::ProvidersGoogleGenerateContent),
+            _ => None,
+        }
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "ts-gen", derive(ts_rs::TS))]
@@ -186,5 +210,31 @@ mod tests {
             serde_json::from_value::<Capabilities>(encoded).expect("decode caps"),
             caps
         );
+    }
+
+    #[test]
+    fn direct_api_runtime_ids_resolve_only_the_three_runtimes() {
+        for (raw, expected) in [
+            (
+                "anthropic-messages",
+                CapabilityId::ProvidersAnthropicMessages,
+            ),
+            (" OpenAI-Responses ", CapabilityId::ProvidersOpenaiResponses),
+            (
+                "google_generate_content",
+                CapabilityId::ProvidersGoogleGenerateContent,
+            ),
+        ] {
+            assert_eq!(CapabilityId::for_direct_api_runtime(raw), Some(expected));
+            assert_eq!(
+                expected
+                    .direct_api_runtime_id()
+                    .map(|id| id.replace('-', "_")),
+                Some(raw.trim().to_ascii_lowercase().replace('-', "_"))
+            );
+        }
+        for raw in ["claude", "gemini", "openai-compat", "anthropic", ""] {
+            assert_eq!(CapabilityId::for_direct_api_runtime(raw), None, "{raw}");
+        }
     }
 }

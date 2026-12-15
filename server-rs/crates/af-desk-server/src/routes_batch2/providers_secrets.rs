@@ -44,6 +44,19 @@ use crate::setup_status::{
     find_executable, format_run_detail, parse_claude_auth, parse_codex_login,
 };
 
+fn direct_api_kind_rejection(
+    kind: Option<&Value>,
+    ctx: &Batch2Context<'_>,
+) -> Option<Response<Full<Bytes>>> {
+    let (capability, reason) = crate::capability::direct_api_runtime_unavailable(kind?.as_str()?)?;
+    Some(crate::capability::unavailable_response(
+        capability,
+        reason,
+        ctx.csp_host,
+        ctx.skip_csp,
+    ))
+}
+
 pub async fn handle(
     method: &Method,
     path: &str,
@@ -69,6 +82,9 @@ pub async fn handle(
                     Ok(v) => v,
                     Err(r) => return Some(*r),
                 };
+                if let Some(rejection) = direct_api_kind_rejection(body.get("providerKind"), ctx) {
+                    return Some(rejection);
+                }
                 let api_key = extract_non_empty_api_key(&mut body);
                 let requested_auth_mode = body
                     .get("authMode")
@@ -425,6 +441,22 @@ pub async fn handle(
                         Ok(v) => v,
                         Err(r) => return Some(*r),
                     };
+                    if let Some(rejection) =
+                        direct_api_kind_rejection(body.get("providerKind"), ctx)
+                    {
+                        return Some(rejection);
+                    }
+                    let existing_kind = {
+                        let lookup_id = id.clone();
+                        run_db(ctx.db, move |db| db.get_provider_account(&lookup_id))
+                            .await
+                            .ok()
+                            .map(|acc| acc["providerKind"].clone())
+                    };
+                    if let Some(rejection) = direct_api_kind_rejection(existing_kind.as_ref(), ctx)
+                    {
+                        return Some(rejection);
+                    }
                     let api_key = match take_patch_api_key(&mut body) {
                         Ok(PatchApiKey::Omitted) => None,
                         Ok(PatchApiKey::Provided(v)) => Some(v),
