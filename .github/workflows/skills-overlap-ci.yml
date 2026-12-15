@@ -31,6 +31,8 @@ on:
       - "server-rs/crates/af-desk-server/src/bin/dump-mcp-catalog.rs"
       - "tools/check-skills-ci.sh"
       - "tools/skill-eval-loop/cases/**"
+      - "tools/skill-eval-loop/review/**"
+      - "REVIEW.md"
       - "tools/test-skills-ci-smoke.sh"
       - ".github/workflows/skills-overlap-ci.yml"
   push:
@@ -65,6 +67,8 @@ on:
       - "server-rs/crates/af-desk-server/src/bin/dump-mcp-catalog.rs"
       - "tools/check-skills-ci.sh"
       - "tools/skill-eval-loop/cases/**"
+      - "tools/skill-eval-loop/review/**"
+      - "REVIEW.md"
       - "tools/test-skills-ci-smoke.sh"
       - ".github/workflows/skills-overlap-ci.yml"
   workflow_dispatch:
@@ -156,10 +160,13 @@ jobs:
 
       - name: Check offline prompt and auto-skill comparisons
         run: |
-          cargo test --locked --manifest-path server-rs/Cargo.toml -p af-desk-tools --test skill_ablation
+          cargo test --locked --manifest-path server-rs/Cargo.toml -p af-desk-tools --test skill_ablation --test review_eval
           cargo build --locked --manifest-path server-rs/Cargo.toml -p af-desk-tools --bin af-skill-eval-loop
           node tools/skill-eval-loop/cases/check.mjs server-rs/target/debug/af-skill-eval-loop
           node tools/skill-eval-loop/cases/inspect.mjs --check
+          node --test tools/skill-eval-loop/review/history.test.mjs
+          node tools/skill-eval-loop/review/product.mjs offline-control medium > "$RUNNER_TEMP/review-suite.json"
+          node tools/skill-eval-loop/review/builder.mjs server-rs/target/debug/af-skill-eval-loop "$RUNNER_TEMP/review-suite.json" > "$RUNNER_TEMP/review-builder.html"
 
       - name: Run Skills & MCP Overlap CI Gate
         env:
