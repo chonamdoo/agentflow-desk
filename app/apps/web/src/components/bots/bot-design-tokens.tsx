@@ -1,4 +1,4 @@
-import type { CSSProperties, ReactNode } from "react";
+import type { ComponentPropsWithoutRef, CSSProperties, ReactNode } from "react";
 import { Badge } from "@/components/ui/badge";
 import type { DsIconName } from "@/components/ui/ds-icon";
 import { cn } from "@/lib/utils";
@@ -39,6 +39,25 @@ export const AF_BTN_ACTION =
 
 export const AF_BTN_SECONDARY =
   "ds-press inline-flex items-center justify-center gap-[var(--s1_5u)] rounded-[var(--r-md)] border border-[var(--line-2)] bg-[var(--s2)] px-[var(--s3u)] py-[var(--s1_5u)] text-[length:var(--t-ui)] font-semibold text-foreground shadow-[inset_0_1px_0_var(--hl),var(--lift-1)] hover:bg-[var(--s3)] hover:shadow-[inset_0_1px_0_var(--hl-2),var(--lift-2)] disabled:cursor-not-allowed disabled:opacity-[var(--op-disabled)]";
+
+export function BotFilterButton({
+  active,
+  className,
+  ...props
+}: Omit<ComponentPropsWithoutRef<"button">, "type" | "aria-pressed"> & { active: boolean }) {
+  return (
+    <button
+      {...props}
+      type="button"
+      aria-pressed={active}
+      className={cn(
+        AF_BTN_SECONDARY,
+        "px-[var(--s2_5u)] py-[var(--s1u)] aria-pressed:border-[var(--brand-accent)]",
+        className,
+      )}
+    />
+  );
+}
 
 export const AF_BTN_DANGER =
   "ds-press inline-flex items-center justify-center gap-[var(--s1_5u)] rounded-[var(--r-md)] border border-[color-mix(in_oklch,var(--failed)_38%,transparent)] bg-[color-mix(in_oklch,var(--failed)_15%,transparent)] px-[var(--s3u)] py-[var(--s1_5u)] text-[length:var(--t-ui)] font-semibold text-[var(--failed)] hover:bg-[color-mix(in_oklch,var(--failed)_22%,transparent)] disabled:cursor-not-allowed disabled:opacity-[var(--op-disabled)]";

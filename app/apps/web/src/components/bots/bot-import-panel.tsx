@@ -5,6 +5,7 @@ import {
   AF_BTN_ACTION,
   AF_BTN_SECONDARY,
   AF_INPUT_CLASS,
+  BotFilterButton,
   ToneBadge,
   toneSurfaceStyle,
 } from "./bot-design-tokens";
@@ -246,33 +247,33 @@ export function BotImportPanel({
           </p>
         </div>
         <div className="flex items-center gap-1.5">
-          <button
-            type="button"
+          <BotFilterButton
+            active={sourceTab === "link"}
             data-testid="import-source-link-tab"
             onClick={() => setSourceTab("link")}
-            className={`${AF_BTN_SECONDARY} px-2.5 py-1 text-[11px] ${sourceTab === "link" ? "border-[var(--accent)] text-foreground" : ""}`}
+            className="text-[length:var(--t-2xs)]"
           >
             링크·GitHub
-          </button>
-          <button
-            type="button"
+          </BotFilterButton>
+          <BotFilterButton
+            active={sourceTab === "bundle"}
             data-testid="import-source-bundle-tab"
             onClick={() => setSourceTab("bundle")}
-            className={`${AF_BTN_SECONDARY} px-2.5 py-1 text-[11px] ${sourceTab === "bundle" ? "border-[var(--accent)] text-foreground" : ""}`}
+            className="text-[length:var(--t-2xs)]"
           >
             파일·붙여넣기
-          </button>
-          <button
-            type="button"
+          </BotFilterButton>
+          <BotFilterButton
+            active={sourceTab === "local"}
             data-testid="import-source-local-tab"
             onClick={() => {
               setSourceTab("local");
               void ensureLocalCandidates();
             }}
-            className={`${AF_BTN_SECONDARY} px-2.5 py-1 text-[11px] ${sourceTab === "local" ? "border-[var(--accent)] text-foreground" : ""}`}
+            className="text-[length:var(--t-2xs)]"
           >
             로컬 환경
-          </button>
+          </BotFilterButton>
           <button
             type="button"
             onClick={onClose}
@@ -403,18 +404,18 @@ export function BotImportPanel({
               const active =
                 (selectedAgentSlug ?? activeInstallPreview?.pack?.packId) === agent.agentSlug;
               return (
-                <button
+                <BotFilterButton
                   key={agent.agentSlug}
-                  type="button"
+                  active={active}
                   data-testid={`split-agent-${agent.agentSlug}`}
                   onClick={() => {
                     setSelectedAgentSlug(agent.agentSlug);
                     void runPreview(agent.agentSlug);
                   }}
-                  className={`${AF_BTN_SECONDARY} px-2.5 py-1 text-[11px] ${active ? "border-[var(--accent)] text-foreground" : ""}`}
+                  className="text-[length:var(--t-2xs)]"
                 >
                   {agent.title}
-                </button>
+                </BotFilterButton>
               );
             })}
           </div>

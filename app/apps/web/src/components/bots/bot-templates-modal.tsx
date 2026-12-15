@@ -1,7 +1,13 @@
 import type { BotTemplateListingV1 } from "@codeden/contracts";
 import { useState } from "react";
 import { BotCharacter, deriveBotCharacterState } from "./bot-character";
-import { AF_BTN_ACTION, AF_BTN_SECONDARY, AF_INPUT_CLASS, ToneBadge } from "./bot-design-tokens";
+import {
+  AF_BTN_ACTION,
+  AF_BTN_SECONDARY,
+  AF_INPUT_CLASS,
+  BotFilterButton,
+  ToneBadge,
+} from "./bot-design-tokens";
 import { BotImportPanel } from "./bot-import-panel";
 import { sanitizeBotSummaryDisplay } from "./bot-summary-format";
 import {
@@ -240,24 +246,24 @@ export function BotTemplatesModal({
 
         <div className="flex flex-wrap items-center justify-between gap-2">
           <div className="flex flex-wrap gap-1.5">
-            <button
-              type="button"
+            <BotFilterButton
+              active={selectedCategory === "my_bots"}
               data-testid="template-category-my_bots"
               onClick={() => setSelectedCategory("my_bots")}
-              className={`${AF_BTN_SECONDARY} px-2.5 py-1 text-[11px] ${selectedCategory === "my_bots" ? "border-[var(--accent)] text-foreground" : ""}`}
+              className="text-[length:var(--t-2xs)]"
             >
               내 봇 ({bots.length})
-            </button>
+            </BotFilterButton>
             {data.categories.map((cat) => (
-              <button
+              <BotFilterButton
                 key={cat.id}
-                type="button"
+                active={selectedCategory === cat.id}
                 data-testid={`template-category-${cat.id}`}
                 onClick={() => setSelectedCategory(cat.id)}
-                className={`${AF_BTN_SECONDARY} px-2.5 py-1 text-[11px] ${selectedCategory === cat.id ? "border-[var(--accent)] text-foreground" : ""}`}
+                className="text-[length:var(--t-2xs)]"
               >
                 {cat.labelKo} ({cat.count})
-              </button>
+              </BotFilterButton>
             ))}
           </div>
           <input
@@ -296,10 +302,11 @@ export function BotTemplatesModal({
                         key={bot.botId}
                         type="button"
                         data-testid={`picker-my-bot-${bot.botId}`}
+                        aria-pressed={selected}
                         onClick={() => setSelectedItemKey(`bot:${bot.botId}`)}
                         className={`flex items-center gap-2.5 rounded-[12px] border p-2.5 text-left transition ${
                           selected
-                            ? "border-[var(--accent)] bg-[var(--s2,var(--secondary))]"
+                            ? "border-[var(--brand-accent)] bg-[var(--s2,var(--secondary))]"
                             : "border-[var(--line,var(--border))] bg-[var(--sunk,var(--panel))] hover:border-[var(--line-2,var(--border))]"
                         }`}
                       >
@@ -350,10 +357,11 @@ export function BotTemplatesModal({
                       key={tpl.templateId}
                       type="button"
                       data-testid={`template-list-item-${tpl.templateId}`}
+                      aria-pressed={selected}
                       onClick={() => setSelectedItemKey(`tpl:${tpl.templateId}`)}
                       className={`flex items-start gap-2.5 rounded-[12px] border p-3 text-left transition ${
                         selected
-                          ? "border-[var(--accent)] bg-[var(--s2,var(--secondary))]"
+                          ? "border-[var(--brand-accent)] bg-[var(--s2,var(--secondary))]"
                           : "border-[var(--line,var(--border))] bg-[var(--sunk,var(--panel))] hover:border-[var(--line-2,var(--border))]"
                       }`}
                     >

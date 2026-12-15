@@ -85,7 +85,7 @@ export function BotCreateSelectors({
               type="button"
               data-testid="add-exec-host-toggle"
               onClick={() => setAddingHost((v) => !v)}
-              className="text-[11px] font-medium text-[var(--accent)] hover:underline"
+              className="text-[length:var(--t-2xs)] font-medium text-[var(--brand-accent)] hover:underline"
             >
               + 호스트 추가
             </button>

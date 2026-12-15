@@ -131,6 +131,13 @@
 }
 
 :root,
+.dark,
+[data-theme="light"],
+[data-theme="dark"] {
+  --brand-accent: var(--ember);
+}
+
+:root,
 [data-theme="light"] {
   color-scheme: light;
 
