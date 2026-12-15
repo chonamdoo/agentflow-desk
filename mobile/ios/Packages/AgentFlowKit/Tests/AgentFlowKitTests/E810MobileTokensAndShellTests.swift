@@ -47,7 +47,7 @@ final class E810MobileTokensAndShellTests: XCTestCase {
         XCTAssertEqual(hex(AgentFlowPalette.light.accentTintInk), "#224b9b")
         XCTAssertEqual(
             AgentFlowPalette.light.agents.map { hex($0) },
-            ["#00768f", "#6f49b5", "#9a5a10", "#ad3b67", "#375bb5", "#0d6e3b", "#6945aa"]
+            ["#00768f", "#007a94", "#9a5a10", "#ad3b67", "#375bb5", "#0d6e3b", "#814712"]
         )
     }
 

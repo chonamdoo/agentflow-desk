@@ -579,11 +579,11 @@ pub const DARK_PALETTE: ThemePalette = ThemePalette {
     diff_hunk_bg: generated_tokens::palette::DARK.hl,
     ime_bg: rgba_hex(generated_tokens::palette::DARK.ring, 0x38),
     text_selection_bg: rgba_hex(generated_tokens::palette::DARK.ring, 0x44),
-    on_danger_fg: 0x211838,
+    on_danger_fg: 0x12151a,
     term_cursor: generated_tokens::palette::DARK.ember,
     ansi_16: [
-        0x282731, 0xff909d, 0x5cd9a3, 0xf6bf7a, 0x70cfe8, 0xb69af8, 0x70cfe8, 0xb7b4c5, 0x78748a,
-        0xffb4bd, 0x7ee6b7, 0xfad29e, 0x92ddf0, 0xc5adff, 0x98e3f4, 0xf4f2fa,
+        0x23272e, 0xff909d, 0x5cd9a3, 0xf6bf7a, 0x70cfe8, 0xf290a6, 0x70cfe8, 0xb0b8c5, 0x707886,
+        0xffb4bd, 0x7ee6b7, 0xfad29e, 0x92ddf0, 0xf7aebf, 0x98e3f4, 0xf2f4fa,
     ],
     agents: generated_tokens::palette::DARK.agents,
 };
@@ -647,8 +647,8 @@ pub const LIGHT_PALETTE: ThemePalette = ThemePalette {
     on_danger_fg: 0xffffff,
     term_cursor: generated_tokens::palette::LIGHT.ember,
     ansi_16: [
-        0x222031, 0xad344e, 0x147c57, 0x96540a, 0x1f6f8b, 0x6745bf, 0x1f6f8b, 0x625f73, 0x827e94,
-        0xbe353a, 0x19875e, 0xa86214, 0x2784a6, 0x8462dd, 0x2689ab, 0x4c2e86,
+        0x23272e, 0xad344e, 0x147c57, 0x96540a, 0x1f6f8b, 0xa8455e, 0x1f6f8b, 0x5d6573, 0x7c8492,
+        0xbe353a, 0x19875e, 0xa86214, 0x2784a6, 0xb85470, 0x2689ab, 0x2a3140,
     ],
     agents: generated_tokens::palette::LIGHT.agents,
 };
