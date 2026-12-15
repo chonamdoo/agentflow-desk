@@ -1290,6 +1290,7 @@ function ScopedBotsPage({
       if (!trimmed || runBusyByBotIdRef.current[botId]) return false;
       setBotRunBusy(botId, true);
       setDispatchError(null);
+      const authEpoch = getComposerDraftAuthEpoch();
       const clientMessageId =
         typeof crypto !== "undefined" && typeof crypto.randomUUID === "function"
           ? `web-${crypto.randomUUID()}`
@@ -1323,6 +1324,12 @@ function ScopedBotsPage({
             triggerRefresh();
           }
           return true;
+        }
+        if (outcome.kind === "error" && outcome.statusCode === 401) {
+          if (authEpoch === getComposerDraftAuthEpoch()) {
+            useConnectionStore.getState().setAuth("unauthorized");
+          }
+          return false;
         }
         if (!mountedRef.current) return false;
         if (outcome.kind === "error") {
