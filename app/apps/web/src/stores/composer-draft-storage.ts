@@ -7,7 +7,7 @@ import {
 } from "@codeden/contracts";
 import { z } from "zod";
 import { create } from "zustand";
-import { name as webPackage } from "../../package.json";
+import webPackage from "../../package.json" with { type: "json" };
 import type { ComposerAttachment, Draft } from "./composer";
 import { type DraftScope, useConnectionStore } from "./connection";
 import type { NewSessionDraft } from "./new-session";
@@ -103,7 +103,7 @@ function storage(): Storage | undefined {
   }
 }
 
-const legacyStorageScope = webPackage.slice(1, webPackage.indexOf("/"));
+const legacyStorageScope = webPackage.name.slice(1, webPackage.name.indexOf("/"));
 
 export function clearLegacyComposerLocalStorage(): void {
   try {
@@ -180,10 +180,7 @@ export function readScopedComposerDrafts(): DraftBundle | null {
     for (const item of draft.attachments) {
       const bytes = attachmentBytes(item.data);
       total += bytes;
-      if (
-        bytes > MAX_PERSISTED_ATTACHMENT_BYTES ||
-        total > MAX_PERSISTED_TOTAL_ATTACHMENT_BYTES
-      ) {
+      if (bytes > MAX_PERSISTED_ATTACHMENT_BYTES || total > MAX_PERSISTED_TOTAL_ATTACHMENT_BYTES) {
         removeEnvelope();
         return null;
       }
