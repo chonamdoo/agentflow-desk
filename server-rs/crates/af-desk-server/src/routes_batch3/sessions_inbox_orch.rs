@@ -2366,9 +2366,15 @@ pub async fn handle(
                     ) {
                         if reason.is_provider_contract_reason()
                             && !has_live_runner
+                            && current.archived_at.is_none()
+                            && current.status != "archived"
                             && let Some((q_thread, q_turn, _, _)) =
                                 db.next_queued_session_turn_with_attachments(&sid_c)?
+                            && db.turn_subscription_model(&sid_c, &q_turn)?.is_none()
                         {
+                            crate::policy_shadow::take_queued_turn_provenance_db(
+                                db, &sid_c, &q_turn,
+                            );
                             db.fail_session_turn(
                                 &sid_c,
                                 &q_thread,
@@ -2484,7 +2490,10 @@ pub async fn handle(
                             ctx.skip_csp,
                         )
                     }
-                    Err(err) => db_error_response(err, &b1),
+                    Err(err) => {
+                        sync_db_events_and_notify(ctx.db, ctx.realtime).await;
+                        db_error_response(err, &b1)
+                    }
                 });
             }
             if let Some(qrest) = action.strip_prefix("queue") {

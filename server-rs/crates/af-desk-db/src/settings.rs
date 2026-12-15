@@ -2367,7 +2367,7 @@ fn resolve_session_account_id(
                 && acc
                     .get("providerKind")
                     .and_then(Value::as_str)
-                    .is_some_and(|pk| normalize_provider_id(pk) == norm_provider)
+                    .is_some_and(|pk| normalize_provider_id(pk).eq_ignore_ascii_case(norm_provider))
         })
         .collect();
     let highest_priority = matching_enabled
@@ -2934,6 +2934,24 @@ mod tests {
         )
         .expect("archived cross provider account is kept for the execution policy");
         assert_eq!(archived_cross["accountId"], "agy-acc-archived");
+
+        db.create_provider_account(&json!({
+            "id": "claude-acc-upper",
+            "providerKind": "Claude",
+            "label": "Claude Upper",
+            "enabled": true
+        }))
+        .expect("create upper-case kind");
+        let upper_same = resolve_session_body_with_enabled_provider(
+            &db,
+            &dir,
+            "agent",
+            None,
+            None,
+            &json!({ "provider": "claude", "accountId": "claude-acc-upper" }),
+        )
+        .expect("case-variant same provider account is kept");
+        assert_eq!(upper_same["accountId"], "claude-acc-upper");
 
         let _ = fs::remove_dir_all(&dir);
     }
