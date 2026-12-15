@@ -3024,6 +3024,23 @@
   color: var(--fg3);
 }
 
+@media (forced-colors: none) {
+  select:not([multiple], [aria-hidden="true"], .appearance-none):is(:not([size]), [size="1"]) {
+    appearance: none;
+    padding-inline-end: calc(var(--s3u) + var(--s4u) + var(--s2_5u));
+    text-overflow: ellipsis;
+    background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' style='color-scheme:light dark'%3E%3Cpath d='m6 9 6 6 6-6' fill='none' stroke='CanvasText' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E");
+    background-position: right var(--s3u) center;
+    background-repeat: no-repeat;
+    background-size: var(--s4u) var(--s4u);
+
+    &[dir="rtl"],
+    [dir="rtl"] &:not([dir="ltr"]) {
+      background-position: left var(--s3u) center;
+    }
+  }
+}
+
 @media (pointer: coarse) {
   [data-slot="button"],
   button[data-variant][data-size],
