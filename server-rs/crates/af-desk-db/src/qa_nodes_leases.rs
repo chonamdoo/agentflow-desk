@@ -362,38 +362,6 @@ pub fn rearm_qa_leases_on_conn(conn: &Connection) -> Result<usize, DbError> {
     Ok(updated)
 }
 
-fn settle_cancel_requested_unknown_on_conn(
-    conn: &Connection,
-    lease_id: &str,
-    now: &str,
-) -> Result<(), DbError> {
-    with_write_tx(conn, |tx| {
-        let changed = tx.execute(
-            "UPDATE qa_attempts
-             SET state = 'cancelled',
-                 verdict = NULL,
-                 code = NULL,
-                 reason_code = NULL,
-                 device_id = NULL,
-                 lease_id = NULL,
-                 leased_by_node_id = NULL,
-                 lease_granted_at = NULL,
-                 lease_expires_mono_ms = NULL,
-                 updated_at = ?1
-             WHERE lease_id = ?2 AND state IN ('running', 'unknown')
-               AND stop_requested_at IS NOT NULL",
-            params![now, lease_id],
-        )?;
-        if changed == 1 {
-            tx.execute(
-                "UPDATE qa_job_leases SET state = 'released', released_at = ?1 WHERE lease_id = ?2",
-                params![now, lease_id],
-            )?;
-        }
-        Ok(())
-    })
-}
-
 pub(crate) fn sweep_expired_qa_leases_on_conn(
     conn: &Connection,
     current_mono_ms: i64,
@@ -2514,7 +2482,6 @@ impl DeskDb {
             }
             let mut expired_at_commit = false;
             let mut expired_sweep_mono = pre_mono;
-            let mut settle_cancel_lease: Option<String> = None;
             let tx_res = with_write_tx(conn, |tx| {
                 let commit_mono = override_mono_ms.unwrap_or_else(now_mono_ms);
                 let Some(row) = find_attempt_for_lease_action(
@@ -2590,13 +2557,6 @@ impl DeskDb {
                             message: "QA attempt is already cancelled".to_string(),
                         });
                     }
-                    if row.state == "unknown" && row.stop_requested_at.is_some() {
-                        settle_cancel_lease = Some(supplied_lid.to_string());
-                        return Err(DbError::Conflict {
-                            code: "attempt_cancelled",
-                            message: "QA attempt cancel was requested".to_string(),
-                        });
-                    }
                     if row.state == "unknown" {
                         return Err(DbError::Conflict {
                             code: "stale_lease",
@@ -2659,13 +2619,6 @@ impl DeskDb {
                     )? {
                         expired_at_commit = true;
                         expired_sweep_mono = commit_mono;
-                        if row.stop_requested_at.is_some() {
-                            settle_cancel_lease = Some(active_lid.to_string());
-                            return Err(DbError::Conflict {
-                                code: "attempt_cancelled",
-                                message: "QA attempt cancel was requested".to_string(),
-                            });
-                        }
                         return Err(DbError::Conflict {
                             code: "stale_lease",
                             message: "QA attempt lease has expired".to_string(),
@@ -2856,9 +2809,6 @@ impl DeskDb {
             });
             if expired_at_commit {
                 let _ = sweep_expired_qa_leases_on_conn(conn, expired_sweep_mono);
-            }
-            if let Some(lid) = settle_cancel_lease.as_deref() {
-                settle_cancel_requested_unknown_on_conn(conn, lid, &now)?;
             }
             let (rid, plat, att) = tx_res?;
             get_qa_attempt_on_conn(conn, &rid, &plat, att)

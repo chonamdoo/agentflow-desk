@@ -217,7 +217,7 @@ fn result_reported_before_cancel_ack_wins_and_later_ack_is_rejected() {
 }
 
 #[test]
-fn returning_node_report_settles_cancel_requested_unknown_attempt_as_cancelled() {
+fn returning_node_report_on_cancel_requested_unknown_attempt_is_stale_and_stays_unknown() {
     let db = open_mem();
     register_node(&db);
     let lease_id = start_running(&db, "req-cancel-restart");
@@ -252,16 +252,26 @@ fn returning_node_report_settles_cancel_requested_unknown_attempt_as_cancelled()
     assert!(matches!(
         report(&recovery),
         Err(DbError::Conflict {
-            code: "attempt_cancelled",
+            code: "stale_lease",
             ..
         })
     ));
-    let settled = db
+    let pending = db
         .get_qa_request("req-cancel-restart")
-        .expect("get settled");
-    assert_eq!(settled["attempts"][0]["state"], "cancelled");
-    assert!(settled["attempts"][0]["verdict"].is_null());
-    assert!(settled["attempts"][0]["cancelRequestedAt"].is_string());
+        .expect("get pending");
+    assert_eq!(pending["attempts"][0]["state"], "unknown");
+    assert!(pending["attempts"][0]["cancelRequestedAt"].is_string());
+
+    let acked = db
+        .cancel_ack_qa_job_lease(
+            Some("req-cancel-restart"),
+            Some("android"),
+            Some(1),
+            &json!({ "leaseId": lease_id, "nodeId": NODE }),
+        )
+        .expect("cancel-ack after rejected report");
+    assert_eq!(acked["state"], "cancelled");
+    assert!(acked["verdict"].is_null());
 }
 
 #[test]
@@ -343,7 +353,7 @@ fn user_cancel_keeps_immediate_paths_for_queued_and_leased_and_rejects_reported(
 }
 
 #[test]
-fn report_whose_lease_expires_at_commit_settles_pending_cancel() {
+fn report_whose_lease_expires_at_commit_is_stale_and_keeps_pending_cancel() {
     let db = open_mem();
     register_node(&db);
     let lease_id = start_running(&db, "req-cancel-commit");
@@ -366,11 +376,12 @@ fn report_whose_lease_expires_at_commit_settles_pending_cancel() {
     assert!(matches!(
         late,
         Err(DbError::Conflict {
-            code: "attempt_cancelled",
+            code: "stale_lease",
             ..
         })
     ));
     let after = db.get_qa_request("req-cancel-commit").expect("get after");
-    assert_eq!(after["attempts"][0]["state"], "cancelled");
-    assert!(after["attempts"][0]["verdict"].is_null());
+    assert_eq!(after["attempts"][0]["state"], "unknown");
+    assert!(after["attempts"][0]["cancelRequestedAt"].is_string());
+    assert_ne!(after["attempts"][0]["verdict"], "BLOCKED");
 }
