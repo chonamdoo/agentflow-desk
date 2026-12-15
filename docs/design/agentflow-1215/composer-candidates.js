@@ -11,6 +11,7 @@ function mountComposerCandidates() {
   css.textContent = `
 #af-candidates{position:fixed;z-index:9999;overflow:auto;overscroll-behavior:contain;background:var(--af-s1);color:var(--af-fg);box-sizing:border-box;border:var(--af-border_hairline) solid var(--af-line2);border-radius:var(--af-r_lg);padding:var(--af-s1u)}
 #af-candidates[hidden]{display:none!important}
+#af-candidates:before{content:attr(aria-label);display:block;padding:var(--af-s1_5u) var(--af-s3u);font-size:var(--af-type_ui);font-weight:600;color:var(--af-fg2);border-bottom:var(--af-border_hairline) solid var(--af-line)}
 #af-candidates button{width:100%;height:auto;min-height:var(--af-control_lg);display:flex;gap:var(--af-s2_5u);justify-content:start;align-items:center;background:transparent;padding:var(--af-s2u) var(--af-s3u);color:inherit;border:0;border-radius:var(--af-r_md);font:inherit;font-size:var(--af-type_body);text-align:left;white-space:normal;overflow-wrap:anywhere;cursor:pointer}
 #af-candidates button[aria-selected=true]{background:var(--af-s3);font-weight:600}
 #af-candidates button:before{content:attr(data-prefix);font-weight:600;color:var(--af-fg2);font-size:var(--af-type_title);width:var(--af-icon_md);text-align:center}
@@ -48,7 +49,8 @@ function mountComposerCandidates() {
     const active = menu.children[selected];
     Array.from(menu.children).forEach((b) => b.setAttribute("aria-selected", String(b === active)));
     field.setAttribute("aria-activedescendant", active.id);
-    if (active.offsetTop < menu.scrollTop) menu.scrollTop = active.offsetTop;
+    if (selected === 0) menu.scrollTop = 0;
+    else if (active.offsetTop < menu.scrollTop) menu.scrollTop = active.offsetTop;
     else if (active.offsetTop + active.offsetHeight > menu.scrollTop + menu.clientHeight)
       menu.scrollTop = active.offsetTop + active.offsetHeight - menu.clientHeight;
   }
@@ -101,6 +103,7 @@ function mountComposerCandidates() {
     if (!prefix) return close();
     const symbol = prefix[1],
       q = prefix[2].toLowerCase();
+    const projectFiles = t.closest(".composer.deskBox,.phone .composer") && typeof samples !== "undefined";
     const sources = t.dataset.audience
       ? [t.dataset.audience.split("|"), ["PR 리뷰 체크리스트", "버그 조사", "UI 디자인", "일정 정리"]]
       : t.id === "prompt"
@@ -108,7 +111,7 @@ function mountComposerCandidates() {
             ["신청 검토", "딥 드릴"],
             ["리뷰", "요약"],
           ]
-        : t.closest(".composer.deskBox,.phone .composer") && typeof samples !== "undefined"
+        : projectFiles
           ? [
               ["README.md", "package.json"],
               ["write-for-work", "code-review"],
@@ -136,7 +139,14 @@ function mountComposerCandidates() {
     field = t;
     end = t.selectionStart;
     start = end - prefix[2].length - 1;
-    menu.setAttribute("aria-label", symbol === "@" ? "멘션" : "스킬");
+    const category = symbol === "/"
+      ? "명령어 및 스킬"
+      : bots
+        ? "봇"
+        : projectFiles && !t.dataset.audience && t.id !== "prompt"
+          ? "파일"
+          : "멘션";
+    menu.setAttribute("aria-label", category);
     t.setAttribute("aria-controls", menu.id);
     menu.replaceChildren(
       ...items.map((v, i) => {
