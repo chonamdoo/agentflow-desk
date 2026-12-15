@@ -209,7 +209,7 @@ fun BoardScreen(
             }
             return@ScreenList
         }
-        if (view == null) {
+        if (view == null || approvalReadState == ApprovalScreenReadState.Loading) {
             item {
                 DsCard(contentPadding = 18) {
                     Row(

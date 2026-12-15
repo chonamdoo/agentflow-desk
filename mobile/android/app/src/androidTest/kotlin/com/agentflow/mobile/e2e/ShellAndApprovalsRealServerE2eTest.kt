@@ -5,9 +5,6 @@ import android.content.Intent
 import android.net.Uri
 import android.util.Log
 import android.view.accessibility.AccessibilityManager
-import androidx.compose.ui.semantics.SemanticsNode
-import androidx.compose.ui.semantics.SemanticsProperties
-import androidx.compose.ui.semantics.getOrNull
 import androidx.compose.ui.test.SemanticsNodeInteraction
 import androidx.compose.ui.test.assertCountEquals
 import androidx.compose.ui.test.assertIsDisplayed
@@ -25,7 +22,6 @@ import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.test.onFirst
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
-import androidx.compose.ui.test.onRoot
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollTo
 import androidx.compose.ui.test.performScrollToNode
@@ -80,7 +76,7 @@ class ShellAndApprovalsRealServerE2eTest {
                     waitForNode("봇", 20_000L),
             )
             assertTrue(
-                "Home screen must show live connected status, canonical title, auth-expired lock/reason, 2 starter cards, and integrated composer controls",
+                "Home screen must show live connected status, canonical title, auth-expired lock/reason, 3 starter rows, and integrated composer controls",
                 waitForCondition(25_000L) {
                     hasAnyNodeWithText("연결됨") &&
                         !hasAnyNodeWithText("재연결 필요") &&
@@ -277,8 +273,9 @@ class ShellAndApprovalsRealServerE2eTest {
             composeRule.waitForIdle()
             scrollToAndClick("거절 보내기")
             val rejectToastSeen = waitForCondition(8_000L) { hasSubstringNode("접수했습니다") }
-            Log.i("ShellApprovalsE2E", "reject_toast_seen=$rejectToastSeen labels=${safeVisibleLabels()}")
+            Log.i("ShellApprovalsE2E", "reject_toast_seen=$rejectToastSeen")
             assertTrue("Rejecting approval must show '접수했습니다' feedback snackbar", rejectToastSeen)
+            val rejectShownAt = composeRule.mainClock.currentTime
             assertTrue(
                 "Rejected approval must leave pending state",
                 waitForCondition(25_000L) {
@@ -293,11 +290,10 @@ class ShellAndApprovalsRealServerE2eTest {
                     hasAnyNodeWithText("확인 1") && hasSubstringNode("file.edit")
                 },
             )
+            assertTrue("Feedback must still be showing immediately before switching tabs", hasSubstringNode("접수했습니다"))
             clickTab("홈")
-            assertTrue(
-                "Switching to Home tab must leave zero stale '접수했습니다' snackbar",
-                waitForCondition(8_000L) { !hasSubstringNode("접수했습니다") },
-            )
+            assertTrue("Tab switch must beat the 4s natural dismissal", composeRule.mainClock.currentTime - rejectShownAt < 4_000L)
+            composeRule.onAllNodesWithText("접수했습니다", substring = true).assertCountEquals(0)
             clickTab("확인")
             assertTrue(
                 "Returning to Confirm tab must still show file.edit",
@@ -307,23 +303,22 @@ class ShellAndApprovalsRealServerE2eTest {
             scrollToAndClickSubstring("file.edit")
             val darkFileEditReady = waitForCondition(15_000L) {
                 hasAnyNodeWithText("파일 변경 승인 대기") &&
-                    hasSubstringNode("README.md") &&
+                    hasSubstringNode("README.md 한 파일을 수정합니다") &&
                     hasAnyNodeWithText("승인")
             }
             val darkHasTitle = hasAnyNodeWithText("파일 변경 승인 대기")
             val darkHasTarget = hasSubstringNode("README.md")
             val darkHasExplanation = hasSubstringNode("README.md 한 파일을 수정합니다")
             val darkHasApprove = hasAnyNodeWithText("승인")
-            val darkLabels = safeVisibleLabels()
             Log.i(
                 "ShellApprovalsE2E",
-                "stage=dark_file_edit_detail ready=$darkFileEditReady hasTitle=$darkHasTitle hasTargetReadme=$darkHasTarget hasExplanation=$darkHasExplanation hasApproveBtn=$darkHasApprove labels=$darkLabels",
+                "stage=dark_file_edit_detail ready=$darkFileEditReady hasTitle=$darkHasTitle hasTargetReadme=$darkHasTarget hasExplanation=$darkHasExplanation hasApproveBtn=$darkHasApprove",
             )
             if (!darkFileEditReady) {
                 runCatching { postControl(ctrlUrl, "/__test_ctrl/capture?name=fail-dark-file-edit-detail") }
             }
             assertTrue(
-                "Dark local file-change approval detail missing predicates: hasTitle=$darkHasTitle hasTargetReadme=$darkHasTarget hasExplanation=$darkHasExplanation hasApproveBtn=$darkHasApprove labels=$darkLabels",
+                "Dark local file-change approval detail missing predicates: hasTitle=$darkHasTitle hasTargetReadme=$darkHasTarget hasExplanation=$darkHasExplanation hasApproveBtn=$darkHasApprove",
                 darkFileEditReady,
             )
             Thread.sleep(500L)
@@ -346,23 +341,22 @@ class ShellAndApprovalsRealServerE2eTest {
             scrollToAndClickSubstring("file.edit")
             val lightFileEditReady = waitForCondition(15_000L) {
                 hasAnyNodeWithText("파일 변경 승인 대기") &&
-                    hasSubstringNode("README.md") &&
+                    hasSubstringNode("README.md 한 파일을 수정합니다") &&
                     hasAnyNodeWithText("승인")
             }
             val lightHasTitle = hasAnyNodeWithText("파일 변경 승인 대기")
             val lightHasTarget = hasSubstringNode("README.md")
             val lightHasExplanation = hasSubstringNode("README.md 한 파일을 수정합니다")
             val lightHasApprove = hasAnyNodeWithText("승인")
-            val lightLabels = safeVisibleLabels()
             Log.i(
                 "ShellApprovalsE2E",
-                "stage=light_file_edit_detail ready=$lightFileEditReady hasTitle=$lightHasTitle hasTargetReadme=$lightHasTarget hasExplanation=$lightHasExplanation hasApproveBtn=$lightHasApprove labels=$lightLabels",
+                "stage=light_file_edit_detail ready=$lightFileEditReady hasTitle=$lightHasTitle hasTargetReadme=$lightHasTarget hasExplanation=$lightHasExplanation hasApproveBtn=$lightHasApprove",
             )
             if (!lightFileEditReady) {
                 runCatching { postControl(ctrlUrl, "/__test_ctrl/capture?name=fail-light-file-edit-detail") }
             }
             assertTrue(
-                "Light local file-change approval detail missing predicates: hasTitle=$lightHasTitle hasTargetReadme=$lightHasTarget hasExplanation=$lightHasExplanation hasApproveBtn=$lightHasApprove labels=$lightLabels",
+                "Light local file-change approval detail missing predicates: hasTitle=$lightHasTitle hasTargetReadme=$lightHasTarget hasExplanation=$lightHasExplanation hasApproveBtn=$lightHasApprove",
                 lightFileEditReady,
             )
             Thread.sleep(500L)
@@ -378,7 +372,7 @@ class ShellAndApprovalsRealServerE2eTest {
             ) ?: 4_000
             Log.i(
                 "ShellApprovalsE2E",
-                "approve_toast_seen=$approveToastSeen shownComposeClockMs=$shownComposeClockMs recommendedShortMs=$recommendedShortMs labels=${safeVisibleLabels()}",
+                "approve_toast_seen=$approveToastSeen shownComposeClockMs=$shownComposeClockMs recommendedShortMs=$recommendedShortMs",
             )
             assertTrue("Approving must display '접수했습니다' feedback snackbar", approveToastSeen)
             assertTrue(
@@ -403,14 +397,14 @@ class ShellAndApprovalsRealServerE2eTest {
             val presentAfterAdvance = hasSubstringNode("접수했습니다")
             Log.i(
                 "ShellApprovalsE2E",
-                "same_confirm_compose_clock shownMs=$shownComposeClockMs beforeAdvanceMs=$confirmBeforeAdvanceClockMs afterAdvanceMs=$confirmAfterAdvanceClockMs deltaMs=${confirmAfterAdvanceClockMs - confirmBeforeAdvanceClockMs} recommendedShortMs=$recommendedShortMs presentBefore=$presentBeforeAdvance presentAfter=$presentAfterAdvance labels=${safeVisibleLabels()}",
+                "same_confirm_compose_clock shownMs=$shownComposeClockMs beforeAdvanceMs=$confirmBeforeAdvanceClockMs afterAdvanceMs=$confirmAfterAdvanceClockMs deltaMs=${confirmAfterAdvanceClockMs - confirmBeforeAdvanceClockMs} recommendedShortMs=$recommendedShortMs presentBefore=$presentBeforeAdvance presentAfter=$presentAfterAdvance",
             )
             assertTrue(
                 "Compose clock must advance by at least recommendedShortMs ($recommendedShortMs ms)",
                 confirmAfterAdvanceClockMs - confirmBeforeAdvanceClockMs >= recommendedShortMs.toLong(),
             )
             assertFalse(
-                "Approval snackbar must naturally auto-dismiss on the SAME Confirm tab via Compose clock without switching tabs (labels=${safeVisibleLabels()})",
+                "Approval snackbar must naturally auto-dismiss on the SAME Confirm tab via Compose clock without switching tabs",
                 presentAfterAdvance,
             )
             composeRule.onAllNodesWithText("접수했습니다", substring = true).assertCountEquals(0)
@@ -420,7 +414,7 @@ class ShellAndApprovalsRealServerE2eTest {
 
             clickTab("홈")
             assertTrue(
-                "Light Home screen must show live connected status, auth-expired lock/reason, 2 starter cards, and zero transient snackbar",
+                "Light Home screen must show live connected status, auth-expired lock/reason, 3 starter rows, and zero transient snackbar",
                 waitForCondition(25_000L) {
                     hasAnyNodeWithText("연결됨") &&
                         !hasAnyNodeWithText("재연결 필요") &&
@@ -495,7 +489,7 @@ class ShellAndApprovalsRealServerE2eTest {
             hasAnyNodeWithText("권한 등록") || hasAnyNodeWithText("연결하지 못했습니다") || hasAnyNodeWithText("연결됨")
         }
         if (hasAnyNodeWithText("연결하지 못했습니다")) {
-            throw AssertionError("Pairing failed against real server (labels=${safeVisibleLabels()})")
+            throw AssertionError("Pairing failed against real server")
         }
         if (hasAnyNodeWithText("권한 등록")) {
             val doneBtn = waitForAnyScrollableText(listOf("완료", "생체 인증 없이 완료"), timeoutMs = 15_000L)
@@ -548,7 +542,7 @@ class ShellAndApprovalsRealServerE2eTest {
         try {
             composeRule.waitUntil(timeoutMillis = timeoutMs) { hasAnyNodeWithText(text) }
         } catch (err: Throwable) {
-            throw AssertionError("Timed out waiting for text='$text' (labels=${safeVisibleLabels()})", err)
+            throw AssertionError("Timed out waiting for text='$text'", err)
         }
     }
 
@@ -593,7 +587,7 @@ class ShellAndApprovalsRealServerE2eTest {
             }
             Thread.sleep(250L)
         }
-        throw AssertionError("Timed out waiting for any of $candidates (labels=${safeVisibleLabels()})")
+        throw AssertionError("Timed out waiting for any of $candidates")
     }
 
     private fun scrollToAndClick(text: String) {
@@ -649,41 +643,15 @@ class ShellAndApprovalsRealServerE2eTest {
             "afdesk-pair://",
             "Bearer ",
         )
-        val joined = safeVisibleLabels().joinToString(" | ").lowercase()
         for (token in forbidden) {
-            assertFalse("Raw error/secret token '$token' leaked in UI", joined.contains(token.lowercase()))
+            val inText = composeRule.onAllNodesWithText(token, substring = true, ignoreCase = true).fetchSemanticsNodes().isNotEmpty()
+            val inDescription = composeRule.onAllNodesWithContentDescription(token, substring = true, ignoreCase = true).fetchSemanticsNodes().isNotEmpty()
+            assertFalse("Raw network diagnostic or credential marker visible in UI", inText || inDescription)
         }
     }
 
     private fun logSafeScreen(stage: String) {
-        Log.i("ShellApprovalsE2E", "stage=$stage labels=${safeVisibleLabels()}")
+        Log.i("ShellApprovalsE2E", "stage=$stage")
     }
 
-    private fun safeVisibleLabels(): List<String> = runCatching {
-        val labels = linkedSetOf<String>()
-        fun walk(node: SemanticsNode) {
-            node.config.getOrNull(SemanticsProperties.Text)?.forEach { item ->
-                sanitizeLabel(item.text)?.let(labels::add)
-            }
-            node.config.getOrNull(SemanticsProperties.ContentDescription)?.forEach { desc ->
-                sanitizeLabel(desc)?.let(labels::add)
-            }
-            node.children.forEach(::walk)
-        }
-        walk(composeRule.onRoot(useUnmergedTree = true).fetchSemanticsNode())
-        labels.take(25)
-    }.getOrDefault(emptyList())
-
-    private fun sanitizeLabel(raw: String): String? {
-        val trimmed = raw.trim()
-        if (trimmed.isEmpty()) return null
-        val lower = trimmed.lowercase()
-        if ("afdesk-pair://" in lower || "agentflow://" in lower || "bearer " in lower || "127.0.0.1" in lower) {
-            return "<redacted>"
-        }
-        if (Regex("^[0-9a-f]{4}(-[0-9a-f]{4})+$").matches(lower)) {
-            return "<redacted-code>"
-        }
-        return trimmed.take(40)
-    }
 }

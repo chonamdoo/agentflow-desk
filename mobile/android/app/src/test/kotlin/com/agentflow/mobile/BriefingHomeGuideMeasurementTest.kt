@@ -3,10 +3,13 @@ package com.agentflow.mobile
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.width
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.unit.Density
 import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.test.assertCountEquals
 import androidx.compose.ui.test.assertIsDisplayed
@@ -113,23 +116,28 @@ class BriefingHomeGuideMeasurementTest {
     fun homeGuideIsolatesSelectedProjectChecksTouchTargetsAndFillsBothExamplesWithFocusAndNoSend() {
         var dark by mutableStateOf(true)
         var draft by mutableStateOf("")
-        var isSending by mutableStateOf(false)
+        var canReadMaterials by mutableStateOf(false)
+        var materialKind = "code"
+        var materialReads = 0
+        var snapshotTime by mutableStateOf("2026-12-13T00:00:00Z")
         var selectedProjectId by mutableStateOf<String?>("proj-1")
         var sendCount = 0
         val openedSessions = mutableListOf<Triple<String, String, String>>()
         val projects = seededProjects()
+        val home = loadedHome()
         val example1 = "첫 문장 써 보기"
         val example2 = "순서 정하기"
 
         composeRule.setContent {
-            AgentFlowTheme(darkTheme = dark) {
-                Box(modifier = Modifier.width(360.dp).height(740.dp)) {
+            val density = LocalDensity.current
+            CompositionLocalProvider(LocalDensity provides Density(density.density, if (dark) 1f else 1.5f)) {
+                AgentFlowTheme(darkTheme = dark) {
                     BriefingScreen(
-                        home = loadedHome(),
+                        modifier = Modifier.width(360.dp).height(740.dp),
+                        home = home.copy(snapshot = home.snapshot?.copy(projectMaterialsAvailable = canReadMaterials, generatedAt = snapshotTime)),
                         state = BriefingUiState(
                             selectedProjectId = selectedProjectId,
                             input = draft,
-                            isSending = isSending,
                         ),
                         unreadCount = 0,
                         pendingConfirmCount = 0,
@@ -145,6 +153,10 @@ class BriefingHomeGuideMeasurementTest {
                         onOpenApprovals = {},
                         activeScope = "mobile:standard",
                         projects = projects,
+                        onReadMaterialKind = { _, id ->
+                            materialReads++
+                            if (id == "proj-1") materialKind else null
+                        },
                         onOpenProjectSession = { pid, name, sid ->
                             openedSessions.add(Triple(pid, name, sid))
                         },
@@ -156,7 +168,6 @@ class BriefingHomeGuideMeasurementTest {
         for (isDark in listOf(true, false)) {
             dark = isDark
             draft = ""
-            isSending = false
             selectedProjectId = "proj-1"
             composeRule.waitForIdle()
 
@@ -191,6 +202,26 @@ class BriefingHomeGuideMeasurementTest {
         draft = ""
         composeRule.onNodeWithText(example2).performScrollTo().performClick()
         assertEquals("우선순위를 정할 수 있도록 핵심 기준을 정리해 주세요.", draft)
+        assertEquals(0, materialReads)
+        val variants = mapOf("document" to "polish-writing", "notes" to "check-preparations", "code" to "review-change",
+            "data" to "summarize-data", "other" to "neutral-first-line")
+        for ((kind, tag) in variants) {
+            materialKind = kind
+            canReadMaterials = true
+            composeRule.onNodeWithTag("home-starter-row-$tag").performScrollTo().assertIsDisplayed()
+            canReadMaterials = false
+            composeRule.onNodeWithTag("home-starter-row-neutral-first-line").performScrollTo().assertIsDisplayed()
+        }
+        assertEquals(variants.size, materialReads)
+        materialKind = "code"
+        canReadMaterials = true
+        composeRule.onNodeWithTag("home-starter-row-review-change").performScrollTo().assertIsDisplayed()
+        materialKind = "other"
+        snapshotTime = "2026-12-13T00:00:15Z"
+        composeRule.onNodeWithTag("home-starter-row-neutral-first-line").performScrollTo().assertIsDisplayed()
+        selectedProjectId = "proj-2"
+        composeRule.onNodeWithTag("home-starter-row-neutral-first-line").performScrollTo().assertIsDisplayed()
+        composeRule.onAllNodesWithText("변경 검토하기").assertCountEquals(0)
         selectedProjectId = null
         composeRule.onNodeWithText("프로젝트 이어가기").performScrollTo().performClick()
         composeRule.onNodeWithText("닫기").performClick()

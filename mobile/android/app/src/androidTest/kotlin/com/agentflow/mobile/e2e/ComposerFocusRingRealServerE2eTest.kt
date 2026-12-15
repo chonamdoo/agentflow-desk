@@ -8,7 +8,6 @@ import android.net.Uri
 import android.util.Log
 import androidx.compose.ui.graphics.asAndroidBitmap
 import androidx.compose.ui.graphics.toArgb
-import androidx.compose.ui.semantics.SemanticsNode
 import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.semantics.getOrNull
 import androidx.compose.ui.test.SemanticsNodeInteraction
@@ -136,7 +135,7 @@ class ComposerFocusRingRealServerE2eTest {
         }
         logSafeScreen("step4_registration_outcome")
         if (hasAnyNodeWithText("연결하지 못했습니다")) {
-            throw AssertionError("Pairing failed against real server during registration step (labels=${safeVisibleLabels()})")
+            throw AssertionError("Pairing failed against real server during registration step")
         }
         if (hasAnyNodeWithText("권한 등록")) {
             val doneBtn = waitForAnyScrollableText(listOf("완료", "생체 인증 없이 완료"), timeoutMs = 15_000L)
@@ -162,7 +161,7 @@ class ComposerFocusRingRealServerE2eTest {
             }
             Thread.sleep(250L)
         }
-        throw AssertionError("Composer field not visible after pairing (labels=${safeVisibleLabels()})")
+        throw AssertionError("Composer field not visible after pairing")
     }
 
     private fun hasAnyNodeWithText(text: String): Boolean =
@@ -179,7 +178,7 @@ class ComposerFocusRingRealServerE2eTest {
                 hasAnyNodeWithText(text)
             }
         } catch (err: Throwable) {
-            throw AssertionError("Timed out waiting for text='$text' (labels=${safeVisibleLabels()})", err)
+            throw AssertionError("Timed out waiting for text='$text'", err)
         }
     }
 
@@ -234,7 +233,7 @@ class ComposerFocusRingRealServerE2eTest {
             }
             Thread.sleep(250L)
         }
-        throw AssertionError("Timed out waiting for any of $labels (labels=${safeVisibleLabels()})")
+        throw AssertionError("Timed out waiting for any of $labels")
     }
 
     private fun scrollToAndClick(label: String) {
@@ -263,45 +262,7 @@ class ComposerFocusRingRealServerE2eTest {
     }
 
     private fun logSafeScreen(stage: String) {
-        Log.i("Rep1E2e", "stage=$stage labels=${safeVisibleLabels()}")
-    }
-
-    private fun safeVisibleLabels(): List<String> {
-        val root = runCatching { composeRule.onRoot(useUnmergedTree = true).fetchSemanticsNode() }.getOrNull()
-            ?: return emptyList()
-        val out = LinkedHashSet<String>()
-        fun walk(node: SemanticsNode) {
-            if (out.size >= 14) return
-            node.config.getOrNull(SemanticsProperties.Text)?.forEach { item ->
-                sanitizeLabel(item.text)?.let { out.add(it) }
-            }
-            node.config.getOrNull(SemanticsProperties.ContentDescription)?.forEach { desc ->
-                sanitizeLabel(desc)?.let { out.add(it) }
-            }
-            for (child in node.children) {
-                walk(child)
-            }
-        }
-        walk(root)
-        return out.toList()
-    }
-
-    private fun sanitizeLabel(raw: String): String? {
-        val trimmed = raw.trim()
-        if (trimmed.isEmpty() || trimmed.length > 48) return null
-        val lower = trimmed.lowercase()
-        if (
-            lower.contains("agentflow://") ||
-            lower.contains("http://") ||
-            lower.contains("https://") ||
-            lower.contains("token") ||
-            lower.contains("bearer") ||
-            lower.contains("code=") ||
-            SENSITIVE_CODE_REGEX.containsMatchIn(trimmed)
-        ) {
-            return null
-        }
-        return trimmed
+        Log.i("Rep1E2e", "stage=$stage")
     }
 
     private data class BorderStripSample(
@@ -340,7 +301,4 @@ class ComposerFocusRingRealServerE2eTest {
         return BorderStripSample(pixels = pixels, width = width, height = height)
     }
 
-    companion object {
-        private val SENSITIVE_CODE_REGEX = Regex("[0-9A-Fa-f]{4,}|[0-9A-Fa-f]{3}\\s*[-—–]\\s*[0-9A-Fa-f]{3}")
-    }
 }

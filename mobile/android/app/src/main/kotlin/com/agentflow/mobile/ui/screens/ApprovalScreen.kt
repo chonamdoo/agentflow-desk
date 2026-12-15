@@ -298,7 +298,7 @@ internal fun HomeUiState.approvalReadState(): ApprovalScreenReadState {
             kind = ApprovalReadFailureKind.OFFLINE,
             message = currentError,
         )
-        currentSnapshot == null -> ApprovalScreenReadState.Loading
+        currentSnapshot == null || (isLoading && connectionLost) -> ApprovalScreenReadState.Loading
         else -> when (val feed = currentSnapshot.approvalFeedState) {
             is ApprovalFeedState.Loaded -> ApprovalScreenReadState.Authoritative
             is ApprovalFeedState.Error -> ApprovalScreenReadState.Error(
@@ -319,7 +319,7 @@ internal fun resolveApprovalDetailReadState(
     inboxReadState == ApprovalScreenReadState.AuthExpired -> inboxReadState
     homeState.authExpired -> ApprovalScreenReadState.AuthExpired
     homeState.activeHost == null -> ApprovalScreenReadState.Disconnected
-    homeState.errorMessage != null -> homeState.approvalReadState()
+    homeState.errorMessage != null || homeState.connectionLost -> homeState.approvalReadState()
     inboxReadState == ApprovalScreenReadState.Loading && homeState.snapshot != null -> homeState.approvalReadState()
     else -> inboxReadState
 }

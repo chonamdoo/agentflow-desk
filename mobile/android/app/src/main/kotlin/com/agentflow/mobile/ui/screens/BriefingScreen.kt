@@ -364,6 +364,7 @@ fun BriefingScreen(
                     activeHost = home.activeHost,
                     onRecentSessionLogin = onRecentSessionLogin,
                     canReadMaterials = home.snapshot?.projectMaterialsAvailable == true,
+                    snapshotTime = home.snapshot?.generatedAt,
                     onReadMaterialKind = onReadMaterialKind,
                     onClickHeroPill = { heroStatusPill?.let { handlePillAction(it.action) } },
                     onSelectStarter = handleStarterSelected,
@@ -805,6 +806,7 @@ private fun HomeIdleCanvas(
     activeHost: HostProfile?,
     onRecentSessionLogin: suspend (HostProfile, ProjectSessionSummary) -> RecentSessionLogin?,
     canReadMaterials: Boolean,
+    snapshotTime: String?,
     onReadMaterialKind: suspend (HostProfile, String) -> String?,
     onClickHeroPill: () -> Unit,
     onSelectStarter: (HomeStarterItem, FocusRequester) -> Unit,
@@ -1004,16 +1006,18 @@ private fun HomeIdleCanvas(
 
             if (showStarters) {
                 val projectId = selectedProject?.projectId
-                val recentKind = remember(activeHost, projectId, canReadMaterials) { mutableStateOf<String?>(null) }
-                LaunchedEffect(recentKind) {
+                val fallback = remember(projectId) { HomeBriefingHelpers.homeStartItems(selectedProject) }
+                var items by remember(activeHost, projectId, canReadMaterials) {
+                    mutableStateOf(if (activeHost != null && projectId != null && canReadMaterials) null else fallback)
+                }
+                LaunchedEffect(activeHost, projectId, canReadMaterials, snapshotTime) {
                     if (activeHost != null && projectId != null && canReadMaterials) {
-                        recentKind.value = onReadMaterialKind(activeHost, projectId)
+                        items = HomeBriefingHelpers.homeStartItems(selectedProject, onReadMaterialKind(activeHost, projectId))
                     }
                 }
                 HomeStarterList(
-                    items = remember(selectedProject, recentKind.value) {
-                        HomeBriefingHelpers.homeStartItems(selectedProject, recentKind.value)
-                    },
+                    items = items ?: fallback,
+                    loadingFirst = items == null,
                     onSelect = onSelectStarter,
                 )
             }
@@ -1024,6 +1028,7 @@ private fun HomeIdleCanvas(
 @Composable
 private fun HomeStarterList(
     items: List<HomeStarterItem>,
+    loadingFirst: Boolean,
     onSelect: (HomeStarterItem, FocusRequester) -> Unit,
     modifier: Modifier = Modifier,
 ) {
@@ -1050,12 +1055,16 @@ private fun HomeStarterList(
                         color = tokens.line,
                     )
                 }
-                val rowFocus = remember(item.id) { FocusRequester() }
-                val tint = when (item.icon) {
-                    HomeStarterIcon.EDIT -> tokens.accent
-                    HomeStarterIcon.CHECKLIST -> tokens.done
-                    HomeStarterIcon.FOLDER -> tokens.running
+                if (index == 0 && loadingFirst) {
+                    Box(
+                        modifier = Modifier.fillMaxWidth().heightIn(min = 56.dp).padding(horizontal = AgentFlowSpacing.s4u),
+                        contentAlignment = Alignment.CenterStart,
+                    ) {
+                        Text("자료에 맞는 예시를 불러오는 중", color = tokens.fg3, style = MaterialTheme.typography.bodyMedium)
+                    }
+                    return@forEachIndexed
                 }
+                val rowFocus = remember { FocusRequester() }
                 val iconVector = when (item.icon) {
                     HomeStarterIcon.EDIT -> DsIcons.EditNote
                     HomeStarterIcon.CHECKLIST -> DsIcons.Checklist
@@ -1086,13 +1095,13 @@ private fun HomeStarterList(
                         modifier = Modifier
                             .size(36.dp)
                             .clip(RoundedCornerShape(AgentFlowRadius.md))
-                            .background(tint.copy(alpha = 0.16f), RoundedCornerShape(AgentFlowRadius.md)),
+                            .background(tokens.s2, RoundedCornerShape(AgentFlowRadius.md)),
                         contentAlignment = Alignment.Center,
                     ) {
                         Icon(
                             imageVector = iconVector,
                             contentDescription = null,
-                            tint = tint,
+                            tint = tokens.fg2,
                             modifier = Modifier.size(18.dp),
                         )
                     }

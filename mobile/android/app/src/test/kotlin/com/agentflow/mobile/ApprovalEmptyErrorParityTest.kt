@@ -3,6 +3,7 @@ package com.agentflow.mobile
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.width
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.test.assertCountEquals
 import androidx.compose.ui.test.assertIsDisplayed
@@ -94,7 +95,7 @@ class ApprovalEmptyErrorParityTest {
 
     @Test
     fun boardScreenShowsWarmNetworkErrorWithRetryAndNeverCollapsesToEmpty() {
-        var retried = 0
+        val retrying = mutableStateOf(false)
         composeRule.setContent {
             AgentFlowTheme(darkTheme = false) {
                 Box(Modifier.width(360.dp).fillMaxSize()) {
@@ -102,7 +103,9 @@ class ApprovalEmptyErrorParityTest {
                         state = HomeUiState(
                             activeHost = host(),
                             snapshot = emptySnapshot(),
-                            errorMessage = "Failed to connect to /127.0.0.1:19122",
+                            errorMessage = if (retrying.value) null else "Failed to connect to /127.0.0.1:19122",
+                            connectionLost = true,
+                            isLoading = retrying.value,
                         ),
                         unreadCount = 0,
                         estopActive = false,
@@ -112,7 +115,7 @@ class ApprovalEmptyErrorParityTest {
                         onOpenNotifications = {},
                         onOpenHalt = {},
                         onOpenCard = {},
-                        onRetry = { retried += 1 },
+                        onRetry = { retrying.value = true },
                         onOpenPairing = {},
                     )
                 }
@@ -120,7 +123,8 @@ class ApprovalEmptyErrorParityTest {
         }
         composeRule.onNodeWithText("최신 상태를 받지 못했습니다").assertIsDisplayed()
         composeRule.onNodeWithText("다시 시도").assertIsDisplayed().performClick()
-        assertEquals(1, retried)
+        composeRule.onNodeWithText("확인 목록을 불러오는 중입니다.").assertIsDisplayed()
+        composeRule.onAllNodesWithText("확인 0").assertCountEquals(0)
         composeRule.onAllNodesWithText("확인할 항목이 없습니다").assertCountEquals(0)
     }
 

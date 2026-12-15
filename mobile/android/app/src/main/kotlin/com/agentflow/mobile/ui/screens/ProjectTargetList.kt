@@ -43,6 +43,7 @@ import androidx.compose.ui.input.key.type
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.liveRegion
@@ -67,7 +68,7 @@ internal fun SearchInput(
     OutlinedTextField(
         value = query,
         onValueChange = onChange,
-        placeholder = { Text(label, color = tokens.fg3) },
+        placeholder = { Text(label, color = tokens.fg3, modifier = Modifier.clearAndSetSemantics {}) },
         leadingIcon = {
             Icon(
                 imageVector = Icons.Outlined.Search,

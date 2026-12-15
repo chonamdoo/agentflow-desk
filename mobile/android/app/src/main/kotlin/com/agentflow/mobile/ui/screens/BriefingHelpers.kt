@@ -218,7 +218,8 @@ object HomeBriefingHelpers {
         if (selectedProject == null) return HOME_NEUTRAL_STARTERS
         val materialStarter = when (recentKind) {
             "document" -> HOME_NEUTRAL_STARTERS.first()
-            "notes" -> HOME_NEUTRAL_STARTERS[1]
+            "notes" -> HomeStarterItem("check-preparations", "빠진 준비 확인", HomeStarterIcon.CHECKLIST,
+                HomeStarterAction.InsertPrompt("메모를 바탕으로 빠진 준비가 있는지 확인할 점을 정리해 주세요."))
             "code" -> HomeStarterItem("review-change", "변경 검토하기", HomeStarterIcon.CHECKLIST,
                 HomeStarterAction.InsertPrompt("변경 사항을 검토할 때 확인할 점을 정리해 주세요."))
             "data" -> HomeStarterItem("summarize-data", "자료 요약하기", HomeStarterIcon.EDIT,

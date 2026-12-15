@@ -228,7 +228,7 @@ class BriefingHomeGuideRealServerE2eTest {
             assertEquals("Server project count must remain unchanged", beforeExamples.projectCount, afterExamples.projectCount)
             assertEquals("Server active session count must remain unchanged", beforeExamples.activeSessionCount, afterExamples.activeSessionCount)
             assertEquals("Server archived session count must remain unchanged", beforeExamples.archivedSessionCount, afterExamples.archivedSessionCount)
-            assertEquals("Server session message counts must remain unchanged", beforeExamples.sessionMessageCounts, afterExamples.sessionMessageCounts)
+            assertTrue("Server session message counts must remain unchanged", beforeExamples.sessionMessageCounts == afterExamples.sessionMessageCounts)
 
             composeRule.onNode(hasSetTextAction()).performTextClearance()
             composeRule.waitForIdle()
@@ -246,7 +246,7 @@ class BriefingHomeGuideRealServerE2eTest {
         assertEquals("Server project count must remain unchanged after opening session", beforeExamples.projectCount, afterOpenSession.projectCount)
         assertEquals("Server active session count must remain unchanged after opening session", beforeExamples.activeSessionCount, afterOpenSession.activeSessionCount)
         assertEquals("Server archived session count must remain unchanged after opening session", beforeExamples.archivedSessionCount, afterOpenSession.archivedSessionCount)
-        assertEquals("Server session message counts must remain unchanged after opening session", beforeExamples.sessionMessageCounts, afterOpenSession.sessionMessageCounts)
+        assertTrue("Server session message counts must remain unchanged after opening session", beforeExamples.sessionMessageCounts == afterOpenSession.sessionMessageCounts)
     }
 
     private fun hasAnyNodeWithText(text: String): Boolean =
