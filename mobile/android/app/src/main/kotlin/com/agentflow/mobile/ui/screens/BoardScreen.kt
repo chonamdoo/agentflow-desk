@@ -137,9 +137,11 @@ fun BoardScreen(
 ) {
     val tokens = AgentFlowTokens.colors
     val snapshot = state.snapshot
-    val view = snapshot?.let { BoardProjection.project(it.boardCards, state.filter) }
     val approvalReadState = state.approvalReadState()
     val countsAvailable = approvalReadState is ApprovalScreenReadState.Authoritative
+    val shownCards = snapshot?.boardCards?.filter { countsAvailable || it.approvalId == null }
+    val hidesStaleApprovals = snapshot != null && shownCards != null && shownCards.size != snapshot.boardCards.size
+    val view = shownCards?.let { BoardProjection.project(it, state.filter) }
 
     ScreenList(modifier = modifier) {
         item {
@@ -239,7 +241,19 @@ fun BoardScreen(
             }
         }
 
-        (snapshot.approvalFeedState as? ApprovalFeedState.Error)?.let { feedError ->
+        if (hidesStaleApprovals) {
+            item {
+                Text(
+                    "승인 요청은 최신 상태를 받은 뒤 다시 표시합니다.",
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = tokens.fg3,
+                )
+            }
+        }
+
+        (snapshot.approvalFeedState as? ApprovalFeedState.Error)?.takeIf {
+            state.errorMessage == null && approvalReadState != ApprovalScreenReadState.Loading
+        }?.let { feedError ->
             item {
                 EmptyStateCard(
                     title = feedError.kind.titleKo(),
@@ -250,7 +264,7 @@ fun BoardScreen(
             }
         }
 
-        if (countsAvailable || snapshot.boardCards.isNotEmpty()) {
+        if (countsAvailable || shownCards.orEmpty().isNotEmpty()) {
             item {
                 Row(
                     modifier = Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()),

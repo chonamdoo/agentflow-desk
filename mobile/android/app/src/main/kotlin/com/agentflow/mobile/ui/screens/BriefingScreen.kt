@@ -121,6 +121,7 @@ import com.agentflow.mobile.ui.components.ChatScreenList
 import com.agentflow.mobile.ui.components.UnifiedChatComposer
 import com.agentflow.mobile.ui.components.rememberChatAttachmentPicker
 import com.agentflow.mobile.ui.components.rememberVoiceInputController
+import kotlinx.coroutines.flow.collectLatest
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -1015,7 +1016,7 @@ private fun HomeIdleCanvas(
                 val latestSnapshot = rememberUpdatedState(snapshotTime)
                 LaunchedEffect(activeHost, projectId, canReadMaterials) {
                     if (activeHost != null && projectId != null && canReadMaterials) {
-                        snapshotFlow { latestSnapshot.value }.collect {
+                        snapshotFlow { latestSnapshot.value }.collectLatest {
                             items = HomeBriefingHelpers.homeStartItems(selectedProject, onReadMaterialKind(activeHost, projectId))
                         }
                     }
