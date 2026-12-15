@@ -643,6 +643,39 @@ final class HomeProjectStartPhaseBTests: XCTestCase {
         XCTAssertNil(rSucceeded.materialSendRefusal)
     }
 
+    func testCandidateConfirmationPreservesLaterMaterialAndRefusalAcrossRetry() {
+        let reducer = OrchestratorReducer()
+        let candidate = HomeProjectCandidate(projectId: "proj-1", projectName: "Alpha", targetEpoch: "10")
+        let draft = sampleMaterialDraft(projectId: "proj-2")
+        let state = OrchestratorState(
+            projectRequestState: .ambiguous(
+                bindingId: "bind", reason: "multiple_matches", content: "original",
+                candidates: [candidate], confirmingProjectId: nil, error: nil
+            ),
+            composerText: "next", attachedMaterial: draft, materialSendRefusal: .recipientMismatch
+        )
+        let stale = HomeProjectCandidate(projectId: "proj-1", projectName: "Alpha", targetEpoch: "9")
+        XCTAssertTrue(reducer.reduce(state: state, intent: .confirmProjectCandidate(stale)).effects.isEmpty)
+        let confirm = reducer.reduce(state: state, intent: .confirmProjectCandidate(candidate))
+        XCTAssertEqual(confirm.effects, [
+            .confirmHomeProjectRequest(
+                bindingId: "bind", input: .init(content: "original", targetProjectId: "proj-1", targetEpoch: "10"),
+                chosenProjectName: "Alpha"
+            )
+        ])
+        let failed = reducer.reduce(
+            state: confirm.state, intent: .projectCandidateConfirmFailed(bindingId: "bind", message: "offline")
+        )
+        XCTAssertEqual(failed.state.materialSendRefusal, .recipientMismatch)
+        let retry = reducer.reduce(state: failed.state, intent: .confirmProjectCandidate(candidate))
+        let delivered = reducer.reduce(state: retry.state, intent: .projectCandidateConfirmed(
+            .delivered(bindingId: "bind", homeMessageId: "msg", projectId: "proj-1", sessionId: "session"),
+            chosenProjectName: "Alpha", bindingId: "bind"
+        ))
+        XCTAssertEqual(delivered.state.currentDraftSnapshot, state.currentDraftSnapshot)
+        XCTAssertEqual(delivered.state.materialSendRefusal, .recipientMismatch)
+    }
+
     func testChecklistSerializesSnapshotsPerBlockAndRefreshesAfterReconnect() {
         let reducer = BotsReducer()
         func toggle(_ item: String, block: String = "event") -> BotsIntent {

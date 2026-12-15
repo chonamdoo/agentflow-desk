@@ -502,18 +502,11 @@ public struct ConfirmHomeProjectRequestInput: Sendable, Equatable, Hashable {
     public let content: String
     public let targetProjectId: String
     public let targetEpoch: String
-    public let materialRef: MaterialRef?
 
-    public init(
-        content: String,
-        targetProjectId: String,
-        targetEpoch: String,
-        materialRef: MaterialRef? = nil
-    ) {
+    public init(content: String, targetProjectId: String, targetEpoch: String) {
         self.content = content
         self.targetProjectId = targetProjectId
         self.targetEpoch = targetEpoch
-        self.materialRef = materialRef
     }
 }
 

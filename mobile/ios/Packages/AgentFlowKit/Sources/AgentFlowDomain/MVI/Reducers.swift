@@ -1502,7 +1502,7 @@ public enum OrchestratorIntent: Sendable, Equatable {
     case projectRequestFailed(targetLabel: String, rawInput: String, content: String, message: String, sendToken: Int, refusal: MaterialSendRefusalKind? = nil)
     case confirmProjectCandidate(HomeProjectCandidate)
     case projectCandidateConfirmed(HomeProjectRequestResult, chosenProjectName: String, bindingId: String)
-    case projectCandidateConfirmFailed(bindingId: String, message: String, refusal: MaterialSendRefusalKind? = nil)
+    case projectCandidateConfirmFailed(bindingId: String, message: String)
     case dismissProjectRequestCard
     case resetForConnectionChange
 }
@@ -2052,6 +2052,7 @@ public struct OrchestratorReducer: MviReducer {
                     content: content
                 )
             case .ambiguous(let bindingId, _, let reason, let candidates, _):
+                next.pendingSentMaterialRef = nil
                 next.projectRequestState = .ambiguous(
                     bindingId: bindingId,
                     reason: reason,
@@ -2085,7 +2086,7 @@ public struct OrchestratorReducer: MviReducer {
                 let confirmingProjectId,
                 _
             ) = next.projectRequestState,
-            confirmingProjectId == nil else {
+            confirmingProjectId == nil, candidates.contains(candidate) else {
                 return ReduceResult(state: next)
             }
             next.projectRequestState = .ambiguous(
@@ -2096,7 +2097,6 @@ public struct OrchestratorReducer: MviReducer {
                 confirmingProjectId: candidate.projectId,
                 error: nil
             )
-            let confirmMaterialRef = next.pendingSentMaterialRef ?? next.attachedMaterial?.ref
             return ReduceResult(
                 state: next,
                 effects: [
@@ -2105,8 +2105,7 @@ public struct OrchestratorReducer: MviReducer {
                         input: ConfirmHomeProjectRequestInput(
                             content: content,
                             targetProjectId: candidate.projectId,
-                            targetEpoch: candidate.targetEpoch,
-                            materialRef: confirmMaterialRef
+                            targetEpoch: candidate.targetEpoch
                         ),
                         chosenProjectName: candidate.projectName
                     )
@@ -2120,13 +2119,6 @@ public struct OrchestratorReducer: MviReducer {
             }
             switch result {
             case .delivered(let resolvedBindingId, _, let projectId, let sessionId):
-                if let sentMaterial = next.pendingSentMaterialRef ?? next.attachedMaterial?.ref,
-                   next.attachedMaterial?.ref == sentMaterial {
-                    next.attachedMaterial = nil
-                    next.materialSendRefusal = nil
-                    next.draftsByTarget.setDraft(next.currentDraftSnapshot, for: next.activeDraftTarget)
-                }
-                next.pendingSentMaterialRef = nil
                 next.projectRequestState = .delivered(
                     bindingId: resolvedBindingId,
                     projectId: projectId,
@@ -2146,12 +2138,11 @@ public struct OrchestratorReducer: MviReducer {
             }
             return ReduceResult(state: next)
 
-        case .projectCandidateConfirmFailed(let expectedBindingId, let message, let refusal):
+        case .projectCandidateConfirmFailed(let expectedBindingId, let message):
             guard case .ambiguous(let bindingId, let reason, let content, let candidates, _, _) = next.projectRequestState,
                   bindingId == expectedBindingId else {
                 return ReduceResult(state: next)
             }
-            next.materialSendRefusal = refusal
             next.projectRequestState = .ambiguous(
                 bindingId: bindingId,
                 reason: reason,

@@ -24,7 +24,7 @@ public typealias HealthStudioStore = MviStore<HealthStudioState, HealthStudioInt
 public typealias RoomDetailStore = MviStore<RoomDetailState, RoomDetailIntent, RoomDetailEffect>
 
 @MainActor
-private final class RoomConnectionEpoch {
+private final class ConnectionEpoch {
     var current = 0
 }
 public typealias ProjectSessionStore = MviStore<ProjectSessionState, ProjectSessionIntent, ProjectSessionEffect>
@@ -36,7 +36,13 @@ public final class AppStores {
     public let inbox: InboxStore
     public let bots: BotsStore
     public let roomDetail: RoomDetailStore
-    private let roomConnection = RoomConnectionEpoch()
+    private let roomConnection = ConnectionEpoch()
+    private let checklistConnection = ConnectionEpoch()
+
+    func resetBotConnection() {
+        checklistConnection.current += 1
+        bots.send(.resetForConnectionChange)
+    }
 
     func resetRoomConnection() {
         roomConnection.current += 1
@@ -224,8 +230,17 @@ public final class AppStores {
             }
         }
 
+        let checklistEpoch = checklistConnection
         self.bots = BotsStore(initialState: BotsState(), reducer: BotsReducer()) { effect, dispatch in
+            let generation = checklistEpoch.current
+            let profile = connection.state.activeProfile
             Task {
+                @MainActor func checklistIsCurrent() -> Bool {
+                    let active = connection.state.activeProfile
+                    return !Task.isCancelled && generation == checklistEpoch.current
+                        && profile?.id == active?.id && profile?.environmentId == active?.environmentId
+                        && profile?.baseURL == active?.baseURL
+                }
                 switch effect {
                 case .fetchBots:
                     do {
@@ -304,14 +319,18 @@ public final class AppStores {
                         dispatch(.genUiFailed(blockId: blockId, message: error.localizedDescription))
                     }
                 case .fetchResultChecklist(let botId, let blockId):
+                    guard checklistIsCurrent() else { return }
                     do {
                         let snapshot = try await botRepo.fetchBotResultChecklist(botId: botId, blockId: blockId)
+                        guard checklistIsCurrent() else { return }
                         dispatch(.resultChecklistLoaded(snapshot))
                     } catch {
+                        guard checklistIsCurrent() else { return }
                         notifyIfUnauthorized(error)
                         dispatch(.resultChecklistFailed(botId: botId, blockId: blockId, message: Self.errorMessage(error)))
                     }
                 case .patchResultChecklistItem(let botId, let blockId, let itemId, let checked, let conversationId):
+                    guard checklistIsCurrent() else { return }
                     do {
                         let snapshot = try await botRepo.toggleBotResultChecklistItem(
                             botId: botId,
@@ -320,8 +339,10 @@ public final class AppStores {
                             checked: checked,
                             conversationId: conversationId
                         )
+                        guard checklistIsCurrent() else { return }
                         dispatch(.resultChecklistLoaded(snapshot))
                     } catch {
+                        guard checklistIsCurrent() else { return }
                         notifyIfUnauthorized(error)
                         dispatch(.resultChecklistFailed(botId: botId, blockId: blockId, message: Self.errorMessage(error)))
                     }
@@ -931,8 +952,7 @@ public final class AppStores {
                         dispatch(
                             .projectCandidateConfirmFailed(
                                 bindingId: bindingId,
-                                message: Self.homeProjectRequestErrorMessage(error),
-                                refusal: MaterialSendRefusalKind.parse(error: error)
+                                message: Self.homeProjectRequestErrorMessage(error)
                             )
                         )
                     }
@@ -1198,6 +1218,7 @@ public final class AppStores {
             requiresRepair: connection.state.requiresRepair
         )
         if shouldReset {
+            checklistConnection.current += 1
             Self.resetStoresForConnectionBoundary(
                 bots: bots,
                 orchestrator: orchestrator,

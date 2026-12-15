@@ -1859,8 +1859,7 @@ public final class LiveAgentFlowRepository: ComposerModelRepository, BotReposito
             body: ConfirmHomeProjectRequestBodyDTO(
                 content: input.content,
                 targetProjectId: targetProjectId,
-                targetEpoch: targetEpoch,
-                materialRef: input.materialRef
+                targetEpoch: targetEpoch
             ),
             bearerToken: token
         )

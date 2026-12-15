@@ -92,7 +92,8 @@ public struct RootView: View {
                                     )
                                 )
                             },
-                            onAttachMaterialToHome: { project, draft in
+                            onAttachMaterialToHome: stores.halt.state.estop.active ? nil : { project, draft in
+                                guard !stores.halt.state.estop.active, stores.connection.state.canEditWorkspace else { return }
                                 stores.orchestrator.send(.selectProjectTarget(id: project.id, name: project.name))
                                 stores.orchestrator.send(.attachMaterial(draft))
                                 router.selectedTab = .home
@@ -234,6 +235,10 @@ public struct RootView: View {
         .onChange(of: stores.connection.state.activeProfile) { old, new in
             if old?.id != new?.id || old?.baseURL != new?.baseURL || old?.environmentId != new?.environmentId {
                 stores.resetRoomConnection()
+            }
+            if old?.id == new?.id, old?.environmentId == new?.environmentId, old?.baseURL != new?.baseURL {
+                stores.resetBotConnection()
+                stores.bots.send(.load)
             }
         }
         .onChange(of: stores.connection.state.activeProfile?.id) { _, nextProfileId in
