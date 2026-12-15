@@ -398,9 +398,18 @@ test("S-03: Bot Platform full flow (pack install, routine toggle, L0->L2, direct
     await expect(estopBtn).toBeHidden();
     const more = statusBar.getByLabel("운영 상태 더보기");
     await expect(more).toHaveAccessibleName("운영 상태 더보기");
-    await page.getByTestId("bots-page").evaluate((page) => {
-      page.scrollTop = page.scrollHeight;
+    const content = page.getByTestId("bots-content-scroll");
+    await content.evaluate((el) => {
+      el.scrollTop = el.scrollHeight;
     });
+    await expect.poll(() => content.evaluate((el) => el.scrollTop)).toBeGreaterThan(0);
+    const expectSeparateRegions = async () => {
+      const bar = await statusBar.boundingBox();
+      const pane = await content.boundingBox();
+      if (!bar || !pane) throw new Error("Missing bot page bounds");
+      expect(pane.y).toBeGreaterThanOrEqual(bar.y + bar.height);
+    };
+    await expectSeparateRegions();
     await expect(more).toBeInViewport();
     await more.press("Enter");
     await expect(estopBtn).toHaveAccessibleName("전체 봇 멈춤");
@@ -414,6 +423,7 @@ test("S-03: Bot Platform full flow (pack install, routine toggle, L0->L2, direct
     await expect(page.getByTestId("open-create-bot-btn")).toBeDisabled();
     await expect(page.getByTestId("bot-run-prompt-input")).toBeDisabled();
 
+    await expectSeparateRegions();
     await expect(estopBtn).toBeFocused();
     await estopBtn.press("Enter");
     await expect(statusBar).toContainText("정상 동작 중");

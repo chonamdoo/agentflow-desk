@@ -374,6 +374,7 @@ export interface BotWorkspaceProps {
   onToggleBotState?: (botId: string, nextState: "active" | "paused") => void;
   onDeleteBot?: (botId: string) => void;
   readonly focusBotTrigger?: number;
+  readonly stopRequestPending?: boolean;
   readonly botRuns?: readonly BotRunSummaryRow[];
   readonly botMessages?: readonly BotChatMessageRow[];
   readonly hasOlderMessages?: boolean;
@@ -1075,6 +1076,7 @@ export function BotWorkspace({
   onToggleBotState,
   onDeleteBot,
   focusBotTrigger,
+  stopRequestPending = false,
   botRuns = [],
   botMessages = [],
   hasOlderMessages = false,
@@ -1399,7 +1401,7 @@ export function BotWorkspace({
     Boolean(controlledBotId && controlledBotId !== activeBotId);
 
   const prevFocusBotTriggerRef = useRef(focusBotTrigger);
-  const wasStopped = useRef(estopActive);
+  const wasStopped = useRef(estopActive || stopRequestPending);
   const blurRafRef = useRef<number | null>(null);
 
   useLayoutEffect(() => {
@@ -1413,8 +1415,12 @@ export function BotWorkspace({
     const triggerChanged = focusBotTrigger !== prevFocusBotTriggerRef.current;
     prevFocusBotTriggerRef.current = focusBotTrigger;
     const resuming = wasStopped.current && !estopActive;
-    wasStopped.current = estopActive;
-    if (resuming && !triggerChanged) return;
+    wasStopped.current = estopActive || stopRequestPending;
+    if (
+      !triggerChanged &&
+      (stopRequestPending || (resuming && document.activeElement !== document.body))
+    )
+      return;
     if (selectedView !== "bot" || !activeHandle || runPromptInputDisabled) return;
     const saved = useBotDraftStore.getState().readDraft(activeHandle);
     const shouldFocus = triggerChanged || saved?.wasFocused !== false;
@@ -1427,7 +1433,14 @@ export function BotWorkspace({
         el.setSelectionRange(pos, pos);
       }
     }
-  }, [selectedView, activeHandle, focusBotTrigger, runPromptInputDisabled, estopActive]);
+  }, [
+    selectedView,
+    activeHandle,
+    focusBotTrigger,
+    runPromptInputDisabled,
+    estopActive,
+    stopRequestPending,
+  ]);
 
   const subscribeFramesRef = useRef(onSubscribeComputerFrames);
   subscribeFramesRef.current = onSubscribeComputerFrames;
