@@ -317,7 +317,7 @@ export function WebUpdateCard({
                 className="mt-[var(--s3u)] list-disc pl-[var(--s5u)] text-[var(--fg3,var(--muted-foreground))]"
               >
                 {bullets.map((line) => (
-                  <li key={line} className="mb-[var(--s2u)] pl-[var(--s1u)]">
+                  <li key={line} className="mb-[var(--s2u)] pl-[var(--s1u)] wrap-anywhere">
                     {line}
                   </li>
                 ))}

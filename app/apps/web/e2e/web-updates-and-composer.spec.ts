@@ -1,6 +1,6 @@
 import { createServer, type Server } from "node:http";
 import { CODEDEN_VERSION } from "@codeden/contracts";
-import { expect, type Locator, test } from "@playwright/test";
+import { expect, type Locator, type Page, test } from "@playwright/test";
 import colors from "../../../../design/tokens/colors.json" with { type: "json" };
 import spacing from "../../../../design/tokens/spacing.json" with { type: "json" };
 import { discoveredModel, withClaudeDiscovery } from "./support/claude-discovery";
@@ -16,7 +16,7 @@ async function expectChevronInset(control: Locator) {
   const arrow = control.locator(":scope > svg:last-child");
   await expect(arrow).toBeVisible();
   await arrow.evaluate(async (icon) => {
-    await Promise.all(icon.getAnimations().map((animation) => animation.finished));
+    await Promise.allSettled(icon.getAnimations().map((animation) => animation.finished));
   });
   const { inset, clipped, overlap } = await arrow.evaluate((icon) => {
     const parent = icon.parentElement;
@@ -47,9 +47,13 @@ async function expectChevronInset(control: Locator) {
 
 async function expectKeyboardRing(control: Locator, ring: string) {
   await expect(control).toBeVisible();
+  if (await control.evaluate((element) => element === document.activeElement)) {
+    await control.page().keyboard.press("Shift+Tab");
+    await expect(control).not.toBeFocused();
+  }
   for (let i = 0; i < 50; i++) {
-    if (await control.evaluate((element) => element.matches(":focus-visible"))) break;
     await control.page().keyboard.press("Tab");
+    if (await control.evaluate((element) => element.matches(":focus-visible"))) break;
   }
   await expect(control).toBeFocused();
   await expect(control).toHaveCSS("outline-color", ring);
@@ -62,17 +66,55 @@ async function expectCardFits(card: Locator) {
   const overflow = await card.evaluate((element) => {
     const root = document.documentElement;
     const box = element.getBoundingClientRect();
+    let ancestor = 0;
+    let child = 0;
+    let left = -box.left;
+    let right = box.right - root.clientWidth;
+    for (let node = element.parentElement; node && node !== root; node = node.parentElement) {
+      if (!node.clientWidth || getComputedStyle(node).overflowX === "visible") continue;
+      ancestor = Math.max(ancestor, node.scrollWidth - node.clientWidth);
+      const start = node.getBoundingClientRect().left + node.clientLeft;
+      left = Math.max(left, start - box.left);
+      right = Math.max(right, box.right - start - node.clientWidth);
+    }
+    for (const node of element.querySelectorAll("*")) {
+      if (!(node instanceof HTMLElement) || node.clientWidth <= 1 || node.clientHeight <= 1)
+        continue;
+      const bounds = node.getBoundingClientRect();
+      child = Math.max(
+        child,
+        node.scrollWidth - node.clientWidth,
+        bounds.right - box.right,
+        box.left - bounds.left,
+      );
+    }
     return {
       page: root.scrollWidth - root.clientWidth,
       card: element.scrollWidth - element.clientWidth,
-      left: -box.left,
-      right: box.right - root.clientWidth,
+      ancestor,
+      child,
+      left,
+      right,
     };
   });
   for (const [name, amount] of Object.entries(overflow)) {
     expect(amount, name).toBeLessThanOrEqual(0.5);
   }
 }
+
+test("the update layout check detects clipped content and scrollable ancestors", async ({
+  page,
+}) => {
+  await page.setContent(
+    '<div style="width:200px"><section><p style="white-space:nowrap;overflow:hidden">Long release notes without wrapping in a narrow box</p></section></div>',
+  );
+  const card = page.locator("section");
+  await expect(expectCardFits(card)).rejects.toThrow(/child/);
+  await page.setContent(
+    '<div style="width:200px;overflow:auto"><section style="width:260px">Update</section></div>',
+  );
+  await expect(expectCardFits(card)).rejects.toThrow(/ancestor/);
+});
 
 interface FeedState {
   mode: "available" | "current" | "error";
@@ -148,26 +190,56 @@ test.describe("Web update flow and reply composer (#1045)", () => {
     });
   });
 
+  test.beforeEach(() => {
+    feedState.mode = "available";
+    feedState.notes = [];
+  });
+
   test.afterAll(async () => {
     await srv?.stop();
     await new Promise<void>((resolve) => feedServer?.close(() => resolve()));
   });
 
+  async function launchUpdates(page: Page, theme: "dark" | "light") {
+    const headers = { authorization: `Bearer ${srv.token}` };
+    await page.request.post(`${srv.url}/api/setup/complete`, { headers });
+    const settings = await page.request.patch(`${srv.url}/api/settings`, {
+      headers,
+      data: { appearance: { theme, language: "ko" } },
+    });
+    expect(settings.ok()).toBe(true);
+    const refresh = await page.request.get(`${srv.url}/api/updates?refresh=1`, { headers });
+    expect(refresh.ok()).toBe(true);
+    await page.setViewportSize({ width: 1280, height: 800 });
+    await page.goto(srv.launchUrl);
+  }
+
   for (const theme of ["dark", "light"] as const) {
+    test(`long release notes stay readable at narrow widths in ${theme}`, async ({ page }) => {
+      const longNote = "그룹대화에서프로젝트별업데이트내역을확인할수있습니다".repeat(3);
+      feedState.notes = [longNote];
+      await launchUpdates(page, theme);
+      await page.getByTestId("sidebar-update-notice").click();
+      await page.getByTestId("web-update-notes-details").locator("summary").click();
+      const item = page.getByTestId("web-update-notes-list").getByRole("listitem");
+      await expect(item).toHaveText(longNote);
+      for (const width of [320, 360, 1280]) {
+        await page.setViewportSize({ width, height: 800 });
+        await expect(item).toBeVisible();
+        const overflow = await item.evaluate((node) => ({
+          x: node.scrollWidth - node.clientWidth,
+          y: node.scrollHeight - node.clientHeight,
+        }));
+        expect(overflow).toEqual({ x: 0, y: 0 });
+        await expectCardFits(page.getByTestId("web-update-card"));
+      }
+    });
+
     test(`update controls follow shared tokens at desktop and narrow widths in ${theme}`, async ({
       page,
     }) => {
-      const headers = { authorization: `Bearer ${srv.token}` };
-      await page.request.post(`${srv.url}/api/setup/complete`, { headers });
-      const settings = await page.request.patch(`${srv.url}/api/settings`, {
-        headers,
-        data: { appearance: { theme, language: "ko" } },
-      });
-      expect(settings.ok()).toBe(true);
-      const refresh = await page.request.get(`${srv.url}/api/updates?refresh=1`, { headers });
-      expect(refresh.ok()).toBe(true);
-      await page.setViewportSize({ width: 1280, height: 800 });
-      await page.goto(srv.launchUrl);
+      await launchUpdates(page, theme);
+
       const notice = page.getByTestId("sidebar-update-notice");
       const info = async (control: Locator) => {
         await expect(control).toHaveCSS("background-color", themeColor(theme, "tile_bg"));
