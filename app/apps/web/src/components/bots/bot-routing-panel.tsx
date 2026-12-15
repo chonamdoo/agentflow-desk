@@ -6,7 +6,8 @@ import {
   PROVIDER_VAULT_REF_RE,
   type ProviderAuthMode,
   type ProviderBinding,
-  ProviderBindingSchema,
+  type ProviderBindingRequest,
+  ProviderBindingRequestSchema,
   VAULT_REF_RE,
   validateProviderEndpoint,
 } from "@codeden/contracts/bots";
@@ -203,7 +204,7 @@ function validateBindingInput(input: {
   readonly endpoint: string;
   readonly vaultRef: string;
 }):
-  | { readonly ok: true; readonly binding: ProviderBinding }
+  | { readonly ok: true; readonly binding: ProviderBindingRequest }
   | { readonly ok: false; readonly error: LocalizedMessage } {
   if (!input.bindingId) {
     return { ok: false, error: { key: "bots.routing.err.bindingIdRequired" } };
@@ -271,7 +272,7 @@ function validateBindingInput(input: {
     endpoint: resolvedEndpoint,
     ...(input.harness === "http-media" ? { adapter: input.adapter || null } : {}),
   };
-  const parsed = ProviderBindingSchema.safeParse(candidate);
+  const parsed = ProviderBindingRequestSchema.safeParse(candidate);
   if (!parsed.success) {
     return { ok: false, error: { key: "bots.routing.err.invalidBinding" } };
   }
@@ -497,12 +498,12 @@ export function BotRoutingPanel({ botId, estopActive = false }: BotRoutingPanelP
     }
     setBindingBusy(true);
     try {
-      const saved = await client.upsertProviderBinding(validation.binding.bindingId, {
+      const saved = await client.upsertProviderBinding(targetBindingId, {
         harness: validation.binding.harness,
         model: validation.binding.model,
         authMode: validation.binding.authMode,
-        vaultRef: validation.binding.vaultRef,
-        endpoint: validation.binding.endpoint,
+        vaultRef: validation.binding.vaultRef ?? null,
+        endpoint: validation.binding.endpoint ?? null,
         ...(validation.binding.adapter !== undefined
           ? { adapter: validation.binding.adapter }
           : {}),
