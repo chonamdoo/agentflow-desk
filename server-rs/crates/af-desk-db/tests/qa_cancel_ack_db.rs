@@ -260,6 +260,8 @@ fn returning_node_report_on_cancel_requested_unknown_attempt_is_stale_and_stays_
         .get_qa_request("req-cancel-restart")
         .expect("get pending");
     assert_eq!(pending["attempts"][0]["state"], "unknown");
+    assert_eq!(pending["attempts"][0]["verdict"], "unknown");
+    assert_eq!(pending["attempts"][0]["result"]["resultSha256"], "");
     assert!(pending["attempts"][0]["cancelRequestedAt"].is_string());
 
     let acked = db
@@ -383,5 +385,17 @@ fn report_whose_lease_expires_at_commit_is_stale_and_keeps_pending_cancel() {
     let after = db.get_qa_request("req-cancel-commit").expect("get after");
     assert_eq!(after["attempts"][0]["state"], "unknown");
     assert!(after["attempts"][0]["cancelRequestedAt"].is_string());
-    assert_ne!(after["attempts"][0]["verdict"], "BLOCKED");
+    assert_eq!(after["attempts"][0]["verdict"], "unknown");
+    assert_eq!(after["attempts"][0]["result"]["resultSha256"], "");
+
+    let acked = db
+        .cancel_ack_qa_job_lease(
+            Some("req-cancel-commit"),
+            Some("android"),
+            Some(1),
+            &json!({ "leaseId": lease_id, "nodeId": NODE }),
+        )
+        .expect("cancel-ack after rejected report");
+    assert_eq!(acked["state"], "cancelled");
+    assert!(acked["verdict"].is_null());
 }
