@@ -1,6 +1,16 @@
+import { spawnSync } from "node:child_process";
 import { readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { type BrowserContext, expect, type Page, test } from "@playwright/test";
+import {
+  type APIRequestContext,
+  type Browser,
+  type BrowserContext,
+  type BrowserContextOptions,
+  expect,
+  type Page,
+  test,
+  type WebSocketRoute,
+} from "@playwright/test";
 import { type E2eServer, startE2eServer } from "./support/server";
 
 interface HoldStub {
@@ -10,7 +20,7 @@ interface HoldStub {
 }
 
 interface SessionSnapshot {
-  turns: { id: string; status: string; startedAt: string }[];
+  turns: { id: string; status: string }[];
   items: { turnId: string; item: { kind: string; input?: { text?: string } } }[];
 }
 
@@ -23,7 +33,7 @@ function writeHoldProviderStub(baseDir: string): HoldStub {
   writeFileSync(log, "");
   const stubScript = join(baseDir, "c03-hold-provider.mjs");
   const source = [
-    'import { appendFileSync, existsSync } from "node:fs";',
+    'import { appendFileSync, existsSync, writeFileSync } from "node:fs";',
     'import { join } from "node:path";',
     `const log = ${JSON.stringify(log)};`,
     `const dir = ${JSON.stringify(baseDir)};`,
@@ -40,6 +50,7 @@ function writeHoldProviderStub(baseDir: string): HoldStub {
     "  }",
     "  const tags = combined.match(/q822-[a-z0-9]+(?:-hold)?/g) ?? [];",
     '  const tag = tags.length ? tags[tags.length - 1] : "untagged";',
+    '  writeFileSync(join(dir, "pid-" + tag), String(process.pid));',
     '  appendFileSync(log, tag + "\\n");',
     '  out({ type: "thread.started", thread_id: "e2e-c03q-thread" });',
     "  const complete = () => {",
@@ -95,24 +106,19 @@ const providerRuns = (stub: HoldStub) =>
   providerLog(stub).filter((line) => !line.startsWith("done "));
 const release = (stub: HoldStub, tag: string) =>
   writeFileSync(join(stub.dir, `release-${tag}`), "");
-
-async function reconnect(context: BrowserContext, page: Page) {
-  const healthy = page.waitForResponse(
-    (res) => new URL(res.url()).pathname === "/api/health" && res.ok(),
-    { timeout: 15_000 },
-  );
-  await context.setOffline(false);
-  await healthy;
-}
+const providerAlive = (stub: HoldStub, tag: string) => {
+  const pid = readFileSync(join(stub.dir, `pid-${tag}`), "utf8").trim();
+  return spawnSync("ps", ["-p", pid], { stdio: "ignore" }).status === 0;
+};
 
 async function api<T>(
-  page: Page,
+  request: APIRequestContext,
   server: E2eServer,
   method: string,
   path: string,
   body?: unknown,
 ): Promise<T> {
-  const res = await page.request.fetch(`${server.url}/api${path}`, {
+  const res = await request.fetch(`${server.url}/api${path}`, {
     method,
     headers: { authorization: `Bearer ${server.token}` },
     data: body,
@@ -121,14 +127,17 @@ async function api<T>(
   return (await res.json()) as T;
 }
 
-async function startHeldSession(page: Page, server: E2eServer, text: string): Promise<string> {
-  await page.goto(server.launchUrl);
-  await api(page, server, "POST", "/setup/complete", {});
-  const created = await api<{ project: { id: string } }>(page, server, "POST", "/projects", {
+async function startHeldSession(
+  request: APIRequestContext,
+  server: E2eServer,
+  text: string,
+): Promise<string> {
+  await api(request, server, "POST", "/setup/complete", {});
+  const created = await api<{ project: { id: string } }>(request, server, "POST", "/projects", {
     source: { type: "local", path: server.repo },
   });
   const started = await api<{ status: string; sessionId: string }>(
-    page,
+    request,
     server,
     "POST",
     "/sessions",
@@ -138,18 +147,63 @@ async function startHeldSession(page: Page, server: E2eServer, text: string): Pr
   return started.sessionId;
 }
 
-async function serverTurns(page: Page, server: E2eServer, sessionId: string) {
-  const snap = await api<SessionSnapshot>(page, server, "GET", `/sessions/${sessionId}/snapshot`);
-  return snap.turns
-    .slice()
-    .sort((a, b) => a.startedAt.localeCompare(b.startedAt))
-    .map((turn) => {
-      const user = snap.items.find((i) => i.turnId === turn.id && i.item.kind === "user_message");
-      return { text: user?.item.input?.text ?? "", status: turn.status };
-    });
+async function serverTurns(request: APIRequestContext, server: E2eServer, sessionId: string) {
+  const snap = await api<SessionSnapshot>(
+    request,
+    server,
+    "GET",
+    `/sessions/${sessionId}/snapshot`,
+  );
+  return snap.turns.map((turn) => {
+    const user = snap.items.find((i) => i.turnId === turn.id && i.item.kind === "user_message");
+    return { text: user?.item.input?.text ?? "", status: turn.status };
+  });
 }
 
-function trackRequests(page: Page) {
+interface StreamLink {
+  offline: boolean;
+  live: Set<WebSocketRoute>;
+  hellos: number;
+  refused: number;
+}
+
+interface Screen {
+  context: BrowserContext;
+  page: Page;
+  link: StreamLink;
+  sends: string[];
+  interrupts: string[];
+}
+
+async function openScreen(
+  context: BrowserContext,
+  server: E2eServer,
+  sessionId: string,
+): Promise<Screen> {
+  const page = await context.newPage();
+  const link: StreamLink = { offline: false, live: new Set(), hellos: 0, refused: 0 };
+  await page.routeWebSocket(/\/ws$/, (ws) => {
+    if (link.offline) {
+      link.refused += 1;
+      void ws.close({ code: 4000, reason: "offline" });
+      return;
+    }
+    const upstream = ws.connectToServer();
+    link.live.add(ws);
+    upstream.onMessage((message) => {
+      if (typeof message === "string" && /"type"\s*:\s*"hello"/.test(message)) link.hellos += 1;
+      ws.send(message);
+    });
+    ws.onMessage((message) => upstream.send(message));
+    upstream.onClose(() => {
+      link.live.delete(ws);
+      void ws.close();
+    });
+    ws.onClose(() => {
+      link.live.delete(ws);
+      void upstream.close();
+    });
+  });
   const sends: string[] = [];
   const interrupts: string[] = [];
   page.on("request", (req) => {
@@ -157,24 +211,66 @@ function trackRequests(page: Page) {
     if (SEND_URL.test(req.url())) sends.push(req.postData() ?? "");
     if (INTERRUPT_URL.test(req.url())) interrupts.push(req.url());
   });
-  return { sends, interrupts };
-}
-
-async function openScreen(
-  context: BrowserContext,
-  server: E2eServer,
-  sessionId: string,
-): Promise<Page> {
-  const page = await context.newPage();
   await page.goto(server.launchUrl);
   await page.goto(`${server.url}/sessions/${sessionId}`);
-  return page;
+  await expect.poll(() => link.hellos, { timeout: 30_000 }).toBeGreaterThan(0);
+  return { context, page, link, sends, interrupts };
 }
+
+async function dropStream(screen: Screen) {
+  const { link } = screen;
+  link.offline = true;
+  await screen.context.setOffline(true);
+  for (const ws of [...link.live]) await ws.close({ code: 4000, reason: "offline" });
+  link.live.clear();
+  const refused = link.refused;
+  await expect.poll(() => link.refused, { timeout: 20_000 }).toBeGreaterThan(refused);
+}
+
+async function restoreStream(screen: Screen) {
+  const { link, page } = screen;
+  const hellos = link.hellos;
+  const healthy = page.waitForResponse(
+    (res) => new URL(res.url()).pathname === "/api/health" && res.ok(),
+    { timeout: 30_000 },
+  );
+  link.offline = false;
+  await screen.context.setOffline(false);
+  await expect.poll(() => link.hellos, { timeout: 30_000 }).toBeGreaterThan(hellos);
+  await healthy;
+  await expect(composer(page)).toBeEditable();
+  await page.waitForTimeout(1000);
+}
+
+async function newContext(
+  browser: Browser,
+  contexts: BrowserContext[],
+  options: BrowserContextOptions,
+): Promise<BrowserContext> {
+  const context = await browser.newContext(options);
+  contexts.push(context);
+  return context;
+}
+
+async function closeAll(contexts: BrowserContext[], stub: HoldStub, server: E2eServer) {
+  release(stub, "all");
+  await Promise.allSettled(contexts.map((context) => context.close()));
+  await server.stop();
+}
+
+const DESKTOP: BrowserContextOptions = { viewport: { width: 1440, height: 900 } };
+const MOBILE: BrowserContextOptions = {
+  viewport: { width: 390, height: 844 },
+  hasTouch: true,
+  isMobile: true,
+};
 
 const composer = (page: Page) => page.getByLabel(/^(Message|메시지)$/);
 const stopButton = (page: Page) => page.getByRole("button", { name: /^(답변 멈추기|Stop)$/ });
+const replies = (page: Page) => page.getByText(/^reply q822-/).allTextContents();
 
 async function pressSend(page: Page) {
+  await expect(composer(page)).toBeEditable();
   await expect(page.locator("[data-composer-submit]")).toBeEnabled();
   await composer(page).press("Enter");
 }
@@ -189,53 +285,47 @@ async function submitOffline(page: Page, text: string) {
   await composer(page).press("Enter");
 }
 
-test("C03 #822 two screens on one session: offline screen sends nothing, each explicit send runs once in order, and a cross-screen cancel stops the provider run with nothing revived", async ({
+test("C03 #822 two screens on one session: a dropped stream sends nothing, each explicit send runs once in order on both screens, and a cross-screen cancel stops the provider run with nothing revived", async ({
   browser,
+  request,
 }) => {
   const { server, stub } = await startHoldServer();
-  const contextA = await browser.newContext({ viewport: { width: 1440, height: 900 } });
-  const contextB = await browser.newContext({
-    viewport: { width: 390, height: 844 },
-    hasTouch: true,
-    isMobile: true,
-  });
+  const contexts: BrowserContext[] = [];
 
   try {
-    const setup = await contextA.newPage();
-    const sessionId = await startHeldSession(setup, server, "q822-t0-hold first turn");
-    await setup.close();
+    const contextA = await newContext(browser, contexts, DESKTOP);
+    const contextB = await newContext(browser, contexts, MOBILE);
+    const sessionId = await startHeldSession(request, server, "q822-t0-hold first turn");
 
-    const pageA = await openScreen(contextA, server, sessionId);
-    const pageB = await openScreen(contextB, server, sessionId);
-    const reqA = trackRequests(pageA);
-    const reqB = trackRequests(pageB);
-    await expect(stopButton(pageA)).toBeVisible({ timeout: 30_000 });
-    await expect(stopButton(pageB)).toBeVisible({ timeout: 30_000 });
+    const a = await openScreen(contextA, server, sessionId);
+    const b = await openScreen(contextB, server, sessionId);
+    await expect.poll(() => providerRuns(stub)).toEqual(["q822-t0-hold"]);
+    await expect(stopButton(a.page)).toBeVisible({ timeout: 30_000 });
+    await expect(stopButton(b.page)).toBeVisible({ timeout: 30_000 });
 
-    await test.step("screen A offline: Enter sends nothing and screen B sees nothing", async () => {
-      await contextA.setOffline(true);
-      await submitOffline(pageA, "q822-t1 from screen A");
-      await expect(composer(pageA)).toHaveValue("q822-t1 from screen A");
-      expect(reqA.sends).toHaveLength(0);
-      await reconnect(contextA, pageA);
-      expect(reqA.sends).toHaveLength(0);
-      expect(reqB.sends).toHaveLength(0);
-      await expect(composer(pageA)).toHaveValue("q822-t1 from screen A");
-      await expect(pageB.getByText("q822-t1 from screen A")).toHaveCount(0);
-      await expect
-        .poll(() => serverTurns(pageA, server, sessionId))
-        .toEqual([{ text: "q822-t0-hold first turn", status: "running" }]);
+    await test.step("screen A loses its stream: Enter sends nothing, and recovery sends nothing", async () => {
+      await dropStream(a);
+      await submitOffline(a.page, "q822-t1 from screen A");
+      await expect(composer(a.page)).toHaveValue("q822-t1 from screen A");
+      await restoreStream(a);
+      expect(a.sends).toHaveLength(0);
+      expect(b.sends).toHaveLength(0);
+      await expect(composer(a.page)).toHaveValue("q822-t1 from screen A");
+      await expect(b.page.getByText("q822-t1 from screen A")).toHaveCount(0);
+      expect(await serverTurns(request, server, sessionId)).toEqual([
+        { text: "q822-t0-hold first turn", status: "running" },
+      ]);
     });
 
     await test.step("explicit sends from both screens queue once each, in send order", async () => {
-      await pressSend(pageA);
-      await expect.poll(() => reqA.sends.length).toBe(1);
-      await expect(pageB.getByText("q822-t1 from screen A")).toHaveCount(1, { timeout: 15_000 });
-      await submit(pageB, "q822-t2 from screen B");
-      await expect.poll(() => reqB.sends.length).toBe(1);
-      await expect(pageA.getByText("q822-t2 from screen B")).toHaveCount(1, { timeout: 15_000 });
+      await pressSend(a.page);
+      await expect.poll(() => a.sends.length).toBe(1);
+      await expect(b.page.getByText("q822-t1 from screen A")).toHaveCount(1, { timeout: 15_000 });
+      await submit(b.page, "q822-t2 from screen B");
+      await expect.poll(() => b.sends.length).toBe(1);
+      await expect(a.page.getByText("q822-t2 from screen B")).toHaveCount(1, { timeout: 15_000 });
       await expect
-        .poll(() => serverTurns(pageA, server, sessionId))
+        .poll(() => serverTurns(request, server, sessionId))
         .toEqual([
           { text: "q822-t0-hold first turn", status: "running" },
           { text: "q822-t1 from screen A", status: "queued" },
@@ -243,16 +333,17 @@ test("C03 #822 two screens on one session: offline screen sends nothing, each ex
         ]);
     });
 
-    await test.step("releasing the held turn drains the queue in order on both screens", async () => {
+    await test.step("releasing the held turn drains the queue in the same order on both screens", async () => {
       release(stub, "q822-t0-hold");
-      for (const page of [pageA, pageB]) {
-        await expect(page.getByText("reply q822-t2")).toHaveCount(1, { timeout: 30_000 });
-        await expect(page.getByText("reply q822-t1")).toHaveCount(1);
-        await expect(stopButton(page)).toHaveCount(0, { timeout: 30_000 });
+      for (const screen of [a, b]) {
+        await expect
+          .poll(() => replies(screen.page), { timeout: 30_000 })
+          .toEqual(["reply q822-t0-hold", "reply q822-t1", "reply q822-t2"]);
+        await expect(stopButton(screen.page)).toHaveCount(0, { timeout: 30_000 });
       }
-      await expect.poll(() => providerRuns(stub)).toEqual(["q822-t0-hold", "q822-t1", "q822-t2"]);
+      expect(providerRuns(stub)).toEqual(["q822-t0-hold", "q822-t1", "q822-t2"]);
       await expect
-        .poll(() => serverTurns(pageA, server, sessionId))
+        .poll(() => serverTurns(request, server, sessionId))
         .toEqual([
           { text: "q822-t0-hold first turn", status: "completed" },
           { text: "q822-t1 from screen A", status: "completed" },
@@ -260,67 +351,78 @@ test("C03 #822 two screens on one session: offline screen sends nothing, each ex
         ]);
     });
 
-    await test.step("screen B cancels screen A's turn after reconnecting; the provider run stops and nothing revives", async () => {
-      await submit(pageA, "q822-t3-hold from screen A");
-      await expect.poll(() => reqA.sends.length).toBe(2);
-      await expect(stopButton(pageB)).toBeVisible({ timeout: 30_000 });
-      await contextB.setOffline(true);
-      await stopButton(pageB).click();
-      expect(reqB.interrupts).toHaveLength(0);
-      await reconnect(contextB, pageB);
-      expect(reqB.interrupts).toHaveLength(0);
-      await stopButton(pageB).click();
-      await expect.poll(() => reqB.interrupts.length).toBe(1);
-      for (const page of [pageA, pageB]) {
-        await expect(stopButton(page)).toHaveCount(0, { timeout: 30_000 });
+    await test.step("screen B cancels screen A's turn after its stream recovers; the provider run stops and nothing revives", async () => {
+      await submit(a.page, "q822-t3-hold from screen A");
+      await expect.poll(() => a.sends.length).toBe(2);
+      await expect.poll(() => providerRuns(stub)).toContain("q822-t3-hold");
+      await expect(stopButton(b.page)).toBeVisible({ timeout: 30_000 });
+      await dropStream(b);
+      await stopButton(b.page).click();
+      await restoreStream(b);
+      expect(b.interrupts).toHaveLength(0);
+      await expect(stopButton(b.page)).toBeVisible();
+      await stopButton(b.page).click();
+      await expect.poll(() => b.interrupts.length).toBe(1);
+      for (const screen of [a, b]) {
+        await expect(stopButton(screen.page)).toHaveCount(0, { timeout: 30_000 });
       }
+      await expect.poll(() => providerAlive(stub, "q822-t3-hold"), { timeout: 30_000 }).toBe(false);
       release(stub, "q822-t3-hold");
-      await pageA.waitForTimeout(2000);
       expect(providerLog(stub)).not.toContain("done q822-t3-hold");
-      for (const page of [pageA, pageB]) {
-        await expect(page.getByText("reply q822-t3-hold")).toHaveCount(0);
-        await expect(stopButton(page)).toHaveCount(0);
+      for (const screen of [a, b]) {
+        expect(await replies(screen.page)).toEqual([
+          "reply q822-t0-hold",
+          "reply q822-t1",
+          "reply q822-t2",
+        ]);
       }
-      expect(reqA.interrupts).toHaveLength(0);
-      expect(reqA.sends).toHaveLength(2);
-      expect(reqB.sends).toHaveLength(1);
       await expect
-        .poll(() => providerRuns(stub))
-        .toEqual(["q822-t0-hold", "q822-t1", "q822-t2", "q822-t3-hold"]);
-      expect((await serverTurns(pageA, server, sessionId)).at(-1)).toEqual({
-        text: "q822-t3-hold from screen A",
-        status: "interrupted",
-      });
+        .poll(() => serverTurns(request, server, sessionId))
+        .toEqual([
+          { text: "q822-t0-hold first turn", status: "completed" },
+          { text: "q822-t1 from screen A", status: "completed" },
+          { text: "q822-t2 from screen B", status: "completed" },
+          { text: "q822-t3-hold from screen A", status: "interrupted" },
+        ]);
+    });
+
+    await test.step("after settling, each screen made exactly its own requests", async () => {
+      await a.page.waitForTimeout(1500);
+      expect(a.sends).toHaveLength(2);
+      expect(b.sends).toHaveLength(1);
+      expect(a.interrupts).toHaveLength(0);
+      expect(b.interrupts).toHaveLength(1);
+      expect(providerRuns(stub)).toEqual(["q822-t0-hold", "q822-t1", "q822-t2", "q822-t3-hold"]);
+      expect(await serverTurns(request, server, sessionId)).toHaveLength(4);
     });
   } finally {
-    release(stub, "all");
-    await contextA.close();
-    await contextB.close();
-    await server.stop();
+    await closeAll(contexts, stub, server);
   }
 });
 
-test("C03 #822 queue order after cancel and reconnect: cancelled queued turns never run and later sends run once each in FIFO order", async ({
+test("C03 #822 queue order after a dropped stream and cancel: cancelled queued turns never run and later sends run once each in FIFO order on both screens", async ({
   browser,
+  request,
 }) => {
   const { server, stub } = await startHoldServer();
-  const context = await browser.newContext({ viewport: { width: 1440, height: 900 } });
+  const contexts: BrowserContext[] = [];
 
   try {
-    const setup = await context.newPage();
-    const sessionId = await startHeldSession(setup, server, "q822-b0-hold first turn");
-    await setup.close();
-    const page = await openScreen(context, server, sessionId);
-    const req = trackRequests(page);
-    await expect(stopButton(page)).toBeVisible({ timeout: 30_000 });
+    const context = await newContext(browser, contexts, DESKTOP);
+    const observerContext = await newContext(browser, contexts, MOBILE);
+    const sessionId = await startHeldSession(request, server, "q822-b0-hold first turn");
+    const a = await openScreen(context, server, sessionId);
+    const o = await openScreen(observerContext, server, sessionId);
+    await expect.poll(() => providerRuns(stub)).toEqual(["q822-b0-hold"]);
+    await expect(stopButton(a.page)).toBeVisible({ timeout: 30_000 });
 
     await test.step("queue two messages behind the held turn", async () => {
-      await submit(page, "q822-b1 queued one");
-      await expect.poll(() => req.sends.length).toBe(1);
-      await submit(page, "q822-b2 queued two");
-      await expect.poll(() => req.sends.length).toBe(2);
+      await submit(a.page, "q822-b1 queued one");
+      await expect.poll(() => a.sends.length).toBe(1);
+      await submit(a.page, "q822-b2 queued two");
+      await expect.poll(() => a.sends.length).toBe(2);
       await expect
-        .poll(() => serverTurns(page, server, sessionId))
+        .poll(() => serverTurns(request, server, sessionId))
         .toEqual([
           { text: "q822-b0-hold first turn", status: "running" },
           { text: "q822-b1 queued one", status: "queued" },
@@ -328,69 +430,66 @@ test("C03 #822 queue order after cancel and reconnect: cancelled queued turns ne
         ]);
     });
 
-    await test.step("offline Stop sends nothing, and reconnecting sends nothing", async () => {
-      await context.setOffline(true);
-      await stopButton(page).click();
-      expect(req.interrupts).toHaveLength(0);
-      await reconnect(context, page);
-      expect(req.interrupts).toHaveLength(0);
-      expect(req.sends).toHaveLength(2);
-      await expect
-        .poll(() => serverTurns(page, server, sessionId))
-        .toEqual([
-          { text: "q822-b0-hold first turn", status: "running" },
-          { text: "q822-b1 queued one", status: "queued" },
-          { text: "q822-b2 queued two", status: "queued" },
-        ]);
+    await test.step("Stop while the stream is down sends nothing, and recovery sends nothing", async () => {
+      await dropStream(a);
+      await stopButton(a.page).click();
+      await restoreStream(a);
+      expect(a.interrupts).toHaveLength(0);
+      expect(a.sends).toHaveLength(2);
+      expect(await serverTurns(request, server, sessionId)).toEqual([
+        { text: "q822-b0-hold first turn", status: "running" },
+        { text: "q822-b1 queued one", status: "queued" },
+        { text: "q822-b2 queued two", status: "queued" },
+      ]);
     });
 
     await test.step("an explicit Stop stops the running provider and cancels the queued turns without running them", async () => {
-      await stopButton(page).click();
-      await expect.poll(() => req.interrupts.length).toBe(1);
-      await expect(stopButton(page)).toHaveCount(0, { timeout: 30_000 });
+      await stopButton(a.page).click();
+      await expect.poll(() => a.interrupts.length).toBe(1);
+      for (const screen of [a, o]) {
+        await expect(stopButton(screen.page)).toHaveCount(0, { timeout: 30_000 });
+      }
+      await expect.poll(() => providerAlive(stub, "q822-b0-hold"), { timeout: 30_000 }).toBe(false);
       release(stub, "q822-b0-hold");
-      await page.waitForTimeout(2000);
       expect(providerLog(stub)).toEqual(["q822-b0-hold"]);
       await expect
-        .poll(() => serverTurns(page, server, sessionId))
+        .poll(() => serverTurns(request, server, sessionId))
         .toEqual([
           { text: "q822-b0-hold first turn", status: "interrupted" },
           { text: "q822-b1 queued one", status: "interrupted" },
           { text: "q822-b2 queued two", status: "interrupted" },
         ]);
-      expect(providerRuns(stub)).toEqual(["q822-b0-hold"]);
-      await expect(page.getByText("reply q822-b0-hold")).toHaveCount(0);
-      await expect(page.getByText("reply q822-b1")).toHaveCount(0);
-      await expect(page.getByText("reply q822-b2")).toHaveCount(0);
-      expect(req.sends).toHaveLength(2);
+      for (const screen of [a, o]) expect(await replies(screen.page)).toEqual([]);
+      expect(a.sends).toHaveLength(2);
     });
 
-    await test.step("an offline retry keeps its draft, and reconnecting does not send it", async () => {
-      await context.setOffline(true);
-      await submitOffline(page, "q822-b3-hold retry after cancel");
-      expect(req.sends).toHaveLength(2);
-      await reconnect(context, page);
-      expect(req.sends).toHaveLength(2);
-      await expect(composer(page)).toHaveValue("q822-b3-hold retry after cancel");
-      expect(providerRuns(stub)).toEqual(["q822-b0-hold"]);
+    await test.step("a retry typed while the stream is down keeps its draft, and recovery does not send it", async () => {
+      await dropStream(a);
+      await submitOffline(a.page, "q822-b3-hold retry after cancel");
+      await restoreStream(a);
+      expect(a.sends).toHaveLength(2);
+      await expect(composer(a.page)).toHaveValue("q822-b3-hold retry after cancel");
+      expect(providerLog(stub)).toEqual(["q822-b0-hold"]);
     });
 
-    await test.step("the retry and two new messages run once each, in send order", async () => {
-      await pressSend(page);
-      await expect.poll(() => req.sends.length).toBe(3);
-      await expect(stopButton(page)).toBeVisible({ timeout: 30_000 });
-      await submit(page, "q822-c1 after retry");
-      await expect.poll(() => req.sends.length).toBe(4);
-      await submit(page, "q822-c2 after retry");
-      await expect.poll(() => req.sends.length).toBe(5);
+    await test.step("the retry and two new messages run once each, in send order on both screens", async () => {
+      await pressSend(a.page);
+      await expect.poll(() => a.sends.length).toBe(3);
+      await expect.poll(() => providerRuns(stub)).toContain("q822-b3-hold");
+      await submit(a.page, "q822-c1 after retry");
+      await expect.poll(() => a.sends.length).toBe(4);
+      await submit(a.page, "q822-c2 after retry");
+      await expect.poll(() => a.sends.length).toBe(5);
       release(stub, "q822-b3-hold");
-      await expect(page.getByText("reply q822-c2")).toHaveCount(1, { timeout: 30_000 });
-      await expect(stopButton(page)).toHaveCount(0, { timeout: 30_000 });
+      for (const screen of [a, o]) {
+        await expect
+          .poll(() => replies(screen.page), { timeout: 30_000 })
+          .toEqual(["reply q822-b3-hold", "reply q822-c1", "reply q822-c2"]);
+        await expect(stopButton(screen.page)).toHaveCount(0, { timeout: 30_000 });
+      }
+      expect(providerRuns(stub)).toEqual(["q822-b0-hold", "q822-b3-hold", "q822-c1", "q822-c2"]);
       await expect
-        .poll(() => providerRuns(stub))
-        .toEqual(["q822-b0-hold", "q822-b3-hold", "q822-c1", "q822-c2"]);
-      await expect
-        .poll(() => serverTurns(page, server, sessionId))
+        .poll(() => serverTurns(request, server, sessionId))
         .toEqual([
           { text: "q822-b0-hold first turn", status: "interrupted" },
           { text: "q822-b1 queued one", status: "interrupted" },
@@ -399,12 +498,18 @@ test("C03 #822 queue order after cancel and reconnect: cancelled queued turns ne
           { text: "q822-c1 after retry", status: "completed" },
           { text: "q822-c2 after retry", status: "completed" },
         ]);
-      await expect(page.getByText("reply q822-b3-hold")).toHaveCount(1);
-      await expect(page.getByText("reply q822-c1")).toHaveCount(1);
+    });
+
+    await test.step("after settling, no request was repeated", async () => {
+      await a.page.waitForTimeout(1500);
+      expect(a.sends).toHaveLength(5);
+      expect(a.interrupts).toHaveLength(1);
+      expect(o.sends).toHaveLength(0);
+      expect(o.interrupts).toHaveLength(0);
+      expect(providerRuns(stub)).toEqual(["q822-b0-hold", "q822-b3-hold", "q822-c1", "q822-c2"]);
+      expect(await serverTurns(request, server, sessionId)).toHaveLength(6);
     });
   } finally {
-    release(stub, "all");
-    await context.close();
-    await server.stop();
+    await closeAll(contexts, stub, server);
   }
 });
