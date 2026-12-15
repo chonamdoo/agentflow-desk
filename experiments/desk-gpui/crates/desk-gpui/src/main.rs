@@ -17994,7 +17994,7 @@ fn resolve_context_label(
         CenterMode::Bots => bot_title
             .map(str::trim)
             .filter(|t| !t.is_empty())
-            .unwrap_or("봇")
+            .unwrap_or("대화")
             .to_string(),
         CenterMode::Connections => "연결 · 채널".to_string(),
         CenterMode::Schedule => "일정".to_string(),
@@ -19969,10 +19969,17 @@ mod tests {
             resolve_context_label(CenterMode::Bots, None, Some("보안 봇"), Some(uuid), None, 3),
             "보안 봇"
         );
-        assert_eq!(
-            resolve_context_label(CenterMode::Bots, None, None, None, None, 0),
-            "봇"
-        );
+        for (title, expected) in [
+            (None, "대화"),
+            (Some("   "), "대화"),
+            (Some("봇"), "봇"),
+            (Some("그룹 대화 · 주간 리뷰"), "그룹 대화 · 주간 리뷰"),
+        ] {
+            assert_eq!(
+                resolve_context_label(CenterMode::Bots, None, title, None, None, 0),
+                expected
+            );
+        }
         assert_eq!(
             resolve_context_label(CenterMode::Connections, None, None, None, None, 0),
             "연결 · 채널"
