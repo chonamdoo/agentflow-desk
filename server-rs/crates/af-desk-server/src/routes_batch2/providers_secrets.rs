@@ -277,28 +277,11 @@ pub async fn handle(
                     .collect()
             })
             .unwrap_or_default();
-        if !crate::oncall_repro::is_owner_approval_actor(ctx.actor) {
-            let listed = match run_db(ctx.db, |db| db.list_provider_accounts()).await {
-                Ok(list) => list,
-                Err(err) => return Some(db_error_response(err, &b1)),
-            };
-            let touches_direct = listed.iter().any(|acc| {
-                is_direct_api_account(acc)
-                    && acc["id"]
-                        .as_str()
-                        .is_some_and(|id| ids.iter().any(|requested| requested == id))
-            });
-            if touches_direct {
-                return Some(json_error_opts(
-                    StatusCode::FORBIDDEN,
-                    "owner_required",
-                    "Only the Desk owner can manage direct API provider accounts.",
-                    ctx.csp_host,
-                    ctx.skip_csp,
-                ));
-            }
-        }
-        let res = run_db(ctx.db, move |db| db.reorder_provider_accounts(&ids)).await;
+        let is_owner = crate::oncall_repro::is_owner_approval_actor(ctx.actor);
+        let res = run_db(ctx.db, move |db| {
+            db.reorder_provider_accounts_for_actor(&ids, is_owner)
+        })
+        .await;
         return Some(match res {
             Ok(list) => {
                 let status_ctx = load_account_status_context(ctx).await;
@@ -851,6 +834,11 @@ pub async fn handle(
                     let res = run_db(ctx.db, move |db| db.get_provider_account(&id)).await;
                     return Some(match res {
                         Ok(acc) => {
+                            if let Some(rejection) =
+                                direct_api_account_rejection(Some(&acc["providerKind"]), ctx, false)
+                            {
+                                return Some(rejection);
+                            }
                             let validated_profile_dir =
                                 match ensure_isolated_profile_dir(ctx.data_dir, &acc) {
                                     Ok(dir) => dir,

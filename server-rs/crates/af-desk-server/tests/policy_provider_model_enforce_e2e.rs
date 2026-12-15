@@ -2104,3 +2104,67 @@ async fn reorder_with_direct_api_account_is_owner_only() {
     assert_eq!(st, StatusCode::OK, "{owner}");
     fx.shutdown().await;
 }
+
+#[tokio::test]
+async fn reorder_with_archived_direct_api_account_is_owner_only() {
+    let fx = ProviderPolicyFx::start(DEFAULT_FAKE_SCRIPT).await;
+    let mobile = pair_mobile_token(&fx, "reorder-archived-device").await;
+    let db = fx.db();
+    let archived = db
+        .create_provider_account(&json!({"providerKind": "google-generate-content", "label": "Archived direct", "authMode": "api_key"}))
+        .expect("direct");
+    let id = archived["id"].as_str().expect("id").to_string();
+    db.with_conn(|conn| {
+        conn.execute(
+            "UPDATE provider_accounts SET archived_at = '2026-01-01T00:00:00Z' WHERE id = ?1",
+            [&id],
+        )?;
+        Ok(())
+    })
+    .expect("archive");
+    let priority_before = db.get_provider_account(&id).expect("account")["priority"].clone();
+    let order = json!({"orderedIds": ["other-account", id]});
+    let (st, denied) = fx
+        .req_with_token(
+            Method::POST,
+            "/api/provider-accounts/reorder",
+            Some(order.clone()),
+            &mobile,
+        )
+        .await;
+    assert_eq!(st, StatusCode::FORBIDDEN, "{denied}");
+    assert_eq!(denied["error"]["code"], "owner_required", "{denied}");
+    assert_eq!(
+        db.get_provider_account(&id).expect("account")["priority"],
+        priority_before
+    );
+    let (st, owner) = fx
+        .req(Method::POST, "/api/provider-accounts/reorder", Some(order))
+        .await;
+    assert_eq!(st, StatusCode::OK, "{owner}");
+    assert_eq!(
+        db.get_provider_account(&id).expect("account")["priority"],
+        json!(1)
+    );
+    fx.shutdown().await;
+}
+
+#[tokio::test]
+async fn login_command_for_direct_api_account_is_closed_without_profile_dir() {
+    let fx = ProviderPolicyFx::start(DEFAULT_FAKE_SCRIPT).await;
+    let mobile = pair_mobile_token(&fx, "login-cmd-device").await;
+    let direct = fx
+        .db()
+        .create_provider_account(&json!({"providerKind": "anthropic-messages", "label": "Legacy", "authMode": "subscription_cli"}))
+        .expect("direct");
+    let id = direct["id"].as_str().expect("id").to_string();
+    let uri = format!("/api/provider-accounts/{id}/login-command");
+    let (st, denied) = fx
+        .req_with_token(Method::POST, &uri, Some(json!({})), &mobile)
+        .await;
+    assert_eq!(st, StatusCode::FORBIDDEN, "{denied}");
+    assert_eq!(denied["error"]["code"], "owner_required", "{denied}");
+    let (st, closed) = fx.req(Method::POST, &uri, Some(json!({}))).await;
+    assert_eq!(st, StatusCode::SERVICE_UNAVAILABLE, "{closed}");
+    fx.shutdown().await;
+}

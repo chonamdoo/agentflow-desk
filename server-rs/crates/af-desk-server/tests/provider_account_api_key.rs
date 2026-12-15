@@ -1074,3 +1074,21 @@ async fn patch_missing_provider_account_is_not_found_without_writes() {
     assert_eq!(secrets_snapshot(&srv.data_dir), secrets_before);
     srv.shutdown();
 }
+
+#[tokio::test]
+async fn patch_missing_provider_account_with_blank_api_key_is_not_found() {
+    let srv = TestServer::start("patch-missing-blank", |_| {}).await;
+    let (status, resp) = srv
+        .send(
+            "PATCH",
+            "/api/provider-accounts/no-such-account",
+            Some(&json!({"apiKey": "   "})),
+        )
+        .await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "{resp}");
+    assert_eq!(
+        resp["error"]["code"], "provider_account_not_found",
+        "{resp}"
+    );
+    srv.shutdown();
+}
