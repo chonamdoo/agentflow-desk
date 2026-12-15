@@ -14,7 +14,7 @@ use std::sync::{
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use desk_protocol::{
-    DeskClient, DeskConfig, FactoryAdmitRequest, FactoryAutonomyMode, FactoryItemRecord,
+    DeskClient, DeskConfig, DeskError, FactoryAdmitRequest, FactoryAutonomyMode, FactoryItemRecord,
     FactoryLoopRecord, FactoryProjectState, FactoryScorecard, IncidentRecordEntry,
     IncidentsStoreResponse, KillSwitchResponse, ScorecardParticipantRow,
 };
@@ -2090,7 +2090,6 @@ pub fn run() {
             "link",
             "publish-config",
             "approve",
-            "publish",
             "evaluate-reopen",
             "tracking",
         ]
@@ -2154,6 +2153,24 @@ pub fn run() {
                 Some("실서버 장애 초안 요약 보존 점검"),
                 "{action}: single draft lost summary"
             );
+            if action == "approve" {
+                let error = client
+                    .post_incident_action("publish", &payload)
+                    .await
+                    .expect_err("publishing without an enabled target must fail");
+                let DeskError::HttpStatus { status, message } = error else {
+                    panic!("expected HTTP conflict, got {error}");
+                };
+                assert_eq!(status, 409, "{message}");
+                let body: Value = serde_json::from_str(&message).expect("publish error JSON");
+                assert_eq!(body["error"]["code"], "publish_disabled");
+                assert_eq!(body["external_requests_sent"], 0);
+                assert_eq!(
+                    client.get_incident_draft(&inc_id).await.expect("get draft"),
+                    single,
+                    "rejected publish changed the approved draft"
+                );
+            }
         }
     });
 
