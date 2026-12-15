@@ -647,6 +647,7 @@ enum DtoMapper {
             displayName: dto.displayName,
             role: dto.role ?? "general",
             state: characterState,
+            serverState: dto.state,
             cardState: cardState,
             autonomyLevel: dto.autonomyLevel ?? 1,
             policyEpoch: dto.policyEpoch ?? 1,

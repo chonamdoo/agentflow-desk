@@ -30,6 +30,8 @@ public struct RootView: View {
                         BriefingView(
                             board: stores.board,
                             orchestrator: stores.orchestrator,
+                            bots: stores.bots,
+                            hostMode: stores.hostMode.state.status?.mode,
                             connection: stores.connection,
                             projects: stores.projects,
                             modelRepository: stores.composerModelRepository,
