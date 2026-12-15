@@ -401,8 +401,9 @@ async fn handle_install_action(
         );
     }
     let surface_issuer = if issued_surface.template_id == AF_LSP_INSTALL_PROPOSAL_TEMPLATE_ID {
-        A2UiSurfaceIssuer::host_template(&issued_surface.template_id)
-            .unwrap_or(A2UiSurfaceIssuer::UntrustedModel)
+        A2UiSurfaceIssuer::HostTemplate {
+            template_id: AF_LSP_INSTALL_PROPOSAL_TEMPLATE_ID.to_string(),
+        }
     } else {
         A2UiSurfaceIssuer::UntrustedModel
     };

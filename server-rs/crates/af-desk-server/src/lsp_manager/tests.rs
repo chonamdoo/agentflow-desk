@@ -2927,11 +2927,31 @@ async fn ls3_previously_issued_approval_installs_zero_after_owner_or_policy_revo
         "origin": "owner",
     });
 
-    for (revoked_actor, expected_status) in [
-        ("mobile:standard", StatusCode::FORBIDDEN),
-        ("mobile:readonly", StatusCode::FORBIDDEN),
-        ("qa:node", StatusCode::FORBIDDEN),
-        ("desktop_owner:replacement-owner", StatusCode::CONFLICT),
+    for (revoked_actor, expected_status, action_code, direct_code) in [
+        (
+            "mobile:standard",
+            StatusCode::FORBIDDEN,
+            "lsp_owner_required",
+            "lsp_owner_required",
+        ),
+        (
+            "mobile:readonly",
+            StatusCode::FORBIDDEN,
+            "lsp_owner_required",
+            "lsp_owner_required",
+        ),
+        (
+            "qa:node",
+            StatusCode::FORBIDDEN,
+            "lsp_owner_required",
+            "lsp_owner_required",
+        ),
+        (
+            "desktop_owner:replacement-owner",
+            StatusCode::CONFLICT,
+            "lsp_approval_binding_mismatch",
+            "install_binding_mismatch",
+        ),
     ] {
         let (st, body) = ls3_route(
             &manager,
@@ -2942,6 +2962,10 @@ async fn ls3_previously_issued_approval_installs_zero_after_owner_or_policy_revo
         )
         .await;
         assert_eq!(st, expected_status, "{revoked_actor}: {body}");
+        assert_eq!(
+            body["error"]["code"], action_code,
+            "{revoked_actor}: {body}"
+        );
         assert_eq!(source.fetches(), 0);
         assert_eq!(ls3_managed_file_count(&data_dir), 0);
 
@@ -2957,9 +2981,13 @@ async fn ls3_previously_issued_approval_installs_zero_after_owner_or_policy_revo
             })),
         )
         .await;
-        assert!(
-            st_direct == StatusCode::FORBIDDEN || st_direct == StatusCode::CONFLICT,
-            "{revoked_actor} direct approve: {st_direct} {direct_body}"
+        assert_eq!(
+            st_direct, expected_status,
+            "{revoked_actor} direct approve: {direct_body}"
+        );
+        assert_eq!(
+            direct_body["error"]["code"], direct_code,
+            "{revoked_actor} direct approve: {direct_body}"
         );
         assert_eq!(source.fetches(), 0);
         assert_eq!(ls3_managed_file_count(&data_dir), 0);
