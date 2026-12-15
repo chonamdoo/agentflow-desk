@@ -680,6 +680,7 @@ pub fn run() {
 
                 app_entity
                     .update(cx, |app, cx| {
+                        app.navigate_to_settings(None, cx);
                         app.settings_pane.update(cx, |pane, cx| {
                             pane.apply_global_compaction_threshold(50, cx);
                         });
@@ -710,6 +711,14 @@ pub fn run() {
                 )
                 .await;
                 eprintln!("C58_STEP2C_GLOBAL_50_INHERITED_VERIFIED");
+                app_entity
+                    .update(cx, |app, cx| {
+                        assert_eq!(app.center_mode, crate::CenterMode::Settings);
+                        app.thread_pane.update(cx, |pane, _| {
+                            pane.compaction_threshold_draft_percent = Some(25);
+                        });
+                    })
+                    .expect("select unapplied preset");
 
                 let conn_gen = backend.connection_generation();
                 backend.update_session_model(
@@ -746,6 +755,14 @@ pub fn run() {
                     },
                 )
                 .await;
+                app_entity
+                    .read_with(cx, |app, cx| {
+                        assert_eq!(
+                            app.thread_pane.read(cx).compaction_threshold_draft_percent,
+                            Some(25)
+                        );
+                    })
+                    .expect("model usage refresh preserves unapplied preset");
                 eprintln!("C58_STEP3_MODEL_SWITCH_WINDOW_VERIFIED");
 
                 backend.update_session_model(
@@ -1098,6 +1115,14 @@ pub fn run() {
                 assert_eq!(policy["manualCompactCount"], 1);
                 assert_eq!(policy["totalCompactCount"], 2);
 
+                app_entity
+                    .update(cx, |app, cx| {
+                        app.thread_pane.update(cx, |pane, _| {
+                            pane.compaction_policy_pending = true;
+                            pane.compaction_threshold_draft_percent = Some(75);
+                        });
+                    })
+                    .expect("pending policy before reconnect");
                 let gen_before = backend.connection_generation();
                 let client_after = DeskClient::new(
                     DeskConfig::new(&base_url_after, host_token).expect("cfg after"),
@@ -1111,7 +1136,17 @@ pub fn run() {
                     |cx| {
                         backend.connection_generation() > gen_before
                             && app_entity
-                                .read_with(cx, |app, _| app.sessions_meta.contains_key(&sid))
+                                .read_with(cx, |app, cx| {
+                                    app.quota_connection_generation.load(Ordering::Acquire)
+                                        == backend.connection_generation()
+                                        && app.sessions_meta.contains_key(&sid)
+                                        && !app.thread_pane.read(cx).compaction_policy_pending
+                                        && app
+                                            .thread_pane
+                                            .read(cx)
+                                            .compaction_threshold_draft_percent
+                                            .is_none()
+                                })
                                 .unwrap_or(false)
                     },
                 )
@@ -1142,6 +1177,13 @@ pub fn run() {
                     },
                 )
                 .await;
+                app_entity
+                    .read_with(cx, |app, cx| {
+                        let pane = app.thread_pane.read(cx);
+                        assert!(!pane.compaction_policy_pending);
+                        assert_eq!(pane.compaction_threshold_draft_percent, None);
+                    })
+                    .expect("policy unlocked after reconnect");
                 eprintln!("C58_STEP6_READONLY_REVOKE_AND_RESTART_PERSISTENCE_VERIFIED");
 
                 journey.cleanup();

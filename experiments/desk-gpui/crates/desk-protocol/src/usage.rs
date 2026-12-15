@@ -1,4 +1,7 @@
-pub use af_protocol::{AfRunUsageRow, AfRunUsageSummary, AfTaskUsageRow};
+pub use af_protocol::{
+    AfRunUsageRow, AfRunUsageSummary, AfTaskUsageRow, SessionCompactionPolicySummary,
+    SessionContextUsageSummary,
+};
 use reqwest::Method;
 use serde::{Deserialize, Deserializer, Serialize};
 use url::Url;
@@ -436,48 +439,6 @@ pub struct UsageReportResponse {
 }
 
 /// Response payload from `GET /api/usage/sessions/{id}`.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct SessionCompactionPolicySummary {
-    #[serde(default, deserialize_with = "null_to_default")]
-    pub owner: String,
-    #[serde(default, deserialize_with = "null_to_default")]
-    pub source: String,
-    #[serde(default)]
-    pub inherited_from: Option<String>,
-    #[serde(default)]
-    pub threshold_percent: Option<u8>,
-    #[serde(default)]
-    pub threshold_tokens: Option<i64>,
-    #[serde(default)]
-    pub would_trigger: Option<bool>,
-    #[serde(default, deserialize_with = "null_to_default")]
-    pub auto_compact_count: u64,
-    #[serde(default, deserialize_with = "null_to_default")]
-    pub manual_compact_count: u64,
-    #[serde(default, deserialize_with = "null_to_default")]
-    pub total_compact_count: u64,
-}
-
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct SessionContextUsageSummary {
-    #[serde(default)]
-    pub model: Option<String>,
-    #[serde(default, deserialize_with = "null_to_default")]
-    pub usage_status: String,
-    #[serde(default)]
-    pub used_tokens: Option<i64>,
-    #[serde(default)]
-    pub remaining_tokens: Option<i64>,
-    #[serde(default)]
-    pub context_window_tokens: Option<i64>,
-    #[serde(default)]
-    pub used_percent: Option<f64>,
-    #[serde(default)]
-    pub compaction: SessionCompactionPolicySummary,
-}
-
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct UsageSessionSummary {

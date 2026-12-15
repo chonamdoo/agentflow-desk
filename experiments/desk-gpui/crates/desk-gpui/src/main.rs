@@ -709,6 +709,12 @@ impl BoundedSessionUsageCache {
         }
     }
 
+    fn clear(&mut self) {
+        self.entries.clear();
+        self.latest_turn_context.clear();
+        self.order.clear();
+    }
+
     fn get(&self, session_id: &str) -> Option<&UsageSessionSummary> {
         self.entries.get(session_id)
     }
@@ -6059,7 +6065,7 @@ impl DeskApp {
             return;
         }
         let now = Instant::now();
-        if matches!(self.center_mode, CenterMode::Project | CenterMode::Home)
+        if (force || matches!(self.center_mode, CenterMode::Project | CenterMode::Home))
             && let Some(sid) = self.active_session_id.as_deref()
         {
             let recently_fetched = !force
@@ -6724,7 +6730,12 @@ impl DeskApp {
                 .reset_for_connection_epoch(generation);
             self.host_status_revision_guard
                 .reset_for_connection_epoch(generation);
-            self.thread_pane.update(cx, |pane, _| {
+            self.status_bar_session_usage_cache.clear();
+            self.status_bar_last_session_usage_fetch = None;
+            self.thread_pane.update(cx, |pane, cx| {
+                pane.compaction_policy_pending = false;
+                pane.compaction_threshold_draft_percent = None;
+                pane.set_session_context_usage(None, None, cx);
                 pane.archive_project_id = None;
                 pane.suspend_send();
             });
@@ -7670,7 +7681,9 @@ impl DeskApp {
                 }
                 cx.notify();
             }
-            BackendMsg::SessionCompacted { session_id, result } => {
+            BackendMsg::SessionCompacted {
+                session_id, result, ..
+            } => {
                 match result {
                     Ok(()) => {
                         if self.active_session_id.as_deref() == Some(session_id.as_str()) {
@@ -11871,17 +11884,22 @@ impl DeskApp {
                         .store(connection, Ordering::Release);
                     self.setup_state.settings_setup_completed = doc.is_setup_completed();
                     let response_style = doc.response_style.clone();
-                    self.settings_pane.update(cx, |p, cx| {
+                    let policy_changed = self.settings_pane.update(cx, |p, cx| {
+                        let previous = p.confirmed_compaction_threshold();
                         p.apply_settings_document(*doc, from_patch, cx);
                         p.notify_sidebar_update_notice();
                         if !from_patch {
                             let _ = p.maybe_trigger_initial_app_update_check(cx);
                         }
+                        previous != p.confirmed_compaction_threshold()
                     });
                     self.agent_config_pane.update(cx, |p, cx| {
                         p.set_response_style(response_style, cx);
                     });
-                    if from_patch {
+                    if policy_changed {
+                        self.status_bar_session_usage_cache.clear();
+                        self.status_bar_last_session_usage_fetch = None;
+                        self.sync_thread_context_tokens(cx);
                         self.sync_status_bar_usage(true);
                     }
                 }
@@ -12161,6 +12179,7 @@ impl DeskApp {
                 });
             }
             BackendMsg::UsageSessionLoaded {
+                connection: _,
                 session_id,
                 request_gen,
                 from,
@@ -12195,7 +12214,9 @@ impl DeskApp {
                     pane.apply_csv_export_result(result, cx);
                 });
             }
-            BackendMsg::StatusBarSessionUsageLoaded { session_id, result } => {
+            BackendMsg::StatusBarSessionUsageLoaded {
+                session_id, result, ..
+            } => {
                 if let Ok(summary) = result {
                     self.status_bar_session_usage_cache
                         .insert(session_id, summary);

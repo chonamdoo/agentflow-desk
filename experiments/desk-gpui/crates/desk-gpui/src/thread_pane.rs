@@ -17,10 +17,9 @@ use std::time::{Duration, Instant};
 
 use desk_protocol::{
     ApprovalOutcome, FoldedApprovalDecision, FoldedApprovalRecord, GenUiField, GenUiKind,
-    McpPreviewServer, ResumableSessionEntry, SendMessageModelSelection,
-    SessionContextUsageSummary, SessionTranscriptExport, SessionWorkItem, SlashCommand,
-    StartSessionRequest, UpdateSessionRequest, is_fence_close, is_target_fence_info,
-    parse_fence_open,
+    McpPreviewServer, ResumableSessionEntry, SendMessageModelSelection, SessionContextUsageSummary,
+    SessionTranscriptExport, SessionWorkItem, SlashCommand, StartSessionRequest,
+    UpdateSessionRequest, is_fence_close, is_target_fence_info, parse_fence_open,
 };
 use gpui::{
     AnyElement, App, Bounds, ClickEvent, ClipboardItem, Context, CursorStyle, DispatchPhase, Div,
@@ -1642,8 +1641,7 @@ pub type SideChatHandler = Arc<dyn Fn(String, Option<String>) + Send + Sync>;
 /// Callback invoked when the user triggers `/compact` from the thread composer.
 pub type CompactSessionHandler = Arc<dyn Fn(String) + Send + Sync>;
 
-pub type UpdateSessionCompactionHandler =
-    Arc<dyn Fn(String, UpdateSessionRequest) + Send + Sync>;
+pub type UpdateSessionCompactionHandler = Arc<dyn Fn(String, UpdateSessionRequest) + Send + Sync>;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ThreadExportFormat {
@@ -1941,7 +1939,7 @@ pub struct ThreadPane {
     pub session_context_usage: Option<SessionContextUsageSummary>,
     pub context_panel_expanded: bool,
     pub compaction_policy_pending: bool,
-    pub compaction_threshold_draft_percent: u8,
+    pub compaction_threshold_draft_percent: Option<u8>,
     compact_suggestion_dismissed_sessions: std::collections::VecDeque<String>,
     pub work_items: Vec<SessionWorkItem>,
     work_items_session_id: Option<String>,
@@ -2121,7 +2119,7 @@ impl ThreadPane {
             session_context_usage: None,
             context_panel_expanded: false,
             compaction_policy_pending: false,
-            compaction_threshold_draft_percent: 50,
+            compaction_threshold_draft_percent: None,
             compact_suggestion_dismissed_sessions: std::collections::VecDeque::new(),
             work_items: Vec::new(),
             work_items_session_id: None,
@@ -2687,14 +2685,6 @@ impl ThreadPane {
             changed = true;
         }
         if self.session_context_usage != context_usage {
-            if !self.compaction_policy_pending
-                && let Some(pct) = context_usage
-                    .as_ref()
-                    .and_then(|u| u.compaction.threshold_percent)
-                    .filter(|&p| (1..=100).contains(&p))
-            {
-                self.compaction_threshold_draft_percent = pct;
-            }
             self.session_context_usage = context_usage;
             changed = true;
         }
@@ -2711,13 +2701,7 @@ impl ThreadPane {
         self.compaction_policy_pending = false;
         match result {
             Ok(context_usage) => {
-                if let Some(pct) = context_usage
-                    .as_ref()
-                    .and_then(|u| u.compaction.threshold_percent)
-                    .filter(|&p| (1..=100).contains(&p))
-                {
-                    self.compaction_threshold_draft_percent = pct;
-                }
+                self.compaction_threshold_draft_percent = None;
                 self.session_context_usage = context_usage;
                 self.error_message = None;
             }
@@ -2744,7 +2728,7 @@ impl ThreadPane {
         let Some(handler) = self.on_update_compaction_policy.clone() else {
             return;
         };
-        self.compaction_threshold_draft_percent = pct;
+        self.compaction_threshold_draft_percent = Some(pct);
         self.compaction_policy_pending = true;
         self.error_message = None;
         cx.notify();
@@ -2834,7 +2818,10 @@ impl ThreadPane {
         let is_archived = self.is_session_archived();
         let is_pending = self.compaction_policy_pending;
         let is_expanded = self.context_panel_expanded;
-        let draft_pct = self.compaction_threshold_draft_percent;
+        let draft_pct = self
+            .compaction_threshold_draft_percent
+            .or(ctx.compaction.threshold_percent)
+            .unwrap_or(50);
         let source_tone = match ctx.compaction.source.as_str() {
             "session_override" => StatusTone::Running,
             "session_provider_delegation" => StatusTone::Needs,
@@ -2878,7 +2865,11 @@ impl ThreadPane {
         }
         header_left = header_left.child(source_badge);
 
-        let toggle_label = if is_expanded { "접기" } else { "정책 설정" };
+        let toggle_label = if is_expanded {
+            "접기"
+        } else {
+            "정책 설정"
+        };
         let header_right = div()
             .flex_shrink_0()
             .flex()
@@ -2978,11 +2969,7 @@ impl ThreadPane {
                 );
 
             if !is_archived {
-                let mut preset_row = div()
-                    .flex()
-                    .flex_wrap()
-                    .items_center()
-                    .gap(px(space::S1U));
+                let mut preset_row = div().flex().flex_wrap().items_center().gap(px(space::S1U));
                 for pct in [10u8, 25, 40, 50, 75, 85] {
                     let active = draft_pct == pct;
                     preset_row = preset_row.child(
@@ -2992,10 +2979,12 @@ impl ThreadPane {
                             active,
                             palette,
                         )
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.compaction_threshold_draft_percent = pct;
-                            cx.notify();
-                        })),
+                        .when(!is_pending, |el| {
+                            el.on_click(cx.listener(move |this, _, _, cx| {
+                                this.compaction_threshold_draft_percent = Some(pct);
+                                cx.notify();
+                            }))
+                        }),
                     );
                 }
 
@@ -3022,11 +3011,14 @@ impl ThreadPane {
                             "프로바이더 위임",
                             palette,
                         )
-                        .when(!is_pending && !display.is_provider_delegated, |el| {
-                            el.on_click(cx.listener(|this, _, _, cx| {
-                                this.delegate_session_compaction_to_provider(cx);
-                            }))
-                        }),
+                        .when(
+                            !is_pending && !display.is_provider_delegated,
+                            |el| {
+                                el.on_click(cx.listener(|this, _, _, cx| {
+                                    this.delegate_session_compaction_to_provider(cx);
+                                }))
+                            },
+                        ),
                     )
                     .child(
                         render_secondary_button(
@@ -3034,19 +3026,26 @@ impl ThreadPane {
                             "해제 (상속)",
                             palette,
                         )
-                        .when(!is_pending && display.can_release_override, |el| {
-                            el.on_click(cx.listener(|this, _, _, cx| {
-                                this.release_session_compaction_override(cx);
-                            }))
-                        }),
+                        .when(
+                            !is_pending && display.can_release_override,
+                            |el| {
+                                el.on_click(cx.listener(|this, _, _, cx| {
+                                    this.release_session_compaction_override(cx);
+                                }))
+                            },
+                        ),
                     )
                     .child(
-                        render_secondary_button("thread-compaction-compact-now", "지금 압축", palette)
-                            .when(!is_pending, |el| {
-                                el.on_click(cx.listener(|this, _, _, cx| {
-                                    this.trigger_manual_compact(cx);
-                                }))
-                            }),
+                        render_secondary_button(
+                            "thread-compaction-compact-now",
+                            "지금 압축",
+                            palette,
+                        )
+                        .when(!is_pending, |el| {
+                            el.on_click(cx.listener(|this, _, _, cx| {
+                                this.trigger_manual_compact(cx);
+                            }))
+                        }),
                     );
                 if is_pending {
                     actions_row = actions_row.child(render_mono_tag_chip("저장 중…", palette));
@@ -3659,6 +3658,7 @@ impl ThreadPane {
         self.session_context_usage = None;
         self.context_panel_expanded = false;
         self.compaction_policy_pending = false;
+        self.compaction_threshold_draft_percent = None;
         self.archive_project_id = None;
         self.session_archived = false;
         self.displayed_session_id = None;
@@ -4082,6 +4082,7 @@ impl ThreadPane {
             self.session_context_usage = None;
             self.context_panel_expanded = false;
             self.compaction_policy_pending = false;
+            self.compaction_threshold_draft_percent = None;
             if let Ok(mut cache) = self.streaming_md_cache.lock() {
                 cache.entries.clear();
             }
@@ -10573,9 +10574,7 @@ pub fn build_session_context_display(
     let remaining_text = if is_observed {
         usage
             .remaining_tokens
-            .or_else(|| {
-                known_window.map(|w| (w - usage.used_tokens.unwrap_or(0)).max(0))
-            })
+            .or_else(|| known_window.map(|w| (w - usage.used_tokens.unwrap_or(0)).max(0)))
             .map(format_compact_token_count)
             .unwrap_or_else(|| "—".to_string())
     } else {
@@ -10595,9 +10594,7 @@ pub fn build_session_context_display(
     let pct_suffix = raw_percent
         .map(|p| format!(" · {}%", p.round() as i64))
         .unwrap_or_default();
-    let usage_summary = format!(
-        "{used_text} / {window_text} · 잔량 {remaining_text}{pct_suffix}"
-    );
+    let usage_summary = format!("{used_text} / {window_text} · 잔량 {remaining_text}{pct_suffix}");
 
     let compaction = &usage.compaction;
     let owner_label = compaction_owner_label_ko(&compaction.owner);
@@ -12726,7 +12723,10 @@ mod tests {
         assert_eq!(d_zero.owner_label, "세션");
         assert_eq!(d_zero.source_label, "세션 설정");
         assert_eq!(d_zero.policy_summary, "설정 기준 · 자동 압축 40% (400K)");
-        assert_eq!(d_zero.counts_summary, "실제 압축 · 자동 1 · 수동 2 · 합계 3");
+        assert_eq!(
+            d_zero.counts_summary,
+            "실제 압축 · 자동 1 · 수동 2 · 합계 3"
+        );
         assert!(d_zero.can_release_override);
         assert!(!should_show_compact_suggestion_for_context(
             false,
@@ -12756,7 +12756,10 @@ mod tests {
         };
         let d_trig = build_session_context_display(&triggered);
         assert!(d_trig.policy_summary.contains("임계 도달"));
-        assert_eq!(d_trig.counts_summary, "실제 압축 · 자동 0 · 수동 0 · 합계 0");
+        assert_eq!(
+            d_trig.counts_summary,
+            "실제 압축 · 자동 0 · 수동 0 · 합계 0"
+        );
         assert!(should_show_compact_suggestion_for_context(
             false,
             Some(&triggered),

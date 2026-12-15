@@ -682,33 +682,10 @@ pub struct UsageReportResponse {
     pub by_project: Vec<UsageBucket>,
 }
 
-pub use af_protocol::{AfRunUsageBreakdown, AfRunUsageRow, AfRunUsageSummary, AfTaskUsageRow};
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct SessionCompactionPolicySummary {
-    pub owner: String,
-    pub source: String,
-    pub inherited_from: Option<String>,
-    pub threshold_percent: Option<u8>,
-    pub threshold_tokens: Option<i64>,
-    pub would_trigger: Option<bool>,
-    pub auto_compact_count: u64,
-    pub manual_compact_count: u64,
-    pub total_compact_count: u64,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct SessionContextUsageSummary {
-    pub model: Option<String>,
-    pub usage_status: String,
-    pub used_tokens: Option<i64>,
-    pub remaining_tokens: Option<i64>,
-    pub context_window_tokens: Option<i64>,
-    pub used_percent: Option<f64>,
-    pub compaction: SessionCompactionPolicySummary,
-}
+pub use af_protocol::{
+    AfRunUsageBreakdown, AfRunUsageRow, AfRunUsageSummary, AfTaskUsageRow,
+    SessionCompactionPolicySummary, SessionContextUsageSummary,
+};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]

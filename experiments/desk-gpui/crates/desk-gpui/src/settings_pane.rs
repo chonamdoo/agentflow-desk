@@ -1087,6 +1087,20 @@ impl SettingsPane {
         }
     }
 
+    pub(crate) fn confirmed_compaction_threshold(&self) -> Option<u8> {
+        self.settings_sync
+            .confirmed
+            .effective_auto_compact_threshold_percent()
+    }
+
+    fn sync_compaction_input(&mut self) {
+        sync_global_compaction_threshold_buffer(
+            self.active_field,
+            self.settings.effective_auto_compact_threshold_percent(),
+            &mut self.global_compaction_threshold_input,
+        );
+    }
+
     fn dispatch_settings_patch(&mut self, patch: Value) {
         self.dispatch_settings_patch_with_failover(patch, None);
     }
@@ -1108,6 +1122,7 @@ impl SettingsPane {
         if !accepted {
             self.response_style_ui
                 .apply_settings_error(&mut self.settings.response_style);
+            self.sync_compaction_input();
             self.busy = false;
             self.notice = Some((
                 "설정을 불러오는 중입니다. 잠시 후 다시 시도해 주세요.".to_string(),
@@ -1148,11 +1163,7 @@ impl SettingsPane {
             );
         }
         if self.settings_sync.pending_patches == 0 {
-            sync_global_compaction_threshold_buffer(
-                self.active_field,
-                self.settings.effective_auto_compact_threshold_percent(),
-                &mut self.global_compaction_threshold_input,
-            );
+            self.sync_compaction_input();
         }
         self.raw_providers = parse_picker_providers(raw_providers);
         self.projects = projects
@@ -1215,11 +1226,7 @@ impl SettingsPane {
             false
         };
         if from_patch || self.settings_sync.pending_patches == 0 {
-            sync_global_compaction_threshold_buffer(
-                self.active_field,
-                self.settings.effective_auto_compact_threshold_percent(),
-                &mut self.global_compaction_threshold_input,
-            );
+            self.sync_compaction_input();
             self.busy = false;
         }
         if from_patch && saved_style {
@@ -1241,6 +1248,7 @@ impl SettingsPane {
             );
             self.response_style_ui
                 .apply_settings_error(&mut self.settings.response_style);
+            self.sync_compaction_input();
             self.notify_sidebar_update_notice();
         }
         self.notice = Some((err, true));
@@ -2290,7 +2298,9 @@ impl SettingsPane {
     }
 
     pub fn submit_global_compaction_threshold(&mut self, cx: &mut Context<Self>) {
-        let Some(pct) = parse_compaction_threshold_percent(self.global_compaction_threshold_input.text()) else {
+        let Some(pct) =
+            parse_compaction_threshold_percent(self.global_compaction_threshold_input.text())
+        else {
             self.notice = Some((
                 "자동 압축 임계값은 1~100 사이 정수여야 합니다.".to_string(),
                 true,
