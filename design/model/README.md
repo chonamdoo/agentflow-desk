@@ -19,7 +19,7 @@
 - `delegation_output.txt`: `delegation_model`의 출력이다.
 - `src/bin/swarm_board_model.rs`: PM 중심 멀티 프로바이더 스웜 보드 모델이다. 하위 모델 셋(17a 보드·소유권·입장 `B1`–`B9`, 17b 전역 스케줄러 `G1`–`G5`·`FL-L1`, 17c 홈 1:1 결속 `R1`–`R5`), 변이 47개, 겹침 확인 1개다.
 - `swarm_board_output.txt`: `swarm_board_model`의 출력이다.
-- `src/bin/policy_model.rs`: 유효 정책 결정 함수 모델(모델 18, `ADR-0035`)이다. 정지·프로바이더 끄기·모델 해석·권한 축소를 한 함수로 합친 결정표를 입력 전수(160,174,243개)로 검사한다(성질 `P1`–`P22`, 변이 82개).
+- `src/bin/policy_model.rs`: 유효 정책 결정 함수 모델(모델 18, `ADR-0035`)이다. 정지·프로바이더 끄기·모델 해석·권한 축소를 한 함수로 합친 결정표를 입력 전수(160,469,155개)로 검사한다(성질 `P1`–`P22`, 변이 83개).
 - `policy_model`의 `P4`는 소유자가 프로바이더를 켜거나 계정 기본 모델을 변경할 때 허용 목록을 갱신하는 경로를 포함한다. `1c4f682e0`에서 `write.rs`의 `apply_settings_patch_on_conn`·`append_account_default_model_on_conn`, `projects_settings.rs`·`providers_secrets.rs`의 HTTP 경로, `policy_provider_model_enforce_e2e.rs`의 소유자·비소유자 시험을 대조했다.
 - `330966a72`에서 `normalize_mcp_catalog_entry_effective_surface`가 동작 분류를 확인할 수 없는 카탈로그 항목에 승인을 요구하도록 바꿨다. 정책 모델 입력 75,497,566개에서 반례 0건을 확인했다. 변이 28개를 모두 검출했고 실제 코드 대응 시험 4개가 통과했다.
 - `policy_output.txt`: `policy_model`의 출력이다.

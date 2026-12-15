@@ -182,6 +182,7 @@ struct Cfg {
     key_version_ignored: bool,
     direct_flag_before_stop: bool,
     direct_account_after_protected: bool,
+    direct_account_after_lock: bool,
     direct_conflict_before_pin: bool,
     bot_edit_skips_owner_only: bool,
     ticket_connect_skips_owner_only: bool,
@@ -1188,6 +1189,9 @@ fn runtime_policy(
         {
             return RuntimeOutcome::Deny(reason);
         }
+        if c.direct_account_after_lock && common == Decision::Deny("capability_unavailable") {
+            return RuntimeOutcome::Deny("capability_unavailable");
+        }
         match account_resolution(c, g, k) {
             Some(v) => v,
             None => return RuntimeOutcome::Deny("account_unavailable"),
@@ -1457,6 +1461,7 @@ fn check_runtime_table(c: &Cfg, f: &mut Found) {
         for caps in &sample_caps() {
             for k in &autonomy_cases {
                 check_runtime_case(c, g, caps, true, k, false, f);
+                check_runtime_case(c, g, caps, false, k, false, f);
             }
         }
     }
@@ -1784,7 +1789,7 @@ const PROPS: [(&str, &str); 22] = [
     ),
     (
         "P14",
-        "소유자가 시작한 요청(소유자 직접 요청·소유자 채널·승인된 외부 이벤트)만 직접 API 턴을 시작하고, 비소유자 채널·미승인 외부 이벤트·MCP 호출·루틴 디스패치·자동화 실행·봇 워크플로 단계·mobile:standard 요청은 시작하지 못한다",
+        "소유자가 시작한 요청(소유자 직접 요청·소유자 채널·승인된 외부 이벤트, 실행 종류는 세션·봇 턴·방)만 직접 API 턴을 시작하고, 비소유자 채널·미승인 외부 이벤트·MCP 호출·루틴 디스패치·자동화 실행·봇 워크플로 단계·역할 턴·팩토리·블랙박스 노드·mobile:standard 요청은 시작하지 못한다",
     ),
     (
         "P15",
@@ -2422,6 +2427,15 @@ fn variants() -> Vec<(&'static str, &'static str, Cfg, &'static [&'static str])>
             "직접 API에서 계정 사용 불가 판정을 보호 경로·잠금 판정보다 뒤에 둠",
             Cfg {
                 direct_account_after_protected: true,
+                ..d()
+            },
+            &["P21"],
+        ),
+        (
+            "direct_account_after_lock",
+            "직접 API에서 계정 사용 불가 판정을 읽기 전용 잠금 판정보다 뒤에 둠",
+            Cfg {
+                direct_account_after_lock: true,
                 ..d()
             },
             &["P21"],
