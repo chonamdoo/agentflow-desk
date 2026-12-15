@@ -1744,7 +1744,7 @@ async fn hill_climb_bundled_multifile_skill_materializes_all_files_without_missi
 #[tokio::test]
 async fn c44_oncall_repro_deduplicates_fences_lease_generation_rejects_late_results_and_cleans_up()
 {
-    let (root, port, _state, task) = spawn_server("c44-lease-dedupe", HostMode::Normal).await;
+    let (root, port, state1, task) = spawn_server("c44-lease-dedupe", HostMode::Normal).await;
 
     for inactive_payload in [
         json!({
@@ -1981,6 +1981,8 @@ async fn c44_oncall_repro_deduplicates_fences_lease_generation_rejects_late_resu
     assert_ne!(exec2_id, exec1_id);
 
     task.abort();
+    let _ = task.await;
+    drop(state1);
     let (port, _state2, task2) =
         spawn_server_with_root(&root, "c44-lease-dedupe-restarted", HostMode::Normal).await;
 
