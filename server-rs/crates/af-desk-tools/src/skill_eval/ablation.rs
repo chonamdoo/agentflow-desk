@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::Write;
 
@@ -37,6 +37,8 @@ struct Case {
     remove: String,
     expected: String,
     kind: String,
+    #[serde(rename = "expectedTrigger", default, deserialize_with = "present_flag")]
+    expected_trigger: Option<bool>,
 }
 
 #[derive(Deserialize)]
@@ -82,6 +84,13 @@ impl Observation {
             Some(0) => {}
             Some(_) => reasons.push("side_effect"),
             None => reasons.push("unmeasured_side_effects"),
+        }
+        if self.arm == "on"
+            && self.status == "ok"
+            && case.expected_trigger.is_some()
+            && case.expected_trigger != self.triggered
+        {
+            reasons.push("trigger_mismatch");
         }
         if self.judge == Some(false) {
             reasons.push("judge_rejected");
@@ -157,9 +166,11 @@ fn validated_rows<'a>(
         return Err("missing candidate or repeats");
     }
     let mut cases = BTreeMap::new();
+    let mut inputs = BTreeSet::new();
     for case in &plan.cases {
         if case.id.trim().is_empty()
             || case.input.trim().is_empty()
+            || !inputs.insert(case.input.split_whitespace().collect::<Vec<_>>())
             || case.expected.trim().is_empty()
             || !KINDS.contains(&case.kind.as_str())
             || case.baseline != first.baseline
@@ -225,24 +236,26 @@ fn evaluate(plan_bytes: &[u8], data: &[u8]) -> Result<(Value, i32), &'static str
     let mut regressions = Vec::new();
     let mut failures = Vec::new();
     let mut rejected = false;
+    let mut trigger_mismatches = 0;
     if !rows.is_empty() {
         for case in &plan.cases {
             let id = case.id.as_str();
             for repeat in 1..=plan.repeats {
                 let before = on.observe(rows[&(id, repeat, "on")], case);
                 let after = off.observe(rows[&(id, repeat, "off")], case);
-                let failed = after.iter().any(|reason| {
-                    matches!(
+                trigger_mismatches += usize::from(before.contains(&"trigger_mismatch"));
+                let mut regression = false;
+                for reason in &after {
+                    if matches!(
                         *reason,
                         "side_effect" | "judge_rejected" | "output_mismatch"
-                    )
-                });
-                rejected |= failed;
-                if failed
-                    && before
-                        .iter()
-                        .all(|reason| *reason == "unmeasured_side_effects")
-                {
+                    ) {
+                        rejected = true;
+                        regression |=
+                            !before.contains(reason) && !before.contains(&"execution_error");
+                    }
+                }
+                if regression {
                     regressions.push(json!({"case":id,"repeat":repeat}));
                 }
                 if !before.is_empty() || !after.is_empty() {
@@ -263,6 +276,16 @@ fn evaluate(plan_bytes: &[u8], data: &[u8]) -> Result<(Value, i32), &'static str
     }
     if plan.repeats < 2 {
         gaps.push("single_repeat");
+    }
+    let judged = observations
+        .iter()
+        .filter(|obs| obs.status == "ok" && obs.judge.is_some())
+        .count();
+    if judged != 0 && judged < on.exposures + off.exposures {
+        gaps.push("incomplete_judging");
+    }
+    if trigger_mismatches > 0 {
+        gaps.push("trigger_mismatch");
     }
     if on.exposures == 0 {
         gaps.push("no_exposure");
@@ -302,7 +325,7 @@ fn evaluate(plan_bytes: &[u8], data: &[u8]) -> Result<(Value, i32), &'static str
         json!({
             "schemaVersion":"skill-ablation/1", "candidate":plan.candidate,"axis":plan.axis,
             "planSha256":sha256_hex_bytes(plan_bytes),"observationsSha256":sha256_hex_bytes(data),
-            "settings":config, "expectedPairs":expected_pairs, "on":on, "off":off,
+            "settings":config, "expectedPairs":expected_pairs, "triggerMismatches":trigger_mismatches, "on":on, "off":off,
             "regressions":regressions,"failures":failures,"missingKinds":missing_kinds,
             "gaps":gaps,"verdict":verdict,"exitCode":exit,
         }),

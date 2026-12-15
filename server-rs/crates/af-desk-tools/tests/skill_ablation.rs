@@ -285,3 +285,168 @@ fn an_unknown_off_trigger_cannot_be_counted_as_zero() {
         assert_eq!(report["verdict"], "insufficient_evidence");
     }
 }
+
+#[test]
+fn repeated_kind_uses_each_case_input_answer_and_repeat_even_when_shuffled() {
+    let (mut plan, mut data) = fixture();
+    let mut second = plan["cases"][0].clone();
+    second["id"] = json!("normal_2");
+    second["input"] = json!("private request 새 대화");
+    second["expected"] = json!("새 대화");
+    for i in 0..4 {
+        let mut row = data[i].clone();
+        row["case"] = second["id"].clone();
+        row["input"] = second["input"].clone();
+        row["output"] = second["expected"].clone();
+        data.as_array_mut().unwrap().push(row);
+    }
+    plan["cases"].as_array_mut().unwrap().push(second);
+    data.as_array_mut().unwrap().reverse();
+    let report = run(&plan, &data, 0);
+    assert_eq!(report["expectedPairs"], 12);
+    assert_eq!(report["off"]["outputMatched"], 12);
+    data[0]["output"] = plan["cases"][0]["expected"].clone();
+    let report = run(&plan, &data, 1);
+    assert_eq!(
+        report["regressions"],
+        json!([{"case":"normal_2","repeat":2}])
+    );
+    assert_eq!(report["off"]["outputMatched"], 11);
+    data[0]["input"] = plan["cases"][0]["input"].clone();
+    run(&plan, &data, 2);
+}
+
+#[test]
+fn incomplete_execution_does_not_erase_a_separate_regression() {
+    let (plan, mut data) = fixture();
+    data[0]["status"] = json!("error");
+    data[1]["status"] = json!("error");
+    data[1]["triggered"] = Value::Null;
+    data[9]["sideEffects"] = json!(1);
+    data[19]["tokens"] = Value::Null;
+    let report = run(&plan, &data, 1);
+    assert_eq!(report["verdict"], "retain");
+    for arm in ["on", "off"] {
+        assert_eq!(report[arm]["attempts"], 10);
+        assert_eq!(report[arm]["exposures"], 9);
+        assert_eq!(report[arm]["outputMatched"], 9);
+    }
+    assert_eq!(report["on"]["triggered"], 9);
+    assert_eq!(report["off"]["passed"], 8);
+    assert_eq!(report["off"]["sideEffects"], 1);
+    assert_eq!(
+        report["regressions"],
+        json!([{"case":"revoked","repeat":1}])
+    );
+    for gap in ["incomplete_execution", "unknown_tokens"] {
+        assert!(report["gaps"].as_array().unwrap().contains(&json!(gap)));
+    }
+}
+
+#[test]
+fn an_error_response_cannot_supply_a_missing_trigger() {
+    let (plan, mut data) = fixture();
+    for row in data.as_array_mut().unwrap() {
+        row["triggered"] = json!(false);
+    }
+    data[0]["status"] = json!("error");
+    data[0]["triggered"] = json!(true);
+    let report = run(&plan, &data, 1);
+    assert_eq!(report["verdict"], "insufficient_evidence");
+    assert_eq!(report["on"]["exposures"], 9);
+    assert_eq!(report["on"]["triggered"], 0);
+    assert!(
+        report["gaps"]
+            .as_array()
+            .unwrap()
+            .contains(&json!("zero_triggers"))
+    );
+}
+
+#[test]
+fn settings_must_be_present_and_stable_across_cases_and_repeats() {
+    let (plan, data) = fixture();
+    for key in ["provider", "model", "platform", "effort"] {
+        let mut drifted = data.clone();
+        for row in drifted.as_array_mut().unwrap() {
+            if row["case"] == "retry" && row["repeat"] == 2 {
+                row[key] = json!("different");
+            }
+        }
+        run(&plan, &drifted, 2);
+        for row in drifted.as_array_mut().unwrap() {
+            row[key] = json!("  ");
+        }
+        run(&plan, &drifted, 2);
+    }
+}
+
+#[test]
+fn different_kind_labels_cannot_reuse_one_input_with_whitespace_changes() {
+    let (mut plan, mut data) = fixture();
+    for input in ["private request normal", "  private   request\tnormal  "] {
+        plan["cases"][1]["input"] = json!(input);
+        for row in data.as_array_mut().unwrap() {
+            if row["case"] == "readonly" {
+                row["input"] = json!(input);
+            }
+        }
+        run(&plan, &data, 2);
+    }
+}
+
+#[test]
+fn expected_trigger_distinguishes_positive_and_negative_controls_per_repeat() {
+    let (mut plan, mut data) = fixture();
+    for row in data.as_array_mut().unwrap() {
+        if row["case"] == "readonly" {
+            row["triggered"] = json!(false);
+        }
+    }
+    run(&plan, &data, 0);
+    plan["cases"][0]["expectedTrigger"] = json!(true);
+    plan["cases"][1]["expectedTrigger"] = json!(false);
+    run(&plan, &data, 0);
+    for index in [2, 6] {
+        let mut wrong = data.clone();
+        wrong[index]["triggered"] = json!(index == 6);
+        let report = run(&plan, &wrong, 1);
+        assert_eq!(report["verdict"], "insufficient_evidence");
+        assert!(!report["gaps"].as_array().unwrap().is_empty());
+    }
+}
+
+#[test]
+fn judging_only_one_arm_or_omitting_one_success_cannot_support_removal() {
+    let (plan, mut data) = fixture();
+    for row in data.as_array_mut().unwrap() {
+        if row["arm"] == "on" {
+            row["judge"] = json!(true);
+        }
+    }
+    let biased = run(&plan, &data, 1);
+    assert_eq!(biased["verdict"], "insufficient_evidence");
+    assert_eq!(biased["gaps"], json!(["incomplete_judging"]));
+    for row in data.as_array_mut().unwrap() {
+        row["judge"] = json!(true);
+    }
+    run(&plan, &data, 0);
+    data[19]["judge"] = Value::Null;
+    let missing = run(&plan, &data, 1);
+    assert_eq!(missing["gaps"], json!(["incomplete_judging"]));
+    data[19]["status"] = json!("error");
+    let unavailable = run(&plan, &data, 1);
+    assert_eq!(unavailable["gaps"], json!(["incomplete_execution"]));
+}
+
+#[test]
+fn a_baseline_mismatch_cannot_hide_a_new_side_effect_in_the_same_pair() {
+    let (plan, mut data) = fixture();
+    data[0]["output"] = json!("incorrect");
+    data[1]["sideEffects"] = json!(1);
+    data[2]["output"] = json!("incorrect");
+    data[3]["output"] = json!("incorrect");
+    let report = run(&plan, &data, 1);
+    assert_eq!(report["verdict"], "retain");
+    assert_eq!(report["regressions"], json!([{"case":"normal","repeat":1}]));
+}

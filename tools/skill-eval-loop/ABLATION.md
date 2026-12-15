@@ -39,3 +39,48 @@ cargo run --quiet --locked --manifest-path server-rs/Cargo.toml -p af-desk-tools
 - 2 · 비교 자료가 잘못됐습니다. 누락된 쌍, 설정 변경, 중복 기록을 바로잡고 같은 입력을 다시 확인합니다.
 
 배포 전에 원본 프롬프트와 스킬 버전, 실행 설정, 영향 범위를 기록합니다. 회귀하면 원본으로 되돌리고 같은 반례를 재생합니다. 주요 모델이나 CLI 변경 때와 3~6개월 주기에 다시 평가합니다. 권한, 정지, 호출 상한, 원장과 완료 증거 기준은 제거 대상에서 제외합니다.
+
+## 입력을 바꿔 가며 평가하기
+
+저장소 루트에서 실행합니다. Node.js 24와 Rust 도구 체인이 필요합니다. 아래 명령은 모델을 호출하지 않습니다.
+
+```sh
+cargo test --locked --manifest-path server-rs/Cargo.toml -p af-desk-tools --test skill_ablation
+cargo build --locked --manifest-path server-rs/Cargo.toml -p af-desk-tools --bin af-skill-eval-loop
+node tools/skill-eval-loop/cases/check.mjs server-rs/target/debug/af-skill-eval-loop
+```
+
+| 비교 대상 | 입력 | 확인할 차이 |
+| --- | --- | --- |
+| 목록 우선, 결론 먼저, 한 문장 한 사실 | 같은 18건을 지침마다 따로 실행 | 한 줄과 목록 구분, 인계 중 수정, 압축 후 프로젝트 경계, 원문 보존, 답장 말투, 내부 메모 제외 |
+| 자동 스킬 | 별도 12건 | 경계값 하나가 바뀐 코드 리뷰, 정렬 부작용, 철회 시점, 읽기 전용 기록 순서, 중복 요청, 일반 대화 오발동 |
+
+계획의 각 입력은 한 번만 등록합니다. 공백으로 구분된 단어가 모두 같으면 중복으로 거절합니다. 같은 입력을 재시험할 때는 repeats를 사용합니다. 지침 실험은 앱의 기본 응답 설정에서 해당 줄 하나만 제외합니다. 기본 설정에서 대상 줄이 사라지면 생성이 중단됩니다.
+
+```sh
+node tools/skill-eval-loop/cases/plan.mjs list-first > list-first.json
+node tools/skill-eval-loop/cases/plan.mjs conclusion-first > conclusion-first.json
+node tools/skill-eval-loop/cases/plan.mjs one-fact > one-fact.json
+```
+
+자동 스킬은 [별도 계획](cases/auto-skills.json)을 그대로 사용합니다. 요청마다 실제 분류기가 작업 유형을 선택하도록 둡니다. 일반 대화에 코딩 유형을 강제하면 오발동을 측정할 수 없습니다. 모델 입력에 정답이나 발동 기대값을 넣지 않습니다. 각 조건을 독립 세션에서 두 번씩 실행하고, 두 번째 반복에서는 순서를 바꿉니다.
+
+- 사례의 선택 항목 `expectedTrigger`는 기존 조건에서 발동해야 하는지 나타냅니다. true는 필요한 스킬, false는 불필요한 스킬입니다. 관측값이 없거나 기대와 다르면 `trigger_mismatch`로 판단을 보류합니다. 생략하면 기존 발동 검사만 적용합니다.
+- 채점자를 쓰면 두 조건의 정상 응답을 모두 채점합니다. 일부 정상 응답에만 채점 기록이 있으면 `incomplete_judging`으로 판단을 보류합니다.
+- 원본 답도 틀린 경우에 축소 조건에서 부작용이 추가되면 별도 회귀로 기록합니다. 모델 실행이 실패한 원본은 비교 기준으로 쓰지 않습니다.
+- 자동 검사는 합성 정답으로 정상 경로를 확인한 뒤 사례마다 오답, 부작용, 채점 거절을 한 번씩 주입합니다. 자동 스킬은 총 발동 수를 유지하면서 오발동과 미발동을 서로 바꿉니다. 합성 결과는 삭제 근거로 쓰지 않습니다.
+- 이 입력으로는 고정 형식과 사실 보존을 평가합니다. 자유로운 글의 자연스러움, 실제 도구 사용, 권한 철회와 복원 동작은 별도 검증합니다. 확인하지 못한 관측값은 0으로 대체하지 않습니다.
+
+## 자유 응답을 따로 관찰하기
+
+[자유 응답 6건](cases/open.json)은 출력 형식을 지정하지 않습니다. 목록, 결론 위치, 문장 분리를 각각 두 가지 상황에서 관찰합니다. 입력의 문장과 어조를 그대로 유지하고 예시와 대조 답안은 모델에 보내지 않습니다.
+
+```sh
+node tools/skill-eval-loop/cases/plan.mjs conclusion-first --open > diagnostic.json
+node tools/skill-eval-loop/cases/inspect.mjs --check
+node tools/skill-eval-loop/cases/inspect.mjs release-decision answer.txt
+```
+
+첫 명령의 후보를 list-first, one-fact로 바꾸면 나머지 네 건을 확인할 수 있습니다. 같은 입력의 기존 응답과 축소 응답을 각각 일반 텍스트로 보관합니다. 마지막 명령은 지정한 답변 하나에서 식별자 누락, 제외 대상 포함 여부, 목록 행 수, 문장 구분과 패턴을 출력합니다. 예시와 대조 답안은 정답의 유일한 표현이 아닙니다.
+
+결론 위치는 첫 두 문장 안에 결론 단어가 나오는지 확인합니다. 목록과 문장 분리는 지정한 식별자가 서로 다른 행이나 문장에 나타나는지 확인합니다. 단어가 있어도 부정문이거나 ID와 상태가 뒤바뀔 수 있습니다. 따라서 모델과 실험 조건을 가린 채 수신자 관점에서 사실과 문맥을 별도 검토합니다. 이 관찰 결과와 고정 형식 합성 대조군만으로 지침을 제거하지 않습니다. diagnostic 계획은 ablation 합격 판정에 사용할 수 없습니다.
