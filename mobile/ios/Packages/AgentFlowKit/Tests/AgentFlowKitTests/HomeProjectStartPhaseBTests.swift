@@ -414,15 +414,23 @@ final class HomeProjectStartPhaseBTests: XCTestCase {
         )
         XCTAssertEqual(botResult.conversationId, "conv-1")
 
+        let roomJSON = #"{"room":{"roomId":"room-1","name":"행사방","mode":"directed","state":"active","maxHops":4,"members":["bot-1"],"messages":[],"roomSendScope":"scope-1"}}"#
+        let roomPostCounter = NSLock()
+        nonisolated(unsafe) var roomPostCount = 0
         PhaseBMockURLProtocol.configure { request in
             let url = try XCTUnwrap(request.url)
+            if request.httpMethod == "GET" && url.path == "/api/bots/rooms/room-1" {
+                return (try self.response(url), Data(roomJSON.utf8))
+            }
             XCTAssertEqual(request.httpMethod, "POST")
             XCTAssertEqual(url.path, "/api/bots/rooms/room-1/messages")
             let body = try JSONSerialization.jsonObject(with: self.readBody(request)) as? [String: Any]
             XCTAssertEqual(body?["content"] as? String, exactText)
             try assertMaterialRefJSON(body)
-            let json = #"{"room":{"roomId":"room-1","name":"행사방","mode":"directed","state":"active","maxHops":4,"members":["bot-1"],"messages":[]}}"#
-            return (try self.response(url), Data(json.utf8))
+            roomPostCounter.lock()
+            roomPostCount += 1
+            roomPostCounter.unlock()
+            return (try self.response(url), Data(roomJSON.utf8))
         }
         let room = try await repo.sendRoomMessage(
             roomId: "room-1",
@@ -437,6 +445,7 @@ final class HomeProjectStartPhaseBTests: XCTestCase {
             materialRef: ref
         )
         XCTAssertEqual(room.id, "room-1")
+        XCTAssertEqual(roomPostCount, 1)
     }
 
     func testB3RefusalCodesPreserveExactDraftAndAttachmentsAndUnlinkOnlyOnSuccess() {
