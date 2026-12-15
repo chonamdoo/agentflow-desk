@@ -4,7 +4,7 @@ import "@xterm/xterm/css/xterm.css";
 import { useEffect, useRef } from "react";
 import { useClient } from "@/lib/api";
 import { cn } from "@/lib/utils";
-import { readTerminalTheme } from "./terminal-theme";
+import { readTerminalTheme, watchTerminalTheme } from "./terminal-theme";
 
 /** Terminals opened per slot (`<session>:<slot>`), re-attached when the view remounts. */
 const attached = new Map<string, string>();
@@ -46,12 +46,8 @@ export function TerminalView({
     const fit = new FitAddon();
     term.loadAddon(fit);
     term.open(host.current);
-    const paletteObserver = new MutationObserver(() => {
-      term.options.theme = readTerminalTheme();
-    });
-    paletteObserver.observe(document.documentElement, {
-      attributes: true,
-      attributeFilter: ["class", "data-theme"],
+    const stopWatchingPalette = watchTerminalTheme((next) => {
+      term.options.theme = next;
     });
     const key = `${sessionId ?? "home"}:${slot}`;
     const ptyId = ephemeral ? undefined : attached.get(key);
@@ -81,7 +77,7 @@ export function TerminalView({
     observer.observe(host.current);
     resize();
     return () => {
-      paletteObserver.disconnect();
+      stopWatchingPalette();
       observer.disconnect();
       offData();
       offEvent();

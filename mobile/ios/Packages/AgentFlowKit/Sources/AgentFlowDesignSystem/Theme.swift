@@ -251,6 +251,8 @@ public enum AgentFlowBorder {
     public static let hairline: CGFloat = GeneratedAgentFlowBorder.hairline
     public static let thick: CGFloat = GeneratedAgentFlowBorder.thick
     public static let focus: CGFloat = 1.5
+    public static let badgeCutout: CGFloat = 1.5
+    public static let progressRing: CGFloat = 1.5
 }
 
 public enum AgentFlowOpacity {

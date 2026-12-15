@@ -170,7 +170,7 @@ public struct TokensReferenceView: View {
                 SectionHeading(text: "탭 타깃")
                 HStack(spacing: AgentFlowSpace.u3) {
                     RoundedRectangle(cornerRadius: AgentFlowRadius.md, style: .continuous)
-                        .strokeBorder(palette.running, lineWidth: AgentFlowBorder.focus)
+                        .strokeBorder(palette.running, lineWidth: AgentFlowBorder.progressRing)
                         .frame(width: 44, height: 44)
                     Text("최소 44 × 44 pt. 칩·버튼·행은 이보다 작게 만들지 않습니다.")
                         .font(AgentFlowFont.xxs).foregroundStyle(palette.fg2)

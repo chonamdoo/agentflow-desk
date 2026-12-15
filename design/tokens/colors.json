@@ -250,8 +250,8 @@
       "id": "agent_4",
       "group": "agent",
       "symbols": { "css": "--agent-4", "rust": "agent_4", "kotlin": "agent4", "swift": "agent4" },
-      "light": { "web": "#096959", "gpui": "#096959", "android": "#096959", "ios": "#096959" },
-      "dark": { "web": "#70e2ba", "gpui": "#70e2ba", "android": "#70E2BA", "ios": "#70E2BA" }
+      "light": { "web": "#525C70", "gpui": "#525C70", "android": "#525C70", "ios": "#525C70" },
+      "dark": { "web": "#CED5DE", "gpui": "#CED5DE", "android": "#CED5DE", "ios": "#CED5DE" }
     },
     {
       "id": "agent_5",

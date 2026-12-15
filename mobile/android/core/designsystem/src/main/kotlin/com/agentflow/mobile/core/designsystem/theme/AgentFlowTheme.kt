@@ -101,9 +101,11 @@ object AgentFlowTypeScale {
 object AgentFlowLegacyTypeScale {
     val lh14 = 14.sp
     val lh18 = 18.sp
+    val lh21 = 21.sp
     val lh22 = 22.sp
     val lh23 = 23.sp
     val lh24 = 24.sp
+    val lh25 = 25.sp
     val lh28 = 28.sp
     val size12_5 = 12.5.sp
     val size18 = 18.sp

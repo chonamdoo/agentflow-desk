@@ -61,7 +61,7 @@ public struct BoardView: View {
                                 .padding(.horizontal, AgentFlowSpace.u1)
                                 .frame(minWidth: 18, minHeight: 18)
                                 .background(Capsule(style: .continuous).fill(palette.failed))
-                                .overlay(Capsule(style: .continuous).strokeBorder(palette.bg, lineWidth: AgentFlowBorder.focus))
+                                .overlay(Capsule(style: .continuous).strokeBorder(palette.bg, lineWidth: AgentFlowBorder.badgeCutout))
                                 .offset(x: 2, y: -2)
                                 .allowsHitTesting(false)
                                 .accessibilityHidden(true)
