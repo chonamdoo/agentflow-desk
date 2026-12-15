@@ -8,6 +8,7 @@ import androidx.compose.ui.semantics.SemanticsNode
 import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.semantics.getOrNull
 import androidx.compose.ui.test.SemanticsNodeInteraction
+import androidx.compose.ui.test.assertHasClickAction
 import androidx.compose.ui.test.assertHeightIsAtLeast
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.assertWidthIsAtLeast
@@ -19,6 +20,7 @@ import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.test.onFirst
 import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithTag
+import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.onRoot
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollTo
@@ -55,7 +57,14 @@ class SearchClearTargetRealServerE2eTest {
             logSafeScreen("after_pairing_home")
 
             waitForTag("home-project-target-picker", timeoutMs = 20_000L)
-            composeRule.onNodeWithTag("home-project-target-picker").assertIsDisplayed().performClick()
+            composeRule.onNodeWithText("홈 전체").assertDoesNotExist()
+            composeRule.onNodeWithContentDescription("프로젝트 선택")
+                .assertIsDisplayed()
+                .assertHasClickAction()
+                .assertWidthIsAtLeast(48.dp)
+                .assertHeightIsAtLeast(48.dp)
+                .performClick()
+            composeRule.onNodeWithText("홈 전체").assertIsDisplayed()
             composeRule.waitForIdle()
             composeRule.onNodeWithTag("project-target-query").assertIsDisplayed().performTextInput("atlas")
             composeRule.waitForIdle()

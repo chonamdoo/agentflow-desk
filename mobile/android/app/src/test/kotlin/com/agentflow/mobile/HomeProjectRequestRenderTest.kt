@@ -3,11 +3,13 @@ package com.agentflow.mobile
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.height
 import androidx.compose.ui.input.key.Key
+import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.test.assertIsFocused
 import androidx.compose.ui.test.assertIsSelected
 import androidx.compose.ui.test.performImeAction
 import androidx.compose.ui.test.performKeyInput
 import androidx.compose.ui.test.performScrollToNode
+import androidx.compose.ui.test.performSemanticsAction
 import androidx.compose.ui.test.performTextReplacement
 import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.pressKey
@@ -18,6 +20,9 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.test.assertCountEquals
+import androidx.compose.ui.test.assertHasClickAction
+import androidx.compose.ui.test.assertHeightIsAtLeast
+import androidx.compose.ui.test.assertWidthIsAtLeast
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.junit4.v2.createComposeRule
 import androidx.compose.ui.test.onAllNodesWithTag
@@ -34,6 +39,7 @@ import com.agentflow.mobile.core.model.HomeProjectRequestUiState
 import com.agentflow.mobile.core.model.HostProfile
 import com.agentflow.mobile.core.model.RegisteredProject
 import com.agentflow.mobile.core.model.TailscaleTransportKind
+import com.agentflow.mobile.domain.mvi.BriefingReducer
 import com.agentflow.mobile.domain.mvi.BriefingUiState
 import com.agentflow.mobile.domain.mvi.HomeUiState
 import com.agentflow.mobile.ui.screens.BriefingScreen
@@ -104,6 +110,43 @@ class HomeProjectRequestRenderTest {
         field.performTextReplacement("  마지막 ")
         field.performImeAction()
         assertEquals(listOf("p99", "p99"), choices)
+    }
+
+    @Test
+    fun homePickerKeepsTheMentionDraftAndExposesProjectPermissionsOnDemand() {
+        val draft = "@bot-b 요약해줘"
+        var state by mutableStateOf(BriefingUiState(sessionId = "sess-orch-1", input = draft))
+        val projects = listOf(RegisteredProject("p-alpha-1", "Alpha", autonomy = "read_only"))
+        composeRule.setContent {
+            AgentFlowTheme(darkTheme = false) {
+                BriefingScreen(
+                    home = loadedHome(), state = state,
+                    unreadCount = 0, pendingConfirmCount = 0, estopActive = false, nowMs = 1_733_700_000_000L,
+                    onEdit = {}, onSend = {}, onRetry = {}, onOpenSettings = {}, onOpenNotifications = {},
+                    onOpenHalt = {}, onOpenPairing = {}, onOpenApprovals = {}, activeScope = "mobile:standard",
+                    projects = projects, onSelectProjectTarget = { state = BriefingReducer.selectProjectTarget(state, it) },
+                )
+            }
+        }
+        composeRule.onNodeWithText("홈 전체").assertDoesNotExist()
+        composeRule.onNodeWithContentDescription("프로젝트 선택")
+            .assertHasClickAction().assertIsDisplayed()
+            .assertWidthIsAtLeast(48.dp).assertHeightIsAtLeast(48.dp)
+            .performClick()
+        composeRule.onNodeWithText("홈 전체").assertIsSelected()
+        composeRule.onNodeWithText("Alpha").assertIsDisplayed().performSemanticsAction(SemanticsActions.OnClick)
+        composeRule.runOnIdle { assertEquals("p-alpha-1", state.selectedProjectId) }
+        composeRule.onNodeWithText("Alpha · PM 직접 요청").assertIsDisplayed()
+        composeRule.onNodeWithText("읽기 전용").assertDoesNotExist()
+        composeRule.onNodeWithContentDescription("읽기 전용")
+            .assertHasClickAction().assertIsDisplayed()
+            .assertWidthIsAtLeast(48.dp).assertHeightIsAtLeast(48.dp)
+        composeRule.onNodeWithTag("home-project-target-clear").performClick()
+        composeRule.onNodeWithContentDescription("프로젝트 선택").assertIsDisplayed()
+        composeRule.onNodeWithText(draft).assertIsDisplayed()
+        assertEquals(null, state.selectedProjectId)
+        composeRule.runOnIdle { state = state.copy(selectedProjectId = "removed") }
+        composeRule.onNodeWithText("받는 곳 다시 선택").assertIsDisplayed().assertHasClickAction()
     }
 
     @Test

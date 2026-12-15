@@ -1875,7 +1875,6 @@ private fun HomeComposerContextRow(
         }
     }
     val selected = selectedProjectId?.let { id -> projects.firstOrNull { it.projectId == id } }
-    val label = selected?.let { "${it.name} · PM 직접 요청" } ?: if (selectedProjectId == null) "홈 전체" else "받는 곳 다시 선택"
     val permissionMode = resolveHomeComposerPermissionMode(
         writable = writable,
         selectedProject = selected,
@@ -1894,6 +1893,7 @@ private fun HomeComposerContextRow(
             Row(
                 modifier = Modifier
                     .weight(1f, fill = false)
+                    .widthIn(min = AgentFlowSpacing.s8u)
                     .heightIn(min = AgentFlowSpacing.s8u)
                     .clip(RoundedCornerShape(AgentFlowRadius.md))
                     .focusRequester(opener)
@@ -1903,28 +1903,30 @@ private fun HomeComposerContextRow(
                     }
                     .padding(horizontal = AgentFlowSpacing.s1u)
                     .testTag("home-project-target-picker"),
-                horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s1u),
+                horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s1u, Alignment.CenterHorizontally),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 Icon(
                     imageVector = DsIcons.Folder,
-                    contentDescription = null,
+                    contentDescription = if (selectedProjectId == null) "프로젝트 선택" else null,
                     tint = if (disabled) tokens.fg3 else tokens.accent,
                     modifier = Modifier.size(AgentFlowSpacing.s4u),
                 )
-                Text(
-                    text = label,
-                    style = MaterialTheme.typography.labelLarge,
-                    color = if (disabled) tokens.fg3 else tokens.accent,
-                    modifier = Modifier.weight(1f, fill = false),
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                )
+                if (selectedProjectId != null) {
+                    Text(
+                        text = selected?.let { "${it.name} · PM 직접 요청" } ?: "받는 곳 다시 선택",
+                        style = MaterialTheme.typography.labelLarge,
+                        color = if (disabled) tokens.fg3 else tokens.accent,
+                        modifier = Modifier.weight(1f, fill = false),
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
                 Icon(
                     imageVector = DsIcons.ChevronDown,
                     contentDescription = null,
                     tint = if (disabled) tokens.fg3 else tokens.accent,
-                    modifier = Modifier.size(14.dp),
+                    modifier = Modifier.size(AgentFlowSpacing.s3_5u),
                 )
             }
 
@@ -1943,7 +1945,7 @@ private fun HomeComposerContextRow(
                         imageVector = Icons.Rounded.Close,
                         contentDescription = "프로젝트 지정 해제",
                         tint = tokens.fg3,
-                        modifier = Modifier.size(14.dp),
+                        modifier = Modifier.size(AgentFlowSpacing.s3_5u),
                     )
                 }
             }
@@ -1951,6 +1953,7 @@ private fun HomeComposerContextRow(
 
         Row(
             modifier = Modifier
+                .widthIn(min = AgentFlowSpacing.s8u)
                 .heightIn(min = AgentFlowSpacing.s8u)
                 .clip(RoundedCornerShape(AgentFlowRadius.md))
                 .clickable(role = Role.Button, onClickLabel = "파일 변경 권한 확인") {
@@ -1958,22 +1961,24 @@ private fun HomeComposerContextRow(
                 }
                 .padding(horizontal = AgentFlowSpacing.s1u)
                 .testTag("home-composer-permission-mode"),
-            horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s1u),
+            horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s1u, Alignment.CenterHorizontally),
             verticalAlignment = Alignment.CenterVertically,
         ) {
             Icon(
                 imageVector = if (permissionMode.isReadOnly) DsIcons.Lock else DsIcons.Shield,
-                contentDescription = null,
+                contentDescription = permissionMode.label.takeIf { permissionMode.isReadOnly },
                 tint = tokens.fg3,
-                modifier = Modifier.size(14.dp),
+                modifier = Modifier.size(AgentFlowSpacing.s3_5u),
             )
-            Text(
-                text = permissionMode.label,
-                style = MaterialTheme.typography.labelMedium,
-                color = tokens.fg3,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-            )
+            if (!permissionMode.isReadOnly) {
+                Text(
+                    text = permissionMode.label,
+                    style = MaterialTheme.typography.labelMedium,
+                    color = tokens.fg3,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
+            }
         }
     }
 
