@@ -54,6 +54,8 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -1010,9 +1012,12 @@ private fun HomeIdleCanvas(
                 var items by remember(activeHost, projectId, canReadMaterials) {
                     mutableStateOf(if (activeHost != null && projectId != null && canReadMaterials) null else fallback)
                 }
-                LaunchedEffect(activeHost, projectId, canReadMaterials, snapshotTime) {
+                val latestSnapshot = rememberUpdatedState(snapshotTime)
+                LaunchedEffect(activeHost, projectId, canReadMaterials) {
                     if (activeHost != null && projectId != null && canReadMaterials) {
-                        items = HomeBriefingHelpers.homeStartItems(selectedProject, onReadMaterialKind(activeHost, projectId))
+                        snapshotFlow { latestSnapshot.value }.collect {
+                            items = HomeBriefingHelpers.homeStartItems(selectedProject, onReadMaterialKind(activeHost, projectId))
+                        }
                     }
                 }
                 HomeStarterList(

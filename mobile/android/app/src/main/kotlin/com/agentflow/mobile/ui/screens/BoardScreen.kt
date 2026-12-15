@@ -225,7 +225,7 @@ fun BoardScreen(
                     }
                 }
             }
-            return@ScreenList
+            if (view == null) return@ScreenList
         }
 
         if (state.errorMessage != null) {

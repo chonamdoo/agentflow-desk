@@ -24,9 +24,12 @@ import androidx.test.platform.app.InstrumentationRegistry
 import com.agentflow.mobile.MainActivity
 import java.net.HttpURLConnection
 import java.net.URL
+import java.util.UUID
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.buildJsonObject
+import kotlinx.serialization.json.put
 import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
@@ -64,6 +67,29 @@ class BriefingHomeGuideRealServerE2eTest {
         val body = stream?.bufferedReader(Charsets.UTF_8)?.use { it.readText() }.orEmpty()
         conn.disconnect()
         return code to body
+    }
+
+    private fun writeFixtureMaterial(baseUrl: String, token: String, projectId: String, path: String) {
+        require(URL(baseUrl).host in setOf("127.0.0.1", "localhost")) { "Writable fixtures require an isolated loopback server" }
+        val conn = URL("$baseUrl/api/files").openConnection() as HttpURLConnection
+        try {
+            conn.requestMethod = "PUT"
+            conn.connectTimeout = 10_000
+            conn.readTimeout = 10_000
+            conn.doOutput = true
+            conn.setRequestProperty("Authorization", "Bearer $token")
+            conn.setRequestProperty("Content-Type", "application/json")
+            val payload = buildJsonObject {
+                put("root", "project")
+                put("projectId", projectId)
+                put("path", path)
+                put("content", "Android synthetic material")
+            }
+            conn.outputStream.use { it.write(payload.toString().toByteArray(Charsets.UTF_8)) }
+            assertEquals("Isolated project file write failed", 200, conn.responseCode)
+        } finally {
+            conn.disconnect()
+        }
     }
 
     private fun readServerLedgerState(baseUrl: String, token: String): ServerLedgerState {
@@ -144,6 +170,12 @@ class BriefingHomeGuideRealServerE2eTest {
         assertTrue("Expected at least 2 active sessions on live server, got ${seeded.activeSessionCount}", seeded.activeSessionCount >= 2)
         assertTrue("Expected at least 1 archived session on live server, got ${seeded.archivedSessionCount}", seeded.archivedSessionCount >= 1)
 
+        val fixtureId = requireNotNull(args.getString("afdesk_fixture_material_project_id")?.takeIf { it.isNotBlank() }) {
+            "Pass the disposable agentflow-desk project's ID in afdesk_fixture_material_project_id"
+        }
+        val materialPrefix = "android-material-${UUID.randomUUID()}"
+        writeFixtureMaterial(serverUrl, token, fixtureId, "$materialPrefix.md")
+
         val example1 = "순서 정하기"
         val example2 = "다음 할 일 정리하기"
         val context = ApplicationProvider.getApplicationContext<Context>()
@@ -194,6 +226,10 @@ class BriefingHomeGuideRealServerE2eTest {
             composeRule.waitForIdle()
 
             waitForText("로그인 오류 확인", timeoutMs = 10_000L)
+            waitForText("글 다듬기", timeoutMs = 25_000L)
+            writeFixtureMaterial(serverUrl, token, fixtureId, "$materialPrefix.csv")
+            waitForText("자료 요약하기", timeoutMs = 40_000L)
+            composeRule.onAllNodesWithText("글 다듬기").assertCountEquals(0)
             composeRule.onAllNodesWithText("보관된 대화").assertCountEquals(0)
             composeRule.onAllNodesWithText("다른 프로젝트 최신 대화").assertCountEquals(0)
 

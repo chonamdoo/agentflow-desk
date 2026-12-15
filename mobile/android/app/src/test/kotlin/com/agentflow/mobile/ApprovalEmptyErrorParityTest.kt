@@ -11,6 +11,10 @@ import androidx.compose.ui.test.junit4.v2.createComposeRule
 import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
+import androidx.compose.ui.test.performScrollTo
+import com.agentflow.mobile.core.model.BoardCard
+import com.agentflow.mobile.core.model.CardState
+import com.agentflow.mobile.core.model.WaitingKind
 import androidx.compose.ui.unit.dp
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowTheme
 import com.agentflow.mobile.core.model.ActionClass
@@ -96,13 +100,15 @@ class ApprovalEmptyErrorParityTest {
     @Test
     fun boardScreenShowsWarmNetworkErrorWithRetryAndNeverCollapsesToEmpty() {
         val retrying = mutableStateOf(false)
+        val task = BoardCard("cached-run", "저장된 작업", "", CardState.BLOCKED, WaitingKind.CI, runId = "run")
+        var opened: BoardCard? = null
         composeRule.setContent {
             AgentFlowTheme(darkTheme = false) {
                 Box(Modifier.width(360.dp).fillMaxSize()) {
                     BoardScreen(
                         state = HomeUiState(
                             activeHost = host(),
-                            snapshot = emptySnapshot(),
+                            snapshot = emptySnapshot().copy(boardCards = listOf(task)),
                             errorMessage = if (retrying.value) null else "Failed to connect to /127.0.0.1:19122",
                             connectionLost = true,
                             isLoading = retrying.value,
@@ -114,7 +120,7 @@ class ApprovalEmptyErrorParityTest {
                         onOpenSettings = {},
                         onOpenNotifications = {},
                         onOpenHalt = {},
-                        onOpenCard = {},
+                        onOpenCard = { opened = it },
                         onRetry = { retrying.value = true },
                         onOpenPairing = {},
                     )
@@ -124,6 +130,8 @@ class ApprovalEmptyErrorParityTest {
         composeRule.onNodeWithText("최신 상태를 받지 못했습니다").assertIsDisplayed()
         composeRule.onNodeWithText("다시 시도").assertIsDisplayed().performClick()
         composeRule.onNodeWithText("확인 목록을 불러오는 중입니다.").assertIsDisplayed()
+        composeRule.onNodeWithText("저장된 작업").performScrollTo().performClick()
+        assertEquals(task, opened)
         composeRule.onAllNodesWithText("확인 0").assertCountEquals(0)
         composeRule.onAllNodesWithText("확인할 항목이 없습니다").assertCountEquals(0)
     }
