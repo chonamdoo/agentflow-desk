@@ -37,6 +37,11 @@ impl Ls3Fixture {
         for dir in [&data, &lock, &home, &bin, &worktree] {
             fs::create_dir_all(dir).expect("mkdir fixture");
         }
+        fs::write(
+            data.join("settings.json"),
+            serde_json::to_vec_pretty(&json!({ "lsp": { "enabled": true } })).expect("settings"),
+        )
+        .expect("write settings.json");
         fs::create_dir_all(worktree.join("src")).expect("mkdir src");
         fs::write(worktree.join("src/lib.rs"), "pub fn ls3() {}\n").expect("write lib.rs");
 
@@ -377,21 +382,23 @@ async fn ls3_rejects_model_card_non_owner_origin_replay_and_mobile_with_zero_ins
     );
     assert_eq!(fx.installed_managed_file_count(), 0);
 
-    if let Some(attach_port) = fx.srv().attach_port() {
-        let (st_ssh, _, ssh_body) = fx
-            .send(
-                attach_port,
-                Method::POST,
-                "/api/lsp/install/preview",
-                &owner_refs,
-                Some(sample_preview_body()),
-            )
-            .await;
-        assert_eq!(
-            st_ssh,
-            StatusCode::FORBIDDEN,
-            "ssh_attach must be blocked on LSP routes: {ssh_body}"
-        );
+    if let Some(attach_port) = fx.srv().ssh_attach_port() {
+        for (path, payload) in [
+            ("/api/lsp/install/preview", sample_preview_body()),
+            (
+                "/api/lsp/install/action",
+                json!({ "action": "lsp.rediscover" }),
+            ),
+        ] {
+            let (st_ssh, _, ssh_body) = fx
+                .send(attach_port, Method::POST, path, &owner_refs, Some(payload))
+                .await;
+            assert_eq!(
+                st_ssh,
+                StatusCode::NOT_FOUND,
+                "ssh_attach must hide {path} with 404: {ssh_body}"
+            );
+        }
     }
 
     let (st_rediscover, _, rediscover_body) = fx

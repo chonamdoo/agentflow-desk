@@ -1661,6 +1661,7 @@ async fn ls2_r2_rediscover_operational_gates_zero_probes_and_non_blocking_status
         &LspRouteContext {
             manager: &mgr,
             host_mode: HostMode::BootHold,
+            ingress_mode: &af_desk_server::auth::IngressMode::Local,
             actor: "desktop_owner:local",
             body: &[],
             csp_host: None,
