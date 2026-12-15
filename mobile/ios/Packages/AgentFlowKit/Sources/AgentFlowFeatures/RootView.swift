@@ -343,7 +343,10 @@ public struct RootView: View {
                 cachedSession: cached,
                 sessionScope: stores.connection.state.activeProfile?.scope,
                 estopActive: stores.halt.state.estop.active,
-                hostMode: stores.hostMode.state.status?.mode
+                hostMode: stores.hostMode.state.status?.mode,
+                hostId: stores.connection.state.activeProfile?.id,
+                workItemsAuthContextKey: "\(stores.connection.state.activeProfile?.id ?? "offline"):\(stores.connection.state.pairedGeneration):\(stores.connection.state.activeProfile?.scope.rawValue ?? "none"):\(stores.connection.state.shouldPollInForeground ? "1" : "0")",
+                workItemsRepository: stores.connection.state.workspace?.workItemsRepository()
             )
         case .newProjectSession(let projectId, let projectName):
             NewProjectSessionView(
