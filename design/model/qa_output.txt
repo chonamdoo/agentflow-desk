@@ -19,9 +19,13 @@ qa_cancel_optimistic 누르자마자 '취소 완료'           상태      182  
     기대 성질 Q3: 나옴
 qa_no_reap 남은 자식을 확인하지 않고 보고                 상태      264  전이       814  반례: Q3, Q4
     기대 성질 Q3: 나옴
-qa_accept_late_result 임대 만료 뒤의 결과를 기록함       상태      236  전이       728  반례: Q4, Q6
+qa_accept_late_result 임대 만료 뒤의 결과를 기록함       상태      236  전이       735  반례: Q6
+    기대 성질 Q6: 나옴
+qa_reject_recovery 재시작 회복 BLOCKED(interrupted)도 거절함 상태      268  전이       808  반례: Q4
+    기대 성질 Q4: 나옴
+qa_recovery_ignores_cancel 취소 요청이 있어도 회복을 받음 상태      260  전이       789  반례: Q6
     기대 성질 Q6: 나옴
 qa_no_lease_expiry 임대에 기한 없음                 상태      158  전이       443  반례: Q5
     기대 성질 Q5: 나옴
-변이 검출: 9 / 9
+변이 검출: 11 / 11
 결과: 기대대로

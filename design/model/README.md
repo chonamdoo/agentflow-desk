@@ -118,7 +118,7 @@ diff /tmp/gates.txt design/model/gates_output.txt && echo SAME
 | 10 | **이전 감독자와 같은 이름의 잎에 붙은 새 워커** | 12 | I7 C | 1 / 1 (겹침 2) |
 | 11 | **범위 안의 호출자와 다음 run 의 pin 입력** (`DC-1a` 동사 게이트 / M7 `DC-1b`·`G7` 직접 쓰기 전제) | 15 | N1 N1a N2 C | 5 / 5 (겹침 1) |
 
-일곱 다 설계에서 반례 0이고, 변이 34개가 모두 반례를 낸다(일곱 바이너리를 합쳐 176개: `abort_model` 58 + `gates_model` 34 + `qa_lease_model` 9 + `custom_workflow_model` 15 + `review_gate_model` 9 + `factory_loop_model` 28 + `delegation_model` 23). **설계 변경 #65 (`DC-1` Option C)**: `pin_verb_guard`·`apply_human_only`·`error_fail_closed`는 M0 `DC-1a`에서 강제하고, `pin_write_guard`·`run_hole`은 M7 러너 격리(`G7`, `DC-1b`)의 전제 조건으로 모델링한다(`DC-1b`가 닫힐 때까지 M7 자기 개선 루프의 `staged` 이상 승격 경로는 켜지 않는다). **설계 변경 #63**: 모델 8에 범위 디렉터리 `sc`, 안전 I3·O1, 변이 `post_join_recheck`를 넣고 `empty_under_lock` 변이에서 lock 없는 기록을 분리했다. 7판에서 다시 만든 리뷰의 반례: Codex 9(취소 보류를 푼 뒤에 그 보류가 취소했어야 할 run이 생긴다 → 모델 6의 `clear_needs_drain`), Codex 4(조정이 빈 것을 본 뒤의 가입 → 모델 8의 `empty_under_lock`), Codex 5(→ 모델 10), Codex 1(→ 모델 9), Opus M3(→ 모델 6의 `obligation_covers_paused`), Opus B2·M10(→ 모델 7). 계약 §2.3, §4.5, §5.2, §6.2, §16–§18의 절차를 바꾸면 이 모델의 해당 전이를 같이 바꾸고 다시 돌린다.
+일곱 다 설계에서 반례 0이고, 변이 34개가 모두 반례를 낸다(일곱 바이너리를 합쳐 178개: `abort_model` 58 + `gates_model` 34 + `qa_lease_model` 11 + `custom_workflow_model` 15 + `review_gate_model` 9 + `factory_loop_model` 28 + `delegation_model` 23). **설계 변경 #65 (`DC-1` Option C)**: `pin_verb_guard`·`apply_human_only`·`error_fail_closed`는 M0 `DC-1a`에서 강제하고, `pin_write_guard`·`run_hole`은 M7 러너 격리(`G7`, `DC-1b`)의 전제 조건으로 모델링한다(`DC-1b`가 닫힐 때까지 M7 자기 개선 루프의 `staged` 이상 승격 경로는 켜지 않는다). **설계 변경 #63**: 모델 8에 범위 디렉터리 `sc`, 안전 I3·O1, 변이 `post_join_recheck`를 넣고 `empty_under_lock` 변이에서 lock 없는 기록을 분리했다. 7판에서 다시 만든 리뷰의 반례: Codex 9(취소 보류를 푼 뒤에 그 보류가 취소했어야 할 run이 생긴다 → 모델 6의 `clear_needs_drain`), Codex 4(조정이 빈 것을 본 뒤의 가입 → 모델 8의 `empty_under_lock`), Codex 5(→ 모델 10), Codex 1(→ 모델 9), Opus M3(→ 모델 6의 `obligation_covers_paused`), Opus B2·M10(→ 모델 7). 계약 §2.3, §4.5, §5.2, §6.2, §16–§18의 절차를 바꾸면 이 모델의 해당 전이를 같이 바꾸고 다시 돌린다.
 
 ## QA 임대 모델 (`src/bin/qa_lease_model.rs`, #135)
 
@@ -131,12 +131,12 @@ diff /tmp/qa.txt design/model/qa_output.txt && echo SAME
 
 | 모델 | 다루는 것 | 상태 | 성질 | 변이 |
 |---|---|---|---|---|
-| 13 | 모바일 QA 임대·노드 저널 배타 예약·`started` ack 선행·취소 완료·재제출·만료 뒤 보고 거절(#799) | 264 | Q1 Q2 Q3 Q4 Q5 Q6 | 9 / 9 (겹침 2) |
+| 13 | 모바일 QA 임대·노드 저널 배타 예약·`started` ack 선행·취소 완료·재제출·만료 뒤 보고 거절(#799) | 264 | Q1 Q2 Q3 Q4 Q5 Q6 | 11 / 11 (겹침 2) |
 
 - 설계(모든 장치 켬): 264 상태·796 전이, 반례 0, 순환 0.
-- `Q4`(#799): 노드와 연결이 살아 있는 끝 상태는 결과 기록됨·취소 완료, 또는 기기를 반납하고 저널을 닫은 `unknown`(사람의 다시 실행 대기)이다. `Q6`(#799): 임대가 만료된 뒤의 결과는 기록되지 않는다. 예외는 같은 임대·취소 요청 없음인 재시작 회복 `BLOCKED(interrupted)`다. 옛 규칙(같은 임대면 만료 뒤에도 받음)은 변이 `qa_accept_late_result`로 남겨 `Q6`을 낸다.
+- `Q4`(#799): 노드와 연결이 살아 있는 끝 상태는 결과 기록됨·취소 완료, 또는 기기를 반납하고 저널을 닫은 `unknown`(사람의 다시 실행 대기)이다. 단, 취소 요청 없는 재시작 회복 `BLOCKED(interrupted)`를 가진 `unknown`은 대기로 인정하지 않는다(회복은 반드시 `reported`에 닿아야 한다). `Q6`(#799): 임대가 만료된 뒤의 결과는 기록되지 않는다. 예외는 같은 임대·취소 요청 없음인 재시작 회복 `BLOCKED(interrupted)`다. `Q6` 검사는 수락 조건과 따로 적은 식으로 판정하고, 기록 전이는 그대로 둔다. 옛 규칙(같은 임대면 만료 뒤에도 받음)은 변이 `qa_accept_late_result`(Q6)로, 회복 거절은 `qa_reject_recovery`(Q4)로, 취소 요청을 무시한 회복은 `qa_recovery_ignores_cancel`(Q6)로 남긴다. 회복 보고에 증거가 없어야 한다는 조건은 모델 밖이며 `server-rs/crates/af-desk-db/tests/qa_lease_and_room_db.rs:244`가 검증한다.
 - 겹침 확인: 시계 점프 조기 만료(271 상태, 반례 0), 노드 저널 배타 예약 끔(264 상태, 반례 0 — 서버가 실행 중 만료를 되돌리지 않으므로 거절 가지에 닿지 않는다).
-- 변이 9개 모두 지정한 기대 성질이 나오는지(그리고 `qa_requeue_running`에서 Q1은 나오지 않는지) 검사한다. `qa_overwrite`는 그림자 변수 `res0`으로 덮어쓴 상태를 실제로 검사한다(372 상태·1,180 전이, Q2).
+- 변이 11개 모두 지정한 기대 성질이 나오는지(그리고 `qa_requeue_running`에서 Q1은 나오지 않는지) 검사한다. `qa_overwrite`는 그림자 변수 `res0`으로 덮어쓴 상태를 실제로 검사한다(372 상태·1,180 전이, Q2).
 
 ## 커스텀 워크플로우 조합 모델 (`src/bin/custom_workflow_model.rs`, ADR-0007, #166)
 

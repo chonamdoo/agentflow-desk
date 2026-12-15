@@ -27,6 +27,8 @@ struct Cfg13 {
     cancel_optimistic: bool,
     first_wins: bool,
     accept_late_result: bool,
+    reject_recovery: bool,
+    recovery_ignores_cancel: bool,
     clock_jump: bool,
 }
 
@@ -42,6 +44,8 @@ impl Default for Cfg13 {
             cancel_optimistic: false,
             first_wins: true,
             accept_late_result: false,
+            reject_recovery: false,
+            recovery_ignores_cancel: false,
             clock_jump: false,
         }
     }
@@ -348,21 +352,26 @@ fn trans13(s: &State13, c: &Cfg13) -> Vec<Step<State13>> {
         }
     }
     if up && h == 4 && rw == 0 {
-        let interrupted_recovery = att == UK && jres == 4 && cq == 0;
-        let ok_state = att == RN || interrupted_recovery || (c.accept_late_result && att == UK);
-        if ok_state && hs == 0 && res == 0 && att == UK && !interrupted_recovery {
-            o.borrow_mut().push(Step {
-                label: "N:임대 만료 뒤 결과 보고 → [변이] S 가 기록".to_string(),
-                kind: StepKind::Prog,
-                target: Outcome::Viol("Q6 임대가 만료된 뒤의 결과가 기록됐다"),
-            });
-        } else if ok_state && hs == 0 && res == 0 {
+        let recovery_accepted =
+            att == UK && jres == 4 && (cq == 0 || c.recovery_ignores_cancel) && !c.reject_recovery;
+        let ok_state = att == RN || recovery_accepted || (c.accept_late_result && att == UK);
+        if ok_state && hs == 0 && res == 0 {
+            if att == UK && !(jres == 4 && cq == 0) {
+                o.borrow_mut().push(Step {
+                    label: "검사".to_string(),
+                    kind: StepKind::Env,
+                    target: Outcome::Viol("Q6 임대가 만료된 뒤의 결과가 기록됐다"),
+                });
+            }
             let mut t = *s;
             t[7] = jres;
             t[12] = jres;
             t[0] = RP;
             t[3] = 3;
-            prog("N:증거를 올린 뒤 결과 보고 → S 가 기록, ack 를 보냄".to_string(), t);
+            prog(
+                "N:증거를 올린 뒤 결과 보고 → S 가 기록, ack 를 보냄".to_string(),
+                t,
+            );
         } else if att == RP && res == jres {
             let mut t = *s;
             t[3] = 3;
@@ -389,10 +398,11 @@ fn trans13(s: &State13, c: &Cfg13) -> Vec<Step<State13>> {
 }
 
 fn sinks13(s: &State13) -> Vec<&'static str> {
-    let [att, h, _, _, jn, dv, _, _, _, link, nd, _, _] = *s;
+    let [att, h, _, _, jn, dv, _, _, jres, link, nd, cq, _] = *s;
     let mut bad = Vec::new();
     if link == 1 && nd == 1 {
-        let awaiting_rerun = att == UK && h == 0 && jn == 2 && dv == 0;
+        let awaiting_rerun =
+            att == UK && h == 0 && jn == 2 && dv == 0 && !(jres == 4 && cq == 0);
         if att != RP && att != CN && !awaiting_rerun {
             bad.push("Q4");
         }
@@ -471,7 +481,7 @@ fn main() -> ExitCode {
         false,
     );
     println!("-- 변이: 지정한 성질의 반례가 나와야 한다");
-    let muts: [(Cfg13, &str, &[&str], &[&str]); 9] = [
+    let muts: [(Cfg13, &str, &[&str], &[&str]); 11] = [
         (
             Cfg13 {
                 requeue_running: true,
@@ -542,6 +552,24 @@ fn main() -> ExitCode {
                 ..Cfg13::default()
             },
             "qa_accept_late_result 임대 만료 뒤의 결과를 기록함",
+            &["Q6"],
+            &[],
+        ),
+        (
+            Cfg13 {
+                reject_recovery: true,
+                ..Cfg13::default()
+            },
+            "qa_reject_recovery 재시작 회복 BLOCKED(interrupted)도 거절함",
+            &["Q4"],
+            &[],
+        ),
+        (
+            Cfg13 {
+                recovery_ignores_cancel: true,
+                ..Cfg13::default()
+            },
+            "qa_recovery_ignores_cancel 취소 요청이 있어도 회복을 받음",
             &["Q6"],
             &[],
         ),
