@@ -331,9 +331,170 @@ function applyCommand(board) {
   return { ok: true };
 }
 
+function reviewStateFile() {
+  return join(stateRoot, "review-policies.json");
+}
+
+function readReviewStore() {
+  const file = reviewStateFile();
+  return existsSync(file) ? JSON.parse(readFileSync(file, "utf8")) : {};
+}
+
+function writeReviewStore(store) {
+  const file = reviewStateFile();
+  const tempFile = `${file}.${process.pid}`;
+  writeFileSync(tempFile, JSON.stringify(store, null, 2));
+  renameSync(tempFile, file);
+}
+
+function handleReviewCommand() {
+  const sub = args[0];
+  const projectKey = flag("--project") ?? process.cwd();
+  const store = readReviewStore();
+  const entry = store[projectKey] ?? {
+    revision: "rev-1",
+    floor: "cross_provider",
+    runner_max_parallel: 3,
+    policy: {
+      revision: "rev-1",
+      parallel: false,
+      max_rounds: 3,
+      slots: [
+        {
+          id: "slot-1",
+          primary: {
+            provider: "claude",
+            account_id: "default",
+            model: "claude-opus-4-6",
+            effort: "high",
+          },
+          backups: [
+            { provider: "codex", account_id: "default", model: "gpt-5.4", effort: "medium" },
+          ],
+        },
+        {
+          id: "slot-2",
+          primary: { provider: "codex", account_id: "default", model: "gpt-5.4", effort: "high" },
+          backups: [],
+        },
+      ],
+    },
+    units: [
+      {
+        provider: "claude",
+        pinned: true,
+        version: "2.1.300",
+        launcher: "/usr/local/bin/claude",
+        sandbox: true,
+        credential: "host_session",
+        accounts: [{ id: "default", label: "Claude Default" }],
+        models: [
+          {
+            id: "claude-opus-4-6",
+            label: "Claude Opus 4.6",
+            efforts: ["low", "medium", "high"],
+            defaultEffort: "high",
+          },
+          {
+            id: "claude-sonnet-4-6",
+            label: "Claude Sonnet 4.6",
+            efforts: ["low", "medium", "high"],
+            defaultEffort: "medium",
+          },
+        ],
+      },
+      {
+        provider: "codex",
+        pinned: true,
+        version: "0.160.0",
+        launcher: "/usr/local/bin/codex",
+        sandbox: true,
+        credential: "seeded_login",
+        accounts: [{ id: "default", label: "Codex Default" }],
+        models: [
+          {
+            id: "gpt-5.4",
+            label: "GPT-5.4",
+            efforts: ["low", "medium", "high"],
+            defaultEffort: "high",
+          },
+        ],
+      },
+    ],
+  };
+
+  if (sub === "show") {
+    output({
+      profile: "default",
+      backend: "sandbox",
+      floor: entry.floor,
+      runner_max_parallel: entry.runner_max_parallel,
+      revision: entry.revision,
+      policy: entry.policy,
+      declared: {
+        slots: entry.policy.slots.map((s) => ({
+          provider: s.primary.provider,
+          ...(s.primary.model ? { model: s.primary.model } : {}),
+          ...(s.primary.effort ? { effort: s.primary.effort } : {}),
+        })),
+        max_parallel:
+          entry.policy.parallel && entry.policy.slots.length > 1
+            ? Math.min(entry.policy.slots.length, entry.runner_max_parallel)
+            : 1,
+      },
+      units: entry.units,
+    });
+    return;
+  }
+
+  if (sub === "set" && args.includes("--policy-stdin")) {
+    const rawStdin = readFileSync(0, "utf8").trim();
+    appendFileSync(
+      join(stateRoot, "af-review-invocations.jsonl"),
+      `${JSON.stringify({ sub, project: projectKey, args, stdin: rawStdin })}\n`,
+    );
+    const incoming = JSON.parse(rawStdin);
+    if (incoming.revision && incoming.revision !== entry.revision) {
+      output({
+        refused: "review_revision_conflict",
+        message: `revision mismatch: expected ${entry.revision}, got ${incoming.revision}`,
+      });
+      process.exit(2);
+    }
+    const currentNum = Number.parseInt(String(entry.revision).replace(/^rev-/, ""), 10) || 1;
+    const nextRev = `rev-${currentNum + 1}`;
+    entry.revision = nextRev;
+    entry.policy = {
+      ...incoming,
+      revision: nextRev,
+    };
+    store[projectKey] = entry;
+    writeReviewStore(store);
+    output({ ok: true, revision: nextRev });
+    return;
+  }
+
+  if (sub === "floor") {
+    const nextFloor = args.includes("--single") ? "single" : "cross_provider";
+    entry.floor = nextFloor;
+    store[projectKey] = entry;
+    writeReviewStore(store);
+    appendFileSync(
+      join(stateRoot, "af-review-invocations.jsonl"),
+      `${JSON.stringify({ sub, project: projectKey, args, floor: nextFloor })}\n`,
+    );
+    output({ ok: true, floor: nextFloor });
+    return;
+  }
+
+  throw new Error(`Unsupported af review command: ${args.join(" ")}`);
+}
+
 appendFileSync(join(stateRoot, "af-calls.jsonl"), `${JSON.stringify({ cmd: command, args })}\n`);
 
-if (command === "state-root") {
+if (command === "review") {
+  handleReviewCommand();
+} else if (command === "state-root") {
   process.stdout.write(`${stateRoot}\n`);
 } else if (command === "host" && args[0] === "id") {
   process.stdout.write(`${hostId}\n`);

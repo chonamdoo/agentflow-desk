@@ -1,0 +1,326 @@
+import { execFileSync } from "node:child_process";
+import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import { expect, test } from "@playwright/test";
+import { startE2eServer } from "./support/server";
+
+function writeKitJson(repoPath: string, capabilities: string[], pinned: string[]) {
+  const kitDir = join(repoPath, ".git", "agent-flow", "kit");
+  mkdirSync(kitDir, { recursive: true });
+  writeFileSync(
+    join(kitDir, "kit.json"),
+    JSON.stringify({ version: "2.6.0", capabilities, pinned_providers: pinned }),
+    "utf8",
+  );
+}
+
+function writeFakeProviderClis(binDir: string): string {
+  mkdirSync(binDir, { recursive: true });
+  const claudePath = join(binDir, "claude");
+  writeFileSync(
+    claudePath,
+    [
+      "#!/bin/sh",
+      'if [ "$1" = "--version" ]; then',
+      "  echo '2.1.300 (Claude Code)'",
+      "  exit 0",
+      "fi",
+      'if [ "$1" = "auth" ]; then',
+      `  echo '{"loggedIn":true,"authMethod":"oauth","email":"rp5-stub@example.invalid"}'`,
+      "  exit 0",
+      "fi",
+      "exit 0",
+      "",
+    ].join("\n"),
+    { mode: 0o755 },
+  );
+
+  const codexPath = join(binDir, "codex");
+  writeFileSync(
+    codexPath,
+    [
+      "#!/bin/sh",
+      'if [ "$1" = "--version" ]; then',
+      "  echo 'codex-cli 0.160.0'",
+      "  exit 0",
+      "fi",
+      'if [ "$1" = "login" ] && [ "$2" = "status" ]; then',
+      "  echo 'Logged in using ChatGPT'",
+      "  exit 0",
+      "fi",
+      "exit 0",
+      "",
+    ].join("\n"),
+    { mode: 0o755 },
+  );
+
+  return claudePath;
+}
+
+function makeSecondRepo(parentDir: string, name: string): string {
+  const repo = join(parentDir, name);
+  const git = (...args: string[]) => execFileSync("git", args, { cwd: repo, stdio: "ignore" });
+  execFileSync("git", ["init", "-q", "-b", "main", repo], { stdio: "ignore" });
+  git("config", "user.email", "e2e@codeden.test");
+  git("config", "user.name", "CodeDen E2E");
+  writeFileSync(join(repo, "README.md"), `# ${name}\n`, "utf8");
+  git("add", ".");
+  const tree = execFileSync("git", ["write-tree"], { cwd: repo, encoding: "utf8" }).trim();
+  const commit = execFileSync("git", ["commit-tree", tree, "-m", "init"], {
+    cwd: repo,
+    encoding: "utf8",
+  }).trim();
+  git("update-ref", "HEAD", commit);
+  return repo;
+}
+
+test.describe("RP5 Web Code Review Settings (#960)", () => {
+  test("hides code-review section and makes zero review API calls when af.parallel_review is disabled", async ({
+    page,
+  }) => {
+    const server = await startE2eServer({
+      pinPath: true,
+      env: (base, env) => {
+        const fakeBin = join(base, "fake-bin");
+        const claudeBin = writeFakeProviderClis(fakeBin);
+        const out: NodeJS.ProcessEnv = {};
+        for (const [key, value] of Object.entries(env)) {
+          if (key.toLowerCase() !== "path") out[key] = value;
+        }
+        return {
+          ...out,
+          PATH: [fakeBin, "/usr/bin", "/bin"].join(":"),
+          AFDESK_ISOLATED_BIN_DIR: fakeBin,
+          AFDESK_TEST_PROVIDER_BIN: claudeBin,
+        };
+      },
+    });
+    const reviewRequests: string[] = [];
+    page.on("request", (req) => {
+      if (req.url().includes("/api/af/review/")) {
+        reviewRequests.push(req.url());
+      }
+    });
+    try {
+      const headers = {
+        Authorization: `Bearer ${server.token}`,
+        "Content-Type": "application/json",
+      };
+      await page.request.post(`${server.url}/api/setup/complete`, { headers, data: {} });
+      const snapRes = await page.request.get(`${server.url}/api/snapshot`, { headers });
+      const snap = (await snapRes.json()) as {
+        capabilities?: { items?: Record<string, { state?: string; reason?: string }> };
+      };
+      expect(snap.capabilities?.items?.["af.parallel_review"]).toEqual({
+        state: "unavailable",
+        reason: "disabled",
+      });
+
+      await page.goto(server.launchUrl, { waitUntil: "networkidle" });
+      await page.goto(`${server.url}/settings/code-review`, { waitUntil: "networkidle" });
+      await expect(page.getByTestId("settings-shell")).toBeVisible();
+      await expect(page.getByTestId("code-review-settings")).toHaveCount(0);
+      await expect(page.locator('[data-section="code-review"]')).toHaveCount(0);
+      expect(reviewRequests).toEqual([]);
+    } finally {
+      await server.stop();
+    }
+  });
+
+  test("persists afdesk/9 policy across restart, verifies second device read, logs af invocation, and blocks old kit false save", async ({
+    browser,
+  }) => {
+    const server = await startE2eServer({
+      pinPath: true,
+      env: (base, env) => {
+        const fakeBin = join(base, "fake-bin");
+        const claudeBin = writeFakeProviderClis(fakeBin);
+        const out: NodeJS.ProcessEnv = {};
+        for (const [key, value] of Object.entries(env)) {
+          if (key.toLowerCase() !== "path") out[key] = value;
+        }
+        return {
+          ...out,
+          PATH: [fakeBin, "/usr/bin", "/bin"].join(":"),
+          AFDESK_ISOLATED_BIN_DIR: fakeBin,
+          AFDESK_TEST_PROVIDER_BIN: claudeBin,
+        };
+      },
+    });
+    const outDir = process.env.RP5_E2E_OUT_DIR;
+    try {
+      const headers = {
+        Authorization: `Bearer ${server.token}`,
+        "Content-Type": "application/json",
+      };
+      await fetch(`${server.url}/api/setup/complete`, {
+        method: "POST",
+        headers,
+        body: "{}",
+      });
+
+      writeKitJson(server.repo, ["afdesk/1", "afdesk/6", "afdesk/9"], ["claude", "codex"]);
+      const oldKitRepo = makeSecondRepo(server.home, "legacy-kit-repo");
+      writeKitJson(oldKitRepo, ["afdesk/1", "afdesk/6"], ["claude", "codex"]);
+
+      const addNewRes = await fetch(`${server.url}/api/projects`, {
+        method: "POST",
+        headers,
+        body: JSON.stringify({ path: server.repo, name: "AF9 Repo" }),
+      });
+      expect(addNewRes.status).toBe(201);
+      const newProjBody = (await addNewRes.json()) as { project?: { id: string }; id?: string };
+      const newProject = { id: newProjBody.project?.id ?? newProjBody.id ?? "" };
+      expect(newProject.id).not.toBe("");
+
+      const addOldRes = await fetch(`${server.url}/api/projects`, {
+        method: "POST",
+        headers,
+        body: JSON.stringify({ path: oldKitRepo, name: "Legacy AF6 Repo" }),
+      });
+      expect(addOldRes.status).toBe(201);
+      const oldProjBody = (await addOldRes.json()) as { project?: { id: string }; id?: string };
+      const oldProject = { id: oldProjBody.project?.id ?? oldProjBody.id ?? "" };
+      expect(oldProject.id).not.toBe("");
+
+      const oldPutRes = await fetch(`${server.url}/api/af/review/config`, {
+        method: "PUT",
+        headers,
+        body: JSON.stringify({
+          projectId: oldProject.id,
+          policy: {
+            parallel: true,
+            max_rounds: 2,
+            slots: [
+              { id: "slot-1", primary: { provider: "claude", account_id: "default" }, backups: [] },
+            ],
+          },
+        }),
+      });
+      expect(oldPutRes.status).toBe(409);
+      const oldPutBody = (await oldPutRes.json()) as { error?: { code?: string } };
+      expect(oldPutBody.error?.code).toBe("kit_too_old");
+
+      const ctxDeviceA = await browser.newContext({ viewport: { width: 1280, height: 800 } });
+      const pageA = await ctxDeviceA.newPage();
+      await pageA.route("**/api/snapshot", async (route) => {
+        const resp = await route.fetch();
+        const json = (await resp.json()) as Record<string, unknown>;
+        const caps = (json.capabilities as { items?: Record<string, unknown> } | undefined) ?? {};
+        caps.items = { ...(caps.items ?? {}), "af.parallel_review": { state: "available" } };
+        json.capabilities = caps;
+        await route.fulfill({ response: resp, json });
+      });
+
+      await pageA.goto(server.launchUrl, { waitUntil: "networkidle" });
+      await pageA.goto(`${server.url}/settings/code-review`, { waitUntil: "networkidle" });
+      await expect(pageA.getByTestId("code-review-settings")).toBeVisible();
+      await pageA.getByTestId("code-review-project-select").selectOption(newProject.id);
+      await expect(pageA.getByTestId("code-review-max-rounds-select")).toBeVisible();
+
+      await pageA.getByTestId("code-review-parallel-switch").click();
+      await pageA.getByTestId("code-review-max-rounds-select").selectOption("2");
+      await pageA.getByTestId("code-review-save-btn").click();
+      await expect(pageA.getByTestId("code-review-save-success")).toBeVisible();
+
+      const stalePutRes = await fetch(`${server.url}/api/af/review/config`, {
+        method: "PUT",
+        headers,
+        body: JSON.stringify({
+          projectId: newProject.id,
+          revision: "rev-1",
+          policy: {
+            revision: "rev-1",
+            parallel: false,
+            max_rounds: 3,
+            slots: [
+              { id: "slot-1", primary: { provider: "claude", account_id: "default" }, backups: [] },
+            ],
+          },
+        }),
+      });
+      expect(stalePutRes.status).toBe(409);
+      const stalePutBody = (await stalePutRes.json()) as { error?: { code?: string } };
+      expect(stalePutBody.error?.code).toBe("review_revision_conflict");
+
+      if (outDir) {
+        await pageA.screenshot({ path: join(outDir, "code-review-light-1280x800.png") });
+        await pageA.setViewportSize({ width: 360, height: 740 });
+        const narrowOv = await pageA.evaluate(
+          () => document.documentElement.scrollWidth - document.documentElement.clientWidth,
+        );
+        expect(narrowOv).toBeLessThanOrEqual(0);
+        await pageA.screenshot({ path: join(outDir, "code-review-light-360x740.png") });
+      }
+
+      await pageA.getByTestId("code-review-project-select").selectOption(oldProject.id);
+      await expect(pageA.getByTestId("code-review-kit-locked-banner")).toBeVisible();
+      await expect(pageA.getByTestId("code-review-save-btn")).toBeDisabled();
+      await ctxDeviceA.close();
+
+      const invocationsRaw = readFileSync(
+        join(server.afStateDir, "af-review-invocations.jsonl"),
+        "utf8",
+      );
+      const invocations = invocationsRaw
+        .trim()
+        .split("\n")
+        .filter(Boolean)
+        .map((line) => JSON.parse(line) as { sub: string; stdin?: string });
+      expect(invocations).toHaveLength(2);
+      expect(invocations[0]?.sub).toBe("set");
+      const loggedPolicy = JSON.parse(invocations[0]?.stdin ?? "{}") as {
+        parallel: boolean;
+        max_rounds: number;
+      };
+      expect(loggedPolicy.parallel).toBe(true);
+      expect(loggedPolicy.max_rounds).toBe(2);
+      expect(invocations[1]?.sub).toBe("set");
+      const staleLoggedPolicy = JSON.parse(invocations[1]?.stdin ?? "{}") as {
+        revision?: string;
+      };
+      expect(staleLoggedPolicy.revision).toBe("rev-1");
+
+      await server.restart();
+
+      const ctxDeviceB = await browser.newContext({ viewport: { width: 1280, height: 800 } });
+      const pageB = await ctxDeviceB.newPage();
+      await pageB.route("**/api/snapshot", async (route) => {
+        const resp = await route.fetch();
+        const json = (await resp.json()) as Record<string, unknown>;
+        const caps = (json.capabilities as { items?: Record<string, unknown> } | undefined) ?? {};
+        caps.items = { ...(caps.items ?? {}), "af.parallel_review": { state: "available" } };
+        json.capabilities = caps;
+        await route.fulfill({ response: resp, json });
+      });
+
+      await pageB.goto(server.launchUrl, { waitUntil: "networkidle" });
+      await pageB.goto(`${server.url}/settings/general`, { waitUntil: "networkidle" });
+      const darkBtn = pageB.getByRole("button", { name: /^(다크|Dark)$/i });
+      await darkBtn.click();
+      await expect(pageB.locator("html")).toHaveClass(/\bdark\b/);
+
+      await pageB.goto(`${server.url}/settings/code-review`, { waitUntil: "networkidle" });
+      await pageB.getByTestId("code-review-project-select").selectOption(newProject.id);
+      await expect(pageB.getByTestId("code-review-max-rounds-select")).toHaveValue("2");
+      await expect(pageB.getByTestId("code-review-parallel-switch")).toHaveAttribute(
+        "aria-checked",
+        "true",
+      );
+      await expect(pageB.getByTestId("code-review-subscription-summary")).toContainText("rev-2");
+
+      if (outDir) {
+        await pageB.screenshot({ path: join(outDir, "code-review-dark-1280x800.png") });
+        await pageB.setViewportSize({ width: 360, height: 740 });
+        const narrowDarkOv = await pageB.evaluate(
+          () => document.documentElement.scrollWidth - document.documentElement.clientWidth,
+        );
+        expect(narrowDarkOv).toBeLessThanOrEqual(0);
+        await pageB.screenshot({ path: join(outDir, "code-review-dark-360x740.png") });
+      }
+      await ctxDeviceB.close();
+    } finally {
+      await server.stop();
+    }
+  });
+});
