@@ -11073,7 +11073,20 @@ impl BotsPane {
             );
         }
         if let Some(badge) = outcome {
-            meta_left = meta_left.child(status_badge(palette, badge));
+            meta_left = meta_left.child(
+                div()
+                    .flex_shrink_0()
+                    .when_some(self.layout_probe.clone(), |el, probe| {
+                        el.on_children_prepainted(move |children, _, _| {
+                            if let Ok(mut map) = probe.lock()
+                                && let Some(b) = children.first().copied()
+                            {
+                                map.insert("bots-room-msg-outcome", b);
+                            }
+                        })
+                    })
+                    .child(status_badge(palette, badge)),
+            );
         }
 
         let quick_reply_bot_id = (!is_user)
@@ -20699,7 +20712,7 @@ fn prune_room_reply_targets(targets: &mut HashMap<String, RoomReplyTarget>, room
     });
 }
 
-fn room_message_meta(msg: &RoomMessage) -> (Option<String>, Option<StatusBadgeSpec>) {
+pub(crate) fn room_message_meta(msg: &RoomMessage) -> (Option<String>, Option<StatusBadgeSpec>) {
     let duration = msg
         .duration_ms
         .filter(|_| !msg.is_user_sender())
