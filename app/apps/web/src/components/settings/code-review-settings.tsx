@@ -2,7 +2,7 @@ import type { AfBoardRunReview, AfReviewStatusResponse } from "@codeden/contract
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { Link } from "@tanstack/react-router";
 import { ArrowDown, ArrowUp, Plus, RefreshCw, Trash2 } from "lucide-react";
-import { useCallback, useMemo, useState } from "react";
+import { useCallback, useMemo, useRef, useState } from "react";
 import {
   AlertDialog,
   AlertDialogAction,
@@ -37,6 +37,7 @@ import {
   getUnitAccountOptions,
   isPolicyDraftDirty,
   moveSlotBackup,
+  normalizeProvider,
   removeReviewerSlot,
   removeSlotBackup,
   updateSlotBackup,
@@ -95,6 +96,10 @@ function CodeReviewSettingsContent() {
 
   const [selectedProjectId, setSelectedProjectId] = useState("");
   const activeProjectId = selectedProjectId || projectOptions[0]?.id || "";
+  const activeProjectIdRef = useRef(activeProjectId);
+  activeProjectIdRef.current = activeProjectId;
+  const refreshSeqRef = useRef(0);
+  const mutationSeqRef = useRef(0);
 
   const statusQuery = useQuery({
     queryKey: ["af", "review", "status", activeProjectId],
@@ -142,19 +147,29 @@ function CodeReviewSettingsContent() {
   const handleRefresh = useCallback(
     async (clearDraft: boolean) => {
       if (!activeProjectId) return;
+      const targetProjectId = activeProjectId;
+      const seq = ++refreshSeqRef.current;
       setRefreshing(true);
       setSaveSuccessMsg(null);
       try {
-        const fresh = await client.getAfReviewStatus(activeProjectId, { refresh: true });
-        queryClient.setQueryData(["af", "review", "status", activeProjectId], fresh);
+        const fresh = await client.getAfReviewStatus(targetProjectId, { refresh: true });
+        if (activeProjectIdRef.current !== targetProjectId || seq !== refreshSeqRef.current) {
+          return;
+        }
+        queryClient.setQueryData(["af", "review", "status", targetProjectId], fresh);
         if (clearDraft) {
-          setDraftOverride(null);
+          setDraftOverride((prev) => (prev && prev.projectId === targetProjectId ? null : prev));
           setPolicyError(null);
         }
       } catch (err) {
+        if (activeProjectIdRef.current !== targetProjectId || seq !== refreshSeqRef.current) {
+          return;
+        }
         setPolicyError(formatReviewPolicyError(err));
       } finally {
-        setRefreshing(false);
+        if (activeProjectIdRef.current === targetProjectId && seq === refreshSeqRef.current) {
+          setRefreshing(false);
+        }
       }
     },
     [activeProjectId, client, queryClient],
@@ -162,38 +177,64 @@ function CodeReviewSettingsContent() {
 
   const handleSavePolicy = async () => {
     if (!activeProjectId || !status || !draft || !status.supportsPolicyConfig) return;
+    const targetProjectId = activeProjectId;
+    const savedDraftSnapshot = draft;
+    const seq = ++mutationSeqRef.current;
     setSaving(true);
     setSaveSuccessMsg(null);
     setPolicyError(null);
     try {
-      const payload = buildUpdatePolicyPayload(activeProjectId, draft);
+      const payload = buildUpdatePolicyPayload(targetProjectId, savedDraftSnapshot);
       const res = await client.updateAfReviewConfig(payload);
-      queryClient.setQueryData(["af", "review", "status", activeProjectId], res.status);
-      setDraftOverride(null);
+      queryClient.setQueryData(["af", "review", "status", targetProjectId], res.status);
+      if (activeProjectIdRef.current !== targetProjectId || seq !== mutationSeqRef.current) {
+        return;
+      }
+      setDraftOverride((prev) =>
+        prev && prev.projectId === targetProjectId && prev.draft === savedDraftSnapshot
+          ? null
+          : prev,
+      );
       setSaveSuccessMsg("리뷰 정책을 저장했습니다.");
     } catch (err) {
+      if (activeProjectIdRef.current !== targetProjectId || seq !== mutationSeqRef.current) {
+        return;
+      }
       setPolicyError(formatReviewPolicyError(err));
     } finally {
-      setSaving(false);
+      if (activeProjectIdRef.current === targetProjectId && seq === mutationSeqRef.current) {
+        setSaving(false);
+      }
     }
   };
 
   const handleConfirmFloor = async () => {
     if (!activeProjectId || !confirmFloor) return;
+    const targetProjectId = activeProjectId;
+    const targetFloor = confirmFloor;
+    const seq = ++mutationSeqRef.current;
     setSaving(true);
     setPolicyError(null);
     try {
       const res = await client.setAfReviewFloor({
-        projectId: activeProjectId,
-        floor: confirmFloor,
+        projectId: targetProjectId,
+        floor: targetFloor,
         confirm: true,
       });
-      queryClient.setQueryData(["af", "review", "status", activeProjectId], res.status);
+      queryClient.setQueryData(["af", "review", "status", targetProjectId], res.status);
+      if (activeProjectIdRef.current !== targetProjectId || seq !== mutationSeqRef.current) {
+        return;
+      }
       setConfirmFloor(null);
     } catch (err) {
+      if (activeProjectIdRef.current !== targetProjectId || seq !== mutationSeqRef.current) {
+        return;
+      }
       setPolicyError(formatReviewPolicyError(err));
     } finally {
-      setSaving(false);
+      if (activeProjectIdRef.current === targetProjectId && seq === mutationSeqRef.current) {
+        setSaving(false);
+      }
     }
   };
 
@@ -201,7 +242,8 @@ function CodeReviewSettingsContent() {
     .filter((run) => !activeProjectId || run.project === activeProjectId)
     .map((run) => run.review)
     .filter((rev): rev is AfBoardRunReview => Boolean(rev));
-  const projectHeld = Boolean(afGlobalHold);
+  const activeAfProject = afProjects?.find((p) => p.id === activeProjectId);
+  const projectHeld = Boolean(afGlobalHold || activeAfProject?.hold);
 
   const usableAccountTotal = status
     ? status.units
@@ -211,6 +253,7 @@ function CodeReviewSettingsContent() {
   const subTier = formatSubscriptionTier(usableAccountTotal);
   const lockReasons = status ? formatLockReasons(status) : [];
   const supportsPolicy = Boolean(status?.supportsPolicyConfig);
+  const policyEditable = supportsPolicy && !saving;
   const dirty = Boolean(draft && baselineDraft && isPolicyDraftDirty(draft, baselineDraft));
   const serverEffectiveParallel = status?.effectiveMaxParallel ?? 1;
   const serverRunnerCap = status?.runnerMaxParallelCap ?? status?.maxParallelCap ?? 1;
@@ -238,10 +281,15 @@ function CodeReviewSettingsContent() {
               value={activeProjectId}
               disabled={projectOptions.length === 0}
               onChange={(e) => {
+                refreshSeqRef.current += 1;
+                mutationSeqRef.current += 1;
                 setSelectedProjectId(e.target.value);
                 setDraftOverride(null);
                 setPolicyError(null);
                 setSaveSuccessMsg(null);
+                setConfirmFloor(null);
+                setSaving(false);
+                setRefreshing(false);
               }}
               className={SELECT_CLS}
             >
@@ -439,7 +487,7 @@ function CodeReviewSettingsContent() {
                 aria-label="병렬 리뷰 켜기/끄기"
                 data-testid="code-review-parallel-switch"
                 checked={draft.parallel}
-                disabled={!supportsPolicy || status.usableCount === 0}
+                disabled={!policyEditable || status.usableCount === 0}
                 onCheckedChange={(checked) =>
                   updateDraft((prev) => ({ ...prev, parallel: checked }))
                 }
@@ -454,7 +502,7 @@ function CodeReviewSettingsContent() {
                 aria-label="최대 리뷰 라운드"
                 data-testid="code-review-max-rounds-select"
                 value={String(draft.maxRounds)}
-                disabled={!supportsPolicy}
+                disabled={!policyEditable}
                 onChange={(e) => {
                   const next = Number.parseInt(e.target.value, 10);
                   if (!Number.isNaN(next)) {
@@ -560,7 +608,7 @@ function CodeReviewSettingsContent() {
                   type="button"
                   size="sm"
                   variant="outline"
-                  disabled={!supportsPolicy || allUnits.length === 0}
+                  disabled={!policyEditable || allUnits.length === 0}
                   data-testid="code-review-slot-add-btn"
                   onClick={() => updateDraft((prev) => addReviewerSlot(prev, status, dbAccounts))}
                 >
@@ -571,7 +619,10 @@ function CodeReviewSettingsContent() {
 
               <div className="space-y-[var(--s3u)]">
                 {draft.slots.map((slot, slotIdx) => {
-                  const primaryUnit = allUnits.find((u) => u.provider === slot.primary.provider);
+                  const primaryUnit = allUnits.find(
+                    (u) =>
+                      normalizeProvider(u.provider) === normalizeProvider(slot.primary.provider),
+                  );
                   const primaryAccounts = getUnitAccountOptions(primaryUnit, dbAccounts);
                   const primaryModels = getModelsForProvider(status, slot.primary.provider);
                   const primaryEfforts = getEffortsForModel(
@@ -595,7 +646,7 @@ function CodeReviewSettingsContent() {
                           type="button"
                           size="sm"
                           variant="ghost"
-                          disabled={!supportsPolicy || draft.slots.length <= 1}
+                          disabled={!policyEditable || draft.slots.length <= 1}
                           aria-label={`${slot.id} 슬롯 제거`}
                           data-testid="code-review-slot-remove-btn"
                           onClick={() => updateDraft((prev) => removeReviewerSlot(prev, slotIdx))}
@@ -608,8 +659,8 @@ function CodeReviewSettingsContent() {
                       <div className="grid grid-cols-1 gap-[var(--s2u)] sm:grid-cols-4">
                         <select
                           aria-label={`${slot.id} 제공자`}
-                          value={slot.primary.provider}
-                          disabled={!supportsPolicy}
+                          value={primaryUnit?.provider ?? slot.primary.provider}
+                          disabled={!policyEditable}
                           onChange={(e) =>
                             updateDraft((prev) =>
                               updateSlotPrimary(
@@ -623,6 +674,9 @@ function CodeReviewSettingsContent() {
                           }
                           className={SELECT_CLS}
                         >
+                          {slot.primary.provider && !primaryUnit && (
+                            <option value={slot.primary.provider}>{slot.primary.provider}</option>
+                          )}
                           {allUnits.map((u) => (
                             <option key={u.provider} value={u.provider}>
                               {u.provider}
@@ -633,7 +687,7 @@ function CodeReviewSettingsContent() {
                         <select
                           aria-label={`${slot.id} 계정`}
                           value={slot.primary.account_id}
-                          disabled={!supportsPolicy}
+                          disabled={!policyEditable}
                           onChange={(e) =>
                             updateDraft((prev) =>
                               updateSlotPrimary(
@@ -647,6 +701,12 @@ function CodeReviewSettingsContent() {
                           }
                           className={SELECT_CLS}
                         >
+                          {slot.primary.account_id &&
+                            !primaryAccounts.some((acc) => acc.id === slot.primary.account_id) && (
+                              <option value={slot.primary.account_id}>
+                                {slot.primary.account_id}
+                              </option>
+                            )}
                           {primaryAccounts.map((acc) => (
                             <option key={acc.id} value={acc.id}>
                               {acc.label}
@@ -658,7 +718,7 @@ function CodeReviewSettingsContent() {
                           aria-label={`${slot.id} 모델`}
                           value={slot.primary.model ?? ""}
                           disabled={
-                            !supportsPolicy || (primaryModels.length === 0 && !slot.primary.model)
+                            !policyEditable || (primaryModels.length === 0 && !slot.primary.model)
                           }
                           onChange={(e) =>
                             updateDraft((prev) =>
@@ -688,7 +748,9 @@ function CodeReviewSettingsContent() {
                         <select
                           aria-label={`${slot.id} 추론 강도`}
                           value={slot.primary.effort ?? ""}
-                          disabled={!supportsPolicy || primaryEfforts.length === 0}
+                          disabled={
+                            !policyEditable || (primaryEfforts.length === 0 && !slot.primary.effort)
+                          }
                           onChange={(e) =>
                             updateDraft((prev) =>
                               updateSlotPrimary(
@@ -703,6 +765,9 @@ function CodeReviewSettingsContent() {
                           className={SELECT_CLS}
                         >
                           <option value="">기본 강도</option>
+                          {slot.primary.effort && !primaryEfforts.includes(slot.primary.effort) && (
+                            <option value={slot.primary.effort}>{slot.primary.effort}</option>
+                          )}
                           {primaryEfforts.map((eff) => (
                             <option key={eff} value={eff}>
                               {eff}
@@ -720,7 +785,7 @@ function CodeReviewSettingsContent() {
                             type="button"
                             size="sm"
                             variant="outline"
-                            disabled={!supportsPolicy || allUnits.length === 0}
+                            disabled={!policyEditable || allUnits.length === 0}
                             aria-label={`${slot.id} 대체 후보 추가`}
                             data-testid="code-review-backup-add-btn"
                             onClick={() =>
@@ -735,7 +800,10 @@ function CodeReviewSettingsContent() {
                         </div>
 
                         {slot.backups.map((backup, backupIdx) => {
-                          const bUnit = allUnits.find((u) => u.provider === backup.provider);
+                          const bUnit = allUnits.find(
+                            (u) =>
+                              normalizeProvider(u.provider) === normalizeProvider(backup.provider),
+                          );
                           const bAccounts = getUnitAccountOptions(bUnit, dbAccounts);
                           const bModels = getModelsForProvider(status, backup.provider);
                           const bEfforts = getEffortsForModel(
@@ -764,7 +832,7 @@ function CodeReviewSettingsContent() {
                                     type="button"
                                     size="icon-sm"
                                     variant="ghost"
-                                    disabled={!supportsPolicy || backupIdx === 0}
+                                    disabled={!policyEditable || backupIdx === 0}
                                     aria-label={`${slot.id} 대체 ${backupIdx + 1} 위로 이동`}
                                     data-testid="code-review-backup-up-btn"
                                     onClick={() =>
@@ -780,7 +848,7 @@ function CodeReviewSettingsContent() {
                                     size="icon-sm"
                                     variant="ghost"
                                     disabled={
-                                      !supportsPolicy || backupIdx === slot.backups.length - 1
+                                      !policyEditable || backupIdx === slot.backups.length - 1
                                     }
                                     aria-label={`${slot.id} 대체 ${backupIdx + 1} 아래로 이동`}
                                     data-testid="code-review-backup-down-btn"
@@ -796,7 +864,7 @@ function CodeReviewSettingsContent() {
                                     type="button"
                                     size="icon-sm"
                                     variant="ghost"
-                                    disabled={!supportsPolicy}
+                                    disabled={!policyEditable}
                                     aria-label={`${slot.id} 대체 ${backupIdx + 1} 삭제`}
                                     data-testid="code-review-backup-remove-btn"
                                     onClick={() =>
@@ -812,8 +880,8 @@ function CodeReviewSettingsContent() {
                               <div className="grid grid-cols-1 gap-[var(--s2u)] sm:grid-cols-2 lg:grid-cols-4">
                                 <select
                                   aria-label={`${slot.id} 대체 ${backupIdx + 1} 제공자`}
-                                  value={backup.provider}
-                                  disabled={!supportsPolicy}
+                                  value={bUnit?.provider ?? backup.provider}
+                                  disabled={!policyEditable}
                                   onChange={(e) =>
                                     updateDraft((prev) =>
                                       updateSlotBackup(
@@ -828,6 +896,9 @@ function CodeReviewSettingsContent() {
                                   }
                                   className={SELECT_CLS}
                                 >
+                                  {backup.provider && !bUnit && (
+                                    <option value={backup.provider}>{backup.provider}</option>
+                                  )}
                                   {allUnits.map((u) => (
                                     <option key={u.provider} value={u.provider}>
                                       {u.provider}
@@ -837,7 +908,7 @@ function CodeReviewSettingsContent() {
                                 <select
                                   aria-label={`${slot.id} 대체 ${backupIdx + 1} 계정`}
                                   value={backup.account_id}
-                                  disabled={!supportsPolicy}
+                                  disabled={!policyEditable}
                                   onChange={(e) =>
                                     updateDraft((prev) =>
                                       updateSlotBackup(
@@ -852,6 +923,10 @@ function CodeReviewSettingsContent() {
                                   }
                                   className={SELECT_CLS}
                                 >
+                                  {backup.account_id &&
+                                    !bAccounts.some((acc) => acc.id === backup.account_id) && (
+                                      <option value={backup.account_id}>{backup.account_id}</option>
+                                    )}
                                   {bAccounts.map((acc) => (
                                     <option key={acc.id} value={acc.id}>
                                       {acc.label}
@@ -862,7 +937,7 @@ function CodeReviewSettingsContent() {
                                   aria-label={`${slot.id} 대체 ${backupIdx + 1} 모델`}
                                   value={backup.model ?? ""}
                                   disabled={
-                                    !supportsPolicy || (bModels.length === 0 && !backup.model)
+                                    !policyEditable || (bModels.length === 0 && !backup.model)
                                   }
                                   onChange={(e) =>
                                     updateDraft((prev) =>
@@ -891,7 +966,9 @@ function CodeReviewSettingsContent() {
                                 <select
                                   aria-label={`${slot.id} 대체 ${backupIdx + 1} 추론 강도`}
                                   value={backup.effort ?? ""}
-                                  disabled={!supportsPolicy || bEfforts.length === 0}
+                                  disabled={
+                                    !policyEditable || (bEfforts.length === 0 && !backup.effort)
+                                  }
                                   onChange={(e) =>
                                     updateDraft((prev) =>
                                       updateSlotBackup(
@@ -907,6 +984,9 @@ function CodeReviewSettingsContent() {
                                   className={SELECT_CLS}
                                 >
                                   <option value="">기본 강도</option>
+                                  {backup.effort && !bEfforts.includes(backup.effort) && (
+                                    <option value={backup.effort}>{backup.effort}</option>
+                                  )}
                                   {bEfforts.map((eff) => (
                                     <option key={eff} value={eff}>
                                       {eff}

@@ -32,6 +32,7 @@ export type ReviewLifecycleKind =
   | "held"
   | "reauth"
   | "resume"
+  | "unavailable"
   | "ready";
 
 export interface ReviewLifecycleBadge {
@@ -49,7 +50,7 @@ export interface FormattedReviewPolicyError {
   readonly isKitTooOld: boolean;
 }
 
-function normalizeProvider(raw: string): string {
+export function normalizeProvider(raw: string): string {
   const lower = raw.trim().toLowerCase();
   if (lower === "claude-code") return "claude";
   if (lower === "antigravity") return "agy";
@@ -530,6 +531,7 @@ export function classifyUnitLifecycleBadges(params: {
   );
 
   if (hasCancelled) {
+    seenKinds.add("cancelled");
     badges.push({
       kind: "cancelled",
       label: "취소·비활성 계정",
@@ -606,6 +608,21 @@ export function classifyUnitLifecycleBadges(params: {
       label: "재개·실행 가능",
       detail: "소유자 계정과 샌드박스 조건이 확인되어 바로 검토할 수 있습니다.",
       tone: "done",
+    });
+  } else if (badges.length === 0 && !unit.usable) {
+    const reasonDetail: Record<string, string> = {
+      disabled: "설정에서 비활성화된 프로바이더입니다.",
+      not_pinned: "프로젝트 kit에 고정(pinned)되지 않아 리뷰어로 실행할 수 없습니다.",
+      no_launcher: "프로바이더 실행기(CLI)가 확인되지 않았습니다.",
+      no_backend: "샌드박스 실행 백엔드가 준비되지 않았습니다.",
+      unknown: "프로바이더 실행 가능 여부를 확인할 수 없습니다.",
+    };
+    const reasonKey = unit.reason ?? (unit.disabled ? "disabled" : "unknown");
+    badges.push({
+      kind: "unavailable",
+      label: "사용 불가",
+      detail: reasonDetail[reasonKey] ?? `리뷰어 실행 조건 미충족 (${reasonKey}).`,
+      tone: "idle",
     });
   }
 

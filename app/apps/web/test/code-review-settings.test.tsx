@@ -535,4 +535,305 @@ describe("CodeReviewSettings (#960 RP5)", () => {
     );
     expect(moved.slots[0]?.backups.map((b) => b.account_id)).toEqual(["c1", "a2"]);
   });
+
+  it("guards delayed save, refresh(true), and floor confirm across project switches without wiping project B", async () => {
+    const { client, snapshot } = await createReviewClient(true);
+    const firstProject = snapshot.projects[0];
+    if (!firstProject) throw new Error("expected seed project");
+    const multiSnapshot = {
+      ...snapshot,
+      projects: [
+        { ...firstProject, id: "proj-a", name: "Project A", archivedAt: null },
+        { ...firstProject, id: "proj-b", name: "Project B", archivedAt: null },
+      ],
+    };
+    client.getSnapshot = vi.fn().mockResolvedValue(multiSnapshot);
+
+    const statusA = makePolicyStatus({ projectId: "proj-a", revision: "rev-a1" });
+    const statusB = makePolicyStatus({
+      projectId: "proj-b",
+      revision: "rev-b1",
+      policy: {
+        revision: "rev-b1",
+        parallel: false,
+        max_rounds: 3,
+        slots: [
+          {
+            id: "slot-1",
+            primary: { provider: "claude", account_id: "acct-claude-1" },
+            backups: [],
+          },
+        ],
+      },
+    });
+
+    const deferred: {
+      resolveSaveA: ((v: { ok: true; status: AfReviewStatusResponse }) => void) | null;
+      resolveRefreshA: ((v: AfReviewStatusResponse) => void) | null;
+      rejectFloorA: ((err: Error) => void) | null;
+    } = {
+      resolveSaveA: null,
+      resolveRefreshA: null,
+      rejectFloorA: null,
+    };
+
+    client.getAfReviewStatus = vi
+      .fn()
+      .mockImplementation((projectId: string, opts?: { refresh?: boolean }) => {
+        if (projectId === "proj-a" && opts?.refresh) {
+          return new Promise<AfReviewStatusResponse>((resolve) => {
+            deferred.resolveRefreshA = resolve;
+          });
+        }
+        return Promise.resolve(projectId === "proj-b" ? statusB : statusA);
+      });
+    client.updateAfReviewConfig = vi.fn().mockImplementation(
+      () =>
+        new Promise<{ ok: true; status: AfReviewStatusResponse }>((resolve) => {
+          deferred.resolveSaveA = resolve;
+        }),
+    );
+    client.setAfReviewFloor = vi.fn().mockImplementation(
+      () =>
+        new Promise<{ ok: true; status: AfReviewStatusResponse }>((_, reject) => {
+          deferred.rejectFloorA = reject;
+        }),
+    );
+
+    renderReviewUi(<CodeReviewSettings />, client, multiSnapshot);
+
+    await waitFor(() => {
+      expect(screen.getByTestId("code-review-max-rounds-select")).toBeTruthy();
+    });
+
+    fireEvent.change(screen.getByTestId("code-review-max-rounds-select"), {
+      target: { value: "2" },
+    });
+    fireEvent.click(screen.getByTestId("code-review-save-btn"));
+    expect(
+      (screen.getByTestId("code-review-max-rounds-select") as HTMLSelectElement).disabled,
+    ).toBe(true);
+
+    fireEvent.change(screen.getByTestId("code-review-project-select"), {
+      target: { value: "proj-b" },
+    });
+    await waitFor(() => {
+      expect((screen.getByTestId("code-review-max-rounds-select") as HTMLSelectElement).value).toBe(
+        "3",
+      );
+    });
+    expect(
+      (screen.getByTestId("code-review-max-rounds-select") as HTMLSelectElement).disabled,
+    ).toBe(false);
+
+    fireEvent.change(screen.getByTestId("code-review-max-rounds-select"), {
+      target: { value: "1" },
+    });
+
+    deferred.resolveSaveA?.({ ok: true, status: { ...statusA, revision: "rev-a2" } });
+    await waitFor(() => {
+      expect(screen.queryByTestId("code-review-save-success")).toBeNull();
+    });
+    expect((screen.getByTestId("code-review-max-rounds-select") as HTMLSelectElement).value).toBe(
+      "1",
+    );
+    expect((screen.getByTestId("code-review-save-btn") as HTMLButtonElement).disabled).toBe(false);
+
+    fireEvent.change(screen.getByTestId("code-review-project-select"), {
+      target: { value: "proj-a" },
+    });
+    await waitFor(() => {
+      expect(screen.getByTestId("code-review-subscription-summary").textContent).toContain(
+        "rev-a2",
+      );
+    });
+    fireEvent.click(screen.getByTestId("code-review-refresh-btn"));
+    fireEvent.change(screen.getByTestId("code-review-project-select"), {
+      target: { value: "proj-b" },
+    });
+    await waitFor(() => {
+      expect((screen.getByTestId("code-review-max-rounds-select") as HTMLSelectElement).value).toBe(
+        "3",
+      );
+    });
+    fireEvent.change(screen.getByTestId("code-review-max-rounds-select"), {
+      target: { value: "2" },
+    });
+    deferred.resolveRefreshA?.({ ...statusA, revision: "rev-a3" });
+    await waitFor(() => {
+      expect((screen.getByTestId("code-review-max-rounds-select") as HTMLSelectElement).value).toBe(
+        "2",
+      );
+    });
+
+    fireEvent.change(screen.getByTestId("code-review-project-select"), {
+      target: { value: "proj-a" },
+    });
+    await waitFor(() => {
+      expect(screen.getByTestId("code-review-floor-toggle-btn")).toBeTruthy();
+    });
+    fireEvent.click(screen.getByTestId("code-review-floor-toggle-btn"));
+    await waitFor(() => {
+      expect(screen.getByTestId("code-review-floor-confirm-btn")).toBeTruthy();
+    });
+    fireEvent.click(screen.getByTestId("code-review-floor-confirm-btn"));
+    fireEvent.change(screen.getByTestId("code-review-project-select"), {
+      target: { value: "proj-b" },
+    });
+    deferred.rejectFloorA?.(new Error("floor failed on proj-a"));
+    await waitFor(() => {
+      expect(screen.queryByTestId("code-review-policy-error")).toBeNull();
+    });
+  });
+
+  it("renders per-project hold without global hold, deduplicates cancelled badges, and shows explicit unavailable reason", async () => {
+    const { client, snapshot } = await createReviewClient(true);
+    const heldSnapshot = {
+      ...snapshot,
+      af: {
+        cards: [],
+        runs: [],
+        ...snapshot.af,
+        hold: null,
+        projects: [
+          {
+            id: "proj-1",
+            path: "/tmp/proj-1",
+            cards: [],
+            runs: [],
+            hold: { gen: 1, mode: "pause" as const, scope: "repo" as const },
+          },
+        ],
+      },
+    };
+    client.getSnapshot = vi.fn().mockResolvedValue(heldSnapshot);
+    client.getAfReviewStatus = vi.fn().mockResolvedValue(
+      makePolicyStatus({
+        units: [
+          {
+            provider: "claude",
+            pinned: true,
+            version: "2.1.300",
+            launcher: "/usr/local/bin/claude",
+            credential: "host_session",
+            loggedIn: true,
+            loginExpiresAt: null,
+            disabled: false,
+            usable: true,
+            reason: null,
+            supportsEffort: true,
+            accountCount: 1,
+            accountLabels: ["Claude Work"],
+            accountIds: ["acct-claude-1"],
+          },
+          {
+            provider: "codex",
+            pinned: false,
+            version: null,
+            launcher: null,
+            credential: "host_session",
+            loggedIn: true,
+            loginExpiresAt: null,
+            disabled: false,
+            usable: false,
+            reason: "no_launcher",
+            supportsEffort: false,
+            accountCount: 0,
+            accountLabels: [],
+            accountIds: [],
+          },
+        ],
+      }),
+    );
+
+    renderReviewUi(<CodeReviewSettings />, client, heldSnapshot);
+
+    await waitFor(() => {
+      expect(screen.getByTestId("code-review-lifecycle-section").textContent).toContain("보류");
+    });
+
+    const [claudeUnit, codexUnit] = makePolicyStatus().units;
+    if (!claudeUnit || !codexUnit) throw new Error("expected units");
+    const dedupBadges = classifyUnitLifecycleBadges({
+      unit: claudeUnit,
+      accounts: [makeAccount("acct-claude-2", "claude", "Archived", {}, { enabled: false })],
+      windows: [],
+      projectHeld: false,
+      activeRunReviews: [
+        {
+          required: 2,
+          slots: [{ reviewer: "claude", verdict: "cancelled" }],
+        },
+      ],
+    });
+    expect(dedupBadges.filter((b) => b.kind === "cancelled")).toHaveLength(1);
+
+    const unavailableBadges = classifyUnitLifecycleBadges({
+      unit: { ...codexUnit, usable: false, reason: "no_launcher" },
+      accounts: [],
+      windows: [],
+      projectHeld: false,
+      activeRunReviews: [],
+    });
+    expect(unavailableBadges).toEqual([
+      expect.objectContaining({
+        kind: "unavailable",
+        label: "사용 불가",
+      }),
+    ]);
+  });
+
+  it("normalizes provider aliases and preserves unknown provider, account, model, and effort options", async () => {
+    const { client, snapshot } = await createReviewClient(true);
+    client.getAfReviewStatus = vi.fn().mockResolvedValue(
+      makePolicyStatus({
+        policy: {
+          revision: "rev-9",
+          parallel: false,
+          max_rounds: 2,
+          slots: [
+            {
+              id: "slot-1",
+              primary: {
+                provider: "claude-code",
+                account_id: "legacy-acct-99",
+                model: "legacy-model-x",
+                effort: "max",
+              },
+              backups: [
+                {
+                  provider: "custom-provider",
+                  account_id: "custom-acct",
+                  model: "custom-model",
+                  effort: "extreme",
+                },
+              ],
+            },
+          ],
+        },
+      }),
+    );
+
+    renderReviewUi(<CodeReviewSettings />, client, snapshot);
+
+    await waitFor(() => {
+      expect((screen.getByLabelText("slot-1 제공자") as HTMLSelectElement).value).toBe("claude");
+    });
+    expect((screen.getByLabelText("slot-1 계정") as HTMLSelectElement).value).toBe(
+      "legacy-acct-99",
+    );
+    expect((screen.getByLabelText("slot-1 모델") as HTMLSelectElement).value).toBe(
+      "legacy-model-x",
+    );
+    expect((screen.getByLabelText("slot-1 추론 강도") as HTMLSelectElement).value).toBe("max");
+    expect((screen.getByLabelText("slot-1 대체 1 제공자") as HTMLSelectElement).value).toBe(
+      "custom-provider",
+    );
+    expect((screen.getByLabelText("slot-1 대체 1 계정") as HTMLSelectElement).value).toBe(
+      "custom-acct",
+    );
+    expect((screen.getByLabelText("slot-1 대체 1 추론 강도") as HTMLSelectElement).value).toBe(
+      "extreme",
+    );
+  });
 });

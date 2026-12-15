@@ -29,7 +29,7 @@ export const AfReviewPolicyCandidate = z
     model: z.string().nullable().optional(),
     effort: z.string().nullable().optional(),
   })
-  .refine((value) => Boolean(value.account_id ?? value.accountId), {
+  .refine((value) => Boolean((value.account_id ?? value.accountId)?.trim()), {
     message: "account_id is required",
   })
   .transform(({ accountId, account_id, model, effort, provider }) => ({

@@ -123,6 +123,18 @@ describe("af-review contracts (#960 afdesk/9 + afdesk/6)", () => {
         provider: "claude",
       }),
     ).toThrow();
+    expect(() =>
+      AfReviewPolicyCandidate.parse({
+        provider: "claude",
+        account_id: "   ",
+      }),
+    ).toThrow();
+    expect(() =>
+      AfReviewPolicyCandidate.parse({
+        provider: "claude",
+        accountId: "\t \n",
+      }),
+    ).toThrow();
   });
 
   it("accepts both afdesk/9 policy and afdesk/6 legacy update requests", () => {
