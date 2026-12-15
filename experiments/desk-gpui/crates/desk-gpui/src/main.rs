@@ -5481,6 +5481,15 @@ impl DeskApp {
         }
     }
 
+    fn sync_thread_mentions(&self, cx: &mut Context<Self>) {
+        let bots = self.bots_pane.read(cx).bots();
+        let candidates = bots.iter().map(bot_mention_candidate).collect();
+        let home_candidates = home_mention_candidates(bots);
+        self.thread_pane.update(cx, |pane, cx| {
+            pane.set_mention_candidates(candidates, home_candidates, cx);
+        });
+    }
+
     fn open_bot_delete_confirm(&mut self, bot_id: &str, cx: &mut Context<Self>) {
         let bot_name = self
             .bots_pane
@@ -8821,15 +8830,13 @@ impl DeskApp {
                     let subagent_config = created.subagent_config.clone();
                     let view = BotListItemView::from_summary(*created);
                     let candidate = bot_mention_candidate(&view);
-                    self.thread_pane.update(cx, |pane, cx| {
-                        pane.upsert_mention_candidate(candidate.clone(), cx);
-                    });
                     self.bots_pane.update(cx, |pane, cx| {
                         let bot_id = view.bot_id.clone();
                         pane.upsert_created_bot(view, candidate, cx);
                         pane.set_bot_subagent_config(&bot_id, subagent_config, cx);
                         pane.select_bot_external(bot_id, cx);
                     });
+                    self.sync_thread_mentions(cx);
                     self.sync_sidebar_selection(cx);
                     cx.notify();
                 }
@@ -9792,12 +9799,10 @@ impl DeskApp {
                             pane.set_bot_subagent_config(&bot_id, cfg, cx);
                         }
                     }
-                    pane.set_mention_candidates(mention_candidates.clone(), cx);
+                    pane.set_mention_candidates(mention_candidates, cx);
                     pane.set_error(None, cx);
                 });
-                self.thread_pane.update(cx, |pane, cx| {
-                    pane.set_mention_candidates(mention_candidates, cx);
-                });
+                self.sync_thread_mentions(cx);
                 let bot_ids: Vec<&str> =
                     self.bot_options.iter().map(|(id, _)| id.as_str()).collect();
                 prune_pending_bot_delete_confirm(&mut self.pending_delete_confirm, &bot_ids);
@@ -9850,12 +9855,10 @@ impl DeskApp {
                         .map(bot_mention_candidate)
                         .collect();
                     self.bots_pane.update(cx, |pane, cx| {
-                        pane.set_mention_candidates(remaining_mentions.clone(), cx);
+                        pane.set_mention_candidates(remaining_mentions, cx);
                         pane.set_error(None, cx);
                     });
-                    self.thread_pane.update(cx, |pane, cx| {
-                        pane.set_mention_candidates(remaining_mentions, cx);
-                    });
+                    self.sync_thread_mentions(cx);
                     let picker_snapshot = self.bots_pane.read(cx).picker_snapshot();
                     self.add_bot_modal.update(cx, |modal, cx| {
                         modal.sync_picker_bots(picker_snapshot, cx);
@@ -13375,6 +13378,33 @@ fn build_bot_sidebar_items(views: &[BotListItemView], estop: bool) -> Vec<BotSid
             }),
             avatar_seed: bot.avatar_seed.clone(),
         })
+        .collect()
+}
+
+fn home_mention_candidates(bots: &[BotListItemView]) -> Vec<BotMentionCandidate> {
+    let mut owners = HashMap::new();
+    let active = bots.iter().filter(|bot| bot.state == "active");
+    for bot in active.clone() {
+        for alias in [&bot.slug, &bot.name] {
+            let compact: String = alias.split_whitespace().collect();
+            for key in [alias, &compact] {
+                owners
+                    .entry(key.to_lowercase())
+                    .and_modify(|owner| {
+                        if *owner != Some(&bot.bot_id) {
+                            *owner = None;
+                        }
+                    })
+                    .or_insert(Some(&bot.bot_id));
+            }
+        }
+    }
+    active
+        .filter(|bot| {
+            !bot.slug.trim().is_empty()
+                && owners.get(&bot.slug.to_lowercase()) == Some(&Some(&bot.bot_id))
+        })
+        .map(bot_mention_candidate)
         .collect()
 }
 

@@ -1896,6 +1896,7 @@ pub struct ThreadPane {
     pub model_picker_trigger_bounds: Arc<Mutex<Option<Bounds<Pixels>>>>,
     pub(crate) home_mode_active: Arc<AtomicBool>,
     mention_candidates: Vec<BotMentionCandidate>,
+    home_mention_candidates: Vec<BotMentionCandidate>,
     mention_active_index: usize,
     mention_dismissed_start: Option<usize>,
     slash_commands: Vec<SlashCommand>,
@@ -2077,6 +2078,7 @@ impl ThreadPane {
             model_picker_trigger_bounds: Arc::new(Mutex::new(None)),
             home_mode_active: Arc::default(),
             mention_candidates: Vec::new(),
+            home_mention_candidates: Vec::new(),
             mention_active_index: 0,
             mention_dismissed_start: None,
             slash_commands: Vec::new(),
@@ -3254,10 +3256,13 @@ impl ThreadPane {
     pub fn set_mention_candidates(
         &mut self,
         candidates: Vec<BotMentionCandidate>,
+        home_candidates: Vec<BotMentionCandidate>,
         cx: &mut Context<Self>,
     ) {
-        if self.mention_candidates != candidates {
+        if self.mention_candidates != candidates || self.home_mention_candidates != home_candidates
+        {
             self.mention_candidates = candidates;
+            self.home_mention_candidates = home_candidates;
             self.mention_active_index = 0;
             cx.notify();
         }
@@ -3371,17 +3376,6 @@ impl ThreadPane {
         cx.notify();
     }
 
-    pub fn upsert_mention_candidate(
-        &mut self,
-        candidate: BotMentionCandidate,
-        cx: &mut Context<Self>,
-    ) {
-        self.mention_candidates
-            .retain(|current| current.bot_id != candidate.bot_id);
-        self.mention_candidates.push(candidate);
-        cx.notify();
-    }
-
     fn active_mention_popup(&self) -> Option<(Range<usize>, Vec<BotMentionCandidate>, usize)> {
         if self.sending()
             || self.composer.is_composing()
@@ -3394,11 +3388,17 @@ impl ThreadPane {
         if self.mention_dismissed_start == Some(range.start) {
             return None;
         }
-        let filtered: Vec<BotMentionCandidate> =
-            filter_mention_candidates(&self.mention_candidates, &query)
-                .into_iter()
-                .cloned()
-                .collect();
+        let filtered: Vec<BotMentionCandidate> = filter_mention_candidates(
+            if self.home_mode_active.load(Ordering::Acquire) {
+                &self.home_mention_candidates
+            } else {
+                &self.mention_candidates
+            },
+            &query,
+        )
+        .into_iter()
+        .cloned()
+        .collect();
         if filtered.is_empty() {
             return None;
         }
@@ -3412,7 +3412,11 @@ impl ThreadPane {
         candidate: &BotMentionCandidate,
         cx: &mut Context<Self>,
     ) {
-        let name = thread_mention_name(candidate, self.home_mode_active.load(Ordering::Acquire));
+        let home = self.home_mode_active.load(Ordering::Acquire);
+        if home && !self.home_mention_candidates.contains(candidate) {
+            return;
+        }
+        let name = thread_mention_name(candidate, home);
         let (next_text, next_cursor) = apply_at_mention(self.composer.text(), range, name);
         self.composer.clear();
         if !next_text.is_empty() {

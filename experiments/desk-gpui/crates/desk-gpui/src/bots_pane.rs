@@ -21022,6 +21022,44 @@ mod tests {
     }
 
     #[test]
+    fn home_mention_candidates_omit_ambiguous_slugs_across_active_bots() {
+        let a = sample_bot("qa-review", "품질", "reviewer", None, "active");
+        for name in [
+            "QA-REVIEW",
+            "QA- REVIEW",
+            "Q A-\tReview",
+            "qa-\u{3000}review",
+        ] {
+            let mut b = sample_bot("beta", name, "worker", None, "active");
+            for bots in [[a.clone(), b.clone()], [b.clone(), a.clone()]] {
+                let choices = crate::home_mention_candidates(&bots);
+                assert_eq!(choices, vec![crate::bot_mention_candidate(&b)]);
+                assert!(
+                    crate::ui_components::filter_mention_candidates(&choices, "품질").is_empty()
+                );
+            }
+            b.state = "paused".into();
+            assert_eq!(
+                crate::home_mention_candidates(&[a.clone(), b]),
+                vec![crate::bot_mention_candidate(&a)]
+            );
+        }
+    }
+
+    #[test]
+    fn home_mention_candidates_allow_own_alias_and_hide_missing_or_duplicate_slugs() {
+        let a = sample_bot("qa-review", "QA- REVIEW", "reviewer", None, "active");
+        let mut b = sample_bot("beta", "품질", "worker", None, "active");
+        b.slug.clear();
+        assert_eq!(
+            crate::home_mention_candidates(&[a.clone(), b.clone()]),
+            vec![crate::bot_mention_candidate(&a)]
+        );
+        b.slug = "QA-review".into();
+        assert!(crate::home_mention_candidates(&[a, b]).is_empty());
+    }
+
+    #[test]
     fn persisted_chat_refresh_keeps_live_content_and_adds_new_messages() {
         let reply = |id: &str, content: &str| BotChatMessageView {
             message_id: id.to_string(),
