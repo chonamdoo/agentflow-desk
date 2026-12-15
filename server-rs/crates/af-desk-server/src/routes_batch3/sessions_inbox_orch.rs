@@ -2793,10 +2793,22 @@ pub async fn handle(
                 Ok(v) => v,
                 Err(r) => return Some(*r),
             };
+            let status = match body.get("status") {
+                None => "resolved",
+                Some(Value::String(status)) if status == "resolved" => "resolved",
+                Some(Value::String(status)) if status == "dismissed" => "dismissed",
+                _ => {
+                    return Some(ctx.err(
+                        StatusCode::BAD_REQUEST,
+                        "invalid_input",
+                        "Invalid inbox status",
+                    ));
+                }
+            };
             let id = iid;
             let res = run_db(ctx.db, move |db| {
                 let ids = vec![id.clone()];
-                let count = db.mutate_inbox_items(&ids, "resolved", Some(&body))?;
+                let count = db.mutate_inbox_items(&ids, status, Some(&body))?;
                 if count == 0 {
                     return Err(af_desk_db::DbError::NotFound {
                         code: "inbox_item_not_found",
@@ -3512,6 +3524,7 @@ async fn handle_queue(
             StatusCode::OK,
             &json!({
                 "ok": true,
+                "status": "steered",
                 "sent": popped,
                 "messages": messages,
                 "turn": dispatched,
@@ -3546,6 +3559,7 @@ async fn handle_queue(
                 }
             };
             let data_dir_for_db = ctx.data_dir.to_path_buf();
+            let edited_id = mid_owned.clone();
             let res = run_db(ctx.db, move |db| {
                 let result = db.update_queued_message(&sid, &mid_owned, &input)?;
                 if !saved_attachments.is_empty() {
@@ -3565,12 +3579,25 @@ async fn handle_queue(
                 sync_db_events_and_notify(ctx.db, ctx.realtime).await;
             }
             return Some(match res {
-                Ok(messages) => json_response_opts(
-                    StatusCode::OK,
-                    &json!({ "messages": messages }),
-                    ctx.csp_host,
-                    ctx.skip_csp,
-                ),
+                Ok(messages) => {
+                    let Some(edited) = messages.iter().find(|message| message.id == edited_id)
+                    else {
+                        return Some(ctx.err(
+                            StatusCode::INTERNAL_SERVER_ERROR,
+                            "internal_error",
+                            "Edited message missing from queue",
+                        ));
+                    };
+                    let mut response = json!(edited);
+                    response["from"] = json!(match edited.sender.as_deref() {
+                        Some(
+                            sender @ ("orchestrator" | "pm" | "factory" | "automation" | "codeden"),
+                        ) => sender,
+                        _ => "user",
+                    });
+                    response["messages"] = json!(messages);
+                    json_response_opts(StatusCode::OK, &response, ctx.csp_host, ctx.skip_csp)
+                }
                 Err(err) => db_error_response(err, &b1),
             });
         }
@@ -3585,7 +3612,7 @@ async fn handle_queue(
             return Some(match res {
                 Ok((_, messages)) => json_response_opts(
                     StatusCode::OK,
-                    &json!({ "messages": messages }),
+                    &json!({ "ok": true, "messages": messages }),
                     ctx.csp_host,
                     ctx.skip_csp,
                 ),
