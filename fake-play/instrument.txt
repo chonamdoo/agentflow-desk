@@ -1,0 +1,14 @@
+    versionCode=25 minSdk=26 targetSdk=36
+    versionName=0.7.12
+    installerPackageName=com.android.vending
+OK (1 test)
+--------- beginning of main
+12-16 02:31:34.622 12849 12870 I PlayAppUpdateE2e: server /api/updates current=0.7.14
+FATAL=0
+fake-1-update-available.png
+fake-2-install-guide.png
+fake-3-home-notice-and-device-entry.png
+fake-4-update-deferred.png
+fake-5-home-deferred.png
+fake-6-update-current.png
+fake-7-home-current.png

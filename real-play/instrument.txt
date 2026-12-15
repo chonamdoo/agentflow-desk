@@ -1,0 +1,18 @@
+    versionCode=25 minSdk=26 targetSdk=36
+    versionName=0.7.12
+    installerPackageName=com.android.vending
+OK (1 test)
+--------- beginning of main
+12-16 02:31:26.203 12683 12702 I PlayAppUpdateE2e: installer=VerifiedGooglePlay app=0.7.12(25) server=0.7.14
+12-16 02:31:31.684 12683 12702 I PlayAppUpdateE2e: result title=버전을 확인하지 못했어요 copy=현재 버전을 계속 사용할 수 있어요. 연결을 확인하고 다시 시도하세요.|이 기기에서 Google Play 업데이트 정보를 사용할 수 없어요.
+FATAL=0
+real-0-pairing-0.png
+real-0-pairing-1.png
+real-0-pairing-2.png
+real-0-pairing-4.png
+real-0-pairing-6.png
+real-1-home-paired.png
+real-2-device-menu-entry.png
+real-3-update-idle.png
+real-4-update-result.png
+real-5-home-after-check.png
