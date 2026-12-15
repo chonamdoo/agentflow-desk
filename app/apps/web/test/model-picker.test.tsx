@@ -494,6 +494,9 @@ describe("ModelPicker provider connect shortcuts", () => {
         getSetupStatus: async () => ({ ...status, checks: okChecks }),
       },
     );
+    const indicator = trigger.querySelector(".bg-status-waiting");
+    expect(indicator).toBeTruthy();
+    expect(indicator?.closest("[data-model-meta]")).toBeNull();
     const picker = await openPicker(trigger);
     expect(within(picker).getByText("OAuth session expired")).toBeTruthy();
     const shortcut = within(picker).getByTestId("model-picker-connect-shortcut");

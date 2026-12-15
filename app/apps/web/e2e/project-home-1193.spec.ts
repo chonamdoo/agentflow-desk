@@ -94,7 +94,7 @@ async function expectExample(button: Locator, name: string) {
 
 async function expectStartComposer(page: Page, project?: string) {
   const start = page.getByTestId("role-chat-start");
-  const composer = start.locator("fieldset");
+  const composer = start.locator("fieldset.message-box");
   const overflow = await start.evaluate((el) =>
     [document.documentElement, el].map((area) => area.scrollWidth - area.clientWidth),
   );
@@ -140,7 +140,36 @@ async function expectStartComposer(page: Page, project?: string) {
     expect(content.top).toBeGreaterThan(frame.top);
     expect(content.bottom).toBeLessThan(frame.bottom);
   }
-  const tools = composer.locator(".message-tools");
+  await expectToolbarRow(composer.locator(".message-tools"));
+  return { frame, guidance };
+}
+
+async function expectSelectedCandidate(list: Locator) {
+  const option = list.getByRole("option", { selected: true });
+  await expect(option).toBeVisible();
+  await expect
+    .poll(() =>
+      option.evaluate((row) => {
+        const style = getComputedStyle(row);
+        const reference = document.createElement("span");
+        reference.style.background = "var(--s3)";
+        reference.hidden = true;
+        row.append(reference);
+        const background = getComputedStyle(reference).backgroundColor;
+        reference.remove();
+        return {
+          selected: style.backgroundColor === background,
+          emphasis: style.fontWeight,
+          inline: style.paddingInline === style.getPropertyValue("--s3u").trim(),
+          block: style.paddingBlock === style.getPropertyValue("--s2u").trim(),
+        };
+      }),
+    )
+    .toEqual({ selected: true, emphasis: "600", inline: true, block: true });
+}
+
+async function expectToolbarRow(tools: Locator) {
+  const frame = await readableBox(tools);
   const buttonRow = await tools.locator("button:visible, select:visible").evaluateAll((nodes) =>
     nodes.map((node) => {
       const r = node.getBoundingClientRect();
@@ -153,10 +182,121 @@ async function expectStartComposer(page: Page, project?: string) {
     expect(control.left).toBeGreaterThanOrEqual(buttonRow[index - 1]?.right ?? frame.left);
     expect(control.right).toBeLessThanOrEqual(frame.right);
   }
-  return { frame, guidance };
 }
 
 test.use({ hasTouch: true });
+
+for (const displayName of ["Discovered Claude", "Lite"]) {
+  test(`#1042 role chat keeps the model picker and send controls on one line for ${displayName}`, async ({
+    page,
+  }) => {
+    const server = await startE2eServer({
+      pinPath: true,
+      env: (base, env) => withClaudeDiscovery(base, env, displayName),
+    });
+    try {
+      const role = { provider: "claude", model: discoveredModel };
+      await api(server, page, "POST", "/setup/complete", {});
+      await api(server, page, "PATCH", "/settings", {
+        providers: { allowlist: [{ ...role, account: "default" }], pm: role, orchestrator: role },
+      });
+      const { project } = await api<{ project: { id: string } }>(
+        server,
+        page,
+        "POST",
+        "/projects",
+        {
+          source: { type: "local", path: server.repo },
+        },
+      );
+      await api(server, page, "POST", "/orchestration/orchestrator/messages", { content: "상태" });
+      await api(server, page, "POST", `/orchestration/projects/${project.id}/pm/messages`, {
+        content: "상태",
+      });
+      await page.goto(server.launchUrl);
+      for (const path of ["/", `/projects/${project.id}`]) {
+        await page.goto(server.url + path);
+        const tools = page.locator(".message-tools");
+        const model = tools.locator('[data-composer-picker="model"]');
+        await expect(model).toHaveAccessibleName(new RegExp(displayName));
+        for (const width of [320, 360, 390, 1280]) {
+          await page.setViewportSize({ width, height: 740 });
+          await expectToolbarRow(tools);
+          const trigger = await readableBox(model);
+          const arrow = await model.locator(":scope > svg:last-child").boundingBox();
+          if (!arrow) throw new Error("Missing model picker chevron");
+          expect(trigger.right - arrow.x - arrow.width).toBeCloseTo(12);
+          await expect(model.locator(".truncate")).toBeVisible();
+        }
+      }
+    } finally {
+      await server.stop();
+    }
+  });
+}
+
+test("#1042 short project screen keeps file and slash suggestions reachable", async ({ page }) => {
+  const server = await startE2eServer({ pinPath: true, env: withClaudeDiscovery });
+  try {
+    await api(server, page, "POST", "/setup/complete", {});
+    await api(server, page, "PATCH", "/settings", { appearance: { language: "ko" } });
+    const { project } = await api<{ project: { id: string } }>(server, page, "POST", "/projects", {
+      name: "자료집 편집",
+      source: { type: "local", path: server.repo },
+    });
+    await page.goto(server.launchUrl);
+    await page.setViewportSize({ width: 320, height: 410 });
+    for (const active of [false, true]) {
+      if (active) {
+        await api(server, page, "POST", `/orchestration/projects/${project.id}/pm/messages`, {
+          content: "상태",
+        });
+      }
+      await page.goto(`${server.url}/projects/${project.id}`);
+      const field = page.getByTestId("project-chat-view").locator(".message-body");
+      const header = page.locator('[data-slot="page-header"]');
+      const list = page.getByRole("listbox");
+      await expect(field).toBeVisible();
+      const initial = await visibleBox(header);
+      for (const action of ["touch", "mouse", "keyboard", "escape"]) {
+        await header.hover();
+        await field.fill(action === "escape" ? "/" : "@");
+        const options = list.getByRole("option");
+        await expect(options.nth(1)).toBeVisible();
+        await visibleBox(page.locator(".candidate-title"));
+        await visibleBox(list);
+        await visibleBox(field);
+        await visibleBox(header.getByRole("heading"));
+        await visibleBox(page.getByTestId("project-tabs"));
+        if (action === "escape") {
+          await field.press("ArrowDown");
+          await visibleBox(options.nth(1));
+          await field.press("Escape");
+        } else {
+          const picked = options.nth(1);
+          await visibleBox(picked);
+          const name = await picked.textContent();
+          if (action === "touch") await picked.tap();
+          if (action === "mouse") await picked.click();
+          if (action === "keyboard") {
+            await field.press("ArrowDown");
+            await field.press("Enter");
+          }
+          await expect(field).toHaveValue(`@${name} `);
+        }
+        await expect(list).toBeHidden();
+        await expect(field).toBeFocused();
+        await visibleBox(field);
+        await visibleBox(page.getByTestId("project-chat-view").locator(".message-tools"));
+        await touchBox(page.getByRole("button", { name: "전송", exact: true }));
+        expect((await visibleBox(header)).bottom).toBe(initial.bottom);
+        await field.fill("");
+      }
+    }
+  } finally {
+    await server.stop();
+  }
+});
 
 for (const theme of ["dark", "light"] as const) {
   test(`#1215 ${theme}: project context, drafts, recipients and server receipts`, async ({
@@ -304,6 +444,7 @@ for (const theme of ["dark", "light"] as const) {
           await expectStartComposer(page);
           await field.fill("검토 @품질");
           await expect(bot).toBeInViewport({ ratio: 1 });
+          await expectSelectedCandidate(page.getByRole("listbox"));
           await capture("mention-" + width);
           await bot.tap();
           await expect(field).toHaveValue("검토 @bot-qa-check ");
@@ -314,6 +455,7 @@ for (const theme of ["dark", "light"] as const) {
           await field.fill("/");
           const list = page.getByRole("listbox");
           await expect(list.getByRole("option").first()).toBeVisible();
+          await expectSelectedCandidate(list);
           await expect(list).toBeInViewport({ ratio: 1 });
           await expect(field).toBeInViewport({ ratio: 1 });
           await capture("keyboard-" + width);
@@ -740,6 +882,9 @@ for (const theme of ["dark", "light"] as const) {
         await field.fill("@");
         const choice = page.getByRole("option", { name: "품질 점검, bot" });
         await expect(choice).toBeInViewport({ ratio: 1 });
+        const candidates = page.getByRole("listbox", { name: "봇" });
+        await expect(candidates.getByRole("group", { name: "봇" })).toContainText("품질 점검");
+        await expect(candidates.getByRole("group", { name: "파일" })).toHaveCount(0);
         await capture("home-bots");
         await choice.tap();
         await expect(field).toHaveValue("@bot-qa-check ");

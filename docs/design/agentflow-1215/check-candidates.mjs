@@ -11,7 +11,7 @@ async function openPage(width, height) {
 }
 const errors = [];
 let samples = 0;
-async function checkComposer(screen, selector, mentions, skills) {
+async function checkComposer(screen, selector, mentions, skills, mentionTitle) {
   const input = screen.locator(selector);
   const menu = screen.locator("#af-candidates");
   const options = menu.locator('[role="option"]');
@@ -39,6 +39,9 @@ async function checkComposer(screen, selector, mentions, skills) {
   for (const [prefix, names] of [["@", mentions], ["/", skills]]) {
     await input.fill("검토 " + prefix);
     await menu.waitFor();
+    const category = prefix === "@" ? mentionTitle : "명령어 및 스킬";
+    assert.equal(await menu.getAttribute("aria-label"), category);
+    assert.equal(await menu.evaluate(el => getComputedStyle(el, "::before").content), JSON.stringify(category));
     const labels = await options.evaluateAll(rows => rows.map(row => row.getAttribute("aria-label")));
     assert.deepEqual(labels.toSorted(), names.toSorted());
     await active(labels[0]);
@@ -86,7 +89,7 @@ try {
         const screen = page.frameLocator("#stage iframe").first();
         const mentions = id === "d-start" ? ["딥 드릴 @deep-drill", "PR 리뷰 @pr-review", "UI 디자인 @ui-design",
           "글 다듬기 @writing-editor", "일정 도우미 @schedule-helper"] : ["@README.md", "@package.json"];
-        await checkComposer(screen, ".composer textarea", mentions, ["/write-for-work", "/code-review"]);
+        await checkComposer(screen, ".composer textarea", mentions, ["/write-for-work", "/code-review"], id === "d-start" ? "봇" : "파일");
       }
     }
     await page.close();
@@ -94,7 +97,7 @@ try {
   for (const width of [360, 1280]) {
     const page = await openPage(width, 820);
     await page.goto(new URL("project-flow.html", import.meta.url).href);
-    const project = () => checkComposer(page, "#prompt", ["@신청 검토", "@딥 드릴"], ["/리뷰", "/요약"]);
+    const project = () => checkComposer(page, "#prompt", ["@신청 검토", "@딥 드릴"], ["/리뷰", "/요약"], "멘션");
     await project();
     await page.locator("[data-act=options]").click();
     await page.locator("dialog [data-act=theme]").click();

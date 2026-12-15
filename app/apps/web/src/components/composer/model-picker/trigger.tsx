@@ -50,13 +50,11 @@ export function PickerTrigger({
       : modelId;
   const resolvedModelName = modelName(resolved);
   const localizedModelName = resolvedModelName ? localizeModelLabel(resolvedModelName) : null;
+  const showProvider =
+    provider && provider.models.length <= 1 && !resolved.missing && localizedModelName;
   const text = providerId
     ? provider
-      ? localizedModelName
-        ? provider.models.length <= 1 && !resolved.missing
-          ? `${provider.displayName} · ${localizedModelName}`
-          : localizedModelName
-        : triggerText(provider, resolved)
+      ? (localizedModelName ?? triggerText(provider, resolved))
       : unlisted
     : placeholder;
   const name = providerId
@@ -67,6 +65,7 @@ export function PickerTrigger({
   const effortName = effort && t(`composer.effort.${effort}`);
   const title = [
     name,
+    accountLabel,
     effortName && t("composer.effortLabel", { level: effortName }),
     !ready && t("composer.notReady"),
   ]
@@ -83,7 +82,7 @@ export function PickerTrigger({
       {...props}
     >
       {providerId ? (
-        <span className="relative flex shrink-0">
+        <span data-model-meta={ready ? "" : undefined} className="relative flex shrink-0">
           <ProviderMark provider={providerId} className="size-3.5 text-[8px]" />
           {!ready && (
             <span
@@ -93,16 +92,22 @@ export function PickerTrigger({
           )}
         </span>
       ) : (
-        <Sparkles className="size-3.5 shrink-0" aria-hidden />
+        <Sparkles data-model-meta="" className="size-3.5 shrink-0" aria-hidden />
       )}
-      <span className="min-w-0 max-w-44 truncate text-foreground/85">{text}</span>
+      <span className="min-w-0 max-w-44 truncate text-foreground/85">
+        {showProvider && <span data-model-meta="">{provider.displayName} · </span>}
+        {text}
+      </span>
       {accountLabel && (
-        <span className="shrink-0 rounded bg-muted px-1.5 py-px font-mono text-[10px] text-muted-foreground">
+        <span
+          data-model-meta=""
+          className="shrink-0 rounded bg-muted px-[var(--s1_5u)] py-[var(--box-stroke)] font-mono text-[length:var(--t-3xs)] text-muted-foreground"
+        >
           {accountLabel}
         </span>
       )}
       {effort && effortName && (
-        <span className="flex shrink-0 items-center gap-1.5 pl-0.5">
+        <span data-model-meta="" className="flex shrink-0 items-center gap-1.5 pl-0.5">
           <EffortGlyph level={levels.indexOf(effort) + 1} of={levels.length} />
           {effortName}
         </span>

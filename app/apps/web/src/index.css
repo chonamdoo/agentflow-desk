@@ -3484,6 +3484,32 @@
 }
 
 @layer utilities {
+  @media (width < 48rem) and (max-height: 540px) {
+    [data-slot="page-header"]:has(~ [data-testid="project-chat-view"] .message-dock) {
+      flex-wrap: nowrap;
+      overflow-x: auto;
+
+      & > div {
+        flex-wrap: nowrap;
+        flex-shrink: 0;
+        max-width: none;
+      }
+    }
+
+    [data-testid="project-chat-view"] .message-dock .candidate-title {
+      padding-block: var(--s0_5u);
+    }
+
+    [data-testid="project-chat-view"] .message-dock [role="listbox"] {
+      max-height: min(25dvh, calc(var(--sz-control-lg) * 2 + var(--s1u)));
+      scroll-padding-block: var(--s1u);
+    }
+  }
+
+  .message-role-options .home-target[data-selected="false"] {
+    flex-shrink: 0;
+  }
+
   .home-target[data-selected="false"] label {
     position: relative;
     justify-content: center;
@@ -3541,7 +3567,20 @@
   .message-tools button[data-composer-picker="model"] {
     max-width: min(206px, 100%);
     gap: calc(var(--s2u) - var(--box-stroke));
-    padding-inline: var(--control-gap);
+    padding-inline: var(--control-gap) var(--s3u);
+  }
+
+  .message-role-options {
+    flex: 1;
+    flex-wrap: nowrap;
+    min-width: 0;
+    container: role-model / inline-size;
+  }
+
+  @container role-model (width < 12rem) {
+    [data-model-meta] {
+      display: none;
+    }
   }
 
   .message-tools button[data-composer-picker="permissions"] {

@@ -175,9 +175,7 @@ export function useSuggestions(source: SuggestionSource, text: string, caret: nu
     title:
       trigger?.kind === "mention"
         ? home
-          ? lang === "ko"
-            ? "봇"
-            : "Bots"
+          ? t("nav.bots")
           : allowBots
             ? lang === "ko"
               ? "봇 및 파일"

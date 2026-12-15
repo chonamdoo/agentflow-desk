@@ -695,7 +695,13 @@ export function SessionComposer({
         }
         options={
           compact ? null : (
-            <div className="flex flex-wrap items-center gap-1.5">
+            <div
+              className={cn(
+                "flex flex-wrap items-center gap-1.5",
+                (session.role === "pm" || session.role === "orchestrator") &&
+                  "message-role-options",
+              )}
+            >
               {extraOptions}
               <SessionOptions
                 session={session}

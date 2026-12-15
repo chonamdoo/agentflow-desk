@@ -353,6 +353,63 @@ describe("composer skill & command menu", () => {
     expect(screen.queryByRole("listbox")).toBeNull();
   });
 
+  it("keeps file-first and interleaved mentions in keyboard order", () => {
+    const file = { id: "a", label: "a.md", icon: "file" as const, insert: "@a.md" };
+    const bot = { id: "qa", label: "QA", icon: "bot" as const, insert: "@qa" };
+    const dir = { id: "src", label: "src", icon: "dir" as const, insert: "@src" };
+    const pick = vi.fn();
+    const menu = (active: number) => (
+      <SuggestionMenu
+        id="mixed-mentions"
+        title="Bots and files"
+        items={[file, bot, dir]}
+        active={active}
+        onHover={vi.fn()}
+        onPick={pick}
+      />
+    );
+    const view = render(menu(0));
+    const rows = screen.getAllByRole("option");
+    expect(rows.map((row) => row.getAttribute("data-index"))).toEqual(["0", "1", "2"]);
+    expect(rows[0]?.getAttribute("aria-selected")).toBe("true");
+    view.rerender(menu(1));
+    const selected = screen.getByRole("option", { selected: true });
+    expect(selected).toBe(screen.getAllByRole("option")[1]);
+    fireEvent.mouseDown(selected);
+    expect(pick).toHaveBeenCalledWith(bot);
+  });
+
+  it("labels bot and file categories without changing the selected option or insertion", () => {
+    const bot = { id: "qa", label: "QA", icon: "bot" as const, insert: "@review" };
+    const file = { id: "qa", label: "qa", icon: "file" as const, insert: "@qa" };
+    const pick = vi.fn();
+    const menu = (mixed: boolean) => (
+      <SuggestionMenu
+        id="mentions"
+        title={mixed ? "Bots and files" : "Bots"}
+        items={mixed ? [bot, file] : [bot]}
+        active={mixed ? 1 : 0}
+        onHover={vi.fn()}
+        onPick={pick}
+      />
+    );
+    const { rerender } = render(menu(true));
+    const bots = screen.getByRole("group", { name: "Bots" });
+    const files = screen.getByRole("group", { name: "Files" });
+    expect(within(bots).getByText("Bots")).toBeTruthy();
+    expect(within(files).getByText("Files")).toBeTruthy();
+    const first = within(bots).getByRole("option");
+    const second = within(files).getByRole("option");
+    expect(first.id).not.toEqual(second.id);
+    expect(second.getAttribute("aria-selected")).toBe("true");
+    expect(second.getAttribute("data-index")).toBe("1");
+    fireEvent.mouseDown(first);
+    expect(pick).toHaveBeenCalledWith(bot);
+    rerender(menu(false));
+    expect(screen.getAllByText("Bots")).toHaveLength(1);
+    expect(screen.queryByRole("group", { name: "Files" })).toBeNull();
+  });
+
   it("orders mixed SuggestionMenu items canonically with role=group and matching data-index", () => {
     const ordered = orderSuggestions([
       {
