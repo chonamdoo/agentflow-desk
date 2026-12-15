@@ -45,6 +45,7 @@ pub mod self_improvement;
 pub mod session_lifecycle;
 pub mod session_tool_approvals;
 pub mod settings;
+pub(crate) mod settings_contract;
 pub mod skill_release;
 pub mod starter_issues;
 pub mod storage_maintenance;
