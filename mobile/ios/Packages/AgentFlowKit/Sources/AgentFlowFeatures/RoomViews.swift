@@ -302,9 +302,13 @@ public struct EditRoomMembersSheetView: View {
                                         .foregroundStyle(isSelected ? palette.action : palette.fg4)
                                 }
                                 .padding(AgentFlowSpace.u3)
+                                .frame(maxWidth: .infinity, minHeight: AgentFlowLayout.controlMinHeight)
                                 .agentFlowCard(borderColor: isSelected ? palette.action : nil)
+                                .contentShape(Rectangle())
                             }
                             .buttonStyle(TactileCardButtonStyle())
+                            .accessibilityAddTraits(isSelected ? .isSelected : [])
+                            .accessibilityIdentifier("edit-room-member-\(bot.id)")
                         }
                     }
 
@@ -796,13 +800,14 @@ public struct RoomDetailView: View {
                     .background(Capsule(style: .continuous).fill(tint.opacity(0.15)))
                     .overlay(Capsule(style: .continuous).strokeBorder(tint.opacity(0.32), lineWidth: 1))
                 Spacer(minLength: 0)
-                if room.hasTokenBudget {
-                    KindTag(Self.tokenBudgetLabel(used: room.activeChainTokensUsed, budget: room.activeChainTokenBudget))
-                        .accessibilityIdentifier("room-token-budget-badge")
-                }
                 Text("단계 \(room.hopCount > 0 ? room.hopCount : room.turnSeq)/\(room.maxHops)")
                     .font(AgentFlowFont.monoXxs)
                     .foregroundStyle(palette.fg3)
+            }
+
+            if room.hasTokenBudget {
+                KindTag(Self.tokenBudgetLabel(used: room.activeChainTokensUsed, budget: room.activeChainTokenBudget))
+                    .accessibilityIdentifier("room-token-budget-badge")
             }
 
             let details = resolvedMemberDetails(for: room)
@@ -912,15 +917,9 @@ public struct RoomDetailView: View {
                         .lineLimit(1)
                         .truncationMode(.tail)
                     if let durationBadge = message.durationBadgeKo {
-                        Text(durationBadge)
-                            .font(AgentFlowFont.xxxs)
-                            .foregroundStyle(palette.fg3)
+                        KindTag(durationBadge)
                             .lineLimit(1)
                             .fixedSize()
-                            .padding(.horizontal, AgentFlowSpace.u1_5)
-                            .padding(.vertical, AgentFlowSpace.u0_5)
-                            .background(Capsule(style: .continuous).fill(palette.s2))
-                            .overlay(Capsule(style: .continuous).strokeBorder(palette.line, lineWidth: 1))
                             .layoutPriority(1)
                             .accessibilityIdentifier("room-message-duration-badge-\(message.messageId)")
                     }
@@ -1324,9 +1323,11 @@ public struct RoomDetailView: View {
     static func tokenBudgetLabel(used: Int, budget: Int) -> String {
         let formatter = NumberFormatter()
         formatter.numberStyle = .decimal
-        let usedText = formatter.string(from: NSNumber(value: max(0, used))) ?? "\(max(0, used))"
-        let budgetText = formatter.string(from: NSNumber(value: max(0, budget))) ?? "\(max(0, budget))"
-        return "토큰 \(usedText) / \(budgetText)"
+        func formatted(_ value: Int) -> String {
+            formatter.string(from: NSNumber(value: max(0, value))) ?? "\(max(0, value))"
+        }
+        let remaining = max(0, budget) - max(0, used)
+        return "토큰 \(formatted(used)) / \(formatted(budget)) · \(formatted(remaining)) 남음"
     }
 
     @ViewBuilder
@@ -1456,7 +1457,9 @@ public struct RoomDetailView: View {
                                         .padding(.horizontal, AgentFlowSpace.u2_5)
                                         .padding(.vertical, AgentFlowSpace.u1_5)
                                         .background(Capsule(style: .continuous).fill(palette.s1))
-                                        .overlay(Capsule(style: .continuous).strokeBorder(palette.line2, lineWidth: 1))
+                                        .overlay(Capsule(style: .continuous).strokeBorder(palette.line2, lineWidth: AgentFlowBorder.hairline))
+                                        .frame(minWidth: AgentFlowLayout.controlMinHeight, minHeight: AgentFlowLayout.controlMinHeight)
+                                        .contentShape(Rectangle())
                                 }
                                 .buttonStyle(TactilePillButtonStyle())
                                 .accessibilityIdentifier("room-mention-chip-\(candidate.botId)")

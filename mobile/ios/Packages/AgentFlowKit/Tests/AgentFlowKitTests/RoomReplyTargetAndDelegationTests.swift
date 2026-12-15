@@ -1,5 +1,6 @@
 @testable import AgentFlowData
 import AgentFlowDomain
+import AgentFlowDesignSystem
 @testable import AgentFlowFeatures
 import Foundation
 import SwiftUI
@@ -292,9 +293,9 @@ final class RoomReplyTargetAndDelegationTests: XCTestCase {
         XCTAssertEqual(room.displayWorkspaceLabel, "테스트")
         XCTAssertEqual(room.messages.count, 3)
         XCTAssertEqual(room.messages[0].durationMs, 3200)
-        XCTAssertEqual(room.messages[0].durationBadgeKo, "3s 작업 완료")
+        XCTAssertEqual(room.messages[0].durationBadgeKo, "3초 소요")
         XCTAssertEqual(room.messages[1].durationMs, 420)
-        XCTAssertEqual(room.messages[1].durationBadgeKo, "1s 작업 완료")
+        XCTAssertEqual(room.messages[1].durationBadgeKo, "1초 소요")
         XCTAssertNil(room.messages[2].durationMs)
         XCTAssertNil(room.messages[2].durationBadgeKo)
 
@@ -380,6 +381,58 @@ final class RoomReplyTargetAndDelegationTests: XCTestCase {
         XCTAssertNil(mappedBots[2].writeMode)
     }
 
+    @MainActor
+    func testRoomCopyTargetFitsSharedControlSize() {
+        #if os(macOS)
+        for scheme in [ColorScheme.light, .dark] {
+            let view = NSHostingView(rootView: CopyTextButton(text: "확인").environment(\.colorScheme, scheme))
+            XCTAssertGreaterThanOrEqual(view.fittingSize.width, AgentFlowLayout.controlMinHeight)
+            XCTAssertGreaterThanOrEqual(view.fittingSize.height, AgentFlowLayout.controlMinHeight)
+        }
+        #endif
+    }
+
+    @MainActor
+    func testRemainingBudgetClampsAtZero() {
+        XCTAssertEqual(RoomDetailView.tokenBudgetLabel(used: 5, budget: 12), "토큰 5 / 12 · 7 남음")
+        XCTAssertEqual(RoomDetailView.tokenBudgetLabel(used: 18, budget: 12), "토큰 18 / 12 · 0 남음")
+    }
+
+    func testCompletedRoomRefreshPreservesDraftAndRejectsStaleTurns() {
+        let reducer = RoomDetailReducer()
+        let event = DeskRoomEvent.roomCompleted(roomId: "r", chainId: "c", state: "COMPLETED", turnSeq: 4, hopCount: 2)
+        let room = RoomSummary(
+            id: "r", name: "분석", mode: "pipeline", state: "ACTIVE", memberCount: 2,
+            maxHops: 6, turnSeq: 3, activeChainId: "c", activeChainTokensUsed: 80, activeChainTokenBudget: 500
+        )
+        let state = RoomDetailState(roomId: room.id, room: room, composerText: "@analyst")
+        let result = reducer.reduce(state: state, intent: .realtimeEvent(event, receivedAt: Date()))
+        XCTAssertTrue(result.state.room?.isCompleted == true)
+        XCTAssertEqual(result.effects, [.fetchCompletedUsage(roomId: "r")])
+        XCTAssertEqual(result.state.composerText, "@analyst")
+        let snapshot = RoomSummary(
+            id: "r", name: "이전 이름", mode: "pipeline", state: "COMPLETED", memberCount: 2,
+            maxHops: 6, turnSeq: 4, activeChainId: "c", activeChainTokensUsed: 320, activeChainTokenBudget: 700
+        )
+        let refreshed = reducer.reduce(state: result.state, intent: .completedUsageLoaded(snapshot))
+        XCTAssertEqual(refreshed.state.room?.name, "분석")
+        XCTAssertEqual(refreshed.state.composerText, "@analyst")
+        XCTAssertEqual(refreshed.state.room?.activeChainTokensUsed, 320)
+        XCTAssertEqual(refreshed.state.room?.activeChainTokenBudget, 700)
+        for patch in [
+            RoomSummaryPatch(roomId: "r", turnSeq: 3),
+            RoomSummaryPatch(roomId: "r", activeChainId: "other"),
+            RoomSummaryPatch(roomId: "r", state: "ACTIVE")
+        ] {
+            let ignored = reducer.reduce(state: result.state, intent: .completedUsageLoaded(snapshot.applying(patch)))
+            XCTAssertEqual(ignored.state, result.state)
+        }
+        let newer = RoomDetailState(roomId: "r", room: room.applying(RoomSummaryPatch(roomId: "r", turnSeq: 5, activeChainId: "second")))
+        let ignored = reducer.reduce(state: newer, intent: .realtimeEvent(event, receivedAt: Date()))
+        XCTAssertTrue(ignored.effects.isEmpty)
+        XCTAssertEqual(ignored.state, newer)
+    }
+
     func testRealtimeRoomMessagePreservesDurationMsThroughMergePolicy() {
         let wsFrame = #"{"type":"room.message","payload":{"roomId":"room-1","chainId":"c1","state":"ACTIVE","turnSeq":2,"message":{"messageId":"m-live","roomId":"room-1","senderRole":"assistant","senderBotId":"bot-a","content":"완료","status":"done","contentRevision":1,"durationMs":4800}}}"#
         let events = DeskRealtimeFrameParser.parseRoomEvents(from: Data(wsFrame.utf8))
@@ -387,7 +440,7 @@ final class RoomReplyTargetAndDelegationTests: XCTestCase {
             return XCTFail("Expected roomMessage event")
         }
         XCTAssertEqual(liveMessage.durationMs, 4800)
-        XCTAssertEqual(liveMessage.durationBadgeKo, "5s 작업 완료")
+        XCTAssertEqual(liveMessage.durationBadgeKo, "5초 소요")
 
         let partialUpdate = RoomMessage(
             messageId: "m-live",

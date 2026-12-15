@@ -167,6 +167,7 @@ public enum RoomDetailIntent: Sendable, Equatable {
     case resetForConnectionChange
     case open(roomId: String)
     case refresh
+    case completedUsageLoaded(RoomSummary)
     case loaded(RoomSummary)
     case loadedPage(room: RoomSummary, page: RoomMessagesPage)
     case loadFailed(String, roomId: String? = nil)
@@ -221,6 +222,7 @@ public enum RoomDetailIntent: Sendable, Equatable {
 }
 
 public enum RoomDetailEffect: Sendable, Equatable {
+    case fetchCompletedUsage(roomId: String)
     case fetchRoom(roomId: String)
     case fetchOlderMessages(roomId: String, beforeSeq: String, limit: Int, requestToken: Int = 0)
     case postMessage(
@@ -330,6 +332,11 @@ public struct RoomDetailReducer: MviReducer {
             next.deepDrill = false
             next.errorMessage = nil
             return ReduceResult(state: next, effects: [.fetchRoom(roomId: roomId)])
+
+        case .completedUsageLoaded(let snapshot):
+            guard next.roomId == snapshot.id else { return ReduceResult(state: next) }
+            next.room?.refreshCompletedUsage(from: snapshot)
+            return ReduceResult(state: next)
 
         case .loaded(let room):
             if let currentRoomId = next.roomId, currentRoomId != room.id {
@@ -1143,7 +1150,19 @@ public struct RoomDetailReducer: MviReducer {
             guard let currentRoomId = next.roomId, event.roomId == currentRoomId else {
                 return ReduceResult(state: next)
             }
+            if case .roomCompleted(_, let chainId, _, let sequence, _) = event, let room = next.room {
+                if let sequence, sequence < room.turnSeq {
+                    return ReduceResult(state: next)
+                }
+                if let chainId, let current = room.activeChainId, chainId != current,
+                   (sequence ?? room.turnSeq) <= room.turnSeq {
+                    return ReduceResult(state: next)
+                }
+            }
             applyRealtimeEvent(event, receivedAt: receivedAt, to: &next)
+            if case .roomCompleted = event, next.room?.isCompleted == true {
+                return ReduceResult(state: next, effects: [.fetchCompletedUsage(roomId: currentRoomId)])
+            }
             if case .roomHalted = event {
                 next.isLoading = true
                 return ReduceResult(state: next, effects: [.fetchRoom(roomId: currentRoomId)])

@@ -689,7 +689,7 @@ public struct RoomMessage: Identifiable, Codable, Sendable, Equatable, Hashable 
     public var durationBadgeKo: String? {
         guard let durationMs, durationMs > 0 else { return nil }
         let seconds = max(1, Int((Double(durationMs) / 1000.0).rounded()))
-        return "\(seconds)s 작업 완료"
+        return "\(seconds)초 소요"
     }
 
     public func withToolEvents(_ nextToolEvents: [BotToolActivity]) -> RoomMessage {
@@ -1248,8 +1248,8 @@ public struct RoomSummary: Identifiable, Sendable, Equatable, Hashable {
     public let members: [String]
     public let memberDetails: [RoomMemberDetail]
     public let messages: [RoomMessage]
-    public let activeChainTokensUsed: Int
-    public let activeChainTokenBudget: Int
+    public private(set) var activeChainTokensUsed: Int
+    public private(set) var activeChainTokenBudget: Int
     public let ownerCards: [RoomOwnerCard]
     public let workspacePath: String?
     public let workspaceLabel: String?
@@ -1363,6 +1363,14 @@ public struct RoomSummary: Identifiable, Sendable, Equatable, Hashable {
 
     public var isArchived: Bool {
         normalizedState == "ARCHIVED" || normalizedState == "CLOSED"
+    }
+
+    mutating func refreshCompletedUsage(from snapshot: RoomSummary) {
+        guard isCompleted, snapshot.isCompleted, id == snapshot.id,
+              activeChainId == snapshot.activeChainId, turnSeq == snapshot.turnSeq,
+              snapshot.hasTokenBudget else { return }
+        activeChainTokensUsed = snapshot.activeChainTokensUsed
+        activeChainTokenBudget = snapshot.activeChainTokenBudget
     }
 
     public var hasTokenBudget: Bool {
