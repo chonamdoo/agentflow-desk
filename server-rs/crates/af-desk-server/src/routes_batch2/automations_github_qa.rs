@@ -3340,6 +3340,17 @@ async fn handle_qa(
                         ctx.skip_csp,
                     ));
                 }
+                if aid == af_desk_db::qa_nodes_leases::QA_SUMMARY_JSON_ARTIFACT_ID
+                    && !serde_json::from_slice::<Value>(ctx.body).is_ok_and(|v| v.is_object())
+                {
+                    return Some(json_error_opts(
+                        StatusCode::UNPROCESSABLE_ENTITY,
+                        "invalid_summary_json",
+                        "summary.json must be a JSON object",
+                        ctx.csp_host,
+                        ctx.skip_csp,
+                    ));
+                }
                 let qa_root = ctx.data_dir.join("qa-artifacts");
                 let rel = format!("{rid}/{plat}/{att}/{aid}");
                 if fs::create_dir_all(&qa_root).is_err() {
@@ -3602,12 +3613,14 @@ async fn handle_qa(
                         .await
                     }
                     "report" => {
+                        let qa_root = ctx.data_dir.join("qa-artifacts");
                         run_db(ctx.db, move |db| {
-                            db.report_qa_attempt_with_evidence(
+                            db.report_qa_attempt_with_evidence_files(
                                 Some(&rid),
                                 Some(&plat),
                                 Some(att),
                                 &body,
+                                &qa_root,
                             )
                         })
                         .await
@@ -3699,6 +3712,12 @@ async fn handle_qa(
             {
                 return Some(*resp);
             }
+            if rest == "claim"
+                && crate::oncall_repro::is_oncall_repro_disabled()
+                && let Some(obj) = body.as_object_mut()
+            {
+                obj.insert("excludeOncallRepro".to_string(), Value::Bool(true));
+            }
             let res = match rest {
                 "register" => run_db(ctx.db, move |db| db.register_qa_node(&body)).await,
                 "heartbeat" => run_db(ctx.db, move |db| db.heartbeat_qa_node(&body)).await,
@@ -3710,12 +3729,14 @@ async fn handle_qa(
                     .await
                 }
                 "report" => {
+                    let qa_root = ctx.data_dir.join("qa-artifacts");
                     run_db(ctx.db, move |db| {
-                        db.report_qa_attempt_with_evidence(
+                        db.report_qa_attempt_with_evidence_files(
                             req_id.as_deref(),
                             plat.as_deref(),
                             att,
                             &body,
+                            &qa_root,
                         )
                     })
                     .await

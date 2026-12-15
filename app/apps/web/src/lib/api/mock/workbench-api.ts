@@ -9,11 +9,13 @@ import {
 import {
   BotMediaStepParamsSchema,
   type ProviderBinding,
+  ProviderBindingRequestSchema,
   ProviderBindingSchema,
   validateProviderEndpoint,
 } from "@codeden/contracts/bots";
 import type { BotRouteStepRecord, CodeDenClient } from "../client";
 import { mockAuthApi, mockNetworkApi } from "../network-api";
+import { providerBindingRequestBody } from "../provider-binding-body";
 import { mockUpdatesApi } from "../updates-api";
 import { mockTerminal } from "./channels";
 import { ciFailureShot, contrastComparison, generatedIllustration } from "./fixtures/images";
@@ -330,25 +332,27 @@ export function workbenchApi(world: MockWorld): WorkbenchApi {
     listProviderBindings: () =>
       delay([...providerBindings.values()].sort((a, b) => a.bindingId.localeCompare(b.bindingId))),
     async upsertProviderBinding(bindingId, body) {
-      const parsed = ProviderBindingSchema.parse({
-        bindingId,
-        harness: body.harness,
-        model: body.model,
-        authMode: body.authMode,
-        vaultRef: body.vaultRef ?? null,
-        endpoint: body.endpoint ?? null,
-        ...(body.adapter !== undefined ? { adapter: body.adapter } : {}),
-      });
+      const parsed = ProviderBindingRequestSchema.parse(
+        providerBindingRequestBody(bindingId, body),
+      );
       const endpointErr = validateProviderEndpoint(
         parsed.harness,
-        parsed.endpoint,
+        parsed.endpoint ?? null,
         world.snapshot.settings.providers.httpEndpointHosts,
       );
       if (endpointErr !== null) {
         throw new Error(endpointErr);
       }
-      providerBindings.set(bindingId, parsed);
-      return delay(parsed, 40);
+      const previous = providerBindings.get(bindingId);
+      const accountId =
+        body.accountId !== undefined
+          ? body.accountId
+          : previous?.harness === parsed.harness
+            ? (previous.accountId ?? null)
+            : null;
+      const stored = ProviderBindingSchema.parse({ ...parsed, bindingId, accountId });
+      providerBindings.set(bindingId, stored);
+      return delay(stored, 40);
     },
     listBotRouteSteps: (botId, routineKey) =>
       delay(botRouteSteps.get(routeKey(botId, routineKey)) ?? [], 40),

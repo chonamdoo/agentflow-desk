@@ -6,7 +6,7 @@ mod canonical_model {
         use af_protocol::policy::{
             AccountCandidate, AllowlistEntry, ApprovalAskPolicy, AutonomyInput, AutonomyLevel,
             ElevationGrant, ModelResolutionInput, PolicyDecision, PolicyInput, PolicyModelTarget,
-            ProtectedPathInput, StopInput,
+            ProtectedPathInput, ProviderContractInput, StopInput,
         };
 
         use super::*;
@@ -135,6 +135,7 @@ mod canonical_model {
                     resolution_failed: false,
                 },
                 autonomy: to_autonomy_input(g, k),
+                provider_contract: Default::default(),
             }
         }
 
@@ -447,6 +448,40 @@ mod canonical_model {
                     }
                 }
             }
+        }
+
+        #[test]
+        fn provider_contract_order_matches_policy_model_exhaustively() {
+            let cfg = Cfg::default();
+            let gates = gate_space();
+            let caps = contract_caps(&caps_space());
+            let cases = contract_cases();
+            assert_eq!(caps.len(), 32);
+            assert_eq!(cases.len(), 16);
+            let mut checked = 0usize;
+            for g in &gates {
+                for k in caps
+                    .iter()
+                    .filter(|k| k.requested == 3 && matches!(k.parent, 1 | 3))
+                {
+                    let mut input = to_policy_input(g, k);
+                    for cc in &cases {
+                        input.provider_contract = ProviderContractInput {
+                            forwards_credentials: cc.forwards_credentials,
+                            completion_spoofing: cc.completion_spoofing,
+                            cross_parent_control: cc.cross_parent,
+                            unsupported: cc.unsupported,
+                        };
+                        assert_eq!(
+                            project_decision(&af_protocol::policy::effective_policy(&input)),
+                            super::contract_policy(&cfg, g, k, cc),
+                            "provider contract mismatch for {g:?} {k:?} {cc:?}"
+                        );
+                        checked += 1;
+                    }
+                }
+            }
+            assert_eq!(checked, gates.len() * 4 * cases.len());
         }
 
         #[test]

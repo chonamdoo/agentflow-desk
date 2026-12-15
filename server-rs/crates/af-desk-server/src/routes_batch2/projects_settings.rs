@@ -406,6 +406,7 @@ pub async fn handle(
                     || p.contains_key("allowlist")
                     || p.contains_key("defaultModels")
                     || p.contains_key("blackboxModels")
+                    || p.contains_key("httpEndpointHosts")
             }
             Some(_) => true,
         };

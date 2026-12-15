@@ -24,6 +24,12 @@ import {
   getComposerDraftAuthEpoch,
   useComposerDraftAuthEpoch,
 } from "@/stores/composer-draft-storage";
+import {
+  consumeReloadFocus,
+  forgetComposerFocus,
+  reloadFocusPending,
+  rememberComposerFocus,
+} from "@/stores/composer-reload-focus";
 import { draftsLocked, useConnectionStore } from "@/stores/connection";
 import {
   AttachmentStrip,
@@ -124,7 +130,9 @@ export function ComposerBox({
   const bindTextareaRef = useCallback(
     (node: HTMLTextAreaElement | null) => {
       ref.current = node;
-      if (!node || !focusOnMount || locked || initialFocusDoneRef.current) return;
+      if (!node || locked || initialFocusDoneRef.current) return;
+      const reloadFocus = reloadFocusPending(draftKey);
+      if (!focusOnMount && !reloadFocus) return;
       if (
         node.disabled ||
         node.matches(":disabled") ||
@@ -133,6 +141,7 @@ export function ComposerBox({
         return;
       }
       if (composingRef.current) return;
+      if (reloadFocus) consumeReloadFocus();
       const active = document.activeElement;
       if (active && active !== document.body && active !== document.documentElement) {
         initialFocusDoneRef.current = true;
@@ -145,7 +154,7 @@ export function ComposerBox({
       initialFocusDoneRef.current = true;
       node.focus({ preventScroll: true });
     },
-    [focusOnMount, locked, ref],
+    [draftKey, focusOnMount, locked, ref],
   );
   const fileInput = useRef<HTMLInputElement>(null);
   const box = useRef<HTMLFieldSetElement>(null);
@@ -243,6 +252,8 @@ export function ComposerBox({
             ref={bindTextareaRef}
             value={draft.text}
             rows={1}
+            onFocus={() => rememberComposerFocus(draftKey)}
+            onBlur={() => forgetComposerFocus(draftKey)}
             onCompositionStart={() => {
               composingRef.current = true;
             }}

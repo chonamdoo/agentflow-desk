@@ -1,6 +1,52 @@
 [
   {
     "group": "ui",
+    "id": "factory-spot-check-row",
+    "title": "팩토리 · 병합 표본 행",
+    "screens": [
+      {
+        "platform": "데스크톱 앱",
+        "width": 1440,
+        "height": 900,
+        "theme": "dark",
+        "preview": "supplements/factory-spot-check/screen.html?state=pending&theme=dark",
+        "image": "supplements/factory-spot-check/pending-dark.png"
+      },
+      {
+        "platform": "데스크톱 앱",
+        "width": 1440,
+        "height": 900,
+        "theme": "light",
+        "preview": "supplements/factory-spot-check/screen.html?state=pending&theme=light",
+        "image": "supplements/factory-spot-check/pending-light.png"
+      }
+    ]
+  },
+  {
+    "group": "ui",
+    "id": "factory-spot-check-editor",
+    "title": "팩토리 · 문제 설명 편집기",
+    "screens": [
+      {
+        "platform": "데스크톱 앱",
+        "width": 1440,
+        "height": 900,
+        "theme": "dark",
+        "preview": "supplements/factory-spot-check/screen.html?state=input&theme=dark",
+        "image": "supplements/factory-spot-check/input-dark.png"
+      },
+      {
+        "platform": "데스크톱 앱",
+        "width": 1440,
+        "height": 900,
+        "theme": "light",
+        "preview": "supplements/factory-spot-check/screen.html?state=input&theme=light",
+        "image": "supplements/factory-spot-check/input-light.png"
+      }
+    ]
+  },
+  {
+    "group": "ui",
     "id": "home",
     "title": "홈 · 프로젝트 24개",
     "screens": [

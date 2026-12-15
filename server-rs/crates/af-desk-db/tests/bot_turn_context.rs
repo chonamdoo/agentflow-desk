@@ -250,7 +250,14 @@ fn excluded_harnesses_remain_rejected_during_turn_context_preparation() {
     let db = DeskDb::open_in_memory(Some(&migrations_dir())).expect("open db");
     seed_bot_with_binding(&db, "bot-ex");
 
-    for bad in ["opencode", "omp", "pi"] {
+    for bad in [
+        "opencode",
+        "omp",
+        "pi",
+        "anthropic-messages",
+        "openai-responses",
+        "google-generate-content",
+    ] {
         db.with_conn(|conn| {
             conn.execute_batch("PRAGMA ignore_check_constraints = ON;")?;
             conn.execute(

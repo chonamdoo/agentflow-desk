@@ -1,0 +1,29 @@
+<!doctype html>
+<html lang="ko">
+<head>
+  <meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>팩토리 보드 · 병합 표본 확인</title>
+  <script src="../../../../../docs/design/agentflow-1215/tokens.js"></script>
+  <script src="../../../../../docs/design/agentflow-1215/theme.js"></script>
+  <link rel="stylesheet" href="../project-home/home.css">
+  <link rel="stylesheet" href="screen.css">
+  <script src="screen.js" defer></script>
+</head>
+<body class="desktop">
+  <header><strong>팩토리 보드</strong><small>atlas-api</small></header>
+  <main>
+    <section aria-labelledby="list-title">
+      <h1 id="list-title">할 일 목록 (1)</h1>
+      <div id="notice"><span id="message" role="status"></span><span id="error" role="alert"></span><button type="button" class="secondary" id="dismiss" hidden>닫기</button></div>
+      <article class="card" aria-labelledby="item-title">
+        <div class="summary"><div class="line"><span id="merged">머지됨</span><h2 id="item-title">배포 보고서에 변경 목록 추가</h2></div><small>issue:42 · 2026-12-15T09:30:00Z</small></div>
+        <input id="note" type="text" aria-label="문제 설명 (필수)" aria-describedby="error" placeholder="발견한 문제를 입력해 주세요 (필수)" required hidden>
+        <div class="line" id="actions" aria-label="표본 판정" role="group">
+          <button id="secondary" type="button" class="secondary">문제 없음</button>
+          <button id="verdict" type="button" class="secondary">문제 표시</button>
+        </div>
+      </article>
+    </section>
+  </main>
+</body>
+</html>

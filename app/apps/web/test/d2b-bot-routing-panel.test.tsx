@@ -180,6 +180,36 @@ describe("D2-B BotRoutingPanel UX overhaul", () => {
     expect(within(panel).queryByTestId("binding-shared-warning")).toBeNull();
   });
 
+  it("does not send accountId when an account-linked binding is edited and the link survives", async () => {
+    const client = createMockClient();
+    await client.upsertProviderBinding("linked-codex", {
+      harness: "codex",
+      model: "gpt-6.2",
+      authMode: "host_cli_login",
+      accountId: "acc-linked",
+    });
+    const upsertSpy = vi.spyOn(client, "upsertProviderBinding");
+
+    renderWithClient(<BotRoutingPanel botId="bot-linked" />, client);
+    const panel = await openRoutingPanel("en");
+
+    fireEvent.click(within(panel).getByText("linked-codex"));
+    fireEvent.change(within(panel).getByTestId("binding-model-input"), {
+      target: { value: "gpt-6.3" },
+    });
+    fireEvent.submit(within(panel).getByTestId("binding-model-input").closest("form") as Element);
+
+    await waitFor(() => expect(upsertSpy).toHaveBeenCalledTimes(1));
+    const [calledBindingId, calledPayload] = upsertSpy.mock.calls[0] ?? [];
+    expect(calledBindingId).toBe("linked-codex");
+    expect(calledPayload).not.toHaveProperty("accountId");
+    const saved = (await client.listProviderBindings()).find(
+      (item) => item.bindingId === "linked-codex",
+    );
+    expect(saved?.accountId).toBe("acc-linked");
+    expect(saved?.model).toBe("gpt-6.3");
+  });
+
   it("applies quick role presets cleanly with empty bindings and keeps existing testids intact", async () => {
     act(() => useLocaleStore.getState().setLanguage("ko"));
     const client = createMockClient();

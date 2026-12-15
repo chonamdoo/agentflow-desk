@@ -1340,7 +1340,7 @@ mod tests {
         );
         assert!(build(&huge_string).is_empty());
 
-        let nine_blocks = vec!["<a2ui>\nroot = Card(Text(\"항목\"))\n</a2ui>"; 9].join("\n");
+        let nine_blocks = ["<a2ui>\nroot = Card(Text(\"항목\"))\n</a2ui>"; 9].join("\n");
         assert!(build(&nine_blocks).is_empty());
     }
 
