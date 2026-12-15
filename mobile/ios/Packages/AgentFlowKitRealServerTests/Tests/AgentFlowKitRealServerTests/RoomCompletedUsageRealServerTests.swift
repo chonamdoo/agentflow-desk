@@ -100,9 +100,10 @@ final class RoomCompletedUsageRealServerTests: XCTestCase {
                 state = result.state
                 usageEffect = result.effects.first { if case .fetchCompletedUsage = $0 { true } else { false } }
             }
-            guard case let .fetchCompletedUsage(effectRoomId)? = usageEffect else {
-                return XCTFail("room.completed from /ws never produced fetchCompletedUsage; state=\(String(describing: state.room?.state))")
-            }
+            let effectRoomId = try XCTUnwrap(
+                usageEffect.flatMap { if case let .fetchCompletedUsage(roomId) = $0 { roomId } else { nil } },
+                "room.completed from /ws never produced fetchCompletedUsage; state=\(String(describing: state.room?.state))"
+            )
             XCTAssertEqual(effectRoomId, roomId)
             XCTAssertTrue(state.room?.isCompleted == true)
 
