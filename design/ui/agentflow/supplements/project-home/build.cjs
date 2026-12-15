@@ -4,7 +4,7 @@ for(const name of "House ShieldCheck Folder FolderOpen ChevronRight ChevronDown 
 icons[name]=renderToStaticMarkup(React.createElement(lucide[name],{size:20,strokeWidth:1.8,'aria-hidden':true}))}
 const m=read(process.env.F+'/Mobile.html')
 icons.face=JSON.parse(m.match(/^const art=(.*)$/m)[1])
-icons.logo='<img alt="">'
+icons.logo='<i class="af-mark" aria-hidden="true"></i>'
 const projects=m.match(/const projectNames=(\[.*?\])/)[1]
 let css=read(process.env.F+'/supplements/approval-review/review.css').split('.light {')[0]+'.light {'+read(process.env.F+'/supplements/approval-review/review.css').split('.light {')[1].split('}')[0]+'}'
 const ui='<!doctype html><html lang="ko"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,interactive-widget=resizes-content"><title>AgentFlow · 새 홈</title>\n<script src="../../../../../docs/design/agentflow-1215/tokens.js"></script><script src="../../../../../docs/design/agentflow-1215/theme.js" data-preview="night"></script><style>'+css+read('home.css')+'</style><body><div id="root"></div><dialog></dialog><script>const icons='+JSON.stringify(icons)+',projects='+projects+',sample='+JSON.stringify(req)+';'+read('home.js')+'</script><script src="../../../../../docs/design/agentflow-1215/composer-candidates.js"></script><script>mountComposerCandidates()</script></body></html>'

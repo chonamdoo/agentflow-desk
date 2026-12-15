@@ -47,7 +47,7 @@ function afPreviewStyle(mode) {
   const palette = window.afDesignTokens[platform]
   const dark = mode === "mobile" || mode === "night"
   const selector = mode === "desktop" ? "html:has(#view.dark),#view.dark" : dark ? "html.light" : "html.dark"
-  return ":root{" + afVariables(palette[dark ? "dark" : "light"]) + "}" +
+  return ".af-mark{display:inline-block;aspect-ratio:1;flex:none;background:var(--af-logo) center/contain no-repeat}:root{" + afVariables(palette[dark ? "dark" : "light"]) + "}" +
     selector + "{" + afVariables(palette[dark ? "light" : "dark"]) + "}" + (mode === "day" ? afSelectStyle() : "")
 }
 

@@ -24,6 +24,9 @@ try {
       assert.equal(ok[0], await page.evaluate(() => window.afDesignTokens.Web.light.ring));
       assert.equal(ok[1], 0, path + " " + width);
     }
+    const logo = page.locator(".brand .af-mark").first();
+    assert.match(await logo.evaluate(el => getComputedStyle(el).backgroundImage), /data:image\/svg\+xml/);
+    assert((await logo.boundingBox()).width > 0);
     const active = page.locator("#nav [aria-pressed=true]");
     const toRgb = hex => "rgb(" + hex.slice(1).match(/../g).map(c => parseInt(c, 16)).join(", ") + ")";
     const palette = await page.evaluate(() => window.afDesignTokens.Web.light);
@@ -33,18 +36,33 @@ try {
     const first = page.locator("#stage iframe").first();
     await first.contentFrame().frameLocator("#stage iframe").locator("#root button").first().waitFor({state:"attached"});
     assert.match(await first.getAttribute("src"), /wireframes\.html\?embed.*#d-writing/);
-    const composer = first.contentFrame().frameLocator("#stage iframe").locator("textarea:visible").first();
+    const preview = page.locator("#stage a.live").first();
+    const href = await preview.evaluate(a => a.href);
+    await preview.click();
+    await page.waitForURL(href);
+    const live = page.frameLocator("#stage iframe");
+    const composer = live.locator("textarea:visible").first();
     for (const prefix of ["@", "/"]) {
       await composer.fill(prefix);
-      const options = first.contentFrame().frameLocator("#stage iframe").locator("#af-candidates [role=option]");
+      const options = live.locator("#af-candidates [role=option]");
       await options.first().waitFor({ state: "visible" });
       await composer.press("Enter");
       assert((await composer.inputValue()).length > 1);
       await composer.fill("");
     }
+    await page.goBack();
     await page.locator("#next").click();
     await first.contentFrame().frameLocator("#stage iframe").locator("#view").waitFor({state:"attached"});
     await page.locator("#prev").click();
+    await page.locator("#grid").scrollIntoViewIfNeeded();
+    const thumb = page.locator("#grid .live iframe").first();
+    await thumb.waitFor({ state: "attached" });
+    await page.setViewportSize({ width: width + 90, height: 900 });
+    await page.waitForFunction(() => {
+      const live = document.querySelector("#grid .live");
+      return live?.clientWidth && Math.abs(live.querySelector("iframe").getBoundingClientRect().width - live.clientWidth) < 1;
+    });
+    await page.setViewportSize({ width, height: 900 });
     await page.locator('a[href="supplements/project-home/index.html"]').first().click();
     for (const platform of ["Android", "iOS", "Web", "Mac"]) {
       await page.locator("#device button").getByText(platform, { exact: true }).click();
@@ -61,6 +79,35 @@ try {
         assert.deepEqual(result, [toRgb(colors.bg), colors.ring, 0]);
       }
     }
+  }
+  for (const theme of ["light", "dark"]) {
+    await page.goto(new URL("journeys.html", gallery).href);
+    await page.locator("#theme").selectOption(theme);
+    const target = new URL(await page.locator("#currentPreview").evaluate(a => a.href));
+    assert.equal(target.hash, "#d-start");
+    assert.equal(target.searchParams.get("theme"), theme);
+    await page.goto(new URL("Mobile.html?theme=" + theme, gallery).href);
+    await page.locator('[data-id="palette"]').first().click();
+    const swatches = page.locator(".swatches button");
+    assert.equal(await swatches.count(), 5);
+    const contrast = await swatches.evaluateAll(buttons => {
+      const canvas = document.createElement("canvas").getContext("2d");
+      function luminance(color) {
+        canvas.fillStyle = color;
+        canvas.fillRect(0, 0, 1, 1);
+        const [r,g,b] = Array.from(canvas.getImageData(0, 0, 1, 1).data, n => {
+          const c = n / 255;
+          return c <= 0.04045 ? c / 12.92 : ((c + 0.055) / 1.055) ** 2.4;
+        });
+        return r * 0.2126 + g * 0.7152 + b * 0.0722;
+      }
+      return buttons.map(button => {
+        const style = getComputedStyle(button);
+        const a = luminance(style.color), b = luminance(style.backgroundColor);
+        return (Math.max(a,b) + 0.05) / (Math.min(a,b) + 0.05);
+      });
+    });
+    assert(Math.min(...contrast) >= 3, theme + " " + contrast.join(", "));
   }
   assert.deepEqual(errors, []);
   console.log("8 gallery pages and 16 home previews passed");

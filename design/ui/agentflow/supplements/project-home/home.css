@@ -11,7 +11,7 @@ button:focus-visible,input:focus-visible{outline:2px solid var(--light);outline-
 [tabindex="-1"]:focus{outline:none}
 svg,img,.bot,.tile{flex:none}
 svg{width:20px;height:20px}
-img{content:var(--af-logo);width:27px;border-radius:7px}
+.af-mark{width:27px;border-radius:7px}
 .bot,.tile{display:grid;place-items:center}
 .bot svg{width:32px;height:32px}
 .c0,.c1,.c2,.c3{color:var(--light)}.warning{color:var(--amber)}

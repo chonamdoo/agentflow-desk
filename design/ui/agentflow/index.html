@@ -8,7 +8,7 @@
 .tile .thumb{display:flex;justify-content:center;align-items:center;height:147px;overflow:hidden}
 .tile .thumb .live{max-height:100%;width:auto;height:100%;max-width:100%;pointer-events:none}
 </style>
-<header><div class="bar wrap"><a class="brand" href="index.html"><img alt="" src="images/existing-icon.png">AgentFlow<span>최종 시안</span></a><nav id="nav"></nav></div></header>
+<header><div class="bar wrap"><a class="brand" href="index.html"><i class="af-mark" aria-hidden="true"></i>AgentFlow<span>최종 시안</span></a><nav id="nav"></nav></div></header>
 <main class="wrap"><div style="padding:14px 0;display:flex;flex-wrap:wrap;gap:18px;font-weight:650"><a class="btn main" href="supplements/project-home/index.html">홈 · 프로젝트 시작 D안</a><a href="../../../docs/design/agentflow-1215/wireframes.html">전체 와이어프레임</a><a href="journeys.html">플랫폼별 기존 시안</a><a href="supplements/task-navigation/index.html#issues">웹 작업 · 이슈 · PR</a><a href="Mobile.html">모바일 프로젝트 · 봇 · 이슈</a><a href="AgentFlow.html?flow=home">웹 · Mac 조작</a></div><div class="controls"><div class="titles" aria-live="polite"><span class="tag" id="num"></span><h1 id="title"></h1></div><div class="group">
 <select id="viewSize" aria-label="플랫폼 선택"><option value="both">나란히 보기</option><option value="1440">데스크톱 앱</option><option value="1280">웹</option><option value="390">iOS 앱</option><option value="360">Android 앱</option></select><div class="seg" id="modes"><button data-mode="light">라이트</button><button data-mode="dark">다크</button></div>
 <div class="seg" id="widths"><button data-w="360">Android</button><button data-w="390">iOS</button></div>
@@ -50,8 +50,8 @@ function show(idx=i,group=g,theme=mode,size=w,top=false){
 }
 function allowed(d){return device==='both'||!!(d.p?d.p[device]:activeWidth(d)===Number(device))}
 function drawPreview(d,imgs){
- scalePreview.disconnect()
  const stage=$('stage')
+ for(const old of stage.querySelectorAll('.live'))scalePreview.unobserve(old)
  stage.replaceChildren()
  for(const [caption,file,cls] of imgs){
   const width=Number(caption.match(/(360|390|1280|1440) ×/)?.[1]||activeWidth(d))
