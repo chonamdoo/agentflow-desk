@@ -904,6 +904,8 @@ async fn agy_acp_supervised_approve_executes_once_and_deny_blocks() {
     let edit_card = fx.wait_pending_approval(&sid, "Edit").await;
     assert_eq!(edit_card["provider"], "agy");
     assert_eq!(edit_card["riskLevel"], "medium");
+    assert_eq!(edit_card["executionCwd"].as_str(), fx.workspace.to_str());
+    assert!(edit_card.get("projectId").is_none());
     let (st_ok, _) = send_json(
         fx.port,
         "POST",
@@ -1054,9 +1056,10 @@ async fn mobile_tailscale_approval_journey_enforces_w11_risk_filter_and_readonly
     assert_eq!(st_ro_get, StatusCode::OK, "{ro_list}");
     assert_eq!(ro_list["approvals"][0]["approvalId"], edit_aid);
     assert_eq!(
-        ro_list["approvals"][0]["executionCwd"],
-        edit_card["executionCwd"]
+        ro_list["approvals"][0]["executionCwd"].as_str(),
+        fx.workspace.to_str()
     );
+    assert_eq!(edit_card["executionCwd"].as_str(), fx.workspace.to_str());
     let (anonymous_status, anonymous) = send_json(
         ingress_port,
         "GET",

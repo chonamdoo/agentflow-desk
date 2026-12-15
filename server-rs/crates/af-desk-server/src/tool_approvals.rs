@@ -146,6 +146,17 @@ struct LiveTarget {
     execution_cwd: Option<String>,
 }
 
+struct WaiterRegistration<'a> {
+    broker: &'a ToolApprovalBroker,
+    id: &'a str,
+}
+
+impl Drop for WaiterRegistration<'_> {
+    fn drop(&mut self) {
+        self.broker.remove_waiter(self.id);
+    }
+}
+
 struct ApprovalWaiter {
     tx: oneshot::Sender<()>,
     target: LiveTarget,
@@ -220,12 +231,22 @@ impl ToolApprovalBroker {
             .collect()
     }
 
-    fn register_waiter(&self, approval_id: &str, target: LiveTarget) -> oneshot::Receiver<()> {
+    fn register_waiter<'a>(
+        &'a self,
+        approval_id: &'a str,
+        target: LiveTarget,
+    ) -> (WaiterRegistration<'a>, oneshot::Receiver<()>) {
         let (tx, rx) = oneshot::channel();
         if let Ok(mut guard) = self.waiters.lock() {
             guard.insert(approval_id.to_string(), ApprovalWaiter { tx, target });
         }
-        rx
+        (
+            WaiterRegistration {
+                broker: self,
+                id: approval_id,
+            },
+            rx,
+        )
     }
 
     fn remove_waiter(&self, approval_id: &str) {
@@ -288,7 +309,7 @@ impl TurnToolApprovalContext {
             + ChronoDuration::milliseconds(i64::try_from(ttl.as_millis()).unwrap_or(120_000)))
         .to_rfc3339();
         let approval_id = format!("tapp-{}", new_uuid());
-        let waiter_rx = self.broker.register_waiter(
+        let (registration, waiter_rx) = self.broker.register_waiter(
             &approval_id,
             LiveTarget {
                 project_id: self.project_id.clone(),
@@ -334,11 +355,9 @@ impl TurnToolApprovalContext {
                 code: "estop_active",
                 ..
             }) => {
-                self.broker.remove_waiter(&approval_id);
                 return ToolApprovalVerdict::Cancelled;
             }
             Err(_) => {
-                self.broker.remove_waiter(&approval_id);
                 return ToolApprovalVerdict::Deny {
                     message: "Failed to persist tool approval request".to_string(),
                 };
@@ -357,7 +376,7 @@ impl TurnToolApprovalContext {
             _ = waiter_rx => WaitOutcome::Signalled,
             _ = tokio::time::sleep(ttl) => WaitOutcome::TimedOut,
         };
-        self.broker.remove_waiter(&approval_id);
+        drop(registration);
 
         match wait_outcome {
             WaitOutcome::Cancelled => {
@@ -901,6 +920,29 @@ pub fn check_actor_can_decide(
     ))
 }
 
+fn list_approvals(
+    db: &DeskDb,
+    broker: &ToolApprovalBroker,
+    session: Option<&str>,
+    status: Option<&str>,
+    now: &str,
+) -> Result<Vec<ListedApproval>, af_desk_db::DbError> {
+    let mut rows = broker.listed(db.list_session_tool_approvals(session, status, now)?);
+    if rows.iter().any(|row| row.target.project_id.is_some()) {
+        let registry = crate::features::read_api::registry::Registry::aliases(db).ok();
+        for row in &mut rows {
+            if let Some(registry) = &registry {
+                if let Some(id) = &mut row.target.project_id {
+                    registry.public_id(id);
+                }
+            } else {
+                row.target.project_id = None;
+            }
+        }
+    }
+    Ok(rows)
+}
+
 pub async fn handle_route(
     method: &Method,
     trimmed: &str,
@@ -923,8 +965,11 @@ pub async fn handle_route(
             .map(ToString::to_string)
             .or_else(|| Some(TOOL_APPROVAL_STATUS_PENDING.to_string()));
         let now_rfc = Utc::now().to_rfc3339();
+        let broker = Arc::clone(&ctx.state.tool_approvals);
         let res = run_db(ctx.db, move |d| {
-            d.list_session_tool_approvals(
+            list_approvals(
+                d,
+                &broker,
                 session_filter.as_deref(),
                 status_filter.as_deref(),
                 &now_rfc,
@@ -932,15 +977,12 @@ pub async fn handle_route(
         })
         .await;
         return Some(match res {
-            Ok(list) => {
-                let list = ctx.state.tool_approvals.listed(list);
-                json_response_opts(
-                    StatusCode::OK,
-                    &json!({ "approvals": list, "items": list }),
-                    ctx.csp_host,
-                    ctx.skip_csp,
-                )
-            }
+            Ok(list) => json_response_opts(
+                StatusCode::OK,
+                &json!({ "approvals": list, "items": list }),
+                ctx.csp_host,
+                ctx.skip_csp,
+            ),
             Err(err) => db_error_response(err, &b1),
         });
     }
@@ -981,20 +1023,24 @@ pub async fn handle_route(
                 .filter(|s| !s.is_empty())
                 .map(ToString::to_string);
             let now_rfc = Utc::now().to_rfc3339();
+            let broker = Arc::clone(&ctx.state.tool_approvals);
             let res = run_db(ctx.db, move |d| {
-                d.list_session_tool_approvals(Some(&session_id), status_filter.as_deref(), &now_rfc)
+                list_approvals(
+                    d,
+                    &broker,
+                    Some(&session_id),
+                    status_filter.as_deref(),
+                    &now_rfc,
+                )
             })
             .await;
             return Some(match res {
-                Ok(list) => {
-                    let list = ctx.state.tool_approvals.listed(list);
-                    json_response_opts(
-                        StatusCode::OK,
-                        &json!({ "approvals": list, "items": list }),
-                        ctx.csp_host,
-                        ctx.skip_csp,
-                    )
-                }
+                Ok(list) => json_response_opts(
+                    StatusCode::OK,
+                    &json!({ "approvals": list, "items": list }),
+                    ctx.csp_host,
+                    ctx.skip_csp,
+                ),
                 Err(err) => db_error_response(err, &b1),
             });
         }

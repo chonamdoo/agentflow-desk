@@ -12,7 +12,7 @@ it("keeps live target fields optional on reads and out of decision requests", ()
     riskLevel: "medium", mobileApprovable: true, actionHash: "a".repeat(64), status: "pending",
     createdAt: "2026-12-15T12:00:00Z", expiresAt: "2026-12-15T12:02:00Z",
   };
-  const liveRow = { ...oldRow, projectId: "project-1", executionCwd: "/tmp/work" };
+  const liveRow = { ...oldRow, projectId: "p".repeat(201), executionCwd: "/tmp/work" };
   const parse = (row: typeof oldRow) => SessionToolApprovalsListResponseSchema.parse({ approvals: [row] }).approvals[0];
   expect(parse(oldRow)).toEqual(oldRow);
   expect(parse(liveRow)).toEqual(liveRow);
