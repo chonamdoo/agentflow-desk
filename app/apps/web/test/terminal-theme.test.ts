@@ -19,7 +19,7 @@ function luminance(hex?: string) {
   return 0.2126 * linear(r) + 0.7152 * linear(g) + 0.0722 * linear(b);
 }
 
-it("preserves ANSI contrast and the rose palette when switching themes", async () => {
+it("reads ANSI slots from terminal tokens with readable, distinct whites in both themes", async () => {
   const css = document.createElement("style");
   css.textContent = readFileSync(
     resolve(import.meta.dirname, "../src/styles/generated-tokens.css"),
@@ -43,7 +43,17 @@ it("preserves ANSI contrast and the rose palette when switching themes", async (
       }
       const contrast = (luminance(palette.white) + 0.05) / (luminance(palette.black) + 0.05);
       expect(contrast).toBeGreaterThanOrEqual(4.5);
-      expect(palette.magenta).toBe(srgbToHex(color(style.getPropertyValue("--taint"))));
+      const whites = [luminance(palette.white), luminance(palette.brightWhite)];
+      expect((Math.max(...whites) + 0.05) / (Math.min(...whites) + 0.05)).toBeGreaterThanOrEqual(1.5);
+      for (const [slot, token] of [
+        ["blue", "--term-blue"],
+        ["magenta", "--term-magenta"],
+        ["white", "--term-white"],
+        ["brightWhite", "--term-bright-white"],
+      ] as const) {
+        expect(palette[slot]).toBe(srgbToHex(color(style.getPropertyValue(token))));
+      }
+      expect(palette.blue).not.toBe(srgbToHex(color(style.getPropertyValue("--tile-fg"))));
       const [r, g, b] = color(palette.brightMagenta);
       expect(r).toBeGreaterThan(b);
       expect(b).toBeGreaterThan(g);

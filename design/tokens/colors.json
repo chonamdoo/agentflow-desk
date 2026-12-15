@@ -273,6 +273,118 @@
       "symbols": { "css": "--agent-7", "rust": "agent_7", "kotlin": "agent7", "swift": "agent7" },
       "light": { "web": "#806300", "gpui": "#806300", "android": "#806300", "ios": "#806300" },
       "dark": { "web": "#f8d667", "gpui": "#f8d667", "android": "#F8D667", "ios": "#F8D667" }
+    },
+    {
+      "id": "term_black",
+      "group": "terminal",
+      "symbols": { "css": "--term-black", "rust": "term_black", "kotlin": "termBlack", "swift": "termBlack" },
+      "light": { "web": "#000000", "gpui": "#000000", "android": "#000000", "ios": "#000000" },
+      "dark": { "web": "#23272e", "gpui": "#23272e", "android": "#23272E", "ios": "#23272E" }
+    },
+    {
+      "id": "term_red",
+      "group": "terminal",
+      "symbols": { "css": "--term-red", "rust": "term_red", "kotlin": "termRed", "swift": "termRed" },
+      "light": { "web": "#ad344e", "gpui": "#ad344e", "android": "#AD344E", "ios": "#AD344E" },
+      "dark": { "web": "#ff909d", "gpui": "#ff909d", "android": "#FF909D", "ios": "#FF909D" }
+    },
+    {
+      "id": "term_green",
+      "group": "terminal",
+      "symbols": { "css": "--term-green", "rust": "term_green", "kotlin": "termGreen", "swift": "termGreen" },
+      "light": { "web": "#147c57", "gpui": "#147c57", "android": "#147C57", "ios": "#147C57" },
+      "dark": { "web": "#5cd9a3", "gpui": "#5cd9a3", "android": "#5CD9A3", "ios": "#5CD9A3" }
+    },
+    {
+      "id": "term_yellow",
+      "group": "terminal",
+      "symbols": { "css": "--term-yellow", "rust": "term_yellow", "kotlin": "termYellow", "swift": "termYellow" },
+      "light": { "web": "#96540a", "gpui": "#96540a", "android": "#96540A", "ios": "#96540A" },
+      "dark": { "web": "#f6bf7a", "gpui": "#f6bf7a", "android": "#F6BF7A", "ios": "#F6BF7A" }
+    },
+    {
+      "id": "term_blue",
+      "group": "terminal",
+      "symbols": { "css": "--term-blue", "rust": "term_blue", "kotlin": "termBlue", "swift": "termBlue" },
+      "light": { "web": "#2f55a8", "gpui": "#2f55a8", "android": "#2F55A8", "ios": "#2F55A8" },
+      "dark": { "web": "#9dbaff", "gpui": "#9dbaff", "android": "#9DBAFF", "ios": "#9DBAFF" }
+    },
+    {
+      "id": "term_magenta",
+      "group": "terminal",
+      "symbols": { "css": "--term-magenta", "rust": "term_magenta", "kotlin": "termMagenta", "swift": "termMagenta" },
+      "light": { "web": "#a8455e", "gpui": "#a8455e", "android": "#A8455E", "ios": "#A8455E" },
+      "dark": { "web": "#f290a6", "gpui": "#f290a6", "android": "#F290A6", "ios": "#F290A6" }
+    },
+    {
+      "id": "term_cyan",
+      "group": "terminal",
+      "symbols": { "css": "--term-cyan", "rust": "term_cyan", "kotlin": "termCyan", "swift": "termCyan" },
+      "light": { "web": "#0d6873", "gpui": "#0d6873", "android": "#0D6873", "ios": "#0D6873" },
+      "dark": { "web": "#70cfe8", "gpui": "#70cfe8", "android": "#70CFE8", "ios": "#70CFE8" }
+    },
+    {
+      "id": "term_white",
+      "group": "terminal",
+      "symbols": { "css": "--term-white", "rust": "term_white", "kotlin": "termWhite", "swift": "termWhite" },
+      "light": { "web": "#6f7682", "gpui": "#6f7682", "android": "#6F7682", "ios": "#6F7682" },
+      "dark": { "web": "#b0b8c5", "gpui": "#b0b8c5", "android": "#B0B8C5", "ios": "#B0B8C5" }
+    },
+    {
+      "id": "term_bright_black",
+      "group": "terminal",
+      "symbols": { "css": "--term-bright-black", "rust": "term_bright_black", "kotlin": "termBrightBlack", "swift": "termBrightBlack" },
+      "light": { "web": "#7c8492", "gpui": "#7c8492", "android": "#7C8492", "ios": "#7C8492" },
+      "dark": { "web": "#707886", "gpui": "#707886", "android": "#707886", "ios": "#707886" }
+    },
+    {
+      "id": "term_bright_red",
+      "group": "terminal",
+      "symbols": { "css": "--term-bright-red", "rust": "term_bright_red", "kotlin": "termBrightRed", "swift": "termBrightRed" },
+      "light": { "web": "#be353a", "gpui": "#be353a", "android": "#BE353A", "ios": "#BE353A" },
+      "dark": { "web": "#ffb4bd", "gpui": "#ffb4bd", "android": "#FFB4BD", "ios": "#FFB4BD" }
+    },
+    {
+      "id": "term_bright_green",
+      "group": "terminal",
+      "symbols": { "css": "--term-bright-green", "rust": "term_bright_green", "kotlin": "termBrightGreen", "swift": "termBrightGreen" },
+      "light": { "web": "#19875e", "gpui": "#19875e", "android": "#19875E", "ios": "#19875E" },
+      "dark": { "web": "#7ee6b7", "gpui": "#7ee6b7", "android": "#7EE6B7", "ios": "#7EE6B7" }
+    },
+    {
+      "id": "term_bright_yellow",
+      "group": "terminal",
+      "symbols": { "css": "--term-bright-yellow", "rust": "term_bright_yellow", "kotlin": "termBrightYellow", "swift": "termBrightYellow" },
+      "light": { "web": "#a86214", "gpui": "#a86214", "android": "#A86214", "ios": "#A86214" },
+      "dark": { "web": "#fad29e", "gpui": "#fad29e", "android": "#FAD29E", "ios": "#FAD29E" }
+    },
+    {
+      "id": "term_bright_blue",
+      "group": "terminal",
+      "symbols": { "css": "--term-bright-blue", "rust": "term_bright_blue", "kotlin": "termBrightBlue", "swift": "termBrightBlue" },
+      "light": { "web": "#3d68c0", "gpui": "#3d68c0", "android": "#3D68C0", "ios": "#3D68C0" },
+      "dark": { "web": "#bfd2ff", "gpui": "#bfd2ff", "android": "#BFD2FF", "ios": "#BFD2FF" }
+    },
+    {
+      "id": "term_bright_magenta",
+      "group": "terminal",
+      "symbols": { "css": "--term-bright-magenta", "rust": "term_bright_magenta", "kotlin": "termBrightMagenta", "swift": "termBrightMagenta" },
+      "light": { "web": "#b85470", "gpui": "#b85470", "android": "#B85470", "ios": "#B85470" },
+      "dark": { "web": "#f7aebf", "gpui": "#f7aebf", "android": "#F7AEBF", "ios": "#F7AEBF" }
+    },
+    {
+      "id": "term_bright_cyan",
+      "group": "terminal",
+      "symbols": { "css": "--term-bright-cyan", "rust": "term_bright_cyan", "kotlin": "termBrightCyan", "swift": "termBrightCyan" },
+      "light": { "web": "#2689ab", "gpui": "#2689ab", "android": "#2689AB", "ios": "#2689AB" },
+      "dark": { "web": "#98e3f4", "gpui": "#98e3f4", "android": "#98E3F4", "ios": "#98E3F4" }
+    },
+    {
+      "id": "term_bright_white",
+      "group": "terminal",
+      "symbols": { "css": "--term-bright-white", "rust": "term_bright_white", "kotlin": "termBrightWhite", "swift": "termBrightWhite" },
+      "light": { "web": "#181c23", "gpui": "#181c23", "android": "#181C23", "ios": "#181C23" },
+      "dark": { "web": "#f2f4fa", "gpui": "#f2f4fa", "android": "#F2F4FA", "ios": "#F2F4FA" }
     }
   ]
 }

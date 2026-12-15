@@ -81,7 +81,7 @@ fn live_repo_design_tokens_match_source_of_truth() {
         &root.join(PRIMITIVES_SOURCE_REL),
     )
     .expect("load live design token bundle");
-    assert_eq!(bundle.colors.tokens.len(), 39);
+    assert_eq!(bundle.colors.tokens.len(), 55);
     assert_eq!(bundle.primitives.radii.len(), 7);
     assert_eq!(bundle.primitives.typography.len(), 8);
     assert_eq!(bundle.primitives.borders.len(), 2);
@@ -109,7 +109,7 @@ fn live_repo_design_tokens_match_source_of_truth() {
     );
     let stdout = String::from_utf8_lossy(&output.stdout);
     assert!(
-        stdout.contains("gen-design-tokens: OK") && stdout.contains("39 colors"),
+        stdout.contains("gen-design-tokens: OK") && stdout.contains("55 colors"),
         "unexpected stdout: {stdout}"
     );
 }

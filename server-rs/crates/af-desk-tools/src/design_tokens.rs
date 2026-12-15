@@ -90,7 +90,7 @@ const REQUIRED_COMPONENT_SIZE_IDS: [&str; 8] = [
     "avatar_md",
 ];
 
-const VALID_COLOR_GROUPS: [&str; 7] = [
+const VALID_COLOR_GROUPS: [&str; 8] = [
     "surface",
     "foreground",
     "chrome",
@@ -98,6 +98,7 @@ const VALID_COLOR_GROUPS: [&str; 7] = [
     "status",
     "diff",
     "agent",
+    "terminal",
 ];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
