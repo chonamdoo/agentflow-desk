@@ -26,6 +26,12 @@
 
 기본 시안은 작업 120건, 이슈 170건, PR 70건을 구분합니다. 상단에서 현행과 개선안을 비교하고, 하단에서 합성 데이터 규모를 바꿉니다.
 
+## 개인 대화에서 내 말투로 답장하기
+
+[맞춤 제안 시안](suggestions/index.html) · [모바일 제안](suggestions/01-mobile.png) · [웹 자료 선택](suggestions/02-web.png) · [Mac 미리보기](suggestions/03-mac.png) · [설계 이슈 #1082](https://github.com/chonamdoo/agentflow-desk/issues/1082)
+
+기존 196장과 별도로 검토하는 다크 테마 콘셉트 3장입니다. 모바일은 Android와 iOS 공통안입니다. 각 기기에서 모든 단계를 마칠 수 있도록 설계했습니다.
+
 ## 앱 업데이트와 답장 입력창
 
 [업데이트 48장](journeys.html?section=updates) · [전체 시안 196장](journeys.html) · [입력창 수정 전](journeys/reply-before.jpg) · [수정 후](journeys/reply-after.jpg)
