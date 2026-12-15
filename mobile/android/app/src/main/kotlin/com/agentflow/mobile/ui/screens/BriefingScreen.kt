@@ -88,6 +88,7 @@ import com.agentflow.mobile.core.designsystem.components.innerTopHighlight
 import com.agentflow.mobile.core.designsystem.icons.DsIcons
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowBorder
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowComponentSize
+import com.agentflow.mobile.core.designsystem.theme.AgentFlowLegacySpacing
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowMotion
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowRadius
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowSpacing
@@ -763,8 +764,8 @@ private fun FloatingConnectionStatusPill(
                 .clip(pillShape)
                 .background(tokens.s2, pillShape)
                 .innerTopHighlight(highlightColor = tokens.hl, shape = pillShape, borderColor = tokens.line2)
-                .padding(horizontal = AgentFlowSpacing.s3u, vertical = 6.dp),
-            horizontalArrangement = Arrangement.spacedBy(7.dp),
+                .padding(horizontal = AgentFlowSpacing.s3u, vertical = AgentFlowSpacing.s1_5u),
+            horizontalArrangement = Arrangement.spacedBy(AgentFlowLegacySpacing.dp7),
             verticalAlignment = Alignment.CenterVertically,
         ) {
             Box(
@@ -961,7 +962,7 @@ private fun HomeIdleCanvas(
                     )
                     Column(
                         modifier = Modifier.weight(1f),
-                        verticalArrangement = Arrangement.spacedBy(2.dp),
+                        verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s0_5u),
                     ) {
                         Text(
                             text = session.title,
@@ -1368,7 +1369,7 @@ private fun HomeConversationStream(
         conversationKey = sessionId,
         hasMessages = messages.isNotEmpty() || pendingPrompt != null || isAwaitingReply,
         modifier = modifier,
-        spacing = 14.dp,
+        spacing = AgentFlowSpacing.s3_5u,
         bottomPadding = AgentFlowSpacing.s4u,
     ) {
         if (hostStatus != null && hostStatus.mode != HostMode.NORMAL) {
@@ -1449,7 +1450,7 @@ private fun HomeUserBubble(text: String) {
                     shape = bubbleShape,
                     borderColor = tokens.line2,
                 )
-                .padding(horizontal = 14.dp, vertical = 10.dp),
+                .padding(horizontal = AgentFlowSpacing.s3_5u, vertical = AgentFlowSpacing.s2_5u),
         ) {
             Text(
                 text = text,
@@ -1465,14 +1466,14 @@ private fun HomeAssistantProse(text: String) {
     val tokens = AgentFlowTokens.colors
     Row(
         modifier = Modifier.fillMaxWidth().padding(end = AgentFlowSpacing.s6u),
-        horizontalArrangement = Arrangement.spacedBy(10.dp),
+        horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2_5u),
         verticalAlignment = Alignment.Top,
     ) {
         BrandLogo(
             size = 18.dp,
             withTileBackground = false,
             tint = tokens.ember,
-            modifier = Modifier.padding(top = 2.dp),
+            modifier = Modifier.padding(top = AgentFlowSpacing.s0_5u),
         )
         MarkdownText(
             text = text,
@@ -1487,7 +1488,7 @@ private fun HomeAssistantProse(text: String) {
 private fun HomeSendingIndicator(isSending: Boolean) {
     val tokens = AgentFlowTokens.colors
     Row(
-        horizontalArrangement = Arrangement.spacedBy(10.dp),
+        horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2_5u),
         verticalAlignment = Alignment.CenterVertically,
     ) {
         CircularProgressIndicator(
@@ -1519,14 +1520,14 @@ private fun HomeAttentionSection(
             .fillMaxWidth()
             .clip(shape)
             .background(tokens.s1, shape)
-            .border(1.dp, tokens.line, shape),
+            .border(AgentFlowBorder.hairline, tokens.line, shape),
     ) {
         Row(
             modifier = Modifier
                 .fillMaxWidth()
                 .heightIn(min = 48.dp)
                 .clickable(role = Role.Button) { expanded = !expanded }
-                .padding(horizontal = 14.dp, vertical = 10.dp),
+                .padding(horizontal = AgentFlowSpacing.s3_5u, vertical = AgentFlowSpacing.s2_5u),
             horizontalArrangement = Arrangement.SpaceBetween,
             verticalAlignment = Alignment.CenterVertically,
         ) {
@@ -1558,8 +1559,8 @@ private fun HomeAttentionSection(
             exit = fadeOut() + shrinkVertically(),
         ) {
             Column(
-                modifier = Modifier.fillMaxWidth().padding(start = 14.dp, end = 14.dp, bottom = 14.dp),
-                verticalArrangement = Arrangement.spacedBy(10.dp),
+                modifier = Modifier.fillMaxWidth().padding(start = AgentFlowSpacing.s3_5u, end = AgentFlowSpacing.s3_5u, bottom = AgentFlowSpacing.s3_5u),
+                verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2_5u),
             ) {
                 HorizontalDivider(thickness = 1.dp, color = tokens.line)
                 model.summaryLines.forEach { line ->
@@ -1609,7 +1610,7 @@ private fun CompactWorkCardRow(
         ) {
             Column(
                 modifier = Modifier.weight(1f).padding(end = AgentFlowSpacing.s2u),
-                verticalArrangement = Arrangement.spacedBy(2.dp),
+                verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s0_5u),
             ) {
                 Text(
                     text = card.title,
@@ -1691,12 +1692,12 @@ private fun HomeQuickMenuSheet(
         ) {
             item {
             Row(
-                modifier = Modifier.fillMaxWidth().padding(bottom = 6.dp),
+                modifier = Modifier.fillMaxWidth().padding(bottom = AgentFlowSpacing.s1_5u),
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 Row(
-                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2_5u),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
                     BrandLogo(size = 22.dp, withTileBackground = false, tint = tokens.ember)
@@ -1745,7 +1746,7 @@ private fun HomeQuickMenuSheet(
                 badgeTone = StatusTone.FAILED,
                 onClick = onOpenHalt,
             )
-            HorizontalDivider(thickness = 1.dp, color = tokens.line, modifier = Modifier.padding(vertical = 2.dp))
+            HorizontalDivider(thickness = 1.dp, color = tokens.line, modifier = Modifier.padding(vertical = AgentFlowSpacing.s0_5u))
             QuickMenuSheetRow(
                 title = "설정",
                 subtitle = "알림 · 사용량 · 연결된 기기",
@@ -1786,14 +1787,14 @@ private fun QuickMenuSheetRow(
             .heightIn(min = 56.dp)
             .clip(rowShape)
             .background(tokens.s2, rowShape)
-            .border(1.dp, tokens.line, rowShape)
+            .border(AgentFlowBorder.hairline, tokens.line, rowShape)
             .clickable(role = Role.Button, onClick = onClick)
-            .padding(horizontal = 14.dp, vertical = 10.dp),
+            .padding(horizontal = AgentFlowSpacing.s3_5u, vertical = AgentFlowSpacing.s2_5u),
         horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s3u),
         verticalAlignment = Alignment.CenterVertically,
     ) {
         Icon(icon, contentDescription = null, tint = iconTint, modifier = Modifier.size(20.dp))
-        Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(1.dp)) {
+        Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(AgentFlowLegacySpacing.dp1)) {
             Text(title, style = MaterialTheme.typography.titleMedium, color = tokens.fg)
             Text(subtitle, style = MaterialTheme.typography.labelMedium, color = tokens.fg3)
         }
@@ -2129,10 +2130,10 @@ private fun HomeProjectRequestCard(
                     .padding(horizontal = AgentFlowSpacing.s4u, vertical = AgentFlowSpacing.s1u)
                     .clip(cardShape)
                     .background(tokens.s1, cardShape)
-                    .border(1.dp, tokens.line, cardShape)
-                    .padding(horizontal = 14.dp, vertical = 10.dp)
+                    .border(AgentFlowBorder.hairline, tokens.line, cardShape)
+                    .padding(horizontal = AgentFlowSpacing.s3_5u, vertical = AgentFlowSpacing.s2_5u)
                     .testTag("home-project-request-sending"),
-                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2_5u),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 CircularProgressIndicator(
@@ -2140,7 +2141,7 @@ private fun HomeProjectRequestCard(
                     strokeWidth = 2.dp,
                     color = tokens.running,
                 )
-                Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s0_5u)) {
                     Text(
                         text = "${state.targetLabel} PM에게 요청 전달 중",
                         style = MaterialTheme.typography.labelLarge,
@@ -2164,7 +2165,7 @@ private fun HomeProjectRequestCard(
                     .padding(horizontal = AgentFlowSpacing.s4u, vertical = AgentFlowSpacing.s1u)
                     .clip(cardShape)
                     .background(tokens.s1, cardShape)
-                    .border(1.dp, tokens.needs.copy(alpha = 0.45f), cardShape)
+                    .border(AgentFlowBorder.hairline, tokens.needs.copy(alpha = 0.45f), cardShape)
                     .padding(horizontal = AgentFlowSpacing.s3_5u, vertical = AgentFlowSpacing.s3u)
                     .testTag("home-project-ambiguity-card"),
                 verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u),
@@ -2227,13 +2228,13 @@ private fun HomeProjectRequestCard(
                                     .defaultMinSize(minWidth = 48.dp, minHeight = 48.dp)
                                     .clip(btnShape)
                                     .background(tokens.s2, btnShape)
-                                    .border(1.dp, tokens.line2, btnShape)
+                                    .border(AgentFlowBorder.hairline, tokens.line2, btnShape)
                                     .clickable(enabled = writable && !busy, role = Role.Button) {
                                         onConfirmCandidate(candidate)
                                     }
                                     .padding(horizontal = AgentFlowSpacing.s3u, vertical = AgentFlowSpacing.s2u)
                                     .testTag("home-project-candidate-${candidate.projectId}"),
-                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s1_5u),
                                 verticalAlignment = Alignment.CenterVertically,
                             ) {
                                 if (isSelected) {
@@ -2277,15 +2278,15 @@ private fun HomeProjectRequestCard(
                     .padding(horizontal = AgentFlowSpacing.s4u, vertical = AgentFlowSpacing.s1u)
                     .clip(cardShape)
                     .background(tokens.s1, cardShape)
-                    .border(1.dp, tokens.done.copy(alpha = 0.40f), cardShape)
-                    .padding(horizontal = 14.dp, vertical = 10.dp)
+                    .border(AgentFlowBorder.hairline, tokens.done.copy(alpha = 0.40f), cardShape)
+                    .padding(horizontal = AgentFlowSpacing.s3_5u, vertical = AgentFlowSpacing.s2_5u)
                     .testTag("home-project-request-delivered"),
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 Column(
                     modifier = Modifier.weight(1f).padding(end = AgentFlowSpacing.s2u),
-                    verticalArrangement = Arrangement.spacedBy(2.dp),
+                    verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s0_5u),
                 ) {
                     Text(
                         text = "${state.projectName} PM에게 요청을 전달했어요",
@@ -2301,7 +2302,7 @@ private fun HomeProjectRequestCard(
                     )
                 }
                 Row(
-                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s1_5u),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
                     val actionShape = RoundedCornerShape(AgentFlowRadius.md)
@@ -2310,7 +2311,7 @@ private fun HomeProjectRequestCard(
                             .defaultMinSize(minWidth = 48.dp, minHeight = 48.dp)
                             .clip(actionShape)
                             .background(tokens.s2, actionShape)
-                            .border(1.dp, tokens.line, actionShape)
+                            .border(AgentFlowBorder.hairline, tokens.line, actionShape)
                             .clickable(role = Role.Button) {
                                 onOpenSession(state.projectId, state.projectName, state.sessionId)
                             }
@@ -2348,15 +2349,15 @@ private fun HomeProjectRequestCard(
                     .padding(horizontal = AgentFlowSpacing.s4u, vertical = AgentFlowSpacing.s1u)
                     .clip(cardShape)
                     .background(tokens.s1, cardShape)
-                    .border(1.dp, tokens.failed.copy(alpha = 0.42f), cardShape)
-                    .padding(horizontal = 14.dp, vertical = 10.dp)
+                    .border(AgentFlowBorder.hairline, tokens.failed.copy(alpha = 0.42f), cardShape)
+                    .padding(horizontal = AgentFlowSpacing.s3_5u, vertical = AgentFlowSpacing.s2_5u)
                     .testTag("home-project-request-error"),
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 Column(
                     modifier = Modifier.weight(1f).padding(end = AgentFlowSpacing.s2u),
-                    verticalArrangement = Arrangement.spacedBy(2.dp),
+                    verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s0_5u),
                 ) {
                     Text(
                         text = "${state.targetLabel} 요청을 전달하지 못했어요",

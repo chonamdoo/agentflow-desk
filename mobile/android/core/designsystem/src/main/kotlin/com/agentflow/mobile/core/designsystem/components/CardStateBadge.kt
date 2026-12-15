@@ -41,9 +41,11 @@ import androidx.compose.ui.unit.dp
 import com.agentflow.mobile.core.designsystem.icons.DsIcons
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowBorder
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowComponentSize
+import com.agentflow.mobile.core.designsystem.theme.AgentFlowLegacySpacing
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowMotion
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowOpacity
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowRadius
+import com.agentflow.mobile.core.designsystem.theme.AgentFlowSpacing
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowTokens
 import com.agentflow.mobile.core.model.CardGlyph
 import com.agentflow.mobile.core.model.CardState
@@ -63,8 +65,8 @@ fun CardStateBadge(
         modifier = modifier
             .background(toneColor.copy(alpha = AgentFlowOpacity.TINT_BG), pillShape)
             .border(AgentFlowBorder.hairline, toneColor.copy(alpha = AgentFlowOpacity.TINT_BORDER), pillShape)
-            .padding(start = 7.dp, end = 9.dp, top = 3.dp, bottom = 3.dp),
-        horizontalArrangement = Arrangement.spacedBy(5.dp),
+            .padding(start = AgentFlowLegacySpacing.dp7, end = AgentFlowLegacySpacing.dp9, top = AgentFlowLegacySpacing.dp3, bottom = AgentFlowLegacySpacing.dp3),
+        horizontalArrangement = Arrangement.spacedBy(AgentFlowLegacySpacing.dp5),
         verticalAlignment = Alignment.CenterVertically,
     ) {
         StatusGlyphIcon(glyph = state.glyph, color = toneColor, size = AgentFlowComponentSize.iconSm)
@@ -140,9 +142,9 @@ fun WaitingKindChip(
     Row(
         modifier = modifier
             .background(tone.copy(alpha = 0.13f), pillShape)
-            .border(1.dp, tone.copy(alpha = 0.26f), pillShape)
-            .padding(start = 7.dp, end = 9.dp, top = 3.dp, bottom = 3.dp),
-        horizontalArrangement = Arrangement.spacedBy(5.dp),
+            .border(AgentFlowBorder.hairline, tone.copy(alpha = 0.26f), pillShape)
+            .padding(start = AgentFlowLegacySpacing.dp7, end = AgentFlowLegacySpacing.dp9, top = AgentFlowLegacySpacing.dp3, bottom = AgentFlowLegacySpacing.dp3),
+        horizontalArrangement = Arrangement.spacedBy(AgentFlowLegacySpacing.dp5),
         verticalAlignment = Alignment.CenterVertically,
     ) {
         waitingKindIcon(kind)?.let { Icon(it, contentDescription = null, tint = tone, modifier = Modifier.size(13.dp)) }
@@ -168,7 +170,7 @@ fun MonoTag(text: String, modifier: Modifier = Modifier) {
         modifier = modifier
             .background(tokens.s2, pillShape)
             .innerTopHighlight(highlightColor = tokens.hl, shape = pillShape, borderColor = tokens.line)
-            .padding(horizontal = 8.dp, vertical = 3.dp),
+            .padding(horizontal = AgentFlowSpacing.s2u, vertical = AgentFlowLegacySpacing.dp3),
         maxLines = 1,
     )
 }
@@ -226,8 +228,8 @@ fun FilterPill(
                 .let { base ->
                     if (selected) base else base.innerTopHighlight(tokens.hl, pillShape, tokens.line)
                 }
-                .padding(horizontal = 10.dp),
-            horizontalArrangement = Arrangement.spacedBy(5.dp),
+                .padding(horizontal = AgentFlowSpacing.s2_5u),
+            horizontalArrangement = Arrangement.spacedBy(AgentFlowLegacySpacing.dp5),
             verticalAlignment = Alignment.CenterVertically,
         ) {
             if (icon != null) {

@@ -35,6 +35,7 @@ import com.agentflow.mobile.core.designsystem.components.SecondaryActionButton
 import com.agentflow.mobile.core.designsystem.components.SectionLabel
 import com.agentflow.mobile.core.designsystem.components.StatusPill
 import com.agentflow.mobile.core.designsystem.icons.DsIcons
+import com.agentflow.mobile.core.designsystem.theme.AgentFlowSpacing
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowTokens
 import com.agentflow.mobile.core.model.BotControlPolicy
 import com.agentflow.mobile.core.model.BotSummary
@@ -127,18 +128,18 @@ fun BotCatalogScreen(
                 DsCard(onClick = { onOpenBot(bot.botId) }) {
                     Row(
                         modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(12.dp),
+                        horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s3u),
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
                         BotAvatar(seed = bot.identitySeed, state = bot.characterState, size = 40.dp)
                         Column(
                             modifier = Modifier.weight(1f),
-                            verticalArrangement = Arrangement.spacedBy(4.dp),
+                            verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s1u),
                         ) {
                             Text(bot.displayName, style = MaterialTheme.typography.titleMedium, color = tokens.fg)
                             FlowRow(
-                                horizontalArrangement = Arrangement.spacedBy(6.dp),
-                                verticalArrangement = Arrangement.spacedBy(4.dp),
+                                horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s1_5u),
+                                verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s1u),
                             ) {
                                 CardStateBadge(bot.cardState)
                             }
@@ -147,7 +148,7 @@ fun BotCatalogScreen(
                     if (MobileScope.isMobileOwner(scope)) {
                         Row(
                             modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u),
                         ) {
                             SecondaryActionButton(
                                 label = if (bot.isPaused) "다시 켜기" else "이 봇 멈추기",
@@ -186,7 +187,7 @@ fun BotCatalogScreen(
                 modifier = Modifier
                     .fillMaxWidth()
                     .horizontalScroll(rememberScrollState()),
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u),
             ) {
                 categories.forEach { cat ->
                     FilterPill(
@@ -285,7 +286,7 @@ private fun BotTemplateCard(
             color = tokens.fg2,
         )
         if (template.firstStepsKo.isNotEmpty()) {
-            Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
+            Column(verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s0_5u)) {
                 template.firstStepsKo.take(2).forEach { step ->
                     Text(
                         text = "• $step",
@@ -300,7 +301,7 @@ private fun BotTemplateCard(
                 modifier = Modifier
                     .fillMaxWidth()
                     .horizontalScroll(rememberScrollState()),
-                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s1_5u),
             ) {
                 template.bundledSkillNamesKo.forEach { skill ->
                     StatusPill(skill, tokens.fg2)

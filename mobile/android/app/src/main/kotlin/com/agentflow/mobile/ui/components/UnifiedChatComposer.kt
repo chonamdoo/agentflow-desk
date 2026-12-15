@@ -68,10 +68,13 @@ import androidx.compose.ui.unit.sp
 import com.agentflow.mobile.core.designsystem.components.innerTopHighlight
 import com.agentflow.mobile.core.designsystem.icons.DsIcons
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowBorder
+import com.agentflow.mobile.core.designsystem.theme.AgentFlowLegacySpacing
+import com.agentflow.mobile.core.designsystem.theme.AgentFlowLegacyTypeScale
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowMotion
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowRadius
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowSpacing
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowTokens
+import com.agentflow.mobile.core.designsystem.theme.AgentFlowTypeScale
 import com.agentflow.mobile.core.model.ChatAttachmentDraft
 import com.agentflow.mobile.core.model.ChatModelOption
 
@@ -267,7 +270,7 @@ internal fun UnifiedChatComposer(
                         .fillMaxWidth()
                         .heightIn(min = 44.dp)
                         .testTag("composer-context-row")
-                        .padding(start = 17.dp, end = AgentFlowSpacing.s3u, top = 6.dp),
+                        .padding(start = AgentFlowLegacySpacing.dp17, end = AgentFlowSpacing.s3u, top = AgentFlowSpacing.s1_5u),
                     horizontalArrangement = Arrangement.SpaceBetween,
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
@@ -329,7 +332,7 @@ internal fun UnifiedChatComposer(
                     .heightIn(min = 62.dp)
                     .testTag("composer-ask-row")
                     .padding(AgentFlowSpacing.s2u),
-                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2_5u),
                 verticalAlignment = Alignment.Bottom,
             ) {
                 if (onOpenPlus != null) {
@@ -351,8 +354,8 @@ internal fun UnifiedChatComposer(
                         Text(
                             text = placeholder,
                             style = MaterialTheme.typography.bodyMedium.copy(
-                                fontSize = 16.sp,
-                                lineHeight = 24.sp,
+                                fontSize = AgentFlowTypeScale.bodySize,
+                                lineHeight = AgentFlowLegacyTypeScale.lh24,
                                 lineHeightStyle = LineHeightStyle(
                                     alignment = LineHeightStyle.Alignment.Center,
                                     trim = LineHeightStyle.Trim.None,
@@ -384,8 +387,8 @@ internal fun UnifiedChatComposer(
                             .onFocusChanged { isInputFocused = it.isFocused }
                             .then(if (focusRequester != null) Modifier.focusRequester(focusRequester) else Modifier),
                         textStyle = MaterialTheme.typography.bodyMedium.copy(
-                            fontSize = 16.sp,
-                            lineHeight = 24.sp,
+                            fontSize = AgentFlowTypeScale.bodySize,
+                            lineHeight = AgentFlowLegacyTypeScale.lh24,
                             lineHeightStyle = LineHeightStyle(
                                 alignment = LineHeightStyle.Alignment.Center,
                                 trim = LineHeightStyle.Trim.None,
@@ -569,12 +572,12 @@ private fun ComposerAttachmentChip(
             .background(tokens.s3, shape)
             .border(AgentFlowBorder.hairline, tokens.line, shape)
             .padding(
-                start = 10.dp,
-                end = if (onRemove != null) 0.dp else 10.dp,
-                top = if (onRemove != null) 0.dp else 6.dp,
-                bottom = if (onRemove != null) 0.dp else 6.dp,
+                start = AgentFlowSpacing.s2_5u,
+                end = if (onRemove != null) 0.dp else AgentFlowSpacing.s2_5u,
+                top = if (onRemove != null) 0.dp else AgentFlowSpacing.s1_5u,
+                bottom = if (onRemove != null) 0.dp else AgentFlowSpacing.s1_5u,
             ),
-        horizontalArrangement = Arrangement.spacedBy(6.dp),
+        horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s1_5u),
         verticalAlignment = Alignment.CenterVertically,
     ) {
         Icon(

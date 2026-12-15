@@ -36,6 +36,8 @@ import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.unit.dp
 import com.agentflow.mobile.core.designsystem.icons.DsIcons
+import com.agentflow.mobile.core.designsystem.theme.AgentFlowBorder
+import com.agentflow.mobile.core.designsystem.theme.AgentFlowLegacyRadius
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowRadius
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowSpacing
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowTokens
@@ -107,8 +109,8 @@ fun BandedFrame(
     ) {
         Box(modifier = Modifier.width(3.dp).fillMaxHeight().background(bandColor))
         Column(
-            modifier = Modifier.weight(1f).padding(14.dp),
-            verticalArrangement = Arrangement.spacedBy(10.dp),
+            modifier = Modifier.weight(1f).padding(AgentFlowSpacing.s3_5u),
+            verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2_5u),
         ) {
             Row(horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u), verticalAlignment = Alignment.CenterVertically) {
                 Icon(DsIcons.Layers, null, tint = tokens.fg3, modifier = Modifier.size(16.dp))
@@ -128,7 +130,7 @@ fun GenUiFormFields(
 ) {
     val tokens = AgentFlowTokens.colors
     val fieldShape = RoundedCornerShape(AgentFlowRadius.md)
-    Column(modifier = modifier, verticalArrangement = Arrangement.spacedBy(10.dp)) {
+    Column(modifier = modifier, verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2_5u)) {
         fields.forEachIndexed { index, field ->
             Text(field.label, style = MaterialTheme.typography.bodyMedium, color = tokens.fg3)
             BasicTextField(
@@ -147,7 +149,7 @@ fun GenUiFormFields(
                             .fillMaxWidth()
                             .heightIn(min = 52.dp)
                             .background(tokens.sunk, fieldShape)
-                            .border(1.dp, tokens.line2, fieldShape)
+                            .border(AgentFlowBorder.hairline, tokens.line2, fieldShape)
                             .padding(horizontal = AgentFlowSpacing.s4u),
                         contentAlignment = Alignment.CenterStart,
                     ) {
@@ -188,10 +190,10 @@ private fun AllowedBody(
                     modifier = Modifier
                         .fillMaxWidth()
                         .heightIn(min = 64.dp)
-                        .background(tokens.s2, RoundedCornerShape(12.dp))
+                        .background(tokens.s2, RoundedCornerShape(AgentFlowRadius.md))
                         .clickable(role = Role.Button) { onOpenFormSheet(result.id) }
-                        .padding(14.dp),
-                    verticalArrangement = Arrangement.spacedBy(2.dp),
+                        .padding(AgentFlowSpacing.s3_5u),
+                    verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s0_5u),
                 ) {
                     Text(result.title.ifBlank { "정보 입력" }, style = MaterialTheme.typography.titleMedium, color = tokens.fg)
                     Text(
@@ -244,21 +246,21 @@ private fun AllowedBody(
             }
             result.payload.options.forEach { option ->
                 val isSelected = option.id == selectedOptionId
-                val shape = RoundedCornerShape(12.dp)
+                val shape = RoundedCornerShape(AgentFlowRadius.md)
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
                         .heightIn(min = 56.dp)
                         .clip(shape)
                         .background(tokens.s2)
-                        .border(if (isSelected) 2.dp else 1.dp, if (isSelected) tokens.ember else tokens.line, shape)
+                        .border(if (isSelected) AgentFlowBorder.thick else AgentFlowBorder.hairline, if (isSelected) tokens.ember else tokens.line, shape)
                         .semantics { selected = isSelected }
                         .clickable(enabled = optionsEnabled, role = Role.RadioButton) { onOptionSelected(result.id, option.id) }
                         .padding(AgentFlowSpacing.s3u),
                     horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                    Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s0_5u)) {
                         Text(option.displayName, style = MaterialTheme.typography.titleMedium, color = tokens.fg)
                         if (option.subtitle.isNotBlank()) {
                             Text(option.subtitle, style = MaterialTheme.typography.bodyMedium, color = tokens.fg3)
@@ -283,7 +285,7 @@ private fun AllowedBody(
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .background(tokens.sunk, RoundedCornerShape(8.dp))
+                        .background(tokens.sunk, RoundedCornerShape(AgentFlowRadius.sm))
                         .padding(horizontal = AgentFlowSpacing.s2_5u, vertical = AgentFlowSpacing.s2u),
                 ) {
                     row.forEach { cell ->
@@ -297,9 +299,9 @@ private fun AllowedBody(
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .background(tokens.s2, RoundedCornerShape(12.dp))
-                    .border(1.dp, tokens.line, RoundedCornerShape(12.dp))
-                    .padding(14.dp),
+                    .background(tokens.s2, RoundedCornerShape(AgentFlowRadius.md))
+                    .border(AgentFlowBorder.hairline, tokens.line, RoundedCornerShape(AgentFlowRadius.md))
+                    .padding(AgentFlowSpacing.s3_5u),
                 verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s1u),
             ) {
                 if (result.payload.previewLive) {
@@ -337,7 +339,7 @@ private fun ProgressRows(result: GenUiGateResult.Allowed) {
     val tokens = AgentFlowTokens.colors
     result.payload.progressItems.forEach { item ->
         val done = item.fraction >= 1f
-        Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+        Column(verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s1_5u)) {
             Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
                 Text(item.label, style = MaterialTheme.typography.titleMedium, color = tokens.fg)
                 Text(
@@ -346,7 +348,7 @@ private fun ProgressRows(result: GenUiGateResult.Allowed) {
                     color = tokens.fg3,
                 )
             }
-            Box(modifier = Modifier.fillMaxWidth().height(4.dp).clip(RoundedCornerShape(2.dp)).background(tokens.s3)) {
+            Box(modifier = Modifier.fillMaxWidth().height(4.dp).clip(RoundedCornerShape(AgentFlowLegacyRadius.dp2)).background(tokens.s3)) {
                 Box(
                     modifier = Modifier
                         .fillMaxWidth(item.fraction.coerceIn(0f, 1f))

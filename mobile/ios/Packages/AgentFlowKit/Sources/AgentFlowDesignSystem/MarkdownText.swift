@@ -673,7 +673,7 @@ public struct MarkdownText: View {
         case .list(let items):
             VStack(alignment: .leading, spacing: AgentFlowSpace.u1) {
                 ForEach(Array(items.enumerated()), id: \.offset) { _, item in
-                    HStack(alignment: .firstTextBaseline, spacing: 6) {
+                    HStack(alignment: .firstTextBaseline, spacing: AgentFlowSpace.u1_5) {
                         Text(verbatim: item.marker)
                             .font(font)
                             .foregroundStyle(textColor)
@@ -692,7 +692,7 @@ public struct MarkdownText: View {
                 ForEach(Array(cards.enumerated()), id: \.offset) { _, fields in
                     VStack(alignment: .leading, spacing: AgentFlowSpace.u1) {
                         ForEach(Array(fields.enumerated()), id: \.offset) { _, field in
-                            VStack(alignment: .leading, spacing: 2) {
+                            VStack(alignment: .leading, spacing: AgentFlowSpace.u0_5) {
                                 Text(field.label)
                                     .font(AgentFlowFont.xxs)
                                     .foregroundStyle(palette.fg3)
@@ -707,7 +707,7 @@ public struct MarkdownText: View {
                     .padding(AgentFlowSpace.u2)
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .background(shape.fill(palette.s2))
-                    .overlay(shape.strokeBorder(palette.line, lineWidth: 1))
+                    .overlay(shape.strokeBorder(palette.line, lineWidth: AgentFlowBorder.hairline))
                 }
             }
 

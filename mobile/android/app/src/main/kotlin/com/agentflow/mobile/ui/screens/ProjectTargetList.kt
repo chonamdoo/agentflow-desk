@@ -105,13 +105,13 @@ internal fun ProjectTargetList(
     val listState = rememberLazyListState()
     LaunchedEffect(term) { listState.scrollToItem(0) }
     Column(
-        modifier = modifier.fillMaxWidth().imePadding().padding(horizontal = 16.dp).onPreviewKeyEvent {
+        modifier = modifier.fillMaxWidth().imePadding().padding(horizontal = AgentFlowSpacing.s4u).onPreviewKeyEvent {
             if (it.key == Key.Escape && it.type == KeyEventType.KeyUp) {
                 onDismiss()
                 true
             } else false
         },
-        verticalArrangement = Arrangement.spacedBy(6.dp),
+        verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s1_5u),
     ) {
         Row(verticalAlignment = Alignment.CenterVertically) {
             Text("받는 곳", Modifier.weight(1f).semantics { heading() }, color = tokens.fg, style = MaterialTheme.typography.titleLarge)
@@ -146,7 +146,7 @@ private fun TargetRow(name: String, selected: Boolean, onClick: () -> Unit) {
     val tokens = AgentFlowTokens.colors
     Row(
         Modifier.fillMaxWidth().heightIn(min = 48.dp).selectable(selected, role = Role.RadioButton, onClick = onClick)
-            .padding(vertical = 10.dp),
+            .padding(vertical = AgentFlowSpacing.s2_5u),
         verticalAlignment = Alignment.CenterVertically,
     ) {
         Text(name, Modifier.weight(1f), color = if (selected) tokens.action else tokens.fg)

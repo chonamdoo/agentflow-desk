@@ -99,7 +99,7 @@ public struct CreateRoomSheetView: View {
                         .padding(.horizontal, AgentFlowSpace.u3)
                         .frame(minHeight: 44)
                         .background(RoundedRectangle(cornerRadius: AgentFlowRadius.md, style: .continuous).fill(palette.sunk))
-                        .overlay(RoundedRectangle(cornerRadius: AgentFlowRadius.md, style: .continuous).strokeBorder(palette.line2, lineWidth: 1))
+                        .overlay(RoundedRectangle(cornerRadius: AgentFlowRadius.md, style: .continuous).strokeBorder(palette.line2, lineWidth: AgentFlowBorder.hairline))
                         .accessibilityIdentifier("create-room-name-field")
 
                     SectionHeading(text: "진행 방식")
@@ -147,7 +147,7 @@ public struct CreateRoomSheetView: View {
                                         }
                                         Spacer(minLength: 0)
                                         Image(systemName: isSelected ? "checkmark.circle.fill" : "circle")
-                                            .font(.system(size: 18, weight: .semibold))
+                                            .font(.system(size: AgentFlowLegacyTypeSize.v18, weight: .semibold))
                                             .foregroundStyle(palette.selectionMark(selected: isSelected))
                                     }
                                     .padding(AgentFlowSpace.u3)
@@ -166,7 +166,7 @@ public struct CreateRoomSheetView: View {
                         .padding(.horizontal, AgentFlowSpace.u3)
                         .frame(minHeight: 44)
                         .background(RoundedRectangle(cornerRadius: AgentFlowRadius.md, style: .continuous).fill(palette.sunk))
-                        .overlay(RoundedRectangle(cornerRadius: AgentFlowRadius.md, style: .continuous).strokeBorder(palette.line2, lineWidth: 1))
+                        .overlay(RoundedRectangle(cornerRadius: AgentFlowRadius.md, style: .continuous).strokeBorder(palette.line2, lineWidth: AgentFlowBorder.hairline))
 
                     Button {
                         let prompt = starterPrompt.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -259,7 +259,7 @@ public struct EditRoomMembersSheetView: View {
                         .padding(.horizontal, AgentFlowSpace.u3)
                         .frame(minHeight: 44)
                         .background(RoundedRectangle(cornerRadius: AgentFlowRadius.md, style: .continuous).fill(palette.sunk))
-                        .overlay(RoundedRectangle(cornerRadius: AgentFlowRadius.md, style: .continuous).strokeBorder(palette.line2, lineWidth: 1))
+                        .overlay(RoundedRectangle(cornerRadius: AgentFlowRadius.md, style: .continuous).strokeBorder(palette.line2, lineWidth: AgentFlowBorder.hairline))
 
                     SectionHeading(text: "진행 방식")
                     HStack(spacing: AgentFlowSpace.u2) {
@@ -298,7 +298,7 @@ public struct EditRoomMembersSheetView: View {
                                     }
                                     Spacer(minLength: 0)
                                     Image(systemName: isSelected ? "checkmark.circle.fill" : "circle")
-                                        .font(.system(size: 18, weight: .semibold))
+                                        .font(.system(size: AgentFlowLegacyTypeSize.v18, weight: .semibold))
                                         .foregroundStyle(palette.selectionMark(selected: isSelected))
                                 }
                                 .padding(AgentFlowSpace.u3)
@@ -622,7 +622,7 @@ public struct RoomDetailView: View {
                                                 .controlSize(.small)
                                         } else {
                                             Image(systemName: "clock.arrow.circlepath")
-                                                .font(.system(size: 12, weight: .semibold))
+                                                .font(.system(size: AgentFlowTypeSize.xxxs, weight: .semibold))
                                         }
                                         Text(state.isLoadingOlderMessages ? "이전 메시지 불러오는 중…" : "이전 메시지 더 보기")
                                             .font(AgentFlowFont.xxs.weight(.semibold))
@@ -728,7 +728,7 @@ public struct RoomDetailView: View {
                 ToolbarItem(placement: .primaryAction) {
                     Button(action: onOpenConnection) {
                         Image(systemName: "laptopcomputer")
-                            .font(.system(size: 16, weight: .medium))
+                            .font(.system(size: AgentFlowTypeSize.body, weight: .medium))
                             .foregroundStyle(palette.fg)
                             .frame(minWidth: 44, minHeight: 44)
                             .contentShape(Circle())
@@ -796,9 +796,9 @@ public struct RoomDetailView: View {
                     .font(AgentFlowFont.xxxs.weight(.semibold))
                     .foregroundStyle(palette.badgeTextColor(for: tone, isDark: isDark))
                     .padding(.horizontal, AgentFlowSpace.u2)
-                    .padding(.vertical, 3)
+                    .padding(.vertical, AgentFlowLegacySpace.v3)
                     .background(Capsule(style: .continuous).fill(tint.opacity(0.15)))
-                    .overlay(Capsule(style: .continuous).strokeBorder(tint.opacity(0.32), lineWidth: 1))
+                    .overlay(Capsule(style: .continuous).strokeBorder(tint.opacity(0.32), lineWidth: AgentFlowBorder.hairline))
                 Spacer(minLength: 0)
                 Text("단계 \(room.hopCount > 0 ? room.hopCount : room.turnSeq)/\(room.maxHops)")
                     .font(AgentFlowFont.monoXxs)
@@ -816,7 +816,7 @@ public struct RoomDetailView: View {
                     ForEach(details) { member in
                         let resolvedName = member.displayName ?? botById[member.botId]?.displayName ?? member.botId
                         let isSpeaking = room.isActive && room.turnOwner == member.botId
-                        HStack(spacing: 5) {
+                        HStack(spacing: AgentFlowLegacySpace.v5) {
                             BotCharacterView(
                                 seed: member.slug ?? botById[member.botId]?.slug ?? member.botId,
                                 state: memberCharacterState(for: member, in: room),
@@ -837,7 +837,7 @@ public struct RoomDetailView: View {
                         .background(Capsule(style: .continuous).fill(palette.s2))
                         .overlay(
                             Capsule(style: .continuous)
-                                .strokeBorder(isSpeaking ? palette.running : palette.line, lineWidth: 1)
+                                .strokeBorder(isSpeaking ? palette.running : palette.line, lineWidth: AgentFlowBorder.hairline)
                         )
                     }
                 }
@@ -877,7 +877,7 @@ public struct RoomDetailView: View {
             }
             .padding(AgentFlowSpace.u3)
             .background(RoundedRectangle(cornerRadius: AgentFlowRadius.lg, style: .continuous).fill(palette.s2))
-            .overlay(RoundedRectangle(cornerRadius: AgentFlowRadius.lg, style: .continuous).strokeBorder(palette.line2, lineWidth: 1))
+            .overlay(RoundedRectangle(cornerRadius: AgentFlowRadius.lg, style: .continuous).strokeBorder(palette.line2, lineWidth: AgentFlowBorder.hairline))
 
         case .system:
             InlineNotice(
@@ -942,7 +942,7 @@ public struct RoomDetailView: View {
                                     .foregroundStyle(palette.fg3)
                                     .frame(width: 28, height: 28)
                                     .background(RoundedRectangle(cornerRadius: AgentFlowRadius.sm, style: .continuous).fill(palette.s2))
-                                    .overlay(RoundedRectangle(cornerRadius: AgentFlowRadius.sm, style: .continuous).strokeBorder(palette.line, lineWidth: 1))
+                                    .overlay(RoundedRectangle(cornerRadius: AgentFlowRadius.sm, style: .continuous).strokeBorder(palette.line, lineWidth: AgentFlowBorder.hairline))
                                     .frame(minWidth: 44, minHeight: 44)
                                     .contentShape(Rectangle())
                             }
@@ -985,7 +985,7 @@ public struct RoomDetailView: View {
                     let nextName = botById[handoffTo]?.displayName ?? handoffTo
                     HStack(spacing: AgentFlowSpace.u1_5) {
                         Image(systemName: "arrow.turn.down.right")
-                            .font(.system(size: 11, weight: .semibold))
+                            .font(.system(size: AgentFlowLegacyTypeSize.v11, weight: .semibold))
                             .foregroundStyle(palette.fg3)
                         Text("다음 담당: \(nextName)")
                             .font(AgentFlowFont.xxxs.weight(.semibold))
@@ -1046,9 +1046,9 @@ public struct RoomDetailView: View {
                     .font(AgentFlowFont.xxxs.weight(.semibold))
                     .foregroundStyle(palette.badgeTextColor(for: statusTone, isDark: isDark))
                     .padding(.horizontal, AgentFlowSpace.u2)
-                    .padding(.vertical, 3)
+                    .padding(.vertical, AgentFlowLegacySpace.v3)
                     .background(Capsule(style: .continuous).fill(tint.opacity(0.15)))
-                    .overlay(Capsule(style: .continuous).strokeBorder(tint.opacity(0.32), lineWidth: 1))
+                    .overlay(Capsule(style: .continuous).strokeBorder(tint.opacity(0.32), lineWidth: AgentFlowBorder.hairline))
                 if let botName {
                     KindTag(botName)
                 }

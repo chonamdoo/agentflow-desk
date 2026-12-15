@@ -81,7 +81,7 @@ public struct HealthStudioView: View {
                         store.send(.loadAll)
                     } label: {
                         Image(systemName: "arrow.clockwise")
-                            .font(.system(size: 14, weight: .semibold))
+                            .font(.system(size: AgentFlowLegacyTypeSize.v14, weight: .semibold))
                     }
                     .environment(\.isEnabled, !state.isRefreshingAny)
                     .accessibilityLabel("새로고침")
@@ -461,7 +461,7 @@ public struct HealthStudioView: View {
         let formDisabled = state.isSubmittingReproPlan || !state.canCreateReproPlan
 
         return VStack(alignment: .leading, spacing: AgentFlowSpace.u3) {
-            VStack(alignment: .leading, spacing: 3) {
+            VStack(alignment: .leading, spacing: AgentFlowLegacySpace.v3) {
                 Text("최근 변경 비교 점검 계획 만들기")
                     .font(AgentFlowFont.title)
                     .foregroundStyle(palette.fg)
@@ -743,7 +743,7 @@ public struct HealthStudioView: View {
                 ZStack(alignment: .leading) {
                     Capsule(style: .continuous)
                         .fill(palette.sunk)
-                        .overlay(Capsule(style: .continuous).strokeBorder(palette.line, lineWidth: 1))
+                        .overlay(Capsule(style: .continuous).strokeBorder(palette.line, lineWidth: AgentFlowBorder.hairline))
                     Capsule(style: .continuous)
                         .fill(tint)
                         .frame(width: proxy.size.width * clamped)
@@ -798,7 +798,7 @@ public struct HealthStudioView: View {
                 )
                 .overlay(
                     RoundedRectangle(cornerRadius: AgentFlowRadius.md, style: .continuous)
-                        .strokeBorder(palette.line2, lineWidth: 1)
+                        .strokeBorder(palette.line2, lineWidth: AgentFlowBorder.hairline)
                 )
                 .accessibilityIdentifier(identifier)
         }
@@ -897,7 +897,7 @@ private struct OncallReproPlanCard: View {
                             .font(AgentFlowFont.xxs.weight(.semibold))
                             .foregroundStyle(palette.fg)
                         ForEach(plan.steps) { step in
-                            VStack(alignment: .leading, spacing: 3) {
+                            VStack(alignment: .leading, spacing: AgentFlowLegacySpace.v3) {
                                 HStack {
                                     Text("\(step.stepIndex). \(step.title)")
                                         .font(AgentFlowFont.xxs.weight(.semibold))
@@ -920,7 +920,7 @@ private struct OncallReproPlanCard: View {
                             )
                             .overlay(
                                 RoundedRectangle(cornerRadius: AgentFlowRadius.md, style: .continuous)
-                                    .strokeBorder(palette.line, lineWidth: 1)
+                                    .strokeBorder(palette.line, lineWidth: AgentFlowBorder.hairline)
                             )
                         }
                     }
@@ -1016,7 +1016,7 @@ private struct HillClimbRunCard: View {
                     ZStack(alignment: .leading) {
                         Capsule(style: .continuous)
                             .fill(palette.sunk)
-                            .overlay(Capsule(style: .continuous).strokeBorder(palette.line, lineWidth: 1))
+                            .overlay(Capsule(style: .continuous).strokeBorder(palette.line, lineWidth: AgentFlowBorder.hairline))
                         Capsule(style: .continuous)
                             .fill(palette.color(for: run.verdictTone))
                             .frame(width: proxy.size.width * bestFraction)
@@ -1054,7 +1054,7 @@ private struct HillClimbRunCard: View {
                         )
                         .overlay(
                             RoundedRectangle(cornerRadius: AgentFlowRadius.md, style: .continuous)
-                                .strokeBorder(palette.line, lineWidth: 1)
+                                .strokeBorder(palette.line, lineWidth: AgentFlowBorder.hairline)
                         )
                     }
                 }

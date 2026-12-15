@@ -128,7 +128,7 @@ public struct EvidenceListView: View {
                         if activeSelection == nil, projects != nil {
                             HStack(spacing: AgentFlowSpace.u3) {
                                 Image(systemName: "list.bullet")
-                                    .font(.system(size: 16, weight: .medium))
+                                    .font(.system(size: AgentFlowTypeSize.body, weight: .medium))
                                     .foregroundStyle(palette.fg3)
                                 TextField("프로젝트 또는 대화 제목", text: $searchQuery)
                                     .font(AgentFlowFont.body)
@@ -154,7 +154,7 @@ public struct EvidenceListView: View {
                             .padding(.trailing, searchQuery.isEmpty ? AgentFlowSpace.u4 : AgentFlowSpace.u1)
                             .frame(minHeight: 47)
                             .background(RoundedRectangle(cornerRadius: AgentFlowRadius.md, style: .continuous).fill(palette.s1))
-                            .overlay(RoundedRectangle(cornerRadius: AgentFlowRadius.md, style: .continuous).strokeBorder(palette.line, lineWidth: 1))
+                            .overlay(RoundedRectangle(cornerRadius: AgentFlowRadius.md, style: .continuous).strokeBorder(palette.line, lineWidth: AgentFlowBorder.hairline))
                             .contentShape(Rectangle())
                             .onTapGesture { searchFocused = true }
                         }
@@ -176,7 +176,7 @@ public struct EvidenceListView: View {
                                     Button { searching = true } label: {
                                         HStack(spacing: AgentFlowSpace.u1) {
                                             Text(totalSessionCount > 0 ? "대화 \(totalSessionCount)개에서 찾기" : "전체 검색")
-                                            Image(systemName: "chevron.right").font(.system(size: 12, weight: .semibold))
+                                            Image(systemName: "chevron.right").font(.system(size: AgentFlowTypeSize.xxxs, weight: .semibold))
                                         }
                                         .font(AgentFlowFont.ui.weight(.medium))
                                         .foregroundStyle(palette.accent)
@@ -386,7 +386,7 @@ public struct EvidenceListView: View {
                     Button { select(project) } label: {
                         HStack(spacing: AgentFlowSpace.u3) {
                             Image(systemName: project.pinned == true ? "pin" : "folder")
-                                .font(.system(size: 15, weight: .medium))
+                                .font(.system(size: AgentFlowTypeSize.ui, weight: .medium))
                                 .foregroundStyle(palette.fg2)
                                 .frame(width: 34, height: 34)
                                 .background(
@@ -409,7 +409,7 @@ public struct EvidenceListView: View {
                             }
                             Spacer(minLength: 0)
                             Image(systemName: "chevron.right")
-                                .font(.system(size: 12, weight: .semibold))
+                                .font(.system(size: AgentFlowTypeSize.xxxs, weight: .semibold))
                                 .foregroundStyle(palette.fg4)
                         }
                         .padding(.horizontal, AgentFlowSpace.u3)
@@ -428,7 +428,7 @@ public struct EvidenceListView: View {
         Button {
             onOpen(card)
         } label: {
-            VStack(alignment: .leading, spacing: 6) {
+            VStack(alignment: .leading, spacing: AgentFlowSpace.u1_5) {
                 Text(card.title)
                     .font(AgentFlowFont.ui.weight(.semibold))
                     .foregroundStyle(palette.fg)
@@ -439,14 +439,14 @@ public struct EvidenceListView: View {
                         .font(AgentFlowFont.xxs)
                         .foregroundStyle(palette.fg3)
                 }
-                AgentFlowWrapLayout(spacing: 7) {
+                AgentFlowWrapLayout(spacing: AgentFlowLegacySpace.v7) {
                     CardStateBadge(state: card.cardState, rawLabel: card.rawState)
                     if let label = card.localizedKindLabelKo {
                         KindTag(label)
                     }
                 }
             }
-            .padding(13)
+            .padding(AgentFlowLegacySpace.v13)
             .frame(maxWidth: .infinity, minHeight: 56, alignment: .leading)
             .agentFlowCard()
         }
@@ -566,7 +566,7 @@ public struct EvidenceDetailView: View {
                     diffStatChip("−\(file.deletions)", color: palette.diffDel)
                 }
                 .padding(.horizontal, AgentFlowSpace.u3)
-                .padding(.vertical, 9)
+                .padding(.vertical, AgentFlowLegacySpace.v9)
                 .background(palette.s1)
                 Rectangle().fill(palette.line).frame(height: 1)
                 ScrollView(.horizontal, showsIndicators: false) {
@@ -579,7 +579,7 @@ public struct EvidenceDetailView: View {
             }
             .background(diffShape.fill(palette.sunk))
             .clipShape(diffShape)
-            .overlay(diffShape.strokeBorder(palette.line, lineWidth: 1))
+            .overlay(diffShape.strokeBorder(palette.line, lineWidth: AgentFlowBorder.hairline))
         }
     }
 
@@ -587,16 +587,16 @@ public struct EvidenceDetailView: View {
         Text(text)
             .font(AgentFlowFont.monoXxs)
             .foregroundStyle(color)
-            .padding(.horizontal, 6)
-            .padding(.vertical, 2)
+            .padding(.horizontal, AgentFlowSpace.u1_5)
+            .padding(.vertical, AgentFlowSpace.u0_5)
             .background(Capsule(style: .continuous).fill(color.opacity(0.13)))
-            .overlay(Capsule(style: .continuous).strokeBorder(color.opacity(0.26), lineWidth: 1))
+            .overlay(Capsule(style: .continuous).strokeBorder(color.opacity(0.26), lineWidth: AgentFlowBorder.hairline))
     }
 
     private func unified(_ lines: [DiffHunkLine], palette: AgentFlowPalette) -> some View {
         VStack(alignment: .leading, spacing: 0) {
             ForEach(lines) { line in
-                HStack(spacing: 6) {
+                HStack(spacing: AgentFlowSpace.u1_5) {
                     Text(line.newLine.map(String.init) ?? line.oldLine.map(String.init) ?? "")
                         .frame(width: 32, alignment: .trailing)
                         .foregroundStyle(palette.fg4)
@@ -604,8 +604,8 @@ public struct EvidenceDetailView: View {
                         .foregroundStyle(lineForeground(line.kind, palette: palette))
                 }
                 .font(AgentFlowFont.monoSmall)
-                .padding(.horizontal, 8)
-                .padding(.vertical, 2)
+                .padding(.horizontal, AgentFlowSpace.u2)
+                .padding(.vertical, AgentFlowSpace.u0_5)
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .background(background(line.kind, palette: palette))
             }
@@ -626,7 +626,7 @@ public struct EvidenceDetailView: View {
         VStack(alignment: .leading, spacing: 0) {
             ForEach(lines) { line in
                 let shown = line.kind == .context || (side == .old ? line.kind == .deletion : line.kind == .addition)
-                HStack(spacing: 6) {
+                HStack(spacing: AgentFlowSpace.u1_5) {
                     Text(shown ? (side == .old ? line.oldLine : line.newLine).map(String.init) ?? "" : "")
                         .frame(width: 32, alignment: .trailing)
                         .foregroundStyle(palette.fg4)
@@ -634,8 +634,8 @@ public struct EvidenceDetailView: View {
                         .foregroundStyle(shown ? lineForeground(line.kind, palette: palette) : palette.fg)
                 }
                 .font(AgentFlowFont.monoSmall)
-                .padding(.horizontal, 8)
-                .padding(.vertical, 2)
+                .padding(.horizontal, AgentFlowSpace.u2)
+                .padding(.vertical, AgentFlowSpace.u0_5)
                 .frame(minWidth: 180, alignment: .leading)
                 .background(shown ? background(line.kind, palette: palette) : Color.clear)
             }
@@ -674,7 +674,7 @@ public struct EvidenceDetailView: View {
         } else {
             LazyVGrid(columns: [GridItem(.flexible()), GridItem(.flexible())], spacing: AgentFlowSpace.u2) {
                 ForEach(item.visualItems) { visual in
-                    VStack(alignment: .leading, spacing: 4) {
+                    VStack(alignment: .leading, spacing: AgentFlowSpace.u1) {
                         EvidenceImageView(item: visual, load: loadImage)
                         Text("무결성 검증됨")
                             .font(AgentFlowFont.xxs.weight(.semibold))
@@ -743,7 +743,7 @@ public struct EvidenceDetailView: View {
                             .font(AgentFlowFont.monoSmall)
                             .foregroundStyle(palette.fg3)
                             .frame(maxWidth: .infinity, alignment: .leading)
-                            .padding(.top, 4)
+                            .padding(.top, AgentFlowSpace.u1)
                     } label: {
                         Text(UserFacingCopy.diagnosticsSectionTitle)
                             .font(AgentFlowFont.xxs.weight(.semibold))
@@ -796,7 +796,7 @@ private struct EvidenceImageView: View {
                     .clipShape(RoundedRectangle(cornerRadius: AgentFlowRadius.sm, style: .continuous))
                     .accessibilityLabel("시각 증거")
             case .failed(let message):
-                VStack(alignment: .leading, spacing: 4) {
+                VStack(alignment: .leading, spacing: AgentFlowSpace.u1) {
                     Image(systemName: "photo.badge.exclamationmark").foregroundStyle(palette.failed)
                     Text(message).font(AgentFlowFont.xxs).foregroundStyle(palette.fg2)
                 }

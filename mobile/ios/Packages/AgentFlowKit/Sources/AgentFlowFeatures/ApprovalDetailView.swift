@@ -77,7 +77,7 @@ public struct ApprovalDetailView: View {
             }
             HStack(spacing: AgentFlowSpace.u3) {
                 BotCharacterView(seed: approval.botId, state: .needsYou, size: 38, groundColor: palette.s1)
-                VStack(alignment: .leading, spacing: 2) {
+                VStack(alignment: .leading, spacing: AgentFlowSpace.u0_5) {
                     Text(approval.botName)
                         .font(AgentFlowFont.ui.weight(.semibold))
                         .foregroundStyle(palette.fg)
@@ -92,16 +92,16 @@ public struct ApprovalDetailView: View {
                         for: approval.requiresBiometric ? .failed : .needs,
                         isDark: colorScheme == .dark
                     )
-                    HStack(spacing: 4) {
+                    HStack(spacing: AgentFlowSpace.u1) {
                         DsGlyphView(.ci, size: 12, color: ttlTone)
                         Text(Self.ttlLabel(until: approval.expiresAt))
                             .font(AgentFlowFont.xxs.weight(.semibold))
                             .foregroundStyle(ttlTextColor)
                     }
-                    .padding(.horizontal, 9)
-                    .padding(.vertical, 4)
+                    .padding(.horizontal, AgentFlowLegacySpace.v9)
+                    .padding(.vertical, AgentFlowSpace.u1)
                     .background(Capsule(style: .continuous).fill(ttlTone.opacity(0.13)))
-                    .overlay(Capsule(style: .continuous).strokeBorder(ttlTone.opacity(0.26), lineWidth: 1))
+                    .overlay(Capsule(style: .continuous).strokeBorder(ttlTone.opacity(0.26), lineWidth: AgentFlowBorder.hairline))
                 }
             }
 

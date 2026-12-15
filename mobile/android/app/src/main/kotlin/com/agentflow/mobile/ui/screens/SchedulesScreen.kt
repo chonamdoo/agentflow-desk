@@ -50,7 +50,10 @@ import com.agentflow.mobile.core.designsystem.components.SectionLabel
 import com.agentflow.mobile.core.designsystem.components.StatusPill
 import com.agentflow.mobile.core.designsystem.components.TextAction
 import com.agentflow.mobile.core.designsystem.components.sheetScrollBarrier
+import com.agentflow.mobile.core.designsystem.theme.AgentFlowBorder
+import com.agentflow.mobile.core.designsystem.theme.AgentFlowLegacySpacing
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowRadius
+import com.agentflow.mobile.core.designsystem.theme.AgentFlowSpacing
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowTokens
 import com.agentflow.mobile.core.model.BotControlPolicy
 import com.agentflow.mobile.core.model.BotRoutineSummary
@@ -111,7 +114,7 @@ fun SchedulesScreen(
                 onBack = onBack,
                 label = "봇",
                 trailing = {
-                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Row(horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u)) {
                         TextAction(label = "새로고침", onClick = onRefresh)
                         if (canManage && bots.isNotEmpty()) {
                             TextAction(
@@ -184,7 +187,7 @@ fun SchedulesScreen(
                         modifier = Modifier
                             .fillMaxWidth()
                             .horizontalScroll(rememberScrollState()),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u),
                     ) {
                         bots.forEach { bot ->
                             val selected = bot.botId == defaultBotId
@@ -233,7 +236,7 @@ fun SchedulesScreen(
                     }
                     Row(
                         modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u),
                     ) {
                         SecondaryActionButton(
                             label = if (state.isParsingQuickInput) "해석 중…" else "미리보기",
@@ -272,7 +275,7 @@ fun SchedulesScreen(
                     ) {
                         Column(
                             modifier = Modifier.weight(1f),
-                            verticalArrangement = Arrangement.spacedBy(2.dp),
+                            verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s0_5u),
                         ) {
                             Text(item.title, style = MaterialTheme.typography.titleMedium, color = tokens.fg)
                             val timeLabel = if (isRunning) {
@@ -424,7 +427,7 @@ fun RoutinePreRunNoticeDialog(
         textContentColor = tokens.fg2,
         title = { Text("예약 스케줄 지금 실행") },
         text = {
-            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            Column(verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u)) {
                 val targetHeader = if (routine.botName.isNotBlank()) {
                     "${routine.botName} · ${routine.title}"
                 } else {
@@ -505,7 +508,7 @@ fun ScheduleRoutineCard(
         ) {
             Column(
                 modifier = Modifier.weight(1f),
-                verticalArrangement = Arrangement.spacedBy(3.dp),
+                verticalArrangement = Arrangement.spacedBy(AgentFlowLegacySpacing.dp3),
             ) {
                 if (routine.botName.isNotBlank()) {
                     Text(
@@ -535,7 +538,7 @@ fun ScheduleRoutineCard(
             }
             Column(
                 horizontalAlignment = Alignment.End,
-                verticalArrangement = Arrangement.spacedBy(6.dp),
+                verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s1_5u),
             ) {
                 StatusPill(routine.statusLabelKo, routine.statusTone)
                 if (routine.deepDrill) {
@@ -546,7 +549,7 @@ fun ScheduleRoutineCard(
         if (showControls) {
             Row(
                 modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u),
             ) {
                 PrimaryActionButton(
                     label = if (isBusy) "처리 중…" else "지금 실행",
@@ -563,7 +566,7 @@ fun ScheduleRoutineCard(
             }
             Row(
                 modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u),
             ) {
                 SecondaryActionButton(
                     label = "편집",
@@ -643,8 +646,8 @@ fun RoutineEditorSheet(
                 .verticalScroll(rememberScrollState())
                 .navigationBarsPadding()
                 .imePadding()
-                .padding(horizontal = 20.dp, vertical = 16.dp),
-            verticalArrangement = Arrangement.spacedBy(12.dp),
+                .padding(horizontal = AgentFlowSpacing.s5u, vertical = AgentFlowSpacing.s4u),
+            verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s3u),
         ) {
             Row(
                 modifier = Modifier.fillMaxWidth(),
@@ -660,7 +663,7 @@ fun RoutineEditorSheet(
                     modifier = Modifier
                         .fillMaxWidth()
                         .horizontalScroll(rememberScrollState()),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u),
                 ) {
                     bots.forEach { bot ->
                         ScheduleChoiceChip(
@@ -683,7 +686,7 @@ fun RoutineEditorSheet(
                 modifier = Modifier
                     .fillMaxWidth()
                     .horizontalScroll(rememberScrollState()),
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u),
             ) {
                 modes.forEach { (modeKey, modeLabel) ->
                     ScheduleChoiceChip(
@@ -699,7 +702,7 @@ fun RoutineEditorSheet(
                     modifier = Modifier
                         .fillMaxWidth()
                         .horizontalScroll(rememberScrollState()),
-                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s1_5u),
                 ) {
                     weekdayChoices.forEach { (dayNum, dayLabel) ->
                         val active = dayNum in selectedWeekdays
@@ -779,8 +782,8 @@ fun RoutineEditorSheet(
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(bottom = 16.dp),
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    .padding(bottom = AgentFlowSpacing.s4u),
+                horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u),
             ) {
                 SecondaryActionButton(
                     label = "취소",
@@ -865,9 +868,9 @@ private fun ScheduleChoiceChip(
             .heightIn(min = 34.dp)
             .clip(shape)
             .background(if (selected) tokens.fg else tokens.s2, shape)
-            .border(1.dp, if (selected) tokens.fg else tokens.line, shape)
+            .border(AgentFlowBorder.hairline, if (selected) tokens.fg else tokens.line, shape)
             .clickable(onClick = onClick)
-            .padding(horizontal = 12.dp, vertical = 6.dp),
+            .padding(horizontal = AgentFlowSpacing.s3u, vertical = AgentFlowSpacing.s1_5u),
         contentAlignment = Alignment.Center,
     ) {
         Text(

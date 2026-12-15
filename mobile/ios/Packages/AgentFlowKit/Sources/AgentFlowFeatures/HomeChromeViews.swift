@@ -180,11 +180,11 @@ struct HomeStartSection: View {
                             .multilineTextAlignment(.center)
                             .fixedSize(horizontal: false, vertical: true)
                         Image(systemName: "chevron.right")
-                            .font(.system(size: 10, weight: .semibold))
+                            .font(.system(size: AgentFlowLegacyTypeSize.v10, weight: .semibold))
                             .foregroundStyle(palette.fg3)
                     }
-                    .padding(.horizontal, 14)
-                    .padding(.vertical, 6)
+                    .padding(.horizontal, AgentFlowSpace.u3_5)
+                    .padding(.vertical, AgentFlowSpace.u1_5)
                     .frame(minHeight: 36)
                     .background(
                         Capsule(style: .continuous)
@@ -193,7 +193,7 @@ struct HomeStartSection: View {
                     .overlay(TopHighlightOverlay(cornerRadius: AgentFlowRadius.pill, color: palette.hl))
                     .overlay(
                         Capsule(style: .continuous)
-                            .strokeBorder(idlePill.tone == .needs ? tint.opacity(0.32) : palette.line2, lineWidth: 1)
+                            .strokeBorder(idlePill.tone == .needs ? tint.opacity(0.32) : palette.line2, lineWidth: AgentFlowBorder.hairline)
                     )
                     .frame(minHeight: 44)
                     .contentShape(Capsule(style: .continuous))
@@ -217,7 +217,7 @@ struct HomeStartSection: View {
                                         .frame(width: 36, height: 36)
                                         .overlay {
                                             Image(systemName: item.systemImage)
-                                                .font(.system(size: 16, weight: .semibold))
+                                                .font(.system(size: AgentFlowTypeSize.body, weight: .semibold))
                                                 .foregroundStyle(iconTint)
                                         }
                                         .accessibilityHidden(true)
@@ -228,7 +228,7 @@ struct HomeStartSection: View {
                                         .fixedSize(horizontal: false, vertical: true)
                                     Spacer(minLength: AgentFlowSpace.u2)
                                     Image(systemName: item.trailingSystemImage)
-                                        .font(.system(size: 13, weight: .semibold))
+                                        .font(.system(size: AgentFlowTypeSize.xxs, weight: .semibold))
                                         .foregroundStyle(palette.fg3)
                                         .accessibilityHidden(true)
                                 }
@@ -248,7 +248,7 @@ struct HomeStartSection: View {
                         }
                     }
                     .background(containerShape.fill(palette.s1))
-                    .overlay(containerShape.strokeBorder(palette.line, lineWidth: 1))
+                    .overlay(containerShape.strokeBorder(palette.line, lineWidth: AgentFlowBorder.hairline))
                     .clipShape(containerShape)
 
                     Text(HomeStartCopy.editBeforeSendHint)
@@ -348,7 +348,7 @@ struct HomeStarterDraftProtectionSheet: View {
                         )
                         .overlay(
                             RoundedRectangle(cornerRadius: AgentFlowRadius.lg, style: .continuous)
-                                .strokeBorder(palette.line, lineWidth: 1)
+                                .strokeBorder(palette.line, lineWidth: AgentFlowBorder.hairline)
                         )
                     }
 
@@ -380,7 +380,7 @@ struct HomeStarterDraftProtectionSheet: View {
                                 )
                                 .overlay(
                                     RoundedRectangle(cornerRadius: AgentFlowRadius.md, style: .continuous)
-                                        .strokeBorder(confirmation.hasText ? palette.line2 : Color.clear, lineWidth: 1)
+                                        .strokeBorder(confirmation.hasText ? palette.line2 : Color.clear, lineWidth: AgentFlowBorder.hairline)
                                 )
                                 .contentShape(Rectangle())
                         }
@@ -453,7 +453,7 @@ struct HomeStarterUndoStrip: View {
         }
         .padding(.horizontal, AgentFlowSpace.u3)
         .background(shape.fill(palette.s1))
-        .overlay(shape.strokeBorder(palette.line, lineWidth: 1))
+        .overlay(shape.strokeBorder(palette.line, lineWidth: AgentFlowBorder.hairline))
         .padding(.horizontal, AgentFlowSpace.u4)
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier("starter-draft-undo-strip")
@@ -495,10 +495,10 @@ struct HomeIdleHero: View {
                             .foregroundStyle(textColor)
                             .lineLimit(1)
                         Image(systemName: "chevron.right")
-                            .font(.system(size: 10, weight: .semibold))
+                            .font(.system(size: AgentFlowLegacyTypeSize.v10, weight: .semibold))
                             .foregroundStyle(palette.fg3)
                     }
-                    .padding(.horizontal, 14)
+                    .padding(.horizontal, AgentFlowSpace.u3_5)
                     .frame(minHeight: 36)
                     .background(
                         Capsule(style: .continuous)
@@ -507,7 +507,7 @@ struct HomeIdleHero: View {
                     .overlay(TopHighlightOverlay(cornerRadius: AgentFlowRadius.pill, color: palette.hl))
                     .overlay(
                         Capsule(style: .continuous)
-                            .strokeBorder(idlePill.tone == .needs ? tint.opacity(0.32) : palette.line2, lineWidth: 1)
+                            .strokeBorder(idlePill.tone == .needs ? tint.opacity(0.32) : palette.line2, lineWidth: AgentFlowBorder.hairline)
                     )
                     .frame(minHeight: 44)
                     .contentShape(Capsule(style: .continuous))
@@ -536,11 +536,11 @@ struct HomeUserBubble: View {
                 .lineSpacing(4)
                 .foregroundStyle(palette.fg)
                 .textSelection(.enabled)
-                .padding(.horizontal, 14)
-                .padding(.vertical, 10)
+                .padding(.horizontal, AgentFlowSpace.u3_5)
+                .padding(.vertical, AgentFlowSpace.u2_5)
                 .background(shape.fill(palette.s2))
                 .overlay(TopHighlightOverlay(cornerRadius: AgentFlowRadius.xl, color: palette.hl))
-                .overlay(shape.strokeBorder(palette.line2, lineWidth: 1))
+                .overlay(shape.strokeBorder(palette.line2, lineWidth: AgentFlowBorder.hairline))
         }
         .frame(maxWidth: .infinity, alignment: .trailing)
     }
@@ -574,7 +574,7 @@ struct HomeAssistantProse: View {
         let trailingBlocks = coreBlocks.filter { !matchedFenceIndices.contains($0.fenceIndex) }
 
         VStack(alignment: .leading, spacing: AgentFlowSpace.u2) {
-            HStack(spacing: 6) {
+            HStack(spacing: AgentFlowSpace.u1_5) {
                 BrandLogoView(size: 14, showTile: false)
                 Text(UserFacingCopy.homeAssistantName)
                     .font(AgentFlowFont.xxs.weight(.semibold))
@@ -668,15 +668,15 @@ struct HomeAttentionCardsSection: View {
                     Text("\(totalAttentionCount)")
                         .font(AgentFlowFont.xxs.weight(.bold))
                         .foregroundStyle(hasNeedsYou ? palette.badgeTextColor(for: .needs, isDark: colorScheme == .dark) : palette.fg2)
-                        .padding(.horizontal, 7)
-                        .padding(.vertical, 2)
+                        .padding(.horizontal, AgentFlowLegacySpace.v7)
+                        .padding(.vertical, AgentFlowSpace.u0_5)
                         .background(
                             Capsule(style: .continuous)
                                 .fill(hasNeedsYou ? palette.needs.opacity(0.15) : palette.s2)
                         )
                     Spacer(minLength: 0)
                     Image(systemName: isExpanded ? "chevron.up" : "chevron.down")
-                        .font(.system(size: 12, weight: .semibold))
+                        .font(.system(size: AgentFlowTypeSize.xxxs, weight: .semibold))
                         .foregroundStyle(palette.fg3)
                 }
                 .padding(.horizontal, AgentFlowSpace.u3)
@@ -699,7 +699,7 @@ struct HomeAttentionCardsSection: View {
                                     size: 28,
                                     groundColor: palette.s1
                                 )
-                                VStack(alignment: .leading, spacing: 2) {
+                                VStack(alignment: .leading, spacing: AgentFlowSpace.u0_5) {
                                     Text(card.title)
                                         .font(AgentFlowFont.ui.weight(.semibold))
                                         .foregroundStyle(palette.fg)
@@ -730,7 +730,7 @@ struct HomeAttentionCardsSection: View {
                                     .foregroundStyle(palette.fg2)
                                 Spacer(minLength: 0)
                                 Image(systemName: "chevron.right")
-                                    .font(.system(size: 11, weight: .semibold))
+                                    .font(.system(size: AgentFlowLegacyTypeSize.v11, weight: .semibold))
                                     .foregroundStyle(palette.fg4)
                             }
                             .padding(.horizontal, AgentFlowSpace.u3)
@@ -768,7 +768,7 @@ struct HomeQuickAccessSheet: View {
                 VStack(alignment: .leading, spacing: AgentFlowSpace.u3) {
                     HStack(spacing: AgentFlowSpace.u3) {
                         BrandLogoView(size: 28, showTile: true)
-                        VStack(alignment: .leading, spacing: 2) {
+                        VStack(alignment: .leading, spacing: AgentFlowSpace.u0_5) {
                             Text("AgentFlow")
                                 .font(AgentFlowFont.title)
                                 .foregroundStyle(palette.fg)
@@ -796,10 +796,10 @@ struct HomeQuickAccessSheet: View {
                                         .frame(width: 34, height: 34)
                                         .overlay {
                                             Image(systemName: item.systemImage)
-                                                .font(.system(size: 14, weight: .semibold))
+                                                .font(.system(size: AgentFlowLegacyTypeSize.v14, weight: .semibold))
                                                 .foregroundStyle(item.badgeTone == .failed ? palette.failed : palette.fg2)
                                         }
-                                    VStack(alignment: .leading, spacing: 2) {
+                                    VStack(alignment: .leading, spacing: AgentFlowSpace.u0_5) {
                                         Text(item.title)
                                             .font(AgentFlowFont.ui.weight(.semibold))
                                             .foregroundStyle(palette.fg)
@@ -815,16 +815,16 @@ struct HomeQuickAccessSheet: View {
                                         Text(badgeText)
                                             .font(AgentFlowFont.xxs.weight(.bold))
                                             .foregroundStyle(palette.badgeTextColor(for: tone, isDark: isDark))
-                                            .padding(.horizontal, 8)
-                                            .padding(.vertical, 3)
+                                            .padding(.horizontal, AgentFlowSpace.u2)
+                                            .padding(.vertical, AgentFlowLegacySpace.v3)
                                             .background(Capsule(style: .continuous).fill(tint.opacity(0.15)))
                                     }
                                     Image(systemName: "chevron.right")
-                                        .font(.system(size: 12, weight: .semibold))
+                                        .font(.system(size: AgentFlowTypeSize.xxxs, weight: .semibold))
                                         .foregroundStyle(palette.fg4)
                                 }
                                 .padding(.horizontal, AgentFlowSpace.u3)
-                                .padding(.vertical, 10)
+                                .padding(.vertical, AgentFlowSpace.u2_5)
                                 .frame(minHeight: 56)
                                 .contentShape(Rectangle())
                             }
@@ -834,7 +834,7 @@ struct HomeQuickAccessSheet: View {
                                 Rectangle()
                                     .fill(palette.line)
                                     .frame(height: 1)
-                                    .padding(.leading, 58)
+                                    .padding(.leading, AgentFlowLegacySpace.v58)
                             }
                         }
                     }
@@ -850,7 +850,7 @@ struct HomeQuickAccessSheet: View {
                                     .frame(width: 34, height: 34)
                                     .overlay {
                                         Image(systemName: "arrow.down.to.line")
-                                            .font(.system(size: 14, weight: .semibold))
+                                            .font(.system(size: AgentFlowLegacyTypeSize.v14, weight: .semibold))
                                             .foregroundStyle(palette.tileFg)
                                     }
                                 VStack(alignment: .leading, spacing: AgentFlowSpace.u1) {
@@ -875,7 +875,7 @@ struct HomeQuickAccessSheet: View {
                                         .background(Capsule(style: .continuous).fill(palette.tileBg))
                                 }
                                 Image(systemName: "chevron.right")
-                                    .font(.system(size: 12, weight: .semibold))
+                                    .font(.system(size: AgentFlowTypeSize.xxxs, weight: .semibold))
                                     .foregroundStyle(palette.fg4)
                             }
                             .padding(.horizontal, AgentFlowSpace.u3)

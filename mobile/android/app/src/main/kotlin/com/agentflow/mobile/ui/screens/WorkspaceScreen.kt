@@ -47,6 +47,7 @@ import com.agentflow.mobile.ui.components.ScreenList
 import com.agentflow.mobile.viewmodel.WorkspaceViewModel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import com.agentflow.mobile.core.designsystem.theme.AgentFlowSpacing
 
 private enum class ProjectList(val label: String) { ALL("전체"), RECENT("최근"), PINNED("고정") }
 private enum class ProjectTab(val label: String) { OVERVIEW("개요"), TASKS("작업 · PR"), ARCHIVE("보관함"), ENV("환경 설정"), GIT("연결"), PM("담당 PM") }
@@ -148,7 +149,7 @@ internal fun WorkspaceScreen(
                             TextButton({ show(ProjectForm.ADD) }, enabled = writable && !busy) { Text("프로젝트 추가") }
                         }
                         SettingsRow("전체 작업 · PR", subtitle = "변경 증거와 세션 복구", onClick = { all = true })
-                        Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s1_5u)) {
                             ProjectList.entries.forEach { mode -> FilterPill(mode.label, filter == mode, { filter = mode }) }
                         }
                     }
@@ -178,7 +179,7 @@ internal fun WorkspaceScreen(
                                 TextButton({ onRequest(project.projectId) }, enabled = writable && !busy) { Text("담당 PM에게 요청") }
                                 TextButton({ show(ProjectForm.START) }, enabled = writable && !busy) { Text("새 작업") }
                             }
-                            Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                            Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s1_5u)) {
                                 ProjectTab.entries.forEach { page -> FilterPill(page.label, tab == page, { tab = page }) }
                             }
                             if (form == null) error?.let { NoticeBox("요청 실패", it) }
@@ -338,7 +339,7 @@ internal fun TranscriptSearchScreen(
             ScreenTitle("전체 대화 검색")
             SearchInput("제목 또는 대화 내용", query, { query = it })
             TextButton({ picking = true }) { Text(projects.find { it.projectId == projectId }?.name ?: "모든 프로젝트") }
-            Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+            Row(Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s1_5u)) {
                 FilterPill("전체", provider == null, { provider = null })
                 providers.forEach { name -> FilterPill(name, provider == name, { provider = name }) }
             }

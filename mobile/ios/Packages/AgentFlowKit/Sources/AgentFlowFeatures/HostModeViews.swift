@@ -24,7 +24,7 @@ public struct HostModeBannerView: View {
         if state.showsBootHoldBanner {
             HStack(spacing: AgentFlowSpace.u2) {
                 Button(action: onOpenDetail) {
-                    VStack(alignment: .leading, spacing: 2) {
+                    VStack(alignment: .leading, spacing: AgentFlowSpace.u0_5) {
                         Text("재개 대기 · 재부팅 뒤 멈춰 있습니다")
                             .font(AgentFlowFont.xxs.weight(.bold))
                             .foregroundStyle(palette.badgeTextColor(for: .needs, isDark: colorScheme == .dark))
@@ -42,7 +42,7 @@ public struct HostModeBannerView: View {
                         Text(state.isResuming ? "재개 중…" : "재개")
                             .font(AgentFlowFont.xxs.weight(.semibold))
                             .foregroundStyle(palette.actionInk)
-                            .padding(.horizontal, 12)
+                            .padding(.horizontal, AgentFlowSpace.u3)
                             .frame(minHeight: 36)
                             .background(
                                 RoundedRectangle(cornerRadius: AgentFlowRadius.md, style: .continuous)
@@ -74,9 +74,9 @@ public struct HostModeBannerView: View {
         } else if state.showsQuarantineNotice {
             HStack(alignment: .top, spacing: AgentFlowSpace.u2) {
                 Image(systemName: "lock.shield")
-                    .font(.system(size: 14, weight: .semibold))
+                    .font(.system(size: AgentFlowLegacyTypeSize.v14, weight: .semibold))
                     .foregroundStyle(palette.failed)
-                VStack(alignment: .leading, spacing: 2) {
+                VStack(alignment: .leading, spacing: AgentFlowSpace.u0_5) {
                     Text(state.status?.mode == .adopting ? "복원 진행 중 · Serve 오프라인" : "격리됨 · Serve 오프라인")
                         .font(AgentFlowFont.xxs.weight(.bold))
                         .foregroundStyle(palette.failed)
@@ -96,9 +96,9 @@ public struct HostModeBannerView: View {
             Button(action: onOpenDetail) {
                 HStack(spacing: AgentFlowSpace.u2) {
                     Image(systemName: "wifi.exclamationmark")
-                        .font(.system(size: 14, weight: .semibold))
+                        .font(.system(size: AgentFlowLegacyTypeSize.v14, weight: .semibold))
                         .foregroundStyle(palette.done)
-                    VStack(alignment: .leading, spacing: 2) {
+                    VStack(alignment: .leading, spacing: AgentFlowSpace.u0_5) {
                         Text("데스크톱만 끊겼습니다 · 폰·QA 노드 연결됨")
                             .font(AgentFlowFont.xxs.weight(.bold))
                             .foregroundStyle(palette.fg)
@@ -151,7 +151,7 @@ public struct RemoteAliveCardView: View {
             VStack(alignment: .leading, spacing: AgentFlowSpace.u2) {
                 HStack(spacing: AgentFlowSpace.u2) {
                     Image(systemName: "info.circle")
-                        .font(.system(size: 13, weight: .semibold))
+                        .font(.system(size: AgentFlowTypeSize.xxs, weight: .semibold))
                         .foregroundStyle(palette.fg3)
                     Text("데스크톱만 끊겼습니다")
                         .font(AgentFlowFont.xxxs.weight(.bold))
@@ -179,14 +179,14 @@ public struct RemoteAliveCardView: View {
                                 .font(AgentFlowFont.xxxs.weight(.semibold))
                                 .foregroundStyle(row.active ? palette.done : palette.fg4)
                         }
-                        .padding(.vertical, 8)
+                        .padding(.vertical, AgentFlowSpace.u2)
                         if index < rows.count - 1 {
                             Rectangle().fill(palette.line).frame(height: 1)
                         }
                     }
                 }
             }
-            .padding(15)
+            .padding(AgentFlowLegacySpace.v15)
             .frame(maxWidth: .infinity, alignment: .leading)
             .agentFlowCard()
 
@@ -204,9 +204,9 @@ public struct RemoteAliveCardView: View {
                         } label: {
                             HStack(spacing: AgentFlowSpace.u2) {
                                 Image(systemName: "exclamationmark.circle.fill")
-                                    .font(.system(size: 15, weight: .semibold))
+                                    .font(.system(size: AgentFlowTypeSize.ui, weight: .semibold))
                                     .foregroundStyle(palette.needs)
-                                VStack(alignment: .leading, spacing: 2) {
+                                VStack(alignment: .leading, spacing: AgentFlowSpace.u0_5) {
                                     Text(approval.title)
                                         .font(AgentFlowFont.ui.weight(.semibold))
                                         .foregroundStyle(palette.fg)
@@ -216,7 +216,7 @@ public struct RemoteAliveCardView: View {
                                 }
                                 Spacer(minLength: 0)
                                 Image(systemName: "chevron.right")
-                                    .font(.system(size: 12, weight: .semibold))
+                                    .font(.system(size: AgentFlowTypeSize.xxxs, weight: .semibold))
                                     .foregroundStyle(palette.fg4)
                             }
                             .padding(AgentFlowSpace.u3)
@@ -310,7 +310,7 @@ public struct HostModeResumeDetailView: View {
                             .font(AgentFlowFont.xxs)
                             .foregroundStyle(palette.fg2)
                     }
-                    .padding(15)
+                    .padding(AgentFlowLegacySpace.v15)
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .agentFlowCard(
                         cornerRadius: AgentFlowRadius.xl,
@@ -324,9 +324,9 @@ public struct HostModeResumeDetailView: View {
                         ForEach(Array(Self.resumeItems.enumerated()), id: \.offset) { index, item in
                             HStack(spacing: AgentFlowSpace.u3) {
                                 Image(systemName: "play.circle")
-                                    .font(.system(size: 14, weight: .semibold))
+                                    .font(.system(size: AgentFlowLegacyTypeSize.v14, weight: .semibold))
                                     .foregroundStyle(palette.needs)
-                                VStack(alignment: .leading, spacing: 2) {
+                                VStack(alignment: .leading, spacing: AgentFlowSpace.u0_5) {
                                     Text(item.title).font(AgentFlowFont.ui).foregroundStyle(palette.fg)
                                     Text(item.detail).font(AgentFlowFont.xxxs).foregroundStyle(palette.fg4)
                                 }
@@ -364,7 +364,7 @@ public struct HostModeResumeDetailView: View {
                         )
                     }
 
-                    VStack(alignment: .leading, spacing: 4) {
+                    VStack(alignment: .leading, spacing: AgentFlowSpace.u1) {
                         Text("오류가 아닙니다")
                             .font(AgentFlowFont.xxs.weight(.semibold))
                             .foregroundStyle(palette.fg2)
@@ -427,7 +427,7 @@ public struct RemoteStopHandoffView: View {
                         .font(AgentFlowFont.monoSmall)
                         .foregroundStyle(palette.fg3)
                 }
-                .padding(15)
+                .padding(AgentFlowLegacySpace.v15)
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .agentFlowCard(
                     cornerRadius: AgentFlowRadius.xl,

@@ -53,9 +53,12 @@ import androidx.compose.ui.unit.sp
 import com.agentflow.mobile.core.designsystem.components.AgentFlowModalBottomSheet
 import com.agentflow.mobile.core.designsystem.icons.DsIcons
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowBorder
+import com.agentflow.mobile.core.designsystem.theme.AgentFlowLegacySpacing
+import com.agentflow.mobile.core.designsystem.theme.AgentFlowLegacyTypeScale
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowRadius
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowSpacing
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowTokens
+import com.agentflow.mobile.core.designsystem.theme.AgentFlowTypeScale
 import com.agentflow.mobile.update.AppReleaseChannel
 import com.agentflow.mobile.update.AppReleaseLastKnownStatus
 import com.agentflow.mobile.update.AppReleasePhase
@@ -147,7 +150,7 @@ fun AppUpdateHomeNoticeBanner(
             )
             .padding(horizontal = AgentFlowSpacing.s3u),
         verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(9.dp),
+        horizontalArrangement = Arrangement.spacedBy(AgentFlowLegacySpacing.dp9),
     ) {
         Icon(
             imageVector = UpdateDownloadIcon,
@@ -158,8 +161,8 @@ fun AppUpdateHomeNoticeBanner(
         Text(
             text = "새 버전 $versionName",
             style = MaterialTheme.typography.bodyMedium.copy(
-                fontSize = 14.sp,
-                lineHeight = 21.sp,
+                fontSize = AgentFlowTypeScale.uiSize,
+                lineHeight = AgentFlowTypeScale.titleLineHeight,
                 fontWeight = FontWeight.SemiBold,
             ),
             color = tokens.tileFg,
@@ -188,7 +191,7 @@ fun AppDeviceConnectionUpdateEntryRow(
     val tokens = AgentFlowTokens.colors
     val interactionSource = remember { MutableInteractionSource() }
     val focused by interactionSource.collectIsFocusedAsState()
-    val shape = RoundedCornerShape(20.dp)
+    val shape = RoundedCornerShape(AgentFlowRadius.xl)
     val subtitle = if (!availableVersion.isNullOrBlank()) {
         "현재 $installedVersion · 새 버전 $availableVersion"
     } else {
@@ -214,8 +217,8 @@ fun AppDeviceConnectionUpdateEntryRow(
                 onClickLabel = "앱 업데이트 열기",
                 onClick = onOpenUpdates,
             )
-            .padding(horizontal = 13.dp, vertical = 11.dp),
-        horizontalArrangement = Arrangement.spacedBy(11.dp),
+            .padding(horizontal = AgentFlowLegacySpacing.dp13, vertical = AgentFlowLegacySpacing.dp11),
+        horizontalArrangement = Arrangement.spacedBy(AgentFlowLegacySpacing.dp11),
         verticalAlignment = Alignment.CenterVertically,
     ) {
         Box(
@@ -234,18 +237,18 @@ fun AppDeviceConnectionUpdateEntryRow(
         }
         Column(
             modifier = Modifier.weight(1f),
-            verticalArrangement = Arrangement.spacedBy(3.dp),
+            verticalArrangement = Arrangement.spacedBy(AgentFlowLegacySpacing.dp3),
         ) {
             Text(
                 text = "앱 업데이트",
-                style = MaterialTheme.typography.titleMedium.copy(fontSize = 15.sp),
+                style = MaterialTheme.typography.titleMedium.copy(fontSize = AgentFlowTypeScale.titleSize),
                 color = tokens.fg,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
             )
             Text(
                 text = subtitle,
-                style = MaterialTheme.typography.bodyMedium.copy(fontSize = 12.5.sp, lineHeight = 18.sp),
+                style = MaterialTheme.typography.bodyMedium.copy(fontSize = AgentFlowLegacyTypeScale.size12_5, lineHeight = AgentFlowLegacyTypeScale.lh18),
                 color = tokens.fg3,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
@@ -293,7 +296,7 @@ fun AppReleaseUpdateScreen(
                     start = AgentFlowSpacing.s4u,
                     end = AgentFlowSpacing.s4u,
                     top = AgentFlowSpacing.s1u,
-                    bottom = 22.dp,
+                    bottom = AgentFlowLegacySpacing.dp22,
                 ),
         ) {
             AppReleaseUpdateCard(
@@ -302,7 +305,7 @@ fun AppReleaseUpdateScreen(
                 onToggleReleaseNotes = onToggleReleaseNotes,
                 onOpenGuideSheet = onOpenGuideSheet,
                 onToggleDefer = onToggleDefer,
-                modifier = Modifier.padding(top = AgentFlowSpacing.s2u, bottom = 22.dp),
+                modifier = Modifier.padding(top = AgentFlowSpacing.s2u, bottom = AgentFlowLegacySpacing.dp22),
             )
             AppReleaseAlertToggleCard(
                 alertsEnabled = state.alertsEnabled,
@@ -338,7 +341,7 @@ private fun AppReleaseHeader(
             .fillMaxWidth()
             .heightIn(min = 62.dp)
             .testTag("app-update-header")
-            .padding(horizontal = 14.dp, vertical = AgentFlowSpacing.s2u),
+            .padding(horizontal = AgentFlowSpacing.s3_5u, vertical = AgentFlowSpacing.s2u),
         horizontalArrangement = Arrangement.SpaceBetween,
         verticalAlignment = Alignment.CenterVertically,
     ) {
@@ -374,15 +377,15 @@ private fun AppReleaseHeader(
         Text(
             text = "앱 업데이트",
             style = MaterialTheme.typography.headlineSmall.copy(
-                fontSize = 19.sp,
-                lineHeight = 28.sp,
+                fontSize = AgentFlowTypeScale.h2Size,
+                lineHeight = AgentFlowLegacyTypeScale.lh28,
                 fontWeight = FontWeight.Bold,
             ),
             color = tokens.fg,
             maxLines = 1,
             modifier = Modifier.testTag("app-update-header-title"),
         )
-        Spacer(modifier = Modifier.width(44.dp))
+        Spacer(modifier = Modifier.width(AgentFlowLegacySpacing.dp44))
     }
 }
 
@@ -397,7 +400,7 @@ fun AppReleaseUpdateCard(
 ) {
     val tokens = AgentFlowTokens.colors
     val soft = tokens.fg3.copy(alpha = 0.14f)
-    val cardShape = RoundedCornerShape(20.dp)
+    val cardShape = RoundedCornerShape(AgentFlowRadius.xl)
     val phase = state.phase
     val available = state.availableRelease
     val isChecking = phase is AppReleasePhase.Checking
@@ -441,7 +444,7 @@ fun AppReleaseUpdateCard(
             .clip(cardShape)
             .background(tokens.s1, cardShape)
             .border(AgentFlowBorder.hairline, tokens.line2, cardShape)
-            .padding(18.dp),
+            .padding(AgentFlowLegacySpacing.dp18),
         verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s4u),
     ) {
         Row(
@@ -454,8 +457,8 @@ fun AppReleaseUpdateCard(
             Text(
                 text = "AgentFlow · Android",
                 style = MaterialTheme.typography.bodyMedium.copy(
-                    fontSize = 14.sp,
-                    lineHeight = 22.sp,
+                    fontSize = AgentFlowTypeScale.uiSize,
+                    lineHeight = AgentFlowLegacyTypeScale.lh22,
                     fontWeight = FontWeight.SemiBold,
                 ),
                 color = tokens.fg,
@@ -463,8 +466,8 @@ fun AppReleaseUpdateCard(
             Text(
                 text = state.sourceBadgeLabel,
                 style = MaterialTheme.typography.labelMedium.copy(
-                    fontSize = 12.sp,
-                    lineHeight = 18.sp,
+                    fontSize = AgentFlowTypeScale.xs2Size,
+                    lineHeight = AgentFlowLegacyTypeScale.lh18,
                     fontWeight = FontWeight.Medium,
                 ),
                 color = tokens.fg3,
@@ -477,14 +480,14 @@ fun AppReleaseUpdateCard(
                 .fillMaxWidth()
                 .testTag("app-update-status-body")
                 .semantics { liveRegion = LiveRegionMode.Polite },
-            horizontalArrangement = Arrangement.spacedBy(14.dp),
+            horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s3_5u),
             verticalAlignment = Alignment.CenterVertically,
         ) {
             Box(
                 modifier = Modifier
                     .size(46.dp)
                     .testTag("app-update-status-mark")
-                    .clip(RoundedCornerShape(15.dp))
+                    .clip(RoundedCornerShape(AgentFlowRadius.lg))
                     .background(if (isError) soft else tokens.tileBg),
                 contentAlignment = Alignment.Center,
             ) {
@@ -499,8 +502,8 @@ fun AppReleaseUpdateCard(
                 Text(
                     text = statusTitle,
                     style = MaterialTheme.typography.headlineSmall.copy(
-                        fontSize = 18.sp,
-                        lineHeight = 25.sp,
+                        fontSize = AgentFlowLegacyTypeScale.size18,
+                        lineHeight = AgentFlowTypeScale.bodyLineHeight,
                         fontWeight = FontWeight.Bold,
                     ),
                     color = tokens.fg,
@@ -510,14 +513,14 @@ fun AppReleaseUpdateCard(
                     modifier = Modifier
                         .padding(top = AgentFlowSpacing.s1u)
                         .testTag("app-update-version-row"),
-                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2_5u),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
                     Text(
                         text = "현재 ${state.installedBuild.versionName}",
                         style = MaterialTheme.typography.bodyMedium.copy(
-                            fontSize = 14.sp,
-                            lineHeight = 22.sp,
+                            fontSize = AgentFlowTypeScale.uiSize,
+                            lineHeight = AgentFlowLegacyTypeScale.lh22,
                             fontFeatureSettings = "tnum",
                         ),
                         color = tokens.fg3,
@@ -526,16 +529,16 @@ fun AppReleaseUpdateCard(
                         Text(
                             text = "→",
                             style = MaterialTheme.typography.bodyMedium.copy(
-                                fontSize = 14.sp,
-                                lineHeight = 22.sp,
+                                fontSize = AgentFlowTypeScale.uiSize,
+                                lineHeight = AgentFlowLegacyTypeScale.lh22,
                             ),
                             color = tokens.fg3,
                         )
                         Text(
                             text = available.versionName,
                             style = MaterialTheme.typography.bodyMedium.copy(
-                                fontSize = 14.sp,
-                                lineHeight = 22.sp,
+                                fontSize = AgentFlowTypeScale.uiSize,
+                                lineHeight = AgentFlowLegacyTypeScale.lh22,
                                 fontWeight = FontWeight.Bold,
                                 fontFeatureSettings = "tnum",
                             ),
@@ -550,8 +553,8 @@ fun AppReleaseUpdateCard(
         Text(
             text = statusCopy,
             style = MaterialTheme.typography.bodyMedium.copy(
-                fontSize = 14.sp,
-                lineHeight = 22.sp,
+                fontSize = AgentFlowTypeScale.uiSize,
+                lineHeight = AgentFlowLegacyTypeScale.lh22,
             ),
             color = tokens.fg3,
             modifier = Modifier.testTag("app-update-status-copy"),
@@ -567,7 +570,7 @@ fun AppReleaseUpdateCard(
             }
             Text(
                 text = lastLabel,
-                style = MaterialTheme.typography.labelMedium.copy(fontSize = 12.sp, lineHeight = 18.sp),
+                style = MaterialTheme.typography.labelMedium.copy(fontSize = AgentFlowTypeScale.xs2Size, lineHeight = AgentFlowLegacyTypeScale.lh18),
                 color = tokens.fg3,
                 modifier = Modifier.testTag("app-update-last-success-note"),
             )
@@ -613,8 +616,8 @@ fun AppReleaseUpdateCard(
                         Text(
                             text = "확인 중…",
                             style = MaterialTheme.typography.bodyMedium.copy(
-                                fontSize = 14.sp,
-                                lineHeight = 22.sp,
+                                fontSize = AgentFlowTypeScale.uiSize,
+                                lineHeight = AgentFlowLegacyTypeScale.lh22,
                                 fontWeight = FontWeight.Medium,
                             ),
                             color = tokens.fg3,
@@ -635,7 +638,7 @@ fun AppReleaseUpdateCard(
         if (isAvailable && state.isDeferredForAvailable) {
             Text(
                 text = "이번에 앱을 사용하는 동안 알림을 숨겼어요.",
-                style = MaterialTheme.typography.bodyMedium.copy(fontSize = 14.sp, lineHeight = 22.sp),
+                style = MaterialTheme.typography.bodyMedium.copy(fontSize = AgentFlowTypeScale.uiSize, lineHeight = AgentFlowLegacyTypeScale.lh22),
                 color = tokens.fg3,
                 modifier = Modifier.testTag("app-update-deferred-copy"),
             )
@@ -674,15 +677,15 @@ private fun ReleaseNotesSection(
                     onClickLabel = if (expanded) "변경 내용 접기" else "변경 내용 펼치기",
                     onClick = onToggle,
                 )
-                .padding(end = 6.dp),
+                .padding(end = AgentFlowSpacing.s1_5u),
             horizontalArrangement = Arrangement.SpaceBetween,
             verticalAlignment = Alignment.CenterVertically,
         ) {
             Text(
                 text = "변경 내용",
                 style = MaterialTheme.typography.bodyMedium.copy(
-                    fontSize = 14.sp,
-                    lineHeight = 22.sp,
+                    fontSize = AgentFlowTypeScale.uiSize,
+                    lineHeight = AgentFlowLegacyTypeScale.lh22,
                     fontWeight = FontWeight.SemiBold,
                 ),
                 color = tokens.fg,
@@ -703,7 +706,7 @@ private fun ReleaseNotesSection(
                 modifier = Modifier
                     .fillMaxWidth()
                     .testTag("app-update-release-notes-list")
-                    .padding(start = 21.dp, top = AgentFlowSpacing.s3u),
+                    .padding(start = AgentFlowLegacySpacing.dp21, top = AgentFlowSpacing.s3u),
                 verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u),
             ) {
                 val displayItems = notes.ifEmpty { listOf("스토어에서 제공한 변경 내용이 없습니다.") }
@@ -717,12 +720,12 @@ private fun ReleaseNotesSection(
                     ) {
                         Text(
                             text = "•",
-                            style = MaterialTheme.typography.bodyMedium.copy(fontSize = 14.sp, lineHeight = 22.sp),
+                            style = MaterialTheme.typography.bodyMedium.copy(fontSize = AgentFlowTypeScale.uiSize, lineHeight = AgentFlowLegacyTypeScale.lh22),
                             color = tokens.fg3,
                         )
                         Text(
                             text = item,
-                            style = MaterialTheme.typography.bodyMedium.copy(fontSize = 14.sp, lineHeight = 22.sp),
+                            style = MaterialTheme.typography.bodyMedium.copy(fontSize = AgentFlowTypeScale.uiSize, lineHeight = AgentFlowLegacyTypeScale.lh22),
                             color = tokens.fg3,
                             modifier = Modifier.weight(1f),
                         )
@@ -771,8 +774,8 @@ private fun ReleaseActionButton(
         Text(
             text = label,
             style = MaterialTheme.typography.bodyMedium.copy(
-                fontSize = 14.sp,
-                lineHeight = 21.sp,
+                fontSize = AgentFlowTypeScale.uiSize,
+                lineHeight = AgentFlowTypeScale.titleLineHeight,
                 fontWeight = FontWeight.SemiBold,
             ),
             color = if (isPrimary) tokens.actionInk else tokens.fg3,
@@ -791,7 +794,7 @@ fun AppReleaseAlertToggleCard(
     val tokens = AgentFlowTokens.colors
     val interactionSource = remember { MutableInteractionSource() }
     val focused by interactionSource.collectIsFocusedAsState()
-    val cardShape = RoundedCornerShape(20.dp)
+    val cardShape = RoundedCornerShape(AgentFlowRadius.xl)
     val stateText = if (alertsEnabled) "켬" else "끔"
 
     Row(
@@ -817,8 +820,8 @@ fun AppReleaseAlertToggleCard(
                 onClickLabel = "새 버전 알림 전환",
                 onClick = onToggleAlerts,
             )
-            .padding(horizontal = 10.dp, vertical = 11.dp),
-        horizontalArrangement = Arrangement.spacedBy(9.dp),
+            .padding(horizontal = AgentFlowSpacing.s2_5u, vertical = AgentFlowLegacySpacing.dp11),
+        horizontalArrangement = Arrangement.spacedBy(AgentFlowLegacySpacing.dp9),
         verticalAlignment = Alignment.CenterVertically,
     ) {
         Box(
@@ -837,13 +840,13 @@ fun AppReleaseAlertToggleCard(
         }
         Column(
             modifier = Modifier.weight(1f),
-            verticalArrangement = Arrangement.spacedBy(3.dp),
+            verticalArrangement = Arrangement.spacedBy(AgentFlowLegacySpacing.dp3),
         ) {
             Text(
                 text = "새 버전 알림",
                 style = MaterialTheme.typography.titleMedium.copy(
-                    fontSize = 14.sp,
-                    lineHeight = 20.sp,
+                    fontSize = AgentFlowTypeScale.uiSize,
+                    lineHeight = AgentFlowTypeScale.uiLineHeight,
                     fontWeight = FontWeight.SemiBold,
                 ),
                 color = tokens.fg,
@@ -851,8 +854,8 @@ fun AppReleaseAlertToggleCard(
             Text(
                 text = "홈에서 새 버전을 알려 드려요.",
                 style = MaterialTheme.typography.bodyMedium.copy(
-                    fontSize = 12.sp,
-                    lineHeight = 17.sp,
+                    fontSize = AgentFlowTypeScale.xs2Size,
+                    lineHeight = AgentFlowTypeScale.xs2LineHeight,
                 ),
                 color = tokens.fg3,
             )
@@ -862,14 +865,14 @@ fun AppReleaseAlertToggleCard(
                 .testTag("app-update-alert-pill")
                 .clip(RoundedCornerShape(AgentFlowSpacing.s2u))
                 .background(if (alertsEnabled) tokens.tileBg else tokens.s2)
-                .padding(horizontal = 7.dp, vertical = 5.dp),
+                .padding(horizontal = AgentFlowLegacySpacing.dp7, vertical = AgentFlowLegacySpacing.dp5),
             contentAlignment = Alignment.Center,
         ) {
             Text(
                 text = stateText,
                 style = MaterialTheme.typography.labelMedium.copy(
-                    fontSize = 11.sp,
-                    lineHeight = 14.sp,
+                    fontSize = AgentFlowTypeScale.xs3Size,
+                    lineHeight = AgentFlowLegacyTypeScale.lh14,
                     fontWeight = FontWeight.SemiBold,
                 ),
                 color = if (alertsEnabled) tokens.tileFg else tokens.fg3,
@@ -890,7 +893,7 @@ fun GooglePlayUpdateGuideSheetContent(
     val closeFocused by closeInteraction.collectIsFocusedAsState()
     val confirmInteraction = remember { MutableInteractionSource() }
     val confirmFocused by confirmInteraction.collectIsFocusedAsState()
-    val confirmShape = RoundedCornerShape(15.dp)
+    val confirmShape = RoundedCornerShape(AgentFlowRadius.lg)
 
     Column(
         modifier = modifier
@@ -914,8 +917,8 @@ fun GooglePlayUpdateGuideSheetContent(
             Text(
                 text = "${channel.labelKo}에서 업데이트",
                 style = MaterialTheme.typography.headlineSmall.copy(
-                    fontSize = 20.sp,
-                    lineHeight = 28.sp,
+                    fontSize = AgentFlowLegacyTypeScale.size20,
+                    lineHeight = AgentFlowLegacyTypeScale.lh28,
                     fontWeight = FontWeight.Bold,
                 ),
                 color = tokens.fg,
@@ -957,8 +960,8 @@ fun GooglePlayUpdateGuideSheetContent(
         Text(
             text = "${channel.labelKo} · $versionName",
             style = MaterialTheme.typography.titleMedium.copy(
-                fontSize = 15.sp,
-                lineHeight = 23.sp,
+                fontSize = AgentFlowTypeScale.titleSize,
+                lineHeight = AgentFlowLegacyTypeScale.lh23,
                 fontWeight = FontWeight.Bold,
             ),
             color = tokens.fg,
@@ -970,7 +973,7 @@ fun GooglePlayUpdateGuideSheetContent(
         Column(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(start = AgentFlowSpacing.s1u, top = AgentFlowSpacing.s4u, bottom = 22.dp),
+                .padding(start = AgentFlowSpacing.s1u, top = AgentFlowSpacing.s4u, bottom = AgentFlowLegacySpacing.dp22),
             verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u),
         ) {
             GooglePlayUpdateSteps.forEachIndexed { index, step ->
@@ -984,8 +987,8 @@ fun GooglePlayUpdateGuideSheetContent(
                     Text(
                         text = "${index + 1}.",
                         style = MaterialTheme.typography.bodyMedium.copy(
-                            fontSize = 15.sp,
-                            lineHeight = 23.sp,
+                            fontSize = AgentFlowTypeScale.titleSize,
+                            lineHeight = AgentFlowLegacyTypeScale.lh23,
                             fontFeatureSettings = "tnum",
                         ),
                         color = tokens.fg3,
@@ -993,8 +996,8 @@ fun GooglePlayUpdateGuideSheetContent(
                     Text(
                         text = step,
                         style = MaterialTheme.typography.bodyMedium.copy(
-                            fontSize = 15.sp,
-                            lineHeight = 23.sp,
+                            fontSize = AgentFlowTypeScale.titleSize,
+                            lineHeight = AgentFlowLegacyTypeScale.lh23,
                         ),
                         color = tokens.fg3,
                         modifier = Modifier.weight(1f),
@@ -1008,12 +1011,12 @@ fun GooglePlayUpdateGuideSheetContent(
         Text(
             text = "설치와 업데이트는 Google Play에서 직접 진행됩니다. 새 버전 설치 후 앱을 다시 열면 버전이 반영됩니다.",
             style = MaterialTheme.typography.bodyMedium.copy(
-                fontSize = 15.sp,
-                lineHeight = 23.sp,
+                fontSize = AgentFlowTypeScale.titleSize,
+                lineHeight = AgentFlowLegacyTypeScale.lh23,
             ),
             color = tokens.fg3,
             modifier = Modifier
-                .padding(top = 14.dp, bottom = AgentFlowSpacing.s5u)
+                .padding(top = AgentFlowSpacing.s3_5u, bottom = AgentFlowSpacing.s5u)
                 .testTag("app-update-install-note"),
         )
 
@@ -1038,14 +1041,14 @@ fun GooglePlayUpdateGuideSheetContent(
                     onClickLabel = "확인",
                     onClick = onClose,
                 )
-                .padding(horizontal = 15.dp, vertical = AgentFlowSpacing.s2u),
+                .padding(horizontal = AgentFlowLegacySpacing.dp15, vertical = AgentFlowSpacing.s2u),
             contentAlignment = Alignment.Center,
         ) {
             Text(
                 text = "확인",
                 style = MaterialTheme.typography.bodyMedium.copy(
-                    fontSize = 15.sp,
-                    lineHeight = 22.sp,
+                    fontSize = AgentFlowTypeScale.titleSize,
+                    lineHeight = AgentFlowLegacyTypeScale.lh22,
                     fontWeight = FontWeight.SemiBold,
                 ),
                 color = tokens.actionInk,

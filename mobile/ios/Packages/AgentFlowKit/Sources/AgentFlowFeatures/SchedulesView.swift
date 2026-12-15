@@ -223,7 +223,7 @@ public struct SchedulesView: View {
             .formatted(date: .abbreviated, time: .shortened)
         let timeStr = isRunning ? "\(item.botName) · 실행 중" : "\(item.botName) · \(formattedDate)"
         return HStack(spacing: AgentFlowSpace.u3) {
-            VStack(alignment: .leading, spacing: 3) {
+            VStack(alignment: .leading, spacing: AgentFlowLegacySpace.v3) {
                 Text(item.title)
                     .font(AgentFlowFont.ui.weight(.semibold))
                     .foregroundStyle(palette.fg)
@@ -269,14 +269,14 @@ public struct SchedulesView: View {
                 }
                 .accessibilityIdentifier("schedules-quick-input")
             ScrollView(.horizontal, showsIndicators: false) {
-                HStack(spacing: 8) {
+                HStack(spacing: AgentFlowSpace.u2) {
                     ForEach(bots) { bot in
                         let selected = bot.id == effectiveQuickBotId
                         Button(bot.displayName) { quickBotId = bot.id }
                             .font(AgentFlowFont.xxs.weight(.semibold))
                             .foregroundStyle(selected ? palette.bg : palette.fg2)
-                            .padding(.horizontal, 12)
-                            .padding(.vertical, 6)
+                            .padding(.horizontal, AgentFlowSpace.u3)
+                            .padding(.vertical, AgentFlowSpace.u1_5)
                             .background(Capsule().fill(selected ? palette.fg : palette.s2))
                     }
                 }
@@ -288,7 +288,7 @@ public struct SchedulesView: View {
                     userToggledDeepDrill = true
                 }
             )) {
-                VStack(alignment: .leading, spacing: 2) {
+                VStack(alignment: .leading, spacing: AgentFlowSpace.u0_5) {
                     Text("딥 드릴 (2단계 심화 분석)")
                         .font(AgentFlowFont.xxs.weight(.semibold))
                         .foregroundStyle(palette.fg)
@@ -310,7 +310,7 @@ public struct SchedulesView: View {
                 )
             }
 
-            HStack(spacing: 8) {
+            HStack(spacing: AgentFlowSpace.u2) {
                 Button(isParsing ? "해석 중…" : "미리보기") {
                     Task { await parseQuick() }
                 }
@@ -339,7 +339,7 @@ public struct SchedulesView: View {
         )
         return VStack(alignment: .leading, spacing: AgentFlowSpace.u2) {
             HStack(alignment: .top, spacing: AgentFlowSpace.u2) {
-                VStack(alignment: .leading, spacing: 3) {
+                VStack(alignment: .leading, spacing: AgentFlowLegacySpace.v3) {
                     if !routine.botName.isEmpty {
                         Text(routine.botName)
                             .font(AgentFlowFont.xxxs)
@@ -364,7 +364,7 @@ public struct SchedulesView: View {
                     }
                 }
                 Spacer(minLength: 0)
-                VStack(alignment: .trailing, spacing: 4) {
+                VStack(alignment: .trailing, spacing: AgentFlowSpace.u1) {
                     StatusPill(text: routine.statusLabelKo, tone: routine.statusTone)
                     if routine.deepDrill {
                         StatusPill(text: "딥 드릴", tone: .running)
@@ -373,8 +373,8 @@ public struct SchedulesView: View {
             }
 
             if sessionScope == .standard {
-                VStack(spacing: 8) {
-                    HStack(spacing: 8) {
+                VStack(spacing: AgentFlowSpace.u2) {
+                    HStack(spacing: AgentFlowSpace.u2) {
                         Button(busy ? "처리 중…" : "지금 실행") {
                             pendingRunRoutine = routine
                         }
@@ -389,7 +389,7 @@ public struct SchedulesView: View {
                         .buttonStyle(.bordered)
                         .environment(\.isEnabled, canToggle && !busy)
                     }
-                    HStack(spacing: 8) {
+                    HStack(spacing: AgentFlowSpace.u2) {
                         Button("편집") { editingRoutine = routine }
                             .frame(maxWidth: .infinity)
                             .buttonStyle(.bordered)
@@ -624,7 +624,7 @@ public struct RoutineEditorSheetView: View {
                         }
                     }
                     if scheduleMode == "weekly" {
-                        HStack(spacing: 6) {
+                        HStack(spacing: AgentFlowSpace.u1_5) {
                             ForEach(weekdayChoices, id: \.0) { day in
                                 let active = selectedWeekdays.contains(day.0)
                                 Button(day.1) {

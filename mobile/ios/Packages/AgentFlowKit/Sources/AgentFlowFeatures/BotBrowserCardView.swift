@@ -48,7 +48,7 @@ public struct BotBrowserCardView: View {
             VStack(alignment: .leading, spacing: AgentFlowSpace.u3) {
                 HStack(spacing: AgentFlowSpace.u2) {
                     Image(systemName: "globe")
-                        .font(.system(size: 13, weight: .semibold))
+                        .font(.system(size: AgentFlowTypeSize.xxs, weight: .semibold))
                         .foregroundStyle(palette.fg2)
                     Text(UserFacingCopy.builtInBrowserTitle)
                         .font(AgentFlowFont.xxs.weight(.bold))
@@ -58,9 +58,9 @@ public struct BotBrowserCardView: View {
                 }
 
                 if let url = activity.currentUrl, !url.isEmpty {
-                    HStack(spacing: 6) {
+                    HStack(spacing: AgentFlowSpace.u1_5) {
                         Image(systemName: "lock.fill")
-                            .font(.system(size: 10, weight: .semibold))
+                            .font(.system(size: AgentFlowLegacyTypeSize.v10, weight: .semibold))
                             .foregroundStyle(palette.fg3)
                         Text(url)
                             .font(AgentFlowFont.monoSmall)
@@ -68,11 +68,11 @@ public struct BotBrowserCardView: View {
                             .lineLimit(1)
                             .truncationMode(.middle)
                     }
-                    .padding(.horizontal, 9)
-                    .padding(.vertical, 5)
+                    .padding(.horizontal, AgentFlowLegacySpace.v9)
+                    .padding(.vertical, AgentFlowLegacySpace.v5)
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .background(urlShape.fill(palette.sunk))
-                    .overlay(urlShape.strokeBorder(palette.line2, lineWidth: 1))
+                    .overlay(urlShape.strokeBorder(palette.line2, lineWidth: AgentFlowBorder.hairline))
                     .accessibilityIdentifier("bot-browser-verified-url")
                 }
 
@@ -86,7 +86,7 @@ public struct BotBrowserCardView: View {
 
                 if !activity.steps.isEmpty {
                     DisclosureGroup(isExpanded: $stepsExpanded) {
-                        VStack(alignment: .leading, spacing: 6) {
+                        VStack(alignment: .leading, spacing: AgentFlowSpace.u1_5) {
                             ForEach(activity.steps) { step in
                                 HStack(spacing: AgentFlowSpace.u2) {
                                     Circle()
@@ -107,9 +107,9 @@ public struct BotBrowserCardView: View {
                                 }
                             }
                         }
-                        .padding(.top, 4)
+                        .padding(.top, AgentFlowSpace.u1)
                     } label: {
-                        HStack(spacing: 6) {
+                        HStack(spacing: AgentFlowSpace.u1_5) {
                             Text("브라우저 단계 기록 (\(activity.steps.count))")
                                 .font(AgentFlowFont.xxs.weight(.semibold))
                                 .foregroundStyle(palette.fg2)
@@ -137,7 +137,7 @@ public struct BotBrowserCardView: View {
                 )
             )
             .overlay(TopHighlightOverlay(cornerRadius: AgentFlowRadius.xl, color: palette.hl))
-            .overlay(cardShape.strokeBorder(palette.fg.opacity(0.20), lineWidth: 1))
+            .overlay(cardShape.strokeBorder(palette.fg.opacity(0.20), lineWidth: AgentFlowBorder.hairline))
             .accessibilityIdentifier("bot-browser-authority-card")
 
             // Untrusted web extract separation (.bot-prose: 4% fg tint + dashed 22% fg border + mono + r-lg=12)
@@ -180,10 +180,10 @@ public struct BotBrowserCardView: View {
         return Text(activity.capabilities.statusLabelKo)
             .font(AgentFlowFont.xxxs.weight(.semibold))
             .foregroundStyle(textColor)
-            .padding(.horizontal, 8)
-            .padding(.vertical, 3)
+            .padding(.horizontal, AgentFlowSpace.u2)
+            .padding(.vertical, AgentFlowLegacySpace.v3)
             .background(Capsule(style: .continuous).fill(tint.opacity(0.15)))
-            .overlay(Capsule(style: .continuous).strokeBorder(tint.opacity(0.30), lineWidth: 1))
+            .overlay(Capsule(style: .continuous).strokeBorder(tint.opacity(0.30), lineWidth: AgentFlowBorder.hairline))
             .accessibilityIdentifier("bot-browser-capability-pill")
     }
 
@@ -203,13 +203,13 @@ public struct BotBrowserCardView: View {
                     Text("확대 보기")
                         .font(AgentFlowFont.xxxs.weight(.semibold))
                         .foregroundStyle(palette.fg)
-                        .padding(.horizontal, 8)
-                        .padding(.vertical, 4)
+                        .padding(.horizontal, AgentFlowSpace.u2)
+                        .padding(.vertical, AgentFlowSpace.u1)
                         .background(Capsule(style: .continuous).fill(palette.s2.opacity(0.92)))
-                        .padding(8)
+                        .padding(AgentFlowSpace.u2)
                 }
                 .background(thumbShape.fill(palette.sunk))
-                .overlay(thumbShape.strokeBorder(palette.line2, lineWidth: 1))
+                .overlay(thumbShape.strokeBorder(palette.line2, lineWidth: AgentFlowBorder.hairline))
             }
             .buttonStyle(TactileCardButtonStyle())
             .accessibilityIdentifier("bot-browser-screenshot-thumbnail")
@@ -218,7 +218,7 @@ public struct BotBrowserCardView: View {
                 .font(AgentFlowFont.xxs)
                 .foregroundStyle(palette.fg3)
         } else {
-            HStack(spacing: 8) {
+            HStack(spacing: AgentFlowSpace.u2) {
                 ProgressView().controlSize(.small)
                 Text("화면 불러오는 중… (\(String(artifactId.prefix(12))))")
                     .font(AgentFlowFont.xxs)
@@ -237,12 +237,12 @@ public struct BotBrowserCardView: View {
                 .fill(palette.ember)
                 .frame(width: 4)
             VStack(alignment: .leading, spacing: AgentFlowSpace.u2) {
-                HStack(spacing: 6) {
+                HStack(spacing: AgentFlowSpace.u1_5) {
                     Text(UserFacingCopy.needsConfirmationLabel)
                         .font(AgentFlowFont.xxxs.weight(.bold))
                         .foregroundStyle(palette.emberInk)
-                        .padding(.horizontal, 8)
-                        .padding(.vertical, 2)
+                        .padding(.horizontal, AgentFlowSpace.u2)
+                        .padding(.vertical, AgentFlowSpace.u0_5)
                         .background(Capsule(style: .continuous).fill(palette.ember))
                     Text(wall.wallKind.labelKo)
                         .font(AgentFlowFont.xxs.weight(.semibold))
@@ -286,7 +286,7 @@ public struct BotBrowserCardView: View {
         }
         .background(wallShape.fill(palette.ember.opacity(0.10)))
         .clipShape(wallShape)
-        .overlay(wallShape.strokeBorder(palette.ember.opacity(0.45), lineWidth: 1))
+        .overlay(wallShape.strokeBorder(palette.ember.opacity(0.45), lineWidth: AgentFlowBorder.hairline))
         .accessibilityIdentifier("bot-browser-wall-banner")
     }
 

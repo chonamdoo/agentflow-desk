@@ -61,7 +61,7 @@ public struct PairingFlowView: View {
                     case .permissions:
                         permissionsStep(palette: palette)
                     case .connecting:
-                        ProgressView("연결 중").frame(maxWidth: .infinity).padding(.top, 40)
+                        ProgressView("연결 중").frame(maxWidth: .infinity).padding(.top, AgentFlowLegacySpace.v40)
                     case .connected:
                         connectedStep(palette: palette)
                     case .failed(let reason):
@@ -91,7 +91,7 @@ public struct PairingFlowView: View {
 
     /// Large mockup title with the "N / 4" counter (and an optional note) under it.
     private func stepHeader(_ title: String, counter: String, note: String? = nil, palette: AgentFlowPalette) -> some View {
-        VStack(alignment: .leading, spacing: 4) {
+        VStack(alignment: .leading, spacing: AgentFlowSpace.u1) {
             Text(title).font(AgentFlowFont.display).foregroundStyle(palette.fg)
             Text(note.map { "\(counter) · \($0)" } ?? counter)
                 .font(AgentFlowFont.monoSmall).foregroundStyle(palette.fg3)
@@ -125,7 +125,7 @@ public struct PairingFlowView: View {
                     QrScannerView { code in startPairing(code) }
                         .frame(height: 240)
                         .clipShape(RoundedRectangle(cornerRadius: AgentFlowRadius.lg, style: .continuous))
-                        .overlay(RoundedRectangle(cornerRadius: AgentFlowRadius.lg, style: .continuous).strokeBorder(palette.line2, lineWidth: 1))
+                        .overlay(RoundedRectangle(cornerRadius: AgentFlowRadius.lg, style: .continuous).strokeBorder(palette.line2, lineWidth: AgentFlowBorder.hairline))
                 }
                 Text("데스크톱의 기기 연결 화면에 뜬 QR을 읽거나, 연결 주소를 붙여 넣으세요.")
                     .font(AgentFlowFont.xxs).foregroundStyle(palette.fg2)
@@ -135,7 +135,7 @@ public struct PairingFlowView: View {
                     .padding(AgentFlowSpace.u3)
                     .frame(minHeight: 44)
                     .background(RoundedRectangle(cornerRadius: AgentFlowRadius.sm, style: .continuous).fill(palette.s2))
-                    .overlay(RoundedRectangle(cornerRadius: AgentFlowRadius.sm, style: .continuous).strokeBorder(palette.line2, lineWidth: 1))
+                    .overlay(RoundedRectangle(cornerRadius: AgentFlowRadius.sm, style: .continuous).strokeBorder(palette.line2, lineWidth: AgentFlowBorder.hairline))
                 if let error = connection.state.errorMessage {
                     RefusalNoticeBanner(title: "주소를 읽지 못했습니다", detail: error)
                 }
@@ -161,7 +161,7 @@ public struct PairingFlowView: View {
                         .padding(AgentFlowSpace.u3)
                         .frame(minHeight: 44)
                         .background(RoundedRectangle(cornerRadius: AgentFlowRadius.sm, style: .continuous).fill(palette.s2))
-                        .overlay(RoundedRectangle(cornerRadius: AgentFlowRadius.sm, style: .continuous).strokeBorder(palette.line2, lineWidth: 1))
+                        .overlay(RoundedRectangle(cornerRadius: AgentFlowRadius.sm, style: .continuous).strokeBorder(palette.line2, lineWidth: AgentFlowBorder.hairline))
                     Text("연결 코드 또는 세션 토큰")
                         .font(AgentFlowFont.xxs.weight(.semibold))
                         .foregroundStyle(palette.fg3)
@@ -171,7 +171,7 @@ public struct PairingFlowView: View {
                         .padding(AgentFlowSpace.u3)
                         .frame(minHeight: 44)
                         .background(RoundedRectangle(cornerRadius: AgentFlowRadius.sm, style: .continuous).fill(palette.s2))
-                        .overlay(RoundedRectangle(cornerRadius: AgentFlowRadius.sm, style: .continuous).strokeBorder(palette.line2, lineWidth: 1))
+                        .overlay(RoundedRectangle(cornerRadius: AgentFlowRadius.sm, style: .continuous).strokeBorder(palette.line2, lineWidth: AgentFlowBorder.hairline))
                     Text("권한은 데스크톱이 연결 코드를 만들 때 정해지고, 연결 뒤 이 화면에 표시됩니다.")
                         .font(AgentFlowFont.xxs).foregroundStyle(palette.fg3)
                 }
@@ -221,10 +221,10 @@ public struct PairingFlowView: View {
                 detail: "이름이 비슷한 다른 호스트에 붙으면 승인 권한이 그쪽으로 넘어갑니다. Tailnet 이름과 기기 이름을 데스크톱 화면과 직접 대조해 주세요."
             )
             if let code = PairingVerification.comparison(for: payload) {
-                VStack(spacing: 6) {
+                VStack(spacing: AgentFlowSpace.u1_5) {
                     Text("데스크톱에 표시된 코드").font(AgentFlowFont.xxs).foregroundStyle(palette.fg3)
                     Text(code)
-                        .font(.system(size: 30, weight: .bold, design: .monospaced))
+                        .font(.system(size: AgentFlowLegacyTypeSize.v30, weight: .bold, design: .monospaced))
                         .tracking(3.5)
                         .foregroundStyle(palette.fg)
                     Text("두 화면의 코드가 같아야 합니다")
@@ -315,10 +315,10 @@ public struct PairingFlowView: View {
             ForEach(Array(blockedRows.enumerated()), id: \.offset) { index, row in
                 HStack(spacing: AgentFlowSpace.u3) {
                     Image(systemName: "xmark")
-                        .font(.system(size: 12, weight: .bold))
+                        .font(.system(size: AgentFlowTypeSize.xxxs, weight: .bold))
                         .foregroundStyle(palette.failed)
                         .accessibilityHidden(true)
-                    VStack(alignment: .leading, spacing: 2) {
+                    VStack(alignment: .leading, spacing: AgentFlowSpace.u0_5) {
                         Text(row.0)
                             .font(AgentFlowFont.xxs.weight(.semibold))
                             .foregroundStyle(palette.fg)
@@ -328,8 +328,8 @@ public struct PairingFlowView: View {
                     }
                     Spacer(minLength: 0)
                 }
-                .padding(.horizontal, 15)
-                .padding(.vertical, 11)
+                .padding(.horizontal, AgentFlowLegacySpace.v15)
+                .padding(.vertical, AgentFlowLegacySpace.v11)
                 if index < blockedRows.count - 1 {
                     Rectangle().fill(palette.line).frame(height: 1)
                 }
@@ -480,11 +480,11 @@ public struct PairingFlowView: View {
     }
 
     private func failureCard(_ reason: PairingFailureReason, palette: AgentFlowPalette) -> some View {
-        VStack(alignment: .leading, spacing: 4) {
+        VStack(alignment: .leading, spacing: AgentFlowSpace.u1) {
             Text(reason.titleKo).font(AgentFlowFont.ui.weight(.semibold)).foregroundStyle(palette.fg)
             Text(reason.detailKo).font(AgentFlowFont.xxs).foregroundStyle(palette.fg2)
         }
-        .padding(13)
+        .padding(AgentFlowLegacySpace.v13)
         .frame(maxWidth: .infinity, alignment: .leading)
         .agentFlowCard(
             cornerRadius: AgentFlowRadius.xl,
@@ -630,7 +630,7 @@ private struct DeviceRowContent: View {
         #endif
         let palette = AgentFlowPalette.resolved(for: colorScheme)
         HStack {
-            VStack(alignment: .leading, spacing: 2) {
+            VStack(alignment: .leading, spacing: AgentFlowSpace.u0_5) {
                 Text(row.title)
                     .font(AgentFlowFont.ui.weight(.semibold)).foregroundStyle(palette.fg)
                 if let scope = row.scopeLabel {

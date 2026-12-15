@@ -830,7 +830,7 @@ private struct HomeProjectRequestCardView: View {
                 ProgressView()
                     .controlSize(.small)
                     .tint(palette.running)
-                VStack(alignment: .leading, spacing: 2) {
+                VStack(alignment: .leading, spacing: AgentFlowSpace.u0_5) {
                     Text("\(targetLabel) PM에게 요청 전달 중")
                         .font(AgentFlowFont.ui.weight(.semibold))
                         .foregroundStyle(palette.fg)
@@ -844,7 +844,7 @@ private struct HomeProjectRequestCardView: View {
             .padding(.horizontal, AgentFlowSpace.u3)
             .padding(.vertical, AgentFlowSpace.u2)
             .background(cardShape.fill(palette.s1))
-            .overlay(cardShape.strokeBorder(palette.line, lineWidth: 1))
+            .overlay(cardShape.strokeBorder(palette.line, lineWidth: AgentFlowBorder.hairline))
             .padding(.horizontal, AgentFlowSpace.u4)
             .accessibilityElement(children: .contain)
             .accessibilityIdentifier("home-project-request-sending")
@@ -912,7 +912,7 @@ private struct HomeProjectRequestCardView: View {
                                 )
                                 .overlay(
                                     RoundedRectangle(cornerRadius: AgentFlowRadius.md, style: .continuous)
-                                        .strokeBorder(palette.line2, lineWidth: 1)
+                                        .strokeBorder(palette.line2, lineWidth: AgentFlowBorder.hairline)
                                 )
                                 .frame(minWidth: 44, minHeight: 44)
                                 .contentShape(Rectangle())
@@ -949,7 +949,7 @@ private struct HomeProjectRequestCardView: View {
             }
             .padding(AgentFlowSpace.u3)
             .background(cardShape.fill(palette.s1))
-            .overlay(cardShape.strokeBorder(palette.needs.opacity(0.42), lineWidth: 1))
+            .overlay(cardShape.strokeBorder(palette.needs.opacity(0.42), lineWidth: AgentFlowBorder.hairline))
             .padding(.horizontal, AgentFlowSpace.u4)
             .accessibilityElement(children: .contain)
             .accessibilityIdentifier("home-project-ambiguity-card")
@@ -958,7 +958,7 @@ private struct HomeProjectRequestCardView: View {
                 Image(systemName: "checkmark.circle.fill")
                     .font(AgentFlowFont.title)
                     .foregroundStyle(palette.done)
-                VStack(alignment: .leading, spacing: 2) {
+                VStack(alignment: .leading, spacing: AgentFlowSpace.u0_5) {
                     Text("\(projectName) PM에게 요청을 전달했어요")
                         .font(AgentFlowFont.ui.weight(.semibold))
                         .foregroundStyle(palette.fg)
@@ -994,7 +994,7 @@ private struct HomeProjectRequestCardView: View {
             .padding(.horizontal, AgentFlowSpace.u3)
             .padding(.vertical, AgentFlowSpace.u2)
             .background(cardShape.fill(palette.s1))
-            .overlay(cardShape.strokeBorder(palette.done.opacity(0.38), lineWidth: 1))
+            .overlay(cardShape.strokeBorder(palette.done.opacity(0.38), lineWidth: AgentFlowBorder.hairline))
             .padding(.horizontal, AgentFlowSpace.u4)
             .accessibilityElement(children: .contain)
             .accessibilityIdentifier("home-project-request-delivered")
@@ -1003,7 +1003,7 @@ private struct HomeProjectRequestCardView: View {
                 Image(systemName: "exclamationmark.circle.fill")
                     .font(AgentFlowFont.title)
                     .foregroundStyle(palette.failed)
-                VStack(alignment: .leading, spacing: 2) {
+                VStack(alignment: .leading, spacing: AgentFlowSpace.u0_5) {
                     Text("\(targetLabel) 요청을 전달하지 못했어요")
                         .font(AgentFlowFont.ui.weight(.semibold))
                         .foregroundStyle(palette.failed)
@@ -1027,7 +1027,7 @@ private struct HomeProjectRequestCardView: View {
             .padding(.horizontal, AgentFlowSpace.u3)
             .padding(.vertical, AgentFlowSpace.u2)
             .background(cardShape.fill(palette.s1))
-            .overlay(cardShape.strokeBorder(palette.failed.opacity(0.40), lineWidth: 1))
+            .overlay(cardShape.strokeBorder(palette.failed.opacity(0.40), lineWidth: AgentFlowBorder.hairline))
             .padding(.horizontal, AgentFlowSpace.u4)
             .accessibilityElement(children: .contain)
             .accessibilityIdentifier("home-project-request-error")
