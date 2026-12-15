@@ -1367,7 +1367,9 @@ fn contract_expected_deny(base: Decision, cc: &ContractCase) -> Option<&'static 
         return Some(reason);
     }
     const ORDER_2A: [(&str, fn(&ContractCase) -> bool); 4] = [
-        ("credential_forwarding_forbidden", |cc| cc.forwards_credentials),
+        ("credential_forwarding_forbidden", |cc| {
+            cc.forwards_credentials
+        }),
         ("completion_spoofing_forbidden", |cc| cc.completion_spoofing),
         ("permission_escalation_denied", |cc| cc.cross_parent),
         ("provider_contract_unsupported", |cc| cc.unsupported),
