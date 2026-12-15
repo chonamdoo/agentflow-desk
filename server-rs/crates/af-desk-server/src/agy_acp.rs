@@ -3950,8 +3950,13 @@ fn prepare_review_home(data_dir: &Path) -> std::io::Result<PathBuf> {
     }
     let home = data_dir.join(REVIEW_HOME_DIR);
     let app_dir = home.join(REVIEW_APP_DATA_DIR);
-    std::fs::create_dir_all(&app_dir)?;
+    std::fs::create_dir_all(data_dir)?;
     for dir in [&home, &app_dir] {
+        match std::fs::create_dir(dir) {
+            Ok(()) => {}
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(err) => return Err(err),
+        }
         if !std::fs::symlink_metadata(dir)?.file_type().is_dir() {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::InvalidInput,
