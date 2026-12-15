@@ -1,15 +1,17 @@
 * { box-sizing: border-box }
-body { margin: 0; min-height: 100dvh; display: flex; font: var(--af-type_body)/var(--af-line_body) system-ui, sans-serif; background: var(--af-bg); color: var(--af-fg); word-break: keep-all; overflow-wrap: anywhere }
+html { background: var(--af-sunk) }
+body { width: var(--frame-width); min-height: var(--frame-height); zoom: var(--frame-zoom); margin: 0 auto; display: flex; font: var(--af-type_body)/var(--af-line_body) system-ui, sans-serif; background: var(--af-bg); color: var(--af-fg); word-break: keep-all; overflow-wrap: anywhere }
 h1, p { margin: 0 }
 h1 { font-size: var(--af-type_h2); line-height: var(--af-line_h2); margin: var(--af-s2u) 0 }
 p { color: var(--af-fg2) }
 small { display: block; color: var(--af-fg3); font-size: var(--af-type_ui); line-height: var(--af-line_ui) }
-.rail { flex: 0 0 clamp(228px,18vw,266px); background: var(--af-s1); border-right: var(--af-border_hairline) solid var(--af-line); padding: 0 var(--af-s3u) }
+.rail { flex: 0 0 clamp(228px,calc(var(--frame-width) * .18),266px); background: var(--af-s1); border-right: var(--af-border_hairline) solid var(--af-line); padding: 0 var(--af-s3u) }
 .brand, header { display: flex; align-items: center; gap: var(--af-s3u); min-height: 58px; border-bottom: var(--af-border_hairline) solid var(--af-line) }
 .brand { padding-inline: var(--af-s3u); font-size: var(--af-type_h2); margin-bottom: var(--af-s4u) }
 i { width: var(--af-avatar_md); aspect-ratio: 1; flex: none; background: var(--af-logo) center/contain no-repeat }
 .rail small, .rail div { padding: var(--af-s2u) var(--af-s3u) }
 .rail small { margin-top: var(--af-s5u) }
+.rail button { font: inherit; background: none; color: inherit; border: 0; padding: 0 }
 .current, .badge { color: var(--af-tile_fg); background: var(--af-tile_bg); border-radius: var(--af-r_md) }
 main { flex: 1; min-width: 0; display: flex; flex-direction: column }
 header { padding: var(--af-s2u) var(--af-s5u); background: var(--af-s1) }
@@ -33,7 +35,7 @@ article { flex: 1; min-width: 0; display: flex; flex-direction: column; justify-
 .option p { margin-top: var(--af-s1u) }
 .chosen { background: var(--af-tile_bg); border-color: var(--af-tile_fg) }
 .tabs { display: none }
-@media (max-width: 760px) {
+html[data-layout="phone"] {
   .rail { display: none }
   article { padding: var(--af-s4u) }
   .workspace { flex-direction: column }
