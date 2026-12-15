@@ -16,6 +16,7 @@ import {
   AlertDialogHeader,
   AlertDialogTitle,
 } from "@/components/ui/alert-dialog";
+import { Button } from "@/components/ui/button";
 import { ApiRequestError, useClient } from "@/lib/api";
 import { statusTone } from "@/lib/format";
 import { useI18n } from "@/lib/i18n";
@@ -616,7 +617,7 @@ export function ProjectGroup({
       {...drag?.listeners}
       className={cn(
         rowBase,
-        "group/head pr-1 pointer-coarse:h-auto pointer-coarse:min-h-11 pointer-coarse:gap-0",
+        "group/head pr-[var(--s1u)] has-[a:focus-visible]:outline-solid has-[a:focus-visible]:outline-[length:var(--border-thick)] has-[a:focus-visible]:outline-[var(--ring)] has-[a:focus-visible]:outline-offset-[var(--s0_5u)] pointer-coarse:flex-wrap pointer-coarse:gap-0",
         active && rowActive,
       )}
     >
@@ -651,20 +652,27 @@ export function ProjectGroup({
       <Link
         to="/projects/$projectId"
         params={{ projectId: project.id }}
-        className="flex min-w-0 flex-1 items-center gap-2 text-left outline-none pointer-coarse:min-h-11 pointer-coarse:flex-wrap pointer-coarse:gap-1"
+        className={cn(
+          "flex min-w-0 flex-1 items-center gap-[var(--s2u)] text-left outline-none pointer-coarse:min-h-[var(--sz-control-lg)] pointer-coarse:basis-auto pointer-coarse:flex-wrap pointer-coarse:gap-[var(--s1u)]",
+          hasChildTasks && "pointer-coarse:max-w-[calc(100%-var(--sz-control-lg))]",
+        )}
       >
-        <Folder className="size-4 shrink-0" />
-        <span className="min-w-0 flex-1 truncate font-medium" title={project.name}>
-          {project.name}
+        <span className="flex min-w-0 flex-1 items-center gap-[var(--s2u)] pointer-coarse:basis-auto pointer-coarse:gap-[var(--s1u)]">
+          <Folder className="size-[var(--sz-icon-md)] shrink-0" />
+          <span className="min-w-0 flex-1 truncate font-medium" title={project.name}>
+            {project.name}
+          </span>
         </span>
         {renderStatusPill()}
       </Link>
       <div
         onPointerDown={(e) => e.stopPropagation()}
-        className="pointer-events-none absolute top-1/2 right-1 flex -translate-y-1/2 items-center gap-0.5 rounded-md bg-[var(--s2,var(--sidebar-accent))] pl-1 opacity-0 transition-opacity group-hover/head:pointer-events-auto group-hover/head:opacity-100 focus-within:pointer-events-auto focus-within:opacity-100 has-[[data-state=open]]:pointer-events-auto has-[[data-state=open]]:opacity-100 pointer-coarse:static pointer-coarse:pointer-events-auto pointer-coarse:shrink-0 pointer-coarse:translate-y-0 pointer-coarse:bg-transparent pointer-coarse:opacity-100 touch:pointer-events-auto touch:opacity-100"
+        className="pointer-events-none absolute top-1/2 right-[var(--s1u)] flex -translate-y-1/2 items-center gap-[var(--s0_5u)] rounded-[var(--r-md)] bg-[var(--s2,var(--sidebar-accent))] pl-[var(--s1u)] opacity-0 transition-opacity group-hover/head:pointer-events-auto group-hover/head:opacity-100 focus-within:pointer-events-auto focus-within:opacity-100 has-[[data-state=open]]:pointer-events-auto has-[[data-state=open]]:opacity-100 pointer-coarse:static pointer-coarse:pointer-events-auto pointer-coarse:ml-auto pointer-coarse:shrink-0 pointer-coarse:translate-y-0 pointer-coarse:bg-transparent pointer-coarse:opacity-100 touch:pointer-events-auto touch:opacity-100"
       >
-        <button
+        <Button
           type="button"
+          variant="ghost"
+          size="icon-xs"
           data-testid={`sidebar-project-new-task-${project.id}`}
           title={t("project.newSession")}
           aria-label={`${project.name} ${t("project.newSession")}`}
@@ -674,12 +682,14 @@ export function ProjectGroup({
             toggleProject(project.id, true);
             void navigate({ to: "/projects/$projectId/new", params: { projectId: project.id } });
           }}
-          className="flex size-6 items-center justify-center rounded-sm text-muted-foreground transition-colors hover:bg-[var(--s3,var(--accent))] hover:text-foreground focus-visible:ring-2 focus-visible:ring-sidebar-ring focus-visible:outline-none"
+          className="text-muted-foreground hover:bg-[var(--s3)] hover:text-foreground"
         >
-          <Plus className="size-3.5" />
-        </button>
-        <button
+          <Plus className="size-[var(--s3_5u)]" />
+        </Button>
+        <Button
           type="button"
+          variant="ghost"
+          size="icon-xs"
           data-testid={`sidebar-project-delete-${project.id}`}
           title="프로젝트 삭제"
           aria-label={`${project.name} 삭제`}
@@ -688,16 +698,16 @@ export function ProjectGroup({
             e.stopPropagation();
             setArchiving(true);
           }}
-          className="flex size-6 items-center justify-center rounded-sm text-muted-foreground transition-colors hover:bg-destructive/15 hover:text-destructive focus-visible:ring-2 focus-visible:ring-sidebar-ring focus-visible:outline-none"
+          className="text-muted-foreground hover:bg-destructive/15 hover:text-destructive"
         >
-          <Trash2 className="size-3.5" />
-        </button>
+          <Trash2 className="size-[var(--s3_5u)]" />
+        </Button>
         {entries.length > 0 && (
           <RowMenuButton
             menu={menu}
             entries={entries}
             label={`${project.name} actions`}
-            className="pointer-coarse:size-11 touch:size-11"
+            className="pointer-coarse:size-[var(--sz-control-lg)] touch:size-[var(--sz-control-lg)]"
           />
         )}
       </div>

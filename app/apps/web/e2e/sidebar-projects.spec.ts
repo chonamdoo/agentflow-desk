@@ -81,3 +81,100 @@ test("sidebar keeps the active project, filters pinned rows and restores the old
     await server.stop();
   }
 });
+
+test.describe("project rail on touch screens", () => {
+  test.use({ hasTouch: true });
+
+  test("keeps project names readable and separates add, task, delete and menu targets", async ({
+    page,
+  }, testInfo) => {
+    const server = await startE2eServer({ useAfStub: true });
+    try {
+      await page.setViewportSize({ width: 1280, height: 800 });
+      await page.goto(server.launchUrl);
+      const headers = { authorization: `Bearer ${server.token}` };
+      const setup = await page.request.post(`${server.url}/api/setup/complete`, {
+        headers,
+        data: {},
+      });
+      expect(setup.ok()).toBe(true);
+      const name = "예산 관리 서비스";
+      const path = join(server.userHome, name);
+      mkdirSync(path);
+      const created = await page.request.post(`${server.url}/api/projects`, {
+        headers,
+        data: { source: { type: "local", path } },
+      });
+      expect(created.ok()).toBe(true);
+      const { project } = await created.json();
+      await page.goto(server.url);
+      const sidebar = page.getByTestId("app-sidebar");
+      const add = sidebar.getByRole("button", { name: /^(Add project|프로젝트 추가)$/ });
+      const title = sidebar.getByTitle(name, { exact: true });
+      const task = sidebar.getByTestId(`sidebar-project-new-task-${project.id}`);
+      const remove = sidebar.getByTestId(`sidebar-project-delete-${project.id}`);
+      const more = sidebar.getByRole("button", { name: `${name} actions` });
+      for (const width of [1280, 360]) {
+        if (width === 360) {
+          await page.setViewportSize({ width, height: 800 });
+          await page.getByTestId("mobile-nav-button").click();
+        }
+        await expect(title).toBeVisible();
+        await add.scrollIntoViewIfNeeded();
+        await page.evaluate(() => document.fonts.ready);
+        await sidebar.screenshot({
+          path: testInfo.outputPath(`rail-${width}.png`),
+          animations: "disabled",
+        });
+        const label = await title.evaluate((element) => ({
+          width: element.clientWidth,
+          content: element.scrollWidth,
+        }));
+        expect(label.width).toBeGreaterThanOrEqual(label.content);
+        const header = await add.evaluate((button) => {
+          const bounds = button.getBoundingClientRect();
+          const parent = button.parentElement?.getBoundingClientRect();
+          if (!parent) return false;
+          return bounds.top >= parent.top && bounds.bottom <= parent.bottom;
+        });
+        expect(header).toBe(true);
+        for (const button of [add, task, remove, more]) {
+          await button.scrollIntoViewIfNeeded();
+          await expect(button).toBeInViewport({ ratio: 1 });
+          const target = await button.evaluate((element) => {
+            const { x, y, width, height } = element.getBoundingClientRect();
+            const hit = document.elementFromPoint(x + width / 2, y + height / 2);
+            return { width, height, reachable: element.contains(hit) };
+          });
+          expect(target.width).toBeGreaterThanOrEqual(44);
+          expect(target.height).toBeGreaterThanOrEqual(44);
+          expect(target.reachable).toBe(true);
+        }
+        if (width === 1280) {
+          const link = sidebar.getByRole("link", { name });
+          await task.focus();
+          await page.keyboard.press("Shift+Tab");
+          await expect(link).toBeFocused();
+          const row = link.locator("..");
+          await expect(row).toHaveCSS("outline-style", "solid");
+          await page.keyboard.press("Tab");
+          await expect(task).toBeFocused();
+          await link.tap();
+          await expect(page).toHaveURL(`${server.url}/projects/${project.id}`);
+          await expect(link).toHaveCSS("outline-style", "none");
+          await expect(row).toHaveCSS("outline-style", "none");
+        }
+        await more.tap();
+        await expect(page.getByRole("menuitem", { name: "프로젝트 삭제" })).toBeVisible();
+        await page.keyboard.press("Escape");
+        await add.tap();
+        await expect(
+          page.getByRole("dialog", { name: /Add a project|프로젝트 추가/ }),
+        ).toBeVisible();
+        await page.keyboard.press("Escape");
+      }
+    } finally {
+      await server.stop();
+    }
+  });
+});
