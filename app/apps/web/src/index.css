@@ -3541,7 +3541,23 @@
   .message-tools button[data-composer-picker="model"] {
     max-width: min(206px, 100%);
     gap: calc(var(--s2u) - var(--box-stroke));
-    padding-inline: var(--control-gap);
+    padding-inline: var(--control-gap) var(--s3u);
+  }
+
+  .message-role-options {
+    flex: 1;
+    min-width: 0;
+  }
+
+  .message-role-options button[data-composer-picker="model"] {
+    flex: 1 1 var(--sz-control-lg);
+    container: role-model / inline-size;
+  }
+
+  @container role-model (width < 8rem) {
+    [data-model-meta] {
+      display: none;
+    }
   }
 
   .message-tools button[data-composer-picker="permissions"] {
