@@ -83,6 +83,24 @@ impl Registry {
         Ok(registry)
     }
 
+    pub(crate) fn verified_public_id(db: &DeskDb, stored: &str) -> Result<Option<String>, DbError> {
+        let Some(dir) = db.data_dir() else {
+            return Ok(None);
+        };
+        let Some(rows) = ProjectionReader::for_data_dir(dir).registered_projects()? else {
+            return Ok(None);
+        };
+        let registry = Self::from_rows(db, rows.into_iter(), true)?;
+        if let Some(public) = registry.public.get(stored) {
+            return Ok(Some(public.clone()));
+        }
+        Ok(registry
+            .projects
+            .into_iter()
+            .find(|p| p.id == stored)
+            .map(|p| p.id))
+    }
+
     fn local(db: &DeskDb, archived: bool) -> Result<Self, DbError> {
         Ok(Self {
             projects: db.list_projects(archived)?,

@@ -10,7 +10,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use af_desk_db::{ConsumeSessionToolApprovalInput, DeskDb};
 use af_desk_server::agy_acp::permission_outcome_for_policy;
 use af_desk_server::config::{Config, HostMode};
-use af_desk_server::server::{RunningServer, spawn_server};
+use af_desk_server::server::{RunningServer, spawn_server_without_af_projector};
 use af_desk_server::session_runner::{ToolProfile, TurnPermissionPolicy};
 use bytes::Bytes;
 use http::header::{AUTHORIZATION, CONTENT_TYPE, HOST};
@@ -228,6 +228,8 @@ for raw in sys.stdin:
     if method == "initialize":
         send({"jsonrpc": "2.0", "id": rid, "result": {"protocolVersion": 1}})
     elif method == "session/new":
+        with open(sys.argv[0] + ".session-cwd", "w", encoding="utf-8") as receipt:
+            receipt.write(msg["params"]["cwd"])
         send({
             "jsonrpc": "2.0",
             "id": rid,
@@ -321,7 +323,7 @@ impl ApprovalFixture {
         fs::create_dir_all(&lock_dir).expect("mkdir lock");
         fs::create_dir_all(&workspace).expect("mkdir workspace");
 
-        let server = spawn_server(
+        let server = spawn_server_without_af_projector(
             Config {
                 host: "127.0.0.1".to_string(),
                 port: 0,
@@ -514,13 +516,35 @@ async fn claude_supervised_stdio_approve_executes_and_deny_blocks_with_permissio
     let sid = fx
         .create_supervised_session_for_project("claude", Some(project_id))
         .await;
+    let public_id = "approval-fixture-public";
+    let stored_path = fx
+        .server
+        .state()
+        .db
+        .as_ref()
+        .unwrap()
+        .get_project(project_id)
+        .unwrap()
+        .path;
+    let applied = af_desk_db::ProjectionWriter::for_data_dir(&fx.data_dir)
+        .apply_snapshot_value(&json!({
+            "schema": "af-board/1", "projects": [{"id": public_id, "path": stored_path, "board": {"runs": []}}]
+        }))
+        .unwrap();
+    assert!(applied.is_complete());
     fs::rename(&fx.workspace, fx.root.join("moved")).unwrap();
     fx.send_message(&sid, "run two tools").await;
 
     let edit_card = fx.wait_pending_approval(&sid, "Edit").await;
     assert_eq!(edit_card["riskLevel"], "medium");
     assert_eq!(edit_card["mobileApprovable"], true);
-    assert_eq!(edit_card["projectId"], project_id);
+    assert_ne!(project_id, public_id);
+    assert_eq!(edit_card["projectId"], public_id);
+    fs::rename(
+        fx.data_dir.join("projection.db"),
+        fx.root.join("saved-projection.db"),
+    )
+    .unwrap();
     let process: Value = serde_json::from_slice(&fs::read(&argv_log).unwrap()).unwrap();
     let effective_cwd = fs::canonicalize(edit_card["executionCwd"].as_str().unwrap()).unwrap();
     assert_eq!(effective_cwd, Path::new(process["cwd"].as_str().unwrap()));
@@ -541,6 +565,11 @@ async fn claude_supervised_stdio_approve_executes_and_deny_blocks_with_permissio
     assert_eq!(st, StatusCode::OK, "approve edit: {dec}");
 
     let bash_card = fx.wait_pending_approval(&sid, "Bash").await;
+    assert!(
+        bash_card.get("projectId").is_none(),
+        "missing registry must not leak the storage ID"
+    );
+    assert_eq!(bash_card["executionCwd"], edit_card["executionCwd"]);
     assert_eq!(bash_card["riskLevel"], "high");
     assert_eq!(bash_card["mobileApprovable"], false);
     let bash_aid = bash_card["approvalId"].as_str().unwrap();
@@ -904,7 +933,9 @@ async fn agy_acp_supervised_approve_executes_once_and_deny_blocks() {
     let edit_card = fx.wait_pending_approval(&sid, "Edit").await;
     assert_eq!(edit_card["provider"], "agy");
     assert_eq!(edit_card["riskLevel"], "medium");
-    assert_eq!(edit_card["executionCwd"].as_str(), fx.workspace.to_str());
+    let received = fs::read_to_string(stage.join("bin/agy.session-cwd")).unwrap();
+    assert_eq!(Path::new(&received), fx.workspace);
+    assert_eq!(edit_card["executionCwd"].as_str(), Some(received.as_str()));
     assert!(edit_card.get("projectId").is_none());
     let (st_ok, _) = send_json(
         fx.port,

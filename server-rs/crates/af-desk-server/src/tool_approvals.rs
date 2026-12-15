@@ -302,6 +302,15 @@ impl TurnToolApprovalContext {
             tool_name,
             input.tool_input,
         );
+        let project_id = match self.project_id.clone() {
+            Some(id) => run_db(&self.db, move |db| {
+                crate::features::read_api::registry::Registry::verified_public_id(db, &id)
+            })
+            .await
+            .ok()
+            .flatten(),
+            None => None,
+        };
         let ttl = self.broker.effective_ttl();
         let now = Utc::now();
         let created_at = now.to_rfc3339();
@@ -312,7 +321,7 @@ impl TurnToolApprovalContext {
         let (registration, waiter_rx) = self.broker.register_waiter(
             &approval_id,
             LiveTarget {
-                project_id: self.project_id.clone(),
+                project_id,
                 execution_cwd: self
                     .execution_cwd
                     .as_deref()
@@ -925,22 +934,8 @@ fn list_approvals(
     broker: &ToolApprovalBroker,
     session: Option<&str>,
     status: Option<&str>,
-    now: &str,
 ) -> Result<Vec<ListedApproval>, af_desk_db::DbError> {
-    let mut rows = broker.listed(db.list_session_tool_approvals(session, status, now)?);
-    if rows.iter().any(|row| row.target.project_id.is_some()) {
-        let registry = crate::features::read_api::registry::Registry::aliases(db).ok();
-        for row in &mut rows {
-            if let Some(registry) = &registry {
-                if let Some(id) = &mut row.target.project_id {
-                    registry.public_id(id);
-                }
-            } else {
-                row.target.project_id = None;
-            }
-        }
-    }
-    Ok(rows)
+    Ok(broker.listed(db.list_session_tool_approvals(session, status, &Utc::now().to_rfc3339())?))
 }
 
 pub async fn handle_route(
@@ -964,7 +959,6 @@ pub async fn handle_route(
             .filter(|s| !s.is_empty())
             .map(ToString::to_string)
             .or_else(|| Some(TOOL_APPROVAL_STATUS_PENDING.to_string()));
-        let now_rfc = Utc::now().to_rfc3339();
         let broker = Arc::clone(&ctx.state.tool_approvals);
         let res = run_db(ctx.db, move |d| {
             list_approvals(
@@ -972,7 +966,6 @@ pub async fn handle_route(
                 &broker,
                 session_filter.as_deref(),
                 status_filter.as_deref(),
-                &now_rfc,
             )
         })
         .await;
@@ -1022,16 +1015,9 @@ pub async fn handle_route(
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
                 .map(ToString::to_string);
-            let now_rfc = Utc::now().to_rfc3339();
             let broker = Arc::clone(&ctx.state.tool_approvals);
             let res = run_db(ctx.db, move |d| {
-                list_approvals(
-                    d,
-                    &broker,
-                    Some(&session_id),
-                    status_filter.as_deref(),
-                    &now_rfc,
-                )
+                list_approvals(d, &broker, Some(&session_id), status_filter.as_deref())
             })
             .await;
             return Some(match res {
