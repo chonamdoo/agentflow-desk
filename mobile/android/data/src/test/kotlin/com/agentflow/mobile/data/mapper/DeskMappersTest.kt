@@ -73,7 +73,10 @@ class DeskMappersTest {
 
     @Test
     fun activeBotIsAvailableUntilARunStarts() {
-        assertEquals(CardState.IDLE, DeskMappers.mapBot(BotDto("b", state = "active")).cardState)
+        val missingSlug = DeskMappers.mapBot(BotDto("b", state = "active"))
+        assertEquals(CardState.IDLE, missingSlug.cardState)
+        assertFalse(missingSlug.hasServerSlug)
+        assertTrue(DeskMappers.mapBot(BotDto("b", slug = "b", state = "active")).hasServerSlug)
         assertEquals(CardState.WORKING, DeskMappers.mapBot(BotDto("b", state = "running")).cardState)
     }
 

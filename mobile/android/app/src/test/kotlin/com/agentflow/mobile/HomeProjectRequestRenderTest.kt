@@ -4,7 +4,9 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.height
 import androidx.compose.ui.input.key.Key
 import androidx.compose.ui.semantics.SemanticsActions
+import androidx.compose.ui.test.assertIsEnabled
 import androidx.compose.ui.test.assertIsFocused
+import androidx.compose.ui.test.assertIsNotEnabled
 import androidx.compose.ui.test.assertIsSelected
 import androidx.compose.ui.test.performImeAction
 import androidx.compose.ui.test.performKeyInput
@@ -32,6 +34,10 @@ import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.unit.dp
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowTheme
+import com.agentflow.mobile.core.model.AgentHueSlot
+import com.agentflow.mobile.core.model.BotCharacterState
+import com.agentflow.mobile.core.model.BotSummary
+import com.agentflow.mobile.core.model.CardState
 import com.agentflow.mobile.core.model.DeskSnapshot
 import com.agentflow.mobile.core.model.EstopState
 import com.agentflow.mobile.core.model.HomeProjectCandidate
@@ -58,7 +64,7 @@ class HomeProjectRequestRenderTest {
     @get:Rule
     val composeRule = createComposeRule()
 
-    private fun loadedHome(): HomeUiState =
+    private fun loadedHome(bots: List<BotSummary> = emptyList()): HomeUiState =
         HomeUiState(
             activeHost = HostProfile(
                 id = "host-1",
@@ -71,7 +77,7 @@ class HomeProjectRequestRenderTest {
                 serverVersion = "0.7.12",
                 generatedAt = "2026-12-09T00:00:00Z",
                 estop = EstopState(active = false),
-                bots = emptyList(),
+                bots = bots,
                 approvals = emptyList(),
                 rooms = emptyList(),
                 boardCards = emptyList(),
@@ -147,6 +153,94 @@ class HomeProjectRequestRenderTest {
         assertEquals(null, state.selectedProjectId)
         composeRule.runOnIdle { state = state.copy(selectedProjectId = "removed") }
         composeRule.onNodeWithText("받는 곳 다시 선택").assertIsDisplayed().assertHasClickAction()
+    }
+
+    @Test
+    fun onlyAnUnambiguousHomeMentionPreparesADraftAndRequiresExplicitSend() {
+        val bot = BotSummary(
+            botId = "id-a", slug = "alpha", displayName = "조사 담당", role = "helper",
+            cardState = CardState.IDLE, characterState = BotCharacterState.IDLE,
+            hueSlot = AgentHueSlot.SLOT_1, policyEpoch = 1, stateRaw = "active", hasServerSlug = true,
+        )
+        val choice = "@alpha"
+        val sent = mutableListOf<Pair<String?, String>>()
+        var home by mutableStateOf(loadedHome())
+        var state by mutableStateOf(BriefingUiState(sessionId = "sess-orch-1", input = "@"))
+        var stopped by mutableStateOf(false)
+        composeRule.setContent {
+            AgentFlowTheme(darkTheme = true) {
+                BriefingScreen(
+                    home = home, state = state,
+                    unreadCount = 0, pendingConfirmCount = 0, estopActive = stopped, nowMs = 1_733_700_000_000L,
+                    onEdit = { state = BriefingReducer.edit(state, it) }, onSend = { sent.add(it to state.input) },
+                    onRetry = {}, onOpenSettings = {}, onOpenNotifications = {},
+                    onOpenHalt = {}, onOpenPairing = {}, onOpenApprovals = {}, activeScope = "mobile:standard",
+                    projects = sampleProjects,
+                )
+            }
+        }
+        val candidate = composeRule.onNodeWithText(choice)
+        candidate.assertDoesNotExist()
+        home = loadedHome(listOf(bot))
+        candidate.assertIsDisplayed()
+        val suggestions = composeRule.onNodeWithTag("home-bot-mentions")
+        val composer = composeRule.onNodeWithTag("composer-container")
+        assertEquals(composer.fetchSemanticsNode().boundsInRoot.width, suggestions.fetchSemanticsNode().boundsInRoot.width)
+        home = loadedHome(List(8) { bot.copy(botId = "bot-$it", slug = "bot-$it", displayName = "봇 $it") })
+        suggestions.performScrollToNode(hasText("@bot-7"))
+        composeRule.onNodeWithText("@bot-7").assertIsDisplayed().assertHasClickAction()
+        home = loadedHome(listOf(bot))
+        for (text in listOf("`태그`\n@", "me@example.com\n@조", "```\n`\n```\n@", "`@other` @a")) {
+            state = state.copy(input = text)
+            candidate.assertIsDisplayed()
+        }
+        state = state.copy(input = "@")
+        for (other in listOf(
+            bot.copy(stateRaw = "paused"),
+            bot.copy(hasServerSlug = false),
+        )) {
+            home = loadedHome(listOf(other))
+            candidate.assertDoesNotExist()
+        }
+        home = loadedHome(listOf(bot, bot.copy(botId = "b", slug = "other", displayName = "AL PHA")))
+        candidate.assertDoesNotExist()
+        home = loadedHome(listOf(bot)).copy(connectionLost = true)
+        candidate.assertDoesNotExist()
+        val loaded = loadedHome(listOf(bot))
+        home = loaded.copy(activeHost = loaded.activeHost?.copy(scope = "mobile:readonly"))
+        candidate.assertDoesNotExist()
+        home = loaded
+        stopped = true
+        candidate.assertDoesNotExist()
+        stopped = false
+        state = state.copy(selectedProjectId = "p-alpha-1")
+        candidate.assertDoesNotExist()
+        state = state.copy(selectedProjectId = null)
+        for (text in listOf("/pm Alpha @", "me@a", "@first @", "`code @", "```\n@", "```\n`\n@", "@alpha\n")) {
+            state = state.copy(input = text)
+            candidate.assertDoesNotExist()
+        }
+        state = state.copy(input = "진행 확인 @조사")
+        candidate.assertIsDisplayed().assertHeightIsAtLeast(48.dp).performClick()
+        composeRule.waitForIdle()
+        assertEquals("진행 확인 @alpha ", state.input)
+        assertEquals(0, sent.size)
+        home = loadedHome(listOf(bot.copy(botId = "replacement")))
+        val send = composeRule.onNodeWithTag("composer-primary-action")
+        send.assertIsNotEnabled()
+        val original = state.input
+        for (text in listOf("@alpha, 확인", "@alpha에게 확인", "「@ALPHA님께」", "테스트\n@alpha！")) {
+            state = state.copy(input = text)
+            send.assertIsNotEnabled()
+        }
+        for (text in listOf("@alpha2", "@alpha-review", "@alpha_1", "@alpha에게도", "`문서 @alpha`", "/pm Alpha @alpha 요청")) {
+            state = state.copy(input = text)
+            send.assertIsEnabled()
+        }
+        state = state.copy(input = original)
+        home = loaded
+        composeRule.onNodeWithTag("composer-primary-action").performClick()
+        assertEquals(listOf("sess-orch-1" to "진행 확인 @alpha "), sent)
     }
 
     @Test

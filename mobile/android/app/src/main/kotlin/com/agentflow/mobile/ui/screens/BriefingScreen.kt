@@ -111,6 +111,7 @@ import com.agentflow.mobile.domain.mvi.HomeChatMessage
 import com.agentflow.mobile.domain.mvi.HomeChatRole
 import com.agentflow.mobile.domain.mvi.HomeContentState
 import com.agentflow.mobile.domain.mvi.HomeUiState
+import com.agentflow.mobile.domain.mvi.RoomThreadReducer
 import com.agentflow.mobile.domain.mvi.StarterDraftApplyMode
 import com.agentflow.mobile.domain.repository.RecentSessionLogin
 import com.agentflow.mobile.ui.components.ChatScreenList
@@ -183,7 +184,15 @@ fun BriefingScreen(
         MobileScope.isMobileOwner(activeScope) && MobileScope.isMobileOwner(home.activeHost?.scope)
     val targetAvailable = state.selectedProjectId == null || projects.any { it.projectId == state.selectedProjectId }
     val selectedProject = state.selectedProjectId?.let { id -> projects.firstOrNull { it.projectId == id } }
-    val canSend = writable && targetAvailable && BriefingReducer.canSend(state, sessionId)
+    val bots = home.snapshot?.bots.orEmpty()
+    val mentionable = remember(bots) { HomeBriefingHelpers.mentionableBots(bots) }
+    var pickedBotId by rememberSaveable(home.activeHost?.id) { mutableStateOf<String?>(null) }
+    var pickedSlug by rememberSaveable(home.activeHost?.id) { mutableStateOf<String?>(null) }
+    val botAvailable = !estopActive && (hostStatus == null || hostStatus.mode == HostMode.NORMAL)
+    val pickedInDraft = !BriefingReducer.isProjectTargetedInput(state) &&
+        pickedSlug?.let { HomeBriefingHelpers.containsMention(state.input, it) } == true
+    val botUnavailable = pickedInDraft && (!botAvailable || mentionable.none { it.botId == pickedBotId && it.slug == pickedSlug })
+    val canSend = writable && targetAvailable && !botUnavailable && BriefingReducer.canSend(state, sessionId)
     val topStatusPill = HomeBriefingHelpers.resolveTopStatusPill(
         contentState = contentState,
         estopActive = estopActive,
@@ -400,6 +409,11 @@ fun BriefingScreen(
 
         val canSelectModel = writable && !BriefingReducer.isProjectTargetedInput(state)
         val showHeaderContext = isConnected && (projects.isNotEmpty() || state.selectedProjectId != null)
+        val matches = if (canSend && botAvailable && canSelectModel) {
+            HomeBriefingHelpers.mentionSuggestions(state.input, mentionable)
+        } else {
+            emptyList()
+        }
         UnifiedChatComposer(
             modifier = if (showStarters) {
                 Modifier
@@ -432,6 +446,29 @@ fun BriefingScreen(
             onRemoveAttachment = onRemoveAttachment,
             focusRequester = composerFocus,
             cursorToEndRevision = state.cursorToEndRevision,
+            suggestionsSlot = if (matches.isEmpty()) null else {
+                {
+                    androidx.compose.foundation.lazy.LazyColumn(
+                        modifier = Modifier.fillMaxWidth().heightIn(max = AgentFlowSpacing.s8u * 3)
+                            .testTag("home-bot-mentions"),
+                        verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s1u),
+                    ) {
+                        items(matches, key = { it.botId }) { bot ->
+                            QuickMenuSheetRow(
+                                title = bot.displayName,
+                                subtitle = "@${bot.slug}",
+                                icon = DsIcons.TabBots,
+                                onClick = {
+                                    pickedBotId = bot.botId
+                                    pickedSlug = bot.slug
+                                    onEdit(RoomThreadReducer.applyAtMention(state.input, bot.slug))
+                                    composerFocus.requestFocus()
+                                },
+                            )
+                        }
+                    }
+                }
+            },
             headerContextSlot = if (showHeaderContext) {
                 {
                     HomeComposerContextRow(
@@ -448,7 +485,9 @@ fun BriefingScreen(
             } else {
                 null
             },
-            errorBanner = if (state.resultIsError && !state.resultMessage.isNullOrBlank()) {
+            errorBanner = if (botUnavailable) {
+                { NoticeBox(title = "선택한 봇을 사용할 수 없습니다. 멘션을 다시 선택하세요.", body = "", tone = NoticeTone.DANGER) }
+            } else if (state.resultIsError && !state.resultMessage.isNullOrBlank()) {
                 {
                     NoticeBox(
                         title = HomeBriefingHelpers.formatUserFacingError(state.resultMessage.orEmpty()),

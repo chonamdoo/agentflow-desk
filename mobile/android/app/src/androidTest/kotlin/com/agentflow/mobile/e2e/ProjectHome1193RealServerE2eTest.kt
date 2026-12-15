@@ -167,6 +167,13 @@ class ProjectHome1193RealServerE2eTest {
             composeRule.onAllNodesWithTag("home-starter-undo-banner").assertCountEquals(0)
             assertZeroSends()
 
+            composeRule.onNodeWithTag("composer-input").performTextReplacement("@")
+            composeRule.waitForIdle()
+            assertEquals("@", composerText())
+            assertZeroSends()
+            composeRule.onNodeWithTag("composer-input").performTextReplacement("")
+            composeRule.waitForIdle()
+
             val existingDraft = "  기존 메모 초안  "
             composeRule.onNodeWithTag("composer-input").performTextReplacement(existingDraft)
             composeRule.waitForIdle()

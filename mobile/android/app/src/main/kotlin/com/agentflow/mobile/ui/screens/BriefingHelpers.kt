@@ -3,6 +3,7 @@ package com.agentflow.mobile.ui.screens
 import androidx.compose.runtime.Immutable
 import com.agentflow.mobile.core.model.BoardCard
 import com.agentflow.mobile.core.model.BoardProjection
+import com.agentflow.mobile.core.model.BotSummary
 import com.agentflow.mobile.core.model.BriefingSummary
 import com.agentflow.mobile.core.model.CardState
 import com.agentflow.mobile.core.model.HostMode
@@ -10,6 +11,7 @@ import com.agentflow.mobile.core.model.HostStatus
 import com.agentflow.mobile.core.model.RegisteredProject
 import com.agentflow.mobile.core.model.StatusTone
 import com.agentflow.mobile.domain.mvi.HomeContentState
+import com.agentflow.mobile.domain.mvi.RoomThreadReducer
 import java.time.Instant
 import java.time.ZoneId
 
@@ -118,6 +120,72 @@ fun resolveHomeComposerPermissionMode(
 }
 
 object HomeBriefingHelpers {
+    private val mentionParticles = listOf(
+        "님에게", "님께", "님은", "님이", "에게", "에서", "으로", "한테", "이랑", "님", "씨",
+        "야", "아", "을", "를", "이", "가", "은", "는", "에", "로", "와", "과", "도", "만", "께", "의", "랑",
+    )
+
+    private fun mentionBoundary(ch: Char?): Boolean =
+        ch == null || ch.isWhitespace() || ch in "。、，！？：；…—–·”’）」』〉》" ||
+            (ch in '!'..'~' && !ch.isLetterOrDigit() && ch !in "_-@")
+
+    private fun mentionPositions(input: String) = sequence {
+        var i = 0
+        while (i < input.length) {
+            when {
+                input[i] == '`' -> {
+                    val delimiter = if (input.startsWith("```", i)) "```" else "`"
+                    val end = input.indexOf(delimiter, i + delimiter.length)
+                    if (end < 0) break
+                    i = end + delimiter.length
+                }
+                input.startsWith("http://", i) || input.startsWith("https://", i) || input.startsWith("mailto:", i) ->
+                    while (i < input.length && !input[i].isWhitespace()) i++
+                else -> {
+                    if (input[i] == '@' && (i == 0 || input[i - 1].isWhitespace() || input[i - 1] in "([\u0022'“‘「『")) {
+                        yield(i)
+                    }
+                    i++
+                }
+            }
+        }
+    }
+
+    fun containsMention(input: String, slug: String): Boolean = mentionPositions(input).any { at ->
+        if (!input.startsWith(slug, at + 1, ignoreCase = true)) return@any false
+        val end = at + 1 + slug.length
+        mentionBoundary(input.getOrNull(end)) || mentionParticles.any { particle ->
+            input.startsWith(particle, end) && mentionBoundary(input.getOrNull(end + particle.length))
+        }
+    }
+
+    fun mentionSuggestions(input: String, bots: List<BotSummary>): List<BotSummary> {
+        val query = RoomThreadReducer.extractAtMentionQuery(input) ?: return emptyList()
+        if (input.trimStart().startsWith("/") || mentionPositions(input).singleOrNull() != input.lastIndexOf('@')) {
+            return emptyList()
+        }
+        return bots.filter {
+            it.slug.contains(query, ignoreCase = true) ||
+                it.displayName.filterNot(Char::isWhitespace).contains(query, ignoreCase = true)
+        }
+    }
+
+    fun mentionableBots(bots: List<BotSummary>): List<BotSummary> {
+        val active = bots.filter { it.stateRaw == "active" }
+        val owners = mutableMapOf<String, MutableSet<String>>()
+        for (bot in active) {
+            for (name in listOf(bot.slug, bot.displayName)) {
+                val key = name.filterNot(Char::isWhitespace).lowercase()
+                owners.getOrPut(key) { mutableSetOf() }.add(bot.botId)
+            }
+        }
+        return active.filter { bot ->
+            bot.hasServerSlug && bot.botId.isNotBlank() && bot.slug.isNotBlank() &&
+                bot.slug.none { it.isWhitespace() || it == '@' } &&
+                owners[bot.slug.lowercase()]?.singleOrNull() == bot.botId
+        }.distinctBy { it.botId }
+    }
+
     fun greetingForHour(hour: Int): String = when (hour) {
         in 5..11 -> "좋은 아침이에요"
         in 12..17 -> "좋은 오후예요"
