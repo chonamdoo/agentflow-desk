@@ -18,6 +18,7 @@ struct ProjectWorkspace: View {
     let store: ProjectsStore
     let connection: ConnectionStore
     let open: ((ProjectSessionSummary, ProjectSummary) -> Void)?
+    var onAttachMaterialToHome: ((ProjectSummary, AttachedMaterialDraft) -> Void)? = nil
     let onNewSession: ((ProjectSummary) -> Void)?
     @Binding var page: ProjectPage
     @State private var action = WorkspaceAction()
@@ -25,6 +26,7 @@ struct ProjectWorkspace: View {
     @State private var editingName = false
     @State private var disconnecting = false
     @State private var editingEnvironment = false
+    @State private var browsingMaterials = false
     @State private var pm: ProjectSessionSummary?
     @State private var resolving = false
 
@@ -61,6 +63,33 @@ struct ProjectWorkspace: View {
                     }
                     .buttonStyle(AchromaticPrimaryButtonStyle())
                     .accessibilityIdentifier("project-new-session-button")
+                }
+                if store.state.serverCapabilities.supportsProjectsMaterials {
+                    Button {
+                        browsingMaterials = true
+                    } label: {
+                        NavRowLabel(
+                            title: "최근 자료 보기",
+                            subtitle: "허용된 프로젝트 폴더의 최근 문서·메모 미리보기"
+                        )
+                        .agentFlowCard()
+                    }
+                    .buttonStyle(TactileCardButtonStyle())
+                    .accessibilityIdentifier("project-overview-materials-button")
+                    .sheet(isPresented: $browsingMaterials) {
+                        ProjectMaterialsBrowserSheet(
+                            projectId: project.id,
+                            projectName: project.name,
+                            projects: store,
+                            canAttachForSend: store.state.serverCapabilities.supportsMaterialRefGuard
+                                && connection.state.canEditWorkspace,
+                            onAttachMaterial: onAttachMaterialToHome.map { handler in
+                                { draft in
+                                    handler(project, draft)
+                                }
+                            }
+                        )
+                    }
                 }
                 SectionHeading(text: "최근 대화")
             case .tasks:

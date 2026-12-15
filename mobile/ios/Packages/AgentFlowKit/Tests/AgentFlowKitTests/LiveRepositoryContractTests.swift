@@ -1834,6 +1834,7 @@ extension LiveRepositoryContractTests {
             XCTAssertEqual(request.httpMethod, "POST")
             XCTAssertEqual(url.path, "/api/orchestration/home/project-request/bind-1/confirm")
             let body = try JSONSerialization.jsonObject(with: self.readBody(request)) as? [String: Any]
+            XCTAssertNil(body?["materialRef"])
             XCTAssertEqual(body?["targetProjectId"] as? String, "p1")
             XCTAssertEqual(body?["targetEpoch"] as? String, "10")
             let json = #"{"kind":"delivered","bindingId":"bind-1","homeMessageId":"hm-1","projectId":"p1","sessionId":"pm-1"}"#

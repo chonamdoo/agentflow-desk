@@ -84,6 +84,12 @@ public struct AgUiSessionState: Sendable, Equatable {
     public var roomProgressByRoomId: [String: RoomProgressEvent]
     public var progressGuard: ProgressLivenessGuard
     public var botChatRevision: Int
+    public private(set) var botResyncRevision = 0
+
+    public mutating func requestBotResync() {
+        botChatRevision += 1
+        botResyncRevision += 1
+    }
     public var activeConversationId: String?
     public var activeStreamMessageId: String?
     public var activeChatMessageIds: Set<String>
@@ -396,7 +402,7 @@ public enum AgUiStateReducer {
                       let event = decodeFromContent(BotChatMessageEvent.self, content: obj) {
                 applyBotChatMessage(event, timestamp: timestamp, to: &next)
             } else if name == "resync_required" || name == "desk.realtime.resync" {
-                next.botChatRevision += 1
+                next.requestBotResync()
             }
 
         case .botBrowserStep(let step, _):

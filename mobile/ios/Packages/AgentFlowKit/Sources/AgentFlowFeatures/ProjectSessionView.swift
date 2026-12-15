@@ -398,43 +398,55 @@ public struct ProjectSessionView: View {
             let session = state.session ?? cachedSession
             let isTurnInFlight = state.isTurnInFlight
                 || (state.session == nil && cachedSession?.isActiveTurn == true)
-            UnifiedChatComposer(
-                text: Binding(
-                    get: { state.composerText },
-                    set: { store.send(.updateComposer($0)) }
-                ),
-                placeholder: "프로젝트 대화에 메시지 보내기",
-                isSending: state.isSending,
-                canSend: canSend,
-                isRunning: isTurnInFlight,
-                isStopping: state.isInterrupting,
-                onStop: (canCompose && !state.isInterrupting) ? { store.send(.interruptSession) } : nil,
-                isFocused: $composerFocused,
-                attachments: Binding(
-                    get: { store.state.attachments },
-                    set: { store.send(.updateAttachments($0)) }
-                ),
-                onAttachmentError: { store.send(.reportAttachmentError($0)) },
-                modelConfig: modelRepository.map { repo in
-                    UnifiedComposerModelConfig(
-                        repository: repo,
-                        target: .session(sessionId),
-                        currentModel: session?.model,
-                        selection: Binding(
-                            get: { store.state.selectedModel },
-                            set: { store.send(.selectModel($0)) }
-                        ),
-                        isDisabled: state.isSending
+            VStack(spacing: AgentFlowSpace.u1) {
+                if let attachedMaterial = state.attachedMaterial {
+                    AttachedMaterialBar(
+                        material: attachedMaterial,
+                        refusal: state.materialSendRefusal,
+                        onRefreshMaterial: nil,
+                        onSwitchTarget: nil,
+                        onUnlink: { store.send(.clearAttachedMaterial) }
                     )
-                },
-                textFieldIdentifier: "project-composer-field",
-                sendButtonIdentifier: "project-composer-send",
-                onSubmit: {
-                    guard canSend else { return }
-                    store.send(.sendMessage)
-                    composerFocused = false
+                    .padding(.horizontal, AgentFlowSpace.u4)
                 }
-            )
+                UnifiedChatComposer(
+                    text: Binding(
+                        get: { state.composerText },
+                        set: { store.send(.updateComposer($0)) }
+                    ),
+                    placeholder: "프로젝트 대화에 메시지 보내기",
+                    isSending: state.isSending,
+                    canSend: canSend,
+                    isRunning: isTurnInFlight,
+                    isStopping: state.isInterrupting,
+                    onStop: (canCompose && !state.isInterrupting) ? { store.send(.interruptSession) } : nil,
+                    isFocused: $composerFocused,
+                    attachments: Binding(
+                        get: { store.state.attachments },
+                        set: { store.send(.updateAttachments($0)) }
+                    ),
+                    onAttachmentError: { store.send(.reportAttachmentError($0)) },
+                    modelConfig: modelRepository.map { repo in
+                        UnifiedComposerModelConfig(
+                            repository: repo,
+                            target: .session(sessionId),
+                            currentModel: session?.model,
+                            selection: Binding(
+                                get: { store.state.selectedModel },
+                                set: { store.send(.selectModel($0)) }
+                            ),
+                            isDisabled: state.isSending
+                        )
+                    },
+                    textFieldIdentifier: "project-composer-field",
+                    sendButtonIdentifier: "project-composer-send",
+                    onSubmit: {
+                        guard canSend else { return }
+                        store.send(.sendMessage)
+                        composerFocused = false
+                    }
+                )
+            }
         }
     }
 }

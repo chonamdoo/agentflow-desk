@@ -92,6 +92,12 @@ public struct RootView: View {
                                     )
                                 )
                             },
+                            onAttachMaterialToHome: stores.halt.state.estop.active ? nil : { project, draft in
+                                guard !stores.halt.state.estop.active, stores.connection.state.canEditWorkspace else { return }
+                                stores.orchestrator.send(.selectProjectTarget(id: project.id, name: project.name))
+                                stores.orchestrator.send(.attachMaterial(draft))
+                                router.selectedTab = .home
+                            },
                             onNewSession: { project in
                                 router.push(
                                     .newProjectSession(
@@ -230,6 +236,10 @@ public struct RootView: View {
             if old?.id != new?.id || old?.baseURL != new?.baseURL || old?.environmentId != new?.environmentId {
                 stores.resetRoomConnection()
             }
+            if old?.id == new?.id, old?.environmentId == new?.environmentId, old?.baseURL != new?.baseURL {
+                stores.resetBotConnection()
+                stores.bots.send(.load)
+            }
         }
         .onChange(of: stores.connection.state.activeProfile?.id) { _, nextProfileId in
             stores.projects.send(.loaded([]))
@@ -239,6 +249,9 @@ public struct RootView: View {
                 stores.orchestrator.send(.load)
                 stores.bots.send(.load)
             }
+        }
+        .onChange(of: stores.connection.state.activeProfile?.environmentId) { _, _ in
+            stores.syncConnectionBoundary()
         }
         .onChange(of: stores.connection.state.requiresRepair) { _, _ in
             stores.syncConnectionBoundary()
@@ -412,6 +425,31 @@ public struct RootView: View {
                 acceptedSubmissions: stores.bots.state.acceptedSubmissions,
                 failedSubmissions: stores.bots.state.failedSubmissions,
                 pendingSubmissions: stores.bots.state.pendingSubmissions,
+                resultChecklistsByKey: stores.bots.state.resultChecklistsByKey,
+                checklistBusyKeys: stores.bots.state.checklistBusyKeys,
+                checklistErrorsByKey: stores.bots.state.checklistErrorsByKey,
+                botsResultChecklistsSupported: stores.projects.state.serverCapabilities.supportsBotsResultChecklists,
+                attachedMaterial: stores.bots.state.attachedMaterialByBotId[botId],
+                materialSendRefusal: stores.bots.state.materialRefusalByBotId[botId],
+                onClearAttachedMaterial: {
+                    stores.bots.send(.clearAttachedMaterial(botId: botId))
+                },
+                onLoadResultChecklist: { blockId in
+                    guard stores.projects.state.serverCapabilities.supportsBotsResultChecklists else { return }
+                    stores.bots.send(.loadResultChecklist(botId: botId, blockId: blockId))
+                },
+                onToggleResultChecklistItem: { blockId, itemId, checked, conversationId in
+                    guard stores.projects.state.serverCapabilities.supportsBotsResultChecklists else { return }
+                    stores.bots.send(
+                        .toggleResultChecklistItem(
+                            botId: botId,
+                            blockId: blockId,
+                            itemId: itemId,
+                            checked: checked,
+                            conversationId: conversationId
+                        )
+                    )
+                },
                 mcpInstalls: stores.bots.state.mcpInstalls,
                 canToggleMcp: canToggleMcp,
                 mcpBusyInstallIds: stores.bots.state.mcpBusyInstallIds,

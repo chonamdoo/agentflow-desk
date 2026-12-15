@@ -708,32 +708,64 @@ public enum A2UiSurfaceValidator {
         let kids = children(of: column, byId: byId)
         guard !kids.isEmpty else { return nil }
         var title = ""
-        var count = 0
+        var options: [GenUiOption] = []
         for child in kids {
-            if child.component == "Text" && count == 0 && title.isEmpty {
+            if child.component == "Text" && options.isEmpty && title.isEmpty {
                 title = nodeText(child, model: surface.dataModel)
                 continue
             }
             guard child.component == "Row" else { return nil }
             var cbCount = 0
+            var itemTitle = ""
+            var itemSubtitle = ""
+            var checked = false
+            var checkboxId: String?
             for rc in children(of: child, byId: byId) {
                 switch rc.component {
-                case "Text": break
+                case "Text":
+                    let txt = nodeText(rc, model: surface.dataModel)
+                    if itemTitle.isEmpty {
+                        itemTitle = txt
+                    } else if itemSubtitle.isEmpty {
+                        itemSubtitle = txt
+                    }
                 case "Column":
-                    guard children(of: rc, byId: byId).allSatisfy({ $0.component == "Text" }) else { return nil }
-                case "CheckBox": cbCount += 1
+                    let texts = children(of: rc, byId: byId)
+                    guard texts.allSatisfy({ $0.component == "Text" }) else { return nil }
+                    if let first = texts.first, itemTitle.isEmpty {
+                        itemTitle = nodeText(first, model: surface.dataModel)
+                    }
+                    if texts.count > 1, itemSubtitle.isEmpty {
+                        itemSubtitle = nodeText(texts[1], model: surface.dataModel)
+                    }
+                case "CheckBox":
+                    cbCount += 1
+                    checkboxId = rc.id
+                    checked = boundBool(rc.props["value"] ?? rc.props["checked"], model: surface.dataModel)
+                    if itemTitle.isEmpty {
+                        itemTitle = boundStr(rc.props["label"] ?? rc.props["text"], model: surface.dataModel)
+                    }
                 default: return nil
                 }
             }
             guard cbCount == 1 else { return nil }
-            count += 1
+            let resolvedId = child.id.isEmpty ? (checkboxId ?? "item-\(options.count + 1)") : child.id
+            options.append(
+                GenUiOption(
+                    id: resolvedId,
+                    title: itemTitle.isEmpty ? resolvedId : itemTitle,
+                    subtitle: itemSubtitle,
+                    selected: checked
+                )
+            )
         }
-        guard count > 0 else { return nil }
+        guard !options.isEmpty else { return nil }
         return GenUiBlock(
             id: surface.surfaceId,
             rawKind: GenUiAllowedKind.toggleGroup.rawValue,
             agentName: agentName,
             title: title.isEmpty ? "토글 묶음" : title,
+            options: options,
             plainTextFallback: fallback,
             isSubmitted: isSubmitted
         )
