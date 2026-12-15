@@ -112,20 +112,19 @@ pub(crate) fn is_direct_api_harness(harness: &str) -> bool {
 }
 
 fn is_supported_binding_harness(harness: &str) -> bool {
-    is_direct_api_harness(harness)
-        || matches!(
-            harness,
-            "claude-code"
-                | "codex"
-                | "agy"
-                | "gemini"
-                | "grok"
-                | "ollama"
-                | "lmstudio"
-                | "acp"
-                | "openai-compat"
-                | "http-media"
-        )
+    matches!(
+        harness,
+        "claude-code"
+            | "codex"
+            | "agy"
+            | "gemini"
+            | "grok"
+            | "ollama"
+            | "lmstudio"
+            | "acp"
+            | "openai-compat"
+            | "http-media"
+    )
 }
 
 fn is_valid_sha256_hex(s: &str) -> bool {

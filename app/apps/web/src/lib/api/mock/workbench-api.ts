@@ -10,6 +10,7 @@ import {
   BotMediaStepParamsSchema,
   type ProviderBinding,
   ProviderBindingRequestSchema,
+  ProviderBindingSchema,
   validateProviderEndpoint,
 } from "@codeden/contracts/bots";
 import type { BotRouteStepRecord, CodeDenClient } from "../client";
@@ -335,20 +336,22 @@ export function workbenchApi(world: MockWorld): WorkbenchApi {
         harness: body.harness,
         model: body.model,
         authMode: body.authMode,
+        ...(body.accountId != null ? { accountId: body.accountId } : {}),
         vaultRef: body.vaultRef ?? null,
         endpoint: body.endpoint ?? null,
         ...(body.adapter !== undefined ? { adapter: body.adapter } : {}),
       });
       const endpointErr = validateProviderEndpoint(
         parsed.harness,
-        parsed.endpoint,
+        parsed.endpoint ?? null,
         world.snapshot.settings.providers.httpEndpointHosts,
       );
       if (endpointErr !== null) {
         throw new Error(endpointErr);
       }
-      providerBindings.set(bindingId, parsed);
-      return delay(parsed, 40);
+      const stored = ProviderBindingSchema.parse({ ...parsed, bindingId });
+      providerBindings.set(bindingId, stored);
+      return delay(stored, 40);
     },
     listBotRouteSteps: (botId, routineKey) =>
       delay(botRouteSteps.get(routeKey(botId, routineKey)) ?? [], 40),

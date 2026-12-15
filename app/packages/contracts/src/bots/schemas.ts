@@ -141,19 +141,30 @@ export type HarnessId = z.infer<typeof HarnessIdSchema>;
 export const ProviderAuthModeSchema = z.enum(["host_cli_login", "vault_ref", "none"]);
 export type ProviderAuthMode = z.infer<typeof ProviderAuthModeSchema>;
 
-const ProviderBindingObjectSchema = z
+const providerBindingSharedFields = {
+  harness: HarnessIdSchema,
+  accountId: z.string().min(1).max(128).nullable().optional(),
+  model: z.string().min(1).max(128),
+  authMode: ProviderAuthModeSchema,
+  adapter: z.string().regex(PROVIDER_ADAPTER_ID_RE).nullable().optional(),
+};
+const ProviderBindingResponseObjectSchema = z
   .object({
     bindingId: z.string().min(1).max(128),
-    harness: HarnessIdSchema,
-    accountId: z.string().min(1).max(128).nullable().optional(),
-    model: z.string().min(1).max(128),
-    authMode: ProviderAuthModeSchema,
+    ...providerBindingSharedFields,
     vaultRef: VaultRefSchema.nullable().default(null),
     endpoint: z.string().max(512).nullable().default(null),
-    adapter: z.string().regex(PROVIDER_ADAPTER_ID_RE).nullable().optional(),
   })
   .strict();
-type ProviderBindingShape = z.infer<typeof ProviderBindingObjectSchema>;
+const ProviderBindingRequestObjectSchema = z
+  .object({
+    bindingId: z.string().min(1).max(128).optional(),
+    ...providerBindingSharedFields,
+    vaultRef: VaultRefSchema.nullable().optional(),
+    endpoint: z.string().max(512).nullable().optional(),
+  })
+  .strict();
+type ProviderBindingShape = z.infer<typeof ProviderBindingRequestObjectSchema>;
 type ProviderBindingRole = "request" | "response";
 
 function checkDirectApiBinding(
@@ -161,7 +172,7 @@ function checkDirectApiBinding(
   ctx: z.RefinementCtx,
   role: ProviderBindingRole,
 ): void {
-  if (val.accountId == null) {
+  if (val.accountId == null || val.accountId.trim().length === 0) {
     ctx.addIssue({
       code: "custom",
       path: ["accountId"],
@@ -175,21 +186,26 @@ function checkDirectApiBinding(
       message: `authMode must be vault_ref for ${val.harness} harness`,
     });
   }
-  if (val.model.trim().toLowerCase() === "default") {
+  const model = val.model.trim().toLowerCase();
+  if (model.length === 0 || model === "default") {
     ctx.addIssue({
       code: "custom",
       path: ["model"],
       message: `model must be explicit for ${val.harness} harness`,
     });
   }
-  if (val.endpoint !== null) {
+  const forbidden =
+    role === "request"
+      ? (value: unknown) => value !== undefined
+      : (value: unknown) => value != null;
+  if (forbidden(val.endpoint)) {
     ctx.addIssue({
       code: "custom",
       path: ["endpoint"],
       message: `endpoint is not allowed for ${val.harness} harness`,
     });
   }
-  if (val.adapter != null) {
+  if (forbidden(val.adapter)) {
     ctx.addIssue({
       code: "custom",
       path: ["adapter"],
@@ -197,14 +213,14 @@ function checkDirectApiBinding(
     });
   }
   if (role === "request") {
-    if (val.vaultRef !== null) {
+    if (val.vaultRef !== undefined) {
       ctx.addIssue({
         code: "custom",
         path: ["vaultRef"],
         message: `vaultRef is filled by the server for ${val.harness} harness`,
       });
     }
-  } else if (val.vaultRef === null || !PROVIDER_VAULT_REF_RE.test(val.vaultRef)) {
+  } else if (val.vaultRef == null || !PROVIDER_VAULT_REF_RE.test(val.vaultRef)) {
     ctx.addIssue({
       code: "custom",
       path: ["vaultRef"],
@@ -222,15 +238,10 @@ function checkProviderBinding(
     checkDirectApiBinding(val, ctx, role);
     return;
   }
-  if (role === "request" && val.accountId != null) {
-    ctx.addIssue({
-      code: "custom",
-      path: ["accountId"],
-      message: `accountId is not allowed for ${val.harness} harness`,
-    });
-  }
+  const vaultRef = val.vaultRef ?? null;
+  const endpoint = val.endpoint ?? null;
   const needsVault = val.authMode === "vault_ref";
-  const hasVault = val.vaultRef !== null;
+  const hasVault = vaultRef !== null;
   if (needsVault !== hasVault) {
     ctx.addIssue({
       code: "custom",
@@ -257,7 +268,7 @@ function checkProviderBinding(
       message: `host_cli_login authMode is not allowed for ${val.harness} harness`,
     });
   }
-  const endpointError = validateProviderEndpoint(val.harness, val.endpoint);
+  const endpointError = validateProviderEndpoint(val.harness, endpoint);
   if (endpointError !== null) {
     ctx.addIssue({
       code: "custom",
@@ -266,8 +277,8 @@ function checkProviderBinding(
     });
     return;
   }
-  if (isHttpApi && val.endpoint !== null) {
-    const host = new URL(val.endpoint).hostname.toLowerCase();
+  if (isHttpApi && endpoint !== null) {
+    const host = new URL(endpoint).hostname.toLowerCase();
     const isLoopback = LOOPBACK_HOSTS.has(host);
     if (!isLoopback) {
       if (val.authMode !== "vault_ref") {
@@ -276,7 +287,7 @@ function checkProviderBinding(
           path: ["authMode"],
           message: `non-loopback ${val.harness} endpoint requires authMode 'vault_ref'`,
         });
-      } else if (val.vaultRef !== null && !PROVIDER_VAULT_REF_RE.test(val.vaultRef)) {
+      } else if (vaultRef !== null && !PROVIDER_VAULT_REF_RE.test(vaultRef)) {
         ctx.addIssue({
           code: "custom",
           path: ["vaultRef"],
@@ -285,8 +296,8 @@ function checkProviderBinding(
       }
     } else if (
       val.authMode === "vault_ref" &&
-      val.vaultRef !== null &&
-      !PROVIDER_VAULT_REF_RE.test(val.vaultRef)
+      vaultRef !== null &&
+      !PROVIDER_VAULT_REF_RE.test(vaultRef)
     ) {
       ctx.addIssue({
         code: "custom",
@@ -297,12 +308,16 @@ function checkProviderBinding(
   }
 }
 
-export const ProviderBindingRequestSchema = ProviderBindingObjectSchema.superRefine((val, ctx) =>
-  checkProviderBinding(val, ctx, "request"),
+export const ProviderBindingRequestSchema = ProviderBindingRequestObjectSchema.superRefine(
+  (val, ctx) => checkProviderBinding(val, ctx, "request"),
+).transform((val) =>
+  DIRECT_API_HARNESSES.has(val.harness)
+    ? val
+    : { ...val, vaultRef: val.vaultRef ?? null, endpoint: val.endpoint ?? null },
 );
 export type ProviderBindingRequest = z.infer<typeof ProviderBindingRequestSchema>;
 
-export const ProviderBindingSchema = ProviderBindingObjectSchema.superRefine((val, ctx) =>
+export const ProviderBindingSchema = ProviderBindingResponseObjectSchema.superRefine((val, ctx) =>
   checkProviderBinding(val, ctx, "response"),
 );
 export type ProviderBinding = z.infer<typeof ProviderBindingSchema>;

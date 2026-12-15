@@ -43,7 +43,7 @@ describe("direct API runtime bindings", () => {
       expect(parsed.success, harness).toBe(true);
       if (parsed.success) {
         expect(parsed.data.accountId).toBe("acc-direct");
-        expect(parsed.data.vaultRef).toBeNull();
+        expect(parsed.data.vaultRef).toBeUndefined();
       }
     }
   });
@@ -52,13 +52,18 @@ describe("direct API runtime bindings", () => {
     for (const harness of DIRECT) {
       const bad: Record<string, unknown>[] = [
         { vaultRef: "vault:provider.direct-key.apiKey" },
+        { vaultRef: null },
         { endpoint: "https://api.example.test/v1" },
+        { endpoint: null },
         { adapter: "some-adapter" },
+        { adapter: null },
         { model: "default" },
         { model: "" },
+        { model: "   " },
         { accountId: undefined },
         { accountId: null },
         { accountId: "" },
+        { accountId: "   " },
         { authMode: "none" },
         { authMode: "host_cli_login" },
       ];
@@ -67,6 +72,22 @@ describe("direct API runtime bindings", () => {
           ProviderBindingRequestSchema.safeParse(directRequest(harness, extra)).success,
           `${harness} ${JSON.stringify(extra)}`,
         ).toBe(false);
+      }
+    }
+  });
+
+  it("accepts the four-field direct request body without a bindingId and adds no default keys", () => {
+    for (const harness of DIRECT) {
+      const body = {
+        harness,
+        accountId: "acc-direct",
+        model: "explicit-model-1",
+        authMode: "vault_ref",
+      };
+      const parsed = ProviderBindingRequestSchema.safeParse(body);
+      expect(parsed.success, harness).toBe(true);
+      if (parsed.success) {
+        expect(Object.keys(parsed.data).sort()).toEqual(Object.keys(body).sort());
       }
     }
   });
@@ -91,6 +112,8 @@ describe("direct API runtime bindings", () => {
         { endpoint: "https://api.example.test/v1" },
         { adapter: "some-adapter" },
         { model: "default" },
+        { model: "  " },
+        { accountId: "  " },
         { authMode: "none", vaultRef: null },
         { authMode: "host_cli_login", vaultRef: null },
       ];
@@ -142,10 +165,17 @@ describe("direct API runtime bindings", () => {
         true,
       );
       expect(ProviderBindingSchema.safeParse(candidate).success, String(shape.harness)).toBe(true);
-      expect(
-        ProviderBindingRequestSchema.safeParse({ ...candidate, accountId: "acc-1" }).success,
-        `${String(shape.harness)} request accountId`,
-      ).toBe(false);
+      for (const accountId of ["acc-1", null, undefined]) {
+        expect(
+          ProviderBindingRequestSchema.safeParse({ ...candidate, accountId }).success,
+          `${String(shape.harness)} request accountId ${String(accountId)}`,
+        ).toBe(true);
+      }
+      const { bindingId: _omitted, ...withoutBindingId } = candidate;
+      const parsedRequest = ProviderBindingRequestSchema.parse(withoutBindingId);
+      expect(parsedRequest.vaultRef ?? null).toBe(shape.vaultRef ?? null);
+      expect(parsedRequest.endpoint ?? null).toBe(shape.endpoint ?? null);
+      expect("vaultRef" in parsedRequest && "endpoint" in parsedRequest).toBe(true);
       expect(
         ProviderBindingSchema.safeParse({ ...candidate, accountId: null }).success,
         `${String(shape.harness)} response accountId null`,

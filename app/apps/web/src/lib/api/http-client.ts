@@ -542,6 +542,7 @@ export function createHttpClient(origin: string, opts: HttpClientOptions = {}): 
           harness: body.harness,
           model: body.model,
           authMode: body.authMode,
+          ...(body.accountId != null ? { accountId: body.accountId } : {}),
           vaultRef: body.vaultRef ?? null,
           endpoint: body.endpoint ?? null,
           ...(body.adapter !== undefined ? { adapter: body.adapter } : {}),

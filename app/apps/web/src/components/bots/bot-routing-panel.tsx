@@ -6,6 +6,7 @@ import {
   PROVIDER_VAULT_REF_RE,
   type ProviderAuthMode,
   type ProviderBinding,
+  type ProviderBindingRequest,
   ProviderBindingRequestSchema,
   VAULT_REF_RE,
   validateProviderEndpoint,
@@ -202,8 +203,9 @@ function validateBindingInput(input: {
   readonly adapter: string;
   readonly endpoint: string;
   readonly vaultRef: string;
+  readonly accountId: string | null;
 }):
-  | { readonly ok: true; readonly binding: ProviderBinding }
+  | { readonly ok: true; readonly binding: ProviderBindingRequest }
   | { readonly ok: false; readonly error: LocalizedMessage } {
   if (!input.bindingId) {
     return { ok: false, error: { key: "bots.routing.err.bindingIdRequired" } };
@@ -269,6 +271,7 @@ function validateBindingInput(input: {
     authMode: input.authMode,
     vaultRef: input.authMode === "vault_ref" ? input.vaultRef || null : null,
     endpoint: resolvedEndpoint,
+    ...(input.accountId !== null ? { accountId: input.accountId } : {}),
     ...(input.harness === "http-media" ? { adapter: input.adapter || null } : {}),
   };
   const parsed = ProviderBindingRequestSchema.safeParse(candidate);
@@ -370,6 +373,7 @@ export function BotRoutingPanel({ botId, estopActive = false }: BotRoutingPanelP
   const [adapter, setAdapter] = useState("");
   const [endpoint, setEndpoint] = useState("");
   const [vaultRef, setVaultRef] = useState("");
+  const [accountId, setAccountId] = useState<string | null>(null);
   const [bindingBusy, setBindingBusy] = useState(false);
   const [bindingError, setBindingError] = useState<LocalizedMessage | null>(null);
   const [bindingNotice, setBindingNotice] = useState<BindingNoticeState | null>(null);
@@ -474,6 +478,7 @@ export function BotRoutingPanel({ botId, estopActive = false }: BotRoutingPanelP
     setAdapter(binding.adapter ?? "");
     setEndpoint(binding.endpoint ?? "");
     setVaultRef(binding.vaultRef ?? "");
+    setAccountId(binding.accountId ?? null);
     setBindingError(null);
     setBindingNotice(null);
     setLastSavedCopyId(null);
@@ -490,6 +495,7 @@ export function BotRoutingPanel({ botId, estopActive = false }: BotRoutingPanelP
       adapter: adapter.trim(),
       endpoint: endpoint.trim(),
       vaultRef: vaultRef.trim(),
+      accountId,
     });
     if (!validation.ok) {
       setBindingError(validation.error);
@@ -497,12 +503,15 @@ export function BotRoutingPanel({ botId, estopActive = false }: BotRoutingPanelP
     }
     setBindingBusy(true);
     try {
-      const saved = await client.upsertProviderBinding(validation.binding.bindingId, {
+      const saved = await client.upsertProviderBinding(targetBindingId, {
         harness: validation.binding.harness,
         model: validation.binding.model,
         authMode: validation.binding.authMode,
-        vaultRef: validation.binding.vaultRef,
-        endpoint: validation.binding.endpoint,
+        ...(validation.binding.accountId != null
+          ? { accountId: validation.binding.accountId }
+          : {}),
+        vaultRef: validation.binding.vaultRef ?? null,
+        endpoint: validation.binding.endpoint ?? null,
         ...(validation.binding.adapter !== undefined
           ? { adapter: validation.binding.adapter }
           : {}),
