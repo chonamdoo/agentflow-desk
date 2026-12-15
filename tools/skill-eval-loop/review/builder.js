@@ -328,6 +328,7 @@ function updateChecks() {
   }
   $("total").textContent = "전체 " + rows.length + "건　·　통과 " + passed +
     "　실패 " + failed + "　미확인 " + (rows.length - passed - failed);
+  $("evidence").disabled = !rows.some((row) => row.evidence);
   return rows;
 }
 const drafts = new Map();
@@ -335,8 +336,13 @@ let revision = "";
 $("revision").oninput = () => {
   const next = $("revision").value.trim();
   if (next === revision) return;
-  if (revision) drafts.set(revision, new Map(entries.map(({ id, observation, verdict }) =>
-    [id, { evidence: observation.value, result: verdict.value }])));
+  if (revision && entries.some((item) => item.observation.value.trim())) {
+    drafts.set(revision, new Map(entries.map(({ id, observation, verdict }) =>
+      [id, { evidence: observation.value, result: verdict.value }])));
+  } else {
+    drafts.delete(revision);
+  }
+  $("revisions").replaceChildren(...Array.from(drafts.keys(), (key) => new Option(key, key)));
   revision = next;
   for (const { id, observation, verdict } of entries) {
     const draft = drafts.get(revision)?.get(id);

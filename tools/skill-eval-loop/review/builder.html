@@ -79,7 +79,7 @@ footer{margin-top:var(--s5u)}
 <section>
 <div class="row"><h2 id="total" role="status"></h2><button id="evidence">전체 기록 저장</button></div>
 <div class="grid">
-<label>검증 대상<input id="revision" required pattern=".*\S.*" autocomplete="off" placeholder="커밋 SHA 또는 빌드 번호"></label>
+<label>검증 대상<input id="revision" list="revisions" required pattern=".*\S.*" autocomplete="off" placeholder="커밋 SHA 또는 빌드 번호"><datalist id="revisions"></datalist></label>
 <label>점검 범위<select id="scope">
 <option value="all">전체 · 출시 전</option>
 <option value="pr">PR 기본 · 오프라인</option>
