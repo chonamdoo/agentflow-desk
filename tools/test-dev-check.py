@@ -25,7 +25,7 @@ class BuildChecks(unittest.TestCase):
         self.legacy = self.folder / "af-heavy.lock"
 
     def enter(self, stack, lane, parallel=True):
-        return API["admit"](stack, self.folder, lane, parallel, 0)[:2]
+        return API["admit"](stack, self.folder, lane, parallel, 0)
 
     def test_two_lanes_exclude_duplicates_and_serial_runs(self):
         with patch.dict(API, pressure=lambda: 1):
@@ -58,11 +58,33 @@ class BuildChecks(unittest.TestCase):
                     self.assertEqual(API["main"](), (task, args, 1800, False))
 
     def test_full_server_suite_cannot_enter_parallel_lane(self):
-        for args in [[], ["--workspace", "--lib"], ["--all", "--test", "a"], ["--", "--test"]]:
+        for args in [[], ["--workspace", "--lib"], ["--all", "--test", "a"], ["--all-targets", "--lib"], ["--", "--test"]]:
             with patch.object(sys, "argv", ["dev-check", "--parallel", "server", *args]):
                 with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as error:
                     API["main"]()
                 self.assertEqual(error.exception.code, 2)
+
+    def test_parallel_named_test_argument(self):
+        args = ["--test=room_summary_e2e", "--", "--nocapture"]
+        with patch.object(sys, "argv", ["dev-check", "--parallel", "server", *args]):
+            with patch.dict(API, run=lambda *values: values):
+                self.assertEqual(API["main"](), ("server", args, 1800, True))
+
+    def test_child_cannot_leak_a_lock_to_a_daemon(self):
+        child = """
+import os, sys
+for fd in os.listdir("/dev/fd"):
+    try:
+        info = os.fstat(int(fd))
+    except (OSError, ValueError):
+        continue
+    if any(os.path.samestat(info, os.stat(path)) for path in sys.argv[1:]):
+        sys.exit(42)
+"""
+        tasks = {"trial": ("rust", None, [sys.executable, "-c"])}
+        lane = self.folder / f"af-desk-{os.getuid()}-rust.lock"
+        with patch.dict(API, TASKS=tasks), contextlib.redirect_stderr(io.StringIO()):
+            self.assertEqual(RUN("trial", [child, str(self.legacy), str(lane)], 0, False, self.folder), 0)
 
     def test_wait_retries_after_the_final_sleep(self):
         with self.legacy.open("wb") as holder, self.legacy.open("rb") as waiter:

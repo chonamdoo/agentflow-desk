@@ -68,10 +68,10 @@ def admit(stack, folder, lane, parallel, deadline):
         if parallel and not shared:
             fcntl.flock(legacy, fcntl.LOCK_UN)
             acquire(legacy, fcntl.LOCK_EX, "af-heavy", deadline)
-    return level, shared, (legacy.fileno(), lane_file.fileno())
+    return level, shared
 
 
-def execute(command, cwd, env, locks):
+def execute(command, cwd, env):
     watched = (signal.SIGINT, signal.SIGTERM, signal.SIGHUP, signal.SIGQUIT)
     previous = {}
     pending = []
@@ -89,7 +89,7 @@ def execute(command, cwd, env, locks):
     try:
         for sig in watched:
             previous[sig] = signal.signal(sig, forward)
-        process = subprocess.Popen(command, cwd=cwd, env=env, start_new_session=True, pass_fds=locks)
+        process = subprocess.Popen(command, cwd=cwd, env=env, start_new_session=True, close_fds=True)
         for sig in pending:
             forward(sig, None)
         _, status, usage = os.wait4(process.pid, 0)
@@ -117,12 +117,12 @@ def run(task, args, wait, parallel, folder=Path("/tmp")):
     start = time.monotonic()
     with ExitStack() as stack:
         try:
-            level, shared, locks = admit(stack, folder, lane, parallel, start + wait)
+            level, shared = admit(stack, folder, lane, parallel, start + wait)
         except TimeoutError as exc:
             report(task=task, waiting_for=str(exc), wait_s=round(time.monotonic() - start, 3), exit=75)
             return 75
         admitted = time.monotonic()
-        code, rss = execute(command + args, ROOT / directory if directory else None, env, locks)
+        code, rss = execute(command + args, ROOT / directory if directory else None, env)
     report(task=task, lane=lane, shared=shared, pressure=level, exit=code,
            wait_s=round(admitted - start, 3), run_s=round(time.monotonic() - admitted, 3),
            max_rss_bytes=rss)
@@ -140,8 +140,9 @@ def main():
     task, *args = opts.command
     flags = args[:args.index("--")] if "--" in args else args
     if opts.parallel and task in ("server", "gpui"):
-        if "--workspace" in flags or "--all" in flags or not {"--test", "--lib"}.intersection(flags):
-            parser.error("parallel Rust tests require --test or --lib without --workspace or --all")
+        scoped = any(flag in ("--test", "--lib") or flag.startswith("--test=") for flag in flags)
+        if not scoped or {"--workspace", "--all", "--all-targets"}.intersection(flags):
+            parser.error("parallel Rust tests require --test or --lib without --workspace, --all or --all-targets")
     if opts.wait < 0:
         parser.error("--wait must not be negative")
     try:
