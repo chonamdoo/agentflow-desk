@@ -1,7 +1,10 @@
+function logoImage(tokens=window.afDesignTokens.Web.dark){return 'data:image/svg+xml;base64,'+btoa("<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 1024 1024\" width=\"1024\" height=\"1024\" role=\"img\" aria-label=\"AgentFlow\">\n  <title>AgentFlow</title>\n  <path d=\"M512 0C204.8 0 102.4 0 51.2 51.2 0 102.4 0 204.8 0 512s0 409.6 51.2 460.8C102.4 1024 204.8 1024 512 1024s409.6 0 460.8-51.2C1024 921.6 1024 819.2 1024 512s0-409.6-51.2-460.8C921.6 0 819.2 0 512 0Z\" fill=\"#0B0D12\"/>\n  <g fill=\"#F5A93C\" stroke=\"#F5A93C\" stroke-linejoin=\"round\">\n    <path d=\"M478 190h68a44 44 0 0 1 41 28l196 520a40 40 0 0 1-37 54h-40a44 44 0 0 1-41-28L512 400 359 764a44 44 0 0 1-41 28h-40a40 40 0 0 1-37-54l196-520a44 44 0 0 1 41-28Z\" stroke-width=\"36\"/>\n    <rect x=\"358\" y=\"574\" width=\"308\" height=\"118\" rx=\"59\" stroke=\"none\"/>\n  </g>\n</svg>\n".replaceAll('#F5A93C',tokens.tile_fg).replace('#0B0D12',tokens.tile_bg))}
+
 function afVariables(tokens) {
   const chevron = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 14 14"><path d="M2 5l5 5 5-5" fill="none" stroke="${tokens.fg2}" stroke-linecap="round" stroke-width="1.6"/></svg>`
   const variables = {
     ...tokens,
+    logo: "url(" + logoImage(tokens) + ")",
     chevron: `url("data:image/svg+xml,${encodeURIComponent(chevron)}")`,
     "select-padding": "calc(2 * var(--af-s3u) + var(--af-s3_5u))"
   }
@@ -39,8 +42,18 @@ function afScreenStyle(device, theme) {
   return ":root{" + afVariables(tokens) + "}" + afSelectStyle() + ' .mobile-ask-left [data-measure="model-picker-btn"] > svg:last-child{margin-inline-start:auto}'
 }
 
+function afPreviewStyle(mode) {
+  const platform = mode === "mobile" ? "Android" : "Web"
+  const palette = window.afDesignTokens[platform]
+  const dark = mode === "mobile" || mode === "night"
+  const selector = mode === "desktop" ? "#view.dark" : dark ? "html.light" : "html.dark"
+  return ":root{" + afVariables(palette[dark ? "dark" : "light"]) + "}" +
+    selector + "{" + afVariables(palette[dark ? "light" : "dark"]) + "}"
+}
+
+const previewMode = document.currentScript?.dataset.preview
 const afSheet = document.createElement("style")
-afSheet.textContent = afScreenStyle("Web","dark") +
+afSheet.textContent = previewMode ? afPreviewStyle(previewMode) : afScreenStyle("Web","dark") +
   "html.light,body.light{" + afVariables(window.afDesignTokens.Web.light) + "}" +
   `button:focus-visible, a:focus-visible, input:focus-visible, textarea:focus-visible, select:focus-visible {
     outline: var(--af-border_thick) solid var(--af-ring);

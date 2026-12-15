@@ -1,9 +1,10 @@
-<!doctype html><html lang="ko"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,interactive-widget=resizes-content"><title>AgentFlow · 새 홈</title><style>* {
+<!doctype html><html lang="ko"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1,interactive-widget=resizes-content"><title>AgentFlow · 새 홈</title>
+<script src="../../../../../docs/design/agentflow-1215/tokens.js"></script><script src="../../../../../docs/design/agentflow-1215/theme.js" data-preview="night"></script><style>* {
   box-sizing: border-box;
 }
 body {
   margin: 0;
-  background: #100f15;
+  background: var(--af-bg);
   font:
     15px/1.55 -apple-system,
     BlinkMacSystemFont,
@@ -17,37 +18,37 @@ body {
 }
 :root {
   color-scheme: dark;
-  --bg: #19181f;
-  --fg: #f6f5fa;
-  --soft: #b1adbf;
-  --surface: #26252e;
-  --sub: #201f27;
-  --line: #3b3945;
-  --tint: #403359;
-  --light: #c9afff;
-  --accent: #bb9af9;
+  --bg:var(--af-bg);
+  --fg:var(--af-fg);
+  --soft:var(--af-fg3);
+  --surface:var(--af-s1);
+  --sub:var(--af-s2);
+  --line:var(--af-line);
+  --tint:var(--af-tile_bg);
+  --light:var(--af-tile_fg);
+  --accent:var(--af-ring);
   --green: #82dcbb;
   --amber: #efbc86;
   --old: #e6aaa5;
-  --reply: #eae5f4;
-  --chip: #30293e;
+  --reply:var(--af-fg2);
+  --chip:var(--af-s2);
 }
 .light {
   color-scheme: light;
-  --bg: #f6f5fa;
-  --fg: #231e30;
-  --soft: #656073;
-  --surface: #fff;
-  --sub: #f0eef6;
-  --line: #dedbe8;
-  --tint: #e7def9;
-  --light: #6945aa;
-  --accent: #bfa5ff;
+  --bg:var(--af-bg);
+  --fg:var(--af-fg);
+  --soft:var(--af-fg3);
+  --surface:var(--af-s1);
+  --sub:var(--af-s2);
+  --line:var(--af-line);
+  --tint:var(--af-tile_bg);
+  --light:var(--af-tile_fg);
+  --accent:var(--af-ring);
   --green: #18745a;
   --amber: #915216;
   --old: #974643;
-  --reply: #302b3a;
-  --chip: #ebe6f6;
+  --reply:var(--af-fg2);
+  --chip:var(--af-s2);
 }html,body,#root,.surface{height:100%;min-width:0;overflow:hidden}
 :root{--hit:38px;--space:32px}
 body{background:var(--bg);color:var(--fg);font-size:.9375rem}
@@ -57,7 +58,7 @@ button{min-width:0;min-height:var(--hit);cursor:pointer;padding:0;line-height:1.
 button:not(:disabled):hover{background:var(--chip)}
 button[hidden]{display:none}
 button:disabled{cursor:default}
-button:focus-visible,input:focus-visible{outline:2px solid var(--light);outline-offset:-2px}
+button:focus-visible,input:focus-visible{outline:2px solid var(--af-ring);outline-offset:-2px}
 [tabindex="-1"]:focus{outline:none}
 svg,img,.bot,.tile{flex:none}
 svg{width:20px;height:20px}
@@ -117,9 +118,9 @@ main{display:flex;flex-direction:column;overflow:auto;flex:1;min-height:0;paddin
 .type{gap:8px}
 textarea{flex:1;min-width:0;resize:none;line-height:1.5;padding:4px 0;outline:none;box-shadow:none;border:0;font-size:1rem}
 textarea::placeholder{color:var(--soft)}
-.send,.primary{color:#241b37;background:var(--accent)}
+.send,.primary{color:var(--af-action_ink);background:var(--af-action)}
 .send:disabled,.primary:disabled{color:var(--soft);background:var(--line)}
-.send:not(:disabled):hover,.primary:not(:disabled):hover{background:color-mix(in srgb,var(--accent),white 18%)}
+.send:not(:disabled):hover,.primary:not(:disabled):hover{background:color-mix(in srgb,var(--af-action),var(--af-bg) 10%)}
 .file,.scope{max-width:100%;background:var(--chip);color:var(--light);font-size:.86rem;padding:6px 12px;border-radius:14px}
 .file{margin:4px 8px}
 .target{justify-content:center;gap:4px;margin:0 0 8px}
@@ -202,7 +203,7 @@ nav svg{width:21px;height:21px}
 .wire :is(.row,.idea,.card,.composer,nav,.list,.example,.tile){background:var(--bg);border-radius:8px}
 .wire :is(.card,.composer,nav,.list,.example,.idea){border:1px solid var(--soft)}
 summary{cursor:pointer;list-style:none;display:flex;flex-direction:column;min-height:var(--hit);justify-content:center}
-summary:focus-visible{outline:2px solid var(--light)}
+summary:focus-visible{outline:2px solid var(--af-ring)}
 summary b{font-size:.86rem;color:var(--light)}
 details[open] summary span{display:none}
 details[open] div{padding-top:8px}

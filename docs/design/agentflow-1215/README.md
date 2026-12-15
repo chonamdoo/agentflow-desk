@@ -30,3 +30,4 @@ node docs/design/agentflow-1215/generate-tokens.mjs
 - `node docs/design/agentflow-1215/check-candidates.mjs`로 화면별 후보, 삽입, 취소와 포커스 이동을 확인합니다.
 - `node docs/design/agentflow-1215/check-model-picker.mjs`로 모델 선택 버튼의 테두리 안쪽과 화살표 사이를 측정합니다.
 - 선택된 프로젝트는 배경으로 구분합니다. 키보드 포커스는 표시합니다. 실제 앱의 동작은 [리뷰 기준](../../../REVIEW.md)에 따라 별도로 검증합니다.
+- `node docs/design/agentflow-1215/check-preview-colors.mjs`로 업데이트 6개 상태를 네 플랫폼의 양쪽 테마에서 확인합니다. HTML을 HTTP로 제공할 때는 저장소 루트를 기준으로 `design/ui/agentflow/`와 `docs/design/agentflow-1215/`를 함께 제공합니다. 두 경로를 유지하면 파일을 직접 열어도 공통 토큰을 읽습니다.
