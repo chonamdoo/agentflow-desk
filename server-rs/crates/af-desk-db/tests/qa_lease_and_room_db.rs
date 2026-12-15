@@ -7,8 +7,13 @@ use af_desk_db::qa_nodes_leases::{CANONICAL_QA_REASON_CODES, now_mono_ms};
 use af_desk_db::{CreateQaRequestOutcome, DbError, DeskDb};
 use serde_json::json;
 
-fn no_evidence_root() -> &'static std::path::Path {
-    std::path::Path::new("/af-qa-no-evidence-root")
+fn no_evidence_root() -> std::path::PathBuf {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    std::env::temp_dir().join(format!(
+        "af-qa-no-evidence-{}-{}",
+        std::process::id(),
+        NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    ))
 }
 
 static SEQ: AtomicU64 = AtomicU64::new(1);
@@ -214,7 +219,7 @@ fn qa_lease_claim_heartbeat_expiry_and_late_report_follow_model() {
                 { "id": "smoke.sync", "status": "PASS", "deviceId": "mac2-android" }
             ]
         }),
-        no_evidence_root(),
+        &no_evidence_root(),
     );
     assert!(matches!(
         late_report,
@@ -238,7 +243,7 @@ fn qa_lease_claim_heartbeat_expiry_and_late_report_follow_model() {
             Some("android"),
             Some(1),
             body,
-            no_evidence_root(),
+            &no_evidence_root(),
         )
     };
     for (key, value) in [
@@ -303,7 +308,7 @@ fn qa_lease_claim_heartbeat_expiry_and_late_report_follow_model() {
             Some("android"),
             Some(2),
             body,
-            no_evidence_root(),
+            &no_evidence_root(),
         )
     };
     let valid_report = submit(&report_body).expect("valid report");
@@ -348,7 +353,7 @@ fn qa_lease_claim_heartbeat_expiry_and_late_report_follow_model() {
                 { "id": "smoke.sync", "status": "PASS", "deviceId": "mac2-android" }
             ]
         }),
-        no_evidence_root(),
+        &no_evidence_root(),
     );
     assert!(matches!(
         conflict,
@@ -426,7 +431,7 @@ fn six_link_binding_chain_fails_closed_on_mismatches_and_validates_reason_codes(
                 "requiredTestIds": ["t1"],
                 "tests": [{ "id": "t1", "status": "PASS" }]
             }),
-            no_evidence_root(),
+            &no_evidence_root(),
         )
         .expect("commit mismatch");
     assert_eq!(commit_mismatch["verdict"], "BLOCKED");
@@ -453,7 +458,7 @@ fn six_link_binding_chain_fails_closed_on_mismatches_and_validates_reason_codes(
                 "requiredTestIds": ["t1"],
                 "tests": [{ "id": "t1", "status": "PASS" }]
             }),
-            no_evidence_root(),
+            &no_evidence_root(),
         )
         .expect("hash mismatch");
     assert_eq!(hash_mismatch["verdict"], "BLOCKED");
@@ -481,7 +486,7 @@ fn six_link_binding_chain_fails_closed_on_mismatches_and_validates_reason_codes(
                 "requiredTestIds": ["t1"],
                 "tests": [{ "id": "t1", "status": "PASS" }]
             }),
-            no_evidence_root(),
+            &no_evidence_root(),
         )
         .expect("runId mismatch");
     assert_eq!(run_id_mismatch["verdict"], "BLOCKED");
@@ -510,7 +515,7 @@ fn six_link_binding_chain_fails_closed_on_mismatches_and_validates_reason_codes(
                 "requiredTestIds": [],
                 "tests": []
             }),
-            no_evidence_root(),
+            &no_evidence_root(),
         )
         .expect("empty required tests");
     assert_eq!(empty_req_tests["verdict"], "BLOCKED");
@@ -536,7 +541,7 @@ fn six_link_binding_chain_fails_closed_on_mismatches_and_validates_reason_codes(
                 "requiredTestIds": ["t1"],
                 "tests": [{ "id": "t1", "status": "PASS" }]
             }),
-            no_evidence_root(),
+            &no_evidence_root(),
         )
         .expect("missing appQaRunId");
     assert_eq!(missing_run_id["verdict"], "BLOCKED");
@@ -551,7 +556,7 @@ fn six_link_binding_chain_fails_closed_on_mismatches_and_validates_reason_codes(
             "verdict": "PASS",
             "resultSha256": "not-valid-hex",
         }),
-        no_evidence_root(),
+        &no_evidence_root(),
     );
     assert!(matches!(
         bad_digest,
@@ -586,7 +591,7 @@ fn six_link_binding_chain_fails_closed_on_mismatches_and_validates_reason_codes(
                     "verdict": "BLOCKED",
                     "reasonCode": reason,
                 }),
-                no_evidence_root(),
+                &no_evidence_root(),
             )
             .expect("canonical reason");
         assert_eq!(rep["reasonCode"], reason);
@@ -600,7 +605,7 @@ fn six_link_binding_chain_fails_closed_on_mismatches_and_validates_reason_codes(
             "verdict": "BLOCKED",
             "reasonCode": "not_a_canonical_reason",
         }),
-        no_evidence_root(),
+        &no_evidence_root(),
     );
     assert!(matches!(
         bad_reason,
@@ -921,7 +926,7 @@ fn omitted_lease_id_is_rejected_for_actively_leased_attempts_across_all_endpoint
         Some("android"),
         Some(1),
         &json!({ "verdict": "PASS" }),
-        no_evidence_root(),
+        &no_evidence_root(),
     );
     assert!(matches!(
         report_no_lease,
@@ -936,7 +941,7 @@ fn omitted_lease_id_is_rejected_for_actively_leased_attempts_across_all_endpoint
         Some("ios"),
         Some(1),
         &json!({ "verdict": "PASS" }),
-        no_evidence_root(),
+        &no_evidence_root(),
     );
     assert!(matches!(
         unleased_ios_report,
@@ -1089,7 +1094,7 @@ fn commit_time_revalidation_rejects_foreign_device_null_platform_missing_device_
             Some("android"),
             Some(1),
             &payload,
-            no_evidence_root(),
+            &no_evidence_root(),
         );
         assert!(
             matches!(
@@ -1111,7 +1116,7 @@ fn commit_time_revalidation_rejects_foreign_device_null_platform_missing_device_
             &base_report(json!({
                 "devices": [{ "id": "device-a", "platform": "android" }]
             })),
-            no_evidence_root(),
+            &no_evidence_root(),
         )
         .expect("matching device-a control must pass");
     assert_eq!(valid_pass["state"], "reported");
@@ -1159,7 +1164,7 @@ fn commit_time_revalidation_rejects_foreign_device_null_platform_missing_device_
             "requiredTestIds": ["smoke.launch"],
             "tests": [{ "id": "smoke.launch", "status": "PASS", "deviceId": "device-a" }]
         }),
-        no_evidence_root(),
+        &no_evidence_root(),
     );
     assert!(
         matches!(
@@ -1266,7 +1271,7 @@ fn commit_time_revalidation_enforces_exact_expiry_boundary_node_revocation_devic
                 { "id": "smoke.sync", "status": "PASS", "deviceId": "dev-1" }
             ]
         }),
-        no_evidence_root(),
+        &no_evidence_root(),
     );
     assert!(matches!(
         wrong_dev_report,
@@ -1412,7 +1417,7 @@ fn commit_time_revalidation_enforces_exact_expiry_boundary_node_revocation_devic
                 { "id": "smoke.sync", "status": "PASS", "deviceId": "dev-2" }
             ]
         }),
-        no_evidence_root(),
+        &no_evidence_root(),
     );
     assert!(matches!(
         dropped_device_report,
@@ -1451,7 +1456,7 @@ fn commit_time_revalidation_enforces_exact_expiry_boundary_node_revocation_devic
                 { "id": "smoke.sync", "status": "PASS", "deviceId": "dev-2" }
             ]
         }),
-        no_evidence_root(),
+        &no_evidence_root(),
     );
     assert!(matches!(
         revoked_node_report,

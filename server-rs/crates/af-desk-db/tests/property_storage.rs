@@ -14,8 +14,13 @@ use af_desk_db::write::normalize_mcp_catalog_entry_effective_surface;
 use af_desk_db::{DbError, DeskDb, ProjectionWriter};
 use serde_json::{Value, json};
 
-fn no_evidence_root() -> &'static std::path::Path {
-    std::path::Path::new("/af-qa-no-evidence-root")
+fn no_evidence_root() -> std::path::PathBuf {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    std::env::temp_dir().join(format!(
+        "af-qa-no-evidence-{}-{}",
+        std::process::id(),
+        NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    ))
 }
 
 #[test]
@@ -152,7 +157,7 @@ fn p06_qa_lease_evidence() {
                 Some("android"),
                 Some(1),
                 &report,
-                no_evidence_root(),
+                &no_evidence_root(),
             );
             let request = db.get_qa_request("req").unwrap();
             let stored = &request["attempts"][0];
