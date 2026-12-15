@@ -12997,7 +12997,10 @@ done
             binary: script,
             path: std::env::var("PATH").unwrap_or_default(),
             cwd: dir.clone(),
-            sandbox_host: crate::providers::agy_sandbox_profile::AgyPmSandboxHostContext::default(),
+            sandbox_host: crate::providers::agy_sandbox_profile::AgyPmSandboxHostContext {
+                data_dir: Some(dir.join("data")),
+                ..Default::default()
+            },
             clear_inherited_env: false,
             test_exec_env: None,
         };
