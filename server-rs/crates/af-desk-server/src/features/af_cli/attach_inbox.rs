@@ -46,12 +46,6 @@ impl AfInboxVersion {
 
 static AF_INBOX_VERSION: OnceLock<AfInboxVersion> = OnceLock::new();
 
-pub fn versioned_af_inbox(
-    supervisor: Option<&AfAttachSupervisor>,
-) -> (Vec<InboxItemRecord>, Value) {
-    versioned_af_inbox_with_dir(None, supervisor)
-}
-
 pub fn versioned_af_inbox_with_dir(
     data_dir: Option<&Path>,
     supervisor: Option<&AfAttachSupervisor>,
@@ -489,10 +483,6 @@ fn computed_board_inbox(data_dir: &Path) -> Vec<InboxItemRecord> {
         }
     }
     items
-}
-
-pub fn computed_af_inbox(supervisor: Option<&AfAttachSupervisor>) -> Vec<InboxItemRecord> {
-    computed_af_inbox_with_dir(None, supervisor)
 }
 
 pub fn computed_af_inbox_with_dir(

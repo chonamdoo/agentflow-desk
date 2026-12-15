@@ -33,10 +33,21 @@ for (const theme of ["dark", "light"] as const) {
       expect(botRes.status()).toBe(201);
       await page.setViewportSize({ width: 1280, height: 800 });
       await page.goto(server.launchUrl, { waitUntil: "networkidle" });
+      await page.goto(`${server.url}/settings/general`, { waitUntil: "networkidle" });
+      const themeBtn = page.getByRole("button", {
+        name: theme === "light" ? /^(라이트|Light)$/i : /^(다크|Dark)$/i,
+      });
+      await expect(themeBtn).toBeVisible({ timeout: 10000 });
+      await themeBtn.click();
+      await expect(themeBtn).toHaveAttribute("aria-pressed", "true");
+      await expect
+        .poll(async () => {
+          const settingsRes = await page.request.get(`${server.url}/api/settings`, { headers });
+          const body = (await settingsRes.json()) as { appearance?: { theme?: string } };
+          return body.appearance?.theme ?? null;
+        })
+        .toBe(theme);
       if (theme === "light") {
-        const lightBtn = page.getByRole("button", { name: /라이트 테마|Light theme/i });
-        await expect(lightBtn).toBeVisible({ timeout: 10000 });
-        await lightBtn.click();
         await expect(page.locator("html")).not.toHaveClass(/\bdark\b/);
       } else {
         await expect(page.locator("html")).toHaveClass(/\bdark\b/);

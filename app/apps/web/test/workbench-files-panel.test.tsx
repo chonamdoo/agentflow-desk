@@ -618,4 +618,313 @@ describe("FilesPanel and RightPanel workbench upgrades", () => {
     useLayoutStore.getState().toggleRight(false);
     expect(useLayoutStore.getState().dismissedRightForSession[IN_PLACE_SESSION.id]).toBe(true);
   });
+
+  it("guards trailing-slash directory entries from legacy git/status without blank names or readFile calls, and opens nested duplicate Korean files distinctly", async () => {
+    const readFileSpy = vi.fn<CodeDenClient["readFile"]>(async (_sid, path) => {
+      const content =
+        path === "폴더가/중첩/동일문서.md"
+          ? "# 폴더가 본문\n\n가-전용-마커"
+          : path === "폴더나/중첩/동일문서.md"
+            ? "# 폴더나 본문\n\n나-전용-마커"
+            : `content:${path}`;
+      return {
+        path,
+        content,
+        sizeBytes: new TextEncoder().encode(content).byteLength,
+        binary: false,
+        truncated: false,
+      };
+    });
+
+    const entries: SessionFileEntry[] = [
+      { path: "dir-a", kind: "dir" },
+      { path: "dir-a/inside.txt", kind: "file", sizeBytes: 12 },
+      { path: "nested", kind: "dir" },
+      { path: "nested/dir-b", kind: "dir" },
+      { path: "nested/dir-b/deep.txt", kind: "file", sizeBytes: 12 },
+      { path: "폴더가", kind: "dir" },
+      { path: "폴더가/중첩", kind: "dir" },
+      { path: "폴더가/중첩/동일문서.md", kind: "file", sizeBytes: 40 },
+      { path: "폴더나", kind: "dir" },
+      { path: "폴더나/중첩", kind: "dir" },
+      { path: "폴더나/중첩/동일문서.md", kind: "file", sizeBytes: 40 },
+    ];
+
+    const client: CodeDenClient = {
+      ...makeClient([WORKTREE_SESSION], {
+        entries,
+        gitStatus: vi.fn<CodeDenClient["gitStatus"]>(async () => ({
+          branch: "feat/files-panel",
+          baseBranch: "main",
+          ahead: 0,
+          behind: 0,
+          files: [
+            { path: "dir-a/", status: "??" },
+            { path: "nested/dir-b/", status: "??" },
+            { path: '"\\354\\230\\201\\354\\227\\255\\352\\260\\200/"', status: "??" },
+            { path: "폴더가/중첩/동일문서.md", status: "??" },
+            { path: "폴더나/중첩/동일문서.md", status: "??" },
+          ],
+        })),
+      }),
+      readFile: readFileSpy,
+    };
+
+    renderWithClient(<FilesPanel sessionId={WORKTREE_SESSION.id} />, client);
+
+    const card = await screen.findByTestId("changed-files-card");
+    const dirABtn = card.querySelector('button[data-changed-path="dir-a/"]') as HTMLButtonElement;
+    const dirBBtn = card.querySelector(
+      'button[data-changed-path="nested/dir-b/"]',
+    ) as HTMLButtonElement;
+    const koQuotedDirBtn = card.querySelector(
+      'button[data-changed-path="영역가/"]',
+    ) as HTMLButtonElement;
+    expect(dirABtn).not.toBeNull();
+    expect(dirBBtn).not.toBeNull();
+    expect(koQuotedDirBtn).not.toBeNull();
+    expect(koQuotedDirBtn.getAttribute("data-changed-kind")).toBe("dir");
+    expect(koQuotedDirBtn.textContent).toContain("영역가/");
+    expect(dirABtn.getAttribute("data-changed-kind")).toBe("dir");
+    expect(dirABtn.textContent).toContain("dir-a/");
+    expect(dirBBtn.textContent).toContain("dir-b/");
+    expect(dirBBtn.textContent).toContain("nested");
+
+    fireEvent.click(dirBBtn);
+    await waitFor(() => {
+      expect(within(screen.getByTestId("files-tree")).getByText("deep.txt")).toBeTruthy();
+    });
+    expect(readFileSpy).not.toHaveBeenCalled();
+
+    const koFileA = card.querySelector(
+      'button[data-changed-path="폴더가/중첩/동일문서.md"]',
+    ) as HTMLButtonElement;
+    const koFileB = card.querySelector(
+      'button[data-changed-path="폴더나/중첩/동일문서.md"]',
+    ) as HTMLButtonElement;
+    expect(koFileA.getAttribute("data-changed-kind")).toBe("file");
+    expect(koFileB.getAttribute("data-changed-kind")).toBe("file");
+
+    fireEvent.click(koFileA);
+    await waitFor(() => {
+      expect(screen.getByText(/가-전용-마커/)).toBeTruthy();
+    });
+    fireEvent.click(koFileB);
+    await waitFor(() => {
+      expect(screen.getByText(/나-전용-마커/)).toBeTruthy();
+    });
+    expect(readFileSpy).toHaveBeenCalledWith(WORKTREE_SESSION.id, "폴더가/중첩/동일문서.md");
+    expect(readFileSpy).toHaveBeenCalledWith(WORKTREE_SESSION.id, "폴더나/중첩/동일문서.md");
+  });
+
+  it("decodes git-quoted UTF-8 files for followChanges, changedOnly tree filter, C-escapes/surrogates, and re-expands a collapsed dir on repeat click", async () => {
+    const readFileSpy = vi.fn<CodeDenClient["readFile"]>(async (_sid, path) => {
+      const content = `# ${path}\n\n한글-자동열기-본문`;
+      return {
+        path,
+        content,
+        sizeBytes: new TextEncoder().encode(content).byteLength,
+        binary: false,
+        truncated: false,
+      };
+    });
+
+    const entries: SessionFileEntry[] = [
+      { path: "nested", kind: "dir" },
+      { path: "nested/dir-b", kind: "dir" },
+      { path: "nested/dir-b/deep.txt", kind: "file", sizeBytes: 12 },
+      { path: "docs", kind: "dir" },
+      { path: "docs/한글.md", kind: "file", sizeBytes: 40 },
+      { path: "docs/🚀note.txt", kind: "file", sizeBytes: 10 },
+      { path: "docs/untouched.txt", kind: "file", sizeBytes: 10 },
+    ];
+
+    let gitFiles = [
+      { path: "nested/dir-b/", status: "??" },
+      { path: '"docs/🚀note.txt"', status: "M" },
+      { path: '"docs/\\400bad.txt"', status: "M" },
+    ];
+    const gitStatusSpy = vi.fn<CodeDenClient["gitStatus"]>(async () => ({
+      branch: "feat/files-panel-r2",
+      baseBranch: "main",
+      ahead: 0,
+      behind: 0,
+      files: gitFiles,
+    }));
+
+    const client: CodeDenClient = {
+      ...makeClient([WORKTREE_SESSION], { entries, gitStatus: gitStatusSpy }),
+      readFile: readFileSpy,
+    };
+
+    const { queryClient } = renderWithClient(
+      <FilesPanel sessionId={WORKTREE_SESSION.id} />,
+      client,
+    );
+    const card = await screen.findByTestId("changed-files-card");
+
+    expect(card.querySelector('button[data-changed-path="docs/🚀note.txt"]')).not.toBeNull();
+    expect(card.querySelector('button[data-changed-path="docs/400bad.txt"]')).toBeNull();
+
+    const dirBBtn = card.querySelector(
+      'button[data-changed-path="nested/dir-b/"]',
+    ) as HTMLButtonElement;
+    fireEvent.click(dirBBtn);
+    await waitFor(() => {
+      expect(within(screen.getByTestId("files-tree")).getByText("deep.txt")).toBeTruthy();
+    });
+    fireEvent.click(within(screen.getByTestId("files-tree")).getByText("dir-b"));
+    await waitFor(() => {
+      expect(within(screen.getByTestId("files-tree")).queryByText("deep.txt")).toBeNull();
+    });
+    fireEvent.click(dirBBtn);
+    await waitFor(() => {
+      expect(within(screen.getByTestId("files-tree")).getByText("deep.txt")).toBeTruthy();
+    });
+
+    gitFiles = [...gitFiles, { path: '"docs/\\355\\225\\234\\352\\270\\200.md"', status: "??" }];
+    await act(async () => {
+      await queryClient.invalidateQueries({ queryKey: ["git-status", WORKTREE_SESSION.id] });
+    });
+
+    await waitFor(() => {
+      expect(readFileSpy).toHaveBeenCalledWith(WORKTREE_SESSION.id, "docs/한글.md");
+    });
+    await waitFor(() => {
+      expect(screen.getByText(/한글-자동열기-본문/)).toBeTruthy();
+    });
+
+    fireEvent.click(screen.getByRole("button", { name: "변경만" }));
+    await waitFor(() => {
+      const tree = screen.getByTestId("files-tree");
+      expect(within(tree).getByText("한글.md")).toBeTruthy();
+      expect(within(tree).queryByText("untouched.txt")).toBeNull();
+    });
+  });
+
+  it("preserves literal leading-space and quoted filenames clicked from files-tree without trimming or unquoting", async () => {
+    const readFileSpy = vi.fn<CodeDenClient["readFile"]>(async (_sid, path) => {
+      const content = `literal:${path}`;
+      return {
+        path,
+        content,
+        sizeBytes: new TextEncoder().encode(content).byteLength,
+        binary: false,
+        truncated: false,
+      };
+    });
+
+    const entries: SessionFileEntry[] = [
+      { path: " README.md", kind: "file", sizeBytes: 20 },
+      { path: '"report.md"', kind: "file", sizeBytes: 20 },
+    ];
+
+    const client: CodeDenClient = {
+      ...makeClient([WORKTREE_SESSION], {
+        entries,
+        gitStatus: vi.fn<CodeDenClient["gitStatus"]>(async () => ({
+          branch: "feat/files-panel-r3",
+          baseBranch: "main",
+          ahead: 0,
+          behind: 0,
+          files: [],
+        })),
+      }),
+      readFile: readFileSpy,
+    };
+
+    renderWithClient(<FilesPanel sessionId={WORKTREE_SESSION.id} />, client);
+    const tree = await screen.findByTestId("files-tree");
+    const buttons = within(tree).getAllByRole("button");
+    const spaceBtn = buttons.find((b) => b.textContent === " README.md");
+    const quotedBtn = buttons.find((b) => b.textContent === '"report.md"');
+    if (!spaceBtn || !quotedBtn) throw new Error("expected literal filename buttons in tree");
+
+    fireEvent.click(spaceBtn);
+    await waitFor(() => {
+      expect(readFileSpy).toHaveBeenCalledWith(WORKTREE_SESSION.id, " README.md");
+    });
+
+    fireEvent.click(quotedBtn);
+    await waitFor(() => {
+      expect(readFileSpy).toHaveBeenCalledWith(WORKTREE_SESSION.id, '"report.md"');
+    });
+  });
+
+  it("decodes git-quoted escaped-quote and leading-space paths exactly once at the git status boundary", async () => {
+    const readFileSpy = vi.fn<CodeDenClient["readFile"]>(async (_sid, path) => {
+      const content = `once:${path}`;
+      return {
+        path,
+        content,
+        sizeBytes: new TextEncoder().encode(content).byteLength,
+        binary: false,
+        truncated: false,
+      };
+    });
+
+    const entries: SessionFileEntry[] = [
+      { path: '"report.md"', kind: "file", sizeBytes: 20 },
+      { path: " lead.md", kind: "file", sizeBytes: 20 },
+    ];
+
+    const client: CodeDenClient = {
+      ...makeClient([WORKTREE_SESSION], {
+        entries,
+        gitStatus: vi.fn<CodeDenClient["gitStatus"]>(async () => ({
+          branch: "feat/files-panel-r3",
+          baseBranch: "main",
+          ahead: 0,
+          behind: 0,
+          files: [
+            { path: '"\\"report.md\\""', status: "M" },
+            { path: '" lead.md"', status: "M" },
+          ],
+        })),
+      }),
+      readFile: readFileSpy,
+    };
+
+    const store = useComposerStore.getState();
+    try {
+      renderWithClient(<FilesPanel sessionId={WORKTREE_SESSION.id} />, client);
+      const card = await screen.findByTestId("changed-files-card");
+      const buttons = within(card).getAllByRole("button");
+      const quotedChanged = buttons.find(
+        (b) => b.getAttribute("data-changed-path") === '"report.md"',
+      );
+      const leadSpaceChanged = buttons.find(
+        (b) => b.getAttribute("data-changed-path") === " lead.md",
+      );
+      if (!quotedChanged || !leadSpaceChanged) {
+        throw new Error("expected single-decoded git status buttons");
+      }
+
+      fireEvent.click(quotedChanged);
+      await waitFor(() => {
+        expect(readFileSpy).toHaveBeenCalledWith(WORKTREE_SESSION.id, '"report.md"');
+      });
+
+      const attachBtn = await screen.findByRole("button", { name: '"report.md" 첨부' });
+      fireEvent.click(attachBtn);
+      await waitFor(() => {
+        expect(getDraft(useComposerStore.getState(), WORKTREE_SESSION.id).attachments).toHaveLength(
+          1,
+        );
+      });
+      expect(
+        getDraft(useComposerStore.getState(), WORKTREE_SESSION.id).attachments[0],
+      ).toMatchObject({
+        name: '"report.md"',
+        path: '"report.md"',
+      });
+
+      fireEvent.click(leadSpaceChanged);
+      await waitFor(() => {
+        expect(readFileSpy).toHaveBeenCalledWith(WORKTREE_SESSION.id, " lead.md");
+      });
+    } finally {
+      store.clear(WORKTREE_SESSION.id);
+    }
+  });
 });

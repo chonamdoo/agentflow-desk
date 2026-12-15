@@ -1290,6 +1290,19 @@ impl ClaudeAdapter {
                         &wi.allowed_tool_names,
                     );
                 }
+                if request
+                    .permission
+                    .allows_lsp_bridge(IsolationScope::Session)
+                    && let Some(lsp) = &request.lsp_bridge_mcp
+                    && let Some(config_path) = &lsp.mcp_config_path
+                {
+                    append_claude_mcp_attachment(
+                        &mut args,
+                        config_path,
+                        &lsp.server_name,
+                        &lsp.allowed_tool_names,
+                    );
+                }
                 if let Some(ro) = &request.readonly_mcp
                     && let Some(config_path) = &ro.mcp_config_path
                 {
@@ -2532,6 +2545,7 @@ mod tests {
             routing: None,
             readonly_mcp: None,
             session_work_items_mcp: None,
+            lsp_bridge_mcp: None,
             skill_mcp: None,
             external_mcp: None,
             attachments: &[],
@@ -2571,6 +2585,7 @@ mod tests {
             routing: None,
             readonly_mcp: None,
             session_work_items_mcp: None,
+            lsp_bridge_mcp: None,
             skill_mcp: None,
             external_mcp: None,
             attachments: &[],
@@ -2613,6 +2628,7 @@ mod tests {
                 routing: None,
                 readonly_mcp: None,
                 session_work_items_mcp: None,
+                lsp_bridge_mcp: None,
                 skill_mcp: None,
                 external_mcp: None,
                 attachments: &[],
@@ -2723,6 +2739,7 @@ mod tests {
             routing: None,
             readonly_mcp: None,
             session_work_items_mcp: None,
+            lsp_bridge_mcp: None,
             skill_mcp: None,
             external_mcp: None,
             attachments: &[],
@@ -2807,6 +2824,7 @@ mod tests {
             routing: None,
             readonly_mcp: None,
             session_work_items_mcp: None,
+            lsp_bridge_mcp: None,
             skill_mcp: None,
             external_mcp: None,
             attachments: &[],
@@ -2859,6 +2877,7 @@ mod tests {
                 routing: None,
                 readonly_mcp: None,
                 session_work_items_mcp: None,
+                lsp_bridge_mcp: None,
                 skill_mcp: None,
                 external_mcp: None,
                 attachments: &[],

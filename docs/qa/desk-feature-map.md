@@ -44,6 +44,20 @@
 | Web | `testid:starter-issue-detail-close`, `testid:starter-issue-open-session`, `testid:starter-issue-draft-from-detail` | 연결된 대화가 있는 열린 이슈 | 상세를 열어 저장소와 번호를 확인하고 닫는다. 다시 열어 연결된 대화를 확인한다. 새 대화에서 상세를 다시 열고 질문을 초안에 넣는다. 어느 단계에서도 전송하지 않는다. |
 | Web | `testid:starter-issue-unlink`, `testid:starter-issue-blocked-unlink` | 첨부가 있는 새 대화의 이슈 질문 초안 | 연결을 직접 해제하거나 이슈가 닫혀 전송이 차단된 뒤 해제한다. 두 경우 모두 글과 첨부를 유지하고 자동으로 보내지 않는다. |
 | Web | `testid:pm-starter-undo-replace`, `testid:pm-starter-issue-unlink`, `testid:pm-starter-issue-blocked-unlink` | 프로젝트 담당자 대화에 글과 첨부가 있는 상태 | 이슈 질문으로 교체한 뒤 되돌려 원문과 첨부를 확인한다. 이슈를 다시 선택해 직접 연결을 해제하거나 전송 전 재검증에서 차단된 뒤 해제한다. 글과 첨부는 남는다. |
+| Web | `testid:starter-last-failure-link` | 해당 프로젝트 최신 에이전트 대화의 마지막 턴이 실패한 상태에서 새 대화(`testid:new-session`) 진입 | 실패 배지·제목을 눌러 원본 실패 세션으로 이동하며 초안과 첨부를 유지하고 새 세션 생성·전송 0건을 확인한다. 이후 턴이 성공하거나 타 프로젝트·로그아웃 전환 시 링크가 즉시 사라진다. |
+
+### 1.3 셸 탐색·모바일 하단 탭·세션 작업 기록·세션 자동 압축
+
+전역 상단·하단 바, 사이드바 프로젝트 필터, 모바일 하단 탭 바, 공용 액션 시트와 세션 상세 패널의 작업 기록·자동 컨텍스트 압축 덮어쓰기를 제어하는 여정입니다.
+
+| 표면 | 검증된 셀렉터 · 경로 | 사전 조건 | 사용자 조작 및 기대 상태 |
+|---|---|---|---|
+| Web (셸·공용 시트) | `testid:ambient-connection-menu`, `testid:statusbar-today`, `testid:sidebar-filter-input`, `testid:action-sheet-close-btn` | 인증된 데스크톱·모바일 세션 (`ambient-bar.tsx`, `sidebar.tsx`, `action-sheet-dialog.tsx`) | E-Stop 해제 상태에서 `testid:ambient-connection-menu`를 클릭해 연결 상태 팝오버와 네트워크·채널 설정 링크를 연다. 하단 상태 바 `testid:statusbar-today`로 `/reports` 화면으로 이동한다. `testid:sidebar-filter-input`에 검색어를 입력해 사이드바 프로젝트 목록을 실시간 필터링한다. 공용 액션 시트 상단 `testid:action-sheet-close-btn`으로 시트를 닫고 호출 트리거로 포커스를 복원한다. |
+| Web (모바일 하단 탭) | `testid:mobile-tab-home`, `testid:mobile-tab-inbox`, `testid:mobile-tab-projects`, `testid:mobile-tab-bots` | 좁은 뷰포트(`md:hidden`, `mobile-nav.tsx`) | 하단 탭 바에서 홈(`/`), 인박스(`/inbox`), 프로젝트(활성 프로젝트 경로 `/projects/$projectId` 또는 활성 프로젝트가 없으면 모바일 탐색 서랍 열기), 봇(`/bots`)으로 전환하며 현재 탭에 `data-active="true"`와 `aria-current="page"`를 반영한다. |
+| Web (세션 작업 기록) | `testid:work-items-tab-list`, `testid:work-items-tab-history`, `testid:work-items-refresh-btn`, `testid:work-item-title-input`, `testid:work-item-constraint-input`, `testid:work-item-create-btn` | 세션 상세 작업 기록 패널(`work-items-panel.tsx`, `run.done`과 분리된 복구 보조 원장) | `testid:work-items-tab-list`와 `testid:work-items-tab-history`로 열린 항목과 종결·변경 이력을 전환하고 `testid:work-items-refresh-btn`으로 목록·이력 쿼리를 새로고침한다. 쓰기 가능 세션에서 `testid:work-item-title-input`과 선택적 `testid:work-item-constraint-input`을 입력해 `testid:work-item-create-btn`으로 항목을 저장한다(읽기 전용 세션에서는 입력과 저장이 비활성화된다). |
+| Web (세션 자동 압축) | `testid:compaction-threshold-input`, `testid:compaction-apply-custom`, `testid:compaction-delegate-provider`, `testid:compaction-release-override` | 열린 세션의 상세 패널(`details-panel.tsx`, `PATCH /api/sessions/{id}`) | `testid:compaction-threshold-input`에 1–100% 임계값을 입력하고 `testid:compaction-apply-custom`으로 세션별 임계값(`autoCompactMode: "custom"`)을 저장한다. `testid:compaction-delegate-provider`로 프로바이더 기본 압축에 위임하거나 `testid:compaction-release-override`로 세션 덮어쓰기를 해제(`inherit`)하고 세션 사용량·스냅샷 상태를 갱신한다. |
+| Web (대화 최신 이동) | `testid:transcript-latest-btn` | 대화 타임라인을 위로 스크롤해 최하단이 아닌 상태(`transcript.tsx`) | 하단 고정 바(`transcript-latest-bar`)에 노출된 `testid:transcript-latest-btn`을 클릭하면 자동 스크롤 추적을 복원하고 최신 메시지로 이동한다. |
+| Web (단축키 모달 닫기) | `testid:shortcuts-dialog-close-btn` | 키보드 단축키 모달(`ShortcutsDialog`, `shortcuts.tsx`)이 열린 상태 | 우측 상단 `testid:shortcuts-dialog-close-btn`(`size-11 min-h-11 min-w-11`, `16px`·`20px` 큰 글자 양쪽 `>= 44×44px` 터치 타깃)을 클릭·터치해 단축키 모달을 닫는다. |
 
 ## 2. 1:1 봇 대화·스트리밍·단계 상태 (1:1 Bot Chat + Phase / Streaming)
 
@@ -56,6 +70,15 @@
 | iOS | `ios-id:bot-pause-resume-button`, `ios-id:bot-delete-button`, `ios-id:bots-open-catalog`, `ios-id:bot-browser-wall-banner`, `ios-id:bot-browser-wall-finish`, `ios-id:working-card-live-heartbeat`, `ios-id:working-card-elapsed` | 페어링된 iOS 세션, 봇 1개 이상 | 봇 스레드 진입 → `ios-id:bot-pause-resume-button`으로 상태 전환 → 실행 중 `ios-id:working-card-live-heartbeat`와 `ios-id:working-card-elapsed` 갱신 → 브라우저 로그인 벽 발생 시 `ios-id:bot-browser-wall-banner` 표시 |
 | Android | `android-tag:composer-voice-mic` | 페어링된 Android 세션, 봇 1개 이상 | 봇 1:1 대화 컴포저에서 텍스트·음성 입력 버튼(`android-tag:composer-voice-mic`) 표시, 전송 후 단계·응답 메시지 반영(실기기/에뮬레이터 계층으로 확인) |
 | Server API | `api:/api/bots`, `api:/api/bots/status` | 인증된 세션 | 봇 목록, 1:1 대화 실행·상태, E-Stop 요약 반환 |
+
+### 2.1 1:1 봇 역할·전용 지침·말투·명시적 고정 스킬
+
+개별 봇의 역할·전용 지침·말투 파일(`tone.md`)을 사용자 공통 지침과 분리해 관리하고, ZIP 업로드 기반의 명시적 고정 스킬 목록을 갱신·등록하는 여정입니다.
+
+| 표면 | 검증된 셀렉터 · 경로 | 사전 조건 | 사용자 조작 및 기대 상태 |
+|---|---|---|---|
+| Web (봇 역할·지침·말투) | `testid:bot-c10-global-settings-link`, `testid:bot-c10-role-input`, `testid:bot-c10-instructions-input`, `testid:bot-c10-persona-save-btn`, `testid:bot-c10-tone-filename`, `testid:bot-c10-tone-content`, `testid:bot-c10-tone-save-btn`, `testid:bot-c10-tone-delete-btn` | `/bots`에서 1:1 봇 선택, E-Stop 해제 (`bot-c10-persona-panel.tsx`) | 사용자 공통 지침 분리 안내에서 `testid:bot-c10-global-settings-link`로 `/settings`로 이동한다. `testid:bot-c10-role-input`과 `testid:bot-c10-instructions-input`을 수정해 `testid:bot-c10-persona-save-btn`으로 저장하면 서버 응답 일치 검증 후 다음 턴부터 적용됨을 표시한다. `testid:bot-c10-tone-filename`과 `testid:bot-c10-tone-content`를 입력해 `testid:bot-c10-tone-save-btn`으로 저장(빈 본문 차단)하고, 활성 말투가 있을 때 `testid:bot-c10-tone-delete-btn`으로 제거한다. |
+| Web (봇 고정 스킬) | `testid:bot-skills-refresh-btn`, `testid:bot-skill-zip-input`, `testid:bot-skill-id-input`, `testid:bot-skill-import-btn` | 봇 인스펙터 고정 스킬 섹션(`bot-pinned-skills-section.tsx`) | `testid:bot-skills-refresh-btn`으로 서버의 명시적 고정 스킬 목록을 다시 조회한다. `testid:bot-skill-zip-input`으로 `.zip` 스킬 번들을 고르고 교체 시 선택적으로 `testid:bot-skill-id-input`에 기존 ID를 입력한 뒤 `testid:bot-skill-import-btn`으로 등록·고정한다(파일 미선택 또는 잠금 시 비활성, 등록·교체 시 이전 정책 승인 세대는 자동 무효화된다). |
 
 ---
 
@@ -72,6 +95,15 @@
 | Web (그룹 재전송) | `testid:room-composer-retry-btn`, `testid:room-composer-recheck-btn` | 그룹 룸에 전송 결과를 확인하지 못한 요청이 있음 | 재시도할 수 있으면 ‘같은 요청 다시 보내기’로 최초 요청 ID와 내용을 유지한다. 서버가 `409`와 함께 `unknown` 또는 `reserved`를 반환하면 재전송 대신 ‘전송 상태 다시 확인’이 표시된다. 이 버튼은 방을 새로고침하며 메시지를 다시 보내지 않는다. |
 | Server API | `api:/api/rooms`, `api:/api/bots/rooms` | 인증된 세션 | 룸 생성·조회·메시지 전송·정지·소유자 카드 커밋 라우트 처리 |
 
+### 3.1 그룹 룸 생성 시트·답장 대상 선택 취소
+
+봇 목록 상단에서 새 그룹 대화 시트를 열어 멤버 2명 이상으로 룸을 생성·취소하고, 룸 컴포저의 답장 대상 선택 시트를 변경 없이 닫는 여정입니다.
+
+| 표면 | 검증된 셀렉터 · 경로 | 사전 조건 | 사용자 조작 및 기대 상태 |
+|---|---|---|---|
+| Web (그룹 룸 생성) | `testid:open-create-room-btn`, `testid:room-create-name-input`, `testid:room-create-submit-btn`, `testid:room-create-cancel-btn` | `/bots`에서 활성 봇 2개 이상, E-Stop 해제 (`bots.tsx`) | `testid:open-create-room-btn` 클릭으로 새 그룹 시트를 연다(봇 2명 미만 또는 E-Stop 시 비활성). `testid:room-create-name-input`에 60자 이내 그룹 이름을 입력하고 멤버 2명 이상을 유지한 상태에서 `testid:room-create-submit-btn`을 누르면 `POST /api/bots/rooms`로 새 룸을 생성하고 즉시 선택한다. `testid:room-create-cancel-btn`을 누르면 오류를 비우고 시트를 닫으며 열기 버튼으로 포커스를 복원한다. |
+| Web (답장 대상 취소) | `testid:room-reply-cancel-btn` | 그룹 룸 컴포저에서 답장 대상 선택 시트 열림 (`bot-workspace.tsx`) | `testid:room-reply-cancel-btn` 클릭 시 선택한 답장 대상을 바꾸지 않고 시트를 닫으며 답장 대상 트리거로 포커스를 복원한다. |
+
 ---
 
 ## 4. 사람 승인·인박스·전체 정지 (Approvals + 전체 정지)
@@ -85,6 +117,16 @@
 | iOS | `ios-id:deny-open`, `ios-id:deny-reason-field`, `ios-id:deny-send`, `ios-id:outbound-send-preview-card`, `ios-id:outbound-send-gate-notice`, `ios-id:halt-recheck`, `ios-id:host-boot-hold-resume-button`, `ios-id:host-remote-alive-banner` | 페어링된 iOS 세션(`mobile:standard` 권한) | 승인 상세에서 외부 전송 미리보기(`ios-id:outbound-send-preview-card`) 확인, 거절 시 `ios-id:deny-open` → `ios-id:deny-reason-field` → `ios-id:deny-send` → 전체 정지 시 `ios-id:halt-recheck` 표시, `boot-hold` 시 `ios-id:host-boot-hold-resume-button` 표시 |
 | Android | 전용 `testTag` 없음 (Compose 의미 라벨·텍스트 계층으로 확인) | 페어링된 Android 세션 | 인박스 승인·거절·전체 정지 배너 상태를 Android UI 계층에서 확인(읽기 전용 권한에서는 승인 버튼 비활성/차단 확인) |
 | Server API | `api:/api/inbox`, `api:/api/inbox/counts`, `api:/api/bots/estop`, `api:/api/host/resume` | 인증된 소유자 세션 | 인박스 집계·승인, E-Stop 래치 토글, `boot-hold` 해제 처리 |
+
+### 4.1 승인 검토 카드·확인 대화창·수정 제안 초안·모호 식별자 복귀 (#1299)
+
+세션 대화·인박스 승인 카드에서 근거 게이트를 확인한 뒤 1회 승인(확인 대화창 포함)·거절을 제출하고, 수정 제안을 원래 대화 입력창 초안으로만 전달하며, 식별자를 안전하게 확인할 수 없을 때 목록으로 복귀하는 여정입니다.
+
+| 표면 | 검증된 셀렉터 · 경로 | 사전 조건 | 사용자 조작 및 기대 상태 |
+|---|---|---|---|
+| Web (승인·확인·거절) | `testid:approval-allow-once-btn`, `testid:approval-confirm-once-btn`, `testid:approval-confirm-cancel-btn`, `testid:approval-deny-btn` | 대기 중인 승인 요청 카드(`approval-card.tsx`), 근거 차단 사유 없음 | `testid:approval-allow-once-btn` 클릭 시 `file_change`·`outside_worktree` 또는 상세 검토 화면에서는 확인 대화창(`approval-confirm-dialog`)을 열어 `testid:approval-confirm-once-btn`으로 1회 승인을 제출하거나 `testid:approval-confirm-cancel-btn`으로 닫고 트리거로 포커스를 복원한다. `testid:approval-deny-btn`은 거절을 제출해 인박스 항목을 정리하며, 오류 시 `stale_resync` 전환 후 스냅샷·세션을 재조회한다. |
+| Web (수정 제안 초안) | `testid:approval-revision-input`, `testid:approval-revision-fill-btn` | 비압축 승인 카드(`approval-card.tsx`) | `testid:approval-revision-input`에 수정 제안을 입력하고 `testid:approval-revision-fill-btn`을 누르면 원래 세션 컴포저 초안에 `[수정 요청 · {requestId}]` 형식으로 이어 붙여 포커스를 옮긴다(빈 입력 시 비활성, 자동 거절·즉시 전송 없음). |
+| Web (모호 식별자 복귀) | `testid:approval-review-fallback-btn` | 인박스 승인 요청 식별자를 안전하게 확인할 수 없는 상태(`approval-review-detail.tsx`) | `approval-review-ambiguous-fallback` 안내에서 `testid:approval-review-fallback-btn`을 클릭해 안전한 목록 화면으로 돌아간다. |
 
 ---
 
@@ -114,6 +156,24 @@
 | Android | 전용 `testTag` 없음 (Compose 의미 라벨·텍스트 계층으로 확인) | 페어링된 Android 설정 화면 | 호스트 연결 상태와 인증된 `api:/api/snapshot` 프로젝트 조회 일치 확인(재연결 필요 배너가 뜨면 실패) |
 | Server API | `api:/api/network/tailscale`, `api:/api/network/tailscale/enable`, `api:/api/network/tailscale/disable`, `api:/api/network/tailscale/pair`, `api:/api/network/tailscale/probe`, `api:/api/auth/pair/exchange` | 로컬 소유자 세션(발급), 일회용 코드(교환) | 페어링 발급·교환 후 새 세션 토큰으로 `api:/api/snapshot` 200 확인, 회수 후 `401` 확인 |
 
+### 6.1 설정 단일 레일 탐색·전역 자동 압축·예약 일정 복구
+
+설정 화면의 단일 레일 검색과 작업 화면 복귀, 전역 자동 컨텍스트 압축 임계값 설정, 예약 실행 일정 오류 재시도를 수행하는 여정입니다.
+
+| 표면 | 검증된 셀렉터 · 경로 | 사전 조건 | 사용자 조작 및 기대 상태 |
+|---|---|---|---|
+| Web (설정 탐색·복귀) | `testid:settings-search-input`, `testid:settings-exit-btn`, `testid:settings-close-btn`, `testid:settings-mobile-back-btn` | `/settings` 또는 `/settings/$section` 진입 (`settings.tsx`) | 데스크톱 레일 `testid:settings-search-input`에 검색어를 입력해 섹션 제목·설명·키워드 기준으로 실시간 필터링한다. 데스크톱 `testid:settings-exit-btn`·`testid:settings-close-btn`과 모바일 `testid:settings-mobile-back-btn`으로 직전 이력(이력이 없으면 `/` 홈)으로 돌아간다. |
+| Web (전역 자동 압축) | `testid:global-compaction-input`, `testid:global-compaction-apply`, `testid:global-compaction-clear` | 설정 일반 섹션(`sections-core.tsx`) | `testid:global-compaction-input`에 1–100% 정수를 입력하고 `testid:global-compaction-apply`로 전역 자동 압축 임계값을 저장한다(유효 범위 밖 입력 시 비활성). `testid:global-compaction-clear`를 클릭하면 전역 임계값을 `null`로 비워 프로바이더 기본 압축 정책에 위임한다(이미 미설정 상태에서는 비활성). |
+| Web (예약 일정 재시도) | `testid:schedules-retry` | `/schedules` 다가오는 예약 실행 조회 실패 상태 (`schedules.tsx`) | 오류 배너(`schedules-error`)의 `testid:schedules-retry`를 클릭해 예약 실행 목록을 읽기 전용으로 다시 조회한다(조회 진행 중 버튼 비활성). |
+
+### 6.2 웹 업데이트 안내 (Web Updates)
+
+사이드바 하단 알림 배지·축소 레일 아이콘과 설정 앱 업데이트 화면(`/settings/updates`)에서 웹 번들 버전과 서버 버전을 구분 표시하고, 자동 새로고침 없이 릴리스 노트와 초안·첨부 경고 포함 새로고침 안내를 제공하는 여정입니다.
+
+| 표면 | 검증된 셀렉터 · 경로 | 사전 조건 | 사용자 조작 및 기대 상태 |
+|---|---|---|---|
+| Web | `testid:sidebar-update-notice`, `testid:sidebar-rail-update-notice`, `testid:web-update-check-btn`, `testid:web-update-guide-btn`, `testid:web-update-later-btn`, `testid:web-update-notes-details`, `testid:web-update-notice-toggle`, `testid:web-refresh-guide-close`, `testid:web-refresh-guide-confirm` | 격리 로컬 서버, `/settings/updates` 진입 | 사이드바 `testid:sidebar-update-notice`(접힌 레일에서는 `testid:sidebar-rail-update-notice`) 클릭 → `testid:web-update-notes-details`로 릴리스 노트 확인 → `testid:web-update-guide-btn`으로 새로고침 안내 열고 작성 중인 초안·첨부 경고 확인 후 `testid:web-refresh-guide-confirm` 또는 `testid:web-refresh-guide-close`로 닫기(자동 새로고침·초안 손실 0건) → `testid:web-update-later-btn` 숨기기/취소, `testid:web-update-check-btn` 수동 확인·재시도, `testid:web-update-notice-toggle` 알림 켜기/끄기 동작 |
+
 ---
 
 ## 7. 시장 조사 봇·스킬·MCP 마켓플레이스 (Market Research Bot + Skills)
@@ -127,6 +187,16 @@
 | iOS | `ios-id:bot-catalog-desktop-only-banner`, `ios-id:pre-send-mcp-preview-card` | 페어링된 iOS 세션 | 봇 카탈로그에서 데스크톱 전용 안내(`ios-id:bot-catalog-desktop-only-banner`) 확인, MCP 도구 사전 미리보기 카드(`ios-id:pre-send-mcp-preview-card`) 노출 확인 |
 | Android | 전용 `testTag` 없음 (Compose 의미 라벨·텍스트 계층으로 확인) | 페어링된 Android 세션 | 봇 스레드에서 시장 조사 봇 선택 및 응답 산출물 확인(데스크톱 전용 카탈로그 경계 준수) |
 | Server API | `api:/api/agent-config/skills`, `api:/api/agent-config/mcp`, `api:/api/mcp-marketplace/catalog` | 인증된 세션 | 번들 스킬 목록(`control-desk` 포함), MCP 카탈로그 반환 (`/api/skills/sync/*`는 기본 빌드 비활성 `404 feature_disabled`, `--features skills-sync` 빌드 전용) |
+
+### 7.1 설정 파일 충돌 복구·스킬 동기화·MCP 설치 서랍 및 호출 가능 도구 검색
+
+에이전트 설정 파일의 외부 갱신 반영, 스킬 동기화 수동 실행, MCP 설치 서랍의 네이티브 동기화·단계 제어, 활성 설치본의 호출 가능 MCP 도구 검색을 수행하는 여정입니다.
+
+| 표면 | 검증된 셀렉터 · 경로 | 사전 조건 | 사용자 조작 및 기대 상태 |
+|---|---|---|---|
+| Web (설정 파일 충돌 복구) | `testid:config-file-reload-latest-btn` | `/agents` 설정 파일 편집기에서 미저장 초안 보유 중 디스크 본문이 동기화로 갱신됨 (`config-file-editor.tsx`) | 디스크 갱신 알림(`config-file-disk-updated`)이 미저장 초안을 덮어쓰지 않고 보존한 상태에서 `testid:config-file-reload-latest-btn`을 클릭하면 최신 디스크 본문을 편집기에 반영한다. |
+| Web (스킬 동기화) | `testid:skills-sync-refresh-btn`, `testid:skills-sync-run-btn` | `/agents` 스킬 동기화 패널(`skill-sync-panel.tsx`) | `testid:skills-sync-refresh-btn`으로 동기화 상태와 제안 목록을 다시 불러온다. `testid:skills-sync-run-btn`으로 수동 동기화를 실행해 적용·제거 건수 또는 거절 사유를 표시한다(기본 빌드의 `feature_disabled` 상태나 실행 중에는 비활성). |
+| Web (MCP 설치 서랍·도구 검색) | `testid:mcp-sync-native-checkbox`, `testid:mcp-install-cancel-btn`, `testid:mcp-install-back-btn`, `testid:mcp-tool-search-input` | `/agents` MCP 마켓플레이스 화면 및 설치 서랍(`McpInstallDrawer.tsx`, `McpMarketplaceView.tsx`) | 1단계 설정에서 `testid:mcp-sync-native-checkbox`로 Claude·Codex·AGY 네이티브 설정 파일 동기화 여부를 전환하며 변경 시 기존 소유자 승인을 무효화한다. 1단계 `testid:mcp-install-cancel-btn`은 입력 중인 시크릿과 승인 상태를 비우고 서랍을 닫으며, 2단계 `testid:mcp-install-back-btn`은 승인 상태를 무효화하고 1단계로 돌아간다. 연결 시험을 통과해 활성화된 설치본이 있을 때 `testid:mcp-tool-search-input`으로 호출 가능 도구를 이름·설명·설치본 ID 기준으로 필터링한다. |
 
 ---
 

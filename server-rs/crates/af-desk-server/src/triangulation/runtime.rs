@@ -85,6 +85,7 @@ pub fn build_second_vote_transport(
             routing,
             readonly_mcp: None,
             session_work_items_mcp: None,
+            lsp_bridge_mcp: None,
             skill_mcp: None,
             external_mcp: None,
             attachments: &[],

@@ -20,6 +20,7 @@ import { ApiRequestError, useClient } from "@/lib/api";
 import { statusTone } from "@/lib/format";
 import { useI18n } from "@/lib/i18n";
 import { snapshotKey, useSnapshotData } from "@/lib/queries";
+import { useSessionActions } from "@/lib/session-actions";
 import { withArchivedSession } from "@/lib/snapshot-reducer";
 import { cn } from "@/lib/utils";
 import { useLayoutStore } from "@/stores/layout";
@@ -28,6 +29,7 @@ import { rowActive, rowBase, useIsActive } from "./nav-row";
 import { ProjectAutomations } from "./project-automations";
 import { type GroupPosition, useProjectMenu } from "./project-menu";
 import { RowMenu, RowMenuButton, useRowMenu } from "./row-menu";
+import { sessionMenuEntries } from "./session-menu";
 
 const NON_ACTIONABLE_INBOX_KINDS = new Set(["message", "automation_result"]);
 const COMPACT_PROJECT_LIMIT = 4;
@@ -47,6 +49,7 @@ export type SidebarTaskItem =
       priority: number;
       updatedAtMs: number;
       href: string;
+      session?: Session;
     }
   | {
       kind: "card";
@@ -132,6 +135,7 @@ function buildChildTasks(
       priority: SESSION_STATUS_PRIORITY[session.status],
       updatedAtMs: parseTimestampMs(session.updatedAt),
       href: `/sessions/${session.id}`,
+      session,
     });
   }
 
@@ -164,6 +168,127 @@ function errorCodeOf(error: unknown): string | undefined {
   return undefined;
 }
 
+function SessionTaskMenuRow({
+  session,
+  task,
+  rowClassName,
+  active,
+  settled,
+  onRequestDelete,
+}: {
+  session: Session;
+  task: Extract<SidebarTaskItem, { kind: "session" }>;
+  rowClassName: string;
+  active: boolean;
+  settled: boolean;
+  onRequestDelete: () => void;
+}) {
+  const actions = useSessionActions(session);
+  const menu = useRowMenu();
+  const [renaming, setRenaming] = useState(false);
+  const renameDoneRef = useRef(false);
+  const renameFocusedRef = useRef(false);
+  const rowRef = useRef<HTMLDivElement>(null);
+  const entries = sessionMenuEntries(actions, () => {
+    renameDoneRef.current = false;
+    renameFocusedRef.current = false;
+    setRenaming(true);
+  });
+
+  const finishRename = (next: string | null, byKey: boolean) => {
+    if (renameDoneRef.current) return;
+    renameDoneRef.current = true;
+    setRenaming(false);
+    const trimmed = next?.trim() ?? "";
+    if (next !== null && trimmed.length > 0 && trimmed !== task.title) {
+      actions.rename(trimmed);
+    }
+    if (byKey) {
+      requestAnimationFrame(() => rowRef.current?.querySelector("a")?.focus());
+    }
+  };
+
+  const content = (
+    <div
+      ref={rowRef}
+      data-session-id={session.id}
+      className={cn(rowClassName, "group/task gap-1 pr-1")}
+    >
+      {renaming ? (
+        <div className="flex min-w-0 flex-1 items-center gap-[var(--shell-child-gap)]">
+          <StatusDot tone={task.tone} />
+          <input
+            type="text"
+            ref={(el) => {
+              if (el && !renameFocusedRef.current) {
+                renameFocusedRef.current = true;
+                el.focus();
+                el.select();
+              }
+            }}
+            defaultValue={task.title}
+            maxLength={200}
+            aria-label="Session title"
+            data-testid={`sidebar-project-task-rename-input-${task.sessionId}`}
+            className="h-7 min-w-0 flex-1 rounded-sm border border-[var(--line,var(--input))] bg-[var(--bg,var(--background))] px-[var(--s1_5u)] text-[length:var(--t-ui)] text-[var(--fg,var(--foreground))] outline-none focus-visible:ring-2 focus-visible:ring-sidebar-ring pointer-coarse:h-11 touch:h-11"
+            onKeyDown={(e) => {
+              e.stopPropagation();
+              if (e.nativeEvent.isComposing || e.keyCode === 229) return;
+              if (e.key === "Enter") finishRename(e.currentTarget.value, true);
+              if (e.key === "Escape") finishRename(null, true);
+            }}
+            onBlur={(e) => finishRename(e.currentTarget.value, false)}
+          />
+        </div>
+      ) : (
+        <>
+          <Link
+            to="/sessions/$sessionId"
+            params={{ sessionId: task.sessionId }}
+            title={task.tooltip}
+            data-testid={`sidebar-project-task-${task.id}`}
+            data-active={active ? "true" : undefined}
+            className="flex min-w-0 flex-1 items-center gap-[var(--shell-child-gap)] self-stretch rounded-lg focus-visible:outline-2 focus-visible:outline-offset-[-2px] focus-visible:outline-[var(--ring)]"
+          >
+            <StatusDot tone={task.tone} />
+            <span
+              className={cn("min-w-0 flex-1 truncate", settled && "text-sidebar-foreground/60")}
+            >
+              {task.title}
+            </span>
+          </Link>
+          <RowMenuButton
+            menu={menu}
+            entries={entries}
+            label={`${task.title} actions`}
+            className="size-5 opacity-0 transition-opacity group-focus-within/task:opacity-100 group-hover/task:opacity-100 data-[state=open]:opacity-100 pointer-coarse:size-11 pointer-coarse:opacity-100 touch:size-11 touch:opacity-100"
+          />
+          <button
+            type="button"
+            data-testid={`sidebar-project-task-delete-${task.sessionId}`}
+            aria-label={`${task.title} 삭제`}
+            title="대화 삭제"
+            onClick={(e) => {
+              e.preventDefault();
+              e.stopPropagation();
+              onRequestDelete();
+            }}
+            className="flex size-5 shrink-0 items-center justify-center rounded-sm text-muted-foreground opacity-0 transition-opacity group-hover/task:opacity-100 hover:bg-destructive/15 hover:text-destructive focus-visible:opacity-100 focus-visible:ring-2 focus-visible:ring-sidebar-ring focus-visible:outline-none pointer-coarse:size-11 pointer-coarse:opacity-100 touch:size-11 touch:opacity-100"
+          >
+            <Trash2 className="size-3" />
+          </button>
+        </>
+      )}
+    </div>
+  );
+
+  return (
+    <RowMenu menu={menu} entries={entries}>
+      {content}
+    </RowMenu>
+  );
+}
+
 export function ChildTaskRow({ task }: { task: SidebarTaskItem }) {
   const client = useClient();
   const queryClient = useQueryClient();
@@ -171,6 +296,7 @@ export function ChildTaskRow({ task }: { task: SidebarTaskItem }) {
   const active = useIsActive(task.href, true);
   const [confirming, setConfirming] = useState(false);
   const [deleting, setDeleting] = useState(false);
+  const snapshotSessions = useSnapshotData((s) => s.sessions, []);
   const settled = task.tone === "done" || task.tone === "idle";
   const rowClassName = cn(
     rowBase,
@@ -180,6 +306,7 @@ export function ChildTaskRow({ task }: { task: SidebarTaskItem }) {
 
   if (task.kind === "session") {
     const { sessionId, projectId, role } = task;
+    const resolvedSession = task.session ?? snapshotSessions.find((item) => item.id === sessionId);
     async function handleDelete() {
       if (deleting) return;
       setDeleting(true);
@@ -244,34 +371,50 @@ export function ChildTaskRow({ task }: { task: SidebarTaskItem }) {
     }
 
     return (
-      <div className={cn(rowClassName, "group/task gap-1 pr-1")}>
-        <Link
-          to="/sessions/$sessionId"
-          params={{ sessionId: task.sessionId }}
-          title={task.tooltip}
-          data-testid={`sidebar-project-task-${task.id}`}
-          data-active={active ? "true" : undefined}
-          className="flex min-w-0 flex-1 items-center gap-[var(--shell-child-gap)] self-stretch rounded-lg focus-visible:outline-2 focus-visible:outline-offset-[-2px] focus-visible:outline-[var(--ring)]"
-        >
-          <StatusDot tone={task.tone} />
-          <span className={cn("min-w-0 flex-1 truncate", settled && "text-sidebar-foreground/60")}>
-            {task.title}
-          </span>
-        </Link>
-        <button
-          type="button"
-          data-testid={`sidebar-project-task-delete-${task.sessionId}`}
-          aria-label={`${task.title} 삭제`}
-          title="대화 삭제"
-          onClick={(e) => {
-            e.preventDefault();
-            e.stopPropagation();
-            setConfirming(true);
-          }}
-          className="flex size-5 shrink-0 items-center justify-center rounded-sm text-muted-foreground opacity-0 transition-opacity group-hover/task:opacity-100 hover:bg-destructive/15 hover:text-destructive focus-visible:opacity-100 focus-visible:ring-2 focus-visible:ring-sidebar-ring focus-visible:outline-none touch:opacity-100"
-        >
-          <Trash2 className="size-3" />
-        </button>
+      <>
+        {resolvedSession ? (
+          <SessionTaskMenuRow
+            key={resolvedSession.id}
+            session={resolvedSession}
+            task={task}
+            rowClassName={rowClassName}
+            active={active}
+            settled={settled}
+            onRequestDelete={() => setConfirming(true)}
+          />
+        ) : (
+          <div className={cn(rowClassName, "group/task gap-1 pr-1")}>
+            <Link
+              to="/sessions/$sessionId"
+              params={{ sessionId: task.sessionId }}
+              title={task.tooltip}
+              data-testid={`sidebar-project-task-${task.id}`}
+              data-active={active ? "true" : undefined}
+              className="flex min-w-0 flex-1 items-center gap-[var(--shell-child-gap)] self-stretch rounded-lg focus-visible:outline-2 focus-visible:outline-offset-[-2px] focus-visible:outline-[var(--ring)]"
+            >
+              <StatusDot tone={task.tone} />
+              <span
+                className={cn("min-w-0 flex-1 truncate", settled && "text-sidebar-foreground/60")}
+              >
+                {task.title}
+              </span>
+            </Link>
+            <button
+              type="button"
+              data-testid={`sidebar-project-task-delete-${task.sessionId}`}
+              aria-label={`${task.title} 삭제`}
+              title="대화 삭제"
+              onClick={(e) => {
+                e.preventDefault();
+                e.stopPropagation();
+                setConfirming(true);
+              }}
+              className="flex size-5 shrink-0 items-center justify-center rounded-sm text-muted-foreground opacity-0 transition-opacity group-hover/task:opacity-100 hover:bg-destructive/15 hover:text-destructive focus-visible:opacity-100 focus-visible:ring-2 focus-visible:ring-sidebar-ring focus-visible:outline-none pointer-coarse:size-11 pointer-coarse:opacity-100 touch:size-11 touch:opacity-100"
+            >
+              <Trash2 className="size-3" />
+            </button>
+          </div>
+        )}
         <AlertDialog
           open={confirming}
           onOpenChange={(nextOpen) => {
@@ -313,7 +456,7 @@ export function ChildTaskRow({ task }: { task: SidebarTaskItem }) {
             </AlertDialogFooter>
           </AlertDialogContent>
         </AlertDialog>
-      </div>
+      </>
     );
   }
 
@@ -518,7 +661,7 @@ export function ProjectGroup({
       </Link>
       <div
         onPointerDown={(e) => e.stopPropagation()}
-        className="pointer-events-none absolute top-1/2 right-1 flex -translate-y-1/2 items-center gap-0.5 rounded-md bg-[var(--s2,var(--sidebar-accent))] pl-1 opacity-0 transition-opacity group-hover/head:pointer-events-auto group-hover/head:opacity-100 focus-within:pointer-events-auto focus-within:opacity-100 has-[[data-state=open]]:pointer-events-auto has-[[data-state=open]]:opacity-100 touch:pointer-events-auto touch:opacity-100 pointer-coarse:static pointer-coarse:shrink-0 pointer-coarse:translate-y-0 pointer-coarse:bg-transparent"
+        className="pointer-events-none absolute top-1/2 right-1 flex -translate-y-1/2 items-center gap-0.5 rounded-md bg-[var(--s2,var(--sidebar-accent))] pl-1 opacity-0 transition-opacity group-hover/head:pointer-events-auto group-hover/head:opacity-100 focus-within:pointer-events-auto focus-within:opacity-100 has-[[data-state=open]]:pointer-events-auto has-[[data-state=open]]:opacity-100 pointer-coarse:static pointer-coarse:pointer-events-auto pointer-coarse:shrink-0 pointer-coarse:translate-y-0 pointer-coarse:bg-transparent pointer-coarse:opacity-100 touch:pointer-events-auto touch:opacity-100"
       >
         <button
           type="button"
@@ -550,7 +693,12 @@ export function ProjectGroup({
           <Trash2 className="size-3.5" />
         </button>
         {entries.length > 0 && (
-          <RowMenuButton menu={menu} entries={entries} label={`${project.name} actions`} />
+          <RowMenuButton
+            menu={menu}
+            entries={entries}
+            label={`${project.name} actions`}
+            className="pointer-coarse:size-11 touch:size-11"
+          />
         )}
       </div>
     </div>

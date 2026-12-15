@@ -211,4 +211,16 @@ export const koShell: Record<keyof typeof enShell, string> = {
   "update.currentVersion": "현재 버전은 {current}입니다.",
   "update.onVersion":
     "현재 버전은 {current}입니다. 업데이트는 잠시 걸리며 AgentFlow가 재시작됩니다.",
+  "approval.needed": "승인 필요",
+  "approval.approve": "승인",
+  "approval.approveOnceConfirm": "이번 한 번 승인",
+  "approval.alwaysAllowSession": "이 세션에서 항상 허용",
+  "approval.deny": "거절",
+  "approval.approvedOnce": "1회 승인됨",
+  "approval.alwaysAllowedSession": "이 세션에서 항상 허용됨",
+  "approval.denied": "거절됨",
+  "approval.cancelled": "취소됨",
+  "approval.decidedBy": "{actor} 처리",
+  "approval.sendFailed": "승인 결정을 전송하지 못했습니다",
+  "transcript.latest": "최신으로",
 };

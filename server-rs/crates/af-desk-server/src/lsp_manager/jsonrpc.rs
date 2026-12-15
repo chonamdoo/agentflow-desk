@@ -34,6 +34,7 @@ const ALLOWED_CLIENT_METHODS: &[&str] = &[
     "textDocument/didClose",
     "textDocument/definition",
     "textDocument/references",
+    "textDocument/hover",
     "textDocument/documentSymbol",
     "workspace/symbol",
     "textDocument/diagnostic",
@@ -72,6 +73,7 @@ impl PositionEncoding {
 pub enum ReadQueryKind {
     Definition,
     References,
+    Hover,
     DocumentSymbols,
     WorkspaceSymbols,
     Diagnostics,
@@ -318,6 +320,7 @@ impl LspConnection {
                     },
                     "definition": { "linkSupport": true },
                     "references": {},
+                    "hover": { "contentFormat": ["markdown", "plaintext"] },
                     "documentSymbol": { "hierarchicalDocumentSymbolSupport": true },
                     "publishDiagnostics": { "versionSupport": true }
                 }
@@ -517,6 +520,37 @@ impl LspConnection {
             )
             .await?;
         Ok(self.normalize_locations(&raw).await)
+    }
+
+    pub async fn hover(
+        &self,
+        query: DocumentPositionQuery<'_>,
+    ) -> Result<Option<String>, LspError> {
+        let deadline = Instant::now() + query.timeout;
+        let (uri, text, _) = self
+            .sync_document(
+                query.canonical_doc,
+                query.language_id,
+                query.override_text,
+                remaining_from(deadline),
+            )
+            .await?;
+        let encoded_col = convert_utf8_col_to_encoding(
+            line_at(&text, query.line),
+            query.utf8_character,
+            self.position_encoding,
+        );
+        let raw = self
+            .send_request(
+                "textDocument/hover",
+                json!({
+                    "textDocument": { "uri": uri },
+                    "position": { "line": query.line, "character": encoded_col }
+                }),
+                remaining_from(deadline),
+            )
+            .await?;
+        Ok(extract_hover_text(&raw))
     }
 
     pub async fn document_symbols(
@@ -1199,4 +1233,35 @@ async fn handle_publish_diagnostics(ctx: &ReaderLoopContext, params: &Value) {
             items: normalized,
         },
     );
+}
+
+fn extract_hover_text(raw: &Value) -> Option<String> {
+    if raw.is_null() {
+        return None;
+    }
+    let contents = raw.get("contents")?;
+    let text = match contents {
+        Value::String(s) => s.trim().to_string(),
+        Value::Object(map) => map
+            .get("value")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .unwrap_or_default()
+            .to_string(),
+        Value::Array(items) => items
+            .iter()
+            .filter_map(|item| match item {
+                Value::String(s) => Some(s.trim().to_string()),
+                Value::Object(map) => map
+                    .get("value")
+                    .and_then(Value::as_str)
+                    .map(|s| s.trim().to_string()),
+                _ => None,
+            })
+            .filter(|s| !s.is_empty())
+            .collect::<Vec<_>>()
+            .join("\n\n"),
+        _ => String::new(),
+    };
+    (!text.is_empty()).then_some(text)
 }
