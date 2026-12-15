@@ -608,7 +608,7 @@ final class HomeProjectStartPhaseBTests: XCTestCase {
         rState = roomReducer.reduce(state: rState, intent: .attachMaterial(material)).state
 
         let rSend = roomReducer.reduce(state: rState, intent: .sendMessage(now: Date()))
-        guard case .postMessageWithMaterial("room-1", let rContent, _, _, let rAtts, _, _, _, _, let rRef)? = rSend.effects.first else {
+        guard case .postMessageWithMaterial("room-1", let rContent, _, _, let rAtts, _, _, _, _, let rRef, _)? = rSend.effects.first else {
             return XCTFail("Expected room postMessageWithMaterial effect")
         }
         XCTAssertEqual(rContent, exactDraft)
