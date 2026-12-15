@@ -200,7 +200,7 @@ pub(crate) async fn git_top_level(workdir: &Path) -> Result<PathBuf, String> {
     Ok(PathBuf::from(raw))
 }
 
-async fn git_resolve_commit(workdir: &Path, rev: &str) -> Option<String> {
+pub(crate) async fn git_resolve_commit(workdir: &Path, rev: &str) -> Option<String> {
     let target = format!("{rev}^{{commit}}");
     let out = run_isolated_git(workdir, &["rev-parse", "--verify", "--quiet", &target])
         .await

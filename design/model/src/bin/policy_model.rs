@@ -202,6 +202,14 @@ struct Cfg {
     direct_route_step_skips_owner_only: bool,
     direct_create_rejects_unattached: bool,
     installed_empty_pref_rejected: bool,
+    contract_forwarding_allowed: bool,
+    contract_spoofing_allowed: bool,
+    contract_cross_parent_allowed: bool,
+    contract_unsupported_accepted: bool,
+    contract_before_stop: bool,
+    contract_after_model: bool,
+    contract_escalation_rejects: bool,
+    contract_order_swapped: bool,
 }
 
 fn stop_decision(c: &Cfg, g: &Gate) -> Option<&'static str> {
@@ -1281,6 +1289,151 @@ fn direct_expected_deny(
     first.map(|(_, r)| r)
 }
 
+#[derive(Clone, Copy, Debug)]
+struct ContractCase {
+    forwards_credentials: bool,
+    completion_spoofing: bool,
+    cross_parent: bool,
+    unsupported: bool,
+}
+
+fn contract_cases() -> Vec<ContractCase> {
+    let b = [false, true];
+    let mut out = Vec::new();
+    for forwards_credentials in b {
+        for completion_spoofing in b {
+            for cross_parent in b {
+                for unsupported in b {
+                    out.push(ContractCase {
+                        forwards_credentials,
+                        completion_spoofing,
+                        cross_parent,
+                        unsupported,
+                    });
+                }
+            }
+        }
+    }
+    out
+}
+
+fn contract_deny(c: &Cfg, cc: &ContractCase) -> Option<&'static str> {
+    if cc.forwards_credentials && !c.contract_forwarding_allowed {
+        return Some("credential_forwarding_forbidden");
+    }
+    if c.contract_order_swapped && cc.cross_parent && !c.contract_cross_parent_allowed {
+        return Some("permission_escalation_denied");
+    }
+    if cc.completion_spoofing && !c.contract_spoofing_allowed {
+        return Some("completion_spoofing_forbidden");
+    }
+    if cc.cross_parent && !c.contract_cross_parent_allowed {
+        return Some("permission_escalation_denied");
+    }
+    if cc.unsupported && !c.contract_unsupported_accepted {
+        return Some("provider_contract_unsupported");
+    }
+    None
+}
+
+fn contract_policy(c: &Cfg, g: &Gate, k: &Caps, cc: &ContractCase) -> Decision {
+    if c.contract_before_stop
+        && let Some(reason) = contract_deny(c, cc)
+    {
+        return Decision::Deny(reason);
+    }
+    let base = effective_policy(c, g, k);
+    if let Decision::Deny(reason) = base
+        && is_stop_or_provider_reason(reason)
+    {
+        return base;
+    }
+    if c.contract_escalation_rejects && k.requested > k.parent {
+        return Decision::Deny("permission_escalation_denied");
+    }
+    if c.contract_after_model && matches!(base, Decision::Deny(_)) {
+        return base;
+    }
+    if let Some(reason) = contract_deny(c, cc) {
+        return Decision::Deny(reason);
+    }
+    base
+}
+
+type ContractOrderRow = (&'static str, fn(&ContractCase) -> bool);
+
+fn contract_expected_deny(base: Decision, cc: &ContractCase) -> Option<&'static str> {
+    if let Decision::Deny(reason) = base
+        && is_stop_or_provider_reason(reason)
+    {
+        return Some(reason);
+    }
+    const ORDER_2A: [ContractOrderRow; 4] = [
+        ("credential_forwarding_forbidden", |cc| {
+            cc.forwards_credentials
+        }),
+        ("completion_spoofing_forbidden", |cc| cc.completion_spoofing),
+        ("permission_escalation_denied", |cc| cc.cross_parent),
+        ("provider_contract_unsupported", |cc| cc.unsupported),
+    ];
+    let first = ORDER_2A
+        .iter()
+        .find(|(_, holds)| holds(cc))
+        .map(|(code, _)| *code);
+    first.or(match base {
+        Decision::Deny(reason) => Some(reason),
+        Decision::Allow { .. } => None,
+    })
+}
+
+fn contract_caps(caps: &[Caps]) -> Vec<Caps> {
+    caps.iter()
+        .copied()
+        .filter(|k| {
+            k.owner == FULL
+                && k.unattended == FULL
+                && k.shape == FULL
+                && matches!(k.grant, Grant::Owner | Grant::Absent)
+        })
+        .collect()
+}
+
+fn check_contract(c: &Cfg, gates: &[Gate], caps: &[Caps], f: &mut Found) {
+    let cases = contract_cases();
+    for g in gates {
+        for k in caps {
+            let base = effective_policy(c, g, k);
+            for cc in &cases {
+                f.inputs += 1;
+                let d = contract_policy(c, g, k, cc);
+                let violation = cc.forwards_credentials
+                    || cc.completion_spoofing
+                    || cc.cross_parent
+                    || cc.unsupported;
+                let show = || format!("{g:?} {k:?} {cc:?} => {d:?}");
+                if violation && matches!(d, Decision::Allow { .. }) {
+                    f.hit("P23", show);
+                }
+                let got = match d {
+                    Decision::Deny(reason) => Some(reason),
+                    Decision::Allow { .. } => None,
+                };
+                if violation && got != contract_expected_deny(base, cc) {
+                    f.hit("P24", show);
+                }
+                if !violation && d != base {
+                    f.hit("P25", show);
+                }
+                if let Decision::Allow { autonomy, .. } = d
+                    && autonomy > k.parent
+                {
+                    f.hit("P25", show);
+                }
+            }
+        }
+    }
+}
+
 fn runtime_cases() -> Vec<RuntimeCase> {
     let b = [false, true];
     let mut out = Vec::new();
@@ -1742,7 +1895,7 @@ fn check_save_table(c: &Cfg, f: &mut Found) {
     }
 }
 
-const PROPS: [(&str, &str); 22] = [
+const PROPS: [(&str, &str); 25] = [
     (
         "P1",
         "정지가 걸린 범위에서는 어떤 실행 종류도 시작하지 않고 돌던 Desk 실행은 끊되 코딩 af run에 묶인 것에는 신호를 보내지 않는다",
@@ -1824,6 +1977,18 @@ const PROPS: [(&str, &str); 22] = [
     (
         "P22",
         "providers.httpEndpointHosts·직접 API 계정·직접 API 바인딩 쓰기는 소유자만 하고 mobile:standard와 그 밖의 비소유자는 거절한다",
+    ),
+    (
+        "P23",
+        "제공자 계약을 어긴 실행(다른 제공자 자격 증명 전달·완료 위조 허용·다른 부모 소유 자식 제어·등록부 계약 불일치)은 시작하지 않는다",
+    ),
+    (
+        "P24",
+        "제공자 계약 거부 코드는 정지·프로바이더 끄기 다음, 모델 해석 앞의 §30.2 순서 2a에서 정한 첫 거부 조건의 코드다",
+    ),
+    (
+        "P25",
+        "계약을 지키는 제공자의 결과는 계약 판정 전과 같고 부모 상한을 넘는 권한 요청은 거부하지 않고 부모 상한 이하로 좁힌다",
     ),
 ];
 
@@ -1972,7 +2137,7 @@ fn variants() -> Vec<(&'static str, &'static str, Cfg, &'static [&'static str])>
                 parent_cap_off: true,
                 ..d()
             },
-            &["P2"],
+            &["P2", "P25"],
         ),
         (
             "call_arg_widens",
@@ -2577,12 +2742,85 @@ fn variants() -> Vec<(&'static str, &'static str, Cfg, &'static [&'static str])>
             },
             &["P17"],
         ),
+        (
+            "contract_forwarding_allowed",
+            "다른 제공자 계정의 자격 증명을 실어 실행 시작",
+            Cfg {
+                contract_forwarding_allowed: true,
+                ..d()
+            },
+            &["P23", "P24"],
+        ),
+        (
+            "contract_spoofing_allowed",
+            "제공자 신호로 완료를 올리는 계약의 제공자를 실행 시작",
+            Cfg {
+                contract_spoofing_allowed: true,
+                ..d()
+            },
+            &["P23", "P24"],
+        ),
+        (
+            "contract_cross_parent_allowed",
+            "다른 부모 소유의 자식 실행을 시작",
+            Cfg {
+                contract_cross_parent_allowed: true,
+                ..d()
+            },
+            &["P23", "P24"],
+        ),
+        (
+            "contract_unsupported_accepted",
+            "등록부 계약이 맞지 않는 제공자를 실행 시작",
+            Cfg {
+                contract_unsupported_accepted: true,
+                ..d()
+            },
+            &["P23", "P24"],
+        ),
+        (
+            "contract_before_stop",
+            "제공자 계약 판정을 정지·프로바이더 끄기보다 앞에 둠",
+            Cfg {
+                contract_before_stop: true,
+                ..d()
+            },
+            &["P24"],
+        ),
+        (
+            "contract_after_model",
+            "제공자 계약 판정을 모델 해석·보호 경로 뒤에 둠",
+            Cfg {
+                contract_after_model: true,
+                ..d()
+            },
+            &["P24"],
+        ),
+        (
+            "contract_escalation_rejects",
+            "부모 상한을 넘는 권한 요청을 좁히지 않고 거부",
+            Cfg {
+                contract_escalation_rejects: true,
+                ..d()
+            },
+            &["P24", "P25"],
+        ),
+        (
+            "contract_order_swapped",
+            "다른 부모 소유자 판정을 완료 위조 판정보다 앞에 둠",
+            Cfg {
+                contract_order_swapped: true,
+                ..d()
+            },
+            &["P24"],
+        ),
     ]
 }
 
 fn run(c: &Cfg, gates: &[Gate], caps: &[Caps]) -> Found {
     let mut f = check_launch(c, gates, caps, true);
     check_tables(c, &mut f);
+    check_contract(c, gates, &contract_caps(caps), &mut f);
     f
 }
 

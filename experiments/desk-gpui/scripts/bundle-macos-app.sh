@@ -31,9 +31,9 @@ if command -v git >/dev/null 2>&1; then
   fi
 fi
 
-cargo build --release --manifest-path "$MANIFEST"
-cargo build --release --manifest-path "$SERVER_MANIFEST" --offline --locked
-cargo build --release --manifest-path "$SERVER_MANIFEST" --offline --locked -p af-desk-tools --bin af-skill-eval-loop
+python3 "$REPO_ROOT/tools/dev-check.py" --wait 120 build --release --manifest-path "$MANIFEST"
+python3 "$REPO_ROOT/tools/dev-check.py" --wait 120 build --release --manifest-path "$SERVER_MANIFEST" --offline --locked
+python3 "$REPO_ROOT/tools/dev-check.py" --wait 120 build --release --manifest-path "$SERVER_MANIFEST" --offline --locked -p af-desk-tools --bin af-skill-eval-loop
 
 rm -rf "$APP_DIR"
 mkdir -p "$MACOS_DIR" "$RESOURCES_DIR" "$RESOURCES_DIR/bin"

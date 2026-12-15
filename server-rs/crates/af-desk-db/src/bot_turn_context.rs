@@ -104,6 +104,13 @@ pub struct TurnObservationCheck {
     pub receipt_outcome: Option<String>,
 }
 
+pub(crate) fn is_direct_api_harness(harness: &str) -> bool {
+    matches!(
+        harness,
+        "anthropic-messages" | "openai-responses" | "google-generate-content"
+    )
+}
+
 fn is_supported_binding_harness(harness: &str) -> bool {
     matches!(
         harness,

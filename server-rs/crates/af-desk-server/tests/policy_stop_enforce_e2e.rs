@@ -1229,7 +1229,7 @@ async fn event_dispatch_skips_global_pause_and_settings_disabled_automations_e2e
 
 mod c19_estop_hold_resume {
     use std::fs;
-    use std::path::PathBuf;
+    use std::path::{Path, PathBuf};
     use std::sync::Arc;
     use std::sync::atomic::{AtomicU64, Ordering};
     use std::time::{SystemTime, UNIX_EPOCH};
@@ -1339,7 +1339,7 @@ mod c19_estop_hold_resume {
     }
 
     impl RunningServer {
-        async fn start_in(root: &PathBuf, label: &str, host_mode: HostMode) -> Self {
+        async fn start_in(root: &Path, label: &str, host_mode: HostMode) -> Self {
             let data_dir = root.join("data");
             let lock_dir = root.join("lock");
             fs::create_dir_all(&data_dir).expect("mkdir data");

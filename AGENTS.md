@@ -8,7 +8,7 @@
 2. **이슈 단위 작업**: 하위 이슈 1개 = 패키지 1개 = 브랜치 1개 = PR 1개. 하위 이슈 본문의 수락 명령과 출력을 PR에 붙인다.
 3. **절대 규칙 (전체: `IMPLEMENTER-GUIDE §3`)**:
    - 상태 변경은 `af` 동사만 사용하고 원장을 직접 수정하지 않는다. 완료 판정은 `run.done`뿐이며 자기 신고는 완료가 아니다.
-   - 장치를 끄면 통과하는 시험, 유료 모델 호출 시험, 남의 프로세스 `cgroup`/신호 전송(특히 root 실험 시 PID 1)을 금지한다.
+   - 장치를 끄면 통과하는 시험, 유료 모델 호출 시험, 남의 프로세스 `cgroup`/신호 전송(특히 root 실험 시 PID 1)을 금지한다. 예외는 이슈에 소유자 승인이 기록된 실측 검증뿐이다(설치된 구독 CLI, 칸마다 1회, 자동 시험·CI 제외, `IMPLEMENTER-GUIDE §3` 10).
    - `CONTRACTS.md`와 어긋나면 멈추고 묻는다. 주석·린트 억제·스킵·비밀 파일·TS 이중 코어·경쟁 제품명 금지는 아래 기계 강제 린트가 차단한다.
 4. **멈추고 묻는 조건 (`IMPLEMENTER-GUIDE §5`)**: 하려던 것, 막는 것(명령·출력), 선택지와 각각의 영향을 함께 적는다.
 5. **중단 절차 변경**: 코드보다 먼저 `design/model/src/bin/abort_model.rs`를 고치고 `cargo run --release --manifest-path design/model/Cargo.toml --bin abort_model`로 반례 0건을 확인한다.
@@ -17,6 +17,8 @@
 8. **추론 금지 · 대안 비교**: 확인한 `파일:라인`·커밋·실측 출력만 사실로 쓰고 미확인 항목은 `[미확인]`으로 분리하며, 대안은 영향 범위·장단점·근거와 함께 비교한다.
 9. **듀얼 병렬 리뷰 & 정리**: Class A 코어·계약·보안·다중 크레이트 등 주요 변경은 로컬 `claude` CLI(`--model opus --effort high`)와 병렬 리뷰(`REVIEW.md` §3, 최대 3라운드)를 수행한다. 검증 후 임시 서버·에뮬레이터·`/tmp/af-*`·빌드 캐시를 정리하고 회귀 점검은 [`docs/qa/regression-scenarios.md`](docs/qa/regression-scenarios.md)를 확인한다.
 10. **컨텍스트 스코핑 · CLI 위임 · 주기적 Unship (`ADR-0023`)**: 루트 지침은 포인터만 유지하고 절차는 읽기 전용 스킬과 프로바이더 CLI 네이티브 기능(하위 지침·훅·LSP·`.ignore`/`permissions.deny`)에 위임하며, 스킬 스캔은 작업 `cwd` 기준으로 분리한다.
+
+11. **로컬 병렬 개발**: [개발 빌드와 선별 시험](README.md#local-dev-check)의 `python3 tools/dev-check.py`를 최상위에서 한 번만 호출한다. 외부 `lockf`와 중첩하지 않는다. 서버 전체 검증, 에뮬레이터와 공유 자원 사용은 단독 실행한다.
 
 ## 기계 강제 린트 포인터
 

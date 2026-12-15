@@ -1,0 +1,98 @@
+import { ProviderBindingRequestSchema } from "@codeden/contracts/bots";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { createHttpClient } from "@/lib/api/http-client";
+
+afterEach(() => {
+  vi.unstubAllGlobals();
+});
+
+function stubPut(reply: unknown) {
+  const calls: { url: string; body: Record<string, unknown> }[] = [];
+  vi.stubGlobal(
+    "fetch",
+    vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      calls.push({
+        url: String(input),
+        body: JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>,
+      });
+      return Response.json(reply);
+    }),
+  );
+  return calls;
+}
+
+describe("provider binding save over HTTP", () => {
+  it("parses the server's flat save response and drops affectedBots", async () => {
+    stubPut({
+      bindingId: "linked-codex",
+      harness: "codex",
+      model: "gpt-6.3",
+      authMode: "host_cli_login",
+      vaultRef: null,
+      endpoint: null,
+      adapter: null,
+      accountId: "acc-linked",
+      affectedBots: ["bot-a"],
+    });
+    const saved = await createHttpClient("http://desk").upsertProviderBinding("linked-codex", {
+      harness: "codex",
+      model: "gpt-6.3",
+      authMode: "host_cli_login",
+      accountId: "acc-linked",
+    });
+    expect(saved.bindingId).toBe("linked-codex");
+    expect(saved.accountId).toBe("acc-linked");
+    expect(saved).not.toHaveProperty("affectedBots");
+  });
+
+  it("sends the ten existing harness bodies with the null defaults", async () => {
+    const calls = stubPut({
+      bindingId: "b1",
+      harness: "ollama",
+      model: "m",
+      authMode: "none",
+      vaultRef: null,
+      endpoint: "http://127.0.0.1:11434",
+      adapter: null,
+      accountId: null,
+      affectedBots: [],
+    });
+    await createHttpClient("http://desk").upsertProviderBinding("b1", {
+      harness: "ollama",
+      model: "m",
+      authMode: "none",
+      endpoint: "http://127.0.0.1:11434",
+    });
+    const body = calls[0]?.body ?? {};
+    expect(body.vaultRef).toBeNull();
+    expect(body.endpoint).toBe("http://127.0.0.1:11434");
+    expect(ProviderBindingRequestSchema.safeParse(body).success).toBe(true);
+  });
+
+  it("omits vaultRef, endpoint and adapter for direct API harness requests", async () => {
+    const calls = stubPut({
+      bindingId: "b-direct",
+      harness: "openai-responses",
+      model: "explicit-model",
+      authMode: "vault_ref",
+      vaultRef: "vault:provider.direct.apiKey",
+      endpoint: null,
+      adapter: null,
+      accountId: "acc-direct",
+      affectedBots: [],
+    });
+    await createHttpClient("http://desk").upsertProviderBinding("b-direct", {
+      harness: "openai-responses",
+      model: "explicit-model",
+      authMode: "vault_ref",
+      accountId: "acc-direct",
+      vaultRef: null,
+      endpoint: null,
+    });
+    const body = calls[0]?.body ?? {};
+    expect(Object.keys(body).sort()).toEqual(
+      ["accountId", "authMode", "bindingId", "harness", "model"].sort(),
+    );
+    expect(ProviderBindingRequestSchema.safeParse(body).success).toBe(true);
+  });
+});

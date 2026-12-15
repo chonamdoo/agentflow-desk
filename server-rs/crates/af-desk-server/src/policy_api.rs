@@ -98,6 +98,19 @@ impl Runtime {
         }
     }
 
+    fn provider_contract_input(
+        &self,
+        db: &DeskDb,
+        account: Option<&str>,
+    ) -> af_policy::ProviderContractInput {
+        match self {
+            Self::Installed(provider) => {
+                policy_shadow::provider_contract_input_on_db(db, provider.id(), account)
+            }
+            Self::DirectApi(..) => af_policy::ProviderContractInput::default(),
+        }
+    }
+
     fn model_target(
         &self,
         read_only_support: &[bool],
@@ -245,6 +258,8 @@ impl Context<'_> {
         let input = policy_shadow::provider_policy_input(
             self.settings,
             ProviderPolicyStopParams {
+                provider_contract: runtime
+                    .provider_contract_input(self.db, body["accountId"].as_str()),
                 stop,
                 data_dir: self.data_dir,
                 requested_provider: runtime.id(),

@@ -22,6 +22,7 @@ import { AGENT_TABS, type AgentTab } from "@/routes/agent-tabs";
 import type { AutomationsTab } from "@/routes/automations";
 import type { HealthStudioTab } from "@/routes/health-studio";
 import type { ProjectTab } from "@/routes/project";
+import { expireReloadFocus } from "@/stores/composer-reload-focus";
 import { useConnectionStore } from "@/stores/connection";
 
 /*
@@ -406,8 +407,8 @@ const routeTree = rootRoute.addChildren([
   factoryViewRoute,
 ]);
 
-export const createAppRouter = (history?: RouterHistory) =>
-  createRouter({
+export const createAppRouter = (history?: RouterHistory) => {
+  const created = createRouter({
     routeTree,
     history,
     defaultPreload: "intent",
@@ -415,6 +416,11 @@ export const createAppRouter = (history?: RouterHistory) =>
     defaultPendingComponent: PanelLoading,
     defaultErrorComponent: RouteError,
   });
+  created.subscribe("onBeforeNavigate", (event) => {
+    if (event.fromLocation && event.pathChanged) expireReloadFocus();
+  });
+  return created;
+};
 
 export const router = createAppRouter();
 
