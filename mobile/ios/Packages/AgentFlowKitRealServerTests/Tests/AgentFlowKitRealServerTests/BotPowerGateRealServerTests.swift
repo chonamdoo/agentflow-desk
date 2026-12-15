@@ -200,7 +200,13 @@ final class RealAfDeskServerHandle {
         env["XDG_CONFIG_HOME"] = rootDir.appendingPathComponent("xdg-config").path
         env["XDG_STATE_HOME"] = rootDir.appendingPathComponent("xdg-state").path
         env["XDG_CACHE_HOME"] = rootDir.appendingPathComponent("xdg-cache").path
-        try prepare?(rootDir, homeDir)
+        env.removeValue(forKey: "AF_BIN")
+        do {
+            try prepare?(rootDir, homeDir)
+        } catch {
+            try? fm.removeItem(at: rootDir)
+            throw error
+        }
         process.environment = env
 
         let stdoutPipe = Pipe()

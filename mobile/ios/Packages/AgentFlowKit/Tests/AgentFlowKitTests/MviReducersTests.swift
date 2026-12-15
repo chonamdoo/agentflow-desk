@@ -122,6 +122,14 @@ final class MviReducersTests: XCTestCase {
             state: decideStep.state,
             intent: .decisionFailed(approvalId: highRisk.id, message: "Offline")
         )
+        XCTAssertEqual(failed.state.decisionErrors[highRisk.id], "Offline")
+        XCTAssertNil(failed.state.errorMessage)
+        let listFailure = reducer.reduce(
+            state: failed.state,
+            intent: .loadFailed("HTTP 503", generation: failed.state.loadGeneration, unauthorized: false)
+        )
+        XCTAssertEqual(listFailure.state.errorMessage, "HTTP 503")
+        XCTAssertEqual(listFailure.state.decisionErrors[highRisk.id], "Offline")
         let retry = reducer.reduce(state: failed.state, intent: repeatDecision)
         XCTAssertEqual(retry.effects, [.executeDecision(approval: highRisk, decision: .deny, reason: "Changed")])
         let nextLoad = reducer.reduce(state: retryLoad, intent: .load).state

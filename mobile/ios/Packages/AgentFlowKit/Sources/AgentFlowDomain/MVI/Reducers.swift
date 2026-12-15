@@ -137,7 +137,6 @@ public struct InboxReducer: MviReducer {
             let liveIds = Set(next.approvals.map(\.id))
             next.decisionErrors = next.decisionErrors.filter { liveIds.contains($0.key) || $0.key == next.selectedApprovalId }
             next.decisionErrors[approvalId] = message
-            next.errorMessage = message
             return ReduceResult(state: next)
 
         case .dismissNotice:

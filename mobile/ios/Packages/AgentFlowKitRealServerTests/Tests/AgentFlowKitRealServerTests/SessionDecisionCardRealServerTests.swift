@@ -452,12 +452,13 @@ final class SessionDecisionCardRealServerTests: XCTestCase {
           *) exit 1 ;;
         esac
         read -r prompt
-        echo '{"type":"control_request","request_id":"local-edit","request":{"subtype":"can_use_tool","tool_name":"Edit","input":{"file_path":"README.md","old_string":"Draft","new_string":"Updated"}}}'
+        request_id="edit-$(basename "$PWD")"
+        printf '{"type":"control_request","request_id":"%s","request":{"subtype":"can_use_tool","tool_name":"Edit","input":{"file_path":"README.md","old_string":"Draft","new_string":"Updated"}}}\n' "$request_id"
         while read -r response; do
           case "$response" in *'"type":"control_response"'*) ;; *) continue ;; esac
           case "$response" in
             *'"behavior":"allow"'*) printf 'Updated' > README.md; break ;;
-            *'"behavior":"deny"'*) printf 'deny' > .decision-receipt; break ;;
+            *'"behavior":"deny"'*) printf '%s' "$response" > .decision-receipt; break ;;
           esac
         done
         echo '{"type":"result","subtype":"success","session_id":"local-fixture","result":"done"}'
@@ -520,9 +521,20 @@ final class SessionDecisionCardRealServerTests: XCTestCase {
             let denied = try await repo.submitApprovalDecision(approval: other, decision: .deny, biometricAttested: false, denialReason: "Cancel")
             XCTAssertTrue(denied.acceptedByServer)
             let receipt = server.rootDir.appendingPathComponent("other/.decision-receipt")
+            var deliveredResponse: [String: Any] = [:]
             try await waitUntil(description: "the intended provider received the deny decision") {
-                (try? String(contentsOf: receipt, encoding: .utf8)) == "deny"
+                guard let data = try? Data(contentsOf: receipt),
+                      let line = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return false }
+                deliveredResponse = line
+                return true
             }
+            let envelope = try XCTUnwrap(deliveredResponse["response"] as? [String: Any])
+            XCTAssertEqual(envelope["request_id"] as? String, "edit-other")
+            XCTAssertEqual(other.actionId, "edit-other")
+            let verdict = try XCTUnwrap(envelope["response"] as? [String: Any])
+            XCTAssertEqual(verdict["behavior"] as? String, "deny")
+            XCTAssertEqual(verdict["message"] as? String, "Cancel")
+            XCTAssertNil(verdict["interrupt"])
             XCTAssertEqual(try String(contentsOf: server.rootDir.appendingPathComponent("other/README.md"), encoding: .utf8), "Draft")
             XCTAssertFalse(FileManager.default.fileExists(atPath: server.rootDir.appendingPathComponent("first/.decision-receipt").path))
         }
