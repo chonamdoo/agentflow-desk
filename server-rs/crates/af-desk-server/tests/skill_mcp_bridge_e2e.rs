@@ -8,7 +8,8 @@ use std::time::{Duration, Instant};
 
 use af_desk_db::DeskDb;
 use af_desk_server::agent_instructions::{
-    AUTO_SKILLS_REMINDER_HEADER, AUTO_SKILLS_SECTION_HEADER, session_skill_receipts_path,
+    AUTO_SKILLS_REMINDER_HEADER, AUTO_SKILLS_SECTION_HEADER, MAX_AUTO_SKILLS_PROMPT_BYTES,
+    format_auto_skills_mcp_compact_section, session_skill_receipts_path,
 };
 use af_desk_server::providers::{
     AccountRuntimeEnv, IsolationScope, ReadOnlyMcpAttachment, ResolvedPermission,
@@ -187,6 +188,30 @@ async fn fake_af_stdio_mcp_e2e_serves_verified_pinned_skills_and_companions() {
         assert_eq!(raw.len() as u64, entry["bytes"].as_u64().expect("bytes"));
     }
 
+    let tdd = manifest_skills
+        .iter()
+        .find(|entry| entry["name"] == "tdd")
+        .expect("tdd");
+    let sha = tdd["sha256"].as_str().expect("tdd sha");
+    let bytes = tdd["bytes"].as_u64().expect("tdd bytes");
+    let receipt = prepared
+        .loaded_receipt
+        .iter()
+        .find(|entry| entry.slug == "tdd")
+        .expect("tdd receipt");
+    let release = find_reviewed_release("tdd", &receipt.version)
+        .expect("reviewed")
+        .expect("tdd release");
+    assert_eq!(receipt.sha256, release.release.tree.sha256);
+    assert_ne!(receipt.sha256, sha);
+    assert!(prepared.effective_prompt.contains(&receipt.pinned_ref));
+    assert!(
+        prepared
+            .effective_prompt
+            .contains(&format!("<<<skill-mcp tdd {} {bytes}>>>", &sha[..12]))
+    );
+    assert_skill_rpc(active, "tdd", sha);
+
     assert!(prepared.effective_prompt.contains(SKILL_MCP_INDEX_RULE));
     assert!(prepared.effective_prompt.contains(&format!(
         "### Skill: {MANDATORY_CODING_PRINCIPLES_SKILL_ID}@"
@@ -218,6 +243,43 @@ async fn fake_af_stdio_mcp_e2e_serves_verified_pinned_skills_and_companions() {
         !manifest_dir.exists(),
         "dropping ActiveSkillMcpSession must remove temporary pin manifest dir"
     );
+}
+
+#[test]
+fn session_mcp_index_falls_back_when_the_release_is_missing_or_the_tree_pin_differs() {
+    let tmp = TempDirGuard::new("af-skill-mcp-missing");
+    let ws = create_rust_workspace(&tmp.root);
+    let mut resolution =
+        resolve_auto_skills(&ws, AutoSkillTaskKind::Coding, Some("rust tdd"), 6).expect("resolve");
+    let ix = resolution
+        .skills
+        .iter()
+        .position(|skill| skill.id == "tdd")
+        .expect("tdd");
+    let render = |resolution: &_| {
+        format_auto_skills_mcp_compact_section(resolution, &[], MAX_AUTO_SKILLS_PROMPT_BYTES).0
+    };
+    assert!(render(&resolution).contains("<<<skill-mcp tdd "));
+    let prepare = |resolution: &_| {
+        maybe_prepare_session_skill_mcp_with_af_bin(
+            &tmp.root,
+            Path::new(env!("CARGO_BIN_EXE_fake_af_skill_mcp")),
+            SupportedProvider::Claude,
+            resolution,
+            false,
+        )
+    };
+    let original = resolution.skills[ix].clone();
+    resolution.skills[ix].sha256 = format!("sha256:{}", original.sha256);
+    assert!(prepare(&resolution).is_some());
+    assert!(render(&resolution).contains("<<<skill-mcp tdd "));
+    resolution.skills[ix].version = "missing".into();
+    assert!(render(&resolution).is_empty());
+    assert!(prepare(&resolution).is_none());
+    resolution.skills[ix] = original;
+    resolution.skills[ix].sha256 = "0".repeat(64);
+    assert!(render(&resolution).is_empty());
+    assert!(prepare(&resolution).is_none());
 }
 
 fn assert_skill_rpc(
