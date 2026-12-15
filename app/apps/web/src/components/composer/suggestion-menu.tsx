@@ -1,4 +1,4 @@
-import { Box, File, Folder, Lock, SquareSlash } from "lucide-react";
+import { Bot, Box, File, Folder, Lock, SquareSlash } from "lucide-react";
 import { useEffect, useMemo, useRef } from "react";
 import { useI18n } from "@/lib/i18n";
 import { cn } from "@/lib/utils";
@@ -10,7 +10,7 @@ export interface Suggestion {
   description?: string;
   argumentHint?: string;
   group?: "command" | "skill";
-  icon: "file" | "dir" | "command" | "skill";
+  icon: "bot" | "file" | "dir" | "command" | "skill";
   insert: string;
   disabledReason?: string;
 }
@@ -40,9 +40,9 @@ export function orderSuggestions(items: readonly Suggestion[]): Suggestion[] {
   return [...commands, ...skills];
 }
 
-const icons = { file: File, dir: Folder, command: SquareSlash, skill: Box };
+const icons = { bot: Bot, file: File, dir: Folder, command: SquareSlash, skill: Box };
 /** What a screen reader hears after an option's label. */
-const kinds = { file: "file", dir: "folder", command: "command", skill: "skill" };
+const kinds = { bot: "bot", file: "file", dir: "folder", command: "command", skill: "skill" };
 
 /**
  * The DOM id of an option in the list `listId`, which the composer box names as its active
@@ -121,7 +121,7 @@ export function SuggestionMenu({
         id={id}
         role="listbox"
         aria-labelledby={`${id}-title`}
-        className="max-h-72 overflow-y-auto p-1.5 scroll-thin"
+        className="max-h-[min(18rem,32dvh)] overflow-y-auto overscroll-contain p-1.5 scroll-thin"
       >
         {orderedItems.length === 0 && (
           <div className="space-y-0.5 px-2.5 py-2 text-xs text-[var(--fg3,var(--muted-foreground))]">
@@ -228,7 +228,7 @@ export function SuggestionMenu({
                   onPick(s);
                 }}
                 className={cn(
-                  "flex cursor-pointer items-center gap-2.5 rounded-md px-2.5 py-1.5 text-[13px]",
+                  "flex min-h-[var(--sz-control-lg)] cursor-pointer items-center gap-2.5 rounded-md px-2.5 py-1.5 text-[length:var(--t-body)]",
                   i === active && "bg-accent",
                 )}
               >

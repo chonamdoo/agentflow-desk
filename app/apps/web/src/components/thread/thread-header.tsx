@@ -21,7 +21,7 @@ import {
   X,
 } from "lucide-react";
 import { StatusDot } from "@/components/common/status-dot";
-import { ReadOnlyBadge, RoleBadge } from "@/components/orchestration/role-badge";
+import { RoleBadge } from "@/components/orchestration/role-badge";
 import { useStartFresh } from "@/components/orchestration/start-fresh";
 import { MobileNavButton } from "@/components/shell/mobile-nav";
 import { Button } from "@/components/ui/button";
@@ -200,7 +200,6 @@ export function ThreadHeader({ session, running }: { session: Session; running: 
         )}
         {/* Agents show their model and permissions under the message box; the PM and the
             orchestrator have no permission picker there, so their read-only badge stays. */}
-        {(session.role === "orchestrator" || session.role === "pm") && <ReadOnlyBadge />}
         <SessionGithubBadges session={session} className="hidden @[44rem]:inline-flex" />
       </div>
 

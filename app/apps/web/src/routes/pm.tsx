@@ -19,7 +19,6 @@ import {
   useState,
   useSyncExternalStore,
 } from "react";
-import { ReadOnlyBadge } from "@/components/orchestration/role-badge";
 import { RoleChat, roleDraftKey, useRoleSession } from "@/components/orchestration/role-chat";
 import { MaterialDraftBanner, ProjectMaterialsPanel } from "@/components/project-materials-panel";
 import { RequestHeading } from "@/components/request-example";
@@ -1045,9 +1044,20 @@ export function PmPage({ projectId, embedded = false }: { projectId: string; emb
                   {t("pm.title", { name: project.name })}
                 </span>
               }
-              badge={<ReadOnlyBadge />}
               subtitle={t("pm.subtitle")}
             />
+            <SuggestionGrid
+              draftKey={draftKey}
+              items={suggestions}
+              isComposing={isComposing}
+              onAfterApply={(mode) => {
+                if (mode !== "append") setProjectIssue(null);
+                return () => setProjectIssue(selectedIssue);
+              }}
+            />
+            <p className="request-hint" data-testid="pm-edit-before-send-hint">
+              {t("pm.hint")}
+            </p>
             <PmGitHubStarterIssues
               project={project}
               draftKey={draftKey || roleDraftKey("pm", projectId)}
@@ -1066,18 +1076,6 @@ export function PmPage({ projectId, embedded = false }: { projectId: string; emb
               onSelectMaterial={setProjectMaterial}
               testIdPrefix="pm-materials"
             />
-            <SuggestionGrid
-              draftKey={draftKey}
-              items={suggestions}
-              isComposing={isComposing}
-              onAfterApply={(mode) => {
-                if (mode !== "append") setProjectIssue(null);
-                return () => setProjectIssue(selectedIssue);
-              }}
-            />
-            <p className="request-hint" data-testid="pm-edit-before-send-hint">
-              {t("pm.hint")}
-            </p>
           </div>
         </div>
       )}

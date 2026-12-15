@@ -5,6 +5,7 @@ import { type BotRosterItem, BotWorkspace } from "@/components/bots/bot-workspac
 import { Composer } from "@/components/composer/composer";
 import { orderSuggestions, SuggestionMenu } from "@/components/composer/suggestion-menu";
 import { detectTrigger, rankCommands } from "@/components/composer/trigger";
+import { botSuggestions } from "@/components/composer/use-suggestions";
 import { ClientProvider } from "@/lib/api";
 import type { CodeDenClient } from "@/lib/api/client";
 import { createMockClient } from "@/lib/api/mock";
@@ -95,24 +96,48 @@ afterEach(() => {
 });
 
 describe("composer skill & command menu", () => {
+  it("excludes a slug shadowed by another active name regardless of spacing, case and order", () => {
+    const first = { botId: "a", slug: "qa-review", displayName: "품질", state: "active" };
+    const other = { botId: "b", slug: "beta", displayName: "QA- REVIEW", state: "active" };
+    for (const rows of [
+      [first, other],
+      [other, first],
+    ]) {
+      expect(botSuggestions(rows, "품질")).toEqual([]);
+      expect(botSuggestions(rows, "").map((b) => b.insert)).toEqual(["@beta"]);
+    }
+    expect(
+      botSuggestions([first, { ...other, state: "estopped" }], "품질").map((b) => b.insert),
+    ).toEqual(["@qa-review"]);
+  });
+  it("matches Korean filenames at the caret without opening for email addresses", () => {
+    expect(detectTrigger("참고 @자료/계획", 9)).toEqual({
+      kind: "mention",
+      start: 3,
+      query: "자료/계획",
+    });
+    expect(detectTrigger("mail@자료", 7)).toBeNull();
+  });
   it("replaces the existing command without duplicating its name or changing arguments", async () => {
     const { box, onSend } = renderMainComposer();
-    fireEvent.change(box, { target: { value: "/compact Fix build" } });
-    fireEvent.click(screen.getByRole("button", { name: "/ Skills" }));
+    fireEvent.change(box, {
+      target: { value: "/compact Fix build", selectionStart: 8, selectionEnd: 8 },
+    });
     const list = await screen.findByRole("listbox");
     fireEvent.mouseDown(await within(list).findByText("/compact"));
     expect(box.value).toBe("/compact Fix build");
     expect(onSend).not.toHaveBeenCalled();
   });
 
-  it("reopens a dismissed command menu through the Skills shortcut", async () => {
+  it("reopens a dismissed command menu when / is typed again", async () => {
     const { box, onSend } = renderMainComposer();
-    const shortcut = screen.getByRole("button", { name: "/ Skills" });
-    fireEvent.click(shortcut);
+    fireEvent.change(box, { target: { value: "/" } });
     await screen.findByText("/compact");
     fireEvent.keyDown(box, { key: "Escape" });
     expect(screen.queryByRole("listbox")).toBeNull();
-    fireEvent.click(shortcut);
+    fireEvent.change(box, { target: { value: "" } });
+    fireEvent.change(box, { target: { value: "/" } });
+
     expect(await screen.findByRole("listbox")).toBeTruthy();
     expect(box.value).toBe("/");
     expect(onSend).not.toHaveBeenCalled();
@@ -121,11 +146,12 @@ describe("composer skill & command menu", () => {
   it("keeps the first word of an ordinary draft when Skills is opened twice", async () => {
     const { box, onSend } = renderMainComposer();
     fireEvent.change(box, { target: { value: "Fix build" } });
-    const button = screen.getByRole("button", { name: "/ Skills" });
-    fireEvent.click(button);
+    fireEvent.change(box, { target: { value: "/ Fix build", selectionStart: 1, selectionEnd: 1 } });
     await screen.findByRole("listbox");
     fireEvent.keyDown(box, { key: "Escape" });
-    fireEvent.click(button);
+    fireEvent.change(box, { target: { value: "Fix build" } });
+    fireEvent.change(box, { target: { value: "/ Fix build", selectionStart: 1, selectionEnd: 1 } });
+
     const list = await screen.findByRole("listbox");
     fireEvent.mouseDown(await within(list).findByText("/compact"));
     expect(box.value).toBe("/compact Fix build");
@@ -138,7 +164,9 @@ describe("composer skill & command menu", () => {
     await screen.findByRole("listbox");
     fireEvent.keyDown(box, { key: "Escape" });
     expect(screen.queryByRole("listbox")).toBeNull();
-    fireEvent.click(screen.getByRole("button", { name: "/ Skills" }));
+    fireEvent.change(box, { target: { value: "" } });
+    fireEvent.change(box, { target: { value: "/unavailable" } });
+
     expect(await screen.findByRole("listbox")).toBeTruthy();
     expect(box.value).toBe("/unavailable");
     expect(onSend).not.toHaveBeenCalled();
@@ -211,7 +239,7 @@ describe("composer skill & command menu", () => {
     expect(onSend).not.toHaveBeenCalled();
   });
 
-  it("wires BotWorkspace `/` and `/ 스킬` trigger with commands, bot skills, catalog skills, and safe insertion without project selector friction", async () => {
+  it("wires BotWorkspace `/` trigger with commands, bot skills, catalog skills, and safe insertion without project selector friction", async () => {
     const onRunBot = vi.fn();
 
     vi.spyOn(globalThis, "fetch").mockResolvedValue(
@@ -283,10 +311,9 @@ describe("composer skill & command menu", () => {
 
     expect(screen.queryByTestId("bot-run-project-select")).toBeNull();
 
-    const triggerBtn = screen.getByTestId("bot-run-slash-trigger-btn");
-    fireEvent.click(triggerBtn);
-
+    expect(screen.queryByTestId("bot-run-slash-trigger-btn")).toBeNull();
     const promptInput = screen.getByTestId("bot-run-prompt-input") as HTMLTextAreaElement;
+    fireEvent.change(promptInput, { target: { value: "/", selectionStart: 1, selectionEnd: 1 } });
     expect(promptInput.value).toBe("/");
 
     const listbox = await screen.findByRole("listbox", { name: "명령어 및 스킬" });
@@ -481,7 +508,7 @@ describe("composer skill & command menu", () => {
     expect(onRunBot).toHaveBeenCalledTimes(1);
   });
 
-  it("supports ArrowUp/ArrowDown wrap, Tab completion, IME isComposing & modifier guards, draft-preserving `/ 스킬`, Escape -> `/` reopen, and active index clamping", async () => {
+  it("supports ArrowUp/ArrowDown wrap, Tab completion, IME isComposing & modifier guards, draft-preserving `/`, Escape -> `/` reopen, and active index clamping", async () => {
     const onSend = vi.fn();
     const { box } = renderMainComposer();
     fireEvent.change(box, { target: { value: "/" } });
@@ -530,11 +557,11 @@ describe("composer skill & command menu", () => {
     );
 
     const promptInput = screen.getByTestId("bot-run-prompt-input") as HTMLTextAreaElement;
-    const triggerBtn = screen.getByTestId("bot-run-slash-trigger-btn");
-
     fireEvent.change(promptInput, { target: { value: "이번 PR 정리해줘" } });
-    fireEvent.click(triggerBtn);
-    expect(promptInput.value).toBe("/이번 PR 정리해줘");
+    fireEvent.change(promptInput, {
+      target: { value: "/ 이번 PR 정리해줘", selectionStart: 1, selectionEnd: 1 },
+    });
+    expect(promptInput.value).toBe("/ 이번 PR 정리해줘");
     const prefixedMenu = await screen.findByRole("listbox", { name: "명령어 및 스킬" });
     expect(within(prefixedMenu).getByText("/status")).toBeTruthy();
 

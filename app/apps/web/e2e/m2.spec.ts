@@ -54,7 +54,7 @@ test("orchestrator and PM chats reply, with the status digest folded away", asyn
     await composer.fill("What's going on across my projects?");
     await composer.press("Enter");
     await expect(page.getByText(/^Echo: /).first()).toBeVisible({ timeout: 30_000 });
-    await expect(page.getByTestId("read-only-badge")).toBeVisible();
+    await expect(page.getByTestId("read-only-badge")).toHaveCount(0);
   });
 
   await test.step("the digest is a collapsed disclosure, not raw text", async () => {

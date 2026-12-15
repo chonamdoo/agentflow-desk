@@ -217,7 +217,7 @@ describe("G-58: Composer and VoiceButton i18n in Korean and English", () => {
 
   it.each([
     ["supervised", "worker-repo"],
-    ["read_only", MESSAGES.en["role.readonly"]],
+    ["read_only", "worker-repo"],
   ] as const)("shows the worker execution location for %s autonomy", async (autonomy, label) => {
     const client = createMockClient();
     const base = (await client.getSnapshot()).sessions.find((s) => s.role === "agent");
@@ -275,7 +275,7 @@ describe("G-58: Composer and VoiceButton i18n in Korean and English", () => {
     await waitFor(() => {
       expect(box.placeholder).toBe(MESSAGES.ko["composer.placeholder.running"]);
     });
-    expect(screen.getByText(MESSAGES.ko["role.readonlyNoWorktree"])).toBeTruthy();
+    expect(screen.queryByText(MESSAGES.ko["role.readonlyNoWorktree"])).toBeNull();
     expect(
       await screen.findByRole("button", { name: MESSAGES.ko["composer.mode.queue"] }),
     ).toBeTruthy();

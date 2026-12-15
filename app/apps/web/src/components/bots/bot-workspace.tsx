@@ -2782,26 +2782,6 @@ export function BotWorkspace({
     schedulePromptSelection(next.text, next.caret);
   };
 
-  const handleOpenSlashMenu = () => {
-    if (runPromptInputDisabled) return;
-    let nextText: string;
-    let nextCaret: number;
-    if (runPrompt.trim() === "") {
-      nextText = "/";
-      nextCaret = 1;
-    } else if (runPrompt.startsWith("/")) {
-      nextText = runPrompt;
-      nextCaret = !/\s/.test(runPrompt) ? runPrompt.length : 1;
-    } else {
-      nextText = `/${runPrompt.trimStart()}`;
-      nextCaret = 1;
-    }
-    setRunPrompt(nextText, nextCaret);
-    setSlashDismissedAt(null);
-    setSlashActive(0);
-    schedulePromptSelection(nextText, nextCaret);
-  };
-
   const clearRunPromptInput = useCallback(() => {
     useBotDraftStore.getState().clearDraftWithHandle(activeHandle);
     setSlashDismissedAt(null);
@@ -4108,15 +4088,6 @@ export function BotWorkspace({
                   <p className="min-w-0 break-all text-xs font-semibold text-foreground">
                     {t("bots.workspace.toBot", { name: activeBot.name })}
                   </p>
-                  <button
-                    type="button"
-                    data-testid="bot-run-slash-trigger-btn"
-                    disabled={runPromptInputDisabled}
-                    onClick={handleOpenSlashMenu}
-                    className="ds-press inline-flex items-center gap-1 rounded-full border border-[var(--line,var(--border))] bg-[var(--s2,var(--secondary))] px-2 py-0.5 font-mono text-[10.5px] font-medium text-muted-foreground hover:text-foreground disabled:opacity-50"
-                  >
-                    / 스킬
-                  </button>
                   {runPrompt.length > 0 ? (
                     <button
                       type="button"
@@ -4339,7 +4310,7 @@ export function BotWorkspace({
                     placeholder={
                       activeBot.status === "paused"
                         ? "이 봇이 멈췄습니다. /resume 으로 다시 켤 수 있습니다."
-                        : `${activeBot.name}에게 바로 말해보세요… (Enter 전송 · Shift+Enter 줄바꿈 · / 스킬)`
+                        : `${activeBot.name}에게 바로 말해보세요… (Enter 전송 · Shift+Enter 줄바꿈)`
                     }
                     className="block min-h-[104px] max-h-64 w-full resize-y rounded-[11px] border border-[var(--line-2,var(--input))] bg-[var(--sunk,var(--panel))] px-3.5 py-2.5 text-[13.5px] leading-relaxed text-foreground placeholder:text-muted-foreground/70 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--ring)] disabled:opacity-45"
                   />

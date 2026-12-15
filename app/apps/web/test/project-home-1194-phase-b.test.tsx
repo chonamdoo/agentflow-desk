@@ -675,7 +675,7 @@ describe("Issue #1194 Phase B Web: B3 send guard error handling and draft preser
       },
     };
 
-    renderWithClient(<HomePage />, client);
+    renderWithClient(<HomePage />, client, { withRouter: true });
     await screen.findByTestId("home-d-guide");
 
     const targetSelect = await screen.findByTestId("home-project-target-select");
@@ -915,7 +915,7 @@ describe("Issue #1194 Phase B Web: B3 send guard error handling and draft preser
       },
     };
 
-    renderWithClient(<HomePage />, client);
+    renderWithClient(<HomePage />, client, { withRouter: true });
     await screen.findByTestId("home-d-guide");
 
     const targetSelect = await screen.findByTestId("home-project-target-select");
@@ -1026,7 +1026,7 @@ describe("Issue #1194 Phase B Web: B3 send guard error handling and draft preser
       },
     };
 
-    renderWithClient(<HomePage />, client);
+    renderWithClient(<HomePage />, client, { withRouter: true });
     await screen.findByTestId("home-d-guide");
 
     const targetSelect = await screen.findByTestId("home-project-target-select");
