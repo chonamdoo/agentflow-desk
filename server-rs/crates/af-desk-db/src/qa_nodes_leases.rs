@@ -380,7 +380,8 @@ fn settle_cancel_requested_unknown_on_conn(
                  lease_granted_at = NULL,
                  lease_expires_mono_ms = NULL,
                  updated_at = ?1
-             WHERE lease_id = ?2 AND state = 'unknown' AND stop_requested_at IS NOT NULL",
+             WHERE lease_id = ?2 AND state IN ('running', 'unknown')
+               AND stop_requested_at IS NOT NULL",
             params![now, lease_id],
         )?;
         if changed == 1 {
@@ -2658,6 +2659,13 @@ impl DeskDb {
                     )? {
                         expired_at_commit = true;
                         expired_sweep_mono = commit_mono;
+                        if row.stop_requested_at.is_some() {
+                            settle_cancel_lease = Some(active_lid.to_string());
+                            return Err(DbError::Conflict {
+                                code: "attempt_cancelled",
+                                message: "QA attempt cancel was requested".to_string(),
+                            });
+                        }
                         return Err(DbError::Conflict {
                             code: "stale_lease",
                             message: "QA attempt lease has expired".to_string(),

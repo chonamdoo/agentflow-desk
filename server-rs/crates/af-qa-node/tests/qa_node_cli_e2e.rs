@@ -906,6 +906,97 @@ async fn cancel_ack_is_retried_after_transient_server_errors() {
 }
 
 #[tokio::test]
+async fn cancel_ack_left_pending_is_sent_again_by_journal_recovery() {
+    let root = temp_dir("cancel-pending");
+    let secret_token = "cds_cancel_pending_token_7788";
+    let state = Arc::new(Mutex::new(MockDeskState::new(secret_token)));
+    {
+        let mut st = state.lock().expect("lock");
+        st.claimed_jobs.push_back(make_claimed_job(
+            "req-cancel-pending",
+            "lease-cancel-pending",
+        ));
+        st.heartbeat_mode = HeartbeatMode::CancelRequested;
+        st.cancel_ack_unavailable = 4;
+    }
+    let (base_url, srv) = spawn_mock_desk(Arc::clone(&state)).await;
+
+    let pid_file = root.join("child.pid");
+    let slow_script = root.join("slow-app-qa.sh");
+    let script = format!(
+        "#!/bin/sh\necho $$ > \"{}\"\nsleep 30 &\nwait\n",
+        pid_file.display()
+    );
+    write_executable_script(&slow_script, &script);
+
+    let cfg = make_config(&base_url, secret_token);
+    let mut opts = RunOptions::from_config_path(&root.join("config.json"));
+    let jdir = opts.journal_dir.clone();
+    opts.once = true;
+    opts.heartbeat_interval = Duration::from_millis(75);
+
+    let runner = QaNodeRunner::new(
+        cfg,
+        Arc::new(make_android_probe()),
+        Arc::new(AppQaCliExecutor::new(&slow_script)),
+        opts,
+    )
+    .expect("create runner");
+
+    let outcome = tokio::time::timeout(Duration::from_secs(10), runner.run_once())
+        .await
+        .expect("cancel must complete promptly")
+        .expect("run_once cancel");
+    assert_eq!(
+        outcome,
+        RunOnceOutcome::Cancelled {
+            request_id: "req-cancel-pending".to_string(),
+            platform: "android".to_string(),
+            attempt: 1,
+            lease_id: "lease-cancel-pending".to_string(),
+        }
+    );
+
+    if let Ok(pid_raw) = fs::read_to_string(&pid_file)
+        && let Ok(pgid) = pid_raw.trim().parse::<u32>()
+    {
+        assert!(
+            !is_process_group_alive(pgid),
+            "cancelled child process group {pgid} must be dead"
+        );
+    }
+
+    let pending = JobJournal::new(jdir.clone())
+        .list_entries()
+        .expect("list journal");
+    assert!(pending.iter().any(|e| matches!(
+        &e.state,
+        JournalState::CancelAcking { lease_id } if lease_id == "lease-cancel-pending"
+    )));
+    assert_eq!(state.lock().expect("lock").cancel_ack_unavailable, 0);
+
+    assert_eq!(runner.recover_stale_journals().await.expect("recover"), 1);
+    let settled = JobJournal::new(jdir).list_entries().expect("list journal");
+    assert!(settled.iter().any(|e| matches!(
+        &e.state,
+        JournalState::Completed { lease_id, outcome }
+            if lease_id == "lease-cancel-pending" && outcome == "cancelled"
+    )));
+    let st = state.lock().expect("lock");
+    assert_eq!(
+        st.requests
+            .iter()
+            .filter(|r| r.path == "/api/qa-node/jobs/req-cancel-pending/android/1/cancel-ack")
+            .count(),
+        5
+    );
+    drop(st);
+
+    srv.abort();
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
 async fn real_server_cancel_409_stale_lease_aborts_kills_child_closes_journal_without_report() {
     let root = temp_dir("stale409");
     let secret_token = "cds_stale_409_token_1234";

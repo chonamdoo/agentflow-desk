@@ -10,6 +10,27 @@ fn open_mem() -> DeskDb {
         .expect("open_in_memory")
 }
 
+fn open_file(label: &str) -> (DeskDb, std::path::PathBuf) {
+    let path = std::env::temp_dir().join(format!(
+        "af-desk-db-{label}-{}-{}.db",
+        std::process::id(),
+        now_mono_ms()
+    ));
+    let db = DeskDb::open(&path, Some(&af_desk_db::test_support::migrations_dir()))
+        .expect("open file db");
+    (db, path)
+}
+
+fn lease_row(path: &std::path::Path, lease_id: &str) -> (String, Option<String>) {
+    let conn = rusqlite::Connection::open(path).expect("open lease reader");
+    conn.query_row(
+        "SELECT state, released_at FROM qa_job_leases WHERE lease_id = ?1",
+        [lease_id],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )
+    .expect("lease row")
+}
+
 fn register_node(db: &DeskDb) {
     db.register_qa_node(&json!({
         "nodeId": NODE,
@@ -245,7 +266,7 @@ fn returning_node_report_settles_cancel_requested_unknown_attempt_as_cancelled()
 
 #[test]
 fn user_cancel_keeps_immediate_paths_for_queued_and_leased_and_rejects_reported() {
-    let db = open_mem();
+    let (db, path) = open_file("cancel-immediate");
     register_node(&db);
     let mut claimed_lease = None;
     for request_id in ["req-cancel-leased", "req-cancel-queued"] {
@@ -278,6 +299,9 @@ fn user_cancel_keeps_immediate_paths_for_queued_and_leased_and_rejects_reported(
         .expect("cancel leased");
     assert_eq!(leased["state"], "cancelled");
     let leased_lease = claimed_lease.expect("leased attempt lease");
+    let (lease_state, released_at) = lease_row(&path, &leased_lease);
+    assert_eq!(lease_state, "released");
+    assert!(released_at.is_some());
     assert!(
         db.start_qa_job_lease(
             Some("req-cancel-leased"),
@@ -314,4 +338,39 @@ fn user_cancel_keeps_immediate_paths_for_queued_and_leased_and_rejects_reported(
             ..
         })
     ));
+    db.close().expect("close file db");
+    let _ = std::fs::remove_file(&path);
+}
+
+#[test]
+fn report_whose_lease_expires_at_commit_settles_pending_cancel() {
+    let db = open_mem();
+    register_node(&db);
+    let lease_id = start_running(&db, "req-cancel-commit");
+    db.cancel_qa_attempt("req-cancel-commit", "android", 1)
+        .expect("user cancel");
+    let late = af_desk_db::test_support::report_qa_attempt_with_evidence_at(
+        &db,
+        Some("req-cancel-commit"),
+        Some("android"),
+        Some(1),
+        &json!({
+            "leaseId": lease_id,
+            "nodeId": NODE,
+            "verdict": "BLOCKED",
+            "code": "device_unavailable",
+            "reasonCode": "device_unavailable"
+        }),
+        now_mono_ms() + 100_000,
+    );
+    assert!(matches!(
+        late,
+        Err(DbError::Conflict {
+            code: "attempt_cancelled",
+            ..
+        })
+    ));
+    let after = db.get_qa_request("req-cancel-commit").expect("get after");
+    assert_eq!(after["attempts"][0]["state"], "cancelled");
+    assert!(after["attempts"][0]["verdict"].is_null());
 }

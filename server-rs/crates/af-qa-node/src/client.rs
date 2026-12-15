@@ -31,7 +31,7 @@ const CANCEL_ACK_RETRY_DELAY: Duration = Duration::from_millis(500);
 fn is_retryable_cancel_ack_error(err: &ClientError) -> bool {
     match err {
         ClientError::Transport(_) => true,
-        ClientError::HttpStatus { status, .. } => *status >= 500,
+        ClientError::HttpStatus { status, .. } => *status >= 500 || *status == 429,
         _ => false,
     }
 }
