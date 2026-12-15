@@ -1,0 +1,30 @@
+# 앱과 시안의 공통 UI 기준
+
+[디자인 시스템 원칙](../../adr/0008-design-system-ssot-and-shared-components.md)에 따라 앱, 와이어프레임, 디자인 시안은 같은 원본을 사용합니다.
+
+| 변경할 항목 | 원본 |
+| --- | --- |
+| 밝은 테마와 어두운 테마의 색상 | [colors.json](../../../design/tokens/colors.json) |
+| 글자, 아이콘, 컨트롤, 모서리, 선, 모션 | [primitives.json](../../../design/tokens/primitives.json) |
+| 여백과 간격 | [spacing.json](../../../design/tokens/spacing.json) |
+
+같은 역할에 같은 토큰 이름을 씁니다. 터치 영역 등 플랫폼별 차이도 원본에서 정합니다. 글자 크기에 여백 토큰을 쓰지 않습니다.
+
+## 구현 순서
+
+1. 기존 공통 컴포넌트를 먼저 확인합니다. Web은 [ui](../../../app/apps/web/src/components/ui), Mac은 [ui_components](../../../experiments/desk-gpui/crates/desk-gpui/src/ui_components.rs), Android는 [components](../../../mobile/android/app/src/main/kotlin/com/agentflow/mobile/ui/components), iOS는 [AgentFlowDesignSystem](../../../mobile/ios/Packages/AgentFlowKit/Sources/AgentFlowDesignSystem)을 사용합니다.
+2. 시안의 공통 스타일과 선택 화살표는 [theme.js](theme.js), 프로젝트 목록과 추가 버튼은 [project-rail.js](project-rail.js)에서 수정합니다. 새 화면도 같은 파일을 불러옵니다. 기존 화면의 마크업과 수치를 복제하지 않습니다.
+3. 토큰을 변경하면 저장소 루트에서 아래 명령으로 앱과 시안을 함께 갱신합니다. 생성된 파일은 직접 수정하지 않습니다.
+
+```sh
+cargo run --locked --manifest-path server-rs/Cargo.toml -p af-desk-tools -- gen-spacing-tokens --repo-root . --write
+cargo run --locked --manifest-path server-rs/Cargo.toml -p af-desk-tools -- gen-design-tokens --repo-root . --write
+node docs/design/agentflow-1215/generate-tokens.mjs
+```
+
+## 검증
+
+- 앱 생성기의 두 명령에서 `--write`를 `--check`로 바꿔 실행합니다.
+- `node docs/design/agentflow-1215/generate-tokens.mjs --check`로 생성 결과와 공통 파일 연결을 확인합니다. 세 검사는 `tools/check-adr-ci.sh`의 Stage 10에도 포함됩니다.
+- 웹 의존성과 Playwright Chromium 설치 후 `node docs/design/agentflow-1215/check-rail.mjs`로 프로젝트 추가, 긴 이름, 선택 표시, 버튼 겹침을 확인합니다.
+- 선택된 프로젝트는 배경으로 구분합니다. 키보드 포커스는 표시합니다. 실제 앱의 동작은 [리뷰 기준](../../../REVIEW.md)에 따라 별도로 검증합니다.

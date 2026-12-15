@@ -157,6 +157,16 @@ describe("shell route titles and bottom navigation", () => {
     });
   });
 
+  it("labels conversations without changing the bots navigation tab", () => {
+    expect(resolveShellRoute("/bots")).toMatchObject({
+      titleKey: "project.tab.chat",
+      mobileTab: "bots",
+    });
+    expect(resolveShellRoute("/bots/assistant").titleKey).toBe("project.tab.chat");
+    expect(resolveShellRoute("/bots", { room: "room-1" }).titleKey).toBe("nav.groupRooms");
+    expect(resolveShellRoute("/bots", "?room=room-1").titleKey).toBe("nav.groupRooms");
+  });
+
   it("maps auxiliary routes to showMobileBottomNav=true with mobileTab=null", () => {
     for (const auxPath of [
       "/search",

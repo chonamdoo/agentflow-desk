@@ -2,58 +2,58 @@
 <html lang="ko">
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>AgentFlow · 그룹 대화 전송 확인 시안</title>
+<title>AgentFlow · 그룹 대화 전송 확인 시안</title><script src="tokens.js"></script><script src="theme.js"></script>
 <style>
 *{box-sizing:border-box}
-body{--line:#343a44;--accent:#94c2ff;background:#080a0e;color:#f0f2f6;margin:auto;padding:28px 24px 56px;max-width:990px;font:15px/1.55 system-ui,sans-serif;word-break:keep-all;overflow-wrap:anywhere}
-header,nav,.row{display:flex;align-items:center;flex-wrap:wrap;gap:12px}
+body{--line:var(--af-line);--accent:var(--af-ring);background:var(--af-bg);color:var(--af-fg);margin:auto;padding:28px 24px 56px;max-width:990px;font:15px/1.55 system-ui,sans-serif;word-break:keep-all;overflow-wrap:anywhere}
+header,nav,.row{display:flex;align-items:center;flex-wrap:wrap;gap:var(--af-s3u)}
 header{justify-content:space-between}
-a{color:inherit;text-decoration:none;display:inline-flex;align-items:center;gap:8px;padding:10px 0;min-height:44px}
-h1{font-size:clamp(23px,3vw,32px);line-height:1.35;letter-spacing:-.04em;margin:20px 0 8px}
-h2{font-size:19px;margin:28px 0 12px}
-h3,p{margin:4px 0}
-small,p{color:#b5bcc6}
+a{color:inherit;text-decoration:none;display:inline-flex;align-items:center;gap:var(--af-s2u);padding:var(--af-s2_5u) 0;min-height:var(--af-control_lg)}
+h1{font-size:clamp(23px,3vw,32px);line-height:1.35;letter-spacing:-.04em;margin:20px 0 var(--af-s2u)}
+h2{font-size:19px;margin:28px 0 var(--af-s3u)}
+h3,p{margin:var(--af-s1u) 0}
+small,p{color:var(--af-fg3)}
 small{font-size:13px}
-button,textarea{color:inherit;font:inherit;border:1px solid #676f7b;background:#111419;padding:8px 12px;min-height:44px;border-radius:10px}
+button,textarea{color:inherit;font:inherit;border:1px solid var(--af-line2);background:var(--af-s1);padding:var(--af-s2u) var(--af-s3u);min-height:var(--af-control_lg);border-radius:var(--af-s2_5u)}
 button,summary{cursor:pointer}
-button:hover,button[aria-pressed=true]{background:#232933;border-color:#a6b2c1}
-button[aria-pressed=true]{box-shadow:inset 0 0 0 1px #a6b2c1;font-weight:650}
-:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
-.act{background:var(--accent);color:#102038;border-color:transparent;font-weight:650}
-.act:hover{background:#b5d2ff}
-section{border:1px solid var(--line);border-radius:15px;background:#111419;padding:24px;margin:16px 0}
-.draft{background:#1b2027;border-radius:12px 12px 4px 12px;padding:14px 16px;max-width:85%;width:fit-content;margin:20px 0 12px auto}
+button:hover,button[aria-pressed=true]{background:var(--af-s3);border-color:var(--af-fg3)}
+button[aria-pressed=true]{box-shadow:inset 0 0 0 1px var(--af-fg3);font-weight:650}
+:focus-visible{outline:var(--af-s0_5u) solid var(--accent);outline-offset:var(--af-s0_5u)}
+.act{background:var(--accent);color:var(--af-action_ink);border-color:transparent;font-weight:650}
+.act:hover{background:var(--af-tile_fg)}
+section{border:1px solid var(--line);border-radius:15px;background:var(--af-s1);padding:24px;margin:var(--af-s4u) 0}
+.draft{background:var(--af-s2);border-radius:var(--af-r_lg) var(--af-s3u) var(--af-s1u) var(--af-s3u);padding:14px var(--af-s4u);max-width:85%;width:fit-content;margin:20px 0 var(--af-s3u) auto}
 .right{margin-left:auto}
-.status,#editor{padding-top:16px;border-top:1px solid var(--line);margin:18px 0 0}
+.status,#editor{padding-top:var(--af-s4u);border-top:1px solid var(--line);margin:18px 0 0}
 .status>div{flex:1;min-width:min(250px,100%)}
 #next:empty,[hidden]{display:none}
 #state{font-size:17px}
-#next{margin-top:12px}
+#next{margin-top:var(--af-s3u)}
 #next .row{justify-content:flex-end}
-#editor label{display:block;margin-bottom:8px}
-textarea{width:100%;background:#080a0e;display:block;resize:vertical}
-#meta{margin:8px 0 0}
-nav{gap:8px}
+#editor label{display:block;margin-bottom:var(--af-s2u)}
+textarea{width:100%;background:var(--af-bg);display:block;resize:vertical}
+#meta{margin:var(--af-s2u) 0 0}
+nav{gap:var(--af-s2u)}
 nav button{font-size:14px}
 .compare{display:grid;grid-template-columns:1fr 1fr;gap:28px}
-.compare>div{border-top:1px solid var(--line);padding-top:12px}
+.compare>div{border-top:1px solid var(--line);padding-top:var(--af-s3u)}
 b{font-weight:650}
-summary{padding:12px 0}
+summary{padding:var(--af-s3u) 0}
 details{margin-top:24px;border-top:1px solid var(--line)}
-li{margin:6px 0}
-.flow{display:flex;gap:12px;align-items:center;flex-wrap:wrap;margin-top:12px}
-.flow div{padding:10px 0;flex:1}
+li{margin:var(--af-s1_5u) 0}
+.flow{display:flex;gap:var(--af-s3u);align-items:center;flex-wrap:wrap;margin-top:var(--af-s3u)}
+.flow div{padding:var(--af-s2_5u) 0;flex:1}
 .flow b,.flow small{display:block}
-.check{min-height:44px;display:flex;align-items:center;gap:8px;cursor:pointer}
+.check{min-height:var(--af-control_lg);display:flex;align-items:center;gap:var(--af-s2u);cursor:pointer}
 .check input{margin:0;width:18px;height:18px;flex:none;accent-color:var(--accent)}
 @media(max-width:640px){
-body{padding:12px 15px 35px}
-.compare{grid-template-columns:1fr;gap:16px}
+body{padding:var(--af-s3u) 15px 35px}
+.compare{grid-template-columns:1fr;gap:var(--af-s4u)}
 section{padding:15px}
 .status button{width:100%}
 .flow{display:block}
 .flow span{display:none}
-.flow div{border-left:2px solid #414955;padding:4px 14px;margin:12px 0}
+.flow div{border-left:var(--af-s0_5u) solid var(--af-line2);padding:var(--af-s1u) 14px;margin:var(--af-s3u) 0}
 .draft{max-width:95%}
 nav{display:grid;grid-template-columns:repeat(2,1fr)}
 }

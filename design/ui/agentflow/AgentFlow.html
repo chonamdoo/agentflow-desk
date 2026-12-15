@@ -1448,7 +1448,7 @@ const memberRows=()=>members.map((m,i)=>`<div class="tree">${btn('member'+i,face
 const groupRows=()=>groupNames.map((g,i)=>btn('group'+i,icon(navList[3][1])+tx(g.name),'person')).join('')||'<small>열린 그룹 대화가 없습니다</small>'
 const projectTree=ps=>ps.replace(/<button data-do="project(\d+)".*?<\/button>/g,(s,n)=>`<div class="tree">${btn('tree'+n,icon(projectClosed.has(n)?'M9 5l7 7-7 7':'M5 9l7 7 7-7',13),'mini',lab(names()[n]+' 펼치기 또는 접기'))}${s}${btn('newIn'+n,plus,'mini',lab(names()[n]+' 새 작업'))}${ic('projectInfo:'+n,icon('M5 12h.5m6.5 0h.5m6.5 0h.5',20),names()[n]+' 프로젝트 메뉴','flat mini dots')}</div>${!projectClosed.has(n)&&target===+n&&state!=='home'?btn('return','↳ '+tx(draft.slice(0,17)),'subline'):''}`)
 function topbar(){
- let s=bar().replace(/<b>.*?<\/b>/,'<b>'+tx(page==='봇'?'봇 대화':page|| (state==='home'?'홈':'첫 작업'))+'</b>')
+ let s=bar().replace(/<b>.*?<\/b>/,'<b>'+tx(page==='봇'?'대화':page|| (state==='home'?'홈':'첫 작업'))+'</b>')
  if(page)s=s.replace(/<button data-do="preview" class="preview diff".*?<\/button>.*?<button data-do="task".*?<\/button>/,page==='봇'?btn('qa',panelIcon+'QA · 기기','botqa'):page==='확인'&&state!=='review'?'<span class="done">'+tick+'모두 처리됨</span>':'')
  s=s.replace(/<button data-do="theme".*?<\/button>|<button data-do="preview" class="preview ico inbox".*?<\/button>/g,'')
  if(!draft&&state==='home')s=s.replace(/<button data-do="fresh".*?<\/button>/,'')
