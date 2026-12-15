@@ -96,6 +96,20 @@ async function seedTwoBots(page: Page, server: Awaited<ReturnType<typeof startE2
   }
 }
 
+async function scrollContent(content: Locator) {
+  let top = 0;
+  await expect
+    .poll(async () => {
+      top = await content.evaluate((el) => {
+        el.scrollTop = 120;
+        return el.scrollTop;
+      });
+      return top;
+    })
+    .toBeGreaterThan(0);
+  return top;
+}
+
 async function createRoomAndCheckUrl(page: Page, name: string, touch: boolean) {
   await page.getByTestId("room-create-name-input").fill(name);
   const created = page.waitForResponse(
@@ -144,12 +158,8 @@ test("shared 590px sheet hosts 새 그룹 대화 and 답장할 봇 선택 with -
       }
     });
 
-    const botsPage = page.getByTestId("bots-page");
-    await expect(botsPage).toBeVisible();
-    const scrollBefore = await botsPage.evaluate((el) => {
-      el.scrollTop = 120;
-      return el.scrollTop;
-    });
+    const content = page.getByTestId("bots-content-scroll");
+    const scrollBefore = await scrollContent(content);
 
     const openCreateRoomBtn = page.getByTestId("open-create-room-btn");
     await openCreateRoomBtn.click();
@@ -174,7 +184,7 @@ test("shared 590px sheet hosts 새 그룹 대화 and 답장할 봇 선택 with -
     await expect(createModal).toHaveCount(0);
     await expect(openCreateRoomBtn).toBeFocused();
     expect(createRoomPostCount).toBe(0);
-    expect(await botsPage.evaluate((el) => el.scrollTop)).toBe(scrollBefore);
+    expect(await content.evaluate((el) => el.scrollTop)).toBe(scrollBefore);
 
     await openCreateRoomBtn.click();
     await expect(createModal).toBeVisible();
@@ -263,12 +273,8 @@ test("shared 590px sheet applies shared touch-targets.css (>=44px) under hasTouc
     await page.goto(`${server.url}/auth/callback?token=${encodeURIComponent(server.token)}`);
     await page.goto(`${server.url}/bots`);
 
-    const botsPage = page.getByTestId("bots-page");
-    await expect(botsPage).toBeVisible();
-    const scrollBefore = await botsPage.evaluate((el) => {
-      el.scrollTop = 100;
-      return el.scrollTop;
-    });
+    const content = page.getByTestId("bots-content-scroll");
+    const scrollBefore = await scrollContent(content);
 
     const openCreateRoomBtn = page.getByTestId("open-create-room-btn");
     await openCreateRoomBtn.tap();
@@ -300,7 +306,7 @@ test("shared 590px sheet applies shared touch-targets.css (>=44px) under hasTouc
     await createCloseBtn.tap();
     await expect(createModal).toHaveCount(0);
     await expect(openCreateRoomBtn).toBeFocused();
-    expect(await botsPage.evaluate((el) => el.scrollTop)).toBe(scrollBefore);
+    expect(await content.evaluate((el) => el.scrollTop)).toBe(scrollBefore);
 
     await openCreateRoomBtn.tap();
     await expect(createModal).toBeVisible();

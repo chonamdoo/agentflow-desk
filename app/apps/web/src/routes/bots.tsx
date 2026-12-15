@@ -1429,12 +1429,16 @@ function ScopedBotsPage({
 
   const restoreStopFocus = useRef(false);
   const stopButtonRef = useCallback((button: HTMLButtonElement | null) => {
-    if (!button || !restoreStopFocus.current) return;
+    if (!button) return;
+    if (restoreStopFocus.current && document.activeElement === document.body) {
+      const menu = button.closest("details");
+      const target = menu && !menu.open ? menu.querySelector("summary") : button;
+      target?.focus();
+    }
     restoreStopFocus.current = false;
-    if (document.activeElement !== document.body) return;
-    const menu = button.closest("details");
-    const target = menu && !menu.open ? menu.querySelector("summary") : button;
-    target?.focus();
+    return () => {
+      restoreStopFocus.current = button === document.activeElement;
+    };
   }, []);
 
   const handleToggleEstop = useCallback(
@@ -1442,7 +1446,6 @@ function ScopedBotsPage({
       if (estopBusy) return;
       const nextActive = !(status?.estop ?? false);
       button.focus({ preventScroll: true });
-      restoreStopFocus.current = true;
       setEstopBusy(true);
       setDispatchError(null);
       void postToggleEstop(
@@ -1450,7 +1453,6 @@ function ScopedBotsPage({
         nextActive ? "owner_ui_estop_engage" : "owner_ui_estop_release",
       ).then((result) => {
         setEstopBusy(false);
-        if (!result.ok || result.estop !== nextActive) restoreStopFocus.current = false;
         if (!result.ok) {
           setDispatchError(result.error);
           return;
@@ -1652,9 +1654,6 @@ function ScopedBotsPage({
       data-testid="estop-toggle-btn"
       aria-disabled={estopBusy}
       pending={estopBusy}
-      onBlur={() => {
-        restoreStopFocus.current = false;
-      }}
       onClick={(event) => handleToggleEstop(event.currentTarget)}
     >
       {status?.estop ? "전체 봇 다시 켜기" : "전체 봇 멈춤"}
@@ -1743,17 +1742,17 @@ function ScopedBotsPage({
               <div className="mt-[var(--s2u)]">{estopButton}</div>
             </details>
           )}
-          {dispatchError ? (
-            <span
-              role="alert"
-              data-testid="bots-dispatch-error"
-              className="font-medium text-destructive"
-            >
-              {dispatchError}
-            </span>
-          ) : null}
         </div>
       </div>
+      {dispatchError ? (
+        <div
+          role="alert"
+          data-testid="bots-dispatch-error"
+          className="shrink-0 px-[var(--s4u)] py-[var(--s1u)] text-xs font-medium text-destructive"
+        >
+          {dispatchError}
+        </div>
+      ) : null}
       <div
         ref={pageScrollRef}
         className="flex min-h-0 flex-1 flex-col gap-[var(--s4u)] overflow-y-auto scroll-pb-[calc(var(--s8u)+var(--s2u))] scroll-thin p-[var(--s4u)] pb-[calc(var(--s8u)+var(--s2u))] *:shrink-0"

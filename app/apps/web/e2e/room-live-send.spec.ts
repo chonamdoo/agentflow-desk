@@ -228,8 +228,12 @@ async function countOutboxEntries(page: Page): Promise<number> {
   );
 }
 
-for (const width of [390, 1440]) {
-  test(`bot stop retries in place after gateway 503 at ${width}px`, async ({ page }) => {
+for (const [width, height] of [
+  [320, 320],
+  [390, 844],
+  [1440, 900],
+] as const) {
+  test(`bot stop retries in place after gateway 503 at ${width}x${height}`, async ({ page }) => {
     const server = await startE2eServer({ legacyFixture: true });
     try {
       const headers = { authorization: `Bearer ${server.token}` };
@@ -249,7 +253,7 @@ for (const width of [390, 1440]) {
       ).toBe(true);
       const proxy = await startAckDropProxy(server.url);
       try {
-        await page.setViewportSize({ width, height: 900 });
+        await page.setViewportSize({ width, height });
         await page.goto(server.launchUrl.replace(server.url, proxy.url));
         await page.goto(`${proxy.url}/bots/retry-focus`);
         const input = page.getByTestId("bot-run-prompt-input");
@@ -258,7 +262,7 @@ for (const width of [390, 1440]) {
         await expect(input).toBeEnabled();
         await input.fill("유지할 초안");
         await more.press("Enter");
-        await expect(stop).toBeInViewport();
+        await stop.scrollIntoViewIfNeeded();
         const bounds = await stop.boundingBox();
         if (!bounds) throw new Error("Missing stop control");
         await page.mouse.move(bounds.x + bounds.width / 2, bounds.y + bounds.height / 2);
@@ -275,7 +279,7 @@ for (const width of [390, 1440]) {
         const failure = page.waitForResponse((res) => res.url().endsWith("/api/bots/estop"));
         outage.restore();
         expect((await failure).status()).toBe(503);
-        await expect(page.getByTestId("bots-dispatch-error")).toBeVisible();
+        await expect(page.getByTestId("bots-dispatch-error")).toBeInViewport({ ratio: 1 });
         await expect(stop).toBeFocused();
         await expect(stop).toBeEnabled();
         await expect(input).toBeEnabled();
@@ -287,6 +291,15 @@ for (const width of [390, 1440]) {
         await page.keyboard.press("Enter");
         await expect(more).toBeFocused();
         await expect(input).toBeEnabled();
+
+        await more.press("Enter");
+        await page.keyboard.press("Tab");
+        await expect(stop).toBeFocused();
+        expect((await post("bots/estop", { active: true })).ok()).toBe(true);
+        await expect(stop).toHaveAccessibleName("전체 봇 다시 켜기");
+        await expect(stop).toBeFocused();
+        expect((await post("bots/estop", { active: false })).ok()).toBe(true);
+        await expect(more).toBeFocused();
       } finally {
         await proxy.stop();
       }
@@ -294,7 +307,9 @@ for (const width of [390, 1440]) {
       await server.stop();
     }
   });
+}
 
+for (const width of [390, 1440]) {
   for (const mode of [
     "steer",
     "queue",
