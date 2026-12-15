@@ -232,6 +232,10 @@ package struct WorkspaceClient: Sendable {
         }
     }
 
+    package func workItemsRepository() -> LiveSessionWorkItemsRepository {
+        LiveSessionWorkItemsRepository(api: api, profileStore: profiles, boundHost: host)
+    }
+
     package func starterIssuesRepository() -> LiveStarterIssuesRepository {
         LiveStarterIssuesRepository(api: api, profileStore: profiles)
     }
