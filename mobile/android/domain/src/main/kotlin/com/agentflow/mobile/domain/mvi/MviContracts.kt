@@ -187,6 +187,16 @@ sealed interface InboxUiEffect {
 }
 
 object InboxReducer : MviReducer<InboxUiState, InboxUiIntent, InboxUiEffect> {
+    fun matchesCurrentApproval(
+        state: InboxUiState,
+        item: BotApprovalItem,
+        latest: List<BotApprovalItem> = state.approvals,
+    ): Boolean {
+        if (state.isLoading || state.readState != ApprovalScreenReadState.Authoritative || item.approvalId.isBlank()) return false
+        fun matches(items: List<BotApprovalItem>) = items.singleOrNull { it.approvalId == item.approvalId } == item
+        return matches(state.approvals) && (latest === state.approvals || matches(latest))
+    }
+
     private val terminalConflictMarkers = listOf(
         "approval_not_pending",
         "approval_already_consumed",
@@ -240,6 +250,11 @@ object InboxReducer : MviReducer<InboxUiState, InboxUiIntent, InboxUiEffect> {
                     approvalId in state.pendingApprovalIds ||
                         approvalId in state.awaitingSnapshotIds ||
                         approvalId in state.terminalApprovalIds -> Reduction(state)
+                    !matchesCurrentApproval(state, intent.item) ->
+                        Reduction(
+                            state,
+                            listOf(InboxUiEffect.ShowMessage("승인 요청이 바뀌었습니다. 목록에서 다시 확인하세요.", isRefusal = true)),
+                        )
                     intent.scope == ApprovalScopeChoice.ALWAYS && !actionClass.allowsAlwaysPromotion ->
                         Reduction(
                             state,
