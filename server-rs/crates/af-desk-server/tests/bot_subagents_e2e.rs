@@ -66,7 +66,28 @@ impl ChildServerFixture {
         fs::write(&token_path, format!("{TEST_TOKEN}\n")).expect("write token");
         fs::set_permissions(&token_path, fs::Permissions::from_mode(0o600)).expect("chmod token");
 
-        let stderr_file = fs::File::create(root.join("server.stderr")).expect("stderr log");
+        let (child, port) = Self::spawn_server(&root, extra_env);
+        let fixture = Self {
+            child,
+            port,
+            root,
+            bin_dir,
+        };
+        fixture.wait_healthy().await;
+        fixture
+    }
+
+    fn spawn_server(root: &Path, extra_env: &[(&str, &str)]) -> (Child, u16) {
+        let bin_dir = root.join("bin");
+        let home_dir = root.join("home");
+        let lock_home = root.join("lock");
+        let data_dir = root.join("data");
+        let token_path = root.join("token.txt");
+        let stderr_file = fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(root.join("server.stderr"))
+            .expect("stderr log");
         let mut cmd = af_desk_server::git_env::command_std_without_git_env(env!(
             "CARGO_BIN_EXE_af-desk-server"
         ));
@@ -107,26 +128,38 @@ impl ChildServerFixture {
             let mut sink = Vec::new();
             let _ = std::io::Read::read_to_end(&mut reader, &mut sink);
         });
+        (child, port)
+    }
 
-        let fixture = Self {
-            child,
-            port,
-            root,
-            bin_dir,
-        };
+    async fn wait_healthy(&self) {
         let deadline = tokio::time::Instant::now() + TIMEOUT;
         loop {
-            if let Ok((StatusCode::OK, _)) = fixture.request(Method::GET, "/api/health", None).await
-            {
+            if let Ok((StatusCode::OK, _)) = self.request(Method::GET, "/api/health", None).await {
                 break;
             }
             assert!(
                 tokio::time::Instant::now() < deadline,
-                "timed out waiting for health on port {port}"
+                "timed out waiting for health on port {}",
+                self.port
             );
             tokio::time::sleep(Duration::from_millis(30)).await;
         }
-        fixture
+    }
+
+    async fn restart_process(&mut self) -> u32 {
+        let old_pid = self.child.id();
+        self.child.kill().expect("kill af-desk-server process");
+        self.child.wait().expect("reap af-desk-server process");
+        let (child, port) = Self::spawn_server(&self.root, &[]);
+        self.child = child;
+        self.port = port;
+        self.wait_healthy().await;
+        assert_ne!(
+            self.child.id(),
+            old_pid,
+            "restart must create a new OS process"
+        );
+        self.child.id()
     }
 
     async fn request(
@@ -1550,6 +1583,330 @@ async fn agy_primary_delegates_through_desk_mcp_tool_and_ignores_plan_tags() {
         "fail-closed agy bot must not spawn subagents"
     );
     assert!(!fx.root.join("agy-rpc-1.log").exists());
+
+    fx.finish();
+}
+
+fn process_alive(pid: &str) -> bool {
+    let out = std::process::Command::new("/bin/ps")
+        .args(["-o", "stat=", "-p", pid])
+        .output()
+        .expect("run ps");
+    let stat = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    !stat.is_empty() && !stat.starts_with('Z')
+}
+
+fn read_pids(path: &Path) -> Vec<String> {
+    fs::read_to_string(path)
+        .unwrap_or_default()
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .map(str::to_string)
+        .collect()
+}
+
+async fn wait_until<F: Fn() -> bool>(what: &str, cond: F) {
+    tokio::time::timeout(TIMEOUT, async {
+        while !cond() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("timed out waiting for {what}"));
+}
+
+#[tokio::test]
+async fn c56_parent_turn_cancel_stops_turn_scoped_subagents_while_detached_handoff_survives_real_restart()
+ {
+    let mut fx = ChildServerFixture::start("c56-turn-child-cancel").await;
+    let child_pids = fx.root.join("turn-child.pids");
+    let detached_pid = fx.root.join("detached.pid");
+    let release_detached = fx.root.join("release-detached");
+
+    write_executable(
+        &fx.bin_dir.join("codex"),
+        "#!/bin/sh\n\
+         set -eu\n\
+         case \"$*\" in\n\
+           *c56-spawn-children*) ;;\n\
+           *)\n\
+             printf '%s\\n' '{\"type\":\"thread.started\",\"thread_id\":\"c56-warm\"}'\n\
+             printf '%s\\n' '{\"type\":\"item.completed\",\"item\":{\"id\":\"w\",\"type\":\"agent_message\",\"text\":\"warm ok\"}}'\n\
+             printf '%s\\n' '{\"type\":\"turn.completed\",\"usage\":{\"input_tokens\":20,\"output_tokens\":5}}'\n\
+             exit 0 ;;\n\
+         esac\n\
+         printf '%s\\n' '{\"type\":\"thread.started\",\"thread_id\":\"c56-plan\"}'\n\
+         printf '%s\\n' '{\"type\":\"item.completed\",\"item\":{\"id\":\"p\",\"type\":\"agent_message\",\"text\":\"<subagent_plan>{\\\"tasks\\\":[{\\\"slot\\\":0,\\\"task\\\":\\\"클로드 하위\\\"},{\\\"slot\\\":1,\\\"task\\\":\\\"커서 하위\\\"}]}</subagent_plan>\"}}'\n\
+         printf '%s\\n' '{\"type\":\"turn.completed\",\"usage\":{\"input_tokens\":40,\"output_tokens\":10}}'\n",
+    );
+
+    write_executable(
+        &fx.bin_dir.join("claude"),
+        &format!(
+            "#!/bin/sh\n\
+             set -eu\n\
+                 case \"$*\" in\n\
+               *\"클로드 하위\"*) ;;\n\
+               *c56-detached*)\n\
+                 printf '%s\\n' \"$$\" > \"{detached}\"\n\
+                 while [ ! -f \"{release}\" ]; do /bin/sleep 0.05; done\n\
+                 printf '%s\\n' '{{\"type\":\"result\",\"result\":\"detached done\",\"session_id\":\"c56-detached\",\"usage\":{{\"input_tokens\":77,\"output_tokens\":11}}}}'\n\
+                 exit 0 ;;\n\
+               *) exit 0 ;;\n\
+             esac\n\
+             printf '%s\\n' \"$$\" >> \"{pids}\"\n\
+             while true; do /bin/sleep 0.05; done\n",
+            detached = detached_pid.display(),
+            release = release_detached.display(),
+            pids = child_pids.display()
+        ),
+    );
+
+    write_executable(
+        &fx.bin_dir.join("cursor"),
+        &format!(
+            "#!/bin/sh\n\
+             set -eu\n\
+             case \"$*\" in\n\
+               *\"커서 하위\"*) ;;\n\
+               *) exit 0 ;;\n\
+             esac\n\
+             printf '%s\\n' \"$$\" >> \"{pids}\"\n\
+             while true; do /bin/sleep 0.05; done\n",
+            pids = child_pids.display()
+        ),
+    );
+
+    let (st, bot) = fx
+        .api(
+            Method::POST,
+            "/api/bots",
+            Some(json!({
+                "botId": "c56-turn-bot",
+                "slug": "c56-turn-bot",
+                "displayName": "C56 Turn Bot",
+                "agentHarness": "codex",
+                "subagentConfig": {
+                    "mode": "manual",
+                    "maxConcurrency": 2,
+                    "failoverOnLimit": false,
+                    "subAgents": [
+                        { "harness": "claude", "model": "claude-sonnet-5-5", "role": "클로드" },
+                        { "harness": "cursor", "model": "cursor-fast", "role": "커서" }
+                    ]
+                }
+            })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CREATED, "{bot}");
+
+    let repo_dir = fx.root.join("repo");
+    fs::create_dir_all(&repo_dir).expect("repo dir");
+    fs::write(repo_dir.join("README.md"), "c56\n").expect("seed repo file");
+    for args in [
+        &["init", "-q", "-b", "main"][..],
+        &["add", "README.md"][..],
+        &[
+            "-c",
+            "user.name=c56",
+            "-c",
+            "user.email=c56@example.invalid",
+            "commit",
+            "-q",
+            "-m",
+            "init",
+        ][..],
+    ] {
+        let out = af_desk_server::git_env::command_std_without_git_env("git")
+            .args(args)
+            .current_dir(&repo_dir)
+            .output()
+            .expect("run git");
+        assert!(out.status.success(), "git {args:?}: {out:?}");
+    }
+
+    let (st, sess) = fx
+        .api(
+            Method::POST,
+            "/api/sessions",
+            Some(json!({
+                "provider": "codex",
+                "role": "agent",
+                "autonomy": "supervised",
+                "cwd": repo_dir,
+                "input": { "text": "c56-warmup parent turn" }
+            })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CREATED, "{sess}");
+    let parent_sid = sess["sessionId"].as_str().expect("sid").to_string();
+    let _ = fx.wait_session_idle(&parent_sid, 1).await;
+
+    let (st, handoff) = fx
+        .api(
+            Method::POST,
+            &format!("/api/sessions/{parent_sid}/handoff"),
+            Some(json!({ "provider": "claude", "note": "c56-detached independent work" })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{handoff}");
+    let detached_sid = handoff["sessionId"]
+        .as_str()
+        .expect("detached sid")
+        .to_string();
+    wait_until("detached handoff provider start", || detached_pid.exists()).await;
+    let detached_provider_pid = read_pids(&detached_pid)
+        .into_iter()
+        .next()
+        .expect("detached pid");
+
+    let (st, _) = fx
+        .api(
+            Method::POST,
+            &format!("/api/sessions/{parent_sid}/messages"),
+            Some(json!({ "text": "@c56-turn-bot c56-spawn-children 하위 작업 두 개 시작" })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK);
+    wait_until("both turn-scoped subagents started", || {
+        read_pids(&child_pids).len() >= 2
+    })
+    .await;
+    let turn_children = read_pids(&child_pids);
+    assert_eq!(turn_children.len(), 2, "{turn_children:?}");
+    for pid in &turn_children {
+        assert!(process_alive(pid), "subagent {pid} must run before cancel");
+    }
+
+    let (st, int_resp) = fx
+        .api(
+            Method::POST,
+            &format!("/api/sessions/{parent_sid}/interrupt"),
+            Some(json!({})),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{int_resp}");
+    let parent_after_cancel = fx.wait_session_idle(&parent_sid, 2).await;
+    wait_until("turn-scoped subagents stopped after parent cancel", || {
+        turn_children.iter().all(|pid| !process_alive(pid))
+    })
+    .await;
+    assert!(
+        parent_after_cancel["turns"]
+            .as_array()
+            .expect("parent turns")
+            .iter()
+            .all(|t| !matches!(
+                t["status"].as_str(),
+                Some("running" | "starting" | "queued")
+            )),
+        "{parent_after_cancel}"
+    );
+
+    assert!(
+        process_alive(&detached_provider_pid),
+        "detached handoff provider must survive parent cancel"
+    );
+    let (st, detached_live) = fx
+        .api(
+            Method::GET,
+            &format!("/api/sessions/{detached_sid}/snapshot"),
+            None,
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{detached_live}");
+    assert_ne!(
+        detached_live["session"]["status"], "idle",
+        "detached handoff must still be running: {detached_live}"
+    );
+
+    fs::write(&release_detached, b"go").expect("release detached");
+    let detached_done = fx.wait_session_idle(&detached_sid, 1).await;
+    let detached_turns = detached_done["turns"].as_array().expect("detached turns");
+    assert_eq!(detached_turns.len(), 1, "{detached_done}");
+    assert_eq!(detached_turns[0]["status"], "completed", "{detached_done}");
+    let (st, detached_usage) = fx
+        .api(
+            Method::GET,
+            &format!("/api/usage/sessions/{detached_sid}"),
+            None,
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{detached_usage}");
+    assert_eq!(
+        detached_usage["totals"]["inputTokens"], 77,
+        "{detached_usage}"
+    );
+    assert_eq!(
+        detached_usage["totals"]["outputTokens"], 11,
+        "{detached_usage}"
+    );
+
+    let (st, parent_usage) = fx
+        .api(
+            Method::GET,
+            &format!("/api/usage/sessions/{parent_sid}"),
+            None,
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{parent_usage}");
+    assert_eq!(parent_usage["totals"]["inputTokens"], 60, "{parent_usage}");
+    assert_eq!(parent_usage["totals"]["outputTokens"], 15, "{parent_usage}");
+
+    let server_pid_after = fx.restart_process().await;
+    assert!(server_pid_after > 0);
+
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(
+        read_pids(&child_pids),
+        turn_children,
+        "restart must not relaunch cancelled turn-scoped subagents"
+    );
+    for pid in &turn_children {
+        assert!(!process_alive(pid), "subagent {pid} must stay stopped");
+    }
+    let parent_restored = fx.wait_session_idle(&parent_sid, 2).await;
+    assert_eq!(
+        parent_restored["turns"].as_array().map(Vec::len),
+        parent_after_cancel["turns"].as_array().map(Vec::len),
+        "{parent_restored}"
+    );
+    assert!(
+        parent_restored["turns"]
+            .as_array()
+            .expect("restored parent turns")
+            .iter()
+            .all(|t| !matches!(
+                t["status"].as_str(),
+                Some("running" | "starting" | "queued")
+            )),
+        "{parent_restored}"
+    );
+
+    let detached_restored = fx.wait_session_idle(&detached_sid, 1).await;
+    assert_eq!(
+        detached_restored["turns"][0]["status"], "completed",
+        "{detached_restored}"
+    );
+    let (st, detached_usage_restored) = fx
+        .api(
+            Method::GET,
+            &format!("/api/usage/sessions/{detached_sid}"),
+            None,
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{detached_usage_restored}");
+    assert_eq!(detached_usage_restored["totals"], detached_usage["totals"]);
+    let (st, parent_usage_restored) = fx
+        .api(
+            Method::GET,
+            &format!("/api/usage/sessions/{parent_sid}"),
+            None,
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "{parent_usage_restored}");
+    assert_eq!(parent_usage_restored["totals"], parent_usage["totals"]);
 
     fx.finish();
 }
