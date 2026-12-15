@@ -1655,7 +1655,7 @@ PASS는 승인한 커밋의, 실제로 설치된 바이너리에서 나온 결�
 
 ## 30. 실행 정책 (`effective_policy`, ADR-0035)
 
-이 절은 Desk 서버가 실행을 시작해도 되는지와, 시작한다면 어떤 (경유 프로바이더, 모델, 계정)과 권한으로 시작하는지를 정한다. `af` 원장·게이트·중단 프로토콜(§0–§6)과 코딩 run 안의 범위(§4)는 이 절로 바뀌지 않는다. 모델은 `design/model/src/bin/policy_model.rs`(성질 `P1`–`P22`)다.
+이 절은 Desk 서버가 실행을 시작해도 되는지와, 시작한다면 어떤 (경유 프로바이더, 모델, 계정)과 권한으로 시작하는지를 정한다. `af` 원장·게이트·중단 프로토콜(§0–§6)과 코딩 run 안의 범위(§4)는 이 절로 바뀌지 않는다. 모델은 `design/model/src/bin/policy_model.rs`(성질 `P1`–`P25`)다.
 
 ### 30.1 실행 지점과 단일 함수
 
@@ -1679,6 +1679,7 @@ PASS는 승인한 커밋의, 실제로 설치된 바이너리에서 나온 결�
 |---|---|---|---|
 | 1 | 정지 (§30.3) | `HostMode`, `desk_flags.estop`, 범위 일시정지, 프로젝트 일시정지 | `host_boot_hold`(409), `estop_active`(403), `scope_paused`(409), `project_paused`(409) |
 | 2 | 프로바이더 끄기 (§30.4) | 요청한 경유 프로바이더, `settings.providers.disabled` | `provider_disabled`(409) |
+| 2a | 제공자 계약 (§30.8, `P23`–`P25`). 아래 네 조건을 이 순서로 본다 | 경유 프로바이더의 등록부 계약, 요청 계정의 프로바이더, 요청한 부모 소유자 | `credential_forwarding_forbidden`(403), `completion_spoofing_forbidden`(403), `permission_escalation_denied`(403), `provider_contract_unsupported`(409) |
 | 3 | 런타임 표지·목적지 (직접 API만, §26.6, §28, `P16`). 표지가 먼저이고 호스트가 그다음이다 | 요청한 런타임 id, 직접 API 런타임 표지, 고정 호스트와 소유자 `httpEndpointHosts` | `capability_unavailable`(503, reason `disabled`·`missing_dependency`), `direct_api_host_not_allowed`(409) |
 | 4 | 시작 주체 (직접 API만, §26.7, `P14`) | 요청을 시작한 주체 | `direct_api_owner_only_required`(403) |
 | 5 | 선호·바인딩 일치와 후속 호출 고정 (§26.6, §30.1, `P15`, `P20`) | 봇의 선호 설정, 바인딩, 턴에 고정한 선택 | `binding_changed`(409, 후속 호출만), 그다음 `binding_selection_conflict`(409). 둘이 함께 성립하면 `binding_changed`가 먼저다 |
@@ -1746,6 +1747,14 @@ PASS는 승인한 커밋의, 실제로 설치된 바이너리에서 나온 결�
 7. **비용.** 관리 모드 claude 워커의 비용은 CLI 보고값이고, 보고가 없으면 `null`이다. 화면은 `null`을 0으로 보이지 않는다.
 
 ---
+
+### 30.8 제공자 계약 (`P23`–`P25`, `#887`)
+
+- **적용 범위.** 순서 2a는 경유 프로바이더를 지정한 실행 지점(설치형 런타임과 등록부의 로컬·외부 제공자)에 적용한다. 직접 API 런타임은 순서 3–5가 맡는다. `af start`는 Desk가 `--provider`를 넘겨도 이 개정에서 순서 2a를 적용하지 않는다(코딩 run 안의 권한은 §4). 등록부에 없는 id는 이 표 앞에서 기존 `unknown_provider`로 거절한다. 표 안에 들어온 뒤 등록부 조회가 실패하면 `provider_contract_unsupported`로 닫는다. 기존 하위 에이전트 하네스 `cursor`는 이 개정에서 등록부에 대화 턴만 지원하는 설치형 CLI로 올려 기존 실행을 유지한다(읽기 전용·위임·재개·실시간 진행 표기는 미지원으로 둔다).
+- **네 조건.** 첫 거부에서 멈춘다. (1) 요청 계정이 다른 프로바이더의 계정이면 `credential_forwarding_forbidden`. 세션 시작의 계정 해석은 요청에 명시한 다른 프로바이더 계정을 같은 프로바이더 계정으로 바꾸지 않고 그대로 넘겨 이 조건으로 거부한다(없는 계정·옛 별칭의 기존 대체는 그대로다). (2) 경유 프로바이더의 등록부 계약이 제공자 신호로 완료를 올리는 것을 허용하면 `completion_spoofing_forbidden`. 완료 판정은 `run.done`뿐이다. (3) 요청한 부모 소유자가 실제 부모 소유자와 다르면 `permission_escalation_denied`. (4) 등록부 계약의 불변식이 깨졌거나 그 실행 종류의 기능(대화 턴)을 지원하지 않으면 `provider_contract_unsupported`.
+- **권한 승격은 거부가 아니다.** 부모 상한을 넘는 권한 요청은 순서 2a에서 거부하지 않고 순서 8(§30.5)에서 부모 실행의 유효 권한 이하로 좁힌다(`P25`). `permission_escalation_denied`는 (3)의 다른 부모 소유자 위반에만 쓴다.
+- **계약을 지키는 제공자.** 네 조건이 모두 성립하지 않으면 결과는 순서 2a가 없을 때와 같다(`P25`). 프로바이더·모델만 바꿔 같은 요청을 다시 보내면 허용·거부와 부작용 수는 각 제공자의 계약과 이 표만으로 정해진다.
+- **부작용.** 거부는 프로바이더 프로세스 0개로 닫는다. 동기 요청의 거부는 턴 레코드를 만들기 전에 돌려준다. 이미 접수된 턴(큐 소진·재시도·재개)의 거부는 그 턴의 종결 사유에 같은 코드를 남긴다.
 
 ## 31. 프로바이더 깨진 설치와 남은 shim 진단 (`GET /api/setup/status`, #727)
 
@@ -2353,6 +2362,12 @@ PASS는 승인한 커밋의, 실제로 설치된 바이너리에서 나온 결�
 ---
 
 ## 변경 기록
+
+### 2026-12-16, 설계 변경 (제공자 계약을 실행 판정에 합성 — 정책 모델 `P23`–`P25`, §30.1·§30.2·§30.8, `#887`)
+
+| # | 무엇을 | 왜 | 닿는 패키지 |
+|---|---|---|---|
+| 1 | `policy_model.rs`에 제공자 계약 판정(`ContractCase`: 자격 증명 전달·완료 위조·다른 부모 소유자·등록부 불일치)을 정지·끄기 다음, 모델 해석 앞에 합성하고 성질 `P23`(계약 위반 실행 0)·`P24`(순서 2a의 거부 코드 순서)·`P25`(계약을 지키면 결과 불변, 부모 상한 초과 요청은 좁힘)와 변이 7개를 추가(변이 83→90). 기존 `parent_cap_off` 변이의 기대 성질에 `P25`를 더함. §30.2 표에 순서 2a와 거부 코드 4개(`credential_forwarding_forbidden` 403, `completion_spoofing_forbidden` 403, `permission_escalation_denied` 403, `provider_contract_unsupported` 409)를 넣고 §30.8을 신설 | 등록부 계약이 `GET /api/providers/contracts` 보고에만 쓰이고 실행 지점은 계약을 보지 않았다(`#887`). §30.1 단일 함수 규칙을 지키려고 실행 지점에서 따로 판정하지 않고 `effective_policy` 안의 한 순서로 넣었고, §30.5의 "좁힌다"와 맞추려고 권한 승격은 거부하지 않는다(소유자 위임 승인, `#887` A안) | `af-policy`(`effective_policy`), `af-desk-server`(`policy_shadow.rs`, `providers/contract.rs`), `af-protocol` 대응 시험 |
 
 ### 2026-12-15, 설계 변경 (직접 API 런타임 3종 도입 — 정책 모델 `P11`–`P22`, §26.6·§26.7·§28·§30, `#1386`·`#1394`)
 

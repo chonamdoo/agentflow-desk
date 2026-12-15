@@ -890,8 +890,6 @@ pub async fn handle(
                         &crate::providers::contract::ProviderContractAction {
                             provider_id: spec.id,
                             feature: crate::providers::contract::ContractFeature::ChatTurn,
-                            requested_permission: None,
-                            parent_permission_ceiling: None,
                             requested_owner_id: None,
                             actual_parent_owner_id: None,
                             forwards_credentials: false,
@@ -905,8 +903,6 @@ pub async fn handle(
                     &crate::providers::contract::ProviderContractAction {
                         provider_id: spec.id,
                         feature: crate::providers::contract::ContractFeature::ReadOnlyPermission,
-                        requested_permission: None,
-                        parent_permission_ceiling: None,
                         requested_owner_id: None,
                         actual_parent_owner_id: None,
                         forwards_credentials: false,
@@ -921,8 +917,6 @@ pub async fn handle(
                         &crate::providers::contract::ProviderContractAction {
                             provider_id: spec.id,
                             feature: crate::providers::contract::ContractFeature::SkillDelivery,
-                            requested_permission: None,
-                            parent_permission_ceiling: None,
                             requested_owner_id: None,
                             actual_parent_owner_id: None,
                             forwards_credentials: false,

@@ -12,10 +12,11 @@ use af_protocol::host_mode::HostMode;
 use af_protocol::policy::{
     AccountCandidate, AllowlistEntry, ApprovalAskPolicy, AutonomyInput, AutonomyLevel,
     ConfigWritePolicyInput, ConfigWriteRoot, ElevationGrant, ModelResolutionInput, PolicyDecision,
-    PolicyDenyReason, PolicyInput, PolicyModelTarget, ProtectedPathInput, ResolvedModel,
-    STANDARD_PROVIDER_HOME_ENV_VARS, StopInput, collect_protected_login_dirs_from_env,
-    effective_autonomy, effective_policy, has_protected_write_target,
-    is_protected_config_write_target, normalize_provider_key, resolve_path_for_policy_strict,
+    PolicyDenyReason, PolicyInput, PolicyModelTarget, ProtectedPathInput, ProviderContractInput,
+    ResolvedModel, STANDARD_PROVIDER_HOME_ENV_VARS, StopInput,
+    collect_protected_login_dirs_from_env, effective_autonomy, effective_policy,
+    has_protected_write_target, is_protected_config_write_target, normalize_provider_key,
+    resolve_path_for_policy_strict,
 };
 use bytes::Bytes;
 use http::StatusCode;
@@ -1673,6 +1674,11 @@ pub fn evaluate_provider_site_shadow(params: ProviderShadowParams<'_>) -> Option
                 attended: params.attended,
                 is_blackbox: params.is_blackbox,
             },
+            provider_contract: provider_contract_input_on_db(
+                params.db,
+                &norm_provider,
+                params.requested_account,
+            ),
         };
         evaluate_and_record_shadow(
             params.db,
@@ -1756,6 +1762,7 @@ pub fn evaluate_af_start_site_shadow(params: AfStartShadowParams<'_>) -> Option<
                 attended: true,
                 is_blackbox: false,
             },
+            provider_contract: Default::default(),
         };
         evaluate_and_record_shadow(
             params.db,
@@ -2059,6 +2066,7 @@ pub fn enforce_stop_with_input(stop: StopInput) -> Result<(), PolicyDenyReason> 
             attended: true,
             is_blackbox: false,
         },
+        provider_contract: Default::default(),
     };
     match effective_policy(&input) {
         PolicyDecision::Deny(reason) if reason.is_stop_reason() => Err(reason),
@@ -2090,6 +2098,7 @@ pub struct ProviderPolicyParams<'a> {
 
 pub struct ProviderPolicyStopParams<'a> {
     pub stop: StopInput,
+    pub provider_contract: ProviderContractInput,
     pub data_dir: &'a Path,
     pub requested_provider: &'a str,
     pub requested_model: Option<&'a str>,
@@ -2166,7 +2175,28 @@ pub(crate) fn provider_policy_input(
         target: target(model_input),
         protected_paths,
         autonomy: enforced_autonomy,
+        provider_contract: params.provider_contract,
     }
+}
+
+pub fn account_provider_kind_on_db(db: &DeskDb, account_id: Option<&str>) -> Option<String> {
+    let id = account_id.map(str::trim).filter(|s| !s.is_empty())?;
+    let account = db.get_provider_account(id).ok()?;
+    account
+        .get("providerKind")
+        .and_then(Value::as_str)
+        .map(str::to_string)
+}
+
+pub fn provider_contract_input_on_db(
+    db: &DeskDb,
+    requested_provider: &str,
+    requested_account: Option<&str>,
+) -> ProviderContractInput {
+    crate::providers::contract::provider_contract_policy_input(
+        requested_provider,
+        account_provider_kind_on_db(db, requested_account).as_deref(),
+    )
 }
 
 pub fn enforce_provider_policy(
@@ -2174,6 +2204,11 @@ pub fn enforce_provider_policy(
 ) -> Result<EnforcedProviderPolicy, PolicyDenyReason> {
     seed_provider_policy_logged(params.db, params.data_dir, "provider_policy");
     enforce_provider_policy_with_stop(ProviderPolicyStopParams {
+        provider_contract: provider_contract_input_on_db(
+            params.db,
+            params.requested_provider,
+            params.requested_account,
+        ),
         stop: StopInput {
             host_mode: params.host_mode,
             estop: read_estop_fail_closed(params.db),
@@ -2246,6 +2281,7 @@ pub fn enforce_af_start_policy_with_stop(
             attended: true,
             is_blackbox: false,
         },
+        provider_contract: Default::default(),
     };
     match effective_policy(&input) {
         PolicyDecision::Allow { resolved_model, .. } => Ok(resolved_model),
@@ -2397,6 +2433,18 @@ pub const fn stop_deny_message(reason: PolicyDenyReason) -> &'static str {
         PolicyDenyReason::ScopePaused => "Execution scope is paused.",
         PolicyDenyReason::ProjectPaused => "Project execution scope is paused.",
         PolicyDenyReason::ProviderDisabled => "Provider is disabled.",
+        PolicyDenyReason::CredentialForwardingForbidden => {
+            "The selected account belongs to a different provider; credentials are not forwarded."
+        }
+        PolicyDenyReason::CompletionSpoofingForbidden => {
+            "The provider contract would let a provider signal mark work complete."
+        }
+        PolicyDenyReason::PermissionEscalationDenied => {
+            "The requested parent does not own this child execution."
+        }
+        PolicyDenyReason::ProviderContractUnsupported => {
+            "The provider is not registered with a conforming contract for this execution."
+        }
         PolicyDenyReason::ModelNotAllowed => "Model is not allowed.",
         PolicyDenyReason::AccountUnavailable => "Account is unavailable.",
         PolicyDenyReason::ProtectedPath => "Target path is protected.",
@@ -2408,7 +2456,7 @@ pub const fn stop_deny_message(reason: PolicyDenyReason) -> &'static str {
 
 pub fn stop_deny_db_error(reason: PolicyDenyReason) -> DbError {
     match reason {
-        PolicyDenyReason::EstopActive | PolicyDenyReason::ProtectedPath => DbError::Forbidden {
+        _ if reason.http_status() == Some(403) => DbError::Forbidden {
             code: reason.as_str(),
             message: stop_deny_message(reason).to_string(),
         },

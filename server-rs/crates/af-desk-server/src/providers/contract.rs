@@ -2,11 +2,12 @@ use std::path::Path;
 
 use serde_json::{Value, json};
 
+use af_protocol::policy::ProviderContractInput;
+
 use super::{
-    BotRouting, Capabilities, ReadOnlySupport, ResolvedPermission, SkillTransport,
-    StructuredProgressSupport, SupportedProvider, UsageMode, read_only_supported,
+    BotRouting, Capabilities, ReadOnlySupport, SkillTransport, StructuredProgressSupport,
+    SupportedProvider, UsageMode, read_only_supported,
 };
-use crate::session_runner::{ToolProfile, TurnPermissionPolicy};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ProviderClass {
@@ -179,8 +180,6 @@ impl ProviderContractRejection {
 pub struct ProviderContractAction<'a> {
     pub provider_id: &'a str,
     pub feature: ContractFeature,
-    pub requested_permission: Option<ResolvedPermission>,
-    pub parent_permission_ceiling: Option<ResolvedPermission>,
     pub requested_owner_id: Option<&'a str>,
     pub actual_parent_owner_id: Option<&'a str>,
     pub forwards_credentials: bool,
@@ -453,6 +452,59 @@ const EXTERNAL_LOCAL_PROVIDER_CONTRACTS: &[ProviderContractSpec] = &[
             host_body_and_event_verified: false,
         },
     },
+    ProviderContractSpec {
+        id: "cursor",
+        aliases: &[],
+        class: ProviderClass::OfficialCli,
+        supports_chat_turns: true,
+        read_only_support: None,
+        bot_routing: None,
+        auth: ProviderAuthContract {
+            allows_cli_login: true,
+            allows_api_key: false,
+            allows_unauthenticated_local: false,
+            allows_credential_forwarding: false,
+            requires_tls_for_remote_credentials: true,
+            forbids_tcp_only_probe: true,
+        },
+        model_effort: ModelEffortContract {
+            supports_reasoning_effort: false,
+            forbids_implicit_substitution: true,
+        },
+        context: ContextContract {
+            supports_compaction_reporting: false,
+            supports_response_style_presets: false,
+            unknown_usage_distinct_from_zero: true,
+        },
+        events: EventContract {
+            supports_turn_stream: false,
+            forbids_completion_spoofing: true,
+        },
+        checklist: ChecklistContract {
+            live_todo_stream: StructuredProgressSupport::Unsupported,
+            checklist_is_completion_truth: false,
+        },
+        delegation: DelegationContract {
+            af_coding_delegation: false,
+            live_subagent_stream: StructuredProgressSupport::Unsupported,
+            parent_ownership_enforced: true,
+            child_cannot_escalate_parent: true,
+        },
+        cancel_recovery: CancelRecoveryContract {
+            supports_turn_cancel: false,
+            supports_isolated_resume: false,
+            disabled_provider_forbids_resume: true,
+        },
+        usage: UsageContract {
+            usage_mode: None,
+            unknown_distinct_from_zero: true,
+            deduplicates_replayed_events: true,
+        },
+        skill_delivery: SkillDeliveryContract {
+            transport: SkillTransport::Host,
+            host_body_and_event_verified: false,
+        },
+    },
 ];
 
 pub fn contract_for_official_provider(provider: SupportedProvider) -> ProviderContractSpec {
@@ -551,25 +603,6 @@ pub fn lookup_provider_contract(raw_id: &str) -> Option<ProviderContractSpec> {
         })
 }
 
-fn permission_rank(policy: TurnPermissionPolicy) -> u8 {
-    match policy {
-        TurnPermissionPolicy::ReadOnly => 0,
-        TurnPermissionPolicy::UnattendedReject => 1,
-        TurnPermissionPolicy::Supervised => 2,
-        TurnPermissionPolicy::BotWorkspaceWrite => 3,
-        TurnPermissionPolicy::WorkspaceAutoEdit => 4,
-        TurnPermissionPolicy::FullBypass => 5,
-    }
-}
-
-fn profile_rank(profile: ToolProfile) -> u8 {
-    match profile {
-        ToolProfile::NoTools => 0,
-        ToolProfile::ReadOnlyExplorer => 1,
-        ToolProfile::WriteWorker => 2,
-    }
-}
-
 pub fn is_loopback_host(host: &str) -> bool {
     let trimmed = host.trim().trim_matches(['[', ']']);
     if trimmed.eq_ignore_ascii_case("localhost") {
@@ -637,19 +670,6 @@ pub fn evaluate_provider_contract_action(
         });
     }
 
-    if let (Some(req_perm), Some(ceiling)) = (
-        action.requested_permission,
-        action.parent_permission_ceiling,
-    ) && spec.delegation.child_cannot_escalate_parent
-        && (permission_rank(req_perm.policy()) > permission_rank(ceiling.policy())
-            || profile_rank(req_perm.profile()) > profile_rank(ceiling.profile()))
-    {
-        return Err(ProviderContractRejection::PermissionEscalation {
-            provider: spec.id.to_string(),
-            reason: "requested_permission_exceeds_parent_ceiling",
-        });
-    }
-
     let supported = match action.feature {
         ContractFeature::ChatTurn => spec.supports_chat_turns,
         ContractFeature::ResumeTurn => {
@@ -677,6 +697,28 @@ pub fn evaluate_provider_contract_action(
     }
 
     Ok(spec)
+}
+
+pub fn provider_contract_policy_input(
+    provider_id: &str,
+    account_provider_kind: Option<&str>,
+) -> ProviderContractInput {
+    let Some(spec) = lookup_provider_contract(provider_id) else {
+        return ProviderContractInput {
+            unsupported: true,
+            ..ProviderContractInput::default()
+        };
+    };
+    let account_owner_differs = account_provider_kind
+        .map(str::trim)
+        .filter(|kind| !kind.is_empty())
+        .is_some_and(|kind| lookup_provider_contract(kind).is_none_or(|owner| owner.id != spec.id));
+    ProviderContractInput {
+        forwards_credentials: spec.auth.allows_credential_forwarding || account_owner_differs,
+        completion_spoofing: !spec.events.forbids_completion_spoofing,
+        cross_parent_control: false,
+        unsupported: !spec.supports_chat_turns || !contract_invariants_valid(&spec),
+    }
 }
 
 pub fn normalize_usage_metric(value: Option<f64>) -> Value {

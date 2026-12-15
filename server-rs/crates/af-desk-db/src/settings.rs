@@ -2367,12 +2367,23 @@ fn resolve_session_account_id(
         .first()
         .and_then(|acc| acc.get("id").and_then(Value::as_str))
         .map(ToString::to_string);
-    let requested = body
+    let explicit = body
         .get("accountId")
         .and_then(Value::as_str)
         .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .or(default_account_id);
+        .filter(|s| !s.is_empty());
+    if let Some(req_id) = explicit
+        && accounts.iter().any(|acc| {
+            acc.get("id").and_then(Value::as_str) == Some(req_id)
+                && acc
+                    .get("providerKind")
+                    .and_then(Value::as_str)
+                    .is_some_and(|pk| normalize_provider_id(pk) != norm_provider)
+        })
+    {
+        return Some(req_id.to_string());
+    }
+    let requested = explicit.or(default_account_id);
     match requested {
         Some(req_id) => {
             if matching_enabled
@@ -2864,6 +2875,18 @@ mod tests {
         )
         .expect("no accounts omits gracefully");
         assert!(no_accounts.get("accountId").is_none());
+
+        let cross_provider = resolve_session_body_with_enabled_provider(
+            &db,
+            &dir,
+            "agent",
+            None,
+            None,
+            &json!({ "provider": "codex", "accountId": "agy-acc-low" }),
+        )
+        .expect("cross provider account is kept for the execution policy");
+        assert_eq!(cross_provider["provider"], "codex");
+        assert_eq!(cross_provider["accountId"], "agy-acc-low");
 
         let _ = fs::remove_dir_all(&dir);
     }

@@ -1771,6 +1771,7 @@ async fn snapshot_and_preflight_match_policy_for_all_execution_slots() {
                         attended: matches!(surface, "session" | "bot" | "room"),
                         is_blackbox: false,
                     },
+                    provider_contract: Default::default(),
                 });
                 let expected = match decision {
                     PolicyDecision::Deny(reason) => {
