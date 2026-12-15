@@ -601,7 +601,8 @@ final class AppUpdateAndComposerTests: XCTestCase {
         let replyChipRect = try XCTUnwrap(composerFrames["composer-reply-target-chip"])
         let replyChevronRect = try XCTUnwrap(composerFrames["composer-reply-target-chevron"])
         XCTAssertLessThanOrEqual(abs(replyChevronRect.midY - replyChipRect.midY), 0.5)
-        XCTAssertEqual(replyChipRect.maxX - replyChevronRect.maxX, 12, accuracy: 1.0)
+        let replyInset = replyChipRect.maxX - replyChevronRect.maxX
+        XCTAssertEqual(replyInset, 12, accuracy: 0.5)
         let fieldRect = try XCTUnwrap(composerFrames["composer-field"])
         XCTAssertLessThan(replyChipRect.midY, removeRect.midY)
         XCTAssertLessThan(removeRect.midY, fieldRect.midY)
@@ -610,7 +611,16 @@ final class AppUpdateAndComposerTests: XCTestCase {
         let modelChipRect = try XCTUnwrap(composerFrames["composer-model-chip-box"])
         let modelChevronRect = try XCTUnwrap(composerFrames["composer-model-chevron"])
         XCTAssertLessThanOrEqual(abs(modelChevronRect.midY - modelChipRect.midY), 0.5)
-        XCTAssertEqual(modelChipRect.maxX - modelChevronRect.maxX, 10, accuracy: 1.0)
+        let modelInset = modelChipRect.maxX - modelChevronRect.maxX - AgentFlowBorder.hairline
+        XCTAssertEqual(modelInset, 12, accuracy: 0.5)
+        XCTAssertEqual(modelInset, replyInset, accuracy: 0.5)
+        for target in [modelChipRect, replyChipRect] {
+            XCTAssertGreaterThanOrEqual(target.height, 44)
+            XCTAssertGreaterThanOrEqual(target.width, 44)
+        }
+        XCTAssertLessThanOrEqual(plusRect.maxX, modelChipRect.minX)
+        XCTAssertLessThanOrEqual(modelChipRect.maxX, voiceRect.minX)
+        XCTAssertLessThanOrEqual(voiceRect.maxX, sendRect.minX)
 
         let oneLineFrames = Self.measureComposerFrames(
             text: "첫 번째 줄",

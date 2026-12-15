@@ -846,12 +846,12 @@ struct HomeQuickAccessSheet: View {
                         Button(action: onOpenAppUpdates) {
                             HStack(spacing: AgentFlowSpace.u3) {
                                 RoundedRectangle(cornerRadius: AgentFlowRadius.sm, style: .continuous)
-                                    .fill(palette.merged.opacity(0.15))
+                                    .fill(palette.tileBg)
                                     .frame(width: 34, height: 34)
                                     .overlay {
                                         Image(systemName: "arrow.down.to.line")
                                             .font(.system(size: 14, weight: .semibold))
-                                            .foregroundStyle(palette.merged)
+                                            .foregroundStyle(palette.tileFg)
                                     }
                                 VStack(alignment: .leading, spacing: AgentFlowSpace.u1) {
                                     Text("앱 업데이트")
@@ -869,10 +869,10 @@ struct HomeQuickAccessSheet: View {
                                 if let availableUpdateVersion {
                                     Text(availableUpdateVersion)
                                         .font(AgentFlowFont.xxs.weight(.bold))
-                                        .foregroundStyle(palette.merged)
+                                        .foregroundStyle(palette.tileFg)
                                         .padding(.horizontal, AgentFlowSpace.u2)
                                         .padding(.vertical, AgentFlowSpace.u1)
-                                        .background(Capsule(style: .continuous).fill(palette.merged.opacity(0.15)))
+                                        .background(Capsule(style: .continuous).fill(palette.tileBg))
                                 }
                                 Image(systemName: "chevron.right")
                                     .font(.system(size: 12, weight: .semibold))
