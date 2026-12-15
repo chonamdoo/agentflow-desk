@@ -1189,7 +1189,7 @@ export function BotWorkspace({
   const promptLocked = authLocked || promptEpoch !== draftEpoch;
   const [pendingStarter, setPendingStarter] = useState<string | null>(null);
   const [starterUndo, setStarterUndo] = useState<{ before: string; after: string } | null>(null);
-  const composingPrompt = useRef(false);
+  const composingPrompt = useRef<BotDraftHandle | null>(null);
   const [slashDismissedAt, setSlashDismissedAt] = useState<number | null>(null);
   const [slashActive, setSlashActive] = useState(0);
   const [mentionDismissedAt, setMentionDismissedAt] = useState<number | null>(null);
@@ -1355,7 +1355,7 @@ export function BotWorkspace({
     void selectedView;
     void promptLocked;
     setPendingStarter(null);
-    composingPrompt.current = false;
+    composingPrompt.current = null;
     setRoomReplyMenuOpen(false);
     setRoomDragging(false);
   }, [activeBotId, selectedView, promptLocked]);
@@ -4273,8 +4273,8 @@ export function BotWorkspace({
                       });
                     }}
                     onCompositionStart={(event) => {
-                      if (!canEditRunPrompt()) return;
-                      composingPrompt.current = true;
+                      if (!activeHandle || !canEditRunPrompt()) return;
+                      composingPrompt.current = activeHandle;
                       const target = event.currentTarget;
                       useBotDraftStore
                         .getState()
@@ -4285,7 +4285,12 @@ export function BotWorkspace({
                         );
                     }}
                     onCompositionUpdate={(event) => {
-                      if (!canEditRunPrompt()) return;
+                      if (
+                        !activeHandle ||
+                        composingPrompt.current !== activeHandle ||
+                        !canEditRunPrompt()
+                      )
+                        return;
                       const target = event.currentTarget;
                       useBotDraftStore
                         .getState()
@@ -4296,9 +4301,14 @@ export function BotWorkspace({
                         );
                     }}
                     onCompositionEnd={(event) => {
-                      if (!canEditRunPrompt()) return;
-                      composingPrompt.current = false;
                       const target = event.currentTarget;
+                      const owned = activeHandle && composingPrompt.current === activeHandle;
+                      if (owned) composingPrompt.current = null;
+                      if (!owned || !canEditRunPrompt()) {
+                        if (owned) useBotDraftStore.getState().discardComposition(activeHandle);
+                        if (target === runPromptRef.current) target.value = runPrompt;
+                        return;
+                      }
                       useBotDraftStore
                         .getState()
                         .endComposition(
