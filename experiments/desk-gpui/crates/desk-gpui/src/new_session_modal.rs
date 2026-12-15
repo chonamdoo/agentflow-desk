@@ -1,3 +1,4 @@
+use crate::theme::dim;
 use std::collections::HashSet;
 use std::ops::Range;
 use std::sync::{Arc, Mutex};
@@ -784,10 +785,12 @@ impl EntityInputHandler for NewSessionModal {
         _cx: &mut Context<Self>,
     ) -> Option<Bounds<Pixels>> {
         let base = self.input_bounds.unwrap_or(element_bounds);
-        let x = self.input_caret_x.unwrap_or_else(|| base.left() + px(12.0));
+        let x = self
+            .input_caret_x
+            .unwrap_or_else(|| base.left() + px(space::S3U));
         Some(Bounds::new(
-            gpui::point(x, base.top() + px(16.0)),
-            size(px(12.0), px(20.0)),
+            gpui::point(x, base.top() + px(space::S4U)),
+            size(px(space::S3U), px(space::S5U)),
         ))
     }
 
@@ -839,7 +842,7 @@ impl gpui::Element for ModalPromptHook {
     ) -> (gpui::LayoutId, Self::RequestLayoutState) {
         let mut style = gpui::Style::default();
         style.size.width = gpui::relative(1.0).into();
-        style.size.height = px(56.0).into();
+        style.size.height = px(space::legacy::PX56).into();
         (window.request_layout(style, [], cx), ())
     }
 
@@ -890,7 +893,7 @@ impl gpui::Element for ModalPromptHook {
                     background_color: Some(rgba(self.palette.ime_bg).into()),
                     underline: Some(UnderlineStyle {
                         color: Some(rgb(self.palette.term_cursor).into()),
-                        thickness: px(2.0),
+                        thickness: px(space::S0_5U),
                         wavy: false,
                     }),
                     strikethrough: None,
@@ -917,9 +920,10 @@ impl gpui::Element for ModalPromptHook {
                 strikethrough: None,
             }]
         };
-        let shaped = window
-            .text_system()
-            .shape_line(display, px(13.5), &runs, None);
+        let shaped =
+            window
+                .text_system()
+                .shape_line(display, px(space::legacy::PX13_5), &runs, None);
         let cursor_utf8 = if self.text.is_empty() {
             0
         } else {
@@ -955,7 +959,7 @@ impl gpui::Element for ModalPromptHook {
                     bounds.left() + px(space::S3U),
                     bounds.top() + px(space::S4U),
                 );
-                let _ = line.paint(origin, px(20.0), window, cx);
+                let _ = line.paint(origin, px(space::S5U), window, cx);
                 if self.focused {
                     let single_line_len = self.text.replace('\n', " ↵ ").len();
                     let cursor_utf8 = if self.text.is_empty() {
@@ -965,7 +969,10 @@ impl gpui::Element for ModalPromptHook {
                     };
                     let cx_pos = origin.x + line.x_for_index(cursor_utf8);
                     window.paint_quad(gpui::fill(
-                        Bounds::new(gpui::point(cx_pos, origin.y), size(px(2.0), px(18.0))),
+                        Bounds::new(
+                            gpui::point(cx_pos, origin.y),
+                            size(px(space::S0_5U), px(space::legacy::PX18)),
+                        ),
                         rgb(self.palette.term_cursor),
                     ));
                 }
@@ -1016,7 +1023,7 @@ impl Render for NewSessionModal {
             .on_key_down(cx.listener(Self::on_key_down))
             .on_mouse_down(MouseButton::Left, cx.listener(Self::on_mouse_down))
             .w_full()
-            .max_w(px(640.0))
+            .max_w(px(dim::legacy::D640))
             .max_h_full()
             .overflow_hidden()
             .rounded(px(radius::XXL))

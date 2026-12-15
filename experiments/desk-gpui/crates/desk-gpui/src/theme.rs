@@ -234,6 +234,22 @@ pub mod space {
         pub const PX28: f32 = 28.0;
         pub const PX34: f32 = 34.0;
         pub const PX36: f32 = 36.0;
+        pub const PX10_5: f32 = 10.5;
+        pub const PX11_5: f32 = 11.5;
+        pub const PX12_5: f32 = 12.5;
+        pub const PX13_5: f32 = 13.5;
+        pub const PX19: f32 = 19.0;
+        pub const PX23: f32 = 23.0;
+        pub const PX30: f32 = 30.0;
+        pub const PX33: f32 = 33.0;
+        pub const PX38: f32 = 38.0;
+        pub const PX40: f32 = 40.0;
+        pub const PX44: f32 = 44.0;
+        pub const PX46: f32 = 46.0;
+        pub const PX52: f32 = 52.0;
+        pub const PX56: f32 = 56.0;
+        pub const PX60: f32 = 60.0;
+        pub const PX64: f32 = 64.0;
     }
 }
 
@@ -245,6 +261,74 @@ pub mod border {
 
 pub mod opacity {
     pub use super::generated_tokens::opacity::*;
+
+    pub mod legacy {
+        pub const O0_35: f32 = 0.35;
+        pub const O0_6: f32 = 0.6;
+        pub const O0_65: f32 = 0.65;
+    }
+}
+
+pub mod dim {
+    pub mod legacy {
+        pub const D80: f32 = 80.0;
+        pub const D84: f32 = 84.0;
+        pub const D88: f32 = 88.0;
+        pub const D90: f32 = 90.0;
+        pub const D96: f32 = 96.0;
+        pub const D100: f32 = 100.0;
+        pub const D106: f32 = 106.0;
+        pub const D108: f32 = 108.0;
+        pub const D110: f32 = 110.0;
+        pub const D120: f32 = 120.0;
+        pub const D124: f32 = 124.0;
+        pub const D130: f32 = 130.0;
+        pub const D140: f32 = 140.0;
+        pub const D150: f32 = 150.0;
+        pub const D152: f32 = 152.0;
+        pub const D156: f32 = 156.0;
+        pub const D160: f32 = 160.0;
+        pub const D168: f32 = 168.0;
+        pub const D180: f32 = 180.0;
+        pub const D184: f32 = 184.0;
+        pub const D190: f32 = 190.0;
+        pub const D196: f32 = 196.0;
+        pub const D200: f32 = 200.0;
+        pub const D210: f32 = 210.0;
+        pub const D220: f32 = 220.0;
+        pub const D230: f32 = 230.0;
+        pub const D240: f32 = 240.0;
+        pub const D248: f32 = 248.0;
+        pub const D250: f32 = 250.0;
+        pub const D256: f32 = 256.0;
+        pub const D260: f32 = 260.0;
+        pub const D280: f32 = 280.0;
+        pub const D288: f32 = 288.0;
+        pub const D292: f32 = 292.0;
+        pub const D320: f32 = 320.0;
+        pub const D330: f32 = 330.0;
+        pub const D360: f32 = 360.0;
+        pub const D370: f32 = 370.0;
+        pub const D400: f32 = 400.0;
+        pub const D420: f32 = 420.0;
+        pub const D540: f32 = 540.0;
+        pub const D560: f32 = 560.0;
+        pub const D580: f32 = 580.0;
+        pub const D600: f32 = 600.0;
+        pub const D620: f32 = 620.0;
+        pub const D640: f32 = 640.0;
+        pub const D660: f32 = 660.0;
+        pub const D680: f32 = 680.0;
+        pub const D720: f32 = 720.0;
+        pub const D760: f32 = 760.0;
+        pub const D800: f32 = 800.0;
+        pub const D860: f32 = 860.0;
+        pub const D900: f32 = 900.0;
+        pub const D960: f32 = 960.0;
+        pub const D1040: f32 = 1040.0;
+        pub const D1120: f32 = 1120.0;
+        pub const D1440: f32 = 1440.0;
+    }
 }
 
 pub mod component_size {
@@ -334,6 +418,11 @@ pub mod radius {
         pub const R4: f32 = 4.0;
         pub const R6: f32 = 6.0;
         pub const R8: f32 = 8.0;
+        pub const R2: f32 = 2.0;
+        pub const R6_5: f32 = 6.5;
+        pub const R10: f32 = 10.0;
+        pub const R11: f32 = 11.0;
+        pub const R14: f32 = 14.0;
     }
 }
 
@@ -343,6 +432,13 @@ pub const RADIUS_SCALE: [f32; generated_tokens::radius::RADIUS_SCALE.len()] =
 pub mod motion {
     pub use super::generated_tokens::duration::*;
     pub use super::generated_tokens::motion::*;
+
+    pub mod legacy {
+        pub const RATIO0_24: f32 = 0.24;
+        pub const RATIO0_28: f32 = 0.28;
+        pub const RATIO0_72: f32 = 0.72;
+        pub const RATIO0_76: f32 = 0.76;
+    }
 
     fn cubic_bezier_sample(a: f32, b: f32, t: f32) -> f32 {
         let u = 1.0 - t;
@@ -407,6 +503,13 @@ pub mod type_scale {
         pub const LH_20: f32 = 20.0;
         pub const LH_21: f32 = 21.0;
         pub const LH_24: f32 = 24.0;
+        pub const T14_5: f32 = 14.5;
+        pub const T15: f32 = 15.0;
+        pub const T16: f32 = 16.0;
+        pub const T16_5: f32 = 16.5;
+        pub const T18: f32 = 18.0;
+        pub const T20: f32 = 20.0;
+        pub const T22: f32 = 22.0;
     }
 }
 

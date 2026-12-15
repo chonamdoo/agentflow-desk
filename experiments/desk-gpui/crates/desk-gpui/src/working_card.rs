@@ -1,5 +1,6 @@
 #![allow(dead_code)]
 
+use crate::theme::{component_size, dim};
 use std::sync::Arc;
 
 use gpui::{
@@ -14,7 +15,7 @@ use crate::theme::{
     type_scale, with_alpha,
 };
 
-pub const WORKING_CARD_MAX_WIDTH_PX: f32 = 620.0;
+pub const WORKING_CARD_MAX_WIDTH_PX: f32 = dim::legacy::D620;
 pub const WORKING_BOT_AVATAR_SIZE_PX: f32 = 26.0;
 pub const WORKING_LATE_THRESHOLD_MS: u64 = 20_000;
 pub const WORKING_SKIPPED_STEP_OPACITY: f32 = 0.5;
@@ -672,7 +673,7 @@ fn render_calm_status_indicator(glyph: &'static str, size_px: f32, color_hex: u3
         .flex()
         .items_center()
         .justify_center()
-        .text_size(px(size_px - 1.5))
+        .text_size(px(size_px - space::legacy::PX1_5))
         .line_height(px(size_px))
         .font_weight(FontWeight::SEMIBOLD)
         .text_color(rgb(color_hex))
@@ -681,8 +682,8 @@ fn render_calm_status_indicator(glyph: &'static str, size_px: f32, color_hex: u3
 
 fn render_stop_square(color: Hsla) -> Div {
     div()
-        .size(px(9.0))
-        .rounded(px(2.0))
+        .size(px(space::legacy::PX9))
+        .rounded(px(radius::legacy::R2))
         .flex_shrink_0()
         .bg(color)
 }
@@ -709,7 +710,7 @@ fn render_header_action_button(
             Some(
                 div()
                     .id(btn_id)
-                    .min_h(px(28.0))
+                    .min_h(px(component_size::CONTROL_SM))
                     .px(px(space::S2_5U))
                     .rounded(px(radius::MD))
                     .bg(bg)
@@ -745,7 +746,7 @@ fn render_header_action_button(
             Some(
                 div()
                     .id(btn_id)
-                    .min_h(px(28.0))
+                    .min_h(px(component_size::CONTROL_SM))
                     .px(px(space::S2_5U))
                     .rounded(px(radius::MD))
                     .bg(rgb(palette.s2))
@@ -784,7 +785,7 @@ fn render_header_action_button(
             Some(
                 div()
                     .id(btn_id)
-                    .min_h(px(28.0))
+                    .min_h(px(component_size::CONTROL_SM))
                     .px(px(space::S2_5U))
                     .rounded(px(radius::MD))
                     .bg(rgb(palette.s2))
@@ -931,7 +932,7 @@ fn render_step_row(
         .child(div().flex_shrink_0().child(leading))
         .child(
             div()
-                .min_w(px(80.0))
+                .min_w(px(dim::legacy::D80))
                 .max_w_full()
                 .truncate()
                 .text_size(px(type_scale::XS2))
@@ -979,7 +980,7 @@ fn render_streaming_prose(prose: &str, palette: &'static ThemePalette) -> Div {
         .child(
             div()
                 .flex_1()
-                .min_w(px(120.0))
+                .min_w(px(dim::legacy::D120))
                 .max_w_full()
                 .text_size(px(type_scale::BODY))
                 .line_height(px(type_scale::legacy::LH_24))
@@ -988,10 +989,10 @@ fn render_streaming_prose(prose: &str, palette: &'static ThemePalette) -> Div {
         )
         .child(
             div()
-                .w(px(2.0))
-                .h(px(15.0))
+                .w(px(space::S0_5U))
+                .h(px(space::legacy::PX15))
                 .mb(px(space::S1U))
-                .rounded(px(2.0))
+                .rounded(px(radius::legacy::R2))
                 .flex_shrink_0()
                 .bg(rgb(palette.ember)),
         )
@@ -1145,7 +1146,7 @@ fn render_expanded_details(
                 cmd_box = cmd_box.child(
                     div()
                         .id(copy_id)
-                        .min_h(px(28.0))
+                        .min_h(px(component_size::CONTROL_SM))
                         .px(px(space::S2_5U))
                         .rounded(px(radius::MD))
                         .bg(rgb(palette.s2))
@@ -1239,7 +1240,7 @@ fn render_expanded_details(
 
         let mut bar = div()
             .w_full()
-            .h(px(7.0))
+            .h(px(space::legacy::PX7))
             .rounded(px(radius::SM))
             .flex()
             .items_center()
@@ -1266,7 +1267,7 @@ fn render_expanded_details(
                     .flex()
                     .items_center()
                     .gap(px(space::S1_5U))
-                    .child(div().size(px(8.0)).rounded_full().flex_shrink_0().bg(color))
+                    .child(div().size(px(space::S2U)).rounded_full().flex_shrink_0().bg(color))
                     .child(format!("{label} {}", format_elapsed_ko(ms, true))),
             );
         }
@@ -1408,7 +1409,7 @@ pub fn render_working_room_observed(
         .gap(px(space::S2_5U))
         .px(px(space::S4U))
         .py(px(space::S3U))
-        .rounded_t(px(radius::XL - 1.0))
+        .rounded_t(px(radius::XL - space::legacy::PX1))
         .bg(rgb(palette.s1))
         .border_b_1()
         .border_color(rgba(palette.line))
@@ -1470,7 +1471,7 @@ pub fn render_working_room_observed(
                 .id(stop_all_id)
                 .flex_shrink_0()
                 .whitespace_nowrap()
-                .min_h(px(28.0))
+                .min_h(px(component_size::CONTROL_SM))
                 .px(px(space::S2_5U))
                 .rounded(px(radius::MD))
                 .bg(rgb(palette.s2))

@@ -1,3 +1,4 @@
+use crate::theme::{component_size, dim};
 use std::ops::Range;
 use std::sync::Arc;
 
@@ -1020,7 +1021,7 @@ impl AutomationsPane {
             .id(id)
             .w_full()
             .min_w_0()
-            .h(px(34.0))
+            .h(px(component_size::CONTROL_MD))
             .px(px(space::S2_5U))
             .rounded(px(radius::MD))
             .bg(rgb(palette.sunk))
@@ -2089,7 +2090,7 @@ impl AutomationsPane {
                     .child(
                         div()
                             .w_full()
-                            .max_h(px(160.0))
+                            .max_h(px(dim::legacy::D160))
                             .p(px(space::S2_5U))
                             .rounded(px(radius::MD))
                             .bg(rgb(palette.sunk))
@@ -2278,10 +2279,10 @@ impl EntityInputHandler for AutomationsPane {
     ) -> Option<Bounds<Pixels>> {
         let ix = self.active_field.map(Self::field_index).unwrap_or(0);
         let base = self.field_bounds[ix].unwrap_or(element_bounds);
-        let x = self.field_caret_x[ix].unwrap_or_else(|| base.left() + px(4.0));
+        let x = self.field_caret_x[ix].unwrap_or_else(|| base.left() + px(space::S1U));
         Some(Bounds::new(
-            gpui::point(x, base.top() + px(4.0)),
-            size(px(12.0), px(20.0)),
+            gpui::point(x, base.top() + px(space::S1U)),
+            size(px(space::S3U), px(space::S5U)),
         ))
     }
 
@@ -2308,7 +2309,7 @@ impl Render for AutomationsPane {
 
         let padded_body = div()
             .w_full()
-            .max_w(px(960.0))
+            .max_w(px(dim::legacy::D960))
             .flex()
             .flex_col()
             .gap(px(space::S3U))
@@ -2412,7 +2413,7 @@ impl gpui::Element for AutoFieldHook {
     ) -> (gpui::LayoutId, Self::RequestLayoutState) {
         let mut style = gpui::Style::default();
         style.size.width = gpui::relative(1.0).into();
-        style.size.height = px(24.0).into();
+        style.size.height = px(space::S6U).into();
         (window.request_layout(style, [], cx), ())
     }
 
@@ -2460,7 +2461,7 @@ impl gpui::Element for AutoFieldHook {
                     background_color: Some(rgba(self.palette.ime_bg).into()),
                     underline: Some(UnderlineStyle {
                         color: Some(rgb(self.palette.term_cursor).into()),
-                        thickness: px(2.0),
+                        thickness: px(space::S0_5U),
                         wavy: false,
                     }),
                     strikethrough: None,
@@ -2486,9 +2487,10 @@ impl gpui::Element for AutoFieldHook {
                 strikethrough: None,
             });
         }
-        let shaped = window
-            .text_system()
-            .shape_line(display, px(12.5), &runs, None);
+        let shaped =
+            window
+                .text_system()
+                .shape_line(display, px(space::legacy::PX12_5), &runs, None);
         let cursor_utf8 = if self.text.is_empty() {
             0
         } else {
@@ -2523,8 +2525,8 @@ impl gpui::Element for AutoFieldHook {
         }
         window.with_content_mask(Some(ContentMask { bounds }), |window| {
             if let Some(line) = prepaint.take() {
-                let origin = gpui::point(bounds.left(), bounds.top() + px(3.0));
-                let _ = line.paint(origin, px(18.0), window, cx);
+                let origin = gpui::point(bounds.left(), bounds.top() + px(space::legacy::PX3));
+                let _ = line.paint(origin, px(space::legacy::PX18), window, cx);
                 if self.caret_visible {
                     let cursor_utf8 = if self.text.is_empty() {
                         0
@@ -2534,8 +2536,8 @@ impl gpui::Element for AutoFieldHook {
                     let caret_x = bounds.left() + line.x_for_index(cursor_utf8);
                     window.paint_quad(gpui::fill(
                         Bounds::new(
-                            gpui::point(caret_x, bounds.top() + px(2.0)),
-                            size(px(1.5), px(18.0)),
+                            gpui::point(caret_x, bounds.top() + px(space::S0_5U)),
+                            size(px(space::legacy::PX1_5), px(space::legacy::PX18)),
                         ),
                         rgb(self.palette.term_cursor),
                     ));

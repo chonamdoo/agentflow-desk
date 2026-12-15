@@ -1,3 +1,4 @@
+use crate::theme::{dim};
 use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, HashSet};
 
@@ -1302,7 +1303,7 @@ fn render_provider_accounts_settings_observed_internal(
     let mut accounts_card = div()
         .relative()
         .w_full()
-        .max_w(px(760.0))
+        .max_w(px(dim::legacy::D760))
         .flex_shrink_0()
         .p(px(space::S4U))
         .rounded(px(radius::XL))
@@ -1324,7 +1325,7 @@ fn render_provider_accounts_settings_observed_internal(
                 .gap(px(space::S3U))
                 .child(
                     div()
-                        .min_w(px(160.0))
+                        .min_w(px(dim::legacy::D160))
                         .max_w_full()
                         .flex_1()
                         .flex()
@@ -1439,7 +1440,7 @@ fn render_provider_accounts_settings_observed_internal(
             })
             .child(
                 div()
-                    .min_w(px(160.0))
+                    .min_w(px(dim::legacy::D160))
                     .flex_1()
                     .flex()
                     .items_center()
@@ -1451,7 +1452,7 @@ fn render_provider_accounts_settings_observed_internal(
                     ))
                     .child(
                         div()
-                            .min_w(px(100.0))
+                            .min_w(px(dim::legacy::D100))
                             .flex_1()
                             .truncate()
                             .text_size(px(type_scale::legacy::T11_5))
@@ -1522,7 +1523,7 @@ fn render_provider_accounts_settings_observed_internal(
             .gap(px(space::S2U))
             .child(
                 div()
-                    .min_w(px(160.0))
+                    .min_w(px(dim::legacy::D160))
                     .flex_1()
                     .text_size(px(type_scale::legacy::T11_5))
                     .text_color(rgb(palette.text_tertiary))
@@ -1589,7 +1590,7 @@ fn render_provider_accounts_settings_observed_internal(
                 .gap(px(space::S2_5U))
                 .child(
                     div()
-                        .min_w(px(180.0))
+                        .min_w(px(dim::legacy::D180))
                         .max_w_full()
                         .flex_1()
                         .flex()
@@ -1605,7 +1606,7 @@ fn render_provider_accounts_settings_observed_internal(
                                 .gap(px(space::S1_5U))
                                 .child(
                                     div()
-                                        .min_w(px(120.0))
+                                        .min_w(px(dim::legacy::D120))
                                         .max_w_full()
                                         .text_size(px(type_scale::UI))
                                         .line_height(px(type_scale::legacy::LH_17_5))
@@ -1922,7 +1923,7 @@ fn render_provider_accounts_settings_observed_internal(
             .child(
                 div()
                     .w_full()
-                    .min_w(px(160.0))
+                    .min_w(px(dim::legacy::D160))
                     .px(px(space::S2U))
                     .py(px(space::S1_5U))
                     .rounded(px(radius::SM))
@@ -2049,7 +2050,7 @@ fn render_provider_accounts_settings_observed_internal(
     let mut failover_card = div()
         .relative()
         .w_full()
-        .max_w(px(760.0))
+        .max_w(px(dim::legacy::D760))
         .flex_shrink_0()
         .p(px(space::S4U))
         .rounded(px(radius::XL))
@@ -2349,7 +2350,7 @@ fn render_provider_accounts_settings_observed_internal(
     let mut providers_card = div()
         .relative()
         .w_full()
-        .max_w(px(760.0))
+        .max_w(px(dim::legacy::D760))
         .flex_shrink_0()
         .p(px(space::S4U))
         .rounded(px(radius::XL))
@@ -2397,7 +2398,7 @@ fn render_provider_accounts_settings_observed_internal(
             .gap(px(space::S2_5U))
             .child(
                 div()
-                    .min_w(px(160.0))
+                    .min_w(px(dim::legacy::D160))
                     .max_w_full()
                     .flex_1()
                     .flex()

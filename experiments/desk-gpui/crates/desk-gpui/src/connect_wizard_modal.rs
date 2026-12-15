@@ -1,3 +1,4 @@
+use crate::theme::{component_size, dim};
 use std::ops::Range;
 use std::sync::Arc;
 
@@ -1485,10 +1486,10 @@ impl EntityInputHandler for ConnectWizardModal {
     ) -> Option<Bounds<Pixels>> {
         let ix = field_index(self.state.active_field);
         let base = self.field_bounds[ix].unwrap_or(element_bounds);
-        let x = self.field_caret_x[ix].unwrap_or_else(|| base.left() + px(10.0));
+        let x = self.field_caret_x[ix].unwrap_or_else(|| base.left() + px(space::S2_5U));
         Some(Bounds::new(
-            gpui::point(x, base.top() + px(8.0)),
-            size(px(12.0), px(20.0)),
+            gpui::point(x, base.top() + px(space::S2U)),
+            size(px(space::S3U), px(space::S5U)),
         ))
     }
 
@@ -1542,7 +1543,7 @@ impl gpui::Element for WizardFieldInputHook {
     ) -> (gpui::LayoutId, Self::RequestLayoutState) {
         let mut style = gpui::Style::default();
         style.size.width = gpui::relative(1.0).into();
-        style.size.height = px(22.0).into();
+        style.size.height = px(space::legacy::PX22).into();
         (window.request_layout(style, [], cx), ())
     }
 
@@ -1577,7 +1578,7 @@ impl gpui::Element for WizardFieldInputHook {
                 background_color: Some(rgba(self.palette.ime_bg).into()),
                 underline: Some(UnderlineStyle {
                     color: Some(rgb(self.palette.term_cursor).into()),
-                    thickness: px(2.0),
+                    thickness: px(space::S0_5U),
                     wavy: false,
                 }),
                 strikethrough: None,
@@ -1594,7 +1595,7 @@ impl gpui::Element for WizardFieldInputHook {
         };
         let shaped = window
             .text_system()
-            .shape_line(display, px(12.5), &runs, None);
+            .shape_line(display, px(space::legacy::PX12_5), &runs, None);
         let cursor_utf8 = if self.text.is_empty() {
             0
         } else {
@@ -1629,7 +1630,7 @@ impl gpui::Element for WizardFieldInputHook {
         }
         if let Some(shaped) = prepaint.take() {
             window.with_content_mask(Some(gpui::ContentMask { bounds }), |window| {
-                let _ = shaped.paint(bounds.origin, px(18.0), window, cx);
+                let _ = shaped.paint(bounds.origin, px(space::legacy::PX18), window, cx);
             });
         }
     }
@@ -1650,7 +1651,7 @@ impl Render for ConnectWizardModal {
             .gap(px(space::S1U))
             .child(
                 div()
-                    .text_size(px(16.0))
+                    .text_size(px(type_scale::legacy::T16))
                     .font_weight(FontWeight::BOLD)
                     .text_color(rgb(palette.fg))
                     .child("외부 채널 연결"),
@@ -1688,7 +1689,7 @@ impl Render for ConnectWizardModal {
             .on_key_down(cx.listener(Self::on_key_down))
             .relative()
             .w_full()
-            .max_w(px(600.0))
+            .max_w(px(dim::legacy::D600))
             .max_h_full()
             .overflow_hidden()
             .rounded(px(radius::XXL))
@@ -1712,7 +1713,7 @@ impl Render for ConnectWizardModal {
                         div()
                             .id("wizard-close-btn")
                             .flex_shrink_0()
-                            .size(px(28.0))
+                            .size(px(component_size::CONTROL_SM))
                             .rounded_full()
                             .bg(rgb(palette.s2))
                             .flex()

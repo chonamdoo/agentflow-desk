@@ -1,3 +1,4 @@
+use crate::theme::dim;
 use std::sync::Arc;
 
 use desk_protocol::{
@@ -445,7 +446,7 @@ pub fn render_gallery_tab(
         .block()
         .flex_shrink_0()
         .min_h_0()
-        .max_h(px(230.0))
+        .max_h(px(dim::legacy::D230))
         .w_full()
         .overflow_y_scroll()
         .child(grid_body);

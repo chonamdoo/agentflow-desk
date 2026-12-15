@@ -1,3 +1,4 @@
+use crate::theme::{dim};
 use std::collections::BTreeMap;
 use std::ops::Range;
 use std::sync::Arc;
@@ -627,10 +628,10 @@ impl EntityInputHandler for McpInstallModal {
             .map(Self::field_storage_key);
         let (base, caret_x) = key
             .and_then(|k| self.field_bounds.get(&k).copied())
-            .unwrap_or((element_bounds, element_bounds.left() + px(12.0)));
+            .unwrap_or((element_bounds, element_bounds.left() + px(space::S3U)));
         Some(Bounds::new(
-            gpui::point(caret_x, base.top() + px(10.0)),
-            size(px(12.0), px(18.0)),
+            gpui::point(caret_x, base.top() + px(space::S2_5U)),
+            size(px(space::S3U), px(space::legacy::PX18)),
         ))
     }
 
@@ -686,7 +687,7 @@ impl gpui::Element for ModalInputHook {
     ) -> (gpui::LayoutId, Self::RequestLayoutState) {
         let mut style = gpui::Style::default();
         style.size.width = gpui::relative(1.0).into();
-        style.size.height = px(38.0).into();
+        style.size.height = px(space::legacy::PX38).into();
         (window.request_layout(style, [], cx), ())
     }
 
@@ -740,7 +741,7 @@ impl gpui::Element for ModalInputHook {
                     background_color: Some(rgba(self.palette.ime_bg).into()),
                     underline: Some(UnderlineStyle {
                         color: Some(rgb(self.palette.term_cursor).into()),
-                        thickness: px(2.0),
+                        thickness: px(space::S0_5U),
                         wavy: false,
                     }),
                     strikethrough: None,
@@ -769,7 +770,7 @@ impl gpui::Element for ModalInputHook {
         };
         let shaped = window
             .text_system()
-            .shape_line(display, px(12.5), &runs, None);
+            .shape_line(display, px(space::legacy::PX12_5), &runs, None);
         let cursor_idx = if self.text.is_empty() {
             0
         } else if self.is_secret {
@@ -777,7 +778,7 @@ impl gpui::Element for ModalInputHook {
         } else {
             self.selected.end.min(self.text.len())
         };
-        let caret_x = bounds.left() + px(12.0) + shaped.x_for_index(cursor_idx);
+        let caret_x = bounds.left() + px(space::S3U) + shaped.x_for_index(cursor_idx);
         let key = self.storage_key.clone();
         self.modal.update(cx, |m, _| {
             m.field_bounds.insert(key, (bounds, caret_x));
@@ -805,8 +806,8 @@ impl gpui::Element for ModalInputHook {
         }
         if let Some(line) = prepaint.take() {
             window.with_content_mask(Some(gpui::ContentMask { bounds }), |window| {
-                let origin = gpui::point(bounds.left() + px(12.0), bounds.top() + px(10.0));
-                let _ = line.paint(origin, px(18.0), window, cx);
+                let origin = gpui::point(bounds.left() + px(space::S3U), bounds.top() + px(space::S2_5U));
+                let _ = line.paint(origin, px(space::legacy::PX18), window, cx);
                 if self.is_active && self.modal_focused {
                     let cursor_idx = if self.text.is_empty() {
                         0
@@ -817,7 +818,7 @@ impl gpui::Element for ModalInputHook {
                     };
                     let cx_pos = origin.x + line.x_for_index(cursor_idx);
                     window.paint_quad(gpui::fill(
-                        Bounds::new(gpui::point(cx_pos, origin.y), size(px(2.0), px(16.0))),
+                        Bounds::new(gpui::point(cx_pos, origin.y), size(px(space::S0_5U), px(space::S4U))),
                         rgb(self.palette.term_cursor),
                     ));
                 }
@@ -846,8 +847,8 @@ impl Render for McpInstallModal {
             return div()
                 .id("mcp-install-modal-empty")
                 .w_full()
-                .max_w(px(640.0))
-                .max_h((window.viewport_size().height - px(48.0)).clamp(px(240.0), px(680.0)))
+                .max_w(px(dim::legacy::D640))
+                .max_h((window.viewport_size().height - px(space::S8U)).clamp(px(dim::legacy::D240), px(dim::legacy::D680)))
                 .overflow_hidden()
                 .p(px(space::S5U))
                 .rounded(px(radius::XXL))
@@ -1213,7 +1214,7 @@ impl Render for McpInstallModal {
                                 .gap(px(space::S2U))
                                 .child(
                                     div()
-                                        .min_w(px(140.0))
+                                        .min_w(px(dim::legacy::D140))
                                         .max_w_full()
                                         .flex_1()
                                         .text_size(px(type_scale::legacy::T12))
@@ -1298,7 +1299,7 @@ impl Render for McpInstallModal {
                             .gap(px(space::S2U))
                             .child(
                                 div()
-                                    .min_w(px(140.0))
+                                    .min_w(px(dim::legacy::D140))
                                     .max_w_full()
                                     .flex_1()
                                     .text_size(px(type_scale::legacy::T11_5))
@@ -1556,8 +1557,8 @@ impl Render for McpInstallModal {
             .on_key_down(cx.listener(Self::on_key_down))
             .on_mouse_down(MouseButton::Left, cx.listener(Self::on_mouse_down))
             .w_full()
-            .max_w(px(660.0))
-            .max_h((window.viewport_size().height - px(48.0)).clamp(px(240.0), px(680.0)))
+            .max_w(px(dim::legacy::D660))
+            .max_h((window.viewport_size().height - px(space::S8U)).clamp(px(dim::legacy::D240), px(dim::legacy::D680)))
             .overflow_hidden()
             .rounded(px(radius::XXL))
             .bg(rgb(palette.s3))
@@ -1588,7 +1589,7 @@ impl Render for McpInstallModal {
                                     .flex_shrink_0()
                                     .max_w_full()
                                     .truncate()
-                                    .text_size(px(15.0))
+                                    .text_size(px(type_scale::legacy::T15))
                                     .font_weight(FontWeight::BOLD)
                                     .text_color(rgb(palette.fg))
                                     .child(format!("{} 설치", entry.title_ko)),

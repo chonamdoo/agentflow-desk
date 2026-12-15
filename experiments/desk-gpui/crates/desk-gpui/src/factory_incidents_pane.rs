@@ -1,3 +1,4 @@
+use crate::theme::dim;
 use std::collections::HashSet;
 use std::ops::Range;
 use std::sync::Arc;
@@ -2879,7 +2880,7 @@ impl FactoryIncidentsPane {
                 .vision_text_origin
                 .or_else(|| {
                     self.field_bounds[Self::field_index(field)]
-                        .map(|b| gpui::point(b.left(), b.top() + px(2.0)))
+                        .map(|b| gpui::point(b.left(), b.top() + px(space::S0_5U)))
                 })
                 .unwrap_or_else(|| gpui::point(px(0.0), px(0.0)));
             let line_height = px(VISION_LINE_HEIGHT_PX);
@@ -3175,7 +3176,7 @@ impl FactoryIncidentsPane {
         self.probe_children(
             "fi-top-left",
             div()
-                .min_w(px(220.0))
+                .min_w(px(dim::legacy::D220))
                 .max_w_full()
                 .flex_1()
                 .flex()
@@ -3462,7 +3463,7 @@ impl FactoryIncidentsPane {
         for (label, val) in metrics {
             scorecard_row = scorecard_row.child(
                 div()
-                    .min_w(px(124.0))
+                    .min_w(px(dim::legacy::D124))
                     .flex_1()
                     .px(px(space::S3U))
                     .py(px(space::legacy::PX11))
@@ -3646,7 +3647,7 @@ impl FactoryIncidentsPane {
         for (title, heading_hint, ok) in checks {
             checklist_grid = checklist_grid.child(
                 div()
-                    .min_w(px(156.0))
+                    .min_w(px(dim::legacy::D156))
                     .flex_1()
                     .px(px(space::legacy::PX11))
                     .py(px(space::legacy::PX9))
@@ -3792,7 +3793,7 @@ impl FactoryIncidentsPane {
             .child(status_pill(palette, "•", stage_label, tone).flex_shrink_0())
             .child(
                 div()
-                    .min_w(px(140.0))
+                    .min_w(px(dim::legacy::D140))
                     .flex_1()
                     .truncate()
                     .text_size(px(type_scale::UI))
@@ -3817,7 +3818,7 @@ impl FactoryIncidentsPane {
             .child(status_pill(palette, "•", action_label, tone).flex_shrink_0())
             .child(
                 div()
-                    .min_w(px(120.0))
+                    .min_w(px(dim::legacy::D120))
                     .flex_1()
                     .truncate()
                     .font_family(MONO_FONT_FAMILY)
@@ -4228,7 +4229,7 @@ impl FactoryIncidentsPane {
                             .gap(px(space::S2U))
                             .child(
                                 div()
-                                    .min_w(px(200.0))
+                                    .min_w(px(dim::legacy::D200))
                                     .flex_1()
                                     .text_size(px(type_scale::XS2))
                                     .line_height(px(type_scale::LH_UI))
@@ -4350,22 +4351,26 @@ impl FactoryIncidentsPane {
                         .flex_wrap()
                         .items_center()
                         .gap(px(space::S2U))
-                        .child(div().min_w(px(180.0)).flex_1().child(self.render_input_box(
-                            "fi-admit-key",
-                            FiField::AdmitWorkKey,
-                            "이슈·작업 번호 (예: issue:42)",
-                            window,
-                            palette,
-                            cx,
-                        )))
-                        .child(div().min_w(px(200.0)).flex_1().child(self.render_input_box(
-                            "fi-admit-title",
-                            FiField::AdmitTitle,
-                            "작업 제목 (선택)",
-                            window,
-                            palette,
-                            cx,
-                        )))
+                        .child(div().min_w(px(dim::legacy::D180)).flex_1().child(
+                            self.render_input_box(
+                                "fi-admit-key",
+                                FiField::AdmitWorkKey,
+                                "이슈·작업 번호 (예: issue:42)",
+                                window,
+                                palette,
+                                cx,
+                            ),
+                        ))
+                        .child(div().min_w(px(dim::legacy::D200)).flex_1().child(
+                            self.render_input_box(
+                                "fi-admit-title",
+                                FiField::AdmitTitle,
+                                "작업 제목 (선택)",
+                                window,
+                                palette,
+                                cx,
+                            ),
+                        ))
                         .child(
                             div()
                                 .id("fi-admit-btn")
@@ -4469,7 +4474,7 @@ impl FactoryIncidentsPane {
                         .gap(px(space::S2_5U))
                         .child(
                             div()
-                                .min_w(px(220.0))
+                                .min_w(px(dim::legacy::D220))
                                 .flex_1()
                                 .flex()
                                 .flex_col()
@@ -4715,7 +4720,7 @@ impl FactoryIncidentsPane {
                             .gap(px(space::S2_5U))
                             .child(
                                 div()
-                                    .min_w(px(200.0))
+                                    .min_w(px(dim::legacy::D200))
                                     .flex_1()
                                     .flex()
                                     .flex_col()
@@ -4924,7 +4929,7 @@ impl FactoryIncidentsPane {
                             .flex_wrap()
                             .items_center()
                             .gap(px(space::S2U))
-                            .child(div().min_w(px(220.0)).flex_1().child(self.render_input_box(
+                            .child(div().min_w(px(dim::legacy::D220)).flex_1().child(self.render_input_box(
                                 "fi-inc-summary",
                                 FiField::IncidentSummary,
                                 "발생한 문제나 재현 방법을 간단히 적어 주세요.",
@@ -4972,7 +4977,7 @@ impl FactoryIncidentsPane {
             for (title, body) in steps {
                 step_row = step_row.child(
                     div()
-                        .min_w(px(180.0))
+                        .min_w(px(dim::legacy::D180))
                         .flex_1()
                         .p(px(space::S3U))
                         .rounded(px(radius::MD))
@@ -5068,7 +5073,7 @@ impl FactoryIncidentsPane {
                     }))
                     .child(
                         div()
-                            .min_w(px(200.0))
+                            .min_w(px(dim::legacy::D200))
                             .flex_1()
                             .flex()
                             .flex_col()
@@ -5421,9 +5426,10 @@ impl EntityInputHandler for FactoryIncidentsPane {
         let field = self.active_field_for_current_tab()?;
         let ix = Self::field_index(field);
         let base = self.field_bounds[ix].unwrap_or(element_bounds);
-        let caret = self.field_caret_pos[ix]
-            .unwrap_or_else(|| gpui::point(base.left() + px(4.0), base.top() + px(4.0)));
-        Some(Bounds::new(caret, size(px(12.0), px(20.0))))
+        let caret = self.field_caret_pos[ix].unwrap_or_else(|| {
+            gpui::point(base.left() + px(space::S1U), base.top() + px(space::S1U))
+        });
+        Some(Bounds::new(caret, size(px(space::S3U), px(space::S5U))))
     }
 
     fn character_index_for_point(
@@ -5462,7 +5468,7 @@ impl Render for FactoryIncidentsPane {
 
         let centered_col = div()
             .w_full()
-            .max_w(px(960.0))
+            .max_w(px(dim::legacy::D960))
             .min_w_0()
             .flex()
             .flex_col()
@@ -5503,7 +5509,7 @@ impl Render for FactoryIncidentsPane {
                     .gap(px(space::S2_5U))
                     .child(
                         div()
-                            .min_w(px(200.0))
+                            .min_w(px(dim::legacy::D200))
                             .flex_1()
                             .text_size(px(type_scale::XS2))
                             .line_height(px(type_scale::LH_UI))
@@ -5546,8 +5552,8 @@ impl Render for FactoryIncidentsPane {
     }
 }
 
-const VISION_LINE_HEIGHT_PX: f32 = 20.0;
-const VISION_MIN_CONTENT_HEIGHT_PX: f32 = 220.0;
+const VISION_LINE_HEIGHT_PX: f32 = space::S5U;
+const VISION_MIN_CONTENT_HEIGHT_PX: f32 = dim::legacy::D220;
 
 struct FiFieldHook {
     pane: Entity<FactoryIncidentsPane>,
@@ -5612,7 +5618,7 @@ impl FiFieldHook {
                     background_color: Some(rgba(palette.ime_bg).into()),
                     underline: Some(UnderlineStyle {
                         color: Some(rgb(palette.term_cursor).into()),
-                        thickness: px(2.0),
+                        thickness: px(space::S0_5U),
                         wavy: false,
                     }),
                     strikethrough: None,
@@ -5664,7 +5670,7 @@ impl gpui::Element for FiFieldHook {
         let mut style = gpui::Style::default();
         style.size.width = gpui::relative(1.0).into();
         if self.field != FiField::VisionText {
-            style.size.height = px(24.0).into();
+            style.size.height = px(space::S6U).into();
             return (window.request_layout(style, [], cx), ());
         }
 
@@ -5679,13 +5685,13 @@ impl gpui::Element for FiFieldHook {
         let layout_id =
             window.request_measured_layout(style, move |known, available, window, _| {
                 let width = match known.width {
-                    Some(w) => w.max(px(120.0)),
+                    Some(w) => w.max(px(dim::legacy::D120)),
                     None => match available.width {
-                        AvailableSpace::Definite(w) => w.max(px(120.0)),
+                        AvailableSpace::Definite(w) => w.max(px(dim::legacy::D120)),
                         AvailableSpace::MinContent => {
                             return size(px(0.0), px(VISION_MIN_CONTENT_HEIGHT_PX));
                         }
-                        AvailableSpace::MaxContent => px(720.0),
+                        AvailableSpace::MaxContent => px(dim::legacy::D720),
                     },
                 };
                 let font = if is_empty {
@@ -5720,7 +5726,7 @@ impl gpui::Element for FiFieldHook {
                         let count = display.split('\n').count().max(1) as f32;
                         px(count * VISION_LINE_HEIGHT_PX)
                     });
-                let total_h = (wrapped_h + px(8.0)).max(px(VISION_MIN_CONTENT_HEIGHT_PX));
+                let total_h = (wrapped_h + px(space::S2U)).max(px(VISION_MIN_CONTENT_HEIGHT_PX));
                 size(width, total_h)
             });
         (layout_id, ())
@@ -5747,8 +5753,8 @@ impl gpui::Element for FiFieldHook {
             gpui::font(type_scale::FONT_SANS)
         };
         let ix = FactoryIncidentsPane::field_index(self.field);
-        let wrap_width = bounds.size.width.max(px(120.0));
-        let origin = gpui::point(bounds.left(), bounds.top() + px(2.0));
+        let wrap_width = bounds.size.width.max(px(dim::legacy::D120));
+        let origin = gpui::point(bounds.left(), bounds.top() + px(space::S0_5U));
 
         if is_multiline {
             let is_empty = self.text.is_empty();
@@ -5872,7 +5878,7 @@ impl gpui::Element for FiFieldHook {
         }
         window.with_content_mask(Some(ContentMask { bounds }), |window| {
             if let Some(state) = prepaint.take() {
-                let origin = gpui::point(bounds.left(), bounds.top() + px(2.0));
+                let origin = gpui::point(bounds.left(), bounds.top() + px(space::S0_5U));
                 let line_height = px(state.line_height_px);
                 let sel_color = rgba(self.palette.text_selection_bg);
                 match state.lines {
@@ -5891,7 +5897,7 @@ impl gpui::Element for FiFieldHook {
                                 window.paint_quad(gpui::fill(
                                     Bounds::new(
                                         gpui::point(x0, origin.y),
-                                        size((x1 - x0).max(px(4.0)), line_height),
+                                        size((x1 - x0).max(px(space::S1U)), line_height),
                                     ),
                                     sel_color,
                                 ));
@@ -5940,7 +5946,10 @@ impl gpui::Element for FiFieldHook {
                 }
                 if self.caret_visible {
                     window.paint_quad(gpui::fill(
-                        Bounds::new(state.caret_pos, size(px(1.5), px(18.0))),
+                        Bounds::new(
+                            state.caret_pos,
+                            size(px(space::legacy::PX1_5), px(space::legacy::PX18)),
+                        ),
                         rgb(self.palette.term_cursor),
                     ));
                 }

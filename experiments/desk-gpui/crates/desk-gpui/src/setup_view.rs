@@ -1,3 +1,4 @@
+use crate::theme::dim;
 use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus};
@@ -648,7 +649,7 @@ fn render_setup_tool_row(
         })
         .child(
             div()
-                .min_w(px(160.0))
+                .min_w(px(dim::legacy::D160))
                 .max_w_full()
                 .flex_1()
                 .flex()
@@ -748,7 +749,7 @@ fn render_setup_tool_row(
         })
         .child(
             div()
-                .min_w(px(140.0))
+                .min_w(px(dim::legacy::D140))
                 .flex_1()
                 .font_family(MONO_FONT_FAMILY)
                 .text_size(px(type_scale::legacy::T11_5))
@@ -826,7 +827,7 @@ fn render_setup_tool_row(
         .child(
             div()
                 .w_full()
-                .min_w(px(180.0))
+                .min_w(px(dim::legacy::D180))
                 .text_size(px(type_scale::UI))
                 .line_height(px(type_scale::LH_UI))
                 .text_color(rgb(palette.text_secondary))
@@ -981,7 +982,7 @@ pub fn render_setup_body_observed(
         })
         .child(
             div()
-                .min_w(px(220.0))
+                .min_w(px(dim::legacy::D220))
                 .max_w_full()
                 .flex_1()
                 .flex()
@@ -1012,7 +1013,7 @@ pub fn render_setup_body_observed(
                 .child(
                     div()
                         .w_full()
-                        .min_w(px(200.0))
+                        .min_w(px(dim::legacy::D200))
                         .text_size(px(type_scale::UI))
                         .line_height(px(type_scale::LH_UI))
                         .text_color(rgb(palette.text_tertiary))
@@ -1192,7 +1193,7 @@ pub fn render_setup_body_observed(
         })
         .child(
             div()
-                .min_w(px(180.0))
+                .min_w(px(dim::legacy::D180))
                 .flex_1()
                 .text_size(px(type_scale::XS2))
                 .line_height(px(type_scale::LH_XS2))
@@ -1244,7 +1245,7 @@ pub fn render_setup_body_observed(
     let measured_card = div()
         .w_full()
         .min_w_0()
-        .max_w(px(680.0))
+        .max_w(px(dim::legacy::D680))
         .flex_shrink_0()
         .flex()
         .flex_col()

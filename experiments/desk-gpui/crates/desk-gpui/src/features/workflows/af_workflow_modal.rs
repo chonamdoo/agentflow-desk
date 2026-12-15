@@ -1,3 +1,4 @@
+use crate::theme::dim;
 use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 use std::sync::Arc;
@@ -35,10 +36,10 @@ use super::af_workflow_codec::{
 };
 use super::review_slots_panel::{ReviewPanelCallbacks, ReviewSlotsState, render_review_panel};
 
-const YAML_GUTTER_WIDTH_PX: f32 = 40.0;
-const YAML_TEXT_PAD_X_PX: f32 = 10.0;
-const YAML_TOP_PAD_PX: f32 = 10.0;
-const YAML_LINE_HEIGHT_PX: f32 = 18.0;
+const YAML_GUTTER_WIDTH_PX: f32 = space::legacy::PX40;
+const YAML_TEXT_PAD_X_PX: f32 = space::S2_5U;
+const YAML_TOP_PAD_PX: f32 = space::S2_5U;
+const YAML_LINE_HEIGHT_PX: f32 = space::legacy::PX18;
 
 pub fn review_min_approvals_display_value(min_approvals: Option<u32>) -> u32 {
     min_approvals.unwrap_or(DEFAULT_REVIEW_MIN_APPROVALS)
@@ -2056,20 +2057,22 @@ impl EntityInputHandler for AfWorkflowModal {
         match self.state.active_field {
             AfWorkflowInputField::CustomId => {
                 let base = self.id_bounds.unwrap_or(element_bounds);
-                let x = self.id_caret_x.unwrap_or_else(|| base.left() + px(10.0));
+                let x = self
+                    .id_caret_x
+                    .unwrap_or_else(|| base.left() + px(space::S2_5U));
                 Some(Bounds::new(
-                    gpui::point(x, base.top() + px(8.0)),
-                    size(px(12.0), px(18.0)),
+                    gpui::point(x, base.top() + px(space::S2U)),
+                    size(px(space::S3U), px(space::legacy::PX18)),
                 ))
             }
             AfWorkflowInputField::PromptRef => {
                 let base = self.prompt_bounds.unwrap_or(element_bounds);
                 let x = self
                     .prompt_caret_x
-                    .unwrap_or_else(|| base.left() + px(10.0));
+                    .unwrap_or_else(|| base.left() + px(space::S2_5U));
                 Some(Bounds::new(
-                    gpui::point(x, base.top() + px(8.0)),
-                    size(px(12.0), px(18.0)),
+                    gpui::point(x, base.top() + px(space::S2U)),
+                    size(px(space::S3U), px(space::legacy::PX18)),
                 ))
             }
             AfWorkflowInputField::YamlRaw => {
@@ -2080,7 +2083,10 @@ impl EntityInputHandler for AfWorkflowModal {
                         base.top() + px(YAML_TOP_PAD_PX),
                     )
                 });
-                Some(Bounds::new(pos, size(px(12.0), px(18.0))))
+                Some(Bounds::new(
+                    pos,
+                    size(px(space::S3U), px(space::legacy::PX18)),
+                ))
             }
         }
     }
@@ -2137,7 +2143,7 @@ impl gpui::Element for AfSingleLineInputHook {
     ) -> (gpui::LayoutId, Self::RequestLayoutState) {
         let mut style = gpui::Style::default();
         style.size.width = gpui::relative(1.0).into();
-        style.size.height = px(34.0).into();
+        style.size.height = px(space::legacy::PX34).into();
         (window.request_layout(style, [], cx), ())
     }
 
@@ -2177,8 +2183,8 @@ impl gpui::Element for AfSingleLineInputHook {
         };
         let shaped = window
             .text_system()
-            .shape_line(display, px(12.0), &runs, None);
-        let caret_x = bounds.left() + px(10.0) + shaped.x_for_index(cursor_utf8);
+            .shape_line(display, px(space::S3U), &runs, None);
+        let caret_x = bounds.left() + px(space::S2_5U) + shaped.x_for_index(cursor_utf8);
         let field = self.field;
         self.modal.update(cx, |m, _| match field {
             AfWorkflowInputField::CustomId => {
@@ -2214,8 +2220,11 @@ impl gpui::Element for AfSingleLineInputHook {
         }
         if let Some(line) = prepaint.take() {
             window.with_content_mask(Some(gpui::ContentMask { bounds }), |window| {
-                let origin = gpui::point(bounds.left() + px(10.0), bounds.top() + px(8.0));
-                let _ = line.paint(origin, px(18.0), window, cx);
+                let origin = gpui::point(
+                    bounds.left() + px(space::S2_5U),
+                    bounds.top() + px(space::S2U),
+                );
+                let _ = line.paint(origin, px(space::legacy::PX18), window, cx);
                 if self.is_active && self.modal_focused && !self.read_only {
                     let cursor_utf8 = if self.text.is_empty() {
                         0
@@ -2224,7 +2233,10 @@ impl gpui::Element for AfSingleLineInputHook {
                     };
                     let cx_pos = origin.x + line.x_for_index(cursor_utf8);
                     window.paint_quad(gpui::fill(
-                        Bounds::new(gpui::point(cx_pos, origin.y), size(px(2.0), px(16.0))),
+                        Bounds::new(
+                            gpui::point(cx_pos, origin.y),
+                            size(px(space::S0_5U), px(space::S4U)),
+                        ),
                         rgb(self.palette.term_cursor),
                     ));
                 }
@@ -2333,9 +2345,10 @@ impl gpui::Element for AfYamlEditorHook {
                 color,
                 self.palette,
             );
-            let shaped = window
-                .text_system()
-                .shape_line(display, px(11.5), &runs, None);
+            let shaped =
+                window
+                    .text_system()
+                    .shape_line(display, px(space::legacy::PX11_5), &runs, None);
             let num_text: SharedString = format!("{:02}", line_idx + 1).into();
             let num_runs = [TextRun {
                 len: num_text.len(),
@@ -2345,9 +2358,12 @@ impl gpui::Element for AfYamlEditorHook {
                 underline: None,
                 strikethrough: None,
             }];
-            let num_shaped = window
-                .text_system()
-                .shape_line(num_text, px(10.5), &num_runs, None);
+            let num_shaped = window.text_system().shape_line(
+                num_text,
+                px(space::legacy::PX10_5),
+                &num_runs,
+                None,
+            );
             if caret_pos.is_none() && cursor_utf8 >= line_start && cursor_utf8 <= line_end {
                 let raw_col = (cursor_utf8 - line_start).min(clean_line.len());
                 let col = floor_char_boundary(&clean_line, raw_col);
@@ -2402,12 +2418,12 @@ impl gpui::Element for AfYamlEditorHook {
         window.paint_quad(gpui::fill(
             Bounds::new(
                 gpui::point(bounds.left() + px(YAML_GUTTER_WIDTH_PX), bounds.top()),
-                size(px(1.0), bounds.size.height),
+                size(px(space::legacy::PX1), bounds.size.height),
             ),
             rgba(self.palette.line),
         ));
         let text_x = bounds.left() + px(YAML_GUTTER_WIDTH_PX + YAML_TEXT_PAD_X_PX);
-        let gutter_right = bounds.left() + px(YAML_GUTTER_WIDTH_PX - 8.0);
+        let gutter_right = bounds.left() + px(YAML_GUTTER_WIDTH_PX - space::S2U);
         for (idx, (line, num_line)) in prepaint
             .lines
             .iter()
@@ -2415,9 +2431,9 @@ impl gpui::Element for AfYamlEditorHook {
             .enumerate()
         {
             let y = bounds.top() + px(YAML_TOP_PAD_PX) + px(idx as f32 * YAML_LINE_HEIGHT_PX);
-            let num_x = (gutter_right - num_line.width).max(bounds.left() + px(4.0));
+            let num_x = (gutter_right - num_line.width).max(bounds.left() + px(space::S1U));
             let _ = num_line.paint(
-                gpui::point(num_x, y + px(1.0)),
+                gpui::point(num_x, y + px(space::legacy::PX1)),
                 px(YAML_LINE_HEIGHT_PX),
                 window,
                 cx,
@@ -2430,7 +2446,7 @@ impl gpui::Element for AfYamlEditorHook {
             && let Some(pos) = prepaint.caret_pos
         {
             window.paint_quad(gpui::fill(
-                Bounds::new(pos, size(px(2.0), px(15.0))),
+                Bounds::new(pos, size(px(space::S0_5U), px(space::legacy::PX15))),
                 rgb(self.palette.term_cursor),
             ));
         }
@@ -2634,7 +2650,7 @@ fn layer_ime_over_runs(
                 background_color: Some(rgba(palette.ime_bg).into()),
                 underline: Some(UnderlineStyle {
                     color: Some(rgb(palette.term_cursor).into()),
-                    thickness: px(2.0),
+                    thickness: px(space::S0_5U),
                     wavy: false,
                 }),
                 strikethrough: run.strikethrough,
@@ -2758,7 +2774,7 @@ impl Render for AfWorkflowModal {
                         d.child(
                             div()
                                 .flex_shrink_0()
-                                .max_w(px(240.0))
+                                .max_w(px(dim::legacy::D240))
                                 .truncate()
                                 .px(px(space::legacy::PX7))
                                 .py(px(space::S0_5U))
@@ -2855,7 +2871,7 @@ impl Render for AfWorkflowModal {
                 .gap(px(space::S2U))
                 .child(
                     div()
-                        .min_w(px(140.0))
+                        .min_w(px(dim::legacy::D140))
                         .max_w_full()
                         .flex_1()
                         .text_size(px(type_scale::legacy::T11_5))
@@ -3426,7 +3442,7 @@ impl Render for AfWorkflowModal {
                 .gap(px(space::S2U))
                 .child(
                     div()
-                        .min_w(px(180.0))
+                        .min_w(px(dim::legacy::D180))
                         .max_w_full()
                         .flex_1()
                         .flex()
@@ -3507,7 +3523,7 @@ impl Render for AfWorkflowModal {
                             d.child(
                                 div()
                                     .flex_shrink_0()
-                                    .max_w(px(220.0))
+                                    .max_w(px(dim::legacy::D220))
                                     .truncate()
                                     .px(px(space::S1_5U))
                                     .py(px(space::legacy::PX1_5))
@@ -3792,7 +3808,7 @@ impl Render for AfWorkflowModal {
             .on_key_down(cx.listener(Self::on_key_down))
             .on_mouse_down(MouseButton::Left, cx.listener(Self::on_mouse_down))
             .w_full()
-            .max_w(px(720.0))
+            .max_w(px(dim::legacy::D720))
             .max_h_full()
             .overflow_hidden()
             .rounded(px(radius::XXL))
@@ -5146,7 +5162,7 @@ impl AfWorkflowModal {
                     .gap(px(space::S2U))
                     .child(
                         div()
-                            .min_w(px(140.0))
+                            .min_w(px(dim::legacy::D140))
                             .max_w_full()
                             .flex_1()
                             .flex()
@@ -5502,7 +5518,7 @@ impl AfWorkflowModal {
                         )
                         .child(
                             div()
-                                .min_w(px(36.0))
+                                .min_w(px(space::legacy::PX36))
                                 .max_w_full()
                                 .truncate()
                                 .text_color(if is_configured {

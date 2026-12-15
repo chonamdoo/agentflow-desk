@@ -29,6 +29,15 @@ use crate::theme::{
     radius, space, status_pill, type_scale,
 };
 
+pub fn render_wrap_chip_row() -> Div {
+    div()
+        .w_full()
+        .min_w_0()
+        .flex()
+        .flex_wrap()
+        .gap(px(space::S1U))
+}
+
 pub(crate) type ChildLayoutProbe = Rc<RefCell<Vec<(String, Bounds<Pixels>)>>>;
 
 pub(crate) fn probe_div_children(

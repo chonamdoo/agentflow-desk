@@ -1,3 +1,4 @@
+use crate::theme::{component_size, dim, opacity};
 use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -24,7 +25,7 @@ use crate::ui_components::{
 };
 
 const QR_QUIET_MODULES: usize = 4;
-const ISSUANCE_QR_SIZE_PX: f32 = 168.0;
+const ISSUANCE_QR_SIZE_PX: f32 = dim::legacy::D168;
 const EXPIRY_TICK_INTERVAL: Duration = Duration::from_secs(1);
 const ISSUED_PAIR_SCOPE: MobileScope = MobileScope::MobileStandard;
 const ISSUANCE_READY_BANNER: &str = "휴대폰 연결 QR을 발급했습니다. 제한 시간 안에 AgentFlow Mobile로 스캔하고, 휴대폰에 나온 코드가 대조 코드와 같은지 확인하세요.";
@@ -2006,7 +2007,7 @@ impl MobilePairingView {
                         on_click_handler(this, cx);
                     }))
             })
-            .when(!enabled, |d| d.opacity(0.45))
+            .when(!enabled, |d| d.opacity(opacity::MUTED))
             .child(label)
     }
 
@@ -2212,7 +2213,7 @@ impl MobilePairingView {
             .child(
                 div()
                     .flex_1()
-                    .min_w(px(220.0))
+                    .min_w(px(dim::legacy::D220))
                     .max_w_full()
                     .flex()
                     .flex_col()
@@ -2341,7 +2342,7 @@ impl MobilePairingView {
                     .child(
                         div()
                             .flex_1()
-                            .min_w(px(200.0))
+                            .min_w(px(dim::legacy::D200))
                             .flex()
                             .flex_col()
                             .gap(px(space::legacy::PX3))
@@ -2692,7 +2693,7 @@ impl MobilePairingView {
                 .child(
                     div()
                         .flex_1()
-                        .min_w(px(200.0))
+                        .min_w(px(dim::legacy::D200))
                         .flex()
                         .flex_col()
                         .gap(px(space::legacy::PX3))
@@ -2775,7 +2776,7 @@ impl MobilePairingView {
                     .child(
                         div()
                             .flex_1()
-                            .min_w(px(180.0))
+                            .min_w(px(dim::legacy::D180))
                             .text_size(px(type_scale::legacy::T11_5))
                             .text_color(rgb(palette.fg2))
                             .child(probe_label),
@@ -2870,7 +2871,7 @@ impl MobilePairingView {
                     .child(
                         div()
                             .flex_1()
-                            .min_w(px(180.0))
+                            .min_w(px(dim::legacy::D180))
                             .text_size(px(type_scale::legacy::T12))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(rgb(palette.fg))
@@ -2998,7 +2999,7 @@ impl MobilePairingView {
                     .child(
                         div()
                             .flex_1()
-                            .min_w(px(200.0))
+                            .min_w(px(dim::legacy::D200))
                             .flex()
                             .flex_col()
                             .gap(px(space::S0_5U))
@@ -3163,14 +3164,14 @@ impl MobilePairingView {
                 div()
                     .id(SharedString::from(format!("net-addr-{ix}")))
                     .flex_1()
-                    .min_w(px(200.0))
+                    .min_w(px(dim::legacy::D200))
                     .max_w_full()
                     .p(px(space::legacy::PX11))
                     .rounded(px(radius::LG))
                     .bg(rgb(palette.sunk))
                     .border_1()
                     .border_color(rgba(palette.line))
-                    .when(!live, |d| d.opacity(0.65))
+                    .when(!live, |d| d.opacity(opacity::legacy::O0_65))
                     .hover(|s| s.bg(rgb(palette.s2)))
                     .cursor_pointer()
                     .on_click(cx.listener(move |this, _, _, cx| {
@@ -3318,7 +3319,7 @@ impl MobilePairingView {
 
         let mut info_col = div()
             .flex_1()
-            .min_w(px(180.0))
+            .min_w(px(dim::legacy::D180))
             .max_w_full()
             .flex()
             .flex_col()
@@ -3331,7 +3332,7 @@ impl MobilePairingView {
                     .gap(px(space::S1_5U))
                     .child(
                         div()
-                            .min_w(px(120.0))
+                            .min_w(px(dim::legacy::D120))
                             .max_w_full()
                             .text_size(px(type_scale::UI))
                             .font_weight(FontWeight::SEMIBOLD)
@@ -3349,7 +3350,7 @@ impl MobilePairingView {
             .child(
                 div()
                     .w_full()
-                    .min_w(px(160.0))
+                    .min_w(px(dim::legacy::D160))
                     .max_w_full()
                     .text_size(px(type_scale::XS2))
                     .line_height(px(type_scale::legacy::LH_16_5))
@@ -3496,7 +3497,7 @@ impl MobilePairingView {
                                         on_revoke_all();
                                     }))
                                 })
-                                .when(self.devices_busy, |d| d.opacity(0.45))
+                                .when(self.devices_busy, |d| d.opacity(opacity::MUTED))
                                 .child("모두 로그아웃"),
                         )
                     }),
@@ -3537,7 +3538,8 @@ impl MobilePairingView {
 impl Render for MobilePairingView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let palette = ThemePalette::for_mode(self.theme_mode);
-        let max_modal_h = (window.viewport_size().height - px(48.0)).max(px(240.0));
+        let max_modal_h =
+            (window.viewport_size().height - px(space::S8U)).max(px(dim::legacy::D240));
         let now_secs = self.current_unix_secs();
         let on_refresh = self.callbacks.on_refresh.clone();
         let on_close = self.callbacks.on_close.clone();
@@ -3559,13 +3561,13 @@ impl Render for MobilePairingView {
             .child(
                 div()
                     .flex_1()
-                    .min_w(px(200.0))
+                    .min_w(px(dim::legacy::D200))
                     .flex()
                     .items_center()
                     .gap(px(space::S2_5U))
                     .child(
                         div()
-                            .size(px(32.0))
+                            .size(px(component_size::AVATAR_MD))
                             .flex_shrink_0()
                             .rounded(px(radius::LG))
                             .bg(palette.tint_bg(palette.ember))
@@ -3640,7 +3642,7 @@ impl Render for MobilePairingView {
                     .child(
                         div()
                             .id("mobile-pairing-close")
-                            .size(px(28.0))
+                            .size(px(component_size::CONTROL_SM))
                             .flex_shrink_0()
                             .rounded(px(radius::MD))
                             .bg(rgb(palette.s2))
@@ -3772,7 +3774,7 @@ impl Render for MobilePairingView {
                 cx.stop_propagation();
             })
             .w_full()
-            .max_w(px(760.0))
+            .max_w(px(dim::legacy::D760))
             .max_h(max_modal_h)
             .min_w_0()
             .min_h_0()

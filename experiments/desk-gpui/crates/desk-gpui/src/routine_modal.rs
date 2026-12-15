@@ -1,3 +1,4 @@
+use crate::theme::dim;
 use std::ops::Range;
 use std::sync::Arc;
 
@@ -989,10 +990,10 @@ impl EntityInputHandler for RoutineModal {
             RoutineField::QuietEnd => (self.quiet_end_bounds, self.quiet_end_caret_x),
         };
         let base = bounds.unwrap_or(element_bounds);
-        let x = caret_x.unwrap_or_else(|| base.left() + px(12.0));
+        let x = caret_x.unwrap_or_else(|| base.left() + px(space::S3U));
         Some(Bounds::new(
-            gpui::point(x, base.top() + px(10.0)),
-            size(px(12.0), px(20.0)),
+            gpui::point(x, base.top() + px(space::S2_5U)),
+            size(px(space::S3U), px(space::S5U)),
         ))
     }
 
@@ -1047,7 +1048,7 @@ impl gpui::Element for RoutineFieldInputHook {
     ) -> (gpui::LayoutId, Self::RequestLayoutState) {
         let mut style = gpui::Style::default();
         style.size.width = gpui::relative(1.0).into();
-        style.size.height = px(38.0).into();
+        style.size.height = px(space::legacy::PX38).into();
         (window.request_layout(style, [], cx), ())
     }
 
@@ -1096,7 +1097,7 @@ impl gpui::Element for RoutineFieldInputHook {
                     background_color: Some(rgba(self.palette.ime_bg).into()),
                     underline: Some(UnderlineStyle {
                         color: Some(rgb(self.palette.term_cursor).into()),
-                        thickness: px(2.0),
+                        thickness: px(space::S0_5U),
                         wavy: false,
                     }),
                     strikethrough: None,
@@ -1125,13 +1126,13 @@ impl gpui::Element for RoutineFieldInputHook {
         };
         let shaped = window
             .text_system()
-            .shape_line(display, px(13.0), &runs, None);
+            .shape_line(display, px(space::legacy::PX13), &runs, None);
         let cursor_utf8 = if self.text.is_empty() {
             0
         } else {
             self.selected.end.min(self.text.len())
         };
-        let caret_x = bounds.left() + px(12.0) + shaped.x_for_index(cursor_utf8);
+        let caret_x = bounds.left() + px(space::S3U) + shaped.x_for_index(cursor_utf8);
         let field = self.field;
         self.modal.update(cx, |m, _| match field {
             RoutineField::Title => {
@@ -1178,8 +1179,11 @@ impl gpui::Element for RoutineFieldInputHook {
         }
         if let Some(line) = prepaint.take() {
             window.with_content_mask(Some(gpui::ContentMask { bounds }), |window| {
-                let origin = gpui::point(bounds.left() + px(12.0), bounds.top() + px(9.0));
-                let _ = line.paint(origin, px(20.0), window, cx);
+                let origin = gpui::point(
+                    bounds.left() + px(space::S3U),
+                    bounds.top() + px(space::legacy::PX9),
+                );
+                let _ = line.paint(origin, px(space::S5U), window, cx);
                 if self.is_active && self.modal_focused {
                     let cursor_utf8 = if self.text.is_empty() {
                         0
@@ -1188,7 +1192,10 @@ impl gpui::Element for RoutineFieldInputHook {
                     };
                     let cx_pos = origin.x + line.x_for_index(cursor_utf8);
                     window.paint_quad(gpui::fill(
-                        Bounds::new(gpui::point(cx_pos, origin.y), size(px(2.0), px(18.0))),
+                        Bounds::new(
+                            gpui::point(cx_pos, origin.y),
+                            size(px(space::S0_5U), px(space::legacy::PX18)),
+                        ),
                         rgb(self.palette.term_cursor),
                     ));
                 }
@@ -1400,7 +1407,7 @@ impl Render for RoutineModal {
             .on_key_down(cx.listener(Self::on_key_down))
             .on_mouse_down(MouseButton::Left, cx.listener(Self::on_mouse_down))
             .w_full()
-            .max_w(px(640.0))
+            .max_w(px(dim::legacy::D640))
             .max_h_full()
             .overflow_hidden()
             .rounded(px(radius::XXL))
@@ -2021,7 +2028,7 @@ impl Render for RoutineModal {
                         })
                         .child(
                             div()
-                                .min_w(px(140.0))
+                                .min_w(px(dim::legacy::D140))
                                 .max_w_full()
                                 .text_size(px(type_scale::legacy::T12))
                                 .text_color(rgb(palette.fg4))

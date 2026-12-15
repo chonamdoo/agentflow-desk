@@ -1,3 +1,4 @@
+use crate::theme::{component_size, dim};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ops::Range;
 use std::sync::Arc;
@@ -1055,10 +1056,12 @@ impl EntityInputHandler for DiffPane {
         _cx: &mut Context<Self>,
     ) -> Option<Bounds<Pixels>> {
         let base = self.filter_bounds.unwrap_or(element_bounds);
-        let x = self.filter_caret_x.unwrap_or_else(|| base.left() + px(4.0));
+        let x = self
+            .filter_caret_x
+            .unwrap_or_else(|| base.left() + px(space::S1U));
         Some(Bounds::new(
-            gpui::point(x, base.top() + px(4.0)),
-            size(px(12.0), px(18.0)),
+            gpui::point(x, base.top() + px(space::S1U)),
+            size(px(space::S3U), px(space::legacy::PX18)),
         ))
     }
 
@@ -1112,7 +1115,7 @@ impl gpui::Element for FileFilterHook {
     ) -> (gpui::LayoutId, Self::RequestLayoutState) {
         let mut style = gpui::Style::default();
         style.size.width = gpui::relative(1.0).into();
-        style.size.height = px(22.0).into();
+        style.size.height = px(space::legacy::PX22).into();
         (window.request_layout(style, [], cx), ())
     }
 
@@ -1160,7 +1163,7 @@ impl gpui::Element for FileFilterHook {
                     background_color: Some(rgba(self.palette.ime_bg).into()),
                     underline: Some(UnderlineStyle {
                         color: Some(rgb(self.palette.term_cursor).into()),
-                        thickness: px(2.0),
+                        thickness: px(space::S0_5U),
                         wavy: false,
                     }),
                     strikethrough: None,
@@ -1189,13 +1192,13 @@ impl gpui::Element for FileFilterHook {
         };
         let shaped = window
             .text_system()
-            .shape_line(display, px(12.0), &runs, None);
+            .shape_line(display, px(space::S3U), &runs, None);
         let cursor_utf8 = if self.text.is_empty() {
             0
         } else {
             self.selected.end.min(self.text.len())
         };
-        let caret_x = bounds.left() + px(2.0) + shaped.x_for_index(cursor_utf8);
+        let caret_x = bounds.left() + px(space::S0_5U) + shaped.x_for_index(cursor_utf8);
         self.pane.update(cx, |pane, _| {
             pane.filter_bounds = Some(bounds);
             pane.filter_caret_x = Some(caret_x);
@@ -1222,8 +1225,11 @@ impl gpui::Element for FileFilterHook {
             );
         }
         if let Some(line) = prepaint.take() {
-            let origin = gpui::point(bounds.left() + px(2.0), bounds.top() + px(4.0));
-            let _ = line.paint(origin, px(16.0), window, cx);
+            let origin = gpui::point(
+                bounds.left() + px(space::S0_5U),
+                bounds.top() + px(space::S1U),
+            );
+            let _ = line.paint(origin, px(space::S4U), window, cx);
             if self.caret_visible {
                 let cursor_utf8 = if self.text.is_empty() {
                     0
@@ -1232,7 +1238,10 @@ impl gpui::Element for FileFilterHook {
                 };
                 let cx_pos = origin.x + line.x_for_index(cursor_utf8);
                 window.paint_quad(gpui::fill(
-                    Bounds::new(gpui::point(cx_pos, origin.y), size(px(1.5), px(14.0))),
+                    Bounds::new(
+                        gpui::point(cx_pos, origin.y),
+                        size(px(space::legacy::PX1_5), px(space::S3_5U)),
+                    ),
                     rgb(self.palette.term_cursor),
                 ));
             }
@@ -2135,9 +2144,9 @@ impl DiffPane {
             .overflow_hidden()
             .child(
                 div()
-                    .min_w(px(48.0))
+                    .min_w(px(space::S8U))
                     .flex_shrink()
-                    .h(px(22.0))
+                    .h(px(space::legacy::PX22))
                     .px(px(space::S1_5U))
                     .rounded(px(radius::PILL))
                     .bg(rgb(palette.s2))
@@ -2149,14 +2158,14 @@ impl DiffPane {
                     .overflow_hidden()
                     .child(
                         div()
-                            .size(px(6.0))
+                            .size(px(space::S1_5U))
                             .flex_shrink_0()
                             .rounded_full()
                             .bg(rgb(status_dot_hex)),
                     )
                     .child(
                         div()
-                            .min_w(px(32.0))
+                            .min_w(px(component_size::AVATAR_MD))
                             .flex_1()
                             .truncate()
                             .whitespace_nowrap()
@@ -2225,7 +2234,7 @@ impl DiffPane {
             .child(
                 div()
                     .id("pr-header-action-btn")
-                    .h(px(22.0))
+                    .h(px(space::legacy::PX22))
                     .px(px(space::S1_5U))
                     .flex_shrink_0()
                     .whitespace_nowrap()
@@ -2249,7 +2258,7 @@ impl DiffPane {
             .child(
                 div()
                     .id("workspace-refresh-btn")
-                    .size(px(22.0))
+                    .size(px(space::legacy::PX22))
                     .flex_shrink_0()
                     .rounded(px(radius::SM))
                     .bg(rgb(palette.s2))
@@ -2346,7 +2355,7 @@ impl DiffPane {
         if summary.diff_file_count > 0 {
             left = left.child(
                 div()
-                    .min_w(px(40.0))
+                    .min_w(px(space::legacy::PX40))
                     .truncate()
                     .whitespace_nowrap()
                     .font_family(MONO_FONT_FAMILY)
@@ -2357,7 +2366,7 @@ impl DiffPane {
         } else if summary.staged_count == 0 && summary.unstaged_count == 0 {
             left = left.child(
                 div()
-                    .min_w(px(40.0))
+                    .min_w(px(space::legacy::PX40))
                     .truncate()
                     .whitespace_nowrap()
                     .text_size(px(type_scale::XS3))
@@ -2425,7 +2434,7 @@ impl DiffPane {
                 .id(id)
                 .flex_1()
                 .min_w_0()
-                .h(px(22.0))
+                .h(px(space::legacy::PX22))
                 .px(px(space::S1U))
                 .rounded(px(radius::SM))
                 .overflow_hidden()
@@ -2506,9 +2515,9 @@ impl DiffPane {
 
         let search_box = div()
             .id("workspace-file-filter-box")
-            .h(px(26.0))
+            .h(px(space::legacy::PX26))
             .flex_1()
-            .min_w(px(80.0))
+            .min_w(px(dim::legacy::D80))
             .flex()
             .items_center()
             .gap(px(space::S1_5U))
@@ -2554,7 +2563,7 @@ impl DiffPane {
                 d.child(
                     div()
                         .id("workspace-file-filter-clear")
-                        .size(px(18.0))
+                        .size(px(space::legacy::PX18))
                         .rounded(px(radius::legacy::R4))
                         .flex()
                         .items_center()
@@ -2770,7 +2779,7 @@ impl DiffPane {
                 div()
                     .id(("summary-changed-file", ix))
                     .w_full()
-                    .h(px(22.0))
+                    .h(px(space::legacy::PX22))
                     .px(px(space::S1_5U))
                     .rounded(px(radius::SM))
                     .flex()
@@ -2788,7 +2797,7 @@ impl DiffPane {
                     }))
                     .child(
                         div()
-                            .size(px(15.0))
+                            .size(px(space::legacy::PX15))
                             .flex_shrink_0()
                             .rounded(px(radius::XS))
                             .bg(palette.tint_bg(tone_hex))
@@ -2813,7 +2822,7 @@ impl DiffPane {
                             .overflow_hidden()
                             .child(
                                 div()
-                                    .min_w(px(64.0))
+                                    .min_w(px(space::legacy::PX64))
                                     .max_w_full()
                                     .truncate()
                                     .text_size(px(type_scale::XS2))
@@ -3223,8 +3232,8 @@ impl DiffPane {
             let mut btn = div()
                 .id("diff-file-picker-btn")
                 .flex_1()
-                .min_w(px(72.0))
-                .h(px(22.0))
+                .min_w(px(space::S9U))
+                .h(px(space::legacy::PX22))
                 .px(px(space::S1_5U))
                 .rounded(px(radius::SM))
                 .bg(if self.file_picker_open {
@@ -3264,7 +3273,7 @@ impl DiffPane {
                             .overflow_hidden()
                             .child(
                                 div()
-                                    .size(px(14.0))
+                                    .size(px(space::S3_5U))
                                     .flex_shrink_0()
                                     .rounded(px(radius::XS))
                                     .bg(palette.tint_bg(tone_hex))
@@ -3279,7 +3288,7 @@ impl DiffPane {
                             )
                             .child(
                                 div()
-                                    .min_w(px(36.0))
+                                    .min_w(px(space::legacy::PX36))
                                     .flex_1()
                                     .truncate()
                                     .whitespace_nowrap()
@@ -3318,7 +3327,7 @@ impl DiffPane {
                 btn = btn
                     .child(
                         div()
-                            .min_w(px(36.0))
+                            .min_w(px(space::legacy::PX36))
                             .flex_1()
                             .truncate()
                             .whitespace_nowrap()
@@ -3442,7 +3451,7 @@ impl DiffPane {
                 .flex_shrink_0()
                 .w_full()
                 .min_w_0()
-                .h(px(24.0))
+                .h(px(component_size::AVATAR_SM))
                 .px(px(space::S2_5U))
                 .bg(rgb(palette.s1))
                 .border_b_1()
@@ -3512,7 +3521,7 @@ impl DiffPane {
 
             let quick_filter_box = div()
                 .id("diff-changes-filter-box")
-                .h(px(24.0))
+                .h(px(component_size::AVATAR_SM))
                 .w_full()
                 .flex()
                 .items_center()
@@ -3559,7 +3568,7 @@ impl DiffPane {
                     d.child(
                         div()
                             .id("diff-changes-filter-clear")
-                            .size(px(16.0))
+                            .size(px(component_size::ICON_MD))
                             .rounded(px(radius::legacy::R4))
                             .flex()
                             .items_center()
@@ -3601,7 +3610,7 @@ impl DiffPane {
             if filtered_count == 0 {
                 drawer = drawer.child(
                     div()
-                        .h(px(30.0))
+                        .h(px(space::legacy::PX30))
                         .px(px(space::S3U))
                         .flex()
                         .items_center()
@@ -3764,7 +3773,7 @@ fn render_tree_row(
             .when(row.dirty, |d| {
                 d.child(
                     div()
-                        .size(px(6.0))
+                        .size(px(space::S1_5U))
                         .flex_shrink_0()
                         .rounded_full()
                         .bg(rgb(palette.needs)),
@@ -3772,7 +3781,7 @@ fn render_tree_row(
             });
     } else {
         inner = inner
-            .child(div().w(px(11.0)).flex_shrink_0())
+            .child(div().w(px(space::legacy::PX11)).flex_shrink_0())
             .child(
                 div()
                     .flex_1()
@@ -3819,7 +3828,7 @@ fn render_code_line_row(
 ) -> gpui::Stateful<gpui::Div> {
     div()
         .id(("viewer-line", ix))
-        .h(px(20.0))
+        .h(px(component_size::ICON_LG))
         .w_full()
         .flex()
         .items_center()
@@ -3827,7 +3836,7 @@ fn render_code_line_row(
         .text_size(px(type_scale::legacy::T12))
         .child(
             div()
-                .w(px(44.0))
+                .w(px(component_size::CONTROL_LG))
                 .flex_shrink_0()
                 .h_full()
                 .pr(px(space::S2U))
@@ -3895,8 +3904,8 @@ fn render_markdown_preview(
                             div()
                                 .id(("md-h2", b_ix * 1000 + l_ix))
                                 .pt(px(space::S1U))
-                                .text_size(px(15.0))
-                                .line_height(px(22.0))
+                                .text_size(px(type_scale::legacy::T15))
+                                .line_height(px(type_scale::LH_BODY))
                                 .font_weight(FontWeight::BOLD)
                                 .text_color(rgb(palette.fg))
                                 .child(render_inline_markdown(
@@ -3914,7 +3923,7 @@ fn render_markdown_preview(
                                 .pb(px(space::S1U))
                                 .border_b_1()
                                 .border_color(rgba(palette.line))
-                                .text_size(px(16.5))
+                                .text_size(px(type_scale::legacy::T16_5))
                                 .line_height(px(type_scale::legacy::LH_24))
                                 .font_weight(FontWeight::BOLD)
                                 .text_color(rgb(palette.fg))
@@ -4090,7 +4099,7 @@ fn render_empty_diff(palette: &'static ThemePalette) -> gpui::Div {
         .px(px(space::S6U))
         .child(
             div()
-                .size(px(36.0))
+                .size(px(space::legacy::PX36))
                 .rounded_full()
                 .bg(rgb(palette.s1))
                 .border_1()
@@ -4122,7 +4131,7 @@ fn build_pr_header_bar() -> gpui::Div {
     div()
         .w_full()
         .min_w_0()
-        .h(px(28.0))
+        .h(px(component_size::CONTROL_SM))
         .flex()
         .items_center()
         .justify_between()
@@ -4135,7 +4144,7 @@ fn build_files_toolbar_bar(palette: &'static ThemePalette) -> gpui::Div {
         .flex_shrink_0()
         .w_full()
         .min_w_0()
-        .h(px(30.0))
+        .h(px(space::legacy::PX30))
         .px(px(space::S2_5U))
         .bg(rgb(palette.s1))
         .border_b_1()
@@ -4151,7 +4160,7 @@ fn build_bottom_status_strip_bar(palette: &'static ThemePalette) -> gpui::Div {
         .flex_shrink_0()
         .w_full()
         .min_w_0()
-        .h(px(24.0))
+        .h(px(component_size::AVATAR_SM))
         .px(px(space::S2_5U))
         .bg(rgb(palette.s1))
         .border_t_1()
@@ -4175,7 +4184,7 @@ fn render_file_row(
     let (dir, name) = split_file_path(&file.path);
 
     div()
-        .h(px(26.0))
+        .h(px(space::legacy::PX26))
         .w_full()
         .px(px(space::S1U))
         .py(px(space::legacy::PX1))
@@ -4214,7 +4223,7 @@ fn render_file_row(
                         .overflow_hidden()
                         .child(
                             div()
-                                .size(px(16.0))
+                                .size(px(component_size::ICON_MD))
                                 .flex_shrink_0()
                                 .rounded(px(radius::legacy::R4))
                                 .bg(palette.tint_bg(tone_hex))
@@ -4240,7 +4249,7 @@ fn render_file_row(
                                 .whitespace_nowrap()
                                 .child(
                                     div()
-                                        .min_w(px(56.0))
+                                        .min_w(px(space::legacy::PX56))
                                         .max_w_full()
                                         .truncate()
                                         .font_weight(if is_sel {
@@ -4307,7 +4316,7 @@ fn render_diff_file_header_row(
     };
     div()
         .id((meta.id_prefix, meta.ix))
-        .h(px(22.0))
+        .h(px(space::legacy::PX22))
         .overflow_hidden()
         .flex()
         .items_center()
@@ -4374,7 +4383,7 @@ fn render_diff_binary_notice_row(
 ) -> gpui::Stateful<gpui::Div> {
     div()
         .id((id_prefix, ix))
-        .h(px(22.0))
+        .h(px(space::legacy::PX22))
         .overflow_hidden()
         .flex()
         .items_center()
@@ -4393,7 +4402,7 @@ fn render_diff_hunk_header_row(
 ) -> gpui::Stateful<gpui::Div> {
     div()
         .id((id_prefix, ix))
-        .h(px(22.0))
+        .h(px(space::legacy::PX22))
         .overflow_hidden()
         .flex()
         .items_center()
@@ -4475,7 +4484,7 @@ fn render_virtual_row(
 
             div()
                 .id(("diff-row", ix))
-                .h(px(22.0))
+                .h(px(space::legacy::PX22))
                 .overflow_hidden()
                 .flex()
                 .items_center()
@@ -4497,7 +4506,7 @@ fn render_virtual_row(
                 )
                 .child(
                     div()
-                        .w(px(18.0))
+                        .w(px(space::legacy::PX18))
                         .flex()
                         .items_center()
                         .justify_center()
@@ -4549,7 +4558,7 @@ fn render_split_cell(cell: &SplitSideCell, palette: &'static ThemePalette) -> gp
         .bg(bg)
         .child(
             div()
-                .w(px(30.0))
+                .w(px(space::legacy::PX30))
                 .flex_shrink_0()
                 .h_full()
                 .px(px(space::S1U))
@@ -4564,7 +4573,7 @@ fn render_split_cell(cell: &SplitSideCell, palette: &'static ThemePalette) -> gp
         )
         .child(
             div()
-                .w(px(14.0))
+                .w(px(space::S3_5U))
                 .flex_shrink_0()
                 .flex()
                 .items_center()
@@ -4617,7 +4626,7 @@ fn render_split_row(
         }
         SplitDiffRow::Pair { left, right } => div()
             .id(("diff-split-row", ix))
-            .h(px(22.0))
+            .h(px(space::legacy::PX22))
             .w_full()
             .overflow_hidden()
             .flex()

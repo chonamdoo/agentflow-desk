@@ -1,3 +1,4 @@
+use crate::theme::dim;
 use std::cell::Cell;
 use std::rc::Rc;
 use std::sync::{Arc, Mutex};
@@ -1335,7 +1336,7 @@ impl QaBrowserPanel {
                     .block()
                     .w_full()
                     .min_h_0()
-                    .max_h(px(140.0))
+                    .max_h(px(dim::legacy::D140))
                     .overflow_y_scroll()
                     .track_scroll(&self.device_scroll)
                     .child(
@@ -1405,7 +1406,7 @@ impl QaBrowserPanel {
                         .block()
                         .w_full()
                         .min_h_0()
-                        .max_h(px(56.0))
+                        .max_h(px(space::legacy::PX56))
                         .overflow_y_scroll()
                         .track_scroll(&self.session_scroll)
                         .child(
@@ -1430,7 +1431,7 @@ impl QaBrowserPanel {
             .id("qa-browser-canvas")
             .relative()
             .flex_1()
-            .min_h(px(88.0))
+            .min_h(px(dim::legacy::D88))
             .min_w_0()
             .overflow_hidden()
             .bg(rgb(palette.sunk))
@@ -1610,13 +1611,17 @@ impl QaBrowserPanel {
                         ),
                 )
                 .when(self.error_details_open, |element| {
-                    element.child(div().max_h(px(52.0)).flex().flex_col().child(
-                        render_block_scroll_viewport(
-                            "qa-browser-error-scroll",
-                            &self.error_scroll,
-                            diagnostic_line(error.clone(), palette, true),
-                        ),
-                    ))
+                    element.child(
+                        div()
+                            .max_h(px(space::legacy::PX52))
+                            .flex()
+                            .flex_col()
+                            .child(render_block_scroll_viewport(
+                                "qa-browser-error-scroll",
+                                &self.error_scroll,
+                                diagnostic_line(error.clone(), palette, true),
+                            )),
+                    )
                 }),
         )
     }
@@ -1666,8 +1671,8 @@ impl QaBrowserPanel {
         if let Some(tab) = self.diagnostics_tab {
             drawer = drawer
                 .h(gpui::relative(0.20))
-                .min_h(px(84.0))
-                .max_h(px(160.0))
+                .min_h(px(dim::legacy::D84))
+                .max_h(px(dim::legacy::D160))
                 .child(render_block_scroll_viewport(
                     "qa-browser-diagnostics-scroll",
                     &self.drawer_scroll,

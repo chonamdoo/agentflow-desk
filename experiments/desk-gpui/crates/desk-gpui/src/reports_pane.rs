@@ -1,3 +1,4 @@
+use crate::theme::{component_size, dim};
 use std::collections::BTreeMap;
 use std::ops::Range;
 use std::sync::{Arc, Mutex, OnceLock};
@@ -34,7 +35,7 @@ use crate::ui_components::{
 
 actions!(desk_reports, [ReportsPaste]);
 
-const REPORTS_MAX_WIDTH_PX: f32 = 1040.0;
+const REPORTS_MAX_WIDTH_PX: f32 = dim::legacy::D1040;
 const DAILY_BAR_MAX_WIDTH_PX: f32 = space::S8U;
 const MS_PER_SECOND: i64 = 1_000;
 const TZ_OFFSET_CACHE_TTL: Duration = Duration::from_secs(60);
@@ -1275,10 +1276,10 @@ impl EntityInputHandler for ReportsPane {
             BudgetInputField::RateLimitWarnPercent => 2,
         };
         let base = self.input_bounds[idx].unwrap_or(element_bounds);
-        let x = self.caret_xs[idx].unwrap_or_else(|| base.left() + px(8.0));
+        let x = self.caret_xs[idx].unwrap_or_else(|| base.left() + px(space::S2U));
         Some(Bounds::new(
-            gpui::point(x, base.top() + px(6.0)),
-            size(px(10.0), px(18.0)),
+            gpui::point(x, base.top() + px(space::S1_5U)),
+            size(px(space::S2_5U), px(space::legacy::PX18)),
         ))
     }
 
@@ -1334,7 +1335,7 @@ impl gpui::Element for NumericInputHook {
     ) -> (gpui::LayoutId, Self::RequestLayoutState) {
         let mut style = gpui::Style::default();
         style.size.width = gpui::relative(1.0).into();
-        style.size.height = px(30.0).into();
+        style.size.height = px(space::legacy::PX30).into();
         (window.request_layout(style, [], cx), ())
     }
 
@@ -1365,20 +1366,20 @@ impl gpui::Element for NumericInputHook {
             background_color: None,
             underline: self.marked.as_ref().map(|_| UnderlineStyle {
                 color: Some(rgb(self.palette.term_cursor).into()),
-                thickness: px(1.5),
+                thickness: px(space::legacy::PX1_5),
                 wavy: false,
             }),
             strikethrough: None,
         }];
         let shaped = window
             .text_system()
-            .shape_line(display, px(12.0), &runs, None);
+            .shape_line(display, px(space::S3U), &runs, None);
         let cursor_utf8 = if self.text.is_empty() {
             0
         } else {
             self.selected.end.min(self.text.len())
         };
-        let caret_x = bounds.left() + px(8.0) + shaped.x_for_index(cursor_utf8);
+        let caret_x = bounds.left() + px(space::S2U) + shaped.x_for_index(cursor_utf8);
         let idx = match self.field {
             BudgetInputField::LimitUsd => 0,
             BudgetInputField::WarnPercent => 1,
@@ -1410,8 +1411,11 @@ impl gpui::Element for NumericInputHook {
             );
         }
         if let Some(line) = prepaint.take() {
-            let origin = gpui::point(bounds.left() + px(8.0), bounds.top() + px(7.0));
-            let _ = line.paint(origin, px(18.0), window, cx);
+            let origin = gpui::point(
+                bounds.left() + px(space::S2U),
+                bounds.top() + px(space::legacy::PX7),
+            );
+            let _ = line.paint(origin, px(space::legacy::PX18), window, cx);
             if self.is_active && self.focused && self.blink_visible {
                 let cursor_utf8 = if self.text.is_empty() {
                     0
@@ -1419,9 +1423,12 @@ impl gpui::Element for NumericInputHook {
                     self.selected.end.min(line.len())
                 };
                 let cx_pos = (origin.x + line.x_for_index(cursor_utf8))
-                    .clamp(bounds.left(), bounds.right() - px(2.0));
+                    .clamp(bounds.left(), bounds.right() - px(space::S0_5U));
                 window.paint_quad(gpui::fill(
-                    Bounds::new(gpui::point(cx_pos, origin.y), size(px(1.5), px(15.0))),
+                    Bounds::new(
+                        gpui::point(cx_pos, origin.y),
+                        size(px(space::legacy::PX1_5), px(space::legacy::PX15)),
+                    ),
                     rgb(self.palette.term_cursor),
                 ));
             }
@@ -1437,7 +1444,7 @@ fn render_kpi_tile(
 ) -> Div {
     div()
         .flex_1()
-        .min_w(px(150.0))
+        .min_w(px(dim::legacy::D150))
         .p(px(space::S3_5U))
         .rounded(px(radius::XL))
         .bg(rgb(palette.s1))
@@ -1458,7 +1465,7 @@ fn render_kpi_tile(
         .child(
             div()
                 .font_family(MONO_FONT_FAMILY)
-                .text_size(px(20.0))
+                .text_size(px(type_scale::legacy::T20))
                 .font_weight(FontWeight::BOLD)
                 .text_color(rgb(palette.fg))
                 .overflow_hidden()
@@ -1558,7 +1565,7 @@ fn render_daily_bar_chart(
 
     let mut bars_row = div()
         .w_full()
-        .h(px(bar_max_h + 18.0))
+        .h(px(bar_max_h + space::legacy::PX18))
         .flex()
         .items_end()
         .gap(px(space::S1U));
@@ -1713,12 +1720,17 @@ fn render_breakdown_rows(
                 .gap(px(space::S2_5U))
                 .child(
                     div()
-                        .min_w(px(110.0))
+                        .min_w(px(dim::legacy::D110))
                         .flex_1()
                         .flex()
                         .items_center()
                         .gap(px(space::legacy::PX7))
-                        .child(div().size(px(8.0)).rounded(px(2.0)).bg(rgb(color)))
+                        .child(
+                            div()
+                                .size(px(space::S2U))
+                                .rounded(px(radius::legacy::R2))
+                                .bg(rgb(color)),
+                        )
                         .child(
                             div()
                                 .flex_1()
@@ -1732,7 +1744,7 @@ fn render_breakdown_rows(
                 )
                 .child(
                     div()
-                        .w(px(96.0))
+                        .w(px(dim::legacy::D96))
                         .flex_shrink_0()
                         .flex()
                         .items_center()
@@ -1740,7 +1752,7 @@ fn render_breakdown_rows(
                         .child(
                             div()
                                 .flex_1()
-                                .h(px(5.0))
+                                .h(px(space::legacy::PX5))
                                 .rounded_full()
                                 .bg(rgb(palette.s2))
                                 .overflow_hidden()
@@ -1760,7 +1772,7 @@ fn render_breakdown_rows(
                         )
                         .child(
                             div()
-                                .w(px(34.0))
+                                .w(px(component_size::CONTROL_MD))
                                 .font_family(MONO_FONT_FAMILY)
                                 .text_size(px(type_scale::legacy::T10_5))
                                 .text_color(rgb(palette.fg3))
@@ -2318,7 +2330,9 @@ pub(crate) fn render_quota_grid(
                             .child(status_pill(palette, "•", pill_text, tone)),
                     )
                     .when_some(remaining, |row, pct| {
-                        row.child(render_quota_meter(pct, bar_hex, palette).h(px(5.0)))
+                        row.child(
+                            render_quota_meter(pct, bar_hex, palette).h(px(space::legacy::PX5)),
+                        )
                     })
                     .when_some(resets_at, |row, reset| {
                         row.child(
@@ -2514,7 +2528,7 @@ pub fn render_reports_inner(
     title_left = title_left
         .child(
             div()
-                .text_size(px(16.5))
+                .text_size(px(type_scale::legacy::T16_5))
                 .font_weight(FontWeight::BOLD)
                 .text_color(rgb(palette.fg))
                 .child("사용량 · 리포트"),
@@ -2812,7 +2826,7 @@ pub fn render_reports_inner(
 
     let mut budgets_card = div()
         .flex_1()
-        .min_w(px(260.0))
+        .min_w(px(dim::legacy::D260))
         .p(px(space::S4U))
         .rounded(px(radius::XL))
         .bg(rgb(palette.s1))
@@ -2969,7 +2983,7 @@ pub fn render_reports_inner(
                 .child(
                     div()
                         .w_full()
-                        .h(px(5.0))
+                        .h(px(space::legacy::PX5))
                         .rounded_full()
                         .bg(rgb(palette.s2))
                         .overflow_hidden()
@@ -3285,7 +3299,7 @@ pub fn render_reports_inner(
 
         let mut session_card = div()
             .flex_1()
-            .min_w(px(260.0))
+            .min_w(px(dim::legacy::D260))
             .p(px(space::S4U))
             .rounded(px(radius::XL))
             .bg(rgb(palette.s1))
@@ -3632,7 +3646,7 @@ impl Render for ReportsPane {
         let limit_box = div()
             .id("budget-limit-input")
             .flex_1()
-            .min_w(px(90.0))
+            .min_w(px(dim::legacy::D90))
             .rounded(px(radius::SM))
             .bg(rgb(palette.s2))
             .border_1()
@@ -3669,7 +3683,7 @@ impl Render for ReportsPane {
         let warn_box = div()
             .id("budget-warn-input")
             .flex_1()
-            .min_w(px(80.0))
+            .min_w(px(dim::legacy::D80))
             .rounded(px(radius::SM))
             .bg(rgb(palette.s2))
             .border_1()
@@ -3705,7 +3719,7 @@ impl Render for ReportsPane {
 
         let rate_warn_box = div()
             .id("rate-warn-input")
-            .w(px(72.0))
+            .w(px(space::S9U))
             .rounded(px(radius::SM))
             .bg(rgb(palette.s2))
             .border_1()

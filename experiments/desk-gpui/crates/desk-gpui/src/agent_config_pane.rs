@@ -1,3 +1,4 @@
+use crate::theme::{component_size, dim, opacity};
 use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap};
 use std::ops::Range;
@@ -30,10 +31,10 @@ use crate::ui_components::{render_centered_block_scroll_viewport, truncate_utf8_
 
 actions!(desk_agent_config, [AgentConfigPaste, AgentConfigCopy]);
 
-const EDITOR_GUTTER_WIDTH_PX: f32 = 34.0;
-const EDITOR_TEXT_PAD_X_PX: f32 = 10.0;
-const EDITOR_TOP_PAD_PX: f32 = 10.0;
-const EDITOR_LINE_HEIGHT_PX: f32 = 19.0;
+const EDITOR_GUTTER_WIDTH_PX: f32 = space::legacy::PX34;
+const EDITOR_TEXT_PAD_X_PX: f32 = space::S2_5U;
+const EDITOR_TOP_PAD_PX: f32 = space::S2_5U;
+const EDITOR_LINE_HEIGHT_PX: f32 = space::legacy::PX19;
 
 /// User-facing policy notice explaining session MCP isolation in the MCP configuration tab.
 pub const MCP_SESSION_ISOLATION_NOTICE: &str = "보안 격리 정책에 따라 일반 대화 세션에는 내장 작업 목록(할 일) 도구만 자동 연결됩니다. 여기에 등록한 외부 MCP 서버는 참고 설정으로 저장되며 격리된 세션과 봇 실행에는 자동 전달되지 않습니다.";
@@ -2251,7 +2252,7 @@ impl AgentConfigPane {
             "small-input",
             div()
                 .flex_1()
-                .min_w(px(180.0))
+                .min_w(px(dim::legacy::D180))
                 .max_w_full()
                 .flex()
                 .flex_col()
@@ -2268,7 +2269,7 @@ impl AgentConfigPane {
                         .id(id)
                         .w_full()
                         .min_w_0()
-                        .h(px(34.0))
+                        .h(px(component_size::CONTROL_MD))
                         .rounded(px(radius::MD))
                         .bg(rgb(palette.sunk))
                         .border_1()
@@ -2332,7 +2333,7 @@ impl AgentConfigPane {
                 .child(
                     div()
                         .flex_1()
-                        .min_w(px(200.0))
+                        .min_w(px(dim::legacy::D200))
                         .max_w_full()
                         .text_size(px(type_scale::legacy::T12))
                         .line_height(px(type_scale::LH_UI))
@@ -2394,7 +2395,7 @@ impl AgentConfigPane {
                 .child(
                     div()
                         .flex_1()
-                        .min_w(px(200.0))
+                        .min_w(px(dim::legacy::D200))
                         .max_w_full()
                         .text_size(px(type_scale::legacy::T12))
                         .line_height(px(type_scale::legacy::LH_17_5))
@@ -2503,8 +2504,8 @@ impl AgentConfigPane {
         }
 
         let mut list_col = div()
-            .w(px(250.0))
-            .min_w(px(220.0))
+            .w(px(dim::legacy::D250))
+            .min_w(px(dim::legacy::D220))
             .flex_shrink_0()
             .flex()
             .flex_col()
@@ -2521,7 +2522,7 @@ impl AgentConfigPane {
                         .child(
                             div()
                                 .flex_1()
-                                .min_w(px(80.0))
+                                .min_w(px(dim::legacy::D80))
                                 .text_size(px(type_scale::legacy::T12))
                                 .font_weight(FontWeight::BOLD)
                                 .text_color(rgb(palette.fg2))
@@ -2609,7 +2610,7 @@ impl AgentConfigPane {
 
         let mut editor_col = card_surface(palette)
             .flex_1()
-            .min_w(px(280.0))
+            .min_w(px(dim::legacy::D280))
             .p(px(space::S3_5U))
             .flex()
             .flex_col()
@@ -2645,7 +2646,7 @@ impl AgentConfigPane {
                             "files-toolbar-left",
                             div()
                                 .flex_1()
-                                .min_w(px(160.0))
+                                .min_w(px(dim::legacy::D160))
                                 .flex()
                                 .flex_wrap()
                                 .items_center()
@@ -3057,7 +3058,7 @@ impl AgentConfigPane {
                                 .child(
                                     div()
                                         .flex_1()
-                                        .min_w(px(100.0))
+                                        .min_w(px(dim::legacy::D100))
                                         .text_size(px(type_scale::legacy::T12))
                                         .font_weight(FontWeight::SEMIBOLD)
                                         .text_color(if file.exists || is_primary {
@@ -3184,7 +3185,7 @@ impl AgentConfigPane {
                                 .child(
                                     div()
                                         .flex_1()
-                                        .min_w(px(90.0))
+                                        .min_w(px(dim::legacy::D90))
                                         .font_family(MONO_FONT_FAMILY)
                                         .text_size(px(type_scale::legacy::T11_5))
                                         .font_weight(FontWeight::MEDIUM)
@@ -3262,7 +3263,7 @@ impl AgentConfigPane {
                     .child(
                         div()
                             .flex_1()
-                            .min_w(px(200.0))
+                            .min_w(px(dim::legacy::D200))
                             .flex()
                             .flex_col()
                             .gap(px(space::S0_5U))
@@ -3521,7 +3522,7 @@ impl AgentConfigPane {
                                             "mcp-card-hdr",
                                             div()
                                                 .flex_1()
-                                                .min_w(px(200.0))
+                                                .min_w(px(dim::legacy::D200))
                                                 .flex()
                                                 .flex_wrap()
                                                 .items_center()
@@ -3625,7 +3626,7 @@ impl AgentConfigPane {
                             .child(
                                 div()
                                     .w_full()
-                                    .min_w(px(120.0))
+                                    .min_w(px(dim::legacy::D120))
                                     .font_family(MONO_FONT_FAMILY)
                                     .text_size(px(type_scale::XS2))
                                     .text_color(rgb(palette.fg2))
@@ -3634,7 +3635,7 @@ impl AgentConfigPane {
                             .child(
                                 div()
                                     .w_full()
-                                    .min_w(px(120.0))
+                                    .min_w(px(dim::legacy::D120))
                                     .text_size(px(type_scale::legacy::T10_5))
                                     .text_color(rgb(palette.fg4))
                                     .child(format!("출처: {} · {}", srv.provider, srv.file)),
@@ -4038,7 +4039,7 @@ impl AgentConfigPane {
                             .child(
                                 div()
                                     .flex_1()
-                                    .min_w(px(160.0))
+                                    .min_w(px(dim::legacy::D160))
                                     .text_size(px(type_scale::legacy::T12))
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(rgb(palette.fg))
@@ -4117,7 +4118,7 @@ impl AgentConfigPane {
                                             "hooks-card-hdr",
                                             div()
                                                 .flex_1()
-                                                .min_w(px(200.0))
+                                                .min_w(px(dim::legacy::D200))
                                                 .flex()
                                                 .flex_wrap()
                                                 .items_center()
@@ -4159,7 +4160,7 @@ impl AgentConfigPane {
                                 col.child(
                                     div()
                                         .w_full()
-                                        .min_w(px(120.0))
+                                        .min_w(px(dim::legacy::D120))
                                         .font_family(MONO_FONT_FAMILY)
                                         .text_size(px(type_scale::XS2))
                                         .text_color(rgb(palette.fg2))
@@ -4223,7 +4224,7 @@ impl AgentConfigPane {
                                             "skills-card-hdr",
                                             div()
                                                 .flex_1()
-                                                .min_w(px(200.0))
+                                                .min_w(px(dim::legacy::D200))
                                                 .flex()
                                                 .flex_wrap()
                                                 .items_center()
@@ -4265,7 +4266,7 @@ impl AgentConfigPane {
                                 col.child(
                                     div()
                                         .w_full()
-                                        .min_w(px(120.0))
+                                        .min_w(px(dim::legacy::D120))
                                         .font_family(MONO_FONT_FAMILY)
                                         .text_size(px(type_scale::legacy::T10_5))
                                         .text_color(rgb(palette.fg4))
@@ -4333,7 +4334,7 @@ impl AgentConfigPane {
                 .child(
                     div()
                         .flex_1()
-                        .min_w(px(240.0))
+                        .min_w(px(dim::legacy::D240))
                         .flex()
                         .flex_col()
                         .gap(px(space::S1U))
@@ -4350,8 +4351,8 @@ impl AgentConfigPane {
                                 .child(
                                     div()
                                         .flex_1()
-                                        .min_w(px(120.0))
-                                        .text_size(px(18.0))
+                                        .min_w(px(dim::legacy::D120))
+                                        .text_size(px(type_scale::legacy::T18))
                                         .font_weight(FontWeight::BOLD)
                                         .text_color(rgb(palette.fg))
                                         .child("에이전트 구성"),
@@ -4483,7 +4484,7 @@ impl AgentConfigPane {
 
         let mut body_col = div()
             .w_full()
-            .max_w(px(1120.0))
+            .max_w(px(dim::legacy::D1120))
             .px(px(space::S6U))
             .py(px(space::legacy::PX22))
             .flex()
@@ -4515,7 +4516,7 @@ impl AgentConfigPane {
                             "cli-sync-confirm-copy",
                             div()
                                 .flex_1()
-                                .min_w(px(200.0))
+                                .min_w(px(dim::legacy::D200))
                                 .flex()
                                 .flex_col()
                                 .gap(px(space::S1U))
@@ -4749,22 +4750,22 @@ impl EntityInputHandler for AgentConfigPane {
                     bounds.left() + px(EDITOR_GUTTER_WIDTH_PX + EDITOR_TEXT_PAD_X_PX) + x_offset;
                 let y =
                     bounds.top() + px(EDITOR_TOP_PAD_PX) + px(row as f32 * EDITOR_LINE_HEIGHT_PX);
-                return Some(Bounds::new(gpui::point(x, y), size(px(10.0), px(18.0))));
+                return Some(Bounds::new(gpui::point(x, y), size(px(space::S2_5U), px(space::legacy::PX18))));
             }
             let delta = self.editor_scroll.offset() - self.editor_prepaint_scroll_offset;
             let pos = self
                 .editor_caret_pos
                 .map(|p| p + delta)
                 .unwrap_or(element_bounds.origin);
-            return Some(Bounds::new(pos, size(px(10.0), px(18.0))));
+            return Some(Bounds::new(pos, size(px(space::S2_5U), px(space::legacy::PX18))));
         }
         let (bounds, caret_x) = self
             .active_field
             .and_then(|k| self.field_geometry.get(&k).copied())
-            .unwrap_or((element_bounds, element_bounds.left() + px(10.0)));
+            .unwrap_or((element_bounds, element_bounds.left() + px(space::S2_5U)));
         Some(Bounds::new(
-            gpui::point(caret_x, bounds.top() + px(8.0)),
-            size(px(10.0), px(18.0)),
+            gpui::point(caret_x, bounds.top() + px(space::S2U)),
+            size(px(space::S2_5U), px(space::legacy::PX18)),
         ))
     }
 
@@ -4858,7 +4859,7 @@ fn shape_editor_line_text(
     }];
     window
         .text_system()
-        .shape_line(display, px(11.5), &runs, None)
+        .shape_line(display, px(space::legacy::PX11_5), &runs, None)
 }
 
 fn wrapping_neutral_chip(
@@ -4891,7 +4892,7 @@ fn render_action_chip(
         .whitespace_nowrap()
         .flex_shrink_0()
         .when(enabled, |d| d.cursor_pointer().on_click(on_click))
-        .when(!enabled, |d| d.opacity(0.45))
+        .when(!enabled, |d| d.opacity(opacity::MUTED))
         .child(label.to_string())
 }
 
@@ -4941,7 +4942,7 @@ impl gpui::Element for AgentSingleLineInputHook {
     ) -> (gpui::LayoutId, Self::RequestLayoutState) {
         let mut style = gpui::Style::default();
         style.size.width = gpui::relative(1.0).into();
-        style.size.height = px(34.0).into();
+        style.size.height = px(space::legacy::PX34).into();
         (window.request_layout(style, [], cx), ())
     }
 
@@ -4990,7 +4991,7 @@ impl gpui::Element for AgentSingleLineInputHook {
                     background_color: Some(rgba(self.palette.ime_bg).into()),
                     underline: Some(UnderlineStyle {
                         color: Some(rgb(self.palette.term_cursor).into()),
-                        thickness: px(2.0),
+                        thickness: px(space::S0_5U),
                         wavy: false,
                     }),
                     strikethrough: None,
@@ -5019,20 +5020,20 @@ impl gpui::Element for AgentSingleLineInputHook {
         };
         let shaped = window
             .text_system()
-            .shape_line(display, px(12.0), &runs, None);
+            .shape_line(display, px(space::S3U), &runs, None);
         let cursor_utf8 = if clean.is_empty() {
             0
         } else {
             floor_char_boundary(&clean, self.selected.end)
         };
         let caret_rel_x = shaped.x_for_index(cursor_utf8);
-        let inner_w = (bounds.size.width - px(20.0)).max(px(1.0));
+        let inner_w = (bounds.size.width - px(space::S5U)).max(px(space::legacy::PX1));
         let scroll_x = if self.is_active && caret_rel_x > inner_w {
             caret_rel_x - inner_w
         } else {
             px(0.0)
         };
-        let caret_x = bounds.left() + px(10.0) + caret_rel_x - scroll_x;
+        let caret_x = bounds.left() + px(space::S2_5U) + caret_rel_x - scroll_x;
         let key = self.key;
         self.view.update(cx, |view, _| {
             view.field_geometry.insert(key, (bounds, caret_x));
@@ -5064,8 +5065,8 @@ impl gpui::Element for AgentSingleLineInputHook {
         if let Some(SingleLinePrepaint { line, scroll_x }) = prepaint.take() {
             window.with_content_mask(Some(ContentMask { bounds }), |window| {
                 let origin =
-                    gpui::point(bounds.left() + px(10.0) - scroll_x, bounds.top() + px(8.0));
-                let _ = line.paint(origin, px(18.0), window, cx);
+                    gpui::point(bounds.left() + px(space::S2_5U) - scroll_x, bounds.top() + px(space::S2U));
+                let _ = line.paint(origin, px(space::legacy::PX18), window, cx);
                 if self.is_active && self.focused {
                     let cursor_utf8 = if self.text.is_empty() {
                         0
@@ -5074,7 +5075,7 @@ impl gpui::Element for AgentSingleLineInputHook {
                     };
                     let cx_pos = origin.x + line.x_for_index(cursor_utf8);
                     window.paint_quad(gpui::fill(
-                        Bounds::new(gpui::point(cx_pos, origin.y), size(px(2.0), px(16.0))),
+                        Bounds::new(gpui::point(cx_pos, origin.y), size(px(space::S0_5U), px(space::S4U))),
                         rgb(self.palette.term_cursor),
                     ));
                 }
@@ -5177,7 +5178,7 @@ impl gpui::Element for AgentMultilineEditorHook {
                         background_color: Some(rgba(self.palette.ime_bg).into()),
                         underline: Some(UnderlineStyle {
                             color: Some(rgb(self.palette.term_cursor).into()),
-                            thickness: px(2.0),
+                            thickness: px(space::S0_5U),
                             wavy: false,
                         }),
                         strikethrough: None,
@@ -5206,7 +5207,7 @@ impl gpui::Element for AgentMultilineEditorHook {
             };
             let shaped = window
                 .text_system()
-                .shape_line(display, px(11.5), &runs, None);
+                .shape_line(display, px(space::legacy::PX11_5), &runs, None);
             max_line_width = max_line_width.max(f32::from(shaped.width));
             let num_text: SharedString = format!("{:02}", line_idx + 1).into();
             let num_runs = [TextRun {
@@ -5219,7 +5220,7 @@ impl gpui::Element for AgentMultilineEditorHook {
             }];
             let num_shaped = window
                 .text_system()
-                .shape_line(num_text, px(10.5), &num_runs, None);
+                .shape_line(num_text, px(space::legacy::PX10_5), &num_runs, None);
             if caret_rel_pos.is_none() && cursor_utf8 >= line_start && cursor_utf8 <= line_end {
                 let raw_col = (cursor_utf8 - line_start).min(clean_line.len());
                 let col = floor_char_boundary(&clean_line, raw_col);
@@ -5359,7 +5360,7 @@ impl gpui::Element for AgentMultilineEditorHook {
                     continue;
                 }
                 let _ = num.paint(
-                    gpui::point(bounds.left() + px(8.0), y + px(1.0)),
+                    gpui::point(bounds.left() + px(space::S2U), y + px(space::legacy::PX1)),
                     px(EDITOR_LINE_HEIGHT_PX),
                     window,
                     cx,
@@ -5395,11 +5396,11 @@ impl gpui::Element for AgentMultilineEditorHook {
                     bounds.right()
                 };
                 let wrap_width =
-                    (visible_right - text_left - px(EDITOR_TEXT_PAD_X_PX)).max(px(120.0));
+                    (visible_right - text_left - px(EDITOR_TEXT_PAD_X_PX)).max(px(dim::legacy::D120));
                 let line_height = px(EDITOR_LINE_HEIGHT_PX);
                 if let Ok(lines) = window
                     .text_system()
-                    .shape_text(display, px(11.5), &runs, Some(wrap_width), None)
+                    .shape_text(display, px(space::legacy::PX11_5), &runs, Some(wrap_width), None)
                 {
                     let mut y = bounds.top() + px(EDITOR_TOP_PAD_PX);
                     for line in &lines {
@@ -5420,7 +5421,7 @@ impl gpui::Element for AgentMultilineEditorHook {
                 && let Some(pos) = prepaint.caret_pos
             {
                 window.paint_quad(gpui::fill(
-                    Bounds::new(pos, size(px(2.0), px(16.0))),
+                    Bounds::new(pos, size(px(space::S0_5U), px(space::S4U))),
                     rgb(self.palette.term_cursor),
                 ));
             }

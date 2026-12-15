@@ -1,3 +1,4 @@
+use crate::theme::{component_size, dim};
 use std::collections::BTreeMap;
 use std::sync::{Arc, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -23,7 +24,7 @@ const MS_PER_MINUTE: i64 = 60_000;
 const MS_PER_DAY: i64 = 86_400_000;
 const WEEK_CARD_VISIBLE_LIMIT: usize = 4;
 const MONTH_CHIP_VISIBLE_LIMIT: usize = 2;
-const MONTH_ROW_HEIGHT_PX: f32 = 90.0;
+const MONTH_ROW_HEIGHT_PX: f32 = dim::legacy::D90;
 const WEEKDAY_LABELS_KO: [&str; 7] = ["월", "화", "수", "목", "금", "토", "일"];
 
 /// Active calendar granularity in the Schedule view.
@@ -677,7 +678,7 @@ impl SchedulePane {
                                 div()
                                     .id("schedule-nav-prev")
                                     .px(px(space::legacy::PX9))
-                                    .h(px(28.0))
+                                    .h(px(component_size::CONTROL_SM))
                                     .rounded_l(px(radius::MD))
                                     .flex()
                                     .items_center()
@@ -696,7 +697,7 @@ impl SchedulePane {
                                 div()
                                     .id("schedule-nav-today")
                                     .px(px(space::S2_5U))
-                                    .h(px(28.0))
+                                    .h(px(component_size::CONTROL_SM))
                                     .border_x_1()
                                     .border_color(rgba(palette.line))
                                     .flex()
@@ -717,7 +718,7 @@ impl SchedulePane {
                                 div()
                                     .id("schedule-nav-next")
                                     .px(px(space::legacy::PX9))
-                                    .h(px(28.0))
+                                    .h(px(component_size::CONTROL_SM))
                                     .rounded_r(px(radius::MD))
                                     .flex()
                                     .items_center()
@@ -761,7 +762,7 @@ impl SchedulePane {
                     .child(
                         div()
                             .id("schedule-open-automations-btn")
-                            .h(px(30.0))
+                            .h(px(space::legacy::PX30))
                             .px(px(space::S2_5U))
                             .rounded(px(radius::MD))
                             .bg(rgb(palette.s2))
@@ -783,7 +784,7 @@ impl SchedulePane {
                     .child(
                         div()
                             .id("schedule-new-btn")
-                            .h(px(30.0))
+                            .h(px(space::legacy::PX30))
                             .px(px(space::legacy::PX11))
                             .rounded(px(radius::MD))
                             .bg(cta_bg)
@@ -1180,7 +1181,7 @@ impl SchedulePane {
                                 .gap(px(space::S3U))
                                 .child(
                                     div()
-                                        .w(px(46.0))
+                                        .w(px(space::legacy::PX46))
                                         .flex_shrink_0()
                                         .font_family(MONO_FONT_FAMILY)
                                         .text_size(px(type_scale::legacy::T13))
@@ -1569,7 +1570,7 @@ impl SchedulePane {
                             .min_w_0()
                             .child(
                                 div()
-                                    .size(px(6.0))
+                                    .size(px(space::S1_5U))
                                     .flex_shrink_0()
                                     .rounded_full()
                                     .bg(rgb(palette.tone_hex(tone))),
@@ -1661,8 +1662,8 @@ impl SchedulePane {
         header = header.child(
             div()
                 .id("schedule-upcoming-refresh")
-                .w(px(24.0))
-                .h(px(24.0))
+                .w(px(component_size::AVATAR_SM))
+                .h(px(component_size::AVATAR_SM))
                 .rounded(px(radius::SM))
                 .bg(rgb(palette.s2))
                 .hover(|s| s.bg(rgb(palette.s3)))
@@ -1695,7 +1696,7 @@ impl SchedulePane {
                 .gap(px(space::S2_5U))
                 .child(
                     div()
-                        .size(px(36.0))
+                        .size(px(space::legacy::PX36))
                         .rounded(px(radius::MD))
                         .bg(rgb(palette.s2))
                         .border_1()
@@ -2061,7 +2062,7 @@ impl SchedulePane {
                                         .child(
                                             div()
                                                 .mt(px(space::legacy::PX5))
-                                                .size(px(7.0))
+                                                .size(px(space::legacy::PX7))
                                                 .flex_shrink_0()
                                                 .rounded_full()
                                                 .bg(rgb(dot_hex)),
@@ -2306,9 +2307,9 @@ impl SchedulePane {
             .child(header)
             .child(body);
         if compact_stack {
-            sidebar = sidebar.w_full().h(px(190.0)).flex_shrink_0();
+            sidebar = sidebar.w_full().h(px(dim::legacy::D190)).flex_shrink_0();
         } else {
-            sidebar = sidebar.w(px(280.0)).flex_shrink_0();
+            sidebar = sidebar.w(px(dim::legacy::D280)).flex_shrink_0();
         }
         sidebar
     }

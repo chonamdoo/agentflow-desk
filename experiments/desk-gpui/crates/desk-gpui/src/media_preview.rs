@@ -1,3 +1,4 @@
+use crate::theme::{dim};
 use std::collections::{HashMap, HashSet};
 use std::fs::File;
 use std::io::{Cursor, Read};
@@ -21,8 +22,8 @@ pub const MAX_IMAGE_DIMENSION: u32 = 8192;
 pub const MAX_DECODE_ALLOC_BYTES: u64 = 256 * 1024 * 1024;
 pub const MAX_CACHED_IMAGES: usize = 32;
 pub const MAX_CACHED_DECODED_BYTES: usize = 128 * 1024 * 1024;
-pub const INLINE_THUMB_CARD_WIDTH_PX: f32 = 196.0;
-pub const INLINE_THUMB_STAGE_HEIGHT_PX: f32 = 124.0;
+pub const INLINE_THUMB_CARD_WIDTH_PX: f32 = dim::legacy::D196;
+pub const INLINE_THUMB_STAGE_HEIGHT_PX: f32 = dim::legacy::D124;
 pub const IMAGE_PREVIEW_PANE_WIDTH_PX: f32 = 440.0;
 pub const MIN_CHAT_COLUMN_WIDTH_PX: f32 = 320.0;
 pub const MIN_RIGHT_DRAWER_SIDE_WIDTH_PX: f32 = 260.0;
@@ -1079,7 +1080,7 @@ pub fn render_chat_image_gallery_observed(
                             )
                             .child(
                                 div()
-                                    .min_w(px(60.0))
+                                    .min_w(px(space::legacy::PX60))
                                     .max_w_full()
                                     .flex()
                                     .items_center()
@@ -1210,7 +1211,7 @@ pub fn render_chat_loopback_links(
             ))
             .child(
                 div()
-                    .min_w(px(60.0))
+                    .min_w(px(space::legacy::PX60))
                     .max_w_full()
                     .truncate()
                     .child(display_label),
@@ -1352,7 +1353,7 @@ pub fn render_image_preview_panel_observed(
     header_controls = header_controls.child(
         div()
             .id("image-preview-close")
-            .size(px(26.0))
+            .size(px(space::legacy::PX26))
             .rounded(px(radius::SM))
             .bg(rgb(palette.s2))
             .border_1()
@@ -1411,7 +1412,7 @@ pub fn render_image_preview_panel_observed(
             .into_any_element(),
         Some((item, Err(err))) => div()
             .w_full()
-            .max_w(px(320.0))
+            .max_w(px(dim::legacy::D320))
             .p(px(space::S4U))
             .rounded(px(radius::LG))
             .bg(rgb(palette.s1))
@@ -1546,7 +1547,7 @@ pub fn render_image_preview_panel_observed(
                 div()
                     .id(("image-preview-pill", ix))
                     .flex_shrink_0()
-                    .max_w(px(140.0))
+                    .max_w(px(dim::legacy::D140))
                     .px(px(space::S2U))
                     .py(px(space::S1U))
                     .rounded(px(radius::SM))
@@ -1580,7 +1581,7 @@ pub fn render_image_preview_panel_observed(
                 .block()
                 .w_full()
                 .min_w_0()
-                .max_h(px(88.0))
+                .max_h(px(dim::legacy::D88))
                 .overflow_y_scroll()
                 .child(picker_strip),
         );

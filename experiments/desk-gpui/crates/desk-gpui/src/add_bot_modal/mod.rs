@@ -1,3 +1,4 @@
+use crate::theme::{component_size, dim};
 use std::collections::HashSet;
 use std::ops::Range;
 use std::rc::Rc;
@@ -3490,10 +3491,10 @@ impl EntityInputHandler for AddBotModal {
         let idx = self.state.active_field.index();
         let (bounds, caret_x) = (self.field_bounds[idx], self.field_caret_x[idx]);
         let base = bounds.unwrap_or(element_bounds);
-        let x = caret_x.unwrap_or_else(|| base.left() + px(12.0));
+        let x = caret_x.unwrap_or_else(|| base.left() + px(space::S3U));
         Some(Bounds::new(
-            gpui::point(x, base.top() + px(9.0)),
-            size(px(12.0), px(20.0)),
+            gpui::point(x, base.top() + px(space::legacy::PX9)),
+            size(px(space::S3U), px(space::S5U)),
         ))
     }
 
@@ -3562,7 +3563,7 @@ impl gpui::Element for BotFieldInputHook {
     ) -> (gpui::LayoutId, Self::RequestLayoutState) {
         let mut style = gpui::Style::default();
         style.size.width = gpui::relative(1.0).into();
-        style.size.height = px(self.pad_y * 2.0 + 18.0).into();
+        style.size.height = px(self.pad_y * space::S0_5U + space::legacy::PX18).into();
         (window.request_layout(style, [], cx), ())
     }
 
@@ -4111,7 +4112,7 @@ impl AddBotModal {
             .on_action(cx.listener(Self::on_paste))
             .on_key_down(cx.listener(Self::on_key_down))
             .w_full()
-            .max_w(px(560.0))
+            .max_w(px(dim::legacy::D560))
             .max_h_full()
             .overflow_hidden()
             .rounded(px(radius::XXL))
@@ -4566,7 +4567,7 @@ impl AddBotModal {
                                             .child(status_line),
                                     ),
                             )
-                            .child(div().size(px(6.0)).rounded_full().bg(rgb(pip_hex))),
+                            .child(div().size(px(space::S1_5U)).rounded_full().bg(rgb(pip_hex))),
                     );
                 }
             }
@@ -4778,7 +4779,7 @@ impl AddBotModal {
             left_items,
         );
         let left_col = div()
-            .w(px(292.0))
+            .w(px(dim::legacy::D292))
             .flex_shrink_0()
             .h_full()
             .min_h_0()
@@ -4847,8 +4848,8 @@ impl AddBotModal {
             .on_key_down(cx.listener(Self::on_key_down))
             .on_mouse_down(MouseButton::Left, cx.listener(Self::on_mouse_down))
             .w_full()
-            .max_w(px(800.0))
-            .h(px(680.0))
+            .max_w(px(dim::legacy::D800))
+            .h(px(dim::legacy::D680))
             .max_h_full()
             .overflow_hidden()
             .rounded(px(radius::XXL))
@@ -4893,7 +4894,7 @@ impl AddBotModal {
                             )
                             .child(
                                 div()
-                                    .min_w(px(140.0))
+                                    .min_w(px(dim::legacy::D140))
                                     .max_w_full()
                                     .flex_1()
                                     .text_size(px(type_scale::XS2))
@@ -5169,7 +5170,7 @@ impl AddBotModal {
                                             .child(
                                                 div()
                                                     .flex_shrink_0()
-                                                    .size(px(6.0))
+                                                    .size(px(space::S1_5U))
                                                     .rounded_full()
                                                     .bg(rgb(dot_color)),
                                             )
@@ -5857,7 +5858,7 @@ impl AddBotModal {
             avatar_selector_row = avatar_selector_row.child(
                 div()
                     .id(("add-bot-avatar-preset", idx))
-                    .size(px(34.0))
+                    .size(px(component_size::CONTROL_MD))
                     .flex_shrink_0()
                     .rounded_full()
                     .bg(if active {
@@ -5896,7 +5897,7 @@ impl AddBotModal {
         avatar_selector_row = avatar_selector_row.child(
             div()
                 .id("add-bot-upload-avatar")
-                .h(px(34.0))
+                .h(px(component_size::CONTROL_MD))
                 .flex_shrink_0()
                 .px(px(space::S3U))
                 .rounded_full()
@@ -5978,9 +5979,9 @@ impl AddBotModal {
                             .child(
                                 div()
                                     .absolute()
-                                    .right(px(-2.0))
-                                    .bottom(px(-2.0))
-                                    .size(px(18.0))
+                                    .right(px(-space::S0_5U))
+                                    .bottom(px(-space::S0_5U))
+                                    .size(px(space::legacy::PX18))
                                     .rounded_full()
                                     .bg(rgb(palette.s2))
                                     .border_1()
@@ -6456,8 +6457,8 @@ impl AddBotModal {
             .on_key_down(cx.listener(Self::on_key_down))
             .on_mouse_down(MouseButton::Left, cx.listener(Self::on_mouse_down))
             .w_full()
-            .max_w(px(680.0))
-            .h(px(680.0))
+            .max_w(px(dim::legacy::D680))
+            .h(px(dim::legacy::D680))
             .max_h_full()
             .overflow_hidden()
             .rounded(px(radius::XXL))
@@ -6571,7 +6572,7 @@ impl AddBotModal {
                         .gap(px(space::S2_5U))
                         .child(
                             div()
-                                .min_w(px(120.0))
+                                .min_w(px(dim::legacy::D120))
                                 .max_w_full()
                                 .truncate()
                                 .text_size(px(type_scale::XS2))
@@ -7396,8 +7397,8 @@ impl AddBotModal {
             .on_action(cx.listener(Self::on_paste))
             .on_key_down(cx.listener(Self::on_key_down))
             .w_full()
-            .max_w(px(620.0))
-            .h(px(620.0))
+            .max_w(px(dim::legacy::D620))
+            .h(px(dim::legacy::D620))
             .max_h_full()
             .overflow_hidden()
             .rounded(px(radius::XXL))
@@ -7548,7 +7549,7 @@ impl AddBotModal {
             .on_key_down(cx.listener(Self::on_key_down))
             .on_mouse_down(MouseButton::Left, cx.listener(Self::on_mouse_down))
             .w_full()
-            .max_w(px(720.0))
+            .max_w(px(dim::legacy::D720))
             .max_h_full()
             .overflow_hidden()
             .rounded(px(radius::XXL))
@@ -7747,7 +7748,7 @@ impl AddBotModal {
             .child(
                 div()
                     .flex_1()
-                    .min_w(px(180.0))
+                    .min_w(px(dim::legacy::D180))
                     .flex()
                     .flex_wrap()
                     .items_center()
@@ -7769,7 +7770,7 @@ impl AddBotModal {
                     })
                     .child(
                         div()
-                            .min_w(px(120.0))
+                            .min_w(px(dim::legacy::D120))
                             .flex_1()
                             .text_size(px(type_scale::XS2))
                             .text_color(rgb(palette.fg3))
@@ -7885,7 +7886,7 @@ impl AddBotModal {
                 div()
                     .id(("add-room-mode", ix))
                     .flex_1()
-                    .min_w(px(140.0))
+                    .min_w(px(dim::legacy::D140))
                     .p(px(space::S2_5U))
                     .rounded(px(radius::LG))
                     .bg(if active {
@@ -8288,7 +8289,7 @@ impl AddBotModal {
             .on_key_down(cx.listener(Self::on_key_down))
             .on_mouse_down(MouseButton::Left, cx.listener(Self::on_mouse_down))
             .w_full()
-            .max_w(px(680.0))
+            .max_w(px(dim::legacy::D680))
             .max_h_full()
             .overflow_hidden()
             .rounded(px(radius::XXL))

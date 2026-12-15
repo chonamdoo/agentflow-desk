@@ -1,3 +1,4 @@
+use crate::theme::dim;
 use std::sync::{Arc, Mutex};
 
 use desk_protocol::{
@@ -826,7 +827,7 @@ impl HealthStudioPane {
     ) -> Stateful<Div> {
         card_surface_flat(palette)
             .id(id)
-            .min_w(px(140.0))
+            .min_w(px(dim::legacy::D140))
             .flex_1()
             .p(px(space::S3U))
             .flex()
@@ -854,7 +855,7 @@ impl HealthStudioPane {
             )
             .child(
                 div()
-                    .min_w(px(80.0))
+                    .min_w(px(dim::legacy::D80))
                     .text_size(px(type_scale::XS3))
                     .line_height(px(type_scale::LH_XS3))
                     .text_color(rgb(palette.fg4))
@@ -872,7 +873,7 @@ impl HealthStudioPane {
         let fill_width_pct = (clamped * 100.0).round() as u32;
         div()
             .w_full()
-            .h(px(6.0))
+            .h(px(space::S1_5U))
             .rounded(px(radius::PILL))
             .bg(rgb(palette.s2))
             .overflow_hidden()
@@ -904,7 +905,7 @@ impl HealthStudioPane {
                     .gap(px(space::S2U))
                     .child(
                         div()
-                            .min_w(px(140.0))
+                            .min_w(px(dim::legacy::D140))
                             .flex_1()
                             .flex()
                             .flex_col()
@@ -1019,7 +1020,7 @@ impl HealthStudioPane {
             .gap(px(space::S2U))
             .child(
                 div()
-                    .min_w(px(160.0))
+                    .min_w(px(dim::legacy::D160))
                     .flex_1()
                     .flex()
                     .flex_col()
@@ -1310,7 +1311,7 @@ impl HealthStudioPane {
                 .child(icon_svg(IconName::Shield, 16.0, needs_fg))
                 .child(
                     div()
-                        .min_w(px(180.0))
+                        .min_w(px(dim::legacy::D180))
                         .flex_1()
                         .text_size(px(type_scale::XS2))
                         .line_height(px(type_scale::LH_UI))
@@ -1587,7 +1588,7 @@ impl HealthStudioPane {
                     .gap(px(space::S2U))
                     .child(
                         div()
-                            .min_w(px(160.0))
+                            .min_w(px(dim::legacy::D160))
                             .flex_1()
                             .flex()
                             .flex_col()
@@ -1863,7 +1864,7 @@ impl HealthStudioPane {
                             .gap(px(space::S1_5U))
                             .child(
                                 div()
-                                    .min_w(px(140.0))
+                                    .min_w(px(dim::legacy::D140))
                                     .flex_1()
                                     .text_size(px(type_scale::XS2))
                                     .font_weight(FontWeight::SEMIBOLD)
@@ -2075,7 +2076,7 @@ impl HealthStudioPane {
                     .gap(px(space::S2U))
                     .child(
                         div()
-                            .min_w(px(140.0))
+                            .min_w(px(dim::legacy::D140))
                             .flex_1()
                             .text_size(px(type_scale::XS2))
                             .text_color(rgb(palette.fg2))
@@ -2426,7 +2427,7 @@ impl HealthStudioPane {
                 .child(icon_svg(IconName::Shield, 16.0, run_fg))
                 .child(
                     div()
-                        .min_w(px(180.0))
+                        .min_w(px(dim::legacy::D180))
                         .flex_1()
                         .text_size(px(type_scale::XS2))
                         .line_height(px(type_scale::LH_UI))
@@ -2693,7 +2694,7 @@ impl Render for HealthStudioPane {
             .gap(px(space::S2_5U))
             .child(
                 div()
-                    .min_w(px(180.0))
+                    .min_w(px(dim::legacy::D180))
                     .flex_1()
                     .flex()
                     .flex_col()
@@ -2823,7 +2824,7 @@ impl Render for HealthStudioPane {
             .track_focus(&self.focus_handle)
             .size_full()
             .flex_1()
-            .min_w(px(320.0))
+            .min_w(px(dim::legacy::D320))
             .min_h_0()
             .flex()
             .flex_col()

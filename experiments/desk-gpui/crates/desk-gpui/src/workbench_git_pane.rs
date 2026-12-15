@@ -1,3 +1,4 @@
+use crate::theme::{component_size, dim};
 use std::collections::VecDeque;
 use std::ops::Range;
 use std::sync::Arc;
@@ -951,8 +952,8 @@ impl WorkbenchGitPane {
             .id(id)
             .w_full()
             .min_w_0()
-            .h(px(32.0))
-            .px(px(9.0))
+            .h(px(component_size::AVATAR_MD))
+            .px(px(space::legacy::PX9))
             .rounded(px(radius::MD))
             .bg(rgb(palette.sunk))
             .border_1()
@@ -998,147 +999,154 @@ impl WorkbenchGitPane {
         let (cta_bg, cta_fg) = primary_action_style(palette, !self.busy);
         let gh_connected = self.github_conn.as_ref().is_some_and(|c| c.connected);
 
-        let mut col = div().w_full().flex().flex_col().gap(px(10.0)).child(
-            div()
-                .w_full()
-                .p(px(10.0))
-                .rounded(px(radius::LG))
-                .bg(rgb(palette.surface_card))
-                .border_1()
-                .border_color(rgba(palette.border_subtle))
-                .flex()
-                .flex_col()
-                .gap(px(8.0))
-                .child(
-                    self.probe_children(
-                        "wb-git-hdr",
+        let mut col = div()
+            .w_full()
+            .flex()
+            .flex_col()
+            .gap(px(space::S2_5U))
+            .child(
+                div()
+                    .w_full()
+                    .p(px(space::S2_5U))
+                    .rounded(px(radius::LG))
+                    .bg(rgb(palette.surface_card))
+                    .border_1()
+                    .border_color(rgba(palette.border_subtle))
+                    .flex()
+                    .flex_col()
+                    .gap(px(space::S2U))
+                    .child(
+                        self.probe_children(
+                            "wb-git-hdr",
+                            div()
+                                .w_full()
+                                .flex()
+                                .flex_wrap()
+                                .items_center()
+                                .justify_between()
+                                .gap(px(space::S1_5U))
+                                .child(
+                                    div()
+                                        .min_w(px(space::S9U + space::S9U))
+                                        .max_w_full()
+                                        .flex_1()
+                                        .flex()
+                                        .flex_wrap()
+                                        .items_center()
+                                        .gap(px(space::S1_5U))
+                                        .child(
+                                            div()
+                                                .min_w(px(space::S9U))
+                                                .max_w_full()
+                                                .font_family(MONO_FONT_FAMILY)
+                                                .text_size(px(type_scale::XS2))
+                                                .font_weight(FontWeight::SEMIBOLD)
+                                                .text_color(rgb(palette.fg))
+                                                .truncate()
+                                                .child(branch.to_string()),
+                                        )
+                                        .child(
+                                            div()
+                                                .flex_shrink_0()
+                                                .font_family(MONO_FONT_FAMILY)
+                                                .text_size(px(type_scale::XS3))
+                                                .text_color(rgb(palette.fg3))
+                                                .whitespace_nowrap()
+                                                .child(format!(
+                                                    "↑{ahead} ↓{behind} · 변경 {changed}"
+                                                )),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .id("wb-force-lease-toggle")
+                                        .flex_shrink_0()
+                                        .px(px(space::S2U))
+                                        .py(px(space::legacy::PX2_5))
+                                        .rounded(px(radius::PILL))
+                                        .bg(rgb(palette.s2))
+                                        .border_1()
+                                        .border_color(if self.force_with_lease {
+                                            palette.active_border()
+                                        } else {
+                                            rgba(palette.line)
+                                        })
+                                        .text_size(px(type_scale::XS3))
+                                        .text_color(rgb(if self.force_with_lease {
+                                            palette.needs
+                                        } else {
+                                            palette.fg3
+                                        }))
+                                        .whitespace_nowrap()
+                                        .cursor_pointer()
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.force_with_lease = !this.force_with_lease;
+                                            cx.notify();
+                                        }))
+                                        .child(if self.force_with_lease {
+                                            "force-with-lease: 켜짐"
+                                        } else {
+                                            "force-with-lease"
+                                        }),
+                                ),
+                        ),
+                    )
+                    .child(self.render_input_box(
+                        "wb-commit-msg",
+                        WbField::CommitMsg,
+                        "커밋 메시지 입력",
+                        window,
+                        palette,
+                        cx,
+                    ))
+                    .child(
                         div()
                             .w_full()
                             .flex()
                             .flex_wrap()
                             .items_center()
-                            .justify_between()
+                            .justify_end()
                             .gap(px(space::S1_5U))
                             .child(
                                 div()
-                                    .min_w(px(space::S9U + space::S9U))
-                                    .max_w_full()
-                                    .flex_1()
-                                    .flex()
-                                    .flex_wrap()
-                                    .items_center()
-                                    .gap(px(space::S1_5U))
-                                    .child(
-                                        div()
-                                            .min_w(px(space::S9U))
-                                            .max_w_full()
-                                            .font_family(MONO_FONT_FAMILY)
-                                            .text_size(px(type_scale::XS2))
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .text_color(rgb(palette.fg))
-                                            .truncate()
-                                            .child(branch.to_string()),
-                                    )
-                                    .child(
-                                        div()
-                                            .flex_shrink_0()
-                                            .font_family(MONO_FONT_FAMILY)
-                                            .text_size(px(type_scale::XS3))
-                                            .text_color(rgb(palette.fg3))
-                                            .whitespace_nowrap()
-                                            .child(format!("↑{ahead} ↓{behind} · 변경 {changed}")),
-                                    ),
+                                    .id("wb-git-commit-btn")
+                                    .px(px(space::S2_5U))
+                                    .py(px(space::legacy::PX5))
+                                    .rounded(px(radius::MD))
+                                    .bg(cta_bg)
+                                    .text_color(cta_fg)
+                                    .text_size(px(type_scale::XS2))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .whitespace_nowrap()
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(|this, _, _, cx| this.git_commit(cx)))
+                                    .child("커밋 (Stage All)"),
                             )
                             .child(
                                 div()
-                                    .id("wb-force-lease-toggle")
-                                    .flex_shrink_0()
-                                    .px(px(space::S2U))
-                                    .py(px(space::legacy::PX2_5))
-                                    .rounded(px(radius::PILL))
+                                    .id("wb-git-push-btn")
+                                    .px(px(space::S2_5U))
+                                    .py(px(space::legacy::PX5))
+                                    .rounded(px(radius::MD))
                                     .bg(rgb(palette.s2))
+                                    .hover(|s| s.bg(rgb(palette.s3)))
                                     .border_1()
-                                    .border_color(if self.force_with_lease {
-                                        palette.active_border()
-                                    } else {
-                                        rgba(palette.line)
-                                    })
-                                    .text_size(px(type_scale::XS3))
-                                    .text_color(rgb(if self.force_with_lease {
-                                        palette.needs
-                                    } else {
-                                        palette.fg3
-                                    }))
+                                    .border_color(rgba(palette.line2))
+                                    .text_size(px(type_scale::XS2))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(rgb(palette.fg))
                                     .whitespace_nowrap()
                                     .cursor_pointer()
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.force_with_lease = !this.force_with_lease;
-                                        cx.notify();
-                                    }))
-                                    .child(if self.force_with_lease {
-                                        "force-with-lease: 켜짐"
-                                    } else {
-                                        "force-with-lease"
-                                    }),
+                                    .on_click(cx.listener(|this, _, _, cx| this.git_push(cx)))
+                                    .child("원격 푸시"),
                             ),
                     ),
-                )
-                .child(self.render_input_box(
-                    "wb-commit-msg",
-                    WbField::CommitMsg,
-                    "커밋 메시지 입력",
-                    window,
-                    palette,
-                    cx,
-                ))
-                .child(
-                    div()
-                        .w_full()
-                        .flex()
-                        .flex_wrap()
-                        .items_center()
-                        .justify_end()
-                        .gap(px(6.0))
-                        .child(
-                            div()
-                                .id("wb-git-commit-btn")
-                                .px(px(10.0))
-                                .py(px(5.0))
-                                .rounded(px(radius::MD))
-                                .bg(cta_bg)
-                                .text_color(cta_fg)
-                                .text_size(px(type_scale::XS2))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .whitespace_nowrap()
-                                .cursor_pointer()
-                                .on_click(cx.listener(|this, _, _, cx| this.git_commit(cx)))
-                                .child("커밋 (Stage All)"),
-                        )
-                        .child(
-                            div()
-                                .id("wb-git-push-btn")
-                                .px(px(10.0))
-                                .py(px(5.0))
-                                .rounded(px(radius::MD))
-                                .bg(rgb(palette.s2))
-                                .hover(|s| s.bg(rgb(palette.s3)))
-                                .border_1()
-                                .border_color(rgba(palette.line2))
-                                .text_size(px(type_scale::XS2))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(rgb(palette.fg))
-                                .whitespace_nowrap()
-                                .cursor_pointer()
-                                .on_click(cx.listener(|this, _, _, cx| this.git_push(cx)))
-                                .child("원격 푸시"),
-                        ),
-                ),
-        );
+            );
 
         col = col.child(
             div()
                 .w_full()
-                .p(px(10.0))
+                .p(px(space::S2_5U))
                 .rounded(px(radius::LG))
                 .bg(rgb(palette.surface_card))
                 .border_1()
@@ -1147,13 +1155,13 @@ impl WorkbenchGitPane {
                 .flex_wrap()
                 .items_center()
                 .justify_between()
-                .gap(px(6.0))
+                .gap(px(space::S1_5U))
                 .child(
                     div()
                         .flex()
                         .flex_wrap()
                         .items_center()
-                        .gap(px(6.0))
+                        .gap(px(space::S1_5U))
                         .child(
                             div()
                                 .text_size(px(type_scale::UI))
@@ -1182,15 +1190,15 @@ impl WorkbenchGitPane {
                 .child(
                     div()
                         .id("wb-gh-sync-btn")
-                        .px(px(9.0))
-                        .py(px(4.5))
+                        .px(px(space::legacy::PX9))
+                        .py(px(space::legacy::PX4_5))
                         .rounded(px(radius::SM))
                         .bg(rgb(palette.s2))
                         .border_1()
                         .border_color(rgba(palette.line))
                         .flex()
                         .items_center()
-                        .gap(px(4.0))
+                        .gap(px(space::S1U))
                         .text_size(px(type_scale::XS2))
                         .text_color(rgb(palette.fg))
                         .whitespace_nowrap()
@@ -1216,7 +1224,7 @@ impl WorkbenchGitPane {
             col = col.child(
                 div()
                     .w_full()
-                    .p(px(14.0))
+                    .p(px(space::S3_5U))
                     .rounded(px(radius::MD))
                     .bg(rgb(palette.surface_card))
                     .border_1()
@@ -1234,7 +1242,7 @@ impl WorkbenchGitPane {
                     div()
                         .id(("wb-pr-row", ix))
                         .w_full()
-                        .p(px(10.0))
+                        .p(px(space::S2_5U))
                         .rounded(px(radius::MD))
                         .bg(rgb(palette.surface_card))
                         .border_1()
@@ -1243,20 +1251,20 @@ impl WorkbenchGitPane {
                         .flex_wrap()
                         .items_center()
                         .justify_between()
-                        .gap(px(6.0))
+                        .gap(px(space::S1_5U))
                         .child(
                             div()
                                 .min_w_0()
                                 .flex_1()
                                 .flex()
                                 .flex_col()
-                                .gap(px(2.0))
+                                .gap(px(space::S0_5U))
                                 .child(
                                     div()
                                         .flex()
                                         .flex_wrap()
                                         .items_center()
-                                        .gap(px(6.0))
+                                        .gap(px(space::S1_5U))
                                         .child(
                                             status_pill(palette, "•", label, tone).flex_shrink_0(),
                                         )
@@ -1282,8 +1290,8 @@ impl WorkbenchGitPane {
                             d.child(
                                 div()
                                     .id(("wb-pr-merge", ix))
-                                    .px(px(8.0))
-                                    .py(px(4.0))
+                                    .px(px(space::S2U))
+                                    .py(px(space::S1U))
                                     .rounded(px(radius::SM))
                                     .bg(palette.tint_bg(palette.merged))
                                     .border_1()
@@ -1317,20 +1325,22 @@ impl WorkbenchGitPane {
                     .flex()
                     .flex_wrap()
                     .items_center()
-                    .gap(px(6.0))
-                    .child(div().min_w(px(160.0)).flex_1().child(self.render_input_box(
-                        "wb-issue-title",
-                        WbField::IssueTitle,
-                        "새 이슈 제목 입력",
-                        window,
-                        palette,
-                        cx,
-                    )))
+                    .gap(px(space::S1_5U))
+                    .child(div().min_w(px(dim::legacy::D160)).flex_1().child(
+                        self.render_input_box(
+                            "wb-issue-title",
+                            WbField::IssueTitle,
+                            "새 이슈 제목 입력",
+                            window,
+                            palette,
+                            cx,
+                        ),
+                    ))
                     .child(
                         div()
                             .id("wb-issue-create-btn")
-                            .px(px(10.0))
-                            .py(px(6.0))
+                            .px(px(space::S2_5U))
+                            .py(px(space::S1_5U))
                             .rounded(px(radius::MD))
                             .bg(rgb(palette.s2))
                             .border_1()
@@ -1350,7 +1360,7 @@ impl WorkbenchGitPane {
                 div()
                     .id(("wb-issue-row", ix))
                     .w_full()
-                    .p(px(9.0))
+                    .p(px(space::legacy::PX9))
                     .rounded(px(radius::MD))
                     .bg(rgb(palette.surface_card))
                     .border_1()
@@ -1358,7 +1368,7 @@ impl WorkbenchGitPane {
                     .flex()
                     .flex_wrap()
                     .items_center()
-                    .gap(px(6.0))
+                    .gap(px(space::S1_5U))
                     .child(
                         status_pill(
                             palette,
@@ -1409,7 +1419,7 @@ impl WorkbenchGitPane {
                     .w_full()
                     .font_family(MONO_FONT_FAMILY)
                     .text_size(px(type_scale::XS2))
-                    .line_height(px(16.0))
+                    .line_height(px(type_scale::legacy::LH_16))
                     .text_color(rgb(palette.fg2))
                     .child(if line.is_empty() {
                         " ".to_string()
@@ -1425,7 +1435,7 @@ impl WorkbenchGitPane {
             .min_h_0()
             .flex()
             .flex_col()
-            .gap(px(8.0))
+            .gap(px(space::S2U))
             .child(
                 div()
                     .w_full()
@@ -1434,13 +1444,13 @@ impl WorkbenchGitPane {
                     .flex_wrap()
                     .items_center()
                     .justify_between()
-                    .gap(px(6.0))
+                    .gap(px(space::S1_5U))
                     .child(
                         div()
                             .flex()
                             .flex_wrap()
                             .items_center()
-                            .gap(px(6.0))
+                            .gap(px(space::S1_5U))
                             .child(
                                 status_pill(
                                     palette,
@@ -1485,8 +1495,8 @@ impl WorkbenchGitPane {
                                     div()
                                         .id("wb-pty-new-btn")
                                         .flex_shrink_0()
-                                        .px(px(9.0))
-                                        .py(px(4.5))
+                                        .px(px(space::legacy::PX9))
+                                        .py(px(space::legacy::PX4_5))
                                         .rounded(px(radius::SM))
                                         .bg(cta_bg)
                                         .text_color(cta_fg)
@@ -1503,8 +1513,8 @@ impl WorkbenchGitPane {
                                     div()
                                         .id("wb-pty-clear-btn")
                                         .flex_shrink_0()
-                                        .px(px(8.0))
-                                        .py(px(4.5))
+                                        .px(px(space::S2U))
+                                        .py(px(space::legacy::PX4_5))
                                         .rounded(px(radius::SM))
                                         .bg(rgb(palette.s2))
                                         .border_1()
@@ -1588,7 +1598,7 @@ impl WorkbenchGitPane {
                     .id("wb-pty-surface")
                     .flex_1()
                     .min_w_0()
-                    .min_h(px(180.0))
+                    .min_h(px(dim::legacy::D180))
                     .rounded(px(radius::MD))
                     .bg(rgb(palette.sunk))
                     .border_1()
@@ -1618,20 +1628,22 @@ impl WorkbenchGitPane {
                     .flex()
                     .flex_wrap()
                     .items_center()
-                    .gap(px(6.0))
-                    .child(div().min_w(px(160.0)).flex_1().child(self.render_input_box(
-                        "wb-pty-cmd-input",
-                        WbField::TerminalLine,
-                        "명령어 입력 후 Enter (또는 위 터미널 클릭해 직접 키 입력)",
-                        window,
-                        palette,
-                        cx,
-                    )))
+                    .gap(px(space::S1_5U))
+                    .child(div().min_w(px(dim::legacy::D160)).flex_1().child(
+                        self.render_input_box(
+                            "wb-pty-cmd-input",
+                            WbField::TerminalLine,
+                            "명령어 입력 후 Enter (또는 위 터미널 클릭해 직접 키 입력)",
+                            window,
+                            palette,
+                            cx,
+                        ),
+                    ))
                     .child(
                         div()
                             .id("wb-pty-send-btn")
-                            .px(px(10.0))
-                            .py(px(6.0))
+                            .px(px(space::S2_5U))
+                            .py(px(space::S1_5U))
                             .rounded(px(radius::MD))
                             .bg(rgb(palette.s2))
                             .border_1()
@@ -1740,10 +1752,10 @@ impl EntityInputHandler for WorkbenchGitPane {
     ) -> Option<Bounds<Pixels>> {
         let ix = self.active_field.map(Self::field_index).unwrap_or(0);
         let base = self.field_bounds[ix].unwrap_or(element_bounds);
-        let x = self.field_caret_x[ix].unwrap_or_else(|| base.left() + px(4.0));
+        let x = self.field_caret_x[ix].unwrap_or_else(|| base.left() + px(space::S1U));
         Some(Bounds::new(
-            gpui::point(x, base.top() + px(4.0)),
-            size(px(12.0), px(20.0)),
+            gpui::point(x, base.top() + px(space::S1U)),
+            size(px(space::S3U), px(space::S5U)),
         ))
     }
 
@@ -1772,21 +1784,21 @@ impl Render for WorkbenchGitPane {
         let mut tab_row = div()
             .w_full()
             .flex_shrink_0()
-            .px(px(10.0))
-            .py(px(8.0))
+            .px(px(space::S2_5U))
+            .py(px(space::S2U))
             .border_b_1()
             .border_color(rgba(palette.line))
             .flex()
             .flex_wrap()
             .items_center()
-            .gap(px(6.0));
+            .gap(px(space::S1_5U));
         for (ix, tab) in WorkbenchSectionTab::ALL.into_iter().enumerate() {
             let active = self.active_tab == tab;
             tab_row = tab_row.child(
                 div()
                     .id(("wb-subtab", ix))
-                    .px(px(10.0))
-                    .py(px(4.0))
+                    .px(px(space::S2_5U))
+                    .py(px(space::S1U))
                     .rounded(px(radius::SM))
                     .bg(if active {
                         rgb(palette.s2)
@@ -1835,8 +1847,8 @@ impl Render for WorkbenchGitPane {
                 div()
                     .w_full()
                     .flex_shrink_0()
-                    .px(px(10.0))
-                    .py(px(6.0))
+                    .px(px(space::S2_5U))
+                    .py(px(space::S1_5U))
                     .bg(danger_bg)
                     .border_b_1()
                     .border_color(danger_border)
@@ -1849,8 +1861,8 @@ impl Render for WorkbenchGitPane {
                 div()
                     .w_full()
                     .flex_shrink_0()
-                    .px(px(10.0))
-                    .py(px(6.0))
+                    .px(px(space::S2_5U))
+                    .py(px(space::S1_5U))
                     .bg(palette.tint_bg(palette.done))
                     .border_b_1()
                     .border_color(palette.tint_border(palette.done))
@@ -1864,10 +1876,10 @@ impl Render for WorkbenchGitPane {
             WorkbenchSectionTab::GitAndGithub => {
                 let body = div()
                     .w_full()
-                    .p(px(10.0))
+                    .p(px(space::S2_5U))
                     .flex()
                     .flex_col()
-                    .gap(px(10.0))
+                    .gap(px(space::S2_5U))
                     .child(self.render_git_and_github_tab(window, palette, cx));
                 root.child(div().flex_1().min_w_0().min_h_0().flex().flex_col().child(
                     render_block_scroll_viewport("workbench-git-scroll", &self.main_scroll, body),
@@ -1879,7 +1891,7 @@ impl Render for WorkbenchGitPane {
                     .w_full()
                     .min_w_0()
                     .min_h_0()
-                    .p(px(10.0))
+                    .p(px(space::S2_5U))
                     .flex()
                     .flex_col()
                     .child(self.render_terminal_tab(window, palette, cx));
@@ -1930,7 +1942,7 @@ impl gpui::Element for WbFieldHook {
     ) -> (gpui::LayoutId, Self::RequestLayoutState) {
         let mut style = gpui::Style::default();
         style.size.width = gpui::relative(1.0).into();
-        style.size.height = px(22.0).into();
+        style.size.height = px(space::legacy::PX22).into();
         (window.request_layout(style, [], cx), ())
     }
 
@@ -1978,7 +1990,7 @@ impl gpui::Element for WbFieldHook {
                     background_color: Some(rgba(self.palette.ime_bg).into()),
                     underline: Some(UnderlineStyle {
                         color: Some(rgb(self.palette.term_cursor).into()),
-                        thickness: px(2.0),
+                        thickness: px(space::S0_5U),
                         wavy: false,
                     }),
                     strikethrough: None,
@@ -2006,7 +2018,7 @@ impl gpui::Element for WbFieldHook {
         }
         let shaped = window
             .text_system()
-            .shape_line(display, px(12.0), &runs, None);
+            .shape_line(display, px(space::S3U), &runs, None);
         let cursor_utf8 = if self.text.is_empty() {
             0
         } else {
@@ -2041,8 +2053,8 @@ impl gpui::Element for WbFieldHook {
         }
         window.with_content_mask(Some(ContentMask { bounds }), |window| {
             if let Some(line) = prepaint.take() {
-                let origin = gpui::point(bounds.left(), bounds.top() + px(2.0));
-                let _ = line.paint(origin, px(16.0), window, cx);
+                let origin = gpui::point(bounds.left(), bounds.top() + px(space::S0_5U));
+                let _ = line.paint(origin, px(space::S4U), window, cx);
                 if self.caret_visible {
                     let cursor_utf8 = if self.text.is_empty() {
                         0
@@ -2052,8 +2064,8 @@ impl gpui::Element for WbFieldHook {
                     let caret_x = bounds.left() + line.x_for_index(cursor_utf8);
                     window.paint_quad(gpui::fill(
                         Bounds::new(
-                            gpui::point(caret_x, bounds.top() + px(2.0)),
-                            size(px(1.5), px(16.0)),
+                            gpui::point(caret_x, bounds.top() + px(space::S0_5U)),
+                            size(px(space::legacy::PX1_5), px(space::S4U)),
                         ),
                         rgb(self.palette.term_cursor),
                     ));

@@ -1,3 +1,4 @@
+use crate::theme::{component_size, dim};
 use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap};
 use std::ops::Range;
@@ -33,8 +34,8 @@ actions!(desk_global_search, [GlobalSearchPaste]);
 
 const SEARCH_DEBOUNCE_MS: u64 = 220;
 const SEARCH_PAGE_LIMIT: u32 = 50;
-const MODAL_MAX_WIDTH_PX: f32 = 760.0;
-const MODAL_MAX_HEIGHT_PX: f32 = 580.0;
+const MODAL_MAX_WIDTH_PX: f32 = dim::legacy::D760;
+const MODAL_MAX_HEIGHT_PX: f32 = dim::legacy::D580;
 const SNIPPET_MAX_CHARS: usize = 180;
 
 /// Project metadata passed to [`GlobalSearchModal`] for filter chips and hit enrichment.
@@ -1635,10 +1636,10 @@ impl EntityInputHandler for GlobalSearchModal {
         _cx: &mut Context<Self>,
     ) -> Option<Bounds<Pixels>> {
         let base = self.input_bounds.unwrap_or(element_bounds);
-        let x = self.caret_x.unwrap_or_else(|| base.left() + px(4.0));
+        let x = self.caret_x.unwrap_or_else(|| base.left() + px(space::S1U));
         Some(Bounds::new(
-            gpui::point(x, base.top() + px(6.0)),
-            size(px(12.0), px(20.0)),
+            gpui::point(x, base.top() + px(space::S1_5U)),
+            size(px(space::S3U), px(space::S5U)),
         ))
     }
 
@@ -1692,7 +1693,7 @@ impl gpui::Element for SearchQueryInputHook {
     ) -> (gpui::LayoutId, Self::RequestLayoutState) {
         let mut style = gpui::Style::default();
         style.size.width = gpui::relative(1.0).into();
-        style.size.height = px(32.0).into();
+        style.size.height = px(space::S7U).into();
         (window.request_layout(style, [], cx), ())
     }
 
@@ -1741,7 +1742,7 @@ impl gpui::Element for SearchQueryInputHook {
                     background_color: Some(rgba(self.palette.ime_bg).into()),
                     underline: Some(UnderlineStyle {
                         color: Some(rgb(self.palette.term_cursor).into()),
-                        thickness: px(2.0),
+                        thickness: px(space::S0_5U),
                         wavy: false,
                     }),
                     strikethrough: None,
@@ -1768,22 +1769,23 @@ impl gpui::Element for SearchQueryInputHook {
                 strikethrough: None,
             }]
         };
-        let shaped = window
-            .text_system()
-            .shape_line(display, px(13.5), &runs, None);
+        let shaped =
+            window
+                .text_system()
+                .shape_line(display, px(space::legacy::PX13_5), &runs, None);
         let cursor_utf8 = if self.text.is_empty() {
             0
         } else {
             self.selected.end.min(self.text.len())
         };
         let raw_caret_x = shaped.x_for_index(cursor_utf8);
-        let max_visible_w = (bounds.size.width - px(8.0)).max(px(1.0));
+        let max_visible_w = (bounds.size.width - px(space::S2U)).max(px(space::legacy::PX1));
         let scroll_x = if raw_caret_x > max_visible_w {
             raw_caret_x - max_visible_w
         } else {
             px(0.0)
         };
-        let caret_x = bounds.left() + px(2.0) + raw_caret_x - scroll_x;
+        let caret_x = bounds.left() + px(space::S0_5U) + raw_caret_x - scroll_x;
         if let Some(modal) = &self.modal {
             modal.update(cx, |m, _| {
                 m.input_bounds = Some(bounds);
@@ -1812,7 +1814,10 @@ impl gpui::Element for SearchQueryInputHook {
             );
         }
         if let Some((line, scroll_x)) = prepaint.take() {
-            let origin = gpui::point(bounds.left() + px(2.0) - scroll_x, bounds.top() + px(6.0));
+            let origin = gpui::point(
+                bounds.left() + px(space::S0_5U) - scroll_x,
+                bounds.top() + px(space::S1_5U),
+            );
             if !self.text.is_empty() && !self.selected.is_empty() {
                 let s_start = self.selected.start.min(line.len());
                 let s_end = self.selected.end.min(line.len());
@@ -1821,13 +1826,16 @@ impl gpui::Element for SearchQueryInputHook {
                     let x1 = (origin.x + line.x_for_index(s_end)).min(bounds.right());
                     if x1 > x0 {
                         window.paint_quad(gpui::fill(
-                            Bounds::new(gpui::point(x0, origin.y), size(x1 - x0, px(19.0))),
+                            Bounds::new(
+                                gpui::point(x0, origin.y),
+                                size(x1 - x0, px(space::legacy::PX19)),
+                            ),
                             rgba(self.palette.text_selection_bg),
                         ));
                     }
                 }
             }
-            let _ = line.paint(origin, px(20.0), window, cx);
+            let _ = line.paint(origin, px(space::S5U), window, cx);
             if self.focused && self.blink_visible {
                 let cursor_utf8 = if self.text.is_empty() {
                     0
@@ -1835,7 +1843,7 @@ impl gpui::Element for SearchQueryInputHook {
                     self.selected.end.min(line.len())
                 };
                 let cx_pos = (origin.x + line.x_for_index(cursor_utf8))
-                    .clamp(bounds.left(), bounds.right() - px(2.0));
+                    .clamp(bounds.left(), bounds.right() - px(space::S0_5U));
                 window.paint_quad(gpui::fill(
                     Bounds::new(
                         gpui::point(cx_pos, origin.y + px(border::HAIRLINE)),
@@ -1914,7 +1922,7 @@ pub fn build_global_search_card_shell(
         .max_w(px(MODAL_MAX_WIDTH_PX))
         .h_full()
         .max_h(px(MODAL_MAX_HEIGHT_PX))
-        .min_h(px(260.0))
+        .min_h(px(dim::legacy::D260))
         .rounded(px(radius::XL))
         .bg(rgb(palette.s1))
         .border_1()
@@ -1983,7 +1991,7 @@ pub fn render_global_search_surface(
         Some((_, el)) => el,
         None => div()
             .w_full()
-            .h(px(32.0))
+            .h(px(component_size::AVATAR_MD))
             .flex()
             .items_center()
             .overflow_hidden()
@@ -2026,7 +2034,7 @@ pub fn render_global_search_surface(
 
     let mut close_btn = div()
         .id("global-search-close-btn")
-        .size(px(26.0))
+        .size(px(space::legacy::PX26))
         .rounded(px(radius::SM))
         .bg(rgb(palette.s2))
         .hover(|s| s.bg(rgb(palette.s3)))
@@ -2529,7 +2537,7 @@ fn render_hit_card(
         .gap(px(space::S1_5U))
         .child(
             div()
-                .min_w(px(140.0))
+                .min_w(px(dim::legacy::D140))
                 .max_w_full()
                 .flex_1()
                 .text_size(px(type_scale::UI))

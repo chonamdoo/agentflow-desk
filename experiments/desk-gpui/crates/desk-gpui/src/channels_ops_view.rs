@@ -1,3 +1,4 @@
+use crate::theme::{component_size, dim, opacity};
 use std::collections::HashMap;
 use std::ops::Range;
 use std::sync::{Arc, Mutex};
@@ -1454,7 +1455,7 @@ impl ChannelsOpsView {
         let click_key = key.clone();
         div()
             .flex_1()
-            .min_w(px(180.0))
+            .min_w(px(dim::legacy::D180))
             .flex()
             .flex_col()
             .gap(px(space::S1U))
@@ -1470,7 +1471,7 @@ impl ChannelsOpsView {
                     .id(id)
                     .w_full()
                     .min_w_0()
-                    .h(px(34.0))
+                    .h(px(component_size::CONTROL_MD))
                     .rounded(px(radius::MD))
                     .bg(rgb(palette.sunk))
                     .border_1()
@@ -1756,7 +1757,7 @@ impl ChannelsOpsView {
                         .child(
                             div()
                                 .flex_1()
-                                .min_w(px(200.0))
+                                .min_w(px(dim::legacy::D200))
                                 .flex()
                                 .flex_col()
                                 .gap(px(space::legacy::PX3))
@@ -1873,7 +1874,7 @@ impl ChannelsOpsView {
                         .child(
                             div()
                                 .flex_1()
-                                .min_w(px(200.0))
+                                .min_w(px(dim::legacy::D200))
                                 .flex()
                                 .flex_col()
                                 .gap(px(space::S1U))
@@ -2105,7 +2106,7 @@ impl ChannelsOpsView {
                         .child(
                             div()
                                 .flex_1()
-                                .min_w(px(180.0))
+                                .min_w(px(dim::legacy::D180))
                                 .flex()
                                 .flex_col()
                                 .gap(px(space::legacy::PX3))
@@ -2796,7 +2797,7 @@ impl ChannelsOpsView {
             col = col.child(
                 div()
                     .w_full()
-                    .max_w(px(860.0))
+                    .max_w(px(dim::legacy::D860))
                     .px(px(space::S3_5U))
                     .py(px(space::S2_5U))
                     .rounded(px(radius::LG))
@@ -2813,7 +2814,7 @@ impl ChannelsOpsView {
             col = col.child(
                 div()
                     .w_full()
-                    .max_w(px(860.0))
+                    .max_w(px(dim::legacy::D860))
                     .px(px(space::S3_5U))
                     .py(px(space::legacy::PX9))
                     .rounded(px(radius::LG))
@@ -2918,10 +2919,10 @@ impl EntityInputHandler for ChannelsOpsView {
             .active_field
             .as_ref()
             .and_then(|k| self.field_geometry.get(k).copied())
-            .unwrap_or((element_bounds, element_bounds.left() + px(10.0)));
+            .unwrap_or((element_bounds, element_bounds.left() + px(space::S2_5U)));
         Some(Bounds::new(
-            gpui::point(caret_x, bounds.top() + px(8.0)),
-            size(px(10.0), px(18.0)),
+            gpui::point(caret_x, bounds.top() + px(space::S2U)),
+            size(px(space::S2_5U), px(space::legacy::PX18)),
         ))
     }
 
@@ -2977,7 +2978,7 @@ fn render_small_pill(
         .whitespace_nowrap()
         .flex_shrink_0()
         .when(enabled, |d| d.cursor_pointer().on_click(on_click))
-        .when(!enabled, |d| d.opacity(0.45))
+        .when(!enabled, |d| d.opacity(opacity::MUTED))
         .child(label.to_string())
 }
 
@@ -3022,7 +3023,7 @@ impl gpui::Element for ChannelsTextInputHook {
     ) -> (gpui::LayoutId, Self::RequestLayoutState) {
         let mut style = gpui::Style::default();
         style.size.width = gpui::relative(1.0).into();
-        style.size.height = px(34.0).into();
+        style.size.height = px(space::legacy::PX34).into();
         (window.request_layout(style, [], cx), ())
     }
 
@@ -3071,7 +3072,7 @@ impl gpui::Element for ChannelsTextInputHook {
                     background_color: Some(rgba(self.palette.ime_bg).into()),
                     underline: Some(UnderlineStyle {
                         color: Some(rgb(self.palette.term_cursor).into()),
-                        thickness: px(2.0),
+                        thickness: px(space::S0_5U),
                         wavy: false,
                     }),
                     strikethrough: None,
@@ -3100,13 +3101,13 @@ impl gpui::Element for ChannelsTextInputHook {
         };
         let shaped = window
             .text_system()
-            .shape_line(display, px(12.0), &runs, None);
+            .shape_line(display, px(space::S3U), &runs, None);
         let cursor_utf8 = if clean.is_empty() {
             0
         } else {
             floor_char_boundary(&clean, self.selected.end)
         };
-        let caret_x = bounds.left() + px(10.0) + shaped.x_for_index(cursor_utf8);
+        let caret_x = bounds.left() + px(space::S2_5U) + shaped.x_for_index(cursor_utf8);
         let key = self.key.clone();
         self.view.update(cx, |view, _| {
             view.field_geometry.insert(key, (bounds, caret_x));
@@ -3134,8 +3135,11 @@ impl gpui::Element for ChannelsTextInputHook {
         }
         if let Some(line) = prepaint.take() {
             window.with_content_mask(Some(ContentMask { bounds }), |window| {
-                let origin = gpui::point(bounds.left() + px(10.0), bounds.top() + px(8.0));
-                let _ = line.paint(origin, px(18.0), window, cx);
+                let origin = gpui::point(
+                    bounds.left() + px(space::S2_5U),
+                    bounds.top() + px(space::S2U),
+                );
+                let _ = line.paint(origin, px(space::legacy::PX18), window, cx);
                 if self.is_active && self.focused {
                     let cursor_utf8 = if self.text.is_empty() {
                         0
@@ -3144,7 +3148,10 @@ impl gpui::Element for ChannelsTextInputHook {
                     };
                     let cx_pos = origin.x + line.x_for_index(cursor_utf8);
                     window.paint_quad(gpui::fill(
-                        Bounds::new(gpui::point(cx_pos, origin.y), size(px(2.0), px(16.0))),
+                        Bounds::new(
+                            gpui::point(cx_pos, origin.y),
+                            size(px(space::S0_5U), px(space::S4U)),
+                        ),
                         rgb(self.palette.term_cursor),
                     ));
                 }

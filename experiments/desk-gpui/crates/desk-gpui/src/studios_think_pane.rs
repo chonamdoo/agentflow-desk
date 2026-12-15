@@ -1,3 +1,4 @@
+use crate::theme::{dim};
 use std::ops::Range;
 use std::sync::Arc;
 
@@ -807,7 +808,7 @@ impl StudiosThinkPane {
                 .child(self.probe_children(
                     "st-top-left",
                     div()
-                        .min_w(px(180.0))
+                        .min_w(px(dim::legacy::D180))
                         .max_w_full()
                         .flex_1()
                         .flex()
@@ -953,7 +954,7 @@ impl StudiosThinkPane {
 
         div()
             .w_full()
-            .max_w(px(760.0))
+            .max_w(px(dim::legacy::D760))
             .mx_auto()
             .flex()
             .flex_col()
@@ -1081,7 +1082,7 @@ impl StudiosThinkPane {
                             .flex_wrap()
                             .items_center()
                             .gap(px(space::S2U))
-                            .child(div().min_w(px(180.0)).flex_1().child(self.render_input_box(
+                            .child(div().min_w(px(dim::legacy::D180)).flex_1().child(self.render_input_box(
                                 "st-studio-name",
                                 StField::StudioName,
                                 "스튜디오 이름",
@@ -1089,7 +1090,7 @@ impl StudiosThinkPane {
                                 palette,
                                 cx,
                             )))
-                            .child(div().min_w(px(120.0)).w(px(160.0)).child(self.render_input_box(
+                            .child(div().min_w(px(dim::legacy::D120)).w(px(dim::legacy::D160)).child(self.render_input_box(
                                 "st-studio-cat",
                                 StField::StudioCategory,
                                 "카테고리 (development 등)",
@@ -1225,7 +1226,7 @@ impl StudiosThinkPane {
                             .flex_wrap()
                             .items_center()
                             .gap(px(space::S2U))
-                            .child(div().min_w(px(180.0)).flex_1().child(self.render_input_box(
+                            .child(div().min_w(px(dim::legacy::D180)).flex_1().child(self.render_input_box(
                                 "st-deliv-title",
                                 StField::DeliverableTitle,
                                 "새 산출물 이름 또는 파일명",
@@ -1233,7 +1234,7 @@ impl StudiosThinkPane {
                                 palette,
                                 cx,
                             )))
-                            .child(div().min_w(px(120.0)).w(px(150.0)).child(self.render_input_box(
+                            .child(div().min_w(px(dim::legacy::D120)).w(px(dim::legacy::D150)).child(self.render_input_box(
                                 "st-reviewer",
                                 StField::ReviewerName,
                                 "검수자 이름",
@@ -1359,7 +1360,7 @@ impl StudiosThinkPane {
                     .flex_wrap()
                     .items_center()
                     .gap(px(space::S2U))
-                    .child(div().min_w(px(200.0)).flex_1().child(self.render_input_box(
+                    .child(div().min_w(px(dim::legacy::D200)).flex_1().child(self.render_input_box(
                         "st-recipe-title",
                         StField::RecipeTitle,
                         "새 스튜디오 레시피 제목",
@@ -1655,10 +1656,10 @@ impl EntityInputHandler for StudiosThinkPane {
     ) -> Option<Bounds<Pixels>> {
         let ix = self.active_field.map(Self::field_index).unwrap_or(0);
         let base = self.field_bounds[ix].unwrap_or(element_bounds);
-        let x = self.field_caret_x[ix].unwrap_or_else(|| base.left() + px(4.0));
+        let x = self.field_caret_x[ix].unwrap_or_else(|| base.left() + px(space::S1U));
         Some(Bounds::new(
-            gpui::point(x, base.top() + px(4.0)),
-            size(px(12.0), px(20.0)),
+            gpui::point(x, base.top() + px(space::S1U)),
+            size(px(space::S3U), px(space::S5U)),
         ))
     }
 
@@ -1686,7 +1687,7 @@ impl Render for StudiosThinkPane {
 
         let padded = div()
             .w_full()
-            .max_w(px(960.0))
+            .max_w(px(dim::legacy::D960))
             .flex()
             .flex_col()
             .gap(px(space::S3U))
@@ -1796,7 +1797,7 @@ impl gpui::Element for StFieldHook {
     ) -> (gpui::LayoutId, Self::RequestLayoutState) {
         let mut style = gpui::Style::default();
         style.size.width = gpui::relative(1.0).into();
-        style.size.height = px(24.0).into();
+        style.size.height = px(space::S6U).into();
         (window.request_layout(style, [], cx), ())
     }
 
@@ -1844,7 +1845,7 @@ impl gpui::Element for StFieldHook {
                     background_color: Some(rgba(self.palette.ime_bg).into()),
                     underline: Some(UnderlineStyle {
                         color: Some(rgb(self.palette.term_cursor).into()),
-                        thickness: px(2.0),
+                        thickness: px(space::S0_5U),
                         wavy: false,
                     }),
                     strikethrough: None,
@@ -1872,7 +1873,7 @@ impl gpui::Element for StFieldHook {
         }
         let shaped = window
             .text_system()
-            .shape_line(display, px(12.5), &runs, None);
+            .shape_line(display, px(space::legacy::PX12_5), &runs, None);
         let cursor_utf8 = if self.text.is_empty() {
             0
         } else {
@@ -1907,8 +1908,8 @@ impl gpui::Element for StFieldHook {
         }
         window.with_content_mask(Some(ContentMask { bounds }), |window| {
             if let Some(line) = prepaint.take() {
-                let origin = gpui::point(bounds.left(), bounds.top() + px(2.0));
-                let _ = line.paint(origin, px(18.0), window, cx);
+                let origin = gpui::point(bounds.left(), bounds.top() + px(space::S0_5U));
+                let _ = line.paint(origin, px(space::legacy::PX18), window, cx);
                 if self.caret_visible {
                     let cursor_utf8 = if self.text.is_empty() {
                         0
@@ -1918,8 +1919,8 @@ impl gpui::Element for StFieldHook {
                     let caret_x = bounds.left() + line.x_for_index(cursor_utf8);
                     window.paint_quad(gpui::fill(
                         Bounds::new(
-                            gpui::point(caret_x, bounds.top() + px(2.0)),
-                            size(px(1.5), px(18.0)),
+                            gpui::point(caret_x, bounds.top() + px(space::S0_5U)),
+                            size(px(space::legacy::PX1_5), px(space::legacy::PX18)),
                         ),
                         rgb(self.palette.term_cursor),
                     ));

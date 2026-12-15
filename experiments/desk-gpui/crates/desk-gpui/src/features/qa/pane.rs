@@ -1,3 +1,4 @@
+use crate::theme::dim;
 use std::collections::HashMap;
 use std::io::Cursor;
 use std::rc::Rc;
@@ -745,7 +746,7 @@ impl QaPane {
             .gap(px(space::S2_5U))
             .child(
                 div()
-                    .text_size(px(15.0))
+                    .text_size(px(type_scale::legacy::T15))
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(rgb(palette.fg))
                     .child("이 작업의 원격 PR 검증 요청이 없습니다"),
@@ -874,7 +875,7 @@ impl QaPane {
         let mut card = div()
             .relative()
             .flex_1()
-            .min_w(px(200.0))
+            .min_w(px(dim::legacy::D200))
             .max_w_full()
             .p(px(space::S4U))
             .rounded(px(radius::XL))
@@ -1318,7 +1319,7 @@ impl Render for QaPane {
                             .flex()
                             .items_center()
                             .gap(px(space::S2_5U))
-                            .min_w(px(140.0))
+                            .min_w(px(dim::legacy::D140))
                             .max_w_full()
                             .flex_grow()
                             .child(
@@ -1838,7 +1839,7 @@ impl Render for QaPane {
                         .bg(rgb(palette.s2))
                         .child(
                             div()
-                                .min_w(px(140.0))
+                                .min_w(px(dim::legacy::D140))
                                 .max_w_full()
                                 .flex_1()
                                 .flex()
@@ -1855,7 +1856,7 @@ impl Render for QaPane {
                                 )
                                 .child(
                                     div()
-                                        .min_w(px(140.0))
+                                        .min_w(px(dim::legacy::D140))
                                         .max_w_full()
                                         .flex_1()
                                         .text_size(px(type_scale::XS2))

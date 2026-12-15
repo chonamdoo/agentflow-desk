@@ -1,3 +1,4 @@
+use crate::theme::{component_size, dim};
 use std::cell::RefCell;
 use std::collections::{HashMap, VecDeque};
 use std::ops::Range;
@@ -2120,7 +2121,7 @@ impl SettingsPane {
             .child(
                 div()
                     .flex_1()
-                    .min_w(px(200.0))
+                    .min_w(px(dim::legacy::D200))
                     .flex()
                     .flex_col()
                     .gap(px(space::S0_5U))
@@ -2353,8 +2354,8 @@ impl SettingsPane {
         div()
             .id(spec.id)
             .w_full()
-            .min_w(px(140.0))
-            .h(px(34.0))
+            .min_w(px(dim::legacy::D140))
+            .h(px(component_size::CONTROL_MD))
             .overflow_hidden()
             .rounded(px(radius::MD))
             .bg(rgb(palette.s2))
@@ -2788,18 +2789,23 @@ impl SettingsPane {
                 .flex_wrap()
                 .items_center()
                 .gap(px(space::S2U))
-                .child(div().flex_1().min_w(px(220.0)).child(self.render_input_box(
-                    SettingsInputSpec {
-                        id: "settings-response-style-custom-input",
-                        field: SettingsTextField::ResponseStyleCustom,
-                        placeholder: "예: 초보자도 이해하기 쉽게 핵심부터 짧게 답변해 주세요.",
-                        masked: false,
-                    },
-                    palette,
-                    is_focused,
-                    caret_visible,
-                    cx,
-                )))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(dim::legacy::D220))
+                        .child(self.render_input_box(
+                        SettingsInputSpec {
+                            id: "settings-response-style-custom-input",
+                            field: SettingsTextField::ResponseStyleCustom,
+                            placeholder: "예: 초보자도 이해하기 쉽게 핵심부터 짧게 답변해 주세요.",
+                            masked: false,
+                        },
+                        palette,
+                        is_focused,
+                        caret_visible,
+                        cx,
+                    )),
+                )
                 .child(Self::render_action_button(
                     "settings-response-style-custom-apply",
                     "말투 적용",
@@ -2829,7 +2835,7 @@ impl SettingsPane {
                 .child(
                     div()
                         .flex_1()
-                        .min_w(px(180.0))
+                        .min_w(px(dim::legacy::D180))
                         .text_size(px(type_scale::XS2))
                         .text_color(if over_limit {
                             rgb(palette.failed)
@@ -3739,46 +3745,51 @@ impl SettingsPane {
                 custom_card = custom_card.child(existing);
             }
         }
-        custom_card = custom_card.child(
-            div()
-                .w_full()
-                .flex()
-                .flex_wrap()
-                .items_center()
-                .gap(px(space::S2U))
-                .child(div().flex_1().min_w(px(180.0)).child(self.render_input_box(
-                    SettingsInputSpec {
-                        id: "settings-custom-model-id",
-                        field: SettingsTextField::CustomModelId,
-                        placeholder: "모델 ID (예: claude-custom-1)",
-                        masked: false,
-                    },
-                    palette,
-                    is_focused,
-                    caret_visible,
-                    cx,
-                )))
-                .child(div().flex_1().min_w(px(140.0)).child(self.render_input_box(
-                    SettingsInputSpec {
-                        id: "settings-custom-model-label",
-                        field: SettingsTextField::CustomModelLabel,
-                        placeholder: "표시 이름 (선택)",
-                        masked: false,
-                    },
-                    palette,
-                    is_focused,
-                    caret_visible,
-                    cx,
-                )))
-                .child(Self::render_action_button(
-                    "settings-custom-model-add",
-                    "추가",
-                    true,
-                    palette,
-                    |this, _, cx| this.submit_custom_model(cx),
-                    cx,
-                )),
-        );
+        custom_card =
+            custom_card.child(
+                div()
+                    .w_full()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap(px(space::S2U))
+                    .child(div().flex_1().min_w(px(dim::legacy::D180)).child(
+                        self.render_input_box(
+                            SettingsInputSpec {
+                                id: "settings-custom-model-id",
+                                field: SettingsTextField::CustomModelId,
+                                placeholder: "모델 ID (예: claude-custom-1)",
+                                masked: false,
+                            },
+                            palette,
+                            is_focused,
+                            caret_visible,
+                            cx,
+                        ),
+                    ))
+                    .child(div().flex_1().min_w(px(dim::legacy::D140)).child(
+                        self.render_input_box(
+                            SettingsInputSpec {
+                                id: "settings-custom-model-label",
+                                field: SettingsTextField::CustomModelLabel,
+                                placeholder: "표시 이름 (선택)",
+                                masked: false,
+                            },
+                            palette,
+                            is_focused,
+                            caret_visible,
+                            cx,
+                        ),
+                    ))
+                    .child(Self::render_action_button(
+                        "settings-custom-model-add",
+                        "추가",
+                        true,
+                        palette,
+                        |this, _, cx| this.submit_custom_model(cx),
+                        cx,
+                    )),
+            );
         col = col.child(custom_card);
 
         let mut hosts_card = Self::render_section_card(
@@ -3808,34 +3819,37 @@ impl SettingsPane {
             }
             hosts_card = hosts_card.child(host_chips);
         }
-        hosts_card = hosts_card.child(
-            div()
-                .w_full()
-                .flex()
-                .flex_wrap()
-                .items_center()
-                .gap(px(space::S2U))
-                .child(div().flex_1().min_w(px(220.0)).child(self.render_input_box(
-                    SettingsInputSpec {
-                        id: "settings-http-host-input",
-                        field: SettingsTextField::HttpEndpointHost,
-                        placeholder: "예: api.example.com",
-                        masked: false,
-                    },
-                    palette,
-                    is_focused,
-                    caret_visible,
-                    cx,
-                )))
-                .child(Self::render_action_button(
-                    "settings-http-host-add",
-                    "호스트 추가",
-                    true,
-                    palette,
-                    |this, _, cx| this.submit_http_endpoint_host(cx),
-                    cx,
-                )),
-        );
+        hosts_card =
+            hosts_card.child(
+                div()
+                    .w_full()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap(px(space::S2U))
+                    .child(div().flex_1().min_w(px(dim::legacy::D220)).child(
+                        self.render_input_box(
+                            SettingsInputSpec {
+                                id: "settings-http-host-input",
+                                field: SettingsTextField::HttpEndpointHost,
+                                placeholder: "예: api.example.com",
+                                masked: false,
+                            },
+                            palette,
+                            is_focused,
+                            caret_visible,
+                            cx,
+                        ),
+                    ))
+                    .child(Self::render_action_button(
+                        "settings-http-host-add",
+                        "호스트 추가",
+                        true,
+                        palette,
+                        |this, _, cx| this.submit_http_endpoint_host(cx),
+                        cx,
+                    )),
+            );
         col = col.child(hosts_card);
 
         col
@@ -3901,7 +3915,7 @@ impl SettingsPane {
                 div()
                     .id(SharedString::from(format!("settings-autonomy-{lvl}")))
                     .flex_1()
-                    .min_w(px(220.0))
+                    .min_w(px(dim::legacy::D220))
                     .max_w_full()
                     .p(px(space::S3U))
                     .rounded(px(radius::LG))
@@ -3934,7 +3948,7 @@ impl SettingsPane {
                                 .child(
                                     div()
                                         .flex_1()
-                                        .min_w(px(140.0))
+                                        .min_w(px(dim::legacy::D140))
                                         .max_w_full()
                                         .text_size(px(type_scale::UI))
                                         .font_weight(FontWeight::SEMIBOLD)
@@ -4276,46 +4290,51 @@ impl SettingsPane {
             secrets_card = secrets_card.child(list_box);
         }
 
-        secrets_card = secrets_card.child(
-            div()
-                .w_full()
-                .flex()
-                .flex_wrap()
-                .items_center()
-                .gap(px(space::S2U))
-                .child(div().flex_1().min_w(px(180.0)).child(self.render_input_box(
-                    SettingsInputSpec {
-                        id: "settings-secret-key-input",
-                        field: SettingsTextField::SecretKey,
-                        placeholder: "시크릿 키 (예: provider.my.apiKey)",
-                        masked: false,
-                    },
-                    palette,
-                    is_focused,
-                    caret_visible,
-                    cx,
-                )))
-                .child(div().flex_1().min_w(px(180.0)).child(self.render_input_box(
-                    SettingsInputSpec {
-                        id: "settings-secret-value-input",
-                        field: SettingsTextField::SecretValue,
-                        placeholder: "API 키 값 입력",
-                        masked: true,
-                    },
-                    palette,
-                    is_focused,
-                    caret_visible,
-                    cx,
-                )))
-                .child(Self::render_action_button(
-                    "settings-secret-save",
-                    "시크릿 저장",
-                    true,
-                    palette,
-                    |this, _, cx| this.submit_secret_form(cx),
-                    cx,
-                )),
-        );
+        secrets_card =
+            secrets_card.child(
+                div()
+                    .w_full()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap(px(space::S2U))
+                    .child(div().flex_1().min_w(px(dim::legacy::D180)).child(
+                        self.render_input_box(
+                            SettingsInputSpec {
+                                id: "settings-secret-key-input",
+                                field: SettingsTextField::SecretKey,
+                                placeholder: "시크릿 키 (예: provider.my.apiKey)",
+                                masked: false,
+                            },
+                            palette,
+                            is_focused,
+                            caret_visible,
+                            cx,
+                        ),
+                    ))
+                    .child(div().flex_1().min_w(px(dim::legacy::D180)).child(
+                        self.render_input_box(
+                            SettingsInputSpec {
+                                id: "settings-secret-value-input",
+                                field: SettingsTextField::SecretValue,
+                                placeholder: "API 키 값 입력",
+                                masked: true,
+                            },
+                            palette,
+                            is_focused,
+                            caret_visible,
+                            cx,
+                        ),
+                    ))
+                    .child(Self::render_action_button(
+                        "settings-secret-save",
+                        "시크릿 저장",
+                        true,
+                        palette,
+                        |this, _, cx| this.submit_secret_form(cx),
+                        cx,
+                    )),
+            );
         col = col.child(secrets_card);
 
         let gh_connected = self.github_connection.as_ref().is_some_and(|g| g.connected);
@@ -4495,7 +4514,7 @@ impl SettingsPane {
                 engines_grid = engines_grid.child(
                     div()
                         .flex_1()
-                        .min_w(px(180.0))
+                        .min_w(px(dim::legacy::D180))
                         .p(px(space::S2_5U))
                         .rounded(px(radius::MD))
                         .bg(rgb(palette.s2))
@@ -5432,18 +5451,20 @@ impl SettingsPane {
                     .flex_wrap()
                     .items_center()
                     .gap(px(space::S2U))
-                    .child(div().flex_1().min_w(px(220.0)).child(self.render_input_box(
-                        SettingsInputSpec {
-                            id: "settings-network-password-input",
-                            field: SettingsTextField::NetworkPassword,
-                            placeholder: "새 비밀번호 (8자 이상)",
-                            masked: true,
-                        },
-                        palette,
-                        is_focused,
-                        caret_visible,
-                        cx,
-                    )))
+                    .child(div().flex_1().min_w(px(dim::legacy::D220)).child(
+                        self.render_input_box(
+                            SettingsInputSpec {
+                                id: "settings-network-password-input",
+                                field: SettingsTextField::NetworkPassword,
+                                placeholder: "새 비밀번호 (8자 이상)",
+                                masked: true,
+                            },
+                            palette,
+                            is_focused,
+                            caret_visible,
+                            cx,
+                        ),
+                    ))
                     .child(Self::render_action_button(
                         "settings-network-password-save",
                         if has_pw {
@@ -5610,7 +5631,7 @@ impl SettingsPane {
                 .child(
                     div()
                         .flex_1()
-                        .min_w(px(180.0))
+                        .min_w(px(dim::legacy::D180))
                         .max_w_full()
                         .flex()
                         .flex_col()
@@ -5625,7 +5646,7 @@ impl SettingsPane {
                                 .gap(px(space::S1_5U))
                                 .child(
                                     div()
-                                        .min_w(px(120.0))
+                                        .min_w(px(dim::legacy::D120))
                                         .max_w_full()
                                         .text_size(px(type_scale::UI))
                                         .font_weight(FontWeight::SEMIBOLD)
@@ -5709,7 +5730,7 @@ impl SettingsPane {
             .child(
                 div()
                     .flex_1()
-                    .min_w(px(200.0))
+                    .min_w(px(dim::legacy::D200))
                     .flex()
                     .flex_col()
                     .gap(px(space::S0_5U))
@@ -5768,7 +5789,7 @@ impl SettingsPane {
         for group in ShortcutGroup::ALL {
             let mut group_card = div()
                 .flex_1()
-                .min_w(px(260.0))
+                .min_w(px(dim::legacy::D260))
                 .p(px(space::S3_5U))
                 .rounded(px(radius::XL))
                 .bg(rgb(palette.surface_card))
@@ -5929,7 +5950,7 @@ impl SettingsPane {
             .on_action(cx.listener(Self::on_paste))
             .on_key_down(cx.listener(Self::on_key_down))
             .w_full()
-            .max_w(px(760.0))
+            .max_w(px(dim::legacy::D760))
             .min_w_0()
             .flex()
             .flex_col()
@@ -6056,10 +6077,10 @@ impl EntityInputHandler for SettingsPane {
             .field_caret_x
             .get(&field)
             .copied()
-            .unwrap_or_else(|| bounds.left() + px(10.0));
+            .unwrap_or_else(|| bounds.left() + px(space::S2_5U));
         Some(Bounds::new(
-            Point::new(caret_x, bounds.top() + px(6.0)),
-            size(px(2.0), px(18.0)),
+            Point::new(caret_x, bounds.top() + px(space::S1_5U)),
+            size(px(space::S0_5U), px(space::legacy::PX18)),
         ))
     }
 
@@ -6115,7 +6136,7 @@ impl gpui::Element for SettingsTextInputHook {
     ) -> (gpui::LayoutId, Self::RequestLayoutState) {
         let mut style = gpui::Style::default();
         style.size.width = gpui::relative(1.0).into();
-        style.size.height = px(34.0).into();
+        style.size.height = px(space::legacy::PX34).into();
         (window.request_layout(style, [], cx), ())
     }
 
@@ -6169,7 +6190,7 @@ impl gpui::Element for SettingsTextInputHook {
                     background_color: Some(rgba(self.palette.ime_bg).into()),
                     underline: Some(UnderlineStyle {
                         color: Some(rgb(self.palette.term_cursor).into()),
-                        thickness: px(2.0),
+                        thickness: px(space::S0_5U),
                         wavy: false,
                     }),
                     strikethrough: None,
@@ -6196,9 +6217,10 @@ impl gpui::Element for SettingsTextInputHook {
                 strikethrough: None,
             }]
         };
-        let shaped = window
-            .text_system()
-            .shape_line(display, px(12.5), &runs, None);
+        let shaped =
+            window
+                .text_system()
+                .shape_line(display, px(space::legacy::PX12_5), &runs, None);
         let cursor_utf8 = if self.text.is_empty() {
             0
         } else if self.masked {
@@ -6209,7 +6231,7 @@ impl gpui::Element for SettingsTextInputHook {
         } else {
             self.selected.end.min(self.text.len())
         };
-        let caret_x = bounds.left() + px(10.0) + shaped.x_for_index(cursor_utf8);
+        let caret_x = bounds.left() + px(space::S2_5U) + shaped.x_for_index(cursor_utf8);
         let field = self.field;
         self.pane.update(cx, |pane, _| {
             pane.field_bounds.insert(field, bounds);
@@ -6238,8 +6260,11 @@ impl gpui::Element for SettingsTextInputHook {
         }
         if let Some(line) = prepaint.take() {
             window.with_content_mask(Some(ContentMask { bounds }), |window| {
-                let origin = Point::new(bounds.left() + px(10.0), bounds.top() + px(8.0));
-                let _ = line.paint(origin, px(18.0), window, cx);
+                let origin = Point::new(
+                    bounds.left() + px(space::S2_5U),
+                    bounds.top() + px(space::S2U),
+                );
+                let _ = line.paint(origin, px(space::legacy::PX18), window, cx);
                 if self.is_active && self.pane_focused {
                     let cursor_utf8 = if self.text.is_empty() {
                         0
@@ -6253,7 +6278,10 @@ impl gpui::Element for SettingsTextInputHook {
                     };
                     let cx_pos = origin.x + line.x_for_index(cursor_utf8);
                     window.paint_quad(gpui::fill(
-                        Bounds::new(Point::new(cx_pos, origin.y), size(px(2.0), px(16.0))),
+                        Bounds::new(
+                            Point::new(cx_pos, origin.y),
+                            size(px(space::S0_5U), px(space::S4U)),
+                        ),
                         rgb(self.palette.term_cursor),
                     ));
                 }
@@ -6521,7 +6549,7 @@ pub fn measure_settings_pane_layout_in_window(
                     });
                     let measured_content = div()
                         .w_full()
-                        .max_w(px(760.0))
+                        .max_w(px(dim::legacy::D760))
                         .min_w_0()
                         .on_children_prepainted(move |children, _, _| {
                             inner_capture.borrow_mut().extend(children);

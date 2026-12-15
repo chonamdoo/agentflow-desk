@@ -1,3 +1,4 @@
+use crate::theme::{dim};
 use desk_protocol::ProviderFailoverEvent;
 use gpui::{
     FontWeight, Hsla, InteractiveElement, ParentElement, Stateful, Styled, div, prelude::*, px,
@@ -94,7 +95,7 @@ pub fn render_failover_toast(
     div()
         .id("provider-failover-toast")
         .relative()
-        .w(px(360.0))
+        .w(px(dim::legacy::D360))
         .rounded(px(radius::LG))
         .bg(rgb(palette.s3))
         .border_1()
