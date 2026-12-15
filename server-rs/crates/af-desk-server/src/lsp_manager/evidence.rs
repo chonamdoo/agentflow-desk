@@ -1,6 +1,6 @@
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use af_redact::redact_sensitive_text_untruncated;
 use http::StatusCode;
@@ -8,6 +8,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 
+use super::install::LspLanguage;
 use super::jsonrpc::{
     NormalizedDiagnostic, NormalizedLocation, NormalizedRange, NormalizedSymbol, ReadQueryKind,
     validate_readonly_method,
@@ -27,6 +28,7 @@ pub const TOOL_DIAGNOSTICS: &str = "lsp_diagnostics";
 
 const MAX_EVIDENCE_FILE_BYTES: u64 = 2 * 1024 * 1024;
 const MAX_HOVER_BYTES: usize = 2048;
+const MAX_LANGUAGE_SCAN_ENTRIES: usize = 256;
 
 const ALLOWLISTED_READ_TOOLS: [&str; 6] = [
     TOOL_DEFINITION,
@@ -35,6 +37,13 @@ const ALLOWLISTED_READ_TOOLS: [&str; 6] = [
     TOOL_DOCUMENT_SYMBOLS,
     TOOL_WORKSPACE_SYMBOLS,
     TOOL_DIAGNOSTICS,
+];
+
+const ALL_LSP_LANGUAGES: [LspLanguage; 4] = [
+    LspLanguage::Rust,
+    LspLanguage::TypeScript,
+    LspLanguage::Kotlin,
+    LspLanguage::Swift,
 ];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -145,17 +154,6 @@ impl AdvertisedLspCapabilities {
         }
     }
 
-    pub const fn merge(self, other: Self) -> Self {
-        Self {
-            definition: self.definition || other.definition,
-            references: self.references || other.references,
-            hover: self.hover || other.hover,
-            document_symbols: self.document_symbols || other.document_symbols,
-            workspace_symbols: self.workspace_symbols || other.workspace_symbols,
-            diagnostics: self.diagnostics || other.diagnostics,
-        }
-    }
-
     pub const fn supports(self, op: LspCapabilityOp) -> bool {
         match op {
             LspCapabilityOp::Definition => self.definition,
@@ -167,7 +165,8 @@ impl AdvertisedLspCapabilities {
         }
     }
 
-    pub fn exposed_tool_names(self) -> Vec<&'static str> {
+    #[cfg(test)]
+    fn exposed_tool_names(self) -> Vec<&'static str> {
         let mut tools = Vec::new();
         for op in [
             LspCapabilityOp::Definition,
@@ -183,6 +182,124 @@ impl AdvertisedLspCapabilities {
         }
         tools
     }
+}
+
+fn classify_entry_language(file_name: &str) -> Option<LspLanguage> {
+    match file_name {
+        "Cargo.toml" => Some(LspLanguage::Rust),
+        "tsconfig.json" | "package.json" => Some(LspLanguage::TypeScript),
+        "build.gradle" | "build.gradle.kts" | "settings.gradle" | "settings.gradle.kts" => {
+            Some(LspLanguage::Kotlin)
+        }
+        "Package.swift" => Some(LspLanguage::Swift),
+        _ => {
+            let ext = Path::new(file_name).extension().and_then(|e| e.to_str())?;
+            match ext {
+                "rs" => Some(LspLanguage::Rust),
+                "ts" | "tsx" | "mts" | "cts" => Some(LspLanguage::TypeScript),
+                "kt" | "kts" => Some(LspLanguage::Kotlin),
+                "swift" => Some(LspLanguage::Swift),
+                _ => None,
+            }
+        }
+    }
+}
+
+fn should_skip_language_scan_dir(name: &str) -> bool {
+    name.starts_with('.')
+        || matches!(
+            name,
+            "node_modules" | "target" | "build" | "dist" | "vendor" | "out"
+        )
+}
+
+pub fn detect_worktree_languages(
+    worktree_root: &Path,
+    running: &BTreeMap<LspLanguage, AdvertisedLspCapabilities>,
+) -> Vec<LspLanguage> {
+    let mut detected = [false; 4];
+    let mark = |flags: &mut [bool; 4], lang: LspLanguage| match lang {
+        LspLanguage::Rust => flags[0] = true,
+        LspLanguage::TypeScript => flags[1] = true,
+        LspLanguage::Kotlin => flags[2] = true,
+        LspLanguage::Swift => flags[3] = true,
+    };
+
+    for &lang in running.keys() {
+        mark(&mut detected, lang);
+    }
+
+    let mut queue: VecDeque<(PathBuf, u8)> = VecDeque::new();
+    queue.push_back((worktree_root.to_path_buf(), 0));
+    let mut scanned = 0usize;
+    let mut truncated_scan = false;
+    while let Some((dir, depth)) = queue.pop_front() {
+        if detected.iter().all(|v| *v) {
+            break;
+        }
+        if scanned >= MAX_LANGUAGE_SCAN_ENTRIES {
+            truncated_scan = true;
+            break;
+        }
+        let Ok(entries) = fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            if detected.iter().all(|v| *v) {
+                break;
+            }
+            if scanned >= MAX_LANGUAGE_SCAN_ENTRIES {
+                truncated_scan = true;
+                break;
+            }
+            scanned += 1;
+            let Ok(file_type) = entry.file_type() else {
+                continue;
+            };
+            if file_type.is_symlink() {
+                continue;
+            }
+            let Some(name) = entry.file_name().to_str().map(ToOwned::to_owned) else {
+                continue;
+            };
+            if file_type.is_file() {
+                if let Some(lang) = classify_entry_language(&name) {
+                    mark(&mut detected, lang);
+                }
+            } else if file_type.is_dir() && depth < 2 && !should_skip_language_scan_dir(&name) {
+                queue.push_back((entry.path(), depth + 1));
+            }
+        }
+    }
+
+    if truncated_scan {
+        return ALL_LSP_LANGUAGES.to_vec();
+    }
+
+    let mut out = Vec::new();
+    for (idx, lang) in ALL_LSP_LANGUAGES.iter().copied().enumerate() {
+        if detected[idx] {
+            out.push(lang);
+        }
+    }
+    if out.is_empty() {
+        ALL_LSP_LANGUAGES.to_vec()
+    } else {
+        out
+    }
+}
+
+pub fn allowed_languages_for_op(
+    applicable_languages: &[LspLanguage],
+    running_caps: &BTreeMap<LspLanguage, AdvertisedLspCapabilities>,
+    op: LspCapabilityOp,
+) -> Vec<&'static str> {
+    applicable_languages
+        .iter()
+        .copied()
+        .filter(|lang| running_caps.get(lang).is_none_or(|caps| caps.supports(op)))
+        .map(LspLanguage::as_str)
+        .collect()
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -240,6 +357,21 @@ impl BoundedEvidenceLimits {
             max_total_snippet_bytes: base.max_total_snippet_bytes,
         }
     }
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct BufferTextSnapshot<'a> {
+    pub path: &'a str,
+    pub text: &'a str,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct EvidenceBuildContext<'a> {
+    pub root: &'a CanonicalWorktreeRoot,
+    pub caps: AdvertisedLspCapabilities,
+    pub disabled: bool,
+    pub limits: BoundedEvidenceLimits,
+    pub buffer_override: Option<BufferTextSnapshot<'a>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -378,52 +510,149 @@ pub fn evaluate_lsp_read_gate(
     LspEvidenceStatus::Ok
 }
 
+struct ValidatedScopedFile {
+    resolved_path: PathBuf,
+    relative_path: String,
+}
+
 struct CachedFileEvidence {
     relative_path: String,
     sha256: String,
     lines: Vec<String>,
 }
 
-fn load_scoped_file(
-    root: &CanonicalWorktreeRoot,
-    raw_path: &str,
-    cache: &mut HashMap<String, Option<CachedFileEvidence>>,
-) -> Option<(String, String, Vec<String>)> {
-    if let Some(existing) = cache.get(raw_path) {
-        return existing
-            .as_ref()
-            .map(|c| (c.relative_path.clone(), c.sha256.clone(), c.lines.clone()));
-    }
-    let loaded = load_scoped_file_uncached(root, raw_path);
-    let out = loaded
-        .as_ref()
-        .map(|c| (c.relative_path.clone(), c.sha256.clone(), c.lines.clone()));
-    cache.insert(raw_path.to_string(), loaded);
-    out
+struct ResolvedBufferOverride {
+    canonical_path: PathBuf,
+    oversized: bool,
+    evidence: Option<CachedFileEvidence>,
 }
 
-fn load_scoped_file_uncached(
-    root: &CanonicalWorktreeRoot,
-    raw_path: &str,
-) -> Option<CachedFileEvidence> {
-    let resolved = root.resolve_document(raw_path).ok()?;
-    let rel = resolved.strip_prefix(root.path()).ok()?;
-    let rel_str = normalize_rel_path(rel);
-    let meta = fs::metadata(&resolved).ok()?;
-    if !meta.is_file() || meta.len() > MAX_EVIDENCE_FILE_BYTES {
-        return None;
+struct ScopedEvidenceFileCache<'a> {
+    root: &'a CanonicalWorktreeRoot,
+    buffer_override: Option<ResolvedBufferOverride>,
+    validated: HashMap<String, Option<ValidatedScopedFile>>,
+    materialized: HashMap<PathBuf, Option<CachedFileEvidence>>,
+    #[cfg(test)]
+    disk_reads: usize,
+}
+
+impl<'a> ScopedEvidenceFileCache<'a> {
+    fn new(
+        root: &'a CanonicalWorktreeRoot,
+        buffer_override: Option<BufferTextSnapshot<'_>>,
+    ) -> Self {
+        let resolved_override = buffer_override.and_then(|snap| {
+            let resolved = root.resolve_document(snap.path).ok()?;
+            let rel = resolved.strip_prefix(root.path()).ok()?;
+            let rel_str = normalize_rel_path(rel);
+            let bytes = snap.text.as_bytes();
+            if bytes.len() as u64 > MAX_EVIDENCE_FILE_BYTES {
+                return Some(ResolvedBufferOverride {
+                    canonical_path: resolved,
+                    oversized: true,
+                    evidence: None,
+                });
+            }
+            let sha256 = sha256_hex(bytes);
+            let lines = snap.text.lines().map(ToString::to_string).collect();
+            Some(ResolvedBufferOverride {
+                canonical_path: resolved,
+                oversized: false,
+                evidence: Some(CachedFileEvidence {
+                    relative_path: rel_str,
+                    sha256,
+                    lines,
+                }),
+            })
+        });
+        Self {
+            root,
+            buffer_override: resolved_override,
+            validated: HashMap::new(),
+            materialized: HashMap::new(),
+            #[cfg(test)]
+            disk_reads: 0,
+        }
     }
-    let bytes = fs::read(&resolved).ok()?;
+
+    fn validate(&mut self, raw_path: &str) -> Option<&ValidatedScopedFile> {
+        if !self.validated.contains_key(raw_path) {
+            let entry = self.validate_uncached(raw_path);
+            self.validated.insert(raw_path.to_string(), entry);
+        }
+        self.validated.get(raw_path).and_then(Option::as_ref)
+    }
+
+    fn validate_uncached(&self, raw_path: &str) -> Option<ValidatedScopedFile> {
+        let resolved = self.root.resolve_document(raw_path).ok()?;
+        let rel = resolved.strip_prefix(self.root.path()).ok()?;
+        let relative_path = normalize_rel_path(rel);
+        if let Some(ov) = self.buffer_override.as_ref()
+            && ov.canonical_path == resolved
+        {
+            if ov.oversized {
+                return None;
+            }
+            return Some(ValidatedScopedFile {
+                resolved_path: resolved,
+                relative_path,
+            });
+        }
+        let meta = fs::metadata(&resolved).ok()?;
+        if !meta.is_file() || meta.len() > MAX_EVIDENCE_FILE_BYTES {
+            return None;
+        }
+        Some(ValidatedScopedFile {
+            resolved_path: resolved,
+            relative_path,
+        })
+    }
+
+    fn materialize(
+        &mut self,
+        resolved_path: &Path,
+        relative_path: &str,
+    ) -> Option<&CachedFileEvidence> {
+        if let Some(ov) = self.buffer_override.as_ref()
+            && ov.canonical_path == resolved_path
+        {
+            return ov.evidence.as_ref();
+        }
+        if !self.materialized.contains_key(resolved_path) {
+            let loaded = match fs::read(resolved_path) {
+                Ok(bytes) => {
+                    #[cfg(test)]
+                    {
+                        self.disk_reads += 1;
+                    }
+                    if bytes.len() as u64 > MAX_EVIDENCE_FILE_BYTES {
+                        None
+                    } else {
+                        let sha256 = sha256_hex(&bytes);
+                        let text = String::from_utf8_lossy(&bytes);
+                        let lines = text.lines().map(ToString::to_string).collect();
+                        Some(CachedFileEvidence {
+                            relative_path: relative_path.to_string(),
+                            sha256,
+                            lines,
+                        })
+                    }
+                }
+                Err(_) => None,
+            };
+            self.materialized
+                .insert(resolved_path.to_path_buf(), loaded);
+        }
+        self.materialized
+            .get(resolved_path)
+            .and_then(Option::as_ref)
+    }
+}
+
+fn sha256_hex(bytes: &[u8]) -> String {
     let mut hasher = Sha256::new();
-    hasher.update(&bytes);
-    let digest = format!("{:x}", hasher.finalize());
-    let text = String::from_utf8_lossy(&bytes);
-    let lines = text.lines().map(ToString::to_string).collect();
-    Some(CachedFileEvidence {
-        relative_path: rel_str,
-        sha256: digest,
-        lines,
-    })
+    hasher.update(bytes);
+    format!("{:x}", hasher.finalize())
 }
 
 fn normalize_rel_path(path: &Path) -> String {
@@ -486,15 +715,13 @@ fn extract_bounded_snippet(
     (out, truncated)
 }
 
-pub fn build_bounded_location_evidence(
-    root: &CanonicalWorktreeRoot,
+fn build_bounded_location_evidence_with_cache(
+    ctx: &EvidenceBuildContext<'_>,
     operation: LspCapabilityOp,
-    caps: AdvertisedLspCapabilities,
-    disabled: bool,
     locations: &[NormalizedLocation],
-    limits: BoundedEvidenceLimits,
+    cache: &mut ScopedEvidenceFileCache<'_>,
 ) -> LspEvidenceEnvelope<BoundedLocationEvidence> {
-    match evaluate_lsp_read_gate(disabled, caps, operation) {
+    match evaluate_lsp_read_gate(ctx.disabled, ctx.caps, operation) {
         LspEvidenceStatus::DisabledFallback => {
             return LspEvidenceEnvelope::disabled_fallback(operation);
         }
@@ -502,33 +729,42 @@ pub fn build_bounded_location_evidence(
         LspEvidenceStatus::Ok => {}
     }
 
-    let mut cache = HashMap::new();
     let mut items = Vec::new();
     let mut rejected = 0usize;
     let mut valid_total = 0usize;
     let mut snippet_bytes_used = 0usize;
 
     for loc in locations {
-        let Some((relative_path, file_sha256, lines)) =
-            load_scoped_file(root, &loc.path, &mut cache)
-        else {
+        let Some(validated) = cache.validate(&loc.path) else {
+            rejected += 1;
+            continue;
+        };
+        if items.len() >= ctx.limits.max_items {
+            valid_total += 1;
+            continue;
+        }
+        let resolved_path = validated.resolved_path.clone();
+        let relative_path = validated.relative_path.clone();
+        let Some(file) = cache.materialize(&resolved_path, &relative_path) else {
             rejected += 1;
             continue;
         };
         valid_total += 1;
-        if items.len() >= limits.max_items {
-            continue;
-        }
-        let budget_left = limits
+        let budget_left = ctx
+            .limits
             .max_total_snippet_bytes
             .saturating_sub(snippet_bytes_used);
-        let item_budget = limits.max_snippet_bytes.min(budget_left);
-        let (snippet, snippet_truncated) =
-            extract_bounded_snippet(&lines, &loc.range, limits.max_snippet_lines, item_budget);
+        let item_budget = ctx.limits.max_snippet_bytes.min(budget_left);
+        let (snippet, snippet_truncated) = extract_bounded_snippet(
+            &file.lines,
+            &loc.range,
+            ctx.limits.max_snippet_lines,
+            item_budget,
+        );
         snippet_bytes_used = snippet_bytes_used.saturating_add(snippet.len());
         items.push(BoundedLocationEvidence {
-            relative_path,
-            file_sha256,
+            relative_path: file.relative_path.clone(),
+            file_sha256: file.sha256.clone(),
             range: loc.range.clone(),
             snippet,
             snippet_truncated,
@@ -549,15 +785,22 @@ pub fn build_bounded_location_evidence(
     }
 }
 
-pub fn build_bounded_symbol_evidence(
-    root: &CanonicalWorktreeRoot,
+pub fn build_bounded_location_evidence(
+    ctx: &EvidenceBuildContext<'_>,
     operation: LspCapabilityOp,
-    caps: AdvertisedLspCapabilities,
-    disabled: bool,
+    locations: &[NormalizedLocation],
+) -> LspEvidenceEnvelope<BoundedLocationEvidence> {
+    let mut cache = ScopedEvidenceFileCache::new(ctx.root, ctx.buffer_override);
+    build_bounded_location_evidence_with_cache(ctx, operation, locations, &mut cache)
+}
+
+fn build_bounded_symbol_evidence_with_cache(
+    ctx: &EvidenceBuildContext<'_>,
+    operation: LspCapabilityOp,
     symbols: &[NormalizedSymbol],
-    limits: BoundedEvidenceLimits,
+    cache: &mut ScopedEvidenceFileCache<'_>,
 ) -> LspEvidenceEnvelope<BoundedSymbolEvidence> {
-    match evaluate_lsp_read_gate(disabled, caps, operation) {
+    match evaluate_lsp_read_gate(ctx.disabled, ctx.caps, operation) {
         LspEvidenceStatus::DisabledFallback => {
             return LspEvidenceEnvelope::disabled_fallback(operation);
         }
@@ -565,36 +808,45 @@ pub fn build_bounded_symbol_evidence(
         LspEvidenceStatus::Ok => {}
     }
 
-    let mut cache = HashMap::new();
     let mut items = Vec::new();
     let mut rejected = 0usize;
     let mut valid_total = 0usize;
     let mut snippet_bytes_used = 0usize;
 
     for sym in symbols {
-        let Some((relative_path, file_sha256, lines)) =
-            load_scoped_file(root, &sym.path, &mut cache)
-        else {
+        let Some(validated) = cache.validate(&sym.path) else {
+            rejected += 1;
+            continue;
+        };
+        if items.len() >= ctx.limits.max_items {
+            valid_total += 1;
+            continue;
+        }
+        let resolved_path = validated.resolved_path.clone();
+        let relative_path = validated.relative_path.clone();
+        let Some(file) = cache.materialize(&resolved_path, &relative_path) else {
             rejected += 1;
             continue;
         };
         valid_total += 1;
-        if items.len() >= limits.max_items {
-            continue;
-        }
-        let budget_left = limits
+        let budget_left = ctx
+            .limits
             .max_total_snippet_bytes
             .saturating_sub(snippet_bytes_used);
-        let item_budget = limits.max_snippet_bytes.min(budget_left);
-        let (snippet, snippet_truncated) =
-            extract_bounded_snippet(&lines, &sym.range, limits.max_snippet_lines, item_budget);
+        let item_budget = ctx.limits.max_snippet_bytes.min(budget_left);
+        let (snippet, snippet_truncated) = extract_bounded_snippet(
+            &file.lines,
+            &sym.range,
+            ctx.limits.max_snippet_lines,
+            item_budget,
+        );
         snippet_bytes_used = snippet_bytes_used.saturating_add(snippet.len());
         items.push(BoundedSymbolEvidence {
             name: sym.name.clone(),
             kind: sym.kind,
             container_name: sym.container_name.clone(),
-            relative_path,
-            file_sha256,
+            relative_path: file.relative_path.clone(),
+            file_sha256: file.sha256.clone(),
             range: sym.range.clone(),
             snippet,
             snippet_truncated,
@@ -615,15 +867,22 @@ pub fn build_bounded_symbol_evidence(
     }
 }
 
-pub fn build_bounded_diagnostic_evidence(
-    root: &CanonicalWorktreeRoot,
-    caps: AdvertisedLspCapabilities,
-    disabled: bool,
+pub fn build_bounded_symbol_evidence(
+    ctx: &EvidenceBuildContext<'_>,
+    operation: LspCapabilityOp,
+    symbols: &[NormalizedSymbol],
+) -> LspEvidenceEnvelope<BoundedSymbolEvidence> {
+    let mut cache = ScopedEvidenceFileCache::new(ctx.root, ctx.buffer_override);
+    build_bounded_symbol_evidence_with_cache(ctx, operation, symbols, &mut cache)
+}
+
+fn build_bounded_diagnostic_evidence_with_cache(
+    ctx: &EvidenceBuildContext<'_>,
     diagnostics: &[NormalizedDiagnostic],
-    limits: BoundedEvidenceLimits,
+    cache: &mut ScopedEvidenceFileCache<'_>,
 ) -> LspEvidenceEnvelope<BoundedDiagnosticEvidence> {
     let operation = LspCapabilityOp::Diagnostics;
-    match evaluate_lsp_read_gate(disabled, caps, operation) {
+    match evaluate_lsp_read_gate(ctx.disabled, ctx.caps, operation) {
         LspEvidenceStatus::DisabledFallback => {
             return LspEvidenceEnvelope::disabled_fallback(operation);
         }
@@ -631,26 +890,31 @@ pub fn build_bounded_diagnostic_evidence(
         LspEvidenceStatus::Ok => {}
     }
 
-    let mut cache = HashMap::new();
     let mut items = Vec::new();
     let mut rejected = 0usize;
     let mut valid_total = 0usize;
 
     for diag in diagnostics {
-        let Some((relative_path, file_sha256, _)) = load_scoped_file(root, &diag.path, &mut cache)
-        else {
+        let Some(validated) = cache.validate(&diag.path) else {
+            rejected += 1;
+            continue;
+        };
+        if items.len() >= ctx.limits.max_items {
+            valid_total += 1;
+            continue;
+        }
+        let resolved_path = validated.resolved_path.clone();
+        let relative_path = validated.relative_path.clone();
+        let Some(file) = cache.materialize(&resolved_path, &relative_path) else {
             rejected += 1;
             continue;
         };
         valid_total += 1;
-        if items.len() >= limits.max_items {
-            continue;
-        }
         let redacted_msg = redact_sensitive_text_untruncated(&diag.message);
-        let (message, _) = truncate_utf8(&redacted_msg, limits.max_snippet_bytes);
+        let (message, _) = truncate_utf8(&redacted_msg, ctx.limits.max_snippet_bytes);
         items.push(BoundedDiagnosticEvidence {
-            relative_path,
-            file_sha256,
+            relative_path: file.relative_path.clone(),
+            file_sha256: file.sha256.clone(),
             severity: diag.severity,
             code: diag.code.clone(),
             diagnostic_source: diag.source.clone(),
@@ -673,6 +937,14 @@ pub fn build_bounded_diagnostic_evidence(
     }
 }
 
+pub fn build_bounded_diagnostic_evidence(
+    ctx: &EvidenceBuildContext<'_>,
+    diagnostics: &[NormalizedDiagnostic],
+) -> LspEvidenceEnvelope<BoundedDiagnosticEvidence> {
+    let mut cache = ScopedEvidenceFileCache::new(ctx.root, ctx.buffer_override);
+    build_bounded_diagnostic_evidence_with_cache(ctx, diagnostics, &mut cache)
+}
+
 #[derive(Debug, Clone, Copy)]
 pub struct HoverEvidenceInput<'a> {
     pub path: Option<&'a str>,
@@ -682,14 +954,11 @@ pub struct HoverEvidenceInput<'a> {
 }
 
 pub fn build_bounded_hover_evidence(
-    root: &CanonicalWorktreeRoot,
-    caps: AdvertisedLspCapabilities,
-    disabled: bool,
+    ctx: &EvidenceBuildContext<'_>,
     input: HoverEvidenceInput<'_>,
-    limits: BoundedEvidenceLimits,
 ) -> LspEvidenceEnvelope<BoundedHoverEvidence> {
     let operation = LspCapabilityOp::Hover;
-    match evaluate_lsp_read_gate(disabled, caps, operation) {
+    match evaluate_lsp_read_gate(ctx.disabled, ctx.caps, operation) {
         LspEvidenceStatus::DisabledFallback => {
             return LspEvidenceEnvelope::disabled_fallback(operation);
         }
@@ -725,9 +994,23 @@ pub fn build_bounded_hover_evidence(
         };
     };
 
-    let mut cache = HashMap::new();
-    let Some((relative_path, file_sha256, lines)) = load_scoped_file(root, raw_path, &mut cache)
-    else {
+    let mut cache = ScopedEvidenceFileCache::new(ctx.root, ctx.buffer_override);
+    let Some(validated) = cache.validate(raw_path) else {
+        return LspEvidenceEnvelope {
+            source: LSP_EVIDENCE_SOURCE.to_string(),
+            status: LspEvidenceStatus::Ok,
+            operation,
+            items: Vec::new(),
+            total_count: 0,
+            truncated: false,
+            omitted_count: 0,
+            rejected_out_of_scope_count: 1,
+            fallback_tools: Vec::new(),
+        };
+    };
+    let resolved_path = validated.resolved_path.clone();
+    let relative_path = validated.relative_path.clone();
+    let Some(file) = cache.materialize(&resolved_path, &relative_path) else {
         return LspEvidenceEnvelope {
             source: LSP_EVIDENCE_SOURCE.to_string(),
             status: LspEvidenceStatus::Ok,
@@ -742,7 +1025,7 @@ pub fn build_bounded_hover_evidence(
     };
 
     let redacted_hover = redact_sensitive_text_untruncated(raw_hover);
-    let hover_cap = MAX_HOVER_BYTES.min(limits.max_total_snippet_bytes);
+    let hover_cap = MAX_HOVER_BYTES.min(ctx.limits.max_total_snippet_bytes);
     let (contents, contents_truncated) = truncate_utf8(&redacted_hover, hover_cap);
     let range = NormalizedRange {
         start_line: input.line,
@@ -752,10 +1035,10 @@ pub fn build_bounded_hover_evidence(
         encoding: "utf-8".to_string(),
     };
     let (snippet, snippet_truncated) = extract_bounded_snippet(
-        &lines,
+        &file.lines,
         &range,
-        limits.max_snippet_lines,
-        limits.max_snippet_bytes,
+        ctx.limits.max_snippet_lines,
+        ctx.limits.max_snippet_bytes,
     );
 
     LspEvidenceEnvelope {
@@ -763,8 +1046,8 @@ pub fn build_bounded_hover_evidence(
         status: LspEvidenceStatus::Ok,
         operation,
         items: vec![BoundedHoverEvidence {
-            relative_path,
-            file_sha256,
+            relative_path: file.relative_path.clone(),
+            file_sha256: file.sha256.clone(),
             line: input.line,
             character: input.character,
             contents,
@@ -792,33 +1075,37 @@ pub fn build_evidence_value_for_reply(
     } else {
         AdvertisedLspCapabilities::default()
     };
+    let buffer_override = req
+        .path
+        .as_deref()
+        .zip(req.buffer_text.as_deref())
+        .map(|(path, text)| BufferTextSnapshot { path, text });
+    let ctx = EvidenceBuildContext {
+        root,
+        caps,
+        disabled: false,
+        limits,
+        buffer_override,
+    };
     match op {
         LspCapabilityOp::Definition | LspCapabilityOp::References => {
-            let env =
-                build_bounded_location_evidence(root, op, caps, false, &reply.locations, limits);
-            json!(env)
+            json!(build_bounded_location_evidence(&ctx, op, &reply.locations))
         }
         LspCapabilityOp::DocumentSymbols | LspCapabilityOp::WorkspaceSymbols => {
-            let env = build_bounded_symbol_evidence(root, op, caps, false, &reply.symbols, limits);
-            json!(env)
+            json!(build_bounded_symbol_evidence(&ctx, op, &reply.symbols))
         }
         LspCapabilityOp::Diagnostics => {
-            let env =
-                build_bounded_diagnostic_evidence(root, caps, false, &reply.diagnostics, limits);
-            json!(env)
+            json!(build_bounded_diagnostic_evidence(&ctx, &reply.diagnostics))
         }
         LspCapabilityOp::Hover => {
             let env = build_bounded_hover_evidence(
-                root,
-                caps,
-                false,
+                &ctx,
                 HoverEvidenceInput {
                     path: req.path.as_deref(),
                     line: req.line.unwrap_or(0),
                     character: req.character.unwrap_or(0),
                     hover_text: reply.hover.as_deref(),
                 },
-                limits,
             );
             json!(env)
         }
@@ -916,26 +1203,19 @@ mod tests {
         assert!(!caps_explicit_false_diag.diagnostics);
 
         let (dir, root) = temp_worktree();
-        let unsupported = build_bounded_location_evidence(
-            &root,
-            LspCapabilityOp::References,
+        let ctx = EvidenceBuildContext {
+            root: &root,
             caps,
-            false,
-            &[],
-            BoundedEvidenceLimits::default(),
-        );
+            disabled: false,
+            limits: BoundedEvidenceLimits::default(),
+            buffer_override: None,
+        };
+        let unsupported = build_bounded_location_evidence(&ctx, LspCapabilityOp::References, &[]);
         assert_eq!(unsupported.status, LspEvidenceStatus::Unsupported);
         assert_eq!(unsupported.source, LSP_EVIDENCE_SOURCE);
         assert_eq!(unsupported.fallback_tools, vec!["Read", "Grep", "Glob"]);
 
-        let zero_hits = build_bounded_location_evidence(
-            &root,
-            LspCapabilityOp::Definition,
-            caps,
-            false,
-            &[],
-            BoundedEvidenceLimits::default(),
-        );
+        let zero_hits = build_bounded_location_evidence(&ctx, LspCapabilityOp::Definition, &[]);
         assert_eq!(zero_hits.status, LspEvidenceStatus::Ok);
         assert_eq!(zero_hits.total_count, 0);
         assert!(zero_hits.items.is_empty());
@@ -988,14 +1268,14 @@ mod tests {
             max_snippet_bytes: 256,
             max_total_snippet_bytes: 1024,
         };
-        let env = build_bounded_location_evidence(
-            &root,
-            LspCapabilityOp::References,
+        let ctx = EvidenceBuildContext {
+            root: &root,
             caps,
-            false,
-            &locs,
+            disabled: false,
             limits,
-        );
+            buffer_override: None,
+        };
+        let env = build_bounded_location_evidence(&ctx, LspCapabilityOp::References, &locs);
         assert_eq!(env.status, LspEvidenceStatus::Ok);
         assert_eq!(env.source, LSP_EVIDENCE_SOURCE);
         assert_eq!(env.total_count, 3);
@@ -1013,16 +1293,13 @@ mod tests {
         assert!(!first.snippet.contains("symbol_line_199"));
 
         let hover_env = build_bounded_hover_evidence(
-            &root,
-            caps,
-            false,
+            &ctx,
             HoverEvidenceInput {
                 path: Some("src/lib.rs"),
                 line: 10,
                 character: 7,
                 hover_text: Some("pub fn symbol_line_010()"),
             },
-            limits,
         );
         assert_eq!(hover_env.status, LspEvidenceStatus::Ok);
         assert_eq!(hover_env.items.len(), 1);
@@ -1030,16 +1307,13 @@ mod tests {
         assert_eq!(hover_env.items[0].file_sha256.len(), 64);
 
         let hover_escape = build_bounded_hover_evidence(
-            &root,
-            caps,
-            false,
+            &ctx,
             HoverEvidenceInput {
                 path: Some("../ls7-outside.rs"),
                 line: 0,
                 character: 0,
                 hover_text: Some("leaked"),
             },
-            limits,
         );
         assert_eq!(hover_escape.items.len(), 0);
         assert_eq!(hover_escape.rejected_out_of_scope_count, 1);
@@ -1071,14 +1345,14 @@ mod tests {
             definition: true,
             ..Default::default()
         };
-        let disabled = build_bounded_location_evidence(
-            &root,
-            LspCapabilityOp::Definition,
+        let ctx = EvidenceBuildContext {
+            root: &root,
             caps,
-            true,
-            &[],
-            BoundedEvidenceLimits::default(),
-        );
+            disabled: true,
+            limits: BoundedEvidenceLimits::default(),
+            buffer_override: None,
+        };
+        let disabled = build_bounded_location_evidence(&ctx, LspCapabilityOp::Definition, &[]);
         assert_eq!(disabled.status, LspEvidenceStatus::DisabledFallback);
         assert_eq!(disabled.fallback_tools, vec!["Read", "Grep", "Glob"]);
 
@@ -1090,6 +1364,266 @@ mod tests {
         let clamped =
             BoundedEvidenceLimits::clamped_from_args(oversized_args.as_object().expect("obj"));
         assert_eq!(clamped, BoundedEvidenceLimits::default());
+
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn omitted_results_past_max_items_never_materialize_or_read_file_contents() {
+        let (dir, root) = temp_worktree();
+        let mut locs = Vec::new();
+        for idx in 0..8 {
+            let rel = format!("src/file_{idx}.rs");
+            fs::write(dir.join(&rel), format!("pub fn item_{idx}() {{}}\n")).expect("write file");
+            locs.push(NormalizedLocation {
+                path: rel,
+                range: sample_range(0, 0),
+            });
+        }
+        locs.push(NormalizedLocation {
+            path: "../escaped.rs".to_string(),
+            range: sample_range(0, 0),
+        });
+
+        let caps = AdvertisedLspCapabilities {
+            definition: true,
+            references: true,
+            hover: true,
+            document_symbols: true,
+            workspace_symbols: true,
+            diagnostics: true,
+        };
+        let limits = BoundedEvidenceLimits {
+            max_items: 2,
+            max_snippet_lines: 3,
+            max_snippet_bytes: 256,
+            max_total_snippet_bytes: 1024,
+        };
+        let ctx = EvidenceBuildContext {
+            root: &root,
+            caps,
+            disabled: false,
+            limits,
+            buffer_override: None,
+        };
+        let mut cache = ScopedEvidenceFileCache::new(&root, None);
+        let env = build_bounded_location_evidence_with_cache(
+            &ctx,
+            LspCapabilityOp::References,
+            &locs,
+            &mut cache,
+        );
+        assert_eq!(env.items.len(), 2);
+        assert_eq!(env.total_count, 8);
+        assert_eq!(env.omitted_count, 6);
+        assert!(env.truncated);
+        assert_eq!(env.rejected_out_of_scope_count, 1);
+        assert_eq!(
+            cache.disk_reads, 2,
+            "must only read/materialize files up to max_items"
+        );
+        assert_eq!(cache.materialized.len(), 2);
+
+        let syms: Vec<NormalizedSymbol> = (0..8)
+            .map(|idx| NormalizedSymbol {
+                name: format!("sym_{idx}"),
+                kind: 12,
+                container_name: None,
+                path: format!("src/file_{idx}.rs"),
+                range: sample_range(0, 0),
+            })
+            .collect();
+        let mut sym_cache = ScopedEvidenceFileCache::new(&root, None);
+        let sym_env = build_bounded_symbol_evidence_with_cache(
+            &ctx,
+            LspCapabilityOp::WorkspaceSymbols,
+            &syms,
+            &mut sym_cache,
+        );
+        assert_eq!(sym_env.items.len(), 2);
+        assert_eq!(sym_env.total_count, 8);
+        assert_eq!(sym_env.omitted_count, 6);
+        assert_eq!(sym_cache.disk_reads, 2);
+
+        let diags: Vec<NormalizedDiagnostic> = (0..8)
+            .map(|idx| NormalizedDiagnostic {
+                path: format!("src/file_{idx}.rs"),
+                severity: 2,
+                code: Some("d".to_string()),
+                source: Some("test".to_string()),
+                message: format!("diag {idx}"),
+                range: sample_range(0, 0),
+                generation: 1,
+                document_version: Some(1),
+            })
+            .collect();
+        let mut diag_cache = ScopedEvidenceFileCache::new(&root, None);
+        let diag_env = build_bounded_diagnostic_evidence_with_cache(&ctx, &diags, &mut diag_cache);
+        assert_eq!(diag_env.items.len(), 2);
+        assert_eq!(diag_env.total_count, 8);
+        assert_eq!(diag_env.omitted_count, 6);
+        assert_eq!(diag_cache.disk_reads, 2);
+
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn buffer_text_override_builds_snippet_and_sha256_from_snapshot_not_stale_disk() {
+        let (dir, root) = temp_worktree();
+        let other_content = "pub fn other_file_symbol() {}\n";
+        fs::write(dir.join("src/other.rs"), other_content).expect("write other.rs");
+
+        let unsaved_buffer = "pub fn unsaved_line_0() {}\npub fn unsaved_line_1() {}\n";
+        let expected_buf_sha = sha256_hex(unsaved_buffer.as_bytes());
+        let expected_other_sha = sha256_hex(other_content.as_bytes());
+
+        let caps = AdvertisedLspCapabilities {
+            definition: true,
+            references: true,
+            hover: true,
+            document_symbols: true,
+            workspace_symbols: true,
+            diagnostics: true,
+        };
+        let ctx = EvidenceBuildContext {
+            root: &root,
+            caps,
+            disabled: false,
+            limits: BoundedEvidenceLimits::default(),
+            buffer_override: Some(BufferTextSnapshot {
+                path: "src/lib.rs",
+                text: unsaved_buffer,
+            }),
+        };
+
+        let locs = vec![
+            NormalizedLocation {
+                path: "src/lib.rs".to_string(),
+                range: sample_range(1, 1),
+            },
+            NormalizedLocation {
+                path: "src/other.rs".to_string(),
+                range: sample_range(0, 0),
+            },
+        ];
+        let mut cache = ScopedEvidenceFileCache::new(&root, ctx.buffer_override);
+        let env = build_bounded_location_evidence_with_cache(
+            &ctx,
+            LspCapabilityOp::Definition,
+            &locs,
+            &mut cache,
+        );
+        assert_eq!(env.items.len(), 2);
+        assert_eq!(env.items[0].relative_path, "src/lib.rs");
+        assert_eq!(env.items[0].file_sha256, expected_buf_sha);
+        assert_eq!(env.items[0].snippet, "pub fn unsaved_line_1() {}");
+        assert_eq!(env.items[1].relative_path, "src/other.rs");
+        assert_eq!(env.items[1].file_sha256, expected_other_sha);
+        assert_eq!(env.items[1].snippet, "pub fn other_file_symbol() {}");
+        assert_eq!(
+            cache.disk_reads, 1,
+            "overridden file must not read stale disk"
+        );
+
+        let hover_env = build_bounded_hover_evidence(
+            &ctx,
+            HoverEvidenceInput {
+                path: Some("src/lib.rs"),
+                line: 0,
+                character: 7,
+                hover_text: Some("fn unsaved_line_0()"),
+            },
+        );
+        assert_eq!(hover_env.items.len(), 1);
+        assert_eq!(hover_env.items[0].file_sha256, expected_buf_sha);
+        assert_eq!(hover_env.items[0].snippet, "pub fn unsaved_line_0() {}");
+
+        let diag_env = build_bounded_diagnostic_evidence(
+            &ctx,
+            &[NormalizedDiagnostic {
+                path: "src/lib.rs".to_string(),
+                severity: 1,
+                code: Some("e1".to_string()),
+                source: Some("test".to_string()),
+                message: "unsaved error".to_string(),
+                range: sample_range(0, 0),
+                generation: 1,
+                document_version: Some(1),
+            }],
+        );
+        assert_eq!(diag_env.items.len(), 1);
+        assert_eq!(diag_env.items[0].file_sha256, expected_buf_sha);
+
+        let oversized_text = "x".repeat((MAX_EVIDENCE_FILE_BYTES as usize) + 1);
+        let oversized_ctx = EvidenceBuildContext {
+            root: &root,
+            caps,
+            disabled: false,
+            limits: BoundedEvidenceLimits::default(),
+            buffer_override: Some(BufferTextSnapshot {
+                path: "src/lib.rs",
+                text: &oversized_text,
+            }),
+        };
+        let oversized_env = build_bounded_location_evidence(
+            &oversized_ctx,
+            LspCapabilityOp::Definition,
+            &[NormalizedLocation {
+                path: "src/lib.rs".to_string(),
+                range: sample_range(0, 0),
+            }],
+        );
+        assert_eq!(oversized_env.items.len(), 0);
+        assert_eq!(oversized_env.rejected_out_of_scope_count, 1);
+
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn multilingual_worktree_preserves_unknown_language_tools_while_filtering_known_unsupported() {
+        let (dir, _) = temp_worktree();
+        let single_langs = detect_worktree_languages(&dir, &BTreeMap::new());
+        assert_eq!(single_langs, vec![LspLanguage::Rust]);
+
+        let partial_rust = AdvertisedLspCapabilities {
+            definition: true,
+            references: false,
+            hover: true,
+            document_symbols: true,
+            workspace_symbols: false,
+            diagnostics: false,
+        };
+        let mut running = BTreeMap::new();
+        running.insert(LspLanguage::Rust, partial_rust);
+
+        assert_eq!(
+            allowed_languages_for_op(&single_langs, &running, LspCapabilityOp::Definition),
+            vec!["rust"]
+        );
+        assert!(
+            allowed_languages_for_op(&single_langs, &running, LspCapabilityOp::References)
+                .is_empty()
+        );
+
+        fs::write(dir.join("tsconfig.json"), "{}\n").expect("write tsconfig");
+        let multi_langs = detect_worktree_languages(&dir, &running);
+        assert_eq!(
+            multi_langs,
+            vec![LspLanguage::Rust, LspLanguage::TypeScript]
+        );
+
+        assert_eq!(
+            allowed_languages_for_op(&multi_langs, &running, LspCapabilityOp::Definition),
+            vec!["rust", "typescript"]
+        );
+        assert_eq!(
+            allowed_languages_for_op(&multi_langs, &running, LspCapabilityOp::References),
+            vec!["typescript"]
+        );
+        assert_eq!(
+            allowed_languages_for_op(&multi_langs, &running, LspCapabilityOp::Diagnostics),
+            vec!["typescript"]
+        );
 
         let _ = fs::remove_dir_all(dir);
     }

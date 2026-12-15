@@ -26,6 +26,7 @@ use http::{HeaderMap, Method, Request, StatusCode};
 use http_body_util::{BodyExt, Full};
 use hyper_util::rt::TokioIo;
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use tokio::net::TcpStream;
 use tokio::sync::watch;
 use uuid::Uuid;
@@ -783,17 +784,25 @@ async fn ls7_three_provider_attachment_partial_capabilities_bounded_evidence_and
     )
     .await;
     assert_eq!(list_post_st, StatusCode::OK);
-    let post_names: Vec<&str> = list_post_val["result"]["tools"]
+    let post_tools = list_post_val["result"]["tools"]
         .as_array()
-        .expect("filtered tools")
+        .expect("filtered tools");
+    let post_names: Vec<&str> = post_tools
         .iter()
         .filter_map(|t| t["name"].as_str())
         .collect();
     assert_eq!(
         post_names,
         vec!["lsp_definition", "lsp_hover", "lsp_document_symbols"],
-        "tools/list must expose only capabilities advertised by the active LSP server"
+        "tools/list must expose only capabilities advertised by the active LSP server in a single-language worktree"
     );
+    for tool in post_tools {
+        assert_eq!(
+            tool["inputSchema"]["properties"]["language"]["enum"],
+            json!(["rust"]),
+            "single-language worktree tool schema must list rust: {tool}"
+        );
+    }
 
     let (zero_st, _, zero_val) = send_http(
         port,
@@ -933,6 +942,118 @@ async fn ls7_three_provider_attachment_partial_capabilities_bounded_evidence_and
         sym_val["result"]["structuredContent"]["evidence"]["items"][0]["name"],
         "ls7_target"
     );
+
+    let unsaved_buf = "pub fn unsaved_hover_line_0() {}\nfn l1() {}\nfn l2() {}\nfn l3() {}\nfn l4() {}\npub fn unsaved_def_line_5() {}\n";
+    let expected_buf_sha = format!("{:x}", Sha256::digest(unsaved_buf.as_bytes()));
+
+    let (buf_def_st, _, buf_def_val) = send_http(
+        port,
+        Method::POST,
+        "/mcp",
+        &headers,
+        Some(json!({
+            "jsonrpc": "2.0",
+            "id": 14,
+            "method": "tools/call",
+            "params": {
+                "name": "lsp_definition",
+                "arguments": {
+                    "language": "rust",
+                    "path": "src/lib.rs",
+                    "line": 5,
+                    "character": 0,
+                    "bufferText": unsaved_buf
+                }
+            }
+        })),
+    )
+    .await;
+    assert_eq!(buf_def_st, StatusCode::OK, "{buf_def_val}");
+    assert_eq!(
+        buf_def_val["result"]["isError"],
+        json!(false),
+        "{buf_def_val}"
+    );
+    let buf_def_ev = &buf_def_val["result"]["structuredContent"]["evidence"];
+    assert_eq!(buf_def_ev["status"], "ok");
+    assert_eq!(buf_def_ev["items"][0]["fileSha256"], expected_buf_sha);
+    assert_eq!(
+        buf_def_ev["items"][0]["snippet"],
+        "pub fn unsaved_def_line_5() {}"
+    );
+
+    let (buf_hover_st, _, buf_hover_val) = send_http(
+        port,
+        Method::POST,
+        "/mcp",
+        &headers,
+        Some(json!({
+            "jsonrpc": "2.0",
+            "id": 15,
+            "method": "tools/call",
+            "params": {
+                "name": "lsp_hover",
+                "arguments": {
+                    "language": "rust",
+                    "path": "src/lib.rs",
+                    "line": 0,
+                    "character": 7,
+                    "bufferText": unsaved_buf
+                }
+            }
+        })),
+    )
+    .await;
+    assert_eq!(buf_hover_st, StatusCode::OK, "{buf_hover_val}");
+    assert_eq!(
+        buf_hover_val["result"]["isError"],
+        json!(false),
+        "{buf_hover_val}"
+    );
+    let buf_hover_ev = &buf_hover_val["result"]["structuredContent"]["evidence"];
+    assert_eq!(buf_hover_ev["status"], "ok");
+    assert_eq!(buf_hover_ev["items"][0]["fileSha256"], expected_buf_sha);
+    assert_eq!(
+        buf_hover_ev["items"][0]["snippet"],
+        "pub fn unsaved_hover_line_0() {}"
+    );
+
+    fs::write(worktree.join("tsconfig.json"), "{}\n").expect("write tsconfig");
+    fs::write(worktree.join("src/index.ts"), "export const x = 1;\n").expect("write index.ts");
+    let (multi_list_st, _, multi_list_val) = send_http(
+        port,
+        Method::POST,
+        "/mcp",
+        &headers,
+        Some(json!({ "jsonrpc": "2.0", "id": 16, "method": "tools/list" })),
+    )
+    .await;
+    assert_eq!(multi_list_st, StatusCode::OK, "{multi_list_val}");
+    let multi_tools = multi_list_val["result"]["tools"]
+        .as_array()
+        .expect("multilingual tools");
+    let multi_names: Vec<&str> = multi_tools
+        .iter()
+        .filter_map(|t| t["name"].as_str())
+        .collect();
+    assert_eq!(
+        multi_names,
+        LSP_BRIDGE_TOOLS.to_vec(),
+        "partial rust server must not hide tools for unstarted typescript language"
+    );
+    for tool in multi_tools {
+        let name = tool["name"].as_str().expect("tool name");
+        let expected_langs = match name {
+            "lsp_definition" | "lsp_hover" | "lsp_document_symbols" => {
+                json!(["rust", "typescript"])
+            }
+            _ => json!(["typescript"]),
+        };
+        assert_eq!(
+            tool["inputSchema"]["properties"]["language"]["enum"], expected_langs,
+            "unexpected language enum for {name}: {tool}"
+        );
+    }
 
     for forbidden in [
         "lsp_rename",

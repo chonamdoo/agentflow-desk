@@ -592,11 +592,14 @@ impl LspManager {
         self.ensure_operational().await
     }
 
-    pub async fn worktree_advertised_capabilities(
+    pub async fn worktree_advertised_capabilities_by_language(
         &self,
         worktree_root: &str,
-    ) -> Option<AdvertisedLspCapabilities> {
-        let canonical = CanonicalWorktreeRoot::parse(worktree_root).ok()?;
+    ) -> BTreeMap<LspLanguage, AdvertisedLspCapabilities> {
+        let mut by_lang = BTreeMap::new();
+        let Ok(canonical) = CanonicalWorktreeRoot::parse(worktree_root) else {
+            return by_lang;
+        };
         let target_root = canonical.path();
         let active: Vec<Arc<ManagedInstance>> = {
             let guard = self.instances.lock().await;
@@ -606,18 +609,13 @@ impl LspManager {
                 .cloned()
                 .collect()
         };
-        let mut combined: Option<AdvertisedLspCapabilities> = None;
         for inst in active {
             if inst.is_exited().await {
                 continue;
             }
-            let caps = inst.connection.effective_capabilities();
-            combined = Some(match combined {
-                Some(existing) => existing.merge(caps),
-                None => caps,
-            });
+            by_lang.insert(inst.key.language, inst.connection.effective_capabilities());
         }
-        combined
+        by_lang
     }
 
     pub async fn query(self: &Arc<Self>, req: LspReadRequest) -> Result<LspReadResponse, LspError> {

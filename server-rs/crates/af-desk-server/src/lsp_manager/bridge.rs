@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::net::Ipv4Addr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -11,7 +12,8 @@ use uuid::Uuid;
 
 use super::evidence::{
     AdvertisedLspCapabilities, BoundedEvidenceLimits, LSP_EVIDENCE_SOURCE, LSP_FALLBACK_TOOLS,
-    bound_reply_payload, build_evidence_value_for_reply, validate_readonly_evidence_request,
+    LspCapabilityOp, allowed_languages_for_op, bound_reply_payload, build_evidence_value_for_reply,
+    detect_worktree_languages, validate_readonly_evidence_request,
 };
 use super::install::LspLanguage;
 use super::path_guard::CanonicalWorktreeRoot;
@@ -313,16 +315,18 @@ async fn dispatch_lsp_bridge_rpc(turn: &BoundLspBridgeTurn, body: &Bytes) -> Mcp
             }),
         ),
         "tools/list" => {
-            let active_caps = turn
+            let running_caps = turn
                 .manager
-                .worktree_advertised_capabilities(&turn.worktree_root)
+                .worktree_advertised_capabilities_by_language(&turn.worktree_root)
                 .await;
+            let applicable_languages =
+                detect_worktree_languages(Path::new(&turn.worktree_root), &running_caps);
             rpc_json(
                 StatusCode::OK,
                 &json!({
                     "jsonrpc": "2.0",
                     "id": id,
-                    "result": { "tools": bridge_tool_schemas(active_caps) }
+                    "result": { "tools": bridge_tool_schemas(&applicable_languages, &running_caps) }
                 }),
             )
         }
@@ -496,23 +500,61 @@ fn rpc_json(status: StatusCode, body: &Value) -> McpResponse {
     json_response_opts(status, body, None, true)
 }
 
-fn bridge_tool_schemas(filter: Option<AdvertisedLspCapabilities>) -> Value {
-    let lang_prop = json!({
-        "type": "string",
-        "enum": ["rust", "typescript", "kotlin", "swift"]
-    });
+fn bridge_tool_schemas(
+    applicable_languages: &[LspLanguage],
+    running_caps: &BTreeMap<LspLanguage, AdvertisedLspCapabilities>,
+) -> Value {
     let readonly_annotations = json!({
         "readOnlyHint": true,
         "destructiveHint": false,
         "idempotentHint": true,
         "openWorldHint": false
     });
-    let all_tools = vec![
-        json!({
-            "name": LSP_TOOL_DEFINITION,
-            "description": "Read-only shared afdesk_lsp_manager go-to-definition returning bounded hashed evidence within the session canonical worktree",
-            "annotations": readonly_annotations,
-            "inputSchema": {
+    let mut tools = Vec::new();
+    let specs = [
+        (
+            LspCapabilityOp::Definition,
+            LSP_TOOL_DEFINITION,
+            "Read-only shared afdesk_lsp_manager go-to-definition returning bounded hashed evidence within the session canonical worktree",
+        ),
+        (
+            LspCapabilityOp::References,
+            LSP_TOOL_REFERENCES,
+            "Read-only shared afdesk_lsp_manager find-references returning bounded hashed evidence within the session canonical worktree",
+        ),
+        (
+            LspCapabilityOp::Hover,
+            LSP_TOOL_HOVER,
+            "Read-only shared afdesk_lsp_manager hover documentation returning bounded hashed evidence within the session canonical worktree",
+        ),
+        (
+            LspCapabilityOp::DocumentSymbols,
+            LSP_TOOL_DOCUMENT_SYMBOLS,
+            "Read-only shared afdesk_lsp_manager document symbols returning bounded hashed evidence within the session canonical worktree",
+        ),
+        (
+            LspCapabilityOp::WorkspaceSymbols,
+            LSP_TOOL_WORKSPACE_SYMBOLS,
+            "Read-only shared afdesk_lsp_manager workspace symbols returning bounded hashed evidence within the session canonical worktree",
+        ),
+        (
+            LspCapabilityOp::Diagnostics,
+            LSP_TOOL_DIAGNOSTICS,
+            "Read-only shared afdesk_lsp_manager diagnostics returning bounded hashed evidence within the session canonical worktree",
+        ),
+    ];
+
+    for (op, name, description) in specs {
+        let allowed_langs = allowed_languages_for_op(applicable_languages, running_caps, op);
+        if allowed_langs.is_empty() {
+            continue;
+        }
+        let lang_prop = json!({
+            "type": "string",
+            "enum": allowed_langs
+        });
+        let input_schema = match op {
+            LspCapabilityOp::Definition => json!({
                 "type": "object",
                 "required": ["language", "path", "line", "character"],
                 "properties": {
@@ -520,17 +562,13 @@ fn bridge_tool_schemas(filter: Option<AdvertisedLspCapabilities>) -> Value {
                     "path": { "type": "string" },
                     "line": { "type": "integer", "minimum": 0 },
                     "character": { "type": "integer", "minimum": 0 },
+                    "bufferText": { "type": "string" },
                     "maxItems": { "type": "integer", "minimum": 1, "maximum": 25 },
                     "maxSnippetLines": { "type": "integer", "minimum": 1, "maximum": 5 },
                     "maxSnippetBytes": { "type": "integer", "minimum": 16, "maximum": 512 }
                 }
-            }
-        }),
-        json!({
-            "name": LSP_TOOL_REFERENCES,
-            "description": "Read-only shared afdesk_lsp_manager find-references returning bounded hashed evidence within the session canonical worktree",
-            "annotations": readonly_annotations,
-            "inputSchema": {
+            }),
+            LspCapabilityOp::References => json!({
                 "type": "object",
                 "required": ["language", "path", "line", "character"],
                 "properties": {
@@ -539,17 +577,13 @@ fn bridge_tool_schemas(filter: Option<AdvertisedLspCapabilities>) -> Value {
                     "line": { "type": "integer", "minimum": 0 },
                     "character": { "type": "integer", "minimum": 0 },
                     "includeDeclaration": { "type": "boolean" },
+                    "bufferText": { "type": "string" },
                     "maxItems": { "type": "integer", "minimum": 1, "maximum": 25 },
                     "maxSnippetLines": { "type": "integer", "minimum": 1, "maximum": 5 },
                     "maxSnippetBytes": { "type": "integer", "minimum": 16, "maximum": 512 }
                 }
-            }
-        }),
-        json!({
-            "name": LSP_TOOL_HOVER,
-            "description": "Read-only shared afdesk_lsp_manager hover documentation returning bounded hashed evidence within the session canonical worktree",
-            "annotations": readonly_annotations,
-            "inputSchema": {
+            }),
+            LspCapabilityOp::Hover => json!({
                 "type": "object",
                 "required": ["language", "path", "line", "character"],
                 "properties": {
@@ -557,32 +591,24 @@ fn bridge_tool_schemas(filter: Option<AdvertisedLspCapabilities>) -> Value {
                     "path": { "type": "string" },
                     "line": { "type": "integer", "minimum": 0 },
                     "character": { "type": "integer", "minimum": 0 },
+                    "bufferText": { "type": "string" },
                     "maxSnippetLines": { "type": "integer", "minimum": 1, "maximum": 5 },
                     "maxSnippetBytes": { "type": "integer", "minimum": 16, "maximum": 512 }
                 }
-            }
-        }),
-        json!({
-            "name": LSP_TOOL_DOCUMENT_SYMBOLS,
-            "description": "Read-only shared afdesk_lsp_manager document symbols returning bounded hashed evidence within the session canonical worktree",
-            "annotations": readonly_annotations,
-            "inputSchema": {
+            }),
+            LspCapabilityOp::DocumentSymbols => json!({
                 "type": "object",
                 "required": ["language", "path"],
                 "properties": {
                     "language": lang_prop,
                     "path": { "type": "string" },
+                    "bufferText": { "type": "string" },
                     "maxItems": { "type": "integer", "minimum": 1, "maximum": 25 },
                     "maxSnippetLines": { "type": "integer", "minimum": 1, "maximum": 5 },
                     "maxSnippetBytes": { "type": "integer", "minimum": 16, "maximum": 512 }
                 }
-            }
-        }),
-        json!({
-            "name": LSP_TOOL_WORKSPACE_SYMBOLS,
-            "description": "Read-only shared afdesk_lsp_manager workspace symbols returning bounded hashed evidence within the session canonical worktree",
-            "annotations": readonly_annotations,
-            "inputSchema": {
+            }),
+            LspCapabilityOp::WorkspaceSymbols => json!({
                 "type": "object",
                 "required": ["language"],
                 "properties": {
@@ -592,37 +618,26 @@ fn bridge_tool_schemas(filter: Option<AdvertisedLspCapabilities>) -> Value {
                     "maxSnippetLines": { "type": "integer", "minimum": 1, "maximum": 5 },
                     "maxSnippetBytes": { "type": "integer", "minimum": 16, "maximum": 512 }
                 }
-            }
-        }),
-        json!({
-            "name": LSP_TOOL_DIAGNOSTICS,
-            "description": "Read-only shared afdesk_lsp_manager diagnostics returning bounded hashed evidence within the session canonical worktree",
-            "annotations": readonly_annotations,
-            "inputSchema": {
+            }),
+            LspCapabilityOp::Diagnostics => json!({
                 "type": "object",
                 "required": ["language", "path"],
                 "properties": {
                     "language": lang_prop,
                     "path": { "type": "string" },
+                    "bufferText": { "type": "string" },
                     "maxItems": { "type": "integer", "minimum": 1, "maximum": 25 },
                     "maxSnippetBytes": { "type": "integer", "minimum": 16, "maximum": 512 }
                 }
-            }
-        }),
-    ];
-    let filtered: Vec<Value> = match filter {
-        Some(caps) => {
-            let allowed = caps.exposed_tool_names();
-            all_tools
-                .into_iter()
-                .filter(|tool| {
-                    tool.get("name")
-                        .and_then(Value::as_str)
-                        .is_some_and(|name| allowed.contains(&name))
-                })
-                .collect()
-        }
-        None => all_tools,
-    };
-    Value::Array(filtered)
+            }),
+        };
+        tools.push(json!({
+            "name": name,
+            "description": description,
+            "annotations": readonly_annotations,
+            "inputSchema": input_schema
+        }));
+    }
+
+    Value::Array(tools)
 }
