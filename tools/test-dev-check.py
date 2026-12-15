@@ -25,7 +25,7 @@ class BuildChecks(unittest.TestCase):
         self.legacy = self.folder / "af-heavy.lock"
 
     def enter(self, stack, lane, parallel=True):
-        return API["admit"](stack, self.folder, lane, parallel, 0)
+        return API["admit"](stack, self.folder, lane, parallel, 0)[:2]
 
     def test_two_lanes_exclude_duplicates_and_serial_runs(self):
         with patch.dict(API, pressure=lambda: 1):
@@ -38,16 +38,38 @@ class BuildChecks(unittest.TestCase):
                 with contextlib.ExitStack() as serial, self.assertRaises(TimeoutError):
                     self.enter(serial, "client", False)
             with contextlib.ExitStack() as serial:
-                self.assertEqual(self.enter(serial, "client", False), (1, False))
+                self.assertEqual(self.enter(serial, "client", False), (None, False))
 
-    def test_memory_pressure_defers_and_missing_probe_serializes(self):
-        with patch.dict(API, pressure=lambda: 2):
-            with contextlib.ExitStack() as stack, self.assertRaisesRegex(TimeoutError, "memory"):
-                self.enter(stack, "rust")
-        with patch.dict(API, pressure=lambda: None), contextlib.ExitStack() as stack:
-            self.assertEqual(self.enter(stack, "rust"), (None, False))
-            with contextlib.ExitStack() as other, self.assertRaises(TimeoutError):
-                self.enter(other, "client")
+    def test_memory_pressure_and_missing_probe_allow_only_exclusive_runs(self):
+        for level in (None, 2, 4):
+            with self.subTest(level=level), patch.dict(API, pressure=lambda: level):
+                with contextlib.ExitStack() as stack:
+                    self.assertEqual(self.enter(stack, "rust"), (level, False))
+                    with contextlib.ExitStack() as other, self.assertRaises(TimeoutError):
+                        self.enter(other, "client")
+                with contextlib.ExitStack() as serial:
+                    self.assertEqual(self.enter(serial, "client", False), (None, False))
+
+    def test_child_arguments_are_forwarded_verbatim(self):
+        for task, args in [("server", ["--", "--nocapture"]), ("ios", ["--parallel", "--filter", "Foo"]),
+                           ("web", ["--help"]), ("android", ["--wait", "7"])]:
+            with self.subTest(task=task), patch.object(sys, "argv", ["dev-check", task, *args]):
+                with patch.dict(API, run=lambda *values: values):
+                    self.assertEqual(API["main"](), (task, args, 1800, False))
+
+    def test_full_server_suite_cannot_enter_parallel_lane(self):
+        for args in [[], ["--workspace", "--lib"], ["--all", "--test", "a"], ["--", "--test"]]:
+            with patch.object(sys, "argv", ["dev-check", "--parallel", "server", *args]):
+                with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as error:
+                    API["main"]()
+                self.assertEqual(error.exception.code, 2)
+
+    def test_wait_retries_after_the_final_sleep(self):
+        with self.legacy.open("wb") as holder, self.legacy.open("rb") as waiter:
+            fcntl.flock(holder, fcntl.LOCK_EX)
+            with patch.object(API["time"], "sleep", side_effect=lambda _: holder.close()):
+                with patch.object(API["time"], "monotonic", side_effect=[0, 1]):
+                    API["acquire"](waiter, fcntl.LOCK_EX, "af-heavy", 0.1)
 
     def test_legacy_exclusion_in_both_directions(self):
         command = ["lockf", "-k", "-t", "0", str(self.legacy), "true"]
@@ -83,8 +105,10 @@ class BuildChecks(unittest.TestCase):
         output = io.StringIO()
         tasks = {"trial": ("rust", None, ["touch", str(marker)])}
         with patch.dict(API, TASKS=tasks, pressure=lambda: 4), contextlib.redirect_stderr(output):
-            self.assertEqual(RUN("trial", [], 0, True, self.folder), 75)
-        self.assertEqual(json.loads(output.getvalue())["waiting_for"], "memory")
+            with self.legacy.open("wb") as holder:
+                fcntl.flock(holder, fcntl.LOCK_EX)
+                self.assertEqual(RUN("trial", [], 0, True, self.folder), 75)
+        self.assertEqual(json.loads(output.getvalue())["waiting_for"], "af-heavy")
         self.assertFalse(marker.exists())
 
     def test_signal_forwarding_holds_lock_until_child_exits(self):
@@ -99,6 +123,8 @@ class BuildChecks(unittest.TestCase):
                 stdout=subprocess.PIPE, stderr=err, text=True,
             ) as process:
                 self.assertEqual(process.stdout.readline().strip(), "ready")
+                with contextlib.ExitStack() as other, self.assertRaises(TimeoutError):
+                    self.enter(other, "client", False)
                 process.terminate()
                 self.assertEqual(process.wait(timeout=5), 128 + signal.SIGTERM)
             err.seek(0)

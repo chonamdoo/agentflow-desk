@@ -43,39 +43,36 @@ def lock_file(path):
     return handle
 
 
-def admit(stack, folder, lane, parallel, deadline):
-    lane_file = stack.enter_context(lock_file(folder / f"af-desk-{os.getuid()}-{lane}.lock"))
-    legacy = stack.enter_context(lock_file(folder / "af-heavy.lock"))
-    reason = None
+def acquire(handle, mode, reason, deadline):
     while True:
-        if reason is not None:
+        try:
+            fcntl.flock(handle, mode | fcntl.LOCK_NB)
+            return
+        except BlockingIOError:
             delay = deadline - time.monotonic()
             if delay <= 0:
                 raise TimeoutError(reason)
             time.sleep(min(delay, 0.25))
-            if time.monotonic() >= deadline:
-                raise TimeoutError(reason)
-        try:
-            fcntl.flock(lane_file, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError:
-            reason = lane
-            continue
-        level = pressure()
-        if level not in (None, 1):
-            reason = "memory"
-        else:
-            shared = parallel and level == 1
-            mode = fcntl.LOCK_SH if shared else fcntl.LOCK_EX
-            try:
-                fcntl.flock(legacy, mode | fcntl.LOCK_NB)
-                return level, shared
-            except BlockingIOError:
-                reason = "af-heavy"
-        fcntl.flock(lane_file, fcntl.LOCK_UN)
 
 
-def execute(command, cwd, env):
-    watched = (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)
+def admit(stack, folder, lane, parallel, deadline):
+    prefix = folder / f"af-desk-{os.getuid()}"
+    legacy = stack.enter_context(lock_file(folder / "af-heavy.lock"))
+    lane_file = stack.enter_context(lock_file(Path(f"{prefix}-{lane}.lock")))
+    acquire(lane_file, fcntl.LOCK_EX, lane, deadline)
+    with lock_file(Path(f"{prefix}-admission.lock")) as gate:
+        acquire(gate, fcntl.LOCK_EX, "admission", deadline)
+        acquire(legacy, fcntl.LOCK_SH if parallel else fcntl.LOCK_EX, "af-heavy", deadline)
+        level = pressure() if parallel else None
+        shared = parallel and level == 1
+        if parallel and not shared:
+            fcntl.flock(legacy, fcntl.LOCK_UN)
+            acquire(legacy, fcntl.LOCK_EX, "af-heavy", deadline)
+    return level, shared, (legacy.fileno(), lane_file.fileno())
+
+
+def execute(command, cwd, env, locks):
+    watched = (signal.SIGINT, signal.SIGTERM, signal.SIGHUP, signal.SIGQUIT)
     previous = {}
     pending = []
     process = None
@@ -92,7 +89,7 @@ def execute(command, cwd, env):
     try:
         for sig in watched:
             previous[sig] = signal.signal(sig, forward)
-        process = subprocess.Popen(command, cwd=cwd, env=env, start_new_session=True)
+        process = subprocess.Popen(command, cwd=cwd, env=env, start_new_session=True, pass_fds=locks)
         for sig in pending:
             forward(sig, None)
         _, status, usage = os.wait4(process.pid, 0)
@@ -120,12 +117,12 @@ def run(task, args, wait, parallel, folder=Path("/tmp")):
     start = time.monotonic()
     with ExitStack() as stack:
         try:
-            level, shared = admit(stack, folder, lane, parallel, start + wait)
+            level, shared, locks = admit(stack, folder, lane, parallel, start + wait)
         except TimeoutError as exc:
             report(task=task, waiting_for=str(exc), wait_s=round(time.monotonic() - start, 3), exit=75)
             return 75
         admitted = time.monotonic()
-        code, rss = execute(command + args, ROOT / directory if directory else None, env)
+        code, rss = execute(command + args, ROOT / directory if directory else None, env, locks)
     report(task=task, lane=lane, shared=shared, pressure=level, exit=code,
            wait_s=round(admitted - start, 3), run_s=round(time.monotonic() - admitted, 3),
            max_rss_bytes=rss)
@@ -133,16 +130,22 @@ def run(task, args, wait, parallel, folder=Path("/tmp")):
 
 
 def main():
-    parser = argparse.ArgumentParser()
+    parser = argparse.ArgumentParser(allow_abbrev=False)
     parser.add_argument("--wait", type=int, default=1800)
     parser.add_argument("--parallel", action="store_true")
-    parser.add_argument("task", choices=TASKS)
-    parser.add_argument("args", nargs=argparse.REMAINDER)
+    parser.add_argument("command", nargs=argparse.REMAINDER, metavar="TASK", help=", ".join(TASKS))
     opts = parser.parse_args()
+    if not opts.command or opts.command[0] not in TASKS:
+        parser.error("expected one of " + ", ".join(TASKS))
+    task, *args = opts.command
+    flags = args[:args.index("--")] if "--" in args else args
+    if opts.parallel and task in ("server", "gpui"):
+        if "--workspace" in flags or "--all" in flags or not {"--test", "--lib"}.intersection(flags):
+            parser.error("parallel Rust tests require --test or --lib without --workspace or --all")
     if opts.wait < 0:
         parser.error("--wait must not be negative")
     try:
-        return run(opts.task, opts.args, opts.wait, opts.parallel)
+        return run(task, args, opts.wait, opts.parallel)
     except (OSError, ValueError) as exc:
         print(f"dev-check: {exc}", file=sys.stderr)
         return 1
