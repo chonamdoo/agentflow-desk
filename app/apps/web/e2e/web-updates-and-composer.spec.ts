@@ -15,15 +15,28 @@ function themeColor(theme: "dark" | "light", name: string) {
 async function expectChevronInset(control: Locator) {
   const arrow = control.locator(":scope > svg:last-child");
   await expect(arrow).toBeVisible();
-  const inset = await arrow.evaluate((icon) => {
+  const { inset, clipped, overlap } = await arrow.evaluate((icon) => {
     const parent = icon.parentElement;
-    if (!parent) throw new Error("Chevron has no control");
-    return (
-      parent.getBoundingClientRect().right -
-      Number.parseFloat(getComputedStyle(parent).borderRightWidth) -
-      icon.getBoundingClientRect().right
-    );
+    const label = parent?.querySelector(":scope > span");
+    if (!parent || !label) throw new Error("Chevron has no control or label");
+    const box = parent.getBoundingClientRect();
+    const rect = icon.getBoundingClientRect();
+    const style = getComputedStyle(parent);
+    const right = box.right - Number.parseFloat(style.borderRightWidth);
+    const clipped =
+      rect.left < box.left + Number.parseFloat(style.borderLeftWidth) ||
+      rect.right > right ||
+      rect.top < box.top + Number.parseFloat(style.borderTopWidth) ||
+      rect.bottom > box.bottom - Number.parseFloat(style.borderBottomWidth) ||
+      rect.right > window.innerWidth ||
+      rect.left < 0;
+    return {
+      inset: right - rect.right,
+      clipped,
+      overlap: label.getBoundingClientRect().right > rect.left,
+    };
   });
+  expect({ clipped, overlap }).toEqual({ clipped: false, overlap: false });
   expect(inset).toBe(spacing.tokens.find((token) => token.id === "s3u")?.px);
 }
 
@@ -130,7 +143,7 @@ test.describe("Web update flow and reply composer (#1045)", () => {
       await info(notice);
       await expectChevronInset(notice);
       await notice.click();
-      for (const width of [1280, 360]) {
+      for (const width of [1280, 360, 320]) {
         await page.setViewportSize({ width, height: 800 });
         await info(page.getByTestId("web-update-mark"));
         const primary = page.getByTestId("web-update-guide-btn");
