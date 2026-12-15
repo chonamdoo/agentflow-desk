@@ -1880,6 +1880,15 @@ async fn g3_corrupted_model_history_syncs_each_provider_and_guards_concurrent_pa
         assert_eq!(r_good.0, StatusCode::OK, "{:?}", r_good.1);
         assert_eq!(r_snap.0, StatusCode::OK, "{:?}", r_snap.1);
 
+        assert_eq!(r_snap.1["settings"]["utilityModel"]["model"], Value::Null);
+        assert_eq!(
+            r_snap.1["settings"]["models"]["custom"][provider][0]["id"],
+            "repaired-id"
+        );
+        assert_eq!(
+            r_snap.1["settings"]["utilityModel"]["jobs"]["followups"],
+            false
+        );
         let saved: Value = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
         assert_eq!(saved["models"]["custom"][provider][0]["id"], "repaired-id");
         assert_eq!(saved["utilityModel"]["model"], Value::Null);

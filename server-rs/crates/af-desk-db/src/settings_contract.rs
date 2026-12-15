@@ -1630,10 +1630,12 @@ pub(crate) fn sanitize_settings_contract_for_read(settings: &mut Value) {
     if let Some(usage) = root.get_mut("usage") {
         if let Some(obj) = usage.as_object_mut() {
             for field in ["budgets", "prices"] {
-                if let Some(v) = obj.get_mut(field)
-                    && !v.is_array()
-                {
-                    *v = json!([]);
+                if let Some(v) = obj.get_mut(field) {
+                    if let Some(rows) = v.as_array_mut() {
+                        rows.retain(Value::is_object);
+                    } else {
+                        *v = json!([]);
+                    }
                 }
             }
         } else {

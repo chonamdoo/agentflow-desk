@@ -2776,10 +2776,19 @@ mod tests {
             project_settings_for_read(&patch)["providers"]["disabled"],
             ids
         );
+        for invalid in ["unknown-slug", "openai_responses", "Anthropic-Messages"] {
+            let entry = json!({"providers":{"disabled":[invalid]}});
+            assert!(validate_settings_patch(&entry).is_err());
+            assert!(validate_merged_settings(&entry).is_err());
+        }
+        let price = json!({"provider":"codex","model":"a","inputPerMTok":1,"outputPerMTok":2,
+                        "cacheReadPerMTok":0,"cacheWritePerMTok":0,"asOf":"2026-01-01"});
+        let invalid_default = project_settings_for_read(&json!({"autonomy":{"default":null}}));
+        assert_eq!(invalid_default["autonomy"]["default"], "read_only");
         let raw = json!({
             "autonomy":{"ownerCap":7,"default":"invalid","unattendedCap":false},
             "tokenSaver":{"roles":{"reviewer":"bad","agent":"lite"}},
-            "usage":{"prices":[1],"budgets":"bad"},
+            "usage":{"prices":[1, price],"budgets":"bad"},
             "providers":{"disabled":["unknown-slug","openai-responses"]}
         });
         let view = project_settings_for_read(&raw);
@@ -2790,7 +2799,7 @@ mod tests {
             view["tokenSaver"]["roles"],
             json!({"reviewer":null,"agent":"lite"})
         );
-        assert_eq!(view["usage"], json!({"prices":[1],"budgets":[]}));
+        assert_eq!(view["usage"], json!({"prices":[price],"budgets":[]}));
         assert_eq!(view["providers"]["disabled"], json!(["openai-responses"]));
         assert!(validate_merged_settings(&raw).is_err());
         let scalar = project_settings_for_read(&json!({"autonomy":7}));
