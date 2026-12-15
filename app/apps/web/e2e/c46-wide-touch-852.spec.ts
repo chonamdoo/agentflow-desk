@@ -1,0 +1,397 @@
+import { type Browser, expect, type Page, test } from "@playwright/test";
+
+const env = (name: string) => {
+  const value = process.env[name];
+  if (!value) throw new Error(`global setup did not set ${name}`);
+  return value;
+};
+
+async function api<T>(
+  page: Page,
+  method: string,
+  path: string,
+  body?: unknown,
+  token = env("CODEDEN_E2E_TOKEN"),
+): Promise<T> {
+  const res = await page.request.fetch(`${env("CODEDEN_E2E_URL")}/api${path}`, {
+    method,
+    headers: { authorization: `Bearer ${token}` },
+    data: body,
+  });
+  expect(res.ok(), `${method} ${path}: ${res.status()} ${await res.text()}`).toBe(true);
+  return (await res.json()) as T;
+}
+
+async function projectId(page: Page): Promise<string> {
+  const repo = env("CODEDEN_E2E_REPO");
+  const snap = await api<{ projects: { id: string; path: string }[] }>(page, "GET", "/snapshot");
+  const norm = (p: string) => p.replaceAll("\\", "/").toLowerCase();
+  const found = snap.projects.find((p) => norm(p.path) === norm(repo));
+  if (found) return found.id;
+  const created = await api<{ project: { id: string } }>(page, "POST", "/projects", {
+    source: { type: "local", path: repo },
+  });
+  return created.project.id;
+}
+
+async function expectNoHorizontalScroll(page: Page, label: string) {
+  const overflow = await page.evaluate(
+    () => document.documentElement.scrollWidth - window.innerWidth,
+  );
+  expect(overflow, `${label} scrolls sideways`).toBeLessThanOrEqual(0);
+}
+
+const MESSAGE = /^(Message|메시지)$/;
+const TOGGLE_PANEL = /^(Toggle right panel|오른쪽 패널 토글)$/;
+const DETAILS_TAB = /^(세부 정보|Details)$/;
+
+const WIDE = { width: 1280, height: 800 };
+const PHONE = { width: 390, height: 844 };
+const KEYBOARD = { width: 390, height: 520 };
+const COMPACT = { width: 360, height: 740 };
+const LANDSCAPE = { width: 1180, height: 820 };
+
+async function touchContext(
+  browser: Browser,
+  viewport: { width: number; height: number },
+  headers?: Record<string, string>,
+) {
+  const context = await browser.newContext({
+    viewport,
+    isMobile: viewport.width < 768,
+    hasTouch: true,
+    extraHTTPHeaders: headers,
+  });
+  const page = await context.newPage();
+  if (!headers) await page.goto(env("CODEDEN_E2E_LAUNCH_URL"));
+  return { context, page };
+}
+
+async function isFocused(page: Page) {
+  return page.getByLabel(MESSAGE).evaluate((el) => document.activeElement === el);
+}
+
+async function openDetailsTab(page: Page) {
+  const sheet = page.getByTestId("right-sheet");
+  await page.getByRole("button", { name: TOGGLE_PANEL }).tap();
+  await sheet.getByRole("tab", { name: DETAILS_TAB }).first().tap();
+  return sheet;
+}
+
+type Undersized = { screen: string; what: string; width: number; height: number };
+
+async function undersizedTargets(page: Page, screen: string): Promise<Undersized[]> {
+  const found = await page.evaluate(() => {
+    const selector = [
+      "a[href]",
+      "button",
+      "input:not([type=hidden])",
+      "select",
+      "textarea",
+      "summary",
+      '[role="button"]',
+      '[role="link"]',
+      '[role="tab"]',
+      '[role="menuitem"]',
+      '[role="option"]',
+      '[role="checkbox"]',
+      '[role="radio"]',
+    ].join(",");
+    const vw = window.innerWidth;
+    const vh = window.innerHeight;
+    return [...document.querySelectorAll<HTMLElement>(selector)]
+      .filter((el) => {
+        if (el.closest('[inert], [aria-hidden="true"]')) return false;
+        if (el.matches(":disabled, [aria-disabled='true']")) return false;
+        if (el.matches('[data-testid="info-hint"], [role="switch"], [data-slot="switch"]')) {
+          return false;
+        }
+        const style = getComputedStyle(el);
+        if (style.visibility === "hidden" || style.pointerEvents === "none") return false;
+        if (style.display === "inline") return false;
+        const r = el.getBoundingClientRect();
+        if (r.width <= 1 || r.height <= 1) return false;
+        if (r.bottom <= 0 || r.right <= 0 || r.top >= vh || r.left >= vw) return false;
+        return Math.min(r.width, r.height) < 43.5;
+      })
+      .map((el) => {
+        const r = el.getBoundingClientRect();
+        const name =
+          el.getAttribute("aria-label") ??
+          el.getAttribute("data-testid") ??
+          el.textContent?.trim().slice(0, 40) ??
+          "";
+        return {
+          what: `${el.tagName.toLowerCase()} "${name}"`,
+          width: Math.round(r.width * 10) / 10,
+          height: Math.round(r.height * 10) / 10,
+        };
+      });
+  });
+  return found.map((item) => ({ screen, ...item }));
+}
+
+let project = "";
+let sessionId = "";
+let forkId = "";
+
+test.beforeAll(async ({ browser }) => {
+  const page = await browser.newPage();
+  await api(page, "POST", "/setup/complete", {});
+  project = await projectId(page);
+  const started = await api<{ status: string; sessionId: string }>(page, "POST", "/sessions", {
+    projectId: project,
+    role: "agent",
+    provider: "claude",
+    purpose: "C46 transition target",
+    workKey: `task:e2e-c46-852-${Date.now()}`,
+    text: "Say hello across widths",
+  });
+  expect(started.status).toBe("started");
+  sessionId = started.sessionId;
+  const fork = await api<{ session: { id: string } }>(
+    page,
+    "POST",
+    `/sessions/${sessionId}/fork`,
+    {},
+  );
+  forkId = fork.session.id;
+  expect(forkId).not.toBe(sessionId);
+  await page.close();
+});
+
+test("reload after each width and keyboard transition keeps the run, draft and focus (#852)", async ({
+  browser,
+}) => {
+  const { context, page } = await touchContext(browser, WIDE);
+  try {
+    await page.goto(`${env("CODEDEN_E2E_URL")}/sessions/${sessionId}`);
+    const draft = "c46-reload-draft-852";
+    await page.getByLabel(MESSAGE).fill(draft);
+    await page.getByLabel(MESSAGE).focus();
+
+    for (const [label, viewport] of [
+      ["phone 390x844", PHONE],
+      ["phone keyboard 390x520", KEYBOARD],
+      ["compact 360x740", COMPACT],
+      ["wide 1280x800", WIDE],
+    ] as const) {
+      await page.setViewportSize(viewport);
+      await page.reload();
+      await expect(page).toHaveURL(new RegExp(`/sessions/${sessionId}$`));
+      await expect(page.getByLabel(MESSAGE), label).toHaveValue(draft);
+      await expect.poll(() => isFocused(page), `${label} focus after reload`).toBe(true);
+      await expectNoHorizontalScroll(page, label);
+    }
+  } finally {
+    await context.close();
+  }
+});
+
+test("drawer, rail and side panel all reach the same run (#852)", async ({ browser }) => {
+  const target = new RegExp(`/sessions/${sessionId}$`);
+  const reached: string[] = [];
+
+  const phone = await touchContext(browser, PHONE);
+  try {
+    const { page } = phone;
+    await page.goto(`${env("CODEDEN_E2E_URL")}/inbox`);
+    await page.getByTestId("mobile-nav-button").tap();
+    const drawer = page.getByTestId("mobile-nav");
+    await expect(drawer).toBeVisible();
+    await drawer.locator(`[data-session-id="${sessionId}"] a`).first().tap();
+    await expect(drawer).toBeHidden();
+    await expect(page).toHaveURL(target);
+    await expect(page.getByLabel(MESSAGE)).toBeVisible();
+    reached.push(new URL(page.url()).pathname);
+
+    await page.goto(`${env("CODEDEN_E2E_URL")}/sessions/${forkId}`);
+    const sheet = await openDetailsTab(page);
+    await sheet.locator(`a[href="/sessions/${sessionId}"]`).tap();
+    await expect(page).toHaveURL(target);
+    await expect(page.getByLabel(MESSAGE)).toBeVisible();
+    await expectNoHorizontalScroll(page, "side panel target");
+    reached.push(new URL(page.url()).pathname);
+  } finally {
+    await phone.context.close();
+  }
+
+  const landscape = await touchContext(browser, LANDSCAPE);
+  try {
+    const { page } = landscape;
+    await page.goto(`${env("CODEDEN_E2E_URL")}/inbox`);
+    const rail = page.getByTestId("app-sidebar-rail");
+    await expect(rail).toBeVisible();
+    await expect(page.getByTestId("mobile-nav-button")).toHaveCount(0);
+    await rail.getByRole("button", { name: /^(Expand sidebar|사이드바 펼치기)$/ }).tap();
+    const drawer = page.getByTestId("mobile-nav");
+    await expect(drawer).toBeVisible();
+    await drawer.locator(`[data-session-id="${sessionId}"] a`).first().tap();
+    await expect(drawer).toBeHidden();
+    await expect(page).toHaveURL(target);
+    await expect(page.getByLabel(MESSAGE)).toBeVisible();
+    reached.push(new URL(page.url()).pathname);
+  } finally {
+    await landscape.context.close();
+  }
+
+  expect(reached).toEqual(Array(3).fill(`/sessions/${sessionId}`));
+});
+
+test("clicking a run link with the new-tab gesture opens the detail in its own tab and keeps the source (#852)", async ({
+  browser,
+}) => {
+  const { context, page } = await touchContext(browser, WIDE);
+  try {
+    await page.goto(`${env("CODEDEN_E2E_URL")}/sessions/${forkId}`);
+    const draft = "c46-fork-draft-852";
+    await page.getByLabel(MESSAGE).fill(draft);
+    const link = page
+      .getByRole("main")
+      .getByText(/^Forked from/)
+      .locator(`a[href="/sessions/${sessionId}"]`);
+    await expect(link).toBeVisible();
+
+    const [detail] = await Promise.all([
+      context.waitForEvent("page"),
+      link.click({ modifiers: ["ControlOrMeta"] }),
+    ]);
+    await detail.waitForLoadState("domcontentloaded");
+    await expect(detail).toHaveURL(new RegExp(`/sessions/${sessionId}$`));
+    await expect(detail.getByLabel(MESSAGE)).toBeVisible();
+    await expect(detail.getByLabel(MESSAGE)).toHaveValue("");
+
+    await expect(page).toHaveURL(new RegExp(`/sessions/${forkId}$`));
+    await expect(page.getByLabel(MESSAGE)).toHaveValue(draft);
+
+    await detail.setViewportSize(PHONE);
+    await expect(detail).toHaveURL(new RegExp(`/sessions/${sessionId}$`));
+    await expectNoHorizontalScroll(detail, "new tab detail at 390");
+    await detail.close();
+  } finally {
+    await context.close();
+  }
+});
+
+test("back navigation keeps a read-only device read-only with no side effects (#852)", async ({
+  browser,
+}) => {
+  const owner = await browser.newPage();
+  const { code } = await api<{ code: string }>(owner, "POST", "/network/mobile-pair", {
+    scope: "mobile:readonly",
+    allowLoopback: true,
+  });
+  const exchange = await owner.request.post(`${env("CODEDEN_E2E_URL")}/api/auth/pair/exchange`, {
+    data: { code, scope: "mobile:readonly", deviceName: "c46-readonly-852" },
+  });
+  expect(exchange.ok(), await exchange.text()).toBe(true);
+  const device = (await exchange.json()) as {
+    sessionId: string;
+    sessionToken: string;
+    scope: string;
+    boundHost: string;
+  };
+  expect(device.scope).toBe("mobile:readonly");
+  const workItems = async () =>
+    (await api<{ workItems: unknown[] }>(owner, "GET", `/sessions/${sessionId}/work-items`))
+      .workItems.length;
+  const before = await workItems();
+
+  const { context, page } = await touchContext(browser, PHONE, {
+    authorization: `Bearer ${device.sessionToken}`,
+  });
+  const base = `http://${device.boundHost}`;
+  const attemptCreate = async (label: string) => {
+    await page.getByRole("button", { name: TOGGLE_PANEL }).tap();
+    const sheet = page.getByTestId("right-sheet");
+    await sheet.getByRole("tab", { name: /^(작업 항목|Work Items)$/ }).tap();
+    await sheet.getByTestId("work-item-title-input").fill(label);
+    const [res] = await Promise.all([
+      page.waitForResponse(
+        (r) =>
+          r.url().endsWith(`/sessions/${sessionId}/work-items`) && r.request().method() === "POST",
+      ),
+      sheet.getByTestId("work-item-create-btn").tap(),
+    ]);
+    expect(res.status(), label).toBe(403);
+    await expect(sheet.getByTestId("work-items-readonly-banner")).toBeVisible();
+    await expect(sheet.getByTestId("work-item-create-btn")).toBeDisabled();
+    await sheet.getByRole("button", { name: "Close panel" }).tap();
+    await expect(sheet).toBeHidden();
+  };
+  try {
+    await page.goto(`${base}/sessions/${sessionId}`);
+    await expect(page.getByLabel(MESSAGE)).toBeVisible();
+    await attemptCreate("c46 readonly first");
+
+    await page.getByTestId("mobile-nav-button").tap();
+    await page.getByTestId("mobile-nav").locator('a[href="/inbox"]').first().tap();
+    await expect(page).toHaveURL(/\/inbox$/);
+    await page.goBack();
+    await expect(page).toHaveURL(new RegExp(`/sessions/${sessionId}$`));
+    await attemptCreate("c46 readonly after back");
+
+    await page.goForward();
+    await expect(page).toHaveURL(/\/inbox$/);
+    await page.goBack();
+    await page.setViewportSize(COMPACT);
+    await expect(page).toHaveURL(new RegExp(`/sessions/${sessionId}$`));
+    await attemptCreate("c46 readonly after back at 360");
+
+    expect(await workItems()).toBe(before);
+  } finally {
+    await context.close();
+    await owner.request.delete(
+      `${env("CODEDEN_E2E_URL")}/api/network/devices/${device.sessionId}`,
+      {
+        headers: { authorization: `Bearer ${env("CODEDEN_E2E_TOKEN")}` },
+      },
+    );
+    await owner.close();
+  }
+});
+
+test("every visible control on the touch screens is at least 44px (#852)", async ({ browser }) => {
+  const undersized: Undersized[] = [];
+  for (const viewport of [PHONE, COMPACT, LANDSCAPE]) {
+    const size = `${viewport.width}x${viewport.height}`;
+    const { context, page } = await touchContext(browser, viewport);
+    try {
+      for (const [label, path] of [
+        ["home", "/"],
+        ["inbox", "/inbox"],
+        ["project", `/projects/${project}`],
+        ["session", `/sessions/${sessionId}`],
+      ] as const) {
+        await page.goto(`${env("CODEDEN_E2E_URL")}${path}`);
+        await page.locator("main").waitFor();
+        await page.waitForTimeout(300);
+        await expectNoHorizontalScroll(page, `${label} ${size}`);
+        undersized.push(...(await undersizedTargets(page, `${label} ${size}`)));
+      }
+
+      await page.goto(`${env("CODEDEN_E2E_URL")}/sessions/${sessionId}`);
+      await page.getByRole("button", { name: TOGGLE_PANEL }).tap();
+      const sheet = page.getByTestId("right-sheet");
+      await expect(sheet).toBeVisible();
+      await page.waitForTimeout(300);
+      undersized.push(...(await undersizedTargets(page, `right sheet ${size}`)));
+      await sheet.getByRole("button", { name: "Close panel" }).tap();
+      await expect(sheet).toBeHidden();
+
+      const opener =
+        viewport.width < 768
+          ? page.getByTestId("mobile-nav-button")
+          : page
+              .getByTestId("app-sidebar-rail")
+              .getByRole("button", { name: /^(Expand sidebar|사이드바 펼치기)$/ });
+      await opener.tap();
+      await expect(page.getByTestId("mobile-nav")).toBeVisible();
+      await page.waitForTimeout(300);
+      undersized.push(...(await undersizedTargets(page, `drawer ${size}`)));
+    } finally {
+      await context.close();
+    }
+  }
+  expect(undersized).toEqual([]);
+});
