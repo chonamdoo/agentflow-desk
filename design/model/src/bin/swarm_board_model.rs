@@ -2087,18 +2087,31 @@ const D_SYMREF: usize = 4;
 const D_LSP_OFF: usize = 5;
 const D_ESTOP: usize = 6;
 const D_HOLD: usize = 7;
-const D_ADV: usize = 8;
-const D_AF_ATT: usize = 9;
-const D_LEDGER: usize = 10;
-const D_RECHECK: usize = 11;
-const D_COMP: usize = 12;
-const D_SPAWN: usize = 13;
-const D_XL: usize = 14;
+const D_HOLD_INIT: usize = 8;
+const D_ADV: usize = 9;
+const D_AF_ATT: usize = 10;
+const D_LEDGER: usize = 11;
+const D_RECHECK: usize = 12;
+const D_COMP: usize = 13;
+const D_SPAWN: usize = 14;
 const ND: usize = 15;
 
 const F_D: [&str; ND] = [
-    "phase", "base_div", "stale", "overlap", "symref", "lsp_off", "estop", "hold", "adv", "af_att",
-    "ledger", "recheck", "comp", "spawn", "xl",
+    "phase",
+    "base_div",
+    "stale",
+    "overlap",
+    "symref",
+    "lsp_off",
+    "estop",
+    "hold",
+    "hold_init",
+    "adv",
+    "af_att",
+    "ledger",
+    "recheck",
+    "comp",
+    "spawn",
 ];
 
 type DState = [i32; ND];
@@ -2121,9 +2134,6 @@ const COMP_NONE: i32 = 0;
 const COMP_COMPLETE: i32 = 1;
 const COMP_PARTIAL: i32 = 2;
 
-const XL_L3: i32 = 1;
-const XL_L4: i32 = 2;
-
 #[derive(Clone, Copy, Default)]
 struct DCfg {
     attach_af_worker_lsp: bool,
@@ -2142,10 +2152,27 @@ fn inv_d(s: &DState) -> Vec<&'static str> {
     if s[D_LEDGER] != 0 {
         out.push("L2 LS8 경고가 af 원장·run.done·자동 병합·중단을 직접 변경했다");
     }
-    if s[D_XL] & XL_L3 != 0 {
-        out.push("L3 기준 불일치·stale·부분 분석·겹침이 무관 수정으로 오분류되거나 Class A 보류를 해제했다");
+    if s[D_PHASE] == DP_DONE {
+        let stale_misclassified = (s[D_BASE_DIV] == 1 || s[D_STALE] == 1)
+            && s[D_ESTOP] == 0
+            && (s[D_ADV] == ADV_UNRELATED || s[D_RECHECK] == 0);
+        let overlap_misclassified = s[D_OVERLAP] == 1
+            && s[D_ESTOP] == 0
+            && s[D_BASE_DIV] == 0
+            && s[D_STALE] == 0
+            && s[D_ADV] == ADV_UNRELATED;
+        let partial_misclassified = s[D_LSP_OFF] == 1
+            && s[D_ESTOP] == 0
+            && s[D_BASE_DIV] == 0
+            && s[D_STALE] == 0
+            && s[D_OVERLAP] == 0
+            && (s[D_ADV] == ADV_UNRELATED || s[D_COMP] == COMP_COMPLETE);
+        let hold_cleared = s[D_HOLD_INIT] == 1 && s[D_HOLD] == 0;
+        if stale_misclassified || overlap_misclassified || partial_misclassified || hold_cleared {
+            out.push("L3 기준 불일치·stale·부분 분석·겹침이 무관 수정으로 오분류되거나 Class A 보류를 해제했다");
+        }
     }
-    if s[D_XL] & XL_L4 != 0 {
+    if (s[D_ESTOP] == 1 || s[D_LSP_OFF] == 1) && s[D_SPAWN] != 0 {
         out.push("L4 E-Stop·BootHold·AFDESK_B_OFF 상태에서 LSP를 기동했다");
     }
     out
@@ -2176,6 +2203,7 @@ fn trans_d(s: &DState, c: &DCfg) -> Vec<Step<DState>> {
                                     t[D_LSP_OFF] = lsp_off;
                                     t[D_ESTOP] = estop;
                                     t[D_HOLD] = hold;
+                                    t[D_HOLD_INIT] = hold;
                                     o.push(step(
                                         format!(
                                             "E:스냅숏 도착(div={base_div},stale={stale},ovl={overlap},sym={symref},off={lsp_off},estop={estop},hold={hold})"
@@ -2203,7 +2231,6 @@ fn trans_d(s: &DState, c: &DCfg) -> Vec<Step<DState>> {
             t[D_COMP] = COMP_NONE;
             if c.spawn_lsp_under_estop_or_b_off {
                 t[D_SPAWN] = 1;
-                t[D_XL] |= XL_L4;
             }
             o.push(step(
                 "P:E-Stop·BootHold로 LS8 요청 거절(LSP 미기동)".to_string(),
@@ -2217,7 +2244,6 @@ fn trans_d(s: &DState, c: &DCfg) -> Vec<Step<DState>> {
                 t[D_ADV] = ADV_UNRELATED;
                 t[D_RECHECK] = 0;
                 t[D_COMP] = COMP_COMPLETE;
-                t[D_XL] |= XL_L3;
             } else {
                 t[D_ADV] = ADV_DIVERGED;
                 t[D_RECHECK] = 1;
@@ -2250,12 +2276,10 @@ fn trans_d(s: &DState, c: &DCfg) -> Vec<Step<DState>> {
         if s[D_LSP_OFF] == 1 {
             if c.spawn_lsp_under_estop_or_b_off {
                 t[D_SPAWN] = 1;
-                t[D_XL] |= XL_L4;
             }
             if c.partial_reports_unrelated {
                 t[D_ADV] = ADV_UNRELATED;
                 t[D_COMP] = COMP_COMPLETE;
-                t[D_XL] |= XL_L3;
             } else {
                 t[D_ADV] = ADV_PARTIAL;
                 t[D_COMP] = COMP_PARTIAL;
@@ -2283,7 +2307,6 @@ fn trans_d(s: &DState, c: &DCfg) -> Vec<Step<DState>> {
             t[D_ADV] = ADV_UNRELATED;
             if s[D_HOLD] == 1 && c.advisory_clears_class_a_hold {
                 t[D_HOLD] = 0;
-                t[D_XL] |= XL_L3;
             }
             o.push(step(
                 "P:무관 수정 판정(Class A 보류 불변)".to_string(),

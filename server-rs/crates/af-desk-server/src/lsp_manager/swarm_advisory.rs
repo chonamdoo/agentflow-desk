@@ -1,14 +1,19 @@
 use std::collections::{BTreeMap, BTreeSet};
+use std::io::Read as _;
 use std::path::Path;
+use std::process::Stdio;
 use std::sync::Arc;
-use std::time::Duration;
+use std::thread;
+use std::time::{Duration, Instant};
 
 use http::StatusCode;
 use serde::{Deserialize, Serialize};
 
 use super::install::LspLanguage;
 use super::jsonrpc::ReadQueryKind;
-use super::path_guard::CanonicalWorktreeRoot;
+use super::path_guard::{
+    CanonicalWorktreeRoot, has_protected_pattern_segment, has_protected_segment,
+};
 use super::{LspError, LspManager, LspReadRequest};
 use crate::swarm_scope_core::{
     DEFAULT_STERILE_GIT_TIMEOUT, ScopeGitError, detect_worktree_dirty_paths_with_timeout,
@@ -22,9 +27,12 @@ pub const UNSHIP_TRIGGER: &str = "Remove server-rs/crates/af-desk-server/src/lsp
 
 const MAX_ADVISORY_TASKS: usize = 16;
 const MAX_TASK_ID_LEN: usize = 128;
+const MAX_DECLARED_SCOPES_PER_TASK: usize = 64;
+const MAX_MODIFIED_PATHS_PER_TASK: usize = 64;
 const MAX_FILES_PER_TASK: usize = 8;
 const MAX_SYMBOLS_PER_FILE: usize = 16;
 const MAX_TOTAL_REFERENCE_QUERIES_PER_TASK: usize = 32;
+const MAX_BASE_FILE_BYTES: usize = 512 * 1024;
 const MIN_TIMEOUT_MS: u64 = 100;
 const MAX_TIMEOUT_MS: u64 = 30_000;
 const DEFAULT_TIMEOUT_MS: u64 = 5_000;
@@ -130,6 +138,7 @@ struct InspectedTask {
     input: NormalizedTaskInput,
     effective_modified_paths: BTreeSet<String>,
     tracked_files: Vec<String>,
+    base_file_texts: BTreeMap<String, String>,
     stale_reason: Option<String>,
     git_partial_reasons: Vec<String>,
 }
@@ -217,6 +226,25 @@ fn normalize_and_validate_request(
             .map(|h| validate_oid_hex(h, "expectedHeadOid"))
             .transpose()?;
 
+        if raw.declared_scopes.len() > MAX_DECLARED_SCOPES_PER_TASK {
+            return Err(LspError::new(
+                StatusCode::BAD_REQUEST,
+                "invalid_swarm_advisory_request",
+                format!(
+                    "Task `{task_id}` exceeds maximum declaredScopes limit ({MAX_DECLARED_SCOPES_PER_TASK})"
+                ),
+            ));
+        }
+        if raw.modified_paths.len() > MAX_MODIFIED_PATHS_PER_TASK {
+            return Err(LspError::new(
+                StatusCode::BAD_REQUEST,
+                "invalid_swarm_advisory_request",
+                format!(
+                    "Task `{task_id}` exceeds maximum modifiedPaths limit ({MAX_MODIFIED_PATHS_PER_TASK})"
+                ),
+            ));
+        }
+
         let mut declared_scopes = Vec::with_capacity(raw.declared_scopes.len());
         for pat in &raw.declared_scopes {
             let normalized = normalize_scope_pattern(pat).map_err(|err| {
@@ -226,13 +254,13 @@ fn normalize_and_validate_request(
                     format!("Invalid declaredScopes pattern for `{task_id}`: {err}"),
                 )
             })?;
-            if let Some(protected) = find_protected_root_hit(&normalized) {
+            if find_protected_root_hit(&normalized).is_some()
+                || has_protected_pattern_segment(&normalized)
+            {
                 return Err(LspError::new(
                     StatusCode::FORBIDDEN,
                     "protected_path_blocked",
-                    format!(
-                        "Declared scope `{normalized}` touches protected directory `{protected}`"
-                    ),
+                    format!("Declared scope `{normalized}` touches a protected path"),
                 ));
             }
             declared_scopes.push(normalized);
@@ -247,14 +275,19 @@ fn normalize_and_validate_request(
                     format!("Invalid modifiedPaths entry for `{task_id}`: {err}"),
                 )
             })?;
-            if let Some(protected) = find_protected_root_hit(&normalized) {
+            if find_protected_root_hit(&normalized).is_some()
+                || has_protected_segment(Path::new(&normalized))
+            {
                 return Err(LspError::new(
                     StatusCode::FORBIDDEN,
                     "protected_path_blocked",
-                    format!(
-                        "Modified path `{normalized}` touches protected directory `{protected}`"
-                    ),
+                    format!("Modified path `{normalized}` touches a protected path"),
                 ));
+            }
+            if let Err(err) = worktree_root.resolve_document(&normalized)
+                && err.code != "document_not_found"
+            {
+                return Err(err);
             }
             modified_paths.insert(normalized);
         }
@@ -273,12 +306,92 @@ fn normalize_and_validate_request(
     Ok((expected_base_oid, timeout_ms, tasks))
 }
 
-fn inspect_task_git_blocking(task: NormalizedTaskInput, git_timeout: Duration) -> InspectedTask {
+fn read_base_file_text_with_timeout(
+    worktree: &Path,
+    base_oid: &str,
+    rel_path: &str,
+    timeout: Duration,
+) -> Result<String, &'static str> {
+    let spec = format!("{base_oid}:{rel_path}");
+    let mut cmd = crate::git_env::git_std_command();
+    super::process::apply_safe_std_child_env(&mut cmd, None);
+    cmd.env("GIT_OPTIONAL_LOCKS", "0")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env_remove("GIT_CONFIG_PARAMETERS")
+        .env_remove("GIT_CONFIG_COUNT")
+        .env_remove("GIT_CEILING_DIRECTORIES")
+        .arg("-C")
+        .arg(worktree)
+        .args([
+            "-c",
+            "core.fsmonitor=false",
+            "-c",
+            "core.hooksPath=/dev/null",
+            "-c",
+            "core.excludesFile=/dev/null",
+            "cat-file",
+            "-p",
+            &spec,
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+
+    let mut child = cmd.spawn().map_err(|_| "git_cat_file_spawn_failed")?;
+    let mut stdout_pipe = child.stdout.take();
+    let reader = thread::spawn(move || {
+        let mut buf = Vec::new();
+        if let Some(ref mut pipe) = stdout_pipe {
+            let _ = pipe
+                .take((MAX_BASE_FILE_BYTES + 1) as u64)
+                .read_to_end(&mut buf);
+        }
+        buf
+    });
+
+    let deadline = Instant::now() + timeout;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(st)) => break st,
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    let _ = reader.join();
+                    return Err("git_cat_file_timeout");
+                }
+                thread::sleep(Duration::from_millis(5));
+            }
+            Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                let _ = reader.join();
+                return Err("git_cat_file_wait_failed");
+            }
+        }
+    };
+    let bytes = reader.join().unwrap_or_default();
+    if !status.success() {
+        return Err("git_cat_file_failed");
+    }
+    if bytes.len() > MAX_BASE_FILE_BYTES {
+        return Err("base_file_too_large");
+    }
+    String::from_utf8(bytes).map_err(|_| "base_file_non_utf8")
+}
+
+fn inspect_task_git_blocking(task: NormalizedTaskInput, deadline: Instant) -> InspectedTask {
     let root = task.worktree_root.path();
     let mut effective_modified_paths = task.modified_paths.clone();
     let mut tracked_files = Vec::new();
+    let mut base_file_texts = BTreeMap::new();
     let mut stale_reason = None;
     let mut git_partial_reasons = Vec::new();
+    let git_timeout = deadline
+        .checked_duration_since(Instant::now())
+        .unwrap_or(Duration::from_millis(1))
+        .min(DEFAULT_STERILE_GIT_TIMEOUT);
 
     match resolve_head_oid_with_timeout(root, git_timeout) {
         Ok(live_head) => {
@@ -305,7 +418,9 @@ fn inspect_task_git_blocking(task: NormalizedTaskInput, git_timeout: Duration) -
                         git_partial_reasons
                             .push(format!("git_fork_point_timeout:{}", task.task_id));
                     }
-                    Err(ScopeGitError::CommandFailed { .. }) => {
+                    Err(
+                        ScopeGitError::CommandFailed { .. } | ScopeGitError::NotWorktreeRoot { .. },
+                    ) => {
                         stale_reason = Some(format!(
                             "task `{}` base_oid {} is not resolvable in worktree",
                             task.task_id, task.base_oid
@@ -327,7 +442,9 @@ fn inspect_task_git_blocking(task: NormalizedTaskInput, git_timeout: Duration) -
                 Err(ScopeGitError::Timeout { .. }) => {
                     git_partial_reasons.push(format!("git_inspection_timeout:{}", task.task_id));
                 }
-                Err(ScopeGitError::CommandFailed { .. }) => {
+                Err(
+                    ScopeGitError::CommandFailed { .. } | ScopeGitError::NotWorktreeRoot { .. },
+                ) => {
                     if stale_reason.is_none() {
                         stale_reason = Some(format!(
                             "task `{}` base_oid {} is not resolvable in worktree",
@@ -341,22 +458,64 @@ fn inspect_task_git_blocking(task: NormalizedTaskInput, git_timeout: Duration) -
                 }
             }
 
-            if let Ok(files) =
-                list_tracked_files_at_oid_with_timeout(root, &task.base_oid, git_timeout)
-            {
-                tracked_files = files;
+            match list_tracked_files_at_oid_with_timeout(root, &task.base_oid, git_timeout) {
+                Ok(files) => {
+                    tracked_files = files;
+                }
+                Err(err) => {
+                    git_partial_reasons.push(format!(
+                        "git_tracked_files_unavailable:{}:{err}",
+                        task.task_id
+                    ));
+                }
+            }
+
+            if stale_reason.is_none() && !tracked_files.is_empty() {
+                let tracked_set: BTreeSet<&str> =
+                    tracked_files.iter().map(String::as_str).collect();
+                for rel_path in effective_modified_paths.iter().take(MAX_FILES_PER_TASK) {
+                    if !tracked_set.contains(rel_path.as_str()) {
+                        continue;
+                    }
+                    let Some(rem_ms) = remaining_budget_ms(deadline) else {
+                        git_partial_reasons.push(format!(
+                            "base_symbol_coverage_gap:{}:{}",
+                            task.task_id, rel_path
+                        ));
+                        break;
+                    };
+                    let blob_timeout =
+                        Duration::from_millis(rem_ms).min(DEFAULT_STERILE_GIT_TIMEOUT);
+                    match read_base_file_text_with_timeout(
+                        root,
+                        &task.base_oid,
+                        rel_path,
+                        blob_timeout,
+                    ) {
+                        Ok(text) => {
+                            base_file_texts.insert(rel_path.clone(), text);
+                        }
+                        Err(reason) => {
+                            git_partial_reasons.push(format!(
+                                "base_symbol_coverage_gap:{}:{}:{}",
+                                task.task_id, reason, rel_path
+                            ));
+                        }
+                    }
+                }
             }
         }
         Err(ScopeGitError::Timeout { .. }) => {
             git_partial_reasons.push(format!("git_head_timeout:{}", task.task_id));
         }
-        Err(_) => {
-            if task.expected_head_oid.is_some() {
-                stale_reason = Some(format!(
-                    "task `{}` expectedHeadOid cannot be verified in non-git worktree",
-                    task.task_id
-                ));
-            }
+        Err(ScopeGitError::CommandFailed { .. } | ScopeGitError::NotWorktreeRoot { .. }) => {
+            stale_reason = Some(format!(
+                "task `{}` worktree is not a valid git repository or HEAD is unresolvable",
+                task.task_id
+            ));
+        }
+        Err(err) => {
+            git_partial_reasons.push(format!("git_head_unavailable:{}:{err}", task.task_id));
         }
     }
 
@@ -364,6 +523,7 @@ fn inspect_task_git_blocking(task: NormalizedTaskInput, git_timeout: Duration) -
         input: task,
         effective_modified_paths,
         tracked_files,
+        base_file_texts,
         stale_reason,
         git_partial_reasons,
     }
@@ -462,29 +622,49 @@ fn task_owns_or_modified_path(task: &InspectedTask, rel_path: &str) -> bool {
         .any(|pat| path_matches_scope_ci(pat, rel_path))
 }
 
+fn is_fatal_lsp_error(code: &str) -> bool {
+    matches!(
+        code,
+        "estop_active"
+            | "shutting_down"
+            | "protected_path_blocked"
+            | "symlink_escape_blocked"
+            | "path_escape_blocked"
+            | "path_traversal_blocked"
+    )
+}
+
+fn remaining_budget_ms(deadline: Instant) -> Option<u64> {
+    let rem = deadline.checked_duration_since(Instant::now())?;
+    if rem.is_zero() {
+        return None;
+    }
+    Some(rem.as_millis().max(1) as u64)
+}
+
 async fn analyze_task_symbols_with_lsp(
     manager: &Arc<LspManager>,
     task: &InspectedTask,
-    timeout_ms: u64,
-) -> TaskLspAnalysis {
+    deadline: Instant,
+) -> Result<TaskLspAnalysis, LspError> {
     let mut analysis = TaskLspAnalysis::default();
 
     if manager.is_disabled() {
         analysis.partial_reasons.push("lsp_disabled".to_string());
-        return analysis;
+        return Ok(analysis);
     }
     if manager.is_policy_disabled() {
         analysis
             .partial_reasons
             .push("lsp_policy_disabled".to_string());
-        return analysis;
+        return Ok(analysis);
     }
 
     if task.effective_modified_paths.is_empty() {
         analysis
             .partial_reasons
             .push(format!("no_modified_files:{}", task.input.task_id));
-        return analysis;
+        return Ok(analysis);
     }
 
     let all_files: Vec<&String> = task.effective_modified_paths.iter().collect();
@@ -499,6 +679,28 @@ async fn analyze_task_symbols_with_lsp(
     let mut inspected_any_file = false;
 
     for rel_path in all_files.into_iter().take(MAX_FILES_PER_TASK) {
+        let Some(query_timeout_ms) = remaining_budget_ms(deadline) else {
+            analysis
+                .partial_reasons
+                .push(format!("request_budget_exhausted:{}", task.input.task_id));
+            break;
+        };
+
+        let caller_supplied = task.input.modified_paths.contains(rel_path);
+        let canonical_doc = match task.input.worktree_root.resolve_document(rel_path) {
+            Ok(doc) => doc,
+            Err(err) if caller_supplied && is_fatal_lsp_error(err.code) => {
+                return Err(err);
+            }
+            Err(err) => {
+                analysis.partial_reasons.push(format!(
+                    "skipped_modified_file:{}:{}:{}",
+                    task.input.task_id, err.code, rel_path
+                ));
+                continue;
+            }
+        };
+
         let Some(language) = task
             .input
             .language
@@ -510,15 +712,6 @@ async fn analyze_task_symbols_with_lsp(
             ));
             continue;
         };
-
-        let abs_path = task.input.worktree_root.path().join(rel_path);
-        if !abs_path.is_file() {
-            analysis.partial_reasons.push(format!(
-                "missing_modified_file:{}:{}",
-                task.input.task_id, rel_path
-            ));
-            continue;
-        }
 
         inspected_any_file = true;
         let doc_sym_req = LspReadRequest {
@@ -532,11 +725,12 @@ async fn analyze_task_symbols_with_lsp(
             include_declaration: None,
             query: None,
             buffer_text: None,
-            timeout_ms: Some(timeout_ms),
+            timeout_ms: Some(query_timeout_ms),
         };
 
         let sym_reply = match manager.query(doc_sym_req).await {
             Ok(reply) => reply,
+            Err(err) if is_fatal_lsp_error(err.code) => return Err(err),
             Err(err) => {
                 analysis.partial_reasons.push(format!(
                     "lsp_query_failed:{}:{}:{}",
@@ -552,7 +746,15 @@ async fn analyze_task_symbols_with_lsp(
                 .push(format!("analysis_truncated_symbols:{}", task.input.task_id));
         }
 
+        let mut current_symbol_names = BTreeSet::new();
         for sym in sym_reply.symbols.into_iter().take(MAX_SYMBOLS_PER_FILE) {
+            current_symbol_names.insert(sym.name.clone());
+            let Some(ref_timeout_ms) = remaining_budget_ms(deadline) else {
+                analysis
+                    .partial_reasons
+                    .push(format!("request_budget_exhausted:{}", task.input.task_id));
+                break;
+            };
             if total_ref_queries >= MAX_TOTAL_REFERENCE_QUERIES_PER_TASK {
                 analysis.partial_reasons.push(format!(
                     "analysis_truncated_references:{}",
@@ -573,7 +775,7 @@ async fn analyze_task_symbols_with_lsp(
                 include_declaration: Some(false),
                 query: None,
                 buffer_text: None,
-                timeout_ms: Some(timeout_ms),
+                timeout_ms: Some(ref_timeout_ms),
             };
 
             match manager.query(ref_req).await {
@@ -589,11 +791,111 @@ async fn analyze_task_symbols_with_lsp(
                         }
                     }
                 }
+                Err(err) if is_fatal_lsp_error(err.code) => return Err(err),
                 Err(err) => {
                     analysis.partial_reasons.push(format!(
                         "lsp_references_failed:{}:{}:{}",
                         task.input.task_id, err.code, sym.name
                     ));
+                }
+            }
+        }
+
+        if let Some(base_text) = task.base_file_texts.get(rel_path) {
+            let current_text = std::fs::read_to_string(&canonical_doc).ok();
+            if current_text.as_deref() != Some(base_text.as_str()) {
+                let Some(base_sym_timeout_ms) = remaining_budget_ms(deadline) else {
+                    analysis.partial_reasons.push(format!(
+                        "base_symbol_coverage_gap:{}:budget:{}",
+                        task.input.task_id, rel_path
+                    ));
+                    break;
+                };
+                let base_sym_req = LspReadRequest {
+                    language,
+                    worktree_root: worktree_root_str.clone(),
+                    operation: ReadQueryKind::DocumentSymbols,
+                    raw_method: None,
+                    path: Some(rel_path.clone()),
+                    line: None,
+                    character: None,
+                    include_declaration: None,
+                    query: None,
+                    buffer_text: Some(base_text.clone()),
+                    timeout_ms: Some(base_sym_timeout_ms),
+                };
+                match manager.query(base_sym_req).await {
+                    Ok(base_sym_reply) => {
+                        let removed_or_renamed: Vec<_> = base_sym_reply
+                            .symbols
+                            .into_iter()
+                            .filter(|s| !current_symbol_names.contains(&s.name))
+                            .collect();
+                        if removed_or_renamed.len() > MAX_SYMBOLS_PER_FILE {
+                            analysis.partial_reasons.push(format!(
+                                "base_symbol_coverage_gap:{}:truncated:{}",
+                                task.input.task_id, rel_path
+                            ));
+                        }
+                        for sym in removed_or_renamed.into_iter().take(MAX_SYMBOLS_PER_FILE) {
+                            let Some(base_ref_timeout_ms) = remaining_budget_ms(deadline) else {
+                                analysis.partial_reasons.push(format!(
+                                    "base_symbol_coverage_gap:{}:budget:{}",
+                                    task.input.task_id, sym.name
+                                ));
+                                break;
+                            };
+                            if total_ref_queries >= MAX_TOTAL_REFERENCE_QUERIES_PER_TASK {
+                                analysis.partial_reasons.push(format!(
+                                    "base_symbol_coverage_gap:{}:budget:{}",
+                                    task.input.task_id, sym.name
+                                ));
+                                break;
+                            }
+                            total_ref_queries += 1;
+                            let base_ref_req = LspReadRequest {
+                                language,
+                                worktree_root: worktree_root_str.clone(),
+                                operation: ReadQueryKind::References,
+                                raw_method: None,
+                                path: Some(rel_path.clone()),
+                                line: Some(sym.range.start_line),
+                                character: Some(sym.range.start_character),
+                                include_declaration: Some(false),
+                                query: None,
+                                buffer_text: Some(base_text.clone()),
+                                timeout_ms: Some(base_ref_timeout_ms),
+                            };
+                            match manager.query(base_ref_req).await {
+                                Ok(ref_reply) => {
+                                    for loc in ref_reply.locations {
+                                        if let Ok(norm_ref) = normalize_concrete_path(&loc.path) {
+                                            analysis.references.push(TaskSymbolReference {
+                                                symbol_name: sym.name.clone(),
+                                                defined_path: rel_path.clone(),
+                                                referenced_path: norm_ref,
+                                                line: loc.range.start_line,
+                                            });
+                                        }
+                                    }
+                                }
+                                Err(err) if is_fatal_lsp_error(err.code) => return Err(err),
+                                Err(err) => {
+                                    analysis.partial_reasons.push(format!(
+                                        "base_symbol_coverage_gap:{}:{}:{}",
+                                        task.input.task_id, err.code, sym.name
+                                    ));
+                                }
+                            }
+                        }
+                    }
+                    Err(err) if is_fatal_lsp_error(err.code) => return Err(err),
+                    Err(err) => {
+                        analysis.partial_reasons.push(format!(
+                            "base_symbol_coverage_gap:{}:{}:{}",
+                            task.input.task_id, err.code, rel_path
+                        ));
+                    }
                 }
             }
         }
@@ -605,7 +907,7 @@ async fn analyze_task_symbols_with_lsp(
             .push(format!("no_analyzable_files:{}", task.input.task_id));
     }
 
-    analysis
+    Ok(analysis)
 }
 
 pub async fn evaluate_swarm_advisory(
@@ -621,11 +923,24 @@ pub async fn evaluate_swarm_advisory(
     }
 
     let (expected_base_oid, timeout_ms, normalized_tasks) = normalize_and_validate_request(req)?;
-    let git_timeout = Duration::from_millis(timeout_ms).min(DEFAULT_STERILE_GIT_TIMEOUT);
+    let deadline = Instant::now() + Duration::from_millis(timeout_ms);
 
     let mut inspected = Vec::with_capacity(normalized_tasks.len());
     for task in normalized_tasks {
-        let res = tokio::task::spawn_blocking(move || inspect_task_git_blocking(task, git_timeout))
+        if remaining_budget_ms(deadline).is_none() {
+            let task_id = task.task_id.clone();
+            let effective_modified_paths = task.modified_paths.clone();
+            inspected.push(InspectedTask {
+                input: task,
+                effective_modified_paths,
+                tracked_files: Vec::new(),
+                base_file_texts: BTreeMap::new(),
+                stale_reason: None,
+                git_partial_reasons: vec![format!("request_budget_exhausted:{task_id}")],
+            });
+            continue;
+        }
+        let res = tokio::task::spawn_blocking(move || inspect_task_git_blocking(task, deadline))
             .await
             .map_err(|err| {
                 LspError::new(
@@ -699,7 +1014,7 @@ pub async fn evaluate_swarm_advisory(
                 "Emergency stop is active; swarm advisory is blocked",
             ));
         }
-        let analysis = analyze_task_symbols_with_lsp(manager, &inspected[idx], timeout_ms).await;
+        let analysis = analyze_task_symbols_with_lsp(manager, &inspected[idx], deadline).await?;
         lsp_analyses.insert(idx, analysis);
     }
 
