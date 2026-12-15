@@ -13329,6 +13329,17 @@ where
         .collect()
 }
 
+fn settings_estop_control(surface: &SurfaceState, active: bool) -> (bool, &'static str) {
+    let enabled = surface.can_mutate();
+    let label = match (active, enabled) {
+        (false, true) => "전체 정지",
+        (true, true) => "전체 정지 해제",
+        (false, false) => "전체 정지 불가",
+        (true, false) => "전체 정지 해제 불가",
+    };
+    (enabled, label)
+}
+
 fn build_bot_sidebar_items(views: &[BotListItemView], estop: bool) -> Vec<BotSidebarItem> {
     let distinct_levels = {
         let mut levels: Vec<u8> = views.iter().map(|b| b.autonomy_level).collect();
@@ -13910,7 +13921,6 @@ impl DeskApp {
         let in_project = self.center_mode == CenterMode::Project;
         let in_workspace = in_home || in_project;
         let show_diff_btn = in_workspace || self.center_mode == CenterMode::WorkspaceEmpty;
-        let (danger_fg, danger_bg, danger_border) = danger_pill_colors(palette);
         let (action_bg, action_fg) = primary_action_style(palette, true);
 
         let (thread_ready, thread_status) = {
@@ -13988,7 +13998,8 @@ impl DeskApp {
                     .id("header-target-switcher-btn")
                     .flex_shrink_0()
                     .max_w(px(target_switcher::PILL_MAX_WIDTH_PX))
-                    .px(px(space::S2U))
+                    .pl(px(space::S2U))
+                    .pr(px(space::S3U))
                     .py(px(space::legacy::PX4_5))
                     .rounded(px(radius::SM))
                     .bg(if is_cloud_target {
@@ -14325,7 +14336,6 @@ impl DeskApp {
             });
         }
 
-        let estop_active = self.bots_estop;
         let has_unread_dot =
             has_unread_confirm_notifications(confirm_count, &self.inbox_pane.read(cx).open_items);
         right = right
@@ -14411,49 +14421,6 @@ impl DeskApp {
                             .text_color(rgb(palette.fg2))
                             .child(crate::theme::SHORTCUT_SEARCH_HINT),
                     ),
-            )
-            .child(
-                div()
-                    .id("header-global-stop-btn")
-                    .flex()
-                    .items_center()
-                    .gap(px(space::S1_5U))
-                    .px(px(space::legacy::PX11))
-                    .py(px(space::legacy::PX5))
-                    .rounded(px(radius::MD))
-                    .bg(if estop_active {
-                        rgb(palette.failed)
-                    } else {
-                        danger_bg
-                    })
-                    .hover(|s| s.shadow(palette.lift_2()))
-                    .active(|s| s.shadow(palette.lift_1()))
-                    .border_1()
-                    .border_color(if estop_active {
-                        rgb(palette.failed)
-                    } else {
-                        danger_border
-                    })
-                    .shadow(palette.lift_1())
-                    .text_size(px(type_scale::legacy::T11_5))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(if estop_active {
-                        rgb(palette.bg)
-                    } else {
-                        danger_fg
-                    })
-                    .whitespace_nowrap()
-                    .cursor_pointer()
-                    .on_click(cx.listener(move |this, _, _, _| {
-                        if this.surface_state.can_mutate() {
-                            this.backend.toggle_bots_estop(!estop_active);
-                        }
-                    }))
-                    .child(if estop_active {
-                        "⊘ 전체 정지 해제"
-                    } else {
-                        "■ 전체 정지"
-                    }),
             );
 
         let header_pad_left = if self.show_sidebar || crate::theme::TRAFFIC_LIGHT_INSET_PX == 0.0 {
@@ -16274,6 +16241,7 @@ impl DeskApp {
             ThemeMode::Light => "라이트 모드",
         };
         let estop_active = self.bots_estop;
+        let (can_toggle, estop_label) = settings_estop_control(&self.surface_state, estop_active);
         let estop_badge = if estop_active {
             status_pill(palette, "●", "중지됨", StatusTone::Failed)
         } else {
@@ -17040,39 +17008,47 @@ impl DeskApp {
                         .child(
                             div()
                                 .id("settings-toggle-estop")
+                                .flex_shrink_0()
                                 .px(px(space::S3U))
                                 .py(px(space::S1_5U))
                                 .rounded(px(radius::MD))
-                                .bg(if estop_active {
+                                .bg(if !can_toggle {
+                                    rgb(palette.surface_sunk)
+                                } else if estop_active {
                                     rgb(palette.surface_elevated)
                                 } else {
                                     danger_bg
                                 })
-                                .hover(|s| s.shadow(palette.lift_2()))
-                                .active(|s| s.shadow(palette.lift_1()))
                                 .border_1()
-                                .border_color(if estop_active {
+                                .border_color(if !can_toggle {
+                                    rgba(palette.border_subtle)
+                                } else if estop_active {
                                     rgba(palette.border_strong)
                                 } else {
                                     danger_border
                                 })
-                                .shadow(palette.lift_1())
                                 .text_size(px(type_scale::legacy::T11_5))
                                 .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(if estop_active {
+                                .text_color(if !can_toggle {
+                                    rgb(palette.text_disabled)
+                                } else if estop_active {
                                     rgb(palette.text_primary)
                                 } else {
                                     danger_fg
                                 })
-                                .cursor_pointer()
-                                .on_click(cx.listener(move |this, _, _, _| {
-                                    this.backend.toggle_bots_estop(!estop_active);
-                                }))
-                                .child(if estop_active {
-                                    "전체 정지 해제"
-                                } else {
-                                    "전체 정지"
-                                }),
+                                .when(can_toggle, |button| {
+                                    button
+                                        .cursor_pointer()
+                                        .hover(|s| s.shadow(palette.lift_2()))
+                                        .active(|s| s.shadow(palette.lift_1()))
+                                        .shadow(palette.lift_1())
+                                        .on_click(cx.listener(move |this, _, _, _| {
+                                            if this.surface_state.can_mutate() {
+                                                this.backend.toggle_bots_estop(!estop_active);
+                                            }
+                                        }))
+                                })
+                                .child(div().id("header-global-stop-btn").child(estop_label)),
                         ),
                 )
             })
@@ -19861,6 +19837,36 @@ fn resolve_af_start_close_navigation(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn settings_estop_button_and_label_follow_connection_and_host_mode() {
+        let mut surface = SurfaceState::default();
+        for mode in [
+            HostMode::Normal,
+            HostMode::BootHold,
+            HostMode::Quarantine,
+            HostMode::Adopting,
+        ] {
+            surface.set_host_mode(mode, true, None);
+            surface.on_heartbeat_ok("09:00:00");
+            for connected in [true, false] {
+                if !connected {
+                    surface.on_transport_closed("offline");
+                }
+                let enabled = connected && matches!(mode, HostMode::Normal | HostMode::BootHold);
+                for (active, action, unavailable) in [
+                    (false, "전체 정지", "전체 정지 불가"),
+                    (true, "전체 정지 해제", "전체 정지 해제 불가"),
+                ] {
+                    assert_eq!(
+                        settings_estop_control(&surface, active),
+                        (enabled, if enabled { action } else { unavailable }),
+                        "{mode:?} connected={connected} active={active}"
+                    );
+                }
+            }
+        }
+    }
 
     #[test]
     fn filters_session_pending_approvals_to_active_session_only() {

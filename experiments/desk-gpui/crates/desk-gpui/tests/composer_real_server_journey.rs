@@ -1223,7 +1223,7 @@ fn verify_thread_recovery_dismiss_persistence(
     );
 }
 
-pub fn run() {
+fn isolated_workspace() -> (TempDirGuard, PathBuf, PathBuf) {
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
@@ -1236,7 +1236,78 @@ pub fn run() {
     let fake_host_home = root.join("fake-host-home");
     std::fs::create_dir_all(&data_dir).expect("create data_dir");
     std::fs::create_dir_all(&fake_host_home).expect("create fake_host_home");
-    let tmp_guard_slot = std::cell::RefCell::new(Some(TempDirGuard(root.clone())));
+    (TempDirGuard(root), data_dir, fake_host_home)
+}
+
+#[test]
+fn settings_stop_and_release_preserve_individual_pause_without_new_runs() {
+    use crate::backend::{BackendController, BackendMsg};
+
+    let (root, data, home) = isolated_workspace();
+    let (fixture, _server) = hydrate_from_real_server(&root.0, &data, &home);
+    let config = DeskConfig::new(fixture.base_url, fixture.token).expect("local server config");
+    let client = DeskClient::new(config).expect("desktop client");
+    let runtime = Arc::new(tokio::runtime::Runtime::new().expect("runtime"));
+    let (tx, rx) = async_channel::unbounded();
+    let backend = BackendController::new(runtime.clone(), tx);
+    backend.connect_client(client.clone());
+    runtime.block_on(async {
+        assert_eq!(fixture.bot.state, "active");
+        let bot_id = fixture.bot.bot_id;
+        for (global_stop, expected_stop, expected_state) in [
+            (Some(true), true, "estopped"),
+            (Some(false), false, "active"),
+            (None, false, "paused"),
+            (Some(true), true, "paused"),
+            (Some(false), false, "paused"),
+        ] {
+            match global_stop {
+                Some(active) => backend.toggle_bots_estop(active),
+                None => backend.toggle_bot_state(bot_id.clone(), "paused".to_string()),
+            }
+            tokio::time::timeout(Duration::from_secs(15), async {
+                let mut refreshed = false;
+                loop {
+                    match rx.recv().await.expect("desktop update") {
+                        BackendMsg::BotsLoaded { estop, bots, .. } => {
+                            assert_eq!(estop, expected_stop);
+                            let bot = bots
+                                .iter()
+                                .find(|b| b.bot_id == bot_id)
+                                .expect("existing bot");
+                            assert_eq!(bot.state, expected_state);
+                            refreshed = true;
+                        }
+                        BackendMsg::BotsActionResult(result) => {
+                            result.expect("settings stop toggle");
+                            assert!(refreshed);
+                            break;
+                        }
+                        _ => {}
+                    }
+                }
+            })
+            .await
+            .expect("desktop stop result");
+            assert_eq!(
+                client.get_bots_status().await.expect("stop status").estop,
+                expected_stop
+            );
+            assert!(
+                client
+                    .list_bot_runs(&bot_id)
+                    .await
+                    .expect("bot runs")
+                    .is_empty()
+            );
+        }
+    });
+}
+
+pub fn run() {
+    let (guard, data_dir, fake_host_home) = isolated_workspace();
+    let root = guard.0.clone();
+    let tmp_guard_slot = std::cell::RefCell::new(Some(guard));
 
     let head_sha = current_head_sha();
     let (fixture, server_guard) = hydrate_from_real_server(&root, &data_dir, &fake_host_home);
