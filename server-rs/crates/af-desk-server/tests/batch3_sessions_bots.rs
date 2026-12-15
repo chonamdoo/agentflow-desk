@@ -133,15 +133,50 @@ async fn batch3_sessions_bots_channels_studios_factory_and_negative_guards() {
     assert_eq!(st, StatusCode::CREATED);
     let qid = q_resp["message"]["id"].as_str().expect("qid").to_string();
 
-    let (st, _) = http_req(
+    let queue = format!("/api/sessions/{sid}/queue");
+    let (st, second) = http_req(
         base,
         token,
         Method::POST,
-        &format!("/api/sessions/{sid}/queue/{qid}/send-now"),
+        &queue,
+        Some(json!({ "input": { "text": "second" }, "sender": "pm" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let second_id = second["message"]["id"].as_str().expect("second id");
+    let second_path = format!("{queue}/{second_id}");
+    let (st, edited) = http_req(
+        base,
+        token,
+        Method::PATCH,
+        &second_path,
+        Some(json!({ "text": "edited second" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(edited["id"], second_id);
+    assert_eq!(edited["sessionId"], sid);
+    assert_eq!(edited["from"], "pm");
+    assert_eq!(edited["input"]["text"], "edited second");
+    assert_eq!(edited["createdAt"], second["message"]["createdAt"]);
+    assert_eq!(edited["messages"].as_array().unwrap().len(), 2);
+    let (st, deleted) = http_req(base, token, Method::DELETE, &second_path, None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(deleted["ok"], true);
+    assert_eq!(deleted["messages"][0]["id"], qid);
+    let (st, sent) = http_req(
+        base,
+        token,
+        Method::POST,
+        &format!("{queue}/{qid}/send-now"),
         None,
     )
     .await;
     assert_eq!(st, StatusCode::OK);
+    assert_eq!(sent["ok"], true);
+    assert_eq!(sent["status"], "steered");
+    assert_eq!(sent["sent"]["id"], qid);
+    assert_eq!(sent["messages"], json!([]));
 
     let (st, arch_resp) = http_req(
         base,
