@@ -70,6 +70,9 @@ export const CapabilityId = z.enum([
   "bots.result_checklists",
   "lsp.manager",
   "lsp.bridge",
+  "providers.anthropic_messages",
+  "providers.openai_responses",
+  "providers.google_generate_content",
 ]);
 export type CapabilityId = z.infer<typeof CapabilityId>;
 
