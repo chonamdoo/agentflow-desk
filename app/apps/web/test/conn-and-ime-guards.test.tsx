@@ -383,6 +383,10 @@ describe("Direct bot prompt boundaries", () => {
     deviceId: "device-a",
   };
 
+  function botPrompt() {
+    return screen.getByTestId<HTMLTextAreaElement>("bot-run-prompt-input");
+  }
+
   function renderBotPrompt() {
     useConnectionStore.setState({ auth: "ok", draftScope: scope });
     const bots = [
@@ -398,7 +402,7 @@ describe("Direct bot prompt boundaries", () => {
         onToggleBotState={onToggleBotState}
       />,
     );
-    const input = screen.getByTestId("bot-run-prompt-input") as HTMLTextAreaElement;
+    const input = botPrompt();
     const submit = screen.getByTestId("bot-run-submit-btn") as HTMLButtonElement;
     const form = screen.getByTestId("bot-run-form");
     return { input, submit, form, onRunBot, onToggleBotState };
@@ -438,17 +442,22 @@ describe("Direct bot prompt boundaries", () => {
   });
 
   it("hides the prompt and overwrite preview while verifying, then resumes only same-owner work", () => {
-    const { input } = renderBotPrompt();
-    fireEvent.change(input, { target: { value: "private prompt" } });
+    renderBotPrompt();
+    fireEvent.change(botPrompt(), { target: { value: "private prompt" } });
     fireEvent.click(screen.getByTestId("bot-starter-chip-0"));
     expect(screen.getByTestId("starter-overwrite-preview").textContent).toBe("private prompt");
     act(() => useConnectionStore.setState({ checkingDrafts: true, draftScope: null }));
-    expect(input.disabled).toBe(true);
-    expect(input.value).toBe("");
+    expect(botPrompt().disabled).toBe(true);
+    expect(botPrompt().value).toBe("");
     expect(screen.queryByTestId("starter-overwrite-dialog")).toBeNull();
-    fireEvent.change(input, { target: { value: "blocked edit" } });
+    fireEvent.change(botPrompt(), { target: { value: "blocked edit" } });
+    expect(botPrompt().value).toBe("");
+    fireEvent.compositionStart(botPrompt());
+    fireEvent.compositionUpdate(botPrompt(), { data: "가" });
+    fireEvent.compositionEnd(botPrompt(), { data: "가" });
+    expect(botPrompt().value).toBe("");
     act(() => useConnectionStore.setState({ checkingDrafts: false, draftScope: { ...scope } }));
-    expect(input.value).toBe("private prompt");
+    expect(botPrompt().value).toBe("private prompt");
     expect(screen.queryByTestId("starter-overwrite-dialog")).toBeNull();
   });
 
@@ -510,22 +519,24 @@ describe("Direct bot prompt boundaries", () => {
   });
 
   it("discards all bots' local prompts and ignores a late failure after account replacement", async () => {
-    const { input, onRunBot } = renderBotPrompt();
+    const { onRunBot } = renderBotPrompt();
     const pending = Promise.withResolvers<boolean>();
     onRunBot.mockReturnValueOnce(pending.promise);
-    fireEvent.change(input, { target: { value: "sent by owner A" } });
-    fireEvent.keyDown(input, { key: "Enter" });
+    fireEvent.change(botPrompt(), { target: { value: "sent by owner A" } });
+    fireEvent.keyDown(botPrompt(), { key: "Enter" });
     expect(onRunBot).toHaveBeenCalledWith("bot-a", "sent by owner A");
     fireEvent.click(screen.getByTestId("select-b"));
-    fireEvent.change(input, { target: { value: "unsent by owner A" } });
+    fireEvent.change(botPrompt(), { target: { value: "unsent by owner A" } });
+    expect(botPrompt().value).toBe("unsent by owner A");
     act(() => useConnectionStore.setState({ draftScope: { ...scope, accountScope: "owner-b" } }));
-    expect(input.value).toBe("");
+    expect(botPrompt().value).toBe("");
     await act(async () => {
       pending.resolve(false);
       await pending.promise;
     });
+    expect(botPrompt().value).toBe("");
     fireEvent.click(screen.getByTestId("select-a"));
-    expect(input.value).toBe("");
+    expect(botPrompt().value).toBe("");
   });
 
   it("recovers a failure held during identity checks and keeps offline edits for manual retry", async () => {

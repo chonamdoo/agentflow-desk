@@ -1366,6 +1366,7 @@ export function BotWorkspace({
   );
 
   const runPromptInputDisabled = promptLocked || estopActive || runBusy;
+  const canEditRunPrompt = () => !promptLocked && canEditBotPrompt(draftEpoch);
   const directSendDisabled =
     botSendLocked ||
     disconnected ||
@@ -4227,6 +4228,7 @@ export function BotWorkspace({
                     rows={4}
                     value={runPrompt}
                     onChange={(event) => {
+                      if (!canEditRunPrompt()) return;
                       setStarterUndo(null);
                       if (selectionRafRef.current !== null) {
                         cancelAnimationFrame(selectionRafRef.current);
@@ -4271,6 +4273,7 @@ export function BotWorkspace({
                       });
                     }}
                     onCompositionStart={(event) => {
+                      if (!canEditRunPrompt()) return;
                       composingPrompt.current = true;
                       const target = event.currentTarget;
                       useBotDraftStore
@@ -4282,6 +4285,7 @@ export function BotWorkspace({
                         );
                     }}
                     onCompositionUpdate={(event) => {
+                      if (!canEditRunPrompt()) return;
                       const target = event.currentTarget;
                       useBotDraftStore
                         .getState()
@@ -4292,6 +4296,7 @@ export function BotWorkspace({
                         );
                     }}
                     onCompositionEnd={(event) => {
+                      if (!canEditRunPrompt()) return;
                       composingPrompt.current = false;
                       const target = event.currentTarget;
                       useBotDraftStore
