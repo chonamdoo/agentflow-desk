@@ -155,6 +155,7 @@ export const useLayoutStore = create<LayoutState>()(
       openChildThread: (sessionId, threadId, focusItemId) =>
         set({
           childThread: { sessionId, threadId, ...(focusItemId ? { focusItemId } : {}) },
+          activeRightSessionId: sessionId,
           rightTab: "thread",
           rightOpen: true,
           rightSheetOpen: true,
@@ -162,6 +163,7 @@ export const useLayoutStore = create<LayoutState>()(
       openSideChat: (parentSessionId, sessionId) =>
         set({
           sideChat: { parentSessionId, sessionId },
+          activeRightSessionId: parentSessionId,
           rightTab: "side-chat",
           rightOpen: true,
           rightSheetOpen: true,
