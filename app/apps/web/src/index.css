@@ -3484,6 +3484,26 @@
 }
 
 @layer utilities {
+  @media (width < 48rem) and (max-height: 540px) {
+    [data-slot="page-header"]:has(
+        ~ [data-testid="project-chat-view"] .message-dock [role="listbox"]
+      ) {
+      flex-wrap: nowrap;
+      overflow-x: auto;
+
+      & > div {
+        flex-wrap: nowrap;
+        flex-shrink: 0;
+        max-width: none;
+      }
+    }
+
+    [data-testid="project-chat-view"] .message-dock [role="listbox"] {
+      max-height: 25dvh;
+      scroll-padding-block: var(--s1u);
+    }
+  }
+
   .home-target[data-selected="false"] label {
     position: relative;
     justify-content: center;

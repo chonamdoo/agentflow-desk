@@ -197,6 +197,66 @@ test("#1042 role chat keeps the model picker and send controls on one line", asy
   }
 });
 
+test("#1042 short project screen keeps file and slash suggestions reachable", async ({ page }) => {
+  const server = await startE2eServer({ pinPath: true, env: withClaudeDiscovery });
+  try {
+    await api(server, page, "POST", "/setup/complete", {});
+    await api(server, page, "PATCH", "/settings", { appearance: { language: "ko" } });
+    const { project } = await api<{ project: { id: string } }>(server, page, "POST", "/projects", {
+      name: "자료집 편집",
+      source: { type: "local", path: server.repo },
+    });
+    await page.goto(server.launchUrl);
+    await page.setViewportSize({ width: 320, height: 410 });
+    for (const active of [false, true]) {
+      if (active) {
+        await api(server, page, "POST", `/orchestration/projects/${project.id}/pm/messages`, {
+          content: "상태",
+        });
+      }
+      await page.goto(server.url + `/projects/${project.id}`);
+      const field = page.getByTestId("project-chat-view").locator(".message-body");
+      const header = page.locator('[data-slot="page-header"]');
+      const list = page.getByRole("listbox");
+      await expect(field).toBeVisible();
+      const initial = await visibleBox(header);
+      for (const action of ["touch", "mouse", "keyboard", "escape"]) {
+        await header.hover();
+        await field.fill(action === "escape" ? "/" : "@");
+        const options = list.getByRole("option");
+        await expect(options.nth(1)).toBeVisible();
+        await visibleBox(list);
+        await visibleBox(field);
+        await visibleBox(header.getByRole("heading"));
+        await visibleBox(page.getByTestId("project-tabs"));
+        if (action === "escape") {
+          await field.press("ArrowDown");
+          await visibleBox(options.nth(1));
+          await field.press("Escape");
+        } else {
+          const picked = options.nth(1);
+          await visibleBox(picked);
+          const name = await picked.textContent();
+          if (action === "touch") await picked.tap();
+          if (action === "mouse") await picked.click();
+          if (action === "keyboard") {
+            await field.press("ArrowDown");
+            await field.press("Enter");
+          }
+          await expect(field).toHaveValue(`@${name} `);
+        }
+        await expect(list).toBeHidden();
+        await expect(field).toBeFocused();
+        await visibleBox(field);
+        expect((await visibleBox(header)).bottom).toBe(initial.bottom);
+        await field.fill("");
+      }
+    }
+  } finally {
+    await server.stop();
+  }
+});
+
 for (const theme of ["dark", "light"] as const) {
   test(`#1215 ${theme}: project context, drafts, recipients and server receipts`, async ({
     page,
