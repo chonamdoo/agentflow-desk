@@ -369,12 +369,33 @@ export function mockAfCompositionsApi(world: MockWorld): AfCompositionsApi {
         kitCapabilities: ["afdesk/1", "afdesk/5", "afdesk/6"],
         profile: "default",
         backend: "sandbox",
+        supportsPolicyConfig: true,
         floor: "cross_provider",
         required: 2,
         usableCount: 2,
+        legacyMaxSlotCap: 2,
+        runnerMaxParallelCap: 2,
         maxParallelCap: 2,
         recommendedMaxParallel: 2,
+        effectiveMaxParallel: 2,
+        independentProviderCount: 2,
+        minRoundsCap: 1,
+        maxRoundsCap: 3,
         drift: "none",
+        revision: "rev-1",
+        policy: {
+          revision: "rev-1",
+          parallel: true,
+          max_rounds: 3,
+          slots: [
+            { id: "slot-1", primary: { provider: "claude", account_id: "default" }, backups: [] },
+            { id: "slot-2", primary: { provider: "codex", account_id: "default" }, backups: [] },
+          ],
+        },
+        hasExtendedPolicy: true,
+        policyParseError: null,
+        stackPolicies: [],
+        stackConflict: false,
         declared: {
           slots: [{ provider: "claude" }, { provider: "codex" }],
           maxParallel: 2,
@@ -391,6 +412,7 @@ export function mockAfCompositionsApi(world: MockWorld): AfCompositionsApi {
             supportsEffort: true,
             accountCount: 1,
             accountLabels: ["Primary"],
+            accountIds: ["default"],
           },
           {
             provider: "codex",
@@ -403,6 +425,7 @@ export function mockAfCompositionsApi(world: MockWorld): AfCompositionsApi {
             supportsEffort: true,
             accountCount: 1,
             accountLabels: ["Primary"],
+            accountIds: ["default"],
           },
         ],
         availableModels: {},
@@ -413,6 +436,32 @@ export function mockAfCompositionsApi(world: MockWorld): AfCompositionsApi {
 
     async updateAfReviewConfig(req): Promise<AfReviewMutationResponse> {
       const current = await this.getAfReviewStatus(req.projectId);
+      if ("policy" in req) {
+        const nextPolicy = req.policy;
+        const cap = current.runnerMaxParallelCap ?? current.maxParallelCap;
+        const effective =
+          nextPolicy.parallel && nextPolicy.slots.length > 1
+            ? Math.min(nextPolicy.slots.length, cap)
+            : 1;
+        return {
+          ok: true,
+          status: {
+            ...current,
+            revision: nextPolicy.revision ?? current.revision ?? "rev-2",
+            policy: nextPolicy,
+            hasExtendedPolicy: true,
+            effectiveMaxParallel: effective,
+            declared: {
+              slots: nextPolicy.slots.map((s) => ({
+                provider: s.primary.provider,
+                ...(s.primary.model ? { model: s.primary.model } : {}),
+                ...(s.primary.effort ? { effort: s.primary.effort } : {}),
+              })),
+              maxParallel: effective,
+            },
+          },
+        };
+      }
       return {
         ok: true,
         status: {

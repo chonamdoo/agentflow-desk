@@ -26,6 +26,7 @@ import {
 } from "lucide-react";
 import { type ReactNode, useCallback, useState } from "react";
 import { AfWorkflowDialog } from "@/components/af/af-workflow-dialog";
+import { CodeReviewSettings } from "@/components/settings/code-review-settings";
 import {
   AutonomySettings,
   GeneralSettings,
@@ -244,6 +245,15 @@ const SECTIONS: SettingsSectionDef[] = [
     render: () => <AutonomySettings />,
   },
   {
+    id: "code-review",
+    group: "workspace",
+    labelKey: "settings.nav.codeReview",
+    descKey: "settings.desc.codeReview",
+    keywords: "코드 리뷰 병렬 리뷰어 슬롯 라운드 대체 정책 code review parallel slots rounds",
+    icon: GitPullRequest,
+    render: () => <CodeReviewSettings />,
+  },
+  {
     id: "github",
     group: "workspace",
     labelKey: "settings.nav.github",
@@ -394,9 +404,12 @@ function SettingsCrossNavLink({ link, label }: { link: SettingsCrossLink; label:
 export function SettingsPage({ section }: { section: string }) {
   const capabilities = useOptionalSnapshotData((s) => s.capabilities, undefined);
   const utilityModelAvailable = isCapabilityAvailable(capabilities, "settings.utility_model");
-  const visibleSections = utilityModelAvailable
-    ? SECTIONS
-    : SECTIONS.filter((s) => s.id !== "utility");
+  const parallelReviewAvailable = isCapabilityAvailable(capabilities, "af.parallel_review");
+  const visibleSections = SECTIONS.filter((s) => {
+    if (s.id === "utility" && !utilityModelAvailable) return false;
+    if (s.id === "code-review" && !parallelReviewAvailable) return false;
+    return true;
+  });
   const resolvedSectionId = section === "network" ? "updates" : section;
   const active = visibleSections.find((s) => s.id === resolvedSectionId) ?? visibleSections[0];
   const [searchQuery, setSearchQuery] = useState("");

@@ -1288,6 +1288,15 @@ struct UpdateRefreshState {
     committed_seq: u64,
 }
 
+const UNCONFIGURED_UPDATE_FEED_ERROR: &str = "원격 업데이트 피드(AFDESK_UPDATE_CHECK_URL)가 설정되지 않았습니다; 소스 빌드는 git pull로 업데이트하세요";
+
+fn configured_update_feed_url() -> Option<String> {
+    std::env::var("AFDESK_UPDATE_CHECK_URL")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
 enum UpdateRefreshOutcome {
     Success(UpdateCheckCache),
     Failure(String),
@@ -1385,10 +1394,7 @@ fn commit_update_refresh(
                 cache.checked_at = cache.last_success_at.clone();
             }
             cache.last_error_at = Some(now_iso());
-            cache.error = Some(
-                "원격 업데이트 피드(AFDESK_UPDATE_CHECK_URL)가 설정되지 않았습니다; 소스 빌드는 git pull로 업데이트하세요"
-                    .to_string(),
-            );
+            cache.error = Some(UNCONFIGURED_UPDATE_FEED_ERROR.to_string());
         }
     }
     write_update_check_cache(data_dir, &cache);
@@ -1834,11 +1840,9 @@ async fn handle_get_updates(ctx: &Batch2Context<'_>) -> Response<Full<Bytes>> {
     let source = detect_install_source();
 
     let expected_channel = effective_update_channel();
+    let feed_url = configured_update_feed_url();
+    let feed_configured = feed_url.is_some();
     let cache = if refresh && enabled {
-        let feed_url = std::env::var("AFDESK_UPDATE_CHECK_URL")
-            .ok()
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty());
         refresh_update_check_cache(
             ctx.data_dir,
             feed_url.as_deref(),
@@ -1861,9 +1865,18 @@ async fn handle_get_updates(ctx: &Batch2Context<'_>) -> Response<Full<Bytes>> {
     } else {
         None
     };
+    let visible_error = if enabled && channel_matches {
+        cache.error.or_else(|| {
+            (!feed_configured && visible_latest.is_some())
+                .then(|| UNCONFIGURED_UPDATE_FEED_ERROR.to_string())
+        })
+    } else {
+        None
+    };
     let update_available = enabled
+        && feed_configured
         && channel_matches
-        && cache.error.is_none()
+        && visible_error.is_none()
         && visible_latest
             .as_deref()
             .is_some_and(|latest| is_newer_version(latest, ctx.version));
@@ -1887,11 +1900,7 @@ async fn handle_get_updates(ctx: &Batch2Context<'_>) -> Response<Full<Bytes>> {
         "enabled": enabled,
         "mode": mode,
         "checkedAt": visible_checked_at,
-        "error": if enabled && channel_matches {
-            cache.error
-        } else {
-            None
-        },
+        "error": visible_error,
         "command": command,
         "source": source,
         "state": "idle",
