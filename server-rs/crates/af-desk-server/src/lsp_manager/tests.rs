@@ -2606,3 +2606,468 @@ async fn negative_rejection_codes_ssh_attach_and_binary_tamper_guards() {
 
     manager.shutdown().await;
 }
+
+fn ls3_fake_rust_payload() -> Vec<u8> {
+    b"#!/bin/sh\necho fake-rust-analyzer-ls3-guard\n".to_vec()
+}
+
+fn ls3_valid_rust_source(payload: &[u8]) -> InstallSourceSpec {
+    InstallSourceSpec {
+        official_provider: "rust-lang/rust-analyzer".to_string(),
+        https_url:
+            "https://github.com/rust-lang/rust-analyzer/releases/download/2026-03-01/rust-analyzer"
+                .to_string(),
+        sha256: sha256_hex_bytes(payload),
+        size_bytes: payload.len() as u64,
+    }
+}
+
+fn ls3_rust_preview_input(payload: &[u8]) -> InstallPreviewInput {
+    InstallPreviewInput {
+        language: LspLanguage::Rust,
+        version: "2026-03-01".to_string(),
+        source: ls3_valid_rust_source(payload),
+    }
+}
+
+fn ls3_epoch_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+fn ls3_managed_file_count(data_dir: &Path) -> usize {
+    fn walk(dir: &Path) -> usize {
+        let Ok(entries) = fs::read_dir(dir) else {
+            return 0;
+        };
+        entries
+            .flatten()
+            .map(|entry| {
+                let path = entry.path();
+                if path.is_dir() { walk(&path) } else { 1 }
+            })
+            .sum()
+    }
+    walk(&data_dir.join("tools").join("lsp"))
+}
+
+fn ls3_manager(
+    data_dir: PathBuf,
+    source: Arc<LocalFakeArtifactSource>,
+    db: Option<Arc<DeskDb>>,
+) -> Arc<LspManager> {
+    let empty_path = data_dir.join("ls3-empty-path");
+    fs::create_dir_all(&empty_path).expect("create isolated PATH dir");
+    let (_tx, rx) = watch::channel(false);
+    LspManager::start_with_options(
+        data_dir,
+        "test-host".to_string(),
+        LspManagerConfig {
+            disabled_override: Some(false),
+            path_override: Some(empty_path.into_os_string()),
+            ..LspManagerConfig::default()
+        },
+        Arc::new(SystemRssSampler),
+        source,
+        rx,
+        db,
+    )
+}
+
+async fn ls3_route(
+    manager: &Arc<LspManager>,
+    method: Method,
+    path: &str,
+    actor: &str,
+    body: Option<Value>,
+) -> (StatusCode, Value) {
+    let raw = body
+        .map(|value| serde_json::to_vec(&value).expect("serialize body"))
+        .unwrap_or_default();
+    let resp = try_handle_lsp(
+        &method,
+        path,
+        &LspRouteContext {
+            manager,
+            host_mode: HostMode::Normal,
+            ingress_mode: &crate::auth::IngressMode::Local,
+            actor,
+            body: &raw,
+            csp_host: None,
+            skip_csp: true,
+        },
+    )
+    .await
+    .expect("lsp route matches");
+    let status = resp.status();
+    let bytes = http_body_util::BodyExt::collect(resp.into_body())
+        .await
+        .expect("read body")
+        .to_bytes();
+    (
+        status,
+        serde_json::from_slice(&bytes).unwrap_or_else(|_| json!({})),
+    )
+}
+
+fn ls3_rust_install_state(status_body: &Value) -> Value {
+    status_body["servers"]
+        .as_array()
+        .expect("servers array")
+        .iter()
+        .find(|server| server["language"] == "rust")
+        .map(|server| server["installState"].clone())
+        .expect("rust server entry")
+}
+
+const LS3_OWNER: &str = "desktop_owner:local-human";
+
+#[tokio::test]
+async fn ls3_approval_expired_by_ttl_installs_zero_on_db_cas_and_issued_surface() {
+    let tmp = TempTestDir::new("ls3-ttl");
+    let data_dir = tmp.path().join("data");
+    fs::create_dir_all(&data_dir).unwrap();
+    let db = Arc::new(DeskDb::open(&data_dir.join("desk.sqlite"), None).expect("open db"));
+    let payload = ls3_fake_rust_payload();
+    let source = Arc::new(LocalFakeArtifactSource::new(
+        payload.clone(),
+        8,
+        Duration::from_millis(1),
+    ));
+    let manager = ls3_manager(data_dir.clone(), Arc::clone(&source), Some(Arc::clone(&db)));
+    let binding = owner_binding(&manager);
+
+    let proposal = manager
+        .installs()
+        .preview_install(&binding, ls3_rust_preview_input(&payload))
+        .expect("preview succeeds");
+    let mut stored = db
+        .get_lsp_install_intent(&proposal.approval_id)
+        .expect("read stored intent")
+        .expect("intent persisted");
+    let elapsed_expiry = ls3_epoch_ms().saturating_sub(1);
+    let mut payload_json: Value = serde_json::from_str(&stored.payload_json).unwrap();
+    payload_json["expiresAtMs"] = json!(elapsed_expiry);
+    stored.payload_json = serde_json::to_string(&payload_json).unwrap();
+    stored.expires_at_ms = elapsed_expiry;
+    db.store_lsp_install_intent(&stored, 0)
+        .expect("rewrite intent with elapsed TTL");
+
+    let err = manager
+        .installs()
+        .approve_and_install(
+            &binding,
+            InstallApprovalRequest {
+                approval_id: proposal.approval_id.clone(),
+                intent_hash: proposal.intent_hash.clone(),
+                origin: ApprovalOrigin::Owner,
+            },
+        )
+        .await
+        .expect_err("TTL-elapsed approval must fail closed");
+    assert_eq!(err.status, StatusCode::CONFLICT);
+    assert_eq!(err.code, "install_intent_expired_or_used");
+    assert!(
+        db.get_lsp_install_intent(&proposal.approval_id)
+            .unwrap()
+            .is_none(),
+        "expired intent must be purged by the CAS"
+    );
+    assert_eq!(source.fetches(), 0);
+    assert_eq!(ls3_managed_file_count(&data_dir), 0);
+
+    let (st_prev, prev) = ls3_route(
+        &manager,
+        Method::POST,
+        "/api/lsp/install/preview",
+        LS3_OWNER,
+        Some(serde_json::to_value(ls3_rust_preview_input(&payload)).unwrap()),
+    )
+    .await;
+    assert_eq!(st_prev, StatusCode::OK, "{prev}");
+    let approval_id = prev["proposal"]["approvalId"].as_str().unwrap().to_string();
+    let intent_hash = prev["proposal"]["intentHash"].as_str().unwrap().to_string();
+    let live_surface = manager
+        .installs()
+        .lookup_issued_surface(prev["proposalCard"]["surfaceId"].as_str().unwrap())
+        .expect("server issued surface");
+    let elapsed_surface_id = format!("ls3-elapsed-{}", Uuid::new_v4());
+    manager
+        .installs()
+        .register_issued_surface(super::install::IssuedProposalSurface {
+            surface_id: elapsed_surface_id.clone(),
+            expires_at_ms: ls3_epoch_ms().saturating_sub(1),
+            ..live_surface
+        });
+
+    let (st_expired, expired_body) = ls3_route(
+        &manager,
+        Method::POST,
+        "/api/lsp/install/action",
+        LS3_OWNER,
+        Some(json!({
+            "action": "lsp.install.approve",
+            "surfaceId": elapsed_surface_id,
+            "approvalId": approval_id,
+            "intentHash": intent_hash,
+            "origin": "owner",
+        })),
+    )
+    .await;
+    assert_eq!(st_expired, StatusCode::CONFLICT, "{expired_body}");
+    assert_eq!(
+        expired_body["error"]["code"],
+        "lsp_approval_expired_or_consumed"
+    );
+    assert_eq!(source.fetches(), 0);
+    assert_eq!(ls3_managed_file_count(&data_dir), 0);
+
+    manager.shutdown().await;
+}
+
+#[tokio::test]
+async fn ls3_generic_a2ui_form_card_surface_cannot_trigger_install() {
+    let tmp = TempTestDir::new("ls3-generic-form");
+    let data_dir = tmp.path().join("data");
+    fs::create_dir_all(&data_dir).unwrap();
+    let payload = ls3_fake_rust_payload();
+    let source = Arc::new(LocalFakeArtifactSource::new(
+        payload.clone(),
+        8,
+        Duration::from_millis(1),
+    ));
+    let manager = ls3_manager(data_dir.clone(), Arc::clone(&source), None);
+    let binding = owner_binding(&manager);
+
+    let proposal = manager
+        .installs()
+        .preview_install(&binding, ls3_rust_preview_input(&payload))
+        .expect("preview succeeds");
+
+    for generic_template in ["af.session.form", "af.bot.genui_form", "form"] {
+        let surface_id = format!("generic-form-{}", Uuid::new_v4());
+        manager
+            .installs()
+            .register_issued_surface(super::install::IssuedProposalSurface {
+                surface_id: surface_id.clone(),
+                template_id: generic_template.to_string(),
+                approval_id: proposal.approval_id.clone(),
+                owner: binding.owner.clone(),
+                host: binding.host.clone(),
+                root: binding.root.clone(),
+                policy_generation: binding.policy_generation,
+                expires_at_ms: proposal.expires_at_ms,
+                replay_only: false,
+            });
+        let (st, body) = ls3_route(
+            &manager,
+            Method::POST,
+            "/api/lsp/install/action",
+            LS3_OWNER,
+            Some(json!({
+                "action": "lsp.install.approve",
+                "surfaceId": surface_id,
+                "approvalId": proposal.approval_id,
+                "intentHash": proposal.intent_hash,
+                "origin": "owner",
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::FORBIDDEN, "{generic_template}: {body}");
+        assert_eq!(body["error"]["code"], "lsp_untrusted_surface_issuer");
+        assert_eq!(source.fetches(), 0);
+        assert_eq!(ls3_managed_file_count(&data_dir), 0);
+    }
+    assert!(
+        manager
+            .installs()
+            .peek_pending_intent(&proposal.approval_id)
+            .is_some(),
+        "rejected generic card must not consume the owner's pending intent"
+    );
+
+    manager.shutdown().await;
+}
+
+#[tokio::test]
+async fn ls3_previously_issued_approval_installs_zero_after_owner_or_policy_revocation() {
+    let tmp = TempTestDir::new("ls3-revoke");
+    let data_dir = tmp.path().join("data");
+    fs::create_dir_all(&data_dir).unwrap();
+    let payload = ls3_fake_rust_payload();
+    let source = Arc::new(LocalFakeArtifactSource::new(
+        payload.clone(),
+        8,
+        Duration::from_millis(1),
+    ));
+    let manager = ls3_manager(data_dir.clone(), Arc::clone(&source), None);
+
+    let (st_prev, prev) = ls3_route(
+        &manager,
+        Method::POST,
+        "/api/lsp/install/preview",
+        LS3_OWNER,
+        Some(serde_json::to_value(ls3_rust_preview_input(&payload)).unwrap()),
+    )
+    .await;
+    assert_eq!(st_prev, StatusCode::OK, "{prev}");
+    let approval_id = prev["proposal"]["approvalId"].as_str().unwrap().to_string();
+    let intent_hash = prev["proposal"]["intentHash"].as_str().unwrap().to_string();
+    let surface_id = prev["proposalCard"]["surfaceId"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let approve_body = json!({
+        "action": "lsp.install.approve",
+        "surfaceId": surface_id,
+        "approvalId": approval_id,
+        "intentHash": intent_hash,
+        "origin": "owner",
+    });
+
+    for (revoked_actor, expected_status) in [
+        ("mobile:standard", StatusCode::FORBIDDEN),
+        ("mobile:readonly", StatusCode::FORBIDDEN),
+        ("qa:node", StatusCode::FORBIDDEN),
+        ("desktop_owner:replacement-owner", StatusCode::CONFLICT),
+    ] {
+        let (st, body) = ls3_route(
+            &manager,
+            Method::POST,
+            "/api/lsp/install/action",
+            revoked_actor,
+            Some(approve_body.clone()),
+        )
+        .await;
+        assert_eq!(st, expected_status, "{revoked_actor}: {body}");
+        assert_eq!(source.fetches(), 0);
+        assert_eq!(ls3_managed_file_count(&data_dir), 0);
+
+        let (st_direct, direct_body) = ls3_route(
+            &manager,
+            Method::POST,
+            "/api/lsp/install/approve",
+            revoked_actor,
+            Some(json!({
+                "approvalId": approval_id,
+                "intentHash": intent_hash,
+                "origin": "owner",
+            })),
+        )
+        .await;
+        assert!(
+            st_direct == StatusCode::FORBIDDEN || st_direct == StatusCode::CONFLICT,
+            "{revoked_actor} direct approve: {st_direct} {direct_body}"
+        );
+        assert_eq!(source.fetches(), 0);
+        assert_eq!(ls3_managed_file_count(&data_dir), 0);
+    }
+
+    let binding = owner_binding(&manager);
+    let revoked_policy = InstallBinding {
+        policy_generation: binding.policy_generation + 1,
+        ..binding.clone()
+    };
+    let err = manager
+        .installs()
+        .approve_and_install(
+            &revoked_policy,
+            InstallApprovalRequest {
+                approval_id: approval_id.clone(),
+                intent_hash: intent_hash.clone(),
+                origin: ApprovalOrigin::Owner,
+            },
+        )
+        .await
+        .expect_err("policy generation revocation must fail closed on the in-memory CAS");
+    assert_eq!(err.status, StatusCode::CONFLICT);
+    assert_eq!(err.code, "install_binding_mismatch");
+    assert_eq!(source.fetches(), 0);
+    assert_eq!(ls3_managed_file_count(&data_dir), 0);
+
+    manager.shutdown().await;
+}
+
+#[tokio::test]
+async fn ls3_status_route_exposes_installing_then_cancelled_progress_with_zero_installs() {
+    let tmp = TempTestDir::new("ls3-progress");
+    let data_dir = tmp.path().join("data");
+    fs::create_dir_all(&data_dir).unwrap();
+    let payload = ls3_fake_rust_payload();
+    let source = Arc::new(LocalFakeArtifactSource::new(
+        payload.clone(),
+        1,
+        Duration::from_millis(40),
+    ));
+    let manager = ls3_manager(data_dir.clone(), Arc::clone(&source), None);
+    let binding = owner_binding(&manager);
+
+    let (_, before) = ls3_route(&manager, Method::GET, "/api/lsp/status", LS3_OWNER, None).await;
+    assert_eq!(ls3_rust_install_state(&before), "not_installed");
+
+    let proposal = manager
+        .installs()
+        .preview_install(&binding, ls3_rust_preview_input(&payload))
+        .expect("preview succeeds");
+    let (_, pending) = ls3_route(&manager, Method::GET, "/api/lsp/status", LS3_OWNER, None).await;
+    assert_eq!(ls3_rust_install_state(&pending), "pending_approval");
+
+    let installs = Arc::clone(manager.installs());
+    let install_binding = binding.clone();
+    let approval_id = proposal.approval_id.clone();
+    let install_task = tokio::spawn(async move {
+        installs
+            .approve_and_install(
+                &install_binding,
+                InstallApprovalRequest {
+                    approval_id,
+                    intent_hash: proposal.intent_hash,
+                    origin: ApprovalOrigin::Owner,
+                },
+            )
+            .await
+    });
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let (st, status) =
+            ls3_route(&manager, Method::GET, "/api/lsp/status", LS3_OWNER, None).await;
+        assert_eq!(st, StatusCode::OK);
+        if ls3_rust_install_state(&status) == "installing" {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "status route never exposed installing: {status}"
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert_eq!(manager.installs().active_install_count(), 1);
+
+    let (st_cancel, cancel_body) = ls3_route(
+        &manager,
+        Method::POST,
+        "/api/lsp/install/cancel",
+        LS3_OWNER,
+        Some(json!({ "approvalId": proposal.approval_id })),
+    )
+    .await;
+    assert_eq!(st_cancel, StatusCode::OK, "{cancel_body}");
+    assert_eq!(cancel_body["state"], "cancelled");
+
+    let err = install_task
+        .await
+        .unwrap()
+        .expect_err("cancelled install must not complete");
+    assert_eq!(err.code, "install_cancelled");
+
+    let (_, after) = ls3_route(&manager, Method::GET, "/api/lsp/status", LS3_OWNER, None).await;
+    assert_eq!(ls3_rust_install_state(&after), "cancelled");
+    assert_eq!(manager.installs().active_install_count(), 0);
+    assert_eq!(source.fetches(), 1);
+    assert_eq!(ls3_managed_file_count(&data_dir), 0);
+
+    manager.shutdown().await;
+}

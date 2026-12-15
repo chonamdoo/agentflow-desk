@@ -14,8 +14,9 @@ use super::install::{
     LspLanguage, is_local_desktop_owner_actor,
 };
 use super::proposal_card::{
-    LSP_ACTION_APPROVE, LSP_ACTION_CANCEL, LSP_ACTION_CONTINUE_WITHOUT, LSP_ACTION_DEFER,
-    LSP_ACTION_REDISCOVER, LspProposalActionAuthInput, authorize_lsp_install_proposal_action,
+    AF_LSP_INSTALL_PROPOSAL_TEMPLATE_ID, LSP_ACTION_APPROVE, LSP_ACTION_CANCEL,
+    LSP_ACTION_CONTINUE_WITHOUT, LSP_ACTION_DEFER, LSP_ACTION_REDISCOVER,
+    LspProposalActionAuthInput, authorize_lsp_install_proposal_action,
     compile_lsp_install_proposal_card, server_approval_record_from_intent,
 };
 use super::swarm_advisory::{SwarmAdvisoryRequest, evaluate_swarm_advisory};
@@ -399,8 +400,12 @@ async fn handle_install_action(
             ctx.skip_csp,
         );
     }
-    let surface_issuer = A2UiSurfaceIssuer::host_template(&issued_surface.template_id)
-        .unwrap_or(A2UiSurfaceIssuer::UntrustedModel);
+    let surface_issuer = if issued_surface.template_id == AF_LSP_INSTALL_PROPOSAL_TEMPLATE_ID {
+        A2UiSurfaceIssuer::host_template(&issued_surface.template_id)
+            .unwrap_or(A2UiSurfaceIssuer::UntrustedModel)
+    } else {
+        A2UiSurfaceIssuer::UntrustedModel
+    };
     if matches!(surface_issuer, A2UiSurfaceIssuer::UntrustedModel) {
         return error_response(
             LspError::new(
