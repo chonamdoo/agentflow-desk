@@ -914,9 +914,11 @@ final class BotChatRealtimeRecoveryTests: XCTestCase {
         sseClient.emit(.status(.reconnecting(attempt: 1)))
         sseClient.emit(.status(.connected))
         try await waitUntil { viewModel.sessionState.botChatRevision == 1 }
+        XCTAssertEqual(viewModel.sessionState.botResyncRevision, 1)
 
         wsClient.emit(.custom(name: "desk.realtime.resync", value: .object(["botId": .string("b1")]), timestamp: 0))
         try await waitUntil { viewModel.sessionState.botChatRevision == 2 }
+        XCTAssertEqual(viewModel.sessionState.botResyncRevision, 2)
 
         viewModel.disconnect()
         sseClient.finish()

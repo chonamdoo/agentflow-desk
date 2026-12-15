@@ -380,10 +380,6 @@ public struct BotResultChecklistSnapshot: Codable, Sendable, Equatable, Hashable
     public static func storageKey(botId: String, blockId: String) -> String {
         "\(botId)::\(blockId)"
     }
-
-    public static func itemBusyKey(botId: String, blockId: String, itemId: String) -> String {
-        "\(botId)::\(blockId)::\(itemId)"
-    }
 }
 
 public enum BotResultChecklistValidator {

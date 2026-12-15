@@ -320,10 +320,10 @@ public final class AppStores {
                             checked: checked,
                             conversationId: conversationId
                         )
-                        dispatch(.resultChecklistItemToggled(botId: botId, blockId: blockId, itemId: itemId, snapshot: snapshot))
+                        dispatch(.resultChecklistLoaded(snapshot))
                     } catch {
                         notifyIfUnauthorized(error)
-                        dispatch(.resultChecklistItemToggleFailed(botId: botId, blockId: blockId, itemId: itemId, message: Self.errorMessage(error)))
+                        dispatch(.resultChecklistFailed(botId: botId, blockId: blockId, message: Self.errorMessage(error)))
                     }
                 case .fetchMcpInstalls:
                     do {

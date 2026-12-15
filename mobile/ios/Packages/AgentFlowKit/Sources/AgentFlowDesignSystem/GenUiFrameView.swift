@@ -19,7 +19,7 @@ public struct GenUiFrameView: View {
     private let onSubmitForReview: ([String: String]) -> Void
     private let onSelectChoice: ((String) -> Void)?
     private let checklistCheckedOverrides: [String: Bool]?
-    private let checklistBusyItemIds: Set<String>
+    private let checklistBusy: Bool
     private let checklistSupported: Bool
     private let checklistReadonly: Bool
     private let checklistError: String?
@@ -35,7 +35,7 @@ public struct GenUiFrameView: View {
         isSubmitted: Bool = false,
         isSending: Bool = false,
         checklistCheckedOverrides: [String: Bool]? = nil,
-        checklistBusyItemIds: Set<String> = [],
+        checklistBusy: Bool = false,
         checklistSupported: Bool = false,
         checklistReadonly: Bool = false,
         checklistError: String? = nil,
@@ -45,7 +45,7 @@ public struct GenUiFrameView: View {
     ) {
         self.onSelectChoice = onSelectChoice
         self.checklistCheckedOverrides = checklistCheckedOverrides
-        self.checklistBusyItemIds = checklistBusyItemIds
+        self.checklistBusy = checklistBusy
         self.checklistSupported = checklistSupported
         self.checklistReadonly = checklistReadonly
         self.checklistError = checklistError
@@ -432,12 +432,11 @@ public struct GenUiFrameView: View {
                     }
                     ForEach(block.options) { option in
                         let isChecked = checklistCheckedOverrides?[option.id] ?? option.selected
-                        let isBusy = checklistBusyItemIds.contains(option.id)
                         Toggle(
                             isOn: Binding(
                                 get: { isChecked },
                                 set: { nextChecked in
-                                    guard checklistSupported, !checklistReadonly, !isBusy else { return }
+                                    guard checklistSupported, !checklistReadonly, !checklistBusy else { return }
                                     onToggleChecklistItem(option.id, nextChecked)
                                 }
                             )
@@ -454,7 +453,7 @@ public struct GenUiFrameView: View {
                             }
                         }
                         .tint(palette.done)
-                        .disabled(!checklistSupported || checklistReadonly || isBusy)
+                        .disabled(!checklistSupported || checklistReadonly || checklistBusy)
                         .frame(minHeight: 44)
                         .accessibilityIdentifier("bot-checklist-item-\(block.id)-\(option.id)")
                     }

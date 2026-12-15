@@ -1038,19 +1038,12 @@ public struct BotLiveRunView: View {
                         let isChecklist = block.rawKind == GenUiAllowedKind.toggleGroup.rawValue
                         let checklistKey = BotResultChecklistSnapshot.storageKey(botId: botId, blockId: block.id)
                         let checklistSnapshot = resultChecklistsByKey[checklistKey]
-                        let busyItemIds = Set(
-                            block.options.map(\.id).filter { itemId in
-                                checklistBusyKeys.contains(
-                                    BotResultChecklistSnapshot.itemBusyKey(botId: botId, blockId: block.id, itemId: itemId)
-                                )
-                            }
-                        )
                         GenUiFrameView(
                             block: block,
                             isSubmitted: isChecklist ? false : (approvalId != nil || block.isSubmitted),
                             isSending: isChecklist ? false : pendingSubmissions.contains(block.id),
                             checklistCheckedOverrides: isChecklist ? checklistSnapshot?.checkedByItemId : nil,
-                            checklistBusyItemIds: isChecklist ? busyItemIds : [],
+                            checklistBusy: isChecklist && checklistBusyKeys.contains(checklistKey),
                             checklistSupported: isChecklist ? botsResultChecklistsSupported : false,
                             checklistReadonly: sessionScope == .readonly,
                             checklistError: isChecklist ? checklistErrorsByKey[checklistKey] : nil,
@@ -1398,6 +1391,9 @@ public struct BotLiveRunView: View {
             viewModel.reconcileStream(with: chatMessages, conversationId: activeConversationId)
             viewModel.connect(botId: botId, runId: runId)
             onLoadPreSendContext?()
+            hydrateVisibleResultChecklists(in: state.activities)
+        }
+        .onChange(of: state.botResyncRevision) { _, _ in
             hydrateVisibleResultChecklists(in: state.activities)
         }
         .onChange(of: state.activities.map(\.id)) { _, _ in

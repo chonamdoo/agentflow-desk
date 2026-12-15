@@ -643,6 +643,54 @@ final class HomeProjectStartPhaseBTests: XCTestCase {
         XCTAssertNil(rSucceeded.materialSendRefusal)
     }
 
+    func testChecklistSerializesSnapshotsPerBlockAndRefreshesAfterReconnect() {
+        let reducer = BotsReducer()
+        func toggle(_ item: String, block: String = "event") -> BotsIntent {
+            .toggleResultChecklistItem(botId: "bot", blockId: block, itemId: item, checked: true, conversationId: nil)
+        }
+        let first = reducer.reduce(state: BotsState(), intent: toggle("venue"))
+        XCTAssertTrue(reducer.reduce(state: first.state, intent: toggle("food")).effects.isEmpty)
+        XCTAssertEqual(reducer.reduce(state: first.state, intent: toggle("food", block: "other")).effects, [
+            .patchResultChecklistItem(botId: "bot", blockId: "other", itemId: "food", checked: true, conversationId: nil)
+        ])
+        let refresh = BotsIntent.loadResultChecklist(botId: "bot", blockId: "event")
+        let reconnect = reducer.reduce(state: first.state, intent: refresh)
+        XCTAssertTrue(reconnect.effects.isEmpty)
+        let resync = reducer.reduce(state: reconnect.state, intent: refresh)
+        let saved = BotResultChecklistSnapshot(
+            botId: "bot", blockId: "event", conversationId: nil,
+            items: [.init(itemId: "venue", checked: true, updatedAt: "2026-12-14T07:05:00Z")]
+        )
+        let reading = reducer.reduce(state: resync.state, intent: .resultChecklistLoaded(saved))
+        XCTAssertEqual(reading.effects, [.fetchResultChecklist(botId: "bot", blockId: "event")])
+        XCTAssertTrue(reducer.reduce(state: reading.state, intent: toggle("food")).effects.isEmpty)
+        let failed = reducer.reduce(
+            state: reading.state, intent: .resultChecklistFailed(botId: "bot", blockId: "event", message: "offline")
+        )
+        XCTAssertTrue(failed.effects.isEmpty)
+        let key = BotResultChecklistSnapshot.storageKey(botId: "bot", blockId: "event")
+        XCTAssertEqual(failed.state.resultChecklistsByKey[key], saved)
+        XCTAssertEqual(failed.state.checklistErrorsByKey[key], "offline")
+        XCTAssertEqual(reducer.reduce(state: failed.state, intent: toggle("food")).effects, [
+            .patchResultChecklistItem(botId: "bot", blockId: "event", itemId: "food", checked: true, conversationId: nil)
+        ])
+    }
+
+    func testChecklistRejectsSnapshotForAnotherBlock() async throws {
+        let (repo, _) = try await makeRepository(scope: .standard)
+        PhaseBMockURLProtocol.configure { request in
+            let url = try XCTUnwrap(request.url)
+            let json = #"{"botId":"bot","blockId":"other","items":[],"isRunDoneTruth":false,"createsApproval":false}"#
+            return (try self.response(url), Data(json.utf8))
+        }
+        do {
+            _ = try await repo.fetchBotResultChecklist(botId: "bot", blockId: "event")
+            XCTFail("Expected mismatched checklist rejection")
+        } catch let DomainError.serverRefused(code, _) {
+            XCTAssertEqual(code, "invalid_checklist_contract")
+        }
+    }
+
     func testB2BotResultChecklistHydrateToggleNoLabelAndNoApprovalOrRunDoneTruth() async throws {
         let (repo, _) = try await makeRepository(scope: .standard)
 
@@ -788,12 +836,7 @@ final class HomeProjectStartPhaseBTests: XCTestCase {
 
         let toggledState = botsReducer.reduce(
             state: toggleStep.state,
-            intent: .resultChecklistItemToggled(
-                botId: "bot-event",
-                blockId: "block-checklist-1",
-                itemId: "item-catering",
-                snapshot: toggled
-            )
+            intent: .resultChecklistLoaded(toggled)
         ).state
         let key = BotResultChecklistSnapshot.storageKey(botId: "bot-event", blockId: "block-checklist-1")
         XCTAssertEqual(toggledState.resultChecklistsByKey[key]?.isItemChecked("item-catering"), true)

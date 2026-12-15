@@ -197,6 +197,7 @@ public struct BotsState: Sendable, Equatable {
     public var materialRefusalByBotId: [String: MaterialSendRefusalKind]
     public var resultChecklistsByKey: [String: BotResultChecklistSnapshot]
     public var checklistBusyKeys: Set<String>
+    fileprivate var pendingChecklistRefreshes: Set<String> = []
     public var checklistErrorsByKey: [String: String]
     public var deletingBotIds: Set<String>
     public var botDeleteError: String?
@@ -359,8 +360,6 @@ public enum BotsIntent: Sendable, Equatable {
     case resultChecklistLoaded(BotResultChecklistSnapshot)
     case resultChecklistFailed(botId: String, blockId: String, message: String)
     case toggleResultChecklistItem(botId: String, blockId: String, itemId: String, checked: Bool, conversationId: String?)
-    case resultChecklistItemToggled(botId: String, blockId: String, itemId: String, snapshot: BotResultChecklistSnapshot)
-    case resultChecklistItemToggleFailed(botId: String, blockId: String, itemId: String, message: String)
     case roomsLoaded([RoomSummary])
     case detailFailed(String)
     case loadMcpInstalls
@@ -489,6 +488,17 @@ public enum BotsEffect: Sendable, Equatable {
 
 public struct BotsReducer: MviReducer {
     public init() {}
+
+    private func finishChecklistRequest(
+        _ state: inout BotsState, botId: String, blockId: String
+    ) -> ReduceResult<BotsState, BotsEffect> {
+        let key = BotResultChecklistSnapshot.storageKey(botId: botId, blockId: blockId)
+        if state.pendingChecklistRefreshes.remove(key) != nil {
+            return ReduceResult(state: state, effects: [.fetchResultChecklist(botId: botId, blockId: blockId)])
+        }
+        state.checklistBusyKeys.remove(key)
+        return ReduceResult(state: state)
+    }
 
     public func reduce(state: BotsState, intent: BotsIntent) -> ReduceResult<BotsState, BotsEffect> {
         var next = state
@@ -717,6 +727,10 @@ public struct BotsReducer: MviReducer {
 
         case .loadResultChecklist(let botId, let blockId):
             let key = BotResultChecklistSnapshot.storageKey(botId: botId, blockId: blockId)
+            guard next.checklistBusyKeys.insert(key).inserted else {
+                next.pendingChecklistRefreshes.insert(key)
+                return ReduceResult(state: next)
+            }
             next.checklistErrorsByKey.removeValue(forKey: key)
             return ReduceResult(state: next, effects: [.fetchResultChecklist(botId: botId, blockId: blockId)])
 
@@ -724,19 +738,18 @@ public struct BotsReducer: MviReducer {
             let key = BotResultChecklistSnapshot.storageKey(botId: snapshot.botId, blockId: snapshot.blockId)
             next.resultChecklistsByKey[key] = snapshot
             next.checklistErrorsByKey.removeValue(forKey: key)
-            return ReduceResult(state: next)
+            return finishChecklistRequest(&next, botId: snapshot.botId, blockId: snapshot.blockId)
 
         case .resultChecklistFailed(let botId, let blockId, let message):
             let key = BotResultChecklistSnapshot.storageKey(botId: botId, blockId: blockId)
             next.checklistErrorsByKey[key] = message
-            return ReduceResult(state: next)
+            return finishChecklistRequest(&next, botId: botId, blockId: blockId)
 
         case .toggleResultChecklistItem(let botId, let blockId, let itemId, let checked, let conversationId):
-            let busyKey = BotResultChecklistSnapshot.itemBusyKey(botId: botId, blockId: blockId, itemId: itemId)
-            guard next.checklistBusyKeys.insert(busyKey).inserted else {
+            let storageKey = BotResultChecklistSnapshot.storageKey(botId: botId, blockId: blockId)
+            guard next.checklistBusyKeys.insert(storageKey).inserted else {
                 return ReduceResult(state: next)
             }
-            let storageKey = BotResultChecklistSnapshot.storageKey(botId: botId, blockId: blockId)
             next.checklistErrorsByKey.removeValue(forKey: storageKey)
             return ReduceResult(
                 state: next,
@@ -750,21 +763,6 @@ public struct BotsReducer: MviReducer {
                     )
                 ]
             )
-
-        case .resultChecklistItemToggled(let botId, let blockId, let itemId, let snapshot):
-            let busyKey = BotResultChecklistSnapshot.itemBusyKey(botId: botId, blockId: blockId, itemId: itemId)
-            next.checklistBusyKeys.remove(busyKey)
-            let storageKey = BotResultChecklistSnapshot.storageKey(botId: botId, blockId: blockId)
-            next.resultChecklistsByKey[storageKey] = snapshot
-            next.checklistErrorsByKey.removeValue(forKey: storageKey)
-            return ReduceResult(state: next)
-
-        case .resultChecklistItemToggleFailed(let botId, let blockId, let itemId, let message):
-            let busyKey = BotResultChecklistSnapshot.itemBusyKey(botId: botId, blockId: blockId, itemId: itemId)
-            next.checklistBusyKeys.remove(busyKey)
-            let storageKey = BotResultChecklistSnapshot.storageKey(botId: botId, blockId: blockId)
-            next.checklistErrorsByKey[storageKey] = message
-            return ReduceResult(state: next)
 
         case .detailFailed(let message):
             next.detailError = message

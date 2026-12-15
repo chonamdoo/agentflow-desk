@@ -1201,7 +1201,7 @@ public final class LiveAgentFlowRepository: ComposerModelRepository, BotReposito
             path: "/api/bots/\(encodedBot)/result-checklists/\(encodedBlock)",
             bearerToken: token
         )
-        return try dto.toDomain()
+        return try dto.toDomain(botId: botId, blockId: blockId)
     }
 
     public func toggleBotResultChecklistItem(
@@ -1238,7 +1238,7 @@ public final class LiveAgentFlowRepository: ComposerModelRepository, BotReposito
             ),
             bearerToken: token
         )
-        return try dto.toDomain()
+        return try dto.toDomain(botId: botId, blockId: blockId)
     }
 
     public func fetchMcpInstalls() async throws -> [McpInstallSummary] {

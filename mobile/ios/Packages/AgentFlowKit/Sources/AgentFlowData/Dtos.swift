@@ -2380,11 +2380,11 @@ public struct BotResultChecklistResponseDTO: Decodable, Sendable {
     public let isRunDoneTruth: Bool
     public let createsApproval: Bool
 
-    func toDomain() throws -> BotResultChecklistSnapshot {
-        guard !isRunDoneTruth && !createsApproval else {
+    func toDomain(botId expectedBot: String, blockId expectedBlock: String) throws -> BotResultChecklistSnapshot {
+        guard botId == expectedBot, blockId == expectedBlock, !isRunDoneTruth, !createsApproval else {
             throw DomainError.serverRefused(
                 code: "invalid_checklist_contract",
-                message: "체크리스트 응답이 비승인·비완료 계약을 위반했습니다."
+                message: "요청한 체크리스트와 응답이 일치하지 않아요."
             )
         }
         return BotResultChecklistSnapshot(
