@@ -90,7 +90,11 @@ import { ActionSheetDialog, Button } from "@/components/ui/design-system";
 import { useI18n } from "@/lib/i18n";
 import { onBotChatMessageEvent, onBotEvent, onLiveEvent } from "@/lib/realtime";
 import { useViewport } from "@/lib/viewport";
-import { useComposerDraftAuthEpoch } from "@/stores/composer-draft-storage";
+import {
+  getComposerDraftAuthEpoch,
+  sameDraftScope,
+  useComposerDraftAuthEpoch,
+} from "@/stores/composer-draft-storage";
 import { useConnectionStore } from "@/stores/connection";
 
 const LIVE_BOT_EVENT_DEDUP_MS = 1_000;
@@ -442,7 +446,40 @@ function ScopedBotsPage({
   const botScopeSeqRef = useRef(0);
   const prevSelectedBotIdRef = useRef(effectiveSelectedBotId);
   const openCreateRoomTriggerRef = useRef<HTMLButtonElement>(null);
+  const roomCreateAttempt = useRef(0);
+  const releaseRoomCreate = useRef<(() => void) | null>(null);
+  const closeRoomCreate = useCallback(() => {
+    releaseRoomCreate.current?.();
+    releaseRoomCreate.current = null;
+    roomCreateAttempt.current++;
+    setRoomCreateBusy(false);
+    setRoomCreateError(null);
+    setRoomCreateOpen(false);
+  }, []);
 
+  const openRoomCreate = () => {
+    releaseRoomCreate.current?.();
+    setRoomCreateError(null);
+    setRoomCreateName("");
+    setRoomCreateMembers(bots.slice(0, 2).map((b) => b.botId));
+    setRoomCreateOpen(true);
+    const unsubscribeRoute = router?.history.subscribe(closeRoomCreate);
+    const unsubscribeScope = useConnectionStore.subscribe((current, previous) => {
+      if (
+        current.auth === "unauthorized" ||
+        previous.hostInstanceId !== current.hostInstanceId ||
+        previous.accountScope !== current.accountScope ||
+        (previous.draftScope &&
+          (!current.draftScope || !sameDraftScope(previous.draftScope, current.draftScope)))
+      ) {
+        closeRoomCreate();
+      }
+    });
+    releaseRoomCreate.current = () => {
+      unsubscribeRoute?.();
+      unsubscribeScope();
+    };
+  };
   const commitTranscript = useCallback((botId: string, next: BotTranscriptState) => {
     const updated = { ...botTranscriptsRef.current, [botId]: next };
     botTranscriptsRef.current = updated;
@@ -453,6 +490,8 @@ function ScopedBotsPage({
     mountedRef.current = true;
     return () => {
       mountedRef.current = false;
+      releaseRoomCreate.current?.();
+      releaseRoomCreate.current = null;
       hydrationAbortRef.current?.abort();
       hydrationAbortRef.current = null;
       for (const controller of roomDetailAbortRef.current.values()) {
@@ -1521,6 +1560,10 @@ function ScopedBotsPage({
   const handleCreateRoom = useCallback(async () => {
     const trimmedName = roomCreateName.trim();
     if (!trimmedName || roomCreateMembers.length < 2 || roomCreateBusy) return;
+    const attempt = ++roomCreateAttempt.current;
+    const location = routerRef.current?.history.location;
+    const epoch = getComposerDraftAuthEpoch();
+    const start = useConnectionStore.getState();
     setRoomCreateBusy(true);
     setRoomCreateError(null);
     try {
@@ -1530,11 +1573,29 @@ function ScopedBotsPage({
         mode: "pipeline",
         autoRun: false,
       });
+      const current = useConnectionStore.getState();
+      if (
+        !mountedRef.current ||
+        epoch !== getComposerDraftAuthEpoch() ||
+        current.auth === "unauthorized" ||
+        current.hostInstanceId !== start.hostInstanceId ||
+        current.accountScope !== start.accountScope ||
+        (start.draftScope &&
+          (!current.draftScope || !sameDraftScope(start.draftScope, current.draftScope)))
+      )
+        return;
+      if (
+        attempt !== roomCreateAttempt.current ||
+        location !== routerRef.current?.history.location
+      ) {
+        if (result.ok) void loadHydration();
+        return;
+      }
       if (!result.ok) {
         setRoomCreateError(result.error);
         return;
       }
-      setRoomCreateOpen(false);
+      closeRoomCreate();
       setRoomCreateName("");
       setRoomCreateMembers([]);
       setRooms((prev) => [
@@ -1543,12 +1604,27 @@ function ScopedBotsPage({
       ]);
       selectedRoomIdRef.current = result.room.roomId;
       setSelectedRoomId(result.room.roomId);
-      void loadRoomDetailRef.current(result.room.roomId);
+      if (routerRef.current) {
+        void routerRef.current.navigate({
+          to: "/bots",
+          search: { room: result.room.roomId },
+          replace: true,
+        });
+      } else {
+        void loadRoomDetailRef.current(result.room.roomId);
+      }
       triggerRefresh();
     } finally {
-      setRoomCreateBusy(false);
+      if (attempt === roomCreateAttempt.current && mountedRef.current) setRoomCreateBusy(false);
     }
-  }, [roomCreateBusy, roomCreateMembers, roomCreateName, triggerRefresh]);
+  }, [
+    closeRoomCreate,
+    loadHydration,
+    roomCreateBusy,
+    roomCreateMembers,
+    roomCreateName,
+    triggerRefresh,
+  ]);
 
   return (
     <div
@@ -1572,12 +1648,7 @@ function ScopedBotsPage({
             type="button"
             data-testid="open-create-room-btn"
             disabled={status?.estop === true || bots.length < 2}
-            onClick={() => {
-              setRoomCreateError(null);
-              setRoomCreateName("");
-              setRoomCreateMembers(bots.slice(0, Math.min(2, bots.length)).map((b) => b.botId));
-              setRoomCreateOpen(true);
-            }}
+            onClick={openRoomCreate}
             className="inline-flex items-center justify-center rounded-[var(--r-md)] border border-[var(--line-2,var(--border))] bg-[var(--s2,var(--secondary))] px-[var(--s3u)] py-[var(--s1u)] text-xs font-semibold text-foreground transition-opacity hover:opacity-90 disabled:opacity-45"
           >
             + 새 그룹
@@ -2013,10 +2084,7 @@ function ScopedBotsPage({
         <ActionSheetDialog
           open={roomCreateOpen}
           onOpenChange={(nextOpen) => {
-            setRoomCreateOpen(nextOpen);
-            if (!nextOpen) {
-              setRoomCreateError(null);
-            }
+            if (!nextOpen) closeRoomCreate();
           }}
           returnFocusTo={openCreateRoomTriggerRef}
           testId="room-create-modal"
@@ -2029,10 +2097,7 @@ function ScopedBotsPage({
                 variant="secondary"
                 size="sm"
                 data-testid="room-create-cancel-btn"
-                onClick={() => {
-                  setRoomCreateError(null);
-                  setRoomCreateOpen(false);
-                }}
+                onClick={closeRoomCreate}
               >
                 취소
               </Button>

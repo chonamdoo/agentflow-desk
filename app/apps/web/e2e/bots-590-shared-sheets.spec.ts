@@ -96,6 +96,33 @@ async function seedTwoBots(page: Page, server: Awaited<ReturnType<typeof startE2
   }
 }
 
+async function createRoomAndCheckUrl(page: Page, name: string, touch: boolean) {
+  await page.getByTestId("room-create-name-input").fill(name);
+  const created = page.waitForResponse(
+    (res) => res.request().method() === "POST" && new URL(res.url()).pathname === "/api/bots/rooms",
+  );
+  const submit = page.getByTestId("room-create-submit-btn");
+  if (touch) await submit.tap();
+  else await submit.click();
+  const response = await created;
+  expect(response.ok()).toBe(true);
+  const body = await response.json();
+  const id = body.room?.roomId ?? body.roomId;
+  expect(id).toEqual(expect.any(String));
+  expect(id.length).toBeGreaterThan(0);
+  await expect(page.getByTestId("room-create-modal")).toHaveCount(0);
+  await expect(page).toHaveURL(
+    (url) => url.pathname === "/bots" && url.searchParams.get("room") === id,
+  );
+}
+
+async function assertRoomAfterReload(page: Page, name: string) {
+  const heading = page.getByTestId("room-thread-view").getByRole("heading", { name });
+  await expect(heading).toBeVisible();
+  await page.reload();
+  await expect(heading).toBeVisible();
+}
+
 test("shared 590px sheet hosts 새 그룹 대화 and 답장할 봇 선택 with --sheet-scrim (desktop pointer)", async ({
   page,
 }) => {
@@ -164,9 +191,7 @@ test("shared 590px sheet hosts 새 그룹 대화 and 답장할 봇 선택 with -
     expect(createRoomPostCount).toBe(0);
 
     await openCreateRoomBtn.click();
-    await page.getByTestId("room-create-name-input").fill("릴리즈 점검");
-    await page.getByTestId("room-create-submit-btn").click();
-    await expect(page.getByTestId("room-create-modal")).toHaveCount(0);
+    await createRoomAndCheckUrl(page, "릴리즈 점검", false);
     expect(createRoomPostCount).toBe(1);
 
     const replyPill = page.getByTestId("room-reply-target-pill");
@@ -213,6 +238,8 @@ test("shared 590px sheet hosts 새 그룹 대화 and 답장할 봇 선택 with -
     await expect(replySheet).toHaveCount(0);
     await expect(replyPill).toBeFocused();
     await expect(replyPill).toContainText("beta-sheet-bot");
+    await assertRoomAfterReload(page, "릴리즈 점검");
+    expect(createRoomPostCount).toBe(1);
   } finally {
     await server.stop();
   }
@@ -277,9 +304,7 @@ test("shared 590px sheet applies shared touch-targets.css (>=44px) under hasTouc
 
     await openCreateRoomBtn.tap();
     await expect(createModal).toBeVisible();
-    await page.getByTestId("room-create-name-input").fill("터치 배포 점검");
-    await page.getByTestId("room-create-submit-btn").tap();
-    await expect(createModal).toHaveCount(0);
+    await createRoomAndCheckUrl(page, "터치 배포 점검", true);
 
     const replyPill = page.getByTestId("room-reply-target-pill");
     await expect(replyPill).toBeVisible();
@@ -317,6 +342,7 @@ test("shared 590px sheet applies shared touch-targets.css (>=44px) under hasTouc
     await expect(replySheet).toHaveCount(0);
     await expect(replyPill).toBeFocused();
     await expect(replyPill).toContainText("beta-sheet-bot");
+    await assertRoomAfterReload(page, "터치 배포 점검");
   } finally {
     await context.close();
     await server.stop();
