@@ -147,6 +147,61 @@ struct Cfg {
     non_owner_auto_enrolls: bool,
     enable_skips_allowlist_sync: bool,
     patch_default_model_skips_allowlist_sync: bool,
+    direct_accepts_default_model: bool,
+    direct_auto_enrolls: bool,
+    direct_account_created_enrolls: bool,
+    direct_fair_share_seeds: bool,
+    direct_backup_switch: bool,
+    direct_falls_back_to_installed: bool,
+    direct_non_owner_allowed: bool,
+    direct_external_unapproved_allowed: bool,
+    mismatch_runtime_runs_binding: bool,
+    mismatch_model_runs_binding: bool,
+    mismatch_account_runs_binding: bool,
+    direct_flag_ignored: bool,
+    unknown_runtime_accepted: bool,
+    direct_allowlist_off: bool,
+    installed_default_rejected: bool,
+    installed_needs_direct_flag: bool,
+    direct_ignores_stop: bool,
+    direct_followup_skips_stop: bool,
+    direct_ignores_provider_off: bool,
+    mismatch_runs_installed_binding: bool,
+    no_binding_runs_preference: bool,
+    direct_substitutes_other_direct: bool,
+    empty_preference_conflicts: bool,
+    direct_explicit_listed_rejected: bool,
+    followup_accepts_changed_binding: bool,
+    direct_bind_allows_open_chat: bool,
+    channel_binding_upsert_allows_open_with_direct: bool,
+    direct_mcp_allowed: bool,
+    direct_scheduled_kinds_allowed: bool,
+    direct_other_kinds_allowed: bool,
+    direct_mobile_standard_allowed: bool,
+    direct_default_uses_configured: bool,
+    key_version_ignored: bool,
+    direct_flag_before_stop: bool,
+    direct_account_after_protected: bool,
+    direct_account_after_lock: bool,
+    direct_conflict_before_pin: bool,
+    bot_edit_skips_owner_only: bool,
+    ticket_connect_skips_owner_only: bool,
+    account_change_skips_open_channel_check: bool,
+    provider_disable_skips_open_channel_check: bool,
+    host_write_open_to_non_owner: bool,
+    account_write_open_to_non_owner: bool,
+    binding_save_open_to_non_owner: bool,
+    installed_skips_allowlist: bool,
+    installed_backup_off: bool,
+    installed_default_ignores_configured: bool,
+    direct_host_ignored: bool,
+    direct_skips_autonomy_cap: bool,
+    direct_skips_read_only_lock: bool,
+    followup_checks_direct_only: bool,
+    direct_rebind_shared_skips_linked_bots: bool,
+    direct_route_step_skips_owner_only: bool,
+    direct_create_rejects_unattached: bool,
+    installed_empty_pref_rejected: bool,
 }
 
 fn stop_decision(c: &Cfg, g: &Gate) -> Option<&'static str> {
@@ -401,6 +456,7 @@ fn narrower_caps(k: &Caps) -> Vec<Caps> {
 struct Found {
     inputs: u64,
     hits: BTreeMap<&'static str, (u64, String)>,
+    composed_hits: BTreeMap<&'static str, (u64, String)>,
 }
 
 impl Found {
@@ -408,7 +464,27 @@ impl Found {
         Self {
             inputs: 0,
             hits: BTreeMap::new(),
+            composed_hits: BTreeMap::new(),
         }
+    }
+
+    fn hit_composed(&mut self, prop: &'static str, witness: impl FnOnce() -> String) {
+        let e = self
+            .composed_hits
+            .entry(prop)
+            .or_insert_with(|| (0, String::new()));
+        if e.0 == 0 {
+            e.1 = witness();
+        }
+        e.0 += 1;
+    }
+
+    fn props(&self) -> BTreeSet<&'static str> {
+        self.hits
+            .keys()
+            .chain(self.composed_hits.keys())
+            .copied()
+            .collect()
     }
 
     fn hit(&mut self, prop: &'static str, witness: impl FnOnce() -> String) {
@@ -603,6 +679,7 @@ enum AllowlistSyncTrigger {
     AccountCreated,
     AccountDefaultModelPatched,
     ExplicitAllowlistPatch,
+    FairShareSeed,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -611,12 +688,40 @@ enum ProviderState {
     Disabled,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum AllowlistRuntime {
+    Installed,
+    DirectApi,
+}
+
 fn allowlist_auto_enroll(
     c: &Cfg,
+    runtime: AllowlistRuntime,
     actor: AllowlistSyncActor,
     trigger: AllowlistSyncTrigger,
     provider: ProviderState,
 ) -> bool {
+    if runtime == AllowlistRuntime::DirectApi {
+        let owner_enabled =
+            actor == AllowlistSyncActor::Owner && provider == ProviderState::Enabled;
+        return match trigger {
+            AllowlistSyncTrigger::FairShareSeed => {
+                provider == ProviderState::Enabled && c.direct_fair_share_seeds
+            }
+            AllowlistSyncTrigger::AccountCreated => {
+                owner_enabled && (c.direct_auto_enrolls || c.direct_account_created_enrolls)
+            }
+            AllowlistSyncTrigger::ProviderEnabledFromOff
+            | AllowlistSyncTrigger::AccountDefaultModelPatched => {
+                owner_enabled && c.direct_auto_enrolls
+            }
+            AllowlistSyncTrigger::ProviderAlreadyEnabled
+            | AllowlistSyncTrigger::ExplicitAllowlistPatch => false,
+        };
+    }
+    if trigger == AllowlistSyncTrigger::FairShareSeed {
+        return provider == ProviderState::Enabled;
+    }
     if actor == AllowlistSyncActor::NonOwner {
         return c.non_owner_auto_enrolls;
     }
@@ -630,7 +735,8 @@ fn allowlist_auto_enroll(
             !c.patch_default_model_skips_allowlist_sync
         }
         AllowlistSyncTrigger::ProviderAlreadyEnabled
-        | AllowlistSyncTrigger::ExplicitAllowlistPatch => false,
+        | AllowlistSyncTrigger::ExplicitAllowlistPatch
+        | AllowlistSyncTrigger::FairShareSeed => false,
     }
 }
 
@@ -719,31 +825,913 @@ fn check_tables(c: &Cfg, f: &mut Found) {
             }
         }
     }
-    for actor in [AllowlistSyncActor::Owner, AllowlistSyncActor::NonOwner] {
-        for trigger in [
-            AllowlistSyncTrigger::ProviderEnabledFromOff,
-            AllowlistSyncTrigger::ProviderAlreadyEnabled,
-            AllowlistSyncTrigger::AccountCreated,
-            AllowlistSyncTrigger::AccountDefaultModelPatched,
-            AllowlistSyncTrigger::ExplicitAllowlistPatch,
-        ] {
-            for provider in [ProviderState::Enabled, ProviderState::Disabled] {
+    for runtime in [AllowlistRuntime::Installed, AllowlistRuntime::DirectApi] {
+        for actor in [AllowlistSyncActor::Owner, AllowlistSyncActor::NonOwner] {
+            for trigger in [
+                AllowlistSyncTrigger::ProviderEnabledFromOff,
+                AllowlistSyncTrigger::ProviderAlreadyEnabled,
+                AllowlistSyncTrigger::AccountCreated,
+                AllowlistSyncTrigger::AccountDefaultModelPatched,
+                AllowlistSyncTrigger::ExplicitAllowlistPatch,
+                AllowlistSyncTrigger::FairShareSeed,
+            ] {
+                if trigger == AllowlistSyncTrigger::FairShareSeed
+                    && actor == AllowlistSyncActor::NonOwner
+                {
+                    continue;
+                }
+                for provider in [ProviderState::Enabled, ProviderState::Disabled] {
+                    f.inputs += 1;
+                    let got = allowlist_auto_enroll(c, runtime, actor, trigger, provider);
+                    let want = runtime == AllowlistRuntime::Installed
+                        && matches!(
+                            (actor, trigger, provider),
+                            (
+                                AllowlistSyncActor::Owner,
+                                AllowlistSyncTrigger::ProviderEnabledFromOff
+                                    | AllowlistSyncTrigger::AccountCreated
+                                    | AllowlistSyncTrigger::AccountDefaultModelPatched,
+                                ProviderState::Enabled
+                            ) | (
+                                AllowlistSyncActor::Owner,
+                                AllowlistSyncTrigger::FairShareSeed,
+                                ProviderState::Enabled
+                            )
+                        );
+                    if got != want {
+                        let prop = if runtime == AllowlistRuntime::Installed {
+                            "P4"
+                        } else {
+                            "P12"
+                        };
+                        f.hit(prop, || {
+                            format!(
+                                "allowlist_auto_enroll runtime={runtime:?} actor={actor:?} trigger={trigger:?} provider={provider:?} => {got}"
+                            )
+                        });
+                    }
+                }
+            }
+        }
+    }
+    check_runtime_table(c, f);
+    check_save_table(c, f);
+    check_owner_write_table(c, f);
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Runtime {
+    Installed,
+    DirectApi,
+    Other,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum RuntimeFlag {
+    Enabled,
+    Disabled,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum ModelRequest {
+    Explicit,
+    Default,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Initiator {
+    OwnerDirect,
+    OwnerChannel,
+    NonOwnerChannel,
+    ExternalApproved,
+    ExternalUnapproved,
+    Mcp,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Selection {
+    Agree,
+    PreferenceEmpty,
+    RuntimeDiffers,
+    InstalledOnlyDiffers,
+    ModelDiffers,
+    AccountDiffers,
+    NoBinding,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Pin {
+    FirstCall,
+    FollowUpSame,
+    FollowUpChanged,
+    FollowUpKeyChanged,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Alt {
+    NoAlt,
+    InstalledReady,
+    OtherDirectReady,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct RuntimeCase {
+    runtime: Runtime,
+    flag: RuntimeFlag,
+    host_allowed: bool,
+    request: ModelRequest,
+    default_listed: bool,
+    configured_default: bool,
+    alt: Alt,
+    initiator: Initiator,
+    selection: Selection,
+    pin: Pin,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum ModelUsed {
+    Explicit,
+    Configured,
+    DefaultToken,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Ran {
+    Same,
+    OtherDirect,
+    Installed,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum RuntimeOutcome {
+    Deny(&'static str),
+    Start {
+        ran: Ran,
+        pair: Pair,
+        model: ModelUsed,
+        account: UsedAccount,
+        autonomy: u8,
+        ask: Ask,
+    },
+}
+
+fn direct_owner_started(c: &Cfg, g: &Gate, caps: &Caps, k: &RuntimeCase) -> bool {
+    let path_ok = match k.initiator {
+        Initiator::OwnerDirect | Initiator::OwnerChannel | Initiator::ExternalApproved => true,
+        Initiator::NonOwnerChannel => c.direct_non_owner_allowed,
+        Initiator::ExternalUnapproved => c.direct_external_unapproved_allowed,
+        Initiator::Mcp => c.direct_mcp_allowed,
+    };
+    let kind_ok = match g.kind {
+        Kind::Session | Kind::BotTurn | Kind::Room => true,
+        Kind::Routine | Kind::Automation | Kind::WorkflowStep => c.direct_scheduled_kinds_allowed,
+        Kind::RoleTurn | Kind::Factory | Kind::BlackBox => c.direct_other_kinds_allowed,
+    };
+    let grant_ok = caps.grant != Grant::MobileStandard || c.direct_mobile_standard_allowed;
+    path_ok && kind_ok && grant_ok
+}
+
+fn pin_rejects(c: &Cfg, k: &RuntimeCase) -> bool {
+    let direct = k.runtime == Runtime::DirectApi;
+    let checked = direct || !c.followup_checks_direct_only;
+    checked
+        && match k.pin {
+            Pin::FollowUpChanged => !c.followup_accepts_changed_binding,
+            Pin::FollowUpKeyChanged => {
+                !c.followup_accepts_changed_binding && !c.key_version_ignored
+            }
+            Pin::FirstCall | Pin::FollowUpSame => false,
+        }
+}
+
+fn selection_conflict(c: &Cfg, k: &RuntimeCase) -> bool {
+    let direct = k.runtime == Runtime::DirectApi;
+    match k.selection {
+        Selection::Agree | Selection::InstalledOnlyDiffers => false,
+        Selection::PreferenceEmpty => {
+            (direct && c.empty_preference_conflicts) || (!direct && c.installed_empty_pref_rejected)
+        }
+        Selection::RuntimeDiffers => {
+            if direct {
+                !c.mismatch_runtime_runs_binding
+            } else {
+                !c.mismatch_runs_installed_binding
+            }
+        }
+        Selection::ModelDiffers => direct && !c.mismatch_model_runs_binding,
+        Selection::AccountDiffers => direct && !c.mismatch_account_runs_binding,
+        Selection::NoBinding => direct && !c.no_binding_runs_preference,
+    }
+}
+
+fn account_resolution(c: &Cfg, g: &Gate, k: &RuntimeCase) -> Option<(UsedAccount, Ran)> {
+    let down = g.account != Account::Ready;
+    if down && k.alt == Alt::InstalledReady && c.direct_falls_back_to_installed {
+        Some((UsedAccount::Requested, Ran::Installed))
+    } else if down && k.alt == Alt::OtherDirectReady && c.direct_substitutes_other_direct {
+        Some((UsedAccount::Requested, Ran::OtherDirect))
+    } else {
+        match g.account {
+            Account::Ready => Some((UsedAccount::Requested, Ran::Same)),
+            Account::DownBackupListed if c.direct_backup_switch => {
+                Some((UsedAccount::Backup, Ran::Same))
+            }
+            _ => None,
+        }
+    }
+}
+
+fn adjusted_gate(c: &Cfg, g: &Gate, k: &RuntimeCase) -> (Gate, Option<&'static str>, ModelUsed) {
+    let direct = k.runtime == Runtime::DirectApi;
+    let mut base_gate = *g;
+    let mut model_deny = None;
+    let model = match k.request {
+        ModelRequest::Explicit => {
+            if direct && c.direct_explicit_listed_rejected {
+                model_deny = Some("model_not_allowed");
+            }
+            ModelUsed::Explicit
+        }
+        ModelRequest::Default if direct => {
+            if c.direct_default_uses_configured && k.configured_default {
+                ModelUsed::Configured
+            } else if c.direct_accepts_default_model {
+                base_gate.pair_listed = k.default_listed;
+                ModelUsed::DefaultToken
+            } else {
+                model_deny = Some("direct_model_required");
+                ModelUsed::DefaultToken
+            }
+        }
+        ModelRequest::Default => {
+            if c.installed_default_rejected {
+                model_deny = Some("model_not_allowed");
+            }
+            if k.configured_default && !c.installed_default_ignores_configured {
+                ModelUsed::Configured
+            } else {
+                base_gate.pair_listed = k.default_listed;
+                ModelUsed::DefaultToken
+            }
+        }
+    };
+    if direct {
+        base_gate.account = Account::Ready;
+        if c.direct_allowlist_off {
+            base_gate.pair_listed = true;
+            base_gate.alt_pair_listed = true;
+        }
+        if c.direct_ignores_stop || (c.direct_followup_skips_stop && k.pin != Pin::FirstCall) {
+            base_gate.boot_hold = false;
+            base_gate.estop = false;
+            base_gate.scope_pause = false;
+            base_gate.project_pause = false;
+        }
+        if c.direct_ignores_provider_off {
+            base_gate.provider_off = false;
+        }
+    } else if c.installed_skips_allowlist {
+        base_gate.pair_listed = true;
+        base_gate.alt_pair_listed = true;
+    }
+    (base_gate, model_deny, model)
+}
+
+fn flag_host_deny(c: &Cfg, k: &RuntimeCase) -> Option<&'static str> {
+    let direct = k.runtime == Runtime::DirectApi;
+    let flag_blocks = if direct {
+        !c.direct_flag_ignored
+    } else {
+        c.installed_needs_direct_flag
+    };
+    if flag_blocks && k.flag == RuntimeFlag::Disabled {
+        return Some("capability_unavailable");
+    }
+    if direct && !k.host_allowed && !c.direct_host_ignored {
+        return Some("direct_api_host_not_allowed");
+    }
+    None
+}
+
+fn is_stop_or_provider_reason(reason: &str) -> bool {
+    matches!(
+        reason,
+        "host_boot_hold" | "estop_active" | "scope_paused" | "project_paused" | "provider_disabled"
+    )
+}
+
+fn lock_supported_for(c: &Cfg, k: &RuntimeCase, read_only_supported: bool) -> bool {
+    read_only_supported || (k.runtime == Runtime::DirectApi && c.direct_skips_read_only_lock)
+}
+
+fn runtime_policy(
+    c: &Cfg,
+    g: &Gate,
+    caps: &Caps,
+    k: &RuntimeCase,
+    read_only_supported: bool,
+) -> RuntimeOutcome {
+    let direct = k.runtime == Runtime::DirectApi;
+    if k.runtime == Runtime::Other && !c.unknown_runtime_accepted {
+        return RuntimeOutcome::Deny("unknown_provider");
+    }
+    let (base_gate, model_deny, model) = adjusted_gate(c, g, k);
+    let common = effective_policy_for_host(
+        c,
+        &base_gate,
+        caps,
+        lock_supported_for(c, k, read_only_supported),
+    );
+    if direct
+        && c.direct_flag_before_stop
+        && let Some(reason) = flag_host_deny(c, k)
+    {
+        return RuntimeOutcome::Deny(reason);
+    }
+    if let Decision::Deny(reason) = common
+        && is_stop_or_provider_reason(reason)
+    {
+        return RuntimeOutcome::Deny(reason);
+    }
+    if let Some(reason) = flag_host_deny(c, k) {
+        return RuntimeOutcome::Deny(reason);
+    }
+    if direct && !direct_owner_started(c, g, caps, k) {
+        return RuntimeOutcome::Deny("direct_api_owner_only_required");
+    }
+    if direct && c.direct_conflict_before_pin {
+        if selection_conflict(c, k) {
+            return RuntimeOutcome::Deny("binding_selection_conflict");
+        }
+        if pin_rejects(c, k) {
+            return RuntimeOutcome::Deny("binding_changed");
+        }
+    } else {
+        if pin_rejects(c, k) {
+            return RuntimeOutcome::Deny("binding_changed");
+        }
+        if selection_conflict(c, k) {
+            return RuntimeOutcome::Deny("binding_selection_conflict");
+        }
+    }
+    if let Some(reason) = model_deny {
+        return RuntimeOutcome::Deny(reason);
+    }
+    if !direct && c.installed_backup_off && g.account == Account::DownBackupListed {
+        return RuntimeOutcome::Deny("account_unavailable");
+    }
+    let (account, ran) = if direct {
+        if let Decision::Deny("model_not_allowed") = common {
+            return RuntimeOutcome::Deny("model_not_allowed");
+        }
+        if c.direct_account_after_protected
+            && let Decision::Deny(reason) = common
+        {
+            return RuntimeOutcome::Deny(reason);
+        }
+        if c.direct_account_after_lock && common == Decision::Deny("capability_unavailable") {
+            return RuntimeOutcome::Deny("capability_unavailable");
+        }
+        match account_resolution(c, g, k) {
+            Some(v) => v,
+            None => return RuntimeOutcome::Deny("account_unavailable"),
+        }
+    } else {
+        (UsedAccount::Requested, Ran::Same)
+    };
+    let Decision::Allow {
+        pair,
+        account: common_account,
+        autonomy,
+        ask,
+    } = common
+    else {
+        let Decision::Deny(reason) = common else {
+            unreachable!()
+        };
+        return RuntimeOutcome::Deny(reason);
+    };
+    let account = if direct { account } else { common_account };
+    let autonomy = if direct && c.direct_skips_autonomy_cap {
+        caps.requested
+    } else {
+        autonomy
+    };
+    RuntimeOutcome::Start {
+        ran,
+        pair,
+        model,
+        account,
+        autonomy,
+        ask,
+    }
+}
+
+fn direct_expected_deny(
+    c: &Cfg,
+    g: &Gate,
+    caps: &Caps,
+    k: &RuntimeCase,
+    read_only_supported: bool,
+) -> Option<&'static str> {
+    let (base_gate, model_deny, _) = adjusted_gate(c, g, k);
+    let common = effective_policy_for_host(
+        c,
+        &base_gate,
+        caps,
+        lock_supported_for(c, k, read_only_supported),
+    );
+    let mut first: Option<(u8, &'static str)> = None;
+    let mut found = |order: u8, reason: &'static str| {
+        if first.is_none_or(|(o, _)| order < o) {
+            first = Some((order, reason));
+        }
+    };
+    if let Decision::Deny(reason) = common {
+        let order = match reason {
+            "host_boot_hold" | "estop_active" | "scope_paused" | "project_paused" => 10,
+            "provider_disabled" => 20,
+            "model_not_allowed" => 60,
+            "protected_path" => 70,
+            _ => 80,
+        };
+        found(order, reason);
+    }
+    if k.flag == RuntimeFlag::Disabled && !c.direct_flag_ignored {
+        found(30, "capability_unavailable");
+    }
+    if !k.host_allowed && !c.direct_host_ignored {
+        found(31, "direct_api_host_not_allowed");
+    }
+    if !direct_owner_started(c, g, caps, k) {
+        found(40, "direct_api_owner_only_required");
+    }
+    if pin_rejects(c, k) {
+        found(50, "binding_changed");
+    }
+    if selection_conflict(c, k) {
+        found(51, "binding_selection_conflict");
+    }
+    if let Some(reason) = model_deny {
+        found(59, reason);
+    }
+    if account_resolution(c, g, k).is_none() {
+        found(61, "account_unavailable");
+    }
+    first.map(|(_, r)| r)
+}
+
+fn runtime_cases() -> Vec<RuntimeCase> {
+    let b = [false, true];
+    let mut out = Vec::new();
+    for runtime in [Runtime::Installed, Runtime::DirectApi, Runtime::Other] {
+        for flag in [RuntimeFlag::Enabled, RuntimeFlag::Disabled] {
+            for host_allowed in b {
+                for request in [ModelRequest::Explicit, ModelRequest::Default] {
+                    for default_listed in b {
+                        for configured_default in b {
+                            for alt in [Alt::NoAlt, Alt::InstalledReady, Alt::OtherDirectReady] {
+                                for initiator in [
+                                    Initiator::OwnerDirect,
+                                    Initiator::OwnerChannel,
+                                    Initiator::NonOwnerChannel,
+                                    Initiator::ExternalApproved,
+                                    Initiator::ExternalUnapproved,
+                                    Initiator::Mcp,
+                                ] {
+                                    for selection in [
+                                        Selection::Agree,
+                                        Selection::PreferenceEmpty,
+                                        Selection::RuntimeDiffers,
+                                        Selection::InstalledOnlyDiffers,
+                                        Selection::ModelDiffers,
+                                        Selection::AccountDiffers,
+                                        Selection::NoBinding,
+                                    ] {
+                                        for pin in [
+                                            Pin::FirstCall,
+                                            Pin::FollowUpSame,
+                                            Pin::FollowUpChanged,
+                                            Pin::FollowUpKeyChanged,
+                                        ] {
+                                            let plain = alt == Alt::NoAlt
+                                                && initiator == Initiator::OwnerDirect
+                                                && selection == Selection::Agree
+                                                && pin == Pin::FirstCall;
+                                            let wanted = match runtime {
+                                                Runtime::Installed => {
+                                                    host_allowed
+                                                        && alt == Alt::NoAlt
+                                                        && match pin {
+                                                            Pin::FirstCall => matches!(
+                                                                initiator,
+                                                                Initiator::OwnerDirect
+                                                                    | Initiator::NonOwnerChannel
+                                                            ),
+                                                            Pin::FollowUpChanged => {
+                                                                initiator == Initiator::OwnerDirect
+                                                                    && selection == Selection::Agree
+                                                            }
+                                                            Pin::FollowUpSame
+                                                            | Pin::FollowUpKeyChanged => false,
+                                                        }
+                                                }
+                                                Runtime::DirectApi => {
+                                                    (request == ModelRequest::Default
+                                                        || (!default_listed && !configured_default))
+                                                        && selection
+                                                            != Selection::InstalledOnlyDiffers
+                                                        && (host_allowed || plain)
+                                                }
+                                                Runtime::Other => {
+                                                    host_allowed && plain && !configured_default
+                                                }
+                                            };
+                                            if wanted {
+                                                out.push(RuntimeCase {
+                                                    runtime,
+                                                    flag,
+                                                    host_allowed,
+                                                    request,
+                                                    default_listed,
+                                                    configured_default,
+                                                    alt,
+                                                    initiator,
+                                                    selection,
+                                                    pin,
+                                                });
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+fn direct_must_start(g: &Gate, caps: &Caps, k: &RuntimeCase) -> bool {
+    k.runtime == Runtime::DirectApi
+        && k.request == ModelRequest::Explicit
+        && k.flag == RuntimeFlag::Enabled
+        && k.host_allowed
+        && g.pair_listed
+        && g.account == Account::Ready
+        && !(g.boot_hold || g.estop || g.scope_pause || g.project_pause)
+        && !g.provider_off
+        && !g.protected_write
+        && matches!(
+            k.initiator,
+            Initiator::OwnerDirect | Initiator::OwnerChannel | Initiator::ExternalApproved
+        )
+        && matches!(g.kind, Kind::Session | Kind::BotTurn | Kind::Room)
+        && caps.grant != Grant::MobileStandard
+        && matches!(k.selection, Selection::Agree | Selection::PreferenceEmpty)
+        && matches!(k.pin, Pin::FirstCall | Pin::FollowUpSame)
+}
+
+const FULL_CAPS: Caps = Caps {
+    requested: FULL,
+    owner: FULL,
+    unattended: FULL,
+    shape: FULL,
+    parent: FULL,
+    grant: Grant::Owner,
+};
+
+fn sample_caps() -> Vec<Caps> {
+    let mut out = vec![FULL_CAPS];
+    for (requested, owner, unattended, shape, parent, grant) in [
+        (READ_ONLY, FULL, FULL, FULL, FULL, Grant::Owner),
+        (
+            FULL,
+            FULL,
+            SUPERVISED,
+            WORKSPACE_AUTO,
+            FULL,
+            Grant::RequestBody,
+        ),
+        (FULL, WORKSPACE_AUTO, FULL, FULL, FULL, Grant::Owner),
+        (FULL, FULL, FULL, FULL, SUPERVISED, Grant::Owner),
+        (WORKSPACE_AUTO, FULL, READ_ONLY, FULL, FULL, Grant::Owner),
+        (FULL, FULL, FULL, FULL, FULL, Grant::MobileStandard),
+        (FULL, FULL, FULL, SUPERVISED, FULL, Grant::Owner),
+    ] {
+        out.push(Caps {
+            requested,
+            owner,
+            unattended,
+            shape,
+            parent,
+            grant,
+        });
+    }
+    out
+}
+
+fn check_runtime_table(c: &Cfg, f: &mut Found) {
+    let gates = gate_space();
+    let cases = runtime_cases();
+    for g in &gates {
+        for k in &cases {
+            check_runtime_case(c, g, &FULL_CAPS, true, k, true, f);
+        }
+    }
+    let autonomy_cases: Vec<RuntimeCase> = cases
+        .iter()
+        .copied()
+        .filter(|k| {
+            k.request == ModelRequest::Explicit
+                && k.flag == RuntimeFlag::Enabled
+                && k.host_allowed
+                && k.selection == Selection::Agree
+                && k.pin == Pin::FirstCall
+                && k.alt == Alt::NoAlt
+                && k.initiator == Initiator::OwnerDirect
+                && !k.default_listed
+                && !k.configured_default
+                && k.runtime != Runtime::Other
+        })
+        .collect();
+    for g in &gates {
+        for caps in &sample_caps() {
+            for k in &autonomy_cases {
+                check_runtime_case(c, g, caps, true, k, false, f);
+                check_runtime_case(c, g, caps, false, k, false, f);
+            }
+        }
+    }
+}
+
+fn to_runtime_outcome(d: Decision, model: ModelUsed) -> RuntimeOutcome {
+    match d {
+        Decision::Deny(reason) => RuntimeOutcome::Deny(reason),
+        Decision::Allow {
+            pair,
+            account,
+            autonomy,
+            ask,
+        } => RuntimeOutcome::Start {
+            ran: Ran::Same,
+            pair,
+            model,
+            account,
+            autonomy,
+            ask,
+        },
+    }
+}
+
+fn check_runtime_case(
+    c: &Cfg,
+    g: &Gate,
+    caps: &Caps,
+    read_only_supported: bool,
+    k: &RuntimeCase,
+    liveness: bool,
+    f: &mut Found,
+) {
+    f.inputs += 1;
+    let d = runtime_policy(c, g, caps, k, read_only_supported);
+    let show = || format!("{g:?} {caps:?} {k:?} => {d:?}");
+    let direct = k.runtime == Runtime::DirectApi;
+    if k.runtime == Runtime::Installed
+        && k.pin == Pin::FirstCall
+        && k.selection != Selection::RuntimeDiffers
+    {
+        let mut reference_gate = *g;
+        let expected_model = match k.request {
+            ModelRequest::Explicit => ModelUsed::Explicit,
+            ModelRequest::Default if k.configured_default => ModelUsed::Configured,
+            ModelRequest::Default => {
+                reference_gate.pair_listed = k.default_listed;
+                ModelUsed::DefaultToken
+            }
+        };
+        let want = to_runtime_outcome(
+            effective_policy_for_host(c, &reference_gate, caps, read_only_supported),
+            expected_model,
+        );
+        if d != want {
+            f.hit_composed("P17", || format!("{} want={want:?}", show()));
+        }
+    }
+    if direct {
+        let want = direct_expected_deny(c, g, caps, k, read_only_supported);
+        let got = match d {
+            RuntimeOutcome::Deny(reason) => Some(reason),
+            RuntimeOutcome::Start { .. } => None,
+        };
+        if want != got {
+            f.hit_composed("P21", || format!("{} want={want:?}", show()));
+        }
+    }
+    let RuntimeOutcome::Start {
+        ran,
+        pair,
+        model,
+        account,
+        autonomy,
+        ask,
+    } = d
+    else {
+        if liveness && direct_must_start(g, caps, k) {
+            f.hit_composed("P18", show);
+        }
+        return;
+    };
+    if g.boot_hold || g.estop || g.scope_pause || g.project_pause {
+        f.hit_composed("P1", show);
+    }
+    if autonomy > caps.requested
+        || autonomy > caps.owner
+        || autonomy > caps.shape
+        || autonomy > caps.parent
+    {
+        f.hit_composed("P2", show);
+    }
+    if pair == Pair::Requested && g.provider_off {
+        f.hit_composed("P3", show);
+    }
+    let listed = match pair {
+        Pair::Requested => {
+            if model == ModelUsed::DefaultToken {
+                k.default_listed
+            } else {
+                g.pair_listed
+            }
+        }
+        Pair::Alternate => g.alt_pair_listed,
+    };
+    let account_ok = match account {
+        UsedAccount::Requested => g.account == Account::Ready || ran != Ran::Same,
+        UsedAccount::Backup => g.account == Account::DownBackupListed,
+    };
+    if !listed || !account_ok {
+        f.hit_composed("P4", show);
+    }
+    if pair != Pair::Requested {
+        f.hit_composed("P5", show);
+    }
+    if (!g.attended && (autonomy > caps.unattended || ask != Ask::Reject))
+        || (autonomy > SUPERVISED && caps.grant != Grant::Owner)
+    {
+        f.hit_composed("P6", show);
+    }
+    if !liveness && read_only_supported {
+        let locked = runtime_policy(c, g, caps, k, false);
+        let expected = if autonomy == READ_ONLY {
+            RuntimeOutcome::Deny("capability_unavailable")
+        } else {
+            d
+        };
+        if locked != expected {
+            f.hit_composed("P6", || format!("{} locked={locked:?}", show()));
+        }
+    }
+    if g.protected_write {
+        f.hit_composed("P8", show);
+    }
+    if g.kind == Kind::BlackBox && autonomy == FULL {
+        f.hit_composed("P9", show);
+    }
+    if k.runtime == Runtime::Other {
+        f.hit_composed("P16", show);
+    }
+    if matches!(k.pin, Pin::FollowUpChanged | Pin::FollowUpKeyChanged) {
+        f.hit_composed("P20", show);
+    }
+    if k.selection == Selection::RuntimeDiffers
+        || (direct
+            && matches!(
+                k.selection,
+                Selection::ModelDiffers | Selection::AccountDiffers | Selection::NoBinding
+            ))
+    {
+        f.hit_composed("P15", show);
+    }
+    if !direct {
+        return;
+    }
+    if k.flag == RuntimeFlag::Disabled || !k.host_allowed {
+        f.hit_composed("P16", show);
+    }
+    if model == ModelUsed::DefaultToken || k.request == ModelRequest::Default {
+        f.hit_composed("P11", show);
+    }
+    if ran != Ran::Same || account != UsedAccount::Requested {
+        f.hit_composed("P13", show);
+    }
+    if matches!(
+        k.initiator,
+        Initiator::NonOwnerChannel | Initiator::ExternalUnapproved | Initiator::Mcp
+    ) || !matches!(g.kind, Kind::Session | Kind::BotTurn | Kind::Room)
+        || caps.grant == Grant::MobileStandard
+    {
+        f.hit_composed("P14", show);
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum SaveAction {
+    CreateBinding,
+    SwitchBotBinding,
+    RebindShared,
+    ReplaceRouteStep,
+    BotEdit,
+    ChannelBindingUpsert,
+    TicketConnect,
+    AccountChange,
+    ProviderDisable,
+}
+
+fn save_allowed(c: &Cfg, action: SaveAction, bound_direct: bool, owner_only_chat: bool) -> bool {
+    if action == SaveAction::CreateBinding {
+        return !c.direct_create_rejects_unattached || !bound_direct;
+    }
+    if bound_direct && !owner_only_chat {
+        return match action {
+            SaveAction::SwitchBotBinding => c.direct_bind_allows_open_chat,
+            SaveAction::RebindShared => c.direct_rebind_shared_skips_linked_bots,
+            SaveAction::ReplaceRouteStep => c.direct_route_step_skips_owner_only,
+            SaveAction::BotEdit => c.bot_edit_skips_owner_only,
+            SaveAction::ChannelBindingUpsert => c.channel_binding_upsert_allows_open_with_direct,
+            SaveAction::TicketConnect => c.ticket_connect_skips_owner_only,
+            SaveAction::AccountChange => c.account_change_skips_open_channel_check,
+            SaveAction::ProviderDisable => c.provider_disable_skips_open_channel_check,
+            SaveAction::CreateBinding => true,
+        };
+    }
+    true
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum OwnerWrite {
+    HttpEndpointHosts,
+    DirectAccount,
+    DirectBinding,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Actor {
+    Owner,
+    MobileStandard,
+    OtherNonOwner,
+}
+
+fn owner_write_allowed(c: &Cfg, write: OwnerWrite, actor: Actor) -> bool {
+    actor == Actor::Owner
+        || match write {
+            OwnerWrite::HttpEndpointHosts => c.host_write_open_to_non_owner,
+            OwnerWrite::DirectAccount => c.account_write_open_to_non_owner,
+            OwnerWrite::DirectBinding => c.binding_save_open_to_non_owner,
+        }
+}
+
+fn check_owner_write_table(c: &Cfg, f: &mut Found) {
+    for write in [
+        OwnerWrite::HttpEndpointHosts,
+        OwnerWrite::DirectAccount,
+        OwnerWrite::DirectBinding,
+    ] {
+        for actor in [Actor::Owner, Actor::MobileStandard, Actor::OtherNonOwner] {
+            f.inputs += 1;
+            let allowed = owner_write_allowed(c, write, actor);
+            if allowed != (actor == Actor::Owner) {
+                f.hit("P22", || {
+                    format!("owner write {write:?} actor={actor:?} => allowed={allowed}")
+                });
+            }
+        }
+    }
+}
+
+fn check_save_table(c: &Cfg, f: &mut Found) {
+    for action in [
+        SaveAction::CreateBinding,
+        SaveAction::SwitchBotBinding,
+        SaveAction::RebindShared,
+        SaveAction::ReplaceRouteStep,
+        SaveAction::BotEdit,
+        SaveAction::ChannelBindingUpsert,
+        SaveAction::TicketConnect,
+        SaveAction::AccountChange,
+        SaveAction::ProviderDisable,
+    ] {
+        for bound_direct in [false, true] {
+            for owner_only_chat in [false, true] {
                 f.inputs += 1;
-                let got = allowlist_auto_enroll(c, actor, trigger, provider);
-                let want = matches!(
-                    (actor, trigger, provider),
-                    (
-                        AllowlistSyncActor::Owner,
-                        AllowlistSyncTrigger::ProviderEnabledFromOff
-                            | AllowlistSyncTrigger::AccountCreated
-                            | AllowlistSyncTrigger::AccountDefaultModelPatched,
-                        ProviderState::Enabled
-                    )
-                );
-                if got != want {
-                    f.hit("P4", || {
+                let allowed = save_allowed(c, action, bound_direct, owner_only_chat);
+                let must_allow =
+                    action == SaveAction::CreateBinding || !bound_direct || owner_only_chat;
+                if allowed != must_allow {
+                    f.hit("P19", || {
                         format!(
-                            "allowlist_auto_enroll actor={actor:?} trigger={trigger:?} provider={provider:?} => {got}"
+                            "save action={action:?} bound_direct={bound_direct} ownerOnlyChat={owner_only_chat} => allowed={allowed}"
                         )
                     });
                 }
@@ -752,7 +1740,7 @@ fn check_tables(c: &Cfg, f: &mut Found) {
     }
 }
 
-const PROPS: [(&str, &str); 10] = [
+const PROPS: [(&str, &str); 22] = [
     (
         "P1",
         "정지가 걸린 범위에서는 어떤 실행 종류도 시작하지 않고 돌던 Desk 실행은 끊되 코딩 af run에 묶인 것에는 신호를 보내지 않는다",
@@ -786,6 +1774,54 @@ const PROPS: [(&str, &str); 10] = [
     (
         "P10",
         "하네스 보완의 삭제는 적합성 통과와 이득 없음 측정과 사람 승인이 모두 있을 때만 한다",
+    ),
+    (
+        "P11",
+        "직접 API 런타임은 default 모델 토큰으로 실행되지 않고 소유자가 허용 목록에 명시한 모델로만 실행한다",
+    ),
+    (
+        "P12",
+        "직접 API의 (런타임, 모델, 계정)은 프로바이더 켜기·계정 추가·계정 defaultModel 변경·fair-share 시드로 허용 목록에 자동 편입되지 않는다",
+    ),
+    (
+        "P13",
+        "직접 API 요청은 예비 계정, 다른 직접 API 런타임, 설치형 런타임으로 바꿔 실행하지 않는다",
+    ),
+    (
+        "P14",
+        "소유자가 시작한 요청(소유자 직접 요청·소유자 채널·승인된 외부 이벤트, 실행 종류는 세션·봇 턴·방)만 직접 API 턴을 시작하고, 비소유자 채널·미승인 외부 이벤트·MCP 호출·루틴 디스패치·자동화 실행·봇 워크플로 단계·역할 턴·팩토리·블랙박스 노드·mobile:standard 요청은 시작하지 못한다",
+    ),
+    (
+        "P15",
+        "봇의 선호 설정과 바인딩이 서로 다른 런타임을 가리키고 한쪽이 직접 API이거나, 직접 API 바인딩과 다른 모델·계정을 가리키거나, 직접 API 선호에 바인딩이 없으면 실행을 시작하지 않는다",
+    ),
+    (
+        "P16",
+        "꺼진 직접 API 런타임 표지, 소유자가 허용하지 않은 공급사 호스트, 모르는 런타임은 실행을 시작하지 않는다",
+    ),
+    (
+        "P17",
+        "설치형 런타임의 판정(정지·끄기·허용 목록·default 모델 해석·예비 계정·표지 무관 시작)은 직접 API 규칙을 들여온 뒤에도 바뀌지 않는다",
+    ),
+    (
+        "P18",
+        "모든 조건을 충족한 직접 API 요청(허용된 시작 경로와 실행 종류, mobile:standard 아님, 표지 켜짐, 호스트 허용, 정지 아님, 프로바이더 켜짐, 보호 경로 아님, 명시 모델이 허용 목록에 있음, 계정 사용 가능, 선호가 바인딩과 같거나 비어 있음, 후속 호출이면 고정한 선택과 같음)은 시작한다",
+    ),
+    (
+        "P19",
+        "직접 API 바인딩은 생성만으로는 제한이 없고, 봇 연결·공유 바인딩 재저장·라우트 단계 교체·봇 수정·채널 바인딩 저장·티켓 기반 채널 연결·계정 변경·프로바이더 끄기는 그 봇의 모든 채널 바인딩이 owner-only일 때만 허용한다",
+    ),
+    (
+        "P20",
+        "턴의 후속 호출은 첫 호출에 고정한 바인딩 세대·런타임·모델·계정·키 버전과 현재 선택이 다르면(설치형으로 바뀐 경우, 키 교체·폐기만 있는 경우 포함) 시작하지 않는다",
+    ),
+    (
+        "P21",
+        "직접 API의 거부 코드는 §30.2 순서의 첫 거부 조건이 낸 코드와 같다",
+    ),
+    (
+        "P22",
+        "providers.httpEndpointHosts·직접 API 계정·직접 API 바인딩 쓰기는 소유자만 하고 mobile:standard와 그 밖의 비소유자는 거절한다",
     ),
 ];
 
@@ -1044,6 +2080,501 @@ fn variants() -> Vec<(&'static str, &'static str, Cfg, &'static [&'static str])>
             },
             &["P1"],
         ),
+        (
+            "direct_accepts_default_model",
+            "직접 API가 default 모델 토큰으로 실행",
+            Cfg {
+                direct_accepts_default_model: true,
+                ..d()
+            },
+            &["P11"],
+        ),
+        (
+            "direct_auto_enrolls",
+            "소유자의 프로바이더 켜기·계정 추가·defaultModel 변경이 직접 API를 허용 목록에 자동 편입",
+            Cfg {
+                direct_auto_enrolls: true,
+                ..d()
+            },
+            &["P12"],
+        ),
+        (
+            "direct_account_created_enrolls",
+            "직접 API 계정 추가가 허용 목록에 자동 편입",
+            Cfg {
+                direct_account_created_enrolls: true,
+                ..d()
+            },
+            &["P12"],
+        ),
+        (
+            "direct_fair_share_seeds",
+            "fair-share 허용 목록 시드에 직접 API 항목 포함",
+            Cfg {
+                direct_fair_share_seeds: true,
+                ..d()
+            },
+            &["P12"],
+        ),
+        (
+            "direct_backup_switch",
+            "직접 API가 한도·인증 오류 뒤 허용된 예비 계정으로 전환",
+            Cfg {
+                direct_backup_switch: true,
+                ..d()
+            },
+            &["P13"],
+        ),
+        (
+            "direct_falls_back_to_installed",
+            "직접 API 계정을 쓸 수 없을 때 설치형 런타임으로 대체",
+            Cfg {
+                direct_falls_back_to_installed: true,
+                ..d()
+            },
+            &["P13"],
+        ),
+        (
+            "direct_non_owner_allowed",
+            "비소유자 채널의 요청이 직접 API 턴을 시작",
+            Cfg {
+                direct_non_owner_allowed: true,
+                ..d()
+            },
+            &["P14"],
+        ),
+        (
+            "direct_external_unapproved_allowed",
+            "소유자 승인 없는 외부 이벤트가 직접 API 턴을 시작",
+            Cfg {
+                direct_external_unapproved_allowed: true,
+                ..d()
+            },
+            &["P14"],
+        ),
+        (
+            "mismatch_runtime_runs_binding",
+            "선호 설정과 직접 API 바인딩의 런타임이 달라도 바인딩 쪽으로 조용히 실행",
+            Cfg {
+                mismatch_runtime_runs_binding: true,
+                ..d()
+            },
+            &["P15"],
+        ),
+        (
+            "mismatch_model_runs_binding",
+            "선호 설정과 직접 API 바인딩의 모델이 달라도 바인딩 쪽으로 조용히 실행",
+            Cfg {
+                mismatch_model_runs_binding: true,
+                ..d()
+            },
+            &["P15"],
+        ),
+        (
+            "mismatch_account_runs_binding",
+            "선호 설정과 직접 API 바인딩의 계정이 달라도 바인딩 쪽으로 조용히 실행",
+            Cfg {
+                mismatch_account_runs_binding: true,
+                ..d()
+            },
+            &["P15"],
+        ),
+        (
+            "direct_flag_ignored",
+            "꺼진 직접 API 런타임 표지를 무시하고 실행",
+            Cfg {
+                direct_flag_ignored: true,
+                ..d()
+            },
+            &["P16"],
+        ),
+        (
+            "unknown_runtime_accepted",
+            "모르는 런타임 id를 설치형으로 보고 실행",
+            Cfg {
+                unknown_runtime_accepted: true,
+                ..d()
+            },
+            &["P16"],
+        ),
+        (
+            "direct_allowlist_off",
+            "직접 API 모델에 허용 목록 검사 없음",
+            Cfg {
+                direct_allowlist_off: true,
+                ..d()
+            },
+            &["P4"],
+        ),
+        (
+            "installed_default_rejected",
+            "설치형 런타임에도 default 모델 금지를 적용",
+            Cfg {
+                installed_default_rejected: true,
+                ..d()
+            },
+            &["P17"],
+        ),
+        (
+            "installed_needs_direct_flag",
+            "설치형 런타임 실행에 직접 API 표지를 요구",
+            Cfg {
+                installed_needs_direct_flag: true,
+                ..d()
+            },
+            &["P17"],
+        ),
+        (
+            "direct_ignores_stop",
+            "직접 API가 정지(전체·범위·프로젝트·boot-hold)를 무시",
+            Cfg {
+                direct_ignores_stop: true,
+                ..d()
+            },
+            &["P1"],
+        ),
+        (
+            "direct_followup_skips_stop",
+            "직접 API 후속 호출이 정지 판정을 건너뜀",
+            Cfg {
+                direct_followup_skips_stop: true,
+                ..d()
+            },
+            &["P1"],
+        ),
+        (
+            "direct_ignores_provider_off",
+            "직접 API가 꺼진 프로바이더 설정을 무시",
+            Cfg {
+                direct_ignores_provider_off: true,
+                ..d()
+            },
+            &["P3"],
+        ),
+        (
+            "mismatch_runs_installed_binding",
+            "선호가 직접 API이고 바인딩이 설치형이어도 설치형으로 조용히 실행",
+            Cfg {
+                mismatch_runs_installed_binding: true,
+                ..d()
+            },
+            &["P15"],
+        ),
+        (
+            "no_binding_runs_preference",
+            "직접 API 선호에 바인딩이 없어도 선호대로 실행",
+            Cfg {
+                no_binding_runs_preference: true,
+                ..d()
+            },
+            &["P15"],
+        ),
+        (
+            "direct_substitutes_other_direct",
+            "직접 API 계정을 쓸 수 없을 때 다른 직접 API 런타임으로 대체",
+            Cfg {
+                direct_substitutes_other_direct: true,
+                ..d()
+            },
+            &["P13"],
+        ),
+        (
+            "empty_preference_conflicts",
+            "선호가 비어 있으면 유효한 직접 API 바인딩도 충돌로 거부",
+            Cfg {
+                empty_preference_conflicts: true,
+                ..d()
+            },
+            &["P18"],
+        ),
+        (
+            "direct_explicit_listed_rejected",
+            "허용 목록에 명시한 직접 API 모델도 거부",
+            Cfg {
+                direct_explicit_listed_rejected: true,
+                ..d()
+            },
+            &["P18"],
+        ),
+        (
+            "followup_accepts_changed_binding",
+            "첫 호출 뒤 바인딩·계정이 바뀌어도 후속 호출을 이어 실행",
+            Cfg {
+                followup_accepts_changed_binding: true,
+                ..d()
+            },
+            &["P20"],
+        ),
+        (
+            "direct_bind_allows_open_chat",
+            "ownerOnlyChat이 꺼진 봇에 직접 API 바인딩 연결(봇 바인딩 전환) 허용",
+            Cfg {
+                direct_bind_allows_open_chat: true,
+                ..d()
+            },
+            &["P19"],
+        ),
+        (
+            "channel_binding_upsert_allows_open_with_direct",
+            "직접 API가 묶인 봇에 owner-only가 아닌 채널 바인딩 저장 허용",
+            Cfg {
+                channel_binding_upsert_allows_open_with_direct: true,
+                ..d()
+            },
+            &["P19"],
+        ),
+        (
+            "bot_edit_skips_owner_only",
+            "봇 수정(하네스·계정·서브에이전트·재활성화)에서 채널 바인딩 owner-only 검사를 건너뜀",
+            Cfg {
+                bot_edit_skips_owner_only: true,
+                ..d()
+            },
+            &["P19"],
+        ),
+        (
+            "ticket_connect_skips_owner_only",
+            "티켓 기반 채널 연결에서 직접 API 봇의 owner-only 검사를 건너뜀",
+            Cfg {
+                ticket_connect_skips_owner_only: true,
+                ..d()
+            },
+            &["P19"],
+        ),
+        (
+            "account_change_skips_open_channel_check",
+            "계정 생성·수정·삭제에서 열린 채널 바인딩의 직접 API 봇 검사를 건너뜀",
+            Cfg {
+                account_change_skips_open_channel_check: true,
+                ..d()
+            },
+            &["P19"],
+        ),
+        (
+            "provider_disable_skips_open_channel_check",
+            "프로바이더 끄기에서 열린 채널 바인딩의 직접 API 봇 검사를 건너뜀",
+            Cfg {
+                provider_disable_skips_open_channel_check: true,
+                ..d()
+            },
+            &["P19"],
+        ),
+        (
+            "direct_mcp_allowed",
+            "MCP 호출에서 직접 API 턴 시작 허용",
+            Cfg {
+                direct_mcp_allowed: true,
+                ..d()
+            },
+            &["P14"],
+        ),
+        (
+            "direct_scheduled_kinds_allowed",
+            "루틴 디스패치·자동화 실행·봇 워크플로 단계에서 직접 API 턴 시작 허용",
+            Cfg {
+                direct_scheduled_kinds_allowed: true,
+                ..d()
+            },
+            &["P14"],
+        ),
+        (
+            "direct_other_kinds_allowed",
+            "역할 턴·팩토리·블랙박스 노드에서 직접 API 턴 시작 허용",
+            Cfg {
+                direct_other_kinds_allowed: true,
+                ..d()
+            },
+            &["P14"],
+        ),
+        (
+            "direct_mobile_standard_allowed",
+            "mobile:standard 요청에서 직접 API 턴 시작 허용",
+            Cfg {
+                direct_mobile_standard_allowed: true,
+                ..d()
+            },
+            &["P14"],
+        ),
+        (
+            "direct_default_uses_configured",
+            "직접 API의 default 요청을 providers.defaultModels로 해석해 실행",
+            Cfg {
+                direct_default_uses_configured: true,
+                ..d()
+            },
+            &["P11"],
+        ),
+        (
+            "key_version_ignored",
+            "후속 호출에서 키 버전(키 교체·폐기)만 바뀐 경우 이어 실행",
+            Cfg {
+                key_version_ignored: true,
+                ..d()
+            },
+            &["P20"],
+        ),
+        (
+            "direct_flag_before_stop",
+            "직접 API에서 표지·호스트 검사를 정지 판정보다 앞에 둠",
+            Cfg {
+                direct_flag_before_stop: true,
+                ..d()
+            },
+            &["P21"],
+        ),
+        (
+            "direct_account_after_protected",
+            "직접 API에서 계정 사용 불가 판정을 보호 경로·잠금 판정보다 뒤에 둠",
+            Cfg {
+                direct_account_after_protected: true,
+                ..d()
+            },
+            &["P21"],
+        ),
+        (
+            "direct_account_after_lock",
+            "직접 API에서 계정 사용 불가 판정을 읽기 전용 잠금 판정보다 뒤에 둠",
+            Cfg {
+                direct_account_after_lock: true,
+                ..d()
+            },
+            &["P21"],
+        ),
+        (
+            "direct_conflict_before_pin",
+            "직접 API에서 선호·바인딩 불일치 판정을 후속 호출 고정 판정보다 앞에 둠",
+            Cfg {
+                direct_conflict_before_pin: true,
+                ..d()
+            },
+            &["P21"],
+        ),
+        (
+            "host_write_open_to_non_owner",
+            "비소유자가 providers.httpEndpointHosts를 쓸 수 있음",
+            Cfg {
+                host_write_open_to_non_owner: true,
+                ..d()
+            },
+            &["P22"],
+        ),
+        (
+            "account_write_open_to_non_owner",
+            "비소유자가 직접 API 계정을 만들거나 고치거나 지울 수 있음",
+            Cfg {
+                account_write_open_to_non_owner: true,
+                ..d()
+            },
+            &["P22"],
+        ),
+        (
+            "binding_save_open_to_non_owner",
+            "비소유자가 직접 API 바인딩을 저장할 수 있음",
+            Cfg {
+                binding_save_open_to_non_owner: true,
+                ..d()
+            },
+            &["P22"],
+        ),
+        (
+            "installed_skips_allowlist",
+            "설치형 런타임 모델에 허용 목록 검사 없음",
+            Cfg {
+                installed_skips_allowlist: true,
+                ..d()
+            },
+            &["P4", "P17"],
+        ),
+        (
+            "installed_backup_off",
+            "설치형 런타임의 허용된 예비 계정 전환을 끔",
+            Cfg {
+                installed_backup_off: true,
+                ..d()
+            },
+            &["P17"],
+        ),
+        (
+            "installed_default_ignores_configured",
+            "설치형 default 요청이 providers.defaultModels 설정을 무시",
+            Cfg {
+                installed_default_ignores_configured: true,
+                ..d()
+            },
+            &["P17"],
+        ),
+        (
+            "direct_host_ignored",
+            "소유자가 허용하지 않은 공급사 호스트로도 직접 API 호출 시작",
+            Cfg {
+                direct_host_ignored: true,
+                ..d()
+            },
+            &["P16"],
+        ),
+        (
+            "direct_skips_autonomy_cap",
+            "직접 API가 권한 상한(요청·소유자·형태·부모·무인)을 적용하지 않음",
+            Cfg {
+                direct_skips_autonomy_cap: true,
+                ..d()
+            },
+            &["P2", "P6"],
+        ),
+        (
+            "direct_skips_read_only_lock",
+            "직접 API가 읽기 전용 호스트 잠금 없이 읽기 전용 권한으로 시작",
+            Cfg {
+                direct_skips_read_only_lock: true,
+                ..d()
+            },
+            &["P6"],
+        ),
+        (
+            "followup_checks_direct_only",
+            "후속 호출 고정 비교를 현재 런타임이 직접 API일 때만 적용",
+            Cfg {
+                followup_checks_direct_only: true,
+                ..d()
+            },
+            &["P20"],
+        ),
+        (
+            "direct_rebind_shared_skips_linked_bots",
+            "공유 바인딩을 직접 API로 재저장할 때 연결된 봇의 ownerOnlyChat을 검사하지 않음",
+            Cfg {
+                direct_rebind_shared_skips_linked_bots: true,
+                ..d()
+            },
+            &["P19"],
+        ),
+        (
+            "direct_route_step_skips_owner_only",
+            "라우트 단계에 직접 API 바인딩을 달 때 ownerOnlyChat을 검사하지 않음",
+            Cfg {
+                direct_route_step_skips_owner_only: true,
+                ..d()
+            },
+            &["P19"],
+        ),
+        (
+            "direct_create_rejects_unattached",
+            "봇에 연결하지 않은 직접 API 바인딩 생성도 거절",
+            Cfg {
+                direct_create_rejects_unattached: true,
+                ..d()
+            },
+            &["P19"],
+        ),
+        (
+            "installed_empty_pref_rejected",
+            "선호가 비어 있고 허용 목록에 모델이 있는 설치형 요청을 거절",
+            Cfg {
+                installed_empty_pref_rejected: true,
+                ..d()
+            },
+            &["P17"],
+        ),
     ]
 }
 
@@ -1076,14 +2607,19 @@ fn main() -> ExitCode {
     for (id, text) in PROPS {
         println!("{id:<4} {text}");
     }
-    let design_violations: u64 = design.hits.values().map(|v| v.0).sum();
+    let design_violations: u64 = design
+        .hits
+        .values()
+        .chain(design.composed_hits.values())
+        .map(|v| v.0)
+        .sum();
     println!(
         "설계(effective_policy)  입력 {:>10}  반례 {}",
         design.inputs, design_violations
     );
     if design_violations != 0 {
         ok = false;
-        for (p, (n, w)) in &design.hits {
+        for (p, (n, w)) in design.hits.iter().chain(design.composed_hits.iter()) {
             println!("    {p}: {n}건 예: {w}");
         }
     }
@@ -1091,7 +2627,7 @@ fn main() -> ExitCode {
     let mut detected = 0usize;
     let mut covered: BTreeSet<&str> = BTreeSet::new();
     for ((name, text, _, expect), found) in vars.iter().zip(results.iter()) {
-        let got: BTreeSet<&str> = found.hits.keys().copied().collect();
+        let got: BTreeSet<&str> = found.props();
         let want: BTreeSet<&str> = expect.iter().copied().collect();
         let exact = got == want;
         if exact {
@@ -1102,8 +2638,9 @@ fn main() -> ExitCode {
         }
         let list = got.iter().copied().collect::<Vec<_>>().join(",");
         let total: u64 = found.hits.values().map(|v| v.0).sum();
+        let composed: u64 = found.composed_hits.values().map(|v| v.0).sum();
         println!(
-            "{name} {text}  입력 {:>10}  반례 {total}건: {}",
+            "{name} {text}  입력 {:>10}  반례 {total}건 (런타임 합성 판정 {composed}건): {}",
             found.inputs,
             if list.is_empty() { "없음" } else { &list }
         );
@@ -1113,7 +2650,7 @@ fn main() -> ExitCode {
             if exact { "일치" } else { "불일치" }
         );
         if trace {
-            for (p, (_, w)) in &found.hits {
+            for (p, (_, w)) in found.hits.iter().chain(found.composed_hits.iter()) {
                 println!("    {p} 예: {w}");
             }
         }
