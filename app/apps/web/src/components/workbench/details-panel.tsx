@@ -15,6 +15,15 @@ import { ProviderMark } from "@/components/common/bits";
 import { StatusDot } from "@/components/common/status-dot";
 import { AutonomyBadge } from "@/components/thread/autonomy";
 import { AuthoritySummary, Button, Input } from "@/components/ui/design-system";
+import {
+  Dialog,
+  DialogContent,
+  DialogDescription,
+  DialogFooter,
+  DialogHeader,
+  DialogTitle,
+  DialogTrigger,
+} from "@/components/ui/dialog";
 import { Switch } from "@/components/ui/switch";
 import { usageKeys } from "@/components/usage/api";
 import {
@@ -116,23 +125,60 @@ function ForkedFromRow({ origin }: { origin: ForkOrigin }) {
  * it can't run.
  */
 function CompactNow({ session }: { session: Session }) {
+  const { lang } = useI18n();
+  const isKo = lang === "ko";
+  const [open, setOpen] = useState(false);
   const action = useCompactSession(session);
   if (!action.supported) return null;
+  const info = isKo
+    ? "지금까지의 내용을 요약해 다음 답변에 사용합니다. 원문에서 꼭 필요한 내용은 다시 알려 주세요."
+    : "Summarize this conversation for the next reply. You may need to repeat details from the original messages.";
   return (
-    <Button
-      size="xs"
-      variant="ghost"
-      className="-my-1 text-muted-foreground"
-      onClick={action.compact}
-      disabled={action.blocked !== null}
-      title={
-        action.blocked ??
-        "Summarize the conversation to free up context. The agent keeps a summary of the work so far."
-      }
-      data-testid="compact-now"
-    >
-      <FoldVertical /> {action.pending ? "Compacting…" : "Compact now"}
-    </Button>
+    <Dialog open={open} onOpenChange={setOpen}>
+      <DialogTrigger asChild>
+        <Button
+          size="xs"
+          variant="outline"
+          disabled={action.blocked !== null}
+          title={action.blocked ?? info}
+          data-testid="compact-now"
+        >
+          <FoldVertical />{" "}
+          {action.pending
+            ? isKo
+              ? "압축 요청 중…"
+              : "Requesting…"
+            : isKo
+              ? "문맥 압축"
+              : "Compact now"}
+        </Button>
+      </DialogTrigger>
+      <DialogContent>
+        <DialogHeader>
+          <DialogTitle>
+            {isKo ? "이 대화의 문맥을 압축할까요?" : "Compact this conversation?"}
+          </DialogTitle>
+          <DialogDescription>{info}</DialogDescription>
+        </DialogHeader>
+        {action.blocked && <p role="status">{action.blocked}</p>}
+        <DialogFooter>
+          <Button type="button" variant="outline" onClick={() => setOpen(false)}>
+            {isKo ? "취소" : "Cancel"}
+          </Button>
+          <Button
+            type="button"
+            disabled={action.blocked !== null}
+            onClick={() => {
+              if (action.blocked !== null) return;
+              setOpen(false);
+              action.compact();
+            }}
+          >
+            {isKo ? "지금 압축" : "Confirm compaction"}
+          </Button>
+        </DialogFooter>
+      </DialogContent>
+    </Dialog>
   );
 }
 
@@ -298,11 +344,11 @@ function ContextWindow({ session }: { session: Session }) {
     sessionUsage.totals.usageStatus !== "no_data";
   return (
     <section className="space-y-2">
-      <div className="flex items-center justify-between gap-3">
+      <div className="flex flex-wrap items-center justify-between gap-3">
         <h3 className="text-2xs font-medium tracking-wider text-muted-foreground uppercase">
-          Context window
+          {isKo ? "대화 문맥" : "Context window"}
         </h3>
-        <CompactNow session={session} />
+        <CompactNow key={session.id} session={session} />
       </div>
       {pct !== null && (
         <div className="h-1.5 overflow-hidden rounded-full bg-[var(--sunk,var(--muted))]">
@@ -324,7 +370,13 @@ function ContextWindow({ session }: { session: Session }) {
         <span
           data-testid="context-window-reading"
           data-usage-status={hasObservedUsage ? "observed" : "unknown"}
-          title={pct === null ? "Not reported by the provider yet" : undefined}
+          title={
+            pct === null
+              ? isKo
+                ? "제공자가 사용량을 아직 알려주지 않았습니다"
+                : "Not reported by the provider yet"
+              : undefined
+          }
         >
           {reading}
         </span>
@@ -345,9 +397,9 @@ function ContextWindow({ session }: { session: Session }) {
               data-compaction-owner={compaction.owner}
               className="text-3xs text-muted-foreground/90 tabular-nums"
             >
-              Auto-compact at {thresholdPercent}%
+              {isKo ? "자동 압축 기준" : "Auto-compact at"} {thresholdPercent}%
               {thresholdTokens !== null ? ` (${compact(thresholdTokens)} tokens)` : ""}
-              {compaction.wouldTrigger ? " · threshold reached" : ""}
+              {compaction.wouldTrigger ? (isKo ? " · 기준 도달" : " · threshold reached") : ""}
             </div>
           )}
           <div
