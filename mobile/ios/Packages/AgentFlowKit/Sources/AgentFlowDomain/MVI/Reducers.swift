@@ -18,6 +18,7 @@ public struct InboxState: Sendable, Equatable {
     /// Server-accepted decisions still waiting for the next authoritative snapshot to drop them.
     public var acceptedMessages: [String: String]
     public var refusals: [String: ApprovalRefusal]
+    public var decisionErrors: [String: String] = [:]
     public var refusalBanner: String?
     public var errorMessage: String?
 
@@ -98,6 +99,7 @@ public struct InboxReducer: MviReducer {
                 return ReduceResult(state: next)
             }
             next.pendingSubmissionIds.insert(approvalId)
+            next.decisionErrors.removeValue(forKey: approvalId)
             next.refusalBanner = nil
             next.refusals[approvalId] = nil
             next.errorMessage = nil
@@ -119,11 +121,15 @@ public struct InboxReducer: MviReducer {
 
         case .decisionFailed(let approvalId, let message):
             next.pendingSubmissionIds.remove(approvalId)
+            let liveIds = Set(next.approvals.map(\.id))
+            next.decisionErrors = next.decisionErrors.filter { liveIds.contains($0.key) || $0.key == next.selectedApprovalId }
+            next.decisionErrors[approvalId] = message
             next.errorMessage = message
             return ReduceResult(state: next)
 
         case .dismissNotice:
             next.refusalBanner = nil
+            next.decisionErrors.removeAll()
             next.errorMessage = nil
             return ReduceResult(state: next)
         }

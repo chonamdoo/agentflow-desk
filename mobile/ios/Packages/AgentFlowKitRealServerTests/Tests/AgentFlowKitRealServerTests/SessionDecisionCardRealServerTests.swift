@@ -199,15 +199,15 @@ final class SessionDecisionCardRealServerTests: XCTestCase {
         """
     }
 
-    private static func postJSON(url: URL, token: String, body: [String: Any]) async throws -> [String: Any] {
+    private static func postJSON(url: URL, token: String?, body: [String: Any]) async throws -> [String: Any] {
         var req = URLRequest(url: url)
         req.httpMethod = "POST"
-        req.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+        if let token { req.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization") }
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
         req.httpBody = try JSONSerialization.data(withJSONObject: body)
         let (data, response) = try await URLSession.shared.data(for: req)
         let status = (response as? HTTPURLResponse)?.statusCode ?? 0
-        XCTAssertLessThan(status, 300, "POST \(url.path) failed with HTTP \(status): \(String(data: data, encoding: .utf8) ?? "")")
+        XCTAssertLessThan(status, 300, "POST \(url.path) failed with HTTP \(status)")
         return (try JSONSerialization.jsonObject(with: data) as? [String: Any]) ?? [:]
     }
 
@@ -350,6 +350,7 @@ final class SessionDecisionCardRealServerTests: XCTestCase {
     private func withRealServer(
         providerScript: String,
         label: String,
+        pairMobile: Bool = false,
         body: (RealAfDeskServerHandle, LiveAgentFlowRepository) async throws -> Void
     ) async throws {
         guard let rawServerBin = ProcessInfo.processInfo.environment["AFDESK_SERVER_BIN"]?
@@ -376,17 +377,28 @@ final class SessionDecisionCardRealServerTests: XCTestCase {
 
         var caughtError: Error?
         do {
-            try await profileStore.saveProfile(profile, bearerToken: server.token)
+            _ = try await Self.postJSON(
+                url: server.baseURL.appendingPathComponent("/api/setup/complete"), token: server.token, body: [:]
+            )
+            let token: String
+            if pairMobile {
+                let pair = try await Self.postJSON(
+                    url: server.baseURL.appendingPathComponent("/api/network/mobile-pair"), token: server.token,
+                    body: ["allowLoopback": true, "scope": "mobile:standard"]
+                )
+                let exchanged = try await Self.postJSON(
+                    url: server.baseURL.appendingPathComponent("/api/auth/pair/exchange"), token: nil,
+                    body: ["code": try XCTUnwrap(pair["code"] as? String), "scope": "mobile:standard",
+                           "deviceName": "Approval fixture", "platform": "ios"]
+                )
+                token = try XCTUnwrap(exchanged["sessionToken"] as? String)
+            } else {
+                token = server.token
+            }
+            try await profileStore.saveProfile(profile, bearerToken: token)
             _ = try await profileStore.selectProfile(id: profile.id)
             let repo = LiveAgentFlowRepository(
-                apiClient: AgentFlowAPIClient(),
-                profileStore: profileStore,
-                signer: RealServerStubSigner()
-            )
-            _ = try await Self.postJSON(
-                url: server.baseURL.appendingPathComponent("/api/setup/complete"),
-                token: server.token,
-                body: [:]
+                apiClient: AgentFlowAPIClient(), profileStore: profileStore, signer: RealServerStubSigner()
             )
             try await body(server, repo)
         } catch {
@@ -412,11 +424,15 @@ final class SessionDecisionCardRealServerTests: XCTestCase {
         read -r prompt
         echo '{"type":"control_request","request_id":"local-edit","request":{"subtype":"can_use_tool","tool_name":"Edit","input":{"file_path":"README.md","old_string":"Draft","new_string":"Updated"}}}'
         while read -r response; do
-          case "$response" in *control_response*) break ;; esac
+          case "$response" in *'"type":"control_response"'*) ;; *) continue ;; esac
+          case "$response" in
+            *'"behavior":"allow"'*) printf 'Updated' > README.md; break ;;
+            *'"behavior":"deny"'*) break ;;
+          esac
         done
         echo '{"type":"result","subtype":"success","session_id":"local-fixture","result":"done"}'
         """
-        try await withRealServer(providerScript: provider, label: "Tool decision") { server, repo in
+        try await withRealServer(providerScript: provider, label: "Tool decision", pairMobile: true) { server, repo in
             var sessions: [String] = []
             for name in ["first", "other"] {
                 let dir = server.rootDir.appendingPathComponent(name, isDirectory: true)
@@ -441,7 +457,8 @@ final class SessionDecisionCardRealServerTests: XCTestCase {
             }
             let original = try XCTUnwrap(pending.first { $0.runId == sessions[0] })
             let other = try XCTUnwrap(pending.first { $0.runId == sessions[1] })
-            let outcome = try await repo.submitApprovalDecision(approval: original, decision: .deny, biometricAttested: false, denialReason: "Cancel")
+            XCTAssertTrue(original.authorityTarget.contains(server.rootDir.appendingPathComponent("first").path))
+            let outcome = try await repo.submitApprovalDecision(approval: original, decision: .approve, biometricAttested: true, denialReason: nil)
             XCTAssertTrue(outcome.acceptedByServer)
             XCTAssertEqual(outcome.approvalId, original.id)
             do {
@@ -450,8 +467,14 @@ final class SessionDecisionCardRealServerTests: XCTestCase {
             } catch DomainError.serverRefused(let code, _) {
                 XCTAssertEqual(code, "approval_changed")
             }
+            try await waitUntil(description: "only the approved project receives the provider's allow response") {
+                try String(contentsOf: server.rootDir.appendingPathComponent("first/README.md"), encoding: .utf8) == "Updated"
+            }
+            XCTAssertEqual(try String(contentsOf: server.rootDir.appendingPathComponent("other/README.md"), encoding: .utf8), "Draft")
             let remaining = try await repo.fetchPendingApprovals().filter { $0.source == .sessionTool }
             XCTAssertEqual(remaining.map(\.id), [other.id])
+            let denied = try await repo.submitApprovalDecision(approval: other, decision: .deny, biometricAttested: false, denialReason: "Cancel")
+            XCTAssertTrue(denied.acceptedByServer)
         }
     }
 

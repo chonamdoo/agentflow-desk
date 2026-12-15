@@ -1895,6 +1895,8 @@ extension LiveRepositoryContractTests {
             case "/api/bots/approvals": body = #"{"approvals":[]}"#
             case "/api/inbox": body = "[]"
             case "/api/tool-approvals": body = "{\"approvals\":[\(row)]}"
+            case "/api/snapshot":
+                body = #"{"sessions":[{"id":"s1","projectId":"p","cwd":"/work/first/src"}],"projects":[{"id":"p","name":"First","path":"/work/first"}]}"#
             case "/api/sessions/s1/tool-approvals/a1/decision": body = "{\"approval\":\(response)}"
             default: throw URLError(.badURL)
             }
@@ -1910,6 +1912,12 @@ extension LiveRepositoryContractTests {
         XCTAssertEqual(item.id, "tool-approval:a1")
         XCTAssertEqual(item.orderedActionButtons, [.deny, .approve])
         XCTAssertTrue(item.botExplanation.contains("pwd"))
+        XCTAssertTrue(item.authorityTarget.contains("/work/first/src"))
+        XCTAssertTrue(item.requiresBiometric)
+        do {
+            _ = try await repo.submitApprovalDecision(approval: item, decision: .approve, biometricAttested: false, denialReason: nil)
+            XCTFail("승인에 필요한 생체 인증이 누락되었습니다.")
+        } catch DomainError.biometricRequired {}
         let result = try await repo.submitApprovalDecision(approval: item, decision: .deny, biometricAttested: false, denialReason: "수정 요청")
         XCTAssertTrue(result.acceptedByServer)
         let posts = MockDeskURLProtocol.recordedRequests().filter { $0.httpMethod == "POST" }
@@ -1920,7 +1928,8 @@ extension LiveRepositoryContractTests {
 
     func testToolApprovalBlocksRestrictedRisksAndChangedInputs() async throws {
         let (repo, _) = try await makeRepository()
-        for row in [toolFixture(risk: "critical"), toolFixture(risk: "high"), toolFixture(mobile: false)] {
+        let uncertainInput = toolFixture().replacingOccurrences(of: #""command":"pwd""#, with: #""sequence":18446744073709551615"#)
+        for row in [toolFixture(risk: "critical"), toolFixture(risk: "high"), toolFixture(mobile: false), uncertainInput] {
             serveTool(row)
             let items = try await repo.fetchPendingApprovals()
             let item = try XCTUnwrap(items.first)
@@ -1952,7 +1961,7 @@ extension LiveRepositoryContractTests {
         let items = try await repo.fetchPendingApprovals()
         let item = try XCTUnwrap(items.first)
         do {
-            _ = try await repo.submitApprovalDecision(approval: item, decision: .approve, biometricAttested: false, denialReason: nil)
+            _ = try await repo.submitApprovalDecision(approval: item, decision: .approve, biometricAttested: true, denialReason: nil)
             XCTFail("Wrong acknowledgement")
         } catch DomainError.invalidInput(let message) {
             XCTAssertTrue(message.contains("원래 요청"))
@@ -1983,7 +1992,7 @@ extension LiveRepositoryContractTests {
                 XCTAssertEqual(status, 401)
             }
             do {
-                _ = try await repo.submitApprovalDecision(approval: item, decision: .approve, biometricAttested: false, denialReason: nil)
+                _ = try await repo.submitApprovalDecision(approval: item, decision: .approve, biometricAttested: true, denialReason: nil)
                 XCTFail("Tool verification was unavailable")
             } catch DomainError.serverRefused(let code, _) {
                 XCTAssertEqual(status, 500)

@@ -11,6 +11,7 @@ public struct ApprovalDetailView: View {
     private let estopActive: Bool
     private let hostMode: HostMode?
     @State private var confirmation: ApprovalRequest?
+    @State private var requestedId: String?
     @AccessibilityFocusState private var cancelFocused: Bool
     @State private var denial: ApprovalRequest?
     @FocusState private var reasonFocused: Bool
@@ -46,8 +47,13 @@ public struct ApprovalDetailView: View {
                     content(approval, state: state, palette: palette)
                 } else if let message = state.acceptedMessages[approvalId] {
                     InlineNotice(tone: .done, icon: "checkmark", title: "접수됨", detail: message)
+                } else if state.isLoading || requestedId != approvalId {
+                    ProgressView()
                 } else {
                     EmptyStateCard(title: "확인 요청이 없습니다", detail: "이미 처리됐거나 만료된 요청입니다.")
+                }
+                if let message = state.decisionErrors[approvalId] {
+                    InlineNotice(tone: .failed, icon: "exclamationmark.triangle", title: "처리 상태를 확인하세요", detail: message)
                 }
             }
             .padding(.horizontal, AgentFlowSpace.u4)
@@ -55,13 +61,23 @@ public struct ApprovalDetailView: View {
             .padding(.bottom, AgentFlowLayout.scrollBottomClearance)
         }
         .screenBackground(palette)
+        .task(id: approvalId) {
+            if current == nil, !state.isLoading { inbox.send(.load) }
+            requestedId = approvalId
+        }
         .onChange(of: actionable) { _, next in
             if confirmation != next { confirmation = nil }
             if denial != next { denial = nil }
         }
+        #if os(iOS)
+        .fullScreenCover(item: $confirmation) { original in
+            confirmationSheet(original)
+        }
+        #else
         .sheet(item: $confirmation) { original in
             confirmationSheet(original)
         }
+        #endif
         .sheet(item: $denial, onDismiss: { reason = "" }) { original in
             denialSheet(original)
         }
@@ -152,14 +168,16 @@ public struct ApprovalDetailView: View {
             }
 
             if let tool = approval.sessionTool {
+                Text(verbatim: approval.authorityTarget)
+                    .font(AgentFlowFont.ui)
                 Text(verbatim: approval.botExplanation)
                     .font(AgentFlowFont.ui.monospaced())
                     .textSelection(.enabled)
                 if tool.host.scope != .standard || !tool.mayApprove {
                     InlineNotice(tone: .needs, icon: "lock", title: "데스크톱에서 승인해 주세요", detail: "이 기기에서는 이 요청을 승인할 수 없습니다.")
                 }
-                if let message = state.errorMessage {
-                    InlineNotice(tone: .failed, icon: "exclamationmark.triangle", title: "처리 상태를 확인하세요", detail: message)
+                if MobileBotActionGate.isHostBlocked(hostMode) {
+                    InlineNotice(tone: .needs, icon: "lock", title: "호스트 재개 대기 중", detail: "호스트가 재개되면 승인할 수 있습니다.")
                 }
             } else {
                 BotProseCard(agentName: approval.botName, text: approval.botExplanation)
@@ -170,7 +188,7 @@ public struct ApprovalDetailView: View {
                     tone: .needs,
                     icon: "faceid",
                     title: "Face ID가 필요합니다",
-                    detail: "결제와 영구 삭제는 Face ID로 확인한 뒤에만 보냅니다. 음성으로는 승인할 수 없습니다."
+                    detail: "이 요청은 Face ID로 확인한 뒤에만 승인할 수 있습니다. 음성으로는 승인할 수 없습니다."
                 )
             }
 
@@ -208,7 +226,8 @@ public struct ApprovalDetailView: View {
     private func button(_ resolution: ApprovalResolution, approval: ApprovalRequest, phase: ResultButtonPhase, palette: AgentFlowPalette) -> some View {
         let send = { inbox.send(.decide(approvalId: approval.id, decision: resolution)) }
         let sendGateBlocked = approval.sendPreview != nil && !MobileBotActionGate.canApproveOutboundSend(scope: sessionScope, estopActive: estopActive, hostMode: hostMode)
-        let readonlyBlocked = sessionScope == .readonly || estopActive || (approval.sessionTool != nil && sessionScope != .standard)
+        let readonlyBlocked = sessionScope == .readonly || (approval.sessionTool != nil && sessionScope != .standard)
+        let approveBlocked = readonlyBlocked || estopActive || (approval.sessionTool != nil && MobileBotActionGate.isHostBlocked(hostMode))
         switch resolution {
         case .approve:
             ResultButton(
@@ -219,7 +238,7 @@ public struct ApprovalDetailView: View {
                     if approval.sessionTool != nil { confirmation = approval } else { send() }
                 }
             )
-            .disabled(sendGateBlocked || readonlyBlocked)
+            .disabled(sendGateBlocked || approveBlocked)
         case .deny:
             Button {
                 denial = approval
@@ -228,14 +247,14 @@ public struct ApprovalDetailView: View {
                     .frame(maxWidth: .infinity)
             }
             .buttonStyle(DangerButtonStyle())
-            .disabled(isWorking(phase) || readonlyBlocked)
+            .disabled(isWorking(phase) || readonlyBlocked || (approval.sessionTool == nil && estopActive))
             .accessibilityIdentifier("deny-open")
         case .narrowScope:
             Button(action: send) {
                 Text(approval.narrowerOptionLabel ?? "범위를 좁혀 승인").frame(maxWidth: .infinity)
             }
             .buttonStyle(SurfaceSecondaryButtonStyle())
-            .disabled(isWorking(phase) || sendGateBlocked || readonlyBlocked)
+            .disabled(isWorking(phase) || sendGateBlocked || approveBlocked)
         }
     }
 
@@ -261,13 +280,12 @@ public struct ApprovalDetailView: View {
 
     private func confirmationSheet(_ original: ApprovalRequest) -> some View {
         let palette = AgentFlowPalette.resolved(for: colorScheme)
-        return ScrollView {
-            VStack(alignment: .leading, spacing: AgentFlowSpace.u3) {
+        let controls = VStack(alignment: .leading, spacing: AgentFlowSpace.u3) {
                 Text(english ? "Allow this tool request?" : "이 도구 요청을 승인할까요?")
                     .font(AgentFlowFont.h2)
                     .foregroundStyle(palette.fg)
                     .accessibilityAddTraits(.isHeader)
-                Text(verbatim: "\(original.authorityTool) · \(original.runId)")
+                Text(verbatim: "\(original.authorityTool) · \(original.runId)\n\(original.authorityTarget)")
                     .font(AgentFlowFont.ui)
                     .foregroundStyle(palette.fg3)
                 Text(verbatim: original.botExplanation)
@@ -295,13 +313,33 @@ public struct ApprovalDetailView: View {
                 }
                 .keyboardShortcut(.cancelAction)
                 .accessibilityFocused($cancelFocused)
+        }
+        .buttonStyle(.plain)
+        .padding(AgentFlowSpace.u5)
+
+        return GeometryReader { geometry in
+            ZStack(alignment: .bottom) {
+                Color.black.opacity(0.56)
+                    .ignoresSafeArea()
+                    .onTapGesture { confirmation = nil }
+                    .accessibilityHidden(true)
+                ViewThatFits(in: .vertical) {
+                    controls.fixedSize(horizontal: false, vertical: true)
+                    ScrollView { controls }
+                }
+                .frame(maxWidth: .infinity)
+                .background(palette.s1)
+                .clipShape(UnevenRoundedRectangle(topLeadingRadius: 26, topTrailingRadius: 26))
+                .frame(maxHeight: geometry.size.height * 0.95, alignment: .bottom)
             }
-            .buttonStyle(.plain)
-            .padding(AgentFlowSpace.u5)
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottom)
+            .overlay(alignment: .bottom) {
+                palette.s1.frame(height: geometry.safeAreaInsets.bottom).offset(y: geometry.safeAreaInsets.bottom)
+                    .allowsHitTesting(false)
+            }
         }
         .tint(palette.ring)
-        .presentationBackground(palette.s1)
-        .presentationDetents([.medium, .large])
+        .presentationBackground(.clear)
         .onAppear { cancelFocused = true }
     }
 
@@ -315,7 +353,8 @@ public struct ApprovalDetailView: View {
 
     private func canDeny(_ original: ApprovalRequest) -> Bool {
         let state = inbox.state
-        return sessionScope != .readonly && !estopActive && reason.count <= 2000
+        let allowed = original.sessionTool == nil ? sessionScope != .readonly && !estopActive : sessionScope == .standard
+        return allowed && reason.count <= 2000
             && original == state.approvals.first(where: { $0.id == approvalId })
             && !state.pendingSubmissionIds.contains(approvalId) && state.acceptedMessages[approvalId] == nil
     }
@@ -338,7 +377,7 @@ public struct ApprovalDetailView: View {
                     }
                     if let refusal = inbox.state.refusals[original.id] {
                         Text(english ? "Rejection was not accepted (\(refusal.code))." : UserFacingCopy.refusalMessageKo(code: refusal.code, fallback: refusal.message))
-                    } else if let message = inbox.state.errorMessage {
+                    } else if let message = inbox.state.decisionErrors[original.id] {
                         Text(message)
                     }
                     Text(original.title)

@@ -252,7 +252,7 @@ public struct ApprovalRequest: Identifiable, Codable, Sendable, Equatable, Hasha
     }
 
     public var requiresBiometric: Bool {
-        source != .sessionTool && (actionClass.requiresBiometricOnMobile || !reversible)
+        actionClass.requiresBiometricOnMobile || !reversible
     }
 
     public var orderedActionButtons: [ApprovalResolution] {

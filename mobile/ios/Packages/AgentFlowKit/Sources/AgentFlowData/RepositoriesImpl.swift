@@ -1328,6 +1328,7 @@ public final class LiveAgentFlowRepository: ComposerModelRepository, BotReposito
         let (profile, token) = try await activeContext()
         switch approval.source {
         case .sessionTool:
+            guard decision != .approve || biometricAttested else { throw DomainError.biometricRequired }
             return try await submitToolDecision(approval, decision: decision, reason: Self.cleanedReason(denialReason))
         case .decisionInbox:
             let encodedId = try encodedSegment(approval.id, field: "approvalId")
