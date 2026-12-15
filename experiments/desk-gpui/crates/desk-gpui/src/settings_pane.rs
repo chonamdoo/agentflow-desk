@@ -5112,7 +5112,7 @@ impl SettingsPane {
                     .text_size(px(type_scale::BODY))
                     .line_height(px(type_scale::LH_BODY))
                     .font_weight(FontWeight::BOLD)
-                    .text_color(rgb(palette.merged))
+                    .text_color(rgb(palette.text_primary))
                     .child("앱 업데이트"),
             )
             .child(app_update_card)
