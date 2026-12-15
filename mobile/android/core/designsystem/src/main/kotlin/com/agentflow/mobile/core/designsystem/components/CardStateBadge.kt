@@ -39,7 +39,10 @@ import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import com.agentflow.mobile.core.designsystem.icons.DsIcons
+import com.agentflow.mobile.core.designsystem.theme.AgentFlowBorder
+import com.agentflow.mobile.core.designsystem.theme.AgentFlowComponentSize
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowMotion
+import com.agentflow.mobile.core.designsystem.theme.AgentFlowOpacity
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowRadius
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowTokens
 import com.agentflow.mobile.core.model.CardGlyph
@@ -58,13 +61,13 @@ fun CardStateBadge(
     val pillShape = RoundedCornerShape(AgentFlowRadius.pill)
     Row(
         modifier = modifier
-            .background(toneColor.copy(alpha = 0.15f), pillShape)
-            .border(1.dp, toneColor.copy(alpha = 0.30f), pillShape)
+            .background(toneColor.copy(alpha = AgentFlowOpacity.TINT_BG), pillShape)
+            .border(AgentFlowBorder.hairline, toneColor.copy(alpha = AgentFlowOpacity.TINT_BORDER), pillShape)
             .padding(start = 7.dp, end = 9.dp, top = 3.dp, bottom = 3.dp),
         horizontalArrangement = Arrangement.spacedBy(5.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        StatusGlyphIcon(glyph = state.glyph, color = toneColor, size = 13.dp)
+        StatusGlyphIcon(glyph = state.glyph, color = toneColor, size = AgentFlowComponentSize.iconSm)
         Text(
             text = state.labelKo,
             style = MaterialTheme.typography.labelMedium,
@@ -200,7 +203,7 @@ fun FilterPill(
                 scaleX = scale
                 scaleY = scale
             }
-            .heightIn(min = 48.dp)
+            .heightIn(min = AgentFlowComponentSize.controlMd)
             .semantics(mergeDescendants = true) { contentDescription = label }
             .clickable(
                 interactionSource = interactionSource,

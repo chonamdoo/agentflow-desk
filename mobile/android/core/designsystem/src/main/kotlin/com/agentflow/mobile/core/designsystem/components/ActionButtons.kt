@@ -34,8 +34,11 @@ import coil3.compose.AsyncImage
 import coil3.request.ImageRequest
 import coil3.svg.SvgDecoder
 import com.agentflow.mobile.core.designsystem.icons.DsIcons
+import com.agentflow.mobile.core.designsystem.theme.AgentFlowBorder
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowColors
+import com.agentflow.mobile.core.designsystem.theme.AgentFlowComponentSize
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowMotion
+import com.agentflow.mobile.core.designsystem.theme.AgentFlowOpacity
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowRadius
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowTokens
 
@@ -92,7 +95,7 @@ fun PrimaryActionButton(
                 scaleX = scale
                 scaleY = scale
             }
-            .heightIn(min = 50.dp),
+            .heightIn(min = AgentFlowComponentSize.controlLg),
         shape = ButtonShape,
         colors = ButtonDefaults.buttonColors(
             containerColor = tokens.action,
@@ -133,10 +136,10 @@ fun SecondaryActionButton(
                 scaleX = scale
                 scaleY = scale
             }
-            .heightIn(min = 50.dp)
+            .heightIn(min = AgentFlowComponentSize.controlLg)
             .innerTopHighlight(highlightColor = tokens.hl, shape = ButtonShape),
         shape = ButtonShape,
-        border = BorderStroke(1.dp, tokens.line),
+        border = BorderStroke(AgentFlowBorder.hairline, tokens.line),
         colors = ButtonDefaults.outlinedButtonColors(
             containerColor = secondaryActionContainerColor(tokens),
             contentColor = tokens.fg,
@@ -172,22 +175,18 @@ fun DangerActionButton(
                 scaleX = scale
                 scaleY = scale
             }
-            .heightIn(min = 50.dp),
+            .heightIn(min = AgentFlowComponentSize.controlLg),
         shape = ButtonShape,
-        border = BorderStroke(1.dp, tokens.failed.copy(alpha = if (enabled) 0.38f else 0.18f)),
+        border = BorderStroke(AgentFlowBorder.hairline, tokens.failed.copy(alpha = if (enabled) 0.38f else 0.18f)),
         colors = ButtonDefaults.outlinedButtonColors(
             containerColor = tokens.failed.copy(alpha = 0.14f),
             contentColor = tokens.failed,
-            disabledContentColor = tokens.failed.copy(alpha = 0.45f),
+            disabledContentColor = tokens.failed.copy(alpha = AgentFlowOpacity.MUTED),
         ),
         contentPadding = ButtonPadding,
-    ) { ButtonLabel(label, icon, if (enabled) tokens.failed else tokens.failed.copy(alpha = 0.45f)) }
+    ) { ButtonLabel(label, icon, if (enabled) tokens.failed else tokens.failed.copy(alpha = AgentFlowOpacity.MUTED)) }
 }
 
-/**
- * Approve-style button that never shows success before the server answers.
- * IDLE shows the label; SUBMITTING and WAITING_SNAPSHOT disable it. Success is never drawn from the tap.
- */
 @Composable
 fun PhasedActionButton(
     label: String,
@@ -203,9 +202,9 @@ fun PhasedActionButton(
         ButtonPhase.WAITING_SNAPSHOT -> OutlinedButton(
             onClick = {},
             enabled = false,
-            modifier = modifier.heightIn(min = 50.dp),
+            modifier = modifier.heightIn(min = AgentFlowComponentSize.controlLg),
             shape = ButtonShape,
-            border = BorderStroke(1.dp, tokens.line),
+            border = BorderStroke(AgentFlowBorder.hairline, tokens.line),
             colors = ButtonDefaults.outlinedButtonColors(containerColor = tokens.s1, disabledContentColor = tokens.fg3),
             contentPadding = ButtonPadding,
         ) { ButtonLabel("다음 스냅샷 대기", DsIcons.Hourglass, tokens.fg3) }
