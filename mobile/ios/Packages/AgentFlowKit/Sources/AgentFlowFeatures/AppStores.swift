@@ -89,6 +89,7 @@ public final class AppStores {
     private let pushRepo: any PushRegistrationRepository
     private let qaRepo: any QaRepository
     private var connectionBoundary = ConnectionBoundaryTracker()
+    private var inboxBoundaryKey: String?
     #if canImport(UserNotifications)
     private var alertDelegate: ForegroundAlertDelegate?
     #endif
@@ -246,6 +247,8 @@ public final class AppStores {
                         dispatch(.loaded(try await loadApprovals.execute(), generation: generation))
                     } catch DomainError.unauthorized {
                         dispatch(.loadFailed(DomainError.unauthorized.localizedDescription, generation: generation, unauthorized: true))
+                    } catch let error as DomainError where error.revokesApprovalAccess {
+                        dispatch(.accessLost(error.localizedDescription, generation: generation))
                     } catch {
                         dispatch(.loadFailed(error.localizedDescription, generation: generation, unauthorized: false))
                     }
@@ -1276,7 +1279,6 @@ public final class AppStores {
         )
         if shouldReset {
             checklistConnection.current += 1
-            inbox.send(.resetForConnectionChange)
             Self.resetStoresForConnectionBoundary(
                 bots: bots,
                 orchestrator: orchestrator,
@@ -1287,6 +1289,20 @@ public final class AppStores {
                 accountFailover: accountFailover
             )
         }
+        syncInboxBoundary()
+    }
+
+    private func syncInboxBoundary() {
+        let state = connection.state
+        let profile = state.activeProfile
+        let key = [
+            profile?.id ?? "", profile?.environmentId ?? "", profile?.baseURL.absoluteString ?? "",
+            profile.map { "\($0.scope)" } ?? "", "\(state.pairedGeneration)", "\(state.requiresRepair)"
+        ].joined(separator: "\u{1F}")
+        defer { inboxBoundaryKey = key }
+        guard let previous = inboxBoundaryKey, previous != key else { return }
+        inbox.send(.resetForConnectionChange)
+        if profile != nil, !state.requiresRepair { inbox.send(.load) }
     }
 
     public static func resetStoresForConnectionBoundary(
@@ -1308,6 +1324,7 @@ public final class AppStores {
     }
 
     public func syncSessionScope() {
+        syncInboxBoundary()
         let scope = connection.state.activeProfile?.scope
         hostMode.send(.updateScope(scope))
         qa.send(.updateScope(scope))

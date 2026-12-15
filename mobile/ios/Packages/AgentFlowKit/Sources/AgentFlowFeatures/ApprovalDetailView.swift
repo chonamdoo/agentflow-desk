@@ -239,7 +239,13 @@ public struct ApprovalDetailView: View {
                 systemImage: approval.requiresBiometric ? "faceid" : "checkmark",
                 phase: phase,
                 action: {
-                    if approval.sessionTool != nil { confirmation = approval } else { send() }
+                    if approval.sessionTool == nil {
+                        send()
+                    } else if approval.isExpired(at: Date()) {
+                        inbox.send(.load)
+                    } else {
+                        confirmation = approval
+                    }
                 }
             )
             .disabled(sendGateBlocked || approveBlocked)

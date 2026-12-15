@@ -1940,6 +1940,7 @@ extension LiveRepositoryContractTests {
             let items = try await repo.fetchPendingApprovals()
             let item = try XCTUnwrap(items.first)
             XCTAssertEqual(item.orderedActionButtons, [.deny])
+            XCTAssertFalse(item.requiresBiometric)
             do {
                 _ = try await repo.submitApprovalDecision(approval: item, decision: .approve, biometricAttested: true, denialReason: nil)
                 XCTFail("Restricted tool was accepted")

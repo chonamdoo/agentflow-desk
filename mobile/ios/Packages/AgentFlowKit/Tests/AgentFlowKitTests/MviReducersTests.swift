@@ -137,6 +137,13 @@ final class MviReducersTests: XCTestCase {
         XCTAssertTrue(revoked.state.approvals.isEmpty)
         XCTAssertTrue(revoked.state.decisionErrors.isEmpty)
         XCTAssertEqual(revoked.effects, [.sessionUnauthorized])
+        let scopeLost = reducer.reduce(
+            state: failed.state,
+            intent: .accessLost("mobile_scope_denied", generation: failed.state.loadGeneration)
+        )
+        XCTAssertTrue(scopeLost.state.approvals.isEmpty)
+        XCTAssertEqual(scopeLost.state.errorMessage, "mobile_scope_denied")
+        XCTAssertTrue(scopeLost.effects.isEmpty)
         let switched = reducer.reduce(state: failed.state, intent: .resetForConnectionChange)
         XCTAssertTrue(switched.state.approvals.isEmpty)
         XCTAssertNil(switched.state.selectedApprovalId)

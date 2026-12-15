@@ -233,8 +233,10 @@ public struct RootView: View {
         }
         .onChange(of: stores.connection.state.pairedGeneration) { _, _ in
             stores.resetRoomConnection()
+            stores.syncConnectionBoundary()
         }
         .onChange(of: stores.connection.state.activeProfile) { old, new in
+            stores.syncConnectionBoundary()
             if old?.id != new?.id || old?.baseURL != new?.baseURL || old?.environmentId != new?.environmentId {
                 stores.resetRoomConnection()
             }

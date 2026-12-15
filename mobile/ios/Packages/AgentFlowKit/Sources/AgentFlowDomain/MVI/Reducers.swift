@@ -59,6 +59,7 @@ public enum InboxIntent: Sendable, Equatable {
     case decisionFailed(approvalId: String, message: String)
     case dismissNotice
     case resetForConnectionChange
+    case accessLost(String, generation: Int)
 }
 
 public enum InboxEffect: Sendable, Equatable {
@@ -150,6 +151,12 @@ public struct InboxReducer: MviReducer {
             next.decisionErrors.removeAll()
             next.errorMessage = nil
             return ReduceResult(state: next)
+
+        case .accessLost(let message, let generation):
+            guard generation == next.loadGeneration else { return ReduceResult(state: next) }
+            var cleared = InboxState(errorMessage: message)
+            cleared.loadGeneration = next.loadGeneration
+            return ReduceResult(state: cleared)
 
         case .resetForConnectionChange:
             var cleared = InboxState()
