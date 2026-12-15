@@ -156,7 +156,7 @@ process.stdin.on("data", (chunk) => {
 "#;
 
 fn run_git(dir: &Path, args: &[&str]) -> String {
-    let out = Command::new("git")
+    let out = af_desk_server::git_env::git_std_command()
         .arg("-C")
         .arg(dir)
         .env("GIT_CONFIG_NOSYSTEM", "1")
