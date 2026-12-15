@@ -16,11 +16,8 @@
     root.dataset.layout = width <= 390 ? 'phone' : 'desktop'
     root.style.setProperty('--frame-width', width + 'px')
     root.style.setProperty('--frame-height', height + 'px')
-    function fitFrame() {
-      root.style.setProperty('--frame-zoom', Math.min(1, root.clientWidth / width))
-    }
-    fitFrame()
-    new ResizeObserver(fitFrame).observe(root)
+    const stage = query.get('stage')
+    root.dataset.stage = stage === 'source' || stage === 'preview' ? stage : 'offer'
     const theme = query.get('theme') === 'dark' ? 'dark' : 'light'
     const sheet = document.createElement('style')
     sheet.textContent = afScreenStyle(device, theme)

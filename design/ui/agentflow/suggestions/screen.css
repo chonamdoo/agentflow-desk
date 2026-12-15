@@ -1,6 +1,6 @@
 * { box-sizing: border-box }
 html { background: var(--af-sunk) }
-body { width: var(--frame-width); min-height: var(--frame-height); zoom: var(--frame-zoom); margin: 0 auto; display: flex; font: var(--af-type_body)/var(--af-line_body) system-ui, sans-serif; background: var(--af-bg); color: var(--af-fg); word-break: keep-all; overflow-wrap: anywhere }
+body { width: var(--frame-width); min-height: var(--frame-height); margin: 0 auto; display: flex; font: var(--af-type_body)/var(--af-line_body) system-ui, sans-serif; background: var(--af-bg); color: var(--af-fg); word-break: keep-all; overflow-wrap: anywhere }
 h1, p { margin: 0 }
 h1 { font-size: var(--af-type_h2); line-height: var(--af-line_h2); margin: var(--af-s2u) 0 }
 p { color: var(--af-fg2) }
@@ -12,6 +12,7 @@ i { width: var(--af-avatar_md); aspect-ratio: 1; flex: none; background: var(--a
 .rail small, .rail div { padding: var(--af-s2u) var(--af-s3u) }
 .rail small { margin-top: var(--af-s5u) }
 .rail button { font: inherit; background: none; color: inherit; border: 0; padding: 0 }
+html[data-layout="desktop"] .rail :is([data-project-heading],[data-project-row]) { --rail-action: var(--af-s7u) }
 .current, .badge { color: var(--af-tile_fg); background: var(--af-tile_bg); border-radius: var(--af-r_md) }
 main { flex: 1; min-width: 0; display: flex; flex-direction: column }
 header { padding: var(--af-s2u) var(--af-s5u); background: var(--af-s1) }
@@ -29,8 +30,8 @@ article { flex: 1; min-width: 0; display: flex; flex-direction: column; justify-
 .composer { display: flex; align-items: center; justify-content: space-between; gap: var(--af-s3u); border-radius: var(--af-r_pill); margin-top: var(--af-s6u); padding: var(--af-s2u) var(--af-s3u) var(--af-s2u) var(--af-s5u); color: var(--af-fg3) }
 .composer strong { width: var(--af-control_md); height: var(--af-control_md); border-radius: 50%; display: grid; place-items: center; color: var(--af-fg4); background: var(--af-s2) }
 .panel { display: none; flex: 0 1 38%; min-width: 0; padding: var(--af-s6u); background: var(--af-s1); border-left: var(--af-border_hairline) solid var(--af-line) }
-.panel:target { display: block }
-.workspace:has(.panel:target) .offer { display: none }
+html[data-stage="source"] #source, html[data-stage="preview"] #preview { display: block }
+html:not([data-stage="offer"]) .offer { display: none }
 .option { padding: var(--af-s4u); margin: var(--af-s4u) 0 }
 .option p { margin-top: var(--af-s1u) }
 .chosen { background: var(--af-tile_bg); border-color: var(--af-tile_fg) }
@@ -39,8 +40,8 @@ html[data-layout="phone"] {
   .rail { display: none }
   article { padding: var(--af-s4u) }
   .workspace { flex-direction: column }
-  .workspace:has(.panel:target) article { flex: 0 }
-  .workspace:has(.panel:target) .composer { display: none }
+  &:not([data-stage="offer"]) article { flex: 0 }
+  &:not([data-stage="offer"]) .composer { display: none }
   .panel { flex: 1; padding: var(--af-s4u); border-left: 0; border-top: var(--af-border_hairline) solid var(--af-line) }
   .tabs { display: flex; justify-content: space-around; align-items: center; min-height: var(--af-control_lg); border-top: var(--af-border_hairline) solid var(--af-line); background: var(--af-s1); color: var(--af-fg3) }
   .tabs b { color: var(--af-tile_fg); background: var(--af-tile_bg); border-radius: var(--af-r_md); padding: var(--af-s1u) var(--af-s3u) }
