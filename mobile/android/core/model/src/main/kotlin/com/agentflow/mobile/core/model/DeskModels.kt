@@ -33,6 +33,7 @@ data class BotSummary(
     val provider: String? = null,
     val model: String? = null,
     val writeMode: String? = null,
+    @kotlinx.serialization.Transient val hasServerSlug: Boolean = false,
 ) {
     val isPaused: Boolean
         get() = cardState == CardState.PAUSED || stateRaw.equals("paused", ignoreCase = true)

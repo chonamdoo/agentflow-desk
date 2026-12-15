@@ -163,6 +163,7 @@ object DeskMappers {
         return BotSummary(
             botId = dto.botId,
             slug = dto.slug.ifBlank { dto.botId },
+            hasServerSlug = dto.slug.isNotBlank(),
             displayName = dto.displayName.ifBlank { dto.slug.ifBlank { dto.botId } },
             role = dto.role.orEmpty().ifBlank { "worker" },
             cardState = cardState,
