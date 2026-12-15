@@ -297,9 +297,24 @@ for (const [width, height] of [
         await expect(alert).toBeInViewport({ ratio: 1 });
         if (longError) {
           await expect(alert).toContainText(longError.trim());
-          const hiddenHeight = await alert.evaluate((el) => el.scrollHeight - el.clientHeight);
-          expect(hiddenHeight).toBeGreaterThan(0);
-          await expect(page.getByTestId("bots-content-scroll")).toBeInViewport({ ratio: 0.5 });
+          const alertText = page.getByTestId("bots-dispatch-error-text");
+          await expect(alertText).toHaveValue(longError);
+          const remaining = () =>
+            alertText.evaluate((el) => el.scrollHeight - el.clientHeight - el.scrollTop);
+          expect(await remaining()).toBeGreaterThan(0);
+          const content = page.getByTestId("bots-content-scroll");
+          const contentBox = await content.boundingBox();
+          if (!contentBox) throw new Error("Missing content scroll");
+          const visibleContent =
+            Math.min(height, contentBox.y + contentBox.height) - Math.max(0, contentBox.y);
+          expect(visibleContent).toBeGreaterThanOrEqual(64);
+          await page.keyboard.press("Tab");
+          await expect(alertText).toBeFocused();
+          for (let i = 0; i < 80 && (await remaining()) > 1; i += 1) {
+            await page.keyboard.press("PageDown");
+          }
+          expect(await remaining()).toBeLessThanOrEqual(1);
+          await page.keyboard.press("Shift+Tab");
         }
         await expect(stop).toBeFocused();
         await expect(stop).toBeEnabled();

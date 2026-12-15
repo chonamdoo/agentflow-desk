@@ -1748,9 +1748,16 @@ function ScopedBotsPage({
         <div
           role="alert"
           data-testid="bots-dispatch-error"
-          className="max-h-[25%] shrink-0 overflow-y-auto wrap-anywhere px-[var(--s4u)] py-[var(--s1u)] text-xs font-medium text-destructive"
+          className="flex max-h-[25%] min-h-0 shrink-0 flex-col px-[var(--s4u)] py-[var(--s1u)]"
         >
-          {dispatchError}
+          <textarea
+            readOnly
+            rows={1}
+            aria-label="운영 오류 전체 내용"
+            data-testid="bots-dispatch-error-text"
+            value={dispatchError}
+            className="field-sizing-content min-h-0 w-full flex-1 resize-none overflow-y-auto scroll-thin bg-transparent wrap-anywhere text-xs font-medium text-destructive outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring/60"
+          />
         </div>
       ) : null}
       <div
