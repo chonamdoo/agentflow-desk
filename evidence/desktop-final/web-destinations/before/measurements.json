@@ -1,0 +1,232 @@
+[
+  {
+    "head": "88f2a368779f295daa9088c345ce3abf0f8424af"
+  },
+  {
+    "accounts": [
+      [
+        "codex",
+        "편집팀",
+        "ready",
+        [
+          [
+            "5h",
+            100,
+            "limited"
+          ],
+          [
+            "weekly",
+            82,
+            "warning"
+          ]
+        ]
+      ],
+      [
+        "claude",
+        "검토팀",
+        "not_connected",
+        []
+      ],
+      [
+        "agy",
+        "실험실",
+        "ready",
+        []
+      ],
+      [
+        "codex",
+        "디자인팀",
+        "ready",
+        [
+          [
+            "5h",
+            93,
+            "warning"
+          ],
+          [
+            "weekly",
+            19,
+            "ok"
+          ]
+        ]
+      ]
+    ],
+    "before": 0
+  },
+  {
+    "width": 360,
+    "theme": "light",
+    "report": {
+      "custom": {
+        "left": 290.28125,
+        "right": 377.96875,
+        "width": 87.6875,
+        "height": 44
+      },
+      "tile": {
+        "left": 24,
+        "right": 174,
+        "width": 150,
+        "height": 155
+      },
+      "badge": {
+        "left": 117.125,
+        "right": 194.4375,
+        "width": 77.3125,
+        "height": 15
+      }
+    },
+    "account": {
+      "item": {
+        "left": 33,
+        "right": 327,
+        "width": 294,
+        "height": 122
+      },
+      "toggle": {
+        "left": 276.546875,
+        "right": 320.546875,
+        "width": 44,
+        "height": 44
+      },
+      "remove": {
+        "left": 326.546875,
+        "right": 370.546875,
+        "width": 44,
+        "height": 44
+      }
+    }
+  },
+  {
+    "width": 360,
+    "theme": "dark",
+    "report": {
+      "custom": {
+        "left": 290.28125,
+        "right": 377.96875,
+        "width": 87.6875,
+        "height": 44
+      },
+      "tile": {
+        "left": 24,
+        "right": 174,
+        "width": 150,
+        "height": 155
+      },
+      "badge": {
+        "left": 117.125,
+        "right": 194.4375,
+        "width": 77.3125,
+        "height": 15
+      }
+    },
+    "account": {
+      "item": {
+        "left": 33,
+        "right": 327,
+        "width": 294,
+        "height": 122
+      },
+      "toggle": {
+        "left": 276.546875,
+        "right": 320.546875,
+        "width": 44,
+        "height": 44
+      },
+      "remove": {
+        "left": 326.546875,
+        "right": 370.546875,
+        "width": 44,
+        "height": 44
+      }
+    }
+  },
+  {
+    "width": 320,
+    "theme": "light",
+    "report": {
+      "custom": {
+        "left": 290.28125,
+        "right": 377.96875,
+        "width": 87.6875,
+        "height": 44
+      },
+      "tile": {
+        "left": 24,
+        "right": 154,
+        "width": 130,
+        "height": 155
+      },
+      "badge": {
+        "left": 117.125,
+        "right": 194.4375,
+        "width": 77.3125,
+        "height": 15
+      }
+    },
+    "account": {
+      "item": {
+        "left": 33,
+        "right": 287,
+        "width": 254,
+        "height": 152
+      },
+      "toggle": {
+        "left": 276.546875,
+        "right": 320.546875,
+        "width": 44,
+        "height": 44
+      },
+      "remove": {
+        "left": 326.546875,
+        "right": 370.546875,
+        "width": 44,
+        "height": 44
+      }
+    }
+  },
+  {
+    "width": 320,
+    "theme": "dark",
+    "report": {
+      "custom": {
+        "left": 290.28125,
+        "right": 377.96875,
+        "width": 87.6875,
+        "height": 44
+      },
+      "tile": {
+        "left": 24,
+        "right": 154,
+        "width": 130,
+        "height": 155
+      },
+      "badge": {
+        "left": 117.125,
+        "right": 194.4375,
+        "width": 77.3125,
+        "height": 15
+      }
+    },
+    "account": {
+      "item": {
+        "left": 33,
+        "right": 287,
+        "width": 254,
+        "height": 152
+      },
+      "toggle": {
+        "left": 276.546875,
+        "right": 320.546875,
+        "width": 44,
+        "height": 44
+      },
+      "remove": {
+        "left": 326.546875,
+        "right": 370.546875,
+        "width": 44,
+        "height": 44
+      }
+    }
+  }
+]
