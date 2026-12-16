@@ -10,6 +10,7 @@ import { type AddressInfo, connect as netConnect, type Socket } from "node:net";
 import { join } from "node:path";
 import { expect, type Page, test } from "@playwright/test";
 import { discoveredModel, withClaudeDiscovery } from "./support/claude-discovery";
+import { type ProxyHttpHook, startLoopbackProxy } from "./support/loopback-proxy";
 import { startE2eServer } from "./support/server";
 
 interface AckDropProxy {
@@ -581,7 +582,16 @@ console.log(JSON.stringify({type:'result',subtype:'success',session_id:first?'fi
         }
         const useAckProxy = mode === "steer" || mode === "queue" || mode === "stop_and_send";
         const ackProxy = useAckProxy ? await startAckDropProxy(server.url) : null;
-        const appOrigin = ackProxy ? ackProxy.url : server.url;
+        const useHookProxy =
+          mode === "resume-race" || mode === "resume-archive" || mode === "delivery-status";
+        let hook: ProxyHttpHook | undefined;
+        const hookProxy = useHookProxy
+          ? await startLoopbackProxy({
+              target: server.url,
+              onRequest: (ctx) => hook?.(ctx),
+            })
+          : null;
+        const appOrigin = ackProxy?.url ?? hookProxy?.url ?? server.url;
         try {
           await page.goto(server.launchUrl.replace(server.url, appOrigin));
           if (mode === "signed-out" || mode === "offline") {
@@ -678,10 +688,11 @@ console.log(JSON.stringify({type:'result',subtype:'success',session_id:first?'fi
             const race = mode === "resume-race";
             const archive = mode === "resume-archive";
             if (race || archive) {
-              await page.route(`**${path}`, async (route) => {
-                if (route.request().method() === "POST" && archive) {
+              hook = async (ctx) => {
+                if (ctx.method !== "POST" || ctx.pathname !== `/api${path}`) return undefined;
+                if (archive) {
                   await api(`${room}/archive`, { turnSeq: halted.turnSeq });
-                } else if (route.request().method() === "POST") {
+                } else {
                   await api(`${room}/messages`, {
                     content: "다른 기기",
                     resume: true,
@@ -690,8 +701,8 @@ console.log(JSON.stringify({type:'result',subtype:'success',session_id:first?'fi
                   });
                   await expect.poll(() => existsSync(marker)).toBe(true);
                 }
-                await route.continue();
-              });
+                return undefined;
+              };
             }
             await resume.scrollIntoViewIfNeeded();
             const bounds = await resume.boundingBox();
@@ -842,27 +853,24 @@ console.log(JSON.stringify({type:'result',subtype:'success',session_id:first?'fi
               if (path.startsWith(`/api/${room}/`))
                 posts.push(path.slice(path.lastIndexOf("/") + 1));
             });
-            await page.route(
-              `**${messagesPath}`,
-              async (route) => {
-                const original = await route.fetch();
-                expect(original.status()).toBe(200);
-                const ack = await original.json();
-                expect(ack.queued).toBe(true);
-                expect(ack.queueItem.queueId).toBeTruthy();
-                await route.fulfill({
-                  status: 409,
-                  json: {
-                    error: {
-                      code: "room_queue_launch_uncertain",
-                      state: "unknown",
-                      message: "접수 응답을 확인할 수 없습니다.",
-                    },
+            type QueueAck = { queued?: boolean; queueItem?: { queueId?: string } };
+            const upstreamAcks: { status: number; ack: QueueAck }[] = [];
+            hook = async (ctx) => {
+              if (ctx.method !== "POST" || ctx.pathname !== `/api${messagesPath}`) return undefined;
+              if (upstreamAcks.length > 0) return undefined;
+              const original = await ctx.forward();
+              upstreamAcks.push({ status: original.status, ack: original.json<QueueAck>() });
+              return {
+                status: 409,
+                json: {
+                  error: {
+                    code: "room_queue_launch_uncertain",
+                    state: "unknown",
+                    message: "접수 응답을 확인할 수 없습니다.",
                   },
-                });
-              },
-              { times: 1 },
-            );
+                },
+              };
+            };
             const sent = page.waitForRequest(
               (req) => req.method() === "POST" && req.url().endsWith(messagesPath),
             );
@@ -872,6 +880,10 @@ console.log(JSON.stringify({type:'result',subtype:'success',session_id:first?'fi
             expect(payload.clientMessageId).toBeTruthy();
             const recheck = page.getByTestId("room-composer-recheck-btn");
             await expect(recheck).toBeEnabled();
+            expect(upstreamAcks).toHaveLength(1);
+            expect(upstreamAcks[0]?.status).toBe(200);
+            expect(upstreamAcks[0]?.ack.queued).toBe(true);
+            expect(upstreamAcks[0]?.ack.queueItem?.queueId).toBeTruthy();
             await expect.poll(() => countOutboxEntries(page)).toBe(1);
             await page.reload();
             await expect(recheck).toBeEnabled();
@@ -1005,7 +1017,9 @@ console.log(JSON.stringify({type:'result',subtype:'success',session_id:first?'fi
           await expect.poll(() => countOutboxEntries(page)).toBe(0);
           await page.screenshot({ path: info.outputPath("completed.png") });
         } finally {
+          hook = undefined;
           await ackProxy?.stop();
+          await hookProxy?.close();
         }
       } finally {
         await server.stop();

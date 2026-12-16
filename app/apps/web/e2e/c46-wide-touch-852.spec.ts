@@ -1,6 +1,9 @@
 import { mkdirSync } from "node:fs";
+import { createServer } from "node:http";
+import type { AddressInfo } from "node:net";
 import { join } from "node:path";
 import { type Browser, type BrowserContext, expect, type Page, test } from "@playwright/test";
+import { type E2eServer, startE2eServer } from "./support/server";
 
 const EVIDENCE = process.env.AF_EVIDENCE_DIR ?? "";
 
@@ -22,8 +25,9 @@ async function api<T>(
   path: string,
   body?: unknown,
   token = env("CODEDEN_E2E_TOKEN"),
+  base = env("CODEDEN_E2E_URL"),
 ): Promise<T> {
-  const res = await page.request.fetch(`${env("CODEDEN_E2E_URL")}/api${path}`, {
+  const res = await page.request.fetch(`${base}/api${path}`, {
     method,
     headers: { authorization: `Bearer ${token}` },
     data: body,
@@ -208,40 +212,86 @@ async function undersizedTargets(page: Page, screen: string): Promise<Undersized
   return found.map((item) => ({ screen, ...item }));
 }
 
-async function mockAvailableUpdate(context: BrowserContext) {
-  await context.route("**/api/updates*", async (route) => {
-    const req = route.request();
-    const url = new URL(req.url());
-    if (req.method() !== "GET" || url.pathname !== "/api/updates") {
-      await route.continue();
+const FEED_LATEST = "99.0.0";
+
+interface UpdateFeed {
+  url: string;
+  hits: () => number;
+  close: () => Promise<void>;
+}
+
+async function startUpdateFeed(): Promise<UpdateFeed> {
+  let hits = 0;
+  const feed = createServer((req, res) => {
+    if (
+      req.method !== "GET" ||
+      new URL(req.url ?? "/", "http://127.0.0.1").pathname !== "/latest.json"
+    ) {
+      res.writeHead(404);
+      res.end();
       return;
     }
-    await route.fulfill({
-      status: 200,
-      contentType: "application/json",
-      body: JSON.stringify({
-        current: "0.7.14",
-        latest: "99.0.0",
-        updateAvailable: true,
-        enabled: true,
-        mode: "notify",
-        checkedAt: "2026-12-16T00:00:00.000Z",
-        error: null,
-        command: "npm i -g agentflow-desk@latest",
-        source: "packaged",
-        state: "idle",
-        target: null,
-        progress: null,
-        installError: null,
-        canRestart: false,
-        restartCommand: "agentflow-desk",
-        installed: [],
-        rollbackTo: null,
-        canRollback: false,
-        warning: null,
-      }),
-    });
+    hits += 1;
+    res.writeHead(200, { "content-type": "application/json" });
+    res.end(JSON.stringify({ product: "agentflow-desk", version: FEED_LATEST, notes: [] }));
   });
+  await new Promise<void>((resolve) => feed.listen(0, "127.0.0.1", () => resolve()));
+  const port = (feed.address() as AddressInfo).port;
+  return {
+    url: `http://127.0.0.1:${port}/latest.json`,
+    hits: () => hits,
+    close: () =>
+      new Promise<void>((resolve) => {
+        feed.closeAllConnections();
+        feed.close(() => resolve());
+      }),
+  };
+}
+
+async function startUpdateServer(feedUrl: string): Promise<E2eServer> {
+  return startE2eServer({
+    legacyFixture: true,
+    env: (_base, baseEnv) => {
+      const next: NodeJS.ProcessEnv = { ...baseEnv, AFDESK_UPDATE_CHECK_URL: feedUrl };
+      delete next.CODEDEN_UPDATE_CHECK;
+      delete next.AFDESK_UPDATE_CHECK;
+      return next;
+    },
+  });
+}
+
+async function seedForkWithAvailableUpdate(page: Page, server: E2eServer, feed: UpdateFeed) {
+  const call = <T>(method: string, path: string, body?: unknown) =>
+    api<T>(page, method, path, body, server.token, server.url);
+  await call("POST", "/setup/complete", {});
+  const created = await call<{ project: { id: string } }>("POST", "/projects", {
+    source: { type: "local", path: server.repo },
+  });
+  const started = await call<{ status: string; sessionId: string }>("POST", "/sessions", {
+    projectId: created.project.id,
+    role: "agent",
+    provider: "claude",
+    purpose: "C46 update notice target",
+    workKey: `task:e2e-c46-1456-${Date.now()}`,
+    text: "Say hello with an update notice",
+  });
+  expect(started.status).toBe("started");
+  const fork = await call<{ session: { id: string } }>(
+    "POST",
+    `/sessions/${started.sessionId}/fork`,
+    {},
+  );
+  expect(fork.session.id).not.toBe(started.sessionId);
+  const refreshed = await call<{
+    latest: string | null;
+    updateAvailable: boolean;
+    enabled: boolean;
+  }>("GET", "/updates?refresh=1");
+  expect(refreshed.enabled).toBe(true);
+  expect(refreshed.latest).toBe(FEED_LATEST);
+  expect(refreshed.updateAvailable).toBe(true);
+  expect(feed.hits()).toBeGreaterThan(0);
+  return { sessionId: started.sessionId, forkId: fork.session.id };
 }
 
 let project = "";
@@ -559,113 +609,122 @@ test("every visible control on the touch screens is at least 44px (#852)", async
 test("fork chip, rail update notice and large min-h utilities keep coarse >=44px without shrinking utilities or mouse sizes (#1456)", async ({
   browser,
 }) => {
-  const touchCtx = await browser.newContext({
-    viewport: LANDSCAPE,
-    isMobile: false,
-    hasTouch: true,
-    recordVideo: EVIDENCE ? { dir: join(EVIDENCE, "video"), size: LANDSCAPE } : undefined,
-  });
+  test.setTimeout(180_000);
+  const feed = await startUpdateFeed();
+  const server = await startUpdateServer(feed.url);
   try {
-    await mockAvailableUpdate(touchCtx);
-    const page = await touchCtx.newPage();
-    await page.goto(env("CODEDEN_E2E_LAUNCH_URL"));
-    await page.goto(`${env("CODEDEN_E2E_URL")}/sessions/${forkId}`);
-
-    const forkChip = page.getByTestId("thread-header-fork-chip");
-    await expect(forkChip).toBeVisible();
-    const forkBox = await forkChip.boundingBox();
-    expect(forkBox).not.toBeNull();
-    expect(forkBox?.height ?? 0).toBeGreaterThanOrEqual(43.5);
-    expect(forkBox?.width ?? 0).toBeGreaterThanOrEqual(43.5);
-
-    const railNotice = page.getByTestId("sidebar-rail-update-notice");
-    await expect(railNotice).toBeVisible();
-    const railBox = await railNotice.boundingBox();
-    expect(railBox).not.toBeNull();
-    expect(railBox?.height ?? 0).toBeGreaterThanOrEqual(43.5);
-    expect(railBox?.width ?? 0).toBeGreaterThanOrEqual(43.5);
-
-    expect(await undersizedTargets(page, "fork with rail notice 1180x820")).toEqual([]);
-    await capture(page, "6-touch-fork-and-rail-notice-1180x820");
-
-    await forkChip.tap();
-    await expect(page).toHaveURL(new RegExp(`/sessions/${sessionId}$`));
-
-    await page.goto(`${env("CODEDEN_E2E_URL")}/settings/general`);
-    await page
-      .getByTestId("response-style-preset-selector")
-      .getByRole("button", { name: /^(Custom|직접 입력)$/ })
-      .tap();
-    const customTextarea = page.getByTestId("response-style-custom-textarea");
-    await expect(customTextarea).toBeVisible();
-    const textareaMetrics = await customTextarea.evaluate((el) => {
-      const style = getComputedStyle(el);
-      const rect = el.getBoundingClientRect();
-      return {
-        minHeight: Number.parseFloat(style.minHeight),
-        height: rect.height,
-      };
+    const setupPage = await browser.newPage();
+    const seeded = await seedForkWithAvailableUpdate(setupPage, server, feed);
+    await setupPage.close();
+    const touchCtx = await browser.newContext({
+      viewport: LANDSCAPE,
+      isMobile: false,
+      hasTouch: true,
+      recordVideo: EVIDENCE ? { dir: join(EVIDENCE, "video"), size: LANDSCAPE } : undefined,
     });
-    expect(textareaMetrics.minHeight).toBeGreaterThanOrEqual(63.5);
-    expect(textareaMetrics.height).toBeGreaterThanOrEqual(63.5);
+    try {
+      const page = await touchCtx.newPage();
+      await page.goto(server.launchUrl);
+      await page.goto(`${server.url}/sessions/${seeded.forkId}`);
 
-    const utilityProbe = await page.evaluate(() => {
-      const host = document.createElement("div");
-      const tallTextarea = document.createElement("textarea");
-      tallTextarea.className = "min-h-24";
-      const tallButton = document.createElement("button");
-      tallButton.setAttribute("data-slot", "button");
-      tallButton.className = "min-h-16";
-      host.append(tallTextarea, tallButton);
-      document.body.append(host);
-      try {
+      const forkChip = page.getByTestId("thread-header-fork-chip");
+      await expect(forkChip).toBeVisible();
+      const forkBox = await forkChip.boundingBox();
+      expect(forkBox).not.toBeNull();
+      expect(forkBox?.height ?? 0).toBeGreaterThanOrEqual(43.5);
+      expect(forkBox?.width ?? 0).toBeGreaterThanOrEqual(43.5);
+
+      const railNotice = page.getByTestId("sidebar-rail-update-notice");
+      await expect(railNotice).toBeVisible();
+      const railBox = await railNotice.boundingBox();
+      expect(railBox).not.toBeNull();
+      expect(railBox?.height ?? 0).toBeGreaterThanOrEqual(43.5);
+      expect(railBox?.width ?? 0).toBeGreaterThanOrEqual(43.5);
+
+      expect(await undersizedTargets(page, "fork with rail notice 1180x820")).toEqual([]);
+      await capture(page, "6-touch-fork-and-rail-notice-1180x820");
+
+      await forkChip.tap();
+      await expect(page).toHaveURL(new RegExp(`/sessions/${seeded.sessionId}$`));
+
+      await page.goto(`${server.url}/settings/general`);
+      await page
+        .getByTestId("response-style-preset-selector")
+        .getByRole("button", { name: /^(Custom|직접 입력)$/ })
+        .tap();
+      const customTextarea = page.getByTestId("response-style-custom-textarea");
+      await expect(customTextarea).toBeVisible();
+      const textareaMetrics = await customTextarea.evaluate((el) => {
+        const style = getComputedStyle(el);
+        const rect = el.getBoundingClientRect();
         return {
-          textareaMinHeight: Number.parseFloat(getComputedStyle(tallTextarea).minHeight),
-          buttonMinHeight: Number.parseFloat(getComputedStyle(tallButton).minHeight),
+          minHeight: Number.parseFloat(style.minHeight),
+          height: rect.height,
         };
-      } finally {
-        host.remove();
-      }
+      });
+      expect(textareaMetrics.minHeight).toBeGreaterThanOrEqual(63.5);
+      expect(textareaMetrics.height).toBeGreaterThanOrEqual(63.5);
+
+      const utilityProbe = await page.evaluate(() => {
+        const host = document.createElement("div");
+        const tallTextarea = document.createElement("textarea");
+        tallTextarea.className = "min-h-24";
+        const tallButton = document.createElement("button");
+        tallButton.setAttribute("data-slot", "button");
+        tallButton.className = "min-h-16";
+        host.append(tallTextarea, tallButton);
+        document.body.append(host);
+        try {
+          return {
+            textareaMinHeight: Number.parseFloat(getComputedStyle(tallTextarea).minHeight),
+            buttonMinHeight: Number.parseFloat(getComputedStyle(tallButton).minHeight),
+          };
+        } finally {
+          host.remove();
+        }
+      });
+      expect(utilityProbe.textareaMinHeight).toBeGreaterThanOrEqual(95.5);
+      expect(utilityProbe.buttonMinHeight).toBeGreaterThanOrEqual(63.5);
+    } finally {
+      await touchCtx.close();
+    }
+
+    const mouseCtx = await browser.newContext({
+      viewport: DESKTOP,
+      recordVideo: EVIDENCE ? { dir: join(EVIDENCE, "video"), size: DESKTOP } : undefined,
     });
-    expect(utilityProbe.textareaMinHeight).toBeGreaterThanOrEqual(95.5);
-    expect(utilityProbe.buttonMinHeight).toBeGreaterThanOrEqual(63.5);
+    try {
+      const page = await mouseCtx.newPage();
+      await page.goto(server.launchUrl);
+      await page.goto(`${server.url}/sessions/${seeded.forkId}`);
+
+      await page
+        .getByTestId("app-sidebar")
+        .getByRole("button", { name: /^(Collapse sidebar|사이드바 접기)$/ })
+        .click();
+      await expect(page.getByTestId("app-sidebar-rail")).toBeVisible();
+
+      const forkChip = page.getByTestId("thread-header-fork-chip");
+      await expect(forkChip).toBeVisible();
+      const forkBox = await forkChip.boundingBox();
+      expect(forkBox).not.toBeNull();
+      expect(forkBox?.height ?? 0).toBeGreaterThanOrEqual(23);
+      expect(forkBox?.height ?? 0).toBeLessThanOrEqual(25);
+
+      const railNotice = page.getByTestId("sidebar-rail-update-notice");
+      await expect(railNotice).toBeVisible();
+      const railBox = await railNotice.boundingBox();
+      expect(railBox).not.toBeNull();
+      expect(railBox?.width ?? 0).toBeGreaterThanOrEqual(35);
+      expect(railBox?.width ?? 0).toBeLessThanOrEqual(37);
+      expect(railBox?.height ?? 0).toBeGreaterThanOrEqual(35);
+      expect(railBox?.height ?? 0).toBeLessThanOrEqual(37);
+      await capture(page, "6-mouse-fork-and-rail-notice-1440x900");
+    } finally {
+      await mouseCtx.close();
+    }
   } finally {
-    await touchCtx.close();
-  }
-
-  const mouseCtx = await browser.newContext({
-    viewport: DESKTOP,
-    recordVideo: EVIDENCE ? { dir: join(EVIDENCE, "video"), size: DESKTOP } : undefined,
-  });
-  try {
-    await mockAvailableUpdate(mouseCtx);
-    const page = await mouseCtx.newPage();
-    await page.goto(env("CODEDEN_E2E_LAUNCH_URL"));
-    await page.goto(`${env("CODEDEN_E2E_URL")}/sessions/${forkId}`);
-
-    await page
-      .getByTestId("app-sidebar")
-      .getByRole("button", { name: /^(Collapse sidebar|사이드바 접기)$/ })
-      .click();
-    await expect(page.getByTestId("app-sidebar-rail")).toBeVisible();
-
-    const forkChip = page.getByTestId("thread-header-fork-chip");
-    await expect(forkChip).toBeVisible();
-    const forkBox = await forkChip.boundingBox();
-    expect(forkBox).not.toBeNull();
-    expect(forkBox?.height ?? 0).toBeGreaterThanOrEqual(23);
-    expect(forkBox?.height ?? 0).toBeLessThanOrEqual(25);
-
-    const railNotice = page.getByTestId("sidebar-rail-update-notice");
-    await expect(railNotice).toBeVisible();
-    const railBox = await railNotice.boundingBox();
-    expect(railBox).not.toBeNull();
-    expect(railBox?.width ?? 0).toBeGreaterThanOrEqual(35);
-    expect(railBox?.width ?? 0).toBeLessThanOrEqual(37);
-    expect(railBox?.height ?? 0).toBeGreaterThanOrEqual(35);
-    expect(railBox?.height ?? 0).toBeLessThanOrEqual(37);
-    await capture(page, "6-mouse-fork-and-rail-notice-1440x900");
-  } finally {
-    await mouseCtx.close();
+    await server.stop();
+    await feed.close();
   }
 });

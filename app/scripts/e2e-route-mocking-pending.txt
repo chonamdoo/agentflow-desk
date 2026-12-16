@@ -1,7 +1,2 @@
 apps/web/e2e/af-c13.spec.ts	e2e-api-route-intercept	page.route("**/api/snapshot")
 apps/web/e2e/bot-write-scope.spec.ts	e2e-api-route-intercept	page.route("**/api/bots**")
-apps/web/e2e/web-qa-full-scenarios.spec.ts	e2e-api-route-fulfill	route.fulfill @ page.route("**/api/af/incidents**")
-apps/web/e2e/web-qa-full-scenarios.spec.ts	e2e-api-route-fulfill	route.fulfill @ page.route("**/api/af/incidents**")
-apps/web/e2e/web-qa-full-scenarios.spec.ts	e2e-api-route-fulfill	route.fulfill @ page.route("**/api/snapshot")
-apps/web/e2e/web-qa-full-scenarios.spec.ts	e2e-api-route-intercept	page.route("**/api/af/incidents**")
-apps/web/e2e/web-qa-full-scenarios.spec.ts	e2e-api-route-intercept	page.route("**/api/snapshot")

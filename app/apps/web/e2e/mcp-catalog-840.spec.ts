@@ -1,7 +1,8 @@
 import { writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { expect, test } from "@playwright/test";
-import { startE2eServer } from "./support/server";
+import { type LoopbackProxy, startLoopbackProxy } from "./support/loopback-proxy";
+import { type E2eServer, startE2eServer } from "./support/server";
 
 async function pairReadonlyDevice(
   serverUrl: string,
@@ -34,13 +35,50 @@ async function pairReadonlyDevice(
   return { base: `http://${exchanged.boundHost}`, token: exchanged.sessionToken };
 }
 
+interface InstallsFaultProxy {
+  proxy: LoopbackProxy;
+  inject: boolean;
+}
+
+async function startInstallsFaultProxy(
+  server: E2eServer,
+  message: string,
+  proxies: LoopbackProxy[],
+): Promise<InstallsFaultProxy> {
+  const fault = { inject: false };
+  const proxy = await startLoopbackProxy({
+    target: server.url,
+    onRequest: (ctx) => {
+      if (!fault.inject || ctx.method !== "GET") return undefined;
+      if (ctx.pathname !== "/api/mcp-marketplace/installs") return undefined;
+      return {
+        status: 503,
+        json: { error: { code: "mcp_installs_unavailable", message } },
+      };
+    },
+  });
+  proxies.push(proxy);
+  return Object.assign(fault, { proxy });
+}
+
 test("C30 (#840 / #1292): real server builtin catalog + installed row, /installs 503 preserves prior row & recovers, and 403 readonly separation across wide and 390px touch", async ({
   browser,
 }) => {
   const server = await startE2eServer();
   const evidDir = process.env.AF_EVIDENCE_DIR ?? "";
+  const proxies: LoopbackProxy[] = [];
 
   try {
+    const wideFault = await startInstallsFaultProxy(
+      server,
+      "Injected /installs 503 test fault",
+      proxies,
+    );
+    const touchFault = await startInstallsFaultProxy(
+      server,
+      "Injected touch /installs 503 test fault",
+      proxies,
+    );
     const measureLayout = async (
       page: import("@playwright/test").Page,
       theme: "dark" | "light",
@@ -116,14 +154,16 @@ test("C30 (#840 / #1292): real server builtin catalog + installed row, /installs
 
     const wideCtx = await browser.newContext({ viewport: { width: 1280, height: 800 } });
     const widePage = await wideCtx.newPage();
-    await widePage.goto(server.launchUrl, { waitUntil: "domcontentloaded" });
+    await widePage.goto(wideFault.proxy.rewriteUrl(server.launchUrl), {
+      waitUntil: "domcontentloaded",
+    });
     await widePage.waitForURL((u) => !u.pathname.startsWith("/auth/callback"), { timeout: 15_000 });
 
     const catalogResPromise = widePage.waitForResponse(
       (res) =>
         res.url().includes("/api/mcp-marketplace/catalog") && res.request().method() === "GET",
     );
-    await widePage.goto(`${server.url}/agents?tab=mcp`, { waitUntil: "domcontentloaded" });
+    await widePage.goto(`${wideFault.proxy.url}/agents?tab=mcp`, { waitUntil: "domcontentloaded" });
     const catalogRes = await catalogResPromise;
     expect(catalogRes.status()).toBe(200);
     const rawCatalog = (await catalogRes.json()) as {
@@ -188,23 +228,7 @@ test("C30 (#840 / #1292): real server builtin catalog + installed row, /installs
     });
     expect(readonlyPreviewRes.status).toBe(403);
 
-    let injectInstalls503 = true;
-    await widePage.route("**/api/mcp-marketplace/installs", async (route) => {
-      if (injectInstalls503 && route.request().method() === "GET") {
-        await route.fulfill({
-          status: 503,
-          contentType: "application/json",
-          body: JSON.stringify({
-            error: {
-              code: "mcp_installs_unavailable",
-              message: "Injected /installs 503 test fault",
-            },
-          }),
-        });
-        return;
-      }
-      await route.continue();
-    });
+    wideFault.inject = true;
 
     await widePage.getByRole("button", { name: "새로고침" }).click();
     await expect(widePage.getByTestId("mcp-marketplace-installs-error")).toContainText(
@@ -235,7 +259,7 @@ test("C30 (#840 / #1292): real server builtin catalog + installed row, /installs
       await widePage.screenshot({ path: join(evidDir, "c30-840-wide1280-light-installs503.png") });
     }
 
-    injectInstalls503 = false;
+    wideFault.inject = false;
     await widePage.getByRole("button", { name: "새로고침" }).click();
     await expect(widePage.getByTestId("mcp-marketplace-error")).toHaveCount(0, { timeout: 15_000 });
     await expect(widePage.getByTestId("mcp-installed-row-playwright")).toBeVisible();
@@ -249,11 +273,15 @@ test("C30 (#840 / #1292): real server builtin catalog + installed row, /installs
       hasTouch: true,
     });
     const touchPage = await touchCtx.newPage();
-    await touchPage.goto(server.launchUrl, { waitUntil: "domcontentloaded" });
+    await touchPage.goto(touchFault.proxy.rewriteUrl(server.launchUrl), {
+      waitUntil: "domcontentloaded",
+    });
     await touchPage.waitForURL((u) => !u.pathname.startsWith("/auth/callback"), {
       timeout: 15_000,
     });
-    await touchPage.goto(`${server.url}/agents?tab=mcp`, { waitUntil: "domcontentloaded" });
+    await touchPage.goto(`${touchFault.proxy.url}/agents?tab=mcp`, {
+      waitUntil: "domcontentloaded",
+    });
     await expect(touchPage.getByTestId("mcp-marketplace-view")).toBeVisible({ timeout: 15_000 });
     await expect(touchPage.getByTestId("mcp-marketplace-error")).toHaveCount(0);
     await expect(touchPage.getByTestId("mcp-installed-row-playwright")).toBeVisible();
@@ -261,23 +289,7 @@ test("C30 (#840 / #1292): real server builtin catalog + installed row, /installs
       await expect(touchPage.getByTestId(`mcp-card-${id}`)).toBeVisible();
     }
 
-    let touchInject503 = true;
-    await touchPage.route("**/api/mcp-marketplace/installs", async (route) => {
-      if (touchInject503 && route.request().method() === "GET") {
-        await route.fulfill({
-          status: 503,
-          contentType: "application/json",
-          body: JSON.stringify({
-            error: {
-              code: "mcp_installs_unavailable",
-              message: "Injected touch /installs 503 test fault",
-            },
-          }),
-        });
-        return;
-      }
-      await route.continue();
-    });
+    touchFault.inject = true;
     await touchPage.getByRole("button", { name: "새로고침" }).click();
     await expect(touchPage.getByTestId("mcp-marketplace-installs-error")).toContainText(
       "Injected touch /installs 503 test fault",
@@ -316,7 +328,7 @@ test("C30 (#840 / #1292): real server builtin catalog + installed row, /installs
       await touchPage.screenshot({ path: join(evidDir, "452c-touch390-light-row-in-view.png") });
     }
 
-    touchInject503 = false;
+    touchFault.inject = false;
     await touchPage.getByRole("button", { name: "새로고침" }).tap();
     await expect(touchPage.getByTestId("mcp-marketplace-error")).toHaveCount(0, {
       timeout: 15_000,
@@ -350,7 +362,7 @@ test("C30 (#840 / #1292): real server builtin catalog + installed row, /installs
               installsStatus: readonlyInstallsRes.status,
               previewMutateStatus: readonlyPreviewRes.status,
             },
-            injectedInstalls503FaultType: "playwright_route_fulfill_503_ui_fault_injection",
+            injectedInstalls503FaultType: "loopback_proxy_503_ui_fault_injection",
             wideInstalls503VisibleWithPriorRowPreserved: true,
             wideRecoveredAfterRefresh: true,
             touchInstalls503VisibleWithPriorRowPreserved: true,
@@ -372,6 +384,7 @@ test("C30 (#840 / #1292): real server builtin catalog + installed row, /installs
     await wideCtx.close();
     await touchCtx.close();
   } finally {
+    await Promise.allSettled(proxies.map((proxy) => proxy.close()));
     await server.stop();
   }
 });

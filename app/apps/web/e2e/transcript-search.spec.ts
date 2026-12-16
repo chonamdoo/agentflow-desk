@@ -1,6 +1,7 @@
 import { mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { test as base, expect, type Page } from "@playwright/test";
+import { startLoopbackProxy } from "./support/loopback-proxy";
 import { type E2eServer, startE2eServer } from "./support/server";
 
 const first = "<b>Needle986</b> oldest";
@@ -281,7 +282,9 @@ test("keeps all 51 rows on focus and opens the second-page child item outside th
     page.getByRole("complementary").locator('[data-focused="true"]').filter({ hasText: first }),
   ).toBeVisible();
   await page.goBack();
-  await page.getByRole("searchbox").fill("root986");
+  await page
+    .getByRole("searchbox", { name: /^(대화 기록 검색|Search transcripts)$/ })
+    .fill("root986");
   await expect(rows).toHaveCount(50);
   await page.getByRole("button", { name: /더 불러오기|Load more/i }).click();
   await expect(rows).toHaveCount(51);
@@ -429,7 +432,9 @@ test("switches project, role and query without retaining previous results or loc
   await expect(rows.first()).toContainText("other986");
   await expect(results).not.toContainText("task986");
   await cdp.detach();
-  await page.getByRole("searchbox").fill("absent986");
+  await page
+    .getByRole("searchbox", { name: /^(대화 기록 검색|Search transcripts)$/ })
+    .fill("absent986");
   await expect(rows).toHaveCount(0);
   await expect(page.getByText(/^(일치하는 결과 없음|No matches)$/)).toBeVisible();
 });
@@ -529,22 +534,36 @@ test("device revocation yields a real 401 and reauthentication instead of offlin
   });
   await page.setExtraHTTPHeaders({ authorization: `Bearer ${sessionToken}` });
   expect(boundHost).toBe(`127.0.0.1:${new URL(server.url).port}`);
-  await page.goto(`http://${boundHost}/search?q=private986`);
-  await expect(rows.first()).toContainText("private986");
-  const denied = page.waitForResponse(
-    (r) => r.url().includes("/api/search/transcripts?") && r.status() === 401,
-  );
-  await page.route(
-    "**/api/search/transcripts?*",
-    async (route) => {
+  let revokeBeforeSearch = false;
+  const revokedBeforeForward: string[] = [];
+  const proxy = await startLoopbackProxy({
+    target: `http://${boundHost}`,
+    onRequest: async (ctx) => {
+      if (!revokeBeforeSearch || ctx.method !== "GET") return undefined;
+      if (ctx.pathname !== "/api/search/transcripts" || !ctx.url.includes("?")) return undefined;
+      revokeBeforeSearch = false;
       await api("DELETE", "/network/devices");
-      await route.continue();
+      revokedBeforeForward.push(ctx.url);
+      return undefined;
     },
-    { times: 1 },
-  );
-  await page.evaluate(() => window.dispatchEvent(new Event("visibilitychange")));
-  await denied;
-  await expect(page.getByTestId("unauthorized")).toBeVisible();
-  await expect(page.getByText(/^(오프라인|Offline)$/)).toHaveCount(0);
-  await expect(rows).toHaveCount(0);
+  });
+  try {
+    const searchUrl = proxy.rewriteUrl(`http://${boundHost}/search?q=private986`);
+    expect(new URL(searchUrl).origin).toBe(proxy.origin);
+    await page.goto(searchUrl);
+    await expect(rows.first()).toContainText("private986");
+    const denied = page.waitForResponse(
+      (r) => r.url().includes("/api/search/transcripts?") && r.status() === 401,
+    );
+    revokeBeforeSearch = true;
+    await page.evaluate(() => window.dispatchEvent(new Event("visibilitychange")));
+    await denied;
+    expect(revokedBeforeForward).toHaveLength(1);
+    await expect(page.getByTestId("unauthorized")).toBeVisible();
+    await expect(page.getByText(/^(오프라인|Offline)$/)).toHaveCount(0);
+    await expect(rows).toHaveCount(0);
+  } finally {
+    revokeBeforeSearch = false;
+    await proxy.close();
+  }
 });

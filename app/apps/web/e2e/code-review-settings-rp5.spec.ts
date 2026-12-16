@@ -2,6 +2,7 @@ import { execFileSync } from "node:child_process";
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { expect, test } from "@playwright/test";
+import { type LoopbackProxy, startLoopbackProxy } from "./support/loopback-proxy";
 import { startE2eServer } from "./support/server";
 
 function writeKitJson(repoPath: string, capabilities: string[], pinned: string[]) {
@@ -148,6 +149,7 @@ test.describe("RP5 Web Code Review Settings (#960)", () => {
       },
     });
     const outDir = process.env.RP5_E2E_OUT_DIR;
+    let proxy: LoopbackProxy | undefined;
     try {
       const headers = {
         Authorization: `Bearer ${server.token}`,
@@ -201,19 +203,29 @@ test.describe("RP5 Web Code Review Settings (#960)", () => {
       const oldPutBody = (await oldPutRes.json()) as { error?: { code?: string } };
       expect(oldPutBody.error?.code).toBe("kit_too_old");
 
+      const parallelReviewProxy = await startLoopbackProxy({
+        target: () => server.url,
+        onRequest: async (ctx) => {
+          if (ctx.method !== "GET" || ctx.pathname !== "/api/snapshot") return undefined;
+          const resp = await ctx.forward();
+          if (resp.status !== 200) return undefined;
+          const json = resp.json<Record<string, unknown>>();
+          const caps = (json.capabilities as { items?: Record<string, unknown> } | undefined) ?? {};
+          caps.items = { ...(caps.items ?? {}), "af.parallel_review": { state: "available" } };
+          json.capabilities = caps;
+          return { status: resp.status, headers: resp.headers, json };
+        },
+      });
+      proxy = parallelReviewProxy;
+      const origin = parallelReviewProxy.url;
+
       const ctxDeviceA = await browser.newContext({ viewport: { width: 1280, height: 800 } });
       const pageA = await ctxDeviceA.newPage();
-      await pageA.route("**/api/snapshot", async (route) => {
-        const resp = await route.fetch();
-        const json = (await resp.json()) as Record<string, unknown>;
-        const caps = (json.capabilities as { items?: Record<string, unknown> } | undefined) ?? {};
-        caps.items = { ...(caps.items ?? {}), "af.parallel_review": { state: "available" } };
-        json.capabilities = caps;
-        await route.fulfill({ response: resp, json });
-      });
 
-      await pageA.goto(server.launchUrl, { waitUntil: "networkidle" });
-      await pageA.goto(`${server.url}/settings/code-review`, { waitUntil: "networkidle" });
+      await pageA.goto(parallelReviewProxy.rewriteUrl(server.launchUrl), {
+        waitUntil: "networkidle",
+      });
+      await pageA.goto(`${origin}/settings/code-review`, { waitUntil: "networkidle" });
       await expect(pageA.getByTestId("code-review-settings")).toBeVisible();
       await pageA.getByTestId("code-review-project-select").selectOption(newProject.id);
       await expect(pageA.getByTestId("code-review-max-rounds-select")).toBeVisible();
@@ -312,22 +324,16 @@ test.describe("RP5 Web Code Review Settings (#960)", () => {
 
       const ctxDeviceB = await browser.newContext({ viewport: { width: 1280, height: 800 } });
       const pageB = await ctxDeviceB.newPage();
-      await pageB.route("**/api/snapshot", async (route) => {
-        const resp = await route.fetch();
-        const json = (await resp.json()) as Record<string, unknown>;
-        const caps = (json.capabilities as { items?: Record<string, unknown> } | undefined) ?? {};
-        caps.items = { ...(caps.items ?? {}), "af.parallel_review": { state: "available" } };
-        json.capabilities = caps;
-        await route.fulfill({ response: resp, json });
-      });
 
-      await pageB.goto(server.launchUrl, { waitUntil: "networkidle" });
-      await pageB.goto(`${server.url}/settings/general`, { waitUntil: "networkidle" });
+      await pageB.goto(parallelReviewProxy.rewriteUrl(server.launchUrl), {
+        waitUntil: "networkidle",
+      });
+      await pageB.goto(`${origin}/settings/general`, { waitUntil: "networkidle" });
       const darkBtn = pageB.getByRole("button", { name: /^(다크|Dark)$/i });
       await darkBtn.click();
       await expect(pageB.locator("html")).toHaveClass(/\bdark\b/);
 
-      await pageB.goto(`${server.url}/settings/code-review`, { waitUntil: "networkidle" });
+      await pageB.goto(`${origin}/settings/code-review`, { waitUntil: "networkidle" });
       await pageB.getByTestId("code-review-project-select").selectOption(newProject.id);
       await expect(pageB.getByTestId("code-review-max-rounds-select")).toHaveValue("2");
       await expect(pageB.getByTestId("code-review-parallel-switch")).toHaveAttribute(
@@ -347,6 +353,7 @@ test.describe("RP5 Web Code Review Settings (#960)", () => {
       }
       await ctxDeviceB.close();
     } finally {
+      await proxy?.close();
       await server.stop();
     }
   });

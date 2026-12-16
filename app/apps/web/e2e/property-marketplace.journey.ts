@@ -6,6 +6,7 @@ import { Capabilities, CapabilityId } from "@codeden/contracts";
 import { createFetcher } from "../src/lib/api/http";
 import { httpMcpMarketplaceApi } from "../src/lib/api/http-features";
 import { isCapabilityAvailable } from "../src/lib/capabilities";
+import { type LoopbackProxy, startLoopbackProxy } from "./support/loopback-proxy";
 import { startE2eServer } from "./support/server";
 
 const actions = ["read_local", "write_scoped"];
@@ -37,20 +38,31 @@ const remote = createServer((_req, res) => {
   res.end(body);
 });
 const server = await startE2eServer();
-const transport = globalThis.fetch;
+const upstreamHost = new URL(server.url).host;
+const forwarded: { method: string; path: string; host: unknown; status: number }[] = [];
+const presetAuthorization: unknown[] = [];
+let proxy: LoopbackProxy | undefined;
 try {
+  proxy = await startLoopbackProxy({
+    target: server.url,
+    onRequest: async (ctx) => {
+      presetAuthorization.push(ctx.headers.authorization);
+      ctx.headers.authorization = `Bearer ${server.token}`;
+      const upstream = await ctx.forward();
+      forwarded.push({
+        method: ctx.method,
+        path: ctx.pathname,
+        host: ctx.headers.host,
+        status: upstream.status,
+      });
+      return undefined;
+    },
+  });
   remote.listen(0, "127.0.0.1");
   await once(remote, "listening");
   const address = remote.address();
   assert(address && typeof address !== "string");
-  globalThis.fetch = (input, init) => {
-    const url = input instanceof Request ? input.url : String(input);
-    assert.equal(new URL(url).origin, server.url);
-    const headers = new Headers(init?.headers);
-    headers.set("Authorization", `Bearer ${server.token}`);
-    return transport(input, { ...init, headers, redirect: "error" });
-  };
-  const marketplace = httpMcpMarketplaceApi(createFetcher(server.url, () => {}));
+  const marketplace = httpMcpMarketplaceApi(createFetcher(proxy.url, () => {}));
   const refresh = await marketplace.refreshRemote({
     url: `http://127.0.0.1:${address.port}/catalog`,
     expectedSha256: createHash("sha256").update(body).digest("hex"),
@@ -65,7 +77,7 @@ try {
     ],
   );
   console.log("P-03 real Web marketplace: 2/2 remote risk tiers");
-  const response = await fetch(`${server.url}/api/snapshot`);
+  const response = await fetch(`${proxy.url}/api/snapshot`, { redirect: "error" });
   assert.equal(response.status, 200);
   const caps = Capabilities.parse((await response.json()).capabilities);
   assert.deepEqual(Object.keys(caps.items).sort(), [...CapabilityId.options].sort());
@@ -73,8 +85,21 @@ try {
     assert.equal(isCapabilityAvailable(caps, id), caps.items[id]?.state === "available");
   }
   console.log(`P-08 real Web snapshot: ${CapabilityId.options.length} capability states`);
+  assert.deepEqual(
+    forwarded.map(({ method, path }) => [method, path]),
+    [
+      ["POST", "/api/mcp-marketplace/refresh-remote"],
+      ["GET", "/api/mcp-marketplace/catalog"],
+      ["GET", "/api/snapshot"],
+    ],
+  );
+  for (const entry of forwarded) {
+    assert.equal(entry.host, upstreamHost);
+    assert(entry.status >= 200 && entry.status < 300, `${entry.path} ${entry.status}`);
+  }
+  assert.deepEqual(presetAuthorization, [undefined, undefined, undefined]);
 } finally {
-  globalThis.fetch = transport;
+  await proxy?.close();
   remote.closeAllConnections();
   await new Promise<void>((resolve) => remote.close(() => resolve()));
   await server.stop();
