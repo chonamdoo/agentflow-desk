@@ -2809,6 +2809,48 @@ mod tests {
     }
 
     #[test]
+    fn subscription_rail_groups_only_visible_subscriptions_prioritizing_active_account() {
+        let mut api = mk_acct("api", "codex", "API", AccountAuthState::Ready, true);
+        api.account.auth_mode = ProviderAccountAuthMode::ApiKey;
+        let state = ProviderAccountsViewState {
+            registry: sample_accounts_test_registry(),
+            accounts: vec![
+                mk_acct("one", "claude", "개인", AccountAuthState::Ready, true),
+                mk_acct("two", "claude", "업무", AccountAuthState::Ready, true),
+                api,
+                mk_acct("off", "agy", "해제", AccountAuthState::Ready, false),
+                mk_acct("three", "codex", "팀", AccountAuthState::Ready, true),
+            ],
+            ..Default::default()
+        };
+        let mut meters = state.status_bar_meters();
+        let groups = crate::subscription_rail::groups(&state, &mut meters, Some(("claude", "two")));
+        assert_eq!(groups.len(), 2);
+        assert_eq!(
+            groups[0]
+                .accounts
+                .iter()
+                .map(|m| m.account_key.as_str())
+                .collect::<Vec<_>>(),
+            ["two", "one"]
+        );
+        assert_eq!(groups[1].accounts[0].account_key, "three");
+        let reordered = crate::subscription_rail::groups(
+            &state,
+            &mut state.status_bar_meters(),
+            Some(("codex", "three")),
+        );
+        assert_eq!(reordered[0].accounts[0].account_key, "three");
+        assert_eq!(meters.len(), 1);
+        assert_eq!(meters[0].account_key, "api");
+        assert_eq!(
+            crate::subscription_rail::Selection::Overflow.selected(&groups, 1)[0].accounts[0]
+                .account_key,
+            "three"
+        );
+    }
+
+    #[test]
     fn separates_per_account_status_bar_meters_and_filters_chain_candidates() {
         let mut state = ProviderAccountsViewState {
             registry: sample_accounts_test_registry(),

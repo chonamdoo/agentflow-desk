@@ -72,6 +72,7 @@ pub(crate) mod settings_code_review;
 pub(crate) mod settings_pane;
 pub(crate) mod setup_view;
 pub(crate) mod studios_think_pane;
+mod subscription_rail;
 pub(crate) mod surface_state;
 pub(crate) mod task_pane;
 #[cfg(any(test, feature = "test-support"))]
@@ -2321,6 +2322,7 @@ pub struct DeskApp {
     show_add_account_modal: bool,
     pending_add_account_focus: bool,
     pub(crate) provider_accounts_state: ProviderAccountsViewState,
+    open_subscription: Option<subscription_rail::Selection>,
     pending_auth_expired_sessions: PendingAuthExpiredSessions,
     pending_account_reauth_recheck: Option<String>,
     provider_account_probe_request: Option<u64>,
@@ -5121,6 +5123,7 @@ impl DeskApp {
             show_add_account_modal: false,
             pending_add_account_focus: false,
             provider_accounts_state: ProviderAccountsViewState::default(),
+            open_subscription: None,
             pending_auth_expired_sessions: HashMap::new(),
             pending_account_reauth_recheck: None,
             provider_account_probe_request: None,
@@ -7222,6 +7225,7 @@ impl DeskApp {
                 .expect("provider_registry") = Default::default();
             self.setup_state.registry = Default::default();
             self.provider_accounts_state = Default::default();
+            self.open_subscription = None;
             self.pending_auth_expired_sessions.clear();
             self.pending_account_reauth_recheck = None;
             self.provider_account_probe_request = None;
@@ -19450,6 +19454,7 @@ impl DeskApp {
         palette: &'static ThemePalette,
         confirm_count: usize,
         viewport_width: f32,
+        meters: Vec<StatusBarQuotaMeter>,
         cx: &mut Context<Self>,
     ) -> gpui::Div {
         let has_error = self.server_error.is_some() || !self.surface_state.connection.connected;
@@ -19470,7 +19475,7 @@ impl DeskApp {
             status_bar_connection_copy(has_error, self.is_standalone_server).to_string()
         };
         let working_count = self.total_working_count();
-        let meters = self.provider_accounts_state.status_bar_meters();
+
         let session_usage = self
             .active_session_id
             .as_deref()
@@ -20713,9 +20718,37 @@ impl Render for DeskApp {
             workspace_col = workspace_col.child(self.render_target_switcher_overlay(palette, cx));
         }
 
+        let mut meters = self.provider_accounts_state.status_bar_meters();
+        let rail_width = self.workspace_rail_width(viewport_width);
+        let subscriptions = if rail_width > 0. {
+            subscription_rail::groups(
+                &self.provider_accounts_state,
+                &mut meters,
+                self.active_session_id
+                    .as_ref()
+                    .and_then(|id| self.sessions_meta.get(id))
+                    .and_then(|s| s.account_id.as_deref().map(|id| (s.provider.as_str(), id))),
+            )
+        } else {
+            Vec::new()
+        };
+        let visible = subscription_rail::visible_services(rail_width, subscriptions.len());
+        if self.root_modal_open()
+            || self
+                .open_subscription
+                .as_ref()
+                .is_some_and(|key| key.selected(&subscriptions, visible).is_empty())
+        {
+            self.open_subscription = None;
+        }
         let mut root = div()
             .id("desk-app-root")
             .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+                if event.keystroke.key == "escape" && this.open_subscription.take().is_some() {
+                    cx.stop_propagation();
+                    cx.notify();
+                    return;
+                }
                 let tab_mods = event.keystroke.modifiers;
                 if event.keystroke.key == "tab"
                     && !(tab_mods.control || tab_mods.alt || tab_mods.platform)
@@ -20863,12 +20896,30 @@ impl Render for DeskApp {
                                 .h_full()
                                 .min_h_0()
                                 .flex_shrink_0()
-                                .child(self.task_pane.clone()),
+                                .flex()
+                                .flex_col()
+                                .child(div().min_h_0().flex_1().child(self.task_pane.clone()))
+                                .when(!subscriptions.is_empty(), |column| {
+                                    column.child(self.subscription_strip(
+                                        &subscriptions,
+                                        visible,
+                                        palette,
+                                        cx,
+                                    ))
+                                }),
                         )
                     })
                     .child(workspace_col),
             )
-            .child(self.render_status_bar(palette, confirm_count, viewport_width, cx));
+            .child(self.render_status_bar(palette, confirm_count, viewport_width, meters, cx));
+        if let Some(key) = &self.open_subscription {
+            root = root.child(self.subscription_popup(
+                key.selected(&subscriptions, visible),
+                palette,
+                window,
+                cx,
+            ));
+        }
 
         if self.show_new_session_modal {
             root = root.child(
