@@ -14,9 +14,10 @@ use desk_protocol::{
 };
 use gpui::{
     App, Bounds, ContentMask, Context, ElementId, ElementInputHandler, Entity, EntityInputHandler,
-    FocusHandle, Focusable, FontWeight, Hsla, InteractiveElement, IntoElement, KeyDownEvent,
-    MouseButton, ParentElement, Pixels, Point, ScrollHandle, SharedString, Styled, TextRun,
-    UTF16Selection, UnderlineStyle, Window, div, prelude::*, px, rgb, rgba, size,
+    FocusHandle, Focusable, FontWeight, HighlightStyle, Hsla, InteractiveElement, IntoElement,
+    KeyDownEvent, MouseButton, ParentElement, Pixels, Point, ScrollHandle, SharedString, Styled,
+    StyledText, TextRun, UTF16Selection, UnderlineStyle, Window, div, prelude::*, px, rgb, rgba,
+    size,
 };
 use tokio::runtime::Runtime;
 
@@ -32,6 +33,8 @@ const MAX_TERMINAL_LINES: usize = 500;
 const MAX_TERMINAL_LINE_BYTES: usize = 4096;
 const MAX_TERMINAL_SCROLLBACK_BYTES: usize = 256 * 1024;
 const MAX_GITHUB_LIST_ITEMS: usize = 200;
+const MAX_CSI_PARAM_BYTES: usize = 64;
+const ANSI_BASE_COLORS: u32 = 16;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum WorkbenchSectionTab {
@@ -65,14 +68,152 @@ fn set_composer(buf: &mut ComposerBuffer, value: &str) {
     }
 }
 
-/// Terminal scrollback line buffer with ANSI CSI/OSC stripping and carriage-return handling.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct TerminalStyle {
+    pub fg: Option<u8>,
+    pub bg: Option<u8>,
+}
+
+impl TerminalStyle {
+    fn is_default(self) -> bool {
+        self.fg.is_none() && self.bg.is_none()
+    }
+
+    fn apply_sgr(&mut self, params: &str) {
+        if params
+            .bytes()
+            .any(|b| !(b.is_ascii_digit() || b == b';' || b == b':'))
+        {
+            return;
+        }
+        let codes: Vec<Option<u32>> = params
+            .split([';', ':'])
+            .map(|part| {
+                if part.is_empty() {
+                    Some(0)
+                } else {
+                    part.parse::<u32>().ok()
+                }
+            })
+            .collect();
+        let mut i = 0;
+        while i < codes.len() {
+            let Some(code) = codes[i] else {
+                i += 1;
+                continue;
+            };
+            match code {
+                0 => *self = Self::default(),
+                30..=37 => self.fg = ansi_index(code - 30),
+                90..=97 => self.fg = ansi_index(code - 90 + 8),
+                39 => self.fg = None,
+                40..=47 => self.bg = ansi_index(code - 40),
+                100..=107 => self.bg = ansi_index(code - 100 + 8),
+                49 => self.bg = None,
+                38 | 48 => match codes.get(i + 1).copied().flatten() {
+                    Some(5) => {
+                        let indexed = codes.get(i + 2).copied().flatten().and_then(ansi_index);
+                        if indexed.is_some() {
+                            if code == 38 {
+                                self.fg = indexed;
+                            } else {
+                                self.bg = indexed;
+                            }
+                        }
+                        i += 2;
+                    }
+                    Some(2) => i += 4,
+                    _ => {}
+                },
+                _ => {}
+            }
+            i += 1;
+        }
+    }
+}
+
+fn ansi_index(n: u32) -> Option<u8> {
+    u8::try_from(n)
+        .ok()
+        .filter(|v| u32::from(*v) < ANSI_BASE_COLORS)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TerminalSpan {
+    pub range: Range<usize>,
+    pub style: TerminalStyle,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct TerminalLine {
+    pub text: String,
+    pub spans: Vec<TerminalSpan>,
+}
+
+impl TerminalLine {
+    fn push_char(&mut self, c: char, style: TerminalStyle) {
+        let start = self.text.len();
+        self.text.push(c);
+        let end = self.text.len();
+        if style.is_default() {
+            return;
+        }
+        match self.spans.last_mut() {
+            Some(last) if last.style == style && last.range.end == start => last.range.end = end,
+            _ => self.spans.push(TerminalSpan {
+                range: start..end,
+                style,
+            }),
+        }
+    }
+
+    fn pop_char(&mut self) {
+        if self.text.pop().is_some() {
+            let len = self.text.len();
+            self.spans.retain_mut(|span| {
+                span.range.end = span.range.end.min(len);
+                span.range.start < span.range.end
+            });
+        }
+    }
+
+    fn clear(&mut self) {
+        self.text.clear();
+        self.spans.clear();
+    }
+
+    fn retained_bytes(&self) -> usize {
+        self.text.len() + self.spans.len() * std::mem::size_of::<TerminalSpan>()
+    }
+
+    pub fn highlights(&self, palette: &ThemePalette) -> Vec<(Range<usize>, HighlightStyle)> {
+        self.spans
+            .iter()
+            .map(|span| {
+                let (fg, bg) = palette.terminal_run_colors(span.style.fg, span.style.bg);
+                (
+                    span.range.clone(),
+                    HighlightStyle {
+                        color: Some(rgb(fg).into()),
+                        background_color: bg.map(|hex| rgb(hex).into()),
+                        ..Default::default()
+                    },
+                )
+            })
+            .collect()
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct TerminalScreenBuffer {
-    lines: VecDeque<String>,
-    current_line: String,
+    lines: VecDeque<TerminalLine>,
+    current_line: TerminalLine,
     total_bytes: usize,
     escape_state: EscapeParseState,
     pending_cr: bool,
+    style: TerminalStyle,
+    csi_params: String,
+    csi_overflow: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -88,10 +229,13 @@ impl Default for TerminalScreenBuffer {
     fn default() -> Self {
         Self {
             lines: VecDeque::new(),
-            current_line: String::new(),
+            current_line: TerminalLine::default(),
             total_bytes: 0,
             escape_state: EscapeParseState::Normal,
             pending_cr: false,
+            style: TerminalStyle::default(),
+            csi_params: String::new(),
+            csi_overflow: false,
         }
     }
 }
@@ -111,7 +255,7 @@ impl TerminalScreenBuffer {
                     }
                     '\u{0008}' => {
                         if !self.pending_cr {
-                            self.current_line.pop();
+                            self.current_line.pop_char();
                         }
                     }
                     c if c.is_control() && c != '\t' => {}
@@ -119,19 +263,31 @@ impl TerminalScreenBuffer {
                         if std::mem::take(&mut self.pending_cr) {
                             self.current_line.clear();
                         }
-                        if self.current_line.len() + c.len_utf8() <= MAX_TERMINAL_LINE_BYTES {
-                            self.current_line.push(c);
+                        if self.current_line.text.len() + c.len_utf8() <= MAX_TERMINAL_LINE_BYTES {
+                            self.current_line.push_char(c, self.style);
                         }
                     }
                 },
                 EscapeParseState::Esc => match ch {
-                    '[' => self.escape_state = EscapeParseState::Csi,
+                    '[' => {
+                        self.csi_params.clear();
+                        self.csi_overflow = false;
+                        self.escape_state = EscapeParseState::Csi;
+                    }
                     ']' => self.escape_state = EscapeParseState::Osc,
                     _ => self.escape_state = EscapeParseState::Normal,
                 },
                 EscapeParseState::Csi => {
                     if ('@'..='~').contains(&ch) {
+                        if ch == 'm' && !self.csi_overflow {
+                            self.style.apply_sgr(&self.csi_params);
+                        }
+                        self.csi_params.clear();
                         self.escape_state = EscapeParseState::Normal;
+                    } else if self.csi_params.len() + ch.len_utf8() <= MAX_CSI_PARAM_BYTES {
+                        self.csi_params.push(ch);
+                    } else {
+                        self.csi_overflow = true;
                     }
                 }
                 EscapeParseState::Osc => match ch {
@@ -148,21 +304,21 @@ impl TerminalScreenBuffer {
 
     fn commit_current_line(&mut self) {
         let finished = std::mem::take(&mut self.current_line);
-        self.total_bytes = self.total_bytes.saturating_add(finished.len());
+        self.total_bytes = self.total_bytes.saturating_add(finished.retained_bytes());
         self.lines.push_back(finished);
         while self.lines.len() > MAX_TERMINAL_LINES
             || self.total_bytes > MAX_TERMINAL_SCROLLBACK_BYTES
         {
             if let Some(removed) = self.lines.pop_front() {
-                self.total_bytes = self.total_bytes.saturating_sub(removed.len());
+                self.total_bytes = self.total_bytes.saturating_sub(removed.retained_bytes());
             } else {
                 break;
             }
         }
     }
 
-    pub fn visible_lines(&self, max_lines: usize) -> Vec<String> {
-        let mut out: Vec<String> = self
+    pub fn visible_styled_lines(&self, max_lines: usize) -> Vec<TerminalLine> {
+        let mut out: Vec<TerminalLine> = self
             .lines
             .iter()
             .rev()
@@ -170,10 +326,18 @@ impl TerminalScreenBuffer {
             .cloned()
             .collect();
         out.reverse();
-        if !self.current_line.is_empty() || out.is_empty() {
+        if !self.current_line.text.is_empty() || out.is_empty() {
             out.push(self.current_line.clone());
         }
         out
+    }
+
+    #[cfg(test)]
+    pub(crate) fn visible_lines(&self, max_lines: usize) -> Vec<String> {
+        self.visible_styled_lines(max_lines)
+            .into_iter()
+            .map(|line| line.text)
+            .collect()
     }
 
     pub fn clear(&mut self) {
@@ -182,11 +346,18 @@ impl TerminalScreenBuffer {
         self.total_bytes = 0;
         self.escape_state = EscapeParseState::Normal;
         self.pending_cr = false;
+        self.style = TerminalStyle::default();
+        self.csi_params.clear();
+        self.csi_overflow = false;
     }
 
     #[cfg(test)]
     pub(crate) fn buffer_stats(&self) -> (usize, usize, usize) {
-        (self.lines.len(), self.total_bytes, self.current_line.len())
+        (
+            self.lines.len(),
+            self.total_bytes,
+            self.current_line.text.len(),
+        )
     }
 }
 
@@ -1391,7 +1562,7 @@ impl WorkbenchGitPane {
     ) -> gpui::Div {
         let (cta_bg, cta_fg) = primary_action_style(palette, !self.busy);
         let (danger_fg, danger_bg, danger_border) = danger_pill_colors(palette);
-        let visible_lines = self.terminal_buf.visible_lines(120);
+        let visible_lines = self.terminal_buf.visible_styled_lines(120);
 
         let mut term_lines_col = div()
             .w_full()
@@ -1400,6 +1571,12 @@ impl WorkbenchGitPane {
             .flex_col()
             .gap(px(space::S0_5U));
         for line in visible_lines {
+            let highlights = line.highlights(palette);
+            let text = if line.text.is_empty() {
+                " ".to_string()
+            } else {
+                line.text
+            };
             term_lines_col = term_lines_col.child(
                 div()
                     .w_full()
@@ -1407,11 +1584,7 @@ impl WorkbenchGitPane {
                     .text_size(px(type_scale::XS2))
                     .line_height(px(type_scale::legacy::LH_16))
                     .text_color(rgb(palette.fg2))
-                    .child(if line.is_empty() {
-                        " ".to_string()
-                    } else {
-                        line
-                    }),
+                    .child(StyledText::new(text).with_highlights(highlights)),
             );
         }
 
@@ -2074,6 +2247,145 @@ mod tests {
         buf.push_output("\u{001b}[32mok\u{001b}[0m\r\nprogress 10%\rprogress 100%\nnext");
         let lines = buf.visible_lines(10);
         assert_eq!(lines, vec!["ok", "progress 100%", "next"]);
+    }
+
+    fn styled(fg: Option<u8>, bg: Option<u8>) -> TerminalStyle {
+        TerminalStyle { fg, bg }
+    }
+
+    #[test]
+    fn terminal_buffer_keeps_sgr_16_color_spans_with_stripped_text() {
+        let mut buf = TerminalScreenBuffer::default();
+        buf.push_output(
+            "\u{001b}[31mred\u{001b}[0m plain \u{001b}[97;40mhi\u{001b}[39;49m end\n\u{001b}[1;92mok\u{001b}[m",
+        );
+        let lines = buf.visible_styled_lines(10);
+        assert_eq!(lines.len(), 2);
+        assert_eq!(lines[0].text, "red plain hi end");
+        assert_eq!(
+            lines[0].spans,
+            vec![
+                TerminalSpan {
+                    range: 0..3,
+                    style: styled(Some(1), None),
+                },
+                TerminalSpan {
+                    range: 10..12,
+                    style: styled(Some(15), Some(0)),
+                },
+            ]
+        );
+        assert_eq!(lines[1].text, "ok");
+        assert_eq!(
+            lines[1].spans,
+            vec![TerminalSpan {
+                range: 0..2,
+                style: styled(Some(10), None),
+            }]
+        );
+    }
+
+    #[test]
+    fn terminal_sgr_maps_every_standard_and_bright_code_to_ansi_16_index() {
+        for (offset, base_fg, base_bg) in [(0u8, 30u32, 40u32), (8, 90, 100)] {
+            for n in 0..8u8 {
+                let mut style = TerminalStyle::default();
+                let params = format!("{};{}", base_fg + u32::from(n), base_bg + u32::from(n));
+                style.apply_sgr(&params);
+                assert_eq!(style, styled(Some(offset + n), Some(offset + n)));
+            }
+        }
+        let mut style = TerminalStyle::default();
+        style.apply_sgr("38;5;12;48;5;3");
+        assert_eq!(style, styled(Some(12), Some(3)));
+        style.apply_sgr("38;5;200;48;2;1;2;3");
+        assert_eq!(style, styled(Some(12), Some(3)));
+        style.apply_sgr("?25");
+        assert_eq!(style, styled(Some(12), Some(3)));
+        style.apply_sgr("39");
+        assert_eq!(style, styled(None, Some(3)));
+        style.apply_sgr("");
+        assert_eq!(style, TerminalStyle::default());
+    }
+
+    #[test]
+    fn terminal_spans_follow_carriage_return_backspace_and_line_cap() {
+        let mut buf = TerminalScreenBuffer::default();
+        buf.push_output("\u{001b}[32mold\r\u{001b}[0mnew\n");
+        buf.push_output("\u{001b}[33mab\u{0008}\u{0008}\u{0008}\u{001b}[0mc\n");
+        buf.push_output("\u{001b}[");
+        buf.push_output(&"1;".repeat(MAX_CSI_PARAM_BYTES));
+        buf.push_output("31mx\n");
+        let lines = buf.visible_styled_lines(10);
+        assert_eq!(lines[0].text, "new");
+        assert!(lines[0].spans.is_empty());
+        assert_eq!(lines[1].text, "c");
+        assert!(lines[1].spans.is_empty());
+        assert_eq!(lines[2].text, "x");
+        assert!(lines[2].spans.is_empty());
+
+        let mut big = TerminalScreenBuffer::default();
+        big.push_output("\u{001b}[34m");
+        big.push_output(&"y".repeat(MAX_TERMINAL_LINE_BYTES + 10));
+        let line = big.visible_styled_lines(1).remove(0);
+        assert_eq!(line.text.len(), MAX_TERMINAL_LINE_BYTES);
+        assert_eq!(line.spans.len(), 1);
+        assert_eq!(line.spans[0].range, 0..MAX_TERMINAL_LINE_BYTES);
+    }
+
+    #[test]
+    fn terminal_highlights_use_theme_ansi_16_and_meet_min_contrast_in_both_themes() {
+        for palette in [&crate::theme::DARK_PALETTE, &crate::theme::LIGHT_PALETTE] {
+            let mut raw_used = 0;
+            for fg in 0..16u8 {
+                for bg in std::iter::once(None).chain((0..16u8).map(Some)) {
+                    let line = TerminalLine {
+                        text: "ab".into(),
+                        spans: vec![TerminalSpan {
+                            range: 0..2,
+                            style: styled(Some(fg), bg),
+                        }],
+                    };
+                    let highlights = line.highlights(palette);
+                    assert_eq!(highlights.len(), 1);
+                    let (range, style) = &highlights[0];
+                    assert_eq!(*range, 0..2);
+                    let surface = bg
+                        .map(|i| palette.ansi_16[usize::from(i)])
+                        .unwrap_or(palette.sunk);
+                    let raw = palette.ansi_16[usize::from(fg)];
+                    let (fg_hex, bg_hex) = palette.terminal_run_colors(Some(fg), bg);
+                    assert_eq!(style.color, Some(rgb(fg_hex).into()));
+                    assert_eq!(
+                        style.background_color,
+                        bg.map(|i| rgb(palette.ansi_16[usize::from(i)]).into())
+                    );
+                    assert_eq!(bg_hex, bg.map(|i| palette.ansi_16[usize::from(i)]));
+                    let ratio = crate::theme::wcag_contrast_ratio(fg_hex, surface);
+                    assert!(
+                        ratio >= crate::theme::TERMINAL_MIN_CONTRAST,
+                        "mode={:?} fg={fg} bg={bg:?} ratio={ratio:.2}",
+                        palette.mode
+                    );
+                    if crate::theme::wcag_contrast_ratio(raw, surface)
+                        >= crate::theme::TERMINAL_MIN_CONTRAST
+                    {
+                        assert_eq!(fg_hex, raw);
+                        raw_used += 1;
+                    }
+                }
+            }
+            assert!(raw_used > 0);
+        }
+
+        let light = &crate::theme::LIGHT_PALETTE;
+        let (fg_hex, bg_hex) = light.terminal_run_colors(Some(15), Some(0));
+        assert_eq!(bg_hex, Some(light.ansi_16[0]));
+        assert_ne!(fg_hex, light.ansi_16[15]);
+        assert!(
+            crate::theme::wcag_contrast_ratio(fg_hex, light.ansi_16[0])
+                >= crate::theme::TERMINAL_MIN_CONTRAST
+        );
     }
 
     #[test]
