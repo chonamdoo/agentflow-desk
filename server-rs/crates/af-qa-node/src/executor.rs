@@ -8,7 +8,8 @@ use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use tokio::process::Command;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::process::{ChildStdin, ChildStdout, Command};
 
 use crate::client::{ReportedTestResult, validate_content_type};
 use crate::journal::ProcessIdentity;
@@ -113,13 +114,24 @@ pub struct ExecutionOutput {
     pub artifacts: Vec<ProducedArtifact>,
 }
 
+const REPORT_ARTIFACT_PREFIX: &str = "report.";
+const SPAWN_GATE_READY_TIMEOUT: Duration = Duration::from_secs(10);
+const SPAWN_GATE_READY_BYTE: u8 = b'r';
+
 pub type CancelFuture = Pin<Box<dyn Future<Output = ()> + Send>>;
 pub type ResultFuture = Pin<Box<dyn Future<Output = ExecutionOutput> + Send>>;
+
+struct SpawnGate {
+    ready: Option<ChildStdout>,
+    go: Option<ChildStdin>,
+}
 
 pub struct ExecutionHandle {
     pub pgid: Option<u32>,
     pub process_identity: Option<ProcessIdentity>,
     cancel_fn: Option<Box<dyn FnOnce() -> CancelFuture + Send>>,
+    gate: Option<SpawnGate>,
+    gate_failure: Option<&'static str>,
     pub result: ResultFuture,
 }
 
@@ -134,8 +146,76 @@ impl ExecutionHandle {
             pgid,
             process_identity,
             cancel_fn: Some(Box::new(cancel_fn)),
+            gate: None,
+            gate_failure: None,
             result,
         }
+    }
+
+    fn with_spawn_gate(mut self, ready: ChildStdout, go: ChildStdin) -> Self {
+        self.gate = Some(SpawnGate {
+            ready: Some(ready),
+            go: Some(go),
+        });
+        self
+    }
+
+    pub async fn wait_ready(&mut self) -> Option<ProcessIdentity> {
+        let Some(gate) = self.gate.as_mut() else {
+            return self.process_identity.clone();
+        };
+        let gate_ready = match gate.ready.take() {
+            Some(mut ready) => {
+                let mut byte = [0u8; 1];
+                matches!(
+                    tokio::time::timeout(SPAWN_GATE_READY_TIMEOUT, ready.read(&mut byte)).await,
+                    Ok(Ok(1))
+                ) && byte[0] == SPAWN_GATE_READY_BYTE
+            }
+            None => false,
+        };
+        self.process_identity = if gate_ready {
+            self.pgid.and_then(capture_process_identity)
+        } else {
+            None
+        };
+        self.gate_failure = match (gate_ready, &self.process_identity) {
+            (false, _) => Some("spawn_gate_not_ready"),
+            (true, None) => Some("process_identity_unavailable"),
+            (true, Some(_)) => None,
+        };
+        self.process_identity.clone()
+    }
+
+    pub async fn release(&mut self) {
+        let Some(mut go) = self.gate.as_mut().and_then(|gate| gate.go.take()) else {
+            return;
+        };
+        if self.process_identity.is_some() {
+            let _ = go.write_all(b"go\n").await;
+            let _ = go.flush().await;
+            return;
+        }
+        drop(go);
+        let failed_step = self
+            .gate_failure
+            .take()
+            .unwrap_or("process_identity_unavailable");
+        self.withhold(failed_step);
+    }
+
+    pub fn withhold(&mut self, failed_step: &'static str) {
+        if let Some(gate) = self.gate.as_mut() {
+            gate.go.take();
+        }
+        let withheld = std::mem::replace(&mut self.result, Box::pin(std::future::pending()));
+        self.result = Box::pin(async move {
+            let mut output = withheld.await;
+            output.verdict = QaVerdict::Blocked;
+            output.code = Some("infra_error".to_string());
+            output.failed_step = Some(failed_step.to_string());
+            output
+        });
     }
 
     pub async fn cancel(&mut self) {
@@ -515,6 +595,27 @@ pub fn parse_app_qa_summary_v2(raw_text: &str, job: &QaJobContext) -> ExecutionO
             }
         }
     }
+
+    let report_attached = artifacts
+        .iter()
+        .any(|a| a.rel_path.starts_with(REPORT_ARTIFACT_PREFIX) && !a.bytes.is_empty());
+    let binding_chain_matches = built_commit_sha
+        .as_deref()
+        .is_some_and(|sha| sha.eq_ignore_ascii_case(job.commit_sha.trim()))
+        && app_qa_run_id.as_deref() == Some(job.app_qa_run_id.as_str())
+        && device_id.is_some();
+    let (verdict, code, failed_step) = if matches!(verdict, QaVerdict::Pass | QaVerdict::Fail)
+        && binding_chain_matches
+        && !report_attached
+    {
+        (
+            QaVerdict::Blocked,
+            Some("no_report".to_string()),
+            Some("report_artifact_missing".to_string()),
+        )
+    } else {
+        (verdict, code, failed_step)
+    };
 
     ExecutionOutput {
         verdict,
@@ -1007,13 +1108,23 @@ impl QaExecutor for AppQaCliExecutor {
         if let Some(parent) = job.result_json_path.parent() {
             let _ = fs::create_dir_all(parent);
         }
+        let _ = fs::remove_file(&job.result_json_path);
+        if job.result_json_path.exists() {
+            let out = blocked_output(
+                &job,
+                "infra_error",
+                Some("stale_result_json_not_removable".to_string()),
+            );
+            return ExecutionHandle::new(
+                None,
+                None,
+                || Box::pin(async {}),
+                Box::pin(async move { out }),
+            );
+        }
 
-        let mut cmd = Command::new(&self.app_qa_bin);
-        cmd.args(&args)
-            .env_clear()
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null());
+        let mut cmd = spawn_gate_command(&self.app_qa_bin, &args);
+        cmd.env_clear();
         for key in ALLOWED_CHILD_ENV_VARS {
             if let Ok(val) = std::env::var(key) {
                 cmd.env(key, val);
@@ -1027,7 +1138,7 @@ impl QaExecutor for AppQaCliExecutor {
             cmd.process_group(0);
         }
 
-        let child = match cmd.spawn() {
+        let mut child = match cmd.spawn() {
             Ok(child) => child,
             Err(err) => {
                 let msg = af_redact::redact_sensitive_text(&err.to_string());
@@ -1042,7 +1153,12 @@ impl QaExecutor for AppQaCliExecutor {
         };
 
         let pgid = child.id();
-        let process_identity = pgid.and_then(capture_process_identity);
+        let gate_ready = child.stdout.take();
+        let gate_go = child.stdin.take();
+        let process_identity = match (&gate_ready, &gate_go) {
+            (Some(_), Some(_)) => None,
+            _ => pgid.and_then(capture_process_identity),
+        };
         let (cancel_tx, mut cancel_rx) = tokio::sync::oneshot::channel::<()>();
         let (cancel_done_tx, cancel_done_rx) = tokio::sync::oneshot::channel::<()>();
         let (result_tx, result_rx) = tokio::sync::oneshot::channel::<ExecutionOutput>();
@@ -1090,7 +1206,7 @@ impl QaExecutor for AppQaCliExecutor {
                     Some(st) => format!("app_qa_result_json_missing (exit: {st})"),
                     None => "app_qa_result_json_missing".to_string(),
                 };
-                blocked_output(&job_for_task, "report_missing", Some(step))
+                blocked_output(&job_for_task, "no_report", Some(step))
             } else {
                 match fs::read_to_string(&job_for_task.result_json_path) {
                     Ok(raw) => parse_app_qa_summary_v2(&raw, &job_for_task),
@@ -1126,6 +1242,45 @@ impl QaExecutor for AppQaCliExecutor {
             }
         });
 
-        ExecutionHandle::new(pgid, process_identity, cancel_fn, result_fut)
+        let handle = ExecutionHandle::new(pgid, process_identity, cancel_fn, result_fut);
+        match (gate_ready, gate_go) {
+            (Some(ready), Some(go)) => handle.with_spawn_gate(ready, go),
+            _ => handle,
+        }
     }
+}
+
+#[cfg(unix)]
+fn spawn_gate_command(app_qa_bin: &Path, args: &[String]) -> Command {
+    const SPAWN_GATE_SCRIPT: &str = concat!(
+        "printf r; exec >/dev/null; ",
+        "IFS= read -r go || exit 75; [ \"$go\" = go ] || exit 75; ",
+        "t=0; trap 't=1' TERM; ",
+        "[ \"$t\" = 0 ] || exit 143; ",
+        "\"$@\" </dev/null & c=$!; ",
+        "[ \"$t\" = 0 ] || kill -TERM 0 2>/dev/null; ",
+        "wait \"$c\"; rc=$?; ",
+        "if [ \"$t\" = 1 ]; then wait \"$c\"; rc=$?; fi; exit \"$rc\"",
+    );
+    const SPAWN_GATE_ARG0: &str = "af-qa-gate";
+    let mut cmd = Command::new("/bin/sh");
+    cmd.arg("-c")
+        .arg(SPAWN_GATE_SCRIPT)
+        .arg(SPAWN_GATE_ARG0)
+        .arg(app_qa_bin)
+        .args(args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    cmd
+}
+
+#[cfg(not(unix))]
+fn spawn_gate_command(app_qa_bin: &Path, args: &[String]) -> Command {
+    let mut cmd = Command::new(app_qa_bin);
+    cmd.args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    cmd
 }
