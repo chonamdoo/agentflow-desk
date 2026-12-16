@@ -510,6 +510,104 @@ class SameContentRuns(unittest.TestCase):
             record.write_text(f"pass {int(time.time()) - API['TTL'] - 1}")
             self.assertFalse(self.check()[1]["cached"])
 
+    def test_whole_environment_is_keyed_except_volatile_names(self):
+        self.check()
+        for name in ("PWD", "OLDPWD", "SHLVL", "_", "TERM_SESSION_ID", "SSH_TTY", "TMUX_PANE", "COLUMNS", "LINES",
+                     "WINDOWID"):
+            with self.subTest(volatile=name), patch.dict(os.environ, {name: "changed"}):
+                self.assertTrue(self.check()[1]["cached"])
+        for name in ("SOME_UNKNOWN_SETTING", "XDG_STATE_HOME", "TMPDIR", "CI", "CODEX_HOME"):
+            with self.subTest(keyed=name), patch.dict(os.environ, {name: "changed"}):
+                self.assertFalse(self.check()[1]["cached"])
+
+    def test_binaries_named_by_environment_are_keyed_by_size_and_time(self):
+        binary = self.folder / "server-bin"
+        binary.write_text("one")
+        with patch.dict(os.environ, AF_DESK_SERVER_BIN=str(binary)):
+            self.check()
+            self.assertTrue(self.check()[1]["cached"])
+            binary.write_text("other")
+            self.assertFalse(self.check()[1]["cached"])
+            self.assertTrue(self.check()[1]["cached"])
+            os.utime(binary, ns=(1, 1))
+            self.assertFalse(self.check()[1]["cached"])
+
+    def test_agent_flow_state_lock_and_its_binary_are_keyed(self):
+        state = self.folder / "state"
+        xdg = self.folder / "xdg"
+        home = self.folder / "home"
+        locks = [state / "tools.lock.json", xdg / "agent-flow" / "tools.lock.json",
+                 home / ".local" / "state" / "agent-flow" / "tools.lock.json"]
+        binary = self.folder / "af"
+        binary.write_text("af")
+        for lock in locks:
+            lock.parent.mkdir(parents=True)
+            lock.write_text(json.dumps({"af": {"path": str(binary), "sha256": "a"}}))
+        settings = [{"AGENT_FLOW_STATE_ROOT": str(state), "XDG_STATE_HOME": str(xdg), "HOME": str(home)},
+                    {"XDG_STATE_HOME": str(xdg), "HOME": str(home)},
+                    {"HOME": str(home)}]
+        with patch.dict(API, STATE_TASKS=("trial",)):
+            for lock, setting in zip(locks, settings):
+                with self.subTest(lock=str(lock.relative_to(self.folder))), patch.dict(os.environ, setting):
+                    for name in {"AGENT_FLOW_STATE_ROOT", "XDG_STATE_HOME"} - set(setting):
+                        os.environ.pop(name, None)
+                    self.check()
+                    self.assertTrue(self.check()[1]["cached"])
+                    lock.write_text(json.dumps({"af": {"path": str(binary), "sha256": "b"}}))
+                    self.assertFalse(self.check()[1]["cached"])
+                    binary.write_text(binary.read_text() + "x")
+                    self.assertFalse(self.check()[1]["cached"])
+        self.assertEqual(API["STATE_TASKS"], ("server", "gpui"))
+
+    def test_ignored_env_files_above_the_task_folder_and_extra_files_are_keyed(self):
+        (self.root / "app" / "web").mkdir()
+        (self.root / ".gitignore").write_text(".env*\nlocal.properties\n")
+        git(self.root, "add", ".gitignore")
+        self.tasks["trial"] = ("client", "app/web", self.tasks["trial"][2])
+        with patch.dict(API, EXTRA_FILES={"trial": ["app/local.properties"]}):
+            self.check()
+            self.assertTrue(self.check()[1]["cached"])
+            (self.root / "app" / ".env.test").write_text("A=1")
+            self.assertFalse(self.check()[1]["cached"])
+            self.assertTrue(self.check()[1]["cached"])
+            (self.root / "app" / "local.properties").write_text("sdk.dir=/a")
+            self.assertFalse(self.check()[1]["cached"])
+        self.assertEqual(API["EXTRA_FILES"]["android"], ["mobile/android/local.properties"])
+
+    def test_prune_leaves_a_record_that_is_in_use(self):
+        records = self.folder / f"af-desk-{os.getuid()}-passed"
+        records.mkdir(mode=0o700)
+        stale = records / ("1" * 64)
+        stale.write_text("pass 0")
+        os.utime(stale, (0, 0))
+        with lock_handle(stale) as holder:
+            fcntl.flock(holder, fcntl.LOCK_EX)
+            self.check()
+            self.assertTrue(stale.exists())
+        self.check()
+        self.assertFalse(stale.exists())
+
+    def test_waiter_on_a_replaced_record_retries_on_the_live_file(self):
+        key = API["fingerprint"]("trial", [])
+        records = self.folder / f"af-desk-{os.getuid()}-passed"
+        records.mkdir(mode=0o700)
+        with lock_handle(records / key) as holder:
+            fcntl.flock(holder, fcntl.LOCK_EX)
+            holder.write(f"pass {int(time.time())}".encode())
+
+            def replace_then_release():
+                (records / key).unlink()
+                (records / key).write_text("")
+                holder.close()
+
+            timer = threading.Timer(0.3, replace_then_release)
+            timer.start()
+            self.addCleanup(timer.cancel)
+            code, record = self.check_waiting()
+        self.assertEqual((code, record["cached"]), (0, False))
+        self.assertEqual((records / key).read_text().split()[0], "pass")
+        self.assertEqual(self.runs(), 1)
+
     def test_forced_failure_clears_the_previous_pass(self):
         self.check()
         self.code.write_text("4")

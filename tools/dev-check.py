@@ -39,8 +39,12 @@ TOOLCHAINS = {
     "server": [["rustc", "-vV"], ["cargo", "-V"]],
 }
 
-ENV_PREFIXES = ("AF_", "AFDESK_", "CODEDEN_", "CARGO", "RUST", "NODE", "NPM_", "PNPM", "VITE", "JAVA",
-                "ANDROID", "GRADLE", "DEVELOPER_DIR", "SDKROOT", "SWIFT", "PATH", "HOME", "LANG", "LC_", "TZ")
+VOLATILE_ENV = {"PWD", "OLDPWD", "SHLVL", "_", "COLUMNS", "LINES", "WINDOWID", "AF_DESK_CHECK_ACTIVE"}
+VOLATILE_ENV_PREFIXES = ("TERM", "SSH_", "TMUX")
+
+STATE_TASKS = ("server", "gpui")
+
+EXTRA_FILES = {"android": ["mobile/android/local.properties"]}
 
 TTL = 86400
 
@@ -206,18 +210,58 @@ def toolchain(task):
     return found
 
 
+def content(path):
+    try:
+        return hashlib.sha256(Path(path).read_bytes()).hexdigest()
+    except OSError as exc:
+        return type(exc).__name__
+
+
+def shape(path):
+    try:
+        info = os.stat(path)
+        return [info.st_size, info.st_mtime_ns]
+    except OSError as exc:
+        return type(exc).__name__
+
+
+def state_root():
+    explicit = os.environ.get("AGENT_FLOW_STATE_ROOT")
+    if explicit:
+        return Path(explicit)
+    for base, tail in ((os.environ.get("XDG_STATE_HOME", "").strip(), ("agent-flow",)),
+                       (os.environ.get("HOME", "").strip(), (".local", "state", "agent-flow"))):
+        if base and os.path.isabs(base):
+            return Path(base, *tail)
+    return None
+
+
+def state_inputs():
+    root = state_root()
+    if root is None:
+        return None
+    lock = root / "tools.lock.json"
+    found = [str(lock), content(lock)]
+    try:
+        binary = json.loads(lock.read_bytes())["af"]["path"]
+    except (OSError, ValueError, TypeError, KeyError):
+        return found
+    if isinstance(binary, str):
+        found.append([binary, shape(binary)])
+    return found
+
+
 def surroundings(task):
     variables = sorted((name, value) for name, value in os.environ.items()
-                       if name.startswith(ENV_PREFIXES) and name != "AF_DESK_CHECK_ACTIVE")
-    folders = {ROOT, ROOT / TASKS[task][1] if TASKS[task][1] else ROOT}
-    env_files = []
-    for folder in sorted(folders):
-        for path in sorted(folder.glob(".env*")):
-            try:
-                env_files.append([str(path), hashlib.sha256(path.read_bytes()).hexdigest()])
-            except OSError as exc:
-                env_files.append([str(path), type(exc).__name__])
-    return [variables, env_files]
+                       if name not in VOLATILE_ENV and not name.startswith(VOLATILE_ENV_PREFIXES))
+    binaries = [[name, shape(value)] for name, value in variables if name.endswith("_BIN") and value]
+    folder = ROOT / TASKS[task][1] if TASKS[task][1] else ROOT
+    folders = [ROOT, *[parent for parent in reversed(folder.parents) if ROOT in parent.parents], folder]
+    env_files = [[str(path), content(path)]
+                 for directory in dict.fromkeys(folders) for path in sorted(directory.glob(".env*"))]
+    extra = [[name, content(ROOT / name)] for name in EXTRA_FILES.get(task, [])]
+    state = state_inputs() if task in STATE_TASKS else None
+    return [variables, binaries, env_files, extra, state]
 
 
 def fingerprint(task, args, tools=None):
@@ -262,10 +306,24 @@ def prune(records):
     for entry in os.scandir(records):
         try:
             info = entry.stat(follow_symlinks=False)
-            if stat.S_ISREG(info.st_mode) and info.st_uid == os.getuid() and info.st_mtime < limit:
-                os.unlink(entry.path)
+            if not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid() or info.st_mtime >= limit:
+                continue
+            with lock_file(Path(entry.path)) as handle:
+                fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                held = os.fstat(handle.fileno())
+                live = os.lstat(entry.path)
+                if held.st_mtime < limit and (held.st_dev, held.st_ino) == (live.st_dev, live.st_ino):
+                    os.unlink(entry.path)
         except OSError:
             continue
+
+
+def live(path, handle):
+    try:
+        held, current = os.fstat(handle.fileno()), os.lstat(path)
+    except OSError:
+        return False
+    return (held.st_dev, held.st_ino) == (current.st_dev, current.st_ino)
 
 
 def claim(stack, folder, key, deadline):
@@ -279,13 +337,24 @@ def claim(stack, folder, key, deadline):
         if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077:
             return None
         prune(records)
-        record = stack.enter_context(lock_file(records / key))
-    except TimeoutError:
-        raise
     except OSError:
         return None
-    acquire_blocking(record, fcntl.LOCK_EX, "same-check", deadline)
-    return record
+    while True:
+        held = ExitStack()
+        try:
+            try:
+                record = held.enter_context(lock_file(records / key))
+            except OSError:
+                held.close()
+                return None
+            acquire_blocking(record, fcntl.LOCK_EX, "same-check", deadline)
+            if live(records / key, record):
+                stack.enter_context(held)
+                return record
+        except BaseException:
+            held.close()
+            raise
+        held.close()
 
 
 def reserve(stack, folder, task, args, tools, deadline):

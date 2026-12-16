@@ -146,8 +146,10 @@ python3 tools/dev-check.py changed main
   - HEAD 커밋과 index 상태
   - 시험이 읽는 경로의 작업 트리 파일 내용과 모드
   - 툴체인 버전 출력(`rustc -vV`·`cargo -V`, `node`·`pnpm`, `java -version`, `swift`·`xcodebuild`)
-  - 결과에 영향을 주는 환경 변수(`AF_`·`AFDESK_`·`CARGO`·`RUST`·`NODE`·`JAVA`·`ANDROID`·`GRADLE`·`PATH`·`HOME` 등으로 시작하는 이름)
-  - 저장소 루트와 시험 폴더의 `.env*` 파일
+  - 환경 변수 전체. 매번 바뀌는 이름(`PWD`·`OLDPWD`·`SHLVL`·`_`·`COLUMNS`·`LINES`·`WINDOWID`, `TERM`·`SSH_`·`TMUX`로 시작하는 이름)만 뺍니다. 모르는 변수가 바뀌면 다시 실행합니다.
+  - `_BIN`으로 끝나는 환경 변수가 가리키는 파일의 크기와 수정 시각
+  - 저장소 루트부터 시험 폴더까지 각 폴더의 `.env*` 파일(웹은 `app/.env*` 포함), Android의 `mobile/android/local.properties`
+  - 서버·GPUI: agent-flow 상태 폴더(`AGENT_FLOW_STATE_ROOT`, 없으면 `$XDG_STATE_HOME/agent-flow`, `~/.local/state/agent-flow`)의 `tools.lock.json` 내용과, 그 파일이 가리키는 `af` 실행 파일의 크기·수정 시각
 
   같은 입력의 시험이 이미 실행 중이면 끝날 때까지 기다리고, 기다린 뒤 입력을 다시 계산해서 같을 때만 결과를 재사용합니다. 실패 결과와 실행 전후로 입력이 바뀐 결과는 기록하지 않습니다. `--force`는 기록을 먼저 지우고 다시 실행합니다. 그래서 강제 실행이 실패하면 이전 통과 기록도 남지 않습니다. 시험이 아닌 명령(`build`, Android의 시험이 아닌 Gradle 작업, `--no-run`)은 재사용하지 않습니다. 다음 경우에는 재사용하지 않고 실행합니다.
   - Git 저장소 밖
@@ -155,7 +157,7 @@ python3 tools/dev-check.py changed main
   - 디렉터리·FIFO로 바뀐 추적 파일
   - 안전하지 않은 기록 폴더(링크, 다른 사용자 소유, 그룹·기타 권한)
 
-  통과 기록은 `/tmp/af-desk-<uid>-passed/`에 남고 48시간이 지나면 지웁니다. 실행 중 파일을 바꿨다가 원래대로 되돌린 경우는 알아차리지 못합니다. `.gitignore`가 제외한 파일(설치된 의존성 등)은 비교하지 않으므로, 의존성을 다시 설치했으면 `--force`를 쓰세요.
+  통과 기록은 `/tmp/af-desk-<uid>-passed/`에 남고 48시간이 지나면 지웁니다. 다른 실행이 잠근 기록은 지우지 않습니다. 실행 중 파일을 바꿨다가 원래대로 되돌린 경우는 알아차리지 못합니다. `.gitignore`가 제외한 파일(설치된 의존성 등)은 비교하지 않으므로, 의존성을 다시 설치했으면 `--force`를 쓰세요.
 
 - 기본값은 단독 실행입니다. 병렬 실행은 메모리 압력이 정상일 때 Rust 그룹(서버·GPUI·빌드) 두 건과 클라이언트 그룹(Android·iOS·웹) 한 건까지 허용합니다. 두 번째 Rust 실행이 들어올 때 압력이 높으면 단독 실행을 기다립니다. 근거: `af-desk-server` 통합 시험 하나의 증분 재빌드 최대 RSS는 2.9GB이고 장비 메모리는 48GB입니다. 압력이 높거나 조회할 수 없으면 단독 실행합니다. 단독 실행이 공용 잠금을 기다리는 동안 다른 그룹의 새 시험도 기다립니다.
 - Rust 시험과 데스크톱 빌드의 `CARGO_BUILD_JOBS` 기본값은 6입니다. 기존 환경값이 있으면 유지합니다. Android·iOS·웹 시험은 작업자 수를 4로 지정합니다.
