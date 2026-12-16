@@ -341,6 +341,7 @@ fn outer_loop_collects_without_models_and_rejects_unrelated_or_stale_results() {
     );
     assert!(run().status.success());
     assert_eq!(report()["feedback"]["false_positive"], 1);
+    fs::remove_file(out.join("run.lock")).unwrap();
     let other = new_temp_repo("daily-other");
     assert!(
         !call("mcp")
@@ -350,6 +351,16 @@ fn outer_loop_collects_without_models_and_rejects_unrelated_or_stale_results() {
             .unwrap()
             .success()
     );
+    assert!(!out.join("run.lock").exists());
+    assert!(
+        !call("mcp")
+            .arg("extra")
+            .stdin(Stdio::null())
+            .status()
+            .unwrap()
+            .success()
+    );
+    assert!(!out.join("run.lock").exists());
     let query = || {
         let mut child = call("mcp")
             .stdin(Stdio::piped())
@@ -361,6 +372,8 @@ fn outer_loop_collects_without_models_and_rejects_unrelated_or_stale_results() {
             serde_json::json!({"name":"review_outcomes"}),
             serde_json::json!({"name":"review_candidates","arguments":{"path":".."}}),
             serde_json::json!({"name":"change_policy"}),
+            serde_json::json!({"name":"review_candidates","arguments":null}),
+            serde_json::json!({"name":"review_outcomes","arguments":{}}),
         ]
         .into_iter()
         .enumerate()
@@ -390,6 +403,20 @@ fn outer_loop_collects_without_models_and_rejects_unrelated_or_stale_results() {
     );
     assert!(replies[1]["error"].is_object());
     assert!(replies[2]["error"].is_object());
+    assert!(replies[3]["result"]["content"].is_array());
+    let snapshot = report();
+    let mut damaged = snapshot.clone();
+    damaged["candidates"] = serde_json::Value::Null;
+    fs::write(out.join("latest.json"), damaged.to_string()).unwrap();
+    let replies = query();
+    assert_eq!(replies[3]["result"]["isError"], true);
+    assert!(replies[4]["result"]["content"].is_array());
+    fs::write(out.join("latest.json"), snapshot.to_string()).unwrap();
+    fs::write(out.join("active-set.json"), "{").unwrap();
+    let broken = query();
+    assert_eq!(broken[0]["result"]["isError"], true);
+    assert_eq!(broken[4]["id"], 4);
+    fs::remove_file(out.join("active-set.json")).unwrap();
     let mut stale = report();
     stale["at"] = serde_json::json!(now - 2 * day);
     fs::write(out.join("latest.json"), stale.to_string()).unwrap();
@@ -432,14 +459,14 @@ fn portable_builder_keeps_answers_blind_and_compares_unregistered_models() {
     let base = commit_file(root, "math.rs", "a\nb\n", "base", ts - 30);
     let head = commit_file(root, "math.rs", "a\nc\n", "feat: adjust", ts - 20);
     let fix = commit_file(root, "math.rs", "a\nb\n", "fix: math", ts - 10);
-    let clean = commit_file(root, "math.rs", "a\nb\nd\n", "feat: new", ts);
+    let clean = commit_file(root, "math.rs", "a\nb\nd  \n", "feat: new", ts);
     let dir = root.join("out");
     let answers = root.join("responses");
     fs::create_dir(&answers).unwrap();
     fs::create_dir(&dir).unwrap();
     let run = |args: &[&str]| {
         Command::new(env!("CARGO_BIN_EXE_af-review-gate"))
-            .current_dir(root)
+            .current_dir(&dir)
             .arg("outer-loop")
             .arg(args[0])
             .arg(&dir)
@@ -459,7 +486,7 @@ fn portable_builder_keeps_answers_blind_and_compares_unregistered_models() {
     assert!(built.status.success(), "{built:?}");
     let set: serde_json::Value = serde_json::from_slice(&built.stdout).unwrap();
     let mut found = 0;
-    let grade = |model: &str| run(&["grade", "arbitrary", model, "responses"]);
+    let grade = |model: &str| run(&["grade", "arbitrary", model, "../responses"]);
     assert!(!grade("missing").status.success());
     let mut defect = String::new();
     for entry in fs::read_dir(set["prompts"].as_str().unwrap()).unwrap() {
@@ -469,6 +496,7 @@ fn portable_builder_keeps_answers_blind_and_compares_unregistered_models() {
             assert!(!text.contains(answer));
         }
         let id = path.file_stem().unwrap().to_str().unwrap();
+        assert!(text.contains("+c\n") || text.ends_with("+d  \n"));
         let findings = if text.contains("+c\n") {
             defect = id.to_string();
             serde_json::json!([{"path":"math.rs","line":2,"message":"changed"}])

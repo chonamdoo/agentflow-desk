@@ -25,15 +25,20 @@ fn now() -> Result<i64> {
     Ok(SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs() as i64)
 }
 
-fn git(args: &[&str]) -> Result<String> {
+fn git(root: &Path, args: &[&str]) -> Result<String> {
     let output = Command::new("git")
+        .current_dir(root)
         .args(args)
         .env("GIT_TERMINAL_PROMPT", "0")
         .output()?;
     if !output.status.success() {
         return Err(format!("git {} failed", args[0]).into());
     }
-    Ok(String::from_utf8(output.stdout)?.trim().to_owned())
+    let mut output = String::from_utf8(output.stdout)?;
+    if output.ends_with('\n') {
+        output.pop();
+    }
+    Ok(output)
 }
 
 fn save(path: &Path, bytes: &[u8]) -> Result<()> {
@@ -54,34 +59,37 @@ fn full(s: &str) -> bool {
 }
 
 fn head(root: &Path, branch: &str) -> Result<String> {
-    if git(&["rev-parse", "--is-shallow-repository"])? != "false" {
+    if git(root, &["rev-parse", "--is-shallow-repository"])? != "false" {
         return Err("Full Git history required".into());
     }
     let Some(remote) = branch.strip_prefix("origin/") else {
         return Ok(resolve_commit_sha(root, branch)?);
     };
     let reference = format!("refs/heads/{remote}");
-    git(&["check-ref-format", &reference])?;
-    let refs = git(&["ls-remote", "--exit-code", "origin", &reference])?;
+    git(root, &["check-ref-format", &reference])?;
+    let refs = git(root, &["ls-remote", "--exit-code", "origin", &reference])?;
     let (sha, name) = refs.split_once('\t').ok_or("Missing remote branch")?;
     if !full(sha) || name != reference {
         return Err("Unexpected remote ref".into());
     }
     if resolve_commit_sha(root, sha).is_err() {
-        git(&[
-            "fetch",
-            "--no-tags",
-            "--no-recurse-submodules",
-            "--no-auto-maintenance",
-            "--no-write-fetch-head",
-            "origin",
-            sha,
-        ])?;
+        git(
+            root,
+            &[
+                "fetch",
+                "--no-tags",
+                "--no-recurse-submodules",
+                "--no-auto-maintenance",
+                "--no-write-fetch-head",
+                "origin",
+                sha,
+            ],
+        )?;
     }
     Ok(resolve_commit_sha(root, sha)?)
 }
 
-fn check_cases(out: &Path, data: &AttributeReport) -> Result<(Value, Value)> {
+fn check_cases(root: &Path, out: &Path, data: &AttributeReport) -> Result<(Value, Value)> {
     let path = out.join("cases.json");
     let cases: Vec<Value> = if path.exists() {
         serde_json::from_slice(&fs::read(path)?)?
@@ -98,11 +106,11 @@ fn check_cases(out: &Path, data: &AttributeReport) -> Result<(Value, Value)> {
             || !af_review_gate::eval::is_safe_case_id(id)
             || !full(base)
             || !full(sha)
-            || git(&["rev-parse", &format!("{sha}^1")])? != base
+            || git(root, &["rev-parse", &format!("{sha}^1")])? != base
         {
             return Err("Invalid case or base".into());
         }
-        git(&["merge-base", "--is-ancestor", sha, &data.head_sha])?;
+        git(root, &["merge-base", "--is-ancestor", sha, &data.head_sha])?;
         let active = data.commits.iter().any(|item| item.sha == sha);
         let findings = c["expected_findings"]
             .as_array()
@@ -111,19 +119,22 @@ fn check_cases(out: &Path, data: &AttributeReport) -> Result<(Value, Value)> {
             let fix = c["fix"].as_str().filter(|s| full(s)).ok_or("Missing fix")?;
             let file = f["file"].as_str().ok_or("Missing file")?;
             let line = f["line"].as_u64().ok_or("Missing line")?;
-            let diff = git(&[
-                "--literal-pathspecs",
-                "diff",
-                "--no-textconv",
-                "--no-ext-diff",
-                "--no-color",
-                "--no-renames",
-                "-U0",
-                base,
-                sha,
-                "--",
-                file,
-            ])?;
+            let diff = git(
+                root,
+                &[
+                    "--literal-pathspecs",
+                    "diff",
+                    "--no-textconv",
+                    "--no-ext-diff",
+                    "--no-color",
+                    "--no-renames",
+                    "-U0",
+                    base,
+                    sha,
+                    "--",
+                    file,
+                ],
+            )?;
             let in_hunk = diff.lines().filter(|l| l.starts_with("@@ ")).any(|l| {
                 let Some(range) = l.split_whitespace().nth(2).and_then(|v| v.strip_prefix('+')) else { return false; };
                 let (start, n) = range.split_once(',').unwrap_or((range, "1"));
@@ -211,7 +222,7 @@ fn replay(out: &Path) -> Result<Value> {
 
 fn daily(root: &Path, out: &Path, project: &str, branch: &str, at: i64) -> Result<()> {
     let sha = head(root, branch)?;
-    let log = git(&["log", "--first-parent", "--format=%ct", &sha])?;
+    let log = git(root, &["log", "--first-parent", "--format=%ct", &sha])?;
     let mut depth = 1;
     for (idx, row) in log.lines().enumerate() {
         if row.parse::<i64>()? >= at - 28 * DAY {
@@ -233,7 +244,7 @@ fn daily(root: &Path, out: &Path, project: &str, branch: &str, at: i64) -> Resul
         return Err("Incomplete attribution".into());
     }
     let (stats, mut pairs) = summarize(&data, at);
-    let (links, mut export) = check_cases(out, &data)?;
+    let (links, mut export) = check_cases(root, out, &data)?;
     let mut feedback =
         json!({"true_defect":0,"false_positive":0,"non_reviewable_escape":0,"unclear":0});
     for row in &mut pairs {
@@ -387,6 +398,23 @@ fn current(out: &Path, project: &str) -> Result<Value> {
     Ok(report)
 }
 
+fn tool_view(out: &Path, project: &str, params: &Value) -> Result<Value> {
+    let r = current(out, project)?;
+    let mut view = json!({"at":r["at"],"head":r["head"],"stats":r["stats"],"feedback":r["feedback"],
+                            "model_scores":builder::scores(out,project)?,"review_score":r["review_score"],"needs_case":r["needs_case"],"links_checked":r["case_links"].as_object().map_or(0,|m|m.len())});
+    if params["name"] == "review_candidates" {
+        view["candidates"] = json!(
+            r["candidates"]
+                .as_array()
+                .ok_or("Invalid report")?
+                .iter()
+                .take(10)
+                .collect::<Vec<_>>()
+        );
+    }
+    Ok(view)
+}
+
 fn mcp(out: &Path, project: &str) -> Result<()> {
     let tools = [
         (
@@ -411,13 +439,17 @@ fn mcp(out: &Path, project: &str) -> Result<()> {
         let params = &req["params"];
         match req["method"].as_str().unwrap_or_default() {
             "initialize" => {
-                let ver = match params["protocolVersion"].as_str() {
-                    Some(
-                        v @ ("2024-11-05" | "2025-03-26" | "2025-06-18" | "2025-11-25"
-                        | "2026-07-28"),
-                    ) => v,
-                    _ => "2025-11-25",
-                };
+                let supported = [
+                    "2024-11-05",
+                    "2025-03-26",
+                    "2025-06-18",
+                    "2025-11-25",
+                    "2026-07-28",
+                ];
+                let ver = params["protocolVersion"]
+                    .as_str()
+                    .filter(|v| supported.contains(v))
+                    .unwrap_or("2025-11-25");
                 reply["result"] = json!({"protocolVersion":ver,"capabilities":{"tools":{}},
                     "serverInfo":{"name":"project-review-outcomes","version":"1.0.0"}});
             }
@@ -430,24 +462,12 @@ fn mcp(out: &Path, project: &str) -> Result<()> {
             }
             "tools/call"
                 if tools.iter().any(|(name, _)| params["name"] == *name)
-                    && params.get("arguments").is_none_or(|v| v == &json!({})) =>
+                    && params
+                        .get("arguments")
+                        .is_none_or(|v| v.is_null() || v == &json!({})) =>
             {
-                reply["result"] = match current(out, project) {
-                    Ok(r) => {
-                        let mut view = json!({"at":r["at"],"head":r["head"],"stats":r["stats"],"feedback":r["feedback"],
-                            "model_scores":builder::scores(out,project)?,"review_score":r["review_score"],"needs_case":r["needs_case"],"links_checked":r["case_links"].as_object().map_or(0,|m|m.len())});
-                        if params["name"] == "review_candidates" {
-                            view["candidates"] = json!(
-                                r["candidates"]
-                                    .as_array()
-                                    .ok_or("Invalid report")?
-                                    .iter()
-                                    .take(10)
-                                    .collect::<Vec<_>>()
-                            );
-                        }
-                        json!({"content":[{"type":"text","text":view.to_string()}]})
-                    }
+                reply["result"] = match tool_view(out, project, params) {
+                    Ok(view) => json!({"content":[{"type":"text","text":view.to_string()}]}),
                     Err(_) => {
                         json!({"isError":true,"content":[{"type":"text","text":"No fresh project report"}]})
                     }
@@ -467,14 +487,20 @@ fn execute(args: &[String]) -> Result<()> {
     if is_class_b_disabled_from_env() || args.len() < 2 {
         return Err("Disabled or missing destination".into());
     }
-    let root = fs::canonicalize(git(&["rev-parse", "--show-toplevel"])?)?;
+    let root = fs::canonicalize(git(
+        &std::env::current_dir()?,
+        &["rev-parse", "--show-toplevel"],
+    )?)?;
     let project = sha256_hex(root.to_str().ok_or("Invalid path")?.as_bytes());
     let out = Path::new(&args[1]);
     let marker = out.join("project");
     if args[0] == "daily" {
         fs::create_dir_all(out)?;
     }
-    if args[0] == "mcp" && args.len() == 2 && fs::read_to_string(&marker)? == project {
+    if args[0] == "mcp" {
+        if args.len() != 2 || fs::read_to_string(&marker)? != project {
+            return Err("Invalid MCP arguments or project mismatch".into());
+        }
         return mcp(out, &project);
     }
     let lock = File::options()
@@ -490,8 +516,8 @@ fn execute(args: &[String]) -> Result<()> {
         return Err("Project mismatch".into());
     }
     match (args[0].as_str(), &args[2..]) {
-        ("build", [owner,day]) => builder::build(out,&project,owner,day)?,
-        ("grade", [provider,model,answers]) => builder::grade(out,&project,provider,model,Path::new(answers))?,
+        ("build", [owner,day]) => builder::build(&root,out,&project,owner,day)?,
+        ("grade", [provider,model,answers]) => builder::grade(&root,out,&project,provider,model,Path::new(answers))?,
         ("daily", [branch]) => {
             let at = now()?;
             let status = out.join("status.json");

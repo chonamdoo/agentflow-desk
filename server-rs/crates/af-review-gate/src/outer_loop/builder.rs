@@ -52,14 +52,14 @@ struct Task {
     request: String,
 }
 
-fn task(input: Input, owner: &str, day: &str, tip: &str) -> Result<Task> {
+fn task(root: &Path, input: Input, owner: &str, day: &str, tip: &str) -> Result<Task> {
     if !full(&input.base)
         || !full(&input.head)
-        || git(&["rev-parse", &format!("{}^1", input.head)])? != input.base
+        || git(root, &["rev-parse", &format!("{}^1", input.head)])? != input.base
     {
         return Err("Bad case range".into());
     }
-    git(&["merge-base", "--is-ancestor", &input.head, tip])?;
+    git(root, &["merge-base", "--is-ancestor", &input.head, tip])?;
     let mut args = vec![
         "--literal-pathspecs",
         "-c",
@@ -77,7 +77,7 @@ fn task(input: Input, owner: &str, day: &str, tip: &str) -> Result<Task> {
         "--",
     ];
     args.extend(input.review_files.iter().map(String::as_str));
-    let diff = git(&args)?;
+    let diff = git(root, &args)?;
     if diff.is_empty() || diff.contains("\nBinary files ") {
         return Err("Expected a nonempty text diff".into());
     }
@@ -121,8 +121,8 @@ fn task(input: Input, owner: &str, day: &str, tip: &str) -> Result<Task> {
             .as_deref()
             .filter(|v| full(v) && *v != input.head)
             .ok_or("Expected fix commit")?;
-        git(&["merge-base", "--is-ancestor", &input.head, fix])?;
-        git(&["merge-base", "--is-ancestor", fix, tip])?;
+        git(root, &["merge-base", "--is-ancestor", &input.head, fix])?;
+        git(root, &["merge-base", "--is-ancestor", fix, tip])?;
     } else if input.fix.is_some() {
         return Err("Clean case cannot have a fix".into());
     }
@@ -160,7 +160,13 @@ fn task(input: Input, owner: &str, day: &str, tip: &str) -> Result<Task> {
     })
 }
 
-fn prepare(out: &Path, owner: &str, day: &str, tip: &str) -> Result<(Vec<Task>, String)> {
+fn prepare(
+    root: &Path,
+    out: &Path,
+    owner: &str,
+    day: &str,
+    tip: &str,
+) -> Result<(Vec<Task>, String)> {
     validate_iso_date(day)?;
     let inputs: Vec<Input> = serde_json::from_slice(&fs::read(out.join("cases.json"))?)?;
     if inputs.is_empty() {
@@ -170,7 +176,7 @@ fn prepare(out: &Path, owner: &str, day: &str, tip: &str) -> Result<(Vec<Task>, 
     let mut keys = BTreeSet::new();
     let mut tasks = Vec::new();
     for input in inputs {
-        let item = task(input, owner, day, tip)?;
+        let item = task(root, input, owner, day, tip)?;
         if !names.insert(item.case.id.to_ascii_lowercase()) || !keys.insert(item.request.clone()) {
             return Err("Duplicate name or input".into());
         }
@@ -185,12 +191,12 @@ fn prepare(out: &Path, owner: &str, day: &str, tip: &str) -> Result<(Vec<Task>, 
     Ok((tasks, version))
 }
 
-pub(super) fn build(out: &Path, project: &str, owner: &str, day: &str) -> Result<()> {
+pub(super) fn build(root: &Path, out: &Path, project: &str, owner: &str, day: &str) -> Result<()> {
     let tip = current(out, project)?["head"]
         .as_str()
         .ok_or("Missing head")?
         .to_owned();
-    let (tasks, seal) = prepare(out, owner, day, &tip)?;
+    let (tasks, seal) = prepare(root, out, owner, day, &tip)?;
     let dest = out.join("sets").join(&seal);
     let cases = dest.join("cases");
     let prompts = dest.join("prompts");
@@ -258,6 +264,7 @@ pub(super) fn scores(out: &Path, project: &str) -> Result<Value> {
 }
 
 pub(super) fn grade(
+    root: &Path,
     out: &Path,
     project: &str,
     provider: &str,
@@ -272,6 +279,7 @@ pub(super) fn grade(
     }
     let set = active(out, project)?.ok_or("Build the current cases first")?;
     let (tasks, seal) = prepare(
+        root,
         out,
         set["owner"].as_str().ok_or("Missing owner")?,
         set["day"].as_str().ok_or("Missing date")?,
