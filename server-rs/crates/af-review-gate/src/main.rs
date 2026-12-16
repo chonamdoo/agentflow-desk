@@ -50,6 +50,8 @@ use af_review_gate::submission::{
 };
 use af_review_gate::tier::{TierGuards, apply_raise, classify_tier_with_policy_sha};
 
+mod outer_loop;
+
 fn main() -> ExitCode {
     let args: Vec<String> = env::args().skip(1).collect();
     if args.is_empty() || matches!(args[0].as_str(), "-h" | "--help") {
@@ -66,6 +68,7 @@ fn main() -> ExitCode {
         "breaker" => cmd_breaker(&args[1..]),
         "conform" => cmd_conform(&args[1..]),
         "eval" => cmd_eval(&args[1..]),
+        "outer-loop" => outer_loop::run(&args[1..]),
         "attribute" => cmd_attribute(&args[1..]),
         "calibrate" => cmd_calibrate(&args[1..]),
         "shadow-record" => cmd_shadow_record(&args[1..]),
@@ -3093,6 +3096,7 @@ fn cmd_shadow_link(args: &[String]) -> ExitCode {
 }
 
 fn print_usage() {
+    eprintln!("  af-review-gate outer-loop daily DIR REF | mcp DIR | label DIR ORIGIN FIX VERDICT");
     eprintln!("Usage:");
     eprintln!(
         "  af-review-gate manifest --base <ref> [--head <ref>] [--range-base <ref>] [--round <N>] [--repo-root <dir>] [--policy-path <rel>] [--max-diff-bytes <B>] [--out <json>]"

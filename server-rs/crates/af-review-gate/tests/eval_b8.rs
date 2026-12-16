@@ -1488,3 +1488,54 @@ fn eval_score_rejects_defect_case_finding_bombing_disable_to_fail() {
         EvalFailureReason::ReceiptScoreResultsMismatch { which } if which == "baseline"
     )));
 }
+
+#[test]
+fn outer_loop_scores_sealed_saved_reviews_without_a_live_provider() {
+    let tmp = TempDir::new("daily-replay");
+    let repo = tmp.path();
+    let git = |args: &[&str]| {
+        let result = Command::new("git")
+            .current_dir(repo)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(result.status.success(), "{:?}", result);
+    };
+    git(&["init", "-q", "-b", "main"]);
+    git(&[
+        "-c",
+        "user.name=Test",
+        "-c",
+        "user.email=test@example.invalid",
+        "-c",
+        "commit.gpgsign=false",
+        "commit",
+        "--allow-empty",
+        "-qm",
+        "initial",
+    ]);
+    let out = repo.join("summary");
+    let dir = out.join("replay");
+    let cases = [sample_defect_case("case-01", "src/a.rs", 5, 5)];
+    write_sealed_cases_dir(&dir.join("cases"), &cases);
+    let raw = serde_json::json!({"case_id":"case-01","submission":{"reviewer":{"provider":"local","model":"offline","session":"one"},"head_sha":"abcdef","round":1,"verdict":"approve"}});
+    fs::create_dir_all(dir.join("cassettes")).unwrap();
+    fs::write(dir.join("cassettes/case-01.json"), raw.to_string()).unwrap();
+    let run = || {
+        Command::new(af_review_gate_bin())
+            .current_dir(repo)
+            .args(["outer-loop", "daily"])
+            .arg(&out)
+            .arg("main")
+            .output()
+            .unwrap()
+    };
+    let result = run();
+    assert!(result.status.success(), "{:?}", result);
+    let r: serde_json::Value =
+        serde_json::from_slice(&fs::read(out.join("latest.json")).unwrap()).unwrap();
+    assert_eq!(r["review_score"]["recall"]["denominator"], 1);
+    assert_eq!(r["review_score"]["recall"]["numerator"], 0);
+    fs::write(dir.join("cases/case-01.json"), "{}").unwrap();
+    assert!(!run().status.success());
+}

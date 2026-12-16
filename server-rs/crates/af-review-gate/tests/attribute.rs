@@ -295,3 +295,128 @@ fn exclusion_and_fix_subject_predicates_match_spec() {
     ));
     assert!(!is_fix_subject("feat(policy): add new crate"));
 }
+
+#[test]
+fn outer_loop_collects_without_models_and_rejects_unrelated_or_stale_results() {
+    use std::io::Write;
+    use std::process::Stdio;
+    let repo = new_temp_repo("daily");
+    let root = &repo.0;
+    let day = 86400;
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs() as i64;
+    let base = commit_file(root, "n.rs", "old", "initial", now - day * 17);
+    let origin = commit_file(root, "n.rs", "wrong", "change (#1)", now - day * 16);
+    let fix = commit_file(root, "n.rs", "correct", "fix: count (#2)", now - day * 12);
+    let out = root.join("results");
+    fs::create_dir(&out).unwrap();
+    let case = serde_json::json!([{"name":"pr-1","head":origin,"base":base,"fix":fix,
+        "source":"PR 2","expected_findings":[{"file":"n.rs","line":1}]}]);
+    fs::write(out.join("cases.json"), case.to_string()).unwrap();
+    let call = |verb: &str| {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_af-review-gate"));
+        cmd.current_dir(root).args(["outer-loop", verb]).arg(&out);
+        cmd
+    };
+    let run = || call("daily").arg("main").output().unwrap();
+    let result = run();
+    assert!(result.status.success(), "{:?}", result);
+    let report = || {
+        serde_json::from_slice::<serde_json::Value>(&fs::read(out.join("latest.json")).unwrap())
+            .unwrap()
+    };
+    let r = report();
+    assert_eq!(r["stats"]["small"]["direct"], 1);
+    assert_eq!(r["stats"]["pending"], 1);
+    assert_eq!(r["case_links"]["pr-1"], true);
+    assert!(r["review_score"].is_null());
+    assert!(
+        call("label")
+            .args([&origin, &fix, "false_positive"])
+            .status()
+            .unwrap()
+            .success()
+    );
+    assert!(run().status.success());
+    assert_eq!(report()["feedback"]["false_positive"], 1);
+    let other = new_temp_repo("daily-other");
+    assert!(
+        !call("mcp")
+            .current_dir(&other.0)
+            .stdin(Stdio::null())
+            .status()
+            .unwrap()
+            .success()
+    );
+    let query = || {
+        let mut child = call("mcp")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut input = child.stdin.take().unwrap();
+        for (i, params) in [
+            serde_json::json!({"name":"review_outcomes"}),
+            serde_json::json!({"name":"review_candidates","arguments":{"path":".."}}),
+            serde_json::json!({"name":"change_policy"}),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            writeln!(
+                input,
+                "{}",
+                serde_json::json!({"jsonrpc":"2.0","id":i,"method":"tools/call","params":params})
+            )
+            .unwrap();
+        }
+        drop(input);
+        let output = child.wait_with_output().unwrap();
+        assert!(output.status.success());
+        String::from_utf8(output.stdout)
+            .unwrap()
+            .lines()
+            .map(|row| serde_json::from_str::<serde_json::Value>(row).unwrap())
+            .collect::<Vec<_>>()
+    };
+    let replies = query();
+    assert!(
+        replies[0]["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("false_positive")
+    );
+    assert!(replies[1]["error"].is_object());
+    assert!(replies[2]["error"].is_object());
+    let mut stale = report();
+    stale["at"] = serde_json::json!(now - 2 * day);
+    fs::write(out.join("latest.json"), stale.to_string()).unwrap();
+    fs::write(
+        out.join("status.json"),
+        serde_json::json!({"state":"ok","head":fix,"at":now-2*day}).to_string(),
+    )
+    .unwrap();
+    assert_eq!(query()[0]["result"]["isError"], true);
+    assert!(run().status.success());
+    assert!(
+        call("label")
+            .args([&origin, &fix, "true_defect"])
+            .status()
+            .unwrap()
+            .success()
+    );
+    assert!(run().status.success());
+    assert_eq!(report()["needs_case"], 0);
+    let mut control = case.clone();
+    control[0]["expected_findings"] = serde_json::json!([]);
+    fs::write(out.join("cases.json"), control.to_string()).unwrap();
+    assert!(run().status.success());
+    assert_eq!(report()["needs_case"], 1);
+    let mut changed = case;
+    changed[0]["fix"] = serde_json::json!(base);
+    fs::write(out.join("cases.json"), changed.to_string()).unwrap();
+    assert!(!run().status.success());
+    assert_eq!(query()[0]["result"]["isError"], true);
+}
