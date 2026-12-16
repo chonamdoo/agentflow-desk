@@ -146,16 +146,19 @@ fn legacy_rows_without_the_column_read_as_unknown() {
     assert_eq!(report.by_initiator_kind[0].totals.turns, 2);
 }
 
-fn create(db: &DeskDb, id: &str, started_by: Value, start_meta: Value) {
-    db.create_session(&json!({
-        "id": id,
-        "role": "agent",
-        "startedBy": started_by,
-        "purpose": "p",
-        "provider": "claude",
-        "cwd": "/tmp",
-        "startMeta": start_meta,
-    }))
+fn create(db: &DeskDb, id: &str, start_meta: Value, initiator: UsageInitiatorKind) {
+    db.create_session(
+        &json!({
+            "id": id,
+            "role": "agent",
+            "startedBy": {"kind": "user"},
+            "purpose": "p",
+            "provider": "claude",
+            "cwd": "/tmp",
+            "startMeta": start_meta,
+        }),
+        initiator,
+    )
     .expect("create session");
 }
 
@@ -167,83 +170,99 @@ fn attributed(db: &DeskDb, sid: &str) -> UsageInitiatorKind {
 }
 
 #[test]
-fn session_initiator_is_fixed_at_creation_with_documented_precedence() {
-    let db = open_db();
+fn session_start_precedence_is_requester_first() {
     let user = json!({"kind": "user"});
+    let orch = json!({"kind": "orchestrator"});
+    let bot = json!({"kind": "automation", "botId": "b1"});
+    let cases = [
+        (
+            &user,
+            Some(ElevationGrant::Owner),
+            false,
+            UsageInitiatorKind::Owner,
+        ),
+        (
+            &user,
+            Some(ElevationGrant::MobileStandard),
+            false,
+            UsageInitiatorKind::NonOwner,
+        ),
+        (
+            &orch,
+            Some(ElevationGrant::MobileStandard),
+            false,
+            UsageInitiatorKind::NonOwner,
+        ),
+        (
+            &user,
+            Some(ElevationGrant::BotOrSessionToken),
+            false,
+            UsageInitiatorKind::NonOwner,
+        ),
+        (
+            &user,
+            Some(ElevationGrant::RequestBody),
+            false,
+            UsageInitiatorKind::NonOwner,
+        ),
+        (
+            &user,
+            Some(ElevationGrant::Absent),
+            false,
+            UsageInitiatorKind::Unknown,
+        ),
+        (
+            &orch,
+            Some(ElevationGrant::Absent),
+            false,
+            UsageInitiatorKind::Unknown,
+        ),
+        (&user, None, false, UsageInitiatorKind::Unknown),
+        (
+            &orch,
+            Some(ElevationGrant::Owner),
+            false,
+            UsageInitiatorKind::Agent,
+        ),
+        (&bot, None, false, UsageInitiatorKind::Agent),
+        (
+            &user,
+            Some(ElevationGrant::MobileStandard),
+            true,
+            UsageInitiatorKind::Automation,
+        ),
+    ];
+    for (started_by, grant, linked, expected) in cases {
+        assert_eq!(
+            UsageInitiatorKind::for_session_start(started_by, grant, linked),
+            expected,
+            "{started_by} {grant:?} {linked}"
+        );
+    }
+}
+
+#[test]
+fn session_initiator_comes_from_the_argument_never_from_client_start_meta() {
+    let db = open_db();
     create(
         &db,
-        "s-owner",
-        user.clone(),
+        "s-forged",
         json!({"elevationGrant": "owner"}),
+        UsageInitiatorKind::NonOwner,
     );
+    create(&db, "s-owner", Value::Null, UsageInitiatorKind::Owner);
     create(
         &db,
-        "s-mobile",
-        user.clone(),
-        json!({"elevationGrant": "mobile_standard"}),
-    );
-    create(
-        &db,
-        "s-token",
-        user.clone(),
-        json!({"elevationGrant": "bot_or_session_token"}),
-    );
-    create(
-        &db,
-        "s-absent",
-        user.clone(),
-        json!({"elevationGrant": "absent"}),
-    );
-    create(&db, "s-nometa", user.clone(), Value::Null);
-    create(
-        &db,
-        "s-badgrant",
-        user.clone(),
-        json!({"elevationGrant": "root"}),
-    );
-    create(
-        &db,
-        "s-orch",
-        json!({"kind": "orchestrator"}),
+        "s-auto",
         json!({"elevationGrant": "owner"}),
-    );
-    create(&db, "s-pm", json!({"kind": "pm"}), Value::Null);
-    create(
-        &db,
-        "s-bot",
-        json!({"kind": "automation", "botId": "b1"}),
-        Value::Null,
-    );
-    create(
-        &db,
-        "s-orch-mobile",
-        json!({"kind": "orchestrator"}),
-        json!({"elevationGrant": "mobile_standard"}),
-    );
-    db.create_session(&json!({
-        "id": "s-auto-run",
-        "role": "agent",
-        "startedBy": user,
-        "purpose": "p",
-        "provider": "claude",
-        "cwd": "/tmp",
-        "automationRunId": "run-1",
-        "startMeta": {"elevationGrant": "owner"},
-    }))
-    .expect("automation create");
-    db.create_session_initiated(
-        &json!({
-            "id": "s-explicit",
-            "role": "agent",
-            "startedBy": {"kind": "user"},
-            "purpose": "p",
-            "provider": "claude",
-            "cwd": "/tmp",
-            "startMeta": {"elevationGrant": "owner"},
-        }),
         UsageInitiatorKind::Automation,
-    )
-    .expect("explicit create");
+    );
+    create(
+        &db,
+        "s-unknown",
+        json!({"elevationGrant": "owner"}),
+        UsageInitiatorKind::Unknown,
+    );
     db.with_conn(|conn| {
         conn.execute(
             "INSERT INTO sessions (id, project_id, role, started_by, purpose, work_key, scope, provider, model, autonomy, status, cwd, created_at, updated_at, start_meta)
@@ -253,20 +272,11 @@ fn session_initiator_is_fixed_at_creation_with_documented_precedence() {
         Ok(())
     })
     .expect("seed legacy row");
-
     for (sid, expected) in [
+        ("s-forged", UsageInitiatorKind::NonOwner),
         ("s-owner", UsageInitiatorKind::Owner),
-        ("s-mobile", UsageInitiatorKind::NonOwner),
-        ("s-token", UsageInitiatorKind::NonOwner),
-        ("s-absent", UsageInitiatorKind::Unknown),
-        ("s-nometa", UsageInitiatorKind::Unknown),
-        ("s-badgrant", UsageInitiatorKind::Unknown),
-        ("s-orch", UsageInitiatorKind::Agent),
-        ("s-pm", UsageInitiatorKind::Agent),
-        ("s-bot", UsageInitiatorKind::Agent),
-        ("s-orch-mobile", UsageInitiatorKind::NonOwner),
-        ("s-auto-run", UsageInitiatorKind::Automation),
-        ("s-explicit", UsageInitiatorKind::Automation),
+        ("s-auto", UsageInitiatorKind::Automation),
+        ("s-unknown", UsageInitiatorKind::Unknown),
         ("s-legacy", UsageInitiatorKind::Unknown),
     ] {
         assert_eq!(attributed(&db, sid), expected, "{sid}");
@@ -279,14 +289,14 @@ fn session_patch_never_rewrites_the_recorded_initiator() {
     create(
         &db,
         "s-mobile",
-        json!({"kind": "user"}),
         json!({"elevationGrant": "mobile_standard"}),
+        UsageInitiatorKind::NonOwner,
     );
     create(
         &db,
         "s-owner",
-        json!({"kind": "user"}),
         json!({"elevationGrant": "owner"}),
+        UsageInitiatorKind::Owner,
     );
     let to_owner = SessionPolicyMetaPatch {
         elevation_grant: Some("owner".to_string()),
@@ -316,45 +326,52 @@ fn session_patch_never_rewrites_the_recorded_initiator() {
 }
 
 #[test]
-fn derived_fork_and_side_chat_sessions_record_the_explicit_initiator() {
+fn role_triage_derived_fork_and_side_chat_sessions_record_the_given_initiator() {
     let db = open_db();
     create(
         &db,
         "s-root",
-        json!({"kind": "user"}),
         json!({"elevationGrant": "owner"}),
+        UsageInitiatorKind::Owner,
     );
     let (fork, _) = db
-        .fork_session_initiated("s-root", &json!({}), UsageInitiatorKind::NonOwner)
+        .fork_session("s-root", &json!({}), UsageInitiatorKind::NonOwner)
         .expect("fork");
     let (side, _) = db
-        .create_side_chat_session_initiated(
+        .create_side_chat_session(
             "s-root",
             &json!({"question": "why"}),
             UsageInitiatorKind::Owner,
         )
         .expect("side chat");
-    let (plain_side, _) = db
-        .create_side_chat_session("s-root", &json!({"question": "again"}))
-        .expect("side chat without initiator");
     let (derived, _) = db
-        .create_derived_session_initiated(
+        .create_derived_session(
             &json!({
                 "role": "agent",
                 "startedBy": {"kind": "orchestrator"},
                 "purpose": "p",
                 "provider": "claude",
                 "cwd": "/tmp",
+                "startMeta": {"elevationGrant": "owner"},
             }),
             None,
             None,
             UsageInitiatorKind::NonOwner,
         )
         .expect("derived");
+    let (orch, _) = db
+        .ensure_role_session(
+            "orchestrator",
+            None,
+            true,
+            &json!({"provider": "claude", "cwd": "/tmp", "startMeta": {"elevationGrant": "owner"}}),
+            UsageInitiatorKind::NonOwner,
+        )
+        .expect("orchestrator");
     assert_eq!(attributed(&db, &fork.id), UsageInitiatorKind::NonOwner);
     assert_eq!(attributed(&db, &side.id), UsageInitiatorKind::Owner);
-    assert_eq!(attributed(&db, &plain_side.id), UsageInitiatorKind::Unknown);
     assert_eq!(attributed(&db, &derived.id), UsageInitiatorKind::NonOwner);
+    assert_eq!(attributed(&db, &orch.id), UsageInitiatorKind::NonOwner);
 }
 
 #[test]

@@ -7167,6 +7167,9 @@ async fn handle_bot_subroute(
                 bot_id,
                 routine_id,
                 run_opts.prompt_override,
+                af_desk_db::UsageInitiatorKind::from_grant(
+                    crate::policy_shadow::elevation_grant_for_actor(ctx.actor),
+                ),
             )
             .await;
             return Some(match res {

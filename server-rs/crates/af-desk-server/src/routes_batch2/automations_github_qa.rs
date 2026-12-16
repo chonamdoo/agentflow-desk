@@ -895,6 +895,13 @@ async fn handle_triage_route(
             .unwrap_or("")
             .to_string();
         let data_dir = ctx.data_dir.to_path_buf();
+        let report_initiator = af_desk_db::UsageInitiatorKind::for_session_start(
+            body.get("startedBy")
+                .filter(|v| !v.is_null())
+                .unwrap_or(&json!({ "kind": "automation" })),
+            Some(crate::policy_shadow::elevation_grant_for_actor(ctx.actor)),
+            false,
+        );
         let res = run_db(ctx.db, move |db| {
             let aliases = Registry::aliases(db)?;
             aliases.storage_id(&mut project_id);
@@ -921,8 +928,13 @@ async fn handle_triage_route(
             } else {
                 body
             };
-            let result =
-                db.report_triage_ready(&project_id, issue_number, &title, &resolved_body)?;
+            let result = db.report_triage_ready(
+                &project_id,
+                issue_number,
+                &title,
+                &resolved_body,
+                report_initiator,
+            )?;
             Ok(public_triage_result(&aliases, result))
         })
         .await;
@@ -968,6 +980,11 @@ async fn handle_triage_route(
                 Err(r) => return Some(*r),
             };
             let data_dir = ctx.data_dir.to_path_buf();
+            let accept_initiator = af_desk_db::UsageInitiatorKind::for_session_start(
+                &json!({ "kind": "user" }),
+                Some(crate::policy_shadow::elevation_grant_for_actor(ctx.actor)),
+                false,
+            );
             let res = run_db(ctx.db, move |db| {
                 let aliases = Registry::aliases(db)?;
                 let project_id = db.get_inbox_item(&id)?.project_id;
@@ -987,7 +1004,7 @@ async fn handle_triage_route(
                 }
                 Ok(public_triage_result(
                     &aliases,
-                    db.accept_triage_inbox_item(&id, &resolved)?,
+                    db.accept_triage_inbox_item(&id, &resolved, accept_initiator)?,
                 ))
             })
             .await;

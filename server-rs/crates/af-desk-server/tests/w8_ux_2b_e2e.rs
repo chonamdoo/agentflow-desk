@@ -132,19 +132,22 @@ async fn w8_2b_real_server_thread_export_and_factory_stage_durations_e2e() {
 
     let db = srv.state().db.as_ref().expect("db").clone();
     let (sess, _) = db
-        .create_session(&json!({
-            "projectId": pid,
-            "role": "agent",
-            "purpose": "Export full conversation",
-            "workKey": "work:export-e2e",
-            "title": "Full Export Check",
-            "provider": "claude",
-            "model": "claude-sonnet-4-5",
-            "autonomy": "supervised",
-            "cwd": repo_dir.to_string_lossy(),
-            "branchName": "feat/export",
-            "baseBranch": "main"
-        }))
+        .create_session(
+            &json!({
+                "projectId": pid,
+                "role": "agent",
+                "purpose": "Export full conversation",
+                "workKey": "work:export-e2e",
+                "title": "Full Export Check",
+                "provider": "claude",
+                "model": "claude-sonnet-4-5",
+                "autonomy": "supervised",
+                "cwd": repo_dir.to_string_lossy(),
+                "branchName": "feat/export",
+                "baseBranch": "main"
+            }),
+            af_desk_db::UsageInitiatorKind::Unknown,
+        )
         .expect("create session");
     let secret_tok = format!("{}{}", "sk-ant-api03-", "e2e_secret_1234567890abcdef");
     let (st, _) = http_req(

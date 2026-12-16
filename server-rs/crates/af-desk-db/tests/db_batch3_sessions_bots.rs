@@ -19,11 +19,14 @@ fn writes_sessions_inbox_conflicts_factory_and_enforces_bot_security_guards() {
     let db = DeskDb::open_in_memory(Some(&migrations_dir())).expect("open in-memory db");
 
     let (session, seq1) = db
-        .create_session(&json!({
-            "role": "orchestrator",
-            "title": "Main Orchestrator",
-            "cwd": "/tmp/ws"
-        }))
+        .create_session(
+            &json!({
+                "role": "orchestrator",
+                "title": "Main Orchestrator",
+                "cwd": "/tmp/ws"
+            }),
+            af_desk_db::UsageInitiatorKind::Unknown,
+        )
         .expect("create session");
     assert!(seq1 >= 1);
 
@@ -278,21 +281,34 @@ fn session_lifecycle_statuses_default_and_transition_without_false_waiting() {
     let db = DeskDb::open_in_memory(Some(&migrations_dir())).expect("open in-memory db");
 
     let (created, _) = db
-        .create_session(&json!({
-            "role": "worker",
-            "title": "Fresh Worker",
-            "cwd": "/tmp/ws"
-        }))
+        .create_session(
+            &json!({
+                "role": "worker",
+                "title": "Fresh Worker",
+                "cwd": "/tmp/ws"
+            }),
+            af_desk_db::UsageInitiatorKind::Unknown,
+        )
         .expect("create session");
     assert_eq!(created.status, "idle");
 
     let (pm_session, _) = db
-        .ensure_role_session("pm", Some("proj-idle"), false, &json!({ "cwd": "/tmp/ws" }))
+        .ensure_role_session(
+            "pm",
+            Some("proj-idle"),
+            false,
+            &json!({ "cwd": "/tmp/ws" }),
+            af_desk_db::UsageInitiatorKind::Unknown,
+        )
         .expect("ensure pm session");
     assert_eq!(pm_session.status, "idle");
 
     let (forked, _) = db
-        .fork_session(&created.id, &json!({}))
+        .fork_session(
+            &created.id,
+            &json!({}),
+            af_desk_db::UsageInitiatorKind::Unknown,
+        )
         .expect("fork session");
     assert_eq!(forked.status, "idle");
 
@@ -373,22 +389,28 @@ fn repairs_empty_waiting_sessions_on_ensure_and_db_open() {
 
     let db = DeskDb::open(&db_path, Some(&mig)).expect("open file db");
     let (empty_pm, _) = db
-        .create_session(&json!({
-            "projectId": "proj-heal",
-            "role": "pm",
-            "status": "waiting",
-            "cwd": "/tmp/ws"
-        }))
+        .create_session(
+            &json!({
+                "projectId": "proj-heal",
+                "role": "pm",
+                "status": "waiting",
+                "cwd": "/tmp/ws"
+            }),
+            af_desk_db::UsageInitiatorKind::Unknown,
+        )
         .expect("create empty waiting pm");
     assert_eq!(empty_pm.status, "waiting");
 
     let (with_turn, _) = db
-        .create_session(&json!({
-            "projectId": "proj-heal",
-            "role": "worker",
-            "status": "waiting",
-            "cwd": "/tmp/ws"
-        }))
+        .create_session(
+            &json!({
+                "projectId": "proj-heal",
+                "role": "worker",
+                "status": "waiting",
+                "cwd": "/tmp/ws"
+            }),
+            af_desk_db::UsageInitiatorKind::Unknown,
+        )
         .expect("create waiting worker with turn");
     db.with_conn(|conn| {
         conn.execute(
@@ -401,12 +423,15 @@ fn repairs_empty_waiting_sessions_on_ensure_and_db_open() {
     .expect("insert turn");
 
     let (with_inbox, _) = db
-        .create_session(&json!({
-            "projectId": "proj-heal",
-            "role": "worker",
-            "status": "waiting",
-            "cwd": "/tmp/ws"
-        }))
+        .create_session(
+            &json!({
+                "projectId": "proj-heal",
+                "role": "worker",
+                "status": "waiting",
+                "cwd": "/tmp/ws"
+            }),
+            af_desk_db::UsageInitiatorKind::Unknown,
+        )
         .expect("create waiting worker with open inbox");
     db.with_conn(|conn| {
         conn.execute(
@@ -419,12 +444,15 @@ fn repairs_empty_waiting_sessions_on_ensure_and_db_open() {
     .expect("insert open inbox item");
 
     let (with_resolved_inbox, _) = db
-        .create_session(&json!({
-            "projectId": "proj-heal",
-            "role": "worker",
-            "status": "waiting",
-            "cwd": "/tmp/ws"
-        }))
+        .create_session(
+            &json!({
+                "projectId": "proj-heal",
+                "role": "worker",
+                "status": "waiting",
+                "cwd": "/tmp/ws"
+            }),
+            af_desk_db::UsageInitiatorKind::Unknown,
+        )
         .expect("create waiting worker with resolved inbox");
     db.with_conn(|conn| {
         conn.execute(
@@ -437,7 +465,13 @@ fn repairs_empty_waiting_sessions_on_ensure_and_db_open() {
     .expect("insert resolved inbox item");
 
     let (ensured_pm, seq) = db
-        .ensure_role_session("pm", Some("proj-heal"), false, &json!({}))
+        .ensure_role_session(
+            "pm",
+            Some("proj-heal"),
+            false,
+            &json!({}),
+            af_desk_db::UsageInitiatorKind::Unknown,
+        )
         .expect("ensure heals empty pm");
     assert_eq!(seq, 0);
     assert_eq!(ensured_pm.id, empty_pm.id);
@@ -458,20 +492,26 @@ fn repairs_empty_waiting_sessions_on_ensure_and_db_open() {
     );
 
     let (rebroken, _) = db
-        .create_session(&json!({
-            "projectId": "proj-reopen",
-            "role": "pm",
-            "status": "waiting",
-            "cwd": "/tmp/ws"
-        }))
+        .create_session(
+            &json!({
+                "projectId": "proj-reopen",
+                "role": "pm",
+                "status": "waiting",
+                "cwd": "/tmp/ws"
+            }),
+            af_desk_db::UsageInitiatorKind::Unknown,
+        )
         .expect("create second empty waiting pm");
     let (with_item, _) = db
-        .create_session(&json!({
-            "projectId": "proj-reopen",
-            "role": "worker",
-            "status": "waiting",
-            "cwd": "/tmp/ws"
-        }))
+        .create_session(
+            &json!({
+                "projectId": "proj-reopen",
+                "role": "worker",
+                "status": "waiting",
+                "cwd": "/tmp/ws"
+            }),
+            af_desk_db::UsageInitiatorKind::Unknown,
+        )
         .expect("create waiting worker with item");
     db.with_conn(|conn| {
         conn.execute(
@@ -494,12 +534,15 @@ fn repairs_empty_waiting_sessions_on_ensure_and_db_open() {
     );
 
     let (reopen_target, _) = db
-        .create_session(&json!({
-            "projectId": "proj-reopen-2",
-            "role": "pm",
-            "status": "waiting",
-            "cwd": "/tmp/ws"
-        }))
+        .create_session(
+            &json!({
+                "projectId": "proj-reopen-2",
+                "role": "pm",
+                "status": "waiting",
+                "cwd": "/tmp/ws"
+            }),
+            af_desk_db::UsageInitiatorKind::Unknown,
+        )
         .expect("create empty waiting before reopen");
     db.close().expect("close db");
     drop(db);
@@ -542,20 +585,26 @@ fn repairs_empty_waiting_sessions_on_ensure_and_db_open() {
 fn repairs_waiting_session_with_historical_interrupted_turn_and_zero_open_inbox() {
     let db = DeskDb::open_in_memory(Some(&migrations_dir())).expect("open in-memory db");
     let (pm, _) = db
-        .create_session(&json!({
-            "projectId": "proj-hist",
-            "role": "pm",
-            "status": "waiting",
-            "cwd": "/tmp/ws"
-        }))
+        .create_session(
+            &json!({
+                "projectId": "proj-hist",
+                "role": "pm",
+                "status": "waiting",
+                "cwd": "/tmp/ws"
+            }),
+            af_desk_db::UsageInitiatorKind::Unknown,
+        )
         .expect("create waiting pm");
     let (still_starting, _) = db
-        .create_session(&json!({
-            "projectId": "proj-hist",
-            "role": "worker",
-            "status": "waiting",
-            "cwd": "/tmp/ws"
-        }))
+        .create_session(
+            &json!({
+                "projectId": "proj-hist",
+                "role": "worker",
+                "status": "waiting",
+                "cwd": "/tmp/ws"
+            }),
+            af_desk_db::UsageInitiatorKind::Unknown,
+        )
         .expect("create waiting worker with starting turn");
 
     db.with_conn(|conn| {
@@ -597,7 +646,13 @@ fn start_fresh_role_session_replaces_previous_and_repairs_empty_duplicates() {
     let mut ids = Vec::new();
     for _ in 0..3 {
         let (pm, _) = db
-            .ensure_role_session("pm", Some(pid), true, &json!({}))
+            .ensure_role_session(
+                "pm",
+                Some(pid),
+                true,
+                &json!({}),
+                af_desk_db::UsageInitiatorKind::Unknown,
+            )
             .expect("start fresh pm");
         assert_eq!(pm.status, "idle");
         ids.push(pm.id);
@@ -622,12 +677,15 @@ fn start_fresh_role_session_replaces_previous_and_repairs_empty_duplicates() {
     );
 
     for _ in 0..3 {
-        db.create_session(&json!({
-            "projectId": pid,
-            "role": "pm",
-            "status": "waiting",
-            "cwd": "/tmp/pm-dedup"
-        }))
+        db.create_session(
+            &json!({
+                "projectId": pid,
+                "role": "pm",
+                "status": "waiting",
+                "cwd": "/tmp/pm-dedup"
+            }),
+            af_desk_db::UsageInitiatorKind::Unknown,
+        )
         .expect("inject duplicate empty pm");
     }
     assert_eq!(
@@ -638,7 +696,13 @@ fn start_fresh_role_session_replaces_previous_and_repairs_empty_duplicates() {
     );
 
     let (ensured, _) = db
-        .ensure_role_session("pm", Some(pid), false, &json!({}))
+        .ensure_role_session(
+            "pm",
+            Some(pid),
+            false,
+            &json!({}),
+            af_desk_db::UsageInitiatorKind::Unknown,
+        )
         .expect("ensure deduplicates");
     assert_eq!(ensured.status, "idle");
     let after = db
@@ -653,7 +717,10 @@ fn prior_flag_narrowing_commits_only_when_the_append_adds_a_turn() {
     use af_desk_db::write_sessions::{PriorFlagNarrow, TurnEffortPatch};
     let db = DeskDb::open_in_memory(Some(&migrations_dir())).expect("open in-memory db");
     let (session, _) = db
-        .create_session(&json!({ "role": "worker", "cwd": "/tmp/ws" }))
+        .create_session(
+            &json!({ "role": "worker", "cwd": "/tmp/ws" }),
+            af_desk_db::UsageInitiatorKind::Unknown,
+        )
         .expect("create session");
     let key = format!("last_turn_prov:{}", session.id);
     let narrow = |previous: &str| Some(format!("{previous}+narrowed"));
@@ -714,7 +781,10 @@ fn prior_flag_narrowing_is_left_unchanged_by_invalid_when_busy_and_rolled_back_w
     use af_desk_db::write_sessions::{PriorFlagNarrow, TurnEffortPatch};
     let db = DeskDb::open_in_memory(Some(&migrations_dir())).expect("open in-memory db");
     let (session, _) = db
-        .create_session(&json!({ "role": "worker", "cwd": "/tmp/ws" }))
+        .create_session(
+            &json!({ "role": "worker", "cwd": "/tmp/ws" }),
+            af_desk_db::UsageInitiatorKind::Unknown,
+        )
         .expect("create session");
     let key = format!("last_turn_prov:{}", session.id);
     let narrow = |previous: &str| Some(format!("{previous}+narrowed"));

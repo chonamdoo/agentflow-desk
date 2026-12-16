@@ -1505,7 +1505,7 @@ async fn run_handoff_or_review(
         if let Some(ref synced_branch) = source_branch_for_sync {
             db.sync_session_branch(&source_id_for_cap, synced_branch)?;
         }
-        let (created, _) = db.create_derived_session_initiated(
+        let (created, _) = db.create_derived_session(
             &create_input,
             Some(&new_branch_for_db),
             Some(&base_branch_for_db),

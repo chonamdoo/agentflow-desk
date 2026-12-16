@@ -1023,7 +1023,10 @@ fn p0_4_context_full_classification_poisoning_and_compact_clears_resume() {
 
     let db = DeskDb::open_in_memory(Some(&migrations_dir())).expect("open db");
     let (sess, _) = db
-        .create_session(&json!({ "provider": "claude", "cwd": "/tmp" }))
+        .create_session(
+            &json!({ "provider": "claude", "cwd": "/tmp" }),
+            af_desk_db::UsageInitiatorKind::Unknown,
+        )
         .expect("create session");
     let t1 = db
         .append_session_turn_message(

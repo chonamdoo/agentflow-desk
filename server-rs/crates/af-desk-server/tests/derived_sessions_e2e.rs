@@ -1105,12 +1105,15 @@ exit 1
     let db_af = Arc::clone(harness.server().state().db.as_ref().expect("server db"));
     let target_c = project_target.clone();
     let af_sess = tokio::task::spawn_blocking(move || {
-        let (sess, _) = db_af.create_session(&json!({
-            "role": "agent",
-            "provider": "codex",
-            "purpose": "Managed af run",
-            "cwd": target_c,
-        }))?;
+        let (sess, _) = db_af.create_session(
+            &json!({
+                "role": "agent",
+                "provider": "codex",
+                "purpose": "Managed af run",
+                "cwd": target_c,
+            }),
+            af_desk_db::UsageInitiatorKind::Unknown,
+        )?;
         db_af.with_write_tx(|tx| {
             tx.execute(
                 "UPDATE sessions SET af_run = 'run-123' WHERE id = ?1",
@@ -1151,12 +1154,15 @@ exit 1
     let db_solo = Arc::clone(harness.server().state().db.as_ref().expect("server db"));
     let non_git_c = non_git_dir.clone();
     let solo_cp_sess = tokio::task::spawn_blocking(move || {
-        let (s2, _) = db_solo.create_session(&json!({
-            "role": "agent",
-            "provider": "codex",
-            "purpose": "Solo turn without baseline",
-            "cwd": non_git_c,
-        }))?;
+        let (s2, _) = db_solo.create_session(
+            &json!({
+                "role": "agent",
+                "provider": "codex",
+                "purpose": "Solo turn without baseline",
+                "cwd": non_git_c,
+            }),
+            af_desk_db::UsageInitiatorKind::Unknown,
+        )?;
         db_solo.insert_session_checkpoint(
             &s2.id,
             0,
@@ -1211,7 +1217,7 @@ exit 1
             "provider": "codex",
             "purpose": "Empty repo",
             "cwd": empty_c,
-        }))?;
+        }), af_desk_db::UsageInitiatorKind::Unknown)?;
         let (s2, _) = db_neg.create_session(&json!({
             "role": "agent",
             "provider": "codex",
@@ -1219,7 +1225,7 @@ exit 1
             "cwd": target_neg,
             "worktreePath": target_neg,
             "branch": "nonexistent-branch-for-test",
-        }))?;
+        }), af_desk_db::UsageInitiatorKind::Unknown)?;
         db_neg.with_write_tx(|tx| {
             tx.execute(
                 "UPDATE sessions SET branch = 'nonexistent-branch-for-test' WHERE id = ?1",

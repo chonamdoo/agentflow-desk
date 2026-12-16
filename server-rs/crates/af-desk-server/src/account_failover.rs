@@ -1728,11 +1728,14 @@ mod tests {
             .unwrap();
         }
         let (session, _) = db
-            .create_session(&json!({
-                "provider": "claude",
-                "accountId": "acc-c1",
-                "cwd": "/tmp/ws"
-            }))
+            .create_session(
+                &json!({
+                    "provider": "claude",
+                    "accountId": "acc-c1",
+                    "cwd": "/tmp/ws"
+                }),
+                af_desk_db::UsageInitiatorKind::Unknown,
+            )
             .unwrap();
 
         let accounts = db.list_provider_accounts().unwrap();

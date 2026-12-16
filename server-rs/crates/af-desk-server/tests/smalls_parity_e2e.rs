@@ -604,23 +604,29 @@ async fn providers_history_e2e_covers_preview_hide_and_guards() {
         .expect("proj");
 
     let (sess_idle, _) = db
-        .create_session(&json!({
-            "projectId": proj_rec.id,
-            "role": "agent",
-            "provider": "codex",
-            "title": "Idle Codex Session",
-        }))
+        .create_session(
+            &json!({
+                "projectId": proj_rec.id,
+                "role": "agent",
+                "provider": "codex",
+                "title": "Idle Codex Session",
+            }),
+            af_desk_db::UsageInitiatorKind::Unknown,
+        )
         .expect("idle sess");
     db.set_session_resume_token_if_identity_matches(&sess_idle.id, "th-owned-idle", "codex", None)
         .expect("resume idle");
 
     let (sess_running, _) = db
-        .create_session(&json!({
-            "projectId": proj_rec.id,
-            "role": "agent",
-            "provider": "codex",
-            "title": "Running Codex Session",
-        }))
+        .create_session(
+            &json!({
+                "projectId": proj_rec.id,
+                "role": "agent",
+                "provider": "codex",
+                "title": "Running Codex Session",
+            }),
+            af_desk_db::UsageInitiatorKind::Unknown,
+        )
         .expect("running sess");
     db.set_session_resume_token_if_identity_matches(
         &sess_running.id,

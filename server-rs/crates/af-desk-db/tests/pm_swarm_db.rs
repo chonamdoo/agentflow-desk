@@ -667,10 +667,16 @@ fn guarded_role_turn_append_checks_estop_epoch_and_consumes_binding_in_one_tx() 
         })
         .expect("bound");
     let (pm, _) = db
-        .create_session(&json!({ "provider": "claude", "role": "pm", "cwd": "/tmp/ws" }))
+        .create_session(
+            &json!({ "provider": "claude", "role": "pm", "cwd": "/tmp/ws" }),
+            af_desk_db::UsageInitiatorKind::Unknown,
+        )
         .expect("pm session");
     let (worker, _) = db
-        .create_session(&json!({ "provider": "claude", "role": "worker", "cwd": "/tmp/ws" }))
+        .create_session(
+            &json!({ "provider": "claude", "role": "worker", "cwd": "/tmp/ws" }),
+            af_desk_db::UsageInitiatorKind::Unknown,
+        )
         .expect("worker session");
     let body = json!({ "text": "do it" });
     let (_, _, e0) = db.get_estop_state().expect("state");

@@ -1517,11 +1517,14 @@ async fn m4_queued_turn_provenance_persists_in_db_and_narrows_when_missing() {
     )
     .expect("park orphan provenance");
     let (persist_sess, _) = db
-        .create_session(&json!({
-            "provider": "claude",
-            "autonomy": "full",
-            "cwd": fx.repo.display().to_string(),
-        }))
+        .create_session(
+            &json!({
+                "provider": "claude",
+                "autonomy": "full",
+                "cwd": fx.repo.display().to_string(),
+            }),
+            af_desk_db::UsageInitiatorKind::Unknown,
+        )
         .expect("create persist session");
     let persist_turn = db
         .append_session_turn_message(

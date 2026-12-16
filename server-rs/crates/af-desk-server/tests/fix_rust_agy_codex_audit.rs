@@ -189,20 +189,29 @@ fn p1_1_triage_accept_conflict_actions_skip_join_queue_force() {
     let db = DeskDb::open_in_memory(Some(&migrations_dir())).expect("open db");
 
     let (report_bypass, _) = db
-        .report_triage_ready("proj-1", 100, "Bypass check", &json!({ "summary": "B" }))
+        .report_triage_ready(
+            "proj-1",
+            100,
+            "Bypass check",
+            &json!({ "summary": "B" }),
+            af_desk_db::UsageInitiatorKind::Unknown,
+        )
         .expect("report bypass");
     let bypass_item_id = report_bypass["item"]["id"]
         .as_str()
         .expect("bypass item id")
         .to_string();
     let _ = db
-        .create_session(&json!({
-            "projectId": "proj-1",
-            "role": "agent",
-            "workKey": "issue:100",
-            "status": "running",
-            "title": "#100 Active"
-        }))
+        .create_session(
+            &json!({
+                "projectId": "proj-1",
+                "role": "agent",
+                "workKey": "issue:100",
+                "status": "running",
+                "title": "#100 Active"
+            }),
+            af_desk_db::UsageInitiatorKind::Unknown,
+        )
         .expect("create active 100");
     let sessions_before_bypass = db
         .list_sessions(Some("proj-1"), None, None, true)
@@ -210,7 +219,11 @@ fn p1_1_triage_accept_conflict_actions_skip_join_queue_force() {
         .len();
     for malformed in [json!({ "conflict": {} }), json!({ "conflict": true })] {
         let err = db
-            .accept_triage_inbox_item(&bypass_item_id, &malformed)
+            .accept_triage_inbox_item(
+                &bypass_item_id,
+                &malformed,
+                af_desk_db::UsageInitiatorKind::Unknown,
+            )
             .expect_err("malformed conflict override must be rejected");
         assert!(matches!(
             err,
@@ -228,24 +241,37 @@ fn p1_1_triage_accept_conflict_actions_skip_join_queue_force() {
     );
 
     let (report_skip, _) = db
-        .report_triage_ready("proj-1", 101, "Skip issue", &json!({ "summary": "S" }))
+        .report_triage_ready(
+            "proj-1",
+            101,
+            "Skip issue",
+            &json!({ "summary": "S" }),
+            af_desk_db::UsageInitiatorKind::Unknown,
+        )
         .expect("report skip");
     let skip_item_id = report_skip["item"]["id"]
         .as_str()
         .expect("skip item id")
         .to_string();
     let (active_101, _) = db
-        .create_session(&json!({
-            "projectId": "proj-1",
-            "role": "agent",
-            "workKey": "issue:101",
-            "status": "running",
-            "title": "#101 Active"
-        }))
+        .create_session(
+            &json!({
+                "projectId": "proj-1",
+                "role": "agent",
+                "workKey": "issue:101",
+                "status": "running",
+                "title": "#101 Active"
+            }),
+            af_desk_db::UsageInitiatorKind::Unknown,
+        )
         .expect("create active 101");
 
     let (conflict_res, _) = db
-        .accept_triage_inbox_item(&skip_item_id, &json!({}))
+        .accept_triage_inbox_item(
+            &skip_item_id,
+            &json!({}),
+            af_desk_db::UsageInitiatorKind::Unknown,
+        )
         .expect("initial conflict");
     assert_eq!(conflict_res["item"]["status"], "resolved");
     assert_eq!(conflict_res["start"]["status"], "conflict");
@@ -259,7 +285,11 @@ fn p1_1_triage_accept_conflict_actions_skip_join_queue_force() {
         .expect("list")
         .len();
     let (skip_res, _) = db
-        .accept_triage_inbox_item(&skip_item_id, &json!({ "conflict": { "action": "skip" } }))
+        .accept_triage_inbox_item(
+            &skip_item_id,
+            &json!({ "conflict": { "action": "skip" } }),
+            af_desk_db::UsageInitiatorKind::Unknown,
+        )
         .expect("skip after conflict");
     assert_eq!(skip_res["item"]["status"], "resolved");
     assert_eq!(skip_res["item"]["resolution"]["decision"], "skip");
@@ -271,25 +301,38 @@ fn p1_1_triage_accept_conflict_actions_skip_join_queue_force() {
         sessions_before_skip
     );
     assert!(
-        db.accept_triage_inbox_item(&skip_item_id, &json!({ "conflict": { "action": "force" } }))
-            .is_err()
+        db.accept_triage_inbox_item(
+            &skip_item_id,
+            &json!({ "conflict": { "action": "force" } }),
+            af_desk_db::UsageInitiatorKind::Unknown
+        )
+        .is_err()
     );
 
     let (report_join, _) = db
-        .report_triage_ready("proj-1", 102, "Join issue", &json!({ "summary": "J" }))
+        .report_triage_ready(
+            "proj-1",
+            102,
+            "Join issue",
+            &json!({ "summary": "J" }),
+            af_desk_db::UsageInitiatorKind::Unknown,
+        )
         .expect("report join");
     let join_item_id = report_join["item"]["id"]
         .as_str()
         .expect("join item id")
         .to_string();
     let (active_102, _) = db
-        .create_session(&json!({
-            "projectId": "proj-1",
-            "role": "agent",
-            "workKey": "issue:102",
-            "status": "running",
-            "title": "#102 Active"
-        }))
+        .create_session(
+            &json!({
+                "projectId": "proj-1",
+                "role": "agent",
+                "workKey": "issue:102",
+                "status": "running",
+                "title": "#102 Active"
+            }),
+            af_desk_db::UsageInitiatorKind::Unknown,
+        )
         .expect("create active 102");
     let sessions_before_join = db
         .list_sessions(Some("proj-1"), None, None, true)
@@ -299,6 +342,7 @@ fn p1_1_triage_accept_conflict_actions_skip_join_queue_force() {
         .accept_triage_inbox_item(
             &join_item_id,
             &json!({ "conflict": { "action": "join", "sessionId": "nonexistent-session-id" } }),
+            af_desk_db::UsageInitiatorKind::Unknown,
         )
         .expect_err("join with mismatched sessionId must fail 409");
     assert!(matches!(
@@ -318,6 +362,7 @@ fn p1_1_triage_accept_conflict_actions_skip_join_queue_force() {
         .accept_triage_inbox_item(
             &join_item_id,
             &json!({ "conflict": { "action": "join", "sessionId": active_102.id } }),
+            af_desk_db::UsageInitiatorKind::Unknown,
         )
         .expect("join active session");
     assert_eq!(join_res["item"]["status"], "resolved");
@@ -333,7 +378,13 @@ fn p1_1_triage_accept_conflict_actions_skip_join_queue_force() {
     );
 
     let (report_join_missing, _) = db
-        .report_triage_ready("proj-1", 103, "Join missing", &json!({ "summary": "M" }))
+        .report_triage_ready(
+            "proj-1",
+            103,
+            "Join missing",
+            &json!({ "summary": "M" }),
+            af_desk_db::UsageInitiatorKind::Unknown,
+        )
         .expect("report join missing");
     let join_missing_id = report_join_missing["item"]["id"]
         .as_str()
@@ -347,6 +398,7 @@ fn p1_1_triage_accept_conflict_actions_skip_join_queue_force() {
         .accept_triage_inbox_item(
             &join_missing_id,
             &json!({ "conflict": { "action": "join" } }),
+            af_desk_db::UsageInitiatorKind::Unknown,
         )
         .expect_err("join with no active session must fail cleanly");
     assert!(matches!(
@@ -364,7 +416,13 @@ fn p1_1_triage_accept_conflict_actions_skip_join_queue_force() {
     );
 
     let (report_wait, _) = db
-        .report_triage_ready("proj-1", 104, "Wait issue", &json!({ "summary": "W" }))
+        .report_triage_ready(
+            "proj-1",
+            104,
+            "Wait issue",
+            &json!({ "summary": "W" }),
+            af_desk_db::UsageInitiatorKind::Unknown,
+        )
         .expect("report wait");
     let wait_item_id = report_wait["item"]["id"]
         .as_str()
@@ -374,13 +432,20 @@ fn p1_1_triage_accept_conflict_actions_skip_join_queue_force() {
         .accept_triage_inbox_item(
             &wait_item_id,
             &json!({ "conflict": { "resolution": "wait" } }),
+            af_desk_db::UsageInitiatorKind::Unknown,
         )
         .expect("wait resolution queues session");
     assert_eq!(wait_res["start"]["status"], "queued");
     assert_eq!(wait_res["start"]["session"]["status"], "queued");
 
     let (report_force, _) = db
-        .report_triage_ready("proj-1", 105, "Force issue", &json!({ "summary": "F" }))
+        .report_triage_ready(
+            "proj-1",
+            105,
+            "Force issue",
+            &json!({ "summary": "F" }),
+            af_desk_db::UsageInitiatorKind::Unknown,
+        )
         .expect("report force");
     let force_item_id = report_force["item"]["id"]
         .as_str()
@@ -395,7 +460,11 @@ fn p1_1_triage_accept_conflict_actions_skip_join_queue_force() {
         json!({ "conflict": { "action": "force", "reason": "   " } }),
     ] {
         let err = db
-            .accept_triage_inbox_item(&force_item_id, &bad_force)
+            .accept_triage_inbox_item(
+                &force_item_id,
+                &bad_force,
+                af_desk_db::UsageInitiatorKind::Unknown,
+            )
             .expect_err("force without reason must fail 400");
         assert!(matches!(
             err,
@@ -415,6 +484,7 @@ fn p1_1_triage_accept_conflict_actions_skip_join_queue_force() {
         .accept_triage_inbox_item(
             &force_item_id,
             &json!({ "conflict": { "action": "force", "reason": "Urgent hotfix" } }),
+            af_desk_db::UsageInitiatorKind::Unknown,
         )
         .expect("force starts session");
     assert_eq!(force_res["item"]["resolution"]["decision"], "force");

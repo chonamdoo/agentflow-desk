@@ -1603,11 +1603,7 @@ fn prepare_chat_turn(
         (_, BotChatOrigin::Routine) => af_protocol::policy::ElevationGrant::Absent,
         _ => af_protocol::policy::ElevationGrant::Owner,
     };
-    let initiator_kind = match (direct, &origin) {
-        (Some(actor), _) => UsageInitiatorKind::from_grant(actor),
-        (_, BotChatOrigin::Routine) => UsageInitiatorKind::OwnerRoutine,
-        _ => UsageInitiatorKind::Unknown,
-    };
+    let initiator_kind = direct.map_or(UsageInitiatorKind::Unknown, UsageInitiatorKind::from_grant);
     let conversation_id = result["conversationId"]
         .as_str()
         .expect("stored conversation id");

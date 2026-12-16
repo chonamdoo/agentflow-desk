@@ -812,12 +812,15 @@ mod tests {
             }))
             .expect("create project");
         let (sess, _) = db
-            .create_session(&json!({
-                "projectId": proj.id,
-                "role": "agent",
-                "provider": "claude",
-                "cwd": format!("/tmp/recall-unit-{slug}")
-            }))
+            .create_session(
+                &json!({
+                    "projectId": proj.id,
+                    "role": "agent",
+                    "provider": "claude",
+                    "cwd": format!("/tmp/recall-unit-{slug}")
+                }),
+                crate::write_usage::UsageInitiatorKind::Unknown,
+            )
             .expect("create session");
         (proj.id, sess.id)
     }
@@ -935,12 +938,15 @@ mod tests {
         let db = open_db();
         let (proj_a, sess_a1) = seed_project_and_session(&db, "scope-a");
         let (sess_a2, _) = db
-            .create_session(&json!({
-                "projectId": proj_a,
-                "role": "agent",
-                "provider": "claude",
-                "cwd": "/tmp/recall-unit-scope-a"
-            }))
+            .create_session(
+                &json!({
+                    "projectId": proj_a,
+                    "role": "agent",
+                    "provider": "claude",
+                    "cwd": "/tmp/recall-unit-scope-a"
+                }),
+                crate::write_usage::UsageInitiatorKind::Unknown,
+            )
             .expect("sess a2");
         let (_proj_b, sess_b1) = seed_project_and_session(&db, "scope-b");
 
@@ -1104,19 +1110,25 @@ mod tests {
     fn projectless_sessions_allow_same_session_but_deny_cross_session_quotes() {
         let db = open_db();
         let (sess_1, _) = db
-            .create_session(&json!({
-                "role": "orchestrator",
-                "provider": "claude",
-                "cwd": "/tmp/recall-unit-projless-1"
-            }))
+            .create_session(
+                &json!({
+                    "role": "orchestrator",
+                    "provider": "claude",
+                    "cwd": "/tmp/recall-unit-projless-1"
+                }),
+                crate::write_usage::UsageInitiatorKind::Unknown,
+            )
             .expect("projless 1");
         let (sess_2, _) = db
-            .create_session(&json!({
-                "role": "agent",
-                "sessionMode": "general",
-                "provider": "claude",
-                "cwd": "/tmp/recall-unit-projless-2"
-            }))
+            .create_session(
+                &json!({
+                    "role": "agent",
+                    "sessionMode": "general",
+                    "provider": "claude",
+                    "cwd": "/tmp/recall-unit-projless-2"
+                }),
+                crate::write_usage::UsageInitiatorKind::Unknown,
+            )
             .expect("projless 2");
 
         let created = db

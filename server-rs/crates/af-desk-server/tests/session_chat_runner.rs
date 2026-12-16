@@ -690,18 +690,24 @@ fn desk_db_open_repairs_orphaned_running_turns_and_decodes_legacy_messages_item(
 
     let db = DeskDb::open(&db_path, Some(&mig)).expect("open db");
     let (s_run, _) = db
-        .create_session(&json!({
-            "projectId": "proj-orphan",
-            "status": "running",
-            "cwd": "/tmp"
-        }))
+        .create_session(
+            &json!({
+                "projectId": "proj-orphan",
+                "status": "running",
+                "cwd": "/tmp"
+            }),
+            af_desk_db::UsageInitiatorKind::Unknown,
+        )
         .expect("create running session");
     let (s_start, _) = db
-        .create_session(&json!({
-            "projectId": "proj-orphan",
-            "status": "starting",
-            "cwd": "/tmp"
-        }))
+        .create_session(
+            &json!({
+                "projectId": "proj-orphan",
+                "status": "starting",
+                "cwd": "/tmp"
+            }),
+            af_desk_db::UsageInitiatorKind::Unknown,
+        )
         .expect("create starting session");
 
     db.with_conn(|conn| {
@@ -2764,10 +2770,13 @@ async fn resume_recovery_executes_persisted_queued_turns_after_restart() {
     let db_path = data_dir.join("agentflow.db");
     let db = DeskDb::open(&db_path, Some(&migrations_dir())).expect("open seeded db");
     let (sess, _) = db
-        .create_session(&json!({
-            "provider": "claude",
-            "cwd": repo_dir.display().to_string()
-        }))
+        .create_session(
+            &json!({
+                "provider": "claude",
+                "cwd": repo_dir.display().to_string()
+            }),
+            af_desk_db::UsageInitiatorKind::Unknown,
+        )
         .expect("create seeded session");
     let t1 = db
         .append_session_turn_message(
@@ -2880,10 +2889,13 @@ async fn db_first_queue_executes_recovered_and_newly_queued_turns_in_strict_orde
     let db_path = data_dir.join("agentflow.db");
     let db = DeskDb::open(&db_path, Some(&migrations_dir())).expect("open seeded db");
     let (sess, _) = db
-        .create_session(&json!({
-            "provider": "claude",
-            "cwd": repo_dir.display().to_string()
-        }))
+        .create_session(
+            &json!({
+                "provider": "claude",
+                "cwd": repo_dir.display().to_string()
+            }),
+            af_desk_db::UsageInitiatorKind::Unknown,
+        )
         .expect("create seeded session");
     let ta = db
         .append_session_turn_message(

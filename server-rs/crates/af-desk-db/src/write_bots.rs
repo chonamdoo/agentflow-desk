@@ -2698,6 +2698,12 @@ impl DeskDb {
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(ToString::to_string);
+        let initiator_kind = crate::write_usage::UsageInitiatorKind::parse(
+            input
+                .get("initiatorKind")
+                .and_then(Value::as_str)
+                .unwrap_or_default(),
+        );
         let explicit_deep_drill = input.get("deepDrill").and_then(Value::as_bool);
         let now = now_millis();
         let step_id = new_uuid();
@@ -2911,6 +2917,7 @@ impl DeskDb {
                             "deepDrill": explicit_deep_drill,
                             "workflowId": resolved_workflow_id,
                             "triggerSource": trigger_source,
+                            "initiatorKind": initiator_kind.as_str(),
                         });
                         if let Ok(encoded) = serde_json::to_string(&saved_input) {
                             tx.execute(
@@ -7455,7 +7462,14 @@ impl DeskDb {
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
                     .map(ToString::to_string);
+                let initiator_kind = crate::write_usage::UsageInitiatorKind::parse(
+                    saved_input
+                        .get("initiatorKind")
+                        .and_then(Value::as_str)
+                        .unwrap_or_default(),
+                );
                 ready.push(json!({
+                    "initiatorKind": initiator_kind.as_str(),
                     "runId": run_id,
                     "botId": bot_id,
                     "routineId": canonical_rid,
@@ -11981,10 +11995,16 @@ mod bot_name_dedup_tests {
             .expect("create outbound approval");
 
         let (normal_sess, _) = db
-            .create_session(&json!({ "provider": "claude", "cwd": "/tmp" }))
+            .create_session(
+                &json!({ "provider": "claude", "cwd": "/tmp" }),
+                crate::write_usage::UsageInitiatorKind::Unknown,
+            )
             .expect("create normal session");
         let (af_sess, _) = db
-            .create_session(&json!({ "provider": "claude", "cwd": "/tmp" }))
+            .create_session(
+                &json!({ "provider": "claude", "cwd": "/tmp" }),
+                crate::write_usage::UsageInitiatorKind::Unknown,
+            )
             .expect("create af session");
         db.with_write_tx(|tx| {
             tx.execute(

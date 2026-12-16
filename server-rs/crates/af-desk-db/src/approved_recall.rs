@@ -1024,7 +1024,10 @@ mod tests {
                 dst.insert(k.clone(), v.clone());
             }
         }
-        db.create_session(&body).expect("create session").0.id
+        db.create_session(&body, crate::write_usage::UsageInitiatorKind::Unknown)
+            .expect("create session")
+            .0
+            .id
     }
 
     fn owner_message(db: &DeskDb, sid: &str, text: &str) -> (String, String) {

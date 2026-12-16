@@ -849,7 +849,10 @@ async fn mcp_tools_list_filters_by_caller_scope() {
         .expect("create bot");
     let bot_id = bot["botId"].as_str().expect("botId").to_string();
     let (sess, _) = db
-        .create_session(&json!({ "provider": "claude", "role": "worker", "cwd": "/tmp" }))
+        .create_session(
+            &json!({ "provider": "claude", "role": "worker", "cwd": "/tmp" }),
+            af_desk_db::UsageInitiatorKind::Unknown,
+        )
         .expect("create sess");
     db.issue_mcp_token("spec-bot-tok", "bot", &bot_id, None)
         .expect("bot tok");
@@ -1231,10 +1234,16 @@ async fn mcp_session_work_items_enforce_per_session_scope_and_host_only_terminal
     )
     .expect("open db");
     let (sess_a, _) = db
-        .create_session(&json!({ "provider": "claude", "role": "worker", "cwd": "/tmp" }))
+        .create_session(
+            &json!({ "provider": "claude", "role": "worker", "cwd": "/tmp" }),
+            af_desk_db::UsageInitiatorKind::Unknown,
+        )
         .expect("sess a");
     let (sess_b, _) = db
-        .create_session(&json!({ "provider": "claude", "role": "worker", "cwd": "/tmp" }))
+        .create_session(
+            &json!({ "provider": "claude", "role": "worker", "cwd": "/tmp" }),
+            af_desk_db::UsageInitiatorKind::Unknown,
+        )
         .expect("sess b");
     db.issue_mcp_token(
         "wi-sess-a-tok",

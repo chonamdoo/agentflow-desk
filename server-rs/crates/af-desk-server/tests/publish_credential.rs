@@ -597,12 +597,15 @@ async fn refuses_startup_when_credential_inside_forbidden_roots_or_git_repo_incl
         }))
         .expect("create project");
     let (session, _) = db
-        .create_session(&json!({
-            "projectId": project.id,
-            "provider": "codex",
-            "cwd": db_wt_dir.display().to_string(),
-            "title": "Guard Session",
-        }))
+        .create_session(
+            &json!({
+                "projectId": project.id,
+                "provider": "codex",
+                "cwd": db_wt_dir.display().to_string(),
+                "title": "Guard Session",
+            }),
+            af_desk_db::UsageInitiatorKind::Unknown,
+        )
         .expect("create session");
     db.close().expect("close db");
 

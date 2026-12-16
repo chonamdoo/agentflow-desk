@@ -319,26 +319,32 @@ mod tests {
         let db =
             DeskDb::open_in_memory(Some(&crate::test_support::migrations_dir())).expect("open db");
         let (source, _) = db
-            .create_session(&json!({
-                "role": "agent",
-                "provider": "codex",
-                "purpose": "Source session",
-                "cwd": "/tmp/c56-review-src"
-            }))
+            .create_session(
+                &json!({
+                    "role": "agent",
+                    "provider": "codex",
+                    "purpose": "Source session",
+                    "cwd": "/tmp/c56-review-src"
+                }),
+                crate::write_usage::UsageInitiatorKind::Unknown,
+            )
             .expect("create source");
         let (review, _) = db
-            .create_session(&json!({
-                "role": "agent",
-                "provider": "claude",
-                "purpose": "Review round 1",
-                "autonomy": "read_only",
-                "cwd": "/tmp/c56-review-r1",
-                "forkedFrom": {
-                    "sessionId": source.id,
-                    "kind": "review",
-                    "reviewedSha": "1".repeat(40)
-                }
-            }))
+            .create_session(
+                &json!({
+                    "role": "agent",
+                    "provider": "claude",
+                    "purpose": "Review round 1",
+                    "autonomy": "read_only",
+                    "cwd": "/tmp/c56-review-r1",
+                    "forkedFrom": {
+                        "sessionId": source.id,
+                        "kind": "review",
+                        "reviewedSha": "1".repeat(40)
+                    }
+                }),
+                crate::write_usage::UsageInitiatorKind::Unknown,
+            )
             .expect("create review");
         let root_thread = review.root_thread_id.clone().expect("root thread");
         let turn1 = db
@@ -427,18 +433,21 @@ mod tests {
         assert!(after_interrupt[0].summary.contains("REQUEST_CHANGES"));
 
         let (aborted_only, _) = db
-            .create_session(&json!({
-                "role": "agent",
-                "provider": "claude",
-                "purpose": "Interrupted first turn review",
-                "autonomy": "read_only",
-                "cwd": "/tmp/c56-review-aborted",
-                "forkedFrom": {
-                    "sessionId": source.id,
-                    "kind": "review",
-                    "reviewedSha": "2".repeat(40)
-                }
-            }))
+            .create_session(
+                &json!({
+                    "role": "agent",
+                    "provider": "claude",
+                    "purpose": "Interrupted first turn review",
+                    "autonomy": "read_only",
+                    "cwd": "/tmp/c56-review-aborted",
+                    "forkedFrom": {
+                        "sessionId": source.id,
+                        "kind": "review",
+                        "reviewedSha": "2".repeat(40)
+                    }
+                }),
+                crate::write_usage::UsageInitiatorKind::Unknown,
+            )
             .expect("create aborted-only review");
         let aborted_turn = db
             .append_session_turn_message(

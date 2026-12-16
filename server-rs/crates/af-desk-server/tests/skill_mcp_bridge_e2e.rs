@@ -101,13 +101,16 @@ fn open_test_db_with_session(
         }))
         .expect("create project");
     let (session, _) = db
-        .create_session(&json!({
-            "projectId": project.id,
-            "role": "worker",
-            "title": "skill-mcp test",
-            "provider": provider,
-            "permissionMode": "supervised",
-        }))
+        .create_session(
+            &json!({
+                "projectId": project.id,
+                "role": "worker",
+                "title": "skill-mcp test",
+                "provider": provider,
+                "permissionMode": "supervised",
+            }),
+            af_desk_db::UsageInitiatorKind::Unknown,
+        )
         .expect("create session");
     (db, session)
 }

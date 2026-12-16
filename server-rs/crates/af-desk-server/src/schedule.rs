@@ -4,6 +4,7 @@ use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use af_desk_db::DeskDb;
+use af_desk_db::UsageInitiatorKind;
 use af_desk_db::migrate::DbError;
 use af_desk_db::write::now_millis;
 use af_desk_db::{read_automations_enabled, read_settings_json, read_worktrees_settings};
@@ -2645,6 +2646,7 @@ pub(crate) async fn dispatch_bot_routine_run(
     bot_id: String,
     routine_id: String,
     prompt_override: Option<String>,
+    initiator_kind: UsageInitiatorKind,
 ) -> Result<Value, DbError> {
     let gate = crate::power_gate::test_power_state_file_from_env()
         .and_then(|_| runtime.state.power_gate())
@@ -2654,7 +2656,15 @@ pub(crate) async fn dispatch_bot_routine_run(
                 .ok()
                 .map(|lease| BeforeDeliveryGate::new(Arc::clone(&pg), lease))
         });
-    dispatch_bot_routine_run_inner(runtime, bot_id, routine_id, prompt_override, gate).await
+    dispatch_bot_routine_run_inner(
+        runtime,
+        bot_id,
+        routine_id,
+        prompt_override,
+        gate,
+        initiator_kind,
+    )
+    .await
 }
 
 pub(crate) async fn dispatch_bot_routine_run_inner(
@@ -2663,6 +2673,7 @@ pub(crate) async fn dispatch_bot_routine_run_inner(
     routine_id: String,
     prompt_override: Option<String>,
     gate: Option<BeforeDeliveryGate>,
+    initiator_kind: UsageInitiatorKind,
 ) -> Result<Value, DbError> {
     dispatch_bot_routine_run_with_source(
         runtime,
@@ -2671,6 +2682,7 @@ pub(crate) async fn dispatch_bot_routine_run_inner(
         prompt_override,
         gate,
         "manual",
+        initiator_kind,
     )
     .await
 }
@@ -2682,6 +2694,7 @@ pub(crate) async fn dispatch_bot_routine_run_with_source(
     prompt_override: Option<String>,
     gate: Option<BeforeDeliveryGate>,
     trigger_source: &str,
+    initiator_kind: UsageInitiatorKind,
 ) -> Result<Value, DbError> {
     let db_ref = Arc::clone(&runtime.db);
     let shadow_data_dir = runtime.data_dir.clone();
@@ -2797,6 +2810,7 @@ pub(crate) async fn dispatch_bot_routine_run_with_source(
                 "overlapPolicy": overlap_policy,
                 "workflowId": workflow_id,
                 "triggerSource": source_owned,
+                "initiatorKind": initiator_kind.as_str(),
             }),
         )?;
         let wf_run_id = run
@@ -2890,6 +2904,7 @@ pub(crate) async fn dispatch_bot_routine_run_with_source(
                 initially_queued,
                 authorized_estop_epoch,
                 gate,
+                initiator_kind,
             },
             active_guard,
         ));
@@ -2910,6 +2925,7 @@ struct DispatchedRoutineRun {
     initially_queued: bool,
     authorized_estop_epoch: i64,
     gate: Option<BeforeDeliveryGate>,
+    initiator_kind: UsageInitiatorKind,
 }
 
 async fn finish_routine_run(
@@ -3118,6 +3134,7 @@ async fn execute_dispatched_routine_run(
         initially_queued: _,
         authorized_estop_epoch,
         gate,
+        initiator_kind,
     } = spec;
     if let Some(ref g) = gate
         && let Err(reason) = g.revalidate().await
@@ -3183,7 +3200,8 @@ async fn execute_dispatched_routine_run(
     .await;
 
     let turn = match prepared {
-        Ok((_, Some(turn))) => {
+        Ok((_, Some(mut turn))) => {
+            turn.initiator_kind = initiator_kind;
             sync_db_events_and_notify(&runtime.db, &runtime.realtime).await;
             turn
         }
@@ -3382,6 +3400,12 @@ pub async fn run_routine_scheduler_tick(
                     initially_queued: false,
                     authorized_estop_epoch,
                     gate: Some(BeforeDeliveryGate::new(Arc::clone(power_gate), lease)),
+                    initiator_kind: UsageInitiatorKind::parse(
+                        candidate
+                            .get("initiatorKind")
+                            .and_then(Value::as_str)
+                            .unwrap_or_default(),
+                    ),
                 },
                 active_guard,
             ));
@@ -3435,6 +3459,7 @@ pub async fn run_routine_scheduler_tick(
             Some(slot.prompt),
             Some(BeforeDeliveryGate::new(Arc::clone(power_gate), lease)),
             &slot.trigger_source,
+            UsageInitiatorKind::OwnerRoutine,
         )
         .await
         .is_ok()
@@ -3967,6 +3992,7 @@ mod tests {
             due[0].bot_id.clone(),
             due[0].routine_id.clone(),
             Some(due[0].prompt.clone()),
+            af_desk_db::UsageInitiatorKind::Unknown,
         )
         .await
         .expect("dispatch run");
@@ -4108,10 +4134,15 @@ mod tests {
             realtime: Arc::clone(&realtime),
             data_dir: dir.clone(),
         };
-        let run =
-            dispatch_bot_routine_run(runtime, bot_id.clone(), "rt-perm-guard".to_string(), None)
-                .await
-                .expect("dispatch routine run");
+        let run = dispatch_bot_routine_run(
+            runtime,
+            bot_id.clone(),
+            "rt-perm-guard".to_string(),
+            None,
+            af_desk_db::UsageInitiatorKind::Unknown,
+        )
+        .await
+        .expect("dispatch routine run");
         let run_id = run["runId"].as_str().expect("runId").to_string();
 
         let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
@@ -4306,10 +4337,15 @@ mod tests {
             realtime: Arc::clone(&realtime),
             data_dir: dir.clone(),
         };
-        let run =
-            dispatch_bot_routine_run(runtime, bot_id.clone(), "rt-deep-compare".to_string(), None)
-                .await
-                .expect("dispatch");
+        let run = dispatch_bot_routine_run(
+            runtime,
+            bot_id.clone(),
+            "rt-deep-compare".to_string(),
+            None,
+            af_desk_db::UsageInitiatorKind::Unknown,
+        )
+        .await
+        .expect("dispatch");
         let run_id = run["runId"].as_str().expect("runId").to_string();
 
         let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
@@ -4829,6 +4865,7 @@ mod tests {
             "every-15m".to_string(),
             Some("Should defer".to_string()),
             Some(BeforeDeliveryGate::new(Arc::clone(&power_gate), lease)),
+            af_desk_db::UsageInitiatorKind::Unknown,
         )
         .await
         .expect("dispatch gated run");
@@ -5193,6 +5230,7 @@ mod tests {
                 initially_queued: true,
                 authorized_estop_epoch: db.get_estop_epoch().expect("estop epoch"),
                 gate: Some(BeforeDeliveryGate::new(Arc::clone(&power_gate), lease)),
+                initiator_kind: af_desk_db::UsageInitiatorKind::OwnerRoutine,
             },
             guard1,
         )
@@ -5241,6 +5279,7 @@ mod tests {
                 initially_queued: true,
                 authorized_estop_epoch: db.get_estop_epoch().expect("estop epoch"),
                 gate: Some(BeforeDeliveryGate::new(Arc::clone(&power_gate), lease2)),
+                initiator_kind: af_desk_db::UsageInitiatorKind::OwnerRoutine,
             },
             guard2,
         );

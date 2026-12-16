@@ -466,13 +466,16 @@ async fn estop_sweep_interrupts_running_desk_turns_and_leaves_af_bound_sessions_
     );
 
     let (af_sess, _) = db
-        .create_session(&json!({
-            "title": "Coding AF Session",
-            "provider": "claude",
-            "model": "claude-sonnet-4-6",
-            "autonomy": "read_only",
-            "cwd": fx.repo.display().to_string(),
-        }))
+        .create_session(
+            &json!({
+                "title": "Coding AF Session",
+                "provider": "claude",
+                "model": "claude-sonnet-4-6",
+                "autonomy": "read_only",
+                "cwd": fx.repo.display().to_string(),
+            }),
+            af_desk_db::UsageInitiatorKind::Unknown,
+        )
         .expect("create session for af bind");
     db.with_write_tx(|tx| {
         tx.execute(
@@ -1637,10 +1640,13 @@ mod c19_estop_hold_resume {
         assert_eq!(outbound_rec.send_status, "pending");
 
         let (sess, _) = db
-            .create_session(&json!({
-                "provider": "claude",
-                "cwd": repo_dir.to_string_lossy(),
-            }))
+            .create_session(
+                &json!({
+                    "provider": "claude",
+                    "cwd": repo_dir.to_string_lossy(),
+                }),
+                af_desk_db::UsageInitiatorKind::Unknown,
+            )
             .expect("create session");
         let tool_hash = compute_tool_action_hash(
             &sess.id,
@@ -2039,10 +2045,13 @@ mod c19_estop_hold_resume {
         let srv = RunningServer::start_in(&root, "bh-1", HostMode::Normal).await;
         let db = srv.db();
         let (sess, _) = db
-            .create_session(&json!({
-                "provider": "codex",
-                "cwd": repo_dir.to_string_lossy(),
-            }))
+            .create_session(
+                &json!({
+                    "provider": "codex",
+                    "cwd": repo_dir.to_string_lossy(),
+                }),
+                af_desk_db::UsageInitiatorKind::Unknown,
+            )
             .expect("session");
         let hash = compute_tool_action_hash(
             &sess.id,
@@ -2117,10 +2126,13 @@ mod c19_estop_hold_resume {
         let srv = RunningServer::start_in(&root, "tapp-epoch", HostMode::Normal).await;
         let db = srv.db();
         let (sess, _) = db
-            .create_session(&json!({
-                "provider": "claude",
-                "cwd": repo_dir.to_string_lossy(),
-            }))
+            .create_session(
+                &json!({
+                    "provider": "claude",
+                    "cwd": repo_dir.to_string_lossy(),
+                }),
+                af_desk_db::UsageInitiatorKind::Unknown,
+            )
             .expect("create session");
 
         let ctx = TurnToolApprovalContext {
@@ -2211,10 +2223,13 @@ mod c19_estop_hold_resume {
         let srv = RunningServer::start_in(&root, "af-estop-tapp", HostMode::Normal).await;
         let db = srv.db();
         let (sess, _) = db
-            .create_session(&json!({
-                "provider": "claude",
-                "cwd": repo_dir.to_string_lossy(),
-            }))
+            .create_session(
+                &json!({
+                    "provider": "claude",
+                    "cwd": repo_dir.to_string_lossy(),
+                }),
+                af_desk_db::UsageInitiatorKind::Unknown,
+            )
             .expect("create session");
         db.with_write_tx(|tx| {
             tx.execute(
@@ -2369,10 +2384,13 @@ mod c19_estop_hold_resume {
             .expect("create automation");
 
         let (sched_sess, _) = db
-            .create_session(&json!({
-                "provider": "claude",
-                "cwd": repo_dir.to_string_lossy(),
-            }))
+            .create_session(
+                &json!({
+                    "provider": "claude",
+                    "cwd": repo_dir.to_string_lossy(),
+                }),
+                af_desk_db::UsageInitiatorKind::Unknown,
+            )
             .expect("create sched session");
         assert!(sched_sess.project_id.is_none());
         db.create_automation_run_with_details(AutomationRunSpec {
@@ -2387,11 +2405,14 @@ mod c19_estop_hold_resume {
         .expect("create sched run");
 
         let (manual_sess, _) = db
-            .create_session(&json!({
-                "provider": "claude",
-                "cwd": repo_dir.to_string_lossy(),
-                "projectId": proj.id,
-            }))
+            .create_session(
+                &json!({
+                    "provider": "claude",
+                    "cwd": repo_dir.to_string_lossy(),
+                    "projectId": proj.id,
+                }),
+                af_desk_db::UsageInitiatorKind::Unknown,
+            )
             .expect("create manual session");
         db.create_automation_run_with_details(AutomationRunSpec {
             automation_id: &auto.id,
@@ -2531,10 +2552,13 @@ mod c19_estop_hold_resume {
             .expect("create outbound approval");
 
         let (sess, _) = db
-            .create_session(&json!({
-                "provider": "claude",
-                "cwd": repo_dir.to_string_lossy(),
-            }))
+            .create_session(
+                &json!({
+                    "provider": "claude",
+                    "cwd": repo_dir.to_string_lossy(),
+                }),
+                af_desk_db::UsageInitiatorKind::Unknown,
+            )
             .expect("create session");
         let ctx = TurnToolApprovalContext {
             broker: Arc::clone(&srv.state.batch3_state.tool_approvals),
@@ -2664,11 +2688,14 @@ mod c19_estop_hold_resume {
             }))
             .expect("create automation");
         let (sess, _) = db
-            .create_session(&json!({
-                "provider": "claude",
-                "cwd": repo_dir.to_string_lossy(),
-                "projectId": proj.id,
-            }))
+            .create_session(
+                &json!({
+                    "provider": "claude",
+                    "cwd": repo_dir.to_string_lossy(),
+                    "projectId": proj.id,
+                }),
+                af_desk_db::UsageInitiatorKind::Unknown,
+            )
             .expect("create session");
         db.create_automation_run_with_details(AutomationRunSpec {
             automation_id: &auto.id,

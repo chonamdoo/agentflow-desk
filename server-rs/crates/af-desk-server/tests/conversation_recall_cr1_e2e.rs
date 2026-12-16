@@ -3050,13 +3050,16 @@ async fn cr1_r2_af_aliased_project_id_bidirectional_search_source_and_role_filte
             .to_string();
 
         let (non_wire_sess, _) = db
-            .create_session(&json!({
-                "projectId": storage_proj_id,
-                "role": "agent",
-                "provider": "claude",
-                "title": "Bot Internal Session",
-                "cwd": repo.display().to_string(),
-            }))
+            .create_session(
+                &json!({
+                    "projectId": storage_proj_id,
+                    "role": "agent",
+                    "provider": "claude",
+                    "title": "Bot Internal Session",
+                    "cwd": repo.display().to_string(),
+                }),
+                af_desk_db::UsageInitiatorKind::Unknown,
+            )
             .expect("create non-wire session");
         let non_wire_msg = db
             .append_session_turn_message(
@@ -3177,43 +3180,58 @@ async fn cr1_issue_1506_mobile_allowed_project_ids_scope_and_pre_validation_audi
             }))
             .expect("proj b");
         let (sa1, _) = db
-            .create_session(&json!({
-                "projectId": pa.id,
-                "role": "agent",
-                "provider": "claude",
-                "cwd": proj_a_dir.display().to_string()
-            }))
+            .create_session(
+                &json!({
+                    "projectId": pa.id,
+                    "role": "agent",
+                    "provider": "claude",
+                    "cwd": proj_a_dir.display().to_string()
+                }),
+                af_desk_db::UsageInitiatorKind::Unknown,
+            )
             .expect("sa1");
         let (sa2, _) = db
-            .create_session(&json!({
-                "projectId": pa.id,
-                "role": "agent",
-                "provider": "claude",
-                "cwd": proj_a_dir.display().to_string()
-            }))
+            .create_session(
+                &json!({
+                    "projectId": pa.id,
+                    "role": "agent",
+                    "provider": "claude",
+                    "cwd": proj_a_dir.display().to_string()
+                }),
+                af_desk_db::UsageInitiatorKind::Unknown,
+            )
             .expect("sa2");
         let (sb1, _) = db
-            .create_session(&json!({
-                "projectId": pb.id,
-                "role": "agent",
-                "provider": "claude",
-                "cwd": proj_b_dir.display().to_string()
-            }))
+            .create_session(
+                &json!({
+                    "projectId": pb.id,
+                    "role": "agent",
+                    "provider": "claude",
+                    "cwd": proj_b_dir.display().to_string()
+                }),
+                af_desk_db::UsageInitiatorKind::Unknown,
+            )
             .expect("sb1");
         let (sb2, _) = db
-            .create_session(&json!({
-                "projectId": pb.id,
-                "role": "agent",
-                "provider": "claude",
-                "cwd": proj_b_dir.display().to_string()
-            }))
+            .create_session(
+                &json!({
+                    "projectId": pb.id,
+                    "role": "agent",
+                    "provider": "claude",
+                    "cwd": proj_b_dir.display().to_string()
+                }),
+                af_desk_db::UsageInitiatorKind::Unknown,
+            )
             .expect("sb2");
         let (snone, _) = db
-            .create_session(&json!({
-                "role": "orchestrator",
-                "provider": "claude",
-                "cwd": proj_a_dir.display().to_string()
-            }))
+            .create_session(
+                &json!({
+                    "role": "orchestrator",
+                    "provider": "claude",
+                    "cwd": proj_a_dir.display().to_string()
+                }),
+                af_desk_db::UsageInitiatorKind::Unknown,
+            )
             .expect("snone");
         let ta = db
             .append_session_turn_message(
@@ -3569,13 +3587,16 @@ async fn cr1_r2_live_af_projector_preserves_registered_alias_mapping_across_star
             .expect("create stored project");
         assert_ne!(proj.id, af_public_id);
         let (agent_sess, _) = db
-            .create_session(&json!({
-                "projectId": proj.id,
-                "role": "agent",
-                "provider": "claude",
-                "title": "Live Aliased Agent Session",
-                "cwd": repo.display().to_string(),
-            }))
+            .create_session(
+                &json!({
+                    "projectId": proj.id,
+                    "role": "agent",
+                    "provider": "claude",
+                    "title": "Live Aliased Agent Session",
+                    "cwd": repo.display().to_string(),
+                }),
+                af_desk_db::UsageInitiatorKind::Unknown,
+            )
             .expect("create agent session");
         let agent_msg = db
             .append_session_turn_message(
@@ -3591,13 +3612,16 @@ async fn cr1_r2_live_af_projector_preserves_registered_alias_mapping_across_star
             .to_string();
 
         let (non_wire_sess, _) = db
-            .create_session(&json!({
-                "projectId": proj.id,
-                "role": "agent",
-                "provider": "claude",
-                "title": "Live Bot Internal Session",
-                "cwd": repo.display().to_string(),
-            }))
+            .create_session(
+                &json!({
+                    "projectId": proj.id,
+                    "role": "agent",
+                    "provider": "claude",
+                    "title": "Live Bot Internal Session",
+                    "cwd": repo.display().to_string(),
+                }),
+                af_desk_db::UsageInitiatorKind::Unknown,
+            )
             .expect("create non-wire session");
         let non_wire_msg = db
             .append_session_turn_message(

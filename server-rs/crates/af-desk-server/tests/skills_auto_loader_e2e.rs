@@ -195,12 +195,15 @@ async fn all_three_harnesses_inject_pinned_auto_skills_offline_with_empty_db_and
             }))
             .expect("create project");
         let (session, _) = db
-            .create_session(&json!({
-                "projectId": proj.id,
-                "provider": provider,
-                "role": "worker",
-                "cwd": env.workspace.display().to_string(),
-            }))
+            .create_session(
+                &json!({
+                    "projectId": proj.id,
+                    "provider": provider,
+                    "role": "worker",
+                    "cwd": env.workspace.display().to_string(),
+                }),
+                af_desk_db::UsageInitiatorKind::Unknown,
+            )
             .expect("create session");
 
         let prepared = prepare_session_turn_context(
@@ -389,7 +392,7 @@ async fn desk_merges_owner_pins_without_duplicates_switches_to_code_review_and_r
                 "pinnedSkills": ["android-clean-architecture", "security-audit", "android-clean-architecture"],
                 "maxAutoSkills": 5
             }
-        }))
+        }), af_desk_db::UsageInitiatorKind::Unknown)
         .expect("pinned session");
 
     let pinned_prepared = prepare_session_turn_context(
@@ -437,13 +440,16 @@ async fn desk_merges_owner_pins_without_duplicates_switches_to_code_review_and_r
     );
 
     let (review_sess, _) = db
-        .create_session(&json!({
-            "projectId": proj.id,
-            "provider": "codex",
-            "role": "worker",
-            "purpose": "code review",
-            "cwd": env.workspace.display().to_string(),
-        }))
+        .create_session(
+            &json!({
+                "projectId": proj.id,
+                "provider": "codex",
+                "role": "worker",
+                "purpose": "code review",
+                "cwd": env.workspace.display().to_string(),
+            }),
+            af_desk_db::UsageInitiatorKind::Unknown,
+        )
         .expect("review session");
     let (review_inst, review_receipts) = resolve_session_turn_instructions_with_receipts(
         &db,
@@ -467,13 +473,16 @@ async fn desk_merges_owner_pins_without_duplicates_switches_to_code_review_and_r
     assert!(review_receipts.iter().any(|r| r.slug == "code-review"));
 
     let (opt_out_coding_sess, _) = db
-        .create_session(&json!({
-            "projectId": proj.id,
-            "provider": "agy",
-            "role": "worker",
-            "cwd": env.workspace.display().to_string(),
-            "startMeta": { "autoSkills": false }
-        }))
+        .create_session(
+            &json!({
+                "projectId": proj.id,
+                "provider": "agy",
+                "role": "worker",
+                "cwd": env.workspace.display().to_string(),
+                "startMeta": { "autoSkills": false }
+            }),
+            af_desk_db::UsageInitiatorKind::Unknown,
+        )
         .expect("opt-out coding session");
     let (opt_out_coding_inst, opt_out_coding_receipts) =
         resolve_session_turn_instructions_with_receipts(
@@ -500,13 +509,16 @@ async fn desk_merges_owner_pins_without_duplicates_switches_to_code_review_and_r
     );
 
     let (opt_out_general_sess, _) = db
-        .create_session(&json!({
-            "projectId": proj.id,
-            "provider": "agy",
-            "role": "worker",
-            "cwd": env.workspace.display().to_string(),
-            "startMeta": { "autoSkills": false, "taskKind": "general" }
-        }))
+        .create_session(
+            &json!({
+                "projectId": proj.id,
+                "provider": "agy",
+                "role": "worker",
+                "cwd": env.workspace.display().to_string(),
+                "startMeta": { "autoSkills": false, "taskKind": "general" }
+            }),
+            af_desk_db::UsageInitiatorKind::Unknown,
+        )
         .expect("opt-out general session");
     let (opt_out_general_inst, opt_out_general_receipts) =
         resolve_session_turn_instructions_with_receipts(
@@ -741,12 +753,15 @@ async fn resumed_unchanged_turns_use_compact_reminder_and_tight_budget_aligns_re
 
     for provider in ALL_PROVIDERS {
         let (mut session, _) = db
-            .create_session(&json!({
-                "projectId": proj.id,
-                "provider": provider,
-                "role": "worker",
-                "cwd": env.workspace.display().to_string(),
-            }))
+            .create_session(
+                &json!({
+                    "projectId": proj.id,
+                    "provider": provider,
+                    "role": "worker",
+                    "cwd": env.workspace.display().to_string(),
+                }),
+                af_desk_db::UsageInitiatorKind::Unknown,
+            )
             .expect("session");
         let t1 = prepare_session_turn_context(&db, &env.data_dir, &session, &session.cwd, "Turn 1")
             .await;
@@ -791,12 +806,15 @@ async fn resumed_unchanged_turns_use_compact_reminder_and_tight_budget_aligns_re
 
     for provider in ALL_PROVIDERS {
         let (mut session, _) = db
-            .create_session(&json!({
-                "projectId": proj.id,
-                "provider": provider,
-                "role": "worker",
-                "cwd": env.workspace.display().to_string(),
-            }))
+            .create_session(
+                &json!({
+                    "projectId": proj.id,
+                    "provider": provider,
+                    "role": "worker",
+                    "cwd": env.workspace.display().to_string(),
+                }),
+                af_desk_db::UsageInitiatorKind::Unknown,
+            )
             .expect("session");
         let t1 = prepare_session_turn_context(&db, &env.data_dir, &session, &session.cwd, "Turn 1")
             .await;
@@ -875,12 +893,15 @@ async fn post_compaction_and_resume_reset_preserve_auto_skills_and_receipts_acro
             }))
             .expect("project");
         let (mut session, _) = db
-            .create_session(&json!({
-                "projectId": proj.id,
-                "provider": provider,
-                "role": "worker",
-                "cwd": env.workspace.display().to_string(),
-            }))
+            .create_session(
+                &json!({
+                    "projectId": proj.id,
+                    "provider": provider,
+                    "role": "worker",
+                    "cwd": env.workspace.display().to_string(),
+                }),
+                af_desk_db::UsageInitiatorKind::Unknown,
+            )
             .expect("session");
 
         let turn1 = prepare_session_turn_context(
@@ -1044,12 +1065,15 @@ async fn resumed_skill_set_change_recovers_compact_reminder_and_keeps_receipt_lo
 
     for provider in ALL_PROVIDERS {
         let (mut session, _) = db
-            .create_session(&json!({
-                "projectId": proj.id,
-                "provider": provider,
-                "role": "worker",
-                "cwd": env.workspace.display().to_string(),
-            }))
+            .create_session(
+                &json!({
+                    "projectId": proj.id,
+                    "provider": provider,
+                    "role": "worker",
+                    "cwd": env.workspace.display().to_string(),
+                }),
+                af_desk_db::UsageInitiatorKind::Unknown,
+            )
             .expect("session");
         let receipt_file = session_skill_receipts_path(&env.data_dir, &session.id);
 
@@ -1177,13 +1201,16 @@ async fn coding_and_review_turns_always_inject_bundled_principles_while_general_
             .expect("project");
 
         let (coding_sess, _) = db
-            .create_session(&json!({
-                "projectId": proj.id,
-                "provider": provider,
-                "role": "worker",
-                "cwd": env.workspace.display().to_string(),
-                "startMeta": { "maxAutoSkills": 1 }
-            }))
+            .create_session(
+                &json!({
+                    "projectId": proj.id,
+                    "provider": provider,
+                    "role": "worker",
+                    "cwd": env.workspace.display().to_string(),
+                    "startMeta": { "maxAutoSkills": 1 }
+                }),
+                af_desk_db::UsageInitiatorKind::Unknown,
+            )
             .expect("coding session");
         let coding_prepared = prepare_session_turn_context(
             &db,
@@ -1231,13 +1258,16 @@ async fn coding_and_review_turns_always_inject_bundled_principles_while_general_
         assert!(coding_inst_text.contains("기본 응답 말투 (쉬운 설명 · 간결체)"));
 
         let (review_sess, _) = db
-            .create_session(&json!({
-                "projectId": proj.id,
-                "provider": provider,
-                "role": "worker",
-                "cwd": env.workspace.display().to_string(),
-                "startMeta": { "maxAutoSkills": 1, "taskKind": "code_review" }
-            }))
+            .create_session(
+                &json!({
+                    "projectId": proj.id,
+                    "provider": provider,
+                    "role": "worker",
+                    "cwd": env.workspace.display().to_string(),
+                    "startMeta": { "maxAutoSkills": 1, "taskKind": "code_review" }
+                }),
+                af_desk_db::UsageInitiatorKind::Unknown,
+            )
             .expect("review session");
         let review_prepared = prepare_session_turn_context(
             &db,
@@ -1267,13 +1297,16 @@ async fn coding_and_review_turns_always_inject_bundled_principles_while_general_
         assert!(review_skills_text.contains("coding-and-review-principles@sha256:"));
 
         let (general_sess, _) = db
-            .create_session(&json!({
-                "projectId": proj.id,
-                "provider": provider,
-                "role": "worker",
-                "cwd": env.workspace.display().to_string(),
-                "startMeta": { "taskKind": "general" }
-            }))
+            .create_session(
+                &json!({
+                    "projectId": proj.id,
+                    "provider": provider,
+                    "role": "worker",
+                    "cwd": env.workspace.display().to_string(),
+                    "startMeta": { "taskKind": "general" }
+                }),
+                af_desk_db::UsageInitiatorKind::Unknown,
+            )
             .expect("general session");
         let (general_inst, general_receipts) = resolve_session_turn_instructions_with_receipts(
             &db,
@@ -1298,16 +1331,19 @@ async fn coding_and_review_turns_always_inject_bundled_principles_while_general_
         assert!(!general_text.contains("Single Responsibility Principle (SRP)"));
 
         let (general_pinned_sess, _) = db
-            .create_session(&json!({
-                "projectId": proj.id,
-                "provider": provider,
-                "role": "worker",
-                "cwd": env.workspace.display().to_string(),
-                "startMeta": {
-                    "taskKind": "general",
-                    "pinnedSkills": [MANDATORY_CODING_PRINCIPLES_SKILL_ID]
-                }
-            }))
+            .create_session(
+                &json!({
+                    "projectId": proj.id,
+                    "provider": provider,
+                    "role": "worker",
+                    "cwd": env.workspace.display().to_string(),
+                    "startMeta": {
+                        "taskKind": "general",
+                        "pinnedSkills": [MANDATORY_CODING_PRINCIPLES_SKILL_ID]
+                    }
+                }),
+                af_desk_db::UsageInitiatorKind::Unknown,
+            )
             .expect("general pinned session");
         let (_, general_pinned_receipts) = resolve_session_turn_instructions_with_receipts(
             &db,
@@ -1372,13 +1408,16 @@ async fn coding_and_review_turns_always_inject_bundled_principles_while_general_
         ),
     ] {
         let (sess, _) = db
-            .create_session(&json!({
-                "projectId": proj.id,
-                "provider": "claude",
-                "role": role,
-                "cwd": env.workspace.display().to_string(),
-                "startMeta": start_meta,
-            }))
+            .create_session(
+                &json!({
+                    "projectId": proj.id,
+                    "provider": "claude",
+                    "role": role,
+                    "cwd": env.workspace.display().to_string(),
+                    "startMeta": start_meta,
+                }),
+                af_desk_db::UsageInitiatorKind::Unknown,
+            )
             .expect(label);
         let (_, receipts) = resolve_session_turn_instructions_with_receipts(
             &db,
@@ -1395,13 +1434,16 @@ async fn coding_and_review_turns_always_inject_bundled_principles_while_general_
     }
 
     let (general_off_sess, _) = db
-        .create_session(&json!({
-            "projectId": proj.id,
-            "provider": "claude",
-            "role": "worker",
-            "cwd": env.workspace.display().to_string(),
-            "startMeta": { "taskKind": "general", "autoSkillsMode": "off" },
-        }))
+        .create_session(
+            &json!({
+                "projectId": proj.id,
+                "provider": "claude",
+                "role": "worker",
+                "cwd": env.workspace.display().to_string(),
+                "startMeta": { "taskKind": "general", "autoSkillsMode": "off" },
+            }),
+            af_desk_db::UsageInitiatorKind::Unknown,
+        )
         .expect("general off session");
     let (_, general_off_receipts) = resolve_session_turn_instructions_with_receipts(
         &db,
@@ -1602,12 +1644,15 @@ async fn monorepo_subdir_cwd_scans_only_subdir_stacks_while_keeping_root_project
             .expect("project");
         let rust_subdir = env.workspace.join("server-rs");
         let (session, _) = db
-            .create_session(&json!({
-                "projectId": proj.id,
-                "provider": provider,
-                "role": "worker",
-                "cwd": rust_subdir.display().to_string(),
-            }))
+            .create_session(
+                &json!({
+                    "projectId": proj.id,
+                    "provider": provider,
+                    "role": "worker",
+                    "cwd": rust_subdir.display().to_string(),
+                }),
+                af_desk_db::UsageInitiatorKind::Unknown,
+            )
             .expect("session");
 
         let prepared = prepare_session_turn_context(
@@ -1961,12 +2006,15 @@ async fn pre_upgrade_receipt_without_channel_triggers_one_time_full_skill_reinje
         }))
         .expect("project");
     let (mut session, _) = db
-        .create_session(&json!({
-            "projectId": proj.id,
-            "provider": "claude",
-            "role": "worker",
-            "cwd": env.workspace.display().to_string(),
-        }))
+        .create_session(
+            &json!({
+                "projectId": proj.id,
+                "provider": "claude",
+                "role": "worker",
+                "cwd": env.workspace.display().to_string(),
+            }),
+            af_desk_db::UsageInitiatorKind::Unknown,
+        )
         .expect("session");
     session.resume_token = Some("cl-pre-upgrade-1".to_string());
 
@@ -2129,12 +2177,15 @@ async fn skill_scan_dir_blocks_symlinks_parent_traversal_and_project_boundary_es
 
     for (label, bad_cwd) in rejected_project_cwds {
         let (session, _) = db
-            .create_session(&json!({
-                "projectId": proj.id,
-                "provider": "claude",
-                "role": "worker",
-                "cwd": bad_cwd,
-            }))
+            .create_session(
+                &json!({
+                    "projectId": proj.id,
+                    "provider": "claude",
+                    "role": "worker",
+                    "cwd": bad_cwd,
+                }),
+                af_desk_db::UsageInitiatorKind::Unknown,
+            )
             .expect("session");
         let prepared = prepare_session_turn_context(
             &db,
@@ -2185,11 +2236,14 @@ async fn skill_scan_dir_blocks_symlinks_parent_traversal_and_project_boundary_es
 
     for (label, bad_cwd) in rejected_projectless_cwds {
         let (session, _) = db
-            .create_session(&json!({
-                "provider": "claude",
-                "role": "worker",
-                "cwd": bad_cwd,
-            }))
+            .create_session(
+                &json!({
+                    "provider": "claude",
+                    "role": "worker",
+                    "cwd": bad_cwd,
+                }),
+                af_desk_db::UsageInitiatorKind::Unknown,
+            )
             .expect("projectless session");
         let prepared = prepare_session_turn_context(
             &db,
@@ -2214,11 +2268,14 @@ async fn skill_scan_dir_blocks_symlinks_parent_traversal_and_project_boundary_es
     }
 
     let (projectless_real, _) = db
-        .create_session(&json!({
-            "provider": "claude",
-            "role": "worker",
-            "cwd": outside.display().to_string(),
-        }))
+        .create_session(
+            &json!({
+                "provider": "claude",
+                "role": "worker",
+                "cwd": outside.display().to_string(),
+            }),
+            af_desk_db::UsageInitiatorKind::Unknown,
+        )
         .expect("projectless real session");
     let real_prepared = prepare_session_turn_context(
         &db,
@@ -2238,12 +2295,15 @@ async fn skill_scan_dir_blocks_symlinks_parent_traversal_and_project_boundary_es
     );
 
     let (mut wt_session, _) = db
-        .create_session(&json!({
-            "projectId": proj.id,
-            "provider": "claude",
-            "role": "worker",
-            "cwd": worktree_py.display().to_string(),
-        }))
+        .create_session(
+            &json!({
+                "projectId": proj.id,
+                "provider": "claude",
+                "role": "worker",
+                "cwd": worktree_py.display().to_string(),
+            }),
+            af_desk_db::UsageInitiatorKind::Unknown,
+        )
         .expect("worktree session");
     wt_session.worktree_path = Some(worktree.display().to_string());
     let wt_ok = prepare_session_turn_context(
@@ -2312,12 +2372,15 @@ async fn skill_scan_dir_blocks_symlinks_parent_traversal_and_project_boundary_es
         }))
         .expect("inside project");
     let (real_nested_sess, _) = db
-        .create_session(&json!({
-            "projectId": inside_proj.id,
-            "provider": "claude",
-            "role": "worker",
-            "cwd": inside_py_nested.display().to_string(),
-        }))
+        .create_session(
+            &json!({
+                "projectId": inside_proj.id,
+                "provider": "claude",
+                "role": "worker",
+                "cwd": inside_py_nested.display().to_string(),
+            }),
+            af_desk_db::UsageInitiatorKind::Unknown,
+        )
         .expect("real nested session");
     let real_nested = prepare_session_turn_context(
         &db,
@@ -2336,12 +2399,15 @@ async fn skill_scan_dir_blocks_symlinks_parent_traversal_and_project_boundary_es
     );
 
     let (sym_nested_sess, _) = db
-        .create_session(&json!({
-            "projectId": inside_proj.id,
-            "provider": "claude",
-            "role": "worker",
-            "cwd": inside_link.join("nested").display().to_string(),
-        }))
+        .create_session(
+            &json!({
+                "projectId": inside_proj.id,
+                "provider": "claude",
+                "role": "worker",
+                "cwd": inside_link.join("nested").display().to_string(),
+            }),
+            af_desk_db::UsageInitiatorKind::Unknown,
+        )
         .expect("symlink nested session");
     let sym_nested = prepare_session_turn_context(
         &db,
@@ -2384,12 +2450,15 @@ async fn coding_and_review_principles_applies_to_manifestless_languages_but_skip
         .expect("project");
 
     let (coding_sess, _) = db
-        .create_session(&json!({
-            "projectId": proj.id,
-            "provider": "codex",
-            "role": "worker",
-            "cwd": env.workspace.display().to_string(),
-        }))
+        .create_session(
+            &json!({
+                "projectId": proj.id,
+                "provider": "codex",
+                "role": "worker",
+                "cwd": env.workspace.display().to_string(),
+            }),
+            af_desk_db::UsageInitiatorKind::Unknown,
+        )
         .expect("coding session");
     let go_coding = prepare_session_turn_context(
         &db,
@@ -2424,12 +2493,15 @@ async fn coding_and_review_principles_applies_to_manifestless_languages_but_skip
     assert!(go_staged_md.contains("Single Responsibility Principle (SRP)"));
 
     let (review_sess, _) = db
-        .create_session(&json!({
-            "projectId": proj.id,
-            "provider": "agy",
-            "role": "worker",
-            "cwd": env.workspace.display().to_string(),
-        }))
+        .create_session(
+            &json!({
+                "projectId": proj.id,
+                "provider": "agy",
+                "role": "worker",
+                "cwd": env.workspace.display().to_string(),
+            }),
+            af_desk_db::UsageInitiatorKind::Unknown,
+        )
         .expect("review session");
     let cpp_review = prepare_session_turn_context(
         &db,
@@ -2504,11 +2576,14 @@ async fn coding_and_review_principles_applies_to_manifestless_languages_but_skip
     );
 
     let (adhoc_sess, _) = db
-        .create_session(&json!({
-            "provider": "claude",
-            "role": "worker",
-            "cwd": ".",
-        }))
+        .create_session(
+            &json!({
+                "provider": "claude",
+                "role": "worker",
+                "cwd": ".",
+            }),
+            af_desk_db::UsageInitiatorKind::Unknown,
+        )
         .expect("projectless ad-hoc session");
     let adhoc = prepare_session_turn_context(
         &db,
@@ -2775,12 +2850,15 @@ async fn readonly_staged_skills_integrity_tamper_recovery_and_symlink_fail_close
         }))
         .expect("project");
     let (session, _) = db
-        .create_session(&json!({
-            "projectId": proj.id,
-            "provider": "claude",
-            "role": "worker",
-            "cwd": env.workspace.display().to_string(),
-        }))
+        .create_session(
+            &json!({
+                "projectId": proj.id,
+                "provider": "claude",
+                "role": "worker",
+                "cwd": env.workspace.display().to_string(),
+            }),
+            af_desk_db::UsageInitiatorKind::Unknown,
+        )
         .expect("session");
 
     let t1 = prepare_session_turn_context(
@@ -2891,13 +2969,16 @@ async fn lazy_index_stays_under_4kib_without_truncation_and_no_tools_falls_back_
 
     for provider in ALL_PROVIDERS {
         let (session, _) = db
-            .create_session(&json!({
-                "projectId": proj.id,
-                "provider": provider,
-                "role": "worker",
-                "cwd": env.workspace.display().to_string(),
-                "startMeta": { "pinnedSkills": ["security-audit"] }
-            }))
+            .create_session(
+                &json!({
+                    "projectId": proj.id,
+                    "provider": provider,
+                    "role": "worker",
+                    "cwd": env.workspace.display().to_string(),
+                    "startMeta": { "pinnedSkills": ["security-audit"] }
+                }),
+                af_desk_db::UsageInitiatorKind::Unknown,
+            )
             .expect("session");
         let supervised = ResolvedPermission::from_parts(
             ToolProfile::WriteWorker,
@@ -3008,12 +3089,15 @@ async fn three_providers_enforce_readonly_skills_dir_no_write_and_no_mcp_leak() 
 
     for provider in ALL_PROVIDERS {
         let (session, _) = db
-            .create_session(&json!({
-                "projectId": proj.id,
-                "provider": provider,
-                "role": "worker",
-                "cwd": env.workspace.display().to_string(),
-            }))
+            .create_session(
+                &json!({
+                    "projectId": proj.id,
+                    "provider": provider,
+                    "role": "worker",
+                    "cwd": env.workspace.display().to_string(),
+                }),
+                af_desk_db::UsageInitiatorKind::Unknown,
+            )
             .expect("session");
         let perm = ResolvedPermission::from_parts(
             ToolProfile::WriteWorker,

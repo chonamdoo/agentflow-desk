@@ -27,18 +27,24 @@ fn write_sessions_populates_item_search_live_and_cursor_paginates_mixed_items() 
     .expect("seed projects");
 
     let (s1, _) = db
-        .create_session(&json!({
-            "projectId": "p1",
-            "provider": "claude",
-            "cwd": "/tmp/alpha"
-        }))
+        .create_session(
+            &json!({
+                "projectId": "p1",
+                "provider": "claude",
+                "cwd": "/tmp/alpha"
+            }),
+            af_desk_db::UsageInitiatorKind::Unknown,
+        )
         .expect("create s1");
     let (s2, _) = db
-        .create_session(&json!({
-            "projectId": "p2",
-            "provider": "claude",
-            "cwd": "/tmp/beta"
-        }))
+        .create_session(
+            &json!({
+                "projectId": "p2",
+                "provider": "claude",
+                "cwd": "/tmp/beta"
+            }),
+            af_desk_db::UsageInitiatorKind::Unknown,
+        )
         .expect("create s2");
 
     let mut expected_s1_ids_newest_first: Vec<String> = Vec::new();
@@ -272,7 +278,10 @@ fn search_transcripts_handles_short_queries_wildcards_unicode_and_sql_injection(
     let mig_dir = af_desk_db::test_support::migrations_dir();
     let db = DeskDb::open_in_memory(Some(&mig_dir)).expect("open in-memory db");
     let (s1, _) = db
-        .create_session(&json!({ "provider": "claude", "cwd": "/tmp" }))
+        .create_session(
+            &json!({ "provider": "claude", "cwd": "/tmp" }),
+            af_desk_db::UsageInitiatorKind::Unknown,
+        )
         .expect("create s1");
 
     for msg in [
@@ -395,7 +404,10 @@ fn search_transcripts_paginates_diacritic_and_reversed_multi_term_across_mixed_r
     let mig_dir = af_desk_db::test_support::migrations_dir();
     let db = DeskDb::open_in_memory(Some(&mig_dir)).expect("open in-memory db");
     let (s1, _) = db
-        .create_session(&json!({ "provider": "claude", "cwd": "/tmp" }))
+        .create_session(
+            &json!({ "provider": "claude", "cwd": "/tmp" }),
+            af_desk_db::UsageInitiatorKind::Unknown,
+        )
         .expect("create s1");
 
     let mut ids = Vec::new();

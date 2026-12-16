@@ -2431,7 +2431,10 @@ mod tests {
             DeskDb::open(&dir.join("agentflow.db"), Some(&migrations_dir())).expect("open db"),
         );
         let (sess, _) = db
-            .create_session(&json!({ "provider": "claude", "role": "worker", "cwd": "/tmp" }))
+            .create_session(
+                &json!({ "provider": "claude", "role": "worker", "cwd": "/tmp" }),
+                af_desk_db::UsageInitiatorKind::Unknown,
+            )
             .expect("create session");
 
         let state = std::sync::Arc::new(super::Batch3State::default());
@@ -2859,7 +2862,10 @@ mod tests {
 
         let db = Arc::new(DeskDb::open_in_memory(Some(&migrations_dir())).expect("open db"));
         let (sess, _) = db
-            .create_session(&json!({ "provider": "claude", "role": "worker", "cwd": "/tmp" }))
+            .create_session(
+                &json!({ "provider": "claude", "role": "worker", "cwd": "/tmp" }),
+                af_desk_db::UsageInitiatorKind::Unknown,
+            )
             .expect("create session");
         db.upsert_session_work_item(
             &sess.id,

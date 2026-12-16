@@ -143,6 +143,35 @@ impl Fixture {
             .collect()
     }
 
+    fn session_initiators(&self) -> BTreeMap<String, (String, String)> {
+        let conn =
+            af_desk_db::rusqlite::Connection::open(self.root.join("data").join("agentflow.db"))
+                .expect("open db");
+        let mut stmt = conn
+            .prepare("SELECT id, role, initiator_kind FROM sessions")
+            .expect("prepare");
+        stmt.query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                (r.get::<_, String>(1)?, r.get::<_, String>(2)?),
+            ))
+        })
+        .expect("query")
+        .map(|row| row.expect("row"))
+        .collect()
+    }
+
+    fn new_session_initiators(
+        &self,
+        before: &BTreeMap<String, (String, String)>,
+    ) -> Vec<(String, String)> {
+        self.session_initiators()
+            .into_iter()
+            .filter(|(id, _)| !before.contains_key(id))
+            .map(|(_, v)| v)
+            .collect()
+    }
+
     fn ledger_kind_sets(&self) -> BTreeMap<String, BTreeSet<String>> {
         let conn =
             af_desk_db::rusqlite::Connection::open(self.root.join("data").join("agentflow.db"))
@@ -606,30 +635,36 @@ async fn initiator_follows_the_starter_not_the_effective_grant_over_http() {
     fx.wait_usage_turns("bot:deleg-target", 1).await;
     fx.wait_usage_turns("bot:deleg-host", 1).await;
 
-    fx.create_bot("routine-bot", "single_pass").await;
-    let (status, routine) = fx
-        .request(
-            Method::POST,
-            "/api/bots/routine-bot/routines",
-            Some(json!({
-                "routineId": "rt-initiator",
-                "name": "Initiator Routine",
-                "prompt": "routine check",
-                "scheduleType": "interval",
-                "intervalSeconds": 3600
-            })),
-        )
-        .await;
-    assert_eq!(status, StatusCode::CREATED, "{routine}");
-    let (status, run) = fx
-        .request(
-            Method::POST,
-            "/api/bots/routine-bot/routines/rt-initiator/run",
-            Some(json!({})),
-        )
-        .await;
-    assert_eq!(status, StatusCode::CREATED, "{run}");
-    fx.wait_usage_turns("bot:routine-bot", 1).await;
+    for (bot_id, token) in [
+        ("routine-bot", TOKEN),
+        ("mobile-routine-bot", mobile.as_str()),
+    ] {
+        fx.create_bot(bot_id, "single_pass").await;
+        let (status, routine) = fx
+            .request(
+                Method::POST,
+                &format!("/api/bots/{bot_id}/routines"),
+                Some(json!({
+                    "routineId": "rt-initiator",
+                    "name": "Initiator Routine",
+                    "prompt": "routine check",
+                    "scheduleType": "interval",
+                    "intervalSeconds": 3600
+                })),
+            )
+            .await;
+        assert_eq!(status, StatusCode::CREATED, "{routine}");
+        let (status, run) = fx
+            .request_as(
+                Some(token),
+                Method::POST,
+                &format!("/api/bots/{bot_id}/routines/rt-initiator/run"),
+                Some(json!({})),
+            )
+            .await;
+        assert_eq!(status, StatusCode::CREATED, "{run}");
+        fx.wait_usage_turns(&format!("bot:{bot_id}"), 1).await;
+    }
 
     fx.create_bot("drill-bot", "rewrite_and_execute").await;
     let (status, room) = fx
@@ -667,12 +702,148 @@ async fn initiator_follows_the_starter_not_the_effective_grant_over_http() {
         ["non_owner"],
         "{sets:?}"
     );
+    assert_eq!(kinds_of(&sets, "bot:routine-bot"), ["owner"], "{sets:?}");
+    assert_eq!(kinds_of(&sets, "room:room-drill-1"), ["owner"], "{sets:?}");
     assert_eq!(
-        kinds_of(&sets, "bot:routine-bot"),
-        ["owner_routine"],
+        kinds_of(&sets, "bot:mobile-routine-bot"),
+        ["non_owner"],
         "{sets:?}"
     );
-    assert_eq!(kinds_of(&sets, "room:room-drill-1"), ["owner"], "{sets:?}");
+
+    fx.finish().await;
+}
+
+#[tokio::test]
+async fn schedule_tick_is_owner_routine_and_mobile_role_sessions_cannot_forge_owner() {
+    use af_desk_server::power_gate::{FakePowerStateProvider, PowerStateProvider};
+    use af_desk_server::schedule::RoutineSchedulerState;
+    use std::sync::Arc;
+
+    let fx = Fixture::start().await;
+    let repo_dir = fx.root.join("repo");
+    fs::create_dir_all(&repo_dir).expect("repo dir");
+    let cwd = repo_dir.display().to_string();
+    let mobile = fx.pair_mobile_standard().await;
+
+    let fake = FakePowerStateProvider::new(false, true, 1);
+    fx.server
+        .set_test_power_provider(Some(Arc::clone(&fake) as Arc<dyn PowerStateProvider>));
+    fx.create_bot("tick-bot", "single_pass").await;
+    let (status, routine) = fx
+        .request(
+            Method::POST,
+            "/api/bots/tick-bot/routines",
+            Some(json!({
+                "routineId": "rt-tick",
+                "title": "Tick Routine",
+                "scheduleMode": "interval",
+                "intervalMinutes": 15,
+                "timezone": "UTC",
+                "paused": false,
+                "promptMd": "scheduled check"
+            })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{routine}");
+    let t0 = 1_764_000_000_000i64;
+    let mut sched = RoutineSchedulerState::new(t0 - 10_000);
+    fx.server
+        .run_test_routine_scheduler_tick(&mut sched, t0 + 905_000)
+        .await;
+    fx.wait_usage_turns("bot:tick-bot", 1).await;
+    assert_eq!(
+        kinds_of(&fx.ledger_kind_sets(), "bot:tick-bot"),
+        ["owner_routine"]
+    );
+
+    let (status, proj) = fx
+        .request(
+            Method::POST,
+            "/api/projects",
+            Some(json!({ "name": "ForgeProj", "path": cwd })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{proj}");
+    let project_id = proj["project"]["id"]
+        .as_str()
+        .expect("project id")
+        .to_string();
+    let forged = json!({ "elevationGrant": "owner" });
+
+    let before = fx.session_initiators();
+    let (status, orch) = fx
+        .request_as(
+            Some(&mobile),
+            Method::POST,
+            "/api/orchestration/orchestrator/start-fresh",
+            Some(json!({ "provider": "claude", "startMeta": forged })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{orch}");
+    assert_eq!(
+        fx.new_session_initiators(&before),
+        [("orchestrator".to_string(), "non_owner".to_string())]
+    );
+
+    let before = fx.session_initiators();
+    let (status, pm) = fx
+        .request_as(
+            Some(&mobile),
+            Method::POST,
+            &format!("/api/orchestration/projects/{project_id}/pm/start-fresh"),
+            Some(json!({ "provider": "claude", "startMeta": forged })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{pm}");
+    assert_eq!(
+        fx.new_session_initiators(&before),
+        [("pm".to_string(), "non_owner".to_string())]
+    );
+
+    let before = fx.session_initiators();
+    let (status, report) = fx
+        .request_as(
+            Some(&mobile),
+            Method::POST,
+            "/api/automations/triage/report",
+            Some(json!({
+                "projectId": project_id,
+                "issueNumber": 91,
+                "title": "Forged start",
+                "policyAllowStart": true,
+                "provider": "claude",
+                "startedBy": { "kind": "user" },
+                "startMeta": forged
+            })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{report}");
+    let reported = fx.new_session_initiators(&before);
+    assert_eq!(reported.len(), 1, "{report} {reported:?}");
+    assert_eq!(reported[0].1, "non_owner", "{reported:?}");
+
+    let (status, inbox) = fx
+        .request(
+            Method::POST,
+            "/api/automations/triage/report",
+            Some(json!({ "projectId": project_id, "issueNumber": 92, "title": "Accept me" })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{inbox}");
+    let item_id = inbox["item"]["id"].as_str().expect("inbox id").to_string();
+    let before = fx.session_initiators();
+    let (status, accepted) = fx
+        .request_as(
+            Some(&mobile),
+            Method::POST,
+            &format!("/api/automations/triage/{item_id}/accept"),
+            Some(json!({ "provider": "claude", "startMeta": forged })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{accepted}");
+    let accepted_rows = fx.new_session_initiators(&before);
+    assert_eq!(accepted_rows.len(), 1, "{accepted} {accepted_rows:?}");
+    assert_eq!(accepted_rows[0].1, "non_owner", "{accepted_rows:?}");
 
     fx.finish().await;
 }
