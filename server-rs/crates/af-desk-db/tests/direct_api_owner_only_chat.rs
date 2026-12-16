@@ -506,3 +506,175 @@ fn subscription_violation_keeps_existing_code() {
     drop(db);
     fs::remove_dir_all(dir).expect("cleanup");
 }
+
+#[test]
+fn underscore_direct_api_provider_kind_counts_as_direct_api() {
+    let (dir, db) = fixture("underscore");
+    db.create_provider_account(&json!({
+        "id": "acc-underscore",
+        "providerKind": "openai_responses",
+        "label": "Underscore",
+        "authMode": "api_key",
+        "vaultSecretRef": "vault:provider.acc-underscore.apiKey"
+    }))
+    .expect("underscore account");
+    db.upsert_provider_binding(
+        "bind-underscore",
+        &json!({
+            "harness": "codex",
+            "model": "gpt-6.2",
+            "authMode": "vault_ref",
+            "vaultRef": "vault:provider.acc-underscore.apiKey",
+            "accountId": "acc-underscore"
+        }),
+    )
+    .expect("binding referencing underscore account");
+    db.create_bot(&json!({
+        "botId": "b-underscore",
+        "slug": "b-underscore",
+        "displayName": "Underscore",
+        "bindingId": "bind-underscore",
+        "agentHarness": "codex",
+        "accountId": "acc-api",
+        "subagentConfig": { "mode": "off" }
+    }))
+    .expect("underscore bot");
+    assert_rejected_without_writes(&db, &dir, "underscore channel binding", |db| {
+        db.upsert_bot_channel_binding("b-underscore", CONNECTOR, "owner_chat", false, &json!({}))
+    });
+
+    db.create_provider_account(&json!({
+        "id": "acc-underscore-new",
+        "providerKind": "openai_responses",
+        "label": "Underscore new",
+        "authMode": "api_key"
+    }))
+    .expect("account to recreate");
+    db.create_bot(&json!({
+        "botId": "b-underscore-pending",
+        "slug": "b-underscore-pending",
+        "displayName": "Underscore pending",
+        "bindingId": "bind-api",
+        "agentHarness": "codex",
+        "accountId": "acc-api",
+        "subagentConfig": {
+            "mode": "manual",
+            "failoverOnLimit": false,
+            "subAgents": [{ "harness": "codex", "accountId": "acc-underscore-new" }]
+        }
+    }))
+    .expect("bot naming the underscore account");
+    db.with_conn(|conn| {
+        conn.execute(
+            "DELETE FROM provider_accounts WHERE id = 'acc-underscore-new'",
+            [],
+        )?;
+        Ok(())
+    })
+    .expect("account removed before this release");
+    seed_open_channel_binding(&db, "b-underscore-pending");
+    assert_rejected_without_writes(&db, &dir, "create underscore account", |db| {
+        db.create_provider_account_with_key(
+            &json!({
+                "id": "acc-underscore-new",
+                "providerKind": "openai_responses",
+                "label": "Underscore new",
+                "authMode": "api_key"
+            }),
+            "reg-u",
+        )
+    });
+    drop(db);
+    fs::remove_dir_all(dir).expect("cleanup");
+}
+
+#[test]
+fn harness_only_direct_api_preference_requires_owner_only_chat() {
+    let (dir, db) = fixture("harness-only");
+    db.create_bot(&json!({
+        "botId": "b-harness-only",
+        "slug": "b-harness-only",
+        "displayName": "Harness only",
+        "bindingId": "bind-api",
+        "agentHarness": "openai-responses",
+        "subagentConfig": { "mode": "off" }
+    }))
+    .expect("harness only bot");
+    assert_rejected_without_writes(&db, &dir, "harness only", |db| {
+        db.upsert_bot_channel_binding("b-harness-only", CONNECTOR, "owner_chat", false, &json!({}))
+    });
+    drop(db);
+    fs::remove_dir_all(dir).expect("cleanup");
+}
+
+#[test]
+fn reenabling_subscription_login_account_of_direct_kind_keeps_auto_pool_check() {
+    let (dir, db) = fixture("auto-pool");
+    db.create_bot(&json!({
+        "botId": "b-auto",
+        "slug": "b-auto",
+        "displayName": "Auto pool",
+        "bindingId": "bind-api",
+        "agentHarness": "codex",
+        "accountId": "acc-api",
+        "subagentConfig": { "mode": "auto", "failoverOnLimit": false, "subAgents": [] }
+    }))
+    .expect("auto pool bot");
+    db.upsert_bot_channel_binding("b-auto", CONNECTOR, "owner_chat", false, &json!({}))
+        .expect("open binding while no subscription account is active");
+    db.create_provider_account(&json!({
+        "id": "acc-direct-sub",
+        "providerKind": "openai-responses",
+        "label": "Direct kind subscription",
+        "authMode": "subscription_cli",
+        "enabled": false
+    }))
+    .expect("disabled subscription account");
+    let before = snapshot(&db);
+    assert_code(
+        db.update_provider_account_for_actor("acc-direct-sub", &json!({ "enabled": true }), None),
+        SUBSCRIPTION_CODE,
+        "re-enable subscription account with an open auto pool bot",
+    );
+    assert_eq!(before, snapshot(&db), "re-enable must not write");
+    drop(db);
+    fs::remove_dir_all(dir).expect("cleanup");
+}
+
+#[test]
+fn direct_api_code_wins_when_several_open_bots_violate() {
+    let (dir, db) = fixture("multi");
+    db.create_bot(&json!({
+        "botId": "a-sub",
+        "slug": "a-sub",
+        "displayName": "Subscription bot",
+        "bindingId": "bind-api",
+        "agentHarness": "codex",
+        "subagentConfig": { "mode": "off" }
+    }))
+    .expect("subscription bot");
+    assert!(db.bot_requires_owner_only_chat("a-sub").expect("judgment"));
+    seed_open_channel_binding(&db, "a-sub");
+    seed_open_channel_binding(&db, "b-direct-subagent");
+
+    assert_rejected_without_writes(&db, &dir, "shared binding resave", |db| {
+        db.upsert_provider_binding(
+            "bind-api",
+            &json!({
+                "harness": "codex",
+                "model": "gpt-6.3",
+                "authMode": "vault_ref",
+                "vaultRef": "vault:codex_api",
+                "accountId": "acc-api"
+            }),
+        )
+    });
+    assert_rejected_without_writes(&db, &dir, "account change", |db| {
+        db.update_provider_account_for_actor("acc-api", &json!({ "enabled": false }), None)
+    });
+    assert_rejected_without_writes(&db, &dir, "provider disable", |db| {
+        db.patch_settings_json(&dir, &json!({ "providers": { "disabled": ["codex"] } }))
+    });
+    drop(db);
+    fs::remove_dir_all(dir).expect("cleanup");
+}

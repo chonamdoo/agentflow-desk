@@ -1677,11 +1677,53 @@ fn ensure_bot_channel_bindings_allow_auth_on_conn(
     data_dir: Option<&Path>,
     bot_id: &str,
 ) -> Result<(), DbError> {
+    match bot_channel_bindings_violation_on_conn(conn, data_dir, bot_id)? {
+        Some(reason) => Err(all_bindings_owner_only_error(reason)),
+        None => Ok(()),
+    }
+}
+
+fn ensure_bots_channel_bindings_allow_auth_on_conn(
+    conn: &Connection,
+    data_dir: Option<&Path>,
+    bot_ids: &[String],
+) -> Result<(), DbError> {
+    let mut violation = None;
+    for bot_id in bot_ids {
+        violation = strongest_owner_only_reason(
+            violation,
+            bot_channel_bindings_violation_on_conn(conn, data_dir, bot_id)?,
+        );
+    }
+    match violation {
+        Some(reason) => Err(all_bindings_owner_only_error(reason)),
+        None => Ok(()),
+    }
+}
+
+fn strongest_owner_only_reason(
+    current: Option<OwnerOnlyReason>,
+    next: Option<OwnerOnlyReason>,
+) -> Option<OwnerOnlyReason> {
+    match (current, next) {
+        (Some(OwnerOnlyReason::DirectApi), _) | (_, Some(OwnerOnlyReason::DirectApi)) => {
+            Some(OwnerOnlyReason::DirectApi)
+        }
+        (Some(reason), _) | (None, Some(reason)) => Some(reason),
+        (None, None) => None,
+    }
+}
+
+fn bot_channel_bindings_violation_on_conn(
+    conn: &Connection,
+    data_dir: Option<&Path>,
+    bot_id: &str,
+) -> Result<Option<OwnerOnlyReason>, DbError> {
     let bot = get_bot_on_conn(conn, bot_id)?;
     let canonical_id = bot["botId"].as_str().unwrap_or(bot_id);
     let slug = bot["slug"].as_str().unwrap_or(canonical_id);
     let Some(reason) = bot_owner_only_reason_on_conn(conn, data_dir, canonical_id)? else {
-        return Ok(());
+        return Ok(None);
     };
     let mut stmt = conn.prepare(
         "SELECT owner_only_chat, allowlist_json FROM bot_channel_bindings \
@@ -1697,10 +1739,10 @@ fn ensure_bot_channel_bindings_allow_auth_on_conn(
             .ok()
             .and_then(|v| v.get("ownerOnlyChat").and_then(Value::as_bool));
         if owner_only_col == 0 || allow_owner_only == Some(false) {
-            return Err(all_bindings_owner_only_error(reason));
+            return Ok(Some(reason));
         }
     }
-    Ok(())
+    Ok(None)
 }
 
 fn collect_active_open_channel_binding_bots_on_conn(
@@ -1748,6 +1790,7 @@ pub(crate) fn ensure_open_channel_bindings_for_account_change_on_conn(
     include_auto_pool: bool,
     account_is_direct_api: bool,
 ) -> Result<(), DbError> {
+    let mut violation = None;
     for (canonical_id, binding_id) in collect_active_open_channel_binding_bots_on_conn(conn)? {
         let references_account =
             bot_references_account_on_conn(conn, &canonical_id, binding_id.as_deref(), account_id)?;
@@ -1762,10 +1805,13 @@ pub(crate) fn ensure_open_channel_bindings_for_account_change_on_conn(
             } else {
                 reason
             };
-            return Err(all_bindings_owner_only_error(reason));
+            violation = strongest_owner_only_reason(violation, Some(reason));
         }
     }
-    Ok(())
+    match violation {
+        Some(reason) => Err(all_bindings_owner_only_error(reason)),
+        None => Ok(()),
+    }
 }
 
 pub(crate) fn ensure_open_channel_bindings_allow_disabled_providers_on_conn(
@@ -1776,6 +1822,7 @@ pub(crate) fn ensure_open_channel_bindings_allow_disabled_providers_on_conn(
     if newly_disabled.is_empty() {
         return Ok(());
     }
+    let mut violation = None;
     for (canonical_id, _) in collect_active_open_channel_binding_bots_on_conn(conn)? {
         let pref_uses_newly_disabled = bot_provider_preference_on_conn(conn, &canonical_id)?
             .and_then(|pref| pref.harness)
@@ -1783,13 +1830,15 @@ pub(crate) fn ensure_open_channel_bindings_allow_disabled_providers_on_conn(
         if !pref_uses_newly_disabled {
             continue;
         }
-        if let Some(reason) =
-            bot_owner_only_reason_with_disabled_on_conn(conn, next_disabled, &canonical_id)?
-        {
-            return Err(all_bindings_owner_only_error(reason));
-        }
+        violation = strongest_owner_only_reason(
+            violation,
+            bot_owner_only_reason_with_disabled_on_conn(conn, next_disabled, &canonical_id)?,
+        );
     }
-    Ok(())
+    match violation {
+        Some(reason) => Err(all_bindings_owner_only_error(reason)),
+        None => Ok(()),
+    }
 }
 
 pub(crate) fn backfill_subscription_bot_channel_bindings_on_conn(
@@ -5869,12 +5918,12 @@ impl DeskDb {
                     }
                     let mut sorted_ids: Vec<String> = bot_ids.into_iter().collect();
                     sorted_ids.sort();
+                    ensure_bots_channel_bindings_allow_auth_on_conn(
+                        tx,
+                        self.data_dir(),
+                        &sorted_ids,
+                    )?;
                     for affected_bot_id in sorted_ids {
-                        ensure_bot_channel_bindings_allow_auth_on_conn(
-                            tx,
-                            self.data_dir(),
-                            &affected_bot_id,
-                        )?;
                         tx.execute(
                             "UPDATE bots SET binding_generation = binding_generation + 1, \
                              policy_epoch = policy_epoch + 1, updated_at = ?2 WHERE bot_id = ?1",

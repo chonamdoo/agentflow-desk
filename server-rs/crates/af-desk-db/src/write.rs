@@ -1100,9 +1100,7 @@ impl DeskDb {
                         account_id: Some(&aid),
                     },
                 )?;
-                let direct_api = crate::settings::is_direct_api_runtime_id(
-                    &provider_kind.trim().to_ascii_lowercase(),
-                );
+                let direct_api = crate::read_bots::harness_is_direct_api(&provider_kind);
                 let subscription = enabled && auth_mode == "subscription_cli";
                 if subscription || direct_api {
                     ensure_open_channel_bindings_for_account_change_on_conn(
@@ -1227,7 +1225,9 @@ impl DeskDb {
                         tx,
                         self.data_dir(),
                         &aid,
-                        false,
+                        enabled_changed
+                            && next_enabled == Some(true)
+                            && auth_mode == "subscription_cli",
                         true,
                     )?;
                 } else if let Some(enabled) = next_enabled
@@ -1366,13 +1366,13 @@ impl DeskDb {
                         account_id: Some(&aid),
                     },
                 )?;
-                if auth_mode != "subscription_cli" {
+                if !direct_api && auth_mode != "subscription_cli" {
                     ensure_open_channel_bindings_for_account_change_on_conn(
                         tx,
                         self.data_dir(),
                         &aid,
                         false,
-                        direct_api,
+                        false,
                     )?;
                 }
                 Ok(())

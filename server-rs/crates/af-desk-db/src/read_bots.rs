@@ -10,9 +10,7 @@ use serde_json::{Value, json};
 
 use crate::migrate::{DbError, DeskDb};
 use crate::projection::ProjectionReader;
-use crate::settings::{
-    is_direct_api_runtime_id, is_provider_disabled, normalize_provider_id, read_disabled_providers,
-};
+use crate::settings::{is_provider_disabled, normalize_provider_id, read_disabled_providers};
 use crate::types::BotMessagePhase;
 use crate::write::{now_millis, sha256_lower_hex};
 use crate::write_bots::{
@@ -661,8 +659,8 @@ impl OwnerOnlyReason {
     }
 }
 
-fn harness_is_direct_api(raw: &str) -> bool {
-    is_direct_api_runtime_id(&raw.trim().to_ascii_lowercase())
+pub(crate) fn harness_is_direct_api(raw: &str) -> bool {
+    af_protocol::capabilities::CapabilityId::for_direct_api_runtime(raw).is_some()
 }
 
 pub(crate) fn provider_account_is_direct_api_on_conn(
