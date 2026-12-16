@@ -3097,6 +3097,9 @@ fn cmd_shadow_link(args: &[String]) -> ExitCode {
 
 fn print_usage() {
     eprintln!("  af-review-gate outer-loop daily DIR REF | mcp DIR | label DIR ORIGIN FIX VERDICT");
+    eprintln!(
+        "  af-review-gate outer-loop build DIR OWNER DATE | grade DIR PROVIDER MODEL ANSWERS"
+    );
     eprintln!("Usage:");
     eprintln!(
         "  af-review-gate manifest --base <ref> [--head <ref>] [--range-base <ref>] [--round <N>] [--repo-root <dir>] [--policy-path <rel>] [--max-diff-bytes <B>] [--out <json>]"

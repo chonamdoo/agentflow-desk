@@ -420,3 +420,99 @@ fn outer_loop_collects_without_models_and_rejects_unrelated_or_stale_results() {
     assert!(!run().status.success());
     assert_eq!(query()[0]["result"]["isError"], true);
 }
+
+#[test]
+fn portable_builder_keeps_answers_blind_and_compares_unregistered_models() {
+    let repo = new_temp_repo("builder");
+    let root = &repo.0;
+    let ts = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs() as i64;
+    let base = commit_file(root, "math.rs", "a\nb\n", "base", ts - 30);
+    let head = commit_file(root, "math.rs", "a\nc\n", "feat: adjust", ts - 20);
+    let fix = commit_file(root, "math.rs", "a\nb\n", "fix: math", ts - 10);
+    let clean = commit_file(root, "math.rs", "a\nb\nd\n", "feat: new", ts);
+    let dir = root.join("out");
+    let answers = root.join("responses");
+    fs::create_dir(&answers).unwrap();
+    fs::create_dir(&dir).unwrap();
+    let run = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_af-review-gate"))
+            .current_dir(root)
+            .arg("outer-loop")
+            .arg(args[0])
+            .arg(&dir)
+            .args(&args[1..])
+            .output()
+            .unwrap()
+    };
+    let cases = serde_json::json!([
+        {"name":"hidden-defect","review_files":["math.rs"],"base":base,"head":head,"fix":fix,"expected_findings":[{"file":"math.rs","line":2,"summary":"secret answer"}]},
+        {"name":"hidden-clean","base":fix,"head":clean,"expected_findings":[]}
+    ]);
+    fs::write(dir.join("cases.json"), cases.to_string()).unwrap();
+    let daily = || run(&["daily", "main"]);
+    assert!(daily().status.success());
+    let build = || run(&["build", "owner", "2026-12-17"]);
+    let built = build();
+    assert!(built.status.success(), "{built:?}");
+    let set: serde_json::Value = serde_json::from_slice(&built.stdout).unwrap();
+    let mut found = 0;
+    let grade = |model: &str| run(&["grade", "arbitrary", model, "responses"]);
+    assert!(!grade("missing").status.success());
+    let mut defect = String::new();
+    for entry in fs::read_dir(set["prompts"].as_str().unwrap()).unwrap() {
+        let path = entry.unwrap().path();
+        let text = fs::read_to_string(&path).unwrap();
+        for answer in ["hidden-", "secret answer", "expected_findings", &fix] {
+            assert!(!text.contains(answer));
+        }
+        let id = path.file_stem().unwrap().to_str().unwrap();
+        let findings = if text.contains("+c\n") {
+            defect = id.to_string();
+            serde_json::json!([{"path":"math.rs","line":2,"message":"changed"}])
+        } else {
+            serde_json::json!([])
+        };
+        let response = serde_json::json!({"request":id,"findings":findings});
+        fs::write(
+            answers.join(format!("{id}.json")),
+            serde_json::json!({"response":response.to_string()}).to_string(),
+        )
+        .unwrap();
+        found += 1;
+    }
+    assert_eq!(found, 2);
+    assert!(!defect.is_empty());
+    let first = grade("future/v1");
+    assert!(first.status.success(), "{first:?}");
+    let one: serde_json::Value = serde_json::from_slice(&first.stdout).unwrap();
+    assert_eq!(one["score"]["recall"]["ratio"], 1.0);
+    assert_eq!(one["score"]["clean_false_alarm_n3"]["ratio"], 0.0);
+    let path = answers.join(format!("{defect}.json"));
+    fs::write(&path, r#"{"request":"mismatched","findings":[]}"#).unwrap();
+    assert!(!grade("misrouted").status.success());
+    fs::write(&path,serde_json::json!({"request":defect,"findings":[{"path":"math.rs","line":1,"message":"outside"}]}).to_string()).unwrap();
+    let second = grade("local/v2");
+    assert!(second.status.success(), "{second:?}");
+    let two: serde_json::Value = serde_json::from_slice(&second.stdout).unwrap();
+    assert_eq!(two["score"]["recall"]["ratio"], 0.0);
+    assert_eq!(two["score"]["format_compliance"]["ratio"], 0.5);
+    assert!(daily().status.success());
+    let report = || {
+        serde_json::from_slice::<serde_json::Value>(&fs::read(dir.join("latest.json")).unwrap())
+            .unwrap()
+    };
+    assert_eq!(
+        report()["model_scores"]["models"]
+            .as_object()
+            .unwrap()
+            .len(),
+        2
+    );
+    fs::write(dir.join("cases.json"), "[]").unwrap();
+    assert!(!grade("stale").status.success());
+    assert!(daily().status.success());
+    assert!(report()["model_scores"].is_null());
+}

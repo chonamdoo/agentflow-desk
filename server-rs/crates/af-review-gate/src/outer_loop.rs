@@ -1,3 +1,4 @@
+mod builder;
 use af_review_gate::attribute::{
     AttributeOptions, AttributeReport, attribute_repo, is_class_b_disabled_from_env,
 };
@@ -254,15 +255,36 @@ fn daily(root: &Path, out: &Path, project: &str, branch: &str, at: i64) -> Resul
         }
     }
     let score = replay(out)?;
+    let models = builder::scores(out, project)?;
     pairs.sort_by_key(|p| match p["owner_verdict"].as_str() {
         Some("true_defect") => 0,
         Some("unclear") => 1,
         None => 2,
         _ => 3,
     });
-    let follow_up = pairs
+    let mut confirmed = Vec::new();
+    let dir = out.join("feedback");
+    if dir.exists() {
+        for entry in fs::read_dir(dir)? {
+            let path = entry?.path();
+            if path.extension().is_none_or(|s| s != "json") {
+                continue;
+            }
+            let row = load(&path)?;
+            if row["project"] != project
+                || !row["origin"].as_str().is_some_and(full)
+                || !row["fix"].as_str().is_some_and(full)
+            {
+                return Err("Invalid feedback record".into());
+            }
+            if row["verdict"] == "true_defect" {
+                confirmed.push(row);
+            }
+        }
+    }
+    confirmed.sort_by_key(|p| std::cmp::Reverse(p["at"].as_i64()));
+    let follow_up = confirmed
         .iter()
-        .filter(|p| p["owner_verdict"] == "true_defect")
         .filter(|p| {
             !export["cases"].as_array().into_iter().flatten().any(|c| {
                 c["head"] == p["origin"]
@@ -278,11 +300,14 @@ fn daily(root: &Path, out: &Path, project: &str, branch: &str, at: i64) -> Resul
         &serde_json::to_vec_pretty(&follow_up)?,
     )?;
     for case in export["cases"].as_array_mut().ok_or("Invalid cases")? {
+        case.as_object_mut()
+            .ok_or("Invalid case")?
+            .remove("review_files");
         case.as_object_mut().ok_or("Invalid case")?.remove("fix");
     }
     let missing = follow_up.len();
     let mut report = json!({"schema":"outer-loop/1","needs_case":missing,"project":project,"at":at,"head":sha,"source":branch,
-        "stats":stats,"feedback":feedback,"case_links":links,"review_score":score,"depth":depth,"pair_count":pairs.len()});
+        "stats":stats,"feedback":feedback,"case_links":links,"model_scores":models,"review_score":score,"depth":depth,"pair_count":pairs.len()});
     let history = out.join("history");
     fs::create_dir_all(&history)?;
     save(
@@ -316,6 +341,12 @@ fn daily(root: &Path, out: &Path, project: &str, branch: &str, at: i64) -> Resul
         }
     );
     md += &format!("\n평가 사례 추가가 필요한 사용자 확인 결함 {missing}건\n");
+    if let Some(rows) = models["models"].as_object() {
+        md += &format!(
+            "\n공통 평가 결과 {}개 · latest.json의 model_scores에서 확인\n",
+            rows.len()
+        );
+    }
     for row in pairs.iter().take(10) {
         md += &format!(
             "\n- `{}` → `{}` · {}일",
@@ -404,7 +435,7 @@ fn mcp(out: &Path, project: &str) -> Result<()> {
                 reply["result"] = match current(out, project) {
                     Ok(r) => {
                         let mut view = json!({"at":r["at"],"head":r["head"],"stats":r["stats"],"feedback":r["feedback"],
-                            "review_score":r["review_score"],"needs_case":r["needs_case"],"links_checked":r["case_links"].as_object().map_or(0,|m|m.len())});
+                            "model_scores":builder::scores(out,project)?,"review_score":r["review_score"],"needs_case":r["needs_case"],"links_checked":r["case_links"].as_object().map_or(0,|m|m.len())});
                         if params["name"] == "review_candidates" {
                             view["candidates"] = json!(
                                 r["candidates"]
@@ -459,6 +490,8 @@ fn execute(args: &[String]) -> Result<()> {
         return Err("Project mismatch".into());
     }
     match (args[0].as_str(), &args[2..]) {
+        ("build", [owner,day]) => builder::build(out,&project,owner,day)?,
+        ("grade", [provider,model,answers]) => builder::grade(out,&project,provider,model,Path::new(answers))?,
         ("daily", [branch]) => {
             let at = now()?;
             let status = out.join("status.json");
@@ -493,7 +526,7 @@ fn execute(args: &[String]) -> Result<()> {
                     .as_bytes(),
             )?;
         }
-        _ => return Err("Expected daily DIR REF, mcp DIR or label DIR ORIGIN FIX VERDICT".into()),
+        _ => return Err("Expected daily DIR REF, mcp DIR, label DIR ORIGIN FIX VERDICT, build DIR OWNER DATE or grade DIR PROVIDER MODEL ANSWERS".into()),
     }
     Ok(())
 }
