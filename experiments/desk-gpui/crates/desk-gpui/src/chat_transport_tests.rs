@@ -68,11 +68,17 @@ impl Server {
     }
 
     async fn request(&self, method: &str, path: &str) -> (TcpStream, Vec<u8>) {
+        let (socket, request, body) = self.read_request().await;
+        assert_eq!(request, format!("{method} {path} HTTP/1.1"));
+        (socket, body)
+    }
+
+    async fn read_request(&self) -> (TcpStream, String, Vec<u8>) {
         let (mut socket, _) = self.listener.accept().await.unwrap();
         let mut reader = BufReader::new(&mut socket);
         let mut line = String::new();
         assert_ne!(reader.read_line(&mut line).await.unwrap(), 0);
-        assert_eq!(line.trim_end(), format!("{method} {path} HTTP/1.1"));
+        let request = line.trim_end().to_owned();
         let mut len = None;
         loop {
             line.clear();
@@ -88,7 +94,7 @@ impl Server {
         }
         let mut bytes = vec![0; len.unwrap_or(0)];
         reader.read_exact(&mut bytes).await.unwrap();
-        (socket, bytes)
+        (socket, request, bytes)
     }
 
     async fn post(&self, path: &str) -> (TcpStream, Value) {
@@ -853,5 +859,118 @@ fn roster_fetch_errors_only_reach_the_current_generation() {
             assert!(h.receipts.is_empty());
         }
         x.no_more();
+    });
+}
+
+#[test]
+fn bot_reads_drop_inflight_responses_after_connection_switch() {
+    #[derive(Clone, Copy, Debug)]
+    enum Read {
+        Full,
+        Summary,
+        Scope,
+    }
+
+    run(async |h| {
+        for read in [Read::Full, Read::Summary, Read::Scope] {
+            for (switch, status) in [
+                (false, "200 OK"),
+                (true, "200 OK"),
+                (true, "503 Unavailable"),
+            ] {
+                let x = Server::new().await;
+                let y = Server::new().await;
+                h.install(&x, existing("a"));
+                let generation = h.outbox.generation;
+                let backend = Arc::clone(&h.backend);
+                let fence = backend.connection_fence();
+                let mut fetch = Box::pin(async {
+                    let tx = &backend.ui_tx;
+                    match read {
+                        Read::Full => {
+                            crate::backend::fetch_and_emit_bots(
+                                &x.client,
+                                generation,
+                                &fence,
+                                &backend.active_bot_slot,
+                                &backend.active_bot_conversations,
+                                tx,
+                            )
+                            .await
+                        }
+                        Read::Summary => {
+                            crate::backend::fetch_and_emit_bots_summary(
+                                &x.client, generation, &fence, tx,
+                            )
+                            .await
+                        }
+                        Read::Scope => {
+                            crate::backend::fetch_and_emit_bot_scope(
+                                &x.client,
+                                "bot-a",
+                                None,
+                                &fence.bot_reads(generation, tx),
+                            )
+                            .await
+                        }
+                    }
+                });
+                let mut received = false;
+                let result = loop {
+                    tokio::select! {
+                        result = &mut fetch => break result,
+                        (socket, _, _) = x.read_request() => {
+                            if switch && !received {
+                                h.install(&y, existing("a"));
+                            }
+                            received = true;
+                            respond(socket, status, r#"{"bots":[],"estop":true,"cards":[],"runs":[],"messages":[]}"#).await;
+                        }
+                    }
+                };
+                assert!(received, "{read:?} must issue an HTTP request");
+                assert!(result.is_ok(), "{read:?} {status}: {result:?}");
+                y.no_more();
+                if switch {
+                    assert!(h.receipts.is_empty(), "stale {read:?} {status} reached UI");
+                    continue;
+                }
+                let mut roster = false;
+                let mut scope = false;
+                let mut messages = false;
+                let mut approvals = false;
+                while let Ok(event) = h.receipts.try_recv() {
+                    let event = match event {
+                        BackendMsg::BotRead { connection, event } => {
+                            assert_eq!(connection, generation);
+                            *event
+                        }
+                        BackendMsg::BotsLoaded {
+                            connection, estop, ..
+                        } => {
+                            assert_eq!(connection, generation);
+                            roster = estop;
+                            continue;
+                        }
+                        _ => panic!("unscoped {read:?} event"),
+                    };
+                    match event {
+                        BackendMsg::BotScopeLoaded { bot_id, .. } => scope = bot_id == "bot-a",
+                        BackendMsg::BotMessagesPageLoaded {
+                            bot_id,
+                            result: Ok(_),
+                            ..
+                        } => messages = bot_id == "bot-a",
+                        BackendMsg::BotApprovalCardsLoaded(_) => approvals = true,
+                        _ => {}
+                    }
+                }
+                assert!(approvals, "current {read:?} approvals missing");
+                match read {
+                    Read::Full | Read::Summary => assert!(roster),
+                    Read::Scope => assert!(scope && messages),
+                }
+            }
+        }
     });
 }

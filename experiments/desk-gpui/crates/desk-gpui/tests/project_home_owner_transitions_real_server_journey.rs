@@ -1953,6 +1953,25 @@ pub fn run() {
                         .expect("read roster after stale results"),
                     "a roster or delete result from the previous connection changed this account's bots"
                 );
+                let current_connection = backend_flow.connection_generation();
+                assert!(app_entity.read_with(cx, |app, cx| !app.inbox_pane.read(cx).bot_action_busy)
+                    .expect("no pending bot action before queued reads"));
+                for (connection, error) in [(current_connection, "현재 연결 오류"), (gen_before_s1_return, "이전 연결 오류")] {
+                    ui_tx_flow.try_send(BackendMsg::BotRead {
+                        connection,
+                        event: Box::new(BackendMsg::BotsError(Some(error.to_owned()))),
+                    }).expect("enqueue bot read result");
+                }
+                ui_tx_flow.try_send(BackendMsg::BotsBusy(true)).expect("mark completion of queued reads");
+                wait_for_ui(cx, &app_entity, "queued bot reads processed", |cx| {
+                    app_entity.read_with(cx, |app, cx| app.inbox_pane.read(cx).bot_action_busy)
+                        .expect("read queue completion")
+                }).await;
+                app_entity.read_with(cx, |app, cx| {
+                    assert_eq!(app.bots_pane.read(cx).error_message(), Some("현재 연결 오류"));
+                }).expect("stale queued read must not replace current bot error");
+                ui_tx_flow.try_send(BackendMsg::BotsBusy(false)).expect("restore bot input");
+                ui_tx_flow.try_send(BackendMsg::BotsError(None)).expect("clear current bot error");
                 println!("STALE_BOT_RESULTS_IGNORED stale_gen={gen_before_s1_return}");
                 let (bot_a_pre_rm_text, bot_a_pre_rm_files) = read_bots_draft(cx, &app_entity);
                 assert_eq!(bot_a_pre_rm_text, "봇 A 초안");

@@ -7059,6 +7059,11 @@ impl DeskApp {
             return;
         }
         match msg {
+            BackendMsg::BotRead { connection, event } => {
+                if connection == self.backend.connection_generation() {
+                    self.handle_backend_msg(*event, session_slot, cx);
+                }
+            }
             BackendMsg::ServerReady {
                 generation: _,
                 auto_discovered,
