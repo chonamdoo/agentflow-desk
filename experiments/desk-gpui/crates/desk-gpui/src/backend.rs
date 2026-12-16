@@ -376,6 +376,7 @@ pub enum BackendMsg {
     BotCreated(Result<(Box<BotSummary>, Instant), String>),
     RequestDeleteBot(String),
     BotDeleted {
+        connection: u64,
         bot_id: String,
         result: Result<(), String>,
     },
@@ -443,7 +444,10 @@ pub enum BackendMsg {
         fallback_bot_id: Option<String>,
         result: Result<Box<RoomCardCommitResult>, String>,
     },
-    RoomArchived(Result<String, String>),
+    RoomArchived {
+        generation: u64,
+        result: Result<String, String>,
+    },
     RoomMessageEvent {
         room_id: String,
         chain_id: Option<String>,
@@ -479,6 +483,7 @@ pub enum BackendMsg {
         requested_at: Instant,
     },
     BotsLoaded {
+        connection: u64,
         estop: bool,
         bots: Vec<BotSummary>,
         requested_at: Instant,
@@ -957,6 +962,19 @@ fn install_desk_client(
     generation.fetch_add(1, Ordering::AcqRel) + 1
 }
 
+fn install_desk_client_with_mode(
+    slot: &Mutex<Option<DeskClient>>,
+    mode_slot: &Mutex<Option<ConnectionMode>>,
+    generation: &AtomicU64,
+    client: &DeskClient,
+    mode: ConnectionMode,
+) -> u64 {
+    let mut slot = slot.lock().expect("client slot");
+    *mode_slot.lock().expect("connection mode slot") = Some(mode);
+    *slot = Some(client.clone());
+    generation.fetch_add(1, Ordering::AcqRel) + 1
+}
+
 #[derive(Debug, Default)]
 pub struct BotChatSettings {
     pub execution_mode: Option<String>,
@@ -1261,6 +1279,7 @@ async fn restart_local_desk_once(args: Args) -> Result<Option<RestartedManagedDe
 struct ManagedSupervisorContext {
     managed_slot: Arc<Mutex<Option<ManagedDeskServer>>>,
     client_slot: Arc<Mutex<Option<DeskClient>>>,
+    connection_mode_slot: Arc<Mutex<Option<ConnectionMode>>>,
     rt_slot: Arc<Mutex<Option<RealtimeHandle>>>,
     rt_gen: Arc<AtomicU64>,
     supervisor_gen: Arc<AtomicU64>,
@@ -1370,8 +1389,13 @@ async fn supervise_managed_server_with_restart<F, Fut>(
                     if let Some(mut old) = prev_managed {
                         let _ = tokio::task::spawn_blocking(move || old.shutdown()).await;
                     }
-                    let expected_rt_gen =
-                        install_desk_client(&ctx.client_slot, &ctx.rt_gen, &restarted.client);
+                    let expected_rt_gen = install_desk_client_with_mode(
+                        &ctx.client_slot,
+                        &ctx.connection_mode_slot,
+                        &ctx.rt_gen,
+                        &restarted.client,
+                        restarted.connection_mode.clone(),
+                    );
                     let old_rt = ctx.rt_slot.lock().expect("realtime slot").take();
                     if let Some(prev) = old_rt {
                         prev.shutdown().await;
@@ -1550,6 +1574,7 @@ pub struct BackendController {
     pub runtime: Arc<Runtime>,
     pub ui_tx: async_channel::Sender<BackendMsg>,
     pub client_slot: Arc<Mutex<Option<DeskClient>>>,
+    pub(crate) connection_mode_slot: Arc<Mutex<Option<ConnectionMode>>>,
     realtime_slot: Arc<Mutex<Option<RealtimeHandle>>>,
     pub(crate) realtime_gen: Arc<AtomicU64>,
     tailscale_op_gen: Arc<AtomicU64>,
@@ -1823,6 +1848,7 @@ impl BackendController {
             runtime,
             ui_tx,
             client_slot,
+            connection_mode_slot: Arc::new(Mutex::new(None)),
             realtime_slot,
             realtime_gen,
             tailscale_op_gen,
@@ -1919,6 +1945,7 @@ impl BackendController {
             let ctx = ManagedSupervisorContext {
                 managed_slot: self.managed_server_slot.clone(),
                 client_slot: self.client_slot.clone(),
+                connection_mode_slot: self.connection_mode_slot.clone(),
                 rt_slot: self.realtime_slot.clone(),
                 rt_gen: self.realtime_gen.clone(),
                 supervisor_gen: self.managed_supervisor_gen.clone(),
@@ -2050,8 +2077,40 @@ impl BackendController {
             && request == self.self_improvement_export_gen.load(Ordering::Acquire)
     }
 
+    fn tagged_client(&self) -> Option<(DeskClient, u64)> {
+        let slot = self.client_slot.lock().expect("client");
+        slot.clone()
+            .map(|client| (client, self.connection_generation()))
+    }
+
     pub fn connect_client(&self, client: DeskClient) {
         let expected_gen = install_desk_client(&self.client_slot, &self.realtime_gen, &client);
+        self.start_connected_client(client, expected_gen);
+    }
+
+    pub fn connect_client_with_mode(&self, client: DeskClient, mode: ConnectionMode) {
+        let expected_gen = install_desk_client_with_mode(
+            &self.client_slot,
+            &self.connection_mode_slot,
+            &self.realtime_gen,
+            &client,
+            mode,
+        );
+        self.start_connected_client(client, expected_gen);
+    }
+
+    pub(crate) fn adopt_initial_connection_mode(&self, mode: &ConnectionMode) {
+        let _slot = self.client_slot.lock().expect("client slot");
+        let mut current = self
+            .connection_mode_slot
+            .lock()
+            .expect("connection mode slot");
+        if current.is_none() {
+            *current = Some(mode.clone());
+        }
+    }
+
+    fn start_connected_client(&self, client: DeskClient, expected_gen: u64) {
         let old_rt = self.realtime_slot.lock().expect("realtime slot").take();
         let rt_slot = self.realtime_slot.clone();
         let rt_gen = self.realtime_gen.clone();
@@ -2098,6 +2157,7 @@ impl BackendController {
         let tx = self.ui_tx.clone();
         let runtime_handle = self.runtime.handle().clone();
         let client_slot = self.client_slot.clone();
+        let connection_mode_slot = self.connection_mode_slot.clone();
         let rt_slot = self.realtime_slot.clone();
         let rt_gen = self.realtime_gen.clone();
         let managed_slot = self.managed_server_slot.clone();
@@ -2131,8 +2191,17 @@ impl BackendController {
                         if let Some(mut old) = prev_tunnel {
                             let _ = tokio::task::spawn_blocking(move || old.shutdown()).await;
                         }
-                        let expected_gen =
-                            install_desk_client(&client_slot, &rt_gen, &attached.client);
+                        let expected_gen = install_desk_client_with_mode(
+                            &client_slot,
+                            &connection_mode_slot,
+                            &rt_gen,
+                            &attached.client,
+                            ConnectionMode::Remote {
+                                destination: attached.destination.clone(),
+                                instance_id: attached.instance_id.clone(),
+                                local_port: attached.local_port,
+                            },
+                        );
                         let old_rt = rt_slot.lock().expect("realtime slot").take();
                         if let Some(prev) = old_rt {
                             prev.shutdown().await;
@@ -2207,7 +2276,13 @@ impl BackendController {
                     if let Some(mut old) = prev_managed {
                         let _ = tokio::task::spawn_blocking(move || old.shutdown()).await;
                     }
-                    let expected_gen = install_desk_client(&client_slot, &rt_gen, &client);
+                    let expected_gen = install_desk_client_with_mode(
+                        &client_slot,
+                        &connection_mode_slot,
+                        &rt_gen,
+                        &client,
+                        connection_mode.clone(),
+                    );
                     let old_rt = rt_slot.lock().expect("realtime slot").take();
                     if let Some(prev) = old_rt {
                         prev.shutdown().await;
@@ -2225,6 +2300,7 @@ impl BackendController {
                         let ctx = ManagedSupervisorContext {
                             managed_slot: managed_slot.clone(),
                             client_slot: client_slot.clone(),
+                            connection_mode_slot: connection_mode_slot.clone(),
                             rt_slot: rt_slot.clone(),
                             rt_gen: rt_gen.clone(),
                             supervisor_gen: supervisor_gen.clone(),
@@ -4797,15 +4873,21 @@ impl BackendController {
     }
 
     pub fn refresh_bots(&self) {
-        let Some(client) = self.client_slot.lock().expect("client").clone() else {
+        let Some((client, connection)) = self.tagged_client() else {
             return;
         };
         let tx = self.ui_tx.clone();
         let active_bot_slot = self.active_bot_slot.clone();
         let active_bot_conversations = self.active_bot_conversations.clone();
         self.runtime.spawn(async move {
-            if let Err(err) =
-                fetch_and_emit_bots(&client, &active_bot_slot, &active_bot_conversations, &tx).await
+            if let Err(err) = fetch_and_emit_bots(
+                &client,
+                connection,
+                &active_bot_slot,
+                &active_bot_conversations,
+                &tx,
+            )
+            .await
             {
                 let _ = tx.send(BackendMsg::BotsError(Some(err))).await;
             }
@@ -4813,12 +4895,12 @@ impl BackendController {
     }
 
     pub fn refresh_bots_summary(&self) {
-        let Some(client) = self.client_slot.lock().expect("client").clone() else {
+        let Some((client, connection)) = self.tagged_client() else {
             return;
         };
         let tx = self.ui_tx.clone();
         self.runtime.spawn(async move {
-            if let Err(err) = fetch_and_emit_bots_summary(&client, &tx).await {
+            if let Err(err) = fetch_and_emit_bots_summary(&client, connection, &tx).await {
                 let _ = tx.send(BackendMsg::BotsError(Some(err))).await;
             }
         });
@@ -4837,7 +4919,7 @@ impl BackendController {
     }
 
     pub fn create_bot(&self, req: CreateBotRequest) {
-        let Some(client) = self.client_slot.lock().expect("client").clone() else {
+        let Some((client, connection)) = self.tagged_client() else {
             let _ = self.ui_tx.try_send(BackendMsg::BotCreated(Err(
                 "Desk 서버에 연결되지 않았습니다.".to_string(),
             )));
@@ -4859,6 +4941,7 @@ impl BackendController {
                         .await;
                     if fetch_and_emit_bots(
                         &client,
+                        connection,
                         &active_bot_slot,
                         &active_bot_conversations,
                         &tx,
@@ -4994,7 +5077,7 @@ impl BackendController {
         files: Vec<ImportBundleFile>,
         policy_epoch: u64,
     ) {
-        let Some(client) = self.client_slot.lock().expect("client").clone() else {
+        let Some((client, connection)) = self.tagged_client() else {
             let _ = self.ui_tx.try_send(BackendMsg::BotImportCommitted(Err(
                 "Desk 서버에 연결되지 않았습니다.".to_string(),
             )));
@@ -5015,6 +5098,7 @@ impl BackendController {
                     *active_bot_slot.lock().expect("active bot slot") = Some(bot_id.clone());
                     let _ = fetch_and_emit_bots(
                         &client,
+                        connection,
                         &active_bot_slot,
                         &active_bot_conversations,
                         &tx,
@@ -5391,7 +5475,7 @@ impl BackendController {
     }
 
     pub fn update_bot_write_mode(&self, bot_id: String, write_mode: String) {
-        let Some(client) = self.client_slot.lock().expect("client").clone() else {
+        let Some((client, connection)) = self.tagged_client() else {
             let _ = self.ui_tx.try_send(BackendMsg::BotsActionResult(Err(
                 "Not connected to Desk server".to_string(),
             )));
@@ -5418,8 +5502,14 @@ impl BackendController {
             let result = match patch_res {
                 Ok(_) => {
                     record_bot_patch_completed(&completed_ref, &bot_id);
-                    fetch_and_emit_bots(&client, &active_bot_slot, &active_bot_conversations, &tx)
-                        .await
+                    fetch_and_emit_bots(
+                        &client,
+                        connection,
+                        &active_bot_slot,
+                        &active_bot_conversations,
+                        &tx,
+                    )
+                    .await
                 }
                 Err(err) => Err(err.to_string()),
             };
@@ -5428,7 +5518,7 @@ impl BackendController {
     }
 
     pub fn stop_bot_conversation(&self, bot_id: String, conversation_id: Option<String>) {
-        let Some(client) = self.client_slot.lock().expect("client").clone() else {
+        let Some((client, connection)) = self.tagged_client() else {
             let _ = self.ui_tx.try_send(BackendMsg::BotsActionResult(Err(
                 "Not connected to Desk server".to_string(),
             )));
@@ -5459,6 +5549,7 @@ impl BackendController {
                         Ok(_) => {
                             fetch_and_emit_bots(
                                 &client,
+                                connection,
                                 &active_bot_slot,
                                 &active_bot_conversations,
                                 &tx,
@@ -5483,6 +5574,7 @@ impl BackendController {
                     Ok(_) => {
                         fetch_and_emit_bots(
                             &client,
+                            connection,
                             &active_bot_slot,
                             &active_bot_conversations,
                             &tx,
@@ -5502,7 +5594,7 @@ impl BackendController {
         approval_mode: String,
         autonomy_level: u8,
     ) {
-        let Some(client) = self.client_slot.lock().expect("client").clone() else {
+        let Some((client, connection)) = self.tagged_client() else {
             let _ = self.ui_tx.try_send(BackendMsg::BotsActionResult(Err(
                 "Not connected to Desk server".to_string(),
             )));
@@ -5536,8 +5628,14 @@ impl BackendController {
             let result = match patch_outcome {
                 Ok(()) => {
                     record_bot_patch_completed(&completed_ref, &bot_id);
-                    fetch_and_emit_bots(&client, &active_bot_slot, &active_bot_conversations, &tx)
-                        .await
+                    fetch_and_emit_bots(
+                        &client,
+                        connection,
+                        &active_bot_slot,
+                        &active_bot_conversations,
+                        &tx,
+                    )
+                    .await
                 }
                 Err(err) => Err(err.to_string()),
             };
@@ -5588,7 +5686,7 @@ impl BackendController {
     }
 
     pub fn toggle_bot_state(&self, bot_id: String, next_state: String) {
-        let Some(client) = self.client_slot.lock().expect("client").clone() else {
+        let Some((client, connection)) = self.tagged_client() else {
             let _ = self.ui_tx.try_send(BackendMsg::BotsActionResult(Err(
                 "Not connected to Desk server".to_string(),
             )));
@@ -5611,8 +5709,14 @@ impl BackendController {
             let result = match patch_outcome {
                 Ok(_) => {
                     record_bot_patch_completed(&completed_ref, &bot_id);
-                    fetch_and_emit_bots(&client, &active_bot_slot, &active_bot_conversations, &tx)
-                        .await
+                    fetch_and_emit_bots(
+                        &client,
+                        connection,
+                        &active_bot_slot,
+                        &active_bot_conversations,
+                        &tx,
+                    )
+                    .await
                 }
                 Err(err) => Err(err.to_string()),
             };
@@ -5621,7 +5725,7 @@ impl BackendController {
     }
 
     pub fn update_bot_avatar_seed(&self, bot_id: String, avatar_seed: String) {
-        let Some(client) = self.client_slot.lock().expect("client").clone() else {
+        let Some((client, connection)) = self.tagged_client() else {
             let _ = self.ui_tx.try_send(BackendMsg::BotsActionResult(Err(
                 "Not connected to Desk server".to_string(),
             )));
@@ -5644,8 +5748,14 @@ impl BackendController {
             let result = match patch_outcome {
                 Ok(_) => {
                     record_bot_patch_completed(&completed_ref, &bot_id);
-                    fetch_and_emit_bots(&client, &active_bot_slot, &active_bot_conversations, &tx)
-                        .await
+                    fetch_and_emit_bots(
+                        &client,
+                        connection,
+                        &active_bot_slot,
+                        &active_bot_conversations,
+                        &tx,
+                    )
+                    .await
                 }
                 Err(err) => Err(err.to_string()),
             };
@@ -5768,8 +5878,9 @@ impl BackendController {
     }
 
     pub fn delete_bot(&self, bot_id: String) {
-        let Some(client) = self.client_slot.lock().expect("client").clone() else {
+        let Some((client, connection)) = self.tagged_client() else {
             let _ = self.ui_tx.try_send(BackendMsg::BotDeleted {
+                connection: self.connection_generation(),
                 bot_id,
                 result: Err("Desk 서버에 연결되지 않았습니다.".to_string()),
             });
@@ -5799,21 +5910,27 @@ impl BackendController {
             let succeeded = result.is_ok();
             let _ = tx
                 .send(BackendMsg::BotDeleted {
+                    connection,
                     bot_id: bot_id.clone(),
                     result,
                 })
                 .await;
             if succeeded {
-                let _ =
-                    fetch_and_emit_bots(&client, &active_bot_slot, &active_bot_conversations, &tx)
-                        .await;
+                let _ = fetch_and_emit_bots(
+                    &client,
+                    connection,
+                    &active_bot_slot,
+                    &active_bot_conversations,
+                    &tx,
+                )
+                .await;
             }
             let _ = tx.send(BackendMsg::BotsBusy(false)).await;
         });
     }
 
     pub fn toggle_bots_estop(&self, active: bool) {
-        let Some(client) = self.client_slot.lock().expect("client").clone() else {
+        let Some((client, connection)) = self.tagged_client() else {
             let _ = self.ui_tx.try_send(BackendMsg::BotsActionResult(Err(
                 "Not connected to Desk server".to_string(),
             )));
@@ -5827,8 +5944,14 @@ impl BackendController {
             let result = match client.set_bots_estop(active).await {
                 Ok(_) => {
                     let _ = fetch_and_emit_connectors(&client, &tx).await;
-                    fetch_and_emit_bots(&client, &active_bot_slot, &active_bot_conversations, &tx)
-                        .await
+                    fetch_and_emit_bots(
+                        &client,
+                        connection,
+                        &active_bot_slot,
+                        &active_bot_conversations,
+                        &tx,
+                    )
+                    .await
                 }
                 Err(err) => Err(err.to_string()),
             };
@@ -5904,7 +6027,7 @@ impl BackendController {
     }
 
     pub fn resolve_bot_browser_wall(&self, bot_id: String, action: String, run_id: Option<String>) {
-        let Some(client) = self.client_slot.lock().expect("client").clone() else {
+        let Some((client, connection)) = self.tagged_client() else {
             let _ = self.ui_tx.try_send(BackendMsg::BotsActionResult(Err(
                 "Not connected to Desk server".to_string(),
             )));
@@ -5920,8 +6043,14 @@ impl BackendController {
                 .await
             {
                 Ok(_) => {
-                    fetch_and_emit_bots(&client, &active_bot_slot, &active_bot_conversations, &tx)
-                        .await
+                    fetch_and_emit_bots(
+                        &client,
+                        connection,
+                        &active_bot_slot,
+                        &active_bot_conversations,
+                        &tx,
+                    )
+                    .await
                 }
                 Err(err) => Err(err.to_string()),
             };
@@ -6123,7 +6252,7 @@ impl BackendController {
         approve: bool,
         selected_option: Option<String>,
     ) {
-        let Some(client) = self.client_slot.lock().expect("client").clone() else {
+        let Some((client, connection)) = self.tagged_client() else {
             let _ = self.ui_tx.try_send(BackendMsg::BotsActionResult(Err(
                 "Desk 서버에 연결되지 않았습니다.".to_string(),
             )));
@@ -6241,8 +6370,14 @@ impl BackendController {
                 }
             };
             refresh_snapshot_and_emit(&client, &rt_slot, &tx).await;
-            let _ = fetch_and_emit_bots(&client, &active_bot_slot, &active_bot_conversations, &tx)
-                .await;
+            let _ = fetch_and_emit_bots(
+                &client,
+                connection,
+                &active_bot_slot,
+                &active_bot_conversations,
+                &tx,
+            )
+            .await;
             if let Ok(cards) = client.list_bot_approvals().await {
                 let _ = tx.send(BackendMsg::BotApprovalCardsLoaded(cards)).await;
             }
@@ -7793,7 +7928,7 @@ impl BackendController {
     }
 
     pub fn create_room_with_preset_bots(&self, plan: PresetRoomProvisionPlan) {
-        let Some(client) = self.client_slot.lock().expect("client").clone() else {
+        let Some((client, connection)) = self.tagged_client() else {
             let _ = self.ui_tx.try_send(BackendMsg::RoomCreated(Err(
                 "Desk 서버에 연결되지 않았습니다".to_string(),
             )));
@@ -7821,6 +7956,7 @@ impl BackendController {
                         if created_any {
                             let _ = fetch_and_emit_bots(
                                 &client,
+                                connection,
                                 &active_bot_slot,
                                 &active_bot_conversations,
                                 &tx,
@@ -7844,6 +7980,7 @@ impl BackendController {
                         if created_any {
                             let _ = fetch_and_emit_bots(
                                 &client,
+                                connection,
                                 &active_bot_slot,
                                 &active_bot_conversations,
                                 &tx,
@@ -7866,8 +8003,14 @@ impl BackendController {
                 starter_prompt: plan.starter_prompt,
             };
 
-            let _ = fetch_and_emit_bots(&client, &active_bot_slot, &active_bot_conversations, &tx)
-                .await;
+            let _ = fetch_and_emit_bots(
+                &client,
+                connection,
+                &active_bot_slot,
+                &active_bot_conversations,
+                &tx,
+            )
+            .await;
 
             match client.create_room(&room_req).await {
                 Ok(room) => {
@@ -8181,21 +8324,27 @@ impl BackendController {
     }
 
     pub fn archive_room(&self, room_id: String) {
-        let Some(client) = self.client_slot.lock().expect("client").clone() else {
+        let generation = self.connection_generation();
+        let Some(client) = self.client_for_view(generation) else {
             return;
         };
         let tx = self.ui_tx.clone();
         self.runtime.spawn(async move {
             match client.archive_room(&room_id).await {
                 Ok(()) => {
-                    let _ = tx.send(BackendMsg::RoomArchived(Ok(room_id))).await;
-                    if let Ok(rooms) = client.list_rooms(None).await {
-                        let _ = tx.send(BackendMsg::RoomsLoaded(Ok(rooms))).await;
-                    }
+                    let _ = tx
+                        .send(BackendMsg::RoomArchived {
+                            generation,
+                            result: Ok(room_id),
+                        })
+                        .await;
                 }
                 Err(err) => {
                     let _ = tx
-                        .send(BackendMsg::RoomArchived(Err(err.to_string())))
+                        .send(BackendMsg::RoomArchived {
+                            generation,
+                            result: Err(err.to_string()),
+                        })
                         .await;
                 }
             }
@@ -8767,6 +8916,7 @@ fn lookup_bot_conversation(
 
 async fn fetch_and_emit_bots(
     client: &DeskClient,
+    connection: u64,
     active_bot_slot: &Arc<Mutex<Option<String>>>,
     active_bot_conversations: &Arc<Mutex<HashMap<String, String>>>,
     tx: &async_channel::Sender<BackendMsg>,
@@ -8820,6 +8970,7 @@ async fn fetch_and_emit_bots(
 
     let _ = tx
         .send(BackendMsg::BotsLoaded {
+            connection,
             estop: status.estop,
             bots,
             requested_at,
@@ -8841,6 +8992,7 @@ async fn fetch_and_emit_bots(
 
 async fn fetch_and_emit_bots_summary(
     client: &DeskClient,
+    connection: u64,
     tx: &async_channel::Sender<BackendMsg>,
 ) -> std::result::Result<(), String> {
     let requested_at = Instant::now();
@@ -8854,6 +9006,7 @@ async fn fetch_and_emit_bots_summary(
         .collect();
     let _ = tx
         .send(BackendMsg::BotsLoaded {
+            connection,
             estop: status.estop,
             bots,
             requested_at,
@@ -15581,6 +15734,7 @@ Idle: 2
         let ctx = ManagedSupervisorContext {
             managed_slot: managed_slot.clone(),
             client_slot,
+            connection_mode_slot: Arc::new(Mutex::new(None)),
             rt_slot,
             rt_gen,
             supervisor_gen,
@@ -15803,6 +15957,7 @@ Idle: 2
         let ctx = ManagedSupervisorContext {
             managed_slot: managed_slot.clone(),
             client_slot,
+            connection_mode_slot: Arc::new(Mutex::new(None)),
             rt_slot,
             rt_gen,
             supervisor_gen,

@@ -2369,6 +2369,9 @@ pub struct DeskApp {
     home_project_target_slot:
         Arc<Mutex<Option<ui_components::home_project_request::HomeProjectTarget>>>,
     home_project_request_state: ui_components::home_project_request::HomeProjectRequestUiState,
+    project_home_drafts: project_home_starters::IsolatedDraftStore,
+    thread_draft_origin: Option<thread_pane::chat_send::Origin>,
+    _draft_owner_subscriptions: Vec<gpui::Subscription>,
     pre_send_readiness_slot: Arc<Mutex<project_home_confirm::PreSendReadiness>>,
     pre_send_blocked_requests: Arc<Mutex<HashSet<u64>>>,
     pending_starter_prompt: Option<project_home_starters::PendingStarterPrompt>,
@@ -3007,7 +3010,14 @@ impl DeskApp {
                         backend_for_tunnel.set_remote_tunnel(Some(tunnel));
                     })
                     .await;
-                    backend.connect_client(attached.client);
+                    backend.connect_client_with_mode(
+                        attached.client,
+                        ConnectionMode::Remote {
+                            destination: attached.destination.clone(),
+                            instance_id: attached.instance_id.clone(),
+                            local_port: attached.local_port,
+                        },
+                    );
                     let generation = backend.connection_generation();
                     let _ = ev_tx
                         .send(RemoteAttachAttemptEvent::Connected {
@@ -3161,6 +3171,7 @@ impl DeskApp {
         initial_host_mode: Option<HostMode>,
         initial_remote_attach_progress: Option<RemoteAttachProgress>,
     ) -> Self {
+        backend.adopt_initial_connection_mode(&initial_connection_mode);
         let client_slot = backend.shared_client_slot();
         let initial_is_standalone = matches!(
             initial_connection_mode,
@@ -5132,6 +5143,9 @@ impl DeskApp {
             home_project_target_slot,
             home_project_request_state:
                 ui_components::home_project_request::HomeProjectRequestUiState::Idle,
+            project_home_drafts: project_home_starters::IsolatedDraftStore::new(),
+            thread_draft_origin: None,
+            _draft_owner_subscriptions: Vec::new(),
             pre_send_readiness_slot,
             pre_send_blocked_requests,
             pending_starter_prompt: None,
@@ -5195,6 +5209,13 @@ impl DeskApp {
         {
             app.load_session_surfaces(&sid, cx);
         }
+        app.settle_thread_draft_owner(None, cx);
+        app._draft_owner_subscriptions = vec![
+            cx.observe(&app.thread_pane, |app, _, cx| {
+                app.settle_thread_draft_owner(None, cx);
+            }),
+            cx.observe_self(|app, cx| app.settle_thread_draft_owner(None, cx)),
+        ];
 
         cx.observe(&app.bots_pane, |this, _, cx| {
             this.sync_bot_usage(cx);
@@ -5240,6 +5261,7 @@ impl DeskApp {
             while let Ok(msg) = ui_rx.recv().await {
                 let updated = this.update(cx, |app, cx| {
                     app.handle_backend_msg(msg, &session_slot, cx);
+                    app.settle_thread_draft_owner(None, cx);
                     app.sync_pre_send_readiness_slot(cx);
                     app.sync_bot_computer_stream(cx);
                 });
@@ -5396,6 +5418,7 @@ impl DeskApp {
 
         self.pending_starter_prompt = None;
         self.pending_target_suggestion = None;
+        self.checkpoint_thread_draft(cx);
         self.show_new_session_modal = false;
         self.new_task_draft_mode = true;
         self.active_project_id = target_pid.clone();
@@ -5437,6 +5460,7 @@ impl DeskApp {
                 cx.notify();
             }
         });
+        self.settle_thread_draft_owner(None, cx);
         self.sync_pre_send_readiness_slot(cx);
         self.sync_sidebar_projects(cx);
         self.sync_thread_pending_approvals(cx);
@@ -6370,9 +6394,11 @@ impl DeskApp {
     fn navigate_home(&mut self, session_slot: &Arc<Mutex<Option<String>>>, cx: &mut Context<Self>) {
         self.pending_starter_prompt = None;
         self.pending_target_suggestion = None;
+        self.checkpoint_thread_draft(cx);
         self.center_mode = CenterMode::Home;
         self.last_workspace_mode = CenterMode::Home;
         self.activate_home_session(session_slot, cx);
+        self.settle_thread_draft_owner(None, cx);
         self.sync_pre_send_readiness_slot(cx);
         self.sync_status_bar_usage(false);
         cx.notify();
@@ -6923,6 +6949,28 @@ impl DeskApp {
             self.pending_starter_prompt = None;
             self.starter_undo_snapshot = None;
             self.pending_target_suggestion = None;
+            let next_scope = project_home_starters::DraftConnectionScope::Pending(generation);
+            let mut drafts = std::mem::take(&mut self.project_home_drafts);
+            let thread_scope_reset = self.thread_pane.update(cx, |pane, cx| {
+                let cleared = drafts.on_connection_scope_changed(
+                    next_scope.clone(),
+                    &mut pane.composer,
+                    &mut pane.pending_attachments,
+                );
+                if cleared {
+                    cx.notify();
+                }
+                cleared
+            });
+            self.project_home_drafts = drafts;
+            if thread_scope_reset {
+                self.thread_draft_origin = None;
+            }
+            self.bots_pane.update(cx, |pane, cx| {
+                if pane.on_connection_scope_changed(next_scope) {
+                    cx.notify();
+                }
+            });
             self.pre_send_blocked_requests
                 .lock()
                 .expect("pre_send_blocked")
@@ -7029,6 +7077,7 @@ impl DeskApp {
                 );
                 let is_remote = connection_mode.is_remote();
                 self.connection_mode = connection_mode;
+                self.apply_verified_draft_scope(generation, false, cx);
                 self.surface_state.on_heartbeat_ok(current_hms());
                 self.sync_factory_stop(cx);
                 if let Some(mode) = initial_host_mode {
@@ -7480,18 +7529,19 @@ impl DeskApp {
                 if !self.state_revision_guard.accept_at_least(stamp) {
                     return;
                 }
-                let bind = state.snapshot.is_some()
+                let mode_verified = self.backend.draft_connection_scope(connection).is_some();
+                let has_snapshot = state.snapshot.is_some();
+                let bind = mode_verified
+                    && has_snapshot
                     && self.thread_pane.read(cx).send_connection() != Some(connection);
                 let prior_session = bind.then(|| self.active_session_id.clone()).flatten();
-                if bind
-                    && let Some(server) = self
-                        .backend
-                        .chat_server_identity(connection, &self.connection_mode)
-                {
-                    self.thread_pane
-                        .update(cx, |pane, _| pane.set_send_connection(connection, server));
+                if bind {
+                    self.bind_snapshot_connection(connection, cx);
                 }
                 self.apply_desk_state(*state, session_slot, cx);
+                if has_snapshot && mode_verified {
+                    self.apply_verified_draft_scope(connection, true, cx);
+                }
                 if let Some(sid) = prior_session
                     && self.active_session_id.as_deref() == Some(&sid)
                 {
@@ -7503,7 +7553,11 @@ impl DeskApp {
                 if !self.state_revision_guard.accept_at_least(stamp) {
                     return;
                 }
+                let has_snapshot = state.snapshot.is_some();
                 self.apply_desk_state(*state, session_slot, cx);
+                if has_snapshot {
+                    self.apply_verified_draft_scope(generation, true, cx);
+                }
             }
             BackendMsg::StateError(err) => {
                 self.task_pane.update(cx, |pane, cx| {
@@ -8005,6 +8059,7 @@ impl DeskApp {
             BackendMsg::SelectProject(project_id) => {
                 self.pending_starter_prompt = None;
                 self.pending_target_suggestion = None;
+                self.checkpoint_thread_draft(cx);
                 self.project_overview = None;
                 let pending_task = self
                     .pending_project_task_slot
@@ -8030,6 +8085,7 @@ impl DeskApp {
                     .pending_project_draft_prefill
                     .take_if(|(pid, _)| pid == &project_id)
                     .map(|(_, text)| text);
+                let has_explicit_prefill = pending_starter_prefill.is_some();
                 if let Some(starter_text) = pending_starter_prefill {
                     let project_name = self
                         .projects
@@ -8103,6 +8159,8 @@ impl DeskApp {
                         }
                     }
                 }
+                let adopted = has_explicit_prefill.then(|| self.thread_draft_owner());
+                self.settle_thread_draft_owner(adopted, cx);
                 self.sync_pre_send_readiness_slot(cx);
                 self.sync_sidebar_projects(cx);
                 self.sync_thread_pending_approvals(cx);
@@ -8809,7 +8867,12 @@ impl DeskApp {
                         self.active_session_id = Some(sid.clone());
                         self.initial_session_loaded = true;
                         *session_slot.lock().expect("sid") = Some(sid.clone());
+                        self.settle_thread_draft_owner(
+                            Some(project_home_starters::DraftTargetKey::Session(sid.clone())),
+                            cx,
+                        );
                         self.load_session_surfaces(&sid, cx);
+                        self.sync_pre_send_readiness_slot(cx);
                         self.sync_sidebar_projects(cx);
                         self.sync_thread_pending_approvals(cx);
                         self.sync_thread_resumable_session(cx);
@@ -9389,14 +9452,26 @@ impl DeskApp {
             }
             BackendMsg::RoomsLoaded(result) => {
                 if let Ok(rooms) = result {
-                    let sidebar_rooms: Vec<RoomSidebarItem> =
-                        rooms.iter().map(room_summary_to_sidebar_item).collect();
+                    let filtered_rooms: Vec<_> = {
+                        let pane = self.bots_pane.read(cx);
+                        rooms
+                            .into_iter()
+                            .filter(|r| {
+                                !pane.is_room_archived(&r.room_id)
+                                    && !r.state.trim().eq_ignore_ascii_case("ARCHIVED")
+                            })
+                            .collect()
+                    };
+                    let sidebar_rooms: Vec<RoomSidebarItem> = filtered_rooms
+                        .iter()
+                        .map(room_summary_to_sidebar_item)
+                        .collect();
                     self.task_pane.update(cx, |pane, cx| {
                         pane.rooms = sidebar_rooms;
                         cx.notify();
                     });
                     self.bots_pane.update(cx, |pane, cx| {
-                        pane.set_rooms(rooms, cx);
+                        pane.set_rooms(filtered_rooms, cx);
                     });
                     self.sync_sidebar_selection(cx);
                     cx.notify();
@@ -9440,21 +9515,34 @@ impl DeskApp {
             BackendMsg::RoomDetailLoaded(result) | BackendMsg::RoomActionResult(result) => {
                 match result {
                     Ok(detail) => {
-                        let item = room_summary_to_sidebar_item(&detail.room);
-                        self.task_pane.update(cx, |pane, cx| {
-                            if let Some(slot) =
-                                pane.rooms.iter_mut().find(|r| r.room_id == item.room_id)
-                            {
-                                *slot = item;
-                            } else {
-                                pane.rooms.push(item);
-                            }
-                            cx.notify();
-                        });
-                        self.bots_pane.update(cx, |pane, cx| {
-                            pane.set_room_detail(detail, cx);
-                            pane.set_error(None, cx);
-                        });
+                        let rid = detail.room.room_id.clone();
+                        let archived = self.bots_pane.read(cx).is_room_archived(&rid)
+                            || detail.room.state.trim().eq_ignore_ascii_case("ARCHIVED");
+                        if archived {
+                            self.task_pane.update(cx, |pane, cx| {
+                                pane.rooms.retain(|r| r.room_id != rid);
+                                cx.notify();
+                            });
+                            self.bots_pane.update(cx, |pane, cx| {
+                                pane.mark_room_archived(&rid, cx);
+                            });
+                        } else {
+                            let item = room_summary_to_sidebar_item(&detail.room);
+                            self.task_pane.update(cx, |pane, cx| {
+                                if let Some(slot) =
+                                    pane.rooms.iter_mut().find(|r| r.room_id == item.room_id)
+                                {
+                                    *slot = item;
+                                } else {
+                                    pane.rooms.push(item);
+                                }
+                                cx.notify();
+                            });
+                            self.bots_pane.update(cx, |pane, cx| {
+                                pane.set_room_detail(detail, cx);
+                                pane.set_error(None, cx);
+                            });
+                        }
                     }
                     Err(err) => {
                         self.bots_pane.update(cx, |pane, cx| {
@@ -9747,7 +9835,13 @@ impl DeskApp {
                 }
                 cx.notify();
             }
-            BackendMsg::RoomArchived(result) => {
+            BackendMsg::RoomArchived {
+                generation: issued,
+                result,
+            } => {
+                if issued != generation {
+                    return;
+                }
                 match result {
                     Ok(room_id) => {
                         self.task_pane.update(cx, |pane, cx| {
@@ -9755,9 +9849,7 @@ impl DeskApp {
                             cx.notify();
                         });
                         self.bots_pane.update(cx, |pane, cx| {
-                            if pane.active_room_id() == Some(room_id.as_str()) {
-                                pane.select_room(None, cx);
-                            }
+                            pane.mark_room_archived(&room_id, cx);
                         });
                         self.sync_sidebar_selection(cx);
                     }
@@ -9886,10 +9978,11 @@ impl DeskApp {
                     }
                     cx.notify();
                 });
+                let room_archived = self.bots_pane.read(cx).is_room_archived(&room_id);
                 self.sync_sidebar_selection(cx);
-                if !was_known {
+                if !was_known && !room_archived {
                     self.backend.refresh_rooms(None);
-                } else if should_reload_active {
+                } else if should_reload_active && !room_archived {
                     self.backend.load_room(room_id);
                 }
                 cx.notify();
@@ -9942,10 +10035,14 @@ impl DeskApp {
                 cx.notify();
             }
             BackendMsg::BotsLoaded {
+                connection,
                 estop,
                 bots,
                 requested_at,
             } => {
+                if connection != self.backend.connection_generation() {
+                    return;
+                }
                 if self
                     .bot_roster_snapshot_at
                     .is_some_and(|latest| requested_at < latest)
@@ -10062,7 +10159,9 @@ impl DeskApp {
             BackendMsg::RequestDeleteBot(bot_id) => {
                 self.open_bot_delete_confirm(&bot_id, cx);
             }
-            BackendMsg::BotDeleted { bot_id, result } => match result {
+            BackendMsg::BotDeleted { connection, .. }
+                if connection != self.backend.connection_generation() => {}
+            BackendMsg::BotDeleted { bot_id, result, .. } => match result {
                 Ok(()) => {
                     self.backend.clear_bot_patch_state(&bot_id);
                     let matched_active_bot_id =
@@ -11890,6 +11989,17 @@ impl DeskApp {
                 if self.new_task_draft_mode
                     && self.active_draft_project_id().as_deref() == Some(project_id.as_str())
                 {
+                    let mut drafts = std::mem::take(&mut self.project_home_drafts);
+                    self.thread_pane.update(cx, |pane, _| {
+                        pane.discard_active_draft();
+                        drafts.clear_active_owner(
+                            &mut pane.composer,
+                            &mut pane.pending_attachments,
+                            true,
+                        );
+                    });
+                    self.project_home_drafts = drafts;
+                    self.thread_draft_origin = None;
                     self.new_task_draft_mode = false;
                     *self.draft_project_slot.lock().expect("draft_project") = None;
                     *self.draft_model_slot.lock().expect("draft_model") = None;
@@ -14904,6 +15014,147 @@ impl DeskApp {
         project_home_starters::DraftTargetKey::Home
     }
 
+    fn thread_draft_owner(&self) -> project_home_starters::DraftTargetKey {
+        let project_mode = match self.center_mode {
+            CenterMode::Project => true,
+            CenterMode::Home => false,
+            _ => self.last_workspace_mode == CenterMode::Project,
+        };
+        project_home_starters::resolve_thread_draft_owner(
+            project_mode,
+            self.active_project_id.as_deref(),
+            self.active_session_id.as_deref(),
+            self.orchestrator_session_id.as_deref(),
+            self.new_task_draft_mode,
+        )
+    }
+
+    fn bind_snapshot_connection(&mut self, connection: u64, cx: &mut Context<Self>) {
+        if let Some(server) = self.backend.draft_connection_scope(connection) {
+            self.thread_pane
+                .update(cx, |pane, _| pane.set_send_connection(connection, server));
+        }
+    }
+
+    fn apply_verified_draft_scope(
+        &mut self,
+        connection: u64,
+        confirm: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(scope_id) = self.backend.draft_connection_scope(connection) {
+            let bound = project_home_starters::DraftConnectionScope::Bound(scope_id);
+            let mut drafts = std::mem::take(&mut self.project_home_drafts);
+            let cleared = self.thread_pane.update(cx, |pane, cx| {
+                let cleared = drafts.on_connection_scope_changed(
+                    bound.clone(),
+                    &mut pane.composer,
+                    &mut pane.pending_attachments,
+                );
+                if cleared {
+                    cx.notify();
+                }
+                cleared
+            });
+            if confirm {
+                drafts.confirm_connection_scope();
+            }
+            self.project_home_drafts = drafts;
+            if cleared {
+                self.thread_draft_origin = None;
+            }
+            self.bots_pane.update(cx, |pane, cx| {
+                if pane.on_connection_scope_changed(bound) {
+                    cx.notify();
+                }
+            });
+        }
+    }
+
+    fn thread_scoped_draft_owner(
+        &self,
+        target: project_home_starters::DraftTargetKey,
+    ) -> project_home_starters::ScopedDraftOwnerKey {
+        let project_id = match &target {
+            project_home_starters::DraftTargetKey::Home => None,
+            project_home_starters::DraftTargetKey::Project(project_id) => Some(project_id.clone()),
+            project_home_starters::DraftTargetKey::Session(sid) => self
+                .sessions_meta
+                .get(sid)
+                .map(|meta| meta.project_id.clone())
+                .unwrap_or_else(|| self.active_project_id.clone()),
+            project_home_starters::DraftTargetKey::Bot(_)
+            | project_home_starters::DraftTargetKey::Room(_) => None,
+        };
+        project_home_starters::ScopedDraftOwnerKey::new(
+            self.project_home_drafts.current_scope().clone(),
+            project_id,
+            target,
+        )
+    }
+
+    fn checkpoint_thread_draft(&mut self, cx: &mut Context<Self>) {
+        let pane = self.thread_pane.read(cx);
+        self.project_home_drafts
+            .checkpoint(&pane.composer, &pane.pending_attachments);
+    }
+
+    fn settle_thread_draft_owner(
+        &mut self,
+        adopted: Option<project_home_starters::DraftTargetKey>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.project_home_drafts.is_awaiting_scope_confirmation() {
+            return;
+        }
+        let adopt = adopted.is_some();
+        let next_target = adopted.unwrap_or_else(|| self.thread_draft_owner());
+        let next = self.thread_scoped_draft_owner(next_target);
+        let synced = self.thread_draft_origin.clone();
+        let mut drafts = std::mem::take(&mut self.project_home_drafts);
+        let settled = self.thread_pane.update(cx, |pane, cx| {
+            let now = pane.draft_origin();
+            if !adopt
+                && now == synced
+                && !drafts.is_checkpointed()
+                && drafts.active_owner() == Some(&next)
+            {
+                return Some(now);
+            }
+            let change = project_home_starters::classify_pane_draft_change(
+                synced.as_ref(),
+                now.as_ref(),
+                |origin| pane.saved_draft_for(origin),
+            );
+            let applied = if adopt {
+                drafts.adopt_scoped_owner(
+                    next,
+                    change,
+                    &mut pane.composer,
+                    &mut pane.pending_attachments,
+                )
+            } else {
+                drafts.transfer_scoped_owner(
+                    next,
+                    change,
+                    false,
+                    &mut pane.composer,
+                    &mut pane.pending_attachments,
+                )
+            };
+            if applied {
+                cx.notify();
+                Some(now)
+            } else {
+                None
+            }
+        });
+        self.project_home_drafts = drafts;
+        if let Some(now) = settled {
+            self.thread_draft_origin = now;
+        }
+    }
+
     fn current_thread_pre_send_readiness(
         &self,
         cx: &App,
@@ -15343,6 +15594,46 @@ impl DeskApp {
         )
     }
 
+    #[cfg(any(test, feature = "test-support"))]
+    pub(crate) fn current_bots_pre_send_target_summary(
+        &self,
+        cx: &App,
+    ) -> Option<project_home_confirm::PreSendTargetSummary> {
+        let bots_pane = self.bots_pane.read(cx);
+        match bots_pane.resolved_composer_target() {
+            bots_pane::ResolvedBotsComposerTarget::Room(room) => {
+                let readers = room
+                    .member_bot_ids()
+                    .into_iter()
+                    .map(|member_id| {
+                        bots_pane
+                            .bots()
+                            .iter()
+                            .find(|b| b.bot_id == member_id)
+                            .map(|b| display_bot_title(b).to_string())
+                            .unwrap_or(member_id)
+                    })
+                    .collect();
+                let replier = bots_pane.room_reply_target_label(room);
+                Some(project_home_confirm::build_group_room_target_summary(
+                    &room.room_id,
+                    &room.name,
+                    readers,
+                    replier,
+                ))
+            }
+            bots_pane::ResolvedBotsComposerTarget::Bot(bot) => {
+                Some(project_home_confirm::build_personal_bot_target_summary(
+                    &bot.bot_id,
+                    display_bot_title(bot),
+                    &bot.role,
+                ))
+            }
+            bots_pane::ResolvedBotsComposerTarget::RoomUnresolved { .. }
+            | bots_pane::ResolvedBotsComposerTarget::None => None,
+        }
+    }
+
     fn render_home_body(
         &self,
         palette: &'static ThemePalette,
@@ -15749,6 +16040,7 @@ impl DeskApp {
     fn select_session(&mut self, sid: String, cx: &mut Context<Self>) {
         self.pending_starter_prompt = None;
         self.pending_target_suggestion = None;
+        self.checkpoint_thread_draft(cx);
         self.project_overview = None;
         self.new_task_draft_mode = false;
         *self.draft_project_slot.lock().expect("draft_project") = None;
@@ -15797,6 +16089,7 @@ impl DeskApp {
             self.center_mode = CenterMode::Home;
             self.last_workspace_mode = CenterMode::Home;
         }
+        self.settle_thread_draft_owner(None, cx);
         self.sync_pre_send_readiness_slot(cx);
         self.sync_sidebar_projects(cx);
         self.sync_thread_pending_approvals(cx);
@@ -20205,17 +20498,13 @@ pub fn run() -> Result<()> {
         StartupBootstrapOutcome::RemoteConnected(attached) => {
             bench.lock().expect("bench").mark_auto_discovered(false);
             backend.set_remote_tunnel(Some(attached.tunnel));
-            backend.connect_client(attached.client);
-            (
-                None,
-                ConnectionMode::Remote {
-                    destination: attached.destination,
-                    instance_id: attached.instance_id,
-                    local_port: attached.local_port,
-                },
-                attached.host_mode,
-                None,
-            )
+            let mode = ConnectionMode::Remote {
+                destination: attached.destination,
+                instance_id: attached.instance_id,
+                local_port: attached.local_port,
+            };
+            backend.connect_client_with_mode(attached.client, mode.clone());
+            (None, mode, attached.host_mode, None)
         }
         StartupBootstrapOutcome::RemoteFailed(failure) => {
             if args.bench_report.is_some() {
@@ -20247,7 +20536,7 @@ pub fn run() -> Result<()> {
                     .mark_auto_discovered(conn.auto_discovered);
                 backend.set_managed_server_supervised(conn.managed_server, args.clone());
                 backend.set_remote_tunnel(conn.remote_tunnel);
-                backend.connect_client(conn.client);
+                backend.connect_client_with_mode(conn.client, conn.connection_mode.clone());
                 (None, conn.connection_mode, conn.initial_host_mode, None)
             }
             ResolvedConnection::DiscoveryFailed { error } => {

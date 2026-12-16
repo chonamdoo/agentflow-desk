@@ -218,3 +218,8 @@ harness = false
 name = "project_home_layout_real_server_journey"
 path = "tests/entrypoints/run_project_home_layout_real_server_journey.rs"
 harness = false
+
+[[test]]
+name = "project_home_owner_transitions_real_server_journey"
+path = "tests/entrypoints/run_project_home_owner_transitions_real_server_journey.rs"
+harness = false

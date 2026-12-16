@@ -40,10 +40,10 @@ use gpui::{
 use crate::composer::{
     COMPOSER_MAX_HEIGHT_PX, ComposerAttachment, ComposerBuffer, ComposerDragState, CursorBlink,
     add_composer_attachments, add_composer_clipboard_images, build_composer_text_runs,
-    clamp_composer_scroll, cleanup_clipboard_temp_attachment, cleanup_clipboard_temp_attachments,
-    clipboard_item_images, compute_wrapped_caret, estimate_wrapped_rows, hit_test_wrapped_lines,
-    paint_wrapped_selection, remove_composer_attachment, render_attach_button,
-    render_attachment_chips, render_composer_card, visual_vertical_move_utf8,
+    clamp_composer_scroll, cleanup_clipboard_temp_attachment, clipboard_item_images,
+    compute_wrapped_caret, estimate_wrapped_rows, hit_test_wrapped_lines, paint_wrapped_selection,
+    remove_composer_attachment, render_attach_button, render_attachment_chips,
+    render_composer_card, visual_vertical_move_utf8,
 };
 use crate::genui_view::{
     CoreInlineBlock, GenUiCallbacks, GenUiChoiceHandler, GenUiClickProbe, GenUiFormSubmitHandler,
@@ -3034,7 +3034,7 @@ impl ThreadPane {
         }
         self.send_ready = true;
         self.outbox.generation = generation;
-        if self.send_server.as_ref() == Some(&server) {
+        if self.send_server.as_ref() == Some(&server) && self.outbox.active.is_some() {
             return;
         }
         self.send_server = Some(server);
@@ -3047,16 +3047,30 @@ impl ThreadPane {
     }
 
     fn select_chat(&mut self, chat: Chat) {
-        let next = self.send_server.as_ref().map(|server| Origin {
-            server: server.clone(),
-            chat,
-        });
+        let next = self
+            .send_server
+            .as_ref()
+            .filter(|_| self.send_ready)
+            .map(|server| Origin {
+                server: server.clone(),
+                chat,
+            });
         if next == self.outbox.active {
             return;
         }
         self.composer_drag.end_drag();
         self.expanded_send_files = None;
         if self.outbox.active.is_none() {
+            if self.composer.text().is_empty()
+                && self.pending_attachments.is_empty()
+                && let Some(key) = next.as_ref()
+                && let Some(saved) = self.saved_inputs.remove(key)
+            {
+                self.saved_inputs_order.retain(|o| o != key);
+                self.composer = saved.composer;
+                self.pending_attachments = saved.files;
+                self.draft_project = saved.project;
+            }
             self.outbox.active = next;
             return;
         }
@@ -3519,6 +3533,33 @@ impl ThreadPane {
         self.on_toggle_diff = on_toggle_diff;
     }
 
+    pub fn discard_active_draft(&mut self) {
+        self.composer_drag.end_drag();
+        self.composer.clear();
+        self.pending_attachments.clear();
+        if let Some(origin) = self.outbox.active.clone() {
+            self.saved_inputs.remove(&origin);
+            self.saved_inputs_order.retain(|o| o != &origin);
+        }
+    }
+
+    pub fn draft_origin(&self) -> Option<Origin> {
+        self.outbox.active.clone()
+    }
+
+    pub fn saved_draft_for(
+        &self,
+        origin: &Origin,
+    ) -> Option<crate::project_home_starters::IsolatedComposerDraft> {
+        self.saved_inputs.get(origin).map(|saved| {
+            crate::project_home_starters::IsolatedComposerDraft {
+                text: saved.composer.text().to_string(),
+                cursor_utf8: saved.composer.cursor_utf8(),
+                attachments: saved.files.clone(),
+            }
+        })
+    }
+
     pub fn begin_new_task_draft(&mut self, project_name: Option<String>) {
         self.composer_drag.end_drag();
         let chat = self.outbox.fresh_chat();
@@ -3675,6 +3716,27 @@ impl ThreadPane {
         }
     }
 
+    fn release_working_attachments(&mut self) {
+        let released = std::mem::take(&mut self.working_last_attachments);
+        for att in &released {
+            let referenced = self.pending_attachments.iter().any(|k| k.path == att.path)
+                || self
+                    .saved_inputs
+                    .values()
+                    .flat_map(|saved| saved.files.iter())
+                    .any(|k| k.path == att.path)
+                || self
+                    .outbox
+                    .entries
+                    .values()
+                    .flat_map(|entry| entry.intent.content.files.iter())
+                    .any(|k| k.path == att.path);
+            if !referenced {
+                cleanup_clipboard_temp_attachment(&att.path);
+            }
+        }
+    }
+
     /// Clears active working timer state and cancels any pending elapsed tick task.
     pub fn reset_working_tracking(&mut self) {
         self.working_started_at = None;
@@ -3684,8 +3746,7 @@ impl ThreadPane {
         self.working_stopped_by_user = false;
         self.working_last_user_item_id = None;
         self.working_last_prompt = None;
-        cleanup_clipboard_temp_attachments(&self.working_last_attachments);
-        self.working_last_attachments.clear();
+        self.release_working_attachments();
         self.working_progress.reset();
         self.awaiting_turn_confirmation = false;
         self.working_was_active = false;
@@ -3893,8 +3954,7 @@ impl ThreadPane {
         if !echoes_local {
             self.working_last_prompt =
                 (!trimmed.is_empty()).then(|| gpui::SharedString::new(trimmed));
-            cleanup_clipboard_temp_attachments(&self.working_last_attachments);
-            self.working_last_attachments.clear();
+            self.release_working_attachments();
         }
     }
 
