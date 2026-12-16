@@ -256,7 +256,7 @@ impl FileEvidence {
                 };
                 for action in actions.iter().filter(|a| field(a, "type") == Some("read")) {
                     if let Some(path) = field(action, "path")
-                        && output.as_deref() != Some(path)
+                        && output.as_deref() != Some(path.trim_start_matches("./"))
                     {
                         self.observe(field(item, "id"), path, Action::Read, Action::Read.state(status, pending));
                     }
@@ -471,6 +471,7 @@ mod tests {
             ("item.completed", Some("completed"), Some(1), false),
             ("item.completed", Some("completed"), None, false),
             ("item.completed", None, Some(0), true),
+            ("item.completed", Some("completed"), Some(0), true),
             ("item.started", None, Some(0), false),
             ("item.updated", None, Some(0), false),
         ] {
@@ -489,19 +490,23 @@ mod tests {
 
     #[test]
     fn codex_shell_output_keeps_edits_when_read_actions_are_present() {
-        let mut evidence = FileEvidence::default();
-        evidence.codex(&json!({
-            "type":"item.completed",
-            "item":{
-                "id":"cmd","type":"command_execution","command":"echo hi > out","exit_code":0,
-                "command_actions":[{"type":"read","path":"out"},{"type":"read","path":"in"}]
-            }
-        }));
-        let result = evidence.finish(false).unwrap();
-        let files = result["files"].as_array().unwrap();
-        assert_eq!(files.len(), 2);
-        assert_eq!(files[0]["action"], "edit");
-        assert_eq!(files[1]["action"], "read");
+        for read_path in ["out", "./out", "././out"] {
+            let mut evidence = FileEvidence::default();
+            evidence.codex(&json!({
+                "type":"item.completed",
+                "item":{
+                    "id":"cmd","type":"command_execution","command":"echo hi > ././out","exit_code":0,
+                    "command_actions":[{"type":"read","path":read_path},{"type":"read","path":"in"}]
+                }
+            }));
+            let result = evidence.finish(false).unwrap();
+            let files = result["files"].as_array().unwrap();
+            assert_eq!(files.len(), 2);
+            assert_eq!(files[0]["action"], "edit");
+            assert_eq!(files[0]["path"], "out");
+            assert_eq!(files[1]["action"], "read");
+            assert_eq!(files[1]["path"], "in");
+        }
     }
 
     #[test]
