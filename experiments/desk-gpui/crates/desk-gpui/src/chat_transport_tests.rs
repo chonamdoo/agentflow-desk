@@ -530,3 +530,21 @@ fn bot_dispatch_only_reaches_the_account_that_owns_the_draft() {
         x.no_more(); y.no_more();
     });
 }
+
+#[test]
+fn stale_bot_ticket_reports_failure_and_makes_no_request() {
+    run(async |h| {
+        let x = Server::new().await;
+        let y = Server::new().await;
+        h.install(&x, existing("a"));
+        let scope_x = h.outbox.active.as_ref().unwrap().server.clone();
+        h.install(&y, existing("a"));
+        let ticket = crate::bots_pane::BotPromptTicket { request: 7, scope: scope_x };
+        h.backend.run_bot_prompt_with_options_and_attachments("bot".into(), "hi".into(), None, Vec::new(), ticket);
+        assert!(matches!(h.receipts.recv().await.unwrap(), BackendMsg::BotsActionResult(Err(_))));
+        let BackendMsg::BotPromptFinished { request, result } = h.receipts.recv().await.unwrap() else { panic!("expected BotPromptFinished") };
+        assert_eq!(request, 7);
+        assert!(result.is_err());
+        x.no_more(); y.no_more();
+    });
+}

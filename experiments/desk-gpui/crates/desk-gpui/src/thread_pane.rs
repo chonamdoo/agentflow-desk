@@ -5316,6 +5316,9 @@ impl ThreadPane {
                     return;
                 }
                 if ks.modifiers.shift {
+                    if self.draft_scope_locked {
+                        return;
+                    }
                     self.composer.insert_newline();
                     self.reset_mention_nav();
                     self.reset_slash_nav();

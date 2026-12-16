@@ -2082,6 +2082,13 @@ impl BackendController {
             && request == self.self_improvement_export_gen.load(Ordering::Acquire)
     }
 
+    fn connection_fence(&self) -> ConnectionFence {
+        ConnectionFence {
+            client_slot: self.client_slot.clone(),
+            generation: self.realtime_gen.clone(),
+        }
+    }
+
     fn tagged_client(&self) -> Option<(DeskClient, u64)> {
         let slot = self.client_slot.lock().expect("client");
         slot.clone()
@@ -4890,7 +4897,7 @@ impl BackendController {
         let Some((client, connection)) = self.tagged_client() else {
             return;
         };
-        let current_gen = self.realtime_gen.clone();
+        let fence = self.connection_fence();
         let tx = self.ui_tx.clone();
         let active_bot_slot = self.active_bot_slot.clone();
         let active_bot_conversations = self.active_bot_conversations.clone();
@@ -4898,7 +4905,7 @@ impl BackendController {
             if let Err(err) = fetch_and_emit_bots(
                 &client,
                 connection,
-                &current_gen,
+                &fence,
                 &active_bot_slot,
                 &active_bot_conversations,
                 &tx,
@@ -4941,7 +4948,7 @@ impl BackendController {
             )));
             return;
         };
-        let current_gen = self.realtime_gen.clone();
+        let fence = self.connection_fence();
         let tx = self.ui_tx.clone();
         let active_bot_slot = self.active_bot_slot.clone();
         let active_bot_conversations = self.active_bot_conversations.clone();
@@ -4959,7 +4966,7 @@ impl BackendController {
                     if fetch_and_emit_bots(
                         &client,
                         connection,
-                        &current_gen,
+                        &fence,
                         &active_bot_slot,
                         &active_bot_conversations,
                         &tx,
@@ -5101,7 +5108,7 @@ impl BackendController {
             )));
             return;
         };
-        let current_gen = self.realtime_gen.clone();
+        let fence = self.connection_fence();
         let tx = self.ui_tx.clone();
         let active_bot_slot = self.active_bot_slot.clone();
         let active_bot_conversations = self.active_bot_conversations.clone();
@@ -5118,7 +5125,7 @@ impl BackendController {
                     let _ = fetch_and_emit_bots(
                         &client,
                         connection,
-                        &current_gen,
+                        &fence,
                         &active_bot_slot,
                         &active_bot_conversations,
                         &tx,
@@ -5527,7 +5534,7 @@ impl BackendController {
             return;
         };
         increment_bot_patch_counter(&self.active_bot_patches, &bot_id);
-        let current_gen = self.realtime_gen.clone();
+        let fence = self.connection_fence();
         let tx = self.ui_tx.clone();
         let active_bot_slot = self.active_bot_slot.clone();
         let active_bot_conversations = self.active_bot_conversations.clone();
@@ -5551,7 +5558,7 @@ impl BackendController {
                     fetch_and_emit_bots(
                         &client,
                         connection,
-                        &current_gen,
+                        &fence,
                         &active_bot_slot,
                         &active_bot_conversations,
                         &tx,
@@ -5574,7 +5581,7 @@ impl BackendController {
         let conv = conversation_id
             .filter(|id| !id.trim().is_empty())
             .or_else(|| self.active_bot_conversation(&bot_id));
-        let current_gen = self.realtime_gen.clone();
+        let fence = self.connection_fence();
         let tx = self.ui_tx.clone();
         let active_bot_slot = self.active_bot_slot.clone();
         let active_bot_conversations = self.active_bot_conversations.clone();
@@ -5598,7 +5605,7 @@ impl BackendController {
                             fetch_and_emit_bots(
                                 &client,
                                 connection,
-                                &current_gen,
+                                &fence,
                                 &active_bot_slot,
                                 &active_bot_conversations,
                                 &tx,
@@ -5624,7 +5631,7 @@ impl BackendController {
                         fetch_and_emit_bots(
                             &client,
                             connection,
-                            &current_gen,
+                            &fence,
                             &active_bot_slot,
                             &active_bot_conversations,
                             &tx,
@@ -5651,7 +5658,7 @@ impl BackendController {
             return;
         };
         increment_bot_patch_counter(&self.active_bot_patches, &bot_id);
-        let current_gen = self.realtime_gen.clone();
+        let fence = self.connection_fence();
         let tx = self.ui_tx.clone();
         let active_bot_slot = self.active_bot_slot.clone();
         let active_bot_conversations = self.active_bot_conversations.clone();
@@ -5682,7 +5689,7 @@ impl BackendController {
                     fetch_and_emit_bots(
                         &client,
                         connection,
-                        &current_gen,
+                        &fence,
                         &active_bot_slot,
                         &active_bot_conversations,
                         &tx,
@@ -5745,7 +5752,7 @@ impl BackendController {
             return;
         };
         increment_bot_patch_counter(&self.active_bot_patches, &bot_id);
-        let current_gen = self.realtime_gen.clone();
+        let fence = self.connection_fence();
         let tx = self.ui_tx.clone();
         let active_bot_slot = self.active_bot_slot.clone();
         let active_bot_conversations = self.active_bot_conversations.clone();
@@ -5765,7 +5772,7 @@ impl BackendController {
                     fetch_and_emit_bots(
                         &client,
                         connection,
-                        &current_gen,
+                        &fence,
                         &active_bot_slot,
                         &active_bot_conversations,
                         &tx,
@@ -5786,7 +5793,7 @@ impl BackendController {
             return;
         };
         increment_bot_patch_counter(&self.active_bot_patches, &bot_id);
-        let current_gen = self.realtime_gen.clone();
+        let fence = self.connection_fence();
         let tx = self.ui_tx.clone();
         let active_bot_slot = self.active_bot_slot.clone();
         let active_bot_conversations = self.active_bot_conversations.clone();
@@ -5806,7 +5813,7 @@ impl BackendController {
                     fetch_and_emit_bots(
                         &client,
                         connection,
-                        &current_gen,
+                        &fence,
                         &active_bot_slot,
                         &active_bot_conversations,
                         &tx,
@@ -5942,24 +5949,23 @@ impl BackendController {
             });
             return;
         };
-        let current_gen = self.realtime_gen.clone();
+        let fence = self.connection_fence();
         let tx = self.ui_tx.clone();
         let active_bot_slot = self.active_bot_slot.clone();
         let active_bot_conversations = self.active_bot_conversations.clone();
         self.runtime.spawn(async move {
             let _ = tx.send(BackendMsg::BotsBusy(true)).await;
             let result = match client.delete_bot(&bot_id).await {
-                Ok(true) if current_gen.load(Ordering::Acquire) != connection => Ok(()),
                 Ok(true) => {
-                    {
+                    fence.run_if_current(connection, || {
                         let mut slot = active_bot_slot.lock().expect("active_bot");
                         if slot.as_deref() == Some(bot_id.as_str()) {
                             *slot = None;
                         }
-                    }
-                    if let Ok(mut map) = active_bot_conversations.lock() {
-                        map.remove(&bot_id);
-                    }
+                        if let Ok(mut map) = active_bot_conversations.lock() {
+                            map.remove(&bot_id);
+                        }
+                    });
                     Ok(())
                 }
                 Ok(false) => Err("봇을 삭제하지 못했습니다.".to_string()),
@@ -5977,7 +5983,7 @@ impl BackendController {
                 let _ = fetch_and_emit_bots(
                     &client,
                     connection,
-                    &current_gen,
+                    &fence,
                     &active_bot_slot,
                     &active_bot_conversations,
                     &tx,
@@ -5995,7 +6001,7 @@ impl BackendController {
             )));
             return;
         };
-        let current_gen = self.realtime_gen.clone();
+        let fence = self.connection_fence();
         let tx = self.ui_tx.clone();
         let active_bot_slot = self.active_bot_slot.clone();
         let active_bot_conversations = self.active_bot_conversations.clone();
@@ -6007,7 +6013,7 @@ impl BackendController {
                     fetch_and_emit_bots(
                         &client,
                         connection,
-                        &current_gen,
+                        &fence,
                         &active_bot_slot,
                         &active_bot_conversations,
                         &tx,
@@ -6094,7 +6100,7 @@ impl BackendController {
             )));
             return;
         };
-        let current_gen = self.realtime_gen.clone();
+        let fence = self.connection_fence();
         let tx = self.ui_tx.clone();
         let active_bot_slot = self.active_bot_slot.clone();
         let active_bot_conversations = self.active_bot_conversations.clone();
@@ -6108,7 +6114,7 @@ impl BackendController {
                     fetch_and_emit_bots(
                         &client,
                         connection,
-                        &current_gen,
+                        &fence,
                         &active_bot_slot,
                         &active_bot_conversations,
                         &tx,
@@ -6321,7 +6327,7 @@ impl BackendController {
             )));
             return;
         };
-        let current_gen = self.realtime_gen.clone();
+        let fence = self.connection_fence();
         let tx = self.ui_tx.clone();
         let active_bot_slot = self.active_bot_slot.clone();
         let active_bot_conversations = self.active_bot_conversations.clone();
@@ -6437,7 +6443,7 @@ impl BackendController {
             let _ = fetch_and_emit_bots(
                 &client,
                 connection,
-                &current_gen,
+                &fence,
                 &active_bot_slot,
                 &active_bot_conversations,
                 &tx,
@@ -7999,7 +8005,7 @@ impl BackendController {
             )));
             return;
         };
-        let current_gen = self.realtime_gen.clone();
+        let fence = self.connection_fence();
         let tx = self.ui_tx.clone();
         let active_bot_slot = self.active_bot_slot.clone();
         let active_bot_conversations = self.active_bot_conversations.clone();
@@ -8023,7 +8029,7 @@ impl BackendController {
                             let _ = fetch_and_emit_bots(
                                 &client,
                                 connection,
-                                &current_gen,
+                                &fence,
                                 &active_bot_slot,
                                 &active_bot_conversations,
                                 &tx,
@@ -8048,7 +8054,7 @@ impl BackendController {
                             let _ = fetch_and_emit_bots(
                                 &client,
                                 connection,
-                                &current_gen,
+                                &fence,
                                 &active_bot_slot,
                                 &active_bot_conversations,
                                 &tx,
@@ -8074,7 +8080,7 @@ impl BackendController {
             let _ = fetch_and_emit_bots(
                 &client,
                 connection,
-                &current_gen,
+                &fence,
                 &active_bot_slot,
                 &active_bot_conversations,
                 &tx,
@@ -8983,6 +8989,54 @@ fn lookup_bot_conversation(
     map.lock().ok().and_then(|guard| guard.get(bot_id).cloned())
 }
 
+fn bot_roster_selection(
+    bots: &[BotSummary],
+    initial_selection: Option<String>,
+    active_bot_slot: &Arc<Mutex<Option<String>>>,
+    active_bot_conversations: &Arc<Mutex<HashMap<String, String>>>,
+) -> Option<String> {
+    if let Ok(mut map) = active_bot_conversations.lock() {
+        for bot in bots {
+            if let Some(cid) = bot
+                .conversation_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                map.insert(bot.bot_id.clone(), cid.to_string());
+            }
+        }
+    }
+    let mut slot = active_bot_slot.lock().expect("active bot slot");
+    let chosen = slot
+        .as_ref()
+        .filter(|id| bots.iter().any(|b| &b.bot_id == *id))
+        .cloned()
+        .or_else(|| {
+            bots.iter()
+                .find(|b| b.is_primary())
+                .map(|b| b.bot_id.clone())
+        })
+        .or_else(|| bots.first().map(|b| b.bot_id.clone()));
+    if *slot == initial_selection {
+        *slot = chosen.clone();
+    }
+    chosen
+}
+
+#[derive(Clone)]
+pub(crate) struct ConnectionFence {
+    client_slot: Arc<Mutex<Option<DeskClient>>>,
+    generation: Arc<AtomicU64>,
+}
+
+impl ConnectionFence {
+    fn run_if_current<R>(&self, connection: u64, f: impl FnOnce() -> R) -> Option<R> {
+        let _client = self.client_slot.lock().expect("client slot");
+        (self.generation.load(Ordering::Acquire) == connection).then(f)
+    }
+}
+
 async fn finish_bot_prompt(
     tx: &async_channel::Sender<BackendMsg>,
     request: Option<u64>,
@@ -8999,7 +9053,7 @@ async fn finish_bot_prompt(
 async fn fetch_and_emit_bots(
     client: &DeskClient,
     connection: u64,
-    current_gen: &AtomicU64,
+    fence: &ConnectionFence,
     active_bot_slot: &Arc<Mutex<Option<String>>>,
     active_bot_conversations: &Arc<Mutex<HashMap<String, String>>>,
     tx: &async_channel::Sender<BackendMsg>,
@@ -9010,38 +9064,15 @@ async fn fetch_and_emit_bots(
     let status = status_res.map_err(|e| e.to_string())?;
     let bots = bots_res.map_err(|e| e.to_string())?;
 
-    if let Ok(mut map) = active_bot_conversations.lock() {
-        if current_gen.load(Ordering::Acquire) != connection {
-            return Ok(());
-        }
-        for bot in &bots {
-            if let Some(cid) = bot
-                .conversation_id
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-            {
-                map.insert(bot.bot_id.clone(), cid.to_string());
-            }
-        }
-    }
-
-    let target_bot_id = {
-        let mut slot = active_bot_slot.lock().expect("active bot slot");
-        let chosen = slot
-            .as_ref()
-            .filter(|id| bots.iter().any(|b| &b.bot_id == *id))
-            .cloned()
-            .or_else(|| {
-                bots.iter()
-                    .find(|b| b.is_primary())
-                    .map(|b| b.bot_id.clone())
-            })
-            .or_else(|| bots.first().map(|b| b.bot_id.clone()));
-        if *slot == initial_selection {
-            *slot = chosen.clone();
-        }
-        chosen
+    let Some(target_bot_id) = fence.run_if_current(connection, || {
+        bot_roster_selection(
+            &bots,
+            initial_selection,
+            active_bot_slot,
+            active_bot_conversations,
+        )
+    }) else {
+        return Ok(());
     };
 
     let extra_bot_ids: Vec<String> = bots

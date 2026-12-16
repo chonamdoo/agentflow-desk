@@ -2569,6 +2569,7 @@ pub struct BotsPane {
     composer_drafts: crate::project_home_starters::IsolatedDraftStore,
     pending_bot_prompts: HashMap<u64, SubmittedDraft>,
     next_bot_prompt: u64,
+    bot_turn_request: HashMap<String, u64>,
     last_working_attachments_by_bot: BotRetryAttachments,
     cursor_blink: CursorBlink,
     auto_fill: StarterAutoFillState,
@@ -2756,6 +2757,7 @@ impl BotsPane {
             composer_drafts: crate::project_home_starters::IsolatedDraftStore::empty(),
             pending_bot_prompts: HashMap::new(),
             next_bot_prompt: 0,
+            bot_turn_request: HashMap::new(),
             last_working_attachments_by_bot: HashMap::new(),
             cursor_blink: CursorBlink::default(),
             auto_fill: StarterAutoFillState::default(),
@@ -5070,6 +5072,7 @@ impl BotsPane {
         );
         if reset {
             self.bots.clear();
+            self.bot_turn_request.clear();
             self.working_turns_by_bot.clear();
             self.quiet_watchers.clear();
             self.recovery_policies.clear();
@@ -6140,15 +6143,28 @@ impl BotsPane {
         deep_drill: Option<bool>,
         attachments: Vec<ComposerAttachment>,
         submission: SubmittedDraft,
+        cx: &mut Context<Self>,
     ) {
         if let Some(handler) = self.on_run_prompt_with_attachments.clone() {
-            let DraftConnectionScope::Bound(scope) = submission.bot.scope.clone() else {
-                self.park_submitted_draft(submission);
-                return;
-            };
             self.next_bot_prompt += 1;
             let request = self.next_bot_prompt;
+            self.bot_turn_request.insert(bot_id.clone(), request);
+            let bound = match &submission.bot.scope {
+                DraftConnectionScope::Bound(scope) => Some(scope.clone()),
+                _ => None,
+            };
             self.pending_bot_prompts.insert(request, submission);
+            let Some(scope) = bound else {
+                self.finish_bot_prompt(
+                    request,
+                    Err(
+                        "연결을 확인하는 중이라 보내지 않았어요. 잠시 뒤 다시 보내 주세요."
+                            .to_string(),
+                    ),
+                    cx,
+                );
+                return;
+            };
             handler(
                 bot_id,
                 prompt,
@@ -6765,7 +6781,8 @@ impl BotsPane {
         if let Some(bot_id) = failed_bot_in_scope(
             Some(submitted.bot.clone()),
             self.composer_drafts.current_scope(),
-        ) && let Some(turn) = self.working_turns_by_bot.get_mut(&bot_id)
+        ) && self.bot_turn_request.get(&bot_id) == Some(&request)
+            && let Some(turn) = self.working_turns_by_bot.get_mut(&bot_id)
             && turn.outcome.is_none()
         {
             turn.final_elapsed_ms = Some(now.saturating_sub(turn.started_at_ms));
@@ -7614,6 +7631,7 @@ impl BotsPane {
             bot_deep_drill,
             send_attachments,
             submission,
+            cx,
         );
         cx.notify();
     }
@@ -7744,6 +7762,7 @@ impl BotsPane {
                 text: String::new(),
                 attachments: Vec::new(),
             },
+            cx,
         );
         cx.notify();
     }
