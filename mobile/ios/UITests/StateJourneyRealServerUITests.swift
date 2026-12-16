@@ -5,50 +5,25 @@ final class StateJourneyRealServerUITests: XCTestCase {
     func testRealAppLifecycleDeepLinkKeyboardAndRevocationConvergence() throws {
         continueAfterFailure = false
         let env = ProcessInfo.processInfo.environment
-        let rawUri = try XCTUnwrap(env["AFDESK_PAIR_URI"]?.trimmingCharacters(in: .whitespacesAndNewlines))
-        XCTAssertFalse(rawUri.isEmpty)
-        let pairURL = try XCTUnwrap(URL(string: rawUri))
         let serverURLString = try XCTUnwrap(env["AFDESK_SERVER_URL"]?.trimmingCharacters(in: .whitespacesAndNewlines))
         let ownerToken = try XCTUnwrap(env["AFDESK_OWNER_TOKEN"]?.trimmingCharacters(in: .whitespacesAndNewlines))
         let negativeControl = env["AFDESK_NEGATIVE_CONTROL"]?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        _ = try ensureTargetBot(baseURLString: serverURLString, ownerToken: ownerToken, displayName: "EI-895-Sim-Bot")
+        let rawUri: String
+        if let configuredUri = env["AFDESK_PAIR_URI"]?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !configuredUri.isEmpty {
+            rawUri = configuredUri
+        } else {
+            rawUri = try mintPairUri(baseURLString: serverURLString, ownerToken: ownerToken, scope: "mobile:standard")
+        }
+        XCTAssertFalse(rawUri.isEmpty)
+        let pairURL = try XCTUnwrap(URL(string: rawUri))
 
         let app = XCUIApplication()
         app.activate()
         XCTAssertTrue(app.wait(for: .runningForeground, timeout: 15))
         app.open(pairURL)
-
-        let pairingButtons = [
-            "코드가 같습니다",
-            "다음",
-            "호스트 확인하고 연결",
-            "이 권한으로 연결",
-            "생체 인증 없이 완료",
-            "완료",
-            "확인으로",
-            "홈으로",
-            "허용",
-            "Allow"
-        ]
-
-        for _ in 0..<20 {
-            if !app.navigationBars["기기 연결"].exists && app.buttons["봇"].exists && app.buttons["봇"].isHittable {
-                break
-            }
-            var tapped = false
-            for label in pairingButtons {
-                let btn = app.buttons[label].firstMatch
-                if btn.waitForExistence(timeout: 0.6) && btn.isHittable {
-                    btn.tap()
-                    tapped = true
-                    Thread.sleep(forTimeInterval: 1.0)
-                    break
-                }
-            }
-            if !tapped {
-                app.swipeUp()
-                Thread.sleep(forTimeInterval: 0.6)
-            }
-        }
+        _ = completePairingFlow(app)
 
         let botsTab = app.buttons["봇"].firstMatch
         XCTAssertTrue(botsTab.waitForExistence(timeout: 15))
@@ -81,10 +56,61 @@ final class StateJourneyRealServerUITests: XCTestCase {
         app.buttons["봇"].firstMatch.tap()
         XCTAssertTrue(app.staticTexts["EI-895-Sim-Bot"].firstMatch.waitForExistence(timeout: 12))
 
+        let probeToken = try mintExchangedMobileToken(
+            baseURLString: serverURLString,
+            ownerToken: ownerToken,
+            scope: "mobile:standard",
+            deviceLabel: "iOS-895-C49-Probe"
+        )
+        let (preRevokeProbeStatus, _) = try sendJSONRequest(
+            method: "GET",
+            urlString: "\(serverURLString)/api/bots",
+            token: probeToken
+        )
+        XCTAssertEqual(preRevokeProbeStatus, 200)
+        let preRevokeDevices = try countActiveNetworkDevices(baseURLString: serverURLString, ownerToken: ownerToken)
+        XCTAssertGreaterThanOrEqual(preRevokeDevices, 2)
+
         if negativeControl != "c49_omit_revocation_trigger" {
             let revokeStatus = try revokeAllDevicesOnServer(baseURLString: serverURLString, ownerToken: ownerToken)
             XCTAssertEqual(revokeStatus, 200)
         }
+
+        let postRevokeDevices = try countActiveNetworkDevices(baseURLString: serverURLString, ownerToken: ownerToken)
+        XCTAssertEqual(
+            postRevokeDevices,
+            0,
+            "C49_REVOKED_CREDENTIAL_ACCEPTED: server storage still holds \(postRevokeDevices) active devices (negativeControl=\(negativeControl))"
+        )
+        let botsBeforeStaleWrite = try countBotsOnServer(baseURLString: serverURLString, ownerToken: ownerToken)
+        let (staleReadStatus, _) = try sendJSONRequest(
+            method: "GET",
+            urlString: "\(serverURLString)/api/bots",
+            token: probeToken
+        )
+        let (staleWriteStatus, _) = try sendJSONRequest(
+            method: "POST",
+            urlString: "\(serverURLString)/api/bots",
+            token: probeToken,
+            body: [
+                "displayName": "Stale-UI-Probe-Bot",
+                "role": "Revoked",
+                "kind": "assistant",
+                "autonomyLevel": 1
+            ]
+        )
+        let botsAfterStaleWrite = try countBotsOnServer(baseURLString: serverURLString, ownerToken: ownerToken)
+        XCTAssertEqual(
+            staleReadStatus,
+            401,
+            "C49_REVOKED_CREDENTIAL_ACCEPTED: revoked token read returned \(staleReadStatus) (negativeControl=\(negativeControl))"
+        )
+        XCTAssertEqual(
+            staleWriteStatus,
+            401,
+            "C49_REVOKED_CREDENTIAL_ACCEPTED: revoked token write returned \(staleWriteStatus) (negativeControl=\(negativeControl))"
+        )
+        XCTAssertEqual(botsAfterStaleWrite, botsBeforeStaleWrite)
 
         app.terminate()
         app.launch()
@@ -105,21 +131,481 @@ final class StateJourneyRealServerUITests: XCTestCase {
         XCTAssertTrue(reconnectVisible, "C49_REVOKED_CREDENTIAL_ACCEPTED: revoked iOS session must surface unauthorized/re-pair state (negativeControl=\(negativeControl))")
     }
 
-    private func revokeAllDevicesOnServer(baseURLString: String, ownerToken: String) throws -> Int {
-        guard let url = URL(string: "\(baseURLString)/api/network/devices") else {
-            return 0
+    @MainActor
+    func testRealAppBiometricLockKoreanLargeTextKeyboardAndDuplicateApprovalGuard() throws {
+        continueAfterFailure = false
+        let env = ProcessInfo.processInfo.environment
+        let serverURLString = try XCTUnwrap(env["AFDESK_SERVER_URL"]?.trimmingCharacters(in: .whitespacesAndNewlines))
+        let ownerToken = try XCTUnwrap(env["AFDESK_OWNER_TOKEN"]?.trimmingCharacters(in: .whitespacesAndNewlines))
+        let negativeControl = env["AFDESK_NEGATIVE_CONTROL"]?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+
+        let botId = try ensureTargetBot(baseURLString: serverURLString, ownerToken: ownerToken, displayName: "EI-895-Sim-Bot")
+        let suffix = String(UUID().uuidString.prefix(8))
+        let bioMarker = "EI895-BIO-\(suffix)"
+        let raceMarker = "EI895-C17-\(suffix)"
+        let bioApprovalId = try createBotApproval(
+            baseURLString: serverURLString,
+            ownerToken: ownerToken,
+            botId: botId,
+            runId: bioMarker,
+            stepId: "step-\(bioMarker)",
+            actionClass: "financial"
+        )
+        let raceApprovalId = try createBotApproval(
+            baseURLString: serverURLString,
+            ownerToken: ownerToken,
+            botId: botId,
+            runId: raceMarker,
+            stepId: "step-\(raceMarker)",
+            actionClass: "write_external"
+        )
+        let pairUri = try mintPairUri(baseURLString: serverURLString, ownerToken: ownerToken, scope: "mobile:standard")
+        let pairURL = try XCTUnwrap(URL(string: pairUri))
+
+        let app = XCUIApplication()
+        app.launchArguments = [
+            "-AppleLanguages", "(ko)",
+            "-UIPreferredContentSizeCategoryName", "UICTContentSizeCategoryAccessibilityXL"
+        ]
+        app.launch()
+        XCTAssertTrue(app.wait(for: .runningForeground, timeout: 15))
+        app.open(pairURL)
+        let sawSimulatorBiometricFallback = completePairingFlow(app)
+        XCTAssertTrue(sawSimulatorBiometricFallback, "Simulator pairing must surface non-Secure-Enclave biometric fallback notice")
+
+        let homeTab = app.buttons["홈"].firstMatch
+        XCTAssertTrue(homeTab.waitForExistence(timeout: 15))
+        homeTab.tap()
+
+        let composer = app.descendants(matching: .any)["home-composer-field"].firstMatch
+        XCTAssertTrue(composer.waitForExistence(timeout: 10))
+        XCTAssertTrue(composer.isHittable)
+        composer.tap()
+        let homeKeyboard = app.keyboards.firstMatch
+        XCTAssertTrue(homeKeyboard.waitForExistence(timeout: 8))
+        XCTAssertLessThanOrEqual(composer.frame.maxY, homeKeyboard.frame.minY + 4)
+        composer.typeText("한글-c45")
+        let homeTypedValue = (composer.value as? String) ?? ""
+        XCTAssertTrue(
+            homeTypedValue.contains("한글") && homeTypedValue.contains("c45"),
+            "Korean/large-text composer must preserve both Korean and ASCII input '한글-c45', got: \(homeTypedValue)"
+        )
+
+        XCUIDevice.shared.press(.home)
+        XCTAssertTrue(app.wait(for: .runningBackground, timeout: 8) || app.state != .runningForeground)
+        app.activate()
+        XCTAssertTrue(app.wait(for: .runningForeground, timeout: 10))
+
+        let confirmationsTab = app.buttons.matching(
+            NSPredicate(format: "label == '확인' OR label BEGINSWITH '확인, '")
+        ).firstMatch
+        XCTAssertTrue(confirmationsTab.waitForExistence(timeout: 15))
+        confirmationsTab.tap()
+
+        let bioRow = app.descendants(matching: .any)
+            .matching(NSPredicate(format: "label CONTAINS %@", bioMarker))
+            .firstMatch
+        XCTAssertTrue(waitForScrollableElement(bioRow, in: app, timeout: 15), "Pending financial approval \(bioMarker) must appear on Confirmations tab")
+        bioRow.tap()
+
+        let faceIdNotice = app.staticTexts["Face ID가 필요합니다"].firstMatch
+        XCTAssertTrue(waitForScrollableElement(faceIdNotice, in: app, timeout: 10))
+        let faceIdApproveButton = app.buttons["Face ID로 이번만 승인"].firstMatch
+        XCTAssertTrue(waitForScrollableElement(faceIdApproveButton, in: app, timeout: 10))
+        faceIdApproveButton.tap()
+
+        let refusalTitle = app.staticTexts["요청이 처리되지 않았습니다"].firstMatch
+        let biometricKeyDetail = app.staticTexts.matching(
+            NSPredicate(format: "label CONTAINS 'P-256 biometric key'")
+        ).firstMatch
+        XCTAssertTrue(refusalTitle.waitForExistence(timeout: 10), "Simulator without Secure Enclave biometric key must surface refusal banner on high-risk approval")
+        XCTAssertTrue(biometricKeyDetail.waitForExistence(timeout: 8), "High-risk financial approval must fail closed specifically on missing P-256 biometric key")
+        XCTAssertFalse(app.staticTexts["접수됨"].firstMatch.exists)
+
+        let bioStatusAfterAttempt = try fetchApprovalStatus(
+            baseURLString: serverURLString,
+            ownerToken: ownerToken,
+            botId: botId,
+            approvalId: bioApprovalId
+        )
+        XCTAssertEqual(bioStatusAfterAttempt, "pending", "High-risk approval must remain pending on server after simulator biometric failure")
+
+        let denyOpen = app.buttons["deny-open"].firstMatch
+        XCTAssertTrue(waitForScrollableElement(denyOpen, in: app, timeout: 8))
+        denyOpen.tap()
+        let denyField = app.descendants(matching: .any)["deny-reason-field"].firstMatch
+        XCTAssertTrue(denyField.waitForExistence(timeout: 8))
+        denyField.tap()
+        let denialKeyboard = app.keyboards.firstMatch
+        XCTAssertTrue(denialKeyboard.waitForExistence(timeout: 8))
+        let denySend = app.buttons["deny-send"].firstMatch
+        let denyCancel = app.buttons["deny-cancel"].firstMatch
+        XCTAssertEqual(denySend.label, "거절 보내기")
+        XCTAssertEqual(denyCancel.label, "취소")
+        for control in [denySend, denyCancel] {
+            XCTAssertTrue(control.isHittable)
+            XCTAssertLessThanOrEqual(control.frame.maxY, denialKeyboard.frame.minY)
+        }
+        denyField.typeText("한글거절사유")
+        let denyTyped = (denyField.value as? String) ?? ""
+        XCTAssertTrue(
+            denyTyped.contains("한글거절사유"),
+            "Denial reason field must contain typed Korean text '한글거절사유', got: \(denyTyped)"
+        )
+        XCTAssertNotEqual(denyTyped, "거절 이유")
+        denyCancel.tap()
+        XCTAssertTrue(denyField.waitForNonExistence(timeout: 8))
+
+        let backToConfirmations = app.navigationBars.buttons.element(boundBy: 0)
+        XCTAssertTrue(backToConfirmations.waitForExistence(timeout: 8))
+        backToConfirmations.tap()
+        _ = try decideApprovalOnServer(
+            baseURLString: serverURLString,
+            ownerToken: ownerToken,
+            botId: botId,
+            approvalId: bioApprovalId,
+            action: "deny"
+        )
+
+        let raceRow = app.descendants(matching: .any)
+            .matching(NSPredicate(format: "label CONTAINS %@", raceMarker))
+            .firstMatch
+        XCTAssertTrue(waitForScrollableElement(raceRow, in: app, timeout: 15), "Pending competing approval \(raceMarker) must appear on Confirmations tab")
+        raceRow.tap()
+
+        let raceApproveButton = app.buttons["Face ID로 이번만 승인"].firstMatch
+        XCTAssertTrue(waitForScrollableElement(raceApproveButton, in: app, timeout: 10))
+
+        if negativeControl != "c17_omit_competing_resolution" {
+            let competingStatus = try decideApprovalOnServer(
+                baseURLString: serverURLString,
+                ownerToken: ownerToken,
+                botId: botId,
+                approvalId: raceApprovalId,
+                action: "deny"
+            )
+            XCTAssertEqual(competingStatus, 200)
+        }
+
+        raceApproveButton.tap()
+        let alreadyDeniedDetail = app.staticTexts.matching(
+            NSPredicate(format: "label CONTAINS 'already denied'")
+        ).firstMatch
+        XCTAssertTrue(
+            refusalTitle.waitForExistence(timeout: 10),
+            "C17_APPROVAL_SECOND_DECISION_ACCEPTED: stale iOS approval screen must surface refusal banner (negativeControl=\(negativeControl))"
+        )
+        XCTAssertTrue(
+            alreadyDeniedDetail.waitForExistence(timeout: 8),
+            "C17_APPROVAL_SECOND_DECISION_ACCEPTED: server must reject duplicate approval with 'already denied' conflict before biometric challenge (negativeControl=\(negativeControl))"
+        )
+        XCTAssertFalse(
+            biometricKeyDetail.exists,
+            "C17_APPROVAL_SECOND_DECISION_ACCEPTED: rejection must come from C17 server conflict, not simulator biometric key check (negativeControl=\(negativeControl))"
+        )
+        XCTAssertFalse(app.staticTexts["접수됨"].firstMatch.exists)
+
+        let raceStatusOnServer = try fetchApprovalStatus(
+            baseURLString: serverURLString,
+            ownerToken: ownerToken,
+            botId: botId,
+            approvalId: raceApprovalId
+        )
+        XCTAssertEqual(
+            raceStatusOnServer,
+            "denied",
+            "C17_APPROVAL_SECOND_DECISION_ACCEPTED: competing terminal server decision must remain denied (negativeControl=\(negativeControl))"
+        )
+
+        let backAfterRace = app.navigationBars.buttons.element(boundBy: 0)
+        XCTAssertTrue(backAfterRace.waitForExistence(timeout: 8))
+        backAfterRace.tap()
+        XCUIDevice.shared.press(.home)
+        XCTAssertTrue(app.wait(for: .runningBackground, timeout: 8) || app.state != .runningForeground)
+        app.activate()
+        XCTAssertTrue(app.wait(for: .runningForeground, timeout: 10))
+        XCTAssertTrue(raceRow.waitForNonExistence(timeout: 12), "Resolved approval card must disappear after foreground refresh")
+
+        let qaDeepLink = try XCTUnwrap(URL(string: "agentflow://qa/run-895?requestId=req-\(suffix)"))
+        app.open(qaDeepLink)
+        XCTAssertTrue(app.wait(for: .runningForeground, timeout: 10))
+
+        let botsTab = app.buttons["봇"].firstMatch
+        XCTAssertTrue(botsTab.waitForExistence(timeout: 12))
+        botsTab.tap()
+        XCTAssertTrue(app.staticTexts["EI-895-Sim-Bot"].firstMatch.waitForExistence(timeout: 12))
+    }
+
+    @MainActor
+    @discardableResult
+    private func completePairingFlow(_ app: XCUIApplication) -> Bool {
+        let pairingButtons = [
+            "코드가 같습니다",
+            "다음",
+            "호스트 확인하고 연결",
+            "이 권한으로 연결",
+            "생체 인증 없이 완료",
+            "완료",
+            "확인으로",
+            "홈으로",
+            "허용",
+            "Allow"
+        ]
+        var sawSimulatorBiometricFallback = false
+        for _ in 0..<24 {
+            if !app.navigationBars["기기 연결"].exists && app.buttons["봇"].exists && app.buttons["봇"].isHittable {
+                break
+            }
+            if app.staticTexts["시뮬레이터 · 보안 칩 없음"].firstMatch.exists
+                || app.buttons["생체 인증 없이 완료"].firstMatch.exists
+                || app.staticTexts.matching(NSPredicate(format: "label CONTAINS 'Face ID 미등록'")).firstMatch.exists {
+                sawSimulatorBiometricFallback = true
+            }
+            var tapped = false
+            for label in pairingButtons {
+                let btn = app.buttons[label].firstMatch
+                if btn.waitForExistence(timeout: 0.6) && btn.isHittable {
+                    if label == "생체 인증 없이 완료" {
+                        sawSimulatorBiometricFallback = true
+                    }
+                    btn.tap()
+                    tapped = true
+                    Thread.sleep(forTimeInterval: 1.0)
+                    break
+                }
+            }
+            if !tapped {
+                app.swipeUp()
+                Thread.sleep(forTimeInterval: 0.6)
+            }
+        }
+        return sawSimulatorBiometricFallback
+    }
+
+    @MainActor
+    private func waitForScrollableElement(_ element: XCUIElement, in app: XCUIApplication, timeout: TimeInterval) -> Bool {
+        if element.waitForExistence(timeout: min(4, timeout)) && element.isHittable {
+            return true
+        }
+        let deadline = Date().addingTimeInterval(timeout)
+        while Date() < deadline {
+            if element.exists && element.isHittable {
+                return true
+            }
+            app.swipeUp()
+            Thread.sleep(forTimeInterval: 0.4)
+            if element.exists && element.isHittable {
+                return true
+            }
+        }
+        return element.exists
+    }
+
+    private func sendJSONRequest(
+        method: String,
+        urlString: String,
+        token: String,
+        body: [String: Any]? = nil
+    ) throws -> (Int, [String: Any]) {
+        guard let url = URL(string: urlString) else {
+            return (0, [:])
         }
         var req = URLRequest(url: url)
-        req.httpMethod = "DELETE"
-        req.setValue("Bearer \(ownerToken)", forHTTPHeaderField: "Authorization")
+        req.httpMethod = method
+        req.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+        if let body {
+            req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+            req.httpBody = try JSONSerialization.data(withJSONObject: body)
+        }
         let sem = DispatchSemaphore(value: 0)
-        final class Box: @unchecked Sendable { var status = 0 }
+        final class Box: @unchecked Sendable {
+            var status = 0
+            var json: [String: Any] = [:]
+        }
         let box = Box()
-        URLSession.shared.dataTask(with: req) { _, resp, _ in
+        URLSession.shared.dataTask(with: req) { data, resp, _ in
             box.status = (resp as? HTTPURLResponse)?.statusCode ?? 0
+            if let data, let parsed = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
+                box.json = parsed
+            }
             sem.signal()
         }.resume()
         _ = sem.wait(timeout: .now() + 10)
-        return box.status
+        return (box.status, box.json)
+    }
+
+    private func ensureTargetBot(baseURLString: String, ownerToken: String, displayName: String) throws -> String {
+        let (listStatus, listBody) = try sendJSONRequest(
+            method: "GET",
+            urlString: "\(baseURLString)/api/bots",
+            token: ownerToken
+        )
+        XCTAssertEqual(listStatus, 200)
+        let bots = (listBody["bots"] as? [[String: Any]]) ?? []
+        if let existing = bots.first(where: { ($0["displayName"] as? String) == displayName }),
+           let existingId = (existing["botId"] as? String) ?? (existing["id"] as? String) {
+            return existingId
+        }
+        let (createStatus, created) = try sendJSONRequest(
+            method: "POST",
+            urlString: "\(baseURLString)/api/bots",
+            token: ownerToken,
+            body: [
+                "displayName": displayName,
+                "role": "SimulatorVerifier",
+                "kind": "assistant",
+                "autonomyLevel": 1
+            ]
+        )
+        XCTAssertLessThan(createStatus, 300)
+        return try XCTUnwrap(
+            ((created["bot"] as? [String: Any])?["botId"] as? String)
+                ?? (created["botId"] as? String)
+        )
+    }
+
+    private func mintPairUri(baseURLString: String, ownerToken: String, scope: String) throws -> String {
+        let (status, body) = try sendJSONRequest(
+            method: "POST",
+            urlString: "\(baseURLString)/api/network/mobile-pair",
+            token: ownerToken,
+            body: ["allowLoopback": true, "scope": scope]
+        )
+        XCTAssertEqual(status, 200)
+        return try XCTUnwrap(body["pairUri"] as? String)
+    }
+
+    private func createBotApproval(
+        baseURLString: String,
+        ownerToken: String,
+        botId: String,
+        runId: String,
+        stepId: String,
+        actionClass: String
+    ) throws -> String {
+        let (status, body) = try sendJSONRequest(
+            method: "POST",
+            urlString: "\(baseURLString)/api/bots/\(botId)/approvals",
+            token: ownerToken,
+            body: [
+                "runId": runId,
+                "stepId": stepId,
+                "actionClass": actionClass,
+                "reversible": false
+            ]
+        )
+        XCTAssertEqual(status, 201)
+        return try XCTUnwrap(
+            (body["approvalId"] as? String)
+                ?? ((body["approval"] as? [String: Any])?["approvalId"] as? String)
+        )
+    }
+
+    private func decideApprovalOnServer(
+        baseURLString: String,
+        ownerToken: String,
+        botId: String,
+        approvalId: String,
+        action: String
+    ) throws -> Int {
+        let (status, _) = try sendJSONRequest(
+            method: "POST",
+            urlString: "\(baseURLString)/api/bots/\(botId)/approvals/\(approvalId)/\(action)",
+            token: ownerToken,
+            body: ["reason": "competing-screen"]
+        )
+        return status
+    }
+
+    private func fetchApprovalStatus(
+        baseURLString: String,
+        ownerToken: String,
+        botId: String,
+        approvalId: String
+    ) throws -> String? {
+        let (status, body) = try sendJSONRequest(
+            method: "GET",
+            urlString: "\(baseURLString)/api/bots/\(botId)/approvals",
+            token: ownerToken
+        )
+        XCTAssertEqual(status, 200)
+        let rows = (body["approvals"] as? [[String: Any]]) ?? (body["items"] as? [[String: Any]]) ?? []
+        let match = rows.first { row in
+            (row["approvalId"] as? String) == approvalId || (row["id"] as? String) == approvalId
+        }
+        return match?["status"] as? String
+    }
+
+    private func revokeAllDevicesOnServer(baseURLString: String, ownerToken: String) throws -> Int {
+        let (status, _) = try sendJSONRequest(
+            method: "DELETE",
+            urlString: "\(baseURLString)/api/network/devices",
+            token: ownerToken
+        )
+        return status
+    }
+
+    private func mintExchangedMobileToken(
+        baseURLString: String,
+        ownerToken: String,
+        scope: String,
+        deviceLabel: String
+    ) throws -> String {
+        let (pairStatus, pairBody) = try sendJSONRequest(
+            method: "POST",
+            urlString: "\(baseURLString)/api/network/mobile-pair",
+            token: ownerToken,
+            body: ["allowLoopback": true, "scope": scope]
+        )
+        XCTAssertEqual(pairStatus, 200)
+        let code = try XCTUnwrap(pairBody["code"] as? String)
+        let envId = try XCTUnwrap(pairBody["environmentId"] as? String)
+        guard let url = URL(string: "\(baseURLString)/api/auth/pair/exchange") else {
+            return ""
+        }
+        var req = URLRequest(url: url)
+        req.httpMethod = "POST"
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        req.httpBody = try JSONSerialization.data(withJSONObject: [
+            "code": code,
+            "deviceLabel": deviceLabel,
+            "env": envId
+        ])
+        let sem = DispatchSemaphore(value: 0)
+        final class Box: @unchecked Sendable {
+            var status = 0
+            var json: [String: Any] = [:]
+        }
+        let box = Box()
+        URLSession.shared.dataTask(with: req) { data, resp, _ in
+            box.status = (resp as? HTTPURLResponse)?.statusCode ?? 0
+            if let data, let parsed = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
+                box.json = parsed
+            }
+            sem.signal()
+        }.resume()
+        _ = sem.wait(timeout: .now() + 10)
+        XCTAssertEqual(box.status, 200)
+        return try XCTUnwrap(box.json["sessionToken"] as? String)
+    }
+
+    private func countActiveNetworkDevices(baseURLString: String, ownerToken: String) throws -> Int {
+        let (status, body) = try sendJSONRequest(
+            method: "GET",
+            urlString: "\(baseURLString)/api/network",
+            token: ownerToken
+        )
+        XCTAssertEqual(status, 200)
+        return ((body["devices"] as? [[String: Any]]) ?? []).count
+    }
+
+    private func countBotsOnServer(baseURLString: String, ownerToken: String) throws -> Int {
+        let (status, body) = try sendJSONRequest(
+            method: "GET",
+            urlString: "\(baseURLString)/api/bots",
+            token: ownerToken
+        )
+        XCTAssertEqual(status, 200)
+        return ((body["bots"] as? [[String: Any]]) ?? []).count
     }
 }
