@@ -17,7 +17,10 @@ public struct InboxState: Sendable, Equatable {
     public var pendingSubmissionIds: Set<String>
     /// Server-accepted decisions still waiting for the next authoritative snapshot to drop them.
     public var acceptedMessages: [String: String]
-    public var resolvedMessages: [String: String] = [:]
+    public fileprivate(set) var resolvedMessages: [String: String] = [:]
+    public fileprivate(set) var resolvedOrder: [String] = []
+    public fileprivate(set) var submissionKeys: [String: ApprovalDraftKey] = [:]
+    public fileprivate(set) var outcomeKeys: [String: ApprovalDraftKey] = [:]
     public fileprivate(set) var pendingDecisions: [String: ApprovalResolution] = [:]
     public fileprivate(set) var denialDrafts: [ApprovalDraftKey: String] = [:]
     public fileprivate(set) var loadGeneration = 0
@@ -26,6 +29,8 @@ public struct InboxState: Sendable, Equatable {
     public var decisionErrors: [String: String] = [:]
     public var refusalBanner: String?
     public var errorMessage: String?
+
+    public static let resolvedMessageLimit = 20
 
     public init(
         approvals: [ApprovalRequest] = [],
@@ -60,6 +65,44 @@ public struct InboxState: Sendable, Equatable {
         acceptedMessages[approvalId] ?? resolvedMessages[approvalId]
     }
 
+    fileprivate mutating func forgetSubmission(_ approvalId: String) {
+        pendingSubmissionIds.remove(approvalId)
+        pendingDecisions[approvalId] = nil
+        submissionKeys[approvalId] = nil
+    }
+
+    fileprivate mutating func forgetOutcome(_ approvalId: String) {
+        acceptedMessages[approvalId] = nil
+        refusals[approvalId] = nil
+        decisionErrors[approvalId] = nil
+        outcomeKeys[approvalId] = nil
+        resolvedMessages[approvalId] = nil
+        resolvedOrder.removeAll { $0 == approvalId }
+    }
+
+    fileprivate mutating func settleResolved(liveIds: Set<String>) {
+        for id in acceptedMessages.keys.sorted() where !liveIds.contains(id) {
+            resolvedOrder.removeAll { $0 == id }
+            resolvedOrder.append(id)
+            resolvedMessages[id] = acceptedMessages[id]
+        }
+        resolvedOrder = Array(resolvedOrder.filter { !liveIds.contains($0) }.suffix(Self.resolvedMessageLimit))
+        let kept = Set(resolvedOrder)
+        resolvedMessages = resolvedMessages.filter { kept.contains($0.key) }
+        acceptedMessages = acceptedMessages.filter { liveIds.contains($0.key) }
+    }
+
+    fileprivate mutating func pruneOutcomeKeys() {
+        outcomeKeys = outcomeKeys.filter {
+            acceptedMessages[$0.key] != nil || resolvedMessages[$0.key] != nil || refusals[$0.key] != nil
+                || decisionErrors[$0.key] != nil || submissionKeys[$0.key] != nil
+        }
+    }
+
+    fileprivate func ownsSubmission(_ key: ApprovalDraftKey, connection: Int) -> Bool {
+        connection == connectionGeneration && submissionKeys[key.requestId] == key
+    }
+
     fileprivate func nextConnection(errorMessage: String? = nil) -> InboxState {
         var cleared = InboxState(errorMessage: errorMessage)
         cleared.connectionGeneration = connectionGeneration + 1
@@ -73,8 +116,8 @@ public enum InboxIntent: Sendable, Equatable {
     case loadFailed(String, generation: Int, unauthorized: Bool)
     case select(String?)
     case decide(approvalId: String, decision: ApprovalResolution, reason: String? = nil)
-    case decisionSubmitted(ApprovalOutcome, connection: Int)
-    case decisionFailed(approvalId: String, message: String, connection: Int)
+    case decisionSubmitted(ApprovalOutcome, key: ApprovalDraftKey, connection: Int)
+    case decisionFailed(key: ApprovalDraftKey, message: String, connection: Int)
     case updateDenialDraft(ApprovalDraftKey, String)
     case dismissNotice
     case resetForConnectionChange
@@ -107,15 +150,20 @@ public struct InboxReducer: MviReducer {
             next.approvals = ApprovalRequest.sortNarrowFirst(items)
             let liveIds = Set(next.approvals.map(\.id))
             let liveDraftKeys = Set(next.approvals.map(ApprovalDraftKey.init(approval:)))
-            for (id, message) in next.acceptedMessages where !liveIds.contains(id) {
-                next.resolvedMessages[id] = message
+            let liveKeyById = Dictionary(next.approvals.map { ($0.id, ApprovalDraftKey(approval: $0)) }, uniquingKeysWith: { first, _ in first })
+            let replaced: (String, ApprovalDraftKey) -> Bool = { id, key in liveKeyById[id].map { $0 != key } ?? false }
+            for (id, key) in next.submissionKeys where replaced(id, key) {
+                next.forgetSubmission(id)
             }
-            next.resolvedMessages = next.resolvedMessages.filter { !liveIds.contains($0.key) }
-            next.acceptedMessages = next.acceptedMessages.filter { liveIds.contains($0.key) }
+            for (id, key) in next.outcomeKeys where replaced(id, key) {
+                next.forgetOutcome(id)
+            }
+            next.settleResolved(liveIds: liveIds)
             next.denialDrafts = next.denialDrafts.filter {
                 liveDraftKeys.contains($0.key) || !liveIds.contains($0.key.requestId)
             }
             next.refusals = next.refusals.filter { liveIds.contains($0.key) }
+            next.pruneOutcomeKeys()
             if let selected = next.selectedApprovalId,
                !next.approvals.contains(where: { $0.id == selected }) {
                 next.selectedApprovalId = next.approvals.first?.id
@@ -145,8 +193,11 @@ public struct InboxReducer: MviReducer {
                   next.acceptedMessages[approvalId] == nil else {
                 return ReduceResult(state: next)
             }
+            let key = ApprovalDraftKey(approval: approval)
             next.pendingSubmissionIds.insert(approvalId)
             next.pendingDecisions[approvalId] = decision
+            next.submissionKeys[approvalId] = key
+            next.outcomeKeys[approvalId] = key
             next.decisionErrors.removeValue(forKey: approvalId)
             next.refusalBanner = nil
             next.refusals[approvalId] = nil
@@ -156,28 +207,29 @@ public struct InboxReducer: MviReducer {
                 effects: [.executeDecision(approval: approval, decision: decision, reason: reason, connection: next.connectionGeneration)]
             )
 
-        case .decisionSubmitted(let outcome, let connection):
-            guard connection == next.connectionGeneration else { return ReduceResult(state: next) }
-            next.pendingSubmissionIds.remove(outcome.approvalId)
-            next.pendingDecisions[outcome.approvalId] = nil
+        case .decisionSubmitted(let outcome, let key, let connection):
+            guard outcome.approvalId == key.requestId,
+                  next.ownsSubmission(key, connection: connection) else { return ReduceResult(state: next) }
+            next.forgetSubmission(key.requestId)
+            next.outcomeKeys[key.requestId] = key
             if let refusalCode = outcome.refusalCode {
                 next.refusalBanner = "[\(refusalCode)] \(outcome.message)"
-                next.refusals[outcome.approvalId] = ApprovalRefusal(code: refusalCode, message: outcome.message)
+                next.refusals[key.requestId] = ApprovalRefusal(code: refusalCode, message: outcome.message)
                 return ReduceResult(state: next)
             }
-            next.refusals[outcome.approvalId] = nil
-            next.acceptedMessages[outcome.approvalId] = outcome.message
-            next.denialDrafts = next.denialDrafts.filter { $0.key.requestId != outcome.approvalId }
+            next.refusals[key.requestId] = nil
+            next.acceptedMessages[key.requestId] = outcome.message
+            next.denialDrafts[key] = nil
             let fetch = next.fetchApprovals()
             return ReduceResult(state: next, effects: [fetch])
 
-        case .decisionFailed(let approvalId, let message, let connection):
-            guard connection == next.connectionGeneration else { return ReduceResult(state: next) }
-            next.pendingSubmissionIds.remove(approvalId)
-            next.pendingDecisions[approvalId] = nil
+        case .decisionFailed(let key, let message, let connection):
+            guard next.ownsSubmission(key, connection: connection) else { return ReduceResult(state: next) }
+            next.forgetSubmission(key.requestId)
+            next.outcomeKeys[key.requestId] = key
             let liveIds = Set(next.approvals.map(\.id))
             next.decisionErrors = next.decisionErrors.filter { liveIds.contains($0.key) || $0.key == next.selectedApprovalId }
-            next.decisionErrors[approvalId] = message
+            next.decisionErrors[key.requestId] = message
             return ReduceResult(state: next)
 
         case .updateDenialDraft(let key, let text):

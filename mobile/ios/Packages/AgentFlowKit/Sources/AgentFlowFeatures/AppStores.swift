@@ -297,8 +297,9 @@ public final class AppStores {
                 case .executeDecision(let approval, let decision, let reason, let connection):
                     defer { access.finishDecision(decisionId) }
                     guard access.isCurrent(token) else { return }
+                    let key = ApprovalDraftKey(approval: approval)
                     guard decision == .deny || (!access.approvalsBlocked() && !Task.isCancelled) else {
-                        return dispatch(.decisionFailed(approvalId: approval.id, message: Self.approvalStoppedMessage, connection: connection))
+                        return dispatch(.decisionFailed(key: key, message: Self.approvalStoppedMessage, connection: connection))
                     }
                     do {
                         let outcome = try await resolveApproval.execute(approval: approval, decision: decision, denialReason: reason)
@@ -306,7 +307,7 @@ public final class AppStores {
                         if let code = outcome.refusalCode, DomainError.approvalAccessCodes.contains(code) {
                             return access.revoke(token, .serverRefused(code: code, message: outcome.message))
                         }
-                        dispatch(.decisionSubmitted(outcome, connection: connection))
+                        dispatch(.decisionSubmitted(outcome, key: key, connection: connection))
                     } catch let error as DomainError where error.revokesApprovalAccess {
                         access.revoke(token, error)
                     } catch {
@@ -314,7 +315,7 @@ public final class AppStores {
                         let interrupted = error is CancellationError || Task.isCancelled
                         if approval.source == .sessionTool || interrupted { dispatch(.load) }
                         let message = interrupted ? Self.approvalUnconfirmedMessage : error.localizedDescription
-                        dispatch(.decisionFailed(approvalId: approval.id, message: message, connection: connection))
+                        dispatch(.decisionFailed(key: key, message: message, connection: connection))
                     }
                 }
             }

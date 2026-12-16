@@ -76,6 +76,7 @@ final class MviReducersTests: XCTestCase {
                     refusalCode: "policy_epoch_stale",
                     message: "Approval epoch changed"
                 ),
+                key: ApprovalDraftKey(approval: highRisk),
                 connection: 0
             )
         )
@@ -92,6 +93,7 @@ final class MviReducersTests: XCTestCase {
                     acceptedByServer: true,
                     message: "Submitted"
                 ),
+                key: ApprovalDraftKey(approval: highRisk),
                 connection: 0
             )
         )
@@ -116,6 +118,7 @@ final class MviReducersTests: XCTestCase {
             state: decideStep.state,
             intent: .decisionSubmitted(
                 ApprovalOutcome(approvalId: highRisk.id, decision: .approve, acceptedByServer: false, refusalCode: "stale", message: "Stale"),
+                key: ApprovalDraftKey(approval: highRisk),
                 connection: 0
             )
         )
@@ -123,7 +126,7 @@ final class MviReducersTests: XCTestCase {
         XCTAssertEqual(refusedReload.state.approvals.map(\.id), [highRisk.id, lowRisk.id])
         let failed = reducer.reduce(
             state: decideStep.state,
-            intent: .decisionFailed(approvalId: highRisk.id, message: "Offline", connection: 0)
+            intent: .decisionFailed(key: ApprovalDraftKey(approval: highRisk), message: "Offline", connection: 0)
         )
         XCTAssertEqual(failed.state.decisionErrors[highRisk.id], "Offline")
         XCTAssertNil(failed.state.errorMessage)

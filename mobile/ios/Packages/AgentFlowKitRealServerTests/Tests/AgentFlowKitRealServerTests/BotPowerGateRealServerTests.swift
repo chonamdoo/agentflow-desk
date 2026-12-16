@@ -418,7 +418,7 @@ final class BotPowerGateRealServerTests: XCTestCase {
             let outcome = try await repo.submitApprovalDecision(approval: approval, decision: decision, biometricAttested: false, denialReason: reason)
             XCTAssertTrue(outcome.acceptedByServer)
             XCTAssertNil(outcome.refusalCode)
-            return send(.decisionSubmitted(outcome, connection: connection))
+            return send(.decisionSubmitted(outcome, key: ApprovalDraftKey(approval: approval), connection: connection))
         }
 
         _ = send(try await readSnapshot(send(.load)))

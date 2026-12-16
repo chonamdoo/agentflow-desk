@@ -230,7 +230,8 @@ public final class AgentFlowAPIClient: Sendable {
             }
         }
 
-        let refusedCode = envelope?.error?.code
+        let rawRefusedCode = envelope?.error?.code
+        let refusedCode = classifyApprovalRead && rawRefusedCode?.isEmpty == true ? nil : rawRefusedCode
         let sessionAuthFailure = http.statusCode == 401 && (refusedCode.map { Self.sessionAuthErrorCodes.contains($0) } ?? true)
         if classifyApprovalRead, !sessionAuthFailure,
            let refusal = DomainError.approvalReadRefusal(
@@ -240,7 +241,7 @@ public final class AgentFlowAPIClient: Sendable {
         }
 
         if http.statusCode == 401 {
-            guard let code = envelope?.error?.code, !Self.sessionAuthErrorCodes.contains(code) else {
+            guard let code = refusedCode, !Self.sessionAuthErrorCodes.contains(code) else {
                 throw DomainError.unauthorized
             }
             throw DomainError.serverRefused(code: code, message: envelope?.error?.message ?? "Server returned status 401")
