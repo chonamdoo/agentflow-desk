@@ -152,6 +152,7 @@ struct FactoryCfg {
     roll_day_preserves_failure_streak: bool,
     non_failure_hold_excludes_streak: bool,
     rereview_requires_gates_recheck: bool,
+    start_requires_vision: bool,
 }
 
 impl Default for FactoryCfg {
@@ -192,6 +193,7 @@ impl Default for FactoryCfg {
             roll_day_preserves_failure_streak: true,
             non_failure_hold_excludes_streak: true,
             rereview_requires_gates_recheck: true,
+            start_requires_vision: true,
         }
     }
 }
@@ -393,6 +395,14 @@ fn trans_factory(s: &FactoryState, c: &FactoryCfg) -> Vec<Step<FactoryState>> {
                 kind: StepKind::Prog,
                 target: Outcome::Viol("FAILURES 연속 실패 정지 중 AfStart가 실행됐다"),
             });
+        } else if vision_ok == 0 {
+            out.push(Step {
+                label: lab.to_string(),
+                kind: StepKind::Prog,
+                target: Outcome::Viol(
+                    "VISION_START VISION.md 보호 경로 해석 실패 중 AfStart가 실행됐다",
+                ),
+            });
         } else {
             push_prog(out, lab, nx);
         }
@@ -560,6 +570,7 @@ fn trans_factory(s: &FactoryState, c: &FactoryCfg) -> Vec<Step<FactoryState>> {
     let issue_closed_applies =
         gh_issue_closed == 1 && (local == 0 || !c.scope_issue_closed_to_project_repo);
     let start_gate_closed_ok = !issue_closed_applies || !c.block_start_on_closed_issue;
+    let start_vision_ok = vision_ok == 1 || !c.start_requires_vision;
 
     if stage == ST_QUEUED {
         if gh_issue_closed == 0 {
@@ -589,6 +600,7 @@ fn trans_factory(s: &FactoryState, c: &FactoryCfg) -> Vec<Step<FactoryState>> {
             && gate_hold == 0
             && resume_req == 0
             && start_gate_closed_ok
+            && start_vision_ok
             && pause_allows_start
             && live_runs < 2;
         let can_start_violating_kill =
@@ -710,6 +722,7 @@ fn trans_factory(s: &FactoryState, c: &FactoryCfg) -> Vec<Step<FactoryState>> {
                 && kill == 0
                 && gate_hold == 0
                 && start_gate_closed_ok
+                && start_vision_ok
                 && (daily_paused == 0 || !c.daily_budget_blocks_start)
                 && (fail_streak < 3 || !c.failures_pause_blocks_start)
                 && recovery_slot_ok
@@ -1340,6 +1353,7 @@ fn sinks_factory(s: &FactoryState) -> Vec<&'static str> {
         && s[I_GATE_HOLD] == 0
         && s[I_DAILY_PAUSED] == 0
         && s[I_FAIL_STREAK] < 3
+        && s[I_VISION_OK] == 1
     {
         bad.push("RECOVERY");
     }
@@ -1658,6 +1672,14 @@ fn factory_mutations() -> Vec<(FactoryCfg, &'static str, &'static [&'static str]
             "mut_rereview_skips_gates Rereview가 gates/VISION 재검증 없이 verifying(ci)로 건너뜀",
             &["VISION", "COMMENT_POLICY"],
         ),
+        (
+            FactoryCfg {
+                start_requires_vision: false,
+                ..FactoryCfg::default()
+            },
+            "mut_start_ignores_vision VISION.md 보호 경로 해석 실패 중 af start 허용",
+            &["VISION_START"],
+        ),
     ]
 }
 
@@ -1687,7 +1709,7 @@ fn main() -> ExitCode {
     let show = std::env::args().any(|a| a == "--trace");
     let mut ok = true;
     println!(
-        "== 모델: 다크 팩토리 루프 항목 상태 기계 (I1~I6, HEAD, HOLD, RECOVERY, M07, INBOX, SLOT, CLOSED, VISION, SCOPE, ADMIT, COMMENT_POLICY, BUDGET, FAILURES) =="
+        "== 모델: 다크 팩토리 루프 항목 상태 기계 (I1~I6, HEAD, HOLD, RECOVERY, M07, INBOX, SLOT, CLOSED, VISION, VISION_START, SCOPE, ADMIT, COMMENT_POLICY, BUDGET, FAILURES) =="
     );
     ok &= check_case("설계(모든 불변식 활성)", &FactoryCfg::default(), &[], show);
     println!("-- 변이: 지정한 성질의 반례가 나와야 한다");
