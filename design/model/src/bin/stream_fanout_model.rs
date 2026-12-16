@@ -1,23 +1,24 @@
 use std::collections::BTreeSet;
 use std::process::ExitCode;
 
-use af_design_model::{explore, found, report, Outcome, Step, StepKind};
+use af_design_model::{Outcome, Step, StepKind, explore, found, report};
 
 const MAX_SEQ: i32 = 4;
 const PAGE_SIZE: i32 = 2;
 const RING_CAP: u32 = 2;
 
-type State1 = [i32; 7];
-const F1: [&str; 7] = [
+type State1 = [i32; 8];
+const F1: [&str; 8] = [
     "committed",
     "phase",
     "sub",
-    "replay_cursor",
+    "server_cursor",
     "buf_mask",
-    "applied_seq",
+    "visible_cursor",
     "snapshot_done",
+    "hidden_mask",
 ];
-const INIT1: State1 = [0, 0, 0, 0, 0, 0, 0];
+const INIT1: State1 = [0, 0, 0, 0, 0, 0, 0, 0];
 
 #[derive(Clone, Copy)]
 struct Cfg1 {
@@ -26,6 +27,8 @@ struct Cfg1 {
     resync_on_lag: bool,
     dedup_enabled: bool,
     snapshot_no_cursor_advance: bool,
+    role_filter: bool,
+    server_cursor_past_hidden: bool,
 }
 
 impl Default for Cfg1 {
@@ -36,6 +39,8 @@ impl Default for Cfg1 {
             resync_on_lag: true,
             dedup_enabled: true,
             snapshot_no_cursor_advance: true,
+            role_filter: true,
+            server_cursor_past_hidden: true,
         }
     }
 }
@@ -51,31 +56,58 @@ fn lowest_seq(mask: i32) -> Option<i32> {
     Some((mask.trailing_zeros() as i32) + 1)
 }
 
+fn is_hidden(hidden_mask: i32, seq: i32) -> bool {
+    hidden_mask & bit_for_seq(seq) != 0
+}
+
+fn visible_in(hidden_mask: i32, lo: i32, hi: i32) -> bool {
+    ((lo + 1)..=hi).any(|seq| !is_hidden(hidden_mask, seq))
+}
+
 fn trans1(s: &State1, c: &Cfg1) -> Vec<Step<State1>> {
-    let [committed, phase, sub, replay_cursor, buf_mask, applied_seq, snapshot_done] = *s;
+    let [
+        committed,
+        phase,
+        sub,
+        replay_cursor,
+        buf_mask,
+        applied_seq,
+        snapshot_done,
+        hidden_mask,
+    ] = *s;
     let mut out = Vec::new();
 
     if committed < MAX_SEQ {
         let next_seq = committed + 1;
-        let mut t = *s;
-        t[0] = next_seq;
-        if sub == 1 {
-            if (buf_mask as u32).count_ones() < RING_CAP {
-                t[4] = buf_mask | bit_for_seq(next_seq);
-            } else {
-                t[2] = 2;
-                t[4] = 0;
+        for hidden in [false, true] {
+            let mut t = *s;
+            t[0] = next_seq;
+            if hidden {
+                t[7] = hidden_mask | bit_for_seq(next_seq);
             }
+            if sub == 1 && (!hidden || !c.role_filter) {
+                if (buf_mask as u32).count_ones() < RING_CAP {
+                    t[4] = buf_mask | bit_for_seq(next_seq);
+                } else {
+                    t[2] = 2;
+                    t[4] = 0;
+                }
+            }
+            let kind = if hidden {
+                "commit_role_hidden"
+            } else {
+                "commit"
+            };
+            out.push(Step {
+                label: format!("env:{kind}(seq={next_seq})"),
+                kind: StepKind::Env,
+                target: Outcome::State(t),
+            });
         }
-        out.push(Step {
-            label: format!("env:commit(seq={next_seq})"),
-            kind: StepKind::Env,
-            target: Outcome::State(t),
-        });
     }
 
     if snapshot_done == 0 && (phase == 1 || phase == 2) {
-        if !c.snapshot_no_cursor_advance && committed > applied_seq {
+        if !c.snapshot_no_cursor_advance && visible_in(hidden_mask, applied_seq, committed) {
             out.push(Step {
                 label: "prog:snapshot(mut:advances_cursor_early)".to_string(),
                 kind: StepKind::Prog,
@@ -151,8 +183,22 @@ fn trans1(s: &State1, c: &Cfg1) -> Vec<Step<State1>> {
         } else if replay_cursor < committed {
             let page_end = (replay_cursor + PAGE_SIZE).min(committed);
             let mut next_applied = applied_seq;
+            let mut last_visible = None;
             let mut failed = false;
             for seq in (replay_cursor + 1)..=page_end {
+                if is_hidden(hidden_mask, seq) {
+                    if c.role_filter {
+                        continue;
+                    }
+                    out.push(Step {
+                        label: format!("prog:replay_apply(seq={seq})"),
+                        kind: StepKind::Prog,
+                        target: Outcome::Viol("F5 role-filtered event delivered during replay"),
+                    });
+                    failed = true;
+                    break;
+                }
+                last_visible = Some(seq);
                 if seq <= next_applied {
                     if !c.dedup_enabled {
                         out.push(Step {
@@ -163,7 +209,7 @@ fn trans1(s: &State1, c: &Cfg1) -> Vec<Step<State1>> {
                         failed = true;
                         break;
                     }
-                } else if seq == next_applied + 1 {
+                } else if !visible_in(hidden_mask, next_applied, seq - 1) {
                     next_applied = seq;
                 } else {
                     out.push(Step {
@@ -177,7 +223,11 @@ fn trans1(s: &State1, c: &Cfg1) -> Vec<Step<State1>> {
             }
             if !failed {
                 let mut t = *s;
-                t[3] = page_end;
+                t[3] = if c.server_cursor_past_hidden || page_end - replay_cursor < PAGE_SIZE {
+                    page_end
+                } else {
+                    last_visible.unwrap_or(replay_cursor)
+                };
                 t[5] = next_applied;
                 if !c.paginated_drain {
                     t[1] = if c.subscribe_before_replay { 3 } else { 4 };
@@ -235,7 +285,13 @@ fn trans1(s: &State1, c: &Cfg1) -> Vec<Step<State1>> {
             }
         } else if let Some(seq) = lowest_seq(buf_mask) {
             let next_mask = buf_mask & !bit_for_seq(seq);
-            if seq <= applied_seq {
+            if is_hidden(hidden_mask, seq) {
+                out.push(Step {
+                    label: format!("prog:live_recv(seq={seq})"),
+                    kind: StepKind::Prog,
+                    target: Outcome::Viol("F5 role-filtered event delivered on live stream"),
+                });
+            } else if seq <= applied_seq {
                 if !c.dedup_enabled {
                     out.push(Step {
                         label: format!("prog:live_recv(seq={seq})"),
@@ -251,7 +307,7 @@ fn trans1(s: &State1, c: &Cfg1) -> Vec<Step<State1>> {
                         target: Outcome::State(t),
                     });
                 }
-            } else if seq == applied_seq + 1 {
+            } else if !visible_in(hidden_mask, applied_seq, seq - 1) {
                 let mut t = *s;
                 t[4] = next_mask;
                 t[5] = seq;
@@ -274,9 +330,18 @@ fn trans1(s: &State1, c: &Cfg1) -> Vec<Step<State1>> {
 }
 
 fn sinks1(s: &State1) -> Vec<&'static str> {
-    let [committed, phase, sub, _, buf_mask, applied_seq, _] = *s;
+    let [
+        committed,
+        phase,
+        sub,
+        _,
+        buf_mask,
+        applied_seq,
+        _,
+        hidden_mask,
+    ] = *s;
     let mut bad = Vec::new();
-    if applied_seq < committed {
+    if visible_in(hidden_mask, applied_seq, committed) {
         bad.push("F3");
     }
     if phase != 3 || sub != 1 || buf_mask != 0 {
@@ -318,8 +383,16 @@ impl Default for Cfg2 {
 }
 
 fn trans2(s: &State2, c: &Cfg2) -> Vec<Step<State2>> {
-    let [clock_ms, estop_active, estop_epoch, estop_updated_ms, turn, turn_start_epoch, turn_start_ms, estop_seen] =
-        *s;
+    let [
+        clock_ms,
+        estop_active,
+        estop_epoch,
+        estop_updated_ms,
+        turn,
+        turn_start_epoch,
+        turn_start_ms,
+        estop_seen,
+    ] = *s;
     let mut out = Vec::new();
 
     if clock_ms == 0 {
@@ -898,7 +971,7 @@ fn main() -> ExitCode {
         trans: trans1,
         sinks: sinks1,
     };
-    let p1 = ["F1", "F2", "F3", "F4"];
+    let p1 = ["F1", "F2", "F3", "F4", "F5"];
     all_ok &= check_model(
         &spec1,
         "설계(모든 장치 켬)",
@@ -907,7 +980,7 @@ fn main() -> ExitCode {
         &[],
         true,
     );
-    let muts1: [(Cfg1, &str, &[&str]); 5] = [
+    let muts1: [(Cfg1, &str, &[&str]); 7] = [
         (
             Cfg1 {
                 subscribe_before_replay: false,
@@ -947,6 +1020,22 @@ fn main() -> ExitCode {
             },
             "snapshot_advances_cursor_early",
             &["F1"],
+        ),
+        (
+            Cfg1 {
+                role_filter: false,
+                ..Cfg1::default()
+            },
+            "no_role_filter",
+            &["F5"],
+        ),
+        (
+            Cfg1 {
+                server_cursor_past_hidden: false,
+                ..Cfg1::default()
+            },
+            "server_cursor_stops_at_last_visible",
+            &["F4"],
         ),
     ];
     let mut n1 = 0;
