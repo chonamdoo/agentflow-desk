@@ -212,7 +212,12 @@ public struct BriefingView: View {
                 }
 
                 if isConnected, let projects {
-                    Color.clear.frame(height: .zero)
+                    Button("전체 검색") { searching = true }
+                    .keyboardShortcut("k")
+                    .frame(width: .zero, height: .zero)
+                    .clipped()
+                    .opacity(0)
+                    .accessibilityHidden(true)
                     .sheet(isPresented: $choosingTarget, onDismiss: {
                         if TargetSheetDismissPolicy.shouldFocusComposer(didSelectTarget: focusComposerAfterTargetDismiss) {
                             focusComposerAfterTargetDismiss = false

@@ -778,11 +778,12 @@ struct HomeQuickAccessSheet: View {
     var workspaceAvailable = false
     @State private var query = ""
 
-    private var filtered: [HomeQuickAccessItem] {
-        items.filter { item in
-            item.id != .settings && item.id != .usage &&
-                (query.isEmpty || item.title.localizedStandardContains(query) || item.subtitle.localizedStandardContains(query))
-        }
+    private var matchingItems: [HomeQuickAccessItem] {
+        items.filter { query.isEmpty || $0.title.localizedStandardContains(query) || $0.subtitle.localizedStandardContains(query) }
+    }
+
+    private var showsUpdates: Bool {
+        onOpenAppUpdates != nil && (query.isEmpty || "앱 업데이트 버전".localizedStandardContains(query))
     }
 
     var body: some View {
@@ -829,21 +830,35 @@ struct HomeQuickAccessSheet: View {
                             WorkspaceSearchField(text: $query, prompt: "메뉴와 프로젝트 검색") {
                                 if matches.count == 1, let match = matches.first { onTarget?(match) }
                             }
-                            ForEach(filtered) { item in
+                            ForEach(matchingItems.filter { $0.id != .settings && $0.id != .usage }) { item in
                                 if item.id == .schedules && query.isEmpty {
                                     Divider()
                                     SectionHeading(text: "작업 도구")
                                 }
                                 entry(item, palette: palette)
                             }
-                            if let onOpenAppUpdates, query.isEmpty || "앱 업데이트 버전".localizedStandardContains(query) {
+                            if let onOpenAppUpdates, showsUpdates {
                                 Button(action: onOpenAppUpdates) {
                                     HStack {
                                         Label("앱 업데이트", systemImage: "arrow.down.to.line")
                                         Spacer()
-                                        Text("v" + (availableUpdateVersion ?? installedVersion))
-                                            .font(AgentFlowFont.xxs)
-                                            .foregroundStyle(palette.fg2)
+                                        if let availableUpdateVersion {
+                                            VStack(alignment: .trailing, spacing: AgentFlowSpace.u1) {
+                                                Text("새 버전 " + availableUpdateVersion)
+                                                    .font(AgentFlowFont.xxs.weight(.semibold))
+                                                    .foregroundStyle(palette.tileFg)
+                                                    .padding(.horizontal, AgentFlowSpace.u2)
+                                                    .padding(.vertical, AgentFlowSpace.u1)
+                                                    .background(palette.tileBg, in: Capsule())
+                                                Text("현재 v" + installedVersion)
+                                                    .font(AgentFlowFont.xxs)
+                                                    .foregroundStyle(palette.fg2)
+                                            }
+                                        } else {
+                                            Text("현재 v" + installedVersion)
+                                                .font(AgentFlowFont.xxs)
+                                                .foregroundStyle(palette.fg2)
+                                        }
                                     }
                                     .frame(minHeight: AgentFlowComponentSize.composerButton)
                                     .contentShape(Rectangle())
@@ -860,7 +875,7 @@ struct HomeQuickAccessSheet: View {
                                             .contentShape(Rectangle())
                                     }
                                 }
-                            } else if filtered.isEmpty && !items.contains(where: { $0.title.localizedStandardContains(query) }) {
+                            } else if !query.isEmpty && matchingItems.isEmpty && !showsUpdates {
                                 Text("검색 결과가 없습니다.")
                             }
                         }

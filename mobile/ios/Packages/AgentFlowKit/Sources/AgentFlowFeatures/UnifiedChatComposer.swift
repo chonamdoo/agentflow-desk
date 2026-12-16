@@ -299,13 +299,20 @@ struct UnifiedChatComposer: View {
         ComposerUsageSource.sessionID(for: modelConfig?.target, roomID: roomUsageID)
     }
 
+    private var usageScope: ComposerUsageScope? {
+        guard let usageSource, let usageID, !usageID.isEmpty else { return nil }
+        return ComposerUsageScope(profile: usageSource.profile, sessionID: usageID)
+    }
+
+    private var canUseVoice: Bool { !isInputDisabled && !isSending }
+
     private var hasTools: Bool {
-        usageSource != nil
+        canUseVoice
+            || (!quickActions.isEmpty && onQuickAction != nil)
+            || usageSource != nil
             || (onRecallQuote != nil && !isInputDisabled)
             || (attachments != nil && !isInputDisabled)
-            || (!isInputDisabled && !isSending)
             || !roomTools.isEmpty
-            || (!quickActions.isEmpty && onQuickAction != nil)
     }
 
     var body: some View {
@@ -439,7 +446,7 @@ struct UnifiedChatComposer: View {
 
                 HStack(alignment: .center, spacing: AgentFlowSpace.u1) {
                     if hasTools {
-                        plusMenuButton(palette: palette, inRoom: inRoom)
+                        plusMenuButton(palette: palette)
                     }
                     Spacer(minLength: 0)
                     if inRoom, let replyTargetConfig {
@@ -512,6 +519,19 @@ struct UnifiedChatComposer: View {
         .padding(.horizontal, AgentFlowSpace.u4)
         .padding(.top, AgentFlowSpace.u1)
         .padding(.bottom, AgentFlowSpace.u2)
+        .onChange(of: usageSource?.profile) { _, _ in
+            pendingTool = nil
+            showingTools = false
+            usageState.resetForConnectionChange()
+        }
+        .onChange(of: usageScope) { _, next in
+            pendingTool = nil
+            showingTools = false
+            usageState.transition(to: next)
+        }
+        .sheet(isPresented: $showingTools, onDismiss: performTool) {
+            inputTools(palette: palette, inRoom: inRoom)
+        }
         .onChange(of: scenePhase) { _, newPhase in
             if VoiceLifecyclePolicy.shouldStop(for: newPhase, state: voiceController.state) {
                 voiceController.stopListening()
@@ -730,7 +750,7 @@ struct UnifiedChatComposer: View {
             if case .photos = pendingTool { showPhotosPicker = true }
             if case .file = pendingTool { showFileImporter = true }
         case .voice:
-            guard !isInputDisabled, !isSending else { return }
+            guard canUseVoice else { return }
             voiceController.toggleListening(currentText: text) { text = $0 }
         case .recall:
             guard !isInputDisabled else { return }
@@ -742,7 +762,7 @@ struct UnifiedChatComposer: View {
         }
     }
 
-    private func plusMenuButton(palette: AgentFlowPalette, inRoom: Bool) -> some View {
+    private func plusMenuButton(palette: AgentFlowPalette) -> some View {
         Button {
             isFocused.wrappedValue = false
             showingTools = true
@@ -766,99 +786,94 @@ struct UnifiedChatComposer: View {
         .accessibilityIdentifier(attachments != nil ? "composer-plus" : "home-composer-plus")
         .fixedSize(horizontal: true, vertical: false)
         .layoutPriority(1)
-        .onChange(of: usageSource?.profile) { _, _ in
-            pendingTool = nil
-            showingTools = false
-            usageState.resetForConnectionChange()
-        }
-        .sheet(isPresented: $showingTools, onDismiss: performTool) {
-            NavigationStack {
-                List {
-                    Section {
-                        if attachments != nil && !isInputDisabled {
-                            Button { selectTool(.file) } label: {
-                                Label("파일 추가", systemImage: "paperclip")
-                            }
-                            #if os(iOS)
-                            Button { selectTool(.photos) } label: {
-                                Label("사진 선택", systemImage: "photo.on.rectangle")
-                            }
-                            if CameraImagePickerSheet.isCameraAvailable {
-                                Button { selectTool(.camera) } label: {
-                                    Label("카메라 촬영", systemImage: "camera")
-                                }
-                            }
-                            #endif
+    }
+
+    private func inputTools(palette: AgentFlowPalette, inRoom: Bool) -> some View {
+        NavigationStack {
+            List {
+                Section {
+                    if attachments != nil && !isInputDisabled {
+                        Button { selectTool(.file) } label: {
+                            Label("파일 추가", systemImage: "paperclip")
                         }
-                        if !isInputDisabled && !isSending {
-                            if candidateTitle != nil {
-                                Button { selectTool(.mention) } label: {
-                                    Label("봇 멘션", systemImage: "at")
-                                }
-                            }
-                            Button { selectTool(.voice) } label: {
-                                Label(voiceController.state.isActive ? "음성 입력 중지" : "음성 입력",
-                                      systemImage: voiceController.state.isActive ? "mic.slash" : "mic")
-                            }
-                            .accessibilityIdentifier(inRoom ? "room-composer-voice-menu-item" : voiceButtonIdentifier)
+                        #if os(iOS)
+                        Button { selectTool(.photos) } label: {
+                            Label("사진 선택", systemImage: "photo.on.rectangle")
                         }
+                        if CameraImagePickerSheet.isCameraAvailable {
+                            Button { selectTool(.camera) } label: {
+                                Label("카메라 촬영", systemImage: "camera")
+                            }
+                        }
+                        #endif
                     }
-                    Section {
-                        ForEach(roomTools) { tool in
-                            Button { selectTool(.room(tool.id)) } label: {
-                                Label(tool.title, systemImage: tool.systemImage)
-                            }
-                            .accessibilityIdentifier(tool.id)
-                        }
-                        if onRecallQuote != nil, !isInputDisabled, !inRoom {
-                            Button { selectTool(.recall) } label: {
-                                Label("이전 지시 인용", systemImage: "text.quote")
-                            }
-                            .accessibilityIdentifier("composer-recall-quote-menu-item")
-                        }
-                        if onQuickAction != nil {
-                            ForEach(quickActions) { item in
-                                Button { selectTool(.quick(item.id)) } label: {
-                                    Label(item.title, systemImage: item.systemImage)
-                                }
-                                .accessibilityIdentifier(item.id)
+                    if canUseVoice {
+                        if candidateTitle != nil {
+                            Button { selectTool(.mention) } label: {
+                                Label("봇 멘션", systemImage: "at")
                             }
                         }
+                        Button { selectTool(.voice) } label: {
+                            Label(voiceController.state.isActive ? "음성 입력 중지" : "음성 입력",
+                                  systemImage: voiceController.state.isActive ? "mic.slash" : "mic")
+                        }
+                        .accessibilityIdentifier(inRoom ? "room-composer-voice-menu-item" : voiceButtonIdentifier)
                     }
-                    if let usageSource {
-                        Section {
-                            if let usageID, !usageID.isEmpty {
-                                let scope = ComposerUsageScope(profile: usageSource.profile, sessionID: usageID)
-                                ComposerUsageButton(
-                                    repository: usageSource.repository,
-                                    compactionRepository: usageSource.compactionRepository,
-                                    scope: scope,
-                                    busy: isRunning || isSending,
-                                    state: $usageState,
-                                    canMutate: usageSource.canMutateCompaction,
-                                    mutationDisabledReason: usageSource.mutationDisabledReason
-                                )
-                                .id(scope)
+                }
+                Section {
+                    ForEach(roomTools) { tool in
+                        Button { selectTool(.room(tool.id)) } label: {
+                            Label(tool.title, systemImage: tool.systemImage)
+                        }
+                        .accessibilityIdentifier(tool.id)
+                    }
+                    if onRecallQuote != nil, !isInputDisabled, !inRoom {
+                        Button { selectTool(.recall) } label: {
+                            Label("이전 지시 인용", systemImage: "text.quote")
+                        }
+                        .accessibilityIdentifier("composer-recall-quote-menu-item")
+                    }
+                    if onQuickAction != nil {
+                        ForEach(quickActions) { item in
+                            Button { selectTool(.quick(item.id)) } label: {
+                                Label(item.title, systemImage: item.systemImage)
                             }
-                            MobileSubscriptionServices(selected: modelConfig?.selection.wrappedValue?.accountId)
+                            .accessibilityIdentifier(item.id)
                         }
                     }
                 }
-                .tint(palette.fg)
-                .navigationTitle("입력 도구")
-                #if os(iOS)
-                .navigationBarTitleDisplayMode(.inline)
-                #endif
-                .toolbar {
-                    ToolbarItem(placement: .cancellationAction) {
-                        Button("닫기") { showingTools = false }
-                            .accessibilityIdentifier("composer-tools-close")
+                if let usageSource {
+                    Section {
+                        if let scope = usageScope {
+                            ComposerUsageButton(
+                                repository: usageSource.repository,
+                                compactionRepository: usageSource.compactionRepository,
+                                scope: scope,
+                                busy: isRunning || isSending,
+                                state: $usageState,
+                                canMutate: usageSource.canMutateCompaction,
+                                mutationDisabledReason: usageSource.mutationDisabledReason
+                            )
+                            .id(scope)
+                        }
+                        MobileSubscriptionServices(selected: modelConfig?.selection.wrappedValue?.accountId)
                     }
                 }
             }
-            .presentationDetents([.medium, .large])
-            .presentationDragIndicator(.visible)
+            .tint(palette.fg)
+            .navigationTitle("입력 도구")
+            #if os(iOS)
+            .navigationBarTitleDisplayMode(.inline)
+            #endif
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("닫기") { showingTools = false }
+                        .accessibilityIdentifier("composer-tools-close")
+                }
+            }
         }
+        .presentationDetents([.medium, .large])
+        .presentationDragIndicator(.visible)
     }
 
     @ViewBuilder

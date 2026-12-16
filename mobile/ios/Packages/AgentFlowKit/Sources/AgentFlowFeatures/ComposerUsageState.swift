@@ -25,11 +25,14 @@ struct ComposerUsageState {
         scope == key ? reading : nil
     }
 
+    mutating func transition(to key: ComposerUsageScope?) {
+        guard scope != key else { return }
+        resetForConnectionChange()
+        scope = key
+    }
+
     mutating func begin(_ key: ComposerUsageScope) -> Request {
-        if scope != key {
-            scope = key
-            reading = nil
-        }
+        transition(to: key)
         let request = Request(scope: key)
         pending = request
         return request

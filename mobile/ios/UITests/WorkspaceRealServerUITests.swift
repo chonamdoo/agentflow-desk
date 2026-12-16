@@ -28,13 +28,14 @@ final class WorkspaceRealServerUITests: XCTestCase {
         capture("input-tools")
         close.tap()
         drawer.tap()
-        XCTAssertTrue(app.staticTexts["내 봇과 그룹"].waitForExistence(timeout: 5))
+        XCTAssertTrue(app.buttons["내 봇과 그룹"].waitForExistence(timeout: 5))
         let closeDrawer = app.buttons["home-drawer-close"]
         XCTAssertTrue(closeDrawer.isHittable)
-        XCTAssertTrue(app.staticTexts["내 사용량"].isHittable)
+        XCTAssertTrue(app.buttons["내 사용량"].isHittable)
         capture("menu")
         closeDrawer.tap()
-        XCTAssertTrue(tools.isHittable)
+        let restored = XCTNSPredicateExpectation(predicate: NSPredicate(format: "hittable == true"), object: tools)
+        XCTAssertEqual(XCTWaiter.wait(for: [restored], timeout: 5), .completed)
     }
 
     @MainActor
