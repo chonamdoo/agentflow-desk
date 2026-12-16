@@ -89,6 +89,7 @@ enum HeartbeatMode {
     StaleLease409,
     Unavailable503,
     Body(Value),
+    Rejected(StatusCode),
 }
 
 struct MockDeskState {
@@ -108,6 +109,8 @@ struct MockDeskState {
     observed_pgid_alive_on_report: Option<(u32, bool)>,
     watch_pgid_on_report: Option<u32>,
     report_unavailable: u32,
+    gate_journal_dir: Option<PathBuf>,
+    gate_pgid: Option<u32>,
 }
 
 impl MockDeskState {
@@ -129,6 +132,8 @@ impl MockDeskState {
             observed_pgid_alive_on_report: None,
             watch_pgid_on_report: None,
             report_unavailable: 0,
+            gate_journal_dir: None,
+            gate_pgid: None,
         }
     }
 }
@@ -274,6 +279,21 @@ async fn handle_mock_request(
                 }),
             )
         } else if method == "POST" && path.ends_with("/heartbeat") {
+            if st.gate_pgid.is_none()
+                && let Some(dir) = st.gate_journal_dir.clone()
+            {
+                st.gate_pgid = JobJournal::new(dir)
+                    .list_entries()
+                    .unwrap_or_default()
+                    .into_iter()
+                    .find_map(|entry| match entry.state {
+                        JournalState::Started {
+                            process: Some(process),
+                            ..
+                        } => Some(process.pgid),
+                        _ => None,
+                    });
+            }
             let child_ready = st.cancel_ack_pid_file.as_ref().is_none_or(|pid_file| {
                 fs::read_to_string(pid_file)
                     .ok()
@@ -320,6 +340,15 @@ async fn handle_mock_request(
                         "error": {
                             "code": "stale_lease",
                             "message": "Lease is invalid or expired"
+                        }
+                    }),
+                ),
+                HeartbeatMode::Rejected(status) => (
+                    status,
+                    json!({
+                        "error": {
+                            "code": if status == StatusCode::UNAUTHORIZED { "unauthorized" } else { "forbidden" },
+                            "message": "Node token rejected"
                         }
                     }),
                 ),
@@ -2346,17 +2375,30 @@ async fn cancel_requested_while_the_gate_waits_never_starts_app_qa() {
     let _ = fs::remove_dir_all(&root);
 }
 
-async fn run_gate_job_with_heartbeat(
-    tag: &str,
-    mode: HeartbeatMode,
-) -> (
-    RunOnceOutcome,
-    bool,
-    Vec<RecordedRequest>,
-    Vec<JournalState>,
-) {
+struct GateRun {
+    outcome: RunOnceOutcome,
+    ran: bool,
+    requests: Vec<RecordedRequest>,
+    journal: Vec<JournalState>,
+    gate_pgid: Option<u32>,
+    gate_alive_on_return: bool,
+    recovered_after: usize,
+    requests_after_recovery: usize,
+}
+
+impl GateRun {
+    fn heartbeats(&self) -> usize {
+        self.requests
+            .iter()
+            .filter(|r| r.path.ends_with("/heartbeat"))
+            .count()
+    }
+}
+
+async fn run_gate_job_with_heartbeat(tag: &str, mode: HeartbeatMode) -> GateRun {
     let root = temp_dir(tag);
     let secret_token = "cds_gate_heartbeat_token_778800";
+    let journal_dir = RunOptions::from_config_path(&root.join("config.json")).journal_dir;
     let state = Arc::new(Mutex::new(MockDeskState::new(secret_token)));
     {
         let mut st = state.lock().expect("lock");
@@ -2365,6 +2407,7 @@ async fn run_gate_job_with_heartbeat(
             &format!("lease-{tag}"),
         ));
         st.heartbeat_mode = mode;
+        st.gate_journal_dir = Some(journal_dir.clone());
     }
     let (base_url, srv) = spawn_mock_desk(Arc::clone(&state)).await;
     let touched = root.join("touched");
@@ -2373,82 +2416,139 @@ async fn run_gate_job_with_heartbeat(
         &script,
         &format!("#!/bin/sh\ntouch \"{}\"\n", touched.display()),
     );
-    let cfg = make_config(&base_url, secret_token);
-    let mut opts = RunOptions::from_config_path(&root.join("config.json"));
-    opts.once = true;
-    opts.heartbeat_interval = Duration::from_millis(75);
-    let runner = QaNodeRunner::new(
-        cfg,
-        Arc::new(make_android_probe()),
-        Arc::new(AppQaCliExecutor::new(&script)),
-        opts,
-    )
-    .expect("create runner");
-    let outcome = tokio::time::timeout(Duration::from_secs(10), runner.run_once())
+    let make_runner = || {
+        let mut opts = RunOptions::from_config_path(&root.join("config.json"));
+        opts.once = true;
+        opts.heartbeat_interval = Duration::from_millis(75);
+        QaNodeRunner::new(
+            make_config(&base_url, secret_token),
+            Arc::new(make_android_probe()),
+            Arc::new(AppQaCliExecutor::new(&script)),
+            opts,
+        )
+        .expect("create runner")
+    };
+    let outcome = tokio::time::timeout(Duration::from_secs(10), make_runner().run_once())
         .await
         .expect("run_once finishes")
         .expect("run_once");
-    tokio::time::sleep(Duration::from_millis(300)).await;
+    let gate_pgid = state.lock().expect("lock").gate_pgid;
+    let gate_alive_on_return = gate_pgid.is_some_and(is_process_group_alive);
     let ran = touched.exists();
     let requests = state.lock().expect("lock").requests.clone();
+    let recovered_after = make_runner()
+        .recover_stale_journals()
+        .await
+        .expect("recover after the gate");
+    let requests_after_recovery = state.lock().expect("lock").requests.len() - requests.len();
     srv.abort();
-    let journal = RunOptions::from_config_path(&root.join("config.json")).journal_dir;
-    let states = JobJournal::new(journal)
+    let journal = JobJournal::new(journal_dir)
         .list_entries()
         .expect("list journal")
         .into_iter()
         .map(|e| e.state)
         .collect();
     let _ = fs::remove_dir_all(&root);
-    (outcome, ran, requests, states)
+    GateRun {
+        outcome,
+        ran,
+        requests,
+        journal,
+        gate_pgid,
+        gate_alive_on_return,
+        recovered_after,
+        requests_after_recovery,
+    }
+}
+
+fn assert_gate_withheld(tag: &str, run: &GateRun) {
+    assert!(
+        !run.ran,
+        "{tag}: app-qa must not touch the device: {:?}",
+        run.outcome
+    );
+    assert!(
+        matches!(&run.outcome, RunOnceOutcome::Reported { verdict, .. } if verdict == "BLOCKED"),
+        "{tag}: outcome {:?}",
+        run.outcome
+    );
+    let report = run
+        .requests
+        .iter()
+        .find(|r| r.path.ends_with("/report"))
+        .unwrap_or_else(|| panic!("{tag}: the withheld run is reported"));
+    assert_eq!(report.json()["code"], "infra_error", "{tag}");
+    assert_eq!(
+        report.json()["failedStep"],
+        "lease_check_unavailable",
+        "{tag}"
+    );
+    assert_eq!(run.heartbeats(), 3, "{tag}: the gate asks three times");
+    assert!(
+        !run.requests.iter().any(|r| r.path.ends_with("/cancel-ack")),
+        "{tag}: nobody asked to cancel"
+    );
+    assert!(run.gate_pgid.is_some(), "{tag}: the gate child was started");
+    assert!(
+        !run.gate_alive_on_return,
+        "{tag}: the gate child is gone when run_once returns"
+    );
 }
 
 #[tokio::test]
 async fn gate_stays_closed_while_the_server_cannot_confirm_the_lease() {
-    let (outcome, ran, requests, _) =
-        run_gate_job_with_heartbeat("gate-503", HeartbeatMode::Unavailable503).await;
-    assert!(
-        !ran,
-        "app-qa must not touch the device without a confirmed lease"
-    );
-    assert!(
-        matches!(&outcome, RunOnceOutcome::Reported { verdict, .. } if verdict == "BLOCKED"),
-        "outcome: {outcome:?}"
-    );
-    let report = requests
-        .iter()
-        .find(|r| r.path.ends_with("/report"))
-        .expect("the withheld run is reported");
-    assert_eq!(report.json()["code"], "infra_error");
-    assert_eq!(report.json()["failedStep"], "lease_check_unavailable");
-    assert!(
-        !requests.iter().any(|r| r.path.ends_with("/cancel-ack")),
-        "nobody asked to cancel"
-    );
+    let run = run_gate_job_with_heartbeat("gate-503", HeartbeatMode::Unavailable503).await;
+    assert_gate_withheld("gate-503", &run);
 }
 
 #[tokio::test]
 async fn gate_lease_lost_closes_the_journal_without_a_report_or_cancel_ack() {
-    let (outcome, ran, requests, states) =
-        run_gate_job_with_heartbeat("gate-stale", HeartbeatMode::StaleLease409).await;
-    assert!(!ran, "app-qa must not start on a lost lease");
-    assert!(
-        matches!(outcome, RunOnceOutcome::LeaseLost { .. }),
-        "outcome {outcome:?}"
-    );
-    assert!(
-        !requests
-            .iter()
-            .any(|r| r.path.ends_with("/report") || r.path.ends_with("/cancel-ack")),
-        "a lost lease leaves the attempt unknown on the server, so the node sends no result"
-    );
-    assert!(
-        !states.is_empty()
-            && states
+    for (tag, mode) in [
+        ("gate-stale", HeartbeatMode::StaleLease409),
+        (
+            "gate-401",
+            HeartbeatMode::Rejected(StatusCode::UNAUTHORIZED),
+        ),
+        ("gate-403", HeartbeatMode::Rejected(StatusCode::FORBIDDEN)),
+    ] {
+        let run = run_gate_job_with_heartbeat(tag, mode).await;
+        assert!(!run.ran, "{tag}: app-qa must not start on a lost lease");
+        assert_eq!(
+            run.outcome,
+            RunOnceOutcome::LeaseLost {
+                request_id: format!("req-{tag}"),
+                platform: "android".to_string(),
+                attempt: 1,
+                lease_id: format!("lease-{tag}"),
+            },
+            "{tag}"
+        );
+        assert_eq!(run.heartbeats(), 1, "{tag}: a lost lease is not retried");
+        assert!(
+            !run.requests
                 .iter()
-                .all(|state| matches!(state, JournalState::Completed { .. })),
-        "the journal is closed: {states:?}"
-    );
+                .any(|r| r.path.ends_with("/report") || r.path.ends_with("/cancel-ack")),
+            "{tag}: a lost lease leaves the attempt unknown on the server, so the node sends no result"
+        );
+        assert!(run.gate_pgid.is_some(), "{tag}: the gate child was started");
+        assert!(
+            !run.gate_alive_on_return,
+            "{tag}: the gate child is reaped before the journal closes"
+        );
+        assert_eq!(
+            run.journal,
+            vec![JournalState::Completed {
+                lease_id: format!("lease-{tag}"),
+                outcome: "lease_lost".to_string(),
+            }],
+            "{tag}"
+        );
+        assert_eq!(
+            (run.recovered_after, run.requests_after_recovery),
+            (0, 0),
+            "{tag}: restart recovery leaves a lease_lost journal alone"
+        );
+    }
 }
 
 #[tokio::test]
@@ -2468,13 +2568,8 @@ async fn gate_opens_only_on_an_ok_running_heartbeat_with_a_live_lease() {
             json!({ "ok": true, "state": "running", "leaseExpiresInMs": 0 }),
         ),
     ] {
-        let (outcome, ran, requests, _) =
-            run_gate_job_with_heartbeat(tag, HeartbeatMode::Body(body)).await;
-        assert!(!ran, "{tag}: app-qa must not touch the device: {outcome:?}");
-        assert!(
-            !requests.iter().any(|r| r.path.ends_with("/cancel-ack")),
-            "{tag}: nobody asked to cancel"
-        );
+        let run = run_gate_job_with_heartbeat(tag, HeartbeatMode::Body(body)).await;
+        assert_gate_withheld(tag, &run);
     }
 }
 
