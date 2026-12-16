@@ -3,7 +3,6 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use af_vault::aead::encrypt_envelope;
 use af_vault::keychain_file::{KEY_FILE_KEYCHAIN_ACCOUNT, KEY_FILE_NAME, KeychainOnlyFile};
 use af_vault::keystore::{InMemoryKeyStore, KeyStoreError, MasterKeyStore, UnavailableKeyStore};
 use af_vault::{VAULT_KEYCHAIN_ACCOUNT, VAULT_KEYCHAIN_SERVICE, VaultError, VaultMasterKey};
@@ -143,52 +142,6 @@ fn remove_checks_keychain_access_even_when_there_is_no_key_file() {
     assert!(locked.remove(NAME).is_err());
     let open = KeychainOnlyFile::new(&dir, Arc::new(InMemoryKeyStore::new()));
     assert!(open.remove(NAME).expect("remove").is_none());
-}
-
-#[test]
-fn files_written_with_plain_string_values_stay_usable_without_a_registration() {
-    let dir = temp_dir("legacy");
-    let keystore = Arc::new(InMemoryKeyStore::new());
-    let key = VaultMasterKey::generate().expect("key");
-    keystore
-        .store_master_key(VAULT_KEYCHAIN_SERVICE, KEY_FILE_KEYCHAIN_ACCOUNT, &key)
-        .expect("store key");
-    let legacy = serde_json::to_vec(&serde_json::json!({
-        NAME: SECRET,
-        "provider.other.apiKey": "synthetic-legacy-other-1",
-    }))
-    .expect("encode");
-    let envelope = encrypt_envelope(&key, "desk.direct-api-keys.v1", &legacy).expect("encrypt");
-    fs::write(
-        dir.join(KEY_FILE_NAME),
-        serde_json::to_vec(&envelope).expect("envelope"),
-    )
-    .expect("write legacy file");
-
-    let file = KeychainOnlyFile::new(&dir, keystore);
-    let regs = file.registrations().expect("registrations");
-    assert_eq!(regs.get(NAME).map(String::as_str), Some(""));
-    assert_eq!(
-        file.get(NAME).expect("get").expect("entry").value.as_str(),
-        SECRET
-    );
-    file.put(NAME, "synthetic-reregistered-1", REG)
-        .expect("re-register");
-    assert_eq!(
-        file.registrations()
-            .expect("registrations")
-            .get(NAME)
-            .map(String::as_str),
-        Some(REG)
-    );
-    assert_eq!(
-        file.remove("provider.other.apiKey")
-            .expect("remove")
-            .expect("previous")
-            .value
-            .as_str(),
-        "synthetic-legacy-other-1"
-    );
 }
 
 #[test]

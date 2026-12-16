@@ -15,8 +15,8 @@ use tokio::sync::OwnedMutexGuard;
 
 use super::{
     DbError, PatchApiKey, db_error_response, extract_non_empty_api_key, is_direct_api_account,
-    json_error_opts, json_response_opts, load_account_status_context, new_uuid, remove_probe_entry,
-    run_db, take_patch_api_key, wrap_provider_account_with_status,
+    json_error_opts, json_response_opts, load_account_status_context_with_ready, new_uuid,
+    remove_probe_entry, run_db, take_patch_api_key, wrap_provider_account_with_status,
 };
 use crate::capability::{Capability, Reason, unavailable_response};
 use crate::routes_batch2::{Batch2Context, Batch2State};
@@ -81,7 +81,7 @@ pub(super) fn uses_key_file(account: &Value) -> bool {
 }
 
 pub(super) fn key_ready(account: &Value, ready: &HashSet<String>) -> Option<bool> {
-    if !uses_key_file(account) {
+    if !is_direct_api_account(account) {
         return None;
     }
     Some(account["id"].as_str().is_some_and(|id| ready.contains(id)))
@@ -219,13 +219,13 @@ async fn account_response(
     settled: (Value, bool),
 ) -> Response<Full<Bytes>> {
     let (account, ready) = settled;
-    let mut status_ctx = load_account_status_context(ctx).await;
-    status_ctx.direct_ready = account["id"]
+    let direct_ready = account["id"]
         .as_str()
         .filter(|_| ready)
         .map(ToString::to_string)
         .into_iter()
         .collect();
+    let status_ctx = load_account_status_context_with_ready(ctx, direct_ready).await;
     let wrapped = wrap_provider_account_with_status(account, &status_ctx);
     json_response_opts(status, &wrapped, ctx.csp_host, ctx.skip_csp)
 }

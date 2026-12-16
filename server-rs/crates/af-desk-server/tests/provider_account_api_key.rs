@@ -1722,50 +1722,42 @@ async fn deleting_without_a_key_file_still_needs_a_usable_keychain() {
 }
 
 #[tokio::test]
-async fn key_files_in_the_plain_string_format_can_be_rekeyed_and_deleted() {
-    let srv = TestServer::start("direct-legacy-file", |_| {}).await;
-    for id in ["old-a", "old-b"] {
-        let (status, resp) = create_direct(&srv, id, DIRECT_KEY_A).await;
-        assert_eq!(status, StatusCode::CREATED, "{resp}");
-    }
-    let master = af_vault::keystore::MasterKeyStore::load_master_key(
-        srv.keystore.as_ref(),
-        af_vault::VAULT_KEYCHAIN_SERVICE,
-        af_vault::keychain_file::KEY_FILE_KEYCHAIN_ACCOUNT,
-    )
-    .expect("load master key")
-    .expect("master key");
-    let legacy = serde_json::to_vec(&json!({
-        "provider.old-a.apiKey": DIRECT_KEY_A,
-        "provider.old-b.apiKey": DIRECT_KEY_A,
-    }))
-    .expect("encode");
-    let envelope = af_vault::aead::encrypt_envelope(&master, "desk.direct-api-keys.v1", &legacy)
-        .expect("encrypt");
+async fn direct_api_account_outside_the_key_file_is_missing_key_and_reads_the_file_once() {
+    let srv = TestServer::start("direct-outside-file", |_| {}).await;
+    let seeded = db_of(&srv)
+        .create_provider_account(&json!({
+            "providerKind": "openai-responses",
+            "label": "Before the key file",
+            "authMode": "api_key",
+        }))
+        .expect("seed direct account without the key file");
+    let seeded_id = seeded["id"].as_str().expect("id").to_string();
     fs::write(
-        srv.data_dir.join("direct-api-keys.vault"),
-        serde_json::to_vec(&envelope).expect("envelope"),
+        srv.data_dir.join("secrets.json"),
+        serde_json::to_vec(&json!({
+            seeded["vaultSecretRef"]
+                .as_str()
+                .and_then(|r| r.strip_prefix("vault:"))
+                .expect("ref"): DIRECT_KEY_A
+        }))
+        .expect("encode"),
     )
-    .expect("write legacy file");
+    .expect("seed secrets");
+    assert_eq!(listed_auth_state(&srv, &seeded_id).await, "missing_key");
 
-    assert_eq!(listed_auth_state(&srv, "old-a").await, "missing_key");
-    assert_eq!(listed_auth_state(&srv, "old-b").await, "missing_key");
+    let (status, resp) = create_direct(&srv, "inside", DIRECT_KEY_B).await;
+    assert_eq!(status, StatusCode::CREATED, "{resp}");
+    let reads_before = srv.keystore.operation_counts().0;
     let (status, resp) = srv
         .send(
             "PATCH",
-            "/api/provider-accounts/old-a",
-            Some(&json!({"apiKey": DIRECT_KEY_B})),
+            "/api/provider-accounts/inside",
+            Some(&json!({"label": "Renamed"})),
         )
         .await;
     assert_eq!(status, StatusCode::OK, "{resp}");
     assert_eq!(resp["status"]["authState"], "ready", "{resp}");
-    assert_eq!(stored_key(&srv, "old-a").as_deref(), Some(DIRECT_KEY_B));
-    assert_eq!(listed_auth_state(&srv, "old-b").await, "missing_key");
-    let (status, resp) = srv
-        .send("DELETE", "/api/provider-accounts/old-b", None)
-        .await;
-    assert_eq!(status, StatusCode::OK, "{resp}");
-    assert_eq!(stored_key(&srv, "old-b"), None);
+    assert_eq!(srv.keystore.operation_counts().0 - reads_before, 1);
     srv.shutdown();
 }
 

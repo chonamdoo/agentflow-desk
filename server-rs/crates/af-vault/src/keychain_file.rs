@@ -3,8 +3,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use serde::de::{self, IgnoredAny, MapAccess, Visitor};
-use serde::{Deserialize, Deserializer, Serialize};
+use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
 
 use crate::aead::{EncryptedVaultEnvelope, decrypt_envelope, encrypt_envelope};
@@ -28,50 +27,10 @@ struct StoredEntryRef<'a> {
     registration: &'a str,
 }
 
+#[derive(Deserialize)]
 struct StoredEntry {
-    value: Zeroizing<String>,
+    value: String,
     registration: String,
-}
-
-struct StoredEntryVisitor;
-
-impl<'de> Visitor<'de> for StoredEntryVisitor {
-    type Value = StoredEntry;
-
-    fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter.write_str("a key string or a key entry object")
-    }
-
-    fn visit_str<E: de::Error>(self, value: &str) -> Result<StoredEntry, E> {
-        Ok(StoredEntry {
-            value: Zeroizing::new(value.to_string()),
-            registration: String::new(),
-        })
-    }
-
-    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<StoredEntry, A::Error> {
-        let mut value: Option<Zeroizing<String>> = None;
-        let mut registration: Option<String> = None;
-        while let Some(field) = map.next_key::<String>()? {
-            match field.as_str() {
-                "value" => value = Some(Zeroizing::new(map.next_value::<String>()?)),
-                "registration" => registration = Some(map.next_value::<String>()?),
-                _ => {
-                    map.next_value::<IgnoredAny>()?;
-                }
-            }
-        }
-        Ok(StoredEntry {
-            value: value.ok_or_else(|| de::Error::missing_field("value"))?,
-            registration: registration.unwrap_or_default(),
-        })
-    }
-}
-
-impl<'de> Deserialize<'de> for StoredEntry {
-    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        deserializer.deserialize_any(StoredEntryVisitor)
-    }
 }
 
 type Entries = BTreeMap<String, KeyEntry>;
@@ -122,7 +81,7 @@ impl KeychainOnlyFile {
                 (
                     k,
                     KeyEntry {
-                        value: v.value,
+                        value: Zeroizing::new(v.value),
                         registration: v.registration,
                     },
                 )
@@ -236,11 +195,18 @@ impl KeychainOnlyFile {
     }
 
     pub fn restore(&self, name: &str, previous: Option<KeyEntry>) -> Result<(), VaultError> {
-        match previous {
-            Some(entry) => self
-                .put(name, &entry.value, &entry.registration)
-                .map(|_| ()),
-            None => self.remove(name).map(|_| ()),
+        if !is_valid_secret_key(name) {
+            return Err(VaultError::InvalidSecretKey);
         }
+        let (mut entries, key) = self.read_entries()?;
+        match previous {
+            Some(entry) => {
+                entries.insert(name.to_string(), entry);
+            }
+            None => {
+                entries.remove(name);
+            }
+        }
+        self.write_entries(&entries, key)
     }
 }

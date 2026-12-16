@@ -2226,6 +2226,22 @@ async fn load_account_status_context_with_secrets(
     ctx: &Batch2Context<'_>,
     secrets_map: BTreeMap<String, String>,
 ) -> AccountStatusContext {
+    build_account_status_context(ctx, secrets_map, None).await
+}
+
+async fn load_account_status_context_with_ready(
+    ctx: &Batch2Context<'_>,
+    direct_ready: HashSet<String>,
+) -> AccountStatusContext {
+    let secrets = read_secrets_map(ctx.data_dir);
+    build_account_status_context(ctx, secrets, Some(direct_ready)).await
+}
+
+async fn build_account_status_context(
+    ctx: &Batch2Context<'_>,
+    secrets_map: BTreeMap<String, String>,
+    direct_ready: Option<HashSet<String>>,
+) -> AccountStatusContext {
     let probes_map = read_probes_map(ctx.data_dir);
     let windows = run_db(ctx.db, |db| db.usage_limits())
         .await
@@ -2238,9 +2254,13 @@ async fn load_account_status_context_with_secrets(
             .or_default()
             .push(win);
     }
+    let direct_ready = match direct_ready {
+        Some(ready) => ready,
+        None => direct_api::ready_account_ids(ctx).await,
+    };
     AccountStatusContext {
         secrets_map,
-        direct_ready: direct_api::ready_account_ids(ctx).await,
+        direct_ready,
         probes_map,
         windows_by_account,
     }
