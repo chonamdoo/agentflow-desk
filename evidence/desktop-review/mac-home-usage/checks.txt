@@ -1,0 +1,51 @@
+PRODUCT_FRAME home-640x640-dark-original 1280x1280
+PRODUCT_FRAME home-640x640-dark-scroll 1280x1280
+PICKER_OK home-640x640-dark-scroll
+PRODUCT_FRAME home-640x640-dark-compact 1280x1280
+PICKER_OK home-640x640-dark-compact
+DRAFT_UNDO_OK home-640x640-dark-compact home-starter-polish-writing
+DRAFT_UNDO_OK home-640x640-dark-compact home-starter-organize-todos
+PRODUCT_FRAME home-640x640-light-original 1280x1280
+PRODUCT_FRAME home-640x640-light-scroll 1280x1280
+PICKER_OK home-640x640-light-scroll
+PRODUCT_FRAME home-640x640-light-compact 1280x1280
+PICKER_OK home-640x640-light-compact
+DRAFT_UNDO_OK home-640x640-light-compact home-starter-polish-writing
+DRAFT_UNDO_OK home-640x640-light-compact home-starter-organize-todos
+PRODUCT_FRAME home-640x700-dark-original 1280x1400
+PRODUCT_FRAME home-640x700-dark-scroll 1280x1400
+PRODUCT_FRAME home-640x700-dark-compact 1280x1400
+PRODUCT_FRAME home-640x700-light-original 1280x1400
+PRODUCT_FRAME home-640x700-light-scroll 1280x1400
+PRODUCT_FRAME home-640x700-light-compact 1280x1400
+PRODUCT_FRAME home-640x720-dark-original 1280x1440
+PRODUCT_FRAME home-640x720-dark-scroll 1280x1440
+PRODUCT_FRAME home-640x720-dark-compact 1280x1440
+PRODUCT_FRAME home-640x720-light-original 1280x1440
+PRODUCT_FRAME home-640x720-light-scroll 1280x1440
+PRODUCT_FRAME home-640x720-light-compact 1280x1440
+PRODUCT_FRAME home-640x760-dark-original 1280x1520
+PRODUCT_FRAME home-640x760-dark-scroll 1280x1520
+PRODUCT_FRAME home-640x760-dark-compact 1280x1520
+PRODUCT_FRAME home-640x760-light-original 1280x1520
+PRODUCT_FRAME home-640x760-light-scroll 1280x1520
+PRODUCT_FRAME home-640x760-light-compact 1280x1520
+PRODUCT_FRAME home-900x640-dark-original 1800x1280
+PRODUCT_FRAME home-900x640-dark-scroll 1800x1280
+PRODUCT_FRAME home-900x640-dark-compact 1800x1280
+PRODUCT_FRAME home-900x640-light-original 1800x1280
+PRODUCT_FRAME home-900x640-light-scroll 1800x1280
+PRODUCT_FRAME home-900x640-light-compact 1800x1280
+PRODUCT_FRAME home-1280x800-dark-original 2560x1600
+PRODUCT_FRAME home-1280x800-dark-scroll 2560x1600
+PRODUCT_FRAME home-1280x800-dark-compact 2560x1600
+PRODUCT_FRAME home-1280x800-light-original 2560x1600
+PRODUCT_FRAME home-1280x800-light-scroll 2560x1600
+PRODUCT_FRAME home-1280x800-light-compact 2560x1600
+PRODUCT_FRAME starter-640x640-dark-compact 1280x1280
+PRODUCT_FRAME starter-640x640-light-compact 1280x1280
+PRODUCT_FRAME confirm-640x640-dark-compact 1280x1280
+PRODUCT_FRAME confirm-640x640-light-compact 1280x1280
+PRODUCT_FRAME project-640x640-dark-compact 1280x1280
+PRODUCT_FRAME project-640x640-light-compact 1280x1280
+project_home_layout_real_server_journey: PASSED starter_protection_undo=true pre_send_readiness_block=true project_empty_layout=true project_panel=true
