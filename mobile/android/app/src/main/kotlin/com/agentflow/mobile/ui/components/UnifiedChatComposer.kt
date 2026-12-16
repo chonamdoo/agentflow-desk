@@ -42,10 +42,13 @@ import androidx.compose.material3.TooltipBox
 import androidx.compose.material3.TooltipDefaults
 import androidx.compose.material3.rememberTooltipState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -139,6 +142,7 @@ internal fun UnifiedChatComposer(
     footerSlot: (@Composable () -> Unit)? = null,
     showVoiceButton: Boolean = true,
     suggestionsSlot: (@Composable () -> Unit)? = null,
+    onImeComposingChanged: ((Boolean) -> Unit)? = null,
 ) {
     val tokens = AgentFlowTokens.colors
     val activeVoice = voiceController ?: rememberVoiceInputController(
@@ -156,6 +160,12 @@ internal fun UnifiedChatComposer(
     }
     var lastObservedValue by remember { mutableStateOf(value) }
     val pendingEmittedTexts = remember { ArrayDeque<String>() }
+    val currentImeComposingChanged by rememberUpdatedState(onImeComposingChanged)
+    DisposableEffect(Unit) {
+        onDispose {
+            currentImeComposingChanged?.invoke(false)
+        }
+    }
     var appliedCursorRevision by rememberSaveable { mutableIntStateOf(cursorToEndRevision) }
     if (cursorToEndRevision != appliedCursorRevision) {
         appliedCursorRevision = cursorToEndRevision
@@ -184,6 +194,10 @@ internal fun UnifiedChatComposer(
                 )
             }
         }
+    }
+    val isComposingNow = textFieldValue.composition != null
+    LaunchedEffect(isComposingNow) {
+        currentImeComposingChanged?.invoke(isComposingNow)
     }
     val source = LocalComposerUsage.current?.takeIf { usageSessionId.isNotBlank() }
     val primaryAction = resolveComposerPrimaryAction(
@@ -332,7 +346,12 @@ internal fun UnifiedChatComposer(
                                 value = textFieldValue,
                                 onValueChange = { updated ->
                                     val previousText = textFieldValue.text
+                                    val previousComposing = textFieldValue.composition != null
                                     textFieldValue = updated
+                                    val nextComposing = updated.composition != null
+                                    if (nextComposing != previousComposing) {
+                                        onImeComposingChanged?.invoke(nextComposing)
+                                    }
                                     if (updated.text != previousText) {
                                         if (pendingEmittedTexts.size >= 16) {
                                             pendingEmittedTexts.removeFirst()

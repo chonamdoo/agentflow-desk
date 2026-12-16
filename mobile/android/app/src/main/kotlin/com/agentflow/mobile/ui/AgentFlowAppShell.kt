@@ -843,6 +843,8 @@ fun AgentFlowAppShell(
                         },
                         onBack = ::pop,
                         workItemsActions = projectSessionViewModel.workItemsActions,
+                        starterActions = projectSessionViewModel.starterActions,
+                        onOpenExistingSession = openSession,
                     )
                 }
                 entry<AppDestination.Bots> {
