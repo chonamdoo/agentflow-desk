@@ -1877,6 +1877,7 @@ pub struct ThreadPane {
     outbox: SendOutbox,
     send_server: Option<Arc<str>>,
     send_ready: bool,
+    pub(crate) draft_scope_locked: bool,
     expanded_send_files: Option<u64>,
     draft_project: Option<String>,
     saved_inputs: std::collections::BTreeMap<Origin, SavedComposer>,
@@ -2063,6 +2064,7 @@ impl ThreadPane {
             outbox: SendOutbox::default(),
             send_server: None,
             send_ready: false,
+            draft_scope_locked: false,
             expanded_send_files: None,
             draft_project: None,
             saved_inputs: Default::default(),
@@ -3428,7 +3430,7 @@ impl ThreadPane {
     }
 
     pub fn add_attachment_paths(&mut self, paths: &[PathBuf], cx: &mut Context<Self>) {
-        if self.is_session_archived() || paths.is_empty() {
+        if self.draft_scope_locked || self.is_session_archived() || paths.is_empty() {
             return;
         }
         let (added, errors) = add_composer_attachments(&mut self.pending_attachments, paths);
@@ -3447,6 +3449,9 @@ impl ThreadPane {
     }
 
     fn open_attachment_picker(&mut self, cx: &mut Context<Self>) {
+        if self.draft_scope_locked {
+            return;
+        }
         let origin = self.outbox.active.clone();
         let rx = cx.prompt_for_paths(gpui::PathPromptOptions {
             files: true,
@@ -3531,6 +3536,10 @@ impl ThreadPane {
     ) {
         self.on_open_new_session = on_open_new_session;
         self.on_toggle_diff = on_toggle_diff;
+    }
+
+    pub fn detach_send_origin(&mut self) {
+        self.outbox.active = None;
     }
 
     pub fn discard_active_draft(&mut self) {
@@ -5174,6 +5183,9 @@ impl ThreadPane {
                     return;
                 }
                 if ks.modifiers.shift {
+                    if self.draft_scope_locked {
+                        return;
+                    }
                     self.composer.insert_newline();
                     self.reset_mention_nav();
                     self.reset_slash_nav();
@@ -5283,7 +5295,7 @@ impl ThreadPane {
             }
             return;
         }
-        if self.is_session_archived() {
+        if self.draft_scope_locked || self.is_session_archived() {
             return;
         }
         let images = clipboard_item_images(&item);
@@ -5376,7 +5388,7 @@ impl EntityInputHandler for ThreadPane {
             self.search_composer
                 .replace_text_in_range(range_utf16, &text.replace('\n', " "));
             self.sync_search_list();
-        } else {
+        } else if !self.draft_scope_locked {
             self.composer.replace_text_in_range(range_utf16, text);
             self.reset_mention_nav();
             self.reset_slash_nav();
@@ -5400,7 +5412,7 @@ impl EntityInputHandler for ThreadPane {
                 new_selected_range,
             );
             self.sync_search_list();
-        } else {
+        } else if !self.draft_scope_locked {
             self.composer
                 .replace_and_mark_text_in_range(range_utf16, new_text, new_selected_range);
             self.reset_mention_nav();

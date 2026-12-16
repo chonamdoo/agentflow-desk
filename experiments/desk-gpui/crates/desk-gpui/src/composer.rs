@@ -1403,12 +1403,6 @@ pub fn cleanup_clipboard_temp_attachment(path: &Path) {
     }
 }
 
-pub fn cleanup_clipboard_temp_attachments(attachments: &[ComposerAttachment]) {
-    for att in attachments {
-        cleanup_clipboard_temp_attachment(&att.path);
-    }
-}
-
 pub fn prune_stale_clipboard_temp_files(dir: &Path, max_age: Duration) {
     let Ok(dir_meta) = std::fs::symlink_metadata(dir) else {
         return;
