@@ -16606,6 +16606,8 @@ impl DeskApp {
                     )
                 })
             };
+            let viewport = self.home_starter_scroll.clone();
+            let available_height = viewport.bounds().size.height;
             let app_starter = cx.entity();
             let app_resume = cx.entity();
             let app_undo = cx.entity();
@@ -16621,6 +16623,7 @@ impl DeskApp {
             }
             upper_scroll = upper_scroll.child(project_home_starters::render_home_starter_surface(
                 workspace_width,
+                f32::from(available_height),
                 resume_hint.as_ref(),
                 active_undo,
                 &active_target,
@@ -16645,6 +16648,11 @@ impl DeskApp {
             ));
             col = col.child(
                 div()
+                    .on_children_prepainted(move |_, window, _| {
+                        if viewport.bounds().size.height != available_height {
+                            window.request_animation_frame();
+                        }
+                    })
                     .id("home-starter-scroll-viewport")
                     .flex()
                     .flex_col()

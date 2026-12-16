@@ -416,6 +416,29 @@ async fn capture_product(
                 if matches!(stage, "home" | "project") {
                     assert_product_header(&nodes, stage, width);
                 }
+                if matches!(stage, "home" | "starter") {
+                    let visible = |id: &str| {
+                        let node = nodes.iter().find(|node| node.id.as_deref() == Some(id))
+                            .unwrap_or_else(|| panic!("missing {id} in {stage} at {width}x{height}"));
+                        assert!(
+                            node.bounds.size.height > px(0.)
+                                && node.bounds.size.width > px(0.)
+                                && node.bounds.top() >= node.clip.top()
+                                && node.bounds.bottom() <= node.clip.bottom()
+                                && node.bounds.left() >= node.clip.left()
+                                && node.bounds.right() <= node.clip.right(),
+                            "{id} clipped in {stage} at {width}x{height}"
+                        );
+                    };
+                    visible("thread-composer-card");
+                    if stage == "starter" {
+                        visible("project-home-starter-undo");
+                    } else {
+                        for card in home_starter_cards() {
+                            visible(card.id);
+                        }
+                    }
+                }
                 let rows=nodes.into_iter().filter(|n| n.id.is_some() || n.text.is_some()).map(|n| json!({"id":n.id,"bounds":rect(n.bounds),"clip":rect(n.clip),"text_node":n.text.is_some()})).collect::<Vec<_>>();
                 (win.observe_render_image().expect("actual Metal frame"),rows)
             }).expect("read Metal and accessibility geometry");
