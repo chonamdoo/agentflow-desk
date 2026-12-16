@@ -2358,6 +2358,7 @@ impl DeskDb {
             .and_then(Value::as_str)
             .unwrap_or(bot_id)
             .to_string();
+        let mut binding_switch: Option<(&str, i64)> = None;
         if let Some(new_binding) = patch
             .get("bindingId")
             .or_else(|| patch.get("binding_id"))
@@ -2371,12 +2372,6 @@ impl DeskDb {
                     code: "expected_binding_generation_required",
                     message: "Switching binding requires expectedBindingGeneration".to_string(),
                 })?;
-            let _ = self.switch_bot_binding_as(
-                &bid,
-                new_binding,
-                expected_gen,
-                (!is_owner).then(|| actor.trim()),
-            )?;
             if patch.as_object().is_some_and(|m| {
                 m.keys().all(|k| {
                     matches!(
@@ -2388,10 +2383,19 @@ impl DeskDb {
                     )
                 })
             }) {
-                return self.get_bot(&bid);
+                return self.switch_bot_binding_as(
+                    &bid,
+                    new_binding,
+                    expected_gen,
+                    (!is_owner).then(|| actor.trim()),
+                );
             }
+            binding_switch = Some((
+                validate_binding_switch_input(new_binding, expected_gen)?,
+                expected_gen,
+            ));
         }
-        let refreshed = self.get_bot(&bid)?;
+        let refreshed = current;
         let display_name = patch
             .get("displayName")
             .and_then(Value::as_str)
@@ -2454,6 +2458,9 @@ impl DeskDb {
         let wants_workspace_write = settings.write_mode == Some(Some("workspace_write"));
         self.with_conn(|conn| {
             with_write_tx(conn, |tx| {
+                if let Some((target_binding, expected_gen)) = binding_switch {
+                    switch_bot_binding_on_tx(tx, &bid, target_binding, expected_gen, now)?;
+                }
                 if state == "active" && is_estop_on_conn(tx)? {
                     return Err(DbError::Forbidden {
                         code: "estop_active",
@@ -2531,11 +2538,12 @@ impl DeskDb {
                     )?;
                 }
                 let reactivating = refreshed.get("state").and_then(Value::as_str) == Some("archived");
-                if state != "archived"
-                    && (reactivating
-                        || settings.subagent_config.is_some()
-                        || settings.harness.is_some()
-                        || settings.account_id.is_some())
+                if binding_switch.is_some()
+                    || (state != "archived"
+                        && (reactivating
+                            || settings.subagent_config.is_some()
+                            || settings.harness.is_some()
+                            || settings.account_id.is_some()))
                 {
                     ensure_bot_channel_bindings_allow_auth_on_conn(tx, self.data_dir(), &bid)?;
                 }
@@ -5896,7 +5904,7 @@ impl DeskDb {
                     params![bid, harness, model, auth_mode, vault_ref, endpoint, adapter, account_id],
                 )?;
                 let mut bumped_bots = Vec::new();
-                if changed_existing {
+                if prev_row.is_some() {
                     let mut linked: BTreeMap<String, bool> = BTreeMap::new();
                     {
                         let mut stmt = tx.prepare(
@@ -5920,7 +5928,7 @@ impl DeskDb {
                     )?;
                     let sorted_ids: Vec<String> = linked
                         .into_iter()
-                        .filter(|(_, archived)| !archived)
+                        .filter(|(_, archived)| changed_existing && !archived)
                         .map(|(linked_bot_id, _)| linked_bot_id)
                         .collect();
                     for affected_bot_id in sorted_ids {
@@ -5986,20 +5994,8 @@ impl DeskDb {
         expected_binding_generation: i64,
         write_mode_actor: Option<&str>,
     ) -> Result<Value, DbError> {
-        let target_binding = new_binding_id.trim();
-        if target_binding.is_empty() {
-            return Err(DbError::InvalidInput {
-                code: "invalid_binding_id",
-                message: "bindingId must be non-empty".to_string(),
-            });
-        }
-        if expected_binding_generation < 1 {
-            return Err(DbError::InvalidInput {
-                code: "invalid_binding_generation",
-                message: "expectedBindingGeneration must be >= 1".to_string(),
-            });
-        }
-        inspect_text_clean(target_binding)?;
+        let target_binding =
+            validate_binding_switch_input(new_binding_id, expected_binding_generation)?;
         let bot = self.get_bot(bot_id)?;
         let bid = bot
             .get("botId")
@@ -6009,51 +6005,13 @@ impl DeskDb {
         let now = now_millis();
         self.with_conn(|conn| {
             with_write_tx(conn, |tx| {
-                let (state, current_gen): (String, i64) = tx
-                    .query_row(
-                        "SELECT state, binding_generation FROM bots WHERE bot_id = ?1 LIMIT 1",
-                        [&bid],
-                        |r| Ok((r.get(0)?, r.get(1)?)),
-                    )
-                    .optional()?
-                    .ok_or_else(|| DbError::NotFound {
-                        code: "bot_not_found",
-                        message: format!("Bot {bid} not found"),
-                    })?;
-                if state == "archived" {
-                    return Err(DbError::Conflict {
-                        code: "bot_archived",
-                        message: format!("Bot {bid} is archived"),
-                    });
-                }
-                let binding_exists: Option<i64> = tx
-                    .query_row(
-                        "SELECT 1 FROM provider_bindings WHERE binding_id = ?1 LIMIT 1",
-                        [target_binding],
-                        |r| r.get(0),
-                    )
-                    .optional()?;
-                if binding_exists.is_none() {
-                    return Err(DbError::NotFound {
-                        code: "binding_not_found",
-                        message: format!("Provider binding {target_binding} not found"),
-                    });
-                }
-                let changed = tx.execute(
-                    "UPDATE bots \
-                     SET binding_id = ?2, binding_generation = binding_generation + 1, \
-                     policy_epoch = policy_epoch + 1, updated_at = ?3 \
-                     WHERE bot_id = ?1 AND state != 'archived' AND binding_generation = ?4",
-                    params![bid, target_binding, now, expected_binding_generation],
+                switch_bot_binding_on_tx(
+                    tx,
+                    &bid,
+                    target_binding,
+                    expected_binding_generation,
+                    now,
                 )?;
-                if changed != 1 {
-                    return Err(DbError::Conflict {
-                        code: "binding_generation_conflict",
-                        message: format!(
-                            "Expected bindingGeneration {expected_binding_generation}, actual {current_gen}"
-                        ),
-                    });
-                }
                 ensure_bot_channel_bindings_allow_auth_on_conn(tx, self.data_dir(), &bid)?;
                 if let Some(actor) = write_mode_actor {
                     crate::write::set_policy_flag_on_tx(
@@ -6063,22 +6021,6 @@ impl DeskDb {
                         now,
                     )?;
                 }
-                tx.execute(
-                    "UPDATE bot_approvals SET status = 'void' \
-                     WHERE bot_id = ?1 AND status IN ('pending', 'approved')",
-                    [&bid],
-                )?;
-                append_event_on_conn(
-                    tx,
-                    None,
-                    "bot.binding.switched",
-                    &json!({
-                        "botId": bid,
-                        "bindingId": target_binding,
-                        "previousBindingGeneration": expected_binding_generation,
-                        "bindingGeneration": expected_binding_generation + 1
-                    }),
-                )?;
                 Ok(())
             })
         })?;
@@ -10070,6 +10012,98 @@ fn promote_queued_run_on_conn(
         },
     )?;
     Ok(true)
+}
+
+fn validate_binding_switch_input(
+    new_binding_id: &str,
+    expected_binding_generation: i64,
+) -> Result<&str, DbError> {
+    let target_binding = new_binding_id.trim();
+    if target_binding.is_empty() {
+        return Err(DbError::InvalidInput {
+            code: "invalid_binding_id",
+            message: "bindingId must be non-empty".to_string(),
+        });
+    }
+    if expected_binding_generation < 1 {
+        return Err(DbError::InvalidInput {
+            code: "invalid_binding_generation",
+            message: "expectedBindingGeneration must be >= 1".to_string(),
+        });
+    }
+    inspect_text_clean(target_binding)?;
+    Ok(target_binding)
+}
+
+fn switch_bot_binding_on_tx(
+    tx: &Connection,
+    bid: &str,
+    target_binding: &str,
+    expected_binding_generation: i64,
+    now: i64,
+) -> Result<(), DbError> {
+    let (state, current_gen): (String, i64) = tx
+        .query_row(
+            "SELECT state, binding_generation FROM bots WHERE bot_id = ?1 LIMIT 1",
+            [bid],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?
+        .ok_or_else(|| DbError::NotFound {
+            code: "bot_not_found",
+            message: format!("Bot {bid} not found"),
+        })?;
+    if state == "archived" {
+        return Err(DbError::Conflict {
+            code: "bot_archived",
+            message: format!("Bot {bid} is archived"),
+        });
+    }
+    let binding_exists: Option<i64> = tx
+        .query_row(
+            "SELECT 1 FROM provider_bindings WHERE binding_id = ?1 LIMIT 1",
+            [target_binding],
+            |r| r.get(0),
+        )
+        .optional()?;
+    if binding_exists.is_none() {
+        return Err(DbError::NotFound {
+            code: "binding_not_found",
+            message: format!("Provider binding {target_binding} not found"),
+        });
+    }
+    let changed = tx.execute(
+        "UPDATE bots \
+         SET binding_id = ?2, binding_generation = binding_generation + 1, \
+         policy_epoch = policy_epoch + 1, updated_at = ?3 \
+         WHERE bot_id = ?1 AND state != 'archived' AND binding_generation = ?4",
+        params![bid, target_binding, now, expected_binding_generation],
+    )?;
+    if changed != 1 {
+        return Err(DbError::Conflict {
+            code: "binding_generation_conflict",
+            message: format!(
+                "Expected bindingGeneration {expected_binding_generation}, actual {current_gen}"
+            ),
+        });
+    }
+    tx.execute(
+        "UPDATE bot_approvals SET status = 'void' \
+         WHERE bot_id = ?1 AND status IN ('pending', 'approved')",
+        [bid],
+    )?;
+    append_event_on_conn(
+        tx,
+        None,
+        "bot.binding.switched",
+        &json!({
+            "botId": bid,
+            "bindingId": target_binding,
+            "previousBindingGeneration": expected_binding_generation,
+            "bindingGeneration": expected_binding_generation + 1
+        }),
+    )?;
+    Ok(())
 }
 
 #[cfg(test)]

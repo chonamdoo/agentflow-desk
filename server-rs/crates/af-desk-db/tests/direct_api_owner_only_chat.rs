@@ -819,3 +819,240 @@ fn point_8_matches_the_preferred_harness_case_insensitively() {
     drop(db);
     fs::remove_dir_all(dir).expect("cleanup");
 }
+
+#[test]
+fn update_bot_binding_switch_rolls_back_with_rejected_preference() {
+    let (dir, db) = fixture("switch-atomic");
+    db.upsert_provider_binding(
+        "bind-api-2",
+        &json!({
+            "harness": "codex",
+            "model": "gpt-6.2",
+            "authMode": "vault_ref",
+            "vaultRef": "vault:codex_api",
+            "accountId": "acc-api"
+        }),
+    )
+    .expect("second api binding");
+    let generation = db.get_bot("b-open").expect("bot")["bindingGeneration"]
+        .as_i64()
+        .expect("generation");
+    assert_rejected_without_writes(&db, &dir, "binding switch with preference", |db| {
+        db.update_bot(
+            "b-open",
+            &json!({
+                "bindingId": "bind-api-2",
+                "expectedBindingGeneration": generation,
+                "agentHarness": "openai-responses",
+                "accountId": "acc-direct"
+            }),
+        )
+    });
+    assert_eq!(db.get_bot("b-open").expect("bot")["bindingId"], "bind-api");
+    drop(db);
+    fs::remove_dir_all(dir).expect("cleanup");
+}
+
+#[test]
+fn same_value_shared_binding_resave_still_checks_linked_bots() {
+    let (dir, db) = fixture("resave-same");
+    seed_open_channel_binding(&db, "b-direct-binding");
+    assert_rejected_without_writes(&db, &dir, "same value resave", |db| {
+        db.upsert_provider_binding(
+            "bind-direct",
+            &json!({
+                "harness": "codex",
+                "model": "gpt-6.2",
+                "authMode": "vault_ref",
+                "vaultRef": "vault:provider.acc-direct.apiKey",
+                "accountId": "acc-direct"
+            }),
+        )
+    });
+    drop(db);
+    fs::remove_dir_all(dir).expect("cleanup");
+}
+
+#[test]
+fn corrupt_subagent_config_requires_owner_only_chat() {
+    let (dir, db) = fixture("corrupt-subagent");
+    corrupt_subagent_config(&db, "b-open");
+    assert!(
+        db.bot_requires_owner_only_chat("b-open").expect("judgment"),
+        "unreadable subagent config must close"
+    );
+    let before = snapshot(&db);
+    assert_code(
+        db.upsert_bot_channel_binding("b-open", CONNECTOR, "owner_chat", false, &json!({})),
+        SUBSCRIPTION_CODE,
+        "open channel binding with corrupt subagent config",
+    );
+    assert_eq!(before, snapshot(&db));
+    drop(db);
+    fs::remove_dir_all(dir).expect("cleanup");
+}
+
+fn corrupt_subagent_config(db: &DeskDb, bot: &str) {
+    db.with_conn(|conn| {
+        Ok(conn.execute(
+            "UPDATE desk_flags SET value = '{not json' WHERE key = ?1",
+            [format!("bot_subagent_config:{bot}")],
+        )?)
+    })
+    .map(|changed| assert_eq!(changed, 1, "subagent flag must exist"))
+    .expect("corrupt subagent config");
+}
+
+fn event_count(db: &DeskDb, event_type: &str) -> i64 {
+    db.with_conn(|conn| {
+        Ok(conn.query_row(
+            "SELECT COUNT(*) FROM events WHERE type = ?1",
+            [event_type],
+            |r| r.get(0),
+        )?)
+    })
+    .expect("event count")
+}
+
+fn bot_number(db: &DeskDb, bot: &str, field: &str) -> i64 {
+    db.get_bot(bot).expect("bot")[field]
+        .as_i64()
+        .unwrap_or_else(|| panic!("{bot}.{field} must be a number"))
+}
+
+#[test]
+fn point_7_corrupt_subagent_config_is_closed_for_account_changes() {
+    let (dir, db) = fixture("p7-corrupt");
+    corrupt_subagent_config(&db, "b-open");
+    assert_rejected_without_writes(&db, &dir, "direct api account create", |db| {
+        db.create_provider_account(&direct_account("acc-direct-new"))
+    });
+    let before = snapshot(&db);
+    assert_code(
+        db.create_provider_account(&json!({
+            "id": "acc-sub-new",
+            "providerKind": "codex",
+            "label": "Codex login",
+            "authMode": "subscription_cli"
+        })),
+        SUBSCRIPTION_CODE,
+        "subscription account create with a corrupt subagent config",
+    );
+    assert_eq!(
+        before,
+        snapshot(&db),
+        "subscription account create must not write"
+    );
+    drop(db);
+    fs::remove_dir_all(dir).expect("cleanup");
+}
+
+#[test]
+fn update_bot_switch_with_unrelated_fields_still_checks_owner_only() {
+    let (dir, db) = fixture("switch-unrelated");
+    let generation = bot_number(&db, "b-open", "bindingGeneration");
+    assert_rejected_without_writes(&db, &dir, "switch with displayName", |db| {
+        db.update_bot(
+            "b-open",
+            &json!({
+                "bindingId": "bind-direct",
+                "expectedBindingGeneration": generation,
+                "displayName": "Renamed"
+            }),
+        )
+    });
+    assert_rejected_without_writes(&db, &dir, "switch while archiving", |db| {
+        db.update_bot(
+            "b-open",
+            &json!({
+                "bindingId": "bind-direct",
+                "expectedBindingGeneration": generation,
+                "state": "archived"
+            }),
+        )
+    });
+    drop(db);
+    fs::remove_dir_all(dir).expect("cleanup");
+}
+
+#[test]
+fn allowed_same_value_resave_does_not_bump_linked_bots() {
+    let (dir, db) = fixture("resave-no-bump");
+    let generation = bot_number(&db, "b-open", "bindingGeneration");
+    let epoch = bot_number(&db, "b-open", "policyEpoch");
+    let changed_events = event_count(&db, "bot.binding.changed");
+    let saved = db
+        .upsert_provider_binding(
+            "bind-api",
+            &json!({
+                "harness": "codex",
+                "model": "gpt-6.2",
+                "authMode": "vault_ref",
+                "vaultRef": "vault:codex_api",
+                "accountId": "acc-api"
+            }),
+        )
+        .expect("same value resave of a binding whose linked bots comply");
+    assert_eq!(saved["affectedBots"], json!([]));
+    assert_eq!(bot_number(&db, "b-open", "bindingGeneration"), generation);
+    assert_eq!(bot_number(&db, "b-open", "policyEpoch"), epoch);
+    assert_eq!(event_count(&db, "bot.binding.changed"), changed_events);
+    drop(db);
+    fs::remove_dir_all(dir).expect("cleanup");
+}
+
+#[test]
+fn mixed_update_bot_switch_commits_with_the_other_fields() {
+    let (dir, db) = fixture("switch-mixed-ok");
+    db.upsert_provider_binding(
+        "bind-api-2",
+        &json!({
+            "harness": "codex",
+            "model": "gpt-6.2",
+            "authMode": "vault_ref",
+            "vaultRef": "vault:codex_api",
+            "accountId": "acc-api"
+        }),
+    )
+    .expect("second api binding");
+    let generation = bot_number(&db, "b-open", "bindingGeneration");
+    let switched_events = event_count(&db, "bot.binding.switched");
+    let updated_events = event_count(&db, "bot.updated");
+    let bot = db
+        .update_bot_with_actor(
+            "b-open",
+            &json!({
+                "bindingId": "bind-api-2",
+                "expectedBindingGeneration": generation,
+                "displayName": "Renamed"
+            }),
+            "mobile:standard",
+            false,
+        )
+        .expect("mixed switch on a compliant bot");
+    assert_eq!(bot["bindingId"], "bind-api-2");
+    assert_eq!(bot["displayName"], "Renamed");
+    assert_eq!(
+        bot_number(&db, "b-open", "bindingGeneration"),
+        generation + 1
+    );
+    assert_eq!(
+        event_count(&db, "bot.binding.switched"),
+        switched_events + 1
+    );
+    assert_eq!(event_count(&db, "bot.updated"), updated_events + 1);
+    let actor: Option<String> = db
+        .with_conn(|conn| {
+            Ok(conn
+                .query_row(
+                    "SELECT value FROM desk_flags WHERE key = 'bot_write_mode_actor:b-open'",
+                    [],
+                    |r| r.get(0),
+                )
+                .ok())
+        })
+        .expect("actor flag");
+    assert_eq!(actor.as_deref(), Some("mobile:standard"));
+    drop(db);
+    fs::remove_dir_all(dir).expect("cleanup");
+}
