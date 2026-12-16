@@ -636,6 +636,450 @@ async fn real_node_closes_the_journal_without_a_result_when_the_real_server_revo
     run_gate_fault(GateFault::RevokeNode).await;
 }
 
+const LATE_NODE_ID: &str = "node-late-report";
+const LATE_REQUEST_ID: &str = "req-late-report";
+
+struct LateReportHook {
+    upstream: u16,
+    data_dir: PathBuf,
+    cancel_before_expiry: bool,
+    armed: bool,
+    seen: Vec<String>,
+    report_responses: Vec<(u16, Value)>,
+    heartbeat_responses: Vec<(&'static str, u16, Value)>,
+}
+
+async fn send_upstream(
+    upstream: u16,
+    method: Method,
+    path: &str,
+    headers: &http::HeaderMap,
+    body: Bytes,
+) -> (u16, Bytes) {
+    let resp = forward(upstream, method, path, headers, body).await;
+    let status = resp.status().as_u16();
+    let raw = resp
+        .into_body()
+        .collect()
+        .await
+        .expect("upstream body")
+        .to_bytes();
+    (status, raw)
+}
+
+fn json_headers(auth: Option<&http::HeaderValue>) -> http::HeaderMap {
+    let mut map = http::HeaderMap::new();
+    map.insert(
+        http::header::CONTENT_TYPE,
+        http::HeaderValue::from_static("application/json"),
+    );
+    if let Some(value) = auth {
+        map.insert(http::header::AUTHORIZATION, value.clone());
+    }
+    map
+}
+
+async fn cancel_and_expire_before_report(
+    hook: &Arc<Mutex<LateReportHook>>,
+    path: &str,
+    headers: &http::HeaderMap,
+    body: &Bytes,
+) {
+    let (upstream, data_dir, cancel) = {
+        let h = hook.lock().expect("late hook");
+        (h.upstream, h.data_dir.clone(), h.cancel_before_expiry)
+    };
+    let segs: Vec<&str> = path
+        .trim_start_matches("/api/qa-node/jobs/")
+        .split('/')
+        .collect();
+    let (request_id, platform, attempt) = (segs[0], segs[1], segs[2]);
+    if cancel {
+        let user_auth: http::HeaderValue = format!("Bearer {TEST_TOKEN}")
+            .parse()
+            .expect("user auth header");
+        let (st, raw) = send_upstream(
+            upstream,
+            Method::POST,
+            &format!("/api/qa/requests/{request_id}/jobs/{platform}/{attempt}/cancel"),
+            &json_headers(Some(&user_auth)),
+            Bytes::from_static(b"{}"),
+        )
+        .await;
+        assert_eq!(
+            st,
+            200,
+            "user cancel of the running attempt: {}",
+            String::from_utf8_lossy(&raw)
+        );
+    }
+    expire_running_qa_leases(&data_dir);
+    let report: Value = serde_json::from_slice(body).expect("report body json");
+    let lease_id = report["leaseId"].as_str().expect("report leaseId");
+    let node_headers = json_headers(headers.get(http::header::AUTHORIZATION));
+    let probes = [
+        (
+            "jobs",
+            format!("/api/qa-node/jobs/{request_id}/{platform}/{attempt}/heartbeat"),
+            serde_json::json!({ "leaseId": lease_id }),
+        ),
+        (
+            "flat",
+            "/api/qa-node/heartbeat".to_string(),
+            serde_json::json!({
+                "requestId": request_id,
+                "platform": platform,
+                "attempt": attempt.parse::<i64>().expect("attempt number"),
+                "leaseId": lease_id,
+            }),
+        ),
+    ];
+    for (route, probe_path, probe_body) in probes {
+        let (st, raw) = send_upstream(
+            upstream,
+            Method::POST,
+            &probe_path,
+            &node_headers,
+            Bytes::from(probe_body.to_string()),
+        )
+        .await;
+        let parsed = serde_json::from_slice(&raw).unwrap_or(Value::Null);
+        hook.lock()
+            .expect("late hook")
+            .heartbeat_responses
+            .push((route, st, parsed));
+    }
+}
+
+async fn spawn_late_report_proxy(hook: Arc<Mutex<LateReportHook>>) -> u16 {
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind late proxy");
+    let port = listener.local_addr().expect("late proxy addr").port();
+    tokio::spawn(async move {
+        loop {
+            let Ok((stream, _)) = listener.accept().await else {
+                return;
+            };
+            let hook = Arc::clone(&hook);
+            tokio::spawn(async move {
+                let service = service_fn(move |req: Request<Incoming>| {
+                    let hook = Arc::clone(&hook);
+                    async move {
+                        let method = req.method().clone();
+                        let path = req
+                            .uri()
+                            .path_and_query()
+                            .map(|p| p.as_str().to_string())
+                            .unwrap_or_default();
+                        let headers = req.headers().clone();
+                        let body = req
+                            .into_body()
+                            .collect()
+                            .await
+                            .map(|b| b.to_bytes())
+                            .unwrap_or_default();
+                        let is_report = method == Method::POST
+                            && path.starts_with("/api/qa-node/jobs/")
+                            && path.ends_with("/report");
+                        let (upstream, fire) = {
+                            let mut h = hook.lock().expect("late hook");
+                            h.seen.push(format!("{method} {path}"));
+                            let fire = is_report && h.armed;
+                            if fire {
+                                h.armed = false;
+                            }
+                            (h.upstream, fire)
+                        };
+                        if fire {
+                            cancel_and_expire_before_report(&hook, &path, &headers, &body).await;
+                        }
+                        let resp = forward(upstream, method, &path, &headers, body).await;
+                        if !is_report {
+                            return Ok::<_, std::convert::Infallible>(resp);
+                        }
+                        let status = resp.status();
+                        let raw = resp
+                            .into_body()
+                            .collect()
+                            .await
+                            .expect("report body")
+                            .to_bytes();
+                        hook.lock().expect("late hook").report_responses.push((
+                            status.as_u16(),
+                            serde_json::from_slice(&raw).unwrap_or(Value::Null),
+                        ));
+                        Ok(Response::builder()
+                            .status(status)
+                            .header(http::header::CONTENT_TYPE, "application/json")
+                            .body(Full::new(raw))
+                            .expect("report response"))
+                    }
+                });
+                let _ = hyper::server::conn::http1::Builder::new()
+                    .serve_connection(TokioIo::new(stream), service)
+                    .await;
+            });
+        }
+    });
+    port
+}
+
+struct LateReportRun {
+    hook: Arc<Mutex<LateReportHook>>,
+    node: Arc<NodeHost>,
+    out: std::process::Output,
+    attempt: Value,
+    _server: ChildServer,
+}
+
+async fn run_late_report(tag: &str, cancel_before_expiry: bool) -> LateReportRun {
+    let server = ChildServer::start(tag, false).await;
+    let node = Arc::new(NodeHost::new(&server.root));
+    let hook = Arc::new(Mutex::new(LateReportHook {
+        upstream: server.port,
+        data_dir: server.root.join("data"),
+        cancel_before_expiry,
+        armed: false,
+        seen: Vec::new(),
+        report_responses: Vec::new(),
+        heartbeat_responses: Vec::new(),
+    }));
+    let proxy_port = spawn_late_report_proxy(Arc::clone(&hook)).await;
+    let repo_dir = server.root.join("late-repo");
+    fs::create_dir_all(&repo_dir).expect("mkdir late repo");
+    let (st, project) = server
+        .send(
+            Method::POST,
+            "/api/projects",
+            Some(TEST_TOKEN),
+            Some(serde_json::json!({
+                "name": "LateReportRepo",
+                "path": repo_dir.display().to_string()
+            })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CREATED, "project: {project}");
+    let project_id = project["project"]["id"]
+        .as_str()
+        .expect("project id")
+        .to_string();
+    let code = server.issue_pair_code(LATE_NODE_ID, &project_id).await;
+    let url = format!("http://127.0.0.1:{proxy_port}");
+    let paired = {
+        let node = Arc::clone(&node);
+        let project_id = project_id.clone();
+        tokio::task::spawn_blocking(move || {
+            node.run(&[
+                "pair",
+                "--url",
+                &url,
+                "--code",
+                &code,
+                "--node-id",
+                LATE_NODE_ID,
+                "--config",
+                &node.config(),
+                "--platform",
+                "android",
+                "--project-id",
+                &project_id,
+            ])
+        })
+        .await
+        .expect("pair task")
+    };
+    assert!(paired.status.success(), "pair: {}", describe(&paired));
+    let registered = run_node_once_blocking(&node).await;
+    assert!(
+        registered.status.success(),
+        "register: {}",
+        describe(&registered)
+    );
+    let (st, created) = server
+        .send(
+            Method::POST,
+            "/api/qa/requests",
+            Some(TEST_TOKEN),
+            Some(serde_json::json!({
+                "requestId": LATE_REQUEST_ID,
+                "projectId": project_id,
+                "afRun": "run-late-report",
+                "cardKey": "card:late-report",
+                "commitSha": COMMIT_SHA,
+                "suiteId": "smoke",
+                "suiteVersion": "1",
+                "requiredPlatforms": ["android"]
+            })),
+        )
+        .await;
+    assert_eq!(st, StatusCode::CREATED, "request: {created}");
+    let (st, approved) = server
+        .send(
+            Method::POST,
+            &format!("/api/qa/requests/{LATE_REQUEST_ID}/approve"),
+            Some(TEST_TOKEN),
+            Some(serde_json::json!({})),
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "approve: {approved}");
+    {
+        let mut h = hook.lock().expect("late hook");
+        h.armed = true;
+        h.seen.clear();
+    }
+    let out = run_node_once_blocking(&node).await;
+    let (st, request) = server
+        .send(
+            Method::GET,
+            &format!("/api/qa/requests/{LATE_REQUEST_ID}"),
+            Some(TEST_TOKEN),
+            None,
+        )
+        .await;
+    assert_eq!(st, StatusCode::OK, "request: {request}");
+    LateReportRun {
+        hook,
+        node,
+        out,
+        attempt: request["attempts"][0].clone(),
+        _server: server,
+    }
+}
+
+fn late_journal_entries(node: &NodeHost) -> Vec<Value> {
+    fs::read_dir(node.dir.join("journal"))
+        .expect("journal dir")
+        .filter_map(|e| fs::read_to_string(e.ok()?.path()).ok())
+        .filter_map(|raw| serde_json::from_str(&raw).ok())
+        .collect()
+}
+
+#[tokio::test]
+async fn real_node_acks_a_user_cancel_when_the_real_server_rejects_its_late_report_as_stale() {
+    let run = run_late_report("late-report-cancel", true).await;
+    assert!(run.out.status.success(), "node: {}", describe(&run.out));
+    let stdout: Value = serde_json::from_slice(&run.out.stdout).unwrap_or(Value::Null);
+    assert_eq!(stdout["outcome"], "cancelled", "{}", describe(&run.out));
+
+    let hook = run.hook.lock().expect("late hook");
+    assert_eq!(
+        hook.report_responses.len(),
+        1,
+        "one report: {:?}",
+        hook.seen
+    );
+    let (status, body) = &hook.report_responses[0];
+    assert_eq!(*status, 409, "report response: {body}");
+    assert_eq!(body["error"]["code"], "stale_lease", "{body}");
+    assert_eq!(body["error"]["cancelRequested"], true, "{body}");
+    for (route, st, body) in &hook.heartbeat_responses {
+        assert_eq!(*st, 409, "{route} heartbeat: {body}");
+        assert_eq!(body["error"]["code"], "stale_lease", "{route}: {body}");
+        assert_eq!(body["error"]["cancelRequested"], true, "{route}: {body}");
+    }
+    assert_eq!(hook.heartbeat_responses.len(), 2);
+    let report_idx = hook
+        .seen
+        .iter()
+        .position(|r| r.ends_with("/report"))
+        .expect("report sent");
+    let acks: Vec<usize> = hook
+        .seen
+        .iter()
+        .enumerate()
+        .filter(|(_, r)| r.ends_with("/cancel-ack"))
+        .map(|(i, _)| i)
+        .collect();
+    assert_eq!(acks.len(), 1, "one cancel-ack: {:?}", hook.seen);
+    assert!(
+        acks[0] > report_idx,
+        "ack follows the report: {:?}",
+        hook.seen
+    );
+    drop(hook);
+
+    assert_eq!(run.attempt["state"], "cancelled", "attempt {}", run.attempt);
+    assert!(
+        run.attempt["verdict"].is_null(),
+        "no node result is recorded: {}",
+        run.attempt
+    );
+    assert!(
+        run.attempt["cancelRequestedAt"].is_string(),
+        "{}",
+        run.attempt
+    );
+
+    let entries = late_journal_entries(&run.node);
+    assert_eq!(entries.len(), 1, "journal {entries:?}");
+    assert_eq!(
+        (&entries[0]["state"], &entries[0]["outcome"]),
+        (&Value::from("completed"), &Value::from("cancelled")),
+        "journal {entries:?}"
+    );
+}
+
+#[tokio::test]
+async fn real_node_leaves_a_late_report_unknown_when_no_cancel_was_requested() {
+    let run = run_late_report("late-report-plain", false).await;
+    assert!(run.out.status.success(), "node: {}", describe(&run.out));
+
+    let hook = run.hook.lock().expect("late hook");
+    assert_eq!(
+        hook.report_responses.len(),
+        1,
+        "one report: {:?}",
+        hook.seen
+    );
+    let (status, body) = &hook.report_responses[0];
+    assert_eq!(*status, 409, "report response: {body}");
+    assert_eq!(body["error"]["code"], "stale_lease", "{body}");
+    assert!(
+        body["error"].get("cancelRequested").is_none(),
+        "no cancel flag without a cancel request: {body}"
+    );
+    for (route, st, body) in &hook.heartbeat_responses {
+        assert_eq!(*st, 409, "{route} heartbeat: {body}");
+        assert_eq!(body["error"]["code"], "stale_lease", "{route}: {body}");
+        assert!(
+            body["error"].get("cancelRequested").is_none(),
+            "{route}: {body}"
+        );
+    }
+    assert_eq!(hook.heartbeat_responses.len(), 2);
+    assert!(
+        !hook.seen.iter().any(|r| r.ends_with("/cancel-ack")),
+        "no cancel-ack without a cancel request: {:?}",
+        hook.seen
+    );
+    drop(hook);
+
+    assert_eq!(
+        (
+            &run.attempt["state"],
+            &run.attempt["verdict"],
+            &run.attempt["code"],
+            &run.attempt["cancelRequestedAt"]
+        ),
+        (
+            &Value::from("unknown"),
+            &Value::from("unknown"),
+            &Value::from("lease_expired"),
+            &Value::Null
+        ),
+        "attempt {}",
+        run.attempt
+    );
+    let entries = late_journal_entries(&run.node);
+    assert_eq!(entries.len(), 1, "journal {entries:?}");
+    assert_eq!(
+        (&entries[0]["state"], &entries[0]["outcome"]),
+        (&Value::from("completed"), &Value::from("report_terminal")),
+        "journal {entries:?}"
+    );
+}
+
 enum RestartProxyFault {
     PauseAfterStartedAndHoldGate {
         started_forwarded: Option<oneshot::Sender<()>>,

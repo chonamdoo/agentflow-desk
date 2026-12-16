@@ -73,6 +73,7 @@ pub enum ClientError {
         status: u16,
         code: String,
         message: String,
+        cancel_requested: bool,
     },
     #[error("invalid server response: {0}")]
     InvalidResponse(String),
@@ -708,6 +709,7 @@ impl QaNodeClient {
             status: status.as_u16(),
             code,
             message: safe_msg,
+            cancel_requested: error_cancel_requested(raw),
         })
     }
 
@@ -983,6 +985,13 @@ fn job_action_path(
     Ok(format!(
         "/api/qa-node/jobs/{request_id}/{platform}/{attempt}/{action}"
     ))
+}
+
+fn error_cancel_requested(raw: &[u8]) -> bool {
+    serde_json::from_slice::<Value>(raw)
+        .ok()
+        .and_then(|val| val.get("error")?.get("cancelRequested")?.as_bool())
+        .unwrap_or(false)
 }
 
 fn extract_error_fields(raw: &[u8], default_code: &str) -> (String, String) {
