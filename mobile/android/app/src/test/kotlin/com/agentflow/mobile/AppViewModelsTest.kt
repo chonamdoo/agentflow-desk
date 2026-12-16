@@ -59,6 +59,8 @@ import com.agentflow.mobile.data.repository.WorkspaceRepository
 import com.agentflow.mobile.domain.approval.ApprovalDispatchLedger
 import com.agentflow.mobile.domain.approval.ApprovalFeedStateStore
 import com.agentflow.mobile.domain.mvi.HomeContentState
+import com.agentflow.mobile.domain.mvi.HomeReducer
+import com.agentflow.mobile.domain.mvi.HomeUiIntent
 import com.agentflow.mobile.domain.mvi.HomeUiState
 import com.agentflow.mobile.domain.mvi.InboxUiIntent
 import com.agentflow.mobile.domain.repository.ApprovalRepository
@@ -77,6 +79,7 @@ import com.agentflow.mobile.domain.usecase.OrderApprovalsNarrowFirstUseCase
 import com.agentflow.mobile.domain.usecase.ResolveApprovalUseCase
 import com.agentflow.mobile.ui.screens.QrScanDebouncer
 import com.agentflow.mobile.ui.screens.approvalReadState
+import com.agentflow.mobile.ui.screens.resolveApprovalDetailReadState
 import com.agentflow.mobile.viewmodel.BotLiveViewModel
 import com.agentflow.mobile.viewmodel.ConnectionViewModel
 import com.agentflow.mobile.viewmodel.HomeViewModel
@@ -100,6 +103,7 @@ import okhttp3.mockwebserver.MockWebServer
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
@@ -184,6 +188,144 @@ class AppViewModelsTest {
         val offline = loaded.copy(errorMessage = "연결 실패").approvalReadState() as ApprovalScreenReadState.Error
         assertEquals(ApprovalReadFailureKind.OFFLINE, offline.kind)
         assertEquals("연결 실패", offline.message)
+    }
+
+    @Test
+    fun connectionLostIsNeverAuthoritativeEvenWithoutErrorOrLoading() {
+        val loaded = HomeUiState(activeHost = sampleHost(), snapshot = emptySnapshot())
+        val syntheticWithSnapshot = loaded.copy(
+            errorMessage = null,
+            isLoading = false,
+            connectionLost = true,
+        )
+        val syntheticWithoutSnapshot = HomeUiState(
+            activeHost = sampleHost(),
+            snapshot = null,
+            errorMessage = null,
+            isLoading = false,
+            connectionLost = true,
+        )
+        val syntheticWithFeedError = loaded.copy(
+            snapshot = emptySnapshot().copy(
+                approvalFeedState = ApprovalFeedState.Error(
+                    kind = ApprovalReadFailureKind.SERVER_ERROR,
+                    message = "서버 오류",
+                    httpStatus = 500,
+                ),
+            ),
+            errorMessage = null,
+            isLoading = false,
+            connectionLost = true,
+        )
+        val forbidden = ApprovalScreenReadState.Error(
+            kind = ApprovalReadFailureKind.FORBIDDEN,
+            message = "권한 없음",
+            httpStatus = 403,
+        )
+
+        for (state in listOf(syntheticWithSnapshot, syntheticWithoutSnapshot, syntheticWithFeedError)) {
+            val boardReadState = state.approvalReadState() as ApprovalScreenReadState.Error
+            assertEquals(ApprovalReadFailureKind.OFFLINE, boardReadState.kind)
+            assertNotEquals(ApprovalScreenReadState.Authoritative, boardReadState)
+
+            val fromAuthoritative = resolveApprovalDetailReadState(
+                ApprovalScreenReadState.Authoritative,
+                state,
+            ) as ApprovalScreenReadState.Error
+            assertEquals(ApprovalReadFailureKind.OFFLINE, fromAuthoritative.kind)
+            assertNotEquals(ApprovalScreenReadState.Authoritative, fromAuthoritative)
+
+            val fromLoading = resolveApprovalDetailReadState(
+                ApprovalScreenReadState.Loading,
+                state,
+            ) as ApprovalScreenReadState.Error
+            assertEquals(ApprovalReadFailureKind.OFFLINE, fromLoading.kind)
+            assertEquals(forbidden, resolveApprovalDetailReadState(forbidden, state))
+        }
+
+        val retryingSynthetic = syntheticWithSnapshot.copy(isLoading = true)
+        assertEquals(ApprovalScreenReadState.Loading, retryingSynthetic.approvalReadState())
+        assertEquals(
+            ApprovalScreenReadState.Loading,
+            resolveApprovalDetailReadState(ApprovalScreenReadState.Authoritative, retryingSynthetic),
+        )
+        assertEquals(
+            ApprovalScreenReadState.Loading,
+            resolveApprovalDetailReadState(forbidden, retryingSynthetic),
+        )
+    }
+
+    @Test
+    fun homeReducerRetryTransitionsBoardAndApprovalDetailToLoadingUntilResponse() {
+        val loaded = HomeUiState(activeHost = sampleHost(), snapshot = emptySnapshot())
+        val offlineInbox = ApprovalScreenReadState.Error(
+            kind = ApprovalReadFailureKind.OFFLINE,
+            message = "서버에 연결할 수 없어 승인 요청을 확인하지 못했습니다.",
+        )
+
+        val failed = HomeReducer.reduce(loaded, HomeUiIntent.LoadFailed("Failed to connect")).state
+        assertTrue(failed.connectionLost)
+        assertTrue(failed.approvalReadState() is ApprovalScreenReadState.Error)
+        assertEquals(offlineInbox, resolveApprovalDetailReadState(offlineInbox, failed))
+
+        val retryingOffline = HomeReducer.reduce(failed, HomeUiIntent.Refresh).state
+        assertTrue(retryingOffline.isLoading)
+        assertTrue(retryingOffline.connectionLost)
+        assertEquals(ApprovalScreenReadState.Loading, retryingOffline.approvalReadState())
+        assertEquals(ApprovalScreenReadState.Loading, resolveApprovalDetailReadState(offlineInbox, retryingOffline))
+
+        val recoveredOffline = HomeReducer.reduce(retryingOffline, HomeUiIntent.SnapshotLoaded(emptySnapshot())).state
+        assertFalse(recoveredOffline.connectionLost)
+        assertEquals(ApprovalScreenReadState.Authoritative, recoveredOffline.approvalReadState())
+        assertEquals(
+            ApprovalScreenReadState.Authoritative,
+            resolveApprovalDetailReadState(ApprovalScreenReadState.Authoritative, recoveredOffline),
+        )
+
+        val feedErrors = listOf(
+            ApprovalFeedState.Error(ApprovalReadFailureKind.SERVER_ERROR, "HTTP 500", httpStatus = 500),
+            ApprovalFeedState.Error(ApprovalReadFailureKind.FORBIDDEN, "HTTP 403", httpStatus = 403),
+        )
+        for (feedError in feedErrors) {
+            val inboxError = ApprovalScreenReadState.Error(
+                kind = feedError.kind,
+                message = feedError.message,
+                httpStatus = feedError.httpStatus,
+            )
+            val errored = HomeReducer.reduce(
+                loaded,
+                HomeUiIntent.SnapshotLoaded(emptySnapshot().copy(approvalFeedState = feedError)),
+            ).state
+            assertFalse(errored.connectionLost)
+            assertEquals(inboxError, errored.approvalReadState())
+            assertEquals(inboxError, resolveApprovalDetailReadState(inboxError, errored))
+
+            val retryingFeed = HomeReducer.reduce(errored, HomeUiIntent.Refresh).state
+            assertTrue(retryingFeed.isLoading)
+            assertFalse(retryingFeed.connectionLost)
+            assertEquals(ApprovalScreenReadState.Loading, retryingFeed.approvalReadState())
+            assertEquals(ApprovalScreenReadState.Loading, resolveApprovalDetailReadState(inboxError, retryingFeed))
+            assertEquals(
+                ApprovalScreenReadState.Loading,
+                resolveApprovalDetailReadState(ApprovalScreenReadState.Authoritative, retryingFeed),
+            )
+
+            val recoveredFeed = HomeReducer.reduce(retryingFeed, HomeUiIntent.SnapshotLoaded(emptySnapshot())).state
+            assertEquals(ApprovalScreenReadState.Authoritative, recoveredFeed.approvalReadState())
+            assertEquals(
+                ApprovalScreenReadState.Authoritative,
+                resolveApprovalDetailReadState(ApprovalScreenReadState.Authoritative, recoveredFeed),
+            )
+        }
+
+        val healthyPolling = HomeReducer.reduce(loaded, HomeUiIntent.Refresh).state
+        assertTrue(healthyPolling.isLoading)
+        assertFalse(healthyPolling.connectionLost)
+        assertEquals(ApprovalScreenReadState.Authoritative, healthyPolling.approvalReadState())
+        assertEquals(
+            ApprovalScreenReadState.Authoritative,
+            resolveApprovalDetailReadState(ApprovalScreenReadState.Authoritative, healthyPolling),
+        )
     }
 
     private fun sampleInboxApproval() = BotApprovalItem(
