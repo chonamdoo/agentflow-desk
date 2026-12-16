@@ -74,15 +74,21 @@ fn server_identity(client: &desk_protocol::DeskClient, mode: &ConnectionMode) ->
 }
 
 impl BackendController {
-    pub(crate) fn client_for_draft_scope(&self, scope: &str) -> Option<desk_protocol::DeskClient> {
+    pub(crate) fn client_for_draft_scope(
+        &self,
+        ticket: &crate::bots_pane::BotPromptTicket,
+    ) -> Option<desk_protocol::DeskClient> {
         let slot = self.client_slot.lock().expect("client slot");
         let client = slot.as_ref()?;
+        if self.connection_generation() != ticket.generation || client.gate().is_revoked() {
+            return None;
+        }
         let mode = self
             .connection_mode_slot
             .lock()
             .expect("connection mode slot");
         let server = server_identity(client, mode.as_ref()?);
-        (draft_account_scope(&server, client.config()).as_ref() == scope).then(|| client.clone())
+        (draft_account_scope(&server, client.config()) == ticket.scope).then(|| client.clone())
     }
 
     pub(crate) fn draft_connection_scope(&self, generation: u64) -> Option<Arc<str>> {

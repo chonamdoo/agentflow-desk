@@ -300,7 +300,6 @@ pub(crate) fn render_pre_send_target_bar(
     callbacks: PreSendBarCallbacks,
 ) -> Div {
     let general = matches!(summary.target, PreSendTargetKind::HomeGeneral);
-    let show_add = callbacks.on_change_target.is_none();
     let mut badges_row = div()
         .flex_1()
         .min_w_0()
@@ -347,7 +346,7 @@ pub(crate) fn render_pre_send_target_bar(
         );
     }
 
-    if show_add && let Some(on_add_project) = callbacks.on_add_project {
+    if let Some(on_add_project) = callbacks.on_add_project {
         badges_row = badges_row.child(
             render_secondary_button("home-add-project", "프로젝트 추가", palette)
                 .on_click(move |_, window, cx| on_add_project(window, cx)),

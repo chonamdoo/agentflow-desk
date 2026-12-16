@@ -220,6 +220,31 @@ impl HomeProjectRequestUiState {
         }
     }
 
+    pub(crate) fn sole_candidate(&self) -> Option<&HomeProjectCandidate> {
+        match self {
+            Self::Ambiguous {
+                candidates,
+                confirming_project_id: None,
+                ..
+            } => match candidates.as_slice() {
+                [candidate] => Some(candidate),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
+    pub(crate) fn can_change_target(&self, has_draft: bool) -> bool {
+        match self {
+            Self::Sending { .. } => false,
+            Self::Ambiguous {
+                confirming_project_id,
+                ..
+            } => confirming_project_id.is_none() && !has_draft,
+            _ => true,
+        }
+    }
+
     pub(crate) fn candidate_target(&self, project_id: &str) -> Option<HomeProjectTarget> {
         let Self::Ambiguous { candidates, .. } = self else {
             return None;
@@ -263,6 +288,32 @@ impl HomeProjectRequestUiState {
     pub(crate) fn dismiss(&mut self) {
         *self = Self::Idle;
     }
+}
+
+pub(crate) fn home_project_label<'a>(
+    id: &str,
+    name: &str,
+    projects: impl Iterator<Item = (&'a str, &'a str)>,
+) -> String {
+    let mut others = projects
+        .filter_map(|(other_id, other_name)| {
+            (other_id != id && other_name.trim() == name.trim()).then_some(other_id)
+        })
+        .peekable();
+    if others.peek().is_none() {
+        return name.to_owned();
+    }
+    let suffix = id
+        .char_indices()
+        .rev()
+        .nth(7)
+        .map_or(id, |(start, _)| &id[start..]);
+    let key = if others.any(|other| other.ends_with(suffix)) {
+        id
+    } else {
+        suffix
+    };
+    format!("{key} · {name}")
 }
 
 pub(crate) fn routed_directive(
@@ -675,11 +726,16 @@ pub(crate) fn render_home_project_request_card(
                 for (ix, candidate) in candidates.iter().enumerate() {
                     let is_this_busy =
                         confirming_project_id.as_deref() == Some(candidate.project_id.as_str());
-                    let label = if is_this_busy {
-                        format!("{} 전달 중...", candidate.project_name)
-                    } else {
-                        candidate.project_name.clone()
-                    };
+                    let mut label = home_project_label(
+                        &candidate.project_id,
+                        &candidate.project_name,
+                        candidates
+                            .iter()
+                            .map(|c| (c.project_id.as_str(), c.project_name.as_str())),
+                    );
+                    if is_this_busy {
+                        label.push_str(" 전달 중...");
+                    }
                     let mut btn = div()
                         .id(("home-project-candidate-btn", ix))
                         .flex_shrink_0()
@@ -1078,6 +1134,47 @@ mod tests {
             }
         );
         assert_eq!(state.begin_confirm("p-b"), None);
+    }
+
+    #[test]
+    fn same_named_projects_need_an_explicit_choice_and_keep_the_chosen_epoch() {
+        let candidate = |id: &str| HomeProjectCandidate {
+            project_id: id.into(),
+            project_name: "도서관".into(),
+            target_epoch: format!("epoch-{id}"),
+        };
+        let candidates = vec![candidate("alpha-12345678"), candidate("beta-12345678")];
+        let label = |c: &HomeProjectCandidate| {
+            home_project_label(
+                &c.project_id,
+                &c.project_name,
+                candidates
+                    .iter()
+                    .map(|p| (p.project_id.as_str(), p.project_name.as_str())),
+            )
+        };
+        assert_ne!(label(&candidates[0]), label(&candidates[1]));
+        let mut state = HomeProjectRequestUiState::Ambiguous {
+            binding_id: "binding".into(),
+            reason: "multiple_matches".into(),
+            content: "배포 상태 확인".into(),
+            model_selection: None,
+            candidates,
+            confirming_project_id: None,
+            error: None,
+        };
+        assert!(state.sole_candidate().is_none());
+        assert!(!state.can_change_target(true));
+        assert!(state.can_change_target(false));
+        let choice = state
+            .candidate_target("beta-12345678")
+            .expect("direct choice");
+        let (_, request) = state.begin_confirm(&choice.project_id).expect("confirm");
+        assert_eq!(request.target_project_id, "beta-12345678");
+        assert_eq!(request.target_epoch, "epoch-beta-12345678");
+        assert_eq!(request.content, "배포 상태 확인");
+        assert!(!state.can_change_target(false));
+        assert!(state.begin_confirm("alpha-12345678").is_none());
     }
 
     #[test]

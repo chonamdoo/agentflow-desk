@@ -1,5 +1,6 @@
 use super::*;
 use crate::backend::install_desk_client_with_mode;
+use crate::bots_pane::BotPromptTicket;
 use crate::composer::ComposerAttachmentKind;
 use crate::thread_pane::chat_send::{Origin, SendContent, SendOutbox};
 use desk_protocol::{DeskClient, DeskConfig, StartSessionRequest};
@@ -114,14 +115,22 @@ async fn respond(mut socket: TcpStream, status: &str, json: &str) {
 
 impl Harness {
     fn install(&mut self, server: &Server, chat: Chat) {
+        self.install_as(
+            &server.client,
+            server.client.config().base_url().as_str(),
+            chat,
+        );
+    }
+
+    fn install_as(&mut self, client: &DeskClient, identity: &str, chat: Chat) {
         let generation = install_desk_client_with_mode(
             &self.backend.client_slot,
             &self.backend.connection_mode_slot,
             &self.backend.realtime_gen,
-            &server.client,
+            client,
             ConnectionMode::Local {
                 is_standalone: false,
-                identity: Some(Arc::from(server.client.config().base_url().as_str())),
+                identity: Some(Arc::from(identity)),
             },
         );
         let server = self.backend.draft_connection_scope(generation).unwrap();
@@ -678,54 +687,171 @@ fn home_project_request_and_confirm_reject_stale_generation_and_revoked_session_
     });
 }
 
-#[test]
-fn bot_dispatch_only_reaches_the_account_that_owns_the_draft() {
-    run(async |h| {
-        let x = Server::new().await;
-        let y = Server::new().await;
-        h.install(&x, existing("a"));
-        let scope_x = h.outbox.active.as_ref().unwrap().server.clone();
-        assert!(h.backend.client_for_draft_scope(&scope_x).is_some());
-        h.install(&y, existing("a"));
-        let scope_y = h.outbox.active.as_ref().unwrap().server.clone();
-        assert_ne!(scope_x, scope_y);
-        assert!(h.backend.client_for_draft_scope(&scope_x).is_none());
-        assert!(h.backend.client_for_draft_scope(&scope_y).is_some());
-        x.no_more();
-        y.no_more();
-    });
-}
-
-#[test]
-fn stale_bot_ticket_reports_failure_and_makes_no_request() {
-    run(async |h| {
-        let x = Server::new().await;
-        let y = Server::new().await;
-        h.install(&x, existing("a"));
-        let scope_x = h.outbox.active.as_ref().unwrap().server.clone();
-        h.install(&y, existing("a"));
-        let ticket = crate::bots_pane::BotPromptTicket {
+impl Harness {
+    fn ticket(&self) -> BotPromptTicket {
+        BotPromptTicket {
             request: 7,
-            scope: scope_x,
-        };
-        h.backend.run_bot_prompt_with_options_and_attachments(
+            generation: self.outbox.generation,
+            scope: self.outbox.active.as_ref().unwrap().server.clone(),
+        }
+    }
+
+    fn dispatch(&self, ticket: BotPromptTicket) {
+        self.backend.run_bot_prompt_with_options_and_attachments(
             "bot".into(),
             "hi".into(),
             None,
             Vec::new(),
             ticket,
         );
-        assert!(matches!(
-            h.receipts.recv().await.unwrap(),
-            BackendMsg::BotsActionResult(Err(_))
-        ));
-        let BackendMsg::BotPromptFinished { request, result } = h.receipts.recv().await.unwrap()
+    }
+
+    async fn bot_receipt(&self) -> Result<(), String> {
+        let BackendMsg::BotPromptFinished { request, result } = self.receipts.recv().await.unwrap()
         else {
-            panic!("expected BotPromptFinished")
+            panic!("ticketed send leaked an unscoped event")
         };
         assert_eq!(request, 7);
-        assert!(result.is_err());
+        assert!(self.receipts.is_empty());
+        result
+    }
+}
+
+#[test]
+fn bot_dispatch_rechecks_scope_even_with_current_generation() {
+    run(async |h| {
+        let x = Server::new().await;
+        let y = Server::new().await;
+        let same_url_other_account = DeskClient::new(
+            DeskConfig::new(x.client.config().base_url().as_str(), "z".repeat(32)).unwrap(),
+        )
+        .unwrap();
+        h.install_as(&x.client, "shared", existing("a"));
+        let original = h.ticket();
+        assert!(h.backend.client_for_draft_scope(&original).is_some());
+        for client in [&y.client, &same_url_other_account] {
+            h.install_as(client, "shared", existing("a"));
+            let current = h.ticket();
+            assert_ne!(original.scope, current.scope);
+            assert!(h.backend.client_for_draft_scope(&current).is_some());
+            h.dispatch(BotPromptTicket {
+                generation: current.generation,
+                ..original.clone()
+            });
+            assert!(h.bot_receipt().await.is_err());
+        }
         x.no_more();
         y.no_more();
+    });
+}
+
+#[test]
+fn stale_or_revoked_bot_ticket_sends_neither_http_nor_global_ui_events() {
+    run(async |h| {
+        let x = Server::new().await;
+        h.install(&x, existing("a"));
+        let old = h.ticket();
+        h.install(&x, existing("a"));
+        assert_eq!(old.scope, h.ticket().scope);
+        h.dispatch(old);
+        assert!(h.bot_receipt().await.is_err());
+        x.client.gate().revoke();
+        assert!(h.backend.client_for_draft_scope(&h.ticket()).is_none());
+        h.dispatch(h.ticket());
+        assert!(h.bot_receipt().await.is_err());
+        x.no_more();
+    });
+}
+
+#[test]
+fn bot_attachment_encoding_cannot_outlive_connection_or_gate_cycle() {
+    run(async |h| {
+        let x = Server::new().await;
+        let y = Server::new().await;
+        for change in ["server", "generation", "cycle", "revoke"] {
+            h.install(&x, existing("a"));
+            let (entered, wait) = tokio::sync::oneshot::channel();
+            let (release, resume) = std::sync::mpsc::channel();
+            h.backend.run_bot_prompt_inner(
+                "bot".into(),
+                "hi".into(),
+                None,
+                h.selection(),
+                Some(h.ticket()),
+                move |files| {
+                    entered.send(()).unwrap();
+                    resume.recv().unwrap();
+                    build_protocol_attachments(files)
+                },
+            );
+            wait.await.unwrap();
+            match change {
+                "server" => h.install(&y, existing("a")),
+                "generation" => h.install(&x, existing("a")),
+                "cycle" => x.client.gate().advance_connection_cycle(),
+                _ => x.client.gate().revoke(),
+            }
+            release.send(()).unwrap();
+            assert!(h.bot_receipt().await.is_err(), "{change}");
+        }
+        x.no_more();
+        y.no_more();
+    });
+}
+
+#[test]
+fn bot_response_after_reconnect_only_emits_the_original_ticket() {
+    run(async |h| {
+        for status in ["200 OK", "404 Not Found", "500 Internal Server Error"] {
+            let x = Server::new().await;
+            let y = Server::new().await;
+            h.install(&x, existing("a"));
+            h.dispatch(h.ticket());
+            let (socket, body) = x.post("/api/bots/bot/messages").await;
+            assert_eq!(body["content"], "hi");
+            h.install(&y, existing("a"));
+            respond(socket, status, "{}").await;
+            assert_eq!(h.bot_receipt().await.is_ok(), status == "200 OK");
+            x.no_more();
+            y.no_more();
+        }
+    });
+}
+
+#[test]
+fn roster_fetch_errors_only_reach_the_current_generation() {
+    run(async |h| {
+        let x = Server::new().await;
+        h.install(&x, existing("a"));
+        let generation = h.outbox.generation;
+        let fence = h.backend.connection_fence();
+        x.client.gate().revoke();
+        for current in [true, false] {
+            if !current {
+                let y = Server::new().await;
+                h.install(&y, existing("a"));
+                y.no_more();
+            }
+            let full = crate::backend::fetch_and_emit_bots(
+                &x.client,
+                generation,
+                &fence,
+                &h.backend.active_bot_slot,
+                &h.backend.active_bot_conversations,
+                &h.backend.ui_tx,
+            )
+            .await;
+            let summary = crate::backend::fetch_and_emit_bots_summary(
+                &x.client,
+                generation,
+                &fence,
+                &h.backend.ui_tx,
+            )
+            .await;
+            assert_eq!(full.is_err(), current);
+            assert_eq!(summary.is_err(), current);
+            assert!(h.receipts.is_empty());
+        }
+        x.no_more();
     });
 }

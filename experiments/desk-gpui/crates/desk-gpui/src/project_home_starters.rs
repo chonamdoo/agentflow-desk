@@ -415,6 +415,7 @@ impl IsolatedDraftStore {
             return false;
         }
         if let Some(prev) = self.active_owner.take()
+            && !self.checkpointed
             && matches!(prev.scope, DraftConnectionScope::Bound(_))
         {
             self.save_scoped_current(prev, composer, attachments);
@@ -436,7 +437,7 @@ impl IsolatedDraftStore {
         if let Some(prev) = self.active_owner.take() {
             if discard_previous {
                 self.drafts.remove(&prev);
-            } else {
+            } else if !self.checkpointed {
                 self.save_scoped_current(prev, composer, attachments);
             }
         }
@@ -615,7 +616,7 @@ impl IsolatedDraftStore {
         restore: bool,
         discard_previous: bool,
     ) -> bool {
-        if self.awaiting_scope_confirmation {
+        if self.awaiting_scope_confirmation || next.scope != self.current_scope {
             return false;
         }
         if composer.is_composing() && !discard_previous {
@@ -646,7 +647,7 @@ impl IsolatedDraftStore {
                 if let Some(prev) = prev {
                     if discard_previous {
                         self.drafts.remove(&prev);
-                    } else {
+                    } else if !checkpointed {
                         self.save_draft(prev, outgoing);
                     }
                 }
@@ -656,7 +657,7 @@ impl IsolatedDraftStore {
                 Some(prev) if prev != next => {
                     if discard_previous {
                         self.drafts.remove(&prev);
-                    } else {
+                    } else if !checkpointed {
                         self.save_draft(prev, outgoing);
                     }
                     OwnerSettle::RestoreOrKeep
@@ -1309,7 +1310,9 @@ pub(crate) fn render_home_starter_surface(
                 .child(STARTER_EDIT_HINT),
         );
 
-    if let Some(snapshot) = undo_snapshot {
+    if let Some(snapshot) = undo_snapshot
+        && snapshot.target == DraftTargetKey::Home
+    {
         inner = inner.child(render_undo_banner(
             snapshot,
             palette,
@@ -2736,42 +2739,44 @@ mod tests {
 
     #[test]
     fn checkpointed_prefill_adopt_keeps_previous_owner_draft_and_new_prefill() {
-        let mut store = IsolatedDraftStore::new();
-        let mut composer = ComposerBuffer::new();
-        let mut attachments = vec![sample_attachment("home.txt")];
-        composer.replace_text_in_range(None, "홈 작성 중");
-        let project = DraftTargetKey::Project("proj-a".to_string());
-
-        store.checkpoint(&composer, &attachments);
-        assert!(store.is_checkpointed());
-        composer.clear();
-        attachments.clear();
-        composer.replace_text_in_range(None, "시작 문구");
-        assert!(store.adopt_owner(
-            project.clone(),
+        for change in [
             PaneDraftChange::Unchanged,
-            &mut composer,
-            &mut attachments,
-        ));
-        assert!(!store.is_checkpointed());
-        assert_eq!(composer.text(), "시작 문구");
+            PaneDraftChange::FromDraft(None),
+            PaneDraftChange::BetweenNewDrafts(Some(draft_of("시작 문구", None))),
+            PaneDraftChange::FromSession(None),
+        ] {
+            let mut store = IsolatedDraftStore::new();
+            let mut composer = ComposerBuffer::new();
+            let mut attachments = vec![sample_attachment("home.txt")];
+            composer.replace_text_in_range(None, "홈 작성 중");
+            let project = DraftTargetKey::Project("proj-a".to_string());
 
-        assert!(store.transfer_owner(
-            DraftTargetKey::Home,
-            PaneDraftChange::Unchanged,
-            &mut composer,
-            &mut attachments,
-        ));
-        assert_eq!(composer.text(), "홈 작성 중");
-        assert_eq!(attachments[0].name, "home.txt");
+            store.checkpoint(&composer, &attachments);
+            assert!(store.is_checkpointed());
+            composer.clear();
+            attachments.clear();
+            composer.replace_text_in_range(None, "시작 문구");
+            assert!(store.adopt_owner(project.clone(), change, &mut composer, &mut attachments,));
+            assert!(!store.is_checkpointed());
+            assert_eq!(composer.text(), "시작 문구");
 
-        assert!(store.transfer_owner(
-            project,
-            PaneDraftChange::Unchanged,
-            &mut composer,
-            &mut attachments,
-        ));
-        assert_eq!(composer.text(), "시작 문구");
+            assert!(store.transfer_owner(
+                DraftTargetKey::Home,
+                PaneDraftChange::Unchanged,
+                &mut composer,
+                &mut attachments,
+            ));
+            assert_eq!(composer.text(), "홈 작성 중");
+            assert_eq!(attachments[0].name, "home.txt");
+
+            assert!(store.transfer_owner(
+                project,
+                PaneDraftChange::Unchanged,
+                &mut composer,
+                &mut attachments,
+            ));
+            assert_eq!(composer.text(), "시작 문구");
+        }
     }
 
     #[test]
@@ -2865,6 +2870,107 @@ mod tests {
             &mut attachments,
         ));
         assert_eq!(composer.text(), "홈 초안");
+    }
+
+    #[test]
+    fn confirmed_connection_rejects_foreign_owner_without_touching_either_draft() {
+        for other in ["s#acct:b", "other#acct:a"] {
+            let first = DraftConnectionScope::Bound(Arc::from("s#acct:a"));
+            let second = DraftConnectionScope::Bound(Arc::from(other));
+            let mut store = IsolatedDraftStore::empty();
+            let mut composer = ComposerBuffer::new();
+            let mut files = Vec::new();
+            store.on_connection_scope_changed(first.clone(), &mut composer, &mut files);
+            let a = ScopedDraftOwnerKey::new(first.clone(), None, DraftTargetKey::Home);
+            let b = ScopedDraftOwnerKey::new(second.clone(), None, DraftTargetKey::Home);
+            assert!(store.transfer_scoped_owner(
+                a.clone(),
+                PaneDraftChange::Unchanged,
+                false,
+                &mut composer,
+                &mut files
+            ));
+            composer.replace_text_in_range(None, "원본");
+            files.push(sample_attachment("first.txt"));
+            store.on_connection_scope_changed(second, &mut composer, &mut files);
+            store.confirm_connection_scope();
+            assert!(store.transfer_scoped_owner(
+                b.clone(),
+                PaneDraftChange::ServerChanged,
+                false,
+                &mut composer,
+                &mut files
+            ));
+            composer.replace_text_in_range(None, "새 연결");
+            files.push(sample_attachment("second.txt"));
+            assert!(!store.transfer_scoped_owner(
+                a.clone(),
+                PaneDraftChange::Unchanged,
+                true,
+                &mut composer,
+                &mut files
+            ));
+            assert!(!store.adopt_scoped_owner(
+                a.clone(),
+                PaneDraftChange::ServerChanged,
+                &mut composer,
+                &mut files
+            ));
+            assert_eq!(store.active_owner(), Some(&b));
+            assert_eq!(composer.text(), "새 연결");
+            assert_eq!(files[0].name, "second.txt");
+            store.on_connection_scope_changed(first, &mut composer, &mut files);
+            store.confirm_connection_scope();
+            assert!(store.transfer_scoped_owner(
+                a,
+                PaneDraftChange::ServerChanged,
+                false,
+                &mut composer,
+                &mut files
+            ));
+            assert_eq!(composer.text(), "원본");
+            assert_eq!(files[0].name, "first.txt");
+        }
+    }
+
+    #[test]
+    fn pending_connection_during_prefill_preserves_checkpoint_text_and_files() {
+        let scope = DraftConnectionScope::Bound(Arc::from("s#acct:a"));
+        let mut store = IsolatedDraftStore::empty();
+        let mut composer = ComposerBuffer::new();
+        let mut files = Vec::new();
+        store.on_connection_scope_changed(scope.clone(), &mut composer, &mut files);
+        let key = ScopedDraftOwnerKey::new(scope.clone(), None, DraftTargetKey::Home);
+        assert!(store.transfer_scoped_owner(
+            key.clone(),
+            PaneDraftChange::Unchanged,
+            false,
+            &mut composer,
+            &mut files
+        ));
+        composer.replace_text_in_range(None, "저장한 초안");
+        files.push(sample_attachment("draft.txt"));
+        store.checkpoint(&composer, &files);
+        composer.clear();
+        composer.replace_text_in_range(None, "시작 문구");
+        files.clear();
+        store.on_connection_scope_changed(
+            DraftConnectionScope::Pending(2),
+            &mut composer,
+            &mut files,
+        );
+        assert!(composer.text().is_empty());
+        store.on_connection_scope_changed(scope, &mut composer, &mut files);
+        store.confirm_connection_scope();
+        assert!(store.transfer_scoped_owner(
+            key,
+            PaneDraftChange::ServerChanged,
+            false,
+            &mut composer,
+            &mut files
+        ));
+        assert_eq!(composer.text(), "저장한 초안");
+        assert_eq!(files[0].name, "draft.txt");
     }
 
     #[test]

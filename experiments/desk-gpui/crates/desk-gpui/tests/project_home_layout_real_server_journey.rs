@@ -101,7 +101,7 @@ fn start_isolated_desk_server(root: &Path, token: &str, port: u16) -> (String, C
         std::fs::create_dir_all(dir).expect("create isolated server dir");
     }
     let claude_stub = write_turnless_claude_stub(root);
-    let mut child = Command::new(&bin)
+    let child = Command::new(&bin)
         .env("HOME", root)
         .env("AFDESK_HOME", root)
         .env("AF_DESK_HOME", root)
@@ -142,7 +142,14 @@ fn start_isolated_desk_server(root: &Path, token: &str, port: u16) -> (String, C
         .spawn()
         .expect("spawn af-desk-server");
 
-    let stdout = child.stdout.take().expect("server stdout");
+    let mut server = ChildGuard(Some(child));
+    let stdout = server
+        .0
+        .as_mut()
+        .expect("spawned server")
+        .stdout
+        .take()
+        .expect("server stdout");
     let mut reader = BufReader::new(stdout);
     let mut line = String::new();
     let mut bound_url = None;
@@ -161,7 +168,7 @@ fn start_isolated_desk_server(root: &Path, token: &str, port: u16) -> (String, C
         }
     }
     let url = bound_url.expect("af-desk-server did not emit ready JSON");
-    (url, ChildGuard(Some(child)))
+    (url, server)
 }
 
 fn create_local_project(root: &Path, base_url: &str, token: &str, name: &str) -> String {
@@ -173,6 +180,7 @@ fn create_local_project(root: &Path, base_url: &str, token: &str, name: &str) ->
     })
     .to_string();
     let out = Command::new("curl")
+        .args(["--disable", "--noproxy", "*"])
         .arg("-fsS")
         .arg("-X")
         .arg("POST")
@@ -219,6 +227,7 @@ fn start_turnless_session(
     })
     .to_string();
     let out = Command::new("curl")
+        .args(["--disable", "--noproxy", "*"])
         .arg("-fsS")
         .arg("-X")
         .arg("POST")
@@ -342,6 +351,14 @@ async fn capture_product(
                 let rows=nodes.into_iter().filter(|n| n.id.is_some() || n.text.is_some()).map(|n| json!({"id":n.id,"bounds":rect(n.bounds),"clip":rect(n.clip),"text_node":n.text.is_some()})).collect::<Vec<_>>();
                 (win.observe_render_image().expect("actual Metal frame"),rows)
             }).expect("read Metal and accessibility geometry");
+            if stage == "home" {
+                for id in ["home-add-project", "pre-send-change-target"] {
+                    assert!(
+                        rows.iter().any(|row| row["id"] == id),
+                        "missing {id} at {width}"
+                    );
+                }
+            }
             for p in bytes.chunks_exact_mut(4) {
                 p.swap(0, 2);
             }
@@ -577,6 +594,15 @@ pub fn run() {
         let result = Command::new(std::env::current_exe().expect("journey executable"))
             .arg("--isolated-client")
             .env("HOME", &root)
+            .env("AFDESK_HOME", &root)
+            .env("AF_DESK_HOME", &root)
+            .env("CODEDEN_HOME", root.join(".codeden"))
+            .env("XDG_CONFIG_HOME", root.join(".config"))
+            .env("XDG_DATA_HOME", root.join(".local/share"))
+            .env("XDG_STATE_HOME", root.join(".local/state"))
+            .env("XDG_CACHE_HOME", root.join(".cache"))
+            .env("NO_PROXY", "127.0.0.1,localhost,::1")
+            .env("no_proxy", "127.0.0.1,localhost,::1")
             .status()
             .expect("start isolated client journey");
         assert!(result.success(), "isolated client journey: {result}");
@@ -798,6 +824,15 @@ pub fn run() {
                         app.thread_pane.update(cx, |pane, cx| pane.trigger_send(cx));
                     })
                     .expect("send attempt behind draft protection modal");
+                settle_and_draw(cx, any_win).await;
+                let modal_session = app_entity
+                    .read_with(cx, |app, _| app.orchestrator_session_id.clone())
+                    .expect("read modal Home session")
+                    .expect("orchestrator session in Home");
+                let modal_snapshot = runtime_flow
+                    .block_on(client_flow.get_session_snapshot(&modal_session, None))
+                    .expect("GET Home snapshot after send behind modal");
+                assert!(modal_snapshot.turns.is_empty(), "send behind modal reached the server");
                 let (held_text, held_files) = read_thread_draft(cx, &app_entity);
                 assert_eq!(held_text, "기존 홈 작업 메모", "send escaped the protection modal");
                 assert_eq!(held_files, vec!["home-keep.txt".to_string()]);
@@ -929,6 +964,16 @@ pub fn run() {
                 let orch_before_block = runtime_flow
                     .block_on(client_flow.get_session_snapshot(&orch_sid_check, None))
                     .expect("GET /api/sessions/:orch before stale-target block");
+                assert!(orch_before_block.turns.is_empty(), "modal must not enqueue a delayed send");
+                let project_counts = || {
+                    [&session_a_flow, &session_b_flow].map(|session_id| {
+                        let snapshot = runtime_flow
+                            .block_on(client_flow.get_session_snapshot(session_id, None))
+                            .expect("GET /api/sessions/:project-session around stale-target block");
+                        (snapshot.turns.len(), snapshot.items.len())
+                    })
+                };
+                let projects_before_block = project_counts();
 
                 let clipboard_dir = crate::composer::clipboard_attachments_dir();
                 std::fs::create_dir_all(&clipboard_dir).expect("create clipboard dir");
@@ -1030,6 +1075,11 @@ pub fn run() {
                     orch_after_block.items.len(),
                     orch_before_block.items.len(),
                     "blocked stale-target send must create 0 orchestrator items on server"
+                );
+                assert_eq!(
+                    project_counts(),
+                    projects_before_block,
+                    "blocked stale-target send must leave project sessions A and B unchanged"
                 );
                 assert_eq!(
                     final_snapshot.sessions.len(),

@@ -103,7 +103,7 @@ fn start_isolated_desk_server(root: &Path, token: &str, port: u16) -> (String, C
         std::fs::create_dir_all(dir).expect("create isolated server dir");
     }
     let claude_stub = write_turnless_claude_stub(root);
-    let mut child = Command::new(&bin)
+    let child = Command::new(&bin)
         .env("HOME", root)
         .env("AFDESK_HOME", root)
         .env("AF_DESK_HOME", root)
@@ -144,7 +144,14 @@ fn start_isolated_desk_server(root: &Path, token: &str, port: u16) -> (String, C
         .spawn()
         .expect("spawn af-desk-server");
 
-    let stdout = child.stdout.take().expect("server stdout");
+    let mut server = ChildGuard(Some(child));
+    let stdout = server
+        .0
+        .as_mut()
+        .expect("spawned server")
+        .stdout
+        .take()
+        .expect("server stdout");
     let mut reader = BufReader::new(stdout);
     let mut line = String::new();
     let mut bound_url = None;
@@ -163,7 +170,7 @@ fn start_isolated_desk_server(root: &Path, token: &str, port: u16) -> (String, C
         }
     }
     let url = bound_url.expect("af-desk-server did not emit ready JSON");
-    (url, ChildGuard(Some(child)))
+    (url, server)
 }
 
 fn create_local_project(root: &Path, base_url: &str, token: &str, name: &str) -> String {
@@ -175,6 +182,7 @@ fn create_local_project(root: &Path, base_url: &str, token: &str, name: &str) ->
     })
     .to_string();
     let out = Command::new("curl")
+        .args(["--disable", "--noproxy", "*"])
         .arg("-fsS")
         .arg("-X")
         .arg("POST")
@@ -221,6 +229,7 @@ fn start_turnless_session(
     })
     .to_string();
     let out = Command::new("curl")
+        .args(["--disable", "--noproxy", "*"])
         .arg("-fsS")
         .arg("-X")
         .arg("POST")
@@ -344,6 +353,12 @@ async fn capture_product(
                 let rows=nodes.into_iter().filter(|n| n.id.is_some() || n.text.is_some()).map(|n| json!({"id":n.id,"bounds":rect(n.bounds),"clip":rect(n.clip),"text_node":n.text.is_some()})).collect::<Vec<_>>();
                 (win.observe_render_image().expect("actual Metal frame"),rows)
             }).expect("read Metal and accessibility geometry");
+            if stage == "host-two" {
+                assert!(
+                    rows.iter().any(|node| node["id"] == "bots-composer-card"),
+                    "second host capture must show the real bot composer at {width}"
+                );
+            }
             for p in bytes.chunks_exact_mut(4) {
                 p.swap(0, 2);
             }
@@ -459,6 +474,15 @@ pub fn run() {
         let result = Command::new(std::env::current_exe().expect("journey executable"))
             .arg("--isolated-client")
             .env("HOME", &root)
+            .env("AFDESK_HOME", &root)
+            .env("AF_DESK_HOME", &root)
+            .env("CODEDEN_HOME", root.join(".codeden"))
+            .env("XDG_CONFIG_HOME", root.join(".config"))
+            .env("XDG_DATA_HOME", root.join(".local/share"))
+            .env("XDG_STATE_HOME", root.join(".local/state"))
+            .env("XDG_CACHE_HOME", root.join(".cache"))
+            .env("NO_PROXY", "127.0.0.1,localhost,::1")
+            .env("no_proxy", "127.0.0.1,localhost,::1")
             .status()
             .expect("start isolated client journey");
         assert!(result.success(), "isolated client journey: {result}");
@@ -470,8 +494,9 @@ pub fn run() {
 
     let root_s2 = root.join("server2");
     std::fs::create_dir_all(&root_s2).expect("create server2 root");
-    let token_s2 = format!("af-1242-gpui-token-s2-{nanos}");
+    let token_s2 = token.clone();
     let (base_url_s2, server2_guard) = start_isolated_desk_server(&root_s2, &token_s2, 0);
+    assert_ne!(base_url, base_url_s2);
     let server2_guard = Arc::new(Mutex::new(Some(server2_guard)));
 
     let panic_server_guard = Arc::clone(&server_guard);
@@ -934,11 +959,18 @@ pub fn run() {
                     .block_on(client_flow.list_bot_messages(&bot_b_id))
                     .expect("list Bot B messages before unloaded room guard")
                     .len();
-                let room_msgs_before_room_guard = runtime_flow
-                    .block_on(client_flow.get_room(&room_id))
-                    .expect("get room before unloaded room guard")
-                    .messages
-                    .len();
+                let room_request = "미로딩 방 지연 제출 초안";
+                let room_receipts = || {
+                    let detail = runtime_flow
+                        .block_on(client_flow.get_room(&room_id))
+                        .expect("get room receipt counts");
+                    let matching = detail.messages.iter().filter(|message| {
+                        message.sender_role == "user" && message.content.contains(room_request)
+                    }).count();
+                    (detail.messages.len(), matching)
+                };
+                let before_room_guard = room_receipts();
+                assert_eq!(before_room_guard.1, 0);
 
                 app_entity
                     .update(cx, |app, cx| {
@@ -959,7 +991,7 @@ pub fn run() {
                 set_bots_draft(
                     cx,
                     &app_entity,
-                    "미로딩 방 지연 제출 초안",
+                    room_request,
                     Some(make_attachment(&root_flow, "room-unloaded.txt")),
                 );
                 app_entity
@@ -984,7 +1016,8 @@ pub fn run() {
                     "unloaded room submit must surface explicit block message"
                 );
                 let (unloaded_kept_text, unloaded_kept_files) = read_bots_draft(cx, &app_entity);
-                assert_eq!(unloaded_kept_text, "미로딩 방 지연 제출 초안");
+                assert_eq!(room_receipts(), before_room_guard, "unloaded room must receive nothing");
+                assert_eq!(unloaded_kept_text, room_request);
                 assert_eq!(unloaded_kept_files, vec!["room-unloaded.txt".to_string()]);
                 assert_eq!(
                     runtime_flow
@@ -1047,7 +1080,8 @@ pub fn run() {
                     "removed active room must not fall back to selected bot"
                 );
                 let (removed_kept_text, removed_kept_files) = read_bots_draft(cx, &app_entity);
-                assert_eq!(removed_kept_text, "미로딩 방 지연 제출 초안");
+                assert_eq!(room_receipts(), before_room_guard, "removed room must receive nothing");
+                assert_eq!(removed_kept_text, room_request);
                 assert_eq!(removed_kept_files, vec!["room-unloaded.txt".to_string()]);
                 assert_eq!(
                     runtime_flow
@@ -1073,29 +1107,13 @@ pub fn run() {
                 app_entity.update(cx, |app, cx| {
                     app.bots_pane.update(cx, |pane, cx| pane.trigger_submit(cx));
                 }).expect("submit to hydrated room");
-                let room_send_deadline = Instant::now() + Duration::from_secs(10);
-                let mut room_received = false;
-                while Instant::now() < room_send_deadline {
-                    let detail = runtime_flow
-                        .block_on(client_flow.get_room(&room_id))
-                        .expect("poll room messages after hydrated submit");
-                    if detail.messages.len() > room_msgs_before_room_guard
-                        && detail
-                            .messages
-                            .iter()
-                            .any(|m| m.content.contains("미로딩 방 지연 제출 초안"))
-                    {
-                        room_received = true;
-                        break;
-                    }
-                    cx.background_executor()
-                        .timer(Duration::from_millis(50))
-                        .await;
-                }
-                assert!(
-                    room_received,
-                    "hydrated room submit must deliver preserved draft to real server room"
-                );
+                wait_for_ui(cx, &app_entity, "hydrated room delivery acknowledged", |cx| {
+                    room_receipts().1 > 0 && app_entity.read_with(cx, |app, cx| {
+                        app.bots_pane.read(cx).pending_room_request(&room_id).is_none()
+                    }).expect("read hydrated room pending request")
+                }).await;
+                settle_and_draw(cx, any_win).await;
+                assert_eq!(room_receipts().1, 1, "hydrated room must receive draft exactly once");
                 assert_eq!(
                     runtime_flow
                         .block_on(client_flow.list_bot_messages(&bot_a_id))
@@ -1445,21 +1463,33 @@ pub fn run() {
                     bot_a_msgs_after_handoff_send, bot_a_msgs_before_handoff_send,
                     "handoff submit leaked to stale DeskApp::active_bot_id (Bot A)"
                 );
+                let refresh_requested = Instant::now();
+                backend_flow.refresh_bots();
+                wait_for_ui(cx, &app_entity, "post-handoff roster applied", |cx| {
+                    app_entity.read_with(cx, |app, _| {
+                        app.bot_roster_snapshot_at.is_some_and(|at| at >= refresh_requested)
+                    }).expect("read post-handoff roster timestamp")
+                }).await;
+                app_entity.read_with(cx, |app, cx| {
+                    let pane = app.bots_pane.read(cx);
+                    assert_eq!(pane.selected_bot_id(), Some(bot_b_id.as_str()), "refresh must retain the handoff target");
+                    assert_eq!(app.active_bot_id.as_deref(), Some(bot_b_id.as_str()));
+                    assert_eq!(app.current_bots_draft_target_key(cx), Some(DraftTargetKey::Bot(bot_b_id.clone())));
+                }).expect("post-send roster refresh preserves Bot B selection");
                 set_bots_draft(
                     cx,
                     &app_entity,
                     "봇 B 기존 초안",
                     Some(make_attachment(&root_flow, "bot-b.txt")),
                 );
-                settle_and_draw(cx, any_win).await;
-
                 app_entity
                     .update(cx, |app, cx| {
                         app.bots_pane.update(cx, |pane, cx| {
+                            assert_eq!(pane.selected_bot_id(), Some(bot_b_id.as_str()));
                             pane.clear_selection(cx);
                         });
                     })
-                    .expect("deselect bots_pane while bots exist and active_bot_id is Bot A");
+                    .expect("deselect bots_pane while bots exist and active_bot_id is Bot B");
                 settle_and_draw(cx, any_win).await;
                 let (
                     deselect_active_bot,
@@ -1481,7 +1511,7 @@ pub fn run() {
                         )
                     })
                     .expect("read deselected state");
-                assert_eq!(deselect_active_bot.as_deref(), Some(bot_a_id.as_str()));
+                assert_eq!(deselect_active_bot.as_deref(), Some(bot_b_id.as_str()));
                 assert!(deselect_bots_len >= 2);
                 assert_eq!(deselect_selected_bot, None);
                 assert_eq!(deselect_room, None);
@@ -1655,6 +1685,9 @@ pub fn run() {
                     .timer(Duration::from_millis(120))
                     .await;
                 settle_and_draw(cx, any_win).await;
+                app_entity.read_with(cx, |app, cx| {
+                    assert_eq!(app.bots_pane.read(cx).selected_bot_id(), Some(bot_a_id.as_str()));
+                }).expect("Bot A still selected after late ServerReady and redraw");
                 let (recon_b_text, recon_b_files) = read_thread_draft(cx, &app_entity);
                 assert_eq!(
                     recon_b_text, "전송 중 작성한 2차 초안",
@@ -1699,6 +1732,16 @@ pub fn run() {
                 .await;
                 settle_and_draw(cx, any_win).await;
 
+                #[cfg(feature = "gallery-observe")]
+                capture_product(cx, &app_entity, any_win, "host-one").await;
+                app_entity.update(cx, |app, cx| {
+                    app.bots_pane.update(cx, |pane, cx| {
+                        pane.room_paging_by_room.entry(room_id.clone()).or_default().has_more = true;
+                        pane.set_error(Some("서버 1 방 기록을 더 불러올 수 없어요.".to_string()), cx);
+                        assert!(pane.room_paging_by_room.contains_key(&room_id));
+                        assert!(pane.error_message().is_some());
+                    });
+                }).expect("prime server 1 room paging and error state");
                 let gen_before_s2 = backend_flow.connection_generation();
                 connect_like_production(&backend_flow, client_s2_flow.clone());
                 wait_for_ui(cx, &app_entity, "host switch to server 2 hydration", |cx| {
@@ -1730,10 +1773,10 @@ pub fn run() {
                 assert_eq!(s2_diag.3, CenterMode::WorkspaceEmpty);
                 let (s2_kept_a_bot, s2_thread_locked) = app_entity
                     .read_with(cx, |app, cx| {
-                        (
-                            app.bots_pane.read(cx).has_bot(&bot_a_id),
-                            app.thread_pane.read(cx).draft_scope_locked,
-                        )
+                        let pane = app.bots_pane.read(cx);
+                        assert!(!pane.room_paging_by_room.contains_key(&room_id), "server 1 room paging leaked to server 2");
+                        assert!(pane.error_message().is_none(), "server 1 room error leaked to server 2");
+                        (pane.has_bot(&bot_a_id), app.thread_pane.read(cx).draft_scope_locked)
                     })
                     .expect("read server 2 roster reset");
                 assert!(!s2_kept_a_bot, "server 1 bot roster stayed visible on server 2");
@@ -1757,6 +1800,8 @@ pub fn run() {
                     s2_home_files.is_empty(),
                     "Server 1 attachment leaked into Server 2 Home: {s2_home_files:?}"
                 );
+                set_thread_draft(cx, &app_entity, "서버 2 홈 초안", Some(make_attachment(&root_flow, "s2-home.txt")));
+                assert_eq!(read_thread_draft(cx, &app_entity), ("서버 2 홈 초안".to_owned(), vec!["s2-home.txt".to_owned()]));
 
                 backend_flow.refresh_bots();
                 let _ = ui_tx_flow.try_send(BackendMsg::SelectBot(bot_s2_id.clone()));
@@ -1783,6 +1828,10 @@ pub fn run() {
                     "Server 1 bot attachment leaked into Server 2 bot: {s2_bot_files:?}"
                 );
 
+                set_bots_draft(cx, &app_entity, "서버 2 봇 초안", Some(make_attachment(&root_flow, "s2-bot.txt")));
+                assert_eq!(read_bots_draft(cx, &app_entity), ("서버 2 봇 초안".to_owned(), vec!["s2-bot.txt".to_owned()]));
+                #[cfg(feature = "gallery-observe")]
+                capture_product(cx, &app_entity, any_win, "host-two").await;
                 let gen_before_s1_return = backend_flow.connection_generation();
                 connect_like_production(&backend_flow, client_flow.clone());
                 wait_for_ui(cx, &app_entity, "return to server 1 hydration", |cx| {
@@ -1808,6 +1857,8 @@ pub fn run() {
                 })
                 .await;
                 settle_and_draw(cx, any_win).await;
+                #[cfg(feature = "gallery-observe")]
+                capture_product(cx, &app_entity, any_win, "host-return").await;
                 let (s1_return_b_text, s1_return_b_files) = read_thread_draft(cx, &app_entity);
                 assert_eq!(
                     s1_return_b_text, "전송 중 작성한 2차 초안",
@@ -1986,6 +2037,11 @@ pub fn run() {
                 .await;
                 settle_and_draw(cx, any_win).await;
 
+                assert_eq!(
+                    read_thread_draft(cx, &app_entity),
+                    ("최초 홈 초안".to_owned(), vec!["home-first.txt".to_owned()]),
+                    "returning from server 2 must restore server 1 Home"
+                );
                 set_thread_draft(cx, &app_entity, "", None);
                 settle_and_draw(cx, any_win).await;
                 let final_snapshot = runtime_flow
@@ -2050,6 +2106,20 @@ pub fn run() {
                     })
                     .expect("read ambiguous details");
                 assert_eq!(ambig_content, "배포 상태 확인해 줘");
+                for (text, file) in [("다음 요청", None), ("", Some("next-request.txt"))] {
+                    set_thread_draft(cx, &app_entity, text, file.map(|name| make_attachment(&root_flow, name)));
+                    app_entity.update(cx, |app, cx| {
+                        app.apply_target_suggestion(cx);
+                        assert!(app.pending_target_suggestion.is_some());
+                        assert!(app.home_project_target_slot.lock().expect("target").is_none());
+                        assert!(matches!(&app.home_project_request_state,
+                            HomeProjectRequestUiState::Ambiguous { binding_id, confirming_project_id: None, .. }
+                            if binding_id == &ambig_binding_id));
+                    }).expect("keep target and pending request while a new draft exists");
+                    assert_eq!(read_thread_draft(cx, &app_entity),
+                        (text.to_owned(), file.map(str::to_owned).into_iter().collect()));
+                }
+                set_thread_draft(cx, &app_entity, "", None);
 
                 app_entity
                     .update(cx, |app, cx| {
@@ -2090,12 +2160,11 @@ pub fn run() {
                 #[cfg(feature = "gallery-observe")]
                 capture_product(cx, &app_entity, any_win, "ambiguous").await;
 
-                let _ = ui_tx_flow.try_send(BackendMsg::ConfirmHomeProjectCandidate(
-                    ambig_cand_id.clone(),
-                ));
-                let _ = ui_tx_flow.try_send(BackendMsg::ConfirmHomeProjectCandidate(
-                    ambig_cand_id.clone(),
-                ));
+                for _ in 0..2 {
+                    ui_tx_flow.try_send(BackendMsg::ConfirmHomeProjectCandidate(
+                        ambig_cand_id.clone(),
+                    )).expect("queue both explicit confirmations");
+                }
                 wait_for_ui(cx, &app_entity, "explicit confirm Delivered", |cx| {
                     app_entity
                         .read_with(cx, |app, _| {
@@ -2107,25 +2176,46 @@ pub fn run() {
                         .expect("read delivered state")
                 })
                 .await;
-                app_entity
+                let delivered_session = app_entity
                     .read_with(cx, |app, _| match &app.home_project_request_state {
                         HomeProjectRequestUiState::Delivered {
                             binding_id,
                             project_id,
                             content,
+                            session_id,
                             ..
                         } => {
                             assert_eq!(binding_id, &ambig_binding_id);
                             assert_eq!(project_id, &ambig_cand_id);
                             assert_eq!(content, "배포 상태 확인해 줘");
+                            session_id.clone()
                         }
                         other => panic!("expected Delivered after explicit confirm, got {other:?}"),
                     })
                     .expect("verify delivered payload");
-                let _ = ui_tx_flow.try_send(BackendMsg::ConfirmHomeProjectCandidate(
-                    ambig_cand_id.clone(),
-                ));
+                app_entity.update(cx, |app, cx| {
+                    let slot = Arc::clone(&app.session_slot);
+                    app.handle_backend_msg(
+                        BackendMsg::ConfirmHomeProjectCandidate(ambig_cand_id.clone()),
+                        &slot,
+                        cx,
+                    );
+                    assert!(matches!(&app.home_project_request_state,
+                        HomeProjectRequestUiState::Delivered { session_id, .. }
+                        if session_id == &delivered_session));
+                }).expect("process a third confirmation after delivery");
                 settle_and_draw(cx, any_win).await;
+                let receipt = runtime_flow
+                    .block_on(client_flow.get_session_snapshot(&delivered_session, None))
+                    .expect("read actual target project after repeated confirmations");
+                assert_eq!(receipt.session.project_id.as_deref(), Some(ambig_cand_id.as_str()));
+                assert_eq!(
+                    receipt.items.iter().filter(|record| matches!(&record.item,
+                        desk_protocol::Item::UserMessage(message) if message.input.text == ambig_content
+                    )).count(),
+                    1,
+                    "three confirmations must deliver exactly one project request"
+                );
 
                 app_entity
                     .update(cx, |app, cx| {
@@ -2191,18 +2281,39 @@ pub fn run() {
                         });
                     })
                     .expect("type new draft before detach");
-                let _ = ui_tx_flow.try_send(BackendMsg::SelectHomeProjectTarget(None));
-                wait_for_ui(cx, &app_entity, "detach keeps user new draft intact", |cx| {
-                    app_entity
-                        .read_with(cx, |app, cx| {
-                            matches!(&app.home_project_request_state, HomeProjectRequestUiState::Ambiguous { content, .. } if content == "세 번째 요청")
-                                && app.thread_pane.read(cx).composer.text() == "사용자 새 초안"
-                        })
-                        .expect("read new draft preserved")
-                })
-                .await;
-                app_entity.update(cx, |app,cx| app.thread_pane.update(cx,|pane,cx| pane.trigger_send(cx))).expect("try a new send while retained request is unresolved");
-                wait_for_ui(cx, &app_entity, "old request and new draft both survive attempted replacement", |cx| app_entity.read_with(cx,|app,cx| matches!(&app.home_project_request_state, HomeProjectRequestUiState::Ambiguous { content, .. } if content == "세 번째 요청") && app.thread_pane.read(cx).composer.text()=="사용자 새 초안").expect("both requests intact")).await;
+                let home_sid = app_entity.read_with(cx, |app, _| app.orchestrator_session_id.clone())
+                    .expect("read active Home").expect("active Home before blocked send");
+                let target_turns = || [&home_sid, &delivered_session].map(|id| {
+                    runtime_flow.block_on(client_flow.get_session_snapshot(id, None))
+                        .expect("read actual Home and project turns").turns.len()
+                });
+                let turns_before_replacement = target_turns();
+                let retained_request = app_entity.update(cx, |app, cx| {
+                    let retained = app.home_project_request_state.clone();
+                    assert!(matches!(&retained,
+                        HomeProjectRequestUiState::Ambiguous { content, .. } if content == "세 번째 요청"
+                    ));
+                    let slot = Arc::clone(&app.session_slot);
+                    app.handle_backend_msg(BackendMsg::SelectHomeProjectTarget(None), &slot, cx);
+                    assert_eq!(app.home_project_request_state, retained);
+                    assert_eq!(app.thread_pane.read(cx).composer.text(), "사용자 새 초안");
+                    app.action_notice = None;
+                    app.thread_pane.update(cx, |pane, cx| pane.trigger_send(cx));
+                    retained
+                }).expect("process detach before trying a new send with a retained request");
+                let blocked_notice = crate::project_home_confirm::PreSendReadiness::ResolvePreviousRequest
+                    .notice_message().expect("notice for blocked replacement");
+                wait_for_ui(cx, &app_entity, "attempted replacement blocked", |cx| {
+                    app_entity.read_with(cx, |app, _| {
+                        app.action_notice.as_ref().is_some_and(|(notice, error)| *error && notice == blocked_notice)
+                    }).expect("read blocked replacement notice")
+                }).await;
+                app_entity.read_with(cx, |app, cx| {
+                    assert_eq!(app.home_project_request_state, retained_request);
+                    assert_eq!(app.thread_pane.read(cx).composer.text(), "사용자 새 초안");
+                }).expect("old request and new draft both survive attempted replacement");
+                settle_and_draw(cx, any_win).await;
+                assert_eq!(target_turns(), turns_before_replacement, "blocked replacement must reach neither Home nor project");
                 ui_tx_flow.try_send(BackendMsg::DismissHomeProjectRequest).expect("dismiss the retained request");
                 wait_for_ui(cx, &app_entity, "cancel retained request without touching new draft", |cx| {
                     app_entity.read_with(cx, |app,cx| app.home_project_request_state == HomeProjectRequestUiState::Idle && app.thread_pane.read(cx).composer.text() == "사용자 새 초안").expect("old request dismissed independently")
@@ -2563,11 +2674,24 @@ pub fn run() {
                 narrow_backend.shutdown();
                 println!("NARROW_900X640_COMPOSER_AND_AMBIGUOUS_BANNER_VERIFIED");
 
+                let outage_generation = backend_flow.connection_generation();
+                let client_flow = DeskClient::new(client_flow.config().clone()).expect("fresh outage client");
+                connect_like_production(&backend_flow, client_flow.clone());
+                wait_for_ui(cx, &app_entity, "real connection after injected disconnect", |cx| {
+                    app_entity.read_with(cx, |app, cx| {
+                        let generation = app.backend.connection_generation();
+                        generation > outage_generation && app.surface_state.connection.connected
+                            && app.thread_pane.read(cx).send_connection() == Some(generation)
+                            && app.has_project(&project_id_flow)
+                    }).expect("fresh server snapshot before outage")
+                }).await;
                 ui_tx_flow.try_send(BackendMsg::SelectRoom(room_id.clone())).expect("select room for transport outage");
                 wait_for_ui(cx, &app_entity, "live sendable room before outage", |cx| app_entity.read_with(cx, |app,cx| {
                     let pane = app.bots_pane.read(cx);
-                    pane.active_room_id() == Some(room_id.as_str()) && !pane.is_input_disabled()
+                    app.surface_state.connection.connected
+                        && pane.active_room_id() == Some(room_id.as_str()) && !pane.is_input_disabled()
                 }).expect("room selection")).await;
+                runtime_flow.block_on(client_flow.get_room(&room_id)).expect("room reachable before shutting server down");
                 drop(server_guard_exit.lock().expect("server process").take().expect("running server"));
                 assert!(runtime_flow.block_on(client_flow.get_room(&room_id)).is_err(), "server must really be offline");
                 wait_for_ui(cx, &app_entity, "actual transport closes before queueing", |cx| app_entity.read_with(cx, |app,_| !app.surface_state.connection.connected).expect("offline surface")).await;
@@ -2599,8 +2723,44 @@ pub fn run() {
                     }
                 }).expect("activate the visible retry button twice");
                 wait_for_ui(cx, &app_entity, "deduplicated retry reaches server", |cx| delivered_count() == 1 && app_entity.read_with(cx, |app,cx| app.bots_pane.read(cx).pending_room_request(&room_id).is_none()).expect("saved request consumed")).await;
-                assert_eq!(delivered_count(), 1);
+                cx.background_executor().timer(Duration::from_millis(250)).await;
+                assert_eq!(delivered_count(), 1, "a delayed second retry must not deliver twice");
                 println!("REAL_ROOM_OUTAGE_RETRY verified: no auto-send; double retry delivered once");
+
+                set_bots_draft(cx, &app_entity, "이전 계정 방 초안", Some(make_attachment(&root_flow, "private-room.txt")));
+                assert_eq!(read_bots_draft(cx, &app_entity), ("이전 계정 방 초안".to_owned(), vec!["private-room.txt".to_owned()]));
+                let previous_generation = backend_flow.connection_generation();
+                let previous_scope = backend_flow.draft_connection_scope(previous_generation).expect("original account scope");
+                drop(server_guard_exit.lock().expect("server process").take().expect("server before token rotation"));
+                let replacement_token = format!("af-1242-new-account-{nanos}");
+                let (same_url, rotated) = start_isolated_desk_server(&root_flow, &replacement_token, port);
+                *server_guard_exit.lock().expect("server process") = Some(rotated);
+                let replacement = DeskClient::new(
+                    DeskConfig::new(same_url, replacement_token).expect("replacement account config")
+                ).expect("replacement client");
+                assert_eq!(replacement.config().base_url(), client_flow.config().base_url());
+                runtime_flow.block_on(replacement.get_room(&room_id)).expect("same room under replacement account");
+                assert!(runtime_flow.block_on(client_flow.get_room(&room_id)).is_err(), "old token must no longer read this room");
+                connect_like_production(&backend_flow, replacement);
+                wait_for_ui(cx, &app_entity, "new account connected on the same URL", |cx| {
+                    app_entity.read_with(cx, |app, cx| {
+                        let generation = app.backend.connection_generation();
+                        generation > previous_generation
+                            && app.thread_pane.read(cx).send_connection() == Some(generation)
+                            && app.surface_state.connection.connected
+                            && app.has_project(&project_id_flow)
+                    }).expect("new account connection state")
+                }).await;
+                let next_scope = backend_flow.draft_connection_scope(backend_flow.connection_generation()).expect("replacement account scope");
+                assert_ne!(previous_scope, next_scope, "account rotation must split draft ownership");
+                ui_tx_flow.try_send(BackendMsg::SelectRoom(room_id.clone())).expect("re-open same room under replacement account");
+                wait_for_ui(cx, &app_entity, "same room hydrated under replacement account", |cx| {
+                    app_entity.read_with(cx, |app, cx| {
+                        let pane = app.bots_pane.read(cx);
+                        pane.active_room_id() == Some(room_id.as_str()) && !pane.is_input_disabled()
+                    }).expect("room after account change")
+                }).await;
+                assert_eq!(read_bots_draft(cx, &app_entity), (String::new(), Vec::new()), "old account room draft leaked on the same URL");
                 backend_flow.shutdown();
                 if let Ok(mut guard) = server_guard_exit.lock() {
                     drop(guard.take());

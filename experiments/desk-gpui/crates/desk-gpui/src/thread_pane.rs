@@ -1840,6 +1840,36 @@ struct SavedComposer {
     project: Option<String>,
 }
 
+fn detach_restored_files(working: &mut Vec<ComposerAttachment>, files: &[ComposerAttachment]) {
+    working.retain(|kept| !files.iter().any(|file| file.path == kept.path));
+}
+
+impl SendOutbox {
+    fn forget_restored_send(&mut self, id: u64, working: &mut Vec<ComposerAttachment>) {
+        if let Some(entry) = self.entries.remove(&id) {
+            detach_restored_files(working, &entry.intent.content.files);
+        }
+    }
+
+    fn verified_connection(&self, ready: bool, locked: bool) -> Option<u64> {
+        (ready && !locked).then_some(self.generation)
+    }
+
+    fn take_saved_input(
+        &self,
+        ready: bool,
+        locked: bool,
+        inputs: &mut std::collections::BTreeMap<Origin, SavedComposer>,
+        order: &mut std::collections::VecDeque<Origin>,
+    ) -> Option<SavedComposer> {
+        self.verified_connection(ready, locked)?;
+        let origin = self.active.as_ref()?;
+        let saved = inputs.remove(origin)?;
+        order.retain(|key| key != origin);
+        Some(saved)
+    }
+}
+
 pub struct ThreadPane {
     pub focus_handle: FocusHandle,
     pub theme_mode: ThemeMode,
@@ -1995,7 +2025,7 @@ impl ThreadPane {
             chat: Chat::New(id),
         };
         if !self.new_task_draft
-            || !self.send_ready
+            || self.send_connection().is_none()
             || self
                 .saved_inputs
                 .get(&origin)
@@ -3014,7 +3044,35 @@ impl ThreadPane {
     }
 
     pub fn send_connection(&self) -> Option<u64> {
-        self.send_ready.then_some(self.outbox.generation)
+        self.outbox
+            .verified_connection(self.send_ready, self.draft_scope_locked)
+    }
+
+    pub(crate) fn set_draft_scope_locked(&mut self, locked: bool) {
+        let was_locked = self.draft_scope_locked;
+        self.draft_scope_locked = locked;
+        if was_locked && !locked {
+            self.restore_selected_input();
+        }
+    }
+
+    fn restore_selected_input(&mut self) {
+        if self.composer.is_composing()
+            || !self.composer.text().is_empty()
+            || !self.pending_attachments.is_empty()
+        {
+            return;
+        }
+        if let Some(saved) = self.outbox.take_saved_input(
+            self.send_ready,
+            self.draft_scope_locked,
+            &mut self.saved_inputs,
+            &mut self.saved_inputs_order,
+        ) {
+            self.composer = saved.composer;
+            self.pending_attachments = saved.files;
+            self.draft_project = saved.project;
+        }
     }
 
     pub fn suspend_send(&mut self) {
@@ -3063,17 +3121,8 @@ impl ThreadPane {
         self.composer_drag.end_drag();
         self.expanded_send_files = None;
         if self.outbox.active.is_none() {
-            if self.composer.text().is_empty()
-                && self.pending_attachments.is_empty()
-                && let Some(key) = next.as_ref()
-                && let Some(saved) = self.saved_inputs.remove(key)
-            {
-                self.saved_inputs_order.retain(|o| o != key);
-                self.composer = saved.composer;
-                self.pending_attachments = saved.files;
-                self.draft_project = saved.project;
-            }
             self.outbox.active = next;
+            self.restore_selected_input();
             return;
         }
         let composer = std::mem::take(&mut self.composer);
@@ -3112,15 +3161,8 @@ impl ThreadPane {
                 }
             }
         }
-        if let Some(key) = next.as_ref()
-            && let Some(saved) = self.saved_inputs.remove(key)
-        {
-            self.saved_inputs_order.retain(|o| o != key);
-            self.composer = saved.composer;
-            self.pending_attachments = saved.files;
-            self.draft_project = saved.project;
-        }
         self.outbox.active = next;
+        self.restore_selected_input();
     }
 
     pub fn sending(&self) -> bool {
@@ -4051,7 +4093,7 @@ impl ThreadPane {
     }
 
     pub fn can_send(&self) -> bool {
-        self.send_ready
+        self.send_connection().is_some()
             && (self.controls_ready() || self.new_task_draft)
             && self.model_picker.selection_available()
     }
@@ -4072,7 +4114,8 @@ impl ThreadPane {
     }
 
     pub(crate) fn forget_restored_send(&mut self, id: u64) {
-        self.outbox.entries.remove(&id);
+        self.outbox
+            .forget_restored_send(id, &mut self.working_last_attachments);
     }
 
     pub fn finish_send(
@@ -4127,13 +4170,7 @@ impl ThreadPane {
         }
         if let Some(intent) = &active {
             if failed {
-                self.working_last_attachments.retain(|kept| {
-                    !intent
-                        .content
-                        .files
-                        .iter()
-                        .any(|file| file.path == kept.path)
-                });
+                detach_restored_files(&mut self.working_last_attachments, &intent.content.files);
                 self.reset_working_tracking();
                 self.apply_a2ui_send_outcome(true, intent.content.text.as_ref());
             } else {
@@ -4697,7 +4734,7 @@ impl ThreadPane {
     }
 
     pub(crate) fn trigger_send(&mut self, cx: &mut Context<Self>) {
-        if self.send_held_by_modal || self.is_session_archived() {
+        if self.draft_scope_locked || self.send_held_by_modal || self.is_session_archived() {
             return;
         }
         if let Some(parsed) = parse_side_chat_draft(self.composer.text()) {
@@ -12958,6 +12995,88 @@ mod tests {
         let all_closed = vec![make("c1", "verified_done"), make("c2", "dropped_by_user")];
         assert!(filter_displayed_work_items(&all_closed, false).is_empty());
         assert_eq!(filter_displayed_work_items(&all_closed, true).len(), 2);
+    }
+
+    fn draft_file(name: &str) -> ComposerAttachment {
+        ComposerAttachment {
+            path: PathBuf::from(name),
+            name: name.to_owned(),
+            size_bytes: 1,
+            kind: crate::composer::ComposerAttachmentKind::Image,
+            media_type: "image/png".to_string(),
+        }
+    }
+
+    #[test]
+    fn restored_send_detaches_only_its_own_files_from_working_cleanup() {
+        let mut outbox = SendOutbox::default();
+        outbox.active = Some(Origin {
+            server: Arc::from("a"),
+            chat: Chat::Existing(Arc::from("s")),
+        });
+        let restored = draft_file("clipboard-restored.png");
+        let unrelated = draft_file("clipboard-unrelated.png");
+        let mut working = vec![restored.clone(), unrelated.clone()];
+        let intent = outbox
+            .capture(Arc::new(SendContent {
+                text: "이전 초안".into(),
+                files: vec![restored],
+                start: None,
+                model_selection: None,
+            }))
+            .unwrap();
+        outbox.finish(intent.id, Some(SendFailure::Rejected("blocked".into())));
+        outbox.forget_restored_send(intent.id, &mut working);
+        assert!(outbox.entries.is_empty());
+        assert_eq!(working, vec![unrelated]);
+    }
+
+    #[test]
+    fn locked_scope_preserves_saved_input_until_verified_and_blocks_send_connection() {
+        let mut outbox = SendOutbox::default();
+        outbox.generation = 5;
+        let origin = Origin {
+            server: Arc::from("a"),
+            chat: Chat::Existing(Arc::from("s")),
+        };
+        outbox.active = Some(origin.clone());
+        let mut composer = ComposerBuffer::new();
+        composer.replace_text_in_range(None, "확인 후 복구");
+        let saved = SavedComposer {
+            composer,
+            files: vec![draft_file("clipboard-held.png")],
+            project: Some("p".into()),
+        };
+        let mut inputs = std::collections::BTreeMap::from([(origin.clone(), saved)]);
+        let mut order = std::collections::VecDeque::from([origin.clone()]);
+        for (ready, locked) in [(true, true), (false, false)] {
+            assert_eq!(outbox.verified_connection(ready, locked), None);
+            assert!(
+                outbox
+                    .take_saved_input(ready, locked, &mut inputs, &mut order)
+                    .is_none()
+            );
+            assert_eq!(order.front(), Some(&origin));
+            assert!(inputs.contains_key(&origin));
+        }
+        outbox.active = Some(Origin {
+            server: Arc::from("b"),
+            chat: origin.chat.clone(),
+        });
+        assert!(
+            outbox
+                .take_saved_input(true, false, &mut inputs, &mut order)
+                .is_none()
+        );
+        outbox.active = Some(origin);
+        assert_eq!(outbox.verified_connection(true, false), Some(5));
+        let restored = outbox
+            .take_saved_input(true, false, &mut inputs, &mut order)
+            .unwrap();
+        assert_eq!(restored.composer.text(), "확인 후 복구");
+        assert_eq!(restored.files, vec![draft_file("clipboard-held.png")]);
+        assert_eq!(restored.project.as_deref(), Some("p"));
+        assert!(inputs.is_empty() && order.is_empty());
     }
 
     #[test]

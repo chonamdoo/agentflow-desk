@@ -1428,6 +1428,7 @@ struct SubmittedDraft {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct BotPromptTicket {
     pub request: u64,
+    pub generation: u64,
     pub scope: Arc<str>,
 }
 
@@ -1740,6 +1741,16 @@ fn set_composer_text(composer: &mut ComposerBuffer, value: &str) {
     composer.clear();
     if !value.is_empty() {
         composer.replace_text_in_range(None, value);
+    }
+}
+
+fn append_bot_handoff(composer: &mut ComposerBuffer, prefill: &str) {
+    let existing = composer.text();
+    if existing.trim().is_empty() {
+        set_composer_text(composer, prefill);
+    } else {
+        let text = format!("{existing}\n\n{prefill}");
+        set_composer_text(composer, &text);
     }
 }
 
@@ -2315,13 +2326,27 @@ struct BotWorkingTurnState {
     phase_label: Option<String>,
 }
 
+fn restore_failed_bot_draft(
+    submitted: SubmittedDraft,
+    composer: &mut ComposerBuffer,
+    attachments: &mut Vec<ComposerAttachment>,
+    retries: &mut HashMap<ScopedDraftOwnerKey, SubmittedDraft>,
+) {
+    if !composer.text().is_empty() || composer.is_composing() || !attachments.is_empty() {
+        retries.insert(submitted.bot.clone(), submitted);
+        return;
+    }
+    set_composer_text(composer, &submitted.text);
+    *attachments = submitted.attachments;
+}
+
 type BotRetryAttachments = HashMap<ScopedDraftOwnerKey, Vec<ComposerAttachment>>;
 
 fn bot_retry_key(scope: &DraftConnectionScope, bot_id: &str) -> ScopedDraftOwnerKey {
     ScopedDraftOwnerKey::new(scope.clone(), None, DraftTargetKey::Bot(bot_id.to_string()))
 }
 
-fn failed_bot_in_scope(
+fn bot_in_scope(
     in_flight: Option<ScopedDraftOwnerKey>,
     scope: &DraftConnectionScope,
 ) -> Option<String> {
@@ -2580,6 +2605,8 @@ pub struct BotsPane {
     composer_drafts: crate::project_home_starters::IsolatedDraftStore,
     pending_bot_prompts: HashMap<u64, SubmittedDraft>,
     next_bot_prompt: u64,
+    bot_prompt_generation: u64,
+    failed_bot_drafts: HashMap<ScopedDraftOwnerKey, SubmittedDraft>,
     bot_turn_request: HashMap<String, u64>,
     last_working_attachments_by_bot: BotRetryAttachments,
     cursor_blink: CursorBlink,
@@ -2771,6 +2798,8 @@ impl BotsPane {
             composer_drafts: crate::project_home_starters::IsolatedDraftStore::empty(),
             pending_bot_prompts: HashMap::new(),
             next_bot_prompt: 0,
+            bot_prompt_generation: 0,
+            failed_bot_drafts: HashMap::new(),
             bot_turn_request: HashMap::new(),
             last_working_attachments_by_bot: HashMap::new(),
             cursor_blink: CursorBlink::default(),
@@ -3198,6 +3227,7 @@ impl BotsPane {
             .retain(|(bid, _), _| bid != bot_id);
         self.quiet_watchers.remove(bot_id);
         self.working_turns_by_bot.remove(bot_id);
+        self.bot_turn_request.remove(bot_id);
         self.recovery_policies.remove(bot_id);
         self.bot_model_pref_by_bot.remove(bot_id);
         self.optimistic_bot_models.remove(bot_id);
@@ -5150,6 +5180,13 @@ impl BotsPane {
         }
     }
 
+    pub(crate) fn set_bot_prompt_generation(&mut self, generation: u64) {
+        if self.bot_prompt_generation != generation {
+            self.bot_prompt_generation = generation;
+            self.bot_turn_request.clear();
+        }
+    }
+
     pub fn on_connection_scope_changed(
         &mut self,
         next_scope: crate::project_home_starters::DraftConnectionScope,
@@ -5162,8 +5199,26 @@ impl BotsPane {
         if reset {
             self.usage = Default::default();
             self.context_panel_for = None;
-            self.bots.clear();
+            for bot in std::mem::take(&mut self.bots) {
+                self.prune_bot_caches(&bot.bot_id);
+            }
             self.bot_turn_request.clear();
+            self.transcript_lru = TranscriptLruCache::default();
+            self.bot_paging_by_bot.clear();
+            self.room_paging_by_room.clear();
+            self.room_progress_by_room.clear();
+            self.room_send_mode_by_room.clear();
+            self.room_reply_target_by_room.clear();
+            self.room_deep_drill_by_room.clear();
+            self.room_reply_picker_open = false;
+            self.room_members_editor_open = false;
+            self.room_members_editor_room_id = None;
+            self.room_members_draft_ids.clear();
+            self.error_message = None;
+            self.text_selection.borrow_mut().clear();
+            self.active_conversation_id_by_bot.clear();
+            self.tool_output_blobs.clear();
+            self.tool_output_blobs_order.clear();
             self.working_turns_by_bot.clear();
             self.quiet_watchers.clear();
             self.recovery_policies.clear();
@@ -6261,7 +6316,11 @@ impl BotsPane {
                 prompt,
                 deep_drill,
                 attachments,
-                BotPromptTicket { request, scope },
+                BotPromptTicket {
+                    request,
+                    scope,
+                    generation: self.bot_prompt_generation,
+                },
             );
         } else if let Some(fallback) = compose_prompt_with_attachments(&prompt, &attachments) {
             self.dispatch_bot_prompt(bot_id, fallback, deep_drill);
@@ -6863,39 +6922,48 @@ impl BotsPane {
         let Some(submitted) = self.pending_bot_prompts.remove(&request) else {
             return;
         };
+        let current = bot_in_scope(
+            Some(submitted.bot.clone()),
+            self.composer_drafts.current_scope(),
+        )
+        .filter(|bot_id| self.bot_turn_request.get(bot_id) == Some(&request));
+        let selected =
+            current.is_some() && self.composer_drafts.active_owner() == Some(&submitted.bot);
         let Err(err_text) = result else {
             cleanup_unreferenced_clipboard_attachments(
                 &submitted.attachments,
                 &self.pending_attachments,
                 &self.last_working_attachments_by_bot,
             );
+            if let Some(bot_id) = current {
+                self.failed_bot_drafts.remove(&submitted.bot);
+                if selected {
+                    self.error_message = None;
+                }
+                (self.callbacks.on_resync_bot)(bot_id);
+                cx.notify();
+            }
             return;
         };
         let now = self.now_ms();
-        if let Some(bot_id) = failed_bot_in_scope(
-            Some(submitted.bot.clone()),
-            self.composer_drafts.current_scope(),
-        ) && self.bot_turn_request.get(&bot_id) == Some(&request)
-            && let Some(turn) = self.working_turns_by_bot.get_mut(&bot_id)
+        if let Some(bot_id) = &current
+            && let Some(turn) = self.working_turns_by_bot.get_mut(bot_id)
             && turn.outcome.is_none()
         {
             turn.final_elapsed_ms = Some(now.saturating_sub(turn.started_at_ms));
             turn.outcome = Some(WorkingVisualState::Failed);
-            turn.error_detail = Some(err_text);
+            turn.error_detail = Some(err_text.clone());
         }
-        if submitted.owner.is_some()
-            && submitted.owner.as_ref() == self.composer_drafts.active_owner()
-        {
-            self.composer.restore_if_empty(&submitted.text);
-            if self.pending_attachments.is_empty() && !submitted.attachments.is_empty() {
-                self.pending_attachments = submitted.attachments;
-            } else {
-                cleanup_unreferenced_clipboard_attachments(
-                    &submitted.attachments,
-                    &self.pending_attachments,
-                    &self.last_working_attachments_by_bot,
-                );
-            }
+        if selected {
+            self.set_error(Some(err_text), cx);
+        }
+        if selected && submitted.owner.as_ref() == Some(&submitted.bot) {
+            restore_failed_bot_draft(
+                submitted,
+                &mut self.composer,
+                &mut self.pending_attachments,
+                &mut self.failed_bot_drafts,
+            );
         } else {
             self.park_submitted_draft(submitted);
         }
@@ -7314,13 +7382,7 @@ impl BotsPane {
         let excerpt = excerpt_for_followup(text, 220);
         let prefill = format!("[{source_bot_title} 전달]\n{excerpt}");
         self.auto_fill.mark_manual_edit(Some(&target_bot_id));
-        let existing = self.composer.text().trim().to_string();
-        let next_text = if existing.is_empty() {
-            prefill
-        } else {
-            format!("{existing}\n\n{prefill}")
-        };
-        set_composer_text(&mut self.composer, &next_text);
+        append_bot_handoff(&mut self.composer, &prefill);
         CursorBlink::touch(self, |v| &mut v.cursor_blink, cx);
         self.focus_handle.focus(window);
         cx.notify();
@@ -7668,6 +7730,7 @@ impl BotsPane {
         let send_attachments = attachments.clone();
         let is_attachment_only = outgoing.is_empty() && !attachments.is_empty();
         let retry_key = self.bot_retry_key(&bot_id);
+        self.failed_bot_drafts.remove(&retry_key);
         if let Some(prev_bot_atts) = self
             .last_working_attachments_by_bot
             .insert(retry_key.clone(), attachments.clone())
@@ -7808,12 +7871,25 @@ impl BotsPane {
             .get(bot_id)
             .map(Vec::as_slice)
             .unwrap_or(&[]);
-        let Some((send_text, is_attachment_only, retry_attachments)) = resolve_bot_retry_payload(
-            self.working_turns_by_bot.get(bot_id),
-            retry_attachments_slice,
-            messages,
-            runs,
-        ) else {
+        let retry = self
+            .failed_bot_drafts
+            .get(&retry_key)
+            .map(|draft| {
+                (
+                    draft.text.clone(),
+                    draft.text.trim().is_empty(),
+                    draft.attachments.clone(),
+                )
+            })
+            .or_else(|| {
+                resolve_bot_retry_payload(
+                    self.working_turns_by_bot.get(bot_id),
+                    retry_attachments_slice,
+                    messages,
+                    runs,
+                )
+            });
+        let Some((send_text, is_attachment_only, retry_attachments)) = retry else {
             return;
         };
         let now = self.now_ms();
@@ -25680,6 +25756,54 @@ mod tests {
     }
 
     #[test]
+    fn bot_handoff_keeps_indentation_and_trailing_whitespace() {
+        let mut composer = ComposerBuffer::default();
+        composer.replace_text_in_range(None, "    let x = 1;   \n");
+        append_bot_handoff(&mut composer, "[전달]\n내용");
+        assert_eq!(composer.text(), "    let x = 1;   \n\n\n[전달]\n내용");
+    }
+
+    #[test]
+    fn failed_bot_request_keeps_text_and_attachments_together() {
+        let bot = bot_retry_key(&DraftConnectionScope::Bound(Arc::from("a")), "bot");
+        let file = |name: &str| ComposerAttachment {
+            path: PathBuf::from(name),
+            name: name.into(),
+            size_bytes: 1,
+            kind: crate::composer::ComposerAttachmentKind::File,
+            media_type: "text/plain".into(),
+        };
+        for (text, files) in [
+            ("", vec![]),
+            ("새 글", vec![]),
+            ("", vec![file("new")]),
+            (" ", vec![]),
+        ] {
+            let mut composer = ComposerBuffer::default();
+            composer.replace_text_in_range(None, text);
+            let mut pending = files.clone();
+            let mut retries = HashMap::new();
+            let original = SubmittedDraft {
+                owner: Some(bot.clone()),
+                bot: bot.clone(),
+                text: "  이전 글".into(),
+                attachments: vec![file("old")],
+            };
+            restore_failed_bot_draft(original, &mut composer, &mut pending, &mut retries);
+            if text.is_empty() && files.is_empty() {
+                assert_eq!(composer.text(), "  이전 글");
+                assert_eq!(pending, vec![file("old")]);
+                assert!(retries.is_empty());
+            } else {
+                assert_eq!(composer.text(), text);
+                assert_eq!(pending, files);
+                assert_eq!(retries[&bot].text, "  이전 글");
+                assert_eq!(retries[&bot].attachments, vec![file("old")]);
+            }
+        }
+    }
+
+    #[test]
     fn bot_retry_and_failure_stay_inside_the_account_that_sent_them() {
         let account_a = DraftConnectionScope::Bound(Arc::from("server#acct:a"));
         let account_b = DraftConnectionScope::Bound(Arc::from("server#acct:b"));
@@ -25698,15 +25822,15 @@ mod tests {
         );
         assert!(retry.get(&bot_retry_key(&account_b, "bot-1")).is_none());
         assert_eq!(
-            failed_bot_in_scope(Some(bot_retry_key(&account_a, "bot-1")), &account_a),
+            bot_in_scope(Some(bot_retry_key(&account_a, "bot-1")), &account_a),
             Some("bot-1".to_string())
         );
         assert_eq!(
-            failed_bot_in_scope(Some(bot_retry_key(&account_a, "bot-1")), &account_b),
+            bot_in_scope(Some(bot_retry_key(&account_a, "bot-1")), &account_b),
             None
         );
         assert_eq!(
-            failed_bot_in_scope(
+            bot_in_scope(
                 Some(bot_retry_key(&account_a, "bot-1")),
                 &DraftConnectionScope::Pending(7)
             ),

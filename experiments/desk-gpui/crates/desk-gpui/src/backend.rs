@@ -4921,9 +4921,10 @@ impl BackendController {
         let Some((client, connection)) = self.tagged_client() else {
             return;
         };
+        let fence = self.connection_fence();
         let tx = self.ui_tx.clone();
         self.runtime.spawn(async move {
-            if let Err(err) = fetch_and_emit_bots_summary(&client, connection, &tx).await {
+            if let Err(err) = fetch_and_emit_bots_summary(&client, connection, &fence, &tx).await {
                 let _ = tx.send(BackendMsg::BotsError(Some(err))).await;
             }
         });
@@ -5407,69 +5408,82 @@ impl BackendController {
         });
     }
 
-    pub fn run_bot_prompt(&self, bot_id: String, prompt: String) {
+    pub fn run_bot_prompt(self: &Arc<Self>, bot_id: String, prompt: String) {
         self.run_bot_prompt_with_options(bot_id, prompt, None);
     }
 
     pub fn run_bot_prompt_with_options(
-        &self,
+        self: &Arc<Self>,
         bot_id: String,
         prompt: String,
         deep_drill: Option<bool>,
     ) {
-        self.run_bot_prompt_inner(bot_id, prompt, deep_drill, Vec::new(), None);
+        self.run_bot_prompt_inner(
+            bot_id,
+            prompt,
+            deep_drill,
+            Vec::new(),
+            None,
+            crate::composer::build_protocol_attachments,
+        );
     }
 
     pub(crate) fn run_bot_prompt_with_options_and_attachments(
-        &self,
+        self: &Arc<Self>,
         bot_id: String,
         prompt: String,
         deep_drill: Option<bool>,
         attachments: Vec<crate::composer::ComposerAttachment>,
         ticket: crate::bots_pane::BotPromptTicket,
     ) {
-        self.run_bot_prompt_inner(bot_id, prompt, deep_drill, attachments, Some(ticket));
+        self.run_bot_prompt_inner(
+            bot_id,
+            prompt,
+            deep_drill,
+            attachments,
+            Some(ticket),
+            crate::composer::build_protocol_attachments,
+        );
     }
 
-    fn run_bot_prompt_inner(
-        &self,
+    pub(crate) fn run_bot_prompt_inner(
+        self: &Arc<Self>,
         bot_id: String,
         prompt: String,
         deep_drill: Option<bool>,
         attachments: Vec<crate::composer::ComposerAttachment>,
         ticket: Option<crate::bots_pane::BotPromptTicket>,
+        prepare: impl FnOnce(
+            &[crate::composer::ComposerAttachment],
+        ) -> Result<Vec<desk_protocol::MessageAttachment>, String>
+        + Send
+        + 'static,
     ) {
         let request = ticket.as_ref().map(|ticket| ticket.request);
         let client = match &ticket {
-            Some(ticket) => self.client_for_draft_scope(&ticket.scope),
+            Some(ticket) => self.client_for_draft_scope(ticket),
             None => self.client_slot.lock().expect("client").clone(),
         };
         let Some(client) = client else {
             let err = "Not connected to Desk server".to_string();
-            let _ = self
-                .ui_tx
-                .try_send(BackendMsg::BotsActionResult(Err(err.clone())));
-            if let Some(request) = request {
-                let _ = self.ui_tx.try_send(BackendMsg::BotPromptFinished {
-                    request,
-                    result: Err(err),
-                });
-            }
+            let _ = self.ui_tx.try_send(bot_prompt_result(request, Err(err)));
             return;
         };
-        *self.active_bot_slot.lock().expect("active bot slot") = Some(bot_id.clone());
+        let cycle = client.gate().connection_cycle();
+        let backend = Arc::clone(self);
+        if ticket.is_none() {
+            *self.active_bot_slot.lock().expect("active bot slot") = Some(bot_id.clone());
+        }
         let tx = self.ui_tx.clone();
         let conv = self.active_bot_conversation(&bot_id);
         self.runtime.spawn(async move {
-            let _ = tx.send(BackendMsg::BotsBusy(true)).await;
+            if ticket.is_none() {
+                let _ = tx.send(BackendMsg::BotsBusy(true)).await;
+            }
             let protocol_attachments = if attachments.is_empty() {
                 Vec::new()
             } else {
-                match tokio::task::spawn_blocking(move || {
-                    crate::composer::build_protocol_attachments(&attachments)
-                })
-                .await
-                {
+                match tokio::task::spawn_blocking(move || prepare(&attachments)).await {
                     Ok(Ok(encoded)) => encoded,
                     Ok(Err(err)) => {
                         finish_bot_prompt(&tx, request, Err(err)).await;
@@ -5486,6 +5500,18 @@ impl BackendController {
                     }
                 }
             };
+            let expired = || {
+                ticket.as_ref().is_some_and(|ticket| {
+                    backend
+                        .client_for_draft_scope(ticket)
+                        .is_none_or(|active| active.gate().connection_cycle() != cycle)
+                })
+            };
+            let changed = || Err("연결이 바뀌어 보내지 않았어요. 다시 시도해 주세요.".to_string());
+            if expired() {
+                finish_bot_prompt(&tx, request, changed()).await;
+                return;
+            }
             let client_msg_id = format!(
                 "gpui-{}",
                 std::time::SystemTime::now()
@@ -5504,16 +5530,22 @@ impl BackendController {
                 )
                 .await
             {
+                Ok(_) if ticket.is_some() => Ok(()),
                 Ok(_) => fetch_and_emit_bot_scope(&client, &bot_id, conv.as_deref(), &tx).await,
                 Err(DeskError::HttpStatus {
                     status: 404 | 405, ..
                 }) => {
+                    if expired() {
+                        finish_bot_prompt(&tx, request, changed()).await;
+                        return;
+                    }
                     let fallback_prompt = if prompt.trim().is_empty() {
                         "[첨부 파일]".to_string()
                     } else {
                         prompt.clone()
                     };
                     match client.create_bot_run(&bot_id, &fallback_prompt, None).await {
+                        Ok(_) if ticket.is_some() => Ok(()),
                         Ok(_) => {
                             fetch_and_emit_bot_scope(&client, &bot_id, conv.as_deref(), &tx).await
                         }
@@ -9042,11 +9074,13 @@ async fn finish_bot_prompt(
     request: Option<u64>,
     result: Result<(), String>,
 ) {
-    let _ = tx.send(BackendMsg::BotsActionResult(result.clone())).await;
-    if let Some(request) = request {
-        let _ = tx
-            .send(BackendMsg::BotPromptFinished { request, result })
-            .await;
+    let _ = tx.send(bot_prompt_result(request, result)).await;
+}
+
+fn bot_prompt_result(request: Option<u64>, result: Result<(), String>) -> BackendMsg {
+    match request {
+        Some(request) => BackendMsg::BotPromptFinished { request, result },
+        None => BackendMsg::BotsActionResult(result),
     }
 }
 
@@ -9061,6 +9095,9 @@ async fn fetch_and_emit_bots(
     let requested_at = Instant::now();
     let initial_selection = active_bot_slot.lock().expect("active bot slot").clone();
     let (status_res, bots_res) = tokio::join!(client.get_bots_status(), client.list_bots());
+    if fence.run_if_current(connection, || ()).is_none() {
+        return Ok(());
+    }
     let status = status_res.map_err(|e| e.to_string())?;
     let bots = bots_res.map_err(|e| e.to_string())?;
 
@@ -9096,13 +9133,20 @@ async fn fetch_and_emit_bots(
 
     spawn_missing_bot_detail_fetch(client, tx, extra_bot_ids, requested_at);
 
-    if let Ok(cards) = client.list_bot_approvals().await {
+    if let Ok(cards) = client.list_bot_approvals().await
+        && fence.run_if_current(connection, || ()).is_some()
+    {
         let _ = tx.send(BackendMsg::BotApprovalCardsLoaded(cards)).await;
     }
 
-    if let Some(bot_id) = target_bot_id {
+    if let Some(bot_id) = target_bot_id
+        && fence.run_if_current(connection, || ()).is_some()
+    {
         let target_conv = lookup_bot_conversation(active_bot_conversations, &bot_id);
-        fetch_and_emit_bot_scope(client, &bot_id, target_conv.as_deref(), tx).await?;
+        let result = fetch_and_emit_bot_scope(client, &bot_id, target_conv.as_deref(), tx).await;
+        if fence.run_if_current(connection, || ()).is_some() {
+            result?;
+        }
     }
     Ok(())
 }
@@ -9110,10 +9154,14 @@ async fn fetch_and_emit_bots(
 async fn fetch_and_emit_bots_summary(
     client: &DeskClient,
     connection: u64,
+    fence: &ConnectionFence,
     tx: &async_channel::Sender<BackendMsg>,
 ) -> std::result::Result<(), String> {
     let requested_at = Instant::now();
     let (status_res, bots_res) = tokio::join!(client.get_bots_status(), client.list_bots());
+    if fence.run_if_current(connection, || ()).is_none() {
+        return Ok(());
+    }
     let status = status_res.map_err(|e| e.to_string())?;
     let bots = bots_res.map_err(|e| e.to_string())?;
     let missing_detail_ids: Vec<String> = bots
@@ -9130,7 +9178,9 @@ async fn fetch_and_emit_bots_summary(
         })
         .await;
     spawn_missing_bot_detail_fetch(client, tx, missing_detail_ids, requested_at);
-    if let Ok(cards) = client.list_bot_approvals().await {
+    if let Ok(cards) = client.list_bot_approvals().await
+        && fence.run_if_current(connection, || ()).is_some()
+    {
         let _ = tx.send(BackendMsg::BotApprovalCardsLoaded(cards)).await;
     }
     Ok(())

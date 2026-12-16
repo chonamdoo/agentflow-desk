@@ -111,7 +111,7 @@ fn spawn_real_server_with_provider_stub(provider_stub: bool) -> TempServer {
         home.join("absent-claude")
     };
 
-    let mut child = Command::new(&bin)
+    let child = Command::new(&bin)
         .env("AFDESK_TEST_PROVIDER_BIN", &claude_stub)
         .env("HOME", &home)
         .env("AFDESK_HOME", &home)
@@ -152,7 +152,13 @@ fn spawn_real_server_with_provider_stub(provider_stub: bool) -> TempServer {
         .spawn()
         .expect("spawn af-desk-server");
 
-    let stdout = child.stdout.take().expect("server stdout");
+    let mut server = TempServer {
+        child,
+        home,
+        url: String::new(),
+        token,
+    };
+    let stdout = server.child.stdout.take().expect("server stdout");
     let mut reader = std::io::BufReader::new(stdout);
     let mut line = String::new();
     let mut bound_url = None;
@@ -170,13 +176,8 @@ fn spawn_real_server_with_provider_stub(provider_stub: bool) -> TempServer {
             break;
         }
     }
-    let url = bound_url.expect("af-desk-server did not emit ready JSON");
-    TempServer {
-        child,
-        home,
-        url,
-        token,
-    }
+    server.url = bound_url.expect("af-desk-server did not emit ready JSON");
+    server
 }
 
 fn sample_attachment(name: &str) -> ComposerAttachment {
@@ -216,6 +217,7 @@ fn real_server_phase_a_project_home_read_paths_create_zero_sessions() {
     })
     .to_string();
     let create_out = Command::new("curl")
+        .args(["--disable", "--noproxy", "*"])
         .arg("-fsS")
         .arg("-X")
         .arg("POST")
@@ -552,6 +554,7 @@ fn create_local_project(srv: &TempServer, dir_name: &str, name: &str) -> String 
     })
     .to_string();
     let out = Command::new("curl")
+        .args(["--disable", "--noproxy", "*"])
         .arg("-fsS")
         .arg("-X")
         .arg("POST")
@@ -612,10 +615,10 @@ fn real_server_home_bot_home_and_same_project_session_switches_restore_owned_dra
     let client = DeskClient::new(config).expect("desk client");
 
     let project_id = create_local_project(&srv, "draft-owner-workspace", "초안 소유 프로젝트");
-    let bot = rt
-        .block_on(client.create_bot(&CreateBotRequest {
-            slug: "draft-owner-bot".to_string(),
-            display_name: "초안 확인 도우미".to_string(),
+    let create_draft_bot = |slug: &str, display_name: &str| {
+        rt.block_on(client.create_bot(&CreateBotRequest {
+            slug: slug.to_string(),
+            display_name: display_name.to_string(),
             kind: "specialist".to_string(),
             role: "coding".to_string(),
             autonomy_level: 1,
@@ -623,7 +626,11 @@ fn real_server_home_bot_home_and_same_project_session_switches_restore_owned_dra
             exec_host_id: Some("local".to_string()),
             ..Default::default()
         }))
-        .expect("POST /api/bots");
+        .expect("POST /api/bots")
+    };
+    let bot = create_draft_bot("draft-owner-bot", "초안 확인 도우미");
+    let other_bot = create_draft_bot("draft-owner-other", "다른 초안 도우미");
+    assert_ne!(bot.bot_id, other_bot.bot_id);
     let session_a = start_turnless_project_session(&rt, &client, &project_id, "작업 A");
     let session_b = start_turnless_project_session(&rt, &client, &project_id, "작업 B");
     assert_ne!(session_a, session_b);
@@ -655,7 +662,7 @@ fn real_server_home_bot_home_and_same_project_session_switches_restore_owned_dra
     let mut thread_composer = ComposerBuffer::new();
     let mut thread_attachments = vec![sample_attachment("home-first.txt")];
     let mut bot_composer = ComposerBuffer::new();
-    let mut no_attachments: Vec<ComposerAttachment> = Vec::new();
+    let mut bot_attachments: Vec<ComposerAttachment> = Vec::new();
     let orch = orchestrator.as_deref();
     let bot_key = DraftTargetKey::Bot(live_bot.bot_id.clone());
 
@@ -667,13 +674,14 @@ fn real_server_home_bot_home_and_same_project_session_switches_restore_owned_dra
         None,
         bot_key.clone(),
         &mut bot_composer,
-        &mut no_attachments,
+        &mut bot_attachments,
     ));
     bot_composer.replace_text_in_range(None, "봇에게 보낼 초안");
+    bot_attachments.push(sample_attachment("first-bot.txt"));
 
     let thread_fallback = thread.active_target().cloned().expect("thread owner");
     thread.save_current(thread_fallback, &thread_composer, &thread_attachments);
-    bots.save_current(bot_key.clone(), &bot_composer, &no_attachments);
+    bots.save_current(bot_key.clone(), &bot_composer, &bot_attachments);
     assert!(thread.restore_target(
         DraftTargetKey::Home,
         &mut thread_composer,
@@ -760,13 +768,25 @@ fn real_server_home_bot_home_and_same_project_session_switches_restore_owned_dra
     assert!(thread.restore_target(owner_b, &mut thread_composer, &mut thread_attachments));
     assert_eq!(thread_composer.text(), "작업 B 초안");
     assert!(thread_attachments.is_empty());
+    let other_key = DraftTargetKey::Bot(other_bot.bot_id.clone());
     assert!(bots.switch_target_from(
         Some(bot_key.clone()),
+        other_key.clone(),
+        &mut bot_composer,
+        &mut bot_attachments,
+    ));
+    assert_eq!(bot_composer.text(), "");
+    assert!(bot_attachments.is_empty());
+    bot_composer.replace_text_in_range(None, "다른 봇의 초안");
+    bot_attachments.push(sample_attachment("other-bot.txt"));
+    assert!(bots.switch_target_from(
+        Some(other_key),
         bot_key,
         &mut bot_composer,
-        &mut no_attachments,
+        &mut bot_attachments,
     ));
     assert_eq!(bot_composer.text(), "봇에게 보낼 초안");
+    assert_eq!(bot_attachments, vec![sample_attachment("first-bot.txt")]);
 
     let final_snapshot = rt
         .block_on(client.get_snapshot())
@@ -872,8 +892,9 @@ fn real_server_bypassed_owner_transitions_keep_drafts_with_their_owner() {
         false,
     );
     assert_eq!(home_owner, DraftTargetKey::Home);
-    let change = classify_pane_draft_change(Some(&fresh), Some(&origin_home), |_| {
-        Some(late_home_out.clone())
+    let change = classify_pane_draft_change(Some(&fresh), Some(&origin_home), |origin| {
+        assert_eq!(origin, &fresh);
+        Some(late_home_out)
     });
     assert!(matches!(change, PaneDraftChange::FromDraft(_)));
     assert!(thread.transfer_owner(home_owner, change, &mut composer, &mut attachments));
@@ -883,8 +904,9 @@ fn real_server_bypassed_owner_transitions_keep_drafts_with_their_owner() {
     let home_out = outgoing_draft(&composer, &attachments);
     composer.clear();
     attachments.clear();
-    let change = classify_pane_draft_change(Some(&origin_home), Some(&origin_a), |_| {
-        Some(home_out.clone())
+    let change = classify_pane_draft_change(Some(&origin_home), Some(&origin_a), |origin| {
+        assert_eq!(origin, &origin_home);
+        Some(home_out)
     });
     assert!(thread.transfer_owner(owner_a.clone(), change, &mut composer, &mut attachments));
     assert_eq!(composer.text(), "");
@@ -914,8 +936,10 @@ fn real_server_bypassed_owner_transitions_keep_drafts_with_their_owner() {
     let a_out = outgoing_draft(&composer, &attachments);
     composer.clear();
     attachments.clear();
-    let change =
-        classify_pane_draft_change(Some(&origin_a), Some(&origin_n), |_| Some(a_out.clone()));
+    let change = classify_pane_draft_change(Some(&origin_a), Some(&origin_n), |origin| {
+        assert_eq!(origin, &origin_a);
+        Some(a_out)
+    });
     assert!(matches!(change, PaneDraftChange::FromSession(_)));
     assert!(thread.transfer_owner(owner_n.clone(), change, &mut composer, &mut attachments));
     assert_eq!(composer.text(), "");
@@ -924,8 +948,10 @@ fn real_server_bypassed_owner_transitions_keep_drafts_with_their_owner() {
 
     let n_out = outgoing_draft(&composer, &attachments);
     composer.clear();
-    let change =
-        classify_pane_draft_change(Some(&origin_n), Some(&origin_a), |_| Some(n_out.clone()));
+    let change = classify_pane_draft_change(Some(&origin_n), Some(&origin_a), |origin| {
+        assert_eq!(origin, &origin_n);
+        Some(n_out)
+    });
     assert!(thread.transfer_owner(owner_a, change, &mut composer, &mut attachments));
     assert_eq!(composer.text(), "보관 전 작업 초안");
     assert_eq!(attachments[0].name, "archived.txt");
