@@ -864,6 +864,9 @@ impl BackendMsg {
             Self::BotsLoaded { .. }
                 | Self::BotDeleted { .. }
                 | Self::BotCreated(_)
+                | Self::BotImportCommitted(_)
+                | Self::RoutineSaved(_)
+                | Self::WorkflowSaved(_)
                 | Self::BotScopeLoaded { .. }
                 | Self::BotMessagesLoaded { .. }
                 | Self::BotMessagesPageLoaded { .. }
@@ -872,6 +875,13 @@ impl BackendMsg {
                 | Self::RoomActionResult(_)
                 | Self::RoomMessagesPageLoaded { .. }
                 | Self::RoomCardCommitted { .. }
+                | Self::RoomCreated(_)
+                | Self::RoomArchived(_)
+                | Self::BotModelPatchFailed { .. }
+                | Self::BotSkillsLoaded { .. }
+                | Self::BotToneLoaded { .. }
+                | Self::BotBindingsLoaded { .. }
+                | Self::BotApprovalCardsLoaded(_)
                 | Self::BotsActionResult(_)
                 | Self::BotsError(_)
                 | Self::BotsBusy(_)
@@ -1023,13 +1033,17 @@ impl ScopedTx {
     ) -> std::result::Result<(), async_channel::TrySendError<BackendMsg>> {
         self.tx.try_send(self.scope(msg))
     }
-}
 
-impl std::ops::Deref for ScopedTx {
-    type Target = async_channel::Sender<BackendMsg>;
+    async fn refresh_snapshot(
+        &self,
+        client: &DeskClient,
+        rt_slot: &Arc<Mutex<Option<RealtimeHandle>>>,
+    ) {
+        refresh_snapshot_and_emit(client, rt_slot, &self.tx).await;
+    }
 
-    fn deref(&self) -> &Self::Target {
-        &self.tx
+    async fn refresh_connectors(&self, client: &DeskClient) -> std::result::Result<(), String> {
+        fetch_and_emit_connectors(client, &self.tx).await
     }
 }
 
@@ -5371,7 +5385,7 @@ impl BackendController {
                 Ok(_) => {
                     let scope_res =
                         fetch_and_emit_bot_scope(&client, &bot_id, conv.as_deref(), &tx).await;
-                    refresh_snapshot_and_emit(&client, &rt_slot, &tx).await;
+                    tx.refresh_snapshot(&client, &rt_slot).await;
                     scope_res
                 }
                 Err(err) => Err(err.to_string()),
@@ -5910,7 +5924,7 @@ impl BackendController {
             let _ = tx.send(BackendMsg::BotsBusy(true)).await;
             let result = match client.set_bots_estop(active).await {
                 Ok(_) => {
-                    let _ = fetch_and_emit_connectors(&client, &tx).await;
+                    let _ = tx.refresh_connectors(&client).await;
                     fetch_and_emit_bots(&client, &active_bot_slot, &active_bot_conversations, &tx)
                         .await
                 }
@@ -6164,7 +6178,7 @@ impl BackendController {
                     .send(BackendMsg::BotBindingsLoaded { bot_id, bindings })
                     .await;
             }
-            let _ = fetch_and_emit_connectors(&client, &tx).await;
+            let _ = tx.refresh_connectors(&client).await;
             let _ = tx.send(BackendMsg::BotsActionResult(res.map(|_| ()))).await;
         });
     }
@@ -6184,7 +6198,7 @@ impl BackendController {
                     .send(BackendMsg::BotBindingsLoaded { bot_id, bindings })
                     .await;
             }
-            let _ = fetch_and_emit_connectors(&client, &tx).await;
+            let _ = tx.refresh_connectors(&client).await;
             let _ = tx.send(BackendMsg::BotsActionResult(res)).await;
         });
     }
@@ -6324,7 +6338,7 @@ impl BackendController {
                     Err(err) => Err(err.to_string()),
                 }
             };
-            refresh_snapshot_and_emit(&client, &rt_slot, &tx).await;
+            tx.refresh_snapshot(&client, &rt_slot).await;
             let _ = fetch_and_emit_bots(&client, &active_bot_slot, &active_bot_conversations, &tx)
                 .await;
             if let Ok(cards) = client.list_bot_approvals().await {
@@ -15294,6 +15308,28 @@ Idle: 2
                 fallback_bot_id: None,
                 result: old_result(),
             },
+            BackendMsg::RoomCreated(old_result()),
+            BackendMsg::RoomArchived(old_result()),
+            BackendMsg::BotModelPatchFailed {
+                bot_id: "bot-1".to_string(),
+                message: "old connection".to_string(),
+            },
+            BackendMsg::BotImportCommitted(old_result()),
+            BackendMsg::RoutineSaved(old_result()),
+            BackendMsg::WorkflowSaved(old_result()),
+            BackendMsg::BotSkillsLoaded {
+                bot_id: "bot-1".to_string(),
+                skills: Vec::new(),
+            },
+            BackendMsg::BotToneLoaded {
+                bot_id: "bot-1".to_string(),
+                tone_file: None,
+            },
+            BackendMsg::BotBindingsLoaded {
+                bot_id: "bot-1".to_string(),
+                bindings: Vec::new(),
+            },
+            BackendMsg::BotApprovalCardsLoaded(Vec::new()),
             BackendMsg::BotsActionResult(old_result()),
             BackendMsg::BotsError(Some("old connection".to_string())),
             BackendMsg::BotsBusy(true),
@@ -15312,9 +15348,34 @@ Idle: 2
         for msg in results {
             assert!(old_tx.try_send(msg).is_ok());
         }
-        assert!(old_tx.try_send(BackendMsg::BotImportCommitted(old_result())).is_ok());
         backend.delete_bot("bot-1".to_string());
         backend.toggle_bots_estop(true);
+        backend.patch_bot_model("bot-1".to_string(), None, None);
+        backend.create_room(CreateRoomRequest {
+            room_id: None,
+            name: "old room".to_string(),
+            mode: "chat".to_string(),
+            coordinator_bot_id: None,
+            member_bot_ids: Vec::new(),
+            max_hops: None,
+            starter_prompt: None,
+        });
+        backend.approve_and_commit_bot_import(InstallIntentPreview::default(), Vec::new(), 0);
+        backend.create_bot_routine("bot-1".to_string(), CreateBotRoutineRequest::default());
+        backend.patch_bot_workflow(
+            "bot-1".to_string(),
+            "workflow-1".to_string(),
+            PatchBotWorkflowRequest::default(),
+        );
+        let producers = [
+            "BotDeleted",
+            "BotsActionResult",
+            "BotModelPatchFailed",
+            "RoomCreated",
+            "BotImportCommitted",
+            "RoutineSaved",
+            "WorkflowSaved",
+        ];
 
         let client =
             DeskClient::new(DeskConfig::new("http://127.0.0.1:9", "test-token").unwrap()).unwrap();
@@ -15323,29 +15384,50 @@ Idle: 2
         assert_ne!(old_connection, current);
 
         let mut scoped = 0;
+        let mut produced = Vec::new();
         let mut delivered = Vec::new();
         while let Ok(msg) = rx.try_recv() {
-            if let BackendMsg::Scoped { connection, .. } = &msg {
-                assert_eq!(*connection, old_connection);
-                scoped += 1;
+            let BackendMsg::Scoped { connection, msg: inner } = &msg else {
+                panic!("unscoped result from the replaced connection");
+            };
+            assert_eq!(*connection, old_connection);
+            scoped += 1;
+            if scoped > named {
+                produced.push(backend_msg_name(inner));
             }
             delivered.extend(msg.for_connection(current));
         }
-        assert_eq!(scoped, named + 2);
-        assert_eq!(delivered.len(), 1);
-        assert!(matches!(delivered[0], BackendMsg::BotImportCommitted(Err(_))));
+        assert_eq!(scoped, named + producers.len());
+        assert_eq!(produced, producers);
+        assert!(delivered.is_empty());
 
         let (_, fresh_tx) = backend.scoped_client();
         for msg in bot_and_room_results() {
             assert!(fresh_tx.try_send(msg).is_ok());
         }
-        let mut fresh = 0;
+        let mut fresh = Vec::new();
         while let Ok(msg) = rx.try_recv() {
             let unwrapped = msg.for_connection(current).expect("current connection result");
             assert!(!matches!(unwrapped, BackendMsg::Scoped { .. }));
-            fresh += 1;
+            fresh.push(backend_msg_name(&unwrapped));
         }
-        assert_eq!(fresh, named);
+        assert_eq!(fresh.len(), named);
+        for name in &producers[2..] {
+            assert!(fresh.contains(name));
+        }
+    }
+
+    fn backend_msg_name(msg: &BackendMsg) -> &'static str {
+        match msg {
+            BackendMsg::BotDeleted { .. } => "BotDeleted",
+            BackendMsg::BotsActionResult(_) => "BotsActionResult",
+            BackendMsg::BotModelPatchFailed { .. } => "BotModelPatchFailed",
+            BackendMsg::RoomCreated(_) => "RoomCreated",
+            BackendMsg::BotImportCommitted(_) => "BotImportCommitted",
+            BackendMsg::RoutineSaved(_) => "RoutineSaved",
+            BackendMsg::WorkflowSaved(_) => "WorkflowSaved",
+            _ => "other",
+        }
     }
 
     #[test]

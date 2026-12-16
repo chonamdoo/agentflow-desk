@@ -6827,6 +6827,15 @@ impl DeskApp {
             });
             self.add_bot_modal.update(cx, |modal, cx| {
                 modal.state.submitting = false;
+                modal.state.import_state.committing = false;
+                cx.notify();
+            });
+            self.routine_modal.update(cx, |modal, cx| {
+                modal.state.submitting = false;
+                cx.notify();
+            });
+            self.workflow_modal.update(cx, |modal, cx| {
+                modal.state.submitting = false;
                 cx.notify();
             });
             self.pending_bot_composer_prefill = None;

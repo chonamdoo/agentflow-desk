@@ -5918,6 +5918,7 @@ impl BotsPane {
     pub(crate) fn release_connection_requests(&mut self, cx: &mut Context<Self>) {
         self.busy = false;
         self.committing_room_card_ids.clear();
+        self.optimistic_bot_models.clear();
         for paging in self
             .bot_paging_by_bot
             .values_mut()
@@ -5926,6 +5927,35 @@ impl BotsPane {
             paging.loading_older = false;
         }
         cx.notify();
+    }
+
+    #[cfg(feature = "test-support")]
+    pub(crate) fn hold_connection_requests(
+        &mut self,
+        bot_id: &str,
+        card_id: &str,
+        selection: ModelSelection,
+    ) {
+        self.busy = true;
+        self.committing_room_card_ids.insert(card_id.to_string());
+        self.optimistic_bot_models
+            .insert(bot_id.to_string(), selection);
+        self.bot_paging_by_bot
+            .entry(bot_id.to_string())
+            .or_default()
+            .loading_older = true;
+    }
+
+    #[cfg(feature = "test-support")]
+    pub(crate) fn connection_requests_pending(&self) -> bool {
+        self.busy
+            || !self.committing_room_card_ids.is_empty()
+            || !self.optimistic_bot_models.is_empty()
+            || self
+                .bot_paging_by_bot
+                .values()
+                .chain(self.room_paging_by_room.values())
+                .any(|paging| paging.loading_older)
     }
 
     pub fn mark_room_card_commit_finished(&mut self, card_id: &str, cx: &mut Context<Self>) {
