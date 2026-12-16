@@ -294,12 +294,12 @@ public final class AppStores {
                     await approvalAlerts.observe(approvals, isCurrent: { access.isCurrent(token) })
                 case .sessionUnauthorized:
                     connection.send(.sessionUnauthorized)
-                case .executeDecision(let approval, let decision, let reason, let connection):
+                case .executeDecision(let approval, let decision, let reason, let connection, let attempt):
                     defer { access.finishDecision(decisionId) }
                     guard access.isCurrent(token) else { return }
                     let key = ApprovalDraftKey(approval: approval)
                     guard decision == .deny || (!access.approvalsBlocked() && !Task.isCancelled) else {
-                        return dispatch(.decisionFailed(key: key, message: Self.approvalStoppedMessage, connection: connection))
+                        return dispatch(.decisionFailed(key: key, message: Self.approvalStoppedMessage, connection: connection, attempt: attempt))
                     }
                     do {
                         let outcome = try await resolveApproval.execute(approval: approval, decision: decision, denialReason: reason)
@@ -307,7 +307,7 @@ public final class AppStores {
                         if let code = outcome.refusalCode, DomainError.approvalAccessCodes.contains(code) {
                             return access.revoke(token, .serverRefused(code: code, message: outcome.message))
                         }
-                        dispatch(.decisionSubmitted(outcome, key: key, connection: connection))
+                        dispatch(.decisionSubmitted(outcome, key: key, connection: connection, attempt: attempt))
                     } catch let error as DomainError where error.revokesApprovalAccess {
                         access.revoke(token, error)
                     } catch {
@@ -315,11 +315,11 @@ public final class AppStores {
                         let interrupted = error is CancellationError || Task.isCancelled
                         if approval.source == .sessionTool || interrupted { dispatch(.load) }
                         let message = interrupted ? Self.approvalUnconfirmedMessage : error.localizedDescription
-                        dispatch(.decisionFailed(key: key, message: message, connection: connection))
+                        dispatch(.decisionFailed(key: key, message: message, connection: connection, attempt: attempt))
                     }
                 }
             }
-            if case .executeDecision(_, let decision, _, _) = effect {
+            if case .executeDecision(_, let decision, _, _, _) = effect {
                 access.trackDecision(decisionId, task: task, approves: decision != .deny, token: token)
             }
         }
