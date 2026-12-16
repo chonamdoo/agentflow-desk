@@ -127,6 +127,7 @@ const CRITICAL_COMMAND_PATTERNS: &[&str] = &[
 pub enum ToolApprovalVerdict {
     Allow,
     Deny { message: String },
+    DeniedByUser { message: String },
     Cancelled,
 }
 
@@ -447,10 +448,7 @@ impl TurnToolApprovalContext {
         .await
         {
             Ok(true) => ToolApprovalVerdict::Allow,
-            Ok(false) => {
-                let reason = self.lookup_denial_reason(&created.approval_id).await;
-                ToolApprovalVerdict::Deny { message: reason }
-            }
+            Ok(false) => self.lookup_denial(&created.approval_id).await,
             Err(_) => ToolApprovalVerdict::Deny {
                 message: "Tool approval verification failed".to_string(),
             },
@@ -524,17 +522,30 @@ impl TurnToolApprovalContext {
         }
     }
 
-    async fn lookup_denial_reason(&self, approval_id: &str) -> String {
+    async fn lookup_denial(&self, approval_id: &str) -> ToolApprovalVerdict {
         let aid = approval_id.to_string();
         match run_db(&self.db, move |d| d.get_session_tool_approval(&aid)).await {
-            Ok(Some(rec)) if rec.status == TOOL_APPROVAL_STATUS_DENIED => rec
-                .decision_reason
-                .filter(|r| !r.is_empty())
-                .unwrap_or_else(|| "Tool call denied by user".to_string()),
-            Ok(Some(rec)) if rec.status == TOOL_APPROVAL_STATUS_EXPIRED => {
-                "Tool approval request expired".to_string()
+            Ok(Some(rec))
+                if rec.status == TOOL_APPROVAL_STATUS_DENIED
+                    && rec.decision.as_deref() == Some(TOOL_APPROVAL_DECISION_DENY)
+                    && rec.session_id == self.session_id
+                    && rec.turn_id == self.turn_id =>
+            {
+                ToolApprovalVerdict::DeniedByUser {
+                    message: rec
+                        .decision_reason
+                        .filter(|r| !r.is_empty())
+                        .unwrap_or_else(|| "Tool call denied by user".to_string()),
+                }
             }
-            _ => "Tool approval rejected or already consumed".to_string(),
+            Ok(Some(rec)) if rec.status == TOOL_APPROVAL_STATUS_EXPIRED => {
+                ToolApprovalVerdict::Deny {
+                    message: "Tool approval request expired".to_string(),
+                }
+            }
+            _ => ToolApprovalVerdict::Deny {
+                message: "Tool approval rejected or already consumed".to_string(),
+            },
         }
     }
 }
@@ -876,10 +887,12 @@ pub fn build_claude_control_response(
             "behavior": "allow",
             "updatedInput": tool_input,
         }),
-        ToolApprovalVerdict::Deny { message } => json!({
-            "behavior": "deny",
-            "message": message,
-        }),
+        ToolApprovalVerdict::Deny { message } | ToolApprovalVerdict::DeniedByUser { message } => {
+            json!({
+                "behavior": "deny",
+                "message": message,
+            })
+        }
         ToolApprovalVerdict::Cancelled => json!({
             "behavior": "deny",
             "message": "Turn cancelled",

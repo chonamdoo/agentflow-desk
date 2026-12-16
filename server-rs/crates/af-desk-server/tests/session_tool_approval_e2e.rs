@@ -249,6 +249,7 @@ for raw in sys.stdin:
         send({"jsonrpc": "2.0", "id": rid, "result": {"configOptions": []}})
     elif method == "session/prompt":
         outcomes = []
+        silent = False
         for idx, step in enumerate(steps, start=100):
             perm_req_id = idx
             send({
@@ -276,6 +277,7 @@ for raw in sys.stdin:
                 continue
             reply = json.loads(reply_raw)
             opt_id = reply.get("result", {}).get("outcome", {}).get("optionId", "")
+            silent = step.get("silent_on") == opt_id
             marker = step.get("marker_file")
             if opt_id == "opt-allow-once":
                 if marker:
@@ -284,18 +286,19 @@ for raw in sys.stdin:
                 outcomes.append(f"{step['tool_call_id']}:allow_once")
             else:
                 outcomes.append(f"{step['tool_call_id']}:{opt_id or 'rejected'}")
-        summary = ",".join(outcomes)
-        send({
-            "jsonrpc": "2.0",
-            "method": "session/update",
-            "params": {
-                "sessionId": "agy-g1-1",
-                "update": {
-                    "sessionUpdate": "agent_message_chunk",
-                    "content": {"type": "text", "text": summary},
+        if not silent:
+            summary = ",".join(outcomes)
+            send({
+                "jsonrpc": "2.0",
+                "method": "session/update",
+                "params": {
+                    "sessionId": "agy-g1-1",
+                    "update": {
+                        "sessionUpdate": "agent_message_chunk",
+                        "content": {"type": "text", "text": summary},
+                    },
                 },
-            },
-        })
+            })
         send({"jsonrpc": "2.0", "id": rid, "result": {"stopReason": "end_turn"}})
     elif method == "session/close":
         send({"jsonrpc": "2.0", "id": rid, "result": {}})
@@ -925,6 +928,70 @@ async fn timeout_expires_and_fails_closed_for_both_claude_and_agy_w6() {
 }
 
 #[tokio::test]
+async fn agy_supervised_silent_reject_completes_only_for_explicit_denial() {
+    for (explicit, invalid_followup) in [(true, false), (false, false), (true, true)] {
+        let stage = temp_dir("agy-silent-reject-stage");
+        let marker = stage.join("did-write");
+        let fake_agy = stage.join("bin/agy");
+        let edit = |id: &str| {
+            json!({
+                "tool_call_id": id,
+                "title": "Edit",
+                "kind": "edit",
+                "input": { "file_path": marker },
+                "marker_file": marker,
+                "silent_on": "opt-reject-once",
+            })
+        };
+        let mut steps = vec![edit("silent-edit")];
+        if invalid_followup {
+            steps.push(edit(""));
+        }
+        write_fake_agy_acp_script(&fake_agy, &Value::Array(steps));
+        let ttl = (!explicit).then_some(Duration::from_millis(350));
+        let fx = ApprovalFixture::start("agy-silent-reject", fake_agy, ttl).await;
+        let sid = fx.create_supervised_session("agy").await;
+        fx.send_message(&sid, "edit a file").await;
+        if explicit {
+            let card = fx.wait_pending_approval(&sid, "Edit").await;
+            let (status, response) = send_json(
+                fx.port,
+                "POST",
+                &format!(
+                    "/api/sessions/{sid}/tool-approvals/{}/decision",
+                    card["approvalId"].as_str().unwrap()
+                ),
+                None,
+                Some(TEST_TOKEN),
+                Some(&json!({"decision":"deny", "actionHash":card["actionHash"]})),
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK, "{response}");
+        }
+        let snap = fx.wait_turn_done(&sid).await;
+        let wrote = marker.exists();
+        fx.finish().await;
+        let _ = fs::remove_dir_all(&stage);
+        assert!(!wrote, "a rejected write must never execute");
+        let turn = &snap["turns"][0];
+        if explicit && !invalid_followup {
+            assert_eq!(turn["status"], "completed", "{snap}");
+            assert!(turn["error"].is_null(), "{snap}");
+            assert!(
+                snap["items"].as_array().unwrap().iter().any(|row| {
+                    row["item"]["kind"] == "assistant_message"
+                        && row["item"]["text"] == "도구 사용이 거부되어 멈췄습니다."
+                }),
+                "{snap}"
+            );
+        } else {
+            assert_eq!(turn["status"], "failed", "{snap}");
+            assert_eq!(turn["error"]["code"], "empty_cli_response", "{snap}");
+        }
+    }
+}
+
+#[tokio::test]
 async fn agy_acp_supervised_approve_executes_once_and_deny_blocks() {
     let stage = temp_dir("agy-approve-deny-stage");
     let approved_marker = stage.join("agy_approved.marker");
@@ -1001,6 +1068,14 @@ async fn agy_acp_supervised_approve_executes_once_and_deny_blocks() {
 
     let snap = fx.wait_turn_done(&sid).await;
     assert_eq!(snap["turns"][0]["status"], "completed", "{snap}");
+    assert!(
+        snap["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|row| { row["item"]["text"] == "tc-edit-1:allow_once,tc-exec-2:opt-reject-once" }),
+        "{snap}"
+    );
     assert!(approved_marker.exists(), "approved agy tool must execute");
     assert!(!denied_marker.exists(), "denied agy tool must NOT execute");
 
