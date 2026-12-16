@@ -1,57 +1,63 @@
 == 17a: 보드·소유권·입장 (프로젝트 1, 슬라이스 2, 경로 원자 x·y·보호) ==
-설계(Claude·Codex PM)                          상태  1167539  전이   7097011  반례 0
-설계(AGY PM, 읽기 잠금 게이트)                        상태  2012204  전이  12368398  반례 0
+설계(Claude·Codex PM)                          상태  3321373  전이  20846509  반례 0
+설계(AGY PM, 읽기 잠금 게이트)                        상태  5672110  전이  35912102  반례 0
 -- 변이: 지정한 성질만 반례가 나와야 한다
-no_lease_admission 선언·임대 교집합 검사 끔            상태  1147015  전이   6986503  반례: B1
+no_lease_admission 선언·임대 교집합 검사 끔            상태  3094213  전이  19725285  반례: B1
     기대 성질 B1: 나옴  그 밖의 성질·순환: 안 나옴
-allow_protected_decl 보호 경로 선언 허용             상태  1159838  전이   7052251  반례: B1
+allow_protected_decl 보호 경로 선언 허용             상태  3297302  전이  20722475  반례: B1
     기대 성질 B1: 나옴  그 밖의 성질·순환: 안 나옴
-lease_release_on_done 미병합 run.done에서 임대 반납   상태  1169987  전이   7101507  반례: B1
+lease_release_on_done 미병합 run.done에서 임대 반납   상태  3325725  전이  20855293  반례: B1
     기대 성질 B1: 나옴  그 밖의 성질·순환: 안 나옴
-commit_only_diff base_oid..HEAD만 보고 미커밋 변경 무시 상태  1064339  전이   6336163  반례: B2
+commit_only_diff base_oid..HEAD만 보고 미커밋 변경 무시 상태  2800551  전이  16954779  반례: B2
     기대 성질 B2: 나옴  그 밖의 성질·순환: 안 나옴
-conflict_freezes_run conflict에서 재부착 영구 동결    상태  1134899  전이   6743779  반례: B2
+conflict_freezes_run conflict에서 재부착 영구 동결    상태  3042855  전이  18395623  반례: B2
     기대 성질 B2: 나옴  그 밖의 성질·순환: 안 나옴
-no_conflict_signal sterile git 감시가 conflict를 내지 않음 상태  1036979  전이   6195955  반례: B2
+no_conflict_signal sterile git 감시가 conflict를 내지 않음 상태  2723847  전이  16557003  반례: B2
     기대 성질 B2: 나옴  그 밖의 성질·순환: 안 나옴
-done_from_report 워커 자기 보고로 완료 표시             상태  1348147  전이   7458227  반례: B3
+done_from_report 워커 자기 보고로 완료 표시             상태  3792925  전이  21789613  반례: B3
     기대 성질 B3: 나옴  그 밖의 성질·순환: 안 나옴
-done_ignores_conflict 미해소 conflict를 두고 완료 표시 상태  1267891  전이   7297715  반례: B3
+done_ignores_conflict 미해소 conflict를 두고 완료 표시 상태  3752341  전이  21708445  반례: B3
     기대 성질 B3: 나옴  그 밖의 성질·순환: 안 나옴
-start_any_provenance 단계 ③ 비-user 출처 시작       상태  1166618  전이   7080092  반례: B4
+start_any_provenance 단계 ③ 비-user 출처 시작       상태  3320452  전이  20829590  반례: B4
     기대 성질 B4: 나옴  그 밖의 성질·순환: 안 나옴
 stage4_no_approval 단계 ④ 승인 CAS 없이 입장         상태   476063  전이   2799341  반례: B4
     기대 성질 B4: 나옴  그 밖의 성질·순환: 안 나옴
-approval_reusable 승인 CAS 1회 소비 가드 끔          상태  1772759  전이   8307451  반례: B4
+approval_reusable 승인 CAS 1회 소비 가드 끔          상태  5816751  전이  25837265  반례: B4
     기대 성질 B4: 나옴  그 밖의 성질·순환: 안 나옴
-approval_not_bound 승인을 plan_sha에 결속하지 않음     상태  1167755  전이   7097515  반례: B4
+approval_not_bound 승인을 plan_sha에 결속하지 않음     상태  3321589  전이  20847013  반례: B4
     기대 성질 B4: 나옴  그 밖의 성질·순환: 안 나옴
-stage3_requires_approval 단계 ③에도 승인 CAS 요구    상태   697783  전이   4315394  반례: B4
+stage3_requires_approval 단계 ③에도 승인 CAS 요구    상태  2851617  전이  18064892  반례: B4
     기대 성질 B4: 나옴  그 밖의 성질·순환: 안 나옴
-stage4_requires_user_wake 승인 뒤 user 출처 PM 턴을 다시 요구 상태   884024  전이   5334592  반례: B4
+stage4_requires_user_wake 승인 뒤 user 출처 PM 턴을 다시 요구 상태  2347957  전이  14511128  반례: B4
     기대 성질 B4: 나옴  그 밖의 성질·순환: 안 나옴
-mark_at_enqueue 대기 큐 입장 때 start_attempted 기록 상태  1066050  전이   6400796  반례: B5
+mark_at_enqueue 대기 큐 입장 때 start_attempted 기록 상태  3128978  전이  19532272  반례: B5
     기대 성질 B5: 나옴  그 밖의 성질·순환: 안 나옴
-estop_flag_only estop_epoch 비교 없이 깃발만 재확인    상태  1163987  전이   7067607  반례: B5
+estop_flag_only estop_epoch 비교 없이 깃발만 재확인    상태  3307529  전이  20736505  반례: B5
     기대 성질 B5: 나옴  그 밖의 성질·순환: 안 나옴
-no_estop_recheck 입장·슬롯 배정 때 estop 깃발 재확인 끔   상태  1172127  전이   7122803  반례: B5
+no_estop_recheck 입장·슬롯 배정 때 estop 깃발 재확인 끔   상태  3337563  전이  20931507  반례: B5
     기대 성질 B5: 나옴  그 밖의 성질·순환: 안 나옴
-approval_epoch_from_admit 사람 승인이 아니라 입장 시점 epoch에 결속 상태  1167733  전이   7097297  반례: B5
+approval_epoch_from_admit 사람 승인이 아니라 입장 시점 epoch에 결속 상태  3321567  전이  20846795  반례: B5
     기대 성질 B5: 나옴  그 밖의 성질·순환: 안 나옴
-stage3_epoch_from_call estop에 PM 턴을 끊지 않고 start_session 호출 시점 epoch 기록 상태  1556373  전이   9813312  반례: B5
+stage3_epoch_from_call estop에 PM 턴을 끊지 않고 start_session 호출 시점 epoch 기록 상태  4728929  전이  30740694  반례: B5
     기대 성질 B5: 나옴  그 밖의 성질·순환: 안 나옴
-pm_crash_drops_cards PM 크래시가 미제출 카드를 지움      상태  1183563  전이   7113035  반례: B6
+pm_crash_drops_cards PM 크래시가 미제출 카드를 지움      상태  3356221  전이  20881357  반례: B6
     기대 성질 B6: 나옴  그 밖의 성질·순환: 안 나옴
-restart_resubmits 재기동 때 새 request_id로 다시 af start 상태   961115  전이   5231469  반례: B7
+restart_resubmits 재기동 때 새 request_id로 다시 af start 상태  2712453  전이  15259373  반례: B7
     기대 성질 B7: 나옴  그 밖의 성질·순환: 안 나옴
-release_unknown_unconfirmed af start 부재 확정 전 unknown 임대 해제 상태  1200495  전이   7229500  반례: B7
+release_unknown_unconfirmed af start 부재 확정 전 unknown 임대 해제 상태  4906917  전이  28833222  반례: B7
     기대 성질 B7: 나옴  그 밖의 성질·순환: 안 나옴
-skip_lock_check AGY 읽기 잠금 판정 끔               상태  2210852  전이  12804264  반례: B8
+skip_lock_check AGY 읽기 잠금 판정 끔               상태  6278396  전이  37163244  반례: B8
     기대 성질 B8: 나옴  그 밖의 성질·순환: 안 나옴
-pm_model_override PM이 고른 모델로 제출              상태   220167  전이   1217599  반례: B9
+pm_model_override PM이 고른 모델로 제출              상태   229233  전이   1251241  반례: B9
     기대 성질 B9: 나옴  그 밖의 성질·순환: 안 나옴
-mismatch_unflagged 관측 모델 불일치를 예외로 올리지 않음     상태   883357  전이   5224321  반례: B9
+mismatch_unflagged 관측 모델 불일치를 예외로 올리지 않음     상태  2507207  전이  15335141  반례: B9
     기대 성질 B9: 나옴  그 밖의 성질·순환: 안 나옴
+retry_unbound_approval 소비된 plan 승인 없이 재시도    상태  3321493  전이  20846749  반례: B4
+    기대 성질 B4: 나옴  그 밖의 성질·순환: 안 나옴
+retry_ignores_epoch 승인 estop_epoch와 다른 epoch에서 재시도 상태  3333987  전이  20899737  반례: B5
+    기대 성질 B5: 나옴  그 밖의 성질·순환: 안 나옴
+retry_unconfirmed_unknown 부재 미확인 Unknown을 재시도 상태  4752661  전이  28174973  반례: B7
+    기대 성질 B7: 나옴  그 밖의 성질·순환: 안 나옴
 == 17b: 전역 스케줄러 (프로젝트 3, G=2, 프로젝트 상한 2, Burst Cap 1) ==
 설계(정체 없음)                                    상태     9345  전이     49261  반례 0
 설계(프로젝트0 lock 정체·해소, live_children 셈)        상태    53630  전이    287172  반례 0
@@ -120,6 +126,6 @@ advisory_clears_class_a_hold 무관 수정 경고가 Class A 보류를 해제 �
     기대 성질 L3: 나옴  그 밖의 성질·순환: 안 나옴
 spawn_lsp_under_estop_or_b_off E-Stop·AFDESK_B_OFF 상태에서 LSP 기동 상태      257  전이       324  반례: L4
     기대 성질 L4: 나옴  그 밖의 성질·순환: 안 나옴
-변이 검출: 53 / 53
+변이 검출: 56 / 56
 성질별 반례가 나온 설정이 있는 성질: 24 / 24
 결과: 기대대로

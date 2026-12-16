@@ -53,10 +53,23 @@ const I_ALL_LIMITED_EVENT: usize = 20;
 const I_ANCHOR_FLOOR: usize = 21;
 const I_COMMIT_ACC: usize = 22;
 const I_FAILOVER_DB_ERR: usize = 23;
+const I_FORCED_RESEED: usize = 24;
+const I_RETRY: usize = 25;
+const I_RETRY_AF_BOUND: usize = 26;
+const I_FENCE: usize = 27;
 
-type SessionState = [i32; 24];
+const FORCED_NONE: i32 = 0;
+const FORCED_THRESHOLD: i32 = 1;
+const FORCED_QUOTE: i32 = 2;
 
-const FIELD_NAMES: [&str; 24] = [
+const FENCE_NONE: i32 = 0;
+const FENCE_ESTOP_ON: i32 = 1;
+const FENCE_EPOCH_MOVED: i32 = 2;
+const FENCE_POLICY_STOP: i32 = 3;
+
+type SessionState = [i32; 28];
+
+const FIELD_NAMES: [&str; 28] = [
     "pol",
     "phase",
     "turn_num",
@@ -81,6 +94,10 @@ const FIELD_NAMES: [&str; 24] = [
     "anchor_floor",
     "commit_acc",
     "failover_db_err",
+    "forced_reseed",
+    "retry",
+    "retry_af_bound",
+    "fence",
 ];
 
 const INIT_STATE: SessionState = [
@@ -108,6 +125,10 @@ const INIT_STATE: SessionState = [
     0,
     ACC_NONE,
     0,
+    FORCED_NONE,
+    0,
+    0,
+    FENCE_NONE,
 ];
 
 #[derive(Clone, Copy)]
@@ -129,6 +150,10 @@ struct SessionCfg {
     clear_reseed_on_commit: bool,
     update_anchor_floor_on_failover: bool,
     guard_reseed_clear_on_identity: bool,
+    persist_fail_defers_notice: bool,
+    persist_fail_keeps_reseed: bool,
+    retry_respects_estop: bool,
+    retry_respects_policy_stop: bool,
 }
 
 impl Default for SessionCfg {
@@ -151,6 +176,10 @@ impl Default for SessionCfg {
             clear_reseed_on_commit: true,
             update_anchor_floor_on_failover: true,
             guard_reseed_clear_on_identity: true,
+            persist_fail_defers_notice: true,
+            persist_fail_keeps_reseed: true,
+            retry_respects_estop: true,
+            retry_respects_policy_stop: true,
         }
     }
 }
@@ -206,6 +235,10 @@ fn reset_turn_cursor(nx: &mut SessionState) {
     nx[I_IN_FAILOVER] = 0;
     nx[I_NON_LIMIT] = 0;
     nx[I_COMMIT_ACC] = ACC_NONE;
+    nx[I_FORCED_RESEED] = FORCED_NONE;
+    nx[I_RETRY] = 0;
+    nx[I_RETRY_AF_BOUND] = 0;
+    nx[I_FENCE] = FENCE_NONE;
 }
 
 fn enter_post_turn(s: &SessionState, failed_terminal: bool) -> SessionState {
@@ -320,6 +353,97 @@ fn check_auto_claim_violations(s: &SessionState, cand: i32, next_hops: i32) -> V
     viols
 }
 
+fn schedule_usage_limit_retry(
+    fail_nx: &SessionState,
+    out: &mut Vec<Step<SessionState>>,
+    label: &str,
+) {
+    if fail_nx[I_PHASE] != PH_IDLE {
+        return;
+    }
+    for af_bound in [0, 1] {
+        let mut nx = *fail_nx;
+        nx[I_RETRY] = 1;
+        nx[I_RETRY_AF_BOUND] = af_bound;
+        nx[I_FENCE] = FENCE_NONE;
+        out.push(Step {
+            label: format!("{label}+ScheduleUsageLimitRetry(af_bound={af_bound})"),
+            kind: StepKind::Prog,
+            target: Outcome::State(nx),
+        });
+    }
+}
+
+fn emit_usage_limit_retry_transitions(
+    out: &mut Vec<Step<SessionState>>,
+    s: &SessionState,
+    cfg: &SessionCfg,
+) {
+    if s[I_RETRY] != 1 {
+        return;
+    }
+    if s[I_FENCE] == FENCE_NONE {
+        for (fence, name) in [
+            (FENCE_ESTOP_ON, "EstopOn"),
+            (FENCE_EPOCH_MOVED, "EstopCycledEpochMoved"),
+            (FENCE_POLICY_STOP, "ScopeOrProjectPaused"),
+        ] {
+            let mut nx = *s;
+            nx[I_FENCE] = fence;
+            out.push(Step {
+                label: format!("env:{name}WhileRetryPending"),
+                kind: StepKind::Env,
+                target: Outcome::State(nx),
+            });
+        }
+    }
+    let fenced = match s[I_FENCE] {
+        FENCE_ESTOP_ON => cfg.retry_respects_estop,
+        FENCE_EPOCH_MOVED => cfg.retry_respects_estop && s[I_RETRY_AF_BOUND] == 0,
+        FENCE_POLICY_STOP => cfg.retry_respects_policy_stop,
+        _ => false,
+    };
+    if fenced {
+        let mut nx = *s;
+        nx[I_RETRY] = 0;
+        nx[I_FENCE] = FENCE_NONE;
+        out.push(Step {
+            label: format!("prog:UsageLimitRetryFenced(fence={})", s[I_FENCE]),
+            kind: StepKind::Prog,
+            target: Outcome::State(nx),
+        });
+        return;
+    }
+    let must_stop = match s[I_FENCE] {
+        FENCE_ESTOP_ON | FENCE_POLICY_STOP => true,
+        FENCE_EPOCH_MOVED => s[I_RETRY_AF_BOUND] == 0,
+        _ => false,
+    };
+    if must_stop {
+        out.push(Step {
+            label: format!("prog:UsageLimitRetryFires(fence={})", s[I_FENCE]),
+            kind: StepKind::Prog,
+            target: Outcome::Viol(
+                "F8 estop·정책 정지 뒤 사용량 한도 자동 재시도가 새 턴을 시작했다",
+            ),
+        });
+        return;
+    }
+    let mut nx = *s;
+    nx[I_PHASE] = PH_PREPARE;
+    nx[I_RETRY] = 0;
+    nx[I_FENCE] = FENCE_NONE;
+    nx[I_NOTICE_EMITTED] = 0;
+    nx[I_TARGET_EXEC_OK] = 0;
+    nx[I_ALL_LIMITED_EVENT] = 0;
+    nx[I_FAILOVER_DB_ERR] = 0;
+    out.push(Step {
+        label: format!("prog:UsageLimitRetryFires(acc={})", s[I_ACTIVE_ACC]),
+        kind: StepKind::Prog,
+        target: Outcome::State(nx),
+    });
+}
+
 fn emit_idle_transitions(out: &mut Vec<Step<SessionState>>, s: &SessionState, cfg: &SessionCfg) {
     let mut start_nx = *s;
     start_nx[I_PHASE] = PH_PREPARE;
@@ -327,11 +451,15 @@ fn emit_idle_transitions(out: &mut Vec<Step<SessionState>>, s: &SessionState, cf
     start_nx[I_TARGET_EXEC_OK] = 0;
     start_nx[I_ALL_LIMITED_EVENT] = 0;
     start_nx[I_FAILOVER_DB_ERR] = 0;
+    start_nx[I_RETRY] = 0;
+    start_nx[I_FENCE] = FENCE_NONE;
     out.push(Step {
         label: format!("env:StartTurn(t={},acc={})", s[I_TURN_NUM], s[I_ACTIVE_ACC]),
         kind: StepKind::Env,
         target: Outcome::State(start_nx),
     });
+
+    emit_usage_limit_retry_transitions(out, s, cfg);
 
     if s[I_MANUAL_SW] >= MAX_MANUAL_SWITCHES {
         return;
@@ -586,6 +714,22 @@ fn trans_session_failover(s: &SessionState, cfg: &SessionCfg) -> Vec<Step<Sessio
                 kind: StepKind::Prog,
                 target: Outcome::State(nx),
             });
+            for (forced, name) in [
+                (FORCED_THRESHOLD, "ContextThresholdExceeded"),
+                (FORCED_QUOTE, "OneShotQuoteReseed"),
+            ] {
+                if forced == FORCED_THRESHOLD && (reseed == 1 || spawn_resume == ACC_NONE) {
+                    continue;
+                }
+                let mut fx = nx;
+                fx[I_SPAWN_RESUME] = ACC_NONE;
+                fx[I_FORCED_RESEED] = forced;
+                out.push(Step {
+                    label: format!("env:{name}(acc={active},account_reseed={reseed})"),
+                    kind: StepKind::Env,
+                    target: Outcome::State(fx),
+                });
+            }
         }
         PH_RUN => {
             let active = s[I_ACTIVE_ACC];
@@ -601,6 +745,21 @@ fn trans_session_failover(s: &SessionState, cfg: &SessionCfg) -> Vec<Step<Sessio
                 label: format!("env:CliSuccess(acc={active})"),
                 kind: StepKind::Env,
                 target: Outcome::State(ok_nx),
+            });
+
+            let mut persist_nx = enter_post_turn(s, true);
+            persist_nx[I_ALL_LIMITED_EVENT] = 0;
+            if !cfg.persist_fail_defers_notice && s[I_IN_FAILOVER] == 1 {
+                persist_nx[I_NOTICE_EMITTED] = 1;
+                persist_nx[I_TARGET_EXEC_OK] = 0;
+            }
+            if !cfg.persist_fail_keeps_reseed {
+                persist_nx[I_RESEED_FLAG] = 0;
+            }
+            out.push(Step {
+                label: format!("env:CliSuccessLiveProgressPersistFailed(acc={active})"),
+                kind: StepKind::Env,
+                target: Outcome::State(persist_nx),
             });
 
             let mut rl_nx = *s;
@@ -669,7 +828,11 @@ fn trans_session_failover(s: &SessionState, cfg: &SessionCfg) -> Vec<Step<Sessio
             let identity_matches = active == commit_acc;
             nx[I_COMMITTED_ACC] = commit_acc;
             if identity_matches {
-                nx[I_RESUME_OWNER] = commit_acc;
+                nx[I_RESUME_OWNER] = if s[I_FORCED_RESEED] == FORCED_QUOTE {
+                    ACC_NONE
+                } else {
+                    commit_acc
+                };
             }
             nx[I_LIM_MASK] &= !bit(commit_acc);
             nx[I_TRUE_LIM_MASK] &= !bit(commit_acc);
@@ -754,6 +917,7 @@ fn trans_session_failover(s: &SessionState, cfg: &SessionCfg) -> Vec<Step<Sessio
                 let mut fail_nx = enter_post_turn(s, true);
                 fail_nx[I_ALL_LIMITED_EVENT] = 0;
                 fail_nx[I_FAILOVER_DB_ERR] = 0;
+                schedule_usage_limit_retry(&fail_nx, &mut out, "prog:LimitReachedNoAutoFailover");
                 out.push(Step {
                     label: "prog:LimitReachedNoAutoFailover".to_string(),
                     kind: StepKind::Prog,
@@ -841,6 +1005,7 @@ fn trans_session_failover(s: &SessionState, cfg: &SessionCfg) -> Vec<Step<Sessio
                 }
                 let mut fail_nx = enter_post_turn(s, true);
                 fail_nx[I_ALL_LIMITED_EVENT] = 1;
+                schedule_usage_limit_retry(&fail_nx, &mut out, "prog:AllBackupsLimited->Stop");
                 out.push(Step {
                     label: "prog:AllBackupsLimited->Stop".to_string(),
                     kind: StepKind::Prog,
@@ -1008,6 +1173,38 @@ fn session_failover_mutations() -> Vec<(SessionCfg, &'static str, &'static [&'st
             "mut_f7_unconditional_reseed_clear 동시 전환 시 identity 미확인 재시드 표지 삭제",
             &["F7"],
         ),
+        (
+            SessionCfg {
+                persist_fail_defers_notice: false,
+                ..SessionCfg::default()
+            },
+            "mut_f4_notice_on_persist_failure 커밋 실패(live_progress_persist_failed) 턴에 provider.failover 발행",
+            &["F4"],
+        ),
+        (
+            SessionCfg {
+                persist_fail_keeps_reseed: false,
+                ..SessionCfg::default()
+            },
+            "mut_f7_persist_failure_consumes_reseed 커밋 실패 턴이 session_account_reseed 표지를 소비",
+            &["F7"],
+        ),
+        (
+            SessionCfg {
+                retry_respects_estop: false,
+                ..SessionCfg::default()
+            },
+            "mut_f8_retry_ignores_estop 자동 재시도가 estop·estop_epoch 변화를 무시",
+            &["F8"],
+        ),
+        (
+            SessionCfg {
+                retry_respects_policy_stop: false,
+                ..SessionCfg::default()
+            },
+            "mut_f8_retry_ignores_policy_stop 자동 재시도가 scope·project 정지를 무시",
+            &["F8"],
+        ),
     ]
 }
 
@@ -1036,7 +1233,7 @@ fn check_case(name: &str, cfg: &SessionCfg, must: &[&str], show: bool) -> bool {
 fn main() -> ExitCode {
     let show = std::env::args().any(|a| a == "--trace");
     let mut ok = true;
-    println!("== 모델: 세션 복수 계정 페일오버 상태 기계 (F1~F7, s26-7 PR 2b) ==");
+    println!("== 모델: 세션 복수 계정 페일오버 상태 기계 (F1~F8, s26-7 PR 2b) ==");
     ok &= check_case("설계(모든 불변식 활성)", &SessionCfg::default(), &[], show);
     println!("-- 변이: 지정한 성질의 반례가 나와야 한다");
     for (cfg, name, must) in session_failover_mutations() {

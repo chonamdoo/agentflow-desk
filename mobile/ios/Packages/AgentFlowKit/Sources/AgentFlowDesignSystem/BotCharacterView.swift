@@ -39,8 +39,8 @@ public struct BotCharacterView: View {
         )
     }
 
-    private var isSmallOpticalMaster: Bool {
-        size <= AgentFlowComponentSize.iconLg
+    var isSmallOpticalMaster: Bool {
+        size <= AgentFlowComponentSize.avatarOpticalCutoff
     }
 
     public var body: some View {
