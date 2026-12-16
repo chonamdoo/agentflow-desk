@@ -16,6 +16,7 @@ internal object GeneratedAgentFlowRadius {
 
 internal object GeneratedAgentFlowBorder {
     val hairline = 1.dp
+    val focus = 1.5.dp
     val thick = 2.dp
 }
 

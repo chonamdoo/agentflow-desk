@@ -75,7 +75,7 @@ object AgentFlowLegacyRadius {
 
 object AgentFlowBorder {
     val hairline = GeneratedAgentFlowBorder.hairline
-    val focus = 1.5.dp
+    val focus = GeneratedAgentFlowBorder.focus
     val thick = GeneratedAgentFlowBorder.thick
 }
 

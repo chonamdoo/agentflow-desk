@@ -591,3 +591,125 @@ fn android_window_insets_import_and_scaffold_do_not_bypass_typography_lint() {
         "WindowInsets import, Scaffold, and conditional WindowInsets branch must NOT bypass fontSize/lineHeight lint (lines 7 & 11) while keeping WindowInsets padding/insets lines clean: {hits:?}"
     );
 }
+
+#[test]
+fn fractional_border_width_manual_redef_and_direct_literals_rejected_across_platforms() {
+    let index_css_path = "app/apps/web/src/index.css";
+    let index_css_lines = [
+        "@import \"./styles/generated-tokens.css\";",
+        ":root {",
+        "  --border-focus: 1.5px;",
+        "}",
+    ];
+    let (index_diff, index_content, _) = make_added_diff(index_css_path, &index_css_lines);
+    let mut index_files = BTreeMap::new();
+    index_files.insert(index_css_path.to_string(), index_content);
+    let index_hits = lint_diff_text_with_files(&index_diff, &index_files, false);
+    assert!(
+        index_hits
+            .iter()
+            .any(|v| v.rule == COMMON_TOKEN_MANUAL_REDEF_RULE_ID && v.line == 3),
+        "manual --border-focus redefinition in wired index.css must fail: {index_hits:?}"
+    );
+
+    let comp_css_path = "app/apps/web/src/routes/focus-ring.css";
+    let comp_css_lines = [
+        ".bad-focus {",
+        "  border-width: 1.5px;",
+        "  border-bottom-width: 1.5px;",
+        "}",
+        ".good-focus {",
+        "  border-width: var(--border-focus);",
+        "  border-top-width: 0px;",
+        "}",
+    ];
+    let (comp_diff, comp_content, _) = make_added_diff(comp_css_path, &comp_css_lines);
+    let mut comp_files = BTreeMap::new();
+    comp_files.insert(comp_css_path.to_string(), comp_content);
+    let comp_hits: Vec<usize> = lint_diff_text_with_files(&comp_diff, &comp_files, false)
+        .into_iter()
+        .filter(|v| v.rule == WEB_COMMON_TOKEN_RULE_ID)
+        .map(|v| v.line)
+        .collect();
+    assert_eq!(
+        comp_hits,
+        vec![2, 3],
+        "CSS fractional border-width literals must fail while var(--border-focus) and 0px pass"
+    );
+
+    let tsx_path = "app/apps/web/src/components/focus-input.tsx";
+    let tsx_lines = [
+        "export function FocusInput({ dynamicWidth }: { dynamicWidth: number }) {",
+        "  const a = <div className=\"border-[1.5px]\" />;",
+        "  const b = <div className=\"focus-visible:border-[length:1.5px]\" />;",
+        "  const c = <div style={{ borderWidth: 1.5 }} />;",
+        "  const ok1 = <div className=\"focus-visible:border-[length:var(--border-focus)]\" />;",
+        "  const ok2 = <div style={{ borderWidth: \"var(--border-focus)\" }} />;",
+        "  const ok3 = <div style={{ borderWidth: dynamicWidth }} />;",
+        "  return <>{a}{b}{c}{ok1}{ok2}{ok3}</>;",
+        "}",
+    ];
+    let (tsx_diff, tsx_content, tsx_added) = make_added_diff(tsx_path, &tsx_lines);
+    let mut tsx_files = BTreeMap::new();
+    tsx_files.insert(tsx_path.to_string(), tsx_content.clone());
+    let tsx_hits: Vec<usize> = lint_diff_text_with_files(&tsx_diff, &tsx_files, false)
+        .into_iter()
+        .filter(|v| v.rule == WEB_COMMON_TOKEN_RULE_ID)
+        .map(|v| v.line)
+        .collect();
+    assert_eq!(
+        tsx_hits,
+        vec![2, 3, 4],
+        "TSX fractional border literals must fail while token-backed and dynamic widths pass"
+    );
+
+    let lexed_tsx = lex_source(Language::TsJs { is_jsx: true }, &tsx_content);
+    let mut disabled_tsx = Vec::new();
+    check_web_ts_common_tokens_with_config(
+        tsx_path,
+        &lexed_tsx,
+        &tsx_added,
+        CommonTokenGuardConfig::ALL_DISABLED,
+        &mut disabled_tsx,
+    );
+    assert!(disabled_tsx.is_empty());
+
+    let kt_path = "mobile/android/app/src/main/kotlin/com/agentflow/mobile/ui/FocusField.kt";
+    let kt_lines = [
+        "val bad1 = BorderStroke(1.5.dp, tokens.ring)",
+        "val bad2 = Modifier.border(width = 1.5.dp, color = tokens.ring, shape = shape)",
+        "val ok = BorderStroke(AgentFlowBorder.focus, tokens.ring)",
+    ];
+    let (kt_diff, kt_content, _) = make_added_diff(kt_path, &kt_lines);
+    let mut kt_files = BTreeMap::new();
+    kt_files.insert(kt_path.to_string(), kt_content);
+    let kt_hits: Vec<usize> = lint_diff_text_with_files(&kt_diff, &kt_files, false)
+        .into_iter()
+        .filter(|v| v.rule == ANDROID_COMMON_TOKEN_RULE_ID)
+        .map(|v| v.line)
+        .collect();
+    assert_eq!(
+        kt_hits,
+        vec![1, 2],
+        "Android fractional 1.5.dp border literals must fail while AgentFlowBorder.focus passes"
+    );
+
+    let swift_path = "mobile/ios/Packages/AgentFlowKit/Sources/AgentFlowUI/FocusFieldView.swift";
+    let swift_lines = [
+        "let bad = shape.strokeBorder(palette.ring, lineWidth: 1.5)",
+        "let ok = shape.strokeBorder(palette.ring, lineWidth: AgentFlowBorder.focus)",
+    ];
+    let (swift_diff, swift_content, _) = make_added_diff(swift_path, &swift_lines);
+    let mut swift_files = BTreeMap::new();
+    swift_files.insert(swift_path.to_string(), swift_content);
+    let swift_hits: Vec<usize> = lint_diff_text_with_files(&swift_diff, &swift_files, false)
+        .into_iter()
+        .filter(|v| v.rule == IOS_COMMON_TOKEN_RULE_ID)
+        .map(|v| v.line)
+        .collect();
+    assert_eq!(
+        swift_hits,
+        vec![1],
+        "iOS fractional 1.5 strokeBorder literal must fail while AgentFlowBorder.focus passes"
+    );
+}

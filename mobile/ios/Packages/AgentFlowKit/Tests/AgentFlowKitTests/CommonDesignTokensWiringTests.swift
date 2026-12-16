@@ -26,6 +26,7 @@ final class CommonDesignTokensWiringTests: XCTestCase {
         XCTAssertEqual(AgentFlowRadius.pill, GeneratedAgentFlowRadius.pill)
 
         XCTAssertEqual(AgentFlowBorder.hairline, GeneratedAgentFlowBorder.hairline)
+        XCTAssertEqual(AgentFlowBorder.focus, GeneratedAgentFlowBorder.focus)
         XCTAssertEqual(AgentFlowBorder.thick, GeneratedAgentFlowBorder.thick)
 
         XCTAssertEqual(AgentFlowOpacity.tintBg, GeneratedAgentFlowOpacity.tintBg)

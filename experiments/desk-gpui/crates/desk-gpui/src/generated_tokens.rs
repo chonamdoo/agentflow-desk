@@ -2,6 +2,7 @@ pub const BRAND_AMBER_HEX: u32 = 0xa4c8ff;
 
 pub mod border {
     pub const HAIRLINE: f32 = 1.0;
+    pub const FOCUS: f32 = 1.5;
     pub const THICK: f32 = 2.0;
 }
 

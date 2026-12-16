@@ -31,8 +31,9 @@ const WEB_GENERATED_FILES: [&str; 2] = [
     "app/apps/web/src/styles/generated-tokens.css",
 ];
 
-const WEB_INLINE_DESIGN_PROPS: [(&str, &str); 3] = [
+const WEB_INLINE_DESIGN_PROPS: [(&str, &str); 4] = [
     ("borderRadius", "var(--r-*)"),
+    ("borderWidth", "var(--border-*)"),
     ("fontSize", "var(--t-*)"),
     ("lineHeight", "var(--lh-*)"),
 ];
@@ -1085,6 +1086,17 @@ fn classify_forbidden_css_prop_value(prop: &str, val: &str) -> Option<&'static s
                 None
             }
         }
+        "border-width"
+        | "border-top-width"
+        | "border-right-width"
+        | "border-bottom-width"
+        | "border-left-width" => {
+            if is_nonzero_css_px_or_rem_token(&lower_val) {
+                Some("direct CSS border-width literal is forbidden; use var(--border-*)")
+            } else {
+                None
+            }
+        }
         "font-size" => {
             if is_nonzero_css_px_or_rem_token(&lower_val) {
                 Some("direct CSS font-size literal is forbidden; use var(--t-*)")
@@ -1149,9 +1161,27 @@ fn is_nonzero_positive_number(raw: &str) -> bool {
     parsed.is_finite() && parsed > 0.0
 }
 
+fn strip_tailwind_variants(raw_tok: &str) -> &str {
+    let bytes = raw_tok.as_bytes();
+    let mut bracket_depth = 0usize;
+    let mut last_top_colon = None;
+    for (idx, &b) in bytes.iter().enumerate() {
+        match b {
+            b'[' => bracket_depth += 1,
+            b']' => bracket_depth = bracket_depth.saturating_sub(1),
+            b':' if bracket_depth == 0 => last_top_colon = Some(idx),
+            _ => {}
+        }
+    }
+    match last_top_colon {
+        Some(idx) => &raw_tok[idx + 1..],
+        None => raw_tok,
+    }
+}
+
 fn find_forbidden_tailwind_design_token(text: &str) -> Option<(String, &'static str)> {
     for raw_tok in text.split_whitespace() {
-        let base = raw_tok.rsplit(':').next().unwrap_or(raw_tok);
+        let base = strip_tailwind_variants(raw_tok);
         let Some((prefix, bracket_rest)) = base.split_once("-[") else {
             continue;
         };
@@ -1181,6 +1211,17 @@ fn find_forbidden_tailwind_design_token(text: &str) -> Option<(String, &'static 
             return Some((
                 raw_tok.to_string(),
                 "direct Tailwind arbitrary radius literal is forbidden; use rounded-[var(--r-*)] or radius tokens",
+            ));
+        }
+        if matches!(
+            prefix,
+            "border" | "border-t" | "border-r" | "border-b" | "border-l" | "border-x" | "border-y"
+        ) && is_nonzero_css_px_or_rem_token(
+            inner_lower.strip_prefix("length:").unwrap_or(&inner_lower),
+        ) {
+            return Some((
+                raw_tok.to_string(),
+                "direct Tailwind arbitrary border-width literal is forbidden; use border-[length:var(--border-*)] or border tokens",
             ));
         }
         if prefix == "text" && is_nonzero_css_px_or_rem_token(&inner_lower) {
