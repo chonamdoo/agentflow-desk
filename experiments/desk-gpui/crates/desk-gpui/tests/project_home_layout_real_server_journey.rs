@@ -17,7 +17,7 @@ use crate::bench::BenchTracker;
 use crate::cli::Args;
 use crate::composer::{ComposerAttachment, ComposerAttachmentKind};
 use crate::icons::DeskAssets;
-use crate::project_home_confirm::PreSendReadiness;
+use crate::project_home_confirm::{PreSendReadiness, PreSendTargetKind};
 use crate::project_home_starters::{StarterAction, StarterResolutionMode, home_starter_cards};
 #[cfg(feature = "gallery-observe")]
 use crate::theme::ThemeMode;
@@ -460,6 +460,20 @@ async fn assert_empty_project_layout(
             "PROJECT_EMPTY_LAYOUT {width}x{height} tabs={tabs:?} problem={problem:?} composer={composer:?} send={send:?}"
         );
     }
+    window
+        .update(cx, |_, w, cx| {
+            app.update(cx, |app, cx| {
+                app.toggle_diff_pane(w, cx);
+                assert!(app.right_panel.diff_open, "inline evidence did not open");
+                app.toggle_project_evidence(600., w, cx);
+                assert!(
+                    app.evidence_window.is_none() && !app.right_panel.diff_open,
+                    "closing inline evidence opened a detached window"
+                );
+            })
+        })
+        .expect("close inline evidence from the narrow bar");
+    println!("NARROW_EVIDENCE_CLOSE_KEEPS_WINDOW_SHUT");
     app.update(cx, |app, cx| {
         app.open_project_evidence_window(
             WindowOptions {
@@ -514,6 +528,23 @@ async fn assert_empty_project_layout(
             .expect("evidence window");
         capture_product(cx, app, detached.into(), "evidence").await;
     }
+    app.update(cx, |app, cx| {
+        let detached = app
+            .evidence_window
+            .expect("evidence window before new task");
+        let project = app.active_project_id.clone();
+        assert!(app.begin_new_project_task(project, None, cx));
+        assert!(
+            detached
+                .read(cx)
+                .expect("evidence window stays open")
+                .changed_files()
+                .is_empty(),
+            "new task kept the previous session's evidence"
+        );
+    })
+    .expect("new task clears detached evidence");
+    println!("NEW_TASK_CLEARS_DETACHED_EVIDENCE");
     window
         .update(cx, |_, w, cx| {
             app.update(cx, |app, cx| {
@@ -724,6 +755,26 @@ pub fn run() {
                 .await;
                 settle_and_draw(cx, any_win).await;
 
+                set_thread_draft(
+                    cx,
+                    &app_entity,
+                    "/pm \"GPUI 초안 경계 프로젝트\" 결제 흐름 점검",
+                    None,
+                );
+                settle_and_draw(cx, any_win).await;
+                let directive_target = app_entity
+                    .read_with(cx, |app, cx| app.current_home_target_summary(cx).target)
+                    .expect("read directive target summary");
+                assert_eq!(
+                    directive_target,
+                    PreSendTargetKind::ProjectPm {
+                        project_id: project_id_flow.clone(),
+                        stale_epoch: false,
+                    },
+                    "Home bar must name the project a /pm directive is routed to"
+                );
+                println!("HOME_DIRECTIVE_TARGET_SHOWN project={project_id_flow}");
+
                 set_thread_draft(cx, &app_entity, "", None);
                 settle_and_draw(cx, any_win).await;
                 let starter = &home_starter_cards()[0];
@@ -771,6 +822,30 @@ pub fn run() {
                     .read_with(cx, |app, _| app.pending_starter_prompt.is_some())
                     .expect("read pending_starter_prompt");
                 assert!(modal_open, "draft protection modal did not open");
+                app_entity
+                    .update(cx, |app, cx| {
+                        app.thread_pane.update(cx, |pane, cx| pane.trigger_send(cx));
+                    })
+                    .expect("send attempt behind draft protection modal");
+                let (held_text, held_files) = read_thread_draft(cx, &app_entity);
+                assert_eq!(held_text, "기존 홈 작업 메모", "send escaped the protection modal");
+                assert_eq!(held_files, vec!["home-keep.txt".to_string()]);
+                any_win
+                    .update(cx, |_, window, cx| {
+                        let thread_focus = app_entity.read(cx).thread_pane.read(cx).focus_handle.clone();
+                        thread_focus.focus(window);
+                        window.draw(cx).clear();
+                        window.draw(cx).clear();
+                        assert!(
+                            app_entity
+                                .read(cx)
+                                .pending_starter_focus_handle
+                                .contains_focused(window, cx),
+                            "focus escaped the draft protection modal"
+                        );
+                    })
+                    .expect("keep focus inside draft protection modal");
+                println!("STARTER_MODAL_HOLDS_FOCUS_AND_SEND");
                 #[cfg(feature = "gallery-observe")]
                 capture_product(cx, &app_entity, any_win, "confirm").await;
 
@@ -884,6 +959,23 @@ pub fn run() {
                     .block_on(client_flow.get_session_snapshot(&orch_sid_check, None))
                     .expect("GET /api/sessions/:orch before stale-target block");
 
+                let clipboard_dir = crate::composer::clipboard_attachments_dir();
+                std::fs::create_dir_all(&clipboard_dir).expect("create clipboard dir");
+                let clipboard_path = clipboard_dir.join(format!("clipboard-1242-{}.png", std::process::id()));
+                std::fs::write(&clipboard_path, b"clipboard-image").expect("write clipboard image");
+                app_entity
+                    .update(cx, |app, cx| {
+                        app.thread_pane.update(cx, |pane, _| {
+                            pane.pending_attachments.push(ComposerAttachment {
+                                path: clipboard_path.clone(),
+                                name: "clipboard-image.png".to_string(),
+                                size_bytes: 15,
+                                kind: ComposerAttachmentKind::Image,
+                                media_type: "image/png".to_string(),
+                            });
+                        });
+                    })
+                    .expect("add pasted image before blocked send");
                 let expected_block_notice = app_entity
                     .update(cx, |app, cx| {
                         *app.home_project_target_slot
@@ -937,9 +1029,15 @@ pub fn run() {
                 );
                 assert_eq!(
                     blocked_files,
-                    vec!["home-keep.txt".to_string()],
+                    vec!["home-keep.txt".to_string(), "clipboard-image.png".to_string()],
                     "PreSendReadiness send-block dropped draft attachment"
                 );
+                assert_eq!(
+                    std::fs::read(&clipboard_path).expect("pasted image survives a held send"),
+                    b"clipboard-image"
+                );
+                let _ = std::fs::remove_file(&clipboard_path);
+                println!("PRE_SEND_HELD_IMAGE_PRESERVED");
 
                 let final_snapshot = runtime_flow
                     .block_on(client_flow.get_snapshot())

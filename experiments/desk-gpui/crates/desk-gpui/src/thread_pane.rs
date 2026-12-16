@@ -1958,6 +1958,7 @@ pub struct ThreadPane {
     pub layout_probe: Option<crate::bots_pane::LayoutProbe>,
     pub work_items_layout_probe: Option<ChildLayoutProbe>,
     suppress_empty_placeholder: bool,
+    pub(crate) send_held_by_modal: bool,
 }
 
 impl ThreadPane {
@@ -2141,6 +2142,7 @@ impl ThreadPane {
             layout_probe: None,
             work_items_layout_probe: None,
             suppress_empty_placeholder: false,
+            send_held_by_modal: false,
         }
     }
 
@@ -4201,6 +4203,13 @@ impl ThreadPane {
         }
         if let Some(intent) = &active {
             if failed {
+                self.working_last_attachments.retain(|kept| {
+                    !intent
+                        .content
+                        .files
+                        .iter()
+                        .any(|file| file.path == kept.path)
+                });
                 self.reset_working_tracking();
                 self.apply_a2ui_send_outcome(true, intent.content.text.as_ref());
             } else {
@@ -4760,7 +4769,7 @@ impl ThreadPane {
     }
 
     pub(crate) fn trigger_send(&mut self, cx: &mut Context<Self>) {
-        if self.is_session_archived() {
+        if self.send_held_by_modal || self.is_session_archived() {
             return;
         }
         if let Some(parsed) = parse_side_chat_draft(self.composer.text()) {

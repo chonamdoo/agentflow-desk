@@ -5398,6 +5398,10 @@ impl DeskApp {
         if !self.bench_enabled {
             self.right_panel.set_diff_open(false);
         }
+        self.diff_pane.update(cx, |pane, cx| {
+            pane.clear_session();
+            cx.notify();
+        });
         self.pending_thread_focus = true;
 
         self.task_pane.update(cx, |pane, cx| {
@@ -7476,7 +7480,9 @@ impl DeskApp {
                 if let Some(sid) = self.active_session_id.clone() {
                     let t_gen = self.thread_gen.fetch_add(1, Ordering::Relaxed) + 1;
                     self.backend.request_thread(sid.clone(), t_gen);
-                    if self.right_panel.diff_open {
+                    if self.right_panel.diff_open
+                        || self.evidence_window.is_some_and(|w| w.read(cx).is_ok())
+                    {
                         self.refresh_active_workspace_inspector(&sid, cx);
                     }
                 }
@@ -7860,7 +7866,6 @@ impl DeskApp {
                 target_label,
                 content,
             } => {
-                self.starter_undo_snapshot = None;
                 self.home_project_request_state
                     .begin_send(target_label, content);
                 cx.notify();
@@ -8755,9 +8760,6 @@ impl DeskApp {
                         cx.notify();
                     }
                     return;
-                }
-                if sent {
-                    self.starter_undo_snapshot = None;
                 }
                 let Some(intent) = active.filter(|i| sent && i.generation == generation) else {
                     return;
@@ -13971,7 +13973,9 @@ impl DeskApp {
             cx.notify();
             return;
         }
-        if !project_home_starters::should_use_modal_evidence_fallback(workspace_width) {
+        if self.right_panel.diff_open
+            || !project_home_starters::should_use_modal_evidence_fallback(workspace_width)
+        {
             self.toggle_diff_pane(window, cx);
             return;
         }
@@ -15271,6 +15275,54 @@ impl DeskApp {
         })
     }
 
+    pub(crate) fn current_home_target_summary(
+        &self,
+        cx: &App,
+    ) -> project_home_confirm::PreSendTargetSummary {
+        let recipient = self
+            .home_project_target_slot
+            .lock()
+            .expect("home_project_target")
+            .clone();
+        let recipient_stale = recipient.as_ref().is_some_and(|target| {
+            self.project_target_epochs.get(&target.project_id) != target.target_epoch.as_ref()
+                || !self.has_project(&target.project_id)
+        });
+        let directive = recipient
+            .is_none()
+            .then(|| {
+                ui_components::home_project_request::parse_home_project_directive(
+                    self.thread_pane.read(cx).composer.text(),
+                )
+            })
+            .flatten()
+            .map(|d| {
+                let id = self
+                    .projects
+                    .iter()
+                    .find(|p| p.name == d.project_name)
+                    .map(|p| p.id.clone())
+                    .unwrap_or_default();
+                (id, d.project_name)
+            });
+        project_home_confirm::build_home_target_summary(
+            recipient
+                .as_ref()
+                .map(|target| {
+                    (
+                        target.project_id.as_str(),
+                        target.project_name.as_str(),
+                        recipient_stale,
+                    )
+                })
+                .or_else(|| {
+                    directive
+                        .as_ref()
+                        .map(|(id, name)| (id.as_str(), name.as_str(), false))
+                }),
+        )
+    }
+
     fn render_home_body(
         &self,
         palette: &'static ThemePalette,
@@ -15455,18 +15507,7 @@ impl DeskApp {
             .lock()
             .expect("home_project_target")
             .clone();
-        let recipient_stale = recipient.as_ref().is_some_and(|target| {
-            self.project_target_epochs.get(&target.project_id) != target.target_epoch.as_ref()
-                || !self.has_project(&target.project_id)
-        });
-        let home_summary =
-            project_home_confirm::build_home_target_summary(recipient.as_ref().map(|target| {
-                (
-                    target.project_id.as_str(),
-                    target.project_name.as_str(),
-                    recipient_stale,
-                )
-            }));
+        let home_summary = self.current_home_target_summary(cx);
         let home_readiness = self.current_thread_pre_send_readiness();
         let evidence_open = self.project_evidence_open(cx);
         let app_change_home = cx.entity();
@@ -19532,12 +19573,19 @@ impl Render for DeskApp {
                 self.delete_confirm_focus_handle.focus(window);
             }
         }
-        if self.pending_starter_modal_focus {
-            self.pending_starter_modal_focus = false;
-            if self.pending_starter_prompt.is_some() {
-                self.pending_starter_focus_handle.focus(window);
-            }
+        let starter_modal_open = self.pending_starter_prompt.is_some();
+        if starter_modal_open
+            && (std::mem::take(&mut self.pending_starter_modal_focus)
+                || !self
+                    .pending_starter_focus_handle
+                    .contains_focused(window, cx))
+        {
+            self.pending_starter_focus_handle.focus(window);
         }
+        self.pending_starter_modal_focus = false;
+        self.thread_pane.update(cx, |pane, _| {
+            pane.send_held_by_modal = starter_modal_open;
+        });
         if self.pending_bot_focus {
             self.pending_bot_focus = false;
             self.bots_pane
