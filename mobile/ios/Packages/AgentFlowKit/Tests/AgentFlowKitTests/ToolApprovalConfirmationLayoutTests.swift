@@ -29,7 +29,7 @@ final class ToolApprovalConfirmationLayoutTests: XCTestCase {
         Screen(name: "430x932", size: CGSize(width: 430, height: 932), insets: EdgeInsets(top: 59, leading: 0, bottom: 34, trailing: 0))
     ]
 
-    private static let typeSizes: [DynamicTypeSize] = [.large, .accessibility5]
+    private static let typeSizes: [DynamicTypeSize] = [.large, .accessibility2, .accessibility5]
 
     private static let longInput: String = {
         let lines = (0..<60).map { "  \"line\($0)\": \"/work/first/src/module\($0)/file.swift\"" }
@@ -65,8 +65,13 @@ final class ToolApprovalConfirmationLayoutTests: XCTestCase {
         let safe = try XCTUnwrap(result.frames[ToolApprovalConfirmationPanel.safeAreaFrameId], context)
         XCTAssertEqual(safe.width, result.safeArea.width, accuracy: 0.5, context)
         XCTAssertEqual(safe.height, result.safeArea.height, accuracy: 0.5, context)
+        XCTAssertEqual(safe.minX, result.safeArea.minX, accuracy: 0.5, context)
+        XCTAssertEqual(safe.minY, result.safeArea.minY, accuracy: 0.5, context)
+        XCTAssertEqual(safe.maxX, result.safeArea.maxX, accuracy: 0.5, context)
+        XCTAssertEqual(safe.maxY, result.safeArea.maxY, accuracy: 0.5, context)
         let approve = try XCTUnwrap(result.frames[ToolApprovalConfirmationPanel.approveId], context)
         let cancel = try XCTUnwrap(result.frames[ToolApprovalConfirmationPanel.cancelId], context)
+        XCTAssertEqual(approve.height, cancel.height, accuracy: 0.5, context)
         for (name, button) in [("approve", approve), ("cancel", cancel)] {
             XCTAssertGreaterThanOrEqual(button.height, 44, "\(context) \(name)")
             XCTAssertGreaterThanOrEqual(button.width, 44, "\(context) \(name)")
