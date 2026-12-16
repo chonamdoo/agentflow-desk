@@ -892,3 +892,417 @@ async fn onboarding_first_chat_accept_and_mcp_connectors_persist_and_enforce_gua
 
     h.shutdown_and_cleanup().await;
 }
+
+fn c38_credential_state(data_dir: &std::path::Path) -> Value {
+    let db = DeskDb::open(&data_dir.join("agentflow.db"), Some(&migrations_dir()))
+        .expect("open c38 live db");
+    db.with_conn(|conn| {
+        let mut accounts = conn.prepare(
+            "SELECT id, enabled, archived_at FROM provider_accounts ORDER BY id",
+        )?;
+        let accounts = accounts
+            .query_map([], |r| {
+                Ok(json!([
+                    r.get::<_, String>(0)?,
+                    r.get::<_, i64>(1)?,
+                    r.get::<_, Option<String>>(2)?
+                ]))
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        let mut generations = conn.prepare(
+            "SELECT account_id, generation, registration_id FROM provider_account_key_generations ORDER BY account_id",
+        )?;
+        let generations = generations
+            .query_map([], |r| {
+                Ok(json!([
+                    r.get::<_, String>(0)?,
+                    r.get::<_, i64>(1)?,
+                    r.get::<_, Option<String>>(2)?
+                ]))
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        let mut tokens =
+            conn.prepare("SELECT id, token_hash, revoked_at FROM mcp_tokens ORDER BY id")?;
+        let tokens = tokens
+            .query_map([], |r| {
+                Ok(json!([
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, Option<String>>(2)?
+                ]))
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        let mut bots =
+            conn.prepare("SELECT bot_id, policy_epoch, state FROM bots ORDER BY bot_id")?;
+        let bots = bots
+            .query_map([], |r| {
+                Ok(json!([
+                    r.get::<_, String>(0)?,
+                    r.get::<_, i64>(1)?,
+                    r.get::<_, String>(2)?
+                ]))
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(json!({
+            "accounts": accounts,
+            "generations": generations,
+            "tokens": tokens,
+            "bots": bots,
+        }))
+    })
+    .expect("read c38 credential state")
+}
+
+fn c38_restore_leftovers(dir: &std::path::Path) -> Vec<String> {
+    fs::read_dir(dir)
+        .map(|entries| {
+            entries
+                .flatten()
+                .filter_map(|e| e.file_name().to_str().map(ToString::to_string))
+                .filter(|name| name.contains(".restore-"))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn c38_journal_header(path: &std::path::Path) -> [u8; 2] {
+    let raw = fs::read(path).expect("read db header");
+    assert!(raw.len() >= 100, "db header too short");
+    [raw[18], raw[19]]
+}
+
+fn c38_file_sha(path: &std::path::Path) -> String {
+    af_desk_db::write::sha256_lower_hex(&fs::read(path).expect("read file for sha"))
+}
+
+async fn c38_seed_backup(label: &str) -> (PathBuf, PathBuf, String, String, PathBuf) {
+    let root = temp_root(label);
+    let h = Harness::start_at(root.clone()).await;
+    let (st, created_bot) = req_json(
+        h.port(),
+        "POST",
+        "/api/bots",
+        Some(json!({
+            "displayName": "C38 Keeper",
+            "slug": "c38-keeper",
+            "role": "Researcher"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "{created_bot}");
+    let (kept_id, revoked_id) = {
+        let db = DeskDb::open(&h.data_dir.join("agentflow.db"), Some(&migrations_dir()))
+            .expect("open c38 seed db");
+        let kept = db
+            .create_provider_account(&json!({
+                "providerKind": "claude",
+                "label": "c38-kept",
+                "authMode": "subscription_cli"
+            }))
+            .expect("create kept account");
+        let revoked = db
+            .create_provider_account(&json!({
+                "providerKind": "codex",
+                "label": "c38-revoked",
+                "authMode": "subscription_cli"
+            }))
+            .expect("create revoked account");
+        db.issue_mcp_token("c38-token-revoked-after-backup", "agent", "c38-s1", None)
+            .expect("issue token one");
+        db.issue_mcp_token("c38-token-still-active", "agent", "c38-s2", None)
+            .expect("issue token two");
+        (
+            kept["id"].as_str().expect("kept id").to_string(),
+            revoked["id"].as_str().expect("revoked id").to_string(),
+        )
+    };
+    let (st, backup_res) = req_json(h.port(), "POST", "/api/bots/backups", Some(json!({}))).await;
+    assert_eq!(st, StatusCode::CREATED, "{backup_res}");
+    let file_name = backup_res["fileName"]
+        .as_str()
+        .expect("fileName")
+        .to_string();
+    {
+        let db = DeskDb::open(&h.data_dir.join("agentflow.db"), Some(&migrations_dir()))
+            .expect("open c38 post-backup db");
+        db.delete_provider_account_revoking_key(&revoked_id)
+            .expect("revoke account after backup");
+        assert!(
+            db.revoke_mcp_token("c38-token-revoked-after-backup")
+                .expect("revoke token after backup")
+        );
+    }
+    let data_dir = h.data_dir.clone();
+    h.shutdown().await;
+    (
+        root,
+        data_dir.join("backups").join(file_name),
+        kept_id,
+        revoked_id,
+        data_dir,
+    )
+}
+
+#[tokio::test]
+async fn c38_offline_restore_does_not_revive_revoked_accounts_keys_or_mcp_tokens() {
+    let (root, backup_path, kept_id, revoked_id, data_dir) =
+        c38_seed_backup("c38-credentials").await;
+    let lock_home = root.join("home");
+
+    let mut opts = OfflineBackupRestoreOptions::new(data_dir.clone(), backup_path.clone());
+    opts.lock_home = Some(lock_home.clone());
+    opts.migrations_dir = Some(migrations_dir());
+    let restored = restore_backup_offline(opts).expect("c38 offline restore must succeed");
+    assert!(restored.ok && restored.restored);
+    assert_eq!(
+        restored
+            .sqlite_sanitization
+            .archived_restored_provider_accounts,
+        1
+    );
+    assert!(restored.sqlite_sanitization.revoked_restored_mcp_tokens >= 2);
+    assert!(restored.sqlite_sanitization.carried_forward_key_generations >= 1);
+    assert!(c38_restore_leftovers(&data_dir).is_empty());
+
+    let h = Harness::start_at(root.clone()).await;
+    {
+        let db = DeskDb::open(&h.data_dir.join("agentflow.db"), Some(&migrations_dir()))
+            .expect("open c38 restored db");
+        let revoked = db
+            .get_provider_account(&revoked_id)
+            .expect("revoked account row stays for audit");
+        assert_eq!(revoked["enabled"], false, "{revoked}");
+        assert!(revoked["archivedAt"].is_string(), "{revoked}");
+        let kept = db
+            .get_provider_account(&kept_id)
+            .expect("kept account restored");
+        assert!(kept["archivedAt"].is_null(), "{kept}");
+        let active_ids: Vec<String> = db
+            .list_provider_accounts()
+            .expect("list accounts")
+            .iter()
+            .filter_map(|a| a["id"].as_str().map(ToString::to_string))
+            .collect();
+        assert!(active_ids.contains(&kept_id));
+        assert!(!active_ids.contains(&revoked_id));
+        assert!(
+            db.provider_account_key_generation(&revoked_id)
+                .expect("revoked generation")
+                >= 2
+        );
+        assert!(
+            !db.provider_account_key_registrations()
+                .expect("registrations")
+                .contains_key(&revoked_id)
+        );
+        assert_eq!(
+            db.verify_mcp_token("c38-token-revoked-after-backup")
+                .expect("verify revoked token"),
+            None
+        );
+        assert_eq!(
+            db.verify_mcp_token("c38-token-still-active")
+                .expect("verify pre-restore token"),
+            None
+        );
+    }
+    let (st, bots) = req_json(h.port(), "GET", "/api/bots", None).await;
+    assert_eq!(st, StatusCode::OK, "{bots}");
+    h.shutdown().await;
+
+    let mut replay = OfflineBackupRestoreOptions::new(data_dir.clone(), backup_path);
+    replay.lock_home = Some(lock_home);
+    replay.migrations_dir = Some(migrations_dir());
+    let replayed = restore_backup_offline(replay).expect("c38 second restore must succeed");
+    assert_eq!(
+        replayed
+            .sqlite_sanitization
+            .archived_restored_provider_accounts,
+        1
+    );
+    let after_replay = c38_credential_state(&data_dir);
+    let tokens = after_replay["tokens"].as_array().expect("tokens");
+    assert!(tokens.iter().all(|t| t[2].is_string()), "{after_replay}");
+    let _ = fs::remove_dir_all(root);
+}
+
+#[tokio::test]
+async fn c38_failed_offline_restore_preserves_live_data_and_reports_failure() {
+    let (root, backup_path, kept_id, revoked_id, data_dir) = c38_seed_backup("c38-atomic").await;
+    let lock_home = root.join("home");
+    let live_db = data_dir.join("agentflow.db");
+    let before = c38_credential_state(&data_dir);
+    assert!(
+        before["accounts"]
+            .as_array()
+            .expect("accounts")
+            .iter()
+            .all(|a| a[0] != revoked_id.as_str())
+    );
+    assert!(
+        before["accounts"]
+            .as_array()
+            .expect("accounts")
+            .iter()
+            .any(|a| a[0] == kept_id.as_str())
+    );
+
+    let scratch = root.join("c38-scratch");
+    fs::create_dir_all(&scratch).expect("scratch dir");
+    let garbage = scratch.join("backup-garbage.db");
+    fs::write(&garbage, b"definitely not a sqlite database").expect("write garbage");
+    let foreign = scratch.join("backup-foreign.db");
+    {
+        let conn = af_desk_db::rusqlite::Connection::open(&foreign).expect("open foreign db");
+        conn.execute_batch("CREATE TABLE unrelated (x INTEGER); INSERT INTO unrelated VALUES (1);")
+            .expect("seed foreign db");
+    }
+    let tampered = scratch.join("backup-tampered.db");
+    fs::copy(&backup_path, &tampered).expect("copy backup for tamper");
+    {
+        let conn = af_desk_db::rusqlite::Connection::open(&tampered).expect("open tampered");
+        conn.execute_batch(
+            "PRAGMA ignore_check_constraints = ON;
+             UPDATE bots SET policy_epoch = -5;",
+        )
+        .expect("tamper policy epochs");
+    }
+    let truncated = scratch.join("backup-truncated.db");
+    let backup_bytes = fs::read(&backup_path).expect("read backup bytes");
+    fs::write(&truncated, &backup_bytes[..backup_bytes.len() / 3]).expect("write truncated");
+    let missing = scratch.join("backup-missing.db");
+    let mut cases = vec![garbage, foreign, tampered, truncated, missing];
+    #[cfg(unix)]
+    {
+        let link = scratch.join("backup-link.db");
+        std::os::unix::fs::symlink(&backup_path, &link).expect("symlink backup");
+        cases.push(link);
+    }
+
+    let wal_header = c38_journal_header(&live_db);
+    assert_eq!(wal_header, [2, 2], "live db must start in WAL mode");
+    for bad in cases {
+        let mut opts = OfflineBackupRestoreOptions::new(data_dir.clone(), bad.clone());
+        opts.lock_home = Some(lock_home.clone());
+        opts.migrations_dir = Some(migrations_dir());
+        let err = restore_backup_offline(opts).expect_err("bad backup must fail restore");
+        assert!(!err.message.is_empty(), "{}", bad.display());
+        assert_eq!(
+            c38_journal_header(&live_db),
+            wal_header,
+            "live db journal mode changed after failed restore from {}",
+            bad.display()
+        );
+        assert!(
+            c38_restore_leftovers(&data_dir).is_empty(),
+            "staging leftovers after {}: {:?}",
+            bad.display(),
+            c38_restore_leftovers(&data_dir)
+        );
+        assert_eq!(c38_credential_state(&data_dir), before, "{}", bad.display());
+    }
+
+    let h = Harness::start_at(root.clone()).await;
+    let mut locked = OfflineBackupRestoreOptions::new(data_dir.clone(), backup_path.clone());
+    locked.lock_home = Some(lock_home.clone());
+    locked.migrations_dir = Some(migrations_dir());
+    let lock_err = restore_backup_offline(locked).expect_err("restore under live server must fail");
+    assert_eq!(
+        lock_err.code,
+        af_desk_server::host_adopt::HostAdoptErrorCode::ServerLockHeld
+    );
+    let (st, bots) = req_json(h.port(), "GET", "/api/bots", None).await;
+    assert_eq!(st, StatusCode::OK, "{bots}");
+    h.shutdown().await;
+    let before_moved = c38_credential_state(&data_dir);
+
+    let moved_root = temp_root("c38-moved-home");
+    let moved_home = moved_root.join("data");
+    let moved_lock = moved_root.join("home");
+    fs::create_dir_all(&moved_home).expect("moved home");
+    let original_sha = c38_file_sha(&live_db);
+    let mut moved = OfflineBackupRestoreOptions::new(moved_home.clone(), backup_path.clone());
+    moved.lock_home = Some(moved_lock);
+    moved.migrations_dir = Some(migrations_dir());
+    let moved_res = restore_backup_offline(moved).expect("restore into moved home");
+    assert!(moved_res.ok && moved_res.restored);
+    assert!(moved_res.sqlite_sanitization.revoked_restored_mcp_tokens >= 2);
+    assert_eq!(c38_file_sha(&live_db), original_sha);
+    assert_eq!(c38_credential_state(&data_dir), before_moved);
+    let moved_state = c38_credential_state(&moved_home);
+    assert!(
+        moved_state["tokens"]
+            .as_array()
+            .expect("moved tokens")
+            .iter()
+            .all(|t| t[2].is_string()),
+        "{moved_state}"
+    );
+    assert!(c38_restore_leftovers(&moved_home).is_empty());
+    c38_assert_fresh_host_unbound(
+        &moved_res,
+        &moved_state,
+        &[kept_id.as_str(), revoked_id.as_str()],
+    );
+
+    let empty_root = temp_root("c38-empty-live-home");
+    let empty_home = empty_root.join("data");
+    fs::create_dir_all(&empty_home).expect("empty live home");
+    DeskDb::open(&empty_home.join("agentflow.db"), Some(&migrations_dir()))
+        .expect("create empty live db")
+        .close()
+        .expect("close empty live db");
+    let mut empty = OfflineBackupRestoreOptions::new(empty_home.clone(), backup_path.clone());
+    empty.lock_home = Some(empty_root.join("home"));
+    empty.migrations_dir = Some(migrations_dir());
+    let empty_res = restore_backup_offline(empty).expect("restore into empty live db");
+    assert!(empty_res.ok && empty_res.restored);
+    let empty_state = c38_credential_state(&empty_home);
+    c38_assert_fresh_host_unbound(
+        &empty_res,
+        &empty_state,
+        &[kept_id.as_str(), revoked_id.as_str()],
+    );
+    assert_eq!(empty_state["accounts"], moved_state["accounts"]);
+    assert_eq!(empty_state["generations"], moved_state["generations"]);
+
+    let _ = fs::remove_dir_all(empty_root);
+    let _ = fs::remove_dir_all(moved_root);
+    let _ = fs::remove_dir_all(root);
+}
+
+fn c38_assert_fresh_host_unbound(
+    res: &af_desk_server::host_adopt::OfflineBackupRestoreResult,
+    state: &Value,
+    account_ids: &[&str],
+) {
+    assert!(res.sqlite_sanitization.revoked_restored_mcp_tokens >= 2);
+    assert_eq!(
+        res.sqlite_sanitization.archived_restored_provider_accounts,
+        0
+    );
+    assert!(
+        res.sqlite_sanitization.reset_restored_key_registrations >= account_ids.len() as u64,
+        "{state}"
+    );
+    let accounts = state["accounts"].as_array().expect("accounts");
+    let generations = state["generations"].as_array().expect("generations");
+    for id in account_ids {
+        assert!(accounts.iter().any(|a| a[0] == *id), "{id}: {state}");
+        let row = generations
+            .iter()
+            .find(|g| g[0] == *id)
+            .unwrap_or_else(|| panic!("{id} has no bumped key generation: {state}"));
+        assert!(row[1].as_i64().expect("generation") >= 1, "{state}");
+        assert!(row[2].is_null(), "{id} kept key binding: {state}");
+    }
+    assert!(generations.iter().all(|g| g[2].is_null()), "{state}");
+    assert!(
+        state["tokens"]
+            .as_array()
+            .expect("tokens")
+            .iter()
+            .all(|t| t[2].is_string()),
+        "{state}"
+    );
+}

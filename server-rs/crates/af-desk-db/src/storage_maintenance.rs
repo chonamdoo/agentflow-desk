@@ -1230,6 +1230,7 @@ pub fn restore_offline_verified_backup_staged<T>(
         });
     }
 
+    let mut live_journal_guard = LiveJournalModeGuard::new(db_path);
     let live_memory_snapshot = if db_path.is_file() {
         {
             let live_conn = Connection::open(db_path)?;
@@ -1246,6 +1247,9 @@ pub fn restore_offline_verified_backup_staged<T>(
                     ),
                 });
             }
+            let previous_mode: String =
+                live_conn.query_row("PRAGMA journal_mode;", [], |r| r.get(0))?;
+            live_journal_guard.restore_wal = previous_mode.eq_ignore_ascii_case("wal");
             live_conn.execute_batch("PRAGMA journal_mode = DELETE;")?;
         }
         read_live_memory_restore_snapshot(db_path)?
@@ -1324,6 +1328,7 @@ pub fn restore_offline_verified_backup_staged<T>(
             let _ = fsync_dir(parent);
             staged_projections.rollback();
         } else {
+            live_journal_guard.disarm();
             staged_projections.commit();
         }
         return Err(err);
@@ -1343,14 +1348,48 @@ pub fn restore_offline_verified_backup_staged<T>(
             let _ = fsync_dir(parent);
             staged_projections.rollback();
         } else {
+            live_journal_guard.disarm();
             staged_projections.commit();
         }
         return Err(err);
     }
 
+    live_journal_guard.disarm();
     staged_projections.commit();
     let _ = fs::remove_file(&fallback_path);
     Ok((outcome, memory_report))
+}
+
+struct LiveJournalModeGuard<'a> {
+    db_path: &'a Path,
+    restore_wal: bool,
+}
+
+impl<'a> LiveJournalModeGuard<'a> {
+    fn new(db_path: &'a Path) -> Self {
+        Self {
+            db_path,
+            restore_wal: false,
+        }
+    }
+
+    fn disarm(&mut self) {
+        self.restore_wal = false;
+    }
+}
+
+impl Drop for LiveJournalModeGuard<'_> {
+    fn drop(&mut self) {
+        if !self.restore_wal || !self.db_path.is_file() {
+            return;
+        }
+        if let Ok(conn) = Connection::open(self.db_path) {
+            let _ = conn.execute_batch(
+                "PRAGMA busy_timeout = 5000;
+                 PRAGMA journal_mode = WAL;",
+            );
+        }
+    }
 }
 
 #[derive(Debug, PartialEq, Eq)]
