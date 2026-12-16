@@ -10,7 +10,7 @@ use af_desk_db::rooms::{
 };
 use af_desk_db::validation::truncate_utf8_bytes;
 use af_desk_db::write::{new_uuid, now_millis};
-use af_desk_db::{DbError, DeskDb};
+use af_desk_db::{DbError, DeskDb, UsageInitiatorKind};
 use af_redact::{
     RedactedText, SecretVerdict, inspect_chat_markdown_for_persistence,
     redact_sensitive_text_untruncated, redacted_marker, strip_untrusted_control_and_bidi_chars,
@@ -1540,6 +1540,7 @@ async fn persist_room_pass_usage(
             role: format!("bot:{}", params.bot_id),
             source: "room".to_string(),
             automation_id: None,
+            initiator_kind: UsageInitiatorKind::from_grant(params.elevation_grant),
             codex_thread_id: None,
             codex_is_resumed: false,
             prefix_sha256: prefix_sha256.map(ToString::to_string),

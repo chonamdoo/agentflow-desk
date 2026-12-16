@@ -1,0 +1,402 @@
+#![forbid(unsafe_code)]
+
+use std::collections::BTreeMap;
+use std::fs;
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use af_desk_server::config::{Config, HostMode};
+use af_desk_server::server::{RunningServer, spawn_server};
+use bytes::Bytes;
+use chrono::Utc;
+use http::{Method, Request, StatusCode};
+use http_body_util::{BodyExt, Full};
+use hyper_util::rt::TokioIo;
+use serde_json::{Value, json};
+use tokio::net::TcpStream;
+
+const TOKEN: &str = "usage-initiator-e2e-token-0123456789abcdef";
+const TIMEOUT: Duration = Duration::from_secs(20);
+
+struct Fixture {
+    server: RunningServer,
+    root: PathBuf,
+}
+
+impl Fixture {
+    async fn start() -> Self {
+        let root =
+            std::env::temp_dir().join(format!("af-usage-initiator-{}", uuid::Uuid::new_v4()));
+        let lock_home = root.join("lock");
+        fs::create_dir_all(&lock_home).expect("create lock dir");
+        let server = spawn_server(
+            Config {
+                port: 0,
+                host: "127.0.0.1".to_string(),
+                token: TOKEN.to_string(),
+                allowed_origins: Vec::new(),
+                legacy_upstream: None,
+                shadow_log: None,
+                lock_home,
+                data_dir: Some(root.join("data")),
+                web_dir: None,
+                migrations_dir: Some(af_desk_db::test_support::migrations_dir()),
+                version: "usage-initiator-e2e".to_string(),
+                instance_id: "usage-initiator-e2e".to_string(),
+                attach_port: None,
+                headless_host: false,
+                host_mode: HostMode::Normal,
+                resume_cmd: None,
+            },
+            None,
+        )
+        .await
+        .expect("start server");
+        let cli = root.join("fake-cli.sh");
+        write_fake_cli(&cli);
+        server.set_test_provider_bin(Some(cli));
+        Self { server, root }
+    }
+
+    async fn request(
+        &self,
+        method: Method,
+        path: &str,
+        body: Option<Value>,
+    ) -> (StatusCode, Value) {
+        let port = self.server.port();
+        let socket = TcpStream::connect(("127.0.0.1", port))
+            .await
+            .expect("connect");
+        let (mut sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(socket))
+            .await
+            .expect("handshake");
+        tokio::spawn(conn);
+        let bytes = body
+            .map(|v| serde_json::to_vec(&v).expect("serialize"))
+            .unwrap_or_default();
+        let mut builder = Request::builder()
+            .method(method)
+            .uri(path)
+            .header("host", format!("127.0.0.1:{port}"))
+            .header("authorization", format!("Bearer {TOKEN}"));
+        if !bytes.is_empty() {
+            builder = builder.header("content-type", "application/json");
+        }
+        let req = builder
+            .body(Full::new(Bytes::from(bytes)))
+            .expect("build request");
+        let resp = sender.send_request(req).await.expect("send request");
+        let status = resp.status();
+        let raw = resp
+            .into_body()
+            .collect()
+            .await
+            .expect("read body")
+            .to_bytes();
+        (status, serde_json::from_slice(&raw).unwrap_or(Value::Null))
+    }
+
+    async fn wait_usage_turns(&self, session_id: &str, min_turns: i64) {
+        tokio::time::timeout(TIMEOUT, async {
+            loop {
+                let (st, usage) = self
+                    .request(
+                        Method::GET,
+                        &format!("/api/usage/sessions/{session_id}"),
+                        None,
+                    )
+                    .await;
+                if st == StatusCode::OK && usage["turns"].as_i64().unwrap_or(0) >= min_turns {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(30)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("usage rows for {session_id}"));
+    }
+
+    fn ledger_kinds(&self) -> BTreeMap<String, String> {
+        let conn =
+            af_desk_db::rusqlite::Connection::open(self.root.join("data").join("agentflow.db"))
+                .expect("open ledger db");
+        let mut stmt = conn
+            .prepare("SELECT session_id, initiator_kind FROM usage_ledger ORDER BY session_id")
+            .expect("prepare");
+        stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
+            .expect("query")
+            .map(|row| row.expect("row"))
+            .collect()
+    }
+
+    async fn finish(self) {
+        self.server.shutdown().await;
+        let _ = fs::remove_dir_all(&self.root);
+    }
+}
+
+fn write_fake_cli(path: &Path) {
+    let script = r#"#!/bin/sh
+set -eu
+case "$*" in
+  *--output-format\ stream-json*|*--output-format\ json*)
+    printf '%s\n' '{"type":"result","subtype":"success","is_error":false,"session_id":"claude-init-1","result":"initiator ok","total_cost_usd":0.01,"usage":{"input_tokens":100,"output_tokens":20}}'
+    ;;
+  *exec*)
+    printf '%s\n' '{"type":"thread.started","thread_id":"codex-init-1"}'
+    printf '%s\n' '{"type":"item.completed","item":{"id":"m1","type":"agent_message","text":"initiator ok"}}'
+    printf '%s\n' '{"type":"turn.completed","usage":{"input_tokens":200,"cached_input_tokens":0,"output_tokens":30,"reasoning_output_tokens":0}}'
+    ;;
+  *)
+    printf '%s\n' '{"type":"result","subtype":"success","is_error":false,"result":"initiator ok","usage":{"input_tokens":1,"output_tokens":1}}'
+    ;;
+esac
+"#;
+    fs::write(path, script).expect("write fake cli");
+    let mut perms = fs::metadata(path).expect("meta").permissions();
+    perms.set_mode(0o755);
+    fs::set_permissions(path, perms).expect("chmod");
+}
+
+fn bucket_turns(body: &Value, field: &str, key: &str) -> i64 {
+    body[field]
+        .as_array()
+        .unwrap_or_else(|| panic!("{field} array: {body}"))
+        .iter()
+        .find(|b| b["key"] == key)
+        .and_then(|b| b["totals"]["turns"].as_i64())
+        .unwrap_or(0)
+}
+
+#[tokio::test]
+async fn session_bot_room_and_automation_starts_record_initiator_kind_over_http() {
+    let fx = Fixture::start().await;
+    let today = Utc::now().format("%Y-%m-%d").to_string();
+    let repo_dir = fx.root.join("repo");
+    fs::create_dir_all(&repo_dir).expect("repo dir");
+
+    let (status, proj) = fx
+        .request(
+            Method::POST,
+            "/api/projects",
+            Some(json!({ "name": "InitiatorProj", "path": repo_dir.display().to_string() })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{proj}");
+    let project_id = proj["project"]["id"]
+        .as_str()
+        .expect("project id")
+        .to_string();
+
+    let (status, owner_sess) = fx
+        .request(
+            Method::POST,
+            "/api/sessions",
+            Some(json!({
+                "projectId": project_id,
+                "provider": "claude",
+                "model": "claude-sonnet-5-5",
+                "input": { "text": "owner-start" },
+                "cwd": repo_dir.display().to_string()
+            })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{owner_sess}");
+    let owner_sid = owner_sess["sessionId"].as_str().expect("sid").to_string();
+    fx.wait_usage_turns(&owner_sid, 1).await;
+
+    let (status, agent_sess) = fx
+        .request(
+            Method::POST,
+            "/api/sessions",
+            Some(json!({
+                "projectId": project_id,
+                "provider": "claude",
+                "model": "claude-sonnet-5-5",
+                "startedBy": { "kind": "orchestrator" },
+                "input": { "text": "agent-start" },
+                "cwd": repo_dir.display().to_string()
+            })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{agent_sess}");
+    let agent_sid = agent_sess["sessionId"].as_str().expect("sid").to_string();
+    fx.wait_usage_turns(&agent_sid, 1).await;
+
+    let (status, bot) = fx
+        .request(
+            Method::POST,
+            "/api/bots",
+            Some(json!({
+                "botId": "initiator-bot",
+                "slug": "initiator-bot",
+                "displayName": "Initiator Bot",
+                "agentHarness": "codex",
+                "model": "gpt-5.4"
+            })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{bot}");
+    let (status, bot_msg) = fx
+        .request(
+            Method::POST,
+            "/api/bots/initiator-bot/messages",
+            Some(json!({ "content": "bot-direct" })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{bot_msg}");
+    fx.wait_usage_turns("bot:initiator-bot", 1).await;
+
+    let (status, room) = fx
+        .request(
+            Method::POST,
+            "/api/rooms",
+            Some(json!({
+                "roomId": "room-initiator-1",
+                "name": "Initiator Room",
+                "mode": "pipeline",
+                "memberBotIds": ["initiator-bot"]
+            })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{room}");
+    let (status, _) = fx
+        .request(
+            Method::POST,
+            "/api/rooms/room-initiator-1/messages",
+            Some(json!({ "content": "@initiator-bot room-topic" })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    fx.wait_usage_turns("room:room-initiator-1", 1).await;
+
+    let (status, imported) = fx
+        .request(
+            Method::POST,
+            "/api/automations/import",
+            Some(json!({
+                "automations": [{
+                    "name": "Initiator Check",
+                    "enabled": true,
+                    "trigger": { "type": "cron", "cron": "0 0 1 1 *" },
+                    "action": { "type": "prompt", "prompt": "automation-start" },
+                    "target": { "projectId": project_id }
+                }]
+            })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{imported}");
+    let auto_id = imported["imported"][0]["id"]
+        .as_str()
+        .expect("automation id")
+        .to_string();
+    let (status, run) = fx
+        .request(
+            Method::POST,
+            &format!("/api/automations/{auto_id}/run"),
+            Some(json!({ "projectId": project_id })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{run}");
+    let auto_sid = run["sessionId"]
+        .as_str()
+        .expect("automation sid")
+        .to_string();
+    fx.wait_usage_turns(&auto_sid, 1).await;
+
+    let kinds = fx.ledger_kinds();
+    assert_eq!(
+        kinds.get(&owner_sid).map(String::as_str),
+        Some("owner"),
+        "{kinds:?}"
+    );
+    assert_eq!(
+        kinds.get(&agent_sid).map(String::as_str),
+        Some("agent"),
+        "{kinds:?}"
+    );
+    assert_eq!(
+        kinds.get("bot:initiator-bot").map(String::as_str),
+        Some("owner"),
+        "{kinds:?}"
+    );
+    assert_eq!(
+        kinds.get("room:room-initiator-1").map(String::as_str),
+        Some("owner"),
+        "{kinds:?}"
+    );
+    assert_eq!(
+        kinds.get(&auto_sid).map(String::as_str),
+        Some("automation"),
+        "{kinds:?}"
+    );
+
+    let (status, report) = fx
+        .request(
+            Method::GET,
+            &format!("/api/usage/report?from={today}&to={today}"),
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{report}");
+    assert_eq!(
+        bucket_turns(&report, "byInitiatorKind", "owner"),
+        3,
+        "{report}"
+    );
+    assert_eq!(
+        bucket_turns(&report, "byInitiatorKind", "agent"),
+        1,
+        "{report}"
+    );
+    assert_eq!(
+        bucket_turns(&report, "byInitiatorKind", "automation"),
+        1,
+        "{report}"
+    );
+    assert_eq!(
+        bucket_turns(&report, "byInitiatorKind", "unknown"),
+        0,
+        "{report}"
+    );
+    let bucket_sum: i64 = report["byInitiatorKind"]
+        .as_array()
+        .expect("byInitiatorKind")
+        .iter()
+        .filter_map(|b| b["totals"]["turns"].as_i64())
+        .sum();
+    assert_eq!(
+        Some(bucket_sum),
+        report["totals"]["turns"].as_i64(),
+        "{report}"
+    );
+
+    let (status, breakdown) = fx
+        .request(
+            Method::POST,
+            "/api/usage/breakdown",
+            Some(json!({ "groupBy": "initiator_kind", "from": today, "to": today })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{breakdown}");
+    assert_eq!(breakdown["groupBy"], "initiator_kind");
+    assert_eq!(
+        bucket_turns(&breakdown, "buckets", "owner"),
+        3,
+        "{breakdown}"
+    );
+    assert_eq!(
+        bucket_turns(&breakdown, "buckets", "agent"),
+        1,
+        "{breakdown}"
+    );
+    assert_eq!(
+        bucket_turns(&breakdown, "buckets", "automation"),
+        1,
+        "{breakdown}"
+    );
+
+    fx.finish().await;
+}

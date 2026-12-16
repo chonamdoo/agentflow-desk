@@ -3,11 +3,83 @@ use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use af_protocol::policy::ElevationGrant;
+
 use crate::migrate::{DbError, DeskDb};
 use crate::settings::normalize_provider_id;
 use crate::write::{now_iso, with_write_tx};
 
 const SAME_RESET_MS: i64 = 120_000;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum UsageInitiatorKind {
+    Owner,
+    OwnerRoutine,
+    Automation,
+    Agent,
+    NonOwner,
+    #[default]
+    Unknown,
+}
+
+impl UsageInitiatorKind {
+    pub const ALL: [Self; 6] = [
+        Self::Owner,
+        Self::OwnerRoutine,
+        Self::Automation,
+        Self::Agent,
+        Self::NonOwner,
+        Self::Unknown,
+    ];
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Owner => "owner",
+            Self::OwnerRoutine => "owner_routine",
+            Self::Automation => "automation",
+            Self::Agent => "agent",
+            Self::NonOwner => "non_owner",
+            Self::Unknown => "unknown",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Self {
+        let trimmed = raw.trim();
+        Self::ALL
+            .into_iter()
+            .find(|kind| kind.as_str() == trimmed)
+            .unwrap_or(Self::Unknown)
+    }
+
+    pub const fn from_grant(grant: ElevationGrant) -> Self {
+        match grant {
+            ElevationGrant::Owner => Self::Owner,
+            ElevationGrant::MobileStandard
+            | ElevationGrant::BotOrSessionToken
+            | ElevationGrant::RequestBody => Self::NonOwner,
+            ElevationGrant::Absent => Self::Unknown,
+        }
+    }
+
+    fn from_session_row(
+        started_by_raw: &str,
+        start_meta_raw: Option<&str>,
+        automation_linked: bool,
+    ) -> Self {
+        if automation_linked {
+            return Self::Automation;
+        }
+        match extract_started_by_kind(started_by_raw).as_str() {
+            "user" => start_meta_raw
+                .and_then(|raw| serde_json::from_str::<Value>(raw).ok())
+                .and_then(|meta| meta.get("elevationGrant").cloned())
+                .and_then(|grant| serde_json::from_value::<ElevationGrant>(grant).ok())
+                .map_or(Self::Unknown, Self::from_grant),
+            "orchestrator" | "pm" | "automation" => Self::Agent,
+            _ => Self::Unknown,
+        }
+    }
+}
 
 #[derive(Debug, Clone, Default)]
 pub struct RecordTurnUsageInput {
@@ -38,6 +110,7 @@ pub struct RecordTurnUsageInput {
     pub peak_context_tokens: Option<i64>,
     pub started_at: Option<i64>,
     pub usage_observed: bool,
+    pub initiator_kind: UsageInitiatorKind,
 }
 
 #[derive(Debug, Clone)]
@@ -61,6 +134,7 @@ pub struct SessionUsageAttribution {
     pub role: String,
     pub source: String,
     pub automation_id: Option<String>,
+    pub initiator_kind: UsageInitiatorKind,
 }
 
 struct StoredRateLimitWindow {
@@ -219,6 +293,8 @@ struct RawSessionAttributionRow {
     role: String,
     started_by: String,
     automation_run_id: Option<String>,
+    start_meta: Option<String>,
+    automation_linked: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -548,8 +624,8 @@ fn record_turn_usage_on_conn(
             reported_cost_usd, ts, updated_at,
             turn_kind, api_request_count, last_context_tokens,
             cache_write_5m_tokens, cache_write_1h_tokens, idle_gap_ms,
-            prefix_sha256, peak_context_tokens, started_at, tokens_observed
-        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27)
+            prefix_sha256, peak_context_tokens, started_at, tokens_observed, initiator_kind
+        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27, ?28)
         ON CONFLICT(session_id, turn_id) DO UPDATE SET
             thread_id = excluded.thread_id,
             project_id = excluded.project_id,
@@ -604,6 +680,7 @@ fn record_turn_usage_on_conn(
             peak_context_tokens,
             started_at,
             i64::from(tokens_observed),
+            input.initiator_kind.as_str(),
         ],
     )?;
     Ok(())
@@ -685,7 +762,8 @@ impl DeskDb {
         self.with_conn(|conn| {
             let row: Option<RawSessionAttributionRow> = conn
                 .query_row(
-                    "SELECT project_id, provider, account_id, model, role, started_by, automation_run_id
+                    "SELECT project_id, provider, account_id, model, role, started_by, automation_run_id, start_meta,
+                            EXISTS(SELECT 1 FROM automation_runs ar WHERE ar.session_id = sessions.id)
                      FROM sessions WHERE id = ?1 LIMIT 1",
                     [session_id],
                     |r| {
@@ -697,6 +775,8 @@ impl DeskDb {
                             role: r.get(4)?,
                             started_by: r.get(5)?,
                             automation_run_id: r.get(6)?,
+                            start_meta: r.get(7)?,
+                            automation_linked: r.get(8)?,
                         })
                     },
                 )
@@ -709,6 +789,8 @@ impl DeskDb {
                 role,
                 started_by: started_by_raw,
                 automation_run_id,
+                start_meta,
+                automation_linked,
             }) = row
             else {
                 return Ok(None);
@@ -744,6 +826,14 @@ impl DeskDb {
                 extract_started_by_kind(&started_by_raw)
             };
             let source = source_of_session(&started_by_kind, autonomy_mode.as_deref());
+            let initiator_kind = UsageInitiatorKind::from_session_row(
+                &started_by_raw,
+                start_meta.as_deref(),
+                automation_linked
+                    || automation_run_id
+                        .as_deref()
+                        .is_some_and(|run| !run.trim().is_empty()),
+            );
             Ok(Some(SessionUsageAttribution {
                 project_id,
                 provider,
@@ -752,6 +842,7 @@ impl DeskDb {
                 role: non_empty_trimmed(Some(&role)).unwrap_or_else(|| "agent".to_string()),
                 source,
                 automation_id,
+                initiator_kind,
             }))
         })
     }

@@ -1497,6 +1497,20 @@ gates:
   | 루틴 디스패치, 자동화 실행, 봇 워크플로 단계(실행 종류 `Routine`·`Automation`·`WorkflowStep`) | `[미확인]` 기존 구독 소유자 전용의 분류 근거가 코드에서 확인되지 않아 거절. 허용 조건은 후속 절에서 정함 |
   | `mobile:standard` 요청(`Grant::MobileStandard`), MCP 호출 | `[미확인]` 같은 이유로 거절 |
   | 역할 턴·공장·블랙박스 노드(실행 종류 `RoleTurn`·`Factory`·`BlackBox`) | `[미확인]` 직접 API의 실행 표면으로 정하지 않았으므로 거절 |
+- **사용량 기록의 시작 주체 (`initiator_kind`, `#1546`).** `usage_ledger`의 모든 행은 그 프로바이더 턴을 누가 시작했는지를 `initiator_kind`(TEXT, NOT NULL, 기본값 `unknown`)에 남긴다. 이 값은 기록 전용이며 실행 허용·거절, 계정 전환, 중단 판정의 입력이 아니다(그 판정은 위의 소유자 전용 규칙과 §30이 정한다). 값은 아래 여섯 개로 닫혀 있고, 근거를 확인하지 못하면 `unknown`으로 남긴다(소유자로 추정하지 않는다).
+
+  | 값 | 기록하는 경우 |
+  |---|---|
+  | `owner` | 권한 출처가 `Grant::Owner`인 시작. 세션은 `startedBy.kind = "user"`이고 자동화 실행 연결이 없으며 `startMeta.elevationGrant = "owner"`, 봇 턴(1:1·세션 안 봇 호출)과 방 실행은 그 턴·실행의 권한 출처가 `Owner` |
+  | `owner_routine` | 소유자가 설정한 봇 루틴 디스패치(`BotChatOrigin::Routine`) |
+  | `automation` | 자동화 실행에 연결된 세션(`sessions.automation_run_id` 또는 `automation_runs.session_id`). 소유자의 후속 턴도 세션 단위 값인 `automation`을 따른다 |
+  | `agent` | `startedBy.kind`가 `orchestrator`·`pm`·`automation`이고 자동화 실행 연결이 없는 세션(Desk 에이전트·봇·세션 토큰·일정이 연 세션) |
+  | `non_owner` | 권한 출처가 `Grant::MobileStandard`·`Grant::BotOrSessionToken`·`Grant::RequestBody`인 시작(세션의 `startMeta.elevationGrant`, 봇 턴·방 실행의 권한 출처) |
+  | `unknown` | 권한 출처가 `Absent`이거나 없음·읽을 수 없음, 세션 행을 찾지 못함, 이 열이 생기기 전의 행, 위 목록 밖의 값 |
+
+  - **단위.** 세션 행은 세션 시작 단위로 정한다(후속 턴마다 다시 판정하지 않는다). 봇 턴과 방 실행은 그 턴·실행의 권한 출처로 정한다.
+  - **덮어쓰기 금지.** 같은 `(session_id, turn_id)`에 다시 기록해도(재시도·전환 재기록) 처음 기록한 `initiator_kind`를 바꾸지 않는다. `unknown`이나 비소유자 값이 나중 기록으로 `owner`가 되는 경로는 없다.
+  - **집계.** 합계(`totals`)와 기존 묶음은 바뀌지 않는다. `GET /api/usage/report`는 `byInitiatorKind`(다른 `by*` 묶음과 같은 `UsageBucket` 형식, 키는 위 값)를 더하고, `POST /api/usage/breakdown`은 `groupBy: "initiator_kind"`(별칭 `by_initiator_kind`)로 같은 묶음을 돌려준다. 저장된 값이 위 목록 밖이면 읽을 때 `unknown` 묶음에 넣는다. 소유자 몫은 `owner`·`owner_routine`이고, 나머지 넷은 모두 소유자 밖으로 센다.
 - **공유 기능의 범위.** 한 사용자의 구독을 여러 사용자에게 내보내는 기능(초대, 팀 공유, 공용 호스트의 대리 실행)은 API 키 인증 바인딩에서만 켠다. 직접 API 런타임 바인딩은 이 예외에 들어가지 않는다. 직접 API의 다중 사용자 공유(운영자 키를 여러 사용자가 쓰는 경우 포함)는 별도 사용자 결정 전까지 닫혀 있다.
 - **계정 전환.** 같은 프로바이더(`claude`, `codex`, `agy`)의 구독 계정 사이 자동 전환은 기본 금지한다. 자동 전환은 소유자가 설정 또는 한도 모달의 "다음에 묻지 않기"로 프로바이더별 opt-in 관문(`settings.providers.accountFailover.<provider>.autoSwitchOnLimit`, 기본값 `false`, 기존 전역 `settings.providers.autoSwitchOnLimit`과 분리)을 명시적으로 켠 경우에만 허용하며, 설정에서 언제든 끌 수 있어야 한다. opt-in이 꺼져 있으면 세션·봇·룸 어디에서도 한도 오류나 인증 오류 뒤에 같은 프로바이더의 다른 구독 계정으로 다시 시도하지 않고 사용자가 고른 계정만 쓴다. opt-in이 켜진 경우에도 다음 불변식을 지킨다: (1) **한도 오류 한정:** 사용량·속도 한도 오류에만 전환하며, 인증·로그인 오류에는 다른 계정으로 재시도하지 않는다. (2) **소유자 본인 계정 한정:** 소유자가 직접 등록하고 격리한 본인 계정(`CLAUDE_CONFIG_DIR`, `CODEX_HOME`, `AGY_HOME`)의 백업 순서 안에서만 전환하며 타인과 계정을 공유하지 않는다. (3) **소진 시 즉시 중단 및 알림:** 백업 계정이 모두 한도에 도달하면 반복·대기 재시도 없이 즉시 멈추고 한도 모달을 띄우며, 자동 전환이 일어나면 사용자에게 알린다. (4) **자격 증명·대화 파일 비접근 및 Desk DB 인계 전용:** 수동·자동 전환 모두 기존 Desk DB 대화 인계 및 `AccountChanged` 구조화 재시드로만 이어 가며, 공식 수정 없는 CLI만 실행하고 로그인 파일·OAuth 토큰·키체인·CLI 대화 파일을 읽거나 복사하거나 고쳐 쓰지 않는다. 한도 잔여량 조회도 공식 경로(`codex app-server` `account/rateLimits/read`, 활성화된 경우의 `agy usage --json`, `rate_limit_windows`)만 쓴다. 자동 전환은 각 프로바이더의 한도 우회 금지 약관과 충돌할 수 있으며, 계정 제한 위험은 opt-in을 켠 소유자 본인 계정에 귀속된다.
 - **모델별 사용 한도 선택적 강등 및 요청/관측 모델 보존 (G4 1단계, `#428`).** 같은 계정 안의 모델 강등(`settings.providers.accountFailover.<provider>.autoDowngradeModelOnLimit`, 기본값 `false` Class A 영구 OFF; 허용 목록 `fallbackModels`, 기본 `[]`, 최대 `8`개 공백·제어문자 없는 비어 있지 않은 모델 식별자)은 소유자가 명시적으로 켠 경우에만 허용하며 `AFDESK_B_OFF=1` 시 즉시 차단된다. 모델 강등은 (1) **검증된 모델별 한도 한정:** 코드 검증된 모델별 한도 신호(`claude`의 `seven_day_opus`/`weekly-opus`, `seven_day_sonnet`/`weekly-sonnet` 중 계정 전체 창 `5h`·`weekly`·`account` 미제한 상태)에서만 동작하며, `codex`·`agy`(`RESOURCE_EXHAUSTED`, 그룹 공유 버킷 `3p-weekly`)·일반 `usage_limit_reached`·계정 전체 창 제한에서는 fail-closed 거절한다(Codex `unsupported_model` 폴백과 완전 분리). (2) **우선순위·쿨다운 격리:** `autoSwitchOnLimit`이 켜진 경우 계정 전환을 먼저 시도하고, 모델별 한도에서는 스코프 창(`weekly-opus`/`weekly-sonnet`)만 기록해 `window_id = "account"` 쿨다운을 오염시키지 않는다. (3) **부작용 0·재시드·세션 모델 불변:** `tool_use_count == 0 && output_text_bytes == 0`일 때만 시도하며, 기존 `resume_token`이 있으면 교차 모델 `--resume`을 금지하고 `resume_token = None` + Desk DB 인계로 실행하고, `sessions.model`은 원 요청 값으로 불변 유지하며 커밋·정체성 일치 확인 뒤에만 `provider.failover`(`reason: "model_usage_limit_reached"`)를 발행한다. (4) **요청/관측 모델 분리:** 세션 턴 텔레메트리(`provider.model_telemetry`)·`provider.failover`·`provider.limit_reached`에 `modelRequested`와 `modelObserved`(오직 CLI가 실제로 보고한 `snapshot.model`; `agy_acp` 등 미관측 시 `null` 유지, 요청·실행 모델 위조 금지)를 함께 기록한다. 1단계 범위는 Desk 세션(`session_runner.rs`) 전용이며 봇 경로(`bot_chat_runner.rs`)는 2단계로 분리한다.
@@ -2396,6 +2410,12 @@ PASS는 승인한 커밋의, 실제로 설치된 바이너리에서 나온 결�
 ---
 
 ## 변경 기록
+
+### 2026-12-16, 계약 보강 (§26.7 사용량 기록의 시작 주체 `initiator_kind`, `#1546`)
+
+| # | 무엇을 | 왜 | 닿는 패키지 |
+|---|---|---|---|
+| 1 | §26.7에 `usage_ledger.initiator_kind`의 여섯 값(`owner`·`owner_routine`·`automation`·`agent`·`non_owner`·`unknown`), 세션·봇·방 시작 경로별 분류, 근거가 없을 때의 `unknown` 기록(기본값 포함), 같은 턴 재기록 시 덮어쓰기 금지, `byInitiatorKind`·`groupBy: "initiator_kind"` 집계 규칙을 정했다. 기록 전용이라 실행·중단·전환 판정은 바뀌지 않으므로 `design/model` 변경은 없다 | 병합되지 않은 `feat/agy-d-t3`의 시작 주체 기록이 `main`에 없었다. 그 브랜치는 열 기본값을 `owner`로 두고 모르는 경우 일부를 소유자로 추정했으므로, 이 계약은 기본값과 미확인 경로를 `unknown`으로 닫는다 | `af-desk-db`(`migrate.rs`, `write_usage.rs`, `read.rs`, `models.rs`), `af-desk-server`(`session_runner.rs`, `bot_chat_runner.rs`, `room_runner.rs`, `features/read_api/usage.rs`) |
 
 ### 2026-12-16, 계약 보강 (§34 CR2 지속 승인 기억 와이어 형식, `#999`)
 

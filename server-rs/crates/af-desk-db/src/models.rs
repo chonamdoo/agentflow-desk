@@ -680,6 +680,7 @@ pub struct UsageReportResponse {
     pub by_provider: Vec<UsageBucket>,
     pub by_model: Vec<UsageBucket>,
     pub by_project: Vec<UsageBucket>,
+    pub by_initiator_kind: Vec<UsageBucket>,
 }
 
 pub use af_protocol::{

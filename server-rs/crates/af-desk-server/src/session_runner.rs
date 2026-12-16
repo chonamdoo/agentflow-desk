@@ -9,10 +9,10 @@ use af_desk_db::write_sessions::{EverydayLens, SessionModeKind, TurnOrigin};
 use af_desk_db::write_usage::CodexCumulativeContext;
 use af_desk_db::{
     DbError, DeskDb, RecordRateLimitWindowInput, RecordTurnUsageInput, SessionLatestUsage,
-    SessionRecord, is_placeholder_session_cwd, is_resume_poisoning_failure_code,
-    is_retryable_failure_code, normalize_autonomy_level, normalize_provider_id,
-    read_sessions_settings, read_settings_json, resolve_session_cwd_from_project,
-    worktree_path_covers_cwd,
+    SessionRecord, UsageInitiatorKind, is_placeholder_session_cwd,
+    is_resume_poisoning_failure_code, is_retryable_failure_code, normalize_autonomy_level,
+    normalize_provider_id, read_sessions_settings, read_settings_json,
+    resolve_session_cwd_from_project, worktree_path_covers_cwd,
 };
 use af_redact::redact_sensitive_text_untruncated;
 use af_skill_bundle::auto_resolve::{
@@ -6254,6 +6254,7 @@ pub(crate) struct UsagePersistenceTarget {
     pub(crate) role: String,
     pub(crate) source: String,
     pub(crate) automation_id: Option<String>,
+    pub(crate) initiator_kind: UsageInitiatorKind,
     pub(crate) codex_thread_id: Option<String>,
     pub(crate) codex_is_resumed: bool,
     pub(crate) prefix_sha256: Option<String>,
@@ -6393,6 +6394,7 @@ pub(crate) async fn persist_usage_snapshot(
     let role = target.role;
     let source = target.source;
     let automation_id = target.automation_id;
+    let initiator_kind = target.initiator_kind;
     let codex_thread_id = snapshot
         .codex_thread_id
         .as_deref()
@@ -6463,6 +6465,7 @@ pub(crate) async fn persist_usage_snapshot(
                 peak_context_tokens: snapshot.peak_context_tokens(),
                 started_at,
                 usage_observed: snapshot.usage_observed,
+                initiator_kind,
             });
             let codex_ctx = (matches!(usage_mode, UsageMode::CumulativeThread)
                 && !codex_thread_id.trim().is_empty())
@@ -6592,6 +6595,7 @@ async fn persist_session_turn_usage(
             role: a.role,
             source: a.source,
             automation_id: a.automation_id,
+            initiator_kind: a.initiator_kind,
             codex_thread_id,
             codex_is_resumed,
             prefix_sha256,
@@ -6611,6 +6615,7 @@ async fn persist_session_turn_usage(
             role: session.role.clone(),
             source: "user".to_string(),
             automation_id: None,
+            initiator_kind: UsageInitiatorKind::Unknown,
             codex_thread_id,
             codex_is_resumed,
             prefix_sha256,
@@ -13465,6 +13470,7 @@ done
             role: "pm".to_string(),
             source: "user".to_string(),
             automation_id: None,
+            initiator_kind: super::UsageInitiatorKind::Owner,
             codex_thread_id: None,
             codex_is_resumed: false,
             prefix_sha256: None,
@@ -13612,6 +13618,7 @@ done
             role: "pm".to_string(),
             source: "user".to_string(),
             automation_id: None,
+            initiator_kind: super::UsageInitiatorKind::Owner,
             codex_thread_id: None,
             codex_is_resumed: false,
             prefix_sha256: None,
@@ -13694,6 +13701,7 @@ done
             role: "pm".to_string(),
             source: "user".to_string(),
             automation_id: None,
+            initiator_kind: super::UsageInitiatorKind::Owner,
             codex_thread_id: None,
             codex_is_resumed: false,
             prefix_sha256: None,
@@ -14001,6 +14009,7 @@ done
                 role: "pm".to_string(),
                 source: "user".to_string(),
                 automation_id: None,
+                initiator_kind: super::UsageInitiatorKind::Owner,
                 codex_thread_id: None,
                 codex_is_resumed: false,
                 prefix_sha256: Some(prefix_hash.clone()),

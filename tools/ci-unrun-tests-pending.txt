@@ -45,6 +45,7 @@ server-rs/crates/af-desk-db/tests/qa_summary_skills_p0.rs
 server-rs/crates/af-desk-db/tests/self_improvement_redaction.rs
 server-rs/crates/af-desk-db/tests/tool_guardrails_and_computer_scope.rs
 server-rs/crates/af-desk-db/tests/usage_cache_metrics.rs
+server-rs/crates/af-desk-db/tests/usage_initiator_kind.rs
 server-rs/crates/af-desk-server#bin:desk-doctor
 server-rs/crates/af-desk-server#lib
 server-rs/crates/af-desk-server/tests/account_failover_bot_e2e.rs
@@ -161,6 +162,7 @@ server-rs/crates/af-desk-server/tests/stream_drain_resilience.rs
 server-rs/crates/af-desk-server/tests/tailscale_desired.rs
 server-rs/crates/af-desk-server/tests/tailscale_serve_pairing.rs
 server-rs/crates/af-desk-server/tests/ui_design_skill_e2e.rs
+server-rs/crates/af-desk-server/tests/usage_initiator_kind_journey_e2e.rs
 server-rs/crates/af-desk-server/tests/usage_ledger_e2e.rs
 server-rs/crates/af-desk-server/tests/user_regression_cases.rs
 server-rs/crates/af-desk-server/tests/vault_crypto_opt_a.rs

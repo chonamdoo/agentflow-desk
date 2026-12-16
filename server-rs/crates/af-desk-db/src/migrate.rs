@@ -647,6 +647,13 @@ fn ensure_usage_ledger_schema(conn: &Connection) -> Result<(), DbError> {
         "tokens_observed",
         "INTEGER NOT NULL DEFAULT 1",
     )?;
+    add_column_if_missing(
+        conn,
+        &mut cols,
+        "usage_ledger",
+        "initiator_kind",
+        "TEXT NOT NULL DEFAULT 'unknown'",
+    )?;
     Ok(())
 }
 
