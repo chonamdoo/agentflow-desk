@@ -52,6 +52,7 @@ import type {
   ProjectCheck,
   ProjectMaterialPreviewResponse,
   ProjectMaterialsListResponse,
+  ProjectReviewOutcomes,
   PromoteSessionRequestInit,
   PromoteSessionResponse,
   ProviderCliUpdateStatus,
@@ -474,6 +475,10 @@ export interface CodeDenClient extends AfCompositionsApi {
   listGlobalSlashCommands?(provider?: string): Promise<SlashCommand[]>;
   /** The project's checks a new session would freeze (§9 Project checks), for the draft. */
   listProjectChecks(projectId: string): Promise<ProjectCheck[]>;
+  getProjectReviewOutcomes?(
+    projectId: string,
+    signal?: AbortSignal,
+  ): Promise<ProjectReviewOutcomes>;
   openTerminal(opts: OpenTerminalOptions): TerminalChannel;
   /** The session browser: live viewer socket, tabs, navigation, dev servers (§12.2). */
   readonly browser: BrowserApi;

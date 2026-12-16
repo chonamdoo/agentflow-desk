@@ -1,0 +1,359 @@
+import type { ProjectReviewOutcomes } from "@codeden/contracts";
+import { useQuery } from "@tanstack/react-query";
+import { Link, useNavigate } from "@tanstack/react-router";
+import {
+  AlertTriangle,
+  Box,
+  ChartNoAxesCombined,
+  ChevronLeft,
+  ChevronRight,
+  Clock3,
+  GitBranch,
+  GitCommitHorizontal,
+  Layers,
+  RefreshCw,
+  Settings2,
+} from "lucide-react";
+import { useRef, useState } from "react";
+import { useNow } from "@/components/factory-view/hooks";
+import {
+  type Candidate,
+  CandidateDetail,
+  CandidateList,
+  ModelComparison,
+  PendingAction,
+  ReviewStats,
+} from "@/components/project/review-results";
+import { Badge } from "@/components/ui/badge";
+import { Button } from "@/components/ui/button";
+import { Card } from "@/components/ui/card";
+import { ApiRequestError, useClient } from "@/lib/api";
+import { useSnapshotData } from "@/lib/queries";
+import { cn } from "@/lib/utils";
+import { useComposerDraftAuthEpoch } from "@/stores/composer-draft-storage";
+import { useConnectionStore } from "@/stores/connection";
+
+const views = [
+  { id: "home", label: "평가", title: "코드 리뷰 평가", icon: ChartNoAxesCombined },
+  { id: "candidates", label: "결함 후보", title: "결함 후보", icon: GitBranch },
+  { id: "editor", label: "평가 세트", title: "평가 세트 편집", icon: Layers },
+  { id: "models", label: "모델 비교", title: "모델별 비교", icon: Box },
+  { id: "daily", label: "일일 집계", title: "일일 집계", icon: Clock3 },
+] as const;
+type View = (typeof views)[number]["id"];
+const selectClass =
+  "min-w-0 w-full rounded-md border border-line-2 bg-s1 px-3 py-2 text-body font-medium";
+
+function ReviewNavigation({
+  projectId,
+  view,
+  change,
+  count,
+}: {
+  projectId: string;
+  view: View;
+  change: (view: View) => void;
+  count?: number;
+}) {
+  const projects = useSnapshotData((s) => s.projects, []);
+  const navigate = useNavigate();
+  return (
+    <nav
+      aria-label="프로젝트 코드 리뷰"
+      className="grid shrink-0 grid-cols-2 gap-2 border-b border-line p-3 @4xl:flex @4xl:w-56 @4xl:flex-col @4xl:overflow-y-auto @4xl:border-r @4xl:border-b-0 @4xl:p-4"
+    >
+      <select
+        aria-label="프로젝트 전환"
+        className={selectClass}
+        value={projectId}
+        onChange={(e) =>
+          void navigate({
+            to: "/projects/$projectId/review",
+            params: { projectId: e.target.value },
+          })
+        }
+      >
+        {!projects.some((p) => p.id === projectId) && (
+          <option value={projectId}>{projectId}</option>
+        )}
+        {projects.map((p) => (
+          <option key={p.id} value={p.id}>
+            {p.name}
+          </option>
+        ))}
+      </select>
+      <select
+        aria-label="코드 리뷰 메뉴"
+        className={cn(selectClass, "@4xl:hidden")}
+        value={view}
+        onChange={(e) => change(e.target.value as View)}
+      >
+        {views.map((item) => (
+          <option key={item.id} value={item.id}>
+            {item.label}
+          </option>
+        ))}
+      </select>
+      <div className="hidden space-y-1 @4xl:block">
+        <p className="pt-5 pb-2 text-ui font-semibold text-fg3">프로젝트 설정</p>
+        <Button asChild variant="ghost" className="w-full justify-start gap-3 text-fg2">
+          <Link to="/projects/$projectId" params={{ projectId }} search={{ tab: "settings" }}>
+            <Settings2 aria-hidden /> 설정 개요
+          </Link>
+        </Button>
+        <p className="mt-4 border-t border-line pt-5 pb-2 text-ui font-semibold text-fg3">
+          코드 리뷰
+        </p>
+        {views.map(({ id, label, icon: Icon }) => (
+          <Button
+            key={id}
+            variant="ghost"
+            aria-current={view === id ? "page" : undefined}
+            className="w-full justify-start gap-3 text-fg2 aria-[current=page]:bg-running/10 aria-[current=page]:text-running"
+            onClick={() => change(id)}
+          >
+            <Icon aria-hidden />
+            {label}
+            {id === "candidates" && count !== undefined && (
+              <Badge className="ml-auto">{count}</Badge>
+            )}
+          </Button>
+        ))}
+      </div>
+    </nav>
+  );
+}
+
+function DailyReview() {
+  return (
+    <div className="space-y-4">
+      <Card flat className="space-y-3 border border-line p-5">
+        <h2 className="text-h2 font-semibold">일일 자동 수집</h2>
+        <p>
+          프로젝트의 커밋과 후속 수정 내역만 집계합니다. 코드 전송과 모델 호출은 포함하지 않습니다.
+        </p>
+        <PendingAction>예약 설정</PendingAction>
+      </Card>
+      <Card flat className="space-y-3 border border-line p-5">
+        <h2 className="text-h2 font-semibold">유료 모델 호출</h2>
+        <p>자동 수집과 별도로 관리합니다. 이 화면에서 모델을 호출하지 않습니다.</p>
+        <PendingAction>응답 채점</PendingAction>
+      </Card>
+    </div>
+  );
+}
+
+function ReviewState({
+  busy,
+  error,
+  refresh,
+}: {
+  busy: boolean;
+  error: unknown;
+  refresh: () => void;
+}) {
+  const status = error instanceof ApiRequestError ? error.status : undefined;
+  const waiting = status === 404;
+  const [title, description] = busy
+    ? ["집계 중", "커밋과 후속 수정 내역을 확인하고 있습니다."]
+    : waiting
+      ? ["조회 연결 대기", "읽기 전용 평가 도구가 연결되면 실제 결과를 볼 수 있습니다."]
+      : status === 403
+        ? ["조회 권한 없음", "이 프로젝트의 코드 리뷰 평가를 읽을 권한이 필요합니다."]
+        : status === 503
+          ? ["최신 집계 없음", "최근 36시간 안에 완료된 집계를 확인할 수 없습니다."]
+          : error
+            ? ["조회 실패", "프로젝트 연결과 읽기 권한을 확인한 뒤 다시 시도하세요."]
+            : ["평가 데이터가 없습니다", "이 프로젝트의 첫 집계가 끝나면 결과가 표시됩니다."];
+  const Icon = busy ? RefreshCw : waiting ? Clock3 : error ? AlertTriangle : Layers;
+  return (
+    <Card
+      flat
+      role="status"
+      className="grid justify-items-center gap-3 border border-line px-4 py-12 text-center"
+    >
+      <Icon aria-hidden className={cn("size-8 text-fg3", busy && "motion-safe:animate-spin")} />
+      <h2 className="text-h2 font-semibold">{title}</h2>
+      <p className="text-fg2">{description}</p>
+      {!busy && (
+        <Button variant="outline" onClick={refresh}>
+          <RefreshCw aria-hidden /> 다시 조회
+        </Button>
+      )}
+    </Card>
+  );
+}
+
+function ReviewTimestamp({ data, refresh }: { data: ProjectReviewOutcomes; refresh: () => void }) {
+  const at = new Date(data.at * 1000);
+  const expiry = at.getTime() + 36 * 60 * 60 * 1000;
+  const stale = useNow() >= expiry;
+  return (
+    <>
+      <div className="mt-2 flex flex-wrap items-center gap-2 text-ui text-fg2">
+        <Clock3 aria-hidden className="size-4" />
+        마지막 집계{" "}
+        <time dateTime={at.toISOString()}>
+          {at.toLocaleString("ko-KR", { dateStyle: "short", timeStyle: "short" })}
+        </time>
+        <GitCommitHorizontal aria-hidden className="size-4" />
+        기준 커밋{" "}
+        <code className="rounded-sm bg-s2 px-1.5 py-0.5" title={data.head}>
+          {data.head.slice(0, 8)}
+        </code>
+        <Button aria-label="새로 조회" variant="ghost" size="icon-sm" onClick={refresh}>
+          <RefreshCw aria-hidden />
+        </Button>
+      </div>
+      {stale && (
+        <p role="status" className="mt-2 rounded-md bg-needs/10 p-3 text-needs">
+          마지막 집계 후 36시간이 지났습니다. 최신 변경이 반영되지 않았을 수 있습니다.
+        </p>
+      )}
+    </>
+  );
+}
+
+export function ProjectReviewPage({ projectId }: { projectId: string }) {
+  const host = useConnectionStore((s) => s.hostInstanceId);
+  const account = useConnectionStore((s) => s.accountScope);
+  const unauthorized = useConnectionStore((s) => s.auth === "unauthorized");
+  const epoch = useComposerDraftAuthEpoch();
+  const scope = JSON.stringify([host, account, epoch, projectId]);
+  if (unauthorized)
+    return (
+      <p role="status" className="p-4">
+        평가 결과를 보려면 다시 연결하세요.
+      </p>
+    );
+  return <ReviewWorkspace key={scope} projectId={projectId} scope={scope} />;
+}
+
+function ReviewWorkspace({ projectId, scope }: { projectId: string; scope: string }) {
+  const client = useClient();
+  const [view, setView] = useState<View>("home");
+  const [selected, setSelected] = useState<Candidate>();
+  const panel = useRef<HTMLDivElement>(null);
+  const heading = useRef<HTMLHeadingElement>(null);
+  const query = useQuery({
+    queryKey: ["project-review-outcomes", scope],
+    queryFn: ({ signal }) => {
+      if (!client.getProjectReviewOutcomes)
+        throw new ApiRequestError(404, "not_connected", "조회 연결 대기");
+      return client.getProjectReviewOutcomes(projectId, signal).then((report) => report ?? null);
+    },
+    retry: false,
+    gcTime: 0,
+    refetchOnWindowFocus: false,
+  });
+  const data = query.isError || query.isFetching ? undefined : query.data;
+  const candidate = data?.candidates.find(
+    (c) => c.origin === selected?.origin && c.fix === selected?.fix,
+  );
+  const current = views.find((item) => item.id === view) ?? views[0];
+  const change = (id: View, item?: Candidate) => {
+    setSelected(item);
+    setView(id);
+    heading.current?.focus({ preventScroll: true });
+    panel.current?.scrollTo?.(0, 0);
+  };
+  const refresh = () => void query.refetch();
+  return (
+    <div className="@container flex min-h-0 min-w-0 flex-1 flex-col text-body text-fg">
+      <div className="flex min-h-0 flex-1 flex-col @4xl:flex-row">
+        <ReviewNavigation
+          projectId={projectId}
+          view={view}
+          change={change}
+          count={data?.candidates.length}
+        />
+        <div ref={panel} className="scroll-thin min-h-0 min-w-0 flex-1 overflow-y-auto">
+          <div className="@container/review mx-auto max-w-6xl space-y-[var(--s6u)] px-[var(--s4u)] pt-[var(--s5u)] pb-[calc(var(--s7u)*4)] @lg:pb-[calc(var(--s7u)*2)] @lg:px-[calc(var(--s6u)+var(--s1u))] @lg:pt-[var(--s7u)] @6xl:px-[var(--s8u)]">
+            <div className="flex flex-wrap items-center gap-2 text-ui text-fg2">
+              <Link
+                className="hover:underline"
+                to="/projects/$projectId"
+                params={{ projectId }}
+                search={{ tab: "settings" }}
+              >
+                프로젝트 설정
+              </Link>
+              <ChevronRight aria-hidden className="size-3.5" />
+              <button type="button" className="hover:underline" onClick={() => change("home")}>
+                코드 리뷰
+              </button>
+              <ChevronRight aria-hidden className="size-3.5" />
+              <strong>{candidate ? "결함 후보 상세" : current.label}</strong>
+            </div>
+            <header className="flex flex-wrap items-start justify-between gap-3">
+              <div>
+                <h1
+                  tabIndex={-1}
+                  ref={heading}
+                  className="text-display font-semibold tracking-tight outline-none"
+                >
+                  {candidate ? "결함 후보 상세" : current.title}
+                </h1>
+                {view === "home" && data && (
+                  <ReviewTimestamp key={data.at} data={data} refresh={refresh} />
+                )}
+              </div>
+              {view === "home" ? (
+                <Button key="editor" size="lg" onClick={() => change("editor")}>
+                  <Layers aria-hidden />
+                  평가 세트 편집
+                </Button>
+              ) : (
+                <Button
+                  key="back"
+                  variant="link"
+                  className="text-running"
+                  onClick={() => change(candidate ? "candidates" : "home")}
+                >
+                  <ChevronLeft aria-hidden />
+                  {candidate ? "후보 목록" : "평가로"}
+                </Button>
+              )}
+            </header>
+            {view === "daily" ? (
+              <DailyReview />
+            ) : !data ? (
+              <ReviewState
+                busy={query.isPending || query.isFetching}
+                error={query.error}
+                refresh={refresh}
+              />
+            ) : (
+              <>
+                {view === "home" && <ReviewStats data={data} />}
+                {candidate ? (
+                  <CandidateDetail candidate={candidate} key={candidate.origin + candidate.fix} />
+                ) : (
+                  (view === "home" || view === "candidates") && (
+                    <CandidateList
+                      data={data}
+                      onSelect={(c) => change("candidates", c)}
+                      onAll={view === "home" ? () => change("candidates") : undefined}
+                    />
+                  )
+                )}
+                {(view === "home" || view === "models") && (
+                  <ModelComparison data={data} expanded={view === "models"} />
+                )}
+                {view === "editor" && (
+                  <Card flat className="space-y-3 border border-line p-5">
+                    <p>편집 가능한 원본 변경 내용이 없습니다.</p>
+                    <p className="text-ui text-fg2">
+                      확인한 연결 {data.links_checked}건 · 사례 추가 필요 {data.needs_case}건
+                    </p>
+                    <PendingAction>평가 세트 생성</PendingAction>
+                  </Card>
+                )}
+              </>
+            )}
+          </div>
+        </div>
+      </div>
+    </div>
+  );
+}

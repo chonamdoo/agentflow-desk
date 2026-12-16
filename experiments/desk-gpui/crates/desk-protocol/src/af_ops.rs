@@ -2406,6 +2406,23 @@ impl DeskClient {
         decode_json_response(response).await
     }
 
+    pub async fn get_review_outcomes(
+        &self,
+        project_id: &str,
+    ) -> Result<serde_json::Value, DeskError> {
+        let project = validate_project_id(project_id)?;
+        let endpoint = self
+            .config()
+            .http_url(&format!("api/projects/{project}/review-outcomes"))?;
+        let response = self
+            .authorized_request(Method::GET, endpoint)?
+            .timeout(AF_PROJECT_ADD_TIMEOUT)
+            .send()
+            .await
+            .map_err(|err| DeskError::Transport(err.to_string()))?;
+        decode_json_response(response).await
+    }
+
     /// Reads reviewer subscription status and declared config (`GET /api/af/review/status`).
     pub async fn get_af_review_status(
         &self,

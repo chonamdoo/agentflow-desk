@@ -59,6 +59,7 @@ pub(crate) mod provider_accounts_view;
 mod realtime_sync_regressions;
 pub(crate) mod remote_attach;
 pub(crate) mod reports_pane;
+mod review_outcomes;
 pub(crate) mod room_outbox;
 pub(crate) mod routine_modal;
 #[cfg(feature = "test-support")]
@@ -318,6 +319,7 @@ pub(crate) struct ProjectOverview {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum SettingsPage {
     Native(SettingsTab),
+    ReviewOutcomes,
     Flow,
     Usage,
     Bots,
@@ -361,6 +363,12 @@ const SETTINGS_LINKS: &[SettingsLink] = &[
         title: "코드 리뷰",
         detail: "병렬 리뷰, 계정별 리뷰어 슬롯, 대체 순서와 라운드",
         page: SettingsPage::Native(SettingsTab::CodeReview),
+    },
+    SettingsLink {
+        group: "작업 공간",
+        title: "코드 리뷰 평가",
+        detail: "프로젝트별 후속 수정과 모델별 리뷰 결과",
+        page: SettingsPage::ReviewOutcomes,
     },
     SettingsLink {
         group: "작업 공간",
@@ -2350,6 +2358,7 @@ pub struct DeskApp {
     pending_global_search_focus: bool,
     search_return_focus: Option<FocusHandle>,
     settings_page: SettingsPage,
+    review_outcomes: review_outcomes::ReviewOutcomes,
     settings_navigation_scroll: ScrollHandle,
     project_overview: Option<(String, ProjectDetail)>,
     project_overview_scroll: ScrollHandle,
@@ -5151,6 +5160,7 @@ impl DeskApp {
             pending_global_search_focus: false,
             search_return_focus: None,
             settings_page: SettingsPage::Native(SettingsTab::General),
+            review_outcomes: Default::default(),
             settings_navigation_scroll: ScrollHandle::new(),
             project_overview: None,
             project_overview_scroll: ScrollHandle::new(),
@@ -11058,6 +11068,19 @@ impl DeskApp {
                     self.backend.list_af_compositions(generation, project_id);
                 }
                 cx.notify();
+            }
+            BackendMsg::ReviewOutcomesLoaded {
+                connection,
+                project_id,
+                sequence,
+                result,
+            } => {
+                if self
+                    .review_outcomes
+                    .accept(connection, &project_id, sequence, result)
+                {
+                    cx.notify();
+                }
             }
             BackendMsg::AfReviewStatusLoaded {
                 project_id,
@@ -18768,6 +18791,9 @@ impl DeskApp {
             })
             .children(coding_workflow_card)
             .children(reports_card)
+            .when(page == SettingsPage::ReviewOutcomes, |body| {
+                body.child(self.render_review_outcomes(palette, cx))
+            })
             .children(agent_config_card)
             .children(provider_accounts_section)
             .when(page == SettingsPage::Native(SettingsTab::Models), |body| {
@@ -19171,7 +19197,12 @@ impl DeskApp {
             }
             CenterMode::StudiosThink => render_fill_clip().child(self.studios_think_pane.clone()),
             CenterMode::AgentConfig => render_fill_clip().child(self.agent_config_pane.clone()),
-            CenterMode::Settings => self.render_settings_body(palette, viewport_width, cx),
+            CenterMode::Settings => {
+                if self.settings_page == SettingsPage::ReviewOutcomes {
+                    self.sync_review_outcomes(cx);
+                }
+                self.render_settings_body(palette, viewport_width, cx)
+            }
         };
 
         let is_chat_workspace = matches!(

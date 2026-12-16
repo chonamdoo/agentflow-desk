@@ -791,6 +791,11 @@ export function ProjectPage({
                 </Link>
               </Button>
               <Button size="sm" variant="outline" asChild>
+                <Link to="/projects/$projectId/review" params={{ projectId }}>
+                  <GitPullRequest className="size-3.5" /> 코드 리뷰 평가
+                </Link>
+              </Button>
+              <Button size="sm" variant="outline" asChild>
                 <Link to="/projects/$projectId/vision" params={{ projectId }}>
                   <FileText className="size-3.5" /> {t("project.vision")}
                 </Link>
