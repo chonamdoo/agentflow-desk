@@ -131,6 +131,7 @@ test("C10 1:1 bot instructions save/clear, live progress across SPA leave-return
     await expect(page.getByTestId("bot-chat-progress")).toBeVisible({ timeout: 10_000 });
     await page.getByTestId("bot-c10-global-settings-link").click();
     await expect(page).toHaveURL(/\/settings/);
+    await expect(page.getByTestId("settings-shell")).toBeVisible();
 
     await page.goBack();
     await expect(page).toHaveURL(new RegExp(`/bots/${botId}`));
