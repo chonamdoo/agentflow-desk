@@ -1216,6 +1216,60 @@ async fn cr1_repeat_retry_key_conflict_cross_scope_room_budget_and_delete_permis
     .await;
     assert_eq!(st, StatusCode::OK, "{ro_src}");
 
+    {
+        let db =
+            DeskDb::open(&data_dir.join("agentflow.db"), Some(&migrations_dir())).expect("open db");
+        let mut hidden = af_desk_db::conversation_recall::RecallAuditEntry::new(
+            "session_runner",
+            "memory_recall_deliver",
+            "allow",
+            None,
+        );
+        hidden.memory_id = Some("mem-e2e-hidden-from-readonly".to_string());
+        hidden.target_session_id = Some(sid_a2.clone());
+        db.record_recall_audit(&hidden)
+            .expect("seed approved recall audit row");
+    }
+    let (st, ro_audit, ro_audit_raw) = http_req_with_token(
+        port,
+        &mobile_ro_token,
+        Method::GET,
+        "/api/recall/audit?limit=200",
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{ro_audit}");
+    assert!(!ro_audit_raw.contains("mem-e2e-hidden-from-readonly"));
+    assert!(
+        ro_audit["items"]
+            .as_array()
+            .expect("items")
+            .iter()
+            .all(|row| {
+                row["memoryId"].is_null()
+                    && !row["action"]
+                        .as_str()
+                        .unwrap_or_default()
+                        .starts_with("memory_")
+            })
+    );
+    let (st, _, owner_audit_raw) =
+        http_req(port, Method::GET, "/api/recall/audit?limit=200", None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(owner_audit_raw.contains("mem-e2e-hidden-from-readonly"));
+    {
+        let db =
+            DeskDb::open(&data_dir.join("agentflow.db"), Some(&migrations_dir())).expect("open db");
+        db.with_conn(|conn| {
+            conn.execute(
+                "DELETE FROM conversation_recall_audit WHERE memory_id = ?1",
+                params!["mem-e2e-hidden-from-readonly"],
+            )?;
+            Ok(())
+        })
+        .expect("remove seeded approved recall audit row");
+    }
+
     let (st, ro_send, ro_raw) = http_req_with_token(
         port,
         &mobile_ro_token,

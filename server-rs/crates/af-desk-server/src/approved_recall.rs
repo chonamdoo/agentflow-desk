@@ -48,6 +48,14 @@ pub enum RecallProjectScope {
 }
 
 impl RecallProjectScope {
+    pub fn fail_closed_for_actor(actor: &str) -> Self {
+        if actor.starts_with("mobile:") {
+            Self::Projects(Vec::new())
+        } else {
+            Self::Unrestricted
+        }
+    }
+
     pub fn from_allowed(allowed: Option<Vec<String>>) -> Self {
         match allowed {
             Some(list) if !list.is_empty() => Self::Projects(list),
@@ -201,6 +209,17 @@ pub fn body_is_direct_owner_launch(body: &Value) -> bool {
 
 pub fn exclude_memory_ids_from_body(body: &Value) -> Vec<String> {
     parse_exclude_memory_ids(body.get("excludeMemoryIds")).unwrap_or_default()
+}
+
+pub fn exclude_memory_ids_from_query(raw: Option<&str>) -> Result<Vec<String>, DbError> {
+    let entries: Vec<Value> = match raw.map(str::trim) {
+        None | Some("") => Vec::new(),
+        Some(list) => list
+            .split(',')
+            .map(|entry| Value::String(entry.to_string()))
+            .collect(),
+    };
+    parse_exclude_memory_ids(Some(&Value::Array(entries)))
 }
 
 pub fn quoted_sources_from_body(body: &Value) -> Vec<(String, String)> {
@@ -845,6 +864,57 @@ fn scope_from_bearer(
     )))
 }
 
+pub fn recall_scope_for_bearer(
+    actor: &str,
+    bearer: Option<&str>,
+    verify: impl Fn(&str) -> Option<crate::routes_batch2::VerifiedMobileSession>,
+) -> RecallProjectScope {
+    scope_from_bearer(actor, bearer, verify)
+        .unwrap_or_else(|_| RecallProjectScope::Projects(Vec::new()))
+}
+
+fn is_approved_recall_audit_row(row: &RecallAuditEntry) -> bool {
+    row.memory_id.is_some() || row.action.starts_with("memory_")
+}
+
+pub fn visible_recall_audit_rows(
+    db: &DeskDb,
+    actor: &str,
+    scope: &RecallProjectScope,
+    rows: Vec<RecallAuditEntry>,
+) -> Vec<RecallAuditEntry> {
+    let hide_approved_recall = actor == SCOPE_MOBILE_READONLY;
+    let aliases = match scope {
+        RecallProjectScope::Unrestricted => None,
+        RecallProjectScope::Projects(_) => match Registry::aliases(db) {
+            Ok(aliases) => Some(aliases),
+            Err(_) => return Vec::new(),
+        },
+    };
+    rows.into_iter()
+        .filter(|row| !(hide_approved_recall && is_approved_recall_audit_row(row)))
+        .filter(|row| {
+            let Some(aliases) = aliases.as_ref() else {
+                return true;
+            };
+            let sessions_in_scope = [&row.source_session_id, &row.target_session_id]
+                .into_iter()
+                .flatten()
+                .all(|sid| {
+                    db.get_session(sid)
+                        .is_ok_and(|session| scope.allows(session.project_id.as_deref(), aliases))
+                });
+            let memory_in_scope = row.memory_id.as_deref().is_none_or(|memory_id| {
+                db.get_recall_memory(memory_id)
+                    .ok()
+                    .flatten()
+                    .is_some_and(|memory| scope.allows(memory.project_id.as_deref(), aliases))
+            });
+            sessions_in_scope && memory_in_scope
+        })
+        .collect()
+}
+
 fn request_scope(ctx: &Batch3Context<'_>) -> Result<RecallProjectScope, RecallError> {
     scope_from_bearer(ctx.actor, ctx.bearer_token, |tok| {
         ctx.b2.verify_cds_token(tok)
@@ -906,17 +976,9 @@ pub async fn handle_recall_memories(
                 .get("projectId")
                 .map(|s| s.trim().to_string())
                 .filter(|s| !s.is_empty());
-            let exclude_raw: Vec<Value> = q
-                .get("excludeMemoryIds")
-                .map(|raw| {
-                    raw.split(',')
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                        .map(|s| Value::String(s.to_string()))
-                        .collect()
-                })
-                .unwrap_or_default();
-            let exclude = match parse_exclude_memory_ids(Some(&Value::Array(exclude_raw))) {
+            let exclude = match exclude_memory_ids_from_query(
+                q.get("excludeMemoryIds").map(String::as_str),
+            ) {
                 Ok(ids) => ids,
                 Err(err) => {
                     return Some(
@@ -1846,6 +1908,134 @@ mod tests {
             && a.memory_id.as_deref() == Some(memory.memory_id.as_str())));
         drop(db);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn audit_listing_hides_approved_recall_rows_from_readonly_and_other_projects_from_mobile() {
+        let db = open_db();
+        let pid_a = seed_project(&db, "srv-audit-a");
+        let pid_b = seed_project(&db, "srv-audit-b");
+        let mem_a = seed_memory(&db, &pid_a, "Project A audit rule.");
+        let mem_b = seed_memory(&db, &pid_b, "Project B audit rule.");
+        let sid_a = seed_session(&db, &pid_a, json!({}));
+        let sid_b = seed_session(&db, &pid_b, json!({}));
+        let row = |action: &str, memory: Option<&str>, target: Option<&str>| {
+            let mut entry =
+                RecallAuditEntry::new("desktop_owner:local-human", action, "allow", None);
+            entry.memory_id = memory.map(ToString::to_string);
+            entry.target_session_id = target.map(ToString::to_string);
+            entry
+        };
+        let rows = vec![
+            row(
+                "memory_recall_deliver",
+                Some(&mem_a.memory_id),
+                Some(&sid_a),
+            ),
+            row(
+                "memory_recall_deliver",
+                Some(&mem_b.memory_id),
+                Some(&sid_b),
+            ),
+            row("memory_revoke", Some(&mem_b.memory_id), None),
+            row("one_shot_quote", None, Some(&sid_a)),
+            row("one_shot_quote", None, Some(&sid_b)),
+            row("audit_read", None, None),
+        ];
+        let actions = |visible: Vec<RecallAuditEntry>| {
+            visible
+                .into_iter()
+                .map(|r| (r.action, r.memory_id, r.target_session_id))
+                .collect::<Vec<_>>()
+        };
+
+        let owner = visible_recall_audit_rows(
+            &db,
+            "desktop_owner:local-human",
+            &RecallProjectScope::Unrestricted,
+            rows.clone(),
+        );
+        assert_eq!(owner.len(), rows.len());
+
+        let scope_a = RecallProjectScope::Projects(vec![pid_a.clone()]);
+        let standard = actions(visible_recall_audit_rows(
+            &db,
+            "mobile:standard",
+            &scope_a,
+            rows.clone(),
+        ));
+        assert_eq!(
+            standard,
+            vec![
+                (
+                    "memory_recall_deliver".to_string(),
+                    Some(mem_a.memory_id.clone()),
+                    Some(sid_a.clone())
+                ),
+                ("one_shot_quote".to_string(), None, Some(sid_a.clone())),
+                ("audit_read".to_string(), None, None),
+            ]
+        );
+
+        let readonly_unrestricted = actions(visible_recall_audit_rows(
+            &db,
+            "mobile:readonly",
+            &RecallProjectScope::Unrestricted,
+            rows.clone(),
+        ));
+        assert!(
+            readonly_unrestricted
+                .iter()
+                .all(|(action, memory, _)| { memory.is_none() && !action.starts_with("memory_") })
+        );
+        assert_eq!(readonly_unrestricted.len(), 3);
+
+        let readonly_scoped = actions(visible_recall_audit_rows(
+            &db,
+            "mobile:readonly",
+            &scope_a,
+            rows.clone(),
+        ));
+        assert_eq!(
+            readonly_scoped,
+            vec![
+                ("one_shot_quote".to_string(), None, Some(sid_a.clone())),
+                ("audit_read".to_string(), None, None),
+            ]
+        );
+
+        let unverified = recall_scope_for_bearer("mobile:standard", None, |_| None);
+        assert_eq!(unverified, RecallProjectScope::Projects(Vec::new()));
+        let denied = actions(visible_recall_audit_rows(
+            &db,
+            "mobile:standard",
+            &unverified,
+            rows,
+        ));
+        assert_eq!(denied, vec![("audit_read".to_string(), None, None)]);
+        assert_eq!(
+            RecallProjectScope::fail_closed_for_actor("mobile:standard"),
+            RecallProjectScope::Projects(Vec::new())
+        );
+    }
+
+    #[test]
+    fn list_query_and_message_body_apply_the_same_exclude_rules() {
+        assert_eq!(
+            exclude_memory_ids_from_query(None).expect("absent"),
+            Vec::<String>::new()
+        );
+        assert_eq!(
+            exclude_memory_ids_from_query(Some("")).expect("empty"),
+            Vec::<String>::new()
+        );
+        assert_eq!(
+            exclude_memory_ids_from_query(Some("mem-b, mem-a")).expect("valid"),
+            parse_exclude_memory_ids(Some(&json!(["mem-b", "mem-a"]))).expect("body")
+        );
+        assert!(exclude_memory_ids_from_query(Some("mem-a,,mem-b")).is_err());
+        assert!(parse_exclude_memory_ids(Some(&json!(["mem-a", "", "mem-b"]))).is_err());
+        assert!(exclude_memory_ids_from_query(Some("mem-a,")).is_err());
     }
 
     #[test]

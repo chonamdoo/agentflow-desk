@@ -3846,6 +3846,11 @@ async fn dispatch_authenticated(
             host_mode: state.host_state.current_mode(),
             raw_query: parts.uri.query(),
             capability_probe: capability_probe(state),
+            recall_scope: crate::approved_recall::recall_scope_for_bearer(
+                &actor,
+                bearer_token(&parts),
+                |token| state.batch2_state.verify_cds_token(token),
+            ),
         };
         if let Some(resp) = try_handle_batch1(&parts.method, &decoded_path, &batch1_ctx).await {
             return Ok(finalize_local_response(

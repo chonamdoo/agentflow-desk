@@ -1174,6 +1174,9 @@ impl<'a> Batch2Context<'a> {
             host_mode: self.host_state.current_mode(),
             raw_query: self.raw_query,
             capability_probe: ProbeCtx::default(),
+            recall_scope: crate::approved_recall::RecallProjectScope::fail_closed_for_actor(
+                self.actor,
+            ),
         }
     }
 }

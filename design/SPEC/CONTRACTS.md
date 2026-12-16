@@ -1974,7 +1974,7 @@ PASS는 승인한 커밋의, 실제로 설치된 바이너리에서 나온 결�
    - `POST /api/sessions/:id/messages`의 `quoteRefs`·`excludeMemoryIds`는 선택 필드로 유지해 구버전 모바일의 일반 전송을 깨지 않는다.
    - `mobile:readonly`는 검색과 단건 원문 조회만 허용하고, 인용 전송·지속 기억 목록·단건 조회·승인·철회는 모두 `403 forbidden`으로 거절한다(§7.6). 구버전 서버(`capabilities` 부재)나 오프라인에서는 클라이언트가 인용·기억 변경 전송을 막고 원인을 표시한다.
 10. **지속 승인 기억 와이어 형식 (CR2, `#999`).** `sessions.approved_recall`이 꺼져 있으면 아래 경로는 모두 `503 capability_unavailable`이고 행·제공자 호출을 만들지 않는다.
-   - `GET /api/recall/memories?projectId=&excludeMemoryIds=a,b` → `200 { items: Memory[], nextSession: { memoryIds, skipped: [{ memoryId, reasonCode }], totalBytes } | null }`. `nextSession`은 `projectId`가 있을 때만 채운다. 미리보기 재검증에서 생긴 상태 정정(`invalidated` 등)은 저장해 `items`와 일치시킨다. `excludeMemoryIds`는 64개·항목당 200자 상한을 메시지 본문과 같은 규칙으로 검사한다.
+   - `GET /api/recall/memories?projectId=&excludeMemoryIds=a,b` → `200 { items: Memory[], nextSession: { memoryIds, skipped: [{ memoryId, reasonCode }], totalBytes } | null }`. `nextSession`은 `projectId`가 있을 때만 채운다. 미리보기 재검증에서 생긴 상태 정정(`invalidated` 등)은 저장해 `items`와 일치시킨다. `excludeMemoryIds`는 64개·항목당 200자 상한과 빈 항목 거절을 메시지 본문과 같은 규칙으로 검사한다(`a,,b`는 `400`).
    - `POST /api/recall/memories` 본문 `{ sessionId, itemId, contentRevision, contentSha256, pinned?, supersedesId?, targetKind?: "new_session" }` → 신규 `201`, 동일 원문 재승인 `200` `{ memory: Memory, duplicate, supersededId }`. 렌더링한 단일 항목이 회상 예산(16KiB)을 넘으면 승인 시점에 `422 recall_budget_exceeded`로 거절한다.
    - `GET /api/recall/memories/:memoryId` → `200 { memory: Memory }` · 없으면 `404 recall_memory_not_found`.
    - `POST /api/recall/memories/:memoryId/revoke` → `200 { memory: Memory, alreadyRevoked }`. 철회 경로는 이 하나뿐이며 `DELETE` 별칭을 두지 않는다.
@@ -1982,7 +1982,7 @@ PASS는 승인한 커밋의, 실제로 설치된 바이너리에서 나온 결�
    - `POST /api/sessions`(첫 턴 포함)와 빈 세션의 첫 `POST /api/sessions/:id/messages` 응답은 회상 계획에 든 항목이 있을 때 `plannedMemoryIds: string[]`를 더한다. 같은 `clientMessageId` 재전송(`duplicate: true`) 응답에도 같은 `plannedMemoryIds`를 싣는다. 이는 계획이며 실제 주입은 첫 턴의 첫 실행 프롬프트에만, 작업 폴더 쓰기 임대를 얻은 직후 재검증해 1회 일어난다. 재시드·자동 재시도·Claude 권한 모드 대체 실행·장애 조치와 대기열에서 꺼내 실행하는 모든 턴에는 기억 없는 프롬프트를 쓴다. 캐시된 권한 모드 대체가 첫 실행부터 적용되면 기억을 싣지 않고 `memory_recall_deliver` 거부 감사(`memory_fallback_withheld`)만 남긴다. 회상 계획은 `/messages` 동작에만 하며 `steer`로 바뀐 `send-now`·끼어들기에는 하지 않는다. 재전송 응답의 `plannedMemoryIds`도 세션이 요청자 범위 안일 때만 싣는다. 기억만 있는 첫 턴은 이번만 인용과 달리 1회 격리하지 않으므로 프로바이더 재개 토큰을 그대로 저장한다(기억은 그 대화의 첫 입력으로 남는다).
    - 회상 대상 세션은 소유자 직접 시작(`startedBy.kind = "user"`)이고 부모·분기·인계 출처가 없는 첫 턴이어야 한다. 이번 요청의 `quoteRefs`가 가리키는 원본과 같은 기억은 `quoted_this_request`로 건너뛴다.
    - 모바일 토큰의 `allowed_project_ids`가 비어 있지 않으면 목록은 `projectId`가 필수이고, 목록·단건·승인·철회 모두 기억 또는 원본의 프로젝트가 그 안에 있어야 하며 아니면 `403 cross_scope_recall_forbidden`이다. 세션 생성과 첫 `/messages`도 세션 프로젝트가 범위 밖이면 회상을 계획하지 않는다. `mobile:readonly`는 인증 단계에서 `/api/recall/memories/**` 전체(GET 포함)를 `403 forbidden`으로 거절한다. 호출자 종류·모바일 범위로 거절한 요청은 감사 행을 포함해 DB를 바꾸지 않는다. `mobile:*` 호출자의 범위는 인증된 `cds_` 토큰을 다시 검증해 얻으며, 토큰이 없거나 검증 결과의 범위가 호출자와 다르면 `401 unauthorized`(세션 경로에서는 회상 없음)로 닫힌다.
-   - 기능이 꺼져 있으면 `excludeMemoryIds` 필드가 있기만 해도(빈 배열 포함) `503 capability_unavailable`이며 감사 행을 남기지 않는다. 거부 감사에는 조회에 성공한 원본 식별자만 기록한다.
+   - 기능이 꺼져 있으면 `excludeMemoryIds` 필드가 있기만 해도(빈 배열 포함) `503 capability_unavailable`이며 감사 행을 남기지 않는다. 거부 감사에는 조회에 성공한 원본 식별자만 기록한다. `GET /api/recall/audit`는 `mobile:*` 호출자에게 세션·기억이 모두 허용 프로젝트 안인 행만 보이고, `mobile:readonly`에게는 지속 승인 기억 행(`memoryId`가 있거나 `memory_*` 동작)을 숨긴다.
    - `untrusted_reference_data` 구역 안의 URL은 `WebFetch` 허용이나 웹 검색 활성화 같은 도구 권한 판단에 쓰지 않는다(§34.5). 도구 권한은 현재 요청 입력으로만 정한다.
    - 상태와 철회 기록(`bot_memory_tombstones`, 무효화 1 < 대체 2 < 철회 3)은 더 강한 쪽을 우선한다. 옛 백업을 복원해도 더 강한 기록이 이긴다.
 
@@ -2403,6 +2403,7 @@ PASS는 승인한 커밋의, 실제로 설치된 바이너리에서 나온 결�
 | 1 | §34.10을 신설해 `/api/recall/memories` 목록·승인·단건·철회(`POST …/revoke` 단일 경로) 응답 형식, `plannedMemoryIds`, 첫 전달 1회 주입 시점, `startedBy.kind = "user"` 조건, 모바일 `allowed_project_ids` 범위 검사를 고정하고, §34.4 멱등 비교에 `excludeMemoryIds`를, §34.9 `mobile:readonly` 거절 대상에 기억 목록·단건 조회를 더했다 | PR #1501 1라운드 리뷰에서 와이어 형식 미기재·재시도 재주입·범위 검사 누락이 지적됐고 소유자 위임 결정 D1·D2로 확정했다 | `af-desk-db`, `af-desk-server`, 4클라이언트(`#1000`–`#1003`) |
 | 2 | §34.10에 첫 실행 프롬프트 한정 주입(자동 재시도·권한 모드 대체 실행 포함 제외), 기억만 있는 첫 턴의 재개 토큰 유지, 중복 응답의 `plannedMemoryIds`, 세션 생성·첫 메시지의 모바일 범위 검사, `mobile:readonly` 인증 단계 거절, 거절 시 무기록, 꺼진 상태의 `excludeMemoryIds` 존재 자체 거절, 참고 데이터 URL의 도구 권한 배제, 상태·철회 기록 강도 우선을 더했다 | PR #1501 2라운드 리뷰(재시도 재주입·URL 권한 확대·첫 턴 범위 우회·멱등 409) 반영 | `af-desk-db`, `af-desk-server` |
 | 3 | §34.10에 캐시된 권한 모드 대체 첫 실행의 기억 보류(`memory_fallback_withheld`), `/messages` 동작 한정 계획(`steer`·`send-now` 제외), 재전송 `plannedMemoryIds`의 범위 검사, `mobile:*` 호출자 토큰 재검증 실패 시 닫힘을 더함 | 4라운드 리뷰에서 대체 실행·대기열 우회·범위 누출·모바일 범위 열림 경로가 확인됨 | `af-desk-server` |
+| 4 | §34.10에 감사 목록의 모바일 프로젝트 범위·`mobile:readonly` 기억 행 숨김과 목록 질의 `excludeMemoryIds` 빈 항목 거절을 더함 | 5라운드 머지 게이트에서 감사 조회 범위 우회(B2)와 제외 목록 규칙 불일치(M8)가 확인됨 | `af-desk-server` |
 
 ### 2026-12-16, 설계 변경 (제공자 계약을 실행 판정에 합성 — 정책 모델 `P23`–`P25`, §30.1·§30.2·§30.8, `#887`)
 

@@ -46,6 +46,7 @@ pub struct Batch1Context<'a> {
     pub host_mode: HostMode,
     pub raw_query: Option<&'a str>,
     pub capability_probe: ProbeCtx<'a>,
+    pub recall_scope: crate::approved_recall::RecallProjectScope,
 }
 
 pub async fn try_handle_batch1(

@@ -244,7 +244,13 @@ pub async fn handle_list_recall_audit(ctx: &Batch1Context<'_>) -> Response<Full<
             }
         },
     };
-    let res = run_db(ctx.db, move |db| db.list_recall_audit(limit)).await;
+    let actor = ctx.actor.to_string();
+    let scope = ctx.recall_scope.clone();
+    let res = run_db(ctx.db, move |db| {
+        db.list_recall_audit(limit)
+            .map(|rows| crate::approved_recall::visible_recall_audit_rows(db, &actor, &scope, rows))
+    })
+    .await;
     match res {
         Ok(items) => json_response_opts(
             StatusCode::OK,
@@ -271,17 +277,13 @@ pub async fn handle_get_item_source(
     }
     if !actor_can_read_recall(ctx.actor) {
         let actor = ctx.actor.to_string();
-        let sid = session_id.to_string();
-        let iid = item_id.to_string();
         let _ = run_db(ctx.db, move |db| {
-            let mut entry = RecallAuditEntry::new(
+            let entry = RecallAuditEntry::new(
                 actor,
                 "source_read",
                 "deny",
                 Some(ERR_RECALL_PERMISSION_DENIED.to_string()),
             );
-            entry.source_session_id = Some(sid);
-            entry.source_item_id = Some(iid);
             record_audit_best_effort(db, &entry);
             Ok(())
         })
@@ -305,24 +307,35 @@ pub async fn handle_get_item_source(
             }
             source
         });
-        let mut entry = match &outcome {
-            Ok(_) => RecallAuditEntry::new(actor, "source_read", "allow", None),
-            Err(err) => RecallAuditEntry::new(
-                actor,
-                "source_read",
-                "deny",
-                Some(map_db_error_to_recall_code(err).to_string()),
-            ),
-        };
-        entry.source_session_id = Some(sid);
-        entry.source_item_id = Some(iid);
-        record_audit_best_effort(db, &entry);
+        record_audit_best_effort(db, &source_read_audit(actor, sid, iid, &outcome));
         outcome
     })
     .await;
     match res {
         Ok(source) => json_response_opts(StatusCode::OK, &source, ctx.csp_host, ctx.skip_csp),
         Err(err) => map_db_error_to_recall(err).into_response(ctx.csp_host, ctx.skip_csp),
+    }
+}
+
+fn source_read_audit<T>(
+    actor: String,
+    session_id: String,
+    item_id: String,
+    outcome: &Result<T, DbError>,
+) -> RecallAuditEntry {
+    match outcome {
+        Ok(_) => {
+            let mut entry = RecallAuditEntry::new(actor, "source_read", "allow", None);
+            entry.source_session_id = Some(session_id);
+            entry.source_item_id = Some(item_id);
+            entry
+        }
+        Err(err) => RecallAuditEntry::new(
+            actor,
+            "source_read",
+            "deny",
+            Some(map_db_error_to_recall_code(err).to_string()),
+        ),
     }
 }
 
@@ -1026,6 +1039,32 @@ mod tests {
                 .iter()
                 .all(|a| a.source_session_id.is_none() && a.source_item_id.is_none())
         );
+    }
+
+    #[test]
+    fn source_read_denies_never_record_unresolved_path_identifiers() {
+        let denied: Result<(), DbError> = Err(DbError::NotFound {
+            code: "source_item_not_found",
+            message: "missing".to_string(),
+        });
+        let entry = source_read_audit(
+            "desktop_owner:local-human".to_string(),
+            "unresolved-sid".to_string(),
+            "unresolved-item".to_string(),
+            &denied,
+        );
+        assert_eq!(entry.decision, "deny");
+        assert!(entry.source_session_id.is_none() && entry.source_item_id.is_none());
+        let allowed: Result<(), DbError> = Ok(());
+        let entry = source_read_audit(
+            "desktop_owner:local-human".to_string(),
+            "resolved-sid".to_string(),
+            "resolved-item".to_string(),
+            &allowed,
+        );
+        assert_eq!(entry.decision, "allow");
+        assert_eq!(entry.source_session_id.as_deref(), Some("resolved-sid"));
+        assert_eq!(entry.source_item_id.as_deref(), Some("resolved-item"));
     }
 
     #[test]
