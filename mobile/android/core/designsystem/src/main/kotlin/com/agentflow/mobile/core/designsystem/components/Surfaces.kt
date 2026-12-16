@@ -132,7 +132,6 @@ internal fun backHeaderMinHeight(screenWidthDp: Int, screenHeightDp: Int): Dp =
 internal fun dockBottomPadding(navBarBottom: Dp): Dp =
     navBarBottom.coerceAtLeast(AgentFlowDockMetrics.bottomInsetMin)
 
-/** Top row of a pushed screen: a 48dp back target with its label, and an optional trailing slot. */
 @Composable
 fun BackHeader(
     onBack: () -> Unit,
@@ -605,7 +604,7 @@ fun HeaderActionButton(
                 scaleX = scale
                 scaleY = scale
             }
-            .heightIn(min = 44.dp)
+            .heightIn(min = AgentFlowSpacing.s8u)
             .clip(pillShape)
             .background(container, pillShape)
             .innerTopHighlight(highlightColor = tokens.hl, shape = pillShape, borderColor = border)
@@ -674,10 +673,10 @@ fun AgentFlowTabBar(
                 modifier = Modifier
                     .widthIn(max = 420.dp)
                     .fillMaxWidth()
-                    .shadow(elevation = 4.dp, shape = capsuleShape, ambientColor = shadowColor, spotColor = shadowColor)
+                    .shadow(elevation = AgentFlowSpacing.s1u, shape = capsuleShape, ambientColor = shadowColor, spotColor = shadowColor)
                     .clip(capsuleShape)
                     .background(containerColor, capsuleShape)
-                    .border(1.dp, tokens.line, capsuleShape)
+                    .border(AgentFlowBorder.hairline, tokens.line, capsuleShape)
                     .padding(AgentFlowDockMetrics.capsulePadding),
                 horizontalArrangement = Arrangement.spacedBy(0.dp),
                 verticalAlignment = Alignment.CenterVertically,
@@ -720,7 +719,7 @@ private fun FloatingDockTabItem(
                 scaleX = scale
                 scaleY = scale
             }
-            .heightIn(min = 54.dp)
+            .heightIn(min = AgentFlowDockMetrics.tabMinHeight)
             .clip(itemShape)
             .background(indicatorColor, itemShape)
             .semantics { this.selected = selected }
@@ -730,7 +729,7 @@ private fun FloatingDockTabItem(
                 role = Role.Tab,
                 onClick = onClick,
             )
-            .padding(horizontal = 4.dp, vertical = 4.dp),
+            .padding(horizontal = AgentFlowSpacing.s1u, vertical = AgentFlowSpacing.s1u),
         horizontalAlignment = Alignment.CenterHorizontally,
         verticalArrangement = Arrangement.spacedBy(3.dp, Alignment.CenterVertically),
     ) {
@@ -791,6 +790,16 @@ suspend fun SnackbarHostState.showAgentFlowSnackbar(
         duration = duration,
     ),
 )
+
+fun SnackbarHostState.dismissTransientSuccessSnackbar(): Boolean {
+    val current = currentSnackbarData ?: return false
+    val visuals = current.visuals as? AgentFlowSnackbarVisuals ?: return false
+    if (visuals.tone != SnackbarTone.SUCCESS || visuals.actionLabel != null) {
+        return false
+    }
+    current.dismiss()
+    return true
+}
 
 fun inferSnackbarTone(message: String): SnackbarTone {
     val normalized = message.trim()

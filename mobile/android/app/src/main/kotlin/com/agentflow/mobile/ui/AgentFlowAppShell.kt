@@ -7,6 +7,7 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.material3.Icon
 import androidx.compose.material3.NavigationRail
 import androidx.compose.material3.NavigationRailItem
+import androidx.compose.material3.NavigationRailItemDefaults
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.key
@@ -23,6 +24,7 @@ import com.agentflow.mobile.ui.screens.WorkspaceScreen
 import com.agentflow.mobile.viewmodel.WorkspaceViewModel
 import androidx.compose.foundation.layout.consumeWindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.SnackbarDuration
@@ -52,6 +54,7 @@ import com.agentflow.mobile.core.designsystem.components.AgentFlowSnackbar
 import com.agentflow.mobile.core.designsystem.components.AgentFlowTabBar
 import com.agentflow.mobile.core.designsystem.components.SnackbarTone
 import com.agentflow.mobile.core.designsystem.components.TabSpec
+import com.agentflow.mobile.core.designsystem.components.dismissTransientSuccessSnackbar
 import com.agentflow.mobile.core.designsystem.components.showAgentFlowSnackbar
 import com.agentflow.mobile.core.designsystem.icons.DsIcons
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowSpacing
@@ -72,6 +75,7 @@ import com.agentflow.mobile.navigation.TopLevelTab
 import com.agentflow.mobile.ui.screens.AppReleaseUpdateScreen
 import com.agentflow.mobile.ui.screens.AppUpdateHomeNoticeBanner
 import com.agentflow.mobile.ui.screens.ApprovalScreen
+import com.agentflow.mobile.ui.screens.resolveApprovalDetailReadState
 import com.agentflow.mobile.ui.screens.BoardScreen
 import com.agentflow.mobile.ui.screens.BotCatalogScreen
 import com.agentflow.mobile.ui.screens.BotThreadScreen
@@ -249,6 +253,7 @@ fun AgentFlowAppShell(
     }
 
     fun selectTab(tab: TopLevelTab) {
+        snackbarHostState.dismissTransientSuccessSnackbar()
         backStack.clear()
         backStack.add(tab.destination)
     }
@@ -531,7 +536,8 @@ fun AgentFlowAppShell(
             modifier = Modifier
                 .fillMaxSize()
                 .padding(innerPadding)
-                .consumeWindowInsets(innerPadding),
+                .consumeWindowInsets(innerPadding)
+                .imePadding(),
         ) {
             if (rail) {
                 NavigationRail(containerColor = tokens.bg) {
@@ -541,6 +547,13 @@ fun AgentFlowAppShell(
                             onClick = { selectTab(tab) },
                             icon = { Icon(tabIcons.getValue(tab), contentDescription = null) },
                             label = { Text(tab.labelKo) },
+                            colors = NavigationRailItemDefaults.colors(
+                                indicatorColor = tokens.accentTint,
+                                selectedIconColor = tokens.accentTintInk,
+                                selectedTextColor = tokens.accentTintInk,
+                                unselectedIconColor = tokens.fg3,
+                                unselectedTextColor = tokens.fg3,
+                            ),
                         )
                     }
                 }
@@ -626,6 +639,7 @@ fun AgentFlowAppShell(
                             onOpenBots = { selectTab(TopLevelTab.BOTS) },
                             onLoadModels = briefingViewModel::loadModels,
                             onRecentSessionLogin = briefingViewModel::recentSessionLogin,
+                            onReadMaterialKind = briefingViewModel::recentProjectMaterialKind,
                             onSelectModel = briefingViewModel::selectModel,
                             projects = activeProjects,
                             onSelectProjectTarget = briefingViewModel::selectProjectTarget,
@@ -653,6 +667,9 @@ fun AgentFlowAppShell(
                     }
                 }
                 entry<AppDestination.Approvals> {
+                    LaunchedEffect(activeHost?.id, realtimeConnected) {
+                        if (realtimeConnected) homeViewModel.refresh()
+                    }
                     BoardScreen(
                         state = homeState,
                         unreadCount = unread,
@@ -1034,6 +1051,8 @@ fun AgentFlowAppShell(
                         scope = actionScope,
                         estopActive = snapshot?.estop?.active == true,
                         hostMode = effectiveHostStatus?.mode ?: com.agentflow.mobile.core.model.HostMode.NORMAL,
+                        readStateOverride = resolveApprovalDetailReadState(inboxState.readState, homeState),
+                        onRetry = homeViewModel::refresh,
                     )
                 }
                 entry<AppDestination.EvidenceDetail> { key ->

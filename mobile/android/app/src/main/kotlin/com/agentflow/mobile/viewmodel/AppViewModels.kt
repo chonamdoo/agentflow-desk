@@ -2502,6 +2502,9 @@ class BriefingViewModel internal constructor(
         }
     }
 
+    suspend fun recentProjectMaterialKind(host: HostProfile, projectId: String): String? =
+        quickInstruction.recentProjectMaterialKind(host, projectId).getOrNull()
+
     suspend fun recentSessionLogin(host: HostProfile, session: ProjectSessionSummary): RecentSessionLogin? =
         quickInstruction.recentSessionLogin(host, session).getOrNull()
 

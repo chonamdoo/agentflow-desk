@@ -204,7 +204,7 @@ object DeskMappers {
                 reversible = dto.reversible,
                 tainted = dto.tainted,
             ),
-            botProseNote = "",
+            botProseNote = firstNonBlank(dto.botExplanation, matchingCard?.botExplanation),
             createdAtEpochMs = parseWireTimestampMs(dto.createdAt) ?: summary?.createdAtEpochMs ?: 0L,
             expiresAtEpochMs = parseWireTimestampMs(dto.expiresAt)
                 ?: dto.expiresAtMs.takeIf { it > 0L }?.let(::normalizeEpochMs)

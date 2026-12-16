@@ -1,0 +1,352 @@
+package com.agentflow.mobile
+
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.width
+import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.unit.Density
+import androidx.compose.ui.semantics.SemanticsActions
+import androidx.compose.ui.test.assertCountEquals
+import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.assertIsFocused
+import androidx.compose.ui.test.getUnclippedBoundsInRoot
+import androidx.compose.ui.test.hasSetTextAction
+import androidx.compose.ui.test.junit4.v2.createComposeRule
+import androidx.compose.ui.test.onAllNodesWithText
+import androidx.compose.ui.test.onNodeWithContentDescription
+import androidx.compose.ui.test.onNodeWithTag
+import androidx.compose.ui.test.onNodeWithText
+import androidx.compose.ui.test.performClick
+import androidx.compose.ui.test.performScrollTo
+import androidx.compose.ui.test.performSemanticsAction
+import androidx.compose.ui.unit.dp
+import com.agentflow.mobile.core.designsystem.icons.DsIcons
+import com.agentflow.mobile.core.designsystem.theme.AgentFlowTheme
+import com.agentflow.mobile.core.model.DeskSnapshot
+import com.agentflow.mobile.core.model.EstopState
+import com.agentflow.mobile.core.model.HostProfile
+import com.agentflow.mobile.core.model.ProjectSessionSummary
+import com.agentflow.mobile.core.model.RegisteredProject
+import com.agentflow.mobile.core.model.TailscaleTransportKind
+import com.agentflow.mobile.domain.mvi.BriefingUiState
+import com.agentflow.mobile.domain.mvi.HomeUiState
+import com.agentflow.mobile.domain.repository.RecentSessionLogin
+import com.agentflow.mobile.ui.screens.BriefingScreen
+import kotlinx.collections.immutable.persistentListOf
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertTrue
+import org.junit.Rule
+import org.junit.Test
+import org.junit.runner.RunWith
+import org.robolectric.RobolectricTestRunner
+import org.robolectric.annotation.Config
+
+@RunWith(RobolectricTestRunner::class)
+@Config(sdk = [34], qualifiers = "w360dp-h740dp-xhdpi")
+class BriefingHomeGuideMeasurementTest {
+
+    @get:Rule
+    val composeRule = createComposeRule()
+
+    private fun loadedHome(): HomeUiState =
+        HomeUiState(
+            activeHost = HostProfile(
+                id = "host-1",
+                displayName = "Studio Mac",
+                baseUrl = "http://127.0.0.1:19129",
+                transportKind = TailscaleTransportKind.LAN_FALLBACK,
+                scope = "mobile:standard",
+            ),
+            snapshot = DeskSnapshot(
+                serverVersion = "0.7.14",
+                generatedAt = "2026-12-13T00:00:00Z",
+                estop = EstopState(active = false),
+                bots = emptyList(),
+                approvals = emptyList(),
+                rooms = emptyList(),
+                boardCards = emptyList(),
+                notifications = emptyList(),
+                evidence = emptyList(),
+                orchestratorSessionId = "sess-orch-1",
+            ),
+        )
+
+    private fun seededProjects(): List<RegisteredProject> = listOf(
+        RegisteredProject(
+            projectId = "proj-1",
+            name = "agentflow-desk",
+            sessions = persistentListOf(
+                ProjectSessionSummary(
+                    sessionId = "sess-archived",
+                    projectId = "proj-1",
+                    title = "보관된 대화",
+                    status = "archived",
+                    updatedAtEpochMs = 2_000L,
+                ),
+                ProjectSessionSummary(
+                    sessionId = "sess-active",
+                    projectId = "proj-1",
+                    title = "로그인 오류 확인",
+                    status = "failed",
+                    updatedAtEpochMs = 1_500L,
+                ),
+            ),
+        ),
+        RegisteredProject(
+            projectId = "proj-2",
+            name = "mobile-qa",
+            sessions = persistentListOf(
+                ProjectSessionSummary(
+                    sessionId = "sess-other-project",
+                    projectId = "proj-2",
+                    title = "다른 프로젝트 최신 대화",
+                    status = "idle",
+                    updatedAtEpochMs = 5_000L,
+                ),
+            ),
+        ),
+    )
+
+    @Test
+    fun homeGuideIsolatesSelectedProjectChecksTouchTargetsAndFillsBothExamplesWithFocusAndNoSend() {
+        var dark by mutableStateOf(true)
+        var draft by mutableStateOf("")
+        var canReadMaterials by mutableStateOf(false)
+        var materialKind = "code"
+        var materialReads = 0
+        var snapshotTime by mutableStateOf("2026-12-13T00:00:00Z")
+        var selectedProjectId by mutableStateOf<String?>("proj-1")
+        var sendCount = 0
+        val openedSessions = mutableListOf<Triple<String, String, String>>()
+        val projects = seededProjects()
+        val home = loadedHome()
+        val example1 = "첫 문장 써 보기"
+        val example2 = "순서 정하기"
+
+        composeRule.setContent {
+            val density = LocalDensity.current
+            CompositionLocalProvider(LocalDensity provides Density(density.density, if (dark) 1f else 1.5f)) {
+                AgentFlowTheme(darkTheme = dark) {
+                    BriefingScreen(
+                        modifier = Modifier.width(360.dp).height(740.dp),
+                        home = home.copy(snapshot = home.snapshot?.copy(projectMaterialsAvailable = canReadMaterials, generatedAt = snapshotTime)),
+                        state = BriefingUiState(
+                            selectedProjectId = selectedProjectId,
+                            input = draft,
+                        ),
+                        unreadCount = 0,
+                        pendingConfirmCount = 0,
+                        estopActive = false,
+                        nowMs = 1_734_000_000_000L,
+                        onEdit = { draft = it },
+                        onSend = { sendCount += 1 },
+                        onRetry = {},
+                        onOpenSettings = {},
+                        onOpenNotifications = {},
+                        onOpenHalt = {},
+                        onOpenPairing = {},
+                        onOpenApprovals = {},
+                        activeScope = "mobile:standard",
+                        projects = projects,
+                        onReadMaterialKind = { _, id ->
+                            materialReads++
+                            if (id == "proj-1") materialKind else null
+                        },
+                        onOpenProjectSession = { pid, name, sid ->
+                            openedSessions.add(Triple(pid, name, sid))
+                        },
+                    )
+                }
+            }
+        }
+
+        for (isDark in listOf(true, false)) {
+            dark = isDark
+            draft = ""
+            selectedProjectId = "proj-1"
+            composeRule.waitForIdle()
+
+            composeRule.onAllNodesWithText("보관된 대화").assertCountEquals(0)
+            composeRule.onAllNodesWithText("다른 프로젝트 최신 대화").assertCountEquals(0)
+            val recentBounds = composeRule.onNodeWithTag("home-recent-session-row")
+                .performScrollTo()
+                .assertIsDisplayed()
+                .getUnclippedBoundsInRoot()
+            assertTrue("Recent row width >= 44dp (isDark=$isDark)", (recentBounds.right - recentBounds.left).value >= 44f)
+            assertTrue("Recent row height >= 44dp (isDark=$isDark)", (recentBounds.bottom - recentBounds.top).value >= 44f)
+
+            val rows = listOf(example1, example2, "다음 할 일 정리하기").map {
+                composeRule.onNodeWithText(it).getUnclippedBoundsInRoot()
+            }
+            assertTrue(rows.zipWithNext().all { (a, b) -> a.bottom <= b.top && a.left == b.left })
+            for (label in listOf(example1, example2, "다음 할 일 정리하기")) {
+                val row = composeRule.onNodeWithText(label).performScrollTo().assertIsDisplayed().getUnclippedBoundsInRoot()
+                assertTrue(row.bottom - row.top >= 48.dp && row.right <= 360.5.dp)
+            }
+            composeRule.onNode(hasSetTextAction()).assertIsDisplayed()
+        }
+
+        composeRule.onNodeWithText("로그인 오류 확인").performScrollTo().performClick()
+        assertEquals(listOf(Triple("proj-1", "agentflow-desk", "sess-active")), openedSessions)
+        composeRule.onNodeWithText(example1).performScrollTo().performClick()
+        composeRule.onNode(hasSetTextAction()).assertIsFocused()
+        assertEquals("어떤 내용부터 시작하면 좋을지 질문해 주세요.", draft)
+        composeRule.onNodeWithText(example2).performScrollTo().performClick()
+        composeRule.onNodeWithTag("starter-conflict-cancel").performScrollTo().performClick()
+        assertEquals("어떤 내용부터 시작하면 좋을지 질문해 주세요.", draft)
+        draft = ""
+        composeRule.onNodeWithText(example2).performScrollTo().performClick()
+        assertEquals("우선순위를 정할 수 있도록 핵심 기준을 정리해 주세요.", draft)
+        assertEquals(0, materialReads)
+        val variants = mapOf("document" to "polish-writing", "notes" to "check-preparations", "code" to "review-change",
+            "data" to "summarize-data", "other" to "neutral-first-line")
+        for ((kind, tag) in variants) {
+            materialKind = kind
+            canReadMaterials = true
+            composeRule.onNodeWithTag("home-starter-row-$tag").performScrollTo().assertIsDisplayed()
+            canReadMaterials = false
+            composeRule.onNodeWithTag("home-starter-row-neutral-first-line").performScrollTo().assertIsDisplayed()
+        }
+        assertEquals(variants.size, materialReads)
+        materialKind = "code"
+        canReadMaterials = true
+        composeRule.onNodeWithTag("home-starter-row-review-change").performScrollTo().assertIsDisplayed()
+        materialKind = "other"
+        snapshotTime = "2026-12-13T00:00:15Z"
+        composeRule.onNodeWithTag("home-starter-row-neutral-first-line").performScrollTo().assertIsDisplayed()
+        selectedProjectId = "proj-2"
+        composeRule.onNodeWithTag("home-starter-row-neutral-first-line").performScrollTo().assertIsDisplayed()
+        composeRule.onAllNodesWithText("변경 검토하기").assertCountEquals(0)
+        selectedProjectId = null
+        composeRule.onNodeWithText("프로젝트 이어가기").performScrollTo().performClick()
+        composeRule.onNodeWithText("닫기").performClick()
+        assertEquals("우선순위를 정할 수 있도록 핵심 기준을 정리해 주세요.", draft)
+        assertEquals(0, sendCount)
+    }
+
+    @Test
+    fun homeComposerIntegratesProjectAndPermissionInsideCardAndTopChromeUsesDeviceControl() {
+        assertEquals(24f, DsIcons.Checklist.viewportWidth)
+        assertEquals(24f, DsIcons.Device.viewportWidth)
+
+        var selectedProjectId by mutableStateOf<String?>("proj-ro")
+        var activeScope by mutableStateOf("mobile:standard")
+        var settingsOpened = 0
+        var projectsOpened = 0
+        val projects = listOf(
+            RegisteredProject(
+                projectId = "proj-ro",
+                name = "agentflow-desk",
+                autonomy = "read_only",
+                sessions = persistentListOf(
+                    ProjectSessionSummary(
+                        sessionId = "sess-auth-1",
+                        projectId = "proj-ro",
+                        title = "로그인 오류 확인",
+                        status = "idle",
+                        updatedAtEpochMs = 3_000L,
+                    ),
+                ),
+            ),
+            RegisteredProject(
+                projectId = "proj-supervised",
+                name = "atlas-api",
+                autonomy = "supervised",
+            ),
+            RegisteredProject(
+                projectId = "proj-auto",
+                name = "auto-service",
+                autonomy = "auto",
+            ),
+            RegisteredProject(
+                projectId = "proj-full",
+                name = "full-service",
+                autonomy = "full",
+            ),
+        )
+
+        composeRule.setContent {
+            AgentFlowTheme(darkTheme = true) {
+                Box(modifier = Modifier.width(360.dp).height(740.dp)) {
+                    BriefingScreen(
+                        home = loadedHome(),
+                        state = BriefingUiState(
+                            selectedProjectId = selectedProjectId,
+                        ),
+                        unreadCount = 0,
+                        pendingConfirmCount = 0,
+                        estopActive = false,
+                        nowMs = 1_734_000_000_000L,
+                        onEdit = {},
+                        onSend = {},
+                        onRetry = {},
+                        onOpenSettings = { settingsOpened += 1 },
+                        onOpenNotifications = {},
+                        onOpenHalt = {},
+                        onOpenPairing = {},
+                        onOpenApprovals = {},
+                        onOpenProjects = { projectsOpened += 1 },
+                        activeScope = activeScope,
+                        projects = projects,
+                        onSelectProjectTarget = { selectedProjectId = it },
+                        onRecentSessionLogin = { _, _ -> RecentSessionLogin.EXPIRED },
+                    )
+                }
+            }
+        }
+
+        val cardBounds = composeRule.onNodeWithTag("composer-container")
+            .assertIsDisplayed()
+            .getUnclippedBoundsInRoot()
+        val pickerBounds = composeRule.onNodeWithTag("home-project-target-picker")
+            .assertIsDisplayed()
+            .getUnclippedBoundsInRoot()
+        val permBounds = composeRule.onNodeWithTag("home-composer-permission-mode")
+            .assertIsDisplayed()
+            .getUnclippedBoundsInRoot()
+
+        assertTrue("Project picker must sit inside composer card", pickerBounds.top.value >= cardBounds.top.value && pickerBounds.bottom.value <= cardBounds.bottom.value)
+        assertTrue("Permission control must sit inside composer card", permBounds.top.value >= cardBounds.top.value && permBounds.bottom.value <= cardBounds.bottom.value)
+        assertTrue("Picker touch height >= 48dp", (pickerBounds.bottom - pickerBounds.top).value >= 48f)
+        assertTrue("Permission touch height >= 48dp", (permBounds.bottom - permBounds.top).value >= 48f)
+
+        composeRule.onNodeWithTag("home-status-pill").assertIsDisplayed().performClick()
+        assertEquals(1, settingsOpened)
+        composeRule.onNodeWithContentDescription("빠른 메뉴 열기").assertIsDisplayed()
+
+        composeRule.onNodeWithContentDescription("읽기 전용").assertIsDisplayed()
+        composeRule.onNodeWithText("로그인 만료로 중단 · 이전 대화 열기").performScrollTo().assertIsDisplayed()
+
+        selectedProjectId = "proj-supervised"
+        composeRule.waitForIdle()
+        composeRule.onNodeWithText("승인 후 수정").assertIsDisplayed()
+
+        selectedProjectId = "proj-auto"
+        composeRule.waitForIdle()
+        composeRule.onNodeWithText("자동 수정").assertIsDisplayed()
+
+        selectedProjectId = "proj-full"
+        composeRule.waitForIdle()
+        composeRule.onNodeWithText("전체 허용").assertIsDisplayed()
+
+        selectedProjectId = null
+        composeRule.waitForIdle()
+        composeRule.onNodeWithText("서버 정책").assertIsDisplayed()
+
+        activeScope = "mobile:readonly"
+        composeRule.waitForIdle()
+        composeRule.onNodeWithContentDescription("읽기 전용").assertIsDisplayed()
+
+        composeRule.onNodeWithTag("home-composer-permission-mode").performClick()
+        composeRule.waitForIdle()
+        composeRule.onNodeWithText("파일 변경 권한").assertIsDisplayed()
+        composeRule.onNodeWithText("프로젝트 목록").performSemanticsAction(SemanticsActions.OnClick)
+        composeRule.waitForIdle()
+        assertEquals(1, projectsOpened)
+    }
+}

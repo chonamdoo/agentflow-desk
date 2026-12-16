@@ -209,6 +209,8 @@ class DeskSnapshotRepositoryImpl @Inject constructor(
                     projects = DeskMappers.mapRegisteredProjects(snapBody.projects, snapBody.sessions, snapBody.af),
                     approvalFeedState = approvalFeedState,
                     parallelReviewAvailable = parallelReviewAvailable,
+                    projectMaterialsAvailable = snapBody.capabilities?.takeIf { it.schema == 1 }
+                        ?.items?.get("projects.materials")?.state == "available",
                 ),
             )
         } catch (ce: CancellationException) {

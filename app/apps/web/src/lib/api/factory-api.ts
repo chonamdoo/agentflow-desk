@@ -23,6 +23,7 @@ import {
   FactoryStatus,
   FactoryTuning,
   FactoryWorkItem,
+  GitHubPrRef,
   type GlobalKillSwitchRequest,
   GlobalKillSwitchResponse,
   GlobalKillSwitchSettings,
@@ -37,6 +38,11 @@ import {
   type ScorecardDays,
   type SetAutonomyModeRequestInit,
   SetAutonomyModeResponse,
+  SPOT_CHECK_PENDING_MAX,
+  SPOT_CHECK_RECENT_MAX,
+  SpotCheck,
+  type SpotCheckEntry,
+  spotCheckShare,
   Timestamp,
   VisionResponse,
 } from "@codeden/contracts";
@@ -291,6 +297,45 @@ function adaptRustWorkItem(entry: unknown): FactoryWorkItem | null {
   return parsed.success ? parsed.data : null;
 }
 
+function adaptRustSpotCheckEntry(raw: unknown): SpotCheckEntry | null {
+  if (!isRecord(raw) || typeof raw.id !== "string" || !isRecord(raw.item)) return null;
+  const check = SpotCheck.safeParse(raw.item.spotCheck);
+  if (!check.success) return null;
+  const work = adaptRustWorkItem(raw);
+  const sampledPr = isRecord(raw.item.spotCheck) ? raw.item.spotCheck.pr : null;
+  const rawPr = isRecord(raw.item.pr) ? raw.item.pr : isRecord(sampledPr) ? sampledPr : null;
+  const pr = GitHubPrRef.safeParse(rawPr ? { ...rawPr, state: "merged" } : null);
+  return {
+    itemId: raw.id,
+    title: work?.title ?? raw.id,
+    pr: pr.success ? pr.data : null,
+    issue: work?.issue ?? null,
+    check: check.data,
+    mergedAt: check.data.sampledAt,
+    verdict: null,
+  };
+}
+
+function adaptRustSpotChecks(summary: unknown, percent: number) {
+  const source = isRecord(summary) ? summary : {};
+  const count = (value: unknown) =>
+    typeof value === "number" && Number.isInteger(value) && value >= 0 ? value : 0;
+  const entries = (value: unknown) =>
+    Array.isArray(value)
+      ? value
+          .map(adaptRustSpotCheckEntry)
+          .filter((entry): entry is SpotCheckEntry => entry !== null)
+      : [];
+  return {
+    percent,
+    outstanding: count(source.outstanding),
+    checked30d: count(source.checked30d),
+    problems30d: count(source.problems30d),
+    pending: entries(source.pending).slice(0, SPOT_CHECK_PENDING_MAX),
+    recent: entries(source.recent).slice(0, SPOT_CHECK_RECENT_MAX),
+  };
+}
+
 function adaptAttachedFactoryProjectState(v: unknown): FactoryStatus | null {
   if (!isRecord(v) || typeof v.projectId !== "string" || v.projectId.length === 0) return null;
   if (!isAttachedWorker(v)) return null;
@@ -351,6 +396,9 @@ function adaptAttachedFactoryProjectState(v: unknown): FactoryStatus | null {
       ? innerLoop.killSwitch
       : stopReason === "project_kill_switch" || (loopState === "stopped" && stopReason === null);
 
+  const tuning = FactoryTuning.parse(innerLoop?.tuning ?? {});
+  const spotChecks = adaptRustSpotChecks(v.spotCheckSummary, spotCheckShare(mode, tuning));
+
   return FactoryStatus.parse({
     projectId: v.projectId,
     mode,
@@ -360,7 +408,8 @@ function adaptAttachedFactoryProjectState(v: unknown): FactoryStatus | null {
     killSwitch,
     globalKillSwitch,
     limits,
-    tuning: FactoryTuning.parse({}),
+    tuning,
+    spotChecks,
     spendToday,
     startThrottle,
     mergesToday,
@@ -482,6 +531,7 @@ export function httpFactoryApi(http: Fetcher): FactoryApi {
         loopState: killSwitch || globalKillSwitch ? "stopped" : parsed.loopState,
         mode,
         experimental: isFactoryMode(mode),
+        spotChecks: { ...parsed.spotChecks, percent: spotCheckShare(mode, parsed.tuning) },
       });
     } catch {
       return parsed;

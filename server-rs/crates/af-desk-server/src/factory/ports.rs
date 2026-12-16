@@ -18,8 +18,8 @@ pub type PortFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 pub enum PortError {
     #[error("github CLI binary not found")]
     GhNotFound,
-    #[error("github CLI is not authenticated: {0}")]
-    GhUnauthenticated(String),
+    #[error("github CLI is not authenticated: {1}")]
+    GhUnauthenticated(Option<i32>, String),
     #[error("af executable unavailable ({code}): {message}")]
     AfUnavailable { code: String, message: String },
     #[error("command timed out: {0}")]
@@ -36,6 +36,8 @@ pub enum PortError {
     InvalidInput(String),
     #[error("port io error: {0}")]
     Io(String),
+    #[error("command could not start: {0}")]
+    SpawnFailed(String),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -950,7 +952,7 @@ mod fakes {
 
         pub fn unauthenticated(reason: impl Into<String>) -> Self {
             let fake = Self::new("");
-            fake.set_viewer_login(Err(PortError::GhUnauthenticated(reason.into())));
+            fake.set_viewer_login(Err(PortError::GhUnauthenticated(None, reason.into())));
             fake
         }
 
