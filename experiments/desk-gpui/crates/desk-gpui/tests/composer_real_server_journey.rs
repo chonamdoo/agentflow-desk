@@ -381,7 +381,10 @@ fn hydrate_from_real_server(
         let bot_key = format!("bot:{}", bot.bot_id);
         let room_key = format!("room:{}", room.room_id);
         let bot_usage = client.get_usage_session(&bot_key).await.expect("bot usage");
-        let room_usage = client.get_usage_session(&room_key).await.expect("room usage");
+        let room_usage = client
+            .get_usage_session(&room_key)
+            .await
+            .expect("room usage");
         assert_eq!(bot_usage.session_id, bot_key);
         assert_eq!(room_usage.session_id, room_key);
         ServerHydratedFixture {
@@ -871,6 +874,37 @@ fn verify_connection_release(
                 pane.bot_model_badge(bot_id)
             ));
         }
+        pane.submit_bot_inline_a2ui_for_test("block-1532-done", "확정");
+        pane.settle_bot_inline_a2ui(true, cx);
+        pane.submit_bot_inline_a2ui_for_test("block-1532-pending", "대기");
+        if pane.submit_bot_inline_a2ui_for_test("block-1532-replaced", "교체") {
+            failures.push(
+                "connection_release: pending inline choice was replaced before settling"
+                    .to_string(),
+            );
+        }
+        if pane.inline_a2ui_submitted_label("block-1532-pending") != Some("대기") {
+            failures.push(
+                "connection_release: replacement attempt changed the pending inline choice"
+                    .to_string(),
+            );
+        }
+        pane.release_connection_requests(cx);
+        if pane.inline_a2ui_submitted_label("block-1532-replaced").is_some() {
+            failures.push(
+                "connection_release: refused inline choice stayed submitted".to_string(),
+            );
+        }
+        if pane.inline_a2ui_submitted_label("block-1532-pending").is_some() {
+            failures.push(
+                "connection_release: unconfirmed inline choice stayed submitted".to_string(),
+            );
+        }
+        if pane.inline_a2ui_submitted_label("block-1532-done") != Some("확정") {
+            failures.push(
+                "connection_release: confirmed inline choice was rolled back".to_string(),
+            );
+        }
     });
 }
 
@@ -887,7 +921,10 @@ fn verify_thread_draft_helpers(
         }
         pane.set_composer_prefill("  draft-1482  ", cx);
         if !pane.has_unsent_draft() || pane.composer.text() != "draft-1482" {
-            failures.push(format!("thread_draft: prefill wrote {:?}", pane.composer.text()));
+            failures.push(format!(
+                "thread_draft: prefill wrote {:?}",
+                pane.composer.text()
+            ));
         }
         pane.merge_composer_prefill("task-1482", cx);
         pane.merge_composer_prefill("task-1482", cx);
