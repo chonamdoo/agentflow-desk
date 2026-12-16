@@ -156,7 +156,7 @@ trap 'rm -rf "$TMP_DIR"' EXIT
 BASE_FIXTURE="$TMP_DIR/base"
 mkdir -p "$BASE_FIXTURE/app" "$BASE_FIXTURE/server-rs" "$BASE_FIXTURE/experiments/desk-gpui" "$BASE_FIXTURE/mobile" "$BASE_FIXTURE/design/SPEC" "$BASE_FIXTURE/docs/adr" "$BASE_FIXTURE/docs/qa" "$BASE_FIXTURE/tools" "$BASE_FIXTURE/design/model"
 for f in \
-  AGENTS.md CLAUDE.md REVIEW.md \
+  AGENTS.md CLAUDE.md README.md REVIEW.md \
   app/AGENTS.md app/CLAUDE.md \
   server-rs/AGENTS.md server-rs/CLAUDE.md \
   experiments/desk-gpui/AGENTS.md experiments/desk-gpui/CLAUDE.md \
