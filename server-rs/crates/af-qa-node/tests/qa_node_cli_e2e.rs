@@ -2228,6 +2228,112 @@ async fn release_without_a_journaled_process_identity_never_runs_app_qa() {
     let _ = fs::remove_dir_all(&root);
 }
 
+#[cfg(unix)]
+#[tokio::test]
+async fn a_failed_app_qa_run_never_reports_a_summary_left_by_an_earlier_run() {
+    let root = temp_dir("stale-summary");
+    let job = gate_job_context(&root, "req-stale-summary");
+    let run_dir = job
+        .result_json_path
+        .parent()
+        .expect("run dir")
+        .to_path_buf();
+    fs::create_dir_all(&run_dir).expect("mkdir run dir");
+    fs::write(run_dir.join("report.html"), "<html>old</html>").expect("write old report");
+    fs::write(
+        &job.result_json_path,
+        r#"{"$schema":"app-qa/summary/v2","runId":"dq-req-stale-summary-android-1","qaStatus":"PASS","reportPath":"report.html","deviceId":"emulator-5554","devices":[{"platform":"android","id":"emulator-5554"}],"builtCommitSha":"abc123456789","checkoutSha":"abc123456789","artifactSha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","installedSha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","tests":[{"id":"smoke.login","qaStatus":"PASS","deviceId":"emulator-5554"}]}"#,
+    )
+    .expect("write stale summary");
+    let script = root.join("failing-app-qa.sh");
+    write_executable_script(&script, "#!/bin/sh\nexit 1\n");
+
+    let mut handle = AppQaCliExecutor::new(&script).start(job);
+    assert!(
+        handle.wait_ready().await.is_some(),
+        "the gated child reports ready"
+    );
+    handle.release().await;
+    let output = tokio::time::timeout(Duration::from_secs(5), handle.result)
+        .await
+        .expect("failed app-qa finishes");
+    assert_eq!(
+        output.verdict,
+        QaVerdict::Blocked,
+        "a summary this run did not write must not become a verdict"
+    );
+    assert_eq!(output.code.as_deref(), Some("no_report"));
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
+async fn cancel_requested_while_the_gate_waits_never_starts_app_qa() {
+    let root = temp_dir("gate-cancel");
+    let secret_token = "cds_gate_cancel_token_445566";
+    let state = Arc::new(Mutex::new(MockDeskState::new(secret_token)));
+    {
+        let mut st = state.lock().expect("lock");
+        st.claimed_jobs
+            .push_back(make_claimed_job("req-gate-cancel", "lease-gate-cancel"));
+        st.heartbeat_mode = HeartbeatMode::CancelRequested;
+    }
+    let (base_url, srv) = spawn_mock_desk(Arc::clone(&state)).await;
+
+    let touched = root.join("touched");
+    let script = root.join("app-qa.sh");
+    write_executable_script(
+        &script,
+        &format!("#!/bin/sh\ntouch \"{}\"\n", touched.display()),
+    );
+
+    let cfg = make_config(&base_url, secret_token);
+    let mut opts = RunOptions::from_config_path(&root.join("config.json"));
+    opts.once = true;
+    opts.heartbeat_interval = Duration::from_millis(75);
+    let runner = QaNodeRunner::new(
+        cfg,
+        Arc::new(make_android_probe()),
+        Arc::new(AppQaCliExecutor::new(&script)),
+        opts,
+    )
+    .expect("create runner");
+
+    let outcome = tokio::time::timeout(Duration::from_secs(5), runner.run_once())
+        .await
+        .expect("cancel must complete promptly")
+        .expect("run_once cancel");
+    assert_eq!(
+        outcome,
+        RunOnceOutcome::Cancelled {
+            request_id: "req-gate-cancel".to_string(),
+            platform: "android".to_string(),
+            attempt: 1,
+            lease_id: "lease-gate-cancel".to_string(),
+        }
+    );
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(
+        !touched.exists(),
+        "app-qa must not start once the server asked to cancel"
+    );
+    let st = state.lock().expect("lock");
+    assert!(
+        st.requests
+            .iter()
+            .any(|r| r.path == "/api/qa-node/jobs/req-gate-cancel/android/1/cancel-ack"),
+        "cancel-ack must be posted"
+    );
+    assert!(
+        !st.requests.iter().any(|r| r.path.ends_with("/report")),
+        "cancelled attempt must not post report"
+    );
+    drop(st);
+
+    srv.abort();
+    let _ = fs::remove_dir_all(&root);
+}
+
 #[test]
 fn curl_config_rejects_crlf_nul_and_invalid_content_type() {
     let tmp = temp_dir("curlcfg");

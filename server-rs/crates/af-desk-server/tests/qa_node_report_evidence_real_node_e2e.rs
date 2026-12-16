@@ -77,6 +77,10 @@ impl NodeHost {
         );
         write_executable(&fake_bin.join("gh"), "#!/bin/sh\nexit 1\n");
         write_executable(&fake_bin.join("ssh-add"), "#!/bin/sh\nexit 1\n");
+        write_executable(
+            &fake_bin.join("security"),
+            "#!/bin/sh\nprintf '     0 valid identities found\\n'\n",
+        );
         let summary = dir.join("summary.json");
         write_executable(
             &dir.join("app-qa"),

@@ -388,6 +388,7 @@ fn qa_lease_claim_heartbeat_expiry_and_late_report_follow_model() {
             ..
         })
     ));
+    let _ = fs::remove_dir_all(&evidence);
 }
 
 #[test]
@@ -1134,6 +1135,7 @@ fn commit_time_revalidation_rejects_foreign_device_null_platform_missing_device_
         );
     }
 
+    let rd799_evidence = attach_evidence(&db, "req-rd799", "android", 1);
     let valid_pass = db
         .report_qa_attempt_with_evidence_files(
             Some("req-rd799"),
@@ -1142,7 +1144,7 @@ fn commit_time_revalidation_rejects_foreign_device_null_platform_missing_device_
             &base_report(json!({
                 "devices": [{ "id": "device-a", "platform": "android" }]
             })),
-            &attach_evidence(&db, "req-rd799", "android", 1),
+            &rd799_evidence,
         )
         .expect("matching device-a control must pass");
     assert_eq!(valid_pass["state"], "reported");
@@ -1212,6 +1214,7 @@ fn commit_time_revalidation_rejects_foreign_device_null_platform_missing_device_
     assert_eq!(att2["state"], "unknown");
     assert_eq!(att2["verdict"], "unknown");
     assert_eq!(att2["code"], "lease_expired");
+    let _ = fs::remove_dir_all(&rd799_evidence);
 }
 
 #[test]

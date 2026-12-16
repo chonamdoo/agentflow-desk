@@ -1101,6 +1101,20 @@ impl QaExecutor for AppQaCliExecutor {
         if let Some(parent) = job.result_json_path.parent() {
             let _ = fs::create_dir_all(parent);
         }
+        let _ = fs::remove_file(&job.result_json_path);
+        if job.result_json_path.exists() {
+            let out = blocked_output(
+                &job,
+                "infra_error",
+                Some("stale_result_json_not_removable".to_string()),
+            );
+            return ExecutionHandle::new(
+                None,
+                None,
+                || Box::pin(async {}),
+                Box::pin(async move { out }),
+            );
+        }
 
         let mut cmd = spawn_gate_command(&self.app_qa_bin, &args);
         cmd.env_clear();
@@ -1234,10 +1248,10 @@ fn spawn_gate_command(app_qa_bin: &Path, args: &[String]) -> Command {
     const SPAWN_GATE_SCRIPT: &str = concat!(
         "printf r; exec >/dev/null; ",
         "IFS= read -r go || exit 75; [ \"$go\" = go ] || exit 75; ",
-        "t=0; c=; trap 't=1; [ -z \"$c\" ] || kill -TERM \"$c\" 2>/dev/null' TERM; ",
+        "t=0; trap 't=1' TERM; ",
         "[ \"$t\" = 0 ] || exit 143; ",
         "\"$@\" </dev/null & c=$!; ",
-        "[ \"$t\" = 0 ] || kill -TERM \"$c\" 2>/dev/null; ",
+        "[ \"$t\" = 0 ] || kill -TERM 0 2>/dev/null; ",
         "wait \"$c\"; rc=$?; ",
         "if [ \"$t\" = 1 ]; then wait \"$c\"; rc=$?; fi; exit \"$rc\"",
     );

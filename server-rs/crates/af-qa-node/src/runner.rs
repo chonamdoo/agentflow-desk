@@ -613,6 +613,31 @@ impl QaNodeRunner {
         let process = handle.wait_ready().await;
         let started_entry = starting_entry.with_started(job.lease_id.clone(), process);
         self.journal.update_atomic(&started_entry)?;
+        let still_leased = match self
+            .client
+            .heartbeat(
+                &job.request_id,
+                &job.platform,
+                job.attempt,
+                &job.lease_id,
+                &self.config.node_id,
+                self.options.lease_ttl_ms,
+            )
+            .await
+        {
+            Ok(hb) => !hb.should_cancel(),
+            Err(ref err) => !is_lease_abort_error(err),
+        };
+        if !still_leased {
+            handle.cancel().await;
+            self.finish_cancel(&started_entry, &job.lease_id).await?;
+            return Ok(RunOnceOutcome::Cancelled {
+                request_id: job.request_id,
+                platform: job.platform,
+                attempt: job.attempt,
+                lease_id: job.lease_id,
+            });
+        }
         handle.release().await;
 
         let mut hb_interval = tokio::time::interval(self.options.heartbeat_interval);
