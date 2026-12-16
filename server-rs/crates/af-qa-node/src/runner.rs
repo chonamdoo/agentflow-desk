@@ -28,6 +28,19 @@ const STARTED_RETRY_ATTEMPTS: usize = 3;
 const GATE_LEASE_CHECK_ATTEMPTS: usize = 3;
 const GATE_LEASE_CHECK_BACKOFF: Duration = Duration::from_millis(200);
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ReportDelivery {
+    Accepted,
+    TerminalRejected,
+    Pending,
+}
+
+impl ReportDelivery {
+    fn closes_journal(self) -> bool {
+        !matches!(self, Self::Pending)
+    }
+}
+
 enum GateCheck {
     Open,
     CancelRequested,
@@ -155,6 +168,12 @@ pub enum RunOnceOutcome {
         lease_id: String,
         verdict: String,
         artifacts_uploaded: usize,
+    },
+    LeaseLost {
+        request_id: String,
+        platform: String,
+        attempt: i64,
+        lease_id: String,
     },
     ArtifactUploadFailed {
         request_id: String,
@@ -312,7 +331,11 @@ impl QaNodeRunner {
                     recovered += 1;
                 }
                 JournalState::Starting { lease_id } => {
-                    if self.journal_interrupted_report(&entry, lease_id).await? {
+                    if self
+                        .journal_interrupted_report(&entry, lease_id)
+                        .await?
+                        .closes_journal()
+                    {
                         recovered += 1;
                     }
                 }
@@ -322,7 +345,11 @@ impl QaNodeRunner {
                             reap_verified_process_group_async(ident, Duration::from_millis(400))
                                 .await;
                     }
-                    if self.journal_interrupted_report(&entry, lease_id).await? {
+                    if self
+                        .journal_interrupted_report(&entry, lease_id)
+                        .await?
+                        .closes_journal()
+                    {
                         recovered += 1;
                     }
                 }
@@ -330,6 +357,7 @@ impl QaNodeRunner {
                     if self
                         .resend_journaled_report(&entry, lease_id, &body)
                         .await?
+                        .closes_journal()
                     {
                         recovered += 1;
                     }
@@ -349,7 +377,7 @@ impl QaNodeRunner {
         &self,
         entry: &JournalEntry,
         lease_id: String,
-    ) -> Result<bool, RunnerError> {
+    ) -> Result<ReportDelivery, RunnerError> {
         let report = build_interrupted_report(&lease_id, &self.config.node_id);
         let result_sha = report.result_sha256.clone().unwrap_or_default();
         let reporting = entry.with_reporting(lease_id.clone(), report.clone(), result_sha);
@@ -363,19 +391,23 @@ impl QaNodeRunner {
         entry: &JournalEntry,
         lease_id: String,
         body: &ReportAttemptRequest,
-    ) -> Result<bool, RunnerError> {
-        let outcome = match self
+    ) -> Result<ReportDelivery, RunnerError> {
+        let delivery = match self
             .client
             .report(&entry.request_id, &entry.platform, entry.attempt, body)
             .await
         {
-            Ok(_) => "reported",
-            Err(err) if is_terminal_report_conflict(&err) => "report_terminal",
-            Err(_) => return Ok(false),
+            Ok(_) => ReportDelivery::Accepted,
+            Err(err) if is_terminal_report_conflict(&err) => ReportDelivery::TerminalRejected,
+            Err(_) => return Ok(ReportDelivery::Pending),
+        };
+        let outcome = match delivery {
+            ReportDelivery::Accepted => "reported",
+            _ => "report_terminal",
         };
         let completed = entry.with_completed(lease_id, outcome);
         self.journal.update_atomic(&completed)?;
-        Ok(true)
+        Ok(delivery)
     }
 
     async fn finish_cancel(
@@ -530,7 +562,8 @@ impl QaNodeRunner {
                 .await
             {
                 Ok(hb) if hb.should_cancel() => return GateCheck::CancelRequested,
-                Ok(_) => return GateCheck::Open,
+                Ok(hb) if hb.confirms_running_lease() => return GateCheck::Open,
+                Ok(_) => {}
                 Err(ClientError::HttpStatus {
                     status: 409,
                     ref code,
@@ -668,20 +701,13 @@ impl QaNodeRunner {
             }
             GateCheck::LeaseLost => {
                 handle.cancel().await;
-                let delivered = self
-                    .journal_interrupted_report(&started_entry, job.lease_id.clone())
-                    .await?;
-                return Ok(if delivered {
-                    RunOnceOutcome::Reported {
-                        request_id: job.request_id,
-                        platform: job.platform,
-                        attempt: job.attempt,
-                        lease_id: job.lease_id,
-                        verdict: "BLOCKED".to_string(),
-                        artifacts_uploaded: 0,
-                    }
-                } else {
-                    RunOnceOutcome::Idle
+                let closed = started_entry.with_completed(job.lease_id.clone(), "lease_lost");
+                self.journal.update_atomic(&closed)?;
+                return Ok(RunOnceOutcome::LeaseLost {
+                    request_id: job.request_id,
+                    platform: job.platform,
+                    attempt: job.attempt,
+                    lease_id: job.lease_id,
                 });
             }
         }

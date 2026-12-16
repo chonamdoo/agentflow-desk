@@ -33,6 +33,7 @@ struct Cfg13 {
     cancel_ack_before_reap: bool,
     cancel_ack_drop_unsettled: bool,
     stale_lease_closes_interrupted: bool,
+    gate_loss_reports_interrupted: bool,
 }
 
 impl Default for Cfg13 {
@@ -53,6 +54,7 @@ impl Default for Cfg13 {
             cancel_ack_before_reap: false,
             cancel_ack_drop_unsettled: false,
             stale_lease_closes_interrupted: false,
+            gate_loss_reports_interrupted: false,
         }
     }
 }
@@ -245,7 +247,7 @@ fn trans13(s: &State13, c: &Cfg13) -> Vec<Step<State13>> {
     if c.lease_expiry && up && h == 4 && rw == 0 && att == RN && hs == 0 && res == 0 {
         let mut t = *s;
         t[0] = UK;
-        if jres == 4 && !c.stale_lease_closes_interrupted {
+        if (jres == 4 || jres == 6) && !c.stale_lease_closes_interrupted {
             prog(
                 "N:BLOCKED(interrupted) 보고 → S 가 커밋 시점에 임대 만료를 확인 → 미확인으로 쓸고 409 stale_lease → Reporting 유지, 회복 보고로 재전송"
                     .to_string(),
@@ -426,14 +428,26 @@ fn trans13(s: &State13, c: &Cfg13) -> Vec<Step<State13>> {
         }
         if link == 1 && (att != RN || hs == 1) && cq == 0 {
             let mut t = *s;
-            t[1] = 4;
-            t[8] = 4;
             t[5] = 0;
-            prog(
-                "N:시작 직후 임대 확인에서 임대 상실 → 자식 종료·기기 반납 → BLOCKED(interrupted) 를 Reporting 저널에"
-                    .to_string(),
-                t,
-            );
+            if c.gate_loss_reports_interrupted {
+                t[1] = 4;
+                t[8] = 6;
+                prog(
+                    "N:시작 직후 임대 확인에서 임대 상실 → 자식 종료·기기 반납 → [변이] BLOCKED(interrupted) 를 Reporting 저널에"
+                        .to_string(),
+                    t,
+                );
+            } else {
+                t[1] = 0;
+                t[2] = 0;
+                t[4] = 2;
+                t[8] = 5;
+                prog(
+                    "N:시작 직후 임대 확인에서 임대 상실 → 자식 종료·기기 반납 → 저널을 Completed(lease_lost)로 닫음, 보고·cancel-ack 없음"
+                        .to_string(),
+                    t,
+                );
+            }
         }
         for (r, name) in [(1, "PASS"), (2, "FAIL"), (3, "BLOCKED")] {
             let mut t = *s;
@@ -469,7 +483,7 @@ fn trans13(s: &State13, c: &Cfg13) -> Vec<Step<State13>> {
     }
     if up && h == 4 && rw == 0 {
         let recovery_accepted =
-            att == UK && jres == 4 && (cq == 0 || c.recovery_ignores_cancel) && !c.reject_recovery;
+            att == UK && (jres == 4 || jres == 6) && (cq == 0 || c.recovery_ignores_cancel) && !c.reject_recovery;
         let ok_state = att == RN || recovery_accepted || (c.accept_late_result && att == UK);
         if ok_state && hs == 0 && res == 0 {
             if att == UK && !(jres == 4 && cq == 0) {
@@ -636,7 +650,7 @@ fn main() -> ExitCode {
         false,
     );
     println!("-- 변이: 지정한 성질의 반례가 나와야 한다");
-    let muts: [(Cfg13, &str, &[&str], &[&str]); 14] = [
+    let muts: [(Cfg13, &str, &[&str], &[&str]); 15] = [
         (
             Cfg13 {
                 requeue_running: true,
@@ -762,6 +776,15 @@ fn main() -> ExitCode {
             },
             "qa_stale_lease_closes_interrupted 커밋 시점 만료 409 에 BLOCKED(interrupted) 저널을 닫음(#1504 시점 코드)",
             &["Q4"],
+            &[],
+        ),
+        (
+            Cfg13 {
+                gate_loss_reports_interrupted: true,
+                ..Cfg13::default()
+            },
+            "qa_gate_loss_reports_interrupted 시작 직후 임대 상실에 BLOCKED(interrupted) 보고(#1504 시점 코드)",
+            &["Q6"],
             &[],
         ),
     ];
