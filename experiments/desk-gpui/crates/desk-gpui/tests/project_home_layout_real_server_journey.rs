@@ -1,0 +1,1138 @@
+use std::io::{BufRead, BufReader};
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use desk_protocol::{DeskClient, DeskConfig, HostMode};
+use gpui::{
+    AnyWindowHandle, App, AppContext, Application, Bounds, Entity, WindowBounds, WindowOptions,
+    point, px, size,
+};
+use serde_json::json;
+
+use crate::backend::{BackendController, BackendMsg, ConnectionMode};
+use crate::bench::BenchTracker;
+use crate::cli::Args;
+use crate::composer::{ComposerAttachment, ComposerAttachmentKind};
+use crate::icons::DeskAssets;
+use crate::project_home_confirm::{PreSendReadiness, PreSendTargetKind};
+use crate::project_home_starters::{StarterAction, StarterResolutionMode, home_starter_cards};
+#[cfg(feature = "gallery-observe")]
+use crate::theme::ThemeMode;
+use crate::thread_pane::can_interrupt_session;
+use crate::ui_components::home_project_request::HomeProjectTarget;
+use crate::{CenterMode, DeskApp, build_app_keybindings};
+
+struct TempDirGuard(PathBuf);
+
+impl Drop for TempDirGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+struct ChildGuard(Option<Child>);
+
+impl ChildGuard {
+    fn shutdown(&mut self) {
+        if let Some(mut child) = self.0.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+}
+
+impl Drop for ChildGuard {
+    fn drop(&mut self) {
+        self.shutdown();
+    }
+}
+
+fn write_turnless_claude_stub(home: &Path) -> PathBuf {
+    let bin_dir = home.join("bin");
+    std::fs::create_dir_all(&bin_dir).expect("create stub bin dir");
+    let claude_bin = bin_dir.join("claude");
+    let discovery = json!({
+        "type": "control_response",
+        "response": {
+            "subtype": "success",
+            "request_id": "req_1",
+            "response": {
+                "models": [{ "value": "claude-stub-1197", "displayName": "Stub" }]
+            }
+        }
+    });
+    std::fs::write(
+        &claude_bin,
+        format!("#!/bin/sh\nread -r line\nprintf '%s\\n' '{discovery}'\n"),
+    )
+    .expect("write turnless claude stub");
+    std::fs::set_permissions(&claude_bin, std::fs::Permissions::from_mode(0o755))
+        .expect("chmod claude stub");
+    claude_bin
+}
+
+fn start_isolated_desk_server(root: &Path, token: &str, port: u16) -> (String, ChildGuard) {
+    let bin = crate::test_server_bin::af_desk_server_bin();
+    let migrations_dir = crate::test_server_bin::migrations_dir();
+    assert!(
+        migrations_dir.is_dir(),
+        "migrations_dir missing: {}",
+        migrations_dir.display()
+    );
+    let lock_dir = root.join("lock");
+    let data_dir = root.join("data");
+    let xdg_config = root.join(".config");
+    let xdg_data = root.join(".local/share");
+    let xdg_state = root.join(".local/state");
+    let xdg_cache = root.join(".cache");
+    let codeden_home = root.join(".codeden");
+    for dir in [
+        &lock_dir,
+        &data_dir,
+        &xdg_config,
+        &xdg_data,
+        &xdg_state,
+        &xdg_cache,
+        &codeden_home,
+    ] {
+        std::fs::create_dir_all(dir).expect("create isolated server dir");
+    }
+    let claude_stub = write_turnless_claude_stub(root);
+    let child = Command::new(&bin)
+        .env("HOME", root)
+        .env("AFDESK_HOME", root)
+        .env("AF_DESK_HOME", root)
+        .env("XDG_CONFIG_HOME", &xdg_config)
+        .env("XDG_DATA_HOME", &xdg_data)
+        .env("XDG_STATE_HOME", &xdg_state)
+        .env("XDG_CACHE_HOME", &xdg_cache)
+        .env("CODEDEN_HOME", &codeden_home)
+        .env(
+            "AFDESK_TAILSCALE_BIN",
+            "/nonexistent/af-privacy-guard-tailscale",
+        )
+        .env("AFDESK_TEST", "1")
+        .env_remove("AF_BIN")
+        .env("AGENT_FLOW_STATE_ROOT", &data_dir)
+        .env("AFDESK_DISABLE_LIVE_MODEL_DISCOVERY", "1")
+        .env("AFDESK_DISABLE_ROUTINE_SCHEDULER", "1")
+        .env("AFDESK_DISABLE_STORAGE_MAINTENANCE", "1")
+        .env("AFDESK_TEST_PROVIDER_BIN", &claude_stub)
+        .env("AFDESK_TEST_DISCOVERY_BIN_CLAUDE", &claude_stub)
+        .env("AFDESK_TEST_DISCOVERY_BIN_CODEX", root.join("absent-codex"))
+        .env("AFDESK_TEST_DISCOVERY_BIN_AGY", root.join("absent-agy"))
+        .env("NO_PROXY", "127.0.0.1,localhost,::1")
+        .env("no_proxy", "127.0.0.1,localhost,::1")
+        .env("AFDESK_TOKEN", token)
+        .arg("--host")
+        .arg("127.0.0.1")
+        .arg("--port")
+        .arg(port.to_string())
+        .arg("--lock-home")
+        .arg(&lock_dir)
+        .arg("--data-dir")
+        .arg(&data_dir)
+        .arg("--migrations-dir")
+        .arg(&migrations_dir)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::inherit())
+        .spawn()
+        .expect("spawn af-desk-server");
+
+    let mut server = ChildGuard(Some(child));
+    let stdout = server
+        .0
+        .as_mut()
+        .expect("spawned server")
+        .stdout
+        .take()
+        .expect("server stdout");
+    let mut reader = BufReader::new(stdout);
+    let mut line = String::new();
+    let mut bound_url = None;
+    for _ in 0..40 {
+        line.clear();
+        let n = reader.read_line(&mut line).expect("read server ready line");
+        if n == 0 {
+            break;
+        }
+        if let Ok(val) = serde_json::from_str::<serde_json::Value>(line.trim())
+            && val.get("ready").and_then(serde_json::Value::as_bool) == Some(true)
+            && let Some(u) = val.get("url").and_then(serde_json::Value::as_str)
+        {
+            bound_url = Some(u.to_string());
+            break;
+        }
+    }
+    let url = bound_url.expect("af-desk-server did not emit ready JSON");
+    (url, server)
+}
+
+fn create_local_project(root: &Path, base_url: &str, token: &str, name: &str) -> String {
+    let project_dir = root.join("gpui-owner-workspace");
+    std::fs::create_dir_all(&project_dir).expect("create project_dir");
+    let body = json!({
+        "name": name,
+        "source": { "type": "local", "path": project_dir.to_str().expect("project path utf8") }
+    })
+    .to_string();
+    let out = Command::new("curl")
+        .args(["--disable", "--noproxy", "*"])
+        .arg("-fsS")
+        .arg("-X")
+        .arg("POST")
+        .arg("-H")
+        .arg(format!("Authorization: Bearer {token}"))
+        .arg("-H")
+        .arg("Content-Type: application/json")
+        .arg("-d")
+        .arg(&body)
+        .arg(format!("{base_url}/api/projects"))
+        .output()
+        .expect("POST /api/projects via curl");
+    assert!(
+        out.status.success(),
+        "POST /api/projects failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let created: serde_json::Value =
+        serde_json::from_slice(&out.stdout).expect("parse created project JSON");
+    created
+        .get("project")
+        .and_then(|p| p.get("id"))
+        .or_else(|| created.get("id"))
+        .and_then(serde_json::Value::as_str)
+        .map(str::to_string)
+        .expect("created project id")
+}
+
+fn start_turnless_session(
+    base_url: &str,
+    token: &str,
+    project_id: &str,
+    title: &str,
+    status: &str,
+) -> String {
+    let body = json!({
+        "projectId": project_id,
+        "role": "worker",
+        "provider": "claude",
+        "title": title,
+        "purpose": title,
+        "status": status,
+        "createWorktree": false
+    })
+    .to_string();
+    let out = Command::new("curl")
+        .args(["--disable", "--noproxy", "*"])
+        .arg("-fsS")
+        .arg("-X")
+        .arg("POST")
+        .arg("-H")
+        .arg(format!("Authorization: Bearer {token}"))
+        .arg("-H")
+        .arg("Content-Type: application/json")
+        .arg("-d")
+        .arg(&body)
+        .arg(format!("{base_url}/api/sessions"))
+        .output()
+        .expect("POST /api/sessions via curl");
+    assert!(
+        out.status.success(),
+        "POST /api/sessions failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let created: serde_json::Value =
+        serde_json::from_slice(&out.stdout).expect("parse created session JSON");
+    created
+        .get("sessionId")
+        .or_else(|| created.get("session").and_then(|s| s.get("id")))
+        .or_else(|| created.get("id"))
+        .and_then(serde_json::Value::as_str)
+        .map(str::to_string)
+        .expect("created session id")
+}
+
+fn make_attachment(root: &Path, name: &str) -> ComposerAttachment {
+    let path = root.join(name);
+    std::fs::write(&path, format!("fixture:{name}\n")).expect("write attachment fixture");
+    ComposerAttachment {
+        path,
+        name: name.to_string(),
+        size_bytes: 32,
+        kind: ComposerAttachmentKind::File,
+        media_type: "text/plain".to_string(),
+    }
+}
+
+async fn wait_for_ui(
+    cx: &mut gpui::AsyncApp,
+    app_entity: &Entity<DeskApp>,
+    label: &str,
+    mut predicate: impl FnMut(&mut gpui::AsyncApp) -> bool,
+) {
+    let start = Instant::now();
+    while !predicate(cx) {
+        if start.elapsed() >= Duration::from_secs(10) {
+            let diag = app_entity
+                .read_with(cx, |app, cx| {
+                    let tp = app.task_pane.read(cx);
+                    format!(
+                        "request={:?} composer={:?} attachments={} readiness={:?} mode={:?} active={:?} orch={:?} active_proj={:?} task_sessions={:?}",
+                        app.home_project_request_state,
+                        app.thread_pane.read(cx).composer.text(),
+                        app.thread_pane.read(cx).pending_attachments.len(),
+                        *app.pre_send_readiness_slot.lock().expect("readiness"),
+                        app.center_mode,
+                        app.active_session_id,
+                        app.orchestrator_session_id,
+                        app.active_project_id,
+                        tp.sessions
+                            .iter()
+                            .map(|s| (&s.id, &s.project_id))
+                            .collect::<Vec<_>>()
+                    )
+                })
+                .expect("read wait_for_ui diag");
+            panic!("timed out waiting for GPUI state: {label} ({diag})");
+        }
+        cx.background_executor()
+            .timer(Duration::from_millis(15))
+            .await;
+    }
+}
+
+async fn settle_and_draw(cx: &mut gpui::AsyncApp, any_win: AnyWindowHandle) {
+    cx.background_executor()
+        .timer(Duration::from_millis(25))
+        .await;
+    any_win
+        .update(cx, |_, window, cx| {
+            window.draw(cx).clear();
+        })
+        .expect("draw hidden DeskApp window");
+    cx.background_executor()
+        .timer(Duration::from_millis(25))
+        .await;
+}
+
+#[cfg(feature = "gallery-observe")]
+async fn capture_product(
+    cx: &mut gpui::AsyncApp,
+    app: &Entity<DeskApp>,
+    window: AnyWindowHandle,
+    stage: &str,
+) {
+    let Some(folder) = std::env::var_os("AF_GPUI_CAPTURE_DIR").map(PathBuf::from) else {
+        return;
+    };
+    std::fs::create_dir_all(&folder).expect("create evidence directory");
+    let original = window.update(cx, |_, w, _| w.viewport_size()).unwrap();
+    let original_mode = app.read_with(cx, |app, _| app.theme_mode).unwrap();
+    for (width, height) in [(1280, 800), (1440, 900), (900, 640), (640, 640)] {
+        let wanted = size(px(width as f32), px(height as f32));
+        window.update(cx, |_, w, _| w.resize(wanted)).unwrap();
+        wait_for_ui(cx, app, "capture target resize", |cx| {
+            window
+                .update(cx, |_, w, _| w.viewport_size() == wanted)
+                .unwrap()
+        })
+        .await;
+        for (theme, mode) in [("dark", ThemeMode::Dark), ("light", ThemeMode::Light)] {
+            app.update(cx, |app, cx| app.set_theme_mode(mode, cx))
+                .unwrap();
+            settle_and_draw(cx, window).await;
+            let ((w,h,mut bytes),rows)=window.update(cx,|_,win,cx| {
+                win.observe_begin(); win.draw(cx).clear(); let nodes=win.observe_take();
+                let rect=|b: gpui::Bounds<gpui::Pixels>| [f32::from(b.origin.x),f32::from(b.origin.y),f32::from(b.size.width),f32::from(b.size.height)];
+                let rows=nodes.into_iter().filter(|n| n.id.is_some() || n.text.is_some()).map(|n| json!({"id":n.id,"bounds":rect(n.bounds),"clip":rect(n.clip),"text_node":n.text.is_some()})).collect::<Vec<_>>();
+                (win.observe_render_image().expect("actual Metal frame"),rows)
+            }).expect("read Metal and accessibility geometry");
+            if stage == "home" {
+                for id in ["home-add-project", "pre-send-change-target"] {
+                    assert!(
+                        rows.iter().any(|row| row["id"] == id),
+                        "missing {id} at {width}"
+                    );
+                }
+            }
+            for p in bytes.chunks_exact_mut(4) {
+                p.swap(0, 2);
+            }
+            let name = format!("{stage}-{width}x{height}-{theme}");
+            image::save_buffer(
+                folder.join(format!("{name}.png")),
+                &bytes,
+                w,
+                h,
+                image::ColorType::Rgba8,
+            )
+            .unwrap();
+            std::fs::write(
+                folder.join(format!("{name}.json")),
+                serde_json::to_vec(&rows).unwrap(),
+            )
+            .unwrap();
+            println!("PRODUCT_FRAME {name} {w}x{h}");
+        }
+    }
+    app.update(cx, |app, cx| app.set_theme_mode(original_mode, cx))
+        .unwrap();
+    window.update(cx, |_, w, _| w.resize(original)).unwrap();
+    settle_and_draw(cx, window).await;
+}
+
+async fn assert_empty_project_layout(
+    cx: &mut gpui::AsyncApp,
+    app: &Entity<DeskApp>,
+    window: AnyWindowHandle,
+    session: &str,
+) {
+    let probe: crate::bots_pane::LayoutProbe = Default::default();
+    wait_for_ui(cx, app, "empty project chat hydration", |cx| {
+        app.read_with(cx, |app, cx| {
+            let pane = app.thread_pane.read(cx);
+            app.center_mode == CenterMode::Project
+                && pane.session_id.as_deref() == Some(session)
+                && !pane.loading
+                && pane.items.is_empty()
+        })
+        .expect("read selected empty chat")
+    })
+    .await;
+    app.update(cx, |app, cx| {
+        app.thread_pane.update(cx, |pane, cx| {
+            pane.layout_probe = Some(probe.clone());
+            cx.notify();
+        })
+    })
+    .expect("install project layout probe");
+    #[cfg(feature = "gallery-observe")]
+    capture_product(cx, app, window, "project").await;
+    for (width, height) in [(1280.0, 800.0), (900.0, 640.0), (640.0, 640.0)] {
+        let target = size(px(width), px(height));
+        window
+            .update(cx, |_, w, _| w.resize(target))
+            .expect("resize project chat");
+        wait_for_ui(cx, app, "project viewport resize", |cx| {
+            window
+                .update(cx, |_, w, _| w.viewport_size() == target)
+                .expect("read viewport")
+        })
+        .await;
+        probe.lock().expect("clear old geometry").clear();
+        settle_and_draw(cx, window).await;
+        let geometry = probe.lock().expect("read geometry");
+        let visible = |key| {
+            let b = *geometry
+                .get(key)
+                .unwrap_or_else(|| panic!("{width}x{height}: missing {key}"));
+            assert!(
+                b.size.width > px(0.)
+                    && b.size.height > px(0.)
+                    && b.left() >= px(0.)
+                    && b.right() <= target.width
+                    && b.top() >= px(0.)
+                    && b.bottom() <= target.height,
+                "{width}x{height}: clipped {key} {b:?}"
+            );
+            b
+        };
+        let tabs = visible("project-tabs");
+        let problem = visible("project-starter-problem-session-row");
+        let composer = visible("thread-composer-card");
+        let send = visible("thread-send-btn");
+        let button =
+            crate::composer::ComposerLayout::for_width(f32::from(composer.size.width)).button();
+        assert_eq!(
+            send.size,
+            size(px(button), px(button)),
+            "shared send hit area"
+        );
+        assert!(composer.size.width <= px(crate::theme::component_size::COMPOSER_MAX_WIDTH));
+        assert!(composer.size.height >= px(crate::theme::component_size::COMPOSER_MIN_HEIGHT));
+        let border = crate::theme::border::HAIRLINE;
+        let scroll = app
+            .read_with(cx, |app, _| app.project_starter_scroll.clone())
+            .expect("read project starter viewport");
+        let viewport = scroll.bounds();
+        assert!(viewport.bottom() <= composer.top());
+        let last = geometry["project-starter-last"];
+        assert!(
+            last.bottom() <= viewport.bottom() + scroll.max_offset().height + px(1.),
+            "last card must be reachable: {last:?} vs {viewport:?}"
+        );
+        let starter = visible("project-starter-card");
+        assert_eq!(
+            starter.top() < last.top(),
+            width == 640.,
+            "responsive starter layout"
+        );
+        assert!(
+            starter.bottom() <= viewport.bottom() + px(1.),
+            "first card must fit above composer: {starter:?} vs {viewport:?}"
+        );
+        let arrow = visible("project-starter-arrow");
+        let icon = px(crate::theme::component_size::ICON_LG);
+        assert_eq!(arrow.size, size(icon, icon));
+        assert!(
+            (f32::from(starter.right() - arrow.right()) - crate::theme::space::S4U - border).abs()
+                <= 1.,
+            "starter arrow right inset: {starter:?} / {arrow:?}"
+        );
+        assert!(
+            (f32::from(composer.bottom() - send.bottom()) - crate::theme::space::S3U - border)
+                .abs()
+                <= 1.,
+            "send bottom inset: {composer:?} / {send:?}"
+        );
+        assert!(
+            (f32::from(composer.right() - send.right())
+                - crate::theme::composer_layout::INSET
+                - border)
+                .abs()
+                <= 1.,
+            "send right inset: {composer:?} / {send:?}"
+        );
+        for key in [
+            "project-overview",
+            "project-environment",
+            "project-connections",
+            "project-manager",
+        ] {
+            let pill = visible(key);
+            assert!(
+                tabs.bottom() <= pill.top() && pill.bottom() <= problem.top(),
+                "{key} overlaps project navigation"
+            );
+        }
+        assert!(
+            problem.bottom() <= composer.top()
+                && composer.bottom() >= target.height - px(100.)
+                && send.top() >= composer.top()
+                && send.bottom() <= composer.bottom(),
+            "project composer not pinned: {composer:?} send={send:?}"
+        );
+        println!(
+            "PROJECT_EMPTY_LAYOUT {width}x{height} starter={starter:?} arrow={arrow:?} tabs={tabs:?} problem={problem:?} composer={composer:?} send={send:?}"
+        );
+    }
+    window
+        .update(cx, |_, w, cx| {
+            app.update(cx, |app, cx| {
+                app.toggle_diff_pane(w, cx);
+                assert!(app.right_panel.diff_open, "inline evidence did not open");
+                app.toggle_diff_pane(w, cx);
+                assert!(!app.right_panel.diff_open, "project panel did not close");
+            })
+        })
+        .expect("close project panel");
+    window
+        .update(cx, |_, w, _| w.resize(size(px(1280.), px(800.))))
+        .expect("restore wide window");
+    app.update(cx, |app, cx| {
+        app.thread_pane
+            .update(cx, |pane, _| pane.layout_probe = None)
+    })
+    .expect("remove layout probe");
+}
+
+fn read_thread_draft(
+    cx: &mut gpui::AsyncApp,
+    app_entity: &Entity<DeskApp>,
+) -> (String, Vec<String>) {
+    app_entity
+        .read_with(cx, |app, cx| {
+            let pane = app.thread_pane.read(cx);
+            (
+                pane.composer.text().to_string(),
+                pane.pending_attachments
+                    .iter()
+                    .map(|a| a.name.clone())
+                    .collect(),
+            )
+        })
+        .expect("read thread draft")
+}
+
+fn set_thread_draft(
+    cx: &mut gpui::AsyncApp,
+    app_entity: &Entity<DeskApp>,
+    text: &str,
+    attachment: Option<ComposerAttachment>,
+) {
+    app_entity
+        .update(cx, |app, cx| {
+            app.thread_pane.update(cx, |pane, cx| {
+                pane.composer.clear();
+                if !text.is_empty() {
+                    pane.composer.replace_text_in_range(None, text);
+                }
+                pane.pending_attachments = attachment.into_iter().collect();
+                cx.notify();
+            });
+        })
+        .expect("set thread draft");
+}
+
+pub fn run() {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let root = std::env::temp_dir().join(format!(
+        "af-1242-gpui-project-home-{}-{nanos}",
+        std::process::id()
+    ));
+    std::fs::create_dir_all(&root).expect("create temp root");
+    let tmp_guard = Arc::new(Mutex::new(Some(TempDirGuard(root.clone()))));
+
+    if !std::env::args().any(|arg| arg == "--isolated-client") {
+        let result = Command::new(std::env::current_exe().expect("journey executable"))
+            .arg("--isolated-client")
+            .env("HOME", &root)
+            .env("AFDESK_HOME", &root)
+            .env("AF_DESK_HOME", &root)
+            .env("CODEDEN_HOME", root.join(".codeden"))
+            .env("XDG_CONFIG_HOME", root.join(".config"))
+            .env("XDG_DATA_HOME", root.join(".local/share"))
+            .env("XDG_STATE_HOME", root.join(".local/state"))
+            .env("XDG_CACHE_HOME", root.join(".cache"))
+            .env("NO_PROXY", "127.0.0.1,localhost,::1")
+            .env("no_proxy", "127.0.0.1,localhost,::1")
+            .status()
+            .expect("start isolated client journey");
+        assert!(result.success(), "isolated client journey: {result}");
+        return;
+    }
+    let token = format!("af-1242-gpui-token-{nanos}");
+    let (base_url, server_guard) = start_isolated_desk_server(&root, &token, 0);
+    let server_guard = Arc::new(Mutex::new(Some(server_guard)));
+
+    let panic_server_guard = Arc::clone(&server_guard);
+    let panic_tmp_guard = Arc::clone(&tmp_guard);
+    let default_hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        if let Ok(mut guard) = panic_server_guard.lock() {
+            drop(guard.take());
+        }
+        if let Ok(mut guard) = panic_tmp_guard.lock() {
+            drop(guard.take());
+        }
+        default_hook(info);
+        std::process::exit(1);
+    }));
+
+    let runtime = Arc::new(tokio::runtime::Runtime::new().expect("tokio runtime"));
+    let config = DeskConfig::new(base_url.clone(), token.clone()).expect("desk config");
+    let client = DeskClient::new(config).expect("desk client");
+    let project_id = create_local_project(&root, &base_url, &token, "GPUI 초안 경계 프로젝트");
+    let session_a = start_turnless_session(&base_url, &token, &project_id, "작업 A", "idle");
+    let session_b = start_turnless_session(&base_url, &token, &project_id, "작업 B", "failed");
+    assert_ne!(session_a, session_b);
+
+    let (ui_tx, ui_rx) = async_channel::unbounded();
+    let backend = Arc::new(BackendController::new(Arc::clone(&runtime), ui_tx.clone()));
+    let bench = Arc::new(Mutex::new(BenchTracker::start_from(
+        Instant::now(),
+        None,
+        None,
+    )));
+    let args = <Args as clap::Parser>::parse_from(["desk-gpui"]);
+
+    Application::new()
+        .with_assets(DeskAssets)
+        .run(move |cx: &mut App| {
+            cx.bind_keys(build_app_keybindings());
+            let bounds = Bounds::new(point(px(0.0), px(0.0)), size(px(1280.0), px(800.0)));
+            let backend_win = Arc::clone(&backend);
+            let bench_win = Arc::clone(&bench);
+            let args_win = args.clone();
+            let ui_rx_win = ui_rx.clone();
+            let app_slot = Arc::new(Mutex::new(None));
+            let app_slot_init = Arc::clone(&app_slot);
+
+            let win = cx
+                .open_window(
+                    WindowOptions {
+                        window_bounds: Some(WindowBounds::Windowed(bounds)),
+                        show: false,
+                        focus: false,
+                        ..Default::default()
+                    },
+                    move |window, cx| {
+                        let entity = cx.new(|cx| {
+                            DeskApp::new(
+                                window,
+                                cx,
+                                &args_win,
+                                backend_win,
+                                bench_win,
+                                ui_rx_win,
+                                None,
+                                ConnectionMode::Local {
+                                    is_standalone: true,
+                                    identity: None,
+                                },
+                                Some(HostMode::Normal),
+                                None,
+                            )
+                        });
+                        *app_slot_init.lock().expect("app_slot") = Some(entity.clone());
+                        entity
+                    },
+                )
+                .expect("open hidden DeskApp window");
+
+            let app_entity = app_slot
+                .lock()
+                .expect("app_slot")
+                .take()
+                .expect("DeskApp entity");
+            let server_guard_exit = Arc::clone(&server_guard);
+            let tmp_guard_exit = Arc::clone(&tmp_guard);
+            let root_flow = root.clone();
+            let ui_tx_flow = ui_tx.clone();
+            let backend_flow = Arc::clone(&backend);
+            let client_flow = client.clone();
+            let runtime_flow = Arc::clone(&runtime);
+            let project_id_flow = project_id.clone();
+            let session_a_flow = session_a.clone();
+            let session_b_flow = session_b.clone();
+
+            cx.spawn(async move |cx| {
+                let any_win: AnyWindowHandle = win.into();
+                backend_flow.connect_client(client_flow.clone());
+                let _ = backend_flow.ui_tx.try_send(BackendMsg::ServerReady {
+                    generation: backend_flow.connection_generation(),
+                    auto_discovered: false,
+                    connection_mode: ConnectionMode::Local {
+                        is_standalone: true,
+                        identity: None,
+                    },
+                    initial_host_mode: Some(HostMode::Normal),
+                });
+                wait_for_ui(cx, &app_entity, "GPUI hydration", |cx| {
+                    app_entity
+                        .read_with(cx, |app, _| {
+                            app.has_project(&project_id_flow)
+                                && app.sessions_meta.contains_key(&session_a_flow)
+                                && app.sessions_meta.contains_key(&session_b_flow)
+                                && app.orchestrator_session_id.is_some()
+                                && app.active_session_id == app.orchestrator_session_id
+                                && app.setup_state.auto_entry_evaluated
+                        })
+                        .expect("read hydration state")
+                })
+                .await;
+                settle_and_draw(cx, any_win).await;
+
+                let _ = ui_tx_flow.try_send(BackendMsg::NavigateHome);
+                wait_for_ui(cx, &app_entity, "Home for starter & readiness tests", |cx| {
+                    app_entity
+                        .read_with(cx, |app, _| app.center_mode == CenterMode::Home)
+                        .expect("read Home for starters")
+                })
+                .await;
+                settle_and_draw(cx, any_win).await;
+
+                for command in ["/pm", "/project"] {
+                set_thread_draft(
+                    cx,
+                    &app_entity,
+                    &format!("{command} \"GPUI 초안 경계 프로젝트\" 결제 흐름 점검"),
+                    Some(make_attachment(&root_flow, "directive-keep.txt")),
+                );
+                settle_and_draw(cx, any_win).await;
+                let directive_target = app_entity
+                    .read_with(cx, |app, cx| app.current_home_target_summary(cx).target)
+                    .expect("read directive target summary");
+                assert_eq!(
+                    directive_target,
+                    PreSendTargetKind::ProjectPm {
+                        project_id: project_id_flow.clone(),
+                        stale_epoch: false,
+                    },
+                    "Home bar must name the project a /pm directive is routed to"
+                );
+                println!("HOME_DIRECTIVE_TARGET_SHOWN project={project_id_flow}");
+                app_entity
+                    .update(cx, |app, cx| app.clear_home_directive_prefix(cx))
+                    .expect("clear the directive target");
+                let (cleared_text, cleared_files) = read_thread_draft(cx, &app_entity);
+                assert_eq!(cleared_text, "결제 흐름 점검");
+                assert_eq!(cleared_files, vec!["directive-keep.txt".to_string()]);
+                let cleared_target = app_entity
+                    .read_with(cx, |app, cx| app.current_home_target_summary(cx).target)
+                    .expect("read cleared target summary");
+                assert_eq!(cleared_target, PreSendTargetKind::HomeGeneral);
+                println!("HOME_DIRECTIVE_TARGET_CLEARED_KEEPS_BODY {command}");
+                }
+
+                set_thread_draft(cx, &app_entity, "", None);
+                settle_and_draw(cx, any_win).await;
+                let starter = &home_starter_cards()[0];
+                #[cfg(feature = "gallery-observe")]
+                capture_product(cx, &app_entity, any_win, "home").await;
+                let StarterAction::FillDraft {
+                    prompt: starter_prompt,
+                } = starter.action
+                else {
+                    panic!("expected FillDraft starter card");
+                };
+                app_entity
+                    .update(cx, |app, cx| {
+                        app.handle_project_home_starter_click(starter, cx);
+                    })
+                    .expect("starter tap on empty Home composer");
+                settle_and_draw(cx, any_win).await;
+                let (direct_starter_text, _) = read_thread_draft(cx, &app_entity);
+                #[cfg(feature = "gallery-observe")]
+                capture_product(cx, &app_entity, any_win, "starter").await;
+                assert_eq!(direct_starter_text, starter_prompt);
+                app_entity
+                    .update(cx, |app, cx| {
+                        app.undo_project_home_starter(cx);
+                    })
+                    .expect("undo direct starter apply");
+                settle_and_draw(cx, any_win).await;
+                let (undone_empty_text, _) = read_thread_draft(cx, &app_entity);
+                assert_eq!(undone_empty_text, "");
+
+                set_thread_draft(
+                    cx,
+                    &app_entity,
+                    "기존 홈 작업 메모",
+                    Some(make_attachment(&root_flow, "home-keep.txt")),
+                );
+                settle_and_draw(cx, any_win).await;
+                app_entity
+                    .update(cx, |app, cx| {
+                        app.handle_project_home_starter_click(starter, cx);
+                    })
+                    .expect("starter tap with existing draft opens protection modal");
+                settle_and_draw(cx, any_win).await;
+                let modal_open = app_entity
+                    .read_with(cx, |app, _| app.pending_starter_prompt.is_some())
+                    .expect("read pending_starter_prompt");
+                assert!(modal_open, "draft protection modal did not open");
+                app_entity
+                    .update(cx, |app, cx| {
+                        app.thread_pane.update(cx, |pane, cx| pane.trigger_send(cx));
+                    })
+                    .expect("send attempt behind draft protection modal");
+                settle_and_draw(cx, any_win).await;
+                let modal_session = app_entity
+                    .read_with(cx, |app, _| app.orchestrator_session_id.clone())
+                    .expect("read modal Home session")
+                    .expect("orchestrator session in Home");
+                let modal_snapshot = runtime_flow
+                    .block_on(client_flow.get_session_snapshot(&modal_session, None))
+                    .expect("GET Home snapshot after send behind modal");
+                assert!(modal_snapshot.turns.is_empty(), "send behind modal reached the server");
+                let (held_text, held_files) = read_thread_draft(cx, &app_entity);
+                assert_eq!(held_text, "기존 홈 작업 메모", "send escaped the protection modal");
+                assert_eq!(held_files, vec!["home-keep.txt".to_string()]);
+                any_win
+                    .update(cx, |_, window, cx| {
+                        let thread_focus = app_entity.read(cx).thread_pane.read(cx).focus_handle.clone();
+                        thread_focus.focus(window);
+                        window.draw(cx).clear();
+                        window.draw(cx).clear();
+                        assert!(
+                            app_entity
+                                .read(cx)
+                                .pending_starter_focus_handle
+                                .contains_focused(window, cx),
+                            "focus escaped the draft protection modal"
+                        );
+                    })
+                    .expect("keep focus inside draft protection modal");
+                println!("STARTER_MODAL_HOLDS_FOCUS_AND_SEND");
+                #[cfg(feature = "gallery-observe")]
+                capture_product(cx, &app_entity, any_win, "confirm").await;
+
+                let actions = app_entity.read_with(cx, |app, _| app.starter_action_focus.clone()).expect("draft protection controls");
+                any_win.update(cx, |_, window, cx| {
+                    for (key, index) in [("tab", 0), ("shift-tab", 2), ("tab", 0), ("tab", 1)] {
+                        window.dispatch_keystroke(gpui::Keystroke::parse(key).expect("navigation shortcut"), cx);
+                        assert!(actions[index].is_focused(window), "{key} failed to move within the modal");
+                        window.draw(cx).clear();
+                    }
+                    window.dispatch_keystroke(gpui::Keystroke::parse("escape").unwrap(), cx);
+                }).expect("cancel draft protection with keyboard");
+                settle_and_draw(cx, any_win).await;
+                let (cancel_text, cancel_files) = read_thread_draft(cx, &app_entity);
+                assert_eq!(cancel_text, "기존 홈 작업 메모");
+                assert_eq!(cancel_files, vec!["home-keep.txt".to_string()]);
+
+                app_entity
+                    .update(cx, |app, cx| {
+                        app.handle_project_home_starter_click(starter, cx);
+                        app.resolve_project_home_starter_modal(
+                            Some(StarterResolutionMode::Append),
+                            cx,
+                        );
+                    })
+                    .expect("append via draft protection modal");
+                settle_and_draw(cx, any_win).await;
+                let (append_text, append_files) = read_thread_draft(cx, &app_entity);
+                assert!(append_text.starts_with("기존 홈 작업 메모"));
+                assert!(append_text.contains(starter_prompt));
+                assert_eq!(append_files, vec!["home-keep.txt".to_string()]);
+                app_entity
+                    .update(cx, |app, cx| {
+                        app.undo_project_home_starter(cx);
+                    })
+                    .expect("undo append starter");
+                settle_and_draw(cx, any_win).await;
+                let (append_undo_text, append_undo_files) = read_thread_draft(cx, &app_entity);
+                assert_eq!(append_undo_text, "기존 홈 작업 메모");
+                assert_eq!(append_undo_files, vec!["home-keep.txt".to_string()]);
+
+                app_entity
+                    .update(cx, |app, cx| {
+                        app.handle_project_home_starter_click(starter, cx);
+                        app.resolve_project_home_starter_modal(
+                            Some(StarterResolutionMode::Overwrite),
+                            cx,
+                        );
+                    })
+                    .expect("overwrite via draft protection modal");
+                settle_and_draw(cx, any_win).await;
+                let (overwrite_text, overwrite_files) = read_thread_draft(cx, &app_entity);
+                assert_eq!(overwrite_text, starter_prompt);
+                assert_eq!(overwrite_files, vec!["home-keep.txt".to_string()]);
+                app_entity
+                    .update(cx, |app, cx| {
+                        app.undo_project_home_starter(cx);
+                    })
+                    .expect("undo overwrite starter");
+                settle_and_draw(cx, any_win).await;
+                let (overwrite_undo_text, overwrite_undo_files) =
+                    read_thread_draft(cx, &app_entity);
+                assert_eq!(overwrite_undo_text, "기존 홈 작업 메모");
+                assert_eq!(overwrite_undo_files, vec!["home-keep.txt".to_string()]);
+
+                let (orch_sid_before_block, pre_send_precond) = app_entity
+                    .read_with(cx, |app, cx| {
+                        let pane = app.thread_pane.read(cx);
+                        (
+                            app.orchestrator_session_id.clone(),
+                            (
+                                pane.session_status.clone(),
+                                can_interrupt_session(&pane.session_status),
+                                pane.is_session_archived(),
+                                pane.can_send(),
+                                app.current_thread_pre_send_readiness(cx),
+                            ),
+                        )
+                    })
+                    .expect("read pre-send preconditions");
+                println!(
+                    "PRE_SEND_PRECONDITIONS session_status={} can_interrupt={} archived={} can_send={} readiness_before={:?}",
+                    pre_send_precond.0,
+                    pre_send_precond.1,
+                    pre_send_precond.2,
+                    pre_send_precond.3,
+                    pre_send_precond.4
+                );
+                assert!(
+                    !pre_send_precond.1,
+                    "thread_pane must not be in interruptible state before stale-target block"
+                );
+                assert!(
+                    !pre_send_precond.2,
+                    "thread_pane must not be archived before stale-target block"
+                );
+                assert!(
+                    pre_send_precond.3,
+                    "thread_pane.can_send() must be true before stale-target block"
+                );
+                assert_eq!(
+                    pre_send_precond.4,
+                    PreSendReadiness::Ready,
+                    "baseline PreSendReadiness must be Ready before stale target injection"
+                );
+                let snap_before_block = runtime_flow
+                    .block_on(client_flow.get_snapshot())
+                    .expect("GET /api/snapshot before stale-target block");
+                let orch_sid_check = orch_sid_before_block.expect("orchestrator session id");
+                let orch_before_block = runtime_flow
+                    .block_on(client_flow.get_session_snapshot(&orch_sid_check, None))
+                    .expect("GET /api/sessions/:orch before stale-target block");
+                assert!(orch_before_block.turns.is_empty(), "modal must not enqueue a delayed send");
+                let project_counts = || {
+                    [&session_a_flow, &session_b_flow].map(|session_id| {
+                        let snapshot = runtime_flow
+                            .block_on(client_flow.get_session_snapshot(session_id, None))
+                            .expect("GET /api/sessions/:project-session around stale-target block");
+                        (snapshot.turns.len(), snapshot.items.len())
+                    })
+                };
+                let projects_before_block = project_counts();
+
+                let clipboard_dir = crate::composer::clipboard_attachments_dir();
+                std::fs::create_dir_all(&clipboard_dir).expect("create clipboard dir");
+                let clipboard_path = clipboard_dir.join(format!("clipboard-1242-{}.png", std::process::id()));
+                std::fs::write(&clipboard_path, b"clipboard-image").expect("write clipboard image");
+                app_entity
+                    .update(cx, |app, cx| {
+                        app.thread_pane.update(cx, |pane, _| {
+                            pane.pending_attachments.push(ComposerAttachment {
+                                path: clipboard_path.clone(),
+                                name: "clipboard-image.png".to_string(),
+                                size_bytes: 15,
+                                kind: ComposerAttachmentKind::Image,
+                                media_type: "image/png".to_string(),
+                            });
+                        });
+                    })
+                    .expect("add pasted image before blocked send");
+                let expected_block_notice = app_entity
+                    .update(cx, |app, cx| {
+                        *app.home_project_target_slot
+                            .lock()
+                            .expect("home_project_target") = Some(HomeProjectTarget {
+                            project_id: project_id_flow.clone(),
+                            project_name: "GPUI 초안 경계 프로젝트".to_string(),
+                            target_epoch: Some("stale-epoch-1242".to_string()),
+                        });
+                        app.sync_pre_send_readiness_slot(cx);
+                        let readiness = app.current_thread_pre_send_readiness(cx);
+                        assert_eq!(
+                            readiness,
+                            PreSendReadiness::BlockedStaleTarget,
+                            "stale Home target must yield distinct BlockedStaleTarget"
+                        );
+                        let notice = readiness
+                            .notice_message()
+                            .expect("BlockedStaleTarget notice")
+                            .to_string();
+                        assert_eq!(
+                            notice,
+                            "선택한 프로젝트 상태가 바뀌었어요. 대상을 다시 선택해 주세요."
+                        );
+                        app.action_notice = None;
+                        app.thread_pane.update(cx, |pane, _| {
+                            pane.error_message = None;
+                        });
+                        notice
+                    })
+                    .expect("set PreSendReadiness send-block");
+                any_win.update(cx, |_, window, cx| {
+                    let thread_focus = app_entity.read(cx).thread_pane.read(cx).focus_handle.clone();
+                    thread_focus.focus(window);
+                    window.draw(cx).clear();
+                    window.dispatch_keystroke(gpui::Keystroke::parse("enter").unwrap(), cx);
+                }).expect("trigger PreSendReadiness send-block with Enter");
+                wait_for_ui(cx, &app_entity, "PreSendReadiness send-block notice", |cx| {
+                    app_entity
+                        .read_with(cx, |app, _| {
+                            app.action_notice.as_ref().is_some_and(|(msg, is_err)| {
+                                *is_err && msg == &expected_block_notice
+                            })
+                        })
+                        .expect("read send-block action_notice")
+                })
+                .await;
+                println!(
+                    "PRE_SEND_BLOCKED_OBSERVED readiness=BlockedStaleTarget notice={expected_block_notice}"
+                );
+                settle_and_draw(cx, any_win).await;
+                let (blocked_text, blocked_files) = read_thread_draft(cx, &app_entity);
+                assert_eq!(
+                    blocked_text, "기존 홈 작업 메모",
+                    "PreSendReadiness send-block dropped draft text"
+                );
+                assert_eq!(
+                    blocked_files,
+                    vec!["home-keep.txt".to_string(), "clipboard-image.png".to_string()],
+                    "PreSendReadiness send-block dropped draft attachment"
+                );
+                assert_eq!(
+                    std::fs::read(&clipboard_path).expect("pasted image survives a held send"),
+                    b"clipboard-image"
+                );
+                let _ = std::fs::remove_file(&clipboard_path);
+                println!("PRE_SEND_HELD_IMAGE_PRESERVED");
+
+                let final_snapshot = runtime_flow
+                    .block_on(client_flow.get_snapshot())
+                    .expect("GET /api/snapshot final");
+                let orch_after_block = runtime_flow
+                    .block_on(client_flow.get_session_snapshot(&orch_sid_check, None))
+                    .expect("GET /api/sessions/:orch after stale-target block");
+                assert_eq!(
+                    orch_after_block.turns.len(),
+                    orch_before_block.turns.len(),
+                    "blocked stale-target send must create 0 orchestrator turns on server"
+                );
+                assert_eq!(
+                    orch_after_block.items.len(),
+                    orch_before_block.items.len(),
+                    "blocked stale-target send must create 0 orchestrator items on server"
+                );
+                assert_eq!(
+                    project_counts(),
+                    projects_before_block,
+                    "blocked stale-target send must leave project sessions A and B unchanged"
+                );
+                assert_eq!(
+                    final_snapshot.sessions.len(),
+                    snap_before_block.sessions.len(),
+                    "blocked stale-target send must create 0 sessions on server"
+                );
+                println!(
+                    "PRE_SEND_SERVER_ZERO_SENDS_VERIFIED before_turns={} after_turns={} before_items={} after_items={} before_sessions={} after_sessions={}",
+                    orch_before_block.turns.len(),
+                    orch_after_block.turns.len(),
+                    orch_before_block.items.len(),
+                    orch_after_block.items.len(),
+                    snap_before_block.sessions.len(),
+                    final_snapshot.sessions.len()
+                );
+                app_entity
+                    .update(cx, |app, cx| {
+                        *app.home_project_target_slot
+                            .lock()
+                            .expect("home_project_target") = None;
+                        app.sync_pre_send_readiness_slot(cx);
+                    })
+                    .expect("clear stale Home target");
+
+                let _ = ui_tx_flow.try_send(BackendMsg::SelectSession(session_a_flow.clone()));
+                wait_for_ui(cx, &app_entity, "select session A", |cx| {
+                    app_entity
+                        .read_with(cx, |app, _| {
+                            app.center_mode == CenterMode::Project
+                                && app.active_session_id.as_deref() == Some(session_a_flow.as_str())
+                        })
+                        .expect("read session A")
+                })
+                .await;
+                settle_and_draw(cx, any_win).await;
+                app_entity.read_with(cx, |app, _| {
+                    assert!(!app.action_notice.as_ref().is_some_and(|(msg, _)| msg == &expected_block_notice),
+                        "stale Home warning leaked into the selected project");
+                }).expect("inspect selected project notices");
+                assert_empty_project_layout(cx, &app_entity, any_win, &session_a_flow).await;
+
+                backend_flow.shutdown();
+                if let Ok(mut guard) = server_guard_exit.lock() {
+                    drop(guard.take());
+                }
+                if let Ok(mut guard) = tmp_guard_exit.lock() {
+                    drop(guard.take());
+                }
+                println!(
+                    "project_home_layout_real_server_journey: PASSED starter_protection_undo=true pre_send_readiness_block=true project_empty_layout=true project_panel=true"
+                );
+                std::process::exit(0);
+            })
+            .detach();
+        });
+}

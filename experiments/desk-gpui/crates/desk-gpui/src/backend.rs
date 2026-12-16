@@ -375,7 +375,12 @@ pub enum BackendMsg {
     },
     BotCreated(Result<(Box<BotSummary>, Instant), String>),
     RequestDeleteBot(String),
+    BotPromptFinished {
+        request: u64,
+        result: Result<(), String>,
+    },
     BotDeleted {
+        connection: u64,
         bot_id: String,
         result: Result<(), String>,
     },
@@ -443,7 +448,10 @@ pub enum BackendMsg {
         fallback_bot_id: Option<String>,
         result: Result<Box<RoomCardCommitResult>, String>,
     },
-    RoomArchived(Result<String, String>),
+    RoomArchived {
+        generation: u64,
+        result: Result<String, String>,
+    },
     RoomMessageEvent {
         room_id: String,
         chain_id: Option<String>,
@@ -479,6 +487,7 @@ pub enum BackendMsg {
         requested_at: Instant,
     },
     BotsLoaded {
+        connection: u64,
         estop: bool,
         bots: Vec<BotSummary>,
         requested_at: Instant,
@@ -876,11 +885,15 @@ impl BackendMsg {
                 | Self::RoomMessagesPageLoaded { .. }
                 | Self::RoomCardCommitted { .. }
                 | Self::RoomCreated(_)
-                | Self::RoomArchived(_)
+                | Self::RoomArchived { .. }
                 | Self::BotModelPatchFailed { .. }
                 | Self::BotSkillsLoaded { .. }
                 | Self::BotToneLoaded { .. }
                 | Self::BotBindingsLoaded { .. }
+                | Self::BotModelPreferencesLoaded { .. }
+                | Self::BotInstructionsSnapshotsLoaded { .. }
+                | Self::BotBrowserCapabilities { .. }
+                | Self::McpPreviewLoaded { .. }
                 | Self::BotApprovalCardsLoaded(_)
                 | Self::BotsActionResult(_)
                 | Self::BotsError(_)
@@ -988,6 +1001,7 @@ impl BackendMsg {
     }
 }
 
+#[cfg(test)]
 fn install_desk_client(
     slot: &Mutex<Option<DeskClient>>,
     generation: &AtomicU64,
@@ -1002,36 +1016,58 @@ fn install_desk_client(
 pub(crate) struct ScopedTx {
     tx: async_channel::Sender<BackendMsg>,
     connection: u64,
+    fence: ConnectionFence,
 }
 
 impl ScopedTx {
-    pub(crate) fn new(tx: async_channel::Sender<BackendMsg>, connection: u64) -> Self {
-        Self { tx, connection }
+    fn new(tx: async_channel::Sender<BackendMsg>, connection: u64, fence: ConnectionFence) -> Self {
+        Self {
+            tx,
+            connection,
+            fence,
+        }
     }
 
-    fn scope(&self, msg: BackendMsg) -> BackendMsg {
-        if msg.is_connection_scoped() {
-            BackendMsg::Scoped {
-                connection: self.connection,
-                msg: Box::new(msg),
-            }
-        } else {
-            msg
+    fn connection(&self) -> u64 {
+        self.connection
+    }
+
+    fn run_if_current<R>(&self, f: impl FnOnce() -> R) -> Option<R> {
+        self.fence.run_if_current(self.connection, f)
+    }
+
+    fn current(&self) -> bool {
+        self.run_if_current(|| ()).is_some()
+    }
+
+    fn scope(&self, msg: BackendMsg) -> Option<BackendMsg> {
+        if !msg.is_connection_scoped() {
+            return Some(msg);
         }
+        self.current().then(|| BackendMsg::Scoped {
+            connection: self.connection,
+            msg: Box::new(msg),
+        })
     }
 
     pub(crate) async fn send(
         &self,
         msg: BackendMsg,
     ) -> std::result::Result<(), async_channel::SendError<BackendMsg>> {
-        self.tx.send(self.scope(msg)).await
+        match self.scope(msg) {
+            Some(msg) => self.tx.send(msg).await,
+            None => Ok(()),
+        }
     }
 
     pub(crate) fn try_send(
         &self,
         msg: BackendMsg,
     ) -> std::result::Result<(), async_channel::TrySendError<BackendMsg>> {
-        self.tx.try_send(self.scope(msg))
+        match self.scope(msg) {
+            Some(msg) => self.tx.try_send(msg),
+            None => Ok(()),
+        }
     }
 
     async fn refresh_snapshot(
@@ -1045,6 +1081,19 @@ impl ScopedTx {
     async fn refresh_connectors(&self, client: &DeskClient) -> std::result::Result<(), String> {
         fetch_and_emit_connectors(client, &self.tx).await
     }
+}
+
+fn install_desk_client_with_mode(
+    slot: &Mutex<Option<DeskClient>>,
+    mode_slot: &Mutex<Option<ConnectionMode>>,
+    generation: &AtomicU64,
+    client: &DeskClient,
+    mode: ConnectionMode,
+) -> u64 {
+    let mut slot = slot.lock().expect("client slot");
+    *mode_slot.lock().expect("connection mode slot") = Some(mode);
+    *slot = Some(client.clone());
+    generation.fetch_add(1, Ordering::AcqRel) + 1
 }
 
 #[derive(Debug, Default)]
@@ -1351,6 +1400,7 @@ async fn restart_local_desk_once(args: Args) -> Result<Option<RestartedManagedDe
 struct ManagedSupervisorContext {
     managed_slot: Arc<Mutex<Option<ManagedDeskServer>>>,
     client_slot: Arc<Mutex<Option<DeskClient>>>,
+    connection_mode_slot: Arc<Mutex<Option<ConnectionMode>>>,
     rt_slot: Arc<Mutex<Option<RealtimeHandle>>>,
     rt_gen: Arc<AtomicU64>,
     supervisor_gen: Arc<AtomicU64>,
@@ -1460,8 +1510,13 @@ async fn supervise_managed_server_with_restart<F, Fut>(
                     if let Some(mut old) = prev_managed {
                         let _ = tokio::task::spawn_blocking(move || old.shutdown()).await;
                     }
-                    let expected_rt_gen =
-                        install_desk_client(&ctx.client_slot, &ctx.rt_gen, &restarted.client);
+                    let expected_rt_gen = install_desk_client_with_mode(
+                        &ctx.client_slot,
+                        &ctx.connection_mode_slot,
+                        &ctx.rt_gen,
+                        &restarted.client,
+                        restarted.connection_mode.clone(),
+                    );
                     let old_rt = ctx.rt_slot.lock().expect("realtime slot").take();
                     if let Some(prev) = old_rt {
                         prev.shutdown().await;
@@ -1640,6 +1695,7 @@ pub struct BackendController {
     pub runtime: Arc<Runtime>,
     pub ui_tx: async_channel::Sender<BackendMsg>,
     pub client_slot: Arc<Mutex<Option<DeskClient>>>,
+    pub(crate) connection_mode_slot: Arc<Mutex<Option<ConnectionMode>>>,
     realtime_slot: Arc<Mutex<Option<RealtimeHandle>>>,
     pub(crate) realtime_gen: Arc<AtomicU64>,
     tailscale_op_gen: Arc<AtomicU64>,
@@ -1913,6 +1969,7 @@ impl BackendController {
             runtime,
             ui_tx,
             client_slot,
+            connection_mode_slot: Arc::new(Mutex::new(None)),
             realtime_slot,
             realtime_gen,
             tailscale_op_gen,
@@ -2009,6 +2066,7 @@ impl BackendController {
             let ctx = ManagedSupervisorContext {
                 managed_slot: self.managed_server_slot.clone(),
                 client_slot: self.client_slot.clone(),
+                connection_mode_slot: self.connection_mode_slot.clone(),
                 rt_slot: self.realtime_slot.clone(),
                 rt_gen: self.realtime_gen.clone(),
                 supervisor_gen: self.managed_supervisor_gen.clone(),
@@ -2086,10 +2144,11 @@ impl BackendController {
 
     pub(crate) fn scoped_client(&self) -> (Option<DeskClient>, ScopedTx) {
         let slot = self.client_slot.lock().expect("client slot");
-        (
-            slot.clone(),
-            ScopedTx::new(self.ui_tx.clone(), self.connection_generation()),
-        )
+        (slot.clone(), self.scoped_tx(self.connection_generation()))
+    }
+
+    fn scoped_tx(&self, connection: u64) -> ScopedTx {
+        ScopedTx::new(self.ui_tx.clone(), connection, self.connection_fence())
     }
 
     fn quota_request(&self, connection: u64, epoch: &AtomicU64) -> Option<(u64, DeskClient)> {
@@ -2148,8 +2207,52 @@ impl BackendController {
             && request == self.self_improvement_export_gen.load(Ordering::Acquire)
     }
 
+    fn connection_fence(&self) -> ConnectionFence {
+        ConnectionFence {
+            client_slot: self.client_slot.clone(),
+            generation: self.realtime_gen.clone(),
+        }
+    }
+
+    fn tagged_client(&self) -> Option<(DeskClient, u64)> {
+        let slot = self.client_slot.lock().expect("client");
+        slot.clone()
+            .map(|client| (client, self.connection_generation()))
+    }
+
     pub fn connect_client(&self, client: DeskClient) {
-        let expected_gen = install_desk_client(&self.client_slot, &self.realtime_gen, &client);
+        self.connect_client_with_mode(
+            client,
+            ConnectionMode::Local {
+                is_standalone: false,
+                identity: None,
+            },
+        );
+    }
+
+    pub fn connect_client_with_mode(&self, client: DeskClient, mode: ConnectionMode) {
+        let expected_gen = install_desk_client_with_mode(
+            &self.client_slot,
+            &self.connection_mode_slot,
+            &self.realtime_gen,
+            &client,
+            mode,
+        );
+        self.start_connected_client(client, expected_gen);
+    }
+
+    pub(crate) fn adopt_initial_connection_mode(&self, mode: &ConnectionMode) {
+        let _slot = self.client_slot.lock().expect("client slot");
+        let mut current = self
+            .connection_mode_slot
+            .lock()
+            .expect("connection mode slot");
+        if current.is_none() {
+            *current = Some(mode.clone());
+        }
+    }
+
+    fn start_connected_client(&self, client: DeskClient, expected_gen: u64) {
         let old_rt = self.realtime_slot.lock().expect("realtime slot").take();
         let rt_slot = self.realtime_slot.clone();
         let rt_gen = self.realtime_gen.clone();
@@ -2192,10 +2295,15 @@ impl BackendController {
             let mut slot = self.client_slot.lock().expect("client slot");
             self.realtime_gen.fetch_add(1, Ordering::AcqRel);
             slot.take();
+            *self
+                .connection_mode_slot
+                .lock()
+                .expect("connection mode slot") = None;
         }
         let tx = self.ui_tx.clone();
         let runtime_handle = self.runtime.handle().clone();
         let client_slot = self.client_slot.clone();
+        let connection_mode_slot = self.connection_mode_slot.clone();
         let rt_slot = self.realtime_slot.clone();
         let rt_gen = self.realtime_gen.clone();
         let managed_slot = self.managed_server_slot.clone();
@@ -2229,8 +2337,17 @@ impl BackendController {
                         if let Some(mut old) = prev_tunnel {
                             let _ = tokio::task::spawn_blocking(move || old.shutdown()).await;
                         }
-                        let expected_gen =
-                            install_desk_client(&client_slot, &rt_gen, &attached.client);
+                        let expected_gen = install_desk_client_with_mode(
+                            &client_slot,
+                            &connection_mode_slot,
+                            &rt_gen,
+                            &attached.client,
+                            ConnectionMode::Remote {
+                                destination: attached.destination.clone(),
+                                instance_id: attached.instance_id.clone(),
+                                local_port: attached.local_port,
+                            },
+                        );
                         let old_rt = rt_slot.lock().expect("realtime slot").take();
                         if let Some(prev) = old_rt {
                             prev.shutdown().await;
@@ -2305,7 +2422,13 @@ impl BackendController {
                     if let Some(mut old) = prev_managed {
                         let _ = tokio::task::spawn_blocking(move || old.shutdown()).await;
                     }
-                    let expected_gen = install_desk_client(&client_slot, &rt_gen, &client);
+                    let expected_gen = install_desk_client_with_mode(
+                        &client_slot,
+                        &connection_mode_slot,
+                        &rt_gen,
+                        &client,
+                        connection_mode.clone(),
+                    );
                     let old_rt = rt_slot.lock().expect("realtime slot").take();
                     if let Some(prev) = old_rt {
                         prev.shutdown().await;
@@ -2323,6 +2446,7 @@ impl BackendController {
                         let ctx = ManagedSupervisorContext {
                             managed_slot: managed_slot.clone(),
                             client_slot: client_slot.clone(),
+                            connection_mode_slot: connection_mode_slot.clone(),
                             rt_slot: rt_slot.clone(),
                             rt_gen: rt_gen.clone(),
                             supervisor_gen: supervisor_gen.clone(),
@@ -4923,10 +5047,10 @@ impl BackendController {
     }
 
     pub fn refresh_bot_approvals(&self) {
-        let Some(client) = self.client_slot.lock().expect("client").clone() else {
+        let (client, tx) = self.scoped_client();
+        let Some(client) = client else {
             return;
         };
-        let tx = self.ui_tx.clone();
         self.runtime.spawn(async move {
             if let Ok(cards) = client.list_bot_approvals().await {
                 let _ = tx.send(BackendMsg::BotApprovalCardsLoaded(cards)).await;
@@ -5394,60 +5518,113 @@ impl BackendController {
         });
     }
 
-    pub fn run_bot_prompt(&self, bot_id: String, prompt: String) {
+    pub fn run_bot_prompt(self: &Arc<Self>, bot_id: String, prompt: String) {
         self.run_bot_prompt_with_options(bot_id, prompt, None);
     }
 
     pub fn run_bot_prompt_with_options(
-        &self,
+        self: &Arc<Self>,
         bot_id: String,
         prompt: String,
         deep_drill: Option<bool>,
     ) {
-        self.run_bot_prompt_with_options_and_attachments(bot_id, prompt, deep_drill, Vec::new());
+        self.run_bot_prompt_inner(
+            bot_id,
+            prompt,
+            deep_drill,
+            Vec::new(),
+            None,
+            crate::composer::build_protocol_attachments,
+        );
     }
 
-    pub fn run_bot_prompt_with_options_and_attachments(
-        &self,
+    pub(crate) fn run_bot_prompt_with_options_and_attachments(
+        self: &Arc<Self>,
         bot_id: String,
         prompt: String,
         deep_drill: Option<bool>,
         attachments: Vec<crate::composer::ComposerAttachment>,
+        ticket: crate::bots_pane::BotPromptTicket,
     ) {
-        let (client, tx) = self.scoped_client();
-        let Some(client) = client else {
-            let _ = tx.try_send(BackendMsg::BotsActionResult(Err(
-                "Not connected to Desk server".to_string(),
-            )));
+        self.run_bot_prompt_inner(
+            bot_id,
+            prompt,
+            deep_drill,
+            attachments,
+            Some(ticket),
+            crate::composer::build_protocol_attachments,
+        );
+    }
+
+    pub(crate) fn run_bot_prompt_inner(
+        self: &Arc<Self>,
+        bot_id: String,
+        prompt: String,
+        deep_drill: Option<bool>,
+        attachments: Vec<crate::composer::ComposerAttachment>,
+        ticket: Option<crate::bots_pane::BotPromptTicket>,
+        prepare: impl FnOnce(
+            &[crate::composer::ComposerAttachment],
+        ) -> Result<Vec<desk_protocol::MessageAttachment>, String>
+        + Send
+        + 'static,
+    ) {
+        let request = ticket.as_ref().map(|ticket| ticket.request);
+        let client = match &ticket {
+            Some(ticket) => self
+                .client_for_draft_scope(ticket)
+                .map(|client| (client, ticket.generation)),
+            None => self.tagged_client(),
+        };
+        let Some((client, connection)) = client else {
+            let err = "Not connected to Desk server".to_string();
+            let tx = self.scoped_tx(self.connection_generation());
+            let _ = tx.try_send(bot_prompt_result(request, Err(err)));
             return;
         };
-        *self.active_bot_slot.lock().expect("active bot slot") = Some(bot_id.clone());
+        let cycle = client.gate().connection_cycle();
+        let backend = Arc::clone(self);
+        if ticket.is_none() {
+            *self.active_bot_slot.lock().expect("active bot slot") = Some(bot_id.clone());
+        }
+        let tx = self.scoped_tx(connection);
         let conv = self.active_bot_conversation(&bot_id);
         self.runtime.spawn(async move {
-            let _ = tx.send(BackendMsg::BotsBusy(true)).await;
+            if ticket.is_none() {
+                let _ = tx.send(BackendMsg::BotsBusy(true)).await;
+            }
             let protocol_attachments = if attachments.is_empty() {
                 Vec::new()
             } else {
-                match tokio::task::spawn_blocking(move || {
-                    crate::composer::build_protocol_attachments(&attachments)
-                })
-                .await
-                {
+                match tokio::task::spawn_blocking(move || prepare(&attachments)).await {
                     Ok(Ok(encoded)) => encoded,
                     Ok(Err(err)) => {
-                        let _ = tx.send(BackendMsg::BotsActionResult(Err(err))).await;
+                        finish_bot_prompt(&tx, request, Err(err)).await;
                         return;
                     }
                     Err(err) => {
-                        let _ = tx
-                            .send(BackendMsg::BotsActionResult(Err(format!(
-                                "첨부 파일 인코딩에 실패했습니다: {err}"
-                            ))))
-                            .await;
+                        finish_bot_prompt(
+                            &tx,
+                            request,
+                            Err(format!("첨부 파일 인코딩에 실패했습니다: {err}")),
+                        )
+                        .await;
                         return;
                     }
                 }
             };
+            let expired = || {
+                ticket.as_ref().is_some_and(|ticket| {
+                    backend
+                        .client_for_draft_scope(ticket)
+                        .is_none_or(|active| active.gate().connection_cycle() != cycle)
+                })
+            };
+            let changed = || Err("연결이 바뀌어 보내지 않았어요. 다시 시도해 주세요.".to_string());
+            if expired() {
+                finish_bot_prompt(&tx, request, changed()).await;
+                return;
+            }
             let client_msg_id = format!(
                 "gpui-{}",
                 std::time::SystemTime::now()
@@ -5466,16 +5643,22 @@ impl BackendController {
                 )
                 .await
             {
+                Ok(_) if ticket.is_some() => Ok(()),
                 Ok(_) => fetch_and_emit_bot_scope(&client, &bot_id, conv.as_deref(), &tx).await,
                 Err(DeskError::HttpStatus {
                     status: 404 | 405, ..
                 }) => {
+                    if expired() {
+                        finish_bot_prompt(&tx, request, changed()).await;
+                        return;
+                    }
                     let fallback_prompt = if prompt.trim().is_empty() {
                         "[첨부 파일]".to_string()
                     } else {
                         prompt.clone()
                     };
                     match client.create_bot_run(&bot_id, &fallback_prompt, None).await {
+                        Ok(_) if ticket.is_some() => Ok(()),
                         Ok(_) => {
                             fetch_and_emit_bot_scope(&client, &bot_id, conv.as_deref(), &tx).await
                         }
@@ -5484,7 +5667,7 @@ impl BackendController {
                 }
                 Err(err) => Err(err.to_string()),
             };
-            let _ = tx.send(BackendMsg::BotsActionResult(result)).await;
+            finish_bot_prompt(&tx, request, result).await;
         });
     }
 
@@ -5869,6 +6052,7 @@ impl BackendController {
         let (client, tx) = self.scoped_client();
         let Some(client) = client else {
             let _ = tx.try_send(BackendMsg::BotDeleted {
+                connection: tx.connection(),
                 bot_id,
                 result: Err("Desk 서버에 연결되지 않았습니다.".to_string()),
             });
@@ -5880,15 +6064,15 @@ impl BackendController {
             let _ = tx.send(BackendMsg::BotsBusy(true)).await;
             let result = match client.delete_bot(&bot_id).await {
                 Ok(true) => {
-                    {
+                    tx.run_if_current(|| {
                         let mut slot = active_bot_slot.lock().expect("active_bot");
                         if slot.as_deref() == Some(bot_id.as_str()) {
                             *slot = None;
                         }
-                    }
-                    if let Ok(mut map) = active_bot_conversations.lock() {
-                        map.remove(&bot_id);
-                    }
+                        if let Ok(mut map) = active_bot_conversations.lock() {
+                            map.remove(&bot_id);
+                        }
+                    });
                     Ok(())
                 }
                 Ok(false) => Err("봇을 삭제하지 못했습니다.".to_string()),
@@ -5897,6 +6081,7 @@ impl BackendController {
             let succeeded = result.is_ok();
             let _ = tx
                 .send(BackendMsg::BotDeleted {
+                    connection: tx.connection(),
                     bot_id: bot_id.clone(),
                     result,
                 })
@@ -7986,7 +8171,7 @@ impl BackendController {
         let Some(client) = self.client_for_view(generation) else {
             return;
         };
-        let tx = ScopedTx::new(self.ui_tx.clone(), generation);
+        let tx = self.scoped_tx(generation);
         self.runtime.spawn(async move {
             let (res, page_res) = tokio::join!(
                 client.get_room(&room_id),
@@ -8283,17 +8468,23 @@ impl BackendController {
         let Some(client) = client else {
             return;
         };
+        let generation = tx.connection();
         self.runtime.spawn(async move {
             match client.archive_room(&room_id).await {
                 Ok(()) => {
-                    let _ = tx.send(BackendMsg::RoomArchived(Ok(room_id))).await;
-                    if let Ok(rooms) = client.list_rooms(None).await {
-                        let _ = tx.send(BackendMsg::RoomsLoaded(Ok(rooms))).await;
-                    }
+                    let _ = tx
+                        .send(BackendMsg::RoomArchived {
+                            generation,
+                            result: Ok(room_id),
+                        })
+                        .await;
                 }
                 Err(err) => {
                     let _ = tx
-                        .send(BackendMsg::RoomArchived(Err(err.to_string())))
+                        .send(BackendMsg::RoomArchived {
+                            generation,
+                            result: Err(err.to_string()),
+                        })
                         .await;
                 }
             }
@@ -8863,20 +9054,14 @@ fn lookup_bot_conversation(
     map.lock().ok().and_then(|guard| guard.get(bot_id).cloned())
 }
 
-async fn fetch_and_emit_bots(
-    client: &DeskClient,
+fn bot_roster_selection(
+    bots: &[BotSummary],
+    initial_selection: Option<String>,
     active_bot_slot: &Arc<Mutex<Option<String>>>,
     active_bot_conversations: &Arc<Mutex<HashMap<String, String>>>,
-    tx: &ScopedTx,
-) -> std::result::Result<(), String> {
-    let requested_at = Instant::now();
-    let initial_selection = active_bot_slot.lock().expect("active bot slot").clone();
-    let (status_res, bots_res) = tokio::join!(client.get_bots_status(), client.list_bots());
-    let status = status_res.map_err(|e| e.to_string())?;
-    let bots = bots_res.map_err(|e| e.to_string())?;
-
+) -> Option<String> {
     if let Ok(mut map) = active_bot_conversations.lock() {
-        for bot in &bots {
+        for bot in bots {
             if let Some(cid) = bot
                 .conversation_id
                 .as_deref()
@@ -8887,23 +9072,74 @@ async fn fetch_and_emit_bots(
             }
         }
     }
+    let mut slot = active_bot_slot.lock().expect("active bot slot");
+    let chosen = slot
+        .as_ref()
+        .filter(|id| bots.iter().any(|b| &b.bot_id == *id))
+        .cloned()
+        .or_else(|| {
+            bots.iter()
+                .find(|b| b.is_primary())
+                .map(|b| b.bot_id.clone())
+        })
+        .or_else(|| bots.first().map(|b| b.bot_id.clone()));
+    if *slot == initial_selection {
+        *slot = chosen.clone();
+    }
+    chosen
+}
 
-    let target_bot_id = {
-        let mut slot = active_bot_slot.lock().expect("active bot slot");
-        let chosen = slot
-            .as_ref()
-            .filter(|id| bots.iter().any(|b| &b.bot_id == *id))
-            .cloned()
-            .or_else(|| {
-                bots.iter()
-                    .find(|b| b.is_primary())
-                    .map(|b| b.bot_id.clone())
-            })
-            .or_else(|| bots.first().map(|b| b.bot_id.clone()));
-        if *slot == initial_selection {
-            *slot = chosen.clone();
-        }
-        chosen
+#[derive(Clone)]
+pub(crate) struct ConnectionFence {
+    client_slot: Arc<Mutex<Option<DeskClient>>>,
+    generation: Arc<AtomicU64>,
+}
+
+impl ConnectionFence {
+    fn run_if_current<R>(&self, connection: u64, f: impl FnOnce() -> R) -> Option<R> {
+        let _client = self.client_slot.lock().expect("client slot");
+        (self.generation.load(Ordering::Acquire) == connection).then(f)
+    }
+}
+
+async fn finish_bot_prompt(tx: &ScopedTx, request: Option<u64>, result: Result<(), String>) {
+    let _ = tx.send(bot_prompt_result(request, result)).await;
+}
+
+fn bot_prompt_result(request: Option<u64>, result: Result<(), String>) -> BackendMsg {
+    match request {
+        Some(request) => BackendMsg::BotPromptFinished { request, result },
+        None => BackendMsg::BotsActionResult(result),
+    }
+}
+
+async fn fetch_and_emit_bots(
+    client: &DeskClient,
+    active_bot_slot: &Arc<Mutex<Option<String>>>,
+    active_bot_conversations: &Arc<Mutex<HashMap<String, String>>>,
+    tx: &ScopedTx,
+) -> std::result::Result<(), String> {
+    if !tx.current() {
+        return Ok(());
+    }
+    let requested_at = Instant::now();
+    let initial_selection = active_bot_slot.lock().expect("active bot slot").clone();
+    let (status_res, bots_res) = tokio::join!(client.get_bots_status(), client.list_bots());
+    if !tx.current() {
+        return Ok(());
+    }
+    let status = status_res.map_err(|e| e.to_string())?;
+    let bots = bots_res.map_err(|e| e.to_string())?;
+
+    let Some(target_bot_id) = tx.run_if_current(|| {
+        bot_roster_selection(
+            &bots,
+            initial_selection,
+            active_bot_slot,
+            active_bot_conversations,
+        )
+    }) else {
+        return Ok(());
     };
 
     let extra_bot_ids: Vec<String> = bots
@@ -8918,21 +9154,30 @@ async fn fetch_and_emit_bots(
 
     let _ = tx
         .send(BackendMsg::BotsLoaded {
+            connection: tx.connection(),
             estop: status.estop,
             bots,
             requested_at,
         })
         .await;
 
+    if !tx.current() {
+        return Ok(());
+    }
     spawn_missing_bot_detail_fetch(client, tx, extra_bot_ids, requested_at);
 
     if let Ok(cards) = client.list_bot_approvals().await {
         let _ = tx.send(BackendMsg::BotApprovalCardsLoaded(cards)).await;
     }
 
-    if let Some(bot_id) = target_bot_id {
+    if let Some(bot_id) = target_bot_id
+        && tx.current()
+    {
         let target_conv = lookup_bot_conversation(active_bot_conversations, &bot_id);
-        fetch_and_emit_bot_scope(client, &bot_id, target_conv.as_deref(), tx).await?;
+        let result = fetch_and_emit_bot_scope(client, &bot_id, target_conv.as_deref(), tx).await;
+        if tx.current() {
+            result?;
+        }
     }
     Ok(())
 }
@@ -8941,8 +9186,14 @@ async fn fetch_and_emit_bots_summary(
     client: &DeskClient,
     tx: &ScopedTx,
 ) -> std::result::Result<(), String> {
+    if !tx.current() {
+        return Ok(());
+    }
     let requested_at = Instant::now();
     let (status_res, bots_res) = tokio::join!(client.get_bots_status(), client.list_bots());
+    if !tx.current() {
+        return Ok(());
+    }
     let status = status_res.map_err(|e| e.to_string())?;
     let bots = bots_res.map_err(|e| e.to_string())?;
     let missing_detail_ids: Vec<String> = bots
@@ -8952,11 +9203,15 @@ async fn fetch_and_emit_bots_summary(
         .collect();
     let _ = tx
         .send(BackendMsg::BotsLoaded {
+            connection: tx.connection(),
             estop: status.estop,
             bots,
             requested_at,
         })
         .await;
+    if !tx.current() {
+        return Ok(());
+    }
     spawn_missing_bot_detail_fetch(client, tx, missing_detail_ids, requested_at);
     if let Ok(cards) = client.list_bot_approvals().await {
         let _ = tx.send(BackendMsg::BotApprovalCardsLoaded(cards)).await;
@@ -9074,7 +9329,9 @@ async fn fetch_and_emit_bot_messages(
                 .await;
         }
         Err(_) => {
-            if let Ok(messages) = client.list_bot_messages(bot_id).await {
+            if tx.current()
+                && let Ok(messages) = client.list_bot_messages(bot_id).await
+            {
                 let _ = tx
                     .send(BackendMsg::BotMessagesLoaded {
                         bot_id: bot_id.to_string(),
@@ -9095,6 +9352,9 @@ async fn fetch_and_emit_bot_scope(
     conversation_id: Option<&str>,
     tx: &ScopedTx,
 ) -> std::result::Result<(), String> {
+    if !tx.current() {
+        return Ok(());
+    }
     let requested_at = Instant::now();
     let requested_conversation_id = conversation_id
         .map(str::trim)
@@ -9127,6 +9387,9 @@ async fn fetch_and_emit_bot_scope(
         client.preview_mcp_servers(None, Some(bot_id)),
         client.list_bot_skills(bot_id),
     );
+    if !tx.current() {
+        return Ok(());
+    }
     let runs = runs_res.map_err(|e| e.to_string())?;
     let genui_blocks = genui_res.unwrap_or_default();
     let detail_loaded = detail_res.is_ok();
@@ -15253,11 +15516,13 @@ Idle: 2
         let now = Instant::now();
         vec![
             BackendMsg::BotsLoaded {
+                connection: 0,
                 estop: false,
                 bots: Vec::new(),
                 requested_at: now,
             },
             BackendMsg::BotDeleted {
+                connection: 0,
                 bot_id: "bot-1".to_string(),
                 result: old_result(),
             },
@@ -15309,7 +15574,10 @@ Idle: 2
                 result: old_result(),
             },
             BackendMsg::RoomCreated(old_result()),
-            BackendMsg::RoomArchived(old_result()),
+            BackendMsg::RoomArchived {
+                generation: 0,
+                result: old_result(),
+            },
             BackendMsg::BotModelPatchFailed {
                 bot_id: "bot-1".to_string(),
                 message: "old connection".to_string(),
@@ -15387,7 +15655,11 @@ Idle: 2
         let mut produced = Vec::new();
         let mut delivered = Vec::new();
         while let Ok(msg) = rx.try_recv() {
-            let BackendMsg::Scoped { connection, msg: inner } = &msg else {
+            let BackendMsg::Scoped {
+                connection,
+                msg: inner,
+            } = &msg
+            else {
                 panic!("unscoped result from the replaced connection");
             };
             assert_eq!(*connection, old_connection);
@@ -15407,7 +15679,9 @@ Idle: 2
         }
         let mut fresh = Vec::new();
         while let Ok(msg) = rx.try_recv() {
-            let unwrapped = msg.for_connection(current).expect("current connection result");
+            let unwrapped = msg
+                .for_connection(current)
+                .expect("current connection result");
             assert!(!matches!(unwrapped, BackendMsg::Scoped { .. }));
             fresh.push(backend_msg_name(&unwrapped));
         }
@@ -15415,6 +15689,72 @@ Idle: 2
         for name in &producers[2..] {
             assert!(fresh.contains(name));
         }
+    }
+
+    #[test]
+    fn bot_reads_held_across_a_connection_switch_are_dropped_before_reaching_the_ui() {
+        let runtime = Arc::new(tokio::runtime::Runtime::new().expect("tokio runtime"));
+        let (ui_tx, rx) = async_channel::unbounded();
+        let backend = BackendController::new(Arc::clone(&runtime), ui_tx);
+        let (_, old_tx) = backend.scoped_client();
+        let client =
+            DeskClient::new(DeskConfig::new("http://127.0.0.1:9", "test-token").unwrap()).unwrap();
+        install_desk_client(&backend.client_slot, &backend.realtime_gen, &client);
+        let now = Instant::now();
+        let late_reads = vec![
+            BackendMsg::BotModelPreferencesLoaded {
+                prefs: Vec::new(),
+                requested_at: now,
+            },
+            BackendMsg::BotInstructionsSnapshotsLoaded {
+                snapshots: Vec::new(),
+                requested_at: now,
+            },
+            BackendMsg::BotBrowserCapabilities {
+                bot_id: "bot-1".to_string(),
+                capabilities: Vec::new(),
+            },
+            BackendMsg::McpPreviewLoaded {
+                project_id: None,
+                bot_id: Some("bot-1".to_string()),
+                servers: Vec::new(),
+            },
+        ];
+        for msg in late_reads.into_iter().chain(bot_and_room_results()) {
+            assert!(old_tx.try_send(msg).is_ok());
+        }
+        runtime.block_on(async { old_tx.send(BackendMsg::BotsBusy(false)).await.unwrap() });
+        assert!(rx.try_recv().is_err());
+
+        assert!(
+            old_tx
+                .try_send(bot_prompt_result(Some(7), Err("changed".to_string())))
+                .is_ok()
+        );
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(BackendMsg::BotPromptFinished {
+                request: 7,
+                result: Err(_)
+            })
+        ));
+
+        let (_, fresh_tx) = backend.scoped_client();
+        assert!(
+            fresh_tx
+                .try_send(BackendMsg::BotBrowserCapabilities {
+                    bot_id: "bot-1".to_string(),
+                    capabilities: Vec::new(),
+                })
+                .is_ok()
+        );
+        let current = backend.connection_generation();
+        assert!(matches!(
+            rx.try_recv()
+                .ok()
+                .and_then(|msg| msg.for_connection(current)),
+            Some(BackendMsg::BotBrowserCapabilities { .. })
+        ));
     }
 
     fn backend_msg_name(msg: &BackendMsg) -> &'static str {
@@ -15879,6 +16219,7 @@ Idle: 2
         let ctx = ManagedSupervisorContext {
             managed_slot: managed_slot.clone(),
             client_slot,
+            connection_mode_slot: Arc::new(Mutex::new(None)),
             rt_slot,
             rt_gen,
             supervisor_gen,
@@ -16101,6 +16442,7 @@ Idle: 2
         let ctx = ManagedSupervisorContext {
             managed_slot: managed_slot.clone(),
             client_slot,
+            connection_mode_slot: Arc::new(Mutex::new(None)),
             rt_slot,
             rt_gen,
             supervisor_gen,

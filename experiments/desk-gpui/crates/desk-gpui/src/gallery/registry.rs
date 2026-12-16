@@ -170,6 +170,18 @@ screens! {
         frame: Center,
         required: [Typical, Empty, Dense, Busy, Blocked, LongText],
     },
+    ProjectHome => {
+        key: "component.project-home",
+        entries: fixtures::project_home::ENTRIES,
+        frame: Center,
+        required: [Typical, Dense, Blocked, LongText],
+    },
+    ProjectHomeDraftModal => {
+        key: "modal.project-home-draft",
+        entries: fixtures::project_home::MODAL_ENTRIES,
+        frame: Modal,
+        required: [Typical, LongText],
+    },
     BotAvatars => {
         key: "component.bot-avatars",
         entries: fixtures::bot_avatars::ENTRIES,
