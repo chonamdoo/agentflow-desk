@@ -23,6 +23,7 @@ import com.agentflow.mobile.core.model.RunDiffFile
 import com.agentflow.mobile.core.model.RunDoneFacts
 import com.agentflow.mobile.core.model.StrictDateTimeValidator
 import com.agentflow.mobile.core.model.UnifiedPatchParser
+import com.agentflow.mobile.core.model.ComposerUsage
 import com.agentflow.mobile.core.model.UsageSnapshot
 import com.agentflow.mobile.core.model.VisualEvidence
 import com.agentflow.mobile.core.model.ChatModelOption
@@ -136,6 +137,16 @@ class UsageRepositoryImpl @Inject constructor(
     private val hostRepository: HostConnectionRepository,
     private val api: AgentFlowApiService,
 ) : UsageRepository {
+
+    override suspend fun sessionUsage(id: String): Result<ComposerUsage> = runSuspendCatching {
+        hostRepository.requireHost()
+        val response = api.getSessionUsage(id)
+        if (response.code() == 401) throw UnauthorizedSessionException()
+        val summary = response.body()?.takeIf { it.sessionId == id }?.contextUsage
+        check(response.isSuccessful && summary != null) { "컨텍스트를 불러올 수 없습니다." }
+        val observed = summary.takeIf { it.usageStatus == "observed" }
+        ComposerUsage(observed?.usedTokens, observed?.remainingTokens, summary.contextWindowTokens, observed?.usedPercent)
+    }
 
     override suspend fun load(): Result<UsageSnapshot> = runCatching {
         hostRepository.requireHost()

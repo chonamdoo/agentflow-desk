@@ -61,25 +61,49 @@ async function touchBox(button: Locator) {
   return box;
 }
 
+async function openConversation(page: Page, url: string, sessionId: string) {
+  const [response] = await Promise.all([
+    page.waitForResponse(
+      (res) => new URL(res.url()).pathname === `/api/usage/sessions/${sessionId}`,
+    ),
+    page.goto(url),
+  ]);
+  expect(response.status()).toBe(200);
+  expect(await response.json()).toMatchObject({ sessionId });
+  const context = page.locator('.message-tools [data-composer-picker="context"]');
+  await context.tap();
+  const panel = page.getByRole("dialog", { name: /컨텍스트|Context/ });
+  await expect(panel).toBeInViewport({ ratio: 1 });
+  await expect(panel.getByTestId("context-window-reading")).toHaveAttribute(
+    "data-usage-status",
+    "unknown",
+  );
+  await expect(panel.getByRole("button")).toHaveCount(0);
+  await page.keyboard.press("Escape");
+  await expect(context).toBeFocused();
+}
+
 async function expectRoomControls(page: Page) {
   const reply = page.getByTestId("room-reply-target-pill");
   await reply.scrollIntoViewIfNeeded();
-  const [audience, attach, target, send] = await Promise.all([
+  const [audience, attach, target, meter, send] = await Promise.all([
     readableBox(page.getByTestId("room-audience-pill").locator("span")),
     touchBox(page.getByTestId("room-attach-btn")),
     touchBox(reply),
+    touchBox(page.getByTestId("room-composer-form").locator('[data-composer-picker="context"]')),
     touchBox(page.getByTestId("room-composer-submit-btn")),
   ]);
   await readableBox(reply.locator("span"));
   expect(attach.right).toBeLessThanOrEqual(target.left);
-  expect(target.right).toBeLessThanOrEqual(send.left);
+  expect(target.right).toBeLessThanOrEqual(meter.left);
+  expect(meter.right).toBeLessThanOrEqual(send.left);
   if (page.viewportSize()!.width <= 390) {
     expect(audience.bottom).toBeLessThanOrEqual(attach.top);
   } else {
     expect(audience.left).toBeGreaterThanOrEqual(attach.right);
     expect(audience.right).toBeLessThanOrEqual(target.left);
   }
-  return { audience, attach, target, send };
+  return { audience, attach, target, meter, send };
 }
 
 async function expectExample(button: Locator, name: string) {
@@ -189,7 +213,7 @@ test.use({ hasTouch: true });
 for (const displayName of ["Discovered Claude", "Lite"]) {
   test(`#1042 role chat keeps the model picker and send controls on one line for ${displayName}`, async ({
     page,
-  }) => {
+  }, info) => {
     const server = await startE2eServer({
       pinPath: true,
       env: (base, env) => withClaudeDiscovery(base, env, displayName),
@@ -219,10 +243,70 @@ for (const displayName of ["Discovered Claude", "Lite"]) {
         const tools = page.locator(".message-tools");
         const model = tools.locator('[data-composer-picker="model"]');
         await expect(model).toHaveAccessibleName(new RegExp(displayName));
+        await page.locator(".message-body").fill("이번 주 진행 상황을 정리해 주세요.");
         for (const width of [320, 360, 390, 1280]) {
           await page.setViewportSize({ width, height: 740 });
           await expectToolbarRow(tools);
           const trigger = await readableBox(model);
+          const context = tools.locator('[data-composer-picker="context"]');
+          const meter = await readableBox(context);
+          const send = await readableBox(tools.locator("[data-composer-submit]"));
+          expect(trigger.right).toBeLessThanOrEqual(meter.left);
+          expect(meter.right).toBeLessThanOrEqual(send.left);
+          const capture = displayName === "Discovered Claude" && path === "/";
+          if (capture) {
+            await page.locator(".message-box").screenshot({
+              path: info.outputPath(`home-${width}.png`),
+              animations: "disabled",
+            });
+          }
+          if (capture && (width === 320 || width === 1280)) {
+            const attach = tools.getByRole("button", { name: /^(Attach files|파일 첨부)$/ });
+            await expect(attach).toHaveText("");
+            if (width === 320) await attach.focus();
+            else await attach.hover();
+            const hint = page.getByRole("tooltip", { name: /^(추가|Add)$/ });
+            await expect(hint).toBeVisible();
+            const tooltip = page.locator('[data-slot="tooltip-content"]');
+            await expect(tooltip).toHaveAttribute("data-side", "top");
+            await expect(tooltip).toBeInViewport({ ratio: 1 });
+            const frame = await visibleBox(page.locator(".message-box"));
+            await expect
+              .poll(() => tooltip.evaluate((el) => el.getBoundingClientRect().bottom))
+              .toBeLessThanOrEqual(frame.top);
+            await page.screenshot({
+              path: info.outputPath(
+                width === 320 ? "attach-focus-320.png" : "attach-hover-1280.png",
+              ),
+              animations: "disabled",
+            });
+            await page.keyboard.press("Escape");
+            await expect(hint).toHaveCount(0);
+          }
+          await context.click();
+          const popover = page.getByRole("dialog", { name: /컨텍스트|Context/ });
+          await expect(popover).toBeVisible();
+          await expect(popover).toBeInViewport({ ratio: 1 });
+          if (capture) {
+            await page.screenshot({
+              path: info.outputPath(`context-${width}.png`),
+              animations: "disabled",
+            });
+          }
+          await page.keyboard.press("Escape");
+          await expect(context).toBeFocused();
+          const compactIcon = model.locator(".model-compact-icon");
+          const available = await tools
+            .locator(".message-role-options")
+            .evaluate((el) => el.clientWidth);
+          if (available < 155) {
+            await expect(compactIcon).toBeVisible();
+            await expect(compactIcon).toBeInViewport({ ratio: 1 });
+            await expect(model.locator(".truncate")).toBeHidden();
+            await touchBox(model);
+            continue;
+          }
+          await expect(compactIcon).toBeHidden();
           const arrow = await model.locator(":scope > svg:last-child").boundingBox();
           if (!arrow) throw new Error("Missing model picker chevron");
           expect(trigger.right - arrow.x - arrow.width).toBeCloseTo(12);
@@ -684,7 +768,11 @@ for (const theme of ["dark", "light"] as const) {
       });
 
       await test.step("group room renders audience and reply target pills without writes", async () => {
-        await page.goto(`${server.url}/bots?room=room-release-check`);
+        await openConversation(
+          page,
+          `${server.url}/bots?room=room-release-check`,
+          "room:room-release-check",
+        );
         const audiencePill = page.getByTestId("room-audience-pill");
         const replyTargetPill = page.getByTestId("room-reply-target-pill");
         await expect(audiencePill).toBeVisible();
@@ -768,14 +856,18 @@ for (const theme of ["dark", "light"] as const) {
 
       await test.step("private request is stored in the chosen bot's own conversation", async () => {
         const bot = "/bots/bot-release-lead";
-        await page.goto(`${server.url}${bot}`);
+        await openConversation(page, `${server.url}${bot}`, "bot:bot-release-lead");
         const form = page.getByTestId("bot-run-form");
         await expect(form).toContainText("받는 봇: 릴리즈 리더");
         await capture("private-bot");
         await captureOtherSizes("private-bot", async () => {
           await form.scrollIntoViewIfNeeded();
           await visibleBox(page.getByTestId("bot-run-prompt-input"));
-          await touchBox(page.getByTestId("bot-run-submit-btn"));
+          const label = await visibleBox(form.locator(".message-tools span[title]"));
+          const meter = await touchBox(form.locator('[data-composer-picker="context"]'));
+          const send = await touchBox(page.getByTestId("bot-run-submit-btn"));
+          expect(label.right).toBeLessThanOrEqual(meter.left);
+          expect(meter.right).toBeLessThanOrEqual(send.left);
         });
         const content = "배포 일정을 정리해 줘.";
         await page.getByTestId("bot-run-prompt-input").fill(content);

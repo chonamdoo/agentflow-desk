@@ -1,0 +1,437 @@
+import type { Session, SessionCompactionPolicy, UpdateSessionRequest } from "@codeden/contracts";
+import { useMutation, useQueryClient } from "@tanstack/react-query";
+import { FoldVertical } from "lucide-react";
+import { useId, useState } from "react";
+import { toast } from "sonner";
+import { Button, Input } from "@/components/ui/design-system";
+import {
+  Dialog,
+  DialogContent,
+  DialogDescription,
+  DialogFooter,
+  DialogHeader,
+  DialogTitle,
+  DialogTrigger,
+} from "@/components/ui/dialog";
+import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
+import { usageKeys } from "@/components/usage/api";
+import {
+  SessionCostText,
+  SessionTotalTokensText,
+  useLiveSessionUsage,
+} from "@/components/usage/session-cost";
+import { useClient } from "@/lib/api";
+import { useCompactSession } from "@/lib/compact-session";
+import { compact } from "@/lib/format";
+import { useI18n } from "@/lib/i18n";
+import { useTranscriptsStore } from "@/stores/transcripts";
+
+function CompactNow({ session }: { session: Session }) {
+  const { lang } = useI18n();
+  const isKo = lang === "ko";
+  const [open, setOpen] = useState(false);
+  const reasonId = useId();
+  const action = useCompactSession(session);
+  if (!action.supported) return null;
+  const info = isKo
+    ? "다음 답변부터 대화 문맥을 다시 구성합니다. 필요한 세부 내용은 다시 알려 주세요."
+    : "Rebuild the conversation context for the next reply. You may need to repeat details from the original messages.";
+  return (
+    <Dialog open={open} onOpenChange={setOpen}>
+      <DialogTrigger asChild>
+        <Button
+          size="xs"
+          variant="outline"
+          disabled={action.blocked !== null}
+          aria-describedby={action.blocked ? reasonId : undefined}
+          title={action.blocked ?? info}
+          data-testid="compact-now"
+        >
+          <FoldVertical />{" "}
+          {action.pending
+            ? isKo
+              ? "압축 요청 중…"
+              : "Requesting…"
+            : isKo
+              ? "문맥 압축"
+              : "Compact now"}
+        </Button>
+      </DialogTrigger>
+      {action.blocked && (
+        <p id={reasonId} className="basis-full text-2xs text-muted-foreground">
+          {action.blocked}
+        </p>
+      )}
+      <DialogContent>
+        <DialogHeader>
+          <DialogTitle>
+            {isKo ? "이 대화의 문맥을 압축할까요?" : "Compact this conversation?"}
+          </DialogTitle>
+          <DialogDescription>{info}</DialogDescription>
+        </DialogHeader>
+        {action.blocked && <p role="status">{action.blocked}</p>}
+        <DialogFooter>
+          <Button type="button" variant="outline" onClick={() => setOpen(false)}>
+            {isKo ? "취소" : "Cancel"}
+          </Button>
+          <Button
+            type="button"
+            disabled={action.blocked !== null}
+            onClick={() => {
+              if (action.blocked !== null) return;
+              setOpen(false);
+              action.compact();
+            }}
+          >
+            {isKo ? "지금 압축" : "Confirm compaction"}
+          </Button>
+        </DialogFooter>
+      </DialogContent>
+    </Dialog>
+  );
+}
+
+function compactionSourceLabel(compaction: SessionCompactionPolicy, isKo: boolean): string {
+  switch (compaction.source) {
+    case "session_override":
+      return isKo ? "세션 설정" : "Session override";
+    case "session_provider_delegation":
+      return isKo ? "세션 설정 · 프로바이더 위임" : "Session override · Provider default";
+    case "user_setting":
+      return isKo ? "전역 설정 상속" : "Inherited from global";
+    case "provider_default":
+      return isKo ? "프로바이더 기본 위임" : "Provider default";
+  }
+}
+
+function parseCompactionThresholdPercent(raw: string): number | null {
+  const trimmed = raw.trim();
+  if (!/^\d+$/.test(trimmed)) return null;
+  const value = Number(trimmed);
+  if (!Number.isSafeInteger(value) || value < 1 || value > 100) return null;
+  return value;
+}
+
+function SessionCompactionControls({
+  session,
+  compaction,
+}: {
+  session: Session;
+  compaction: SessionCompactionPolicy;
+}) {
+  const client = useClient();
+  const queryClient = useQueryClient();
+  const { lang } = useI18n();
+  const isKo = lang === "ko";
+  const serverThreshold =
+    compaction.thresholdPercent !== null ? String(compaction.thresholdPercent) : "50";
+  const [draftState, setDraftState] = useState<{ base: string; value: string }>({
+    base: serverThreshold,
+    value: serverThreshold,
+  });
+  const draftPct = draftState.base === serverThreshold ? draftState.value : serverThreshold;
+
+  const updatePolicy = useMutation({
+    mutationFn: (patch: UpdateSessionRequest) => client.updateSession(session.id, patch),
+    onSuccess: async () => {
+      await Promise.all([
+        queryClient.invalidateQueries({ queryKey: usageKeys.session(session.id) }),
+        queryClient.invalidateQueries({ queryKey: ["snapshot"] }),
+      ]);
+    },
+    onError: (err) => {
+      toast.error(isKo ? "압축 정책을 저장하지 못했습니다" : "Could not update compaction policy", {
+        description: err instanceof Error ? err.message : String(err),
+      });
+    },
+  });
+
+  const parsedPct = parseCompactionThresholdPercent(draftPct);
+  const validPct = parsedPct !== null;
+  const hasSessionOverride =
+    compaction.source === "session_override" || compaction.source === "session_provider_delegation";
+
+  return (
+    <div
+      data-testid="session-compaction-controls"
+      className="flex flex-wrap items-center gap-(--s1_5u) pt-(--s1u)"
+    >
+      <Input
+        type="number"
+        min={1}
+        max={100}
+        step={1}
+        aria-label={isKo ? "세션 자동 압축 임계값(%)" : "Session auto-compact threshold (%)"}
+        data-testid="compaction-threshold-input"
+        value={draftPct}
+        onChange={(e) => setDraftState({ base: serverThreshold, value: e.target.value })}
+        disabled={updatePolicy.isPending}
+        className="h-7 w-16 px-(--s2u) py-0 text-2xs tabular-nums md:text-2xs"
+      />
+      <Button
+        type="button"
+        size="xs"
+        variant="outline"
+        data-testid="compaction-apply-custom"
+        disabled={!validPct || updatePolicy.isPending}
+        onClick={() => {
+          if (parsedPct === null) return;
+          updatePolicy.mutate({
+            autoCompactMode: "custom",
+            autoCompactThresholdPercent: parsedPct,
+          });
+        }}
+      >
+        {isKo ? "임계값 적용" : "Set %"}
+      </Button>
+      <Button
+        type="button"
+        size="xs"
+        variant="ghost"
+        data-testid="compaction-delegate-provider"
+        disabled={updatePolicy.isPending || compaction.source === "session_provider_delegation"}
+        onClick={() => updatePolicy.mutate({ autoCompactMode: "provider" })}
+      >
+        {isKo ? "프로바이더 위임" : "Provider"}
+      </Button>
+      <Button
+        type="button"
+        size="xs"
+        variant="ghost"
+        data-testid="compaction-release-override"
+        disabled={updatePolicy.isPending || !hasSessionOverride}
+        onClick={() => updatePolicy.mutate({ autoCompactMode: "inherit" })}
+      >
+        {isKo ? "해제" : "Release"}
+      </Button>
+    </div>
+  );
+}
+
+type ContextSource =
+  | { session: Session }
+  | { usageSessionId: `bot:${string}` | `room:${string}`; refreshKey: string };
+
+function useContextReading(source: ContextSource) {
+  const sessionId = "session" in source ? source.session.id : source.usageSessionId;
+  const refreshKey =
+    "session" in source ? `${source.session.model}:${source.session.status}` : source.refreshKey;
+  const liveUsage = useTranscriptsStore((s) => s.byId[sessionId]?.usage ?? null);
+  const {
+    data: sessionUsage,
+    refetch,
+    isRefetchError,
+  } = useLiveSessionUsage(sessionId, refreshKey);
+  const restContext = sessionUsage?.contextUsage;
+  const restObserved = restContext?.usageStatus === "observed" && restContext.usedTokens !== null;
+  const used =
+    liveUsage?.contextTokens ?? (restObserved ? (restContext.usedTokens ?? undefined) : undefined);
+  const restWindow =
+    restContext?.contextWindowTokens && restContext.contextWindowTokens > 0
+      ? restContext.contextWindowTokens
+      : undefined;
+  const size = restWindow ?? liveUsage?.contextWindow;
+  const hasObservedUsage = used !== undefined;
+  const rawPct =
+    hasObservedUsage && size
+      ? liveUsage?.contextTokens === undefined &&
+        restContext?.usedPercent !== null &&
+        restContext?.usedPercent !== undefined
+        ? restContext.usedPercent
+        : (used / size) * 100
+      : null;
+  const pct = rawPct !== null ? Math.min(100, rawPct) : null;
+  const pctLabel = rawPct !== null ? `${Math.round(rawPct)}%` : null;
+  const reading =
+    !hasObservedUsage && size === undefined
+      ? "—"
+      : `${hasObservedUsage ? compact(used) : "—"} / ${size ? compact(size) : "—"} tokens${pctLabel !== null ? ` · ${pctLabel}` : ""}`;
+  return {
+    sessionId,
+    session: "session" in source ? source.session : undefined,
+    refetch,
+    isRefetchError,
+    contextStale: sessionUsage?.contextStale === true,
+    hasObservedUsage,
+    pct,
+    pctLabel,
+    reading,
+    sessionUsage,
+    compaction: restContext?.compaction,
+  };
+}
+
+export function ComposerContext(source: ContextSource) {
+  const { lang } = useI18n();
+  const usage = useContextReading(source);
+  const { pct, pctLabel, reading } = usage;
+  const label = lang === "ko" ? "컨텍스트" : "Context";
+  const previous = usage.contextStale || usage.isRefetchError;
+  const description = previous
+    ? `${label} ${reading} · ${lang === "ko" ? "이전 사용량" : "Previous usage"}`
+    : `${label} ${reading}`;
+  if (!usage.session && !usage.sessionUsage?.contextUsage) return null;
+  return (
+    <Popover
+      onOpenChange={(open) => {
+        if (open && !usage.session) void usage.refetch();
+      }}
+    >
+      <PopoverTrigger asChild>
+        <Button
+          type="button"
+          size="sm"
+          variant="ghost"
+          data-composer-picker="context"
+          aria-label={description}
+          title={description}
+        >
+          <svg
+            viewBox="0 0 20 20"
+            aria-hidden="true"
+            className="size-[var(--sz-icon-lg)]"
+            fill="none"
+            strokeWidth="2.5"
+          >
+            <circle cx="10" cy="10" r="7.5" stroke="var(--line-2)" />
+            {pct !== null && (
+              <circle
+                cx="10"
+                cy="10"
+                r="7.5"
+                stroke="var(--ring)"
+                pathLength="100"
+                strokeDasharray={`${pct} 100`}
+                transform="rotate(-90 10 10)"
+              />
+            )}
+          </svg>
+          {pctLabel !== null && <span>{pctLabel}</span>}
+        </Button>
+      </PopoverTrigger>
+      <PopoverContent
+        aria-label={label}
+        side="top"
+        align="end"
+        collisionPadding={12}
+        className="max-h-(--radix-popover-content-available-height) w-(--sz-composer-panel) max-w-(--radix-popover-content-available-width) overflow-y-auto rounded-[var(--r-xl)] bg-s1 p-(--s4u)"
+      >
+        <ContextPanel usage={usage} />
+      </PopoverContent>
+    </Popover>
+  );
+}
+
+export function ContextWindow({ session }: { session: Session }) {
+  const usage = useContextReading({ session });
+  return <ContextPanel usage={usage} />;
+}
+
+function ContextPanel({ usage }: { usage: ReturnType<typeof useContextReading> }) {
+  const { lang } = useI18n();
+  const isKo = lang === "ko";
+  const { session, sessionId, hasObservedUsage, pct, reading, sessionUsage, compaction } = usage;
+  const thresholdPercent = compaction?.thresholdPercent ?? null;
+  const thresholdTokens = compaction?.thresholdTokens ?? null;
+  const hasCumulativeTotals =
+    sessionUsage !== undefined &&
+    sessionUsage.totals.turns > 0 &&
+    sessionUsage.totals.usageStatus !== "no_data";
+  return (
+    <section className="space-y-2">
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <h3 className="text-2xs font-medium tracking-wider text-muted-foreground uppercase">
+          {isKo ? "대화 문맥" : "Context window"}
+        </h3>
+        {session && <CompactNow key={session.id} session={session} />}
+      </div>
+      {usage.isRefetchError ? (
+        <p role="status" className="text-2xs text-muted-foreground">
+          {isKo
+            ? "새로고침하지 못해 이전 사용량을 표시합니다."
+            : "Could not refresh. Showing previous usage."}
+        </p>
+      ) : usage.contextStale ? (
+        <p role="status" className="text-2xs text-muted-foreground">
+          {isKo
+            ? "컨텍스트 사용량을 갱신하지 못해 마지막 값을 표시합니다."
+            : "Showing the last reported context usage."}
+        </p>
+      ) : null}
+      {pct !== null && (
+        <div className="h-1.5 overflow-hidden rounded-full bg-[var(--sunk,var(--muted))]">
+          <div
+            className="h-full rounded-full bg-primary transition-all"
+            style={{
+              width: `${pct}%`,
+              background: "var(--ring)",
+            }}
+          />
+        </div>
+      )}
+      <div className="flex justify-between gap-3 text-2xs text-muted-foreground tabular-nums">
+        <span
+          data-testid="context-window-reading"
+          data-usage-status={hasObservedUsage ? "observed" : "unknown"}
+          title={
+            pct === null
+              ? isKo
+                ? "제공자가 사용량을 아직 알려주지 않았습니다"
+                : "Not reported by the provider yet"
+              : undefined
+          }
+        >
+          {reading}
+        </span>
+        <SessionCostText sessionId={sessionId} />
+      </div>
+      {!session && hasObservedUsage && sessionUsage?.contextUsage?.remainingTokens != null && (
+        <div className="flex justify-between gap-3 text-2xs text-muted-foreground tabular-nums">
+          <span>{isKo ? "남은 토큰" : "Remaining tokens"}</span>
+          <span>{compact(sessionUsage.contextUsage.remainingTokens)}</span>
+        </div>
+      )}
+      {hasCumulativeTotals && (
+        <div className="flex items-center justify-between gap-(--s3u) text-3xs text-muted-foreground tabular-nums">
+          <span>{isKo ? "누적 토큰" : "Cumulative total"}</span>
+          <SessionTotalTokensText sessionId={sessionId} />
+        </div>
+      )}
+      {session && compaction && (
+        <div className="space-y-(--s1u) pt-(--s0_5u)">
+          {thresholdPercent !== null && (
+            <div
+              data-testid="context-compaction-policy"
+              data-compaction-source={compaction.source}
+              data-compaction-owner={compaction.owner}
+              className="text-3xs text-muted-foreground/90 tabular-nums"
+            >
+              {isKo ? "자동 압축 기준" : "Auto-compact at"} {thresholdPercent}%
+              {thresholdTokens !== null ? ` (${compact(thresholdTokens)} tokens)` : ""}
+              {compaction.wouldTrigger ? (isKo ? " · 기준 도달" : " · threshold reached") : ""}
+            </div>
+          )}
+          <div
+            data-testid="context-compaction-source"
+            data-compaction-source={compaction.source}
+            data-compaction-owner={compaction.owner}
+            className="text-3xs text-muted-foreground/80 tabular-nums"
+          >
+            {compactionSourceLabel(compaction, isKo)}
+          </div>
+          <div
+            data-testid="context-compaction-counts"
+            className="text-3xs text-muted-foreground/75 tabular-nums"
+          >
+            {isKo
+              ? `압축 횟수 · 자동 ${compaction.autoCompactCount} · 수동 ${compaction.manualCompactCount} · 합계 ${compaction.totalCompactCount}`
+              : `Compactions · Auto ${compaction.autoCompactCount} · Manual ${compaction.manualCompactCount} · Total ${compaction.totalCompactCount}`}
+          </div>
+          {!session.archivedAt && (
+            <SessionCompactionControls key={session.id} session={session} compaction={compaction} />
+          )}
+        </div>
+      )}
+    </section>
+  );
+}

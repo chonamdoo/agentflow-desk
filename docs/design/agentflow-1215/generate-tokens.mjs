@@ -57,6 +57,7 @@ if (!args.length) {
     const source = readFileSync(new URL(file, dir), "utf8");
     const shared = ["tokens.js", "theme.js"];
     if (file === "project-flow.html" || file === "wireframes.html") shared.push("project-rail.js", "composer-candidates.js");
+    if (file === "wireframes.html") shared.push("final-composer.js");
     if (shared.includes("composer-candidates.js")) {
       const embedded = [...source.matchAll(/"[\w-]+":"([A-Za-z0-9+/]{512,}={0,2})"/g)];
       const pages = [source, ...embedded.map(match => Buffer.from(match[1], "base64").toString())];

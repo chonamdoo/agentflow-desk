@@ -1922,6 +1922,7 @@ private fun BotChatComposerSlot(
             null
         },
         modelTargetId = botId,
+        usageSessionId = "bot:$botId",
         currentModel = botModel,
         selectedModel = composer.selectedModel,
         showModelPicker = canSelectModel,

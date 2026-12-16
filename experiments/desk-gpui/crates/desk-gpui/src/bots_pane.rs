@@ -81,7 +81,8 @@ use crate::media_preview::{
 use crate::model_picker::{
     ModelPickerHandlers, ModelPickerPopover, ModelSelection, PickerProvider, effort_label_ko,
     format_picker_trigger_label, normalize_selection, render_model_picker_anchored_overlay,
-    render_model_picker_fallback_overlay, render_model_picker_popover, render_model_picker_trigger,
+    render_model_picker_fallback_overlay, render_model_picker_popover,
+    render_sized_model_picker_trigger,
 };
 use crate::selectable_text::{
     ChatTextSelection, ContextMenuTarget, SelectableLinkClickHandler, SelectableText,
@@ -2553,6 +2554,9 @@ pub struct BotsPane {
     picker_providers: Vec<PickerProvider>,
     auth_needed_providers: HashSet<String>,
     model_picker_open: bool,
+    usage: crate::composer_usage::SessionUsageReading,
+    pub(crate) context_toggle_bounds: crate::composer::ContextToggleBounds,
+    context_panel_for: Option<String>,
     model_picker_tab_provider: Option<String>,
     pub model_picker_trigger_bounds: Arc<Mutex<Option<Bounds<Pixels>>>>,
     bot_model_pref_by_bot: HashMap<String, ModelSelection>,
@@ -2738,6 +2742,9 @@ impl BotsPane {
             picker_providers: Vec::new(),
             auth_needed_providers: HashSet::new(),
             model_picker_open: false,
+            usage: Default::default(),
+            context_toggle_bounds: Default::default(),
+            context_panel_for: None,
             model_picker_tab_provider: None,
             model_picker_trigger_bounds: Arc::new(Mutex::new(None)),
             bot_model_pref_by_bot: HashMap::new(),
@@ -2808,6 +2815,8 @@ impl BotsPane {
         {
             self.remote_destination = remote_destination;
             self.host_mode = host_mode;
+            self.usage = Default::default();
+            self.context_panel_for = None;
             self.connected = connected;
             cx.notify();
         }
@@ -4839,6 +4848,74 @@ impl BotsPane {
         cx.notify();
     }
 
+    pub(crate) fn usage_id(&self) -> Option<String> {
+        if !self.connected {
+            return None;
+        }
+        self.active_room_id
+            .as_ref()
+            .map(|id| format!("room:{id}"))
+            .or_else(|| self.selected_bot_id.as_ref().map(|id| format!("bot:{id}")))
+    }
+
+    pub(crate) fn apply_usage_result(
+        &mut self,
+        id: &str,
+        result: Option<desk_protocol::UsageSessionSummary>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.usage_id().as_deref() != Some(id) {
+            return;
+        }
+        let previous = self.usage.clone();
+        self.usage.refresh(id, result);
+        if self.usage != previous {
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn usage_display(&self) -> Option<crate::thread_pane::SessionContextDisplayModel> {
+        let id = self.usage_id()?;
+        let summary = self.usage.get(&id)?;
+        let usage = summary.context_usage.as_ref()?;
+        Some(
+            crate::thread_pane::build_session_context_display(usage)
+                .with_freshness(self.usage.stale),
+        )
+    }
+
+    fn usage_button(
+        &self,
+        layout: crate::composer::ComposerLayout,
+        palette: &'static ThemePalette,
+        cx: &mut Context<Self>,
+    ) -> Option<gpui::Stateful<gpui::Div>> {
+        let display = self.usage_display()?;
+        let expanded =
+            self.context_panel_for.is_some() && self.context_panel_for == self.usage_id();
+        Some(
+            layout
+                .context(
+                    display.used_percent_clamped,
+                    expanded,
+                    palette,
+                    self.context_toggle_bounds.clone(),
+                    false,
+                )
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.close_model_picker(cx);
+                    this.close_room_reply_picker(cx);
+                    let id = this.usage_id();
+                    this.context_panel_for = if this.context_panel_for == id {
+                        None
+                    } else {
+                        id
+                    };
+                    cx.notify();
+                })),
+        )
+    }
+
     pub fn active_room_id(&self) -> Option<&str> {
         self.active_room_id.as_deref()
     }
@@ -5932,6 +6009,8 @@ impl BotsPane {
     }
 
     pub(crate) fn reset_room_delivery(&mut self, cx: &mut Context<Self>) {
+        self.usage = Default::default();
+        self.context_panel_for = None;
         if self.active_room_id.is_some() {
             self.park_composer();
         }
@@ -6142,6 +6221,7 @@ impl BotsPane {
     }
 
     fn toggle_model_picker(&mut self, bot_id: &str, cx: &mut Context<Self>) {
+        self.context_panel_for = None;
         if self.model_picker_open {
             self.model_picker_open = false;
         } else {
@@ -7701,6 +7781,11 @@ impl BotsPane {
             if self.composer.is_composing() {
                 return;
             }
+            if self.context_panel_for.take().is_some() {
+                cx.notify();
+                cx.stop_propagation();
+                return;
+            }
             if self.room_reply_picker_open {
                 self.close_room_reply_picker(cx);
                 cx.stop_propagation();
@@ -8129,7 +8214,7 @@ impl gpui::Element for BotsComposerInputHook {
             self.disabled,
         );
         let line_height = px(COMPOSER_LINE_HEIGHT_PX);
-        let min_height = px(COMPOSER_LINE_HEIGHT_PX + space::both_sides(COMPOSER_PAD_Y_PX));
+        let min_height = px(crate::theme::composer_layout::TEXT_MIN);
         let layout_id = window.request_measured_layout(
             style,
             move |known_dimensions, available_space, window, _cx| {
@@ -8227,7 +8312,11 @@ impl gpui::Element for BotsComposerInputHook {
         let shared_lines = Rc::new(lines);
         let hitbox = window.insert_hitbox(bounds, HitboxBehavior::Normal);
 
-        self.pane.update(cx, |pane, _| {
+        self.pane.update(cx, |pane, cx| {
+            let old = crate::composer::ComposerLayout::from_input(pane.composer_bounds);
+            if old != crate::composer::ComposerLayout::from_input(Some(bounds)) {
+                cx.notify();
+            }
             pane.composer_bounds = Some(bounds);
             pane.composer_caret_pos = Some(caret_pos);
             pane.composer_lines = Rc::clone(&shared_lines);
@@ -8685,6 +8774,24 @@ impl Render for BotsPane {
         }
 
         root = root.child(body);
+        if self.context_panel_for != self.usage_id() {
+            self.context_panel_for = None;
+        }
+        if self.context_panel_for.is_some()
+            && let Some(bounds) = self.composer_bounds
+            && let Some(display) = self.usage_display()
+        {
+            let (card, top) = crate::composer::context_card(
+                bounds,
+                self.context_toggle_bounds.clone(),
+                &display,
+                palette,
+                window,
+                cx,
+                |pane| pane.context_panel_for = None,
+            );
+            root = root.child(crate::composer::place_context_card(bounds, top, card));
+        }
 
         if let Some(menu) = self.context_menu.clone() {
             let has_selection = self.text_selection.borrow().has_selection();
@@ -12757,6 +12864,7 @@ impl BotsPane {
         let drop_border = palette.active_border();
         let drop_bg = palette.tint_bg(palette.ember);
         let pane_for_room_remove = cx.entity().clone();
+        let layout = crate::composer::ComposerLayout::from_input(self.composer_bounds);
         let mut composer_card = render_composer_card(palette, is_focused && !disabled)
             .id("bots-room-composer-card")
             .drag_over::<ExternalPaths>(move |style, _, _, _| {
@@ -12908,6 +13016,7 @@ impl BotsPane {
             })
             .child(render_attach_button(
                 "room-attach-btn",
+                layout,
                 palette,
                 disabled,
                 move |_, cx| {
@@ -12917,13 +13026,7 @@ impl BotsPane {
                 },
             ));
 
-        let mut right_actions = div()
-            .flex_shrink_0()
-            .max_w_full()
-            .flex()
-            .flex_wrap()
-            .items_center()
-            .gap(px(space::S2_5U));
+        let mut right_actions = layout.actions();
 
         if !self.picker_providers.is_empty()
             && let Some(target_bot_id) = room_model_bot_id
@@ -12949,19 +13052,19 @@ impl BotsPane {
                             }
                         })
                     })
-                    .child(render_model_picker_trigger(
+                    .child(render_sized_model_picker_trigger(
                         "room-model-picker-btn",
                         label,
                         self.model_picker_open,
                         disabled,
                         palette,
                         trigger_bounds,
-                        move |_, _, cx| {
+                        (Some(layout), move |_, _, cx| {
                             let bid = bid_toggle.clone();
                             pane_for_toggle.update(cx, |this, cx| {
                                 this.toggle_model_picker(&bid, cx);
                             });
-                        },
+                        }),
                     ))
                     .when(
                         self.model_picker_open
@@ -12980,6 +13083,7 @@ impl BotsPane {
             );
         }
 
+        right_actions = right_actions.children(self.usage_button(layout, palette, cx));
         let show_room_stop = should_render_room_composer_stop(
             is_running,
             &current_text,
@@ -13008,6 +13112,7 @@ impl BotsPane {
                 .child(if show_room_stop {
                     let halt_room_id = room.room_id.clone();
                     render_composer_stop_button(
+                        layout,
                         "room-submit-btn",
                         palette,
                         cx.listener(move |this, _, _, _| {
@@ -13017,14 +13122,8 @@ impl BotsPane {
                     .flex_shrink_0()
                     .tooltip(build_room_hint_tooltip("대화 멈추기", palette))
                 } else {
-                    div()
-                        .id("room-submit-btn")
-                        .size(px(component_size::COMPOSER_ACTION_SIZE))
-                        .flex_shrink_0()
-                        .rounded_full()
-                        .flex()
-                        .items_center()
-                        .justify_center()
+                    layout
+                        .submit("room-submit-btn")
                         .bg(submit_style.bg)
                         .when_some(submit_style.border, |el, border_color| {
                             el.border_1().border_color(border_color)
@@ -13037,7 +13136,7 @@ impl BotsPane {
                         }))
                         .child(icon_svg(
                             IconName::ArrowUp,
-                            15.0,
+                            crate::theme::component_size::ICON_LG,
                             Hsla::from(submit_style.fg),
                         ))
                 }),
@@ -13113,13 +13212,8 @@ impl BotsPane {
         }
         let composer_card = composer_card
             .child(
-                div()
-                    .w_full()
-                    .min_w_0()
-                    .border_0()
-                    .px(px(space::S3_5U))
-                    .pt(px(space::S3U))
-                    .pb(px(space::S1U))
+                layout
+                    .field()
                     .on_scroll_wheel(cx.listener(|this, event: &ScrollWheelEvent, _, cx| {
                         let delta_y = event.delta.pixel_delta(px(COMPOSER_LINE_HEIGHT_PX)).y;
                         this.scroll_composer_by(delta_y, cx);
@@ -13139,16 +13233,8 @@ impl BotsPane {
                     }),
             )
             .child(
-                div()
-                    .w_full()
-                    .flex()
-                    .flex_wrap()
-                    .items_center()
-                    .justify_between()
-                    .gap(px(space::S2_5U))
-                    .px(px(space::S3_5U))
-                    .pt(px(space::S1_5U))
-                    .pb(px(space::S3U))
+                layout
+                    .toolbar()
                     .when_some(self.layout_probe.clone(), |el, probe| {
                         el.on_children_prepainted(move |children, _, _| {
                             if let Ok(mut map) = probe.lock() {
@@ -13595,10 +13681,11 @@ impl BotsPane {
             wrapper = wrapper.child(chips);
         }
 
+        let layout = crate::composer::ComposerLayout::from_input(self.composer_bounds);
         let pane_for_attach = cx.entity().clone();
         let mut left_hints = div()
             .flex_1()
-            .min_w(px(dim::legacy::D160))
+            .min_w(px(layout.button()))
             .max_w_full()
             .flex()
             .flex_wrap()
@@ -13606,6 +13693,7 @@ impl BotsPane {
             .gap(px(space::S1_5U))
             .child(render_attach_button(
                 "bots-attach-btn",
+                layout,
                 palette,
                 disabled,
                 move |_, cx| {
@@ -13793,13 +13881,8 @@ impl BotsPane {
 
         let card = card
             .child(
-                div()
-                    .w_full()
-                    .min_w_0()
-                    .border_0()
-                    .px(px(space::S3_5U))
-                    .pt(px(space::S3U))
-                    .pb(px(space::S1U))
+                layout
+                    .field()
                     .on_scroll_wheel(cx.listener(|this, event: &ScrollWheelEvent, _, cx| {
                         let delta_y = event.delta.pixel_delta(px(COMPOSER_LINE_HEIGHT_PX)).y;
                         this.scroll_composer_by(delta_y, cx);
@@ -13819,17 +13902,8 @@ impl BotsPane {
                     }),
             )
             .child(
-                div()
-                    .w_full()
-                    .min_w_0()
-                    .flex()
-                    .flex_wrap()
-                    .items_center()
-                    .justify_between()
-                    .gap(px(space::S2_5U))
-                    .px(px(space::S3_5U))
-                    .pt(px(space::S1_5U))
-                    .pb(px(space::S3U))
+                layout
+                    .toolbar()
                     .when_some(self.layout_probe.clone(), |el, probe| {
                         el.on_children_prepainted(move |children, _, _| {
                             if let Ok(mut map) = probe.lock() {
@@ -13844,13 +13918,8 @@ impl BotsPane {
                     })
                     .child(left_hints)
                     .child(
-                        div()
-                            .flex_shrink_0()
-                            .max_w_full()
-                            .flex()
-                            .flex_wrap()
-                            .items_center()
-                            .gap(px(space::S2_5U))
+                        layout
+                            .actions()
                             .when(!self.picker_providers.is_empty(), |d| {
                                 let bot_id_for_sel = bot.bot_id.clone();
                                 let current_sel =
@@ -13866,19 +13935,19 @@ impl BotsPane {
                                 d.child(
                                     div()
                                         .relative()
-                                        .child(render_model_picker_trigger(
+                                        .child(render_sized_model_picker_trigger(
                                             "bots-model-picker-btn",
                                             label,
                                             self.model_picker_open,
                                             disabled,
                                             palette,
                                             trigger_bounds,
-                                            move |_, _, cx| {
+                                            (Some(layout), move |_, _, cx| {
                                                 let bid = bid_toggle.clone();
                                                 pane_for_toggle.update(cx, |this, cx| {
                                                     this.toggle_model_picker(&bid, cx);
                                                 });
-                                            },
+                                            }),
                                         ))
                                         .when(
                                             self.model_picker_open
@@ -13901,6 +13970,7 @@ impl BotsPane {
                                         ),
                                 )
                             })
+                            .children(self.usage_button(layout, palette, cx))
                             .child(
                                 if should_render_bot_composer_stop(
                                     self.is_active_bot_working_turn(bot),
@@ -13909,6 +13979,7 @@ impl BotsPane {
                                 ) {
                                     let stop_bot_id = bot.bot_id.clone();
                                     render_composer_stop_button(
+                                        layout,
                                         "bots-run-submit-btn",
                                         palette,
                                         cx.listener(move |this, _, _, cx| {
@@ -13917,13 +13988,8 @@ impl BotsPane {
                                     )
                                     .flex_shrink_0()
                                 } else {
-                                    div()
-                                        .id("bots-run-submit-btn")
-                                        .size(px(space::S7U))
-                                        .rounded(px(radius::MD))
-                                        .flex()
-                                        .items_center()
-                                        .justify_center()
+                                    layout
+                                        .submit("bots-run-submit-btn")
                                         .bg(submit_bg)
                                         .hover(|s| s.shadow(palette.lift_2()))
                                         .active(|s| s.shadow(palette.lift_1()))
@@ -13934,12 +14000,8 @@ impl BotsPane {
                                             this.trigger_submit(cx);
                                         }))
                                         .child(icon_svg(
-                                            if self.busy {
-                                                IconName::ArrowUp
-                                            } else {
-                                                IconName::ChevronRight
-                                            },
-                                            15.0,
+                                            IconName::ArrowUp,
+                                            crate::theme::component_size::ICON_LG,
                                             Hsla::from(submit_fg),
                                         ))
                                 },

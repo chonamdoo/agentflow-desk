@@ -431,15 +431,48 @@ pub fn render_model_picker_trigger(
     trigger_bounds: Arc<Mutex<Option<Bounds<Pixels>>>>,
     on_click: impl Fn(&ClickEvent, &mut gpui::Window, &mut gpui::App) + 'static,
 ) -> Div {
+    render_sized_model_picker_trigger(
+        id,
+        label,
+        open,
+        disabled,
+        palette,
+        trigger_bounds,
+        (None, on_click),
+    )
+}
+
+pub(crate) fn render_sized_model_picker_trigger(
+    id: impl Into<SharedString>,
+    label: String,
+    open: bool,
+    disabled: bool,
+    palette: &'static ThemePalette,
+    trigger_bounds: Arc<Mutex<Option<Bounds<Pixels>>>>,
+    (layout, on_click): (
+        Option<crate::composer::ComposerLayout>,
+        impl Fn(&ClickEvent, &mut gpui::Window, &mut gpui::App) + 'static,
+    ),
+) -> Div {
     let id_shared: SharedString = id.into();
     let tb_canvas = trigger_bounds;
-    div().child(
+    let compact = layout.is_some_and(|l| !l.full);
+    let icon_only = layout.is_some_and(|l| !l.model);
+    div().min_w_0().max_w_full().child(
         div()
             .id(id_shared)
             .relative()
-            .h(px(space::legacy::PX30))
+            .h(px(layout.map_or(
+                crate::theme::component_size::CONTROL_SM + space::S0_5U,
+                |l| l.button(),
+            )))
             .pl(px(space::S2_5U))
             .pr(px(space::S3U))
+            .when(compact, |d| d.px(px(space::S1_5U)))
+            .when(icon_only, |d| {
+                d.w(px(crate::theme::composer_layout::COMPACT_SEND))
+                    .justify_center()
+            })
             .rounded(px(radius::MD))
             .flex()
             .items_center()
@@ -455,6 +488,18 @@ pub fn render_model_picker_trigger(
                 palette.active_border()
             } else {
                 rgba(palette.line2)
+            })
+            .when(layout.is_some(), |d| {
+                d.bg(if open {
+                    rgb(palette.s3)
+                } else {
+                    rgb(palette.s1)
+                })
+                .border_0()
+                .tooltip(crate::bots_pane::build_room_hint_tooltip(
+                    label.clone(),
+                    palette,
+                ))
             })
             .text_size(px(type_scale::legacy::T11_5))
             .font_weight(FontWeight::MEDIUM)
@@ -481,22 +526,39 @@ pub fn render_model_picker_trigger(
                 .absolute()
                 .inset_0(),
             )
-            .child(
-                div()
-                    .max_w(px(space::S8U
-                        + space::S8U
-                        + space::S8U
-                        + space::S8U
-                        + space::S4U
-                        + space::S0_5U))
-                    .truncate()
-                    .child(label),
-            )
-            .child(icon_svg(
-                IconName::ChevronDown,
-                12.0,
-                Hsla::from(rgb(if disabled { palette.fg4 } else { palette.fg3 })),
-            )),
+            .when(icon_only, |d| {
+                d.child(icon_svg(
+                    IconName::Settings,
+                    crate::theme::component_size::ICON_LG,
+                    Hsla::from(rgb(if disabled { palette.fg4 } else { palette.fg2 })),
+                ))
+            })
+            .when(!icon_only, |d| {
+                d.child(
+                    div()
+                        .min_w_0()
+                        .max_w(px(space::S8U
+                            + space::S8U
+                            + space::S8U
+                            + space::S8U
+                            + space::S4U
+                            + space::S0_5U))
+                        .when(compact, |d| {
+                            d.max_w(px(if layout.is_some_and(|l| l.percent) {
+                                space::S9U + space::S8U
+                            } else {
+                                space::S9U
+                            }))
+                        })
+                        .truncate()
+                        .child(label),
+                )
+                .child(icon_svg(
+                    IconName::ChevronDown,
+                    12.0,
+                    Hsla::from(rgb(if disabled { palette.fg4 } else { palette.fg3 })),
+                ))
+            }),
     )
 }
 

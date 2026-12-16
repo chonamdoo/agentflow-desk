@@ -3,6 +3,30 @@ import AgentFlowDomain
 import SwiftUI
 
 enum ComposerModelFormatters {
+    static func activeModelWithEfforts(selection: ComposerModel?, models: [ComposerModel]?) -> ComposerModel? {
+        guard let selection else { return nil }
+        if let matched = models?.first(where: { ComposerModelFormatters.matchesModel(selection, $0) }) {
+            let validEffort = selection.effort.flatMap { candidate in
+                matched.efforts.contains(where: { $0.caseInsensitiveCompare(candidate) == .orderedSame })
+                    ? candidate
+                    : nil
+            }
+            let hydrated = ComposerModel(
+                accountId: matched.accountId,
+                provider: matched.provider,
+                model: matched.model,
+                label: matched.label,
+                providerLabel: matched.providerLabel,
+                efforts: matched.efforts,
+                defaultEffort: matched.defaultEffort,
+                effort: validEffort,
+                clearEffort: selection.clearEffort
+            )
+            return hydrated.efforts.isEmpty ? nil : hydrated
+        }
+        return selection.efforts.isEmpty ? nil : selection
+    }
+
     static func providerDisplayName(_ provider: String, providerLabel: String? = nil) -> String {
         if let serverLabel = providerLabel?.trimmingCharacters(in: .whitespacesAndNewlines),
            !serverLabel.isEmpty {
@@ -181,6 +205,8 @@ struct ComposerModelPicker: View {
     let target: ComposerModelTarget
     let currentModel: String?
     @Binding var selection: ComposerModel?
+    var compact = false
+    var showEffort = true
 
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.isEnabled) private var isEnabled
@@ -197,15 +223,25 @@ struct ComposerModelPicker: View {
                 error = nil
                 presented = true
             } label: {
-                ComposerModelChipLabel(title: chipTitle, isDisabled: !isEnabled)
-                    .contentShape(Capsule(style: .continuous))
+                if compact {
+                    Image(systemName: "slider.horizontal.3")
+                        .frame(
+                            width: AgentFlowComponentSize.composerCompactButton,
+                            height: AgentFlowComponentSize.composerCompactButton
+                        )
+                        .contentShape(Rectangle())
+                } else {
+                    ComposerModelChipLabel(title: chipTitle, isDisabled: !isEnabled)
+                        .contentShape(Capsule(style: .continuous))
+                }
             }
             .buttonStyle(TactilePillButtonStyle())
             .accessibilityLabel("대화 모델")
             .accessibilityValue(chipTitle)
+            .accessibilityHint(!showEffort && selection?.efforts.isEmpty == false ? "모델과 추론 강도를 선택합니다" : "모델을 선택합니다")
             .accessibilityIdentifier("composer-model-chip")
 
-            if let activeSelection = selection, !activeSelection.efforts.isEmpty {
+            if showEffort, let activeSelection = selection, !activeSelection.efforts.isEmpty {
                 let effortTitle = ComposerModelFormatters.effortLabelKo(activeSelection.effort)
                 Button {
                     effortPresented = true
@@ -279,30 +315,6 @@ private struct ComposerModelSheet: View {
     let error: String?
     let onClose: () -> Void
 
-    private var activeModelWithEfforts: ComposerModel? {
-        guard let selection else { return nil }
-        if let matched = models?.first(where: { ComposerModelFormatters.matchesModel(selection, $0) }) {
-            let validEffort = selection.effort.flatMap { candidate in
-                matched.efforts.contains(where: { $0.caseInsensitiveCompare(candidate) == .orderedSame })
-                    ? candidate
-                    : nil
-            }
-            let hydrated = ComposerModel(
-                accountId: matched.accountId,
-                provider: matched.provider,
-                model: matched.model,
-                label: matched.label,
-                providerLabel: matched.providerLabel,
-                efforts: matched.efforts,
-                defaultEffort: matched.defaultEffort,
-                effort: validEffort,
-                clearEffort: selection.clearEffort
-            )
-            return hydrated.efforts.isEmpty ? nil : hydrated
-        }
-        return selection.efforts.isEmpty ? nil : selection
-    }
-
     var body: some View {
         let palette = AgentFlowPalette.resolved(for: colorScheme)
 
@@ -313,7 +325,7 @@ private struct ComposerModelSheet: View {
                         RefusalNoticeBanner(title: "모델 목록을 불러오지 못했습니다", detail: error)
                     }
 
-                    if let active = activeModelWithEfforts {
+                    if let active = ComposerModelFormatters.activeModelWithEfforts(selection: selection, models: models) {
                         effortSection(active: active, palette: palette)
                     }
 
@@ -450,7 +462,7 @@ private struct ComposerModelSheet: View {
                                     Capsule(style: .continuous)
                                         .strokeBorder(isSelected ? palette.action : palette.line2, lineWidth: AgentFlowBorder.hairline)
                                 )
-                                .frame(minHeight: 44)
+                                .frame(minHeight: ComposerLayoutMetrics.buttonTouchTarget)
                                 .contentShape(Capsule(style: .continuous))
                         }
                         .buttonStyle(TactilePillButtonStyle())

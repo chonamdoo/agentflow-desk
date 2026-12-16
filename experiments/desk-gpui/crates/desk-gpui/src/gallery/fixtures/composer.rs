@@ -100,8 +100,15 @@ fn build_view(
             attachments.len(),
             buf.text().chars().count()
         );
-        let attach_btn =
-            render_attach_button("gallery-composer-attach", palette, disabled, |_, _| {});
+        let attach_btn = render_attach_button(
+            "gallery-composer-attach",
+            crate::composer::ComposerLayout::for_width(
+                crate::theme::thread_layout::READING_MAX_WIDTH_PX,
+            ),
+            palette,
+            disabled,
+            |_, _| {},
+        );
         let footer = div()
             .w_full()
             .flex()

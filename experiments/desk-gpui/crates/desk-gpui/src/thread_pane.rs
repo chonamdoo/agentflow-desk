@@ -60,7 +60,8 @@ use crate::media_preview::{
 use crate::model_picker::{
     ModelPickerHandlers, ModelPickerPopover, ModelSelection, PickerProvider,
     format_picker_trigger_label, normalize_selection, render_model_picker_anchored_overlay,
-    render_model_picker_fallback_overlay, render_model_picker_popover, render_model_picker_trigger,
+    render_model_picker_fallback_overlay, render_model_picker_popover,
+    render_sized_model_picker_trigger,
 };
 use crate::selectable_text::{
     ChatTextSelection, ContextMenuTarget, SelectableLinkClickHandler, SelectableText,
@@ -101,7 +102,7 @@ const THREAD_COMPOSER_FONT_SIZE_PX: f32 = type_scale::BODY;
 const THREAD_COMPOSER_LINE_HEIGHT_PX: f32 = type_scale::LH_BODY;
 const THREAD_COMPOSER_PAD_X_PX: f32 = 0.0;
 const THREAD_COMPOSER_PAD_Y_PX: f32 = space::S1_5U;
-const THREAD_COMPOSER_MIN_HEIGHT_PX: f32 = space::S8U - space::S2U;
+const THREAD_COMPOSER_MIN_HEIGHT_PX: f32 = crate::theme::composer_layout::TEXT_MIN;
 
 actions!(
     desk_thread,
@@ -1947,7 +1948,9 @@ pub struct ThreadPane {
     pub workspace_root: Option<PathBuf>,
     pub session_context_tokens: Option<u64>,
     pub session_context_usage: Option<SessionContextUsageSummary>,
+    session_usage_stale: bool,
     pub context_panel_expanded: bool,
+    context_toggle_bounds: Arc<Mutex<Option<Bounds<Pixels>>>>,
     pub compaction_policy_pending: bool,
     pub compaction_threshold_draft_percent: Option<u8>,
     compact_suggestion_dismissed_sessions: std::collections::VecDeque<String>,
@@ -2129,7 +2132,9 @@ impl ThreadPane {
             workspace_root: None,
             session_context_tokens: None,
             session_context_usage: None,
+            session_usage_stale: false,
             context_panel_expanded: false,
+            context_toggle_bounds: Arc::new(Mutex::new(None)),
             compaction_policy_pending: false,
             compaction_threshold_draft_percent: None,
             compact_suggestion_dismissed_sessions: std::collections::VecDeque::new(),
@@ -2670,9 +2675,11 @@ impl ThreadPane {
         &mut self,
         tokens: Option<u64>,
         context_usage: Option<SessionContextUsageSummary>,
+        stale: bool,
         cx: &mut Context<Self>,
     ) {
-        let mut changed = false;
+        let mut changed = self.session_usage_stale != stale;
+        self.session_usage_stale = stale;
         if self.session_context_tokens != tokens {
             self.session_context_tokens = tokens;
             changed = true;
@@ -2798,250 +2805,117 @@ impl ThreadPane {
         }
     }
 
-    fn render_context_compaction_bar(
+    fn context_popup(
         &self,
-        palette: &ThemePalette,
+        palette: &'static ThemePalette,
+        window: &Window,
         cx: &mut Context<Self>,
-    ) -> Option<Div> {
-        if self.new_task_draft || self.session_id.is_none() {
+    ) -> Option<gpui::AnyElement> {
+        if !self.context_panel_expanded || self.new_task_draft || self.session_id.is_none() {
             return None;
         }
-        let ctx = self.session_context_usage.as_ref()?;
-        let display = build_session_context_display(ctx);
+        let usage = self.session_context_usage.as_ref()?;
+        let display = build_session_context_display(usage).with_freshness(self.session_usage_stale);
         let is_archived = self.is_session_archived();
         let is_pending = self.compaction_policy_pending;
-        let is_expanded = self.context_panel_expanded;
         let draft_pct = self
             .compaction_threshold_draft_percent
-            .or(ctx.compaction.threshold_percent)
+            .or(usage.compaction.threshold_percent)
             .unwrap_or(50);
-        let source_tone = match ctx.compaction.source.as_str() {
-            "session_override" => StatusTone::Running,
-            "session_provider_delegation" => StatusTone::Needs,
-            "user_setting" => StatusTone::Done,
-            _ => StatusTone::Idle,
-        };
-        let source_badge = status_badge(
+        let bounds = self.composer_bounds?;
+        let (mut card, top) = crate::composer::context_card(
+            bounds,
+            self.context_toggle_bounds.clone(),
+            &display,
             palette,
-            StatusBadgeSpec {
-                glyph: "●",
-                label: display.source_label,
-                tone: source_tone,
-            },
+            window,
+            cx,
+            |pane| pane.context_panel_expanded = false,
         );
-
-        let mut header_left = div()
-            .flex_1()
-            .min_w_0()
-            .flex()
-            .flex_wrap()
-            .items_center()
-            .gap(px(space::S1_5U))
-            .child(
-                div()
-                    .text_size(px(type_scale::XS2))
-                    .line_height(px(type_scale::LH_XS2))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(rgb(palette.fg))
-                    .child("컨텍스트"),
-            )
-            .child(
-                div()
-                    .id("thread-context-usage-reading")
-                    .text_size(px(type_scale::XS2))
-                    .line_height(px(type_scale::LH_XS2))
-                    .text_color(rgb(palette.fg2))
-                    .child(display.usage_summary.clone()),
-            );
-        if let Some(model_label) = display.model_label.as_ref() {
-            header_left = header_left.child(render_mono_tag_chip(model_label.clone(), palette));
-        }
-        header_left = header_left.child(source_badge);
-
-        let toggle_label = if is_expanded {
-            "접기"
-        } else {
-            "정책 설정"
-        };
-        let header_right = div()
-            .flex_shrink_0()
-            .flex()
-            .items_center()
-            .gap(px(space::S1_5U))
-            .child(
-                div()
-                    .id("thread-context-compaction-counts")
-                    .text_size(px(type_scale::XS3))
-                    .line_height(px(type_scale::LH_XS3))
-                    .text_color(rgb(palette.fg3))
-                    .child(display.counts_summary.clone()),
-            )
-            .child(
-                render_secondary_button("thread-context-toggle", toggle_label, palette).on_click(
-                    cx.listener(|this, _, _, cx| {
-                        this.context_panel_expanded = !this.context_panel_expanded;
-                        cx.notify();
+        if !is_archived {
+            let mut preset_row = div()
+                .flex_shrink_0()
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .gap(px(space::S1U));
+            for pct in [10u8, 25, 40, 50, 75, 85] {
+                let active = draft_pct == pct;
+                preset_row = preset_row.child(
+                    render_pill_toggle_button(
+                        ("thread-compaction-preset", u32::from(pct)),
+                        format!("{pct}%"),
+                        active,
+                        palette,
+                    )
+                    .when(!is_pending, |el| {
+                        el.on_click(cx.listener(move |this, _, _, cx| {
+                            this.compaction_threshold_draft_percent = Some(pct);
+                            cx.notify();
+                        }))
                     }),
-                ),
-            );
-
-        let mut card = div()
-            .id("thread-context-compaction-card")
-            .w_full()
-            .mt(px(space::S1_5U))
-            .px(px(space::S3U))
-            .py(px(space::S2U))
-            .rounded(px(radius::MD))
-            .bg(rgb(palette.s1))
-            .border_1()
-            .border_color(rgba(palette.line))
-            .flex()
-            .flex_col()
-            .gap(px(space::S1_5U))
-            .child(
-                render_wrap_row_between()
-                    .child(header_left)
-                    .child(header_right),
-            );
-
-        if is_expanded {
-            if let Some(pct) = display.used_percent_clamped {
-                let fill_color = if pct >= 85.0 {
-                    palette.failed
-                } else if pct >= 65.0 {
-                    palette.needs
-                } else {
-                    palette.done
-                };
-                card = card.child(
-                    div()
-                        .w_full()
-                        .h(px(space::S1_5U))
-                        .rounded(px(radius::PILL))
-                        .bg(rgb(palette.sunk))
-                        .overflow_hidden()
-                        .child(
-                            div()
-                                .h_full()
-                                .rounded(px(radius::PILL))
-                                .bg(rgb(fill_color))
-                                .w(gpui::relative(pct / 100.0)),
-                        ),
                 );
             }
 
-            let owner_line = format!(
-                "주체: {} · 출처: {} · {}",
-                display.owner_label, display.source_label, display.policy_summary
-            );
-            card = card
+            let mut actions_row = div()
+                .flex_shrink_0()
+                .flex()
+                .flex_wrap()
+                .items_center()
+                .gap(px(space::S1_5U))
                 .child(
-                    div()
-                        .id("thread-context-policy-summary")
-                        .text_size(px(type_scale::XS3))
-                        .line_height(px(type_scale::LH_XS3))
-                        .text_color(rgb(palette.fg2))
-                        .child(owner_line),
+                    render_secondary_button(
+                        "thread-compaction-apply-custom",
+                        format!("{draft_pct}% 적용"),
+                        palette,
+                    )
+                    .when(!is_pending, |el| {
+                        el.on_click(cx.listener(move |this, _, _, cx| {
+                            this.apply_session_compaction_custom_percent(draft_pct, cx);
+                        }))
+                    }),
                 )
                 .child(
-                    div()
-                        .id("thread-context-counts-detail")
-                        .text_size(px(type_scale::XS3))
-                        .line_height(px(type_scale::LH_XS3))
-                        .text_color(rgb(palette.fg3))
-                        .child(format!(
-                            "{} (임계값 표시와 실제 압축 실행 횟수는 분리 집계)",
-                            display.counts_summary
-                        )),
-                );
-
-            if !is_archived {
-                let mut preset_row = div().flex().flex_wrap().items_center().gap(px(space::S1U));
-                for pct in [10u8, 25, 40, 50, 75, 85] {
-                    let active = draft_pct == pct;
-                    preset_row = preset_row.child(
-                        render_pill_toggle_button(
-                            ("thread-compaction-preset", u32::from(pct)),
-                            format!("{pct}%"),
-                            active,
-                            palette,
-                        )
-                        .when(!is_pending, |el| {
-                            el.on_click(cx.listener(move |this, _, _, cx| {
-                                this.compaction_threshold_draft_percent = Some(pct);
-                                cx.notify();
+                    render_secondary_button(
+                        "thread-compaction-delegate-provider",
+                        "프로바이더 위임",
+                        palette,
+                    )
+                    .when(
+                        !is_pending && !display.is_provider_delegated,
+                        |el| {
+                            el.on_click(cx.listener(|this, _, _, cx| {
+                                this.delegate_session_compaction_to_provider(cx);
                             }))
-                        }),
-                    );
-                }
-
-                let mut actions_row = div()
-                    .flex()
-                    .flex_wrap()
-                    .items_center()
-                    .gap(px(space::S1_5U))
-                    .child(
-                        render_secondary_button(
-                            "thread-compaction-apply-custom",
-                            format!("{draft_pct}% 적용"),
-                            palette,
-                        )
-                        .when(!is_pending, |el| {
-                            el.on_click(cx.listener(move |this, _, _, cx| {
-                                this.apply_session_compaction_custom_percent(draft_pct, cx);
-                            }))
-                        }),
+                        },
+                    ),
+                )
+                .child(
+                    render_secondary_button(
+                        "thread-compaction-release-override",
+                        "해제 (상속)",
+                        palette,
                     )
-                    .child(
-                        render_secondary_button(
-                            "thread-compaction-delegate-provider",
-                            "프로바이더 위임",
-                            palette,
-                        )
-                        .when(
-                            !is_pending && !display.is_provider_delegated,
-                            |el| {
-                                el.on_click(cx.listener(|this, _, _, cx| {
-                                    this.delegate_session_compaction_to_provider(cx);
-                                }))
-                            },
-                        ),
-                    )
-                    .child(
-                        render_secondary_button(
-                            "thread-compaction-release-override",
-                            "해제 (상속)",
-                            palette,
-                        )
-                        .when(
-                            !is_pending && display.can_release_override,
-                            |el| {
-                                el.on_click(cx.listener(|this, _, _, cx| {
-                                    this.release_session_compaction_override(cx);
-                                }))
-                            },
-                        ),
-                    )
-                    .child(
-                        render_secondary_button(
-                            "thread-compaction-compact-now",
-                            "지금 압축",
-                            palette,
-                        )
+                    .when(!is_pending && display.can_release_override, |el| {
+                        el.on_click(cx.listener(|this, _, _, cx| {
+                            this.release_session_compaction_override(cx);
+                        }))
+                    }),
+                )
+                .child(
+                    render_secondary_button("thread-compaction-compact-now", "지금 압축", palette)
                         .when(!is_pending, |el| {
                             el.on_click(cx.listener(|this, _, _, cx| {
                                 this.trigger_manual_compact(cx);
                             }))
                         }),
-                    );
-                if is_pending {
-                    actions_row = actions_row.child(render_mono_tag_chip("저장 중…", palette));
-                }
-                card = card.child(preset_row).child(actions_row);
+                );
+            if is_pending {
+                actions_row = actions_row.child(render_mono_tag_chip("저장 중…", palette));
             }
+            card = card.child(preset_row).child(actions_row);
         }
-
-        Some(centered_reading_row(card).flex_shrink_0())
+        Some(crate::composer::place_context_card(bounds, top, card))
     }
 
     pub fn dismiss_compact_suggestion(&mut self, cx: &mut Context<Self>) {
@@ -3453,6 +3327,7 @@ impl ThreadPane {
     }
 
     fn toggle_model_picker(&mut self, cx: &mut Context<Self>) {
+        self.context_panel_expanded = false;
         self.model_picker.toggle();
         cx.notify();
     }
@@ -4961,6 +4836,12 @@ impl ThreadPane {
     }
 
     fn on_key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        if event.keystroke.key == "escape" && self.context_panel_expanded {
+            self.context_panel_expanded = false;
+            cx.stop_propagation();
+            cx.notify();
+            return;
+        }
         let ks = &event.keystroke;
         if !self.focus_handle.is_focused(window) && ks.key != "tab" {
             return;
@@ -5655,7 +5536,11 @@ impl gpui::Element for ComposerInputHook {
         let shared_lines = Rc::new(lines);
         let hitbox = window.insert_hitbox(bounds, HitboxBehavior::Normal);
 
-        self.pane.update(cx, |pane, _| {
+        self.pane.update(cx, |pane, cx| {
+            let old = crate::composer::ComposerLayout::from_input(pane.composer_bounds);
+            if old != crate::composer::ComposerLayout::from_input(Some(bounds)) {
+                cx.notify();
+            }
             pane.composer_bounds = Some(bounds);
             pane.composer_caret_pos = Some(caret_pos);
             pane.composer_lines = Rc::clone(&shared_lines);
@@ -6923,10 +6808,6 @@ impl Render for ThreadPane {
             root = root.child(work_items_bar);
         }
 
-        if let Some(context_bar) = self.render_context_compaction_bar(palette, cx) {
-            root = root.child(context_bar);
-        }
-
         let now_ms = thread_now_epoch_ms();
         if !self.is_session_archived()
             && let Some(recovery) = self.recovery.resumable_session.clone()
@@ -7429,6 +7310,7 @@ impl Render for ThreadPane {
 
         let drop_border = palette.active_border();
         let drop_bg = palette.tint_bg(palette.ember);
+        let layout = crate::composer::ComposerLayout::from_input(self.composer_bounds);
         let pane_for_attach = cx.entity().clone();
         let pane_for_remove = cx.entity().clone();
         let mut composer_card = render_composer_card(palette, composer_focused)
@@ -7477,13 +7359,7 @@ impl Render for ThreadPane {
                 )
             })
             .child(
-                div()
-                    .w_full()
-                    .min_w_0()
-                    .border_0()
-                    .px(px(space::S3_5U))
-                    .pt(px(space::S3U))
-                    .pb(px(space::S1U))
+                layout.field()
                     .when_some(self.layout_probe.clone(), |el, probe| {
                         el.on_children_prepainted(move |children, _, _| {
                             if let Ok(mut map) = probe.lock()
@@ -7522,17 +7398,7 @@ impl Render for ThreadPane {
                     }),
             )
             .child(
-                div()
-                    .w_full()
-                    .min_w_0()
-                    .flex()
-                    .flex_wrap()
-                    .items_center()
-                    .justify_between()
-                    .gap(px(space::S2_5U))
-                    .px(px(space::S3_5U))
-                    .pt(px(space::S1_5U))
-                    .pb(px(space::S3U))
+                layout.toolbar()
                     .when_some(self.layout_probe.clone(), |el, probe| {
                         el.on_children_prepainted(move |children, _, _| {
                             if let Ok(mut map) = probe.lock() {
@@ -7548,14 +7414,14 @@ impl Render for ThreadPane {
                     .child(
                         div()
                             .flex_1()
-                            .min_w(px(dim::legacy::D140))
+                            .min_w(px(layout.button()))
                             .max_w_full()
                             .flex()
                             .flex_wrap()
                             .items_center()
                             .gap(px(space::S1_5U))
                             .child(render_attach_button(
-                                "thread-attach-btn",
+                                "thread-attach-btn", layout,
                                 palette,
                                 false,
                                 move |_, cx| {
@@ -7566,14 +7432,7 @@ impl Render for ThreadPane {
                             )),
                     )
                     .child(
-                        div()
-                            .flex_shrink_0()
-                            .max_w_full()
-                            .flex()
-                            .flex_wrap()
-                            .items_center()
-                            .gap(px(space::S2_5U))
-                            .when_some(self.layout_probe.clone(), |el, probe| {
+                        layout.actions().when_some(self.layout_probe.clone(), |el, probe| {
                                 el.on_children_prepainted(move |children, _, _| {
                                     if let Ok(mut map) = probe.lock()
                                         && let Some(b) = children.last().copied()
@@ -7617,18 +7476,17 @@ impl Render for ThreadPane {
                                     d.child(
                                         div()
                                             .relative()
-                                            .child(render_model_picker_trigger(
+                                            .child(render_sized_model_picker_trigger(
                                                 "thread-model-picker-btn",
                                                 label,
                                                 self.model_picker.model_picker_open,
                                                 false,
                                                 palette,
                                                 trigger_bounds,
-                                                move |_, _, cx| {
+                                                (Some(layout),move |_, _, cx| {
                                                     pane_for_picker.update(cx, |this, cx| {
                                                         this.toggle_model_picker(cx);
-                                                    });
-                                                },
+                                                    });}),
                                             ))
                                             .when(
                                                 self.model_picker.model_picker_open
@@ -7656,6 +7514,20 @@ impl Render for ThreadPane {
                                     )
                                 },
                             )
+                            .when(!self.new_task_draft && self.session_id.is_some(), |d| {
+                                d.when_some(self.session_context_usage.as_ref(), |d, usage| {
+                                    let pct = build_session_context_display(usage).used_percent_clamped;
+                                    let toggle = self.context_toggle_bounds.clone();
+                                    d.child(
+                                        layout.context(pct, self.context_panel_expanded, palette, toggle, true)
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.close_model_picker(cx);
+                                                this.context_panel_expanded = !this.context_panel_expanded;
+                                                cx.notify();
+                                            })),
+                                    )
+                                })
+                            })
                             .child(
                                 if should_render_thread_composer_stop(
                                     lookup,
@@ -7664,6 +7536,7 @@ impl Render for ThreadPane {
                                     !self.pending_attachments.is_empty(),
                                 ) {
                                     render_composer_stop_button(
+                                        layout,
                                         "thread-send-btn",
                                         palette,
                                         cx.listener(|this, _, _, cx| {
@@ -7672,14 +7545,7 @@ impl Render for ThreadPane {
                                     )
                                     .flex_shrink_0()
                                 } else {
-                                    div()
-                                        .id("thread-send-btn")
-                                        .size(px(space::S7U))
-                                        .flex_shrink_0()
-                                        .rounded(px(radius::MD))
-                                        .flex()
-                                        .items_center()
-                                        .justify_center()
+                                    layout.submit("thread-send-btn")
                                         .bg(send_bg)
                                         .hover(|s| s.shadow(palette.lift_2()))
                                         .active(|s| s.shadow(palette.lift_1()))
@@ -7689,14 +7555,7 @@ impl Render for ThreadPane {
                                             this.trigger_send(cx);
                                         }))
                                         .child(icon_svg(
-                                            if lookup {
-                                                IconName::Search
-                                            } else if self.sending() {
-                                                IconName::ArrowUp
-                                            } else {
-                                                IconName::ChevronRight
-                                            },
-                                            15.0,
+                                            if lookup { IconName::Search } else {IconName::ArrowUp},crate::theme::component_size::ICON_LG,
                                             Hsla::from(send_fg),
                                         ))
                                 },
@@ -7945,6 +7804,9 @@ impl Render for ThreadPane {
                 )),
         );
 
+        if let Some(popup) = self.context_popup(palette, window, cx) {
+            out = out.child(popup);
+        }
         if let Some(menu) = self.context_menu.clone() {
             let has_selection = self.text_selection.borrow().has_selection();
             let pane_entity = cx.entity().clone();
@@ -9286,6 +9148,7 @@ fn update_thread_list<'a>(
 }
 
 pub(crate) fn render_composer_stop_button<F>(
+    layout: crate::composer::ComposerLayout,
     id: &'static str,
     palette: &'static ThemePalette,
     on_click: F,
@@ -9297,13 +9160,8 @@ where
         ThemeMode::Dark => (rgb(palette.s3), rgba(palette.line2), rgb(palette.fg)),
         ThemeMode::Light => (rgb(palette.fg), rgb(palette.fg), rgb(palette.action_fg)),
     };
-    div()
-        .id(id)
-        .size(px(component_size::COMPOSER_ACTION_SIZE))
-        .rounded_full()
-        .flex()
-        .items_center()
-        .justify_center()
+    layout
+        .submit(id)
         .bg(bg)
         .border_1()
         .border_color(border)
@@ -10479,6 +10337,15 @@ pub struct SessionContextDisplayModel {
     pub is_provider_delegated: bool,
 }
 
+impl SessionContextDisplayModel {
+    pub(crate) fn with_freshness(mut self, stale: bool) -> Self {
+        if stale {
+            self.usage_summary = format!("갱신 실패 · 이전 사용량\n{}", self.usage_summary);
+        }
+        self
+    }
+}
+
 pub fn format_compact_token_count(tokens: i64) -> String {
     let clamped = tokens.max(0);
     if clamped >= 1_000_000 {
@@ -10704,6 +10571,25 @@ fn thread_now_epoch_ms() -> u64 {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn context_popup_only_exempts_its_own_toggle_from_outside_clicks() {
+        let bounds = Bounds::new(
+            gpui::point(px(150.), px(300.)),
+            gpui::size(px(40.), px(40.)),
+        );
+        assert!(crate::composer::context_toggle_hit(
+            Some(bounds),
+            bounds.center()
+        ));
+        for (x, y) in [(100., 320.), (160., 280.), (210., 320.), (150., 370.)] {
+            assert!(!crate::composer::context_toggle_hit(
+                Some(bounds),
+                gpui::point(px(x), px(y))
+            ));
+        }
+        assert!(!crate::composer::context_toggle_hit(None, bounds.center()));
+    }
+
     use super::*;
     use crate::genui_view::parse_inline_a2ui_block;
 

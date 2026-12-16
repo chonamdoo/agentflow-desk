@@ -56,7 +56,7 @@ async function createBot(page: Page, displayName: string, role: string): Promise
 
 test("web #1042 visual parity: desktop bar/statusbar/starter/session metrics and mobile composer CSS cascade", async ({
   page,
-}) => {
+}, info) => {
   const projectId = await authenticateAndSetup(page);
   const created = await api<{ status: string; sessionId: string }>(page, "POST", "/sessions", {
     projectId,
@@ -94,7 +94,18 @@ test("web #1042 visual parity: desktop bar/statusbar/starter/session metrics and
   expect(desktopMetrics.barFontSize).toBe("14px");
   expect(desktopMetrics.footerGap).toBe("8px");
   expect(desktopMetrics.starterJustify).toBe("flex-start");
-  expect(desktopMetrics.starterTextareaHeight).toBe(76);
+  expect(desktopMetrics.starterTextareaHeight).toBe(38);
+  const frame = page.locator(".message-box").first();
+  const add = frame.locator("button.message-attach");
+  const submit = frame.locator("button[data-composer-submit]");
+  await expect(frame).toHaveCSS("width", "780px");
+  await expect(frame).toHaveCSS("min-height", "108px");
+  await expect(frame).toHaveCSS("border-radius", "16px");
+  for (const control of [add, submit]) {
+    await expect(control).toHaveCSS("width", "36px");
+    await expect(control).toHaveCSS("height", "36px");
+  }
+  await frame.screenshot({ path: info.outputPath("desktop-initial.png"), animations: "disabled" });
 
   await page.goto(`${env("CODEDEN_E2E_URL")}/sessions/${created.sessionId}`, {
     waitUntil: "networkidle",
@@ -103,12 +114,23 @@ test("web #1042 visual parity: desktop bar/statusbar/starter/session metrics and
     page.locator(".message-body").first(),
     "session textarea",
   );
-  expect(Math.round(sessionTextareaBox.height)).toBe(72);
+  const panelWidth = await page
+    .locator(".message-box")
+    .first()
+    .evaluate((box) => box.getBoundingClientRect().width);
+  expect(Math.round(sessionTextareaBox.height)).toBe(
+    panelWidth <= 556 ? 44 : desktopMetrics.starterTextareaHeight,
+  );
 
   await page.setViewportSize({ width: 360, height: 740 });
   await page.goto(`${env("CODEDEN_E2E_URL")}/`, { waitUntil: "networkidle" });
   const mobileTextarea = page.locator(".message-body").first();
   const mobileBox = await requireBox(mobileTextarea, "mobile home textarea");
+  for (const control of [add, submit]) {
+    await expect(control).toHaveCSS("width", "40px");
+    await expect(control).toHaveCSS("height", "40px");
+  }
+  await frame.screenshot({ path: info.outputPath("narrow-initial.png"), animations: "disabled" });
   expect(mobileBox.height).toBeGreaterThanOrEqual(44);
   const mobileComposerStyle = await page.evaluate(() => {
     const dock = document.querySelector(".message-dock");
@@ -128,8 +150,8 @@ test("web #1042 visual parity: desktop bar/statusbar/starter/session metrics and
   expect(mobileComposerStyle.boxPaddingTop).toBe("8px");
   expect(mobileComposerStyle.boxPaddingLeft).toBe("10px");
   expect(mobileComposerStyle.boxRowGap).toBe("6px");
-  expect(mobileComposerStyle.boxBorderRadius).toBe("22px");
-  expect(mobileComposerStyle.bodyMinHeight).toBe("48px");
+  expect(mobileComposerStyle.boxBorderRadius).toBe("16px");
+  expect(mobileComposerStyle.bodyMinHeight).toBe("44px");
   expect(mobileComposerStyle.bodyPaddingTop).toBe("0px");
   await mobileTextarea.click();
   await mobileTextarea.fill("모바일 초안 보존");

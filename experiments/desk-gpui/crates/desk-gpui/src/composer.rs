@@ -15,7 +15,9 @@ use unicode_width::UnicodeWidthChar;
 
 use crate::icons::{IconName, icon_svg};
 use crate::ime::{offset_from_utf16, utf16_len};
-use crate::theme::{ThemePalette, border, radius, space, type_scale};
+use crate::theme::{
+    ThemePalette, border, component_size, composer_layout as layout, radius, space, type_scale,
+};
 
 pub const CURSOR_BLINK_INTERVAL: Duration = Duration::from_millis(530);
 pub const COMPOSER_MAX_HEIGHT_PX: f32 = 160.0;
@@ -1901,13 +1903,312 @@ pub(crate) fn composer_probe_id(card: &impl gpui::Element) -> Option<&'static st
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct ComposerLayout {
+    pub full: bool,
+    pub percent: bool,
+    pub model: bool,
+}
+impl ComposerLayout {
+    pub fn from_input(bounds: Option<Bounds<Pixels>>) -> Self {
+        let width = bounds
+            .map(|b| {
+                f32::from(b.size.width) + layout::INSET * 2.0 + crate::theme::border::HAIRLINE * 2.0
+            })
+            .unwrap_or(component_size::COMPOSER_MAX_WIDTH);
+        Self::for_width(width)
+    }
+    pub fn for_width(width: f32) -> Self {
+        Self {
+            full: width >= layout::FULL,
+            percent: width >= layout::PERCENT,
+            model: width >= layout::MODEL,
+        }
+    }
+    pub fn button(self) -> f32 {
+        if self.full {
+            layout::SEND
+        } else {
+            layout::COMPACT_SEND
+        }
+    }
+    pub fn actions(self) -> Div {
+        div()
+            .min_w(px(0.))
+            .max_w_full()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .justify_end()
+            .gap(px(if self.full {
+                layout::ACTION_GAP
+            } else {
+                space::S0_5U
+            }))
+    }
+    pub fn toolbar(self) -> Div {
+        div()
+            .w_full()
+            .min_w(px(0.))
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .justify_between()
+            .gap(px(if self.full { space::S2U } else { space::S0_5U }))
+            .px(px(layout::INSET))
+            .pt(px(space::S0_5U))
+            .pb(px(space::S3U))
+    }
+    pub fn field(self) -> Div {
+        div()
+            .w_full()
+            .min_w(px(0.))
+            .border_0()
+            .px(px(layout::INSET))
+            .pt(px(space::S3U))
+            .pb(px(space::S1U))
+    }
+    pub fn submit(self, id: &'static str) -> Stateful<Div> {
+        div()
+            .id(id)
+            .size(px(self.button()))
+            .flex_shrink_0()
+            .rounded(px(radius::LG))
+            .flex()
+            .items_center()
+            .justify_center()
+    }
+    pub fn context(
+        self,
+        percent: Option<f32>,
+        expanded: bool,
+        palette: &'static ThemePalette,
+        toggle: ContextToggleBounds,
+        can_configure: bool,
+    ) -> Stateful<Div> {
+        let percent = percent.filter(|p| p.is_finite()).map(|p| p.clamp(0., 100.));
+        let ring = gpui::canvas(
+            |_, _, _| (),
+            move |bounds, _, window, _| {
+                let radius = (f32::from(bounds.size.width) - space::S1U) / 2.;
+                for (fraction, color) in [
+                    (1.0, rgba(palette.line2)),
+                    (percent.unwrap_or(0.) / 100., rgb(palette.ring)),
+                ] {
+                    if fraction <= 0. {
+                        continue;
+                    }
+                    let mut arc = gpui::PathBuilder::stroke(px(space::S0_5U));
+                    for step in 0..=48 {
+                        let a = std::f32::consts::TAU * fraction * step as f32 / 48.;
+                        let pt = bounds.center()
+                            + gpui::point(px(radius * a.sin()), px(-radius * a.cos()));
+                        if step == 0 {
+                            arc.move_to(pt)
+                        } else {
+                            arc.line_to(pt)
+                        }
+                    }
+                    if let Ok(path) = arc.build() {
+                        window.paint_path(path, color);
+                    }
+                }
+            },
+        )
+        .size(px(component_size::ICON_LG));
+        div()
+            .id("thread-context-toggle")
+            .relative()
+            .child(
+                gpui::canvas(
+                    move |bounds, _, _| {
+                        if let Ok(mut guard) = toggle.lock() {
+                            *guard = Some(bounds);
+                        }
+                    },
+                    |_, _, _, _| {},
+                )
+                .absolute()
+                .inset_0(),
+            )
+            .cursor_pointer()
+            .flex_shrink_0()
+            .flex()
+            .items_center()
+            .justify_center()
+            .h(px(self.button()))
+            .min_w(px(self.button()))
+            .px(px(space::S1_5U))
+            .gap(px(space::S1U))
+            .rounded(px(radius::MD))
+            .text_size(px(type_scale::XS2))
+            .text_color(rgb(palette.fg2))
+            .hover(|s| s.bg(rgb(palette.s2)))
+            .when(expanded, |d| d.bg(rgb(palette.s3)))
+            .tooltip(crate::bots_pane::build_room_hint_tooltip(
+                if can_configure {
+                    "컨텍스트 사용량 및 압축 설정"
+                } else {
+                    "컨텍스트 사용량"
+                },
+                palette,
+            ))
+            .child(ring)
+            .when(self.percent, |d| {
+                d.child(percent.map_or_else(|| "—".to_owned(), |p| format!("{p:.0}%")))
+            })
+    }
+}
+
+pub(crate) fn context_toggle_hit(
+    toggle: Option<Bounds<Pixels>>,
+    position: gpui::Point<Pixels>,
+) -> bool {
+    toggle.is_some_and(|bounds| bounds.contains(&position))
+}
+
+pub(crate) type ContextToggleBounds = std::sync::Arc<std::sync::Mutex<Option<Bounds<Pixels>>>>;
+
+pub(crate) fn context_card<T: 'static>(
+    bounds: Bounds<Pixels>,
+    toggle_bounds: ContextToggleBounds,
+    display: &crate::thread_pane::SessionContextDisplayModel,
+    palette: &'static ThemePalette,
+    window: &Window,
+    cx: &mut Context<T>,
+    close_panel: fn(&mut T),
+) -> (Stateful<Div>, Pixels) {
+    let width = (bounds.size.width + px(crate::theme::composer_layout::INSET) * 2.)
+        .min(px(crate::theme::composer_layout::PANEL));
+    let top = bounds.top() - px(space::S6U);
+    let top = top.min(window.viewport_size().height);
+    let close = div()
+        .id("thread-context-close")
+        .size(px(crate::theme::component_size::CONTROL_SM))
+        .flex()
+        .items_center()
+        .justify_center()
+        .cursor_pointer()
+        .on_click(cx.listener(move |this, _, _, cx| {
+            close_panel(this);
+            cx.notify();
+        }))
+        .child(icon_svg(
+            IconName::Close,
+            crate::theme::component_size::ICON_MD,
+            rgb(palette.fg2).into(),
+        ));
+    let mut card = div()
+        .id("thread-context-compaction-card")
+        .w(width)
+        .max_h((top - px(space::S2U)).max(px(space::S8U)))
+        .overflow_y_scroll()
+        .p(px(space::S4U))
+        .rounded(px(radius::XL))
+        .bg(rgb(palette.s1))
+        .border_1()
+        .border_color(rgba(palette.line))
+        .shadow(palette.lift_2())
+        .flex()
+        .flex_col()
+        .gap(px(space::S3U))
+        .text_size(px(type_scale::XS2))
+        .text_color(rgb(palette.fg2))
+        .on_mouse_down_out(cx.listener(move |this, ev: &gpui::MouseDownEvent, _, cx| {
+            let toggle = toggle_bounds.lock().ok().and_then(|guard| *guard);
+            if !context_toggle_hit(toggle, ev.position) {
+                close_panel(this);
+                cx.notify();
+            }
+        }))
+        .child(
+            div()
+                .flex()
+                .items_center()
+                .justify_between()
+                .flex_shrink_0()
+                .child(
+                    div()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(rgb(palette.fg))
+                        .child("컨텍스트"),
+                )
+                .child(close),
+        )
+        .child(
+            div()
+                .id("thread-context-usage-reading")
+                .flex_shrink_0()
+                .child(display.usage_summary.clone()),
+        );
+    if let Some(pct) = display.used_percent_clamped {
+        card = card.child(
+            div()
+                .w_full()
+                .flex_shrink_0()
+                .h(px(space::S1U))
+                .rounded_full()
+                .bg(rgb(palette.s3))
+                .child(
+                    div()
+                        .h_full()
+                        .rounded_full()
+                        .bg(rgb(palette.ring))
+                        .w(gpui::relative(pct / 100.)),
+                ),
+        );
+    }
+    if let Some(label) = display.model_label.clone() {
+        card = card.child(div().flex_shrink_0().truncate().child(label));
+    }
+    card = card
+        .child(
+            div()
+                .id("thread-context-policy-summary")
+                .flex_shrink_0()
+                .child(format!(
+                    "{} · {}",
+                    display.source_label, display.policy_summary
+                )),
+        )
+        .child(
+            div()
+                .id("thread-context-compaction-counts")
+                .flex_shrink_0()
+                .text_color(rgb(palette.fg3))
+                .child(display.counts_summary.clone()),
+        );
+    (card, top)
+}
+
+pub(crate) fn place_context_card(
+    bounds: Bounds<Pixels>,
+    top: Pixels,
+    card: Stateful<Div>,
+) -> gpui::AnyElement {
+    gpui::deferred(
+        gpui::anchored()
+            .anchor(gpui::Corner::BottomRight)
+            .position(gpui::point(
+                bounds.right() + px(crate::theme::composer_layout::INSET),
+                top,
+            ))
+            .snap_to_window_with_margin(px(space::S2U))
+            .child(card),
+    )
+    .with_priority(2)
+    .into_any_element()
+}
+
 pub(crate) fn render_composer_card(palette: &ThemePalette, focused: bool) -> Div {
     div()
         .relative()
         .w_full()
         .flex()
         .flex_col()
-        .rounded(px(radius::XL))
+        .min_h(px(layout::MIN_HEIGHT))
+        .max_w(px(crate::theme::thread_layout::READING_MAX_WIDTH_PX))
+        .rounded(px(component_size::COMPOSER_RADIUS))
         .bg(rgb(palette.s1))
         .border_1()
         .border_color(palette.field_border(focused))
@@ -2034,46 +2335,30 @@ pub fn render_attachment_chips(
     Some(strip)
 }
 
-pub fn render_attach_button(
+pub(crate) fn render_attach_button(
     id: &'static str,
+    layout: ComposerLayout,
     palette: &'static ThemePalette,
     disabled: bool,
     on_click: impl Fn(&mut Window, &mut App) + 'static,
 ) -> Stateful<Div> {
-    let shortcut = crate::theme::SHORTCUT_ATTACH_HINT;
     let mut btn = div()
         .id(id)
-        .px(px(space::S2U))
-        .py(px(space::legacy::PX3))
-        .rounded(px(radius::SM))
+        .flex_shrink_0()
+        .size(px(layout.button()))
+        .rounded(px(radius::MD))
         .bg(rgb(palette.s2))
         .border_1()
-        .border_color(rgba(palette.line2))
+        .border_color(rgba(palette.line))
         .flex()
         .items_center()
-        .gap(px(space::legacy::PX5))
-        .text_size(px(type_scale::XS2))
-        .font_weight(FontWeight::MEDIUM)
-        .text_color(if disabled {
-            rgb(palette.fg4)
-        } else {
-            rgb(palette.fg2)
-        })
-        .whitespace_nowrap()
+        .justify_center()
+        .tooltip(crate::bots_pane::build_room_hint_tooltip("추가", palette))
         .child(icon_svg(
             IconName::Plus,
-            12.0,
-            Hsla::from(rgb(if disabled { palette.fg4 } else { palette.fg2 })),
-        ))
-        .child("파일 추가")
-        .child(
-            div()
-                .font_family(crate::theme::MONO_FONT_FAMILY)
-                .text_size(px(type_scale::legacy::T9_5))
-                .text_color(rgb(palette.fg4))
-                .child(shortcut),
-        );
-
+            component_size::ICON_LG,
+            Hsla::from(rgb(if disabled { palette.fg4 } else { palette.fg })),
+        ));
     if !disabled {
         btn = btn
             .cursor_pointer()
@@ -2091,6 +2376,24 @@ pub fn render_attach_button(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn composer_layout_reserves_actions_at_compact_widths() {
+        assert_eq!(
+            ComposerLayout::from_input(None),
+            ComposerLayout::for_width(component_size::COMPOSER_MAX_WIDTH)
+        );
+        for (width, expected) in [
+            (780., (true, true, true)),
+            (358., (false, true, true)),
+            (288., (false, false, true)),
+            (207., (false, false, false)),
+        ] {
+            let layout = ComposerLayout::for_width(width);
+            assert_eq!((layout.full, layout.percent, layout.model), expected);
+            assert!(layout.button() * 4.0 + 2.0 * layout::INSET + space::S2U <= width);
+        }
+    }
 
     #[test]
     fn composer_cards_and_attachment_badges_share_control_colors() {

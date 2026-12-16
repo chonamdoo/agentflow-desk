@@ -18,6 +18,7 @@ pub(crate) mod channels_ops_view;
 pub(crate) mod cli;
 pub(crate) mod cloud_targets;
 pub(crate) mod composer;
+pub(crate) mod composer_usage;
 pub(crate) mod connect_wizard_modal;
 pub(crate) mod connections_pane;
 pub(crate) mod diff_pane;
@@ -701,7 +702,7 @@ fn estimate_latest_turn_context_tokens(current: &UsageSessionSummary) -> Option<
 
 #[derive(Debug, Default)]
 struct BoundedSessionUsageCache {
-    entries: HashMap<String, UsageSessionSummary>,
+    entries: HashMap<String, composer_usage::SessionUsageReading>,
     latest_turn_context: HashMap<String, u64>,
     order: VecDeque<String>,
     max_entries: usize,
@@ -724,7 +725,7 @@ impl BoundedSessionUsageCache {
     }
 
     fn get(&self, session_id: &str) -> Option<&UsageSessionSummary> {
-        self.entries.get(session_id)
+        self.entries.get(session_id)?.get(session_id)
     }
 
     fn latest_context_tokens(&self, session_id: &str) -> Option<u64> {
@@ -732,7 +733,15 @@ impl BoundedSessionUsageCache {
     }
 
     fn insert(&mut self, session_id: String, summary: UsageSessionSummary) {
-        let estimated = estimate_latest_turn_context_tokens(&summary);
+        if summary.session_id != session_id {
+            self.failed(&session_id);
+            return;
+        }
+        let entry = self.entries.entry(session_id.clone()).or_default();
+        entry.refresh(&session_id, Some(summary));
+        let estimated = entry
+            .get(&session_id)
+            .and_then(estimate_latest_turn_context_tokens);
         self.order.retain(|id| id != &session_id);
         self.order.push_back(session_id.clone());
         if let Some(tokens) = estimated {
@@ -740,7 +749,6 @@ impl BoundedSessionUsageCache {
         } else {
             self.latest_turn_context.remove(&session_id);
         }
-        self.entries.insert(session_id, summary);
         while self.entries.len() > self.max_entries {
             if let Some(oldest) = self.order.pop_front() {
                 self.entries.remove(&oldest);
@@ -749,6 +757,16 @@ impl BoundedSessionUsageCache {
                 break;
             }
         }
+    }
+
+    fn failed(&mut self, id: &str) {
+        if let Some(reading) = self.entries.get_mut(id) {
+            reading.refresh(id, None);
+        }
+    }
+
+    fn is_stale(&self, id: &str) -> bool {
+        self.entries.get(id).is_some_and(|reading| reading.stale)
     }
 
     fn prune_missing(&mut self, valid_ids: &HashSet<String>) {
@@ -5128,6 +5146,10 @@ impl DeskApp {
             app.load_session_surfaces(&sid, cx);
         }
 
+        cx.observe(&app.bots_pane, |this, _, cx| {
+            this.sync_bot_usage(cx);
+        })
+        .detach();
         app.sync_factory_stop(cx);
         if initial_server_error.is_none() && app.remote_attach_progress.is_none() {
             app.backend.refresh_bots_summary();
@@ -5218,8 +5240,9 @@ impl DeskApp {
                 cx.background_executor()
                     .timer(Duration::from_secs(60))
                     .await;
-                let alive = this.update(cx, |app, _| {
+                let alive = this.update(cx, |app, cx| {
                     if app.surface_state.connection.connected {
+                        app.sync_bot_usage(cx);
                         app.backend.refresh_usage_limits();
                         if app.center_mode == CenterMode::Reports {
                             app.backend.load_usage_server_limits();
@@ -6059,6 +6082,27 @@ impl DeskApp {
         (project_name, branch, worktree_path)
     }
 
+    fn sync_bot_usage(&mut self, cx: &mut Context<Self>) {
+        if self.center_mode != CenterMode::Bots || !self.surface_state.connection.connected {
+            return;
+        }
+        let Some(sid) = self.bots_pane.read(cx).usage_id() else {
+            return;
+        };
+        let now = Instant::now();
+        if self
+            .status_bar_last_session_usage_fetch
+            .as_ref()
+            .is_some_and(|(last, ts)| {
+                last == &sid && now.duration_since(*ts) < Duration::from_secs(3)
+            })
+        {
+            return;
+        }
+        self.status_bar_last_session_usage_fetch = Some((sid.clone(), now));
+        self.backend.refresh_status_bar_session_usage(sid);
+    }
+
     fn sync_status_bar_usage(&mut self, force: bool) {
         if !self.surface_state.connection.connected {
             return;
@@ -6736,7 +6780,7 @@ impl DeskApp {
             self.thread_pane.update(cx, |pane, cx| {
                 pane.compaction_policy_pending = false;
                 pane.compaction_threshold_draft_percent = None;
-                pane.set_session_context_usage(None, None, cx);
+                pane.set_session_context_usage(None, None, false, cx);
                 pane.archive_project_id = None;
                 pane.suspend_send();
             });
@@ -12248,9 +12292,18 @@ impl DeskApp {
             BackendMsg::StatusBarSessionUsageLoaded {
                 session_id, result, ..
             } => {
-                if let Ok(summary) = result {
-                    self.status_bar_session_usage_cache
-                        .insert(session_id, summary);
+                let verified = result.ok().filter(|s| s.session_id == session_id);
+                if session_id.starts_with("bot:") || session_id.starts_with("room:") {
+                    self.bots_pane.update(cx, |pane, cx| {
+                        pane.apply_usage_result(&session_id, verified, cx);
+                    });
+                } else {
+                    let cache = &mut self.status_bar_session_usage_cache;
+                    if let Some(summary) = verified {
+                        cache.insert(session_id, summary);
+                    } else {
+                        cache.failed(&session_id);
+                    }
                     self.sync_thread_context_tokens(cx);
                     cx.notify();
                 }
@@ -13560,7 +13613,11 @@ impl DeskApp {
             })
             .unwrap_or((None, None));
         self.thread_pane.update(cx, |pane, cx| {
-            pane.set_session_context_usage(tokens, context_usage, cx);
+            let stale = self
+                .active_session_id
+                .as_ref()
+                .is_some_and(|id| self.status_bar_session_usage_cache.is_stale(id));
+            pane.set_session_context_usage(tokens, context_usage, stale, cx);
         });
     }
 
@@ -21698,6 +21755,27 @@ mod tests {
         assert!(usage_cache.get("s-1").is_none());
         assert!(usage_cache.get("s-2").is_some());
         assert!(usage_cache.get("s-4").is_some());
+
+        let sid = "s-4";
+        let full = UsageSessionSummary {
+            session_id: sid.to_owned(),
+            context_usage: Some(Default::default()),
+            ..Default::default()
+        };
+        usage_cache.insert(sid.to_owned(), full.clone());
+        usage_cache.insert(
+            sid.to_owned(),
+            UsageSessionSummary {
+                session_id: sid.to_owned(),
+                ..Default::default()
+            },
+        );
+        assert!(usage_cache.is_stale(sid));
+        assert!(usage_cache.get(sid).unwrap().context_usage.is_some());
+        usage_cache.insert(sid.to_owned(), full);
+        assert!(!usage_cache.is_stale(sid));
+        usage_cache.clear();
+        assert!(usage_cache.get(sid).is_none());
 
         let mut ctx_cache = BoundedSessionUsageCache::new(8);
         ctx_cache.insert(

@@ -47,6 +47,12 @@ internal object GeneratedAgentFlowComponentSize {
     val controlLg = 50.dp
     val avatarSm = 24.dp
     val avatarMd = 32.dp
+    val composerMaxWidth = 780.dp
+    val composerMinHeight = 108.dp
+    val composerRadius = 16.dp
+    val composerButton = 44.dp
+    val composerCompactButton = 44.dp
+    val composerPanel = 342.dp
 }
 
 internal object GeneratedAgentFlowTypeScale {

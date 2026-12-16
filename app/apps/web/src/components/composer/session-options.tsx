@@ -14,6 +14,7 @@ import { sessionRecordKey, snapshotKey, useEnabledProviders } from "@/lib/querie
 import { NOT_A_REPO_ACTION_REASON, useHandoffBlocked } from "@/lib/session-actions";
 import { useUiStore } from "@/stores/ui";
 import { ChecksToggle } from "./checks-toggle";
+import { ComposerContext } from "./context-window";
 import { PickerFooterAction } from "./model-picker/footer";
 import { roleSwitchHint } from "./model-picker/logic";
 import { ModelPicker } from "./model-picker/model-picker";
@@ -21,12 +22,14 @@ import { AutonomyPicker, PlanToggle } from "./pickers";
 import { applySession, confirmAccount } from "./session-account";
 
 function changeSummary(patch: UpdateSessionRequest): string {
-  if (patch.planMode !== undefined) return t(patch.planMode ? "composer.planOn" : "composer.planOff");
+  if (patch.planMode !== undefined)
+    return t(patch.planMode ? "composer.planOn" : "composer.planOff");
   if (patch.untilChecksPass === false) return "Keep going until checks pass: off";
   if (patch.untilChecksPass !== undefined || patch.checkRounds !== undefined) {
     return `Keep going until checks pass${patch.checkRounds ? `, up to ${patch.checkRounds} ${patch.checkRounds === 1 ? "round" : "rounds"}` : ""}`;
   }
-  if (patch.autonomy !== undefined) return `${t("composer.permissions")}: ${t(`composer.level.${patch.autonomy}`)}`;
+  if (patch.autonomy !== undefined)
+    return `${t("composer.permissions")}: ${t(`composer.level.${patch.autonomy}`)}`;
   if (patch.model !== undefined && patch.effort !== undefined) return "Model and effort changed";
   return patch.model !== undefined ? "Model changed" : "Effort changed";
 }
@@ -123,6 +126,38 @@ export function SessionOptions({
 
   return (
     <>
+      {session.role === "agent" && (
+        <AutonomyPicker
+          value={session.autonomy}
+          readOnlySupported={supportsReadOnly(providerInfo)}
+          onChange={(autonomy) => {
+            if (autonomy !== session.autonomy) save({ autonomy });
+          }}
+        />
+      )}
+      {session.role === "agent" && providerInfo && (
+        <PlanToggle
+          value={session.planMode ?? false}
+          unavailable={
+            providerInfo.capabilities.planMode
+              ? undefined
+              : { provider: providerInfo.displayName, wasOn: session.planMode ?? false }
+          }
+          onChange={(planMode) => save({ planMode })}
+        />
+      )}
+      {session.role === "agent" &&
+        session.checks &&
+        session.checks.commands.length > 0 &&
+        session.autonomy !== "read_only" && (
+          <ChecksToggle
+            checks={session.checks.commands}
+            value={session.checks}
+            onChange={(next) =>
+              save({ untilChecksPass: next.untilPass, checkRounds: next.maxRounds })
+            }
+          />
+        )}
       <ModelPicker
         providers={providers}
         lockedProvider={session.provider}
@@ -173,38 +208,7 @@ export function SessionOptions({
           if (patch.model !== undefined || patch.effort !== undefined) save(patch);
         }}
       />
-      {session.role === "agent" && (
-        <AutonomyPicker
-          value={session.autonomy}
-          readOnlySupported={supportsReadOnly(providerInfo)}
-          onChange={(autonomy) => {
-            if (autonomy !== session.autonomy) save({ autonomy });
-          }}
-        />
-      )}
-      {session.role === "agent" && providerInfo && (
-        <PlanToggle
-          value={session.planMode ?? false}
-          unavailable={
-            providerInfo.capabilities.planMode
-              ? undefined
-              : { provider: providerInfo.displayName, wasOn: session.planMode ?? false }
-          }
-          onChange={(planMode) => save({ planMode })}
-        />
-      )}
-      {session.role === "agent" &&
-        session.checks &&
-        session.checks.commands.length > 0 &&
-        session.autonomy !== "read_only" && (
-          <ChecksToggle
-            checks={session.checks.commands}
-            value={session.checks}
-            onChange={(next) =>
-              save({ untilChecksPass: next.untilPass, checkRounds: next.maxRounds })
-            }
-          />
-        )}
+      <ComposerContext key={session.id} session={session} />
     </>
   );
 }

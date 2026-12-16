@@ -12,7 +12,7 @@ import {
 } from "@codeden/contracts";
 import { QueryClient, QueryClientContext, useQueries } from "@tanstack/react-query";
 import { useRouter } from "@tanstack/react-router";
-import { ArrowUp, ChevronDown, Plus, Square } from "lucide-react";
+import { ArrowUp, ChevronDown, Square } from "lucide-react";
 import {
   type ClipboardEvent,
   type DragEvent,
@@ -29,6 +29,13 @@ import {
   useSyncExternalStore,
 } from "react";
 import { toast } from "sonner";
+import {
+  ComposerAttachButton,
+  ComposerForm,
+  ComposerFrame,
+  ComposerToolbar,
+} from "@/components/composer/composer-frame";
+import { ComposerContext } from "@/components/composer/context-window";
 import { MaterialDraftBanner } from "@/components/project-materials-panel";
 import { StarterOverwriteDialog } from "@/components/starter-overwrite-dialog";
 import { Markdown } from "@/components/thread/markdown";
@@ -4184,7 +4191,7 @@ export function BotWorkspace({
             <form
               data-testid="bot-run-form"
               onSubmit={handleDirectRunSubmit}
-              className="mt-3 flex flex-col rounded-[16px] border border-[var(--line-2,var(--border))] bg-[var(--s1,var(--card))] shadow-[var(--lift-2,inset_0_1px_0_oklch(1_0_0/9%),0_4px_12px_-2px_oklch(0_0_0/36%))] transition-[border-color,box-shadow,transform] duration-[var(--dur-2)] ease-[var(--e-spring)] focus-within:border-[color-mix(in_oklch,var(--fg,var(--foreground))_28%,transparent)] focus-within:shadow-[0_0_0_3px_color-mix(in_oklch,var(--ring)_22%,transparent),var(--lift-2,inset_0_1px_0_oklch(1_0_0/9%),0_4px_12px_-2px_oklch(0_0_0/36%))]"
+              className="message-dock mt-3"
             >
               {(botMaterialRef || botMaterialBlocked) && (
                 <div className="border-b border-[var(--line,var(--border))]">
@@ -4302,7 +4309,7 @@ export function BotWorkspace({
                   </div>
                 </div>
               ) : null}
-              <div className="px-3.5">
+              <ComposerFrame aria-label={t("bots.workspace.toBot", { name: activeBot.name })}>
                 <div className="relative w-full">
                   {slashMenuOpen && (
                     <SuggestionMenu
@@ -4342,7 +4349,7 @@ export function BotWorkspace({
                         ? suggestionOptionId(slashListId, activeSlashItem)
                         : undefined
                     }
-                    rows={4}
+                    rows={1}
                     value={runPrompt}
                     onChange={(event) => {
                       if (!canEditRunPrompt()) return;
@@ -4444,41 +4451,54 @@ export function BotWorkspace({
                         ? "이 봇이 멈췄습니다. /resume 으로 다시 켤 수 있습니다."
                         : `${activeBot.name}에게 바로 말해보세요… (Enter 전송 · Shift+Enter 줄바꿈)`
                     }
-                    className="block min-h-[104px] max-h-64 w-full resize-y rounded-[11px] border border-[var(--line-2,var(--input))] bg-[var(--sunk,var(--panel))] px-3.5 py-2.5 text-[13.5px] leading-relaxed text-foreground placeholder:text-muted-foreground/70 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--ring)] disabled:opacity-45"
+                    className="message-body keep disabled:opacity-45"
                   />
                 </div>
-              </div>
-              <div className="mt-2.5 flex flex-wrap items-center justify-between gap-2 rounded-b-[15px] border-t border-[var(--line,var(--border))] bg-[var(--sunk,var(--muted))]/35 px-3.5 py-2.5">
-                <span className="text-[11px] text-muted-foreground">
-                  Enter 전송 · Shift+Enter 줄바꿈
-                </span>
-                {(Boolean(streamingChatMessage) || runBusy) &&
-                !runPrompt.trim() &&
-                onToggleBotState ? (
-                  <button
-                    type="button"
-                    data-testid="bot-run-stop-btn"
-                    aria-label="답변 멈추기"
-                    onClick={() => onToggleBotState(activeBot.botId, "paused")}
-                    className="ds-press inline-flex size-8 items-center justify-center rounded-full border border-[var(--line-2,var(--border))] bg-[var(--s3,var(--secondary))] text-foreground shadow-[var(--lift-1)] hover:shadow-[var(--lift-2)]"
+                <ComposerToolbar className="justify-between">
+                  <span
+                    className="min-w-0 flex-1 truncate text-xs text-muted-foreground"
+                    title={activeBot.modelLabel}
                   >
-                    <Square className="size-3 fill-current" />
-                  </button>
-                ) : (
-                  <button
-                    type="submit"
-                    data-testid="bot-run-submit-btn"
-                    disabled={
-                      directSendDisabled ||
-                      !runPrompt.trim() ||
-                      (activeBot.status === "paused" && !isPausedAllowedLocalCommand(runPrompt))
-                    }
-                    className={AF_BTN_ACTION}
-                  >
-                    {runBusy ? "전송 중..." : "보내기"}
-                  </button>
-                )}
-              </div>
+                    {activeBot.modelLabel}
+                  </span>
+                  {ambientQueryClient && (
+                    <ComposerContext
+                      key={activeBot.botId}
+                      usageSessionId={`bot:${activeBot.botId}`}
+                      refreshKey={`${chronologicalMessages.at(-1)?.messageId}:${runBusy}:${streamingMessageId}`}
+                    />
+                  )}
+                  {(Boolean(streamingChatMessage) || runBusy) &&
+                  !runPrompt.trim() &&
+                  onToggleBotState ? (
+                    <button
+                      type="button"
+                      data-testid="bot-run-stop-btn"
+                      aria-label="답변 멈추기"
+                      onClick={() => onToggleBotState(activeBot.botId, "paused")}
+                      data-composer-stop=""
+                      className="ds-press"
+                    >
+                      <Square className="size-3 fill-current" />
+                    </button>
+                  ) : (
+                    <button
+                      type="submit"
+                      data-testid="bot-run-submit-btn"
+                      disabled={
+                        directSendDisabled ||
+                        !runPrompt.trim() ||
+                        (activeBot.status === "paused" && !isPausedAllowedLocalCommand(runPrompt))
+                      }
+                      aria-label={runBusy ? "전송 중..." : "보내기"}
+                      data-composer-submit=""
+                      className="ds-press"
+                    >
+                      <ArrowUp />
+                    </button>
+                  )}
+                </ComposerToolbar>
+              </ComposerFrame>
             </form>
 
             {localCommandView?.botId === activeBot.botId && localCommandView.kind === "status" ? (
@@ -5095,7 +5115,7 @@ export function BotWorkspace({
                   </div>
 
                   <div className="flex flex-col gap-1.5">
-                    <form
+                    <ComposerForm
                       ref={roomOutbox.composerFormRef}
                       data-testid="room-composer-form"
                       onSubmit={handleRoomComposerSubmit}
@@ -5114,11 +5134,8 @@ export function BotWorkspace({
                       onDrop={(event) =>
                         draftLocked ? event.preventDefault() : handleRoomDrop(draftKey, event)
                       }
-                      className={`rounded-[15px] border bg-[var(--s1,var(--card))] shadow-[inset_0_1px_0_var(--hl,oklch(1_0_0/7%))] transition-colors ${
-                        roomDragging
-                          ? "border-[var(--ring)] ring-2 ring-[var(--ring)]/25"
-                          : "border-[var(--line,var(--border))]"
-                      }`}
+                      aria-label="그룹 대화 메시지 입력"
+                      className={roomDragging ? "ring-2 ring-[var(--ring)]/25" : undefined}
                     >
                       {(roomMaterialRef || roomMaterialBlocked) && (
                         <div className="border-b border-[var(--line,var(--border))]">
@@ -5166,12 +5183,12 @@ export function BotWorkspace({
                           if (!draftLocked) handleRemoveRoomAttachment(draftKey, id);
                         }}
                       />
-                      <div className="px-3.5 pt-3">
+                      <div className="min-w-0">
                         <textarea
                           ref={roomPromptRef}
                           aria-label="그룹 대화 메시지"
                           data-testid="room-composer-input"
-                          rows={3}
+                          rows={1}
                           value={activeRoomPrompt}
                           onChange={(event) => {
                             if (draftLocked || !canEditBotPrompt(draftEpoch)) return;
@@ -5187,7 +5204,7 @@ export function BotWorkspace({
                           onKeyDown={handleRoomPromptKeyDown}
                           disabled={draftLocked}
                           placeholder="그룹에 메시지 보내기, @로 봇 멘션"
-                          className="block min-h-[76px] max-h-48 w-full resize-y border-0 bg-transparent px-1 py-1 text-[13px] leading-relaxed text-foreground placeholder:text-muted-foreground/70 focus-visible:outline-none disabled:opacity-45"
+                          className="message-body keep disabled:opacity-45"
                         />
                         {!promptLocked && roomOutbox.restoring && !scope ? (
                           <button
@@ -5305,18 +5322,12 @@ export function BotWorkspace({
                           </button>
                         </div>
                       ) : null}
-                      <div className="@container mt-2.5 flex min-w-0 flex-wrap items-center gap-2 rounded-b-[15px] border-t border-[var(--line,var(--border))] bg-[var(--sunk,var(--muted))]/35 px-3.5 py-2">
-                        <button
-                          type="button"
+                      <ComposerToolbar className="@container">
+                        <ComposerAttachButton
                           data-testid="room-attach-btn"
-                          aria-label="파일 첨부"
-                          title="파일 첨부"
                           disabled={draftLocked}
                           onClick={() => roomFileInputRef.current?.click()}
-                          className="inline-flex size-7 shrink-0 items-center justify-center rounded-full border border-[var(--line-2,var(--border))] bg-[var(--s2,var(--secondary))] text-muted-foreground transition-colors hover:bg-[var(--s3,var(--accent))] hover:text-foreground disabled:opacity-45"
-                        >
-                          <Plus className="size-3.5" />
-                        </button>
+                        />
                         {roomAudience ? (
                           <div className="order-first flex min-w-0 basis-full @sm:order-none @sm:max-w-1/2 @sm:basis-auto">
                             <span
@@ -5467,6 +5478,13 @@ export function BotWorkspace({
                             </fieldset>
                           </ActionSheetDialog>
                         </div>
+                        {ambientQueryClient && (
+                          <ComposerContext
+                            key={activeRoom.roomId}
+                            usageSessionId={`room:${activeRoom.roomId}`}
+                            refreshKey={`${activeRoom.turnSeq}:${phase}:${baseRoomMessages.at(-1)?.messageId}`}
+                          />
+                        )}
                         {!pendingRetry &&
                         responding &&
                         !estopActive &&
@@ -5479,7 +5497,8 @@ export function BotWorkspace({
                             data-testid="room-composer-stop-btn"
                             aria-label="대화 멈추기"
                             onClick={activeRoomStopHandler}
-                            className="ds-press inline-flex size-8 shrink-0 items-center justify-center rounded-full border border-[var(--line-2,var(--border))] bg-[var(--s3,var(--secondary))] text-foreground shadow-[var(--lift-1)] hover:shadow-[var(--lift-2)]"
+                            data-composer-stop=""
+                            className="ds-press"
                           >
                             <Square className="size-3 fill-current" />
                           </button>
@@ -5525,13 +5544,14 @@ export function BotWorkspace({
                             data-testid="room-composer-submit-btn"
                             aria-label={activeRoomSendBusy ? "전송 중..." : "보내기"}
                             disabled={composerMode !== "send" || sendDisabled}
-                            className="ds-press inline-flex size-8 shrink-0 items-center justify-center rounded-full border-0 bg-[var(--action,var(--foreground))] text-[var(--action-ink,var(--background))] shadow-[var(--lift-1)] transition-opacity hover:opacity-90 disabled:opacity-40"
+                            data-composer-submit=""
+                            className="ds-press shrink-0"
                           >
-                            <ArrowUp className="size-4" />
+                            <ArrowUp />
                           </button>
                         )}
-                      </div>
-                    </form>
+                      </ComposerToolbar>
+                    </ComposerForm>
                     {resolvedWorkspaceLabel ? (
                       <div
                         data-testid="room-workspace-footer"

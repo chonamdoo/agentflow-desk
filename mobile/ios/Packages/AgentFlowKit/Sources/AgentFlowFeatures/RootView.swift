@@ -157,6 +157,9 @@ public struct RootView: View {
                 ) { router.selectedTab = $0 }
             }
         }
+        .environment(\.composerUsageSource, stores.connection.state.activeProfile.map {
+            ComposerUsageSource(profile: $0, repository: stores.composerModelRepository)
+        })
         .screenBackground(palette)
         .preferredColorScheme(appearance == "light" ? .light : appearance == "dark" ? .dark : nil)
         .safeAreaInset(edge: .top, spacing: 0) {
