@@ -59,7 +59,6 @@ import com.agentflow.mobile.core.designsystem.components.showAgentFlowSnackbar
 import com.agentflow.mobile.core.designsystem.icons.DsIcons
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowSpacing
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowTokens
-import com.agentflow.mobile.core.model.BoardFilter
 import com.agentflow.mobile.core.model.BoardProjection
 import com.agentflow.mobile.core.model.MobileScope
 import com.agentflow.mobile.core.model.NotificationFilter
@@ -75,7 +74,11 @@ import com.agentflow.mobile.navigation.TopLevelTab
 import com.agentflow.mobile.ui.screens.AppReleaseUpdateScreen
 import com.agentflow.mobile.ui.screens.AppUpdateHomeNoticeBanner
 import com.agentflow.mobile.ui.screens.ApprovalScreen
+import com.agentflow.mobile.ui.screens.hasAuthoritativeApprovals
 import com.agentflow.mobile.ui.screens.resolveApprovalDetailReadState
+import com.agentflow.mobile.ui.screens.visibleApprovals
+import com.agentflow.mobile.ui.screens.visibleBoardCards
+import com.agentflow.mobile.ui.screens.visiblePendingConfirmCount
 import com.agentflow.mobile.ui.screens.BoardScreen
 import com.agentflow.mobile.ui.screens.BotCatalogScreen
 import com.agentflow.mobile.ui.screens.BotThreadScreen
@@ -134,6 +137,15 @@ private val tabIcons = mapOf(
     TopLevelTab.PROJECTS to DsIcons.TabProjects,
     TopLevelTab.BOTS to DsIcons.TabBots,
 )
+
+internal fun buildTopLevelTabSpecs(pendingConfirmCount: Int): List<TabSpec> =
+    TopLevelTab.entries.map { tab ->
+        TabSpec(
+            label = tab.labelKo,
+            icon = tabIcons.getValue(tab),
+            badgeCount = if (tab == TopLevelTab.APPROVALS) pendingConfirmCount else 0,
+        )
+    }
 
 internal fun HomeUiState.actionScope(reported: String): String = when {
     activeHost == null || authExpired || connectionLost || errorMessage != null -> MobileScope.MOBILE_READONLY.wire
@@ -456,7 +468,16 @@ fun AgentFlowAppShell(
     val currentKey = backStack.lastOrNull() ?: AppDestination.Home
     val currentTab = TopLevelTab.entries.firstOrNull { it.destination == currentKey }
     val unread = NotificationProjection.project(snapshot?.notifications.orEmpty(), NotificationFilter.ALL, lastRead).unreadCount
-    val pendingConfirmCount = BoardProjection.project(snapshot?.boardCards.orEmpty(), BoardFilter.ALL).titleCount
+    val approvalsAuthoritative = homeState.hasAuthoritativeApprovals()
+    val visibleBoardCards = remember(snapshot?.boardCards, approvalsAuthoritative) {
+        visibleBoardCards(snapshot?.boardCards.orEmpty(), approvalsAuthoritative)
+    }
+    val visibleApprovals = remember(snapshot?.approvals, approvalsAuthoritative) {
+        visibleApprovals(snapshot?.approvals.orEmpty(), approvalsAuthoritative)
+    }
+    val pendingConfirmCount = remember(snapshot?.boardCards, approvalsAuthoritative) {
+        visiblePendingConfirmCount(snapshot?.boardCards.orEmpty(), approvalsAuthoritative)
+    }
     val activeHost = homeState.activeHost
     val connected = activeHost != null
     val realtimeConnected = connected && !homeState.authExpired
@@ -519,13 +540,7 @@ fun AgentFlowAppShell(
         bottomBar = {
             if (currentTab != null && !rail) {
                 AgentFlowTabBar(
-                    tabs = TopLevelTab.entries.map { tab ->
-                        TabSpec(
-                            label = tab.labelKo,
-                            icon = tabIcons.getValue(tab),
-                            badgeCount = if (tab == TopLevelTab.APPROVALS) pendingConfirmCount else 0,
-                        )
-                    },
+                    tabs = buildTopLevelTabSpecs(pendingConfirmCount),
                     selectedIndex = currentTab.ordinal,
                     onSelect = { selectTab(TopLevelTab.entries[it]) },
                 )
@@ -834,10 +849,10 @@ fun AgentFlowAppShell(
                     LaunchedEffect(connected) {
                         if (connected) sessionRecoveryViewModel.load() else sessionRecoveryViewModel.clear()
                     }
-                    val threadBots = remember(snapshot?.bots, snapshot?.approvals, snapshot?.estop?.active) {
+                    val threadBots = remember(snapshot?.bots, visibleApprovals, snapshot?.estop?.active) {
                         com.agentflow.mobile.data.mapper.DeskMappers.mapThreadBots(
                             snapshot?.bots.orEmpty(),
-                            snapshot?.approvals.orEmpty(),
+                            visibleApprovals,
                             snapshot?.estop?.active == true,
                         ).toImmutableList()
                     }
@@ -1110,8 +1125,8 @@ fun AgentFlowAppShell(
                             botLiveState.streamState.messages.lastOrNull()?.content?.takeIf { it.isNotBlank() }?.let(speak)
                         }
                     }
-                    val botApprovals = remember(snapshot?.approvals, key.botId) {
-                        snapshot?.approvals.orEmpty().filter { it.botId == key.botId }.toImmutableList()
+                    val botApprovals = remember(visibleApprovals, key.botId) {
+                        visibleApprovals.filter { it.botId == key.botId }.toImmutableList()
                     }
                     val botQaRequests = remember(qaState.requests, key.botId, bot?.activeRunId) {
                         val allQa = (qaState.requests as? com.agentflow.mobile.domain.mvi.Loadable.Loaded)?.value.orEmpty()
@@ -1288,7 +1303,7 @@ fun AgentFlowAppShell(
                     )
                 }
                 entry<AppDestination.Reference> { key ->
-                    val counts = BoardProjection.ongoingCounts(snapshot?.boardCards.orEmpty())
+                    val counts = BoardProjection.ongoingCounts(visibleBoardCards)
                     ReferenceScreen(key.page, BoardProjection.ongoingText(counts.working, counts.needsYou), ::pop)
                 }
                 entry<AppDestination.Scope> { ScopeScreen(homeState.activeHost, ::pop) }

@@ -372,19 +372,24 @@ object HomeBriefingHelpers {
         pendingConfirmCount: Int,
         pendingQaCount: Int,
         nowMs: Long,
+        approvalsAuthoritative: Boolean = true,
     ): HomeAttentionSectionModel? {
         val loaded = contentState as? HomeContentState.Loaded ?: return null
         val snapshot = loaded.snapshot
-        val activeCards = snapshot.boardCards.filter {
+        val showApprovals = approvalsAuthoritative && snapshot.isApprovalFeedAuthoritative
+        val shownBoardCards = visibleBoardCards(snapshot.boardCards, showApprovals)
+        val shownApprovals = visibleApprovals(snapshot.approvals, showApprovals)
+        val effectivePendingConfirmCount = if (showApprovals) pendingConfirmCount else 0
+        val activeCards = shownBoardCards.filter {
             BoardProjection.isAttention(it) || it.cardState == CardState.WORKING
         }
-        if (activeCards.isEmpty() && pendingConfirmCount == 0 && pendingQaCount == 0) {
+        if (activeCards.isEmpty() && effectivePendingConfirmCount == 0 && pendingQaCount == 0) {
             return null
         }
         val workingCount = activeCards.count { it.cardState == CardState.WORKING }
         val badgeText = when {
-            pendingConfirmCount > 0 && workingCount > 0 -> "확인 $pendingConfirmCount · 작업 $workingCount"
-            pendingConfirmCount > 0 -> "확인 $pendingConfirmCount"
+            effectivePendingConfirmCount > 0 && workingCount > 0 -> "확인 $effectivePendingConfirmCount · 작업 $workingCount"
+            effectivePendingConfirmCount > 0 -> "확인 $effectivePendingConfirmCount"
             workingCount > 0 -> "작업 $workingCount"
             pendingQaCount > 0 -> "QA $pendingQaCount"
             else -> "${activeCards.size}건"
@@ -392,9 +397,9 @@ object HomeBriefingHelpers {
         return HomeAttentionSectionModel(
             title = "진행 · 확인 카드",
             badgeText = badgeText,
-            summaryLines = BriefingSummary.lines(snapshot.boardCards, snapshot.approvals, nowMs),
+            summaryLines = BriefingSummary.lines(shownBoardCards, shownApprovals, nowMs),
             cards = activeCards.take(4),
-            pendingConfirmCount = pendingConfirmCount,
+            pendingConfirmCount = effectivePendingConfirmCount,
             pendingQaCount = pendingQaCount,
         )
     }
