@@ -744,7 +744,8 @@ fn ensure_approval_bot(base_url: &str, owner_token: &str) -> Result<(), String> 
 }
 
 fn focus_visible_pane(app: &DeskApp, window: &mut gpui::Window, cx: &App) {
-    if app.show_sidebar {
+    let vp_w = f32::from(window.viewport_size().width);
+    if app.workspace_rail_width(vp_w) > 0.0 {
         app.task_pane.read(cx).focus_handle.focus(window);
         return;
     }
@@ -895,6 +896,7 @@ impl LiveGpuiWindow {
                 let rendered_approvals = app.inbox_pane.read(cx).visible_bot_approvals();
                 let center_label = format!("{:?}", app.center_mode);
                 let theme_label = format!("{:?}", app.theme_mode);
+                let rail_visible = app.workspace_rail_width(f32::from(vp.width)) > 0.0;
                 let mut nodes = vec![
                     GpuiAccessibilityElement {
                         surface: SURFACE.to_owned(),
@@ -911,10 +913,10 @@ impl LiveGpuiWindow {
                         container: container.to_owned(),
                         element_id: "sidebar-nav".to_owned(),
                         role: "navigation".to_owned(),
-                        label: format!("sidebar={}", app.show_sidebar),
+                        label: format!("sidebar={rail_visible}"),
                         viewport_w: vw,
                         viewport_h: vh,
-                        visible: app.show_sidebar,
+                        visible: rail_visible,
                     },
                     GpuiAccessibilityElement {
                         surface: SURFACE.to_owned(),
@@ -1915,26 +1917,6 @@ impl RealJourneyHarness {
                     route_label: _,
                 } => {
                     let app_entity = self.primary_win.app.clone();
-                    let before_elements = self
-                        .primary_win
-                        .draw_and_capture_accessibility(cx, "gpui-primary-window")?;
-                    let before_root_label = before_elements
-                        .iter()
-                        .find(|el| el.element_id == "desk-app-root")
-                        .map(|el| el.label.clone())
-                        .ok_or_else(|| "missing before desk-app-root".to_owned())?;
-                    let before_sidebar_visible = before_elements
-                        .iter()
-                        .find(|el| el.element_id == "sidebar-nav")
-                        .map(|el| el.visible)
-                        .ok_or_else(|| "missing before sidebar-nav".to_owned())?;
-                    let prev_sidebar = app_entity
-                        .read_with(cx, |a, _| a.show_sidebar)
-                        .map_err(|e| format!("read show_sidebar: {e}"))?;
-                    let prev_theme = app_entity
-                        .read_with(cx, |a, _| a.theme_mode)
-                        .map_err(|e| format!("read theme_mode: {e}"))?;
-
                     self.primary_win
                         .handle
                         .update(cx, |_, window, _| {
@@ -1961,6 +1943,27 @@ impl RealJourneyHarness {
                         },
                     )
                     .await?;
+                    let before_elements = self
+                        .primary_win
+                        .draw_and_capture_accessibility(cx, "gpui-primary-window")?;
+                    let before_root_label = before_elements
+                        .iter()
+                        .find(|el| el.element_id == "desk-app-root")
+                        .map(|el| el.label.clone())
+                        .ok_or_else(|| "missing before desk-app-root".to_owned())?;
+                    let before_sidebar_visible = before_elements
+                        .iter()
+                        .find(|el| el.element_id == "sidebar-nav")
+                        .map(|el| el.visible)
+                        .ok_or_else(|| "missing before sidebar-nav".to_owned())?;
+                    let prev_sidebar = app_entity
+                        .read_with(cx, |a, _| {
+                            a.workspace_rail_width(primary_size.width as f32) > 0.0
+                        })
+                        .map_err(|e| format!("read workspace_rail_width: {e}"))?;
+                    let prev_theme = app_entity
+                        .read_with(cx, |a, _| a.theme_mode)
+                        .map_err(|e| format!("read theme_mode: {e}"))?;
                     self.primary_win
                         .handle
                         .update(cx, |_, window, cx| {
@@ -2010,10 +2013,15 @@ impl RealJourneyHarness {
                         }
                         GpuiShortcutStep::ToggleSidebar => {
                             let next_sidebar = app_entity
-                                .read_with(cx, |a, _| a.show_sidebar)
-                                .map_err(|e| format!("read show_sidebar: {e}"))?;
+                                .read_with(cx, |a, _| {
+                                    a.workspace_rail_width(primary_size.width as f32) > 0.0
+                                })
+                                .map_err(|e| format!("read workspace_rail_width: {e}"))?;
                             if next_sidebar == prev_sidebar {
-                                return Err("secondary-\\ did not toggle show_sidebar".to_owned());
+                                return Err(
+                                    "secondary-\\ did not toggle workspace rail visibility"
+                                        .to_owned(),
+                                );
                             }
                         }
                         GpuiShortcutStep::ToggleTheme => {
