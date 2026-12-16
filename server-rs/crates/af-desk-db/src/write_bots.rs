@@ -16,10 +16,11 @@ use crate::bot_policy::{
 };
 use crate::migrate::{DbError, DeskDb};
 use crate::read_bots::{
-    BotProviderPreference, BotSubagentConfig, BotSubagentSpec, REWRITE_AND_EXECUTE, SINGLE_PASS,
-    SUBAGENT_DEFAULT_MAX_CONCURRENCY, SUBAGENT_MAX_SLOTS, SUBAGENT_MODE_AUTO, SUBAGENT_MODE_MANUAL,
-    SUBAGENT_MODE_OFF, bot_provider_preference_on_conn, bot_references_account_on_conn,
-    bot_requires_owner_only_chat_on_conn, bot_requires_owner_only_chat_with_disabled_on_conn,
+    BotProviderPreference, BotSubagentConfig, BotSubagentSpec, OwnerOnlyReason,
+    REWRITE_AND_EXECUTE, SINGLE_PASS, SUBAGENT_DEFAULT_MAX_CONCURRENCY, SUBAGENT_MAX_SLOTS,
+    SUBAGENT_MODE_AUTO, SUBAGENT_MODE_MANUAL, SUBAGENT_MODE_OFF, bot_owner_only_reason_on_conn,
+    bot_owner_only_reason_with_disabled_on_conn, bot_provider_preference_on_conn,
+    bot_references_account_on_conn, bot_requires_owner_only_chat_on_conn,
     bot_uses_auto_or_failover_pool_on_conn, ensure_bot_exec_host_local_ready_on_conn,
     get_bot_on_conn, validate_bot_exec_host_assignment_on_conn,
 };
@@ -1618,16 +1619,23 @@ fn parse_optional_clean_patch_text(
     }
 }
 
-fn subscription_owner_only_error(message: impl Into<String>) -> DbError {
+fn owner_only_error(reason: OwnerOnlyReason) -> DbError {
     DbError::Forbidden {
-        code: "subscription_owner_only_required",
-        message: message.into(),
+        code: reason.code(),
+        message: reason.message().to_string(),
+    }
+}
+
+fn all_bindings_owner_only_error(reason: OwnerOnlyReason) -> DbError {
+    DbError::Forbidden {
+        code: reason.code(),
+        message: format!("{} on all channel bindings", reason.message()),
     }
 }
 
 fn normalize_channel_binding_allowlist(
     owner_only: bool,
-    requires_owner_only: bool,
+    requires_owner_only: Option<OwnerOnlyReason>,
     allowlist: &Value,
 ) -> Result<Value, DbError> {
     let mut obj = allowlist
@@ -1647,10 +1655,10 @@ fn normalize_channel_binding_allowlist(
             });
         }
     };
-    if requires_owner_only && (!owner_only || allowlist_owner_only == Some(false)) {
-        return Err(subscription_owner_only_error(
-            "Subscription login bots require ownerOnlyChat=true",
-        ));
+    if let Some(reason) = requires_owner_only
+        && (!owner_only || allowlist_owner_only == Some(false))
+    {
+        return Err(owner_only_error(reason));
     }
     if let Some(explicit) = allowlist_owner_only
         && explicit != owner_only
@@ -1672,9 +1680,9 @@ fn ensure_bot_channel_bindings_allow_auth_on_conn(
     let bot = get_bot_on_conn(conn, bot_id)?;
     let canonical_id = bot["botId"].as_str().unwrap_or(bot_id);
     let slug = bot["slug"].as_str().unwrap_or(canonical_id);
-    if !bot_requires_owner_only_chat_on_conn(conn, data_dir, canonical_id)? {
+    let Some(reason) = bot_owner_only_reason_on_conn(conn, data_dir, canonical_id)? else {
         return Ok(());
-    }
+    };
     let mut stmt = conn.prepare(
         "SELECT owner_only_chat, allowlist_json FROM bot_channel_bindings \
          WHERE bot_id = ?1 OR bot_id = ?2",
@@ -1689,9 +1697,7 @@ fn ensure_bot_channel_bindings_allow_auth_on_conn(
             .ok()
             .and_then(|v| v.get("ownerOnlyChat").and_then(Value::as_bool));
         if owner_only_col == 0 || allow_owner_only == Some(false) {
-            return Err(subscription_owner_only_error(
-                "Subscription login bots require ownerOnlyChat=true on all channel bindings",
-            ));
+            return Err(all_bindings_owner_only_error(reason));
         }
     }
     Ok(())
@@ -1740,16 +1746,23 @@ pub(crate) fn ensure_open_channel_bindings_for_account_change_on_conn(
     data_dir: Option<&Path>,
     account_id: &str,
     include_auto_pool: bool,
+    account_is_direct_api: bool,
 ) -> Result<(), DbError> {
     for (canonical_id, binding_id) in collect_active_open_channel_binding_bots_on_conn(conn)? {
-        let relevant =
-            bot_references_account_on_conn(conn, &canonical_id, binding_id.as_deref(), account_id)?
-                || (include_auto_pool
-                    && bot_uses_auto_or_failover_pool_on_conn(conn, &canonical_id)?);
-        if relevant && bot_requires_owner_only_chat_on_conn(conn, data_dir, &canonical_id)? {
-            return Err(subscription_owner_only_error(
-                "Subscription login bots require ownerOnlyChat=true on all channel bindings",
-            ));
+        let references_account =
+            bot_references_account_on_conn(conn, &canonical_id, binding_id.as_deref(), account_id)?;
+        let relevant = references_account
+            || (include_auto_pool && bot_uses_auto_or_failover_pool_on_conn(conn, &canonical_id)?);
+        if !relevant {
+            continue;
+        }
+        if let Some(reason) = bot_owner_only_reason_on_conn(conn, data_dir, &canonical_id)? {
+            let reason = if account_is_direct_api && references_account {
+                OwnerOnlyReason::DirectApi
+            } else {
+                reason
+            };
+            return Err(all_bindings_owner_only_error(reason));
         }
     }
     Ok(())
@@ -1767,16 +1780,13 @@ pub(crate) fn ensure_open_channel_bindings_allow_disabled_providers_on_conn(
         let pref_uses_newly_disabled = bot_provider_preference_on_conn(conn, &canonical_id)?
             .and_then(|pref| pref.harness)
             .is_some_and(|harness| is_provider_disabled(&harness, newly_disabled));
-        if pref_uses_newly_disabled
-            && bot_requires_owner_only_chat_with_disabled_on_conn(
-                conn,
-                next_disabled,
-                &canonical_id,
-            )?
+        if !pref_uses_newly_disabled {
+            continue;
+        }
+        if let Some(reason) =
+            bot_owner_only_reason_with_disabled_on_conn(conn, next_disabled, &canonical_id)?
         {
-            return Err(subscription_owner_only_error(
-                "Subscription login bots require ownerOnlyChat=true on all channel bindings",
-            ));
+            return Err(all_bindings_owner_only_error(reason));
         }
     }
     Ok(())
@@ -5545,11 +5555,8 @@ impl DeskDb {
             with_write_tx(conn, |tx| {
                 let bot = get_bot_on_conn(tx, bot_id)?;
                 let canonical_bot_id = bot["botId"].as_str().unwrap_or(bot_id).to_string();
-                let requires_owner_only = bot_requires_owner_only_chat_on_conn(
-                    tx,
-                    self.data_dir(),
-                    &canonical_bot_id,
-                )?;
+                let requires_owner_only =
+                    bot_owner_only_reason_on_conn(tx, self.data_dir(), &canonical_bot_id)?;
                 let normalized_allowlist = normalize_channel_binding_allowlist(
                     owner_only,
                     requires_owner_only,

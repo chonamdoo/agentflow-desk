@@ -1,0 +1,508 @@
+#![forbid(unsafe_code)]
+
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use af_desk_db::{DbError, DeskDb};
+use rusqlite::types::Value as SqlValue;
+use serde_json::{Value, json};
+
+const DIRECT_CODE: &str = "direct_api_owner_only_chat_required";
+const SUBSCRIPTION_CODE: &str = "subscription_owner_only_required";
+const CONNECTOR: &str = "conn-direct";
+
+fn unique_temp_dir(label: &str) -> PathBuf {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let dir = std::env::temp_dir().join(format!(
+        "af-desk-db-direct-owner-only-{label}-{}-{nanos}",
+        std::process::id()
+    ));
+    fs::create_dir_all(&dir).expect("create temp dir");
+    dir
+}
+
+fn open(dir: &Path) -> DeskDb {
+    DeskDb::open(
+        &dir.join("agentflow.db"),
+        Some(&af_desk_db::test_support::migrations_dir()),
+    )
+    .expect("open db")
+}
+
+fn snapshot(db: &DeskDb) -> Vec<String> {
+    db.with_conn(|conn| {
+        let tables: Vec<String> = {
+            let mut stmt = conn.prepare(
+                "SELECT name FROM sqlite_master WHERE type = 'table' \
+                 AND name NOT LIKE 'sqlite_%' ORDER BY name",
+            )?;
+            stmt.query_map([], |r| r.get::<_, String>(0))?
+                .collect::<Result<Vec<_>, _>>()?
+        };
+        let mut out = Vec::new();
+        for table in tables {
+            let mut stmt = conn.prepare(&format!("SELECT * FROM \"{table}\""))?;
+            let cols = stmt.column_count();
+            let mut rows = stmt
+                .query_map([], |r| {
+                    let mut cells = Vec::with_capacity(cols);
+                    for i in 0..cols {
+                        cells.push(format!("{:?}", r.get::<_, SqlValue>(i)?));
+                    }
+                    Ok(format!("{table}|{}", cells.join("|")))
+                })?
+                .collect::<Result<Vec<_>, _>>()?;
+            rows.sort();
+            out.extend(rows);
+        }
+        Ok(out)
+    })
+    .expect("snapshot")
+}
+
+fn settings_file(dir: &Path) -> Option<String> {
+    fs::read_to_string(dir.join("settings.json")).ok()
+}
+
+fn assert_code(result: Result<Value, DbError>, code: &str, what: &str) {
+    match result {
+        Err(DbError::Forbidden { code: got, .. }) => {
+            assert_eq!(got, code, "{what}: unexpected forbidden code");
+        }
+        other => panic!("{what}: expected 403 {code}, got {other:?}"),
+    }
+}
+
+fn assert_rejected_without_writes(
+    db: &DeskDb,
+    dir: &Path,
+    what: &str,
+    op: impl FnOnce(&DeskDb) -> Result<Value, DbError>,
+) {
+    let before = snapshot(db);
+    let settings_before = settings_file(dir);
+    assert_code(op(db), DIRECT_CODE, what);
+    assert_eq!(before, snapshot(db), "{what}: database must not change");
+    assert_eq!(
+        settings_before,
+        settings_file(dir),
+        "{what}: settings must not change"
+    );
+}
+
+fn seed_open_channel_binding(db: &DeskDb, bot_id: &str) {
+    db.with_conn(|conn| {
+        conn.execute(
+            "INSERT INTO bot_channel_bindings \
+             (bot_id, connector_id, mode, owner_only_chat, allowlist_json, created_at, updated_at) \
+             VALUES (?1, ?2, 'owner_chat', 0, '{\"ownerOnlyChat\":false}', 1, 1)",
+            [bot_id, CONNECTOR],
+        )?;
+        Ok(())
+    })
+    .expect("seed open channel binding");
+}
+
+fn open_binding_state(db: &DeskDb, bot_id: &str) -> (Value, Value) {
+    let rows = db
+        .list_bot_channel_bindings(bot_id)
+        .expect("list channel bindings");
+    assert_eq!(rows.len(), 1, "{bot_id} must have one channel binding");
+    (
+        rows[0]["ownerOnlyChat"].clone(),
+        rows[0]["allowlist"]["ownerOnlyChat"].clone(),
+    )
+}
+
+fn direct_account(id: &str) -> Value {
+    json!({
+        "id": id,
+        "providerKind": "openai-responses",
+        "label": "Direct",
+        "authMode": "api_key",
+        "vaultSecretRef": format!("vault:provider.{id}.apiKey")
+    })
+}
+
+fn fixture(label: &str) -> (PathBuf, DeskDb) {
+    let dir = unique_temp_dir(label);
+    let db = open(&dir);
+    db.upsert_connector(&json!({ "id": CONNECTOR, "kind": "slack", "label": "Slack" }))
+        .expect("connector");
+    db.create_provider_account(&json!({
+        "id": "acc-api",
+        "providerKind": "codex",
+        "label": "Codex API",
+        "authMode": "api_key",
+        "vaultSecretRef": "vault:codex_api"
+    }))
+    .expect("api key account");
+    db.create_provider_account(&direct_account("acc-direct"))
+        .expect("direct api account");
+    db.upsert_provider_binding(
+        "bind-api",
+        &json!({
+            "harness": "codex",
+            "model": "gpt-6.2",
+            "authMode": "vault_ref",
+            "vaultRef": "vault:codex_api",
+            "accountId": "acc-api"
+        }),
+    )
+    .expect("api binding");
+    db.upsert_provider_binding(
+        "bind-direct",
+        &json!({
+            "harness": "codex",
+            "model": "gpt-6.2",
+            "authMode": "vault_ref",
+            "vaultRef": "vault:provider.acc-direct.apiKey",
+            "accountId": "acc-direct"
+        }),
+    )
+    .expect("binding referencing a direct api account");
+    db.create_bot(&json!({
+        "botId": "b-open",
+        "slug": "b-open",
+        "displayName": "Open API bot",
+        "bindingId": "bind-api",
+        "agentHarness": "codex",
+        "accountId": "acc-api",
+        "subagentConfig": { "mode": "off" }
+    }))
+    .expect("open bot");
+    db.upsert_bot_channel_binding("b-open", CONNECTOR, "owner_chat", false, &json!({}))
+        .expect("non-subscription bot keeps an open channel binding");
+    db.create_bot(&json!({
+        "botId": "b-direct-binding",
+        "slug": "b-direct-binding",
+        "displayName": "Direct via binding",
+        "bindingId": "bind-direct",
+        "agentHarness": "codex",
+        "accountId": "acc-api",
+        "subagentConfig": { "mode": "off" }
+    }))
+    .expect("direct binding bot");
+    db.create_bot(&json!({
+        "botId": "b-direct-subagent",
+        "slug": "b-direct-subagent",
+        "displayName": "Direct via subagent",
+        "bindingId": "bind-api",
+        "agentHarness": "codex",
+        "accountId": "acc-api",
+        "subagentConfig": {
+            "mode": "manual",
+            "failoverOnLimit": false,
+            "subAgents": [{ "harness": "codex", "accountId": "acc-direct" }]
+        }
+    }))
+    .expect("direct subagent bot");
+    db.create_bot(&json!({
+        "botId": "b-direct-step",
+        "slug": "b-direct-step",
+        "displayName": "Direct via route step",
+        "bindingId": "bind-api",
+        "agentHarness": "codex",
+        "accountId": "acc-api",
+        "subagentConfig": { "mode": "off" }
+    }))
+    .expect("direct step bot");
+    db.replace_bot_route_steps(
+        "b-direct-step",
+        "default",
+        &[json!({
+            "seq": 1,
+            "stepKey": "draft",
+            "slot": "bot_draft",
+            "bindingId": "bind-direct"
+        })],
+    )
+    .expect("route step referencing a direct api account");
+    db.create_bot(&json!({
+        "botId": "b-direct-pref",
+        "slug": "b-direct-pref",
+        "displayName": "Direct via preference",
+        "bindingId": "bind-api",
+        "agentHarness": "openai-responses",
+        "accountId": "acc-direct",
+        "subagentConfig": { "mode": "off" }
+    }))
+    .expect("direct preference bot");
+    (dir, db)
+}
+
+const DIRECT_BOTS: [&str; 4] = [
+    "b-direct-binding",
+    "b-direct-subagent",
+    "b-direct-step",
+    "b-direct-pref",
+];
+
+#[test]
+fn bots_referencing_direct_api_accounts_require_owner_only_chat() {
+    let (dir, db) = fixture("judgment");
+    for bot in DIRECT_BOTS {
+        assert!(
+            db.bot_requires_owner_only_chat(bot).expect("judgment"),
+            "{bot} must require ownerOnlyChat"
+        );
+    }
+    assert!(!db.bot_requires_owner_only_chat("b-open").expect("judgment"));
+    drop(db);
+    fs::remove_dir_all(dir).expect("cleanup");
+}
+
+#[test]
+fn point_1_update_bot_rejects_direct_api_reference_on_open_bot() {
+    let (dir, db) = fixture("p1");
+    assert_rejected_without_writes(&db, &dir, "update_bot preference", |db| {
+        db.update_bot(
+            "b-open",
+            &json!({ "agentHarness": "openai-responses", "accountId": "acc-direct" }),
+        )
+    });
+    assert_rejected_without_writes(&db, &dir, "update_bot subagent", |db| {
+        db.update_bot(
+            "b-open",
+            &json!({
+                "subagentConfig": {
+                    "mode": "manual",
+                    "failoverOnLimit": false,
+                    "subAgents": [{ "harness": "codex", "accountId": "acc-direct" }]
+                }
+            }),
+        )
+    });
+    db.archive_bot("b-direct-binding").expect("archive");
+    seed_open_channel_binding(&db, "b-direct-binding");
+    assert_rejected_without_writes(&db, &dir, "update_bot reactivate", |db| {
+        db.update_bot("b-direct-binding", &json!({ "state": "active" }))
+    });
+    drop(db);
+    fs::remove_dir_all(dir).expect("cleanup");
+}
+
+#[test]
+fn point_2_shared_binding_resave_rejects_direct_api_account() {
+    let (dir, db) = fixture("p2");
+    assert_rejected_without_writes(&db, &dir, "binding resave", |db| {
+        db.upsert_provider_binding(
+            "bind-api",
+            &json!({
+                "harness": "codex",
+                "model": "gpt-6.2",
+                "authMode": "vault_ref",
+                "vaultRef": "vault:codex_api",
+                "accountId": "acc-direct"
+            }),
+        )
+    });
+    drop(db);
+    fs::remove_dir_all(dir).expect("cleanup");
+}
+
+#[test]
+fn point_3_bot_binding_switch_rejects_direct_api_binding() {
+    let (dir, db) = fixture("p3");
+    let generation = db.get_bot("b-open").expect("bot")["bindingGeneration"]
+        .as_i64()
+        .expect("generation");
+    assert_rejected_without_writes(&db, &dir, "binding switch", |db| {
+        db.switch_bot_binding("b-open", "bind-direct", generation)
+    });
+    drop(db);
+    fs::remove_dir_all(dir).expect("cleanup");
+}
+
+#[test]
+fn point_4_route_step_replace_rejects_direct_api_binding() {
+    let (dir, db) = fixture("p4");
+    assert_rejected_without_writes(&db, &dir, "route steps", |db| {
+        db.replace_bot_route_steps(
+            "b-open",
+            "default",
+            &[json!({
+                "seq": 1,
+                "stepKey": "draft",
+                "slot": "bot_draft",
+                "bindingId": "bind-direct"
+            })],
+        )
+        .map(Value::Array)
+    });
+    drop(db);
+    fs::remove_dir_all(dir).expect("cleanup");
+}
+
+#[test]
+fn point_5_channel_binding_save_rejects_open_binding_for_direct_api_bot() {
+    let (dir, db) = fixture("p5");
+    for bot in DIRECT_BOTS {
+        assert_rejected_without_writes(&db, &dir, bot, |db| {
+            db.upsert_bot_channel_binding(bot, CONNECTOR, "owner_chat", false, &json!({}))
+        });
+        assert_rejected_without_writes(&db, &dir, bot, |db| {
+            db.upsert_bot_channel_binding(
+                bot,
+                CONNECTOR,
+                "owner_chat",
+                true,
+                &json!({ "ownerOnlyChat": false }),
+            )
+        });
+        let saved = db
+            .upsert_bot_channel_binding(bot, CONNECTOR, "owner_chat", true, &json!({}))
+            .expect("owner-only channel binding is allowed");
+        assert_eq!(saved["ownerOnlyChat"], true);
+    }
+    drop(db);
+    fs::remove_dir_all(dir).expect("cleanup");
+}
+
+#[test]
+fn point_6_ticket_channel_binding_rejects_open_binding_for_direct_api_bot() {
+    let (dir, db) = fixture("p6");
+    for bot in DIRECT_BOTS {
+        assert_rejected_without_writes(&db, &dir, bot, |db| {
+            db.upsert_bot_channel_binding_atomic(bot, CONNECTOR, "owner_chat", false, &json!({}))
+        });
+        assert_rejected_without_writes(&db, &dir, bot, |db| {
+            db.upsert_bot_channel_binding_atomic(
+                bot,
+                CONNECTOR,
+                "owner_chat",
+                true,
+                &json!({ "ownerOnlyChat": false }),
+            )
+        });
+    }
+    drop(db);
+    fs::remove_dir_all(dir).expect("cleanup");
+}
+
+#[test]
+fn point_7_direct_api_account_changes_reject_open_channel_bots() {
+    let (dir, db) = fixture("p7");
+    seed_open_channel_binding(&db, "b-direct-subagent");
+    assert_rejected_without_writes(&db, &dir, "disable account", |db| {
+        db.update_provider_account_for_actor("acc-direct", &json!({ "enabled": false }), None)
+    });
+    assert_rejected_without_writes(&db, &dir, "rotate key", |db| {
+        db.update_provider_account_with_key_rotation("acc-direct", &json!({}), None, "reg-2")
+    });
+    assert_rejected_without_writes(&db, &dir, "delete account", |db| {
+        db.delete_provider_account_revoking_key("acc-direct")
+            .map(|()| Value::Null)
+    });
+    db.create_provider_account(&direct_account("acc-direct-new"))
+        .expect("direct account to recreate");
+    db.create_bot(&json!({
+        "botId": "b-pending",
+        "slug": "b-pending",
+        "displayName": "Pending direct account",
+        "bindingId": "bind-api",
+        "agentHarness": "codex",
+        "accountId": "acc-api",
+        "subagentConfig": {
+            "mode": "manual",
+            "failoverOnLimit": false,
+            "subAgents": [{ "harness": "codex", "accountId": "acc-direct-new" }]
+        }
+    }))
+    .expect("bot naming a direct account");
+    db.with_conn(|conn| {
+        conn.execute(
+            "DELETE FROM provider_accounts WHERE id = 'acc-direct-new'",
+            [],
+        )?;
+        Ok(())
+    })
+    .expect("account removed before this release");
+    seed_open_channel_binding(&db, "b-pending");
+    assert_rejected_without_writes(&db, &dir, "create account", |db| {
+        db.create_provider_account_with_key(&direct_account("acc-direct-new"), "reg-new")
+    });
+    let renamed = db
+        .update_provider_account_for_actor("acc-direct", &json!({ "label": "Renamed" }), None)
+        .expect("label only change does not affect runtime");
+    assert_eq!(renamed["label"], "Renamed");
+    drop(db);
+    fs::remove_dir_all(dir).expect("cleanup");
+}
+
+#[test]
+fn point_8_provider_disable_rejects_open_direct_api_bot() {
+    let (dir, db) = fixture("p8");
+    seed_open_channel_binding(&db, "b-direct-binding");
+    db.upsert_bot_channel_binding("b-open", CONNECTOR, "owner_chat", true, &json!({}))
+        .expect("tighten unrelated open bot");
+    assert_rejected_without_writes(&db, &dir, "patch settings", |db| {
+        db.patch_settings_json(&dir, &json!({ "providers": { "disabled": ["codex"] } }))
+    });
+    assert_rejected_without_writes(&db, &dir, "toggle provider", |db| {
+        db.toggle_provider_disabled_for_actor(&dir, "codex", false, true)
+    });
+    drop(db);
+    fs::remove_dir_all(dir).expect("cleanup");
+}
+
+#[test]
+fn startup_backfill_raises_direct_api_bot_channel_bindings_to_owner_only() {
+    let (dir, db) = fixture("backfill");
+    for bot in DIRECT_BOTS {
+        seed_open_channel_binding(&db, bot);
+    }
+    drop(db);
+    let reopened = open(&dir);
+    for bot in DIRECT_BOTS {
+        assert_eq!(
+            open_binding_state(&reopened, bot),
+            (json!(true), json!(true)),
+            "{bot} must be raised to owner-only"
+        );
+    }
+    assert_eq!(
+        open_binding_state(&reopened, "b-open"),
+        (json!(false), json!(false)),
+        "non-subscription bot keeps its open binding"
+    );
+    drop(reopened);
+    fs::remove_dir_all(dir).expect("cleanup");
+}
+
+#[test]
+fn subscription_violation_keeps_existing_code() {
+    let (dir, db) = fixture("subscription");
+    db.upsert_provider_binding(
+        "bind-host",
+        &json!({ "harness": "agy", "model": "gemini-4-neon", "authMode": "host_cli_login" }),
+    )
+    .expect("host binding");
+    let generation = db.get_bot("b-open").expect("bot")["bindingGeneration"]
+        .as_i64()
+        .expect("generation");
+    assert_code(
+        db.switch_bot_binding("b-open", "bind-host", generation),
+        SUBSCRIPTION_CODE,
+        "subscription switch",
+    );
+    assert_code(
+        db.replace_bot_route_steps(
+            "b-open",
+            "default",
+            &[
+                json!({ "seq": 1, "stepKey": "a", "slot": "bot_draft", "bindingId": "bind-host" }),
+                json!({ "seq": 2, "stepKey": "b", "slot": "bot_polish", "bindingId": "bind-direct" }),
+            ],
+        )
+        .map(Value::Array),
+        DIRECT_CODE,
+        "subscription and direct api together",
+    );
+    drop(db);
+    fs::remove_dir_all(dir).expect("cleanup");
+}
