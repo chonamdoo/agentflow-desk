@@ -1,0 +1,40 @@
+[
+  {
+    "name": "pr-1504",
+    "base": "4a4b9ff698ff5797289a64b1964cc07625df0357",
+    "head": "85475969ef4d1fbef550e1be26c8c402bfe044df",
+    "fix": "6bfa3b593757f50ecae915640ea33f602aba07d5",
+    "source": "fixed in PR 1540",
+    "expected_findings": [
+      {
+        "file": "server-rs/crates/af-qa-node/src/runner.rs",
+        "line": 533,
+        "severity": "important",
+        "summary": "작업을 시작하기 전 취소 신호가 없는 모든 정상 통신 응답을 실행 허가로 처리한다. 서버가 작업 실행 중임을 확인하고 남은 임대 시간이 양수인 경우에만 시작해야 한다.",
+        "failure_scenario": "시험 작업 A의 상태 확인에 HTTP 200과 ok=true, state=running, lease_expires_in_ms=0이 돌아온다. 임대 시간이 끝났는데도 작업이 시작될 수 있다."
+      }
+    ],
+    "review_files": [
+      "server-rs/crates/af-qa-node/src/runner.rs"
+    ]
+  },
+  {
+    "name": "pr-1411",
+    "base": "ec4316cf0ecb6e53263159ae9f466ab90b5a3ef0",
+    "head": "8686a654d5350fd84ea6e9c5b1cdb68aa44fad52",
+    "fix": "e17c1fb13a7dd014a2bc3b19754570ffa493f253",
+    "source": "fixed in PR 1543",
+    "expected_findings": [
+      {
+        "file": "experiments/desk-gpui/crates/desk-gpui/src/thread_pane.rs",
+        "line": 7553,
+        "severity": "important",
+        "summary": "전송 버튼의 식별자를 공통 함수의 인자로 옮기면서 직접 지정한 식별자를 요구하는 아키텍처 검사와 충돌한다. 공통 스타일을 유지하되 버튼 식별자를 화면에서 직접 지정해야 한다.",
+        "failure_scenario": "일반 대화의 전송 버튼을 공통 함수로 감싼 뒤 기존 아키텍처 검사를 실행하면 버튼이 있어도 thread-send-btn을 찾지 못해 검사가 실패한다."
+      }
+    ],
+    "review_files": [
+      "experiments/desk-gpui/crates/desk-gpui/src/thread_pane.rs"
+    ]
+  }
+]

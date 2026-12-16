@@ -182,7 +182,6 @@ server-rs/crates/af-redact#lib
 server-rs/crates/af-redact/tests/corpus.rs
 server-rs/crates/af-redact/tests/png_corpus.rs
 server-rs/crates/af-review-gate#bin:af-review-gate
-server-rs/crates/af-review-gate/tests/eval_b8.rs
 server-rs/crates/af-review-gate/tests/golden_set.rs
 server-rs/crates/af-review-gate/tests/metrics_breaker.rs
 server-rs/crates/af-review-gate/tests/review_gate.rs
