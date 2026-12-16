@@ -85,6 +85,7 @@ pub struct QaJobContext {
     pub device_name: String,
     pub os_version: Option<String>,
     pub required_test_ids: Vec<String>,
+    pub expected_artifact_sha256: Option<String>,
     pub result_json_path: PathBuf,
 }
 
@@ -602,9 +603,18 @@ pub fn parse_app_qa_summary_v2(raw_text: &str, job: &QaJobContext) -> ExecutionO
     let report_attached = artifacts
         .iter()
         .any(|a| a.rel_path.starts_with(REPORT_ARTIFACT_PREFIX) && !a.bytes.is_empty());
+    let approved_sha = job.commit_sha.trim();
     let binding_chain_matches = built_commit_sha
         .as_deref()
-        .is_some_and(|sha| sha.eq_ignore_ascii_case(job.commit_sha.trim()))
+        .is_some_and(|sha| sha.eq_ignore_ascii_case(approved_sha))
+        && checkout_sha
+            .as_deref()
+            .is_some_and(|sha| sha.eq_ignore_ascii_case(approved_sha))
+        && artifact_chain_matches(
+            artifact_sha256.as_deref(),
+            installed_sha256.as_deref(),
+            job.expected_artifact_sha256.as_deref(),
+        )
         && app_qa_run_id.as_deref() == Some(job.app_qa_run_id.as_str())
         && device_id.is_some();
     let (verdict, code, failed_step) = if matches!(verdict, QaVerdict::Pass | QaVerdict::Fail)
@@ -813,6 +823,27 @@ fn blocked_output(job: &QaJobContext, code: &str, failed_step: Option<String>) -
         tests: Vec::new(),
         failed_step,
         artifacts: Vec::new(),
+    }
+}
+
+fn is_sha256_hex(raw: &str) -> bool {
+    raw.len() == 64 && raw.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+fn artifact_chain_matches(
+    artifact_sha256: Option<&str>,
+    installed_sha256: Option<&str>,
+    expected_artifact_sha256: Option<&str>,
+) -> bool {
+    match (artifact_sha256, installed_sha256) {
+        (Some(artifact), Some(installed)) => {
+            is_sha256_hex(artifact)
+                && is_sha256_hex(installed)
+                && artifact.eq_ignore_ascii_case(installed)
+                && expected_artifact_sha256
+                    .is_none_or(|expected| artifact.eq_ignore_ascii_case(expected))
+        }
+        _ => false,
     }
 }
 
@@ -1196,6 +1227,22 @@ impl QaExecutor for AppQaCliExecutor {
             }
         };
         if let Some(parent) = job.result_json_path.parent() {
+            if is_dedicated_run_dir(parent, &job.app_qa_run_id) {
+                let _ = fs::remove_dir_all(parent);
+                if parent.exists() {
+                    let out = blocked_output(
+                        &job,
+                        "infra_error",
+                        Some("stale_run_dir_not_removable".to_string()),
+                    );
+                    return ExecutionHandle::new(
+                        None,
+                        None,
+                        || Box::pin(async {}),
+                        Box::pin(async move { out }),
+                    );
+                }
+            }
             let _ = fs::create_dir_all(parent);
         }
         let _ = fs::remove_file(&job.result_json_path);
@@ -1353,6 +1400,10 @@ impl QaExecutor for AppQaCliExecutor {
             _ => handle,
         }
     }
+}
+
+fn is_dedicated_run_dir(dir: &Path, app_qa_run_id: &str) -> bool {
+    !app_qa_run_id.is_empty() && dir.file_name().and_then(|n| n.to_str()) == Some(app_qa_run_id)
 }
 
 #[cfg(unix)]

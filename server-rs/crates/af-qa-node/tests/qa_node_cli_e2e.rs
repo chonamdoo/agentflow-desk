@@ -1371,6 +1371,7 @@ fn closed_world_verdict_mapping_never_fabricates_binding_or_required_test_ids() 
         device_name: "Pixel".to_string(),
         os_version: Some("14".to_string()),
         required_test_ids: vec!["t1".to_string()],
+        expected_artifact_sha256: None,
         result_json_path: root.join("summary.json"),
     };
     fs::write(root.join("report.html"), "<html>report</html>").expect("write report");
@@ -1586,6 +1587,96 @@ fn closed_world_verdict_mapping_never_fabricates_binding_or_required_test_ids() 
         );
         assert_ne!(out.code.as_deref(), Some("no_report"), "{label}");
     }
+
+    let other_sha = "b".repeat(64);
+    let upper_sha = "A".repeat(64);
+    let short_hex = "a".repeat(63);
+    let non_hex = "z".repeat(64);
+    let upper_other_sha = "B".repeat(64);
+    for (label, checkout_sha, artifact_sha, installed_sha) in [
+        ("other_checkout", "cafef00d", sha.as_str(), sha.as_str()),
+        (
+            "installed_differs",
+            "deadbeef",
+            sha.as_str(),
+            other_sha.as_str(),
+        ),
+        (
+            "artifact_not_sha256",
+            "deadbeef",
+            short_hex.as_str(),
+            short_hex.as_str(),
+        ),
+        (
+            "artifact_not_hex",
+            "deadbeef",
+            non_hex.as_str(),
+            non_hex.as_str(),
+        ),
+    ] {
+        for status in ["PASS", "FAIL"] {
+            let out = parse_app_qa_summary_v2(
+                &format!(
+                    r#"{{"$schema":"app-qa/summary/v2","runId":"dq-req-v1-android-1","qaStatus":"{status}","deviceId":"emulator-5554","devices":[{{"platform":"android","id":"emulator-5554"}}],"builtCommitSha":"deadbeef","checkoutSha":"{checkout_sha}","artifactSha256":"{artifact_sha}","installedSha256":"{installed_sha}","tests":[{{"id":"t1","qaStatus":"{status}","deviceId":"emulator-5554"}}]}}"#
+                ),
+                &job,
+            );
+            assert_ne!(
+                out.code.as_deref(),
+                Some("no_report"),
+                "{label} {status}: a broken checkout or artifact link is left for the server to record as binding_mismatch"
+            );
+            assert_ne!(
+                out.failed_step.as_deref(),
+                Some("report_artifact_missing"),
+                "{label} {status}"
+            );
+        }
+    }
+
+    let pinned_job = QaJobContext {
+        expected_artifact_sha256: Some(other_sha.clone()),
+        ..job.clone()
+    };
+    let pinned_mismatch = parse_app_qa_summary_v2(
+        &format!(
+            r#"{{"$schema":"app-qa/summary/v2","runId":"dq-req-v1-android-1","qaStatus":"FAIL","deviceId":"emulator-5554","devices":[{{"platform":"android","id":"emulator-5554"}}],"builtCommitSha":"deadbeef","checkoutSha":"deadbeef","artifactSha256":"{sha}","installedSha256":"{sha}","tests":[{{"id":"t1","qaStatus":"FAIL","deviceId":"emulator-5554"}}]}}"#
+        ),
+        &pinned_job,
+    );
+    assert_eq!(
+        pinned_mismatch.verdict,
+        QaVerdict::Fail,
+        "an install that differs from the expected artifact is left for the server to record as binding_mismatch"
+    );
+    assert_ne!(pinned_mismatch.code.as_deref(), Some("no_report"));
+
+    for (label, artifact_sha) in [
+        ("same_case", other_sha.as_str()),
+        ("upper_case", upper_other_sha.as_str()),
+    ] {
+        let pinned_match = parse_app_qa_summary_v2(
+            &format!(
+                r#"{{"$schema":"app-qa/summary/v2","runId":"dq-req-v1-android-1","qaStatus":"FAIL","deviceId":"emulator-5554","devices":[{{"platform":"android","id":"emulator-5554"}}],"builtCommitSha":"DEADBEEF","checkoutSha":"DeadBeef","artifactSha256":"{artifact_sha}","installedSha256":"{other_sha}","tests":[{{"id":"t1","qaStatus":"FAIL","deviceId":"emulator-5554"}}]}}"#
+            ),
+            &pinned_job,
+        );
+        assert_eq!(pinned_match.verdict, QaVerdict::Blocked, "{label}");
+        assert_eq!(pinned_match.code.as_deref(), Some("no_report"), "{label}");
+        assert_eq!(
+            pinned_match.failed_step.as_deref(),
+            Some("report_artifact_missing"),
+            "{label}"
+        );
+    }
+
+    let upper_unpinned = parse_app_qa_summary_v2(
+        &format!(
+            r#"{{"$schema":"app-qa/summary/v2","runId":"dq-req-v1-android-1","qaStatus":"PASS","deviceId":"emulator-5554","devices":[{{"platform":"android","id":"emulator-5554"}}],"builtCommitSha":"deadbeef","checkoutSha":"deadbeef","artifactSha256":"{upper_sha}","installedSha256":"{sha}","tests":[{{"id":"t1","qaStatus":"PASS","deviceId":"emulator-5554"}}]}}"#
+        ),
+        &job,
+    );
+    assert_eq!(upper_unpinned.code.as_deref(), Some("no_report"));
 
     let _ = fs::remove_dir_all(&root);
 }
@@ -2254,6 +2345,7 @@ fn gate_job_context(root: &Path, request_id: &str) -> QaJobContext {
         device_name: "Pixel_8".to_string(),
         os_version: Some("14".to_string()),
         required_test_ids: vec!["smoke.login".to_string()],
+        expected_artifact_sha256: None,
         result_json_path: root.join(request_id).join("summary.json"),
     }
 }
@@ -2380,6 +2472,144 @@ async fn a_failed_app_qa_run_never_reports_a_summary_left_by_an_earlier_run() {
     let _ = fs::remove_dir_all(&root);
 }
 
+#[cfg(unix)]
+#[tokio::test]
+async fn a_run_that_writes_no_report_never_attaches_a_report_left_by_an_earlier_run() {
+    let root = temp_dir("stale-report");
+    let request_id = "req-stale-report";
+    let base = gate_job_context(&root, request_id);
+    let run_dir = root.join("work").join(&base.app_qa_run_id);
+    let job = QaJobContext {
+        result_json_path: run_dir.join("summary.json"),
+        ..base
+    };
+    fs::create_dir_all(run_dir.join("reports")).expect("mkdir run dir");
+    fs::write(run_dir.join("report.html"), "<html>old</html>").expect("write old report");
+    fs::write(
+        run_dir.join("reports").join("index.html"),
+        "<html>old</html>",
+    )
+    .expect("write old nested report");
+    let summary = format!(
+        r#"{{"$schema":"app-qa/summary/v2","runId":"{run_id}","qaStatus":"FAIL","reportPath":"report.html","deviceId":"emulator-5554","devices":[{{"platform":"android","id":"emulator-5554"}}],"builtCommitSha":"abc123456789","checkoutSha":"abc123456789","artifactSha256":"{sha}","installedSha256":"{sha}","tests":[{{"id":"smoke.login","qaStatus":"FAIL","deviceId":"emulator-5554"}}]}}"#,
+        run_id = job.app_qa_run_id,
+        sha = "a".repeat(64),
+    );
+    let summary_src = root.join("fresh-summary.json");
+    fs::write(&summary_src, &summary).expect("write fresh summary");
+    let script = root.join("summary-only-app-qa.sh");
+    write_executable_script(
+        &script,
+        &format!(
+            "#!/bin/sh\ncp \"{}\" \"{}\"\n",
+            summary_src.display(),
+            job.result_json_path.display()
+        ),
+    );
+
+    let mut handle = AppQaCliExecutor::new(&script).start(job.clone());
+    assert!(
+        !run_dir.join("report.html").exists(),
+        "the stale report must be gone before app-qa starts"
+    );
+    assert!(
+        !run_dir.join("reports").exists(),
+        "stale nested report files must be gone before app-qa starts"
+    );
+    assert!(
+        handle.wait_ready().await.is_some(),
+        "the gated child reports ready"
+    );
+    handle.release().await;
+    let output = tokio::time::timeout(Duration::from_secs(5), handle.result)
+        .await
+        .expect("app-qa finishes");
+    assert!(
+        !output.artifacts.iter().any(|a| a.rel_path == "report.html"),
+        "a report this run did not write must not be attached"
+    );
+    assert_eq!(output.verdict, QaVerdict::Blocked);
+    assert_eq!(output.code.as_deref(), Some("no_report"));
+    assert_eq!(
+        output.failed_step.as_deref(),
+        Some("report_artifact_missing")
+    );
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_stale_run_dir_that_cannot_be_removed_blocks_before_app_qa_starts() {
+    let root = temp_dir("stale-run-dir-blocked");
+    let base = gate_job_context(&root, "req-stale-blocked");
+    let run_dir = root.join("work").join(&base.app_qa_run_id);
+    let job = QaJobContext {
+        result_json_path: run_dir.join("summary.json"),
+        ..base
+    };
+    fs::create_dir_all(run_dir.parent().expect("work dir")).expect("mkdir work dir");
+    fs::write(&run_dir, "not a directory").expect("occupy run dir path with a file");
+    let touched = root.join("touched");
+    let script = root.join("app-qa.sh");
+    write_executable_script(
+        &script,
+        &format!("#!/bin/sh\ntouch \"{}\"\n", touched.display()),
+    );
+
+    let handle = AppQaCliExecutor::new(&script).start(job);
+    assert!(handle.pgid.is_none(), "app-qa must not be spawned");
+    let output = tokio::time::timeout(Duration::from_secs(5), handle.result)
+        .await
+        .expect("blocked start resolves");
+    assert!(!touched.exists(), "app-qa must not run");
+    assert_eq!(output.verdict, QaVerdict::Blocked);
+    assert_eq!(output.code.as_deref(), Some("infra_error"));
+    assert_eq!(
+        output.failed_step.as_deref(),
+        Some("stale_run_dir_not_removable")
+    );
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_gate_that_never_reports_ready_is_withheld_as_spawn_gate_not_ready() {
+    let root = temp_dir("spawn-gate-not-ready");
+    let touched = root.join("touched");
+    let script = root.join("app-qa.sh");
+    write_executable_script(
+        &script,
+        &format!("#!/bin/sh\ntouch \"{}\"\n", touched.display()),
+    );
+
+    let mut handle =
+        AppQaCliExecutor::new(&script).start(gate_job_context(&root, "req-gate-not-ready"));
+    assert!(
+        handle.wait_ready().await.is_some(),
+        "the first ready byte is consumed"
+    );
+    assert!(
+        handle.wait_ready().await.is_none(),
+        "a gate whose ready signal is gone is not ready"
+    );
+    assert!(handle.process_identity.is_none());
+    handle.release().await;
+    let output = tokio::time::timeout(Duration::from_secs(5), handle.result)
+        .await
+        .expect("gated child exits without the go signal");
+    assert!(
+        !touched.exists(),
+        "app-qa must not run when the gate never reported ready"
+    );
+    assert_eq!(output.verdict, QaVerdict::Blocked);
+    assert_eq!(output.code.as_deref(), Some("infra_error"));
+    assert_eq!(output.failed_step.as_deref(), Some("spawn_gate_not_ready"));
+
+    let _ = fs::remove_dir_all(&root);
+}
+
 #[tokio::test]
 async fn cancel_requested_while_the_gate_waits_never_starts_app_qa() {
     let root = temp_dir("gate-cancel");
@@ -2405,7 +2635,7 @@ async fn cancel_requested_while_the_gate_waits_never_starts_app_qa() {
     let cfg = make_config(&base_url, secret_token);
     let mut opts = RunOptions::from_config_path(&root.join("config.json"));
     opts.once = true;
-    opts.heartbeat_interval = Duration::from_millis(75);
+    opts.heartbeat_interval = Duration::from_secs(3600);
     let runner = QaNodeRunner::new(
         cfg,
         Arc::new(make_android_probe()),
@@ -2446,6 +2676,14 @@ async fn cancel_requested_while_the_gate_waits_never_starts_app_qa() {
             .iter()
             .any(|r| r.path == "/api/qa-node/jobs/req-gate-cancel/android/1/cancel-ack"),
         "cancel-ack must be posted"
+    );
+    assert_eq!(
+        st.requests
+            .iter()
+            .filter(|r| r.path.ends_with("/heartbeat"))
+            .count(),
+        1,
+        "only the gate recheck heartbeat may run; the cancel must not wait for a heartbeat tick"
     );
     assert!(
         !st.requests.iter().any(|r| r.path.ends_with("/report")),
@@ -2998,6 +3236,7 @@ fn curl_config_rejects_crlf_nul_and_invalid_content_type() {
         device_name: "dev".to_string(),
         os_version: None,
         required_test_ids: vec!["t1".to_string()],
+        expected_artifact_sha256: None,
         result_json_path: tmp.join("summary.json"),
     };
     let parsed = parse_app_qa_summary_v2(&summary, &job);
@@ -3041,6 +3280,7 @@ async fn executor_allowlist_env_and_suite_id_validation() {
         device_name: "Pixel".to_string(),
         os_version: None,
         required_test_ids: vec!["t1".to_string()],
+        expected_artifact_sha256: None,
         result_json_path: root.join("summary.json"),
     };
     let exec = AppQaCliExecutor::new(&script_path);
@@ -3064,6 +3304,7 @@ async fn executor_allowlist_env_and_suite_id_validation() {
         device_name: "Pixel".to_string(),
         os_version: None,
         required_test_ids: vec!["t1".to_string()],
+        expected_artifact_sha256: None,
         result_json_path: root.join("summary.json"),
     };
     let mut good_handle = exec.start(good_job);

@@ -817,6 +817,7 @@ impl QaNodeRunner {
             device_name: selected_device.name.clone(),
             os_version: selected_device.os_version.clone(),
             required_test_ids: job.required_test_ids.clone(),
+            expected_artifact_sha256: job.expected_artifact_sha256.clone(),
             result_json_path,
         };
 
