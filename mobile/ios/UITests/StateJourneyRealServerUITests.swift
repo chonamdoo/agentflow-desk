@@ -157,7 +157,7 @@ final class StateJourneyRealServerUITests: XCTestCase {
             botId: botId,
             runId: raceMarker,
             stepId: "step-\(raceMarker)",
-            actionClass: "financial"
+            actionClass: "write_external"
         )
         let pairUri = try mintPairUri(baseURLString: serverURLString, ownerToken: ownerToken, scope: "mobile:standard")
         let pairURL = try XCTUnwrap(URL(string: pairUri))
@@ -187,8 +187,8 @@ final class StateJourneyRealServerUITests: XCTestCase {
         composer.typeText("한글-c45")
         let homeTypedValue = (composer.value as? String) ?? ""
         XCTAssertTrue(
-            homeTypedValue.contains("한글") || homeTypedValue.contains("c45"),
-            "Korean/large-text composer must preserve typed input, got: \(homeTypedValue)"
+            homeTypedValue.contains("한글") && homeTypedValue.contains("c45"),
+            "Korean/large-text composer must preserve both Korean and ASCII input '한글-c45', got: \(homeTypedValue)"
         )
 
         XCUIDevice.shared.press(.home)
@@ -215,9 +215,11 @@ final class StateJourneyRealServerUITests: XCTestCase {
         faceIdApproveButton.tap()
 
         let refusalTitle = app.staticTexts["요청이 처리되지 않았습니다"].firstMatch
-        let errorTitle = app.staticTexts["처리 상태를 확인하세요"].firstMatch
-        let biometricBlocked = refusalTitle.waitForExistence(timeout: 10) || errorTitle.waitForExistence(timeout: 4)
-        XCTAssertTrue(biometricBlocked, "Simulator without Secure Enclave biometric key must fail closed on high-risk approval")
+        let biometricKeyDetail = app.staticTexts.matching(
+            NSPredicate(format: "label CONTAINS 'P-256 biometric key'")
+        ).firstMatch
+        XCTAssertTrue(refusalTitle.waitForExistence(timeout: 10), "Simulator without Secure Enclave biometric key must surface refusal banner on high-risk approval")
+        XCTAssertTrue(biometricKeyDetail.waitForExistence(timeout: 8), "High-risk financial approval must fail closed specifically on missing P-256 biometric key")
         XCTAssertFalse(app.staticTexts["접수됨"].firstMatch.exists)
 
         let bioStatusAfterAttempt = try fetchApprovalStatus(
@@ -244,9 +246,13 @@ final class StateJourneyRealServerUITests: XCTestCase {
             XCTAssertTrue(control.isHittable)
             XCTAssertLessThanOrEqual(control.frame.maxY, denialKeyboard.frame.minY)
         }
-        denyField.typeText("한글거절")
+        denyField.typeText("한글거절사유")
         let denyTyped = (denyField.value as? String) ?? ""
-        XCTAssertFalse(denyTyped.isEmpty)
+        XCTAssertTrue(
+            denyTyped.contains("한글거절사유"),
+            "Denial reason field must contain typed Korean text '한글거절사유', got: \(denyTyped)"
+        )
+        XCTAssertNotEqual(denyTyped, "거절 이유")
         denyCancel.tap()
         XCTAssertTrue(denyField.waitForNonExistence(timeout: 8))
 
@@ -282,8 +288,21 @@ final class StateJourneyRealServerUITests: XCTestCase {
         }
 
         raceApproveButton.tap()
-        let raceRefused = refusalTitle.waitForExistence(timeout: 10) || errorTitle.waitForExistence(timeout: 4)
-        XCTAssertTrue(raceRefused, "C17_APPROVAL_SECOND_DECISION_ACCEPTED: stale iOS approval screen must reject second decision")
+        let alreadyDeniedDetail = app.staticTexts.matching(
+            NSPredicate(format: "label CONTAINS 'already denied'")
+        ).firstMatch
+        XCTAssertTrue(
+            refusalTitle.waitForExistence(timeout: 10),
+            "C17_APPROVAL_SECOND_DECISION_ACCEPTED: stale iOS approval screen must surface refusal banner (negativeControl=\(negativeControl))"
+        )
+        XCTAssertTrue(
+            alreadyDeniedDetail.waitForExistence(timeout: 8),
+            "C17_APPROVAL_SECOND_DECISION_ACCEPTED: server must reject duplicate approval with 'already denied' conflict before biometric challenge (negativeControl=\(negativeControl))"
+        )
+        XCTAssertFalse(
+            biometricKeyDetail.exists,
+            "C17_APPROVAL_SECOND_DECISION_ACCEPTED: rejection must come from C17 server conflict, not simulator biometric key check (negativeControl=\(negativeControl))"
+        )
         XCTAssertFalse(app.staticTexts["접수됨"].firstMatch.exists)
 
         let raceStatusOnServer = try fetchApprovalStatus(

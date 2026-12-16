@@ -564,5 +564,40 @@ final class IosStateJourneyContractTests: XCTestCase {
             ),
             .harnessError
         )
+
+        let signedRawData = try JSONEncoder().encode(artifact)
+        var tamperedVersionDict = try XCTUnwrap(JSONSerialization.jsonObject(with: signedRawData) as? [String: Any])
+        tamperedVersionDict["contractVersion"] = 1
+        let tamperedVersionData = try JSONSerialization.data(withJSONObject: tamperedVersionDict)
+        let tamperedVersionArtifact = try JSONDecoder().decode(IosCounterexampleArtifact.self, from: tamperedVersionData)
+        XCTAssertEqual(tamperedVersionArtifact.verifyProvenance(using: signingKey), .rejected)
+        XCTAssertEqual(
+            IosJourneyReplayEvaluator.evaluate(
+                past: tamperedVersionArtifact,
+                currentRun: crossBuildCurrent,
+                signingKey: signingKey,
+                currentFailureCode: nil,
+                mode: .allowCrossBuildFixVerification,
+                repeatConfirmed: true
+            ),
+            .signatureRejected
+        )
+
+        var tamperedSurfaceDict = try XCTUnwrap(JSONSerialization.jsonObject(with: signedRawData) as? [String: Any])
+        tamperedSurfaceDict["surface"] = "web"
+        let tamperedSurfaceData = try JSONSerialization.data(withJSONObject: tamperedSurfaceDict)
+        let tamperedSurfaceArtifact = try JSONDecoder().decode(IosCounterexampleArtifact.self, from: tamperedSurfaceData)
+        XCTAssertEqual(tamperedSurfaceArtifact.verifyProvenance(using: signingKey), .rejected)
+        XCTAssertEqual(
+            IosJourneyReplayEvaluator.evaluate(
+                past: tamperedSurfaceArtifact,
+                currentRun: crossBuildCurrent,
+                signingKey: signingKey,
+                currentFailureCode: nil,
+                mode: .allowCrossBuildFixVerification,
+                repeatConfirmed: true
+            ),
+            .signatureRejected
+        )
     }
 }

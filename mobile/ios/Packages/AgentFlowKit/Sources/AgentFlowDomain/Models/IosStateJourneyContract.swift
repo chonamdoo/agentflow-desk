@@ -195,8 +195,35 @@ public struct IosCounterexampleArtifact: Codable, Sendable, Equatable {
         self.provenanceMac = provenanceMac
     }
 
+    private struct SigningEnvelope: Encodable {
+        let contractVersion: Int
+        let authority: String
+        let surface: String
+        let clientExecutionKind: String
+        let platformIssue: String
+        let seed: UInt64
+        let provider: IosJourneyProvider
+        let buildId: String
+        let commitSha: String
+        let serverBinSha256: String
+        let controlledMutation: IosJourneyControlledMutation?
+        let failureCode: String
+        let commandsRedacted: Bool
+        let originalCommandCount: Int
+        let minimalCommandCount: Int
+        let originalCommands: [IosJourneyCommand]
+        let minimalCommands: [IosJourneyCommand]
+        let sideEffects: IosJourneySideEffects
+        let keyId: String?
+    }
+
     public func canonicalSigningPayload(keyId overrideKeyId: String?) throws -> Data {
-        let unsigned = IosCounterexampleArtifact(
+        let envelope = SigningEnvelope(
+            contractVersion: contractVersion,
+            authority: authority,
+            surface: surface,
+            clientExecutionKind: clientExecutionKind,
+            platformIssue: platformIssue,
             seed: seed,
             provider: provider,
             buildId: buildId,
@@ -204,17 +231,17 @@ public struct IosCounterexampleArtifact: Codable, Sendable, Equatable {
             serverBinSha256: serverBinSha256,
             controlledMutation: controlledMutation,
             failureCode: failureCode,
+            commandsRedacted: commandsRedacted,
+            originalCommandCount: originalCommandCount,
+            minimalCommandCount: minimalCommandCount,
             originalCommands: originalCommands,
             minimalCommands: minimalCommands,
             sideEffects: sideEffects,
-            authority: authority,
-            commandsRedacted: commandsRedacted,
-            keyId: overrideKeyId,
-            provenanceMac: nil
+            keyId: overrideKeyId
         )
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.sortedKeys]
-        return try encoder.encode(unsigned)
+        return try encoder.encode(envelope)
     }
 
     public func signed(using key: IosJourneySigningKey) throws -> IosCounterexampleArtifact {
@@ -662,7 +689,7 @@ public enum IosJourneyReplayEvaluator {
         guard signingKey != nil else {
             return .untrustedLocal
         }
-        guard past.contractVersion == IosStateJourneyContract.contractVersion else {
+        if past.contractVersion == 1 && past.provenanceMac == nil && past.keyId == nil {
             return .harnessError
         }
         let pastSignature = past.verifyProvenance(using: signingKey)
@@ -673,7 +700,8 @@ public enum IosJourneyReplayEvaluator {
         if pastSignature == .rejected || currentSignature == .rejected {
             return .signatureRejected
         }
-        guard past.commandsRedacted,
+        guard past.contractVersion == IosStateJourneyContract.contractVersion,
+              past.commandsRedacted,
               past.surface == IosStateJourneyContract.surface,
               currentRun.surface == IosStateJourneyContract.surface,
               past.clientExecutionKind == IosStateJourneyContract.clientExecutionKind,

@@ -215,6 +215,28 @@ final class StateJourneyRealServerTests: XCTestCase {
         return "unknown"
     }
 
+    private func resolveRunnerBinSha256() throws -> String {
+        let candidatePaths: [String] = [
+            Bundle(for: type(of: self)).executablePath,
+            Bundle.main.executablePath,
+            CommandLine.arguments.first
+        ].compactMap { $0 }
+        for path in candidatePaths {
+            let resolvedURL = URL(fileURLWithPath: path).resolvingSymlinksInPath()
+            if FileManager.default.isReadableFile(atPath: resolvedURL.path) {
+                let data = try Data(contentsOf: resolvedURL)
+                if !data.isEmpty {
+                    return SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
+                }
+            }
+        }
+        throw NSError(
+            domain: "StateJourneyRealServerTests",
+            code: 3,
+            userInfo: [NSLocalizedDescriptionKey: "Unable to read runner executable binary bytes for SHA-256"]
+        )
+    }
+
     private static func requestJSON(
         method: String,
         url: URL,
@@ -775,9 +797,7 @@ final class StateJourneyRealServerTests: XCTestCase {
                 secretString: "ios-895-ephemeral-\(UUID().uuidString)-\(UUID().uuidString)"
             )
         )
-        let runnerSha = SHA256.hash(data: Data(CommandLine.arguments[0].utf8))
-            .map { String(format: "%02x", $0) }
-            .joined()
+        let runnerSha = try resolveRunnerBinSha256()
         for mutation in IosJourneyControlledMutation.allCases {
             let shrunk = try await IosCounterexampleShrinker.shrink(
                 commands: controlSequence,
