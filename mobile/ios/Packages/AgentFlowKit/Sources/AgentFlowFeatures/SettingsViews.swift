@@ -200,8 +200,10 @@ public struct SettingsView: View {
     #endif
     let connection: ConnectionStore
     private let bots: BotsStore?
+    private let projects: ProjectsStore?
     private let accountFailover: AccountFailoverStore?
     private let reviewConfigClient: (any ReviewConfigClientProtocol)?
+    private let recallClient: (any ConversationRecallClientProtocol)?
     private let mcpInstalls: [McpInstallSummary]
     private let connectors: [ConnectorHealthSummary]
     private let connectorsError: String?
@@ -237,8 +239,10 @@ public struct SettingsView: View {
     public init(
         connection: ConnectionStore,
         bots: BotsStore? = nil,
+        projects: ProjectsStore? = nil,
         accountFailover: AccountFailoverStore? = nil,
         reviewConfigClient: (any ReviewConfigClientProtocol)? = nil,
+        recallClient: (any ConversationRecallClientProtocol)? = nil,
         mcpInstalls: [McpInstallSummary] = [],
         connectors: [ConnectorHealthSummary] = [],
         connectorsError: String? = nil,
@@ -253,8 +257,10 @@ public struct SettingsView: View {
     ) {
         self.connection = connection
         self.bots = bots
+        self.projects = projects
         self.accountFailover = accountFailover
         self.reviewConfigClient = reviewConfigClient
+        self.recallClient = recallClient
         self.mcpInstalls = mcpInstalls
         self.connectors = connectors
         self.connectorsError = connectorsError
@@ -326,6 +332,13 @@ public struct SettingsView: View {
                         connection: connection,
                         clientOverride: reviewConfigClient,
                         onOpenAccounts: controls?.onSelectPage.map { select in { select(.accounts) } }
+                    )
+                }
+                if page == .approvedMemory {
+                    SettingsApprovedMemoriesGate(
+                        connection: connection,
+                        projects: projects,
+                        clientOverride: recallClient
                     )
                 }
                 if page == nil || page == .flow {

@@ -19,6 +19,32 @@ public protocol NewProjectSessionClient: Sendable {
         attachments: [ChatAttachmentDraft],
         requestId: String
     ) async throws -> ProjectSessionSummary
+    func createGeneralSession(
+        projectId: String,
+        prompt: String,
+        attachments: [ChatAttachmentDraft],
+        requestId: String,
+        quoteRefs: [QuoteRef],
+        excludeMemoryIds: [String]
+    ) async throws -> ProjectSessionSummary
+}
+
+public extension NewProjectSessionClient {
+    func createGeneralSession(
+        projectId: String,
+        prompt: String,
+        attachments: [ChatAttachmentDraft],
+        requestId: String,
+        quoteRefs: [QuoteRef],
+        excludeMemoryIds: [String]
+    ) async throws -> ProjectSessionSummary {
+        try await createGeneralSession(
+            projectId: projectId,
+            prompt: prompt,
+            attachments: attachments,
+            requestId: requestId
+        )
+    }
 }
 
 struct LiveNewProjectSessionClient: NewProjectSessionClient {
@@ -61,6 +87,24 @@ struct LiveNewProjectSessionClient: NewProjectSessionClient {
             prompt: prompt,
             attachments: attachments,
             requestId: requestId
+        )
+    }
+
+    func createGeneralSession(
+        projectId: String,
+        prompt: String,
+        attachments: [ChatAttachmentDraft],
+        requestId: String,
+        quoteRefs: [QuoteRef],
+        excludeMemoryIds: [String]
+    ) async throws -> ProjectSessionSummary {
+        try await workspace.createGeneralSession(
+            projectId: projectId,
+            prompt: prompt,
+            attachments: attachments,
+            requestId: requestId,
+            quoteRefs: quoteRefs,
+            excludeMemoryIds: excludeMemoryIds
         )
     }
 }
@@ -400,7 +444,9 @@ public final class NewProjectSessionViewModel {
         hostId: String?,
         hostBoundaryKey: String? = nil,
         canCompose: Bool,
-        client: (any NewProjectSessionClient)?
+        client: (any NewProjectSessionClient)?,
+        quoteRefs: [QuoteRef] = [],
+        excludeMemoryIds: [String] = []
     ) async -> ProjectSessionSummary? {
         guard !isSending else { return nil }
         let submittedRawDraft = draftText
@@ -459,7 +505,9 @@ public final class NewProjectSessionViewModel {
                 projectId: projectId,
                 prompt: trimmed,
                 attachments: submittedAttachments,
-                requestId: UUID().uuidString
+                requestId: UUID().uuidString,
+                quoteRefs: quoteRefs,
+                excludeMemoryIds: excludeMemoryIds
             )
             if contextGeneration != startContextGeneration {
                 if draftsByScope[submittedScope] == submittedRawDraft {
@@ -482,8 +530,21 @@ public final class NewProjectSessionViewModel {
             attachmentsByScope[submittedScope] = attachments
             cardState.selectedIssueRef = nil
             return created
+        } catch let recallError as ConversationRecallApiError {
+            guard contextGeneration == startContextGeneration else { return nil }
+            let reason = ConversationRecallPolicy.classifyError(recallError)
+            sendError = reason.userFacingMessageKo
+            return nil
         } catch let domainError as DomainError {
             guard contextGeneration == startContextGeneration else { return nil }
+            if ConversationRecallPolicy.isRecallSendError(
+                domainError,
+                sentQuotes: !quoteRefs.isEmpty,
+                sentExcludes: !excludeMemoryIds.isEmpty
+            ) {
+                sendError = ConversationRecallPolicy.classifyError(domainError).userFacingMessageKo
+                return nil
+            }
             let reason = StarterIssuesDraftPolicy.classifyError(domainError, forSend: true)
             cardState.lastBlockReason = reason
             sendError = reason.userFacingMessageKo
@@ -498,16 +559,22 @@ public final class NewProjectSessionViewModel {
 
 public struct NewProjectSessionView: View {
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.scenePhase) private var scenePhase
     private let projectId: String
     private let projectName: String
     private let connection: ConnectionStore
+    private let projectsStore: ProjectsStore?
     private let estopActive: Bool
     private let hostMode: HostMode?
     private let customClient: (any NewProjectSessionClient)?
+    private let customRecallClient: (any ConversationRecallClientProtocol)?
+    private let onManageMemories: (() -> Void)?
     private let onCreatedSession: (ProjectSessionSummary) -> Void
     private let onOpenExistingSession: (String, String, String, String?) -> Void
 
     @State private var viewModel = NewProjectSessionViewModel()
+    @State private var recallController = NewSessionRecallController()
+    @State private var showRecallSearch = false
     @FocusState private var composerFocused: Bool
     @AppStorage("newSession.showStarters") private var showStarters = true
 
@@ -515,18 +582,24 @@ public struct NewProjectSessionView: View {
         projectId: String,
         projectName: String,
         connection: ConnectionStore,
+        projectsStore: ProjectsStore? = nil,
         estopActive: Bool = false,
         hostMode: HostMode? = nil,
         client: (any NewProjectSessionClient)? = nil,
+        recallClient: (any ConversationRecallClientProtocol)? = nil,
+        onManageMemories: (() -> Void)? = nil,
         onCreatedSession: @escaping (ProjectSessionSummary) -> Void,
         onOpenExistingSession: @escaping (String, String, String, String?) -> Void
     ) {
         self.projectId = projectId
         self.projectName = projectName
         self.connection = connection
+        self.projectsStore = projectsStore
         self.estopActive = estopActive
         self.hostMode = hostMode
         self.customClient = client
+        self.customRecallClient = recallClient
+        self.onManageMemories = onManageMemories
         self.onCreatedSession = onCreatedSession
         self.onOpenExistingSession = onOpenExistingSession
     }
@@ -534,6 +607,11 @@ public struct NewProjectSessionView: View {
     private var activeClient: (any NewProjectSessionClient)? {
         if let customClient { return customClient }
         return connection.state.workspace.map(LiveNewProjectSessionClient.init)
+    }
+
+    private var activeRecallClient: (any ConversationRecallClientProtocol)? {
+        if let customRecallClient { return customRecallClient }
+        return connection.state.workspace?.conversationRecallClient()
     }
 
     private var isConnected: Bool {
@@ -617,6 +695,14 @@ public struct NewProjectSessionView: View {
                         .accessibilityIdentifier("new-session-draft-notice")
                 }
 
+                if activeRecallClient != nil {
+                    NewSessionApprovedMemoriesCard(
+                        controller: recallController,
+                        client: activeRecallClient,
+                        onManageMemories: onManageMemories
+                    )
+                }
+
                 if showStarters {
                     issuesSection(palette: palette)
                     usageSection(palette: palette)
@@ -650,17 +736,37 @@ public struct NewProjectSessionView: View {
                     .padding(.horizontal, AgentFlowSpace.u4)
                 }
 
+                if !recallController.attachedQuotes.isEmpty || recallController.quoteVerificationError != nil {
+                    AttachedQuotesBannerView(
+                        quotes: recallController.attachedQuotes,
+                        refusal: recallController.quoteVerificationError,
+                        isVerifying: recallController.isVerifyingQuotes,
+                        onRemoveQuote: { sid, iid in
+                            recallController.removeQuote(sessionId: sid, itemId: iid)
+                        },
+                        onDismissRefusal: {
+                            recallController.clearError()
+                        }
+                    )
+                    .padding(.horizontal, AgentFlowSpace.u4)
+                }
+
                 let trimmed = viewModel.draftText.trimmingCharacters(in: .whitespacesAndNewlines)
+                let canOpenRecallSearch = projectsStore != nil && activeRecallClient != nil
                 UnifiedChatComposer(
                     text: Binding(
                         get: { viewModel.draftText },
                         set: { viewModel.draftText = $0 }
                     ),
                     placeholder: "프로젝트에서 진행할 일을 입력하세요",
-                    isSending: viewModel.isSending,
-                    canSend: canCompose && !viewModel.isSending && (!trimmed.isEmpty || !viewModel.attachments.isEmpty),
-                    isInputDisabled: viewModel.isSending,
+                    isSending: viewModel.isSending || recallController.isVerifyingQuotes,
+                    canSend: canCompose
+                        && !viewModel.isSending
+                        && !recallController.isVerifyingQuotes
+                        && (!trimmed.isEmpty || !viewModel.attachments.isEmpty),
+                    isInputDisabled: viewModel.isSending || recallController.isVerifyingQuotes,
                     isFocused: $composerFocused,
+                    onRecallQuote: canOpenRecallSearch ? { showRecallSearch = true } : nil,
                     attachments: Binding(
                         get: { viewModel.attachments },
                         set: { viewModel.attachments = $0 }
@@ -698,7 +804,40 @@ public struct NewProjectSessionView: View {
                 }
             )
         }
+        .sheet(isPresented: $showRecallSearch) {
+            if let projectsStore {
+                TranscriptSearch(
+                    store: projectsStore,
+                    connection: connection,
+                    initialProjectId: projectId,
+                    initialOwnerOnly: true,
+                    recallClientOverride: activeRecallClient,
+                    onQuoteOnce: { source in
+                        guard let hostId = connection.state.activeProfile?.id else { return }
+                        _ = recallController.attachQuote(AttachedQuoteDraft(source: source, hostId: hostId))
+                    },
+                    onApprovedMemory: { _ in
+                        Task {
+                            await recallController.loadForNewSession(
+                                projectId: projectId,
+                                hostId: connection.state.activeProfile?.id,
+                                isConnected: isConnected,
+                                requiresRepair: connection.state.requiresRepair,
+                                scope: connection.state.activeProfile?.scope,
+                                client: activeRecallClient,
+                                onUnauthorized: { connection.send(.sessionUnauthorized) }
+                            )
+                        }
+                    },
+                    open: { session, project in
+                        showRecallSearch = false
+                        onOpenExistingSession(project.id, project.name, session.id, session.title)
+                    }
+                )
+            }
+        }
         .task(id: "\(projectId)-\(connectionBoundaryKey)-\(connection.state.requiresRepair)") {
+            showRecallSearch = false
             viewModel.activateProject(
                 projectId: projectId,
                 hostId: connection.state.activeProfile?.id,
@@ -706,6 +845,33 @@ public struct NewProjectSessionView: View {
                 isLocked: !isConnected,
                 client: activeClient
             )
+            recallController.resetForConnectionChange(
+                hostId: connection.state.activeProfile?.id,
+                projectId: projectId
+            )
+            await recallController.loadForNewSession(
+                projectId: projectId,
+                hostId: connection.state.activeProfile?.id,
+                isConnected: isConnected,
+                requiresRepair: connection.state.requiresRepair,
+                scope: connection.state.activeProfile?.scope,
+                client: activeRecallClient,
+                onUnauthorized: { connection.send(.sessionUnauthorized) }
+            )
+        }
+        .onChange(of: scenePhase) { oldPhase, newPhase in
+            guard newPhase == .active, oldPhase != .active else { return }
+            Task {
+                await recallController.loadForNewSession(
+                    projectId: projectId,
+                    hostId: connection.state.activeProfile?.id,
+                    isConnected: isConnected,
+                    requiresRepair: connection.state.requiresRepair,
+                    scope: connection.state.activeProfile?.scope,
+                    client: activeRecallClient,
+                    onUnauthorized: { connection.send(.sessionUnauthorized) }
+                )
+            }
         }
     }
 
@@ -888,13 +1054,37 @@ public struct NewProjectSessionView: View {
     private func triggerExplicitSend() {
         composerFocused = false
         Task {
+            var verifiedQuoteRefs: [QuoteRef] = []
+            var verifiedExcludes: [String] = []
+            if !recallController.attachedQuotes.isEmpty || !recallController.excludedMemoryIds.isEmpty {
+                let verification = await recallController.verifyBeforeSend(
+                    projectId: projectId,
+                    hostId: connection.state.activeProfile?.id,
+                    isConnected: isConnected,
+                    requiresRepair: connection.state.requiresRepair,
+                    scope: connection.state.activeProfile?.scope,
+                    client: activeRecallClient,
+                    onUnauthorized: { connection.send(.sessionUnauthorized) }
+                )
+                switch verification {
+                case .success(let verified):
+                    verifiedQuoteRefs = verified.quoteRefs
+                    verifiedExcludes = verified.excludeMemoryIds
+                case .failure(let reason):
+                    viewModel.sendError = reason.userFacingMessageKo
+                    return
+                }
+            }
             if let created = await viewModel.submitExplicitSend(
                 projectId: projectId,
                 hostId: connection.state.activeProfile?.id,
                 hostBoundaryKey: connectionBoundaryKey,
                 canCompose: canCompose,
-                client: activeClient
+                client: activeClient,
+                quoteRefs: verifiedQuoteRefs,
+                excludeMemoryIds: verifiedExcludes
             ) {
+                recallController.clearQuotesAfterSend()
                 onCreatedSession(created)
             }
         }

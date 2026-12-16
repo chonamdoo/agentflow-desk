@@ -283,23 +283,31 @@ package struct WorkspaceClient: Sendable {
         let input: SendSessionMessageRequestDTO.InputDTO
         let clientMessageId: String
         let requestId: String
+        let quoteRefs: [QuoteRef]?
+        let excludeMemoryIds: [String]?
     }
 
     private struct CreateGeneralSessionReceipt: Decodable {
         let session: SnapshotResponseDTO.SessionDTO
+        let plannedMemoryIds: [String]?
     }
 
     package func createGeneralSession(
         projectId: String,
         prompt: String,
         attachments: [ChatAttachmentDraft],
-        requestId: String
+        requestId: String,
+        quoteRefs: [QuoteRef] = [],
+        excludeMemoryIds: [String] = []
     ) async throws -> ProjectSessionSummary {
         let trimmedPrompt = prompt.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmedPrompt.isEmpty || !attachments.isEmpty else {
             throw DomainError.invalidInput("보낼 내용을 입력하거나 첨부 파일을 추가해 주세요.")
         }
         let encodedAttachments = attachments.isEmpty ? nil : attachments.map(ChatAttachmentUploadDTO.init)
+        let canonicalQuotes = ConversationRecallPolicy.canonicalizeQuoteRefs(quoteRefs)
+        let cleanExcludes = Array(Set(excludeMemoryIds.filter { ConversationRecallPolicy.isValidMemoryId($0) })).sorted()
+        let usesRecall = !canonicalQuotes.isEmpty || !cleanExcludes.isEmpty
         let requestBody = CreateGeneralSessionRequest(
             projectId: projectId,
             role: "worker",
@@ -308,14 +316,17 @@ package struct WorkspaceClient: Sendable {
                 attachments: encodedAttachments
             ),
             clientMessageId: requestId,
-            requestId: requestId
+            requestId: requestId,
+            quoteRefs: canonicalQuotes.isEmpty ? nil : canonicalQuotes,
+            excludeMemoryIds: cleanExcludes.isEmpty ? nil : cleanExcludes
         )
         return try await execute(write: true) { context in
             let receipt: CreateGeneralSessionReceipt = try await api.post(
                 baseURL: context.profile.baseURL,
                 path: "/api/sessions",
                 body: requestBody,
-                bearerToken: context.token
+                bearerToken: context.token,
+                classifyRecall: usesRecall
             )
             let mapped = DtoMapper.mapProjectSession(receipt.session)
             guard !mapped.id.isEmpty, mapped.projectId == projectId else {

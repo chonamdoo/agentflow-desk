@@ -5,6 +5,20 @@ public struct ApiErrorEnvelope: Codable, Sendable {
     public struct Detail: Codable, Sendable {
         public let code: String?
         public let message: String?
+        public let capability: String?
+        public let reason: String?
+
+        public init(
+            code: String? = nil,
+            message: String? = nil,
+            capability: String? = nil,
+            reason: String? = nil
+        ) {
+            self.code = code
+            self.message = message
+            self.capability = capability
+            self.reason = reason
+        }
     }
     public let error: Detail?
 }
@@ -29,7 +43,8 @@ public final class AgentFlowAPIClient: Sendable {
         path: String,
         queryItems: [URLQueryItem] = [],
         bearerToken: String? = nil,
-        classifyApprovalRead: Bool = false
+        classifyApprovalRead: Bool = false,
+        classifyRecall: Bool = false
     ) async throws -> Response {
         let request = try buildRequest(
             baseURL: baseURL,
@@ -39,7 +54,11 @@ public final class AgentFlowAPIClient: Sendable {
             bearerToken: bearerToken,
             bodyData: nil
         )
-        let result = try await sendRaw(request, classifyApprovalRead: classifyApprovalRead)
+        let result = try await sendRaw(
+            request,
+            classifyApprovalRead: classifyApprovalRead,
+            classifyRecall: classifyRecall
+        )
         return try decode(Response.self, from: result.data)
     }
 
@@ -69,13 +88,15 @@ public final class AgentFlowAPIClient: Sendable {
         baseURL: URL,
         path: String,
         body: Body,
-        bearerToken: String? = nil
+        bearerToken: String? = nil,
+        classifyRecall: Bool = false
     ) async throws -> Response {
         try await postEncoded(
             baseURL: baseURL,
             path: path,
             data: encoder.encode(body),
-            bearerToken: bearerToken
+            bearerToken: bearerToken,
+            classifyRecall: classifyRecall
         )
     }
 
@@ -84,7 +105,8 @@ public final class AgentFlowAPIClient: Sendable {
         path: String,
         data: Data,
         bearerToken: String?,
-        classifyRoomRefusal: Bool = false
+        classifyRoomRefusal: Bool = false,
+        classifyRecall: Bool = false
     ) async throws -> Response {
         let request = try buildRequest(
             baseURL: baseURL,
@@ -94,7 +116,11 @@ public final class AgentFlowAPIClient: Sendable {
             bearerToken: bearerToken,
             bodyData: data
         )
-        let result = try await sendRaw(request, classifyRoomRefusal: classifyRoomRefusal)
+        let result = try await sendRaw(
+            request,
+            classifyRoomRefusal: classifyRoomRefusal,
+            classifyRecall: classifyRecall
+        )
         return try decode(Response.self, from: result.data)
     }
 
@@ -204,7 +230,8 @@ public final class AgentFlowAPIClient: Sendable {
     private func sendRaw(
         _ request: URLRequest,
         classifyRoomRefusal: Bool = false,
-        classifyApprovalRead: Bool = false
+        classifyApprovalRead: Bool = false,
+        classifyRecall: Bool = false
     ) async throws -> (data: Data, response: HTTPURLResponse) {
         let data: Data
         let response: URLResponse
@@ -248,6 +275,16 @@ public final class AgentFlowAPIClient: Sendable {
         }
 
         guard (200..<300).contains(http.statusCode) else {
+            if classifyRecall {
+                let detail = envelope?.error
+                throw ConversationRecallApiError(
+                    statusCode: http.statusCode,
+                    code: detail?.code ?? "http_\(http.statusCode)",
+                    message: detail?.message ?? "Server returned status \(http.statusCode)",
+                    capability: detail?.capability,
+                    reason: detail?.reason
+                )
+            }
             if let detail = envelope?.error {
                 throw DomainError.serverRefused(
                     code: detail.code ?? "http_\(http.statusCode)",

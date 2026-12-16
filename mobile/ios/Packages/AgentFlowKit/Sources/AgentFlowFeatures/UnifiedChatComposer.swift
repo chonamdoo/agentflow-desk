@@ -211,6 +211,7 @@ struct UnifiedChatComposer: View {
     let candidates: [ComposerCandidate]
     let quickActions: [HomeComposerQuickAction]
     let onQuickAction: ((HomeComposerQuickAction.Destination) -> Void)?
+    let onRecallQuote: (() -> Void)?
     let attachments: Binding<[ChatAttachmentDraft]>?
     let onAttachmentError: ((String) -> Void)?
     let roomTools: [ComposerRoomToolAction]
@@ -239,6 +240,7 @@ struct UnifiedChatComposer: View {
         candidates: [ComposerCandidate] = [],
         quickActions: [HomeComposerQuickAction] = [],
         onQuickAction: ((HomeComposerQuickAction.Destination) -> Void)? = nil,
+        onRecallQuote: (() -> Void)? = nil,
         attachments: Binding<[ChatAttachmentDraft]>? = nil,
         onAttachmentError: ((String) -> Void)? = nil,
         roomTools: [ComposerRoomToolAction] = [],
@@ -266,6 +268,7 @@ struct UnifiedChatComposer: View {
         self.candidates = candidates
         self.quickActions = quickActions
         self.onQuickAction = onQuickAction
+        self.onRecallQuote = onRecallQuote
         self.attachments = attachments
         self.onAttachmentError = onAttachmentError
         self.roomTools = roomTools
@@ -504,7 +507,7 @@ struct UnifiedChatComposer: View {
                 }
 
                 HStack(alignment: .center, spacing: AgentFlowSpace.u1) {
-                    if inRoom ? hasRoomPlusMenuItems : ((!quickActions.isEmpty && onQuickAction != nil) || (attachments != nil && !isInputDisabled)) {
+                    if inRoom ? hasRoomPlusMenuItems : ((!quickActions.isEmpty && onQuickAction != nil) || (attachments != nil && !isInputDisabled) || (onRecallQuote != nil && !isInputDisabled)) {
                         plusMenuButton(palette: palette, chipFill: chipFill, inRoom: inRoom)
                     }
                     Spacer(minLength: 0)
@@ -749,6 +752,17 @@ struct UnifiedChatComposer: View {
                     }
                     .accessibilityIdentifier(tool.id)
                 }
+            }
+            if let onRecallQuote, !isInputDisabled, !inRoom {
+                if attachments != nil {
+                    Divider()
+                }
+                Button {
+                    onRecallQuote()
+                } label: {
+                    Label("이전 지시 인용", systemImage: "text.quote")
+                }
+                .accessibilityIdentifier("composer-recall-quote-menu-item")
             }
             if !quickActions.isEmpty, let onQuickAction {
                 if attachments != nil && !isInputDisabled {

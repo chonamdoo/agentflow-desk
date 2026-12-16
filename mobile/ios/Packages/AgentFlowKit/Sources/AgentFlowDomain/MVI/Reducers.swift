@@ -2609,6 +2609,8 @@ public struct ProjectSessionState: Sendable, Equatable {
     public var attachments: [ChatAttachmentDraft]
     public var attachedMaterial: AttachedMaterialDraft?
     public var materialSendRefusal: MaterialSendRefusalKind?
+    public var attachedQuotes: [AttachedQuoteDraft]
+    public var recallSendRefusal: ConversationRecallBlockReason?
     public var draftsBySessionId: [String: ComposerDraftSnapshot]
     public var pendingSubmissionsBySessionId: [String: [PendingComposerSubmission]]
     public var isLoading: Bool
@@ -2639,6 +2641,8 @@ public struct ProjectSessionState: Sendable, Equatable {
         attachments: [ChatAttachmentDraft] = [],
         attachedMaterial: AttachedMaterialDraft? = nil,
         materialSendRefusal: MaterialSendRefusalKind? = nil,
+        attachedQuotes: [AttachedQuoteDraft] = [],
+        recallSendRefusal: ConversationRecallBlockReason? = nil,
         draftsBySessionId: [String: ComposerDraftSnapshot] = [:],
         pendingSubmissionsBySessionId: [String: [PendingComposerSubmission]] = [:],
         isLoading: Bool = false,
@@ -2668,6 +2672,8 @@ public struct ProjectSessionState: Sendable, Equatable {
         self.attachments = attachments
         self.attachedMaterial = attachedMaterial
         self.materialSendRefusal = materialSendRefusal
+        self.attachedQuotes = attachedQuotes
+        self.recallSendRefusal = recallSendRefusal
         self.draftsBySessionId = draftsBySessionId
         self.pendingSubmissionsBySessionId = pendingSubmissionsBySessionId
         self.isLoading = isLoading
@@ -2710,11 +2716,22 @@ public enum ProjectSessionIntent: Sendable, Equatable {
     case attachMaterial(AttachedMaterialDraft)
     case clearAttachedMaterial
     case dismissMaterialRefusal
+    case attachQuote(AttachedQuoteDraft)
+    case removeQuote(sessionId: String, itemId: String)
+    case clearAttachedQuotes
+    case dismissRecallRefusal
+    case reportRecallSendBlocked(ConversationRecallBlockReason)
     case reportAttachmentError(String)
     case sendMessage
     case submitChoice(String)
     case messageSent(sessionId: String, sentText: String, sendToken: Int)
-    case sendFailed(sessionId: String, message: String, sendToken: Int, refusal: MaterialSendRefusalKind? = nil)
+    case sendFailed(
+        sessionId: String,
+        message: String,
+        sendToken: Int,
+        refusal: MaterialSendRefusalKind? = nil,
+        recallRefusal: ConversationRecallBlockReason? = nil
+    )
     case interruptSession
     case sessionInterrupted(sessionId: String)
     case interruptFailed(sessionId: String, message: String)
@@ -2739,6 +2756,16 @@ public enum ProjectSessionEffect: Sendable, Equatable {
         model: ComposerModel? = nil,
         attachments: [ChatAttachmentDraft] = [],
         materialRef: MaterialRef
+    )
+    case postMessageWithRecall(
+        sessionId: String,
+        text: String,
+        sendToken: Int,
+        model: ComposerModel? = nil,
+        attachments: [ChatAttachmentDraft] = [],
+        materialRef: MaterialRef? = nil,
+        quoteRefs: [QuoteRef],
+        clientMessageId: String
     )
     case postInterruptSession(sessionId: String)
 }
@@ -2800,6 +2827,8 @@ public struct ProjectSessionReducer: MviReducer {
                 next.attachments = restored.attachments
                 next.attachedMaterial = restored.attachedMaterial
                 next.materialSendRefusal = nil
+                next.attachedQuotes = []
+                next.recallSendRefusal = nil
                 next.selectedModel = nil
                 next.activeSendToken = nil
                 next.activeSendIsChoice = false
@@ -2994,6 +3023,38 @@ public struct ProjectSessionReducer: MviReducer {
             next.errorMessage = nil
             return ReduceResult(state: next)
 
+        case .attachQuote(let draft):
+            next.recallSendRefusal = nil
+            next.errorMessage = nil
+            if let existingIndex = next.attachedQuotes.firstIndex(where: { $0.id == draft.id }) {
+                next.attachedQuotes[existingIndex] = draft
+            } else if next.attachedQuotes.count >= ConversationRecallContract.maxQuoteRefs {
+                next.recallSendRefusal = .recallBudgetExceeded
+            } else {
+                next.attachedQuotes.append(draft)
+            }
+            return ReduceResult(state: next)
+
+        case .removeQuote(let sessionId, let itemId):
+            next.attachedQuotes.removeAll { $0.ref.sessionId == sessionId && $0.ref.itemId == itemId }
+            next.recallSendRefusal = nil
+            return ReduceResult(state: next)
+
+        case .clearAttachedQuotes:
+            next.attachedQuotes = []
+            next.recallSendRefusal = nil
+            return ReduceResult(state: next)
+
+        case .dismissRecallRefusal:
+            next.recallSendRefusal = nil
+            next.errorMessage = nil
+            return ReduceResult(state: next)
+
+        case .reportRecallSendBlocked(let reason):
+            next.recallSendRefusal = reason
+            next.errorMessage = reason.userFacingMessageKo
+            return ReduceResult(state: next)
+
         case .reportAttachmentError(let message):
             next.errorMessage = message
             return ReduceResult(state: next)
@@ -3011,8 +3072,10 @@ public struct ProjectSessionReducer: MviReducer {
             next.isSending = true
             next.sendingAttachmentCount = next.attachments.count
             next.materialSendRefusal = nil
+            next.recallSendRefusal = nil
             next.errorMessage = nil
             let attachedRef = next.attachedMaterial?.ref
+            let quoteRefs = ConversationRecallPolicy.canonicalizeQuoteRefs(next.attachedQuotes.map(\.ref))
             next.pendingSubmissionsBySessionId[next.sessionId, default: []].append(
                 PendingComposerSubmission(
                     sendToken: token,
@@ -3021,6 +3084,23 @@ public struct ProjectSessionReducer: MviReducer {
                     materialRef: attachedRef
                 )
             )
+            if !quoteRefs.isEmpty {
+                return ReduceResult(
+                    state: next,
+                    effects: [
+                        .postMessageWithRecall(
+                            sessionId: next.sessionId,
+                            text: attachedRef == nil ? trimmed : rawText,
+                            sendToken: token,
+                            model: next.selectedModel,
+                            attachments: next.attachments,
+                            materialRef: attachedRef,
+                            quoteRefs: quoteRefs,
+                            clientMessageId: UUID().uuidString
+                        )
+                    ]
+                )
+            }
             if let attachedRef {
                 return ReduceResult(
                     state: next,
@@ -3080,6 +3160,8 @@ public struct ProjectSessionReducer: MviReducer {
             next.liveProgressLabel = nil
             next.hasPendingResync = false
             next.sendingAttachmentCount = 0
+            next.attachedQuotes = []
+            next.recallSendRefusal = nil
             next.errorMessage = nil
             if next.activeSendIsChoice {
                 next.confirmedChoiceCount += 1
@@ -3102,7 +3184,7 @@ public struct ProjectSessionReducer: MviReducer {
             next.isFetching = true
             return ReduceResult(state: next, effects: [.fetchSession(sessionId: sentSessionId, generation: next.loadGeneration)])
 
-        case .sendFailed(let failedSessionId, let message, let sendToken, let refusal):
+        case .sendFailed(let failedSessionId, let message, let sendToken, let refusal, let recallRefusal):
             Self.clearPendingSessionSubmission(in: &next, sessionId: failedSessionId, sendToken: sendToken)
             guard next.sessionId == failedSessionId, next.activeSendToken == sendToken else {
                 return ReduceResult(state: next)
@@ -3112,6 +3194,7 @@ public struct ProjectSessionReducer: MviReducer {
             next.isSending = false
             next.sendingAttachmentCount = 0
             next.materialSendRefusal = refusal
+            next.recallSendRefusal = recallRefusal
             next.errorMessage = message
             return ReduceResult(state: next)
 
