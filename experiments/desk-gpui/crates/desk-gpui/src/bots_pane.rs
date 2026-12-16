@@ -2544,8 +2544,7 @@ pub struct BotsPane {
     picker_providers: Vec<PickerProvider>,
     auth_needed_providers: HashSet<String>,
     model_picker_open: bool,
-    usage: Option<desk_protocol::UsageSessionSummary>,
-    usage_stale: bool,
+    usage: crate::composer_usage::SessionUsageReading,
     pub(crate) context_toggle_bounds: crate::composer::ContextToggleBounds,
     context_panel_for: Option<String>,
     model_picker_tab_provider: Option<String>,
@@ -2733,8 +2732,7 @@ impl BotsPane {
             picker_providers: Vec::new(),
             auth_needed_providers: HashSet::new(),
             model_picker_open: false,
-            usage: None,
-            usage_stale: false,
+            usage: Default::default(),
             context_toggle_bounds: Default::default(),
             context_panel_for: None,
             model_picker_tab_provider: None,
@@ -2807,8 +2805,7 @@ impl BotsPane {
         {
             self.remote_destination = remote_destination;
             self.host_mode = host_mode;
-            self.usage = None;
-            self.usage_stale = false;
+            self.usage = Default::default();
             self.context_panel_for = None;
             self.connected = connected;
             cx.notify();
@@ -4860,34 +4857,20 @@ impl BotsPane {
         if self.usage_id().as_deref() != Some(id) {
             return;
         }
-        match result.filter(|summary| summary.session_id == id && summary.context_usage.is_some()) {
-            Some(summary) => {
-                if self.usage_stale || self.usage.as_ref() != Some(&summary) {
-                    self.usage_stale = false;
-                    self.usage = Some(summary);
-                    cx.notify();
-                }
-            }
-            None if !self.usage_stale
-                && self
-                    .usage
-                    .as_ref()
-                    .is_some_and(|prev| prev.session_id == id) =>
-            {
-                self.usage_stale = true;
-                cx.notify();
-            }
-            None => {}
+        let previous = self.usage.clone();
+        self.usage.refresh(id, result);
+        if self.usage != previous {
+            cx.notify();
         }
     }
 
     pub(crate) fn usage_display(&self) -> Option<crate::thread_pane::SessionContextDisplayModel> {
         let id = self.usage_id()?;
-        let summary = self.usage.as_ref().filter(|v| v.session_id == id)?;
+        let summary = self.usage.get(&id)?;
         let usage = summary.context_usage.as_ref()?;
         Some(
             crate::thread_pane::build_session_context_display(usage)
-                .with_freshness(self.usage_stale),
+                .with_freshness(self.usage.stale),
         )
     }
 
@@ -6016,8 +5999,7 @@ impl BotsPane {
     }
 
     pub(crate) fn reset_room_delivery(&mut self, cx: &mut Context<Self>) {
-        self.usage = None;
-        self.usage_stale = false;
+        self.usage = Default::default();
         self.context_panel_for = None;
         if self.active_room_id.is_some() {
             self.park_composer();

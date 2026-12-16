@@ -51,21 +51,17 @@ internal val LocalComposerUsage = compositionLocalOf<ComposerUsageSource?> { nul
 @Composable
 internal fun ComposerContextButton(source: ComposerUsageSource, id: String, busy: Boolean, wide: Boolean) {
     val colors = AgentFlowTokens.colors
-    var usage by remember(source, id) { mutableStateOf<ComposerUsage?>(null) }
-    var expanded by remember(source, id) { mutableStateOf(false) }
-    var refresh by remember(source, id) { mutableIntStateOf(0) }
-    var stale by remember(source, id) { mutableStateOf(false) }
-    LaunchedEffect(source, id, busy, refresh) {
+    val scope = ComposerUsageScope(source.hostId, source.baseUrl, source.pairedAt, id)
+    val state = remember(scope) { ComposerUsageState(scope) }
+    var expanded by remember(scope) { mutableStateOf(false) }
+    var refresh by remember(scope) { mutableIntStateOf(0) }
+    LaunchedEffect(scope, busy, refresh) {
         if (!busy || expanded) {
-            source.read(id).onSuccess {
-                usage = it
-                stale = false
-            }.onFailure {
-                stale = true
-            }
+            state.refresh(source.read)
         }
     }
-    val current = usage ?: return
+    val reading = state.reading ?: return
+    val current = reading.usage
     val percent = current.percent?.takeIf { it.isFinite() && it >= 0.0 }
     val label = percent?.let { it.roundToInt().toString() + "%" } ?: "미확인"
     Row(
@@ -109,7 +105,7 @@ internal fun ComposerContextButton(source: ComposerUsageSource, id: String, busy
             ) {
                 val format = NumberFormat.getIntegerInstance()
                 Text("컨텍스트 · $label", style = MaterialTheme.typography.titleMedium, color = colors.fg)
-                if (stale) Text("새로고침하지 못해 이전 사용량을 표시합니다.", color = colors.fg2)
+                if (reading.stale) Text("새로고침하지 못해 이전 사용량을 표시합니다.", color = colors.fg2)
                 Text("사용한 토큰  " + (current.used?.let(format::format) ?: "—"), color = colors.fg2)
                 Text("남은 토큰  " + (current.remaining?.let(format::format) ?: "—"), color = colors.fg2)
                 Text("전체 토큰  " + (current.capacity?.let(format::format) ?: "—"), color = colors.fg2)

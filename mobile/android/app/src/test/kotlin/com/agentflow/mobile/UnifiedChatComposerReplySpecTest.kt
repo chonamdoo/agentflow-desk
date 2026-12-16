@@ -42,7 +42,10 @@ import com.agentflow.mobile.core.network.dto.SendRoomMessageRequestDto
 import com.agentflow.mobile.core.network.interceptor.ActiveHostRegistry
 import com.agentflow.mobile.core.network.interceptor.DynamicHostInterceptor
 import com.agentflow.mobile.prefs.DevicePrefs
+import com.agentflow.mobile.ui.components.ComposerContextButton
+import com.agentflow.mobile.ui.components.ComposerUsageScope
 import com.agentflow.mobile.ui.components.ComposerUsageSource
+import com.agentflow.mobile.ui.components.ComposerUsageState
 import com.agentflow.mobile.ui.components.LocalComposerUsage
 import com.agentflow.mobile.ui.components.UnifiedChatComposer
 import com.agentflow.mobile.ui.screens.AppReleaseUpdateScreen
@@ -54,6 +57,9 @@ import com.agentflow.mobile.update.AppReleasePhase
 import com.agentflow.mobile.update.AppReleaseUpdateReducer
 import com.agentflow.mobile.update.AppReleaseUpdateUiState
 import kotlinx.collections.immutable.persistentListOf
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
@@ -153,6 +159,43 @@ class UnifiedChatComposerReplySpecTest {
         composeRule.onAllNodesWithTag("composer-usage").assertCountEquals(0)
         composeRule.onNodeWithText("82,000", substring = true).assertDoesNotExist()
         composeRule.runOnIdle { assertEquals(listOf("bot:42", "bot:42", "bot:42", "room:42"), calls) }
+    }
+
+    @Test
+    fun contextUsageDoesNotCarryBetweenHostsSharingTheSameSessionId() {
+        val first = ComposerUsageSource("first", "local", 1L) {
+            Result.success(ComposerUsage(64000, 136000, 200000, 32.0))
+        }
+        var source by mutableStateOf(first)
+        composeRule.setContent {
+            AgentFlowTheme(darkTheme = true) {
+                ComposerContextButton(source, "bot:42", busy = false, wide = true)
+            }
+        }
+        composeRule.onNodeWithContentDescription("컨텍스트 32%").assertIsDisplayed()
+        source = first.copy(hostId = "second", read = { Result.failure(IllegalStateException("offline")) })
+        composeRule.onAllNodesWithTag("composer-usage").assertCountEquals(0)
+        source = first
+        composeRule.onNodeWithContentDescription("컨텍스트 32%").assertIsDisplayed()
+        source = first.copy(pairedAt = 2L, read = { Result.failure(IllegalStateException("offline")) })
+        composeRule.onAllNodesWithTag("composer-usage").assertCountEquals(0)
+    }
+
+    @Test
+    fun contextUsageRejectsEarlierRequestCompletingAfterNewerReply() = runBlocking {
+        val state = ComposerUsageState(ComposerUsageScope("first", "local", 1L, "bot:42"))
+        val resume = CompletableDeferred<Unit>()
+        val late = launch(start = CoroutineStart.UNDISPATCHED) {
+            state.refresh {
+                resume.await()
+                Result.success(ComposerUsage(64000, 136000, 200000, 32.0))
+            }
+        }
+        state.refresh { Result.success(ComposerUsage(82000, 118000, 200000, 41.0)) }
+        resume.complete(Unit)
+        late.join()
+        assertEquals(41.0, state.reading?.usage?.percent)
+        assertEquals(false, state.reading?.stale)
     }
 
     @Test

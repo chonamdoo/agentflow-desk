@@ -18,6 +18,7 @@ pub(crate) mod channels_ops_view;
 pub(crate) mod cli;
 pub(crate) mod cloud_targets;
 pub(crate) mod composer;
+pub(crate) mod composer_usage;
 pub(crate) mod connect_wizard_modal;
 pub(crate) mod connections_pane;
 pub(crate) mod diff_pane;
@@ -694,8 +695,7 @@ fn estimate_latest_turn_context_tokens(current: &UsageSessionSummary) -> Option<
 
 #[derive(Debug, Default)]
 struct BoundedSessionUsageCache {
-    stale: HashSet<String>,
-    entries: HashMap<String, UsageSessionSummary>,
+    entries: HashMap<String, composer_usage::SessionUsageReading>,
     latest_turn_context: HashMap<String, u64>,
     order: VecDeque<String>,
     max_entries: usize,
@@ -704,7 +704,6 @@ struct BoundedSessionUsageCache {
 impl BoundedSessionUsageCache {
     fn new(max_entries: usize) -> Self {
         Self {
-            stale: HashSet::new(),
             entries: HashMap::new(),
             latest_turn_context: HashMap::new(),
             order: VecDeque::new(),
@@ -714,13 +713,12 @@ impl BoundedSessionUsageCache {
 
     fn clear(&mut self) {
         self.entries.clear();
-        self.stale.clear();
         self.latest_turn_context.clear();
         self.order.clear();
     }
 
     fn get(&self, session_id: &str) -> Option<&UsageSessionSummary> {
-        self.entries.get(session_id)
+        self.entries.get(session_id)?.get(session_id)
     }
 
     fn latest_context_tokens(&self, session_id: &str) -> Option<u64> {
@@ -728,8 +726,15 @@ impl BoundedSessionUsageCache {
     }
 
     fn insert(&mut self, session_id: String, summary: UsageSessionSummary) {
-        self.stale.remove(&session_id);
-        let estimated = estimate_latest_turn_context_tokens(&summary);
+        if summary.session_id != session_id {
+            self.failed(&session_id);
+            return;
+        }
+        let entry = self.entries.entry(session_id.clone()).or_default();
+        entry.refresh(&session_id, Some(summary));
+        let estimated = entry
+            .get(&session_id)
+            .and_then(estimate_latest_turn_context_tokens);
         self.order.retain(|id| id != &session_id);
         self.order.push_back(session_id.clone());
         if let Some(tokens) = estimated {
@@ -737,11 +742,9 @@ impl BoundedSessionUsageCache {
         } else {
             self.latest_turn_context.remove(&session_id);
         }
-        self.entries.insert(session_id, summary);
         while self.entries.len() > self.max_entries {
             if let Some(oldest) = self.order.pop_front() {
                 self.entries.remove(&oldest);
-                self.stale.remove(&oldest);
                 self.latest_turn_context.remove(&oldest);
             } else {
                 break;
@@ -749,8 +752,17 @@ impl BoundedSessionUsageCache {
         }
     }
 
+    fn failed(&mut self, id: &str) {
+        if let Some(reading) = self.entries.get_mut(id) {
+            reading.refresh(id, None);
+        }
+    }
+
+    fn is_stale(&self, id: &str) -> bool {
+        self.entries.get(id).is_some_and(|reading| reading.stale)
+    }
+
     fn prune_missing(&mut self, valid_ids: &HashSet<String>) {
-        self.stale.retain(|id| valid_ids.contains(id));
         self.entries.retain(|id, _| valid_ids.contains(id));
         self.latest_turn_context
             .retain(|id, _| valid_ids.contains(id));
@@ -12291,8 +12303,8 @@ impl DeskApp {
                     let cache = &mut self.status_bar_session_usage_cache;
                     if let Some(summary) = verified {
                         cache.insert(session_id, summary);
-                    } else if cache.get(&session_id).is_some() {
-                        cache.stale.insert(session_id);
+                    } else {
+                        cache.failed(&session_id);
                     }
                     self.sync_thread_context_tokens(cx);
                     cx.notify();
@@ -13606,7 +13618,7 @@ impl DeskApp {
             let stale = self
                 .active_session_id
                 .as_ref()
-                .is_some_and(|id| self.status_bar_session_usage_cache.stale.contains(id));
+                .is_some_and(|id| self.status_bar_session_usage_cache.is_stale(id));
             pane.set_session_context_usage(tokens, context_usage, stale, cx);
         });
     }
@@ -21931,6 +21943,27 @@ mod tests {
         assert!(usage_cache.get("s-1").is_none());
         assert!(usage_cache.get("s-2").is_some());
         assert!(usage_cache.get("s-4").is_some());
+
+        let sid = "s-4";
+        let full = UsageSessionSummary {
+            session_id: sid.to_owned(),
+            context_usage: Some(Default::default()),
+            ..Default::default()
+        };
+        usage_cache.insert(sid.to_owned(), full.clone());
+        usage_cache.insert(
+            sid.to_owned(),
+            UsageSessionSummary {
+                session_id: sid.to_owned(),
+                ..Default::default()
+            },
+        );
+        assert!(usage_cache.is_stale(sid));
+        assert!(usage_cache.get(sid).unwrap().context_usage.is_some());
+        usage_cache.insert(sid.to_owned(), full);
+        assert!(!usage_cache.is_stale(sid));
+        usage_cache.clear();
+        assert!(usage_cache.get(sid).is_none());
 
         let mut ctx_cache = BoundedSessionUsageCache::new(8);
         ctx_cache.insert(

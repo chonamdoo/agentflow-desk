@@ -15,9 +15,6 @@ struct ComposerUsageSource: Sendable {
         }
     }
 
-    func identity(for sessionID: String) -> [String] {
-        [profile.id, profile.baseURL.absoluteString, profile.environmentId ?? "", sessionID]
-    }
 }
 
 private struct ComposerUsageKey: EnvironmentKey {
@@ -31,29 +28,18 @@ extension EnvironmentValues {
     }
 }
 
-struct ComposerUsageReading: Sendable {
-    var usage: ComposerUsage?
-    var stale = false
-
-    func refreshed(using repository: any ComposerUsageRepository, sessionID: String) async -> Self {
-        guard let next = try? await repository.fetchContextUsage(sessionID: sessionID) else {
-            return Self(usage: usage, stale: usage != nil)
-        }
-        return Self(usage: next)
-    }
-}
-
 struct ComposerUsageButton: View {
-    let source: ComposerUsageSource
-    let id: String
+    let repository: any ComposerUsageRepository
+    let scope: ComposerUsageScope
     let busy: Bool
     let wide: Bool
     @Environment(\.colorScheme) private var colorScheme
-    @State private var reading = ComposerUsageReading()
+    @State private var state = ComposerUsageState()
     @State private var expanded = false
     @State private var refresh = 0
 
-    private struct Request: Equatable {
+    private struct RefreshTrigger: Equatable {
+        let scope: ComposerUsageScope
         let busy: Bool
         let refresh: Int
     }
@@ -61,7 +47,8 @@ struct ComposerUsageButton: View {
     var body: some View {
         let palette = AgentFlowPalette.resolved(for: colorScheme)
         ZStack {
-            if let usage = reading.usage {
+            if let reading = state.current(for: scope) {
+                let usage = reading.usage
                 let label = usage.percent.map { $0.formatted(.number.precision(.fractionLength(0))) + "%" } ?? "미확인"
                 Button {
                     expanded = true
@@ -105,11 +92,12 @@ struct ComposerUsageButton: View {
                 }
             }
         }
-        .task(id: Request(busy: busy, refresh: refresh)) {
+        .task(id: RefreshTrigger(scope: scope, busy: busy, refresh: refresh)) {
             guard !busy || expanded else { return }
-            let next = await reading.refreshed(using: source.repository, sessionID: id)
+            let request = state.begin(scope)
+            let next = await request.load(using: repository)
             guard !Task.isCancelled else { return }
-            reading = next
+            state.finish(request, usage: next)
         }
     }
 }

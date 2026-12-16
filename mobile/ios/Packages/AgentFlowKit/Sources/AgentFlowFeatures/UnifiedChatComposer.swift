@@ -529,8 +529,9 @@ struct UnifiedChatComposer: View {
                         }
                     }
                     if let usageSource, let usageID, !usageID.isEmpty {
-                        ComposerUsageButton(source: usageSource, id: usageID, busy: isRunning || isSending, wide: wide)
-                            .id(usageSource.identity(for: usageID))
+                        let scope = ComposerUsageScope(profile: usageSource.profile, sessionID: usageID)
+                        ComposerUsageButton(repository: usageSource.repository, scope: scope, busy: isRunning || isSending, wide: wide)
+                            .id(scope)
                     }
                     if showVoice && !compact {
                         voiceMicControl
