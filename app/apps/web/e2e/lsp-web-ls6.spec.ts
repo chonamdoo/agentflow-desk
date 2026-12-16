@@ -16,7 +16,14 @@ import {
 } from "node:http";
 import { type AddressInfo, createServer, connect as netConnect, type Socket } from "node:net";
 import { delimiter, join } from "node:path";
-import { type Browser, expect, type Locator, type Page, test } from "@playwright/test";
+import {
+  type Browser,
+  type BrowserContext,
+  expect,
+  type Locator,
+  type Page,
+  test,
+} from "@playwright/test";
 import { type E2eServer, startE2eServer } from "./support/server";
 
 const MAIN_RS = [
@@ -140,8 +147,10 @@ async function openFile(
   path: string,
   origin: string = server.url,
   onPage: (page: Page) => void = () => undefined,
+  onContext: (ctx: BrowserContext) => void = () => undefined,
 ) {
   const ctx = await browser.newContext({ viewport: { width: 1280, height: 860 } });
+  onContext(ctx);
   const page = await ctx.newPage();
   onPage(page);
   await page.goto(server.launchUrl.replace(server.url, origin), { waitUntil: "domcontentloaded" });
@@ -287,7 +296,12 @@ async function startLegacyProxy(target: string, mode: LegacyMode): Promise<Legac
     const rewrite =
       mode !== "current" && clientReq.method === "GET" && pathname === "/api/snapshot";
     const headers = forwardHeaders(clientReq.headers);
-    if (rewrite) headers["accept-encoding"] = "identity";
+    if (rewrite) {
+      headers["accept-encoding"] = "identity";
+      delete headers["if-none-match"];
+      delete headers["if-modified-since"];
+      delete headers.range;
+    }
     const upReq = httpRequest(
       {
         hostname: upstream.hostname,
@@ -306,10 +320,17 @@ async function startLegacyProxy(target: string, mode: LegacyMode): Promise<Legac
         const chunks: Buffer[] = [];
         upRes.on("data", (chunk: Buffer) => chunks.push(chunk));
         upRes.on("end", () => {
-          const body = Buffer.from(
-            legacySnapshot(Buffer.concat(chunks).toString("utf8"), mode),
-            "utf8",
-          );
+          let rewrittenBody: string;
+          try {
+            rewrittenBody = legacySnapshot(Buffer.concat(chunks).toString("utf8"), mode);
+          } catch {
+            clientRes.writeHead(502, { "content-type": "application/json" });
+            clientRes.end(
+              JSON.stringify({ error: { code: "bad_gateway", message: "bad snapshot" } }),
+            );
+            return;
+          }
+          const body = Buffer.from(rewrittenBody, "utf8");
           rewritten += 1;
           const out = backHeaders(upRes.headers);
           delete out["transfer-encoding"];
@@ -332,9 +353,16 @@ async function startLegacyProxy(target: string, mode: LegacyMode): Promise<Legac
     socket.on("close", () => sockets.delete(socket));
   });
   server.on("upgrade", (req, clientSocket, head) => {
+    const upgradePath = new URL(req.url ?? "/", "http://127.0.0.1").pathname;
+    if (upgradePath.startsWith("/api/lsp")) {
+      lspHits.push(`UPGRADE ${upgradePath}`);
+      if (mode !== "current") {
+        clientSocket.write("HTTP/1.1 404 Not Found\r\nConnection: close\r\n\r\n");
+        clientSocket.destroy();
+        return;
+      }
+    }
     const upSocket = netConnect(Number(upstream.port), upstream.hostname, () => {
-      sockets.add(upSocket);
-      upSocket.on("close", () => sockets.delete(upSocket));
       let raw = `${req.method} ${req.url} HTTP/${req.httpVersion}\r\n`;
       for (const [key, value] of Object.entries(forwardHeaders(req.headers))) {
         if (value === undefined) continue;
@@ -345,6 +373,8 @@ async function startLegacyProxy(target: string, mode: LegacyMode): Promise<Legac
       upSocket.pipe(clientSocket);
       clientSocket.pipe(upSocket);
     });
+    sockets.add(upSocket);
+    upSocket.on("close", () => sockets.delete(upSocket));
     upSocket.on("error", () => clientSocket.destroy());
     clientSocket.on("error", () => upSocket.destroy());
   });
@@ -371,8 +401,11 @@ async function withLegacyProxy(
 ) {
   test.setTimeout(120_000);
   const server = await startE2eServer({ useAfStub: true });
-  const proxy = await startLegacyProxy(server.url, mode);
+  let proxy: LegacyProxy | null = null;
+  const held: { ctx?: BrowserContext } = {};
   try {
+    proxy = await startLegacyProxy(server.url, mode);
+    const activeProxy = proxy;
     const sessionId = await setupProject(server, {
       "Cargo.toml": CARGO_TOML,
       "src/main.rs": MAIN_RS,
@@ -380,21 +413,28 @@ async function withLegacyProxy(
     });
     await enableLsp(server);
     const browserLspCalls: string[] = [];
-    const { ctx, page } = await openFile(
+    const opened = await openFile(
       browser,
       server,
       sessionId,
       "src/main.rs",
-      proxy.url,
-      (p) =>
+      activeProxy.url,
+      (p) => {
         p.on("request", (req) => {
           if (new URL(req.url()).pathname.startsWith("/api/lsp")) browserLspCalls.push(req.url());
-        }),
+        });
+        p.on("websocket", (ws) => {
+          if (new URL(ws.url()).pathname.startsWith("/api/lsp")) browserLspCalls.push(ws.url());
+        });
+      },
+      (c) => {
+        held.ctx = c;
+      },
     );
-    await body({ page, proxy, browserLspCalls });
-    await ctx.close();
+    await body({ page: opened.page, proxy: activeProxy, browserLspCalls });
   } finally {
-    await proxy.stop();
+    await held.ctx?.close();
+    await proxy?.stop();
     await server.stop();
   }
 }
@@ -734,6 +774,10 @@ test.describe("LS6 web code analysis against a legacy Desk server through a real
           page.getByText("pub fn helper").or(page.getByText("mod util;")).first(),
         ).toBeVisible();
         await page.waitForTimeout(1_500);
+        await expect(region.getByText(UNSUPPORTED_NOTICE)).toBeVisible();
+        await expect(region.getByRole("button", { name: "진단 실행" })).toHaveCount(0);
+        await expect(region.getByRole("button", { name: "다시 확인" })).toHaveCount(0);
+        await expect(region.getByRole("group", { name: "rust-analyzer 설치 안내" })).toHaveCount(0);
         expect(proxy.rewrittenSnapshots()).toBeGreaterThan(0);
         expect(browserLspCalls).toEqual([]);
         expect(proxy.lspHits).toEqual([]);
@@ -751,6 +795,12 @@ test.describe("LS6 web code analysis against a legacy Desk server through a real
       expect(proxy.lspHits).toContain("GET /api/lsp/status");
       expect(browserLspCalls.length).toBeGreaterThan(0);
       expect(proxy.rewrittenSnapshots()).toBe(0);
+      await expect(
+        region
+          .getByRole("button", { name: "진단 실행" })
+          .or(region.getByRole("group", { name: "rust-analyzer 설치 안내" }))
+          .first(),
+      ).toBeVisible({ timeout: 15_000 });
       await expect(region.getByText(UNSUPPORTED_NOTICE)).toHaveCount(0);
       await shot(page, "ls6-legacy-control.png");
     });
