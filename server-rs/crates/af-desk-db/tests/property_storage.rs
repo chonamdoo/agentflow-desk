@@ -58,6 +58,31 @@ fn p03_catalog_risk() {
     );
 }
 
+fn attach_qa_evidence(db: &DeskDb) -> std::path::PathBuf {
+    use sha2::{Digest, Sha256};
+    let root = no_evidence_root();
+    for (artifact_id, bytes) in [
+        ("summary.json", br#"{"status":"done"}"#.as_slice()),
+        ("report.html", b"<p>report</p>".as_slice()),
+    ] {
+        let rel = format!("req/android/1/{artifact_id}");
+        let file = root.join(&rel);
+        fs::create_dir_all(file.parent().unwrap()).unwrap();
+        fs::write(&file, bytes).unwrap();
+        db.record_qa_artifact_idempotent(af_desk_db::write::QaArtifactInput {
+            request_id: "req",
+            platform: "android",
+            attempt: 1,
+            artifact_id,
+            rel_path: &rel,
+            sha256: &format!("{:x}", Sha256::digest(bytes)),
+            bytes: i64::try_from(bytes.len()).unwrap(),
+        })
+        .unwrap();
+    }
+    root
+}
+
 fn fresh_db() -> DeskDb {
     DeskDb::open_in_memory(Some(&af_desk_db::test_support::migrations_dir())).unwrap()
 }
@@ -152,13 +177,15 @@ fn p06_qa_lease_evidence() {
                     _ => {}
                 }
             }
+            let evidence_root = attach_qa_evidence(&db);
             let result = db.report_qa_attempt_with_evidence_files(
                 Some("req"),
                 Some("android"),
                 Some(1),
                 &report,
-                &no_evidence_root(),
+                &evidence_root,
             );
+            let _ = fs::remove_dir_all(&evidence_root);
             let request = db.get_qa_request("req").unwrap();
             let stored = &request["attempts"][0];
             let valid = late == 0 && lease == 0 && evidence == 0;

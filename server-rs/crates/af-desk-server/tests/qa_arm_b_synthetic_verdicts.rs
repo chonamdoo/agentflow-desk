@@ -1,5 +1,8 @@
 #![forbid(unsafe_code)]
 
+#[path = "support/qa_evidence.rs"]
+mod qa_evidence;
+
 use std::collections::BTreeMap;
 use std::ffi::OsStr;
 use std::fs;
@@ -422,6 +425,7 @@ async fn report_pass(
     reported_artifact_sha: &str,
 ) -> (String, Value) {
     let (rid, lease, attempt) = claim_and_start(port, platform).await;
+    qa_evidence::upload_qa_evidence(port, TEST_TOKEN, &rid, platform, attempt).await;
     let device_id = format!("arm-b-{platform}");
     let (st, rep) = send_json(
         port,

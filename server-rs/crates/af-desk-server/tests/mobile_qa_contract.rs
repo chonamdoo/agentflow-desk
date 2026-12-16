@@ -1,5 +1,8 @@
 #![forbid(unsafe_code)]
 
+#[path = "support/qa_evidence.rs"]
+mod qa_evidence;
+
 use std::fs;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -323,6 +326,7 @@ async fn mobile_qa_dto_and_route_contracts_match_ios_and_android_clients() {
     assert_eq!(st, StatusCode::OK);
 
     let artifact_sha = "a".repeat(64);
+    qa_evidence::upload_qa_evidence(port, TEST_TOKEN, &qid, "android", 1).await;
     let (st, reported) = send_json(
         port,
         "POST",
@@ -471,6 +475,7 @@ async fn mobile_qa_dto_and_route_contracts_match_ios_and_android_clients() {
         )
         .await;
         assert_eq!(st, StatusCode::OK);
+        qa_evidence::upload_qa_evidence(port, TEST_TOKEN, &qid, "android", attempt_num).await;
 
         let (st, rep) = send_json(
             port,

@@ -16,6 +16,31 @@ fn no_evidence_root() -> std::path::PathBuf {
     ))
 }
 
+fn attach_evidence(db: &DeskDb, request_id: &str, platform: &str, attempt: i64) -> PathBuf {
+    use sha2::{Digest, Sha256};
+    let root = no_evidence_root();
+    for (artifact_id, bytes) in [
+        ("summary.json", br#"{"status":"done"}"#.as_slice()),
+        ("report.html", b"<p>report</p>".as_slice()),
+    ] {
+        let rel = format!("{request_id}/{platform}/{attempt}/{artifact_id}");
+        let file = root.join(&rel);
+        fs::create_dir_all(file.parent().expect("parent")).expect("mkdir evidence");
+        fs::write(&file, bytes).expect("write evidence");
+        db.record_qa_artifact_idempotent(af_desk_db::write::QaArtifactInput {
+            request_id,
+            platform,
+            attempt,
+            artifact_id,
+            rel_path: &rel,
+            sha256: &format!("{:x}", Sha256::digest(bytes)),
+            bytes: i64::try_from(bytes.len()).expect("len"),
+        })
+        .expect("record evidence file");
+    }
+    root
+}
+
 static SEQ: AtomicU64 = AtomicU64::new(1);
 
 fn temp_db_path(label: &str) -> PathBuf {
@@ -302,13 +327,14 @@ fn qa_lease_claim_heartbeat_expiry_and_late_report_follow_model() {
             { "id": "smoke.sync", "status": "PASS", "deviceId": "mac2-android" }
         ]
     });
+    let evidence = attach_evidence(&db, "req-lease-1", "android", 2);
     let submit = |body: &serde_json::Value| {
         db.report_qa_attempt_with_evidence_files(
             Some("req-lease-1"),
             Some("android"),
             Some(2),
             body,
-            &no_evidence_root(),
+            &evidence,
         )
     };
     let valid_report = submit(&report_body).expect("valid report");
@@ -362,6 +388,7 @@ fn qa_lease_claim_heartbeat_expiry_and_late_report_follow_model() {
             ..
         })
     ));
+    let _ = fs::remove_dir_all(&evidence);
 }
 
 #[test]
@@ -1108,6 +1135,7 @@ fn commit_time_revalidation_rejects_foreign_device_null_platform_missing_device_
         );
     }
 
+    let rd799_evidence = attach_evidence(&db, "req-rd799", "android", 1);
     let valid_pass = db
         .report_qa_attempt_with_evidence_files(
             Some("req-rd799"),
@@ -1116,7 +1144,7 @@ fn commit_time_revalidation_rejects_foreign_device_null_platform_missing_device_
             &base_report(json!({
                 "devices": [{ "id": "device-a", "platform": "android" }]
             })),
-            &no_evidence_root(),
+            &rd799_evidence,
         )
         .expect("matching device-a control must pass");
     assert_eq!(valid_pass["state"], "reported");
@@ -1186,6 +1214,7 @@ fn commit_time_revalidation_rejects_foreign_device_null_platform_missing_device_
     assert_eq!(att2["state"], "unknown");
     assert_eq!(att2["verdict"], "unknown");
     assert_eq!(att2["code"], "lease_expired");
+    let _ = fs::remove_dir_all(&rd799_evidence);
 }
 
 #[test]
