@@ -32,6 +32,8 @@ interface ProjectSwarmSync {
   observedByBatchId: Map<string, ObservedBatchRecord>;
 }
 
+const MAX_OBSERVED_BATCHES = 128;
+
 const SWARM_BATCH_STATES = new Set<SwarmBatchState>([
   "proposed",
   "active",
@@ -100,6 +102,28 @@ function getProcessedFrames(queryClient: QueryClient): WeakSet<SwarmBatchRealtim
   return set;
 }
 
+function recordObservation(
+  map: Map<string, ObservedBatchRecord>,
+  record: ObservedBatchRecord,
+): void {
+  map.delete(record.batchId);
+  map.set(record.batchId, record);
+  while (map.size > MAX_OBSERVED_BATCHES) {
+    let evictKey: string | undefined;
+    for (const [key, entry] of map) {
+      if (entry.state !== "rejected") {
+        evictKey = key;
+        break;
+      }
+    }
+    if (!evictKey) {
+      evictKey = map.keys().next().value;
+    }
+    if (!evictKey) break;
+    map.delete(evictKey);
+  }
+}
+
 function shouldAcceptObservation(
   prev: ObservedBatchRecord | undefined,
   next: ObservedBatchRecord,
@@ -108,7 +132,7 @@ function shouldAcceptObservation(
   if (!prev) return true;
   if (prev.state === "rejected") return false;
   if (prev.state !== "proposed" && next.state === "proposed") return false;
-  if (!next.fromRealtime && prev.fromRealtime && readEpoch !== undefined && readEpoch < prev.seq) {
+  if (!next.fromRealtime && readEpoch !== undefined && readEpoch < prev.seq) {
     return false;
   }
   return true;
@@ -238,7 +262,7 @@ export function applySwarmBatchFrame(
     };
     const prev = state.observedByBatchId.get(frame.batchId);
     if (shouldAcceptObservation(prev, candidate)) {
-      state.observedByBatchId.set(frame.batchId, candidate);
+      recordObservation(state.observedByBatchId, candidate);
       effectiveObs = candidate;
     } else {
       effectiveObs = prev;
@@ -306,7 +330,7 @@ export function reconcileSwarmBatchList(
     };
     const prev = state.observedByBatchId.get(batch.batchId);
     if (shouldAcceptObservation(prev, candidate, readEpoch)) {
-      state.observedByBatchId.set(batch.batchId, candidate);
+      recordObservation(state.observedByBatchId, candidate);
     }
   }
 

@@ -1,8 +1,173 @@
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import {
+  createServer,
+  request as httpRequest,
+  type IncomingHttpHeaders,
+  type Server,
+} from "node:http";
+import { type AddressInfo, connect as netConnect, type Socket } from "node:net";
 import { join } from "node:path";
 import { expect, test } from "@playwright/test";
 import { withClaudeDiscovery } from "./support/claude-discovery";
 import { startE2eServer } from "./support/server";
+
+async function startSwarmBatchDelayProxy(
+  upstreamUrl: string,
+  batchPathPrefix: string,
+  opts: {
+    isAfterHello: () => boolean;
+    onStaleFetchAfterHello: () => void;
+    onPostApprovalFetch: () => void;
+  },
+) {
+  const upstream = new URL(upstreamUrl);
+  let proxyHost = "";
+  let holding = true;
+  let releaseGate = () => {};
+  const gate = new Promise<void>((resolve) => {
+    releaseGate = resolve;
+  });
+  const sockets = new Set<Socket>();
+
+  const rewriteReqHeaders = (raw: IncomingHttpHeaders): IncomingHttpHeaders => {
+    const next: IncomingHttpHeaders = { ...raw, host: upstream.host };
+    if (typeof next.origin === "string" && proxyHost) {
+      next.origin = next.origin.replaceAll(proxyHost, upstream.host);
+    }
+    if (typeof next.referer === "string" && proxyHost) {
+      next.referer = next.referer.replaceAll(proxyHost, upstream.host);
+    }
+    return next;
+  };
+
+  const rewriteResHeaders = (raw: IncomingHttpHeaders): IncomingHttpHeaders => {
+    const next: IncomingHttpHeaders = { ...raw };
+    if (proxyHost) {
+      for (const key of ["location", "content-security-policy"]) {
+        const val = next[key];
+        if (typeof val === "string") {
+          next[key] = val.replaceAll(upstream.host, proxyHost);
+        }
+      }
+    }
+    return next;
+  };
+
+  const server: Server = createServer((clientReq, clientRes) => {
+    const reqUrl = clientReq.url ?? "/";
+    const isBatchList = clientReq.method === "GET" && reqUrl.startsWith(batchPathPrefix);
+    if (isBatchList && holding) {
+      const startedAfterHello = opts.isAfterHello();
+      const upReq = httpRequest(
+        {
+          hostname: upstream.hostname,
+          port: upstream.port,
+          method: clientReq.method,
+          path: reqUrl,
+          headers: rewriteReqHeaders(clientReq.headers),
+        },
+        (upRes) => {
+          const chunks: Buffer[] = [];
+          upRes.on("data", (chunk: Buffer) => chunks.push(chunk));
+          upRes.on("end", () => {
+            const body = Buffer.concat(chunks);
+            const headers = rewriteResHeaders(upRes.headers);
+            delete headers["transfer-encoding"];
+            headers["content-length"] = String(body.length);
+            if (startedAfterHello) {
+              opts.onStaleFetchAfterHello();
+            }
+            void gate.then(() => {
+              if (clientRes.destroyed) return;
+              clientRes.writeHead(upRes.statusCode ?? 200, headers);
+              clientRes.end(body);
+            });
+          });
+        },
+      );
+      upReq.on("error", () => {
+        if (!clientRes.headersSent) clientRes.writeHead(502);
+        clientRes.end();
+      });
+      clientReq.pipe(upReq);
+      return;
+    }
+
+    if (isBatchList && !holding) {
+      opts.onPostApprovalFetch();
+    }
+
+    const upReq = httpRequest(
+      {
+        hostname: upstream.hostname,
+        port: upstream.port,
+        method: clientReq.method,
+        path: reqUrl,
+        headers: rewriteReqHeaders(clientReq.headers),
+      },
+      (upRes) => {
+        clientRes.writeHead(upRes.statusCode ?? 502, rewriteResHeaders(upRes.headers));
+        upRes.pipe(clientRes);
+      },
+    );
+    upReq.on("error", () => {
+      if (!clientRes.headersSent) clientRes.writeHead(502);
+      clientRes.end();
+    });
+    clientReq.pipe(upReq);
+  });
+
+  server.on("connection", (socket) => {
+    sockets.add(socket);
+    socket.on("close", () => sockets.delete(socket));
+  });
+
+  server.on("upgrade", (req, clientSocket, head) => {
+    const upSocket = netConnect(Number(upstream.port), upstream.hostname, () => {
+      sockets.add(upSocket);
+      upSocket.on("close", () => sockets.delete(upSocket));
+      const headers = rewriteReqHeaders(req.headers);
+      let raw = `${req.method} ${req.url} HTTP/${req.httpVersion}\r\n`;
+      for (const [k, v] of Object.entries(headers)) {
+        if (v === undefined) continue;
+        if (Array.isArray(v)) {
+          for (const item of v) raw += `${k}: ${item}\r\n`;
+        } else {
+          raw += `${k}: ${v}\r\n`;
+        }
+      }
+      raw += "\r\n";
+      upSocket.write(raw);
+      if (head.length > 0) upSocket.write(head);
+      upSocket.pipe(clientSocket);
+      clientSocket.pipe(upSocket);
+    });
+    upSocket.on("error", () => clientSocket.destroy());
+    clientSocket.on("error", () => upSocket.destroy());
+  });
+
+  await new Promise<void>((resolve) => {
+    server.listen(0, "127.0.0.1", () => resolve());
+  });
+  const addr = server.address() as AddressInfo;
+  proxyHost = `127.0.0.1:${addr.port}`;
+
+  return {
+    url: `http://${proxyHost}`,
+    stopHolding() {
+      holding = false;
+    },
+    releaseStaleFetches() {
+      releaseGate();
+    },
+    async close() {
+      holding = false;
+      releaseGate();
+      for (const socket of sockets) socket.destroy();
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    },
+  };
+}
 
 function planningProvider(sliceRefs: readonly string[] = ["alpha", "beta"]) {
   return (base: string, env: NodeJS.ProcessEnv) => {
@@ -317,12 +482,9 @@ test("concurrent cross-tab approval during initial fetch converges without re-ex
   page,
 }) => {
   const server = await startE2eServer({ useAfStub: true, env: planningProvider() });
-  let releaseStaleFetches = () => {};
-  const staleFetchesGate = new Promise<void>((resolve) => {
-    releaseStaleFetches = resolve;
-  });
   let settledTab: Awaited<ReturnType<typeof context.newPage>> | undefined;
   let racingTab: Awaited<ReturnType<typeof context.newPage>> | undefined;
+  let proxy: Awaited<ReturnType<typeof startSwarmBatchDelayProxy>> | undefined;
   try {
     const headers = { authorization: `Bearer ${server.token}` };
     await page.request.post(`${server.url}/api/setup/complete`, { headers, data: {} });
@@ -380,6 +542,26 @@ test("concurrent cross-tab approval during initial fetch converges without re-ex
     await settledTab.goto(`${server.url}/projects/${id}/pm`);
     await expect(settledTab.getByTestId("swarm-batch-approve")).toBeVisible();
 
+    let wsHelloSeen = false;
+    let markWsHello = () => {};
+    const wsHelloReady = new Promise<void>((resolve) => {
+      markWsHello = resolve;
+    });
+    let markStaleFetchAfterHello = () => {};
+    const staleFetchAfterHelloReady = new Promise<void>((resolve) => {
+      markStaleFetchAfterHello = resolve;
+    });
+    let markPostApprovalFetch = () => {};
+    const postApprovalFetchReady = new Promise<void>((resolve) => {
+      markPostApprovalFetch = resolve;
+    });
+
+    proxy = await startSwarmBatchDelayProxy(server.url, `/api/projects/${id}/swarm/batches`, {
+      isAfterHello: () => wsHelloSeen,
+      onStaleFetchAfterHello: () => markStaleFetchAfterHello(),
+      onPostApprovalFetch: () => markPostApprovalFetch(),
+    });
+
     racingTab = await context.newPage();
     await racingTab.addInitScript(() => {
       const targetWindow = window as unknown as { __swarmDecisionButtonsSeen?: boolean };
@@ -403,11 +585,9 @@ test("concurrent cross-tab approval during initial fetch converges without re-ex
       else document.addEventListener("DOMContentLoaded", start, { once: true });
     });
 
-    let wsHelloSeen = false;
-    let markWsHello = () => {};
-    const wsHelloReady = new Promise<void>((resolve) => {
-      markWsHello = resolve;
-    });
+    const launch = new URL(server.launchUrl);
+    await racingTab.goto(`${proxy.url}${launch.pathname}${launch.search}${launch.hash}`);
+
     racingTab.on("websocket", (ws) => {
       ws.on("framereceived", (frame) => {
         if (typeof frame.payload !== "string") return;
@@ -421,36 +601,11 @@ test("concurrent cross-tab approval during initial fetch converges without re-ex
       });
     });
 
-    let approvalTriggered = false;
-    let markStaleFetchAfterHello = () => {};
-    const staleFetchAfterHelloReady = new Promise<void>((resolve) => {
-      markStaleFetchAfterHello = resolve;
-    });
-    let markPostApprovalFetch = () => {};
-    const postApprovalFetchReady = new Promise<void>((resolve) => {
-      markPostApprovalFetch = resolve;
-    });
-
-    await racingTab.route(`**/api/projects/${id}/swarm/batches*`, async (route) => {
-      if (!approvalTriggered) {
-        const afterHello = wsHelloSeen;
-        const staleResponse = await route.fetch();
-        if (afterHello) {
-          markStaleFetchAfterHello();
-        }
-        await staleFetchesGate;
-        await route.fulfill({ response: staleResponse }).catch(() => {});
-        return;
-      }
-      markPostApprovalFetch();
-      await route.continue();
-    });
-
-    await racingTab.goto(`${server.url}/projects/${id}/pm`);
+    await racingTab.goto(`${proxy.url}/projects/${id}/pm`);
     await wsHelloReady;
     await staleFetchAfterHelloReady;
 
-    approvalTriggered = true;
+    proxy.stopHolding();
     const approveResponsePromise = page.waitForResponse((r) =>
       r.url().endsWith(`/batches/${batch.batchId}/approve`),
     );
@@ -475,7 +630,7 @@ test("concurrent cross-tab approval during initial fetch converges without re-ex
     await expect(settledTab.getByTestId("swarm-slice-run-id-beta")).toBeVisible();
 
     await postApprovalFetchReady;
-    releaseStaleFetches();
+    proxy.releaseStaleFetches();
 
     await expect(racingTab.getByTestId(`swarm-batch-${batch.batchId}`)).toHaveAttribute(
       "data-batch-state",
@@ -494,7 +649,7 @@ test("concurrent cross-tab approval during initial fetch converges without re-ex
     expect(decisionButtonsEverShown).toBe(false);
     expect(readAfStartCalls(server.afStateDir)).toHaveLength(2);
   } finally {
-    releaseStaleFetches();
+    await proxy?.close().catch(() => {});
     await racingTab?.close().catch(() => {});
     await settledTab?.close().catch(() => {});
     await server.stop();
