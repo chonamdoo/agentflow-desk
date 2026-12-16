@@ -1816,3 +1816,108 @@ async fn patch_missing_provider_account_with_blank_api_key_is_not_found() {
     );
     srv.shutdown();
 }
+
+fn seed_open_direct_api_bot(srv: &TestServer, bot_id: &str, account_id: &str) {
+    let db = db_of(srv);
+    db.upsert_connector(&json!({ "id": "conn-owner-only", "kind": "slack", "label": "Slack" }))
+        .expect("connector");
+    db.create_bot(&json!({
+        "botId": bot_id,
+        "slug": bot_id,
+        "displayName": bot_id,
+        "agentHarness": "codex",
+        "subagentConfig": {
+            "mode": "manual",
+            "failoverOnLimit": false,
+            "subAgents": [{ "harness": "codex", "accountId": account_id }]
+        }
+    }))
+    .expect("bot referencing the direct api account");
+    db.with_conn(|conn| {
+        conn.execute(
+            "INSERT INTO bot_channel_bindings \
+             (bot_id, connector_id, mode, owner_only_chat, allowlist_json, created_at, updated_at) \
+             VALUES (?1, 'conn-owner-only', 'owner_chat', 0, '{\"ownerOnlyChat\":false}', 1, 1)",
+            [bot_id],
+        )?;
+        Ok(())
+    })
+    .expect("seed open channel binding");
+}
+
+fn key_file_bytes(srv: &TestServer) -> Option<Vec<u8>> {
+    fs::read(srv.data_dir.join("direct-api-keys.vault")).ok()
+}
+
+#[tokio::test]
+async fn direct_api_owner_only_rejection_happens_before_any_key_file_change() {
+    let srv = TestServer::start("direct-owner-only-first", |_| {}).await;
+    let db = db_of(&srv);
+    db.create_provider_account(&json!({
+        "id": "fresh",
+        "providerKind": "openai-responses",
+        "label": "Fresh",
+        "authMode": "api_key",
+        "vaultSecretRef": "vault:provider.fresh.apiKey"
+    }))
+    .expect("account to recreate");
+    seed_open_direct_api_bot(&srv, "bot-fresh", "fresh");
+    db.with_conn(|conn| {
+        conn.execute("DELETE FROM provider_accounts WHERE id = 'fresh'", [])?;
+        Ok(())
+    })
+    .expect("account removed before this release");
+    drop(db);
+    let counts_before = srv.keystore.operation_counts();
+
+    let (status, resp) = create_direct(&srv, "fresh", DIRECT_KEY_A).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{resp}");
+    assert_eq!(
+        resp["error"]["code"], "direct_api_owner_only_chat_required",
+        "{resp}"
+    );
+    assert_eq!(key_file_bytes(&srv), None);
+    assert_eq!(srv.keystore.operation_counts().1, counts_before.1);
+    assert_eq!(srv.keystore.operation_counts().2, counts_before.2);
+    assert!(db_of(&srv).get_provider_account("fresh").is_err());
+    assert_eq!(generation(&srv, "fresh"), 0);
+    srv.shutdown();
+}
+
+#[tokio::test]
+async fn direct_api_owner_only_rejection_leaves_existing_key_file_untouched() {
+    let srv = TestServer::start("direct-owner-only-existing", |_| {}).await;
+    let (status, resp) = create_direct(&srv, "kept", DIRECT_KEY_A).await;
+    assert_eq!(status, StatusCode::CREATED, "{resp}");
+    seed_open_direct_api_bot(&srv, "bot-kept", "kept");
+    let file_before = key_file_bytes(&srv).expect("key file");
+    let counts_before = srv.keystore.operation_counts();
+
+    for (method, body) in [
+        ("PATCH", Some(json!({ "apiKey": DIRECT_KEY_B }))),
+        ("PATCH", Some(json!({ "enabled": false }))),
+        ("DELETE", None),
+    ] {
+        let (status, resp) = srv
+            .send(method, "/api/provider-accounts/kept", body.as_ref())
+            .await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{method}: {resp}");
+        assert_eq!(
+            resp["error"]["code"], "direct_api_owner_only_chat_required",
+            "{method}: {resp}"
+        );
+        assert_eq!(
+            key_file_bytes(&srv).as_deref(),
+            Some(file_before.as_slice())
+        );
+        assert_eq!(srv.keystore.operation_counts().1, counts_before.1);
+        assert_eq!(srv.keystore.operation_counts().2, counts_before.2);
+    }
+    assert_eq!(stored_key(&srv, "kept").as_deref(), Some(DIRECT_KEY_A));
+    assert_eq!(generation(&srv, "kept"), 1);
+    assert_eq!(
+        db_of(&srv).get_provider_account("kept").expect("kept")["enabled"],
+        true
+    );
+    srv.shutdown();
+}

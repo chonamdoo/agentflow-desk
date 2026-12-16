@@ -637,23 +637,158 @@ fn subagent_runtime_uses_subscription_on_conn(
     Ok(false)
 }
 
-pub(crate) fn bot_requires_owner_only_chat_with_disabled_on_conn(
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum OwnerOnlyReason {
+    Subscription,
+    DirectApi,
+}
+
+impl OwnerOnlyReason {
+    pub(crate) fn code(self) -> &'static str {
+        match self {
+            Self::Subscription => "subscription_owner_only_required",
+            Self::DirectApi => "direct_api_owner_only_chat_required",
+        }
+    }
+
+    pub(crate) fn message(self) -> &'static str {
+        match self {
+            Self::Subscription => "Subscription login bots require ownerOnlyChat=true",
+            Self::DirectApi => "Direct API bots require ownerOnlyChat=true",
+        }
+    }
+}
+
+pub(crate) fn harness_is_direct_api(raw: &str) -> bool {
+    af_protocol::capabilities::CapabilityId::for_direct_api_runtime(raw).is_some()
+}
+
+pub(crate) fn provider_account_is_direct_api_on_conn(
+    conn: &Connection,
+    account_id: &str,
+) -> Result<bool, DbError> {
+    let kind: Option<String> = conn
+        .query_row(
+            "SELECT provider_kind FROM provider_accounts WHERE id = ?1 LIMIT 1",
+            [account_id.trim()],
+            |r| r.get(0),
+        )
+        .optional()?;
+    Ok(kind.as_deref().is_some_and(harness_is_direct_api))
+}
+
+fn runtime_ref_is_direct_api_on_conn(
+    conn: &Connection,
+    harness: Option<&str>,
+    account_id: Option<&str>,
+) -> Result<bool, DbError> {
+    if harness.is_some_and(harness_is_direct_api) {
+        return Ok(true);
+    }
+    match account_id.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(aid) => provider_account_is_direct_api_on_conn(conn, aid),
+        None => Ok(false),
+    }
+}
+
+fn bot_references_direct_api_on_conn(
+    conn: &Connection,
+    canonical_id: &str,
+    binding_id: Option<&str>,
+) -> Result<bool, DbError> {
+    if let Some(pref) = bot_provider_preference_on_conn(conn, canonical_id)?
+        && runtime_ref_is_direct_api_on_conn(
+            conn,
+            pref.harness.as_deref(),
+            pref.account_id.as_deref(),
+        )?
+    {
+        return Ok(true);
+    }
+    if let Some(cfg) = bot_subagent_config_on_conn(conn, canonical_id)?
+        && cfg.mode != SUBAGENT_MODE_OFF
+    {
+        for spec in &cfg.sub_agents {
+            if runtime_ref_is_direct_api_on_conn(
+                conn,
+                Some(spec.harness.as_str()),
+                spec.account_id.as_deref(),
+            )? {
+                return Ok(true);
+            }
+        }
+    }
+    let mut refs: Vec<(Option<String>, Option<String>)> = Vec::new();
+    if let Some(bid) = binding_id {
+        let row: Option<(String, Option<String>)> = conn
+            .query_row(
+                "SELECT harness, account_id FROM provider_bindings WHERE binding_id = ?1 LIMIT 1",
+                [bid],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        if let Some((harness, account)) = row {
+            refs.push((Some(harness), account));
+        }
+    }
+    let mut step_stmt = conn.prepare(
+        "SELECT pb.harness, pb.account_id FROM bot_route_steps brs \
+         INNER JOIN provider_bindings pb ON pb.binding_id = brs.binding_id \
+         WHERE brs.bot_id = ?1",
+    )?;
+    refs.extend(
+        step_stmt
+            .query_map([canonical_id], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect::<Result<Vec<_>, _>>()?,
+    );
+    for (harness, account) in refs {
+        if runtime_ref_is_direct_api_on_conn(conn, harness.as_deref(), account.as_deref())? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+pub(crate) fn bot_owner_only_reason_with_disabled_on_conn(
     conn: &Connection,
     disabled_providers: &[String],
     bot_id: &str,
-) -> Result<bool, DbError> {
+) -> Result<Option<OwnerOnlyReason>, DbError> {
     let bot = get_bot_on_conn(conn, bot_id)?;
     let canonical_id = bot["botId"].as_str().unwrap_or(bot_id);
+    let binding_id = bot["bindingId"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    if bot_references_direct_api_on_conn(conn, canonical_id, binding_id)? {
+        return Ok(Some(OwnerOnlyReason::DirectApi));
+    }
+    if bot_uses_subscription_runtime_on_conn(conn, disabled_providers, canonical_id, binding_id)? {
+        return Ok(Some(OwnerOnlyReason::Subscription));
+    }
+    Ok(None)
+}
 
+pub(crate) fn bot_owner_only_reason_on_conn(
+    conn: &Connection,
+    data_dir: Option<&Path>,
+    bot_id: &str,
+) -> Result<Option<OwnerOnlyReason>, DbError> {
+    let disabled = data_dir.map(read_disabled_providers).unwrap_or_default();
+    bot_owner_only_reason_with_disabled_on_conn(conn, &disabled, bot_id)
+}
+
+fn bot_uses_subscription_runtime_on_conn(
+    conn: &Connection,
+    disabled_providers: &[String],
+    canonical_id: &str,
+    binding_id: Option<&str>,
+) -> Result<bool, DbError> {
     if primary_runtime_uses_subscription_on_conn(conn, disabled_providers, canonical_id)? {
         return Ok(true);
     }
 
-    if let Some(binding_id) = bot["bindingId"]
-        .as_str()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
+    if let Some(binding_id) = binding_id {
         let binding_row: Option<(String, Option<String>, Option<String>)> = conn
             .query_row(
                 "SELECT pb.auth_mode, pb.account_id, pa.auth_mode \
@@ -707,8 +842,7 @@ pub(crate) fn bot_requires_owner_only_chat_on_conn(
     data_dir: Option<&Path>,
     bot_id: &str,
 ) -> Result<bool, DbError> {
-    let disabled = data_dir.map(read_disabled_providers).unwrap_or_default();
-    bot_requires_owner_only_chat_with_disabled_on_conn(conn, &disabled, bot_id)
+    Ok(bot_owner_only_reason_on_conn(conn, data_dir, bot_id)?.is_some())
 }
 
 pub(crate) fn bot_flag_on_conn(

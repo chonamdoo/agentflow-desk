@@ -310,6 +310,11 @@ for (const [width, height] of [
         await expect(alert).toBeInViewport({ ratio: 1 });
         if (longError) {
           await expect(alert).toContainText(longError.trim());
+          const preview = await alert.evaluate((el) => ({
+            height: el.getBoundingClientRect().height,
+            twoLines: Number.parseFloat(getComputedStyle(el).lineHeight) * 2,
+          }));
+          expect(Math.abs(preview.height - preview.twoLines)).toBeLessThanOrEqual(1);
           const content = page.getByTestId("bots-content-scroll");
           const contentBox = await content.boundingBox();
           if (!contentBox) throw new Error("Missing content scroll");
