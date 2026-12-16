@@ -4075,15 +4075,17 @@ impl DeskApp {
                     backend_for_bot_prompt_opts
                         .run_bot_prompt_with_options(bot_id, prompt, deep_drill);
                 }));
-            pane.on_run_prompt_with_attachments =
-                Some(Arc::new(move |bot_id, prompt, deep_drill, attachments| {
+            pane.on_run_prompt_with_attachments = Some(Arc::new(
+                move |bot_id, prompt, deep_drill, attachments, ticket| {
                     backend_for_bot_prompt_attachments.run_bot_prompt_with_options_and_attachments(
                         bot_id,
                         prompt,
                         deep_drill,
                         attachments,
+                        ticket,
                     );
-                }));
+                },
+            ));
             pane.on_set_write_mode = Some(Arc::new(move |bot_id, write_mode| {
                 backend_for_bot_write_mode.update_bot_write_mode(bot_id, write_mode);
             }));
@@ -6910,7 +6912,13 @@ impl DeskApp {
             self.pending_starter_prompt = None;
             self.starter_undo_snapshot = None;
             self.pending_target_suggestion = None;
-            let next_scope = project_home_starters::DraftConnectionScope::Pending(generation);
+            let next_scope = self
+                .backend
+                .draft_connection_scope(generation)
+                .map(project_home_starters::DraftConnectionScope::Bound)
+                .unwrap_or(project_home_starters::DraftConnectionScope::Pending(
+                    generation,
+                ));
             let mut drafts = std::mem::take(&mut self.project_home_drafts);
             let thread_scope_reset = self.thread_pane.update(cx, |pane, cx| {
                 let cleared = drafts.on_connection_scope_changed(
@@ -6919,6 +6927,8 @@ impl DeskApp {
                     &mut pane.pending_attachments,
                 );
                 if cleared {
+                    pane.detach_send_origin();
+                    pane.draft_scope_locked = true;
                     cx.notify();
                 }
                 cleared
@@ -11202,6 +11212,11 @@ impl DeskApp {
                     cx.notify();
                 });
             }
+            BackendMsg::BotPromptFinished { request, result } => {
+                self.bots_pane.update(cx, |pane, cx| {
+                    pane.finish_bot_prompt(request, result, cx);
+                });
+            }
             BackendMsg::BotsActionResult(result) => {
                 let succeeded = result.is_ok();
                 let err_msg = result.err();
@@ -11948,17 +11963,27 @@ impl DeskApp {
                 if self.new_task_draft_mode
                     && self.active_draft_project_id().as_deref() == Some(project_id.as_str())
                 {
+                    let discarded =
+                        project_home_starters::DraftTargetKey::Project(project_id.clone());
                     let mut drafts = std::mem::take(&mut self.project_home_drafts);
+                    let owns_pane = drafts
+                        .active_owner()
+                        .is_some_and(|owner| owner.target == discarded);
                     self.thread_pane.update(cx, |pane, _| {
-                        pane.discard_active_draft();
-                        drafts.clear_active_owner(
-                            &mut pane.composer,
-                            &mut pane.pending_attachments,
-                            true,
-                        );
+                        if owns_pane {
+                            pane.discard_active_draft();
+                            drafts.clear_active_owner(
+                                &mut pane.composer,
+                                &mut pane.pending_attachments,
+                                true,
+                            );
+                        }
                     });
+                    drafts.purge_target_in_current_scope(&discarded);
                     self.project_home_drafts = drafts;
-                    self.thread_draft_origin = None;
+                    if owns_pane {
+                        self.thread_draft_origin = None;
+                    }
                     self.new_task_draft_mode = false;
                     *self.draft_project_slot.lock().expect("draft_project") = None;
                     *self.draft_model_slot.lock().expect("draft_model") = None;
@@ -15034,9 +15059,14 @@ impl DeskApp {
             CenterMode::Home => false,
             _ => self.last_workspace_mode == CenterMode::Project,
         };
+        let project_id = if self.new_task_draft_mode {
+            self.active_draft_project_id()
+        } else {
+            self.active_project_id.clone()
+        };
         project_home_starters::resolve_thread_draft_owner(
             project_mode,
-            self.active_project_id.as_deref(),
+            project_id.as_deref(),
             self.active_session_id.as_deref(),
             self.orchestrator_session_id.as_deref(),
             self.new_task_draft_mode,
@@ -15073,6 +15103,13 @@ impl DeskApp {
             if confirm {
                 drafts.confirm_connection_scope();
             }
+            let locked = drafts.is_awaiting_scope_confirmation();
+            self.thread_pane.update(cx, |pane, cx| {
+                if pane.draft_scope_locked != locked {
+                    pane.draft_scope_locked = locked;
+                    cx.notify();
+                }
+            });
             self.project_home_drafts = drafts;
             if cleared {
                 self.thread_draft_origin = None;

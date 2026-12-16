@@ -513,3 +513,20 @@ fn home_project_request_and_confirm_reject_stale_generation_and_revoked_session_
         server.no_more();
     });
 }
+
+#[test]
+fn bot_dispatch_only_reaches_the_account_that_owns_the_draft() {
+    run(async |h| {
+        let x = Server::new().await;
+        let y = Server::new().await;
+        h.install(&x, existing("a"));
+        let scope_x = h.outbox.active.as_ref().unwrap().server.clone();
+        assert!(h.backend.client_for_draft_scope(&scope_x).is_some());
+        h.install(&y, existing("a"));
+        let scope_y = h.outbox.active.as_ref().unwrap().server.clone();
+        assert_ne!(scope_x, scope_y);
+        assert!(h.backend.client_for_draft_scope(&scope_x).is_none());
+        assert!(h.backend.client_for_draft_scope(&scope_y).is_some());
+        x.no_more(); y.no_more();
+    });
+}

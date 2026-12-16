@@ -1898,6 +1898,17 @@ pub fn run() {
                     s2_diag.0, s2_diag.1, s2_diag.2, s2_diag.3, s2_diag.4
                 );
                 assert_eq!(s2_diag.3, CenterMode::WorkspaceEmpty);
+                let (s2_kept_a_bot, s2_thread_locked) = app_entity
+                    .read_with(cx, |app, cx| {
+                        (
+                            app.bots_pane.read(cx).has_bot(&bot_a_id),
+                            app.thread_pane.read(cx).draft_scope_locked,
+                        )
+                    })
+                    .expect("read server 2 roster reset");
+                assert!(!s2_kept_a_bot, "server 1 bot roster stayed visible on server 2");
+                assert!(!s2_thread_locked, "thread composer stayed locked after server 2 snapshot");
+                println!("SERVER2_ROSTER_RESET_AND_THREAD_UNLOCKED");
                 settle_and_draw(cx, any_win).await;
                 let _ = ui_tx_flow.try_send(BackendMsg::NavigateHome);
                 wait_for_ui(cx, &app_entity, "Home on server 2", |cx| {
