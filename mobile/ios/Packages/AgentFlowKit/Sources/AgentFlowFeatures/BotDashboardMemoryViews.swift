@@ -99,6 +99,7 @@ public final class BotDashboardMemoryViewModel {
     private var activeHostId: String?
     private var activeAuthContextKey: String?
     private var loadGeneration: UInt64 = 0
+    private var memoryLoadGeneration: UInt64 = 0
     private var mutationGeneration: UInt64 = 0
     private var pageBundleGeneration: UInt64 = 0
     private var confirmRequestIdByPreviewSha: [String: String] = [:]
@@ -150,12 +151,21 @@ public final class BotDashboardMemoryViewModel {
         return fresh
     }
 
+    public func updateMutationEligibility(
+        canMutate: Bool,
+        mutationDisabledReason: String?
+    ) {
+        self.canMutate = canMutate
+        self.mutationDisabledReason = mutationDisabledReason
+    }
+
     public func resetForConnectionChange(
         hostId: String?,
         canMutate: Bool,
         mutationDisabledReason: String? = nil
     ) {
         loadGeneration &+= 1
+        memoryLoadGeneration &+= 1
         mutationGeneration &+= 1
         pageBundleGeneration &+= 1
         activeHostId = hostId
@@ -208,6 +218,7 @@ public final class BotDashboardMemoryViewModel {
         self.mutationDisabledReason = mutationDisabledReason
 
         if switchedContext {
+            memoryLoadGeneration &+= 1
             mutationGeneration &+= 1
             pageBundleGeneration &+= 1
             dashboard = nil
@@ -279,8 +290,10 @@ public final class BotDashboardMemoryViewModel {
             pagesError = BotDashboardMemoryPolicy.userFacingError(error)
         }
 
+        memoryLoadGeneration &+= 1
+        let memGen = memoryLoadGeneration
         await reloadMemoryInternal(
-            gen: gen,
+            memoryGen: memGen,
             botId: botId,
             hostId: hostId,
             authKey: resolvedAuthKey,
@@ -301,10 +314,10 @@ public final class BotDashboardMemoryViewModel {
               let client else {
             return
         }
-        loadGeneration &+= 1
-        let gen = loadGeneration
+        memoryLoadGeneration &+= 1
+        let memGen = memoryLoadGeneration
         await reloadMemoryInternal(
-            gen: gen,
+            memoryGen: memGen,
             botId: botId,
             hostId: hostId,
             authKey: authKey,
@@ -315,7 +328,7 @@ public final class BotDashboardMemoryViewModel {
     }
 
     private func reloadMemoryInternal(
-        gen: UInt64,
+        memoryGen: UInt64,
         botId: String,
         hostId: String,
         authKey: String,
@@ -325,11 +338,11 @@ public final class BotDashboardMemoryViewModel {
     ) async {
         do {
             let notes = try await client.listMemoryNotes(botId: botId, includeInactive: true)
-            guard isCurrentLoad(gen: gen, botId: botId, hostId: hostId, authKey: authKey) else { return }
+            guard isCurrentMemoryLoad(gen: memoryGen, botId: botId, hostId: hostId, authKey: authKey) else { return }
             memoryNotes = notes
             memoryError = nil
         } catch {
-            guard isCurrentLoad(gen: gen, botId: botId, hostId: hostId, authKey: authKey) else { return }
+            guard isCurrentMemoryLoad(gen: memoryGen, botId: botId, hostId: hostId, authKey: authKey) else { return }
             notifyUnauthorizedIfNeeded(error, onUnauthorized: onUnauthorized)
             memoryError = BotDashboardMemoryPolicy.userFacingError(error)
         }
@@ -340,10 +353,10 @@ public final class BotDashboardMemoryViewModel {
                 botId: botId,
                 scopeRef: scopeFilter.isEmpty ? nil : scopeFilter
             )
-            guard isCurrentLoad(gen: gen, botId: botId, hostId: hostId, authKey: authKey) else { return }
+            guard isCurrentMemoryLoad(gen: memoryGen, botId: botId, hostId: hostId, authKey: authKey) else { return }
             memoryPack = pack
         } catch {
-            guard isCurrentLoad(gen: gen, botId: botId, hostId: hostId, authKey: authKey) else { return }
+            guard isCurrentMemoryLoad(gen: memoryGen, botId: botId, hostId: hostId, authKey: authKey) else { return }
             notifyUnauthorizedIfNeeded(error, onUnauthorized: onUnauthorized)
             if memoryError == nil {
                 memoryError = BotDashboardMemoryPolicy.userFacingError(error)
@@ -351,6 +364,7 @@ public final class BotDashboardMemoryViewModel {
         }
 
         guard let recallClient else {
+            guard isCurrentMemoryLoad(gen: memoryGen, botId: botId, hostId: hostId, authKey: authKey) else { return }
             globalApprovedMemories = []
             recallAuditEntries = []
             globalRecallNotice = "승인된 전역 기억과 감사 기록을 조회할 연결이 없습니다."
@@ -359,11 +373,11 @@ public final class BotDashboardMemoryViewModel {
 
         do {
             let list = try await recallClient.listMemories(projectId: nil, excludeMemoryIds: [])
-            guard isCurrentLoad(gen: gen, botId: botId, hostId: hostId, authKey: authKey) else { return }
+            guard isCurrentMemoryLoad(gen: memoryGen, botId: botId, hostId: hostId, authKey: authKey) else { return }
             globalApprovedMemories = list.items
             globalRecallNotice = nil
         } catch {
-            guard isCurrentLoad(gen: gen, botId: botId, hostId: hostId, authKey: authKey) else { return }
+            guard isCurrentMemoryLoad(gen: memoryGen, botId: botId, hostId: hostId, authKey: authKey) else { return }
             notifyUnauthorizedIfNeeded(error, onUnauthorized: onUnauthorized)
             globalApprovedMemories = []
             globalRecallNotice = canMutate
@@ -373,10 +387,10 @@ public final class BotDashboardMemoryViewModel {
 
         do {
             let audit = try await recallClient.listAudit(limit: 30)
-            guard isCurrentLoad(gen: gen, botId: botId, hostId: hostId, authKey: authKey) else { return }
+            guard isCurrentMemoryLoad(gen: memoryGen, botId: botId, hostId: hostId, authKey: authKey) else { return }
             recallAuditEntries = audit.items
         } catch {
-            guard isCurrentLoad(gen: gen, botId: botId, hostId: hostId, authKey: authKey) else { return }
+            guard isCurrentMemoryLoad(gen: memoryGen, botId: botId, hostId: hostId, authKey: authKey) else { return }
             notifyUnauthorizedIfNeeded(error, onUnauthorized: onUnauthorized)
             recallAuditEntries = []
         }
@@ -474,12 +488,29 @@ public final class BotDashboardMemoryViewModel {
             }
         }
         do {
-            let milestone = BotDashboardMilestone(
-                milestoneId: "ms-1",
-                title: cleanMilestone,
-                status: .planned
-            )
-            _ = try await client.previewDashboard(botId: botId, goal: cleanGoal, milestones: [milestone])
+            let existingMilestones = dashboard?.effectiveMilestones ?? []
+            let nextMilestones: [BotDashboardMilestone]
+            if existingMilestones.isEmpty {
+                nextMilestones = [
+                    BotDashboardMilestone(
+                        milestoneId: "ms-1",
+                        title: cleanMilestone,
+                        status: .planned
+                    )
+                ]
+            } else {
+                nextMilestones = existingMilestones.enumerated().map { index, item in
+                    BotDashboardMilestone(
+                        milestoneId: item.milestoneId,
+                        title: index == 0 ? cleanMilestone : item.title,
+                        status: item.status == .completed ? .inProgress : item.status,
+                        evidenceLinks: item.evidenceLinks,
+                        codingComplete: false,
+                        completionTruth: item.completionTruth
+                    )
+                }
+            }
+            _ = try await client.previewDashboard(botId: botId, goal: cleanGoal, milestones: nextMilestones)
             let refreshed = try await client.fetchDashboard(botId: botId)
             guard isCurrentMutation(gen: mutGen, botId: botId, hostId: hostId, authKey: authKey) else {
                 return false
@@ -617,6 +648,7 @@ public final class BotDashboardMemoryViewModel {
 
     @discardableResult
     public func deleteDashboard(
+        expectedBotId: String? = nil,
         client: (any BotDashboardMemoryClientProtocol)?,
         onUnauthorized: (@MainActor () -> Void)? = nil
     ) async -> Bool {
@@ -628,6 +660,9 @@ public final class BotDashboardMemoryViewModel {
               let hostId = activeHostId,
               let authKey = activeAuthContextKey,
               let client else {
+            return false
+        }
+        if let expectedBotId, expectedBotId != botId {
             return false
         }
         guard !isMutating else { return false }
@@ -706,6 +741,7 @@ public final class BotDashboardMemoryViewModel {
 
     @discardableResult
     public func revokeDashboard(
+        expectedBotId: String? = nil,
         client: (any BotDashboardMemoryClientProtocol)?,
         onUnauthorized: (@MainActor () -> Void)? = nil
     ) async -> Bool {
@@ -717,6 +753,9 @@ public final class BotDashboardMemoryViewModel {
               let hostId = activeHostId,
               let authKey = activeAuthContextKey,
               let client else {
+            return false
+        }
+        if let expectedBotId, expectedBotId != botId {
             return false
         }
         guard !isMutating else { return false }
@@ -916,16 +955,49 @@ public final class BotDashboardMemoryViewModel {
         }
         do {
             try await client.revokePage(botId: botId, pageId: pageId)
-            let refreshed = try await client.listPages(botId: botId)
             guard isCurrentMutation(gen: mutGen, botId: botId, hostId: hostId, authKey: authKey) else {
                 return false
             }
-            pages = refreshed
             if selectedPageBundle?.page.pageId == pageId {
                 selectedPageBundle = nil
                 pageBundleError = "철회된 문서입니다. 재접근이 거절되었습니다."
             }
+            let revokedTimestamp = Int64(Date().timeIntervalSince1970 * 1000)
+            pages = pages.map { page in
+                page.pageId == pageId
+                    ? BotPageSummary(
+                        pageId: page.pageId,
+                        botId: page.botId,
+                        ownerId: page.ownerId,
+                        title: page.title,
+                        sourceKind: page.sourceKind,
+                        currentVersion: page.currentVersion,
+                        approvedVersion: page.approvedVersion,
+                        visibility: page.visibility,
+                        allowedReaders: page.allowedReaders,
+                        compiledSha256: page.compiledSha256,
+                        compilerVersion: page.compilerVersion,
+                        expiresAt: page.expiresAt,
+                        revokedAt: page.revokedAt ?? revokedTimestamp,
+                        createdAt: page.createdAt,
+                        updatedAt: revokedTimestamp
+                    )
+                    : page
+            }
             actionNotice = "문서 접근을 철회했습니다. 이후 재열람은 거절됩니다."
+            do {
+                let refreshed = try await client.listPages(botId: botId)
+                guard isCurrentMutation(gen: mutGen, botId: botId, hostId: hostId, authKey: authKey) else {
+                    return true
+                }
+                pages = refreshed
+            } catch {
+                guard isCurrentMutation(gen: mutGen, botId: botId, hostId: hostId, authKey: authKey) else {
+                    return true
+                }
+                notifyUnauthorizedIfNeeded(error, onUnauthorized: onUnauthorized)
+                pagesError = BotDashboardMemoryPolicy.userFacingError(error)
+            }
             return true
         } catch {
             guard isCurrentMutation(gen: mutGen, botId: botId, hostId: hostId, authKey: authKey) else {
@@ -1087,6 +1159,13 @@ public final class BotDashboardMemoryViewModel {
 
     private func isCurrentLoad(gen: UInt64, botId: String, hostId: String, authKey: String) -> Bool {
         loadGeneration == gen
+            && activeBotId == botId
+            && activeHostId == hostId
+            && activeAuthContextKey == authKey
+    }
+
+    private func isCurrentMemoryLoad(gen: UInt64, botId: String, hostId: String, authKey: String) -> Bool {
+        memoryLoadGeneration == gen
             && activeBotId == botId
             && activeHostId == hostId
             && activeAuthContextKey == authKey
@@ -1348,19 +1427,27 @@ public struct BotDashboardSectionView: View {
                     }
                 }
                 Button("취소", role: .cancel) { pendingConfirmation = nil }
-            case .deleteDashboard:
+            case .deleteDashboard(let capturedBotId):
                 Button("대시보드 삭제", role: .destructive) {
                     pendingConfirmation = nil
                     Task {
-                        await viewModel.deleteDashboard(client: client, onUnauthorized: onUnauthorized)
+                        await viewModel.deleteDashboard(
+                            expectedBotId: capturedBotId,
+                            client: client,
+                            onUnauthorized: onUnauthorized
+                        )
                     }
                 }
                 Button("취소", role: .cancel) { pendingConfirmation = nil }
-            case .revokeDashboard:
+            case .revokeDashboard(let capturedBotId):
                 Button("접근 영구 철회", role: .destructive) {
                     pendingConfirmation = nil
                     Task {
-                        await viewModel.revokeDashboard(client: client, onUnauthorized: onUnauthorized)
+                        await viewModel.revokeDashboard(
+                            expectedBotId: capturedBotId,
+                            client: client,
+                            onUnauthorized: onUnauthorized
+                        )
                     }
                 }
                 Button("취소", role: .cancel) { pendingConfirmation = nil }
@@ -2516,6 +2603,12 @@ public struct BotPageBundleViewerSheet: View {
                         KindTag("v\(pageSummary.currentVersion)")
                         if !pageSummary.compiledSha256.isEmpty {
                             KindTag("sha \(String(pageSummary.compiledSha256.prefix(10)))")
+                        }
+                    }
+
+                    if let pagesError = viewModel.pagesError {
+                        RefusalNoticeBanner(title: "문서 상태 갱신 오류", detail: pagesError) {
+                            viewModel.pagesError = nil
                         }
                     }
 

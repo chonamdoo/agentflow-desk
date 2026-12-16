@@ -564,7 +564,7 @@ public struct RootView: View {
                     stores.bots.send(.loadBotMessages(botId: botId))
                 },
                 hostId: stores.connection.state.activeProfile?.id,
-                dashboardAuthContextKey: "\(stores.connection.state.activeProfile?.id ?? "offline"):\(stores.connection.state.pairedGeneration):\(stores.connection.state.activeProfile?.scope.rawValue ?? "none"):\(stores.connection.state.shouldPollInForeground ? "1" : "0")",
+                dashboardAuthContextKey: "\(stores.connection.state.activeProfile?.id ?? "offline"):\(stores.connection.state.pairedGeneration):\(stores.connection.state.activeProfile?.scope.rawValue ?? "none")",
                 dashboardMemoryClient: stores.connection.state.workspace?.botDashboardMemoryClient(),
                 recallClient: stores.connection.state.workspace?.conversationRecallClient(),
                 onOpenSettings: {

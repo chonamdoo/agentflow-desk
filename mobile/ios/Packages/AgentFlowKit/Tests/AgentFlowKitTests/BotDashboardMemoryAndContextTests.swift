@@ -44,6 +44,7 @@ private struct RecordedBotHttpRequest: Sendable {
     let path: String
     let query: String?
     let bodyString: String?
+    let cachePolicy: URLRequest.CachePolicy
 }
 
 private final class BotTestURLProtocol: URLProtocol, @unchecked Sendable {
@@ -112,7 +113,13 @@ private final class BotHttpStubRecorder: @unchecked Sendable {
         let query = url.query
         let bodyData = Self.readBody(from: request)
         let bodyString = bodyData.flatMap { String(data: $0, encoding: .utf8) }
-        let recorded = RecordedBotHttpRequest(method: method, path: path, query: query, bodyString: bodyString)
+        let recorded = RecordedBotHttpRequest(
+            method: method,
+            path: path,
+            query: query,
+            bodyString: bodyString,
+            cachePolicy: request.cachePolicy
+        )
 
         lock.lock()
         requests.append(recorded)
@@ -165,10 +172,16 @@ private actor FakeBotDashboardMemoryClient: BotDashboardMemoryClientProtocol {
         BotDashboardConfirmOutcome(botId: "bot-1", confirmedVersion: 1)
     )
     var delayNanos: UInt64 = 0
+    var memoryDelayNanos: UInt64 = 0
     private(set) var confirmRequestIds: [String] = []
+    private(set) var previewMilestones: [[BotDashboardMilestone]] = []
+    private(set) var deletedBotIds: [String] = []
+    private(set) var revokedBotIds: [String] = []
+    private(set) var revokedPageIds: [String] = []
     private(set) var writeCallCount = 0
 
     func setDelay(_ nanos: UInt64) { delayNanos = nanos }
+    func setMemoryDelay(_ nanos: UInt64) { memoryDelayNanos = nanos }
     func setDashboard(_ next: Result<BotDashboardSnapshot, Error>) { dashboardResult = next }
     func setTone(_ next: Result<BotToneFile?, Error>) { toneResult = next }
     func setPages(_ next: Result<[BotPageSummary], Error>) { pagesResult = next }
@@ -196,6 +209,7 @@ private actor FakeBotDashboardMemoryClient: BotDashboardMemoryClientProtocol {
 
     func previewDashboard(botId: String, goal: String, milestones: [BotDashboardMilestone]) async throws -> BotDashboardPreview {
         writeCallCount += 1
+        previewMilestones.append(milestones)
         return BotDashboardPreview(previewSha256: "sha-preview-1", goal: goal, milestones: milestones)
     }
 
@@ -212,6 +226,7 @@ private actor FakeBotDashboardMemoryClient: BotDashboardMemoryClientProtocol {
 
     func deleteDashboard(botId: String) async throws -> BotDashboardSnapshot {
         writeCallCount += 1
+        deletedBotIds.append(botId)
         return BotDashboardSnapshot(botId: botId, state: .deleted, confirmedVersion: 1, canRestore: true)
     }
 
@@ -222,6 +237,7 @@ private actor FakeBotDashboardMemoryClient: BotDashboardMemoryClientProtocol {
 
     func revokeDashboard(botId: String) async throws {
         writeCallCount += 1
+        revokedBotIds.append(botId)
     }
 
     func fetchTone(botId: String) async throws -> BotToneFile? {
@@ -248,10 +264,12 @@ private actor FakeBotDashboardMemoryClient: BotDashboardMemoryClientProtocol {
 
     func revokePage(botId: String, pageId: String) async throws {
         writeCallCount += 1
+        revokedPageIds.append(pageId)
     }
 
     func listMemoryNotes(botId: String, includeInactive: Bool) async throws -> [BotMemoryNote] {
-        try notesResult.get()
+        if memoryDelayNanos > 0 { try await Task.sleep(nanoseconds: memoryDelayNanos) }
+        return try notesResult.get()
     }
 
     func fetchMemoryPack(botId: String, scopeRef: String?) async throws -> BotMemoryPackSnapshot {
@@ -606,8 +624,11 @@ final class BotDashboardMemoryAndContextTests: XCTestCase {
         try await liveRepo.compactSessionNow(for: scope)
 
         let requests = recorder.recordedRequests()
+        XCTAssertTrue(requests.contains { $0.method == "GET" && $0.path == "/api/bots/bot-1/dashboard" && $0.cachePolicy == .reloadIgnoringLocalCacheData })
+        XCTAssertTrue(requests.contains { $0.method == "GET" && $0.path == "/api/bots/bot-1/pages/pg-1/bundle" && $0.cachePolicy == .reloadIgnoringLocalCacheData })
+        XCTAssertTrue(requests.contains { $0.method == "GET" && $0.path == "/api/bots/bot-1/memory" && $0.cachePolicy == .reloadIgnoringLocalCacheData })
+        XCTAssertTrue(requests.contains { $0.method == "GET" && $0.path == "/api/bots/bot-1/memory/pack" && $0.query == "scopeRef=team-a" && $0.cachePolicy == .reloadIgnoringLocalCacheData })
         XCTAssertTrue(requests.contains { $0.method == "DELETE" && $0.path == "/api/bots/bot-1/memory/n1" && $0.query == "expectedRev=2" })
-        XCTAssertTrue(requests.contains { $0.method == "GET" && $0.path == "/api/bots/bot-1/memory/pack" && $0.query == "scopeRef=team-a" })
         XCTAssertTrue(requests.contains { $0.method == "PATCH" && $0.path == "/api/sessions/sess-9" && ($0.bodyString?.contains("\"autoCompactThresholdPercent\":60") == true) })
         XCTAssertTrue(requests.contains { $0.method == "PATCH" && $0.path == "/api/sessions/sess-9" && ($0.bodyString?.contains("\"autoCompactMode\":\"provider\"") == true) && ($0.bodyString?.contains("autoCompactThresholdPercent") == false) })
         XCTAssertTrue(requests.contains { $0.method == "POST" && $0.path == "/api/sessions/sess-9/compact" })
@@ -717,6 +738,201 @@ final class BotDashboardMemoryAndContextTests: XCTestCase {
         let resetState = sessionReducer.reduce(state: psState, intent: .resetForConnectionChange).state
         XCTAssertTrue(resetState.reportedTodoLists.isEmpty)
         XCTAssertTrue(resetState.observedSubagents.isEmpty)
+    }
+
+    @MainActor
+    func testIdempotentConfirmReusesRequestIdAcrossFailureAndClearsOnSuccess() async {
+        let fakeClient = FakeBotDashboardMemoryClient()
+        let preview = BotDashboardPreview(previewSha256: "sha-retry-1", goal: "확정 목표")
+        await fakeClient.setDashboard(
+            .success(BotDashboardSnapshot(botId: "bot-1", state: .preview, preview: preview))
+        )
+        await fakeClient.setConfirmResult(.failure(DomainError.networkFailure("timeout")))
+
+        let vm = BotDashboardMemoryViewModel()
+        await vm.loadAll(
+            botId: "bot-1",
+            hostId: "desk-rw",
+            authContextKey: "desk-rw:rw",
+            canMutate: true,
+            mutationDisabledReason: nil,
+            client: fakeClient
+        )
+
+        let firstAttempt = await vm.confirmDashboardPreview(preview, client: fakeClient)
+        XCTAssertFalse(firstAttempt)
+        XCTAssertNotNil(vm.mutationError)
+
+        await fakeClient.setConfirmResult(.success(BotDashboardConfirmOutcome(botId: "bot-1", confirmedVersion: 1)))
+        await fakeClient.setDashboard(.success(BotDashboardSnapshot(botId: "bot-1", state: .confirmed, goal: "확정 목표", confirmedVersion: 1)))
+
+        let secondAttempt = await vm.confirmDashboardPreview(preview, client: fakeClient)
+        XCTAssertTrue(secondAttempt)
+        let sentIds = await fakeClient.confirmRequestIds
+        XCTAssertEqual(sentIds.count, 2)
+        XCTAssertEqual(sentIds[0], sentIds[1])
+
+        let nextIdAfterSuccess = vm.confirmRequestId(for: preview.previewSha256)
+        XCTAssertNotEqual(nextIdAfterSuccess, sentIds[0])
+    }
+
+    @MainActor
+    func testRevokePageFailsClosedWhenListPagesFailsAnd410BundleRefusal() async {
+        let fakeClient = FakeBotDashboardMemoryClient()
+        let samplePage = BotPageSummary(pageId: "pg-1", botId: "bot-1", title: "리포트", sourceKind: "markdown")
+        let sampleBundle = BotPageBundleResponse(
+            page: samplePage,
+            bundle: BotPageBundleContent(pageId: "pg-1", title: "리포트", sourceKind: "markdown", bodyText: "내용")
+        )
+        await fakeClient.setPages(.success([samplePage]))
+        await fakeClient.setPageBundle(.success(sampleBundle))
+
+        let vm = BotDashboardMemoryViewModel()
+        await vm.loadAll(
+            botId: "bot-1",
+            hostId: "desk-rw",
+            authContextKey: "desk-rw:rw",
+            canMutate: true,
+            mutationDisabledReason: nil,
+            client: fakeClient
+        )
+        let opened = await vm.openPageBundle(pageId: "pg-1", client: fakeClient)
+        XCTAssertTrue(opened)
+        XCTAssertEqual(vm.selectedPageBundle?.page.pageId, "pg-1")
+
+        await fakeClient.setPages(.failure(DomainError.networkFailure("refresh failed")))
+        let revoked = await vm.revokePage(pageId: "pg-1", client: fakeClient)
+        XCTAssertTrue(revoked)
+        XCTAssertNil(vm.selectedPageBundle)
+        XCTAssertEqual(vm.pageBundleError?.contains("철회"), true)
+        XCTAssertNotNil(vm.pagesError)
+        XCTAssertEqual(vm.pages.first(where: { $0.pageId == "pg-1" })?.isRevoked, true)
+
+        await fakeClient.setPageBundle(.failure(DomainError.serverRefused(code: "page_revoked", message: "revoked")))
+        let reopened = await vm.openPageBundle(pageId: "pg-1", client: fakeClient)
+        XCTAssertFalse(reopened)
+        XCTAssertNil(vm.selectedPageBundle)
+        XCTAssertEqual(vm.pageBundleError?.contains("철회"), true)
+    }
+
+    @MainActor
+    func testConcurrentReloadMemoryDoesNotStickIsLoadingOrAbortLoadAll() async throws {
+        let fakeClient = FakeBotDashboardMemoryClient()
+        await fakeClient.setDelay(90_000_000)
+        await fakeClient.setDashboard(.success(BotDashboardSnapshot(botId: "bot-1", state: .confirmed, goal: "정상 로드")))
+        await fakeClient.setNotes(.success([
+            BotMemoryNote(botId: "bot-1", noteId: "n-1", title: "메모", body: "본문", status: .active)
+        ]))
+
+        let vm = BotDashboardMemoryViewModel()
+        let loadTask = Task {
+            await vm.loadAll(
+                botId: "bot-1",
+                hostId: "desk-rw",
+                authContextKey: "desk-rw:rw",
+                canMutate: true,
+                mutationDisabledReason: nil,
+                client: fakeClient
+            )
+        }
+        try await Task.sleep(nanoseconds: 25_000_000)
+        await vm.reloadMemory(client: fakeClient)
+        await loadTask.value
+
+        XCTAssertFalse(vm.isLoading)
+        XCTAssertEqual(vm.dashboard?.goal, "정상 로드")
+        XCTAssertEqual(vm.memoryNotes.count, 1)
+    }
+
+    @MainActor
+    func testDeleteAndRevokeDashboardRejectMismatchedCapturedBotId() async {
+        let fakeClient = FakeBotDashboardMemoryClient()
+        await fakeClient.setDashboard(.success(BotDashboardSnapshot(botId: "bot-1", state: .confirmed, goal: "목표")))
+
+        let vm = BotDashboardMemoryViewModel()
+        await vm.loadAll(
+            botId: "bot-1",
+            hostId: "desk-rw",
+            authContextKey: "desk-rw:rw",
+            canMutate: true,
+            mutationDisabledReason: nil,
+            client: fakeClient
+        )
+
+        let deleted = await vm.deleteDashboard(expectedBotId: "bot-other", client: fakeClient)
+        let revoked = await vm.revokeDashboard(expectedBotId: "bot-other", client: fakeClient)
+        XCTAssertFalse(deleted)
+        XCTAssertFalse(revoked)
+        let deletedIds = await fakeClient.deletedBotIds
+        let revokedIds = await fakeClient.revokedBotIds
+        XCTAssertTrue(deletedIds.isEmpty)
+        XCTAssertTrue(revokedIds.isEmpty)
+        XCTAssertEqual(vm.dashboard?.botId, "bot-1")
+    }
+
+    @MainActor
+    func testCreateDashboardPreviewPreservesExistingMilestonesAndEvidenceLinks() async {
+        let fakeClient = FakeBotDashboardMemoryClient()
+        let link1 = BotDashboardEvidenceLink(kind: .botPage, targetId: "pg-1", label: "리포트 1", verified: true)
+        let link2 = BotDashboardEvidenceLink(kind: .workItem, targetId: "wi-2", label: "작업 2", verified: true)
+        let existingDashboard = BotDashboardSnapshot(
+            botId: "bot-1",
+            state: .confirmed,
+            goal: "기존 목표",
+            milestones: [
+                BotDashboardMilestone(milestoneId: "ms-1", title: "기존 1", status: .inProgress, evidenceLinks: [link1]),
+                BotDashboardMilestone(milestoneId: "ms-2", title: "기존 2", status: .completed, evidenceLinks: [link2])
+            ]
+        )
+        await fakeClient.setDashboard(.success(existingDashboard))
+
+        let vm = BotDashboardMemoryViewModel()
+        await vm.loadAll(
+            botId: "bot-1",
+            hostId: "desk-rw",
+            authContextKey: "desk-rw:rw",
+            canMutate: true,
+            mutationDisabledReason: nil,
+            client: fakeClient
+        )
+
+        let ok = await vm.createDashboardPreview(goal: "수정 목표", milestoneTitle: "수정 1", client: fakeClient)
+        XCTAssertTrue(ok)
+        let sentMilestones = await fakeClient.previewMilestones.last
+        XCTAssertEqual(sentMilestones?.count, 2)
+        XCTAssertEqual(sentMilestones?[0].milestoneId, "ms-1")
+        XCTAssertEqual(sentMilestones?[0].title, "수정 1")
+        XCTAssertEqual(sentMilestones?[0].evidenceLinks, [link1])
+        XCTAssertEqual(sentMilestones?[1].milestoneId, "ms-2")
+        XCTAssertEqual(sentMilestones?[1].title, "기존 2")
+        XCTAssertEqual(sentMilestones?[1].status, .inProgress)
+        XCTAssertEqual(sentMilestones?[1].evidenceLinks, [link2])
+    }
+
+    @MainActor
+    func testLiveMutationEligibilityUpdateBlocksWritesWithoutReload() async {
+        let fakeClient = FakeBotDashboardMemoryClient()
+        let vm = BotDashboardMemoryViewModel()
+        await vm.loadAll(
+            botId: "bot-1",
+            hostId: "desk-rw",
+            authContextKey: "desk-rw:rw",
+            canMutate: true,
+            mutationDisabledReason: nil,
+            client: fakeClient
+        )
+        XCTAssertTrue(vm.canMutate)
+
+        vm.updateMutationEligibility(
+            canMutate: false,
+            mutationDisabledReason: "전체 정지(E-STOP) 상태에서는 변경할 수 없습니다."
+        )
+        XCTAssertFalse(vm.canMutate)
+        let saved = await vm.saveTone(fileName: "tone.md", content: "차단 대상", client: fakeClient)
+        XCTAssertFalse(saved)
+        XCTAssertEqual(vm.toneError, "전체 정지(E-STOP) 상태에서는 변경할 수 없습니다.")
+        let writes = await fakeClient.writeCallCount
+        XCTAssertEqual(writes, 0)
     }
 
     func testMemoryGraphSeparatesScopesAndRevokedNotes() {

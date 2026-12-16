@@ -1505,6 +1505,22 @@ public struct BotLiveRunView: View {
                 await loadDashboardAndMemory()
             }
         }
+        .onChange(of: "\(sessionScope?.rawValue ?? "none"):\(estopActive):\(hostMode?.rawValue ?? "none"):\(hostId ?? "offline")") { _, _ in
+            dashboardMemoryViewModel.updateMutationEligibility(
+                canMutate: BotDashboardMemoryPolicy.canMutate(
+                    scope: sessionScope,
+                    estopActive: estopActive,
+                    hostMode: hostMode,
+                    isConnected: hostId != nil
+                ),
+                mutationDisabledReason: BotDashboardMemoryPolicy.mutationDisabledReasonKo(
+                    scope: sessionScope,
+                    estopActive: estopActive,
+                    hostMode: hostMode,
+                    isConnected: hostId != nil
+                )
+            )
+        }
         .onChange(of: dashboardAuthContextKey) { _, _ in
             workspaceSheetPresentation = nil
             evidencePageSummary = nil

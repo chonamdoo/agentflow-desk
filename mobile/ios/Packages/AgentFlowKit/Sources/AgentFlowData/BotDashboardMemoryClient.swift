@@ -22,7 +22,8 @@ public final class LiveBotDashboardMemoryClient: BotDashboardMemoryClientProtoco
             try await api.get(
                 baseURL: context.profile.baseURL,
                 path: "/api/bots/\(encodedBot)/dashboard",
-                bearerToken: context.token
+                bearerToken: context.token,
+                cachePolicy: .reloadIgnoringLocalCacheData
             )
         }
     }
@@ -278,7 +279,8 @@ public final class LiveBotDashboardMemoryClient: BotDashboardMemoryClientProtoco
             let response: ResponseBody = try await api.get(
                 baseURL: context.profile.baseURL,
                 path: "/api/bots/\(encodedBot)/pages",
-                bearerToken: context.token
+                bearerToken: context.token,
+                cachePolicy: .reloadIgnoringLocalCacheData
             )
             return response.pages ?? response.items ?? []
         }
@@ -291,7 +293,8 @@ public final class LiveBotDashboardMemoryClient: BotDashboardMemoryClientProtoco
             try await api.get(
                 baseURL: context.profile.baseURL,
                 path: "/api/bots/\(encodedBot)/pages/\(encodedPage)/bundle",
-                bearerToken: context.token
+                bearerToken: context.token,
+                cachePolicy: .reloadIgnoringLocalCacheData
             )
         }
     }
@@ -324,7 +327,8 @@ public final class LiveBotDashboardMemoryClient: BotDashboardMemoryClientProtoco
                 baseURL: context.profile.baseURL,
                 path: "/api/bots/\(encodedBot)/memory",
                 queryItems: [URLQueryItem(name: "includeInactive", value: includeInactive ? "true" : "false")],
-                bearerToken: context.token
+                bearerToken: context.token,
+                cachePolicy: .reloadIgnoringLocalCacheData
             )
             return response.notes ?? response.items ?? []
         }
@@ -341,7 +345,8 @@ public final class LiveBotDashboardMemoryClient: BotDashboardMemoryClientProtoco
                 baseURL: context.profile.baseURL,
                 path: "/api/bots/\(encodedBot)/memory/pack",
                 queryItems: queryItems,
-                bearerToken: context.token
+                bearerToken: context.token,
+                cachePolicy: .reloadIgnoringLocalCacheData
             )
         }
     }
