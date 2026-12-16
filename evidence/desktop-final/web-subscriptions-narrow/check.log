@@ -1,0 +1,283 @@
+loopback af3bbf4237515f9d88708c48127b790cb6.localhost
+before 0
+accounts [["codex","편집팀","ready",[["5h",100,"limited"],["weekly",82,"warning"]]],["claude","검토팀","not_connected",[]],["agy","실험실","ready",[]],["codex","디자인팀","ready",[["5h",93,"warning"],["weekly",19,"ok"]]]]
+/api/provider-accounts 200
+/api/usage/limits 200
+[
+  {
+    title: 'Codex · 편집팀 · 5시간 0% 남음 · 구독 계정 2개',
+    size: [ 44, 44 ],
+    ring: 28
+  },
+  {
+    title: 'Claude · 검토팀 · 다시 로그인해 주세요. · 구독 계정 1개',
+    size: [ 44, 44 ],
+    ring: 28
+  },
+  {
+    title: 'Antigravity (agy) · 실험실 · 한도 정보 미제공 · 구독 계정 1개',
+    size: [ 44, 44 ],
+    ring: 28
+  }
+]
+360-light-home
+360-light-login
+360-light-missing
+{
+  coarse: true,
+  targets: [
+    { element: 'BUTTON', w: 44, h: 44 },
+    { element: 'A', w: 320, h: 44 },
+    { element: 'A', w: 320, h: 44 }
+  ],
+  track: {
+    warning: 'rgb(149, 80, 11)',
+    dashes: '4px, 3px',
+    token: 'var(--needs)'
+  },
+  footer: []
+}
+{
+  width: 360,
+  theme: 'light',
+  rects: {
+    strip: {
+      x: 0,
+      y: 688,
+      w: 314.796875,
+      h: 44,
+      right: 314.796875,
+      bottom: 732,
+      overflow: 0
+    },
+    dialog: {
+      x: 17.88500213623047,
+      y: 348.238037109375,
+      w: 321.9381103515625,
+      h: 336.31036376953125,
+      right: 339.82311248779297,
+      bottom: 684.5484008789062,
+      overflow: 0
+    }
+  }
+}
+meters [
+  [ '편집팀 · 5시간', '0' ],
+  [ '편집팀 · 주간', '18' ],
+  [ '디자인팀 · 5시간', '7' ],
+  [ '디자인팀 · 주간', '81' ]
+] { width: 336, height: 351, overflow: 0 }
+360-light-details
+360-light-report
+/api/usage/limits 200
+360-light-providers
+/api/provider-accounts 200
+/api/usage/limits 200
+[
+  {
+    title: 'Codex · 편집팀 · 5시간 0% 남음 · 구독 계정 2개',
+    size: [ 44, 44 ],
+    ring: 28
+  },
+  {
+    title: 'Claude · 검토팀 · 다시 로그인해 주세요. · 구독 계정 1개',
+    size: [ 44, 44 ],
+    ring: 28
+  },
+  {
+    title: 'Antigravity (agy) · 실험실 · 한도 정보 미제공 · 구독 계정 1개',
+    size: [ 44, 44 ],
+    ring: 28
+  }
+]
+360-dark-home
+360-dark-login
+360-dark-missing
+{
+  coarse: true,
+  targets: [
+    { element: 'BUTTON', w: 44, h: 44 },
+    { element: 'A', w: 320, h: 44 },
+    { element: 'A', w: 320, h: 44 }
+  ],
+  track: {
+    warning: 'rgb(255, 197, 121)',
+    dashes: '4px, 3px',
+    token: 'var(--needs)'
+  },
+  footer: []
+}
+{
+  width: 360,
+  theme: 'dark',
+  rects: {
+    strip: {
+      x: 0,
+      y: 688,
+      w: 314.796875,
+      h: 44,
+      right: 314.796875,
+      bottom: 732,
+      overflow: 0
+    },
+    dialog: {
+      x: 17.887065887451172,
+      y: 348.2396240234375,
+      w: 321.9356689453125,
+      h: 336.30780029296875,
+      right: 339.8227348327637,
+      bottom: 684.5474243164062,
+      overflow: 0
+    }
+  }
+}
+meters [
+  [ '편집팀 · 5시간', '0' ],
+  [ '편집팀 · 주간', '18' ],
+  [ '디자인팀 · 5시간', '7' ],
+  [ '디자인팀 · 주간', '81' ]
+] { width: 336, height: 351, overflow: 0 }
+360-dark-details
+360-dark-report
+/api/usage/limits 200
+360-dark-providers
+/api/provider-accounts 200
+/api/usage/limits 200
+[
+  {
+    title: 'Codex · 편집팀 · 5시간 0% 남음 · 구독 계정 2개',
+    size: [ 44, 44 ],
+    ring: 28
+  },
+  {
+    title: 'Claude · 검토팀 · 다시 로그인해 주세요. · 구독 계정 1개',
+    size: [ 44, 44 ],
+    ring: 28
+  },
+  {
+    title: 'Antigravity (agy) · 실험실 · 한도 정보 미제공 · 구독 계정 1개',
+    size: [ 44, 44 ],
+    ring: 28
+  }
+]
+320-light-home
+320-light-login
+320-light-missing
+{
+  coarse: true,
+  targets: [
+    { element: 'BUTTON', w: 44, h: 44 },
+    { element: 'A', w: 280, h: 44 },
+    { element: 'A', w: 280, h: 44 }
+  ],
+  track: {
+    warning: 'rgb(149, 80, 11)',
+    dashes: '4px, 3px',
+    token: 'var(--needs)'
+  },
+  footer: []
+}
+{
+  width: 320,
+  theme: 'light',
+  rects: {
+    strip: {
+      x: 0,
+      y: 588,
+      w: 279.59375,
+      h: 44,
+      right: 279.59375,
+      bottom: 632,
+      overflow: 0
+    },
+    dialog: {
+      x: 17.173486709594727,
+      y: 138.9532470703125,
+      w: 283.6252136230469,
+      h: 443.64349365234375,
+      right: 300.7987003326416,
+      bottom: 582.5967407226562,
+      overflow: 0
+    }
+  }
+}
+meters [
+  [ '편집팀 · 5시간', '0' ],
+  [ '편집팀 · 주간', '18' ],
+  [ '디자인팀 · 5시간', '7' ],
+  [ '디자인팀 · 주간', '81' ]
+] { width: 296, height: 463, overflow: 0 }
+320-light-details
+320-light-report
+/api/usage/limits 200
+320-light-providers
+/api/provider-accounts 200
+/api/usage/limits 200
+[
+  {
+    title: 'Codex · 편집팀 · 5시간 0% 남음 · 구독 계정 2개',
+    size: [ 44, 44 ],
+    ring: 28
+  },
+  {
+    title: 'Claude · 검토팀 · 다시 로그인해 주세요. · 구독 계정 1개',
+    size: [ 44, 44 ],
+    ring: 28
+  },
+  {
+    title: 'Antigravity (agy) · 실험실 · 한도 정보 미제공 · 구독 계정 1개',
+    size: [ 44, 44 ],
+    ring: 28.00000762939453
+  }
+]
+320-dark-home
+320-dark-login
+320-dark-missing
+{
+  coarse: true,
+  targets: [
+    { element: 'BUTTON', w: 44, h: 44 },
+    { element: 'A', w: 280, h: 44 },
+    { element: 'A', w: 280, h: 44 }
+  ],
+  track: {
+    warning: 'rgb(255, 197, 121)',
+    dashes: '4px, 3px',
+    token: 'var(--needs)'
+  },
+  footer: []
+}
+{
+  width: 320,
+  theme: 'dark',
+  rects: {
+    strip: {
+      x: 0,
+      y: 588,
+      w: 279.59375,
+      h: 44,
+      right: 279.59375,
+      bottom: 632,
+      overflow: 0
+    },
+    dialog: {
+      x: 19.400001525878906,
+      y: 140.5749969482422,
+      w: 281.20001220703125,
+      h: 439.8499755859375,
+      right: 300.60001373291016,
+      bottom: 580.4249725341797,
+      overflow: 0
+    }
+  }
+}
+meters [
+  [ '편집팀 · 5시간', '0' ],
+  [ '편집팀 · 주간', '18' ],
+  [ '디자인팀 · 5시간', '7' ],
+  [ '디자인팀 · 주간', '81' ]
+] { width: 296, height: 463, overflow: 0 }
+320-dark-details
+320-dark-report
+/api/usage/limits 200
+320-dark-providers
