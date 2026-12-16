@@ -216,6 +216,49 @@ function renderBotsWithRoutes(
   return { ...view, router };
 }
 
+function splitTopLevel(selector: string, isSeparator: (ch: string) => boolean): string[] {
+  const parts: string[] = [];
+  let depth = 0;
+  let current = "";
+  for (const ch of selector) {
+    if (ch === "(" || ch === "[") depth++;
+    else if (ch === ")" || ch === "]") depth--;
+    if (depth === 0 && isSeparator(ch)) {
+      parts.push(current);
+      current = "";
+    } else {
+      current += ch;
+    }
+  }
+  parts.push(current);
+  return parts.map((part) => part.trim()).filter(Boolean);
+}
+
+function stripNested(compound: string): string {
+  let depth = 0;
+  let out = "";
+  for (const ch of compound) {
+    if (ch === "(" || ch === "[") depth++;
+    if (depth === 0) out += ch;
+    if (ch === ")" || ch === "]") depth--;
+  }
+  return out;
+}
+
+function composerSubjectSelectors(block: string): string[] {
+  const offenders: string[] = [];
+  for (const match of block.matchAll(/([^{};]+)\{/g)) {
+    const prelude = match[1].trim();
+    if (prelude.startsWith("@")) continue;
+    for (const selector of splitTopLevel(prelude, (ch) => ch === ",")) {
+      const compounds = splitTopLevel(selector, (ch) => /[\s>+~]/.test(ch));
+      const subject = stripNested(compounds.at(-1) ?? "");
+      if (/\.message-(dock|box|body)(?![\w-])/.test(subject)) offenders.push(selector);
+    }
+  }
+  return offenders;
+}
+
 function extractLayerBlocks(css: string, layerName: string): string[] {
   const blocks: string[] = [];
   const marker = `@layer ${layerName}`;
@@ -270,7 +313,7 @@ describe("web #1042 visual parity & Option A handle-owned 1:1 bot drafts", () =>
     const utilityBlocks = extractLayerBlocks(css, "utilities");
     expect(utilityBlocks.length).toBeGreaterThan(0);
     for (const block of utilityBlocks) {
-      expect(block).not.toMatch(/\.message-(dock|box|body)\b(?:[:[][^\s{,]*)?\s*[{,]/);
+      expect(composerSubjectSelectors(block)).toEqual([]);
     }
 
     const mobileComposerStart = css.lastIndexOf("@media (width < 48rem)");
