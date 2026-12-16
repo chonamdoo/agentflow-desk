@@ -261,6 +261,50 @@ describe("Channels Wizard, Email/Social Gate, Bindings & Outbound Send Preview",
     });
   });
 
+  it("explains the direct API owner-only rejection when saving an open channel binding", async () => {
+    const fetchMock = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === "string" ? input : input.toString();
+      if (
+        url.endsWith("/api/connectors/bots/bot-1/bindings") &&
+        (!init?.method || init.method === "GET")
+      ) {
+        return new Response(JSON.stringify({ bindings: [] }), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        });
+      }
+      if (
+        url.endsWith("/api/connectors/bots/bot-1/bindings/slack-primary") &&
+        init?.method === "PUT"
+      ) {
+        return new Response(
+          JSON.stringify({
+            error: {
+              code: "direct_api_owner_only_chat_required",
+              message: "Direct API bots require ownerOnlyChat=true",
+            },
+          }),
+          { status: 403, headers: { "Content-Type": "application/json" } },
+        );
+      }
+      return new Response("Not Found", { status: 404 });
+    });
+    vi.stubGlobal("fetch", fetchMock);
+
+    renderWithClient(<BotConnectorBindings botId="bot-1" connectors={[makeConnector()]} />);
+
+    const ownerOnlyToggle = screen.getByTestId("binding-owner-only-toggle") as HTMLInputElement;
+    fireEvent.click(ownerOnlyToggle);
+    expect(ownerOnlyToggle.checked).toBe(false);
+    fireEvent.click(screen.getByTestId("binding-save-btn"));
+
+    await waitFor(() => {
+      const banner = screen.getByTestId("binding-error-banner").textContent ?? "";
+      expect(banner).toContain("직접 API를 쓰는 봇은 소유자 전용 대화를 끌 수 없습니다.");
+      expect(banner).not.toContain("direct_api_owner_only_chat_required");
+    });
+  });
+
   it("parses Google credentials.json and supports 1-click preconfigured Gmail OAuth with auto-open browser", async () => {
     expect(
       parseGoogleOAuthCredentialsJson(
