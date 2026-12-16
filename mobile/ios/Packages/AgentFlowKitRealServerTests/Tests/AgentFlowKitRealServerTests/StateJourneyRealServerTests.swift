@@ -769,6 +769,15 @@ final class StateJourneyRealServerTests: XCTestCase {
         ]
 
         let commitSha = resolveCommitSha()
+        let signingKey = try XCTUnwrap(
+            IosJourneySigningKey(
+                keyId: "real-server-895",
+                secretString: "ios-895-ephemeral-\(UUID().uuidString)-\(UUID().uuidString)"
+            )
+        )
+        let runnerSha = SHA256.hash(data: Data(CommandLine.arguments[0].utf8))
+            .map { String(format: "%02x", $0) }
+            .joined()
         for mutation in IosJourneyControlledMutation.allCases {
             let shrunk = try await IosCounterexampleShrinker.shrink(
                 commands: controlSequence,
@@ -788,7 +797,7 @@ final class StateJourneyRealServerTests: XCTestCase {
             XCTAssertEqual(shrunk.minimal.count, 1, "Shrunk counterexample for \(mutation.rawValue) must be 1 minimal command")
             XCTAssertGreaterThanOrEqual(failure.sideEffects.deniedSideEffects, 1)
 
-            let artifact = IosCounterexampleArtifact(
+            let artifact = try IosCounterexampleArtifact(
                 seed: 0x895,
                 provider: .claude,
                 buildId: "real-srv-\(server.serverBinSha256.prefix(12))",
@@ -799,10 +808,108 @@ final class StateJourneyRealServerTests: XCTestCase {
                 originalCommands: controlSequence,
                 minimalCommands: shrunk.minimal,
                 sideEffects: failure.sideEffects
-            )
+            ).signed(using: signingKey)
             XCTAssertEqual(artifact.contractVersion, 2)
             XCTAssertEqual(artifact.clientExecutionKind, "native_ios_driver")
             XCTAssertEqual(artifact.minimalCommandCount, 1)
+            XCTAssertEqual(artifact.verifyProvenance(using: signingKey), .verified)
+
+            let encodedArtifact = try String(decoding: JSONEncoder().encode(artifact), as: UTF8.self)
+            XCTAssertFalse(encodedArtifact.contains("apr-mut"))
+            XCTAssertFalse(encodedArtifact.contains("turn-mut"))
+            XCTAssertFalse(encodedArtifact.contains("seq-mut"))
+            XCTAssertFalse(encodedArtifact.contains("tab:bots"))
+
+            let currentRun = try IosCurrentRunProvenance.createSigned(
+                commitSha: commitSha,
+                buildId: "real-srv-\(server.serverBinSha256.prefix(12))",
+                serverBinSha256: server.serverBinSha256,
+                runnerBinSha256: runnerSha,
+                signingKey: signingKey
+            )
+
+            let sameBuildReplayFailure = try await executeRealServerSequence(
+                commands: shrunk.minimal,
+                server: server,
+                standardToken: standard.sessionToken,
+                readonlyToken: readonly.sessionToken,
+                approvalBotId: botId,
+                guardControl: .observeFault(mutation)
+            )
+            let replayed = try XCTUnwrap(sameBuildReplayFailure, "Same-build minimal replay for \(mutation.rawValue) must reproduce failure")
+            XCTAssertEqual(replayed.failureCode, mutation.violationCode)
+            XCTAssertGreaterThanOrEqual(replayed.sideEffects.deniedSideEffects, 1)
+            XCTAssertEqual(
+                IosJourneyReplayEvaluator.evaluate(
+                    past: artifact,
+                    currentRun: currentRun,
+                    signingKey: signingKey,
+                    currentFailureCode: replayed.failureCode,
+                    mode: .sameBuildOnly
+                ),
+                .reproduced
+            )
+
+            let tamperedCurrentRun = IosCurrentRunProvenance(
+                authority: currentRun.authority,
+                surface: currentRun.surface,
+                clientExecutionKind: currentRun.clientExecutionKind,
+                platformIssue: currentRun.platformIssue,
+                commitSha: "tampered-\(commitSha)",
+                buildId: currentRun.buildId,
+                serverBinSha256: currentRun.serverBinSha256,
+                runnerBinSha256: currentRun.runnerBinSha256,
+                keyId: currentRun.keyId,
+                runMac: currentRun.runMac
+            )
+            XCTAssertEqual(
+                IosJourneyReplayEvaluator.evaluate(
+                    past: artifact,
+                    currentRun: tamperedCurrentRun,
+                    signingKey: signingKey,
+                    currentFailureCode: replayed.failureCode,
+                    mode: .sameBuildOnly
+                ),
+                .signatureRejected
+            )
+            XCTAssertEqual(
+                IosJourneyReplayEvaluator.evaluate(
+                    past: artifact,
+                    currentRun: currentRun,
+                    signingKey: nil,
+                    currentFailureCode: replayed.failureCode,
+                    mode: .sameBuildOnly
+                ),
+                .untrustedLocal
+            )
+
+            let sameBuildEnforcedReplay = try await executeRealServerSequence(
+                commands: shrunk.minimal,
+                server: server,
+                standardToken: standard.sessionToken,
+                readonlyToken: readonly.sessionToken,
+                approvalBotId: botId,
+                guardControl: .enforced
+            )
+            XCTAssertNil(sameBuildEnforcedReplay, "Same-build minimal replay with enforced guard must pass for \(mutation.rawValue)")
+            let metadataChangedSameBinaryRun = try IosCurrentRunProvenance.createSigned(
+                commitSha: "meta-\(commitSha)",
+                buildId: "meta-changed",
+                serverBinSha256: server.serverBinSha256,
+                runnerBinSha256: String(repeating: "f", count: 64),
+                signingKey: signingKey
+            )
+            XCTAssertEqual(
+                IosJourneyReplayEvaluator.evaluate(
+                    past: artifact,
+                    currentRun: metadataChangedSameBinaryRun,
+                    signingKey: signingKey,
+                    currentFailureCode: sameBuildEnforcedReplay?.failureCode,
+                    mode: .allowCrossBuildFixVerification,
+                    repeatConfirmed: true
+                ),
+                .flakyPass
+            )
         }
     }
 }

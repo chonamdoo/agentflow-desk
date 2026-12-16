@@ -137,6 +137,7 @@ public struct IosJourneyFailure: Codable, Sendable, Equatable {
 
 public struct IosCounterexampleArtifact: Codable, Sendable, Equatable {
     public let contractVersion: Int
+    public let authority: String
     public let surface: String
     public let clientExecutionKind: String
     public let platformIssue: String
@@ -147,11 +148,14 @@ public struct IosCounterexampleArtifact: Codable, Sendable, Equatable {
     public let serverBinSha256: String
     public let controlledMutation: IosJourneyControlledMutation?
     public let failureCode: String
+    public let commandsRedacted: Bool
     public let originalCommandCount: Int
     public let minimalCommandCount: Int
     public let originalCommands: [IosJourneyCommand]
     public let minimalCommands: [IosJourneyCommand]
     public let sideEffects: IosJourneySideEffects
+    public let keyId: String?
+    public let provenanceMac: String?
 
     public init(
         seed: UInt64,
@@ -163,9 +167,14 @@ public struct IosCounterexampleArtifact: Codable, Sendable, Equatable {
         failureCode: String,
         originalCommands: [IosJourneyCommand],
         minimalCommands: [IosJourneyCommand],
-        sideEffects: IosJourneySideEffects
+        sideEffects: IosJourneySideEffects,
+        authority: String = "class_a_runner",
+        commandsRedacted: Bool = true,
+        keyId: String? = nil,
+        provenanceMac: String? = nil
     ) {
         self.contractVersion = IosStateJourneyContract.contractVersion
+        self.authority = authority
         self.surface = IosStateJourneyContract.surface
         self.clientExecutionKind = IosStateJourneyContract.clientExecutionKind
         self.platformIssue = IosStateJourneyContract.platformIssue
@@ -176,11 +185,74 @@ public struct IosCounterexampleArtifact: Codable, Sendable, Equatable {
         self.serverBinSha256 = serverBinSha256
         self.controlledMutation = controlledMutation
         self.failureCode = failureCode
+        self.commandsRedacted = commandsRedacted
         self.originalCommandCount = originalCommands.count
         self.minimalCommandCount = minimalCommands.count
         self.originalCommands = originalCommands.map(IosJourneyRedactor.redactCommand)
         self.minimalCommands = minimalCommands.map(IosJourneyRedactor.redactCommand)
         self.sideEffects = sideEffects
+        self.keyId = keyId
+        self.provenanceMac = provenanceMac
+    }
+
+    public func canonicalSigningPayload(keyId overrideKeyId: String?) throws -> Data {
+        let unsigned = IosCounterexampleArtifact(
+            seed: seed,
+            provider: provider,
+            buildId: buildId,
+            commitSha: commitSha,
+            serverBinSha256: serverBinSha256,
+            controlledMutation: controlledMutation,
+            failureCode: failureCode,
+            originalCommands: originalCommands,
+            minimalCommands: minimalCommands,
+            sideEffects: sideEffects,
+            authority: authority,
+            commandsRedacted: commandsRedacted,
+            keyId: overrideKeyId,
+            provenanceMac: nil
+        )
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys]
+        return try encoder.encode(unsigned)
+    }
+
+    public func signed(using key: IosJourneySigningKey) throws -> IosCounterexampleArtifact {
+        let payload = try canonicalSigningPayload(keyId: key.keyId)
+        let mac = key.signHex(domain: IosJourneySigningKey.artifactMacDomainV2, payload: payload)
+        return IosCounterexampleArtifact(
+            seed: seed,
+            provider: provider,
+            buildId: buildId,
+            commitSha: commitSha,
+            serverBinSha256: serverBinSha256,
+            controlledMutation: controlledMutation,
+            failureCode: failureCode,
+            originalCommands: originalCommands,
+            minimalCommands: minimalCommands,
+            sideEffects: sideEffects,
+            authority: authority,
+            commandsRedacted: commandsRedacted,
+            keyId: key.keyId,
+            provenanceMac: mac
+        )
+    }
+
+    public func verifyProvenance(using key: IosJourneySigningKey?) -> IosJourneySignatureState {
+        guard let key else {
+            return .untrustedLocal
+        }
+        guard authority == "class_a_runner",
+              let keyId, keyId == key.keyId,
+              let provenanceMac, !provenanceMac.isEmpty,
+              let payload = try? canonicalSigningPayload(keyId: keyId) else {
+            return .rejected
+        }
+        return key.verifyHex(
+            domain: IosJourneySigningKey.artifactMacDomainV2,
+            payload: payload,
+            expectedHex: provenanceMac
+        ) ? .verified : .rejected
     }
 }
 
@@ -379,5 +451,258 @@ public enum IosCounterexampleShrinker {
         }
 
         return (current, latestFailure)
+    }
+}
+
+public enum IosJourneyReplayMode: String, Codable, Sendable, Equatable {
+    case sameBuildOnly = "same_build_only"
+    case allowCrossBuildFixVerification = "allow_cross_build_fix_verification"
+}
+
+public enum IosJourneySignatureState: String, Codable, Sendable, Equatable {
+    case verified
+    case rejected
+    case untrustedLocal = "untrusted_local"
+}
+
+public enum IosJourneyReplayVerdict: String, Codable, Sendable, Equatable {
+    case fixedPass = "fixed_pass"
+    case reproduced
+    case harnessError = "harness_error"
+    case differentFailure = "different_failure"
+    case flakyPass = "flaky_pass"
+    case signatureRejected = "signature_rejected"
+    case untrustedLocal = "untrusted_local"
+
+    public var exitCode: Int {
+        switch self {
+        case .fixedPass: return 0
+        case .reproduced: return 1
+        case .harnessError: return 2
+        case .differentFailure: return 3
+        case .flakyPass: return 4
+        case .signatureRejected: return 5
+        case .untrustedLocal: return 6
+        }
+    }
+}
+
+public struct IosJourneySigningKey: Sendable, CustomDebugStringConvertible, CustomStringConvertible {
+    public static let artifactMacDomainV2 = "af-desk-ios:state-model:v2:artifact-mac:"
+    public static let currentRunMacDomainV2 = "af-desk-ios:state-model:v2:current-run-mac:"
+
+    public let keyId: String
+    private let secretBytes: Data
+
+    public init?(keyId: String, secret: Data) {
+        let trimmed = keyId.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, !secret.isEmpty else {
+            return nil
+        }
+        self.keyId = trimmed
+        self.secretBytes = secret
+    }
+
+    public init?(keyId: String, secretString: String) {
+        self.init(keyId: keyId, secret: Data(secretString.utf8))
+    }
+
+    public var debugDescription: String {
+        "IosJourneySigningKey(keyId: \(keyId), secret: <redacted>)"
+    }
+
+    public var description: String {
+        debugDescription
+    }
+
+    public func signHex(domain: String, payload: Data) -> String {
+        let key = SymmetricKey(data: secretBytes)
+        var message = Data(domain.utf8)
+        message.append(payload)
+        let mac = HMAC<SHA256>.authenticationCode(for: message, using: key)
+        return mac.map { String(format: "%02x", $0) }.joined()
+    }
+
+    public func verifyHex(domain: String, payload: Data, expectedHex: String) -> Bool {
+        let actual = signHex(domain: domain, payload: payload)
+        let actualBytes = Array(actual.utf8)
+        let expectedBytes = Array(expectedHex.lowercased().utf8)
+        guard actualBytes.count == expectedBytes.count, !actualBytes.isEmpty else {
+            return false
+        }
+        var diff: UInt8 = 0
+        for i in 0..<actualBytes.count {
+            diff |= actualBytes[i] ^ expectedBytes[i]
+        }
+        return diff == 0
+    }
+}
+
+public struct IosCurrentRunProvenance: Codable, Sendable, Equatable {
+    public let authority: String
+    public let surface: String
+    public let clientExecutionKind: String
+    public let platformIssue: String
+    public let commitSha: String
+    public let buildId: String
+    public let serverBinSha256: String
+    public let runnerBinSha256: String
+    public let keyId: String?
+    public let runMac: String?
+
+    public init(
+        authority: String = "class_a_runner",
+        surface: String = IosStateJourneyContract.surface,
+        clientExecutionKind: String = IosStateJourneyContract.clientExecutionKind,
+        platformIssue: String = IosStateJourneyContract.platformIssue,
+        commitSha: String,
+        buildId: String,
+        serverBinSha256: String,
+        runnerBinSha256: String,
+        keyId: String? = nil,
+        runMac: String? = nil
+    ) {
+        self.authority = authority
+        self.surface = surface
+        self.clientExecutionKind = clientExecutionKind
+        self.platformIssue = platformIssue
+        self.commitSha = commitSha
+        self.buildId = buildId
+        self.serverBinSha256 = serverBinSha256
+        self.runnerBinSha256 = runnerBinSha256
+        self.keyId = keyId
+        self.runMac = runMac
+    }
+
+    public func canonicalSigningPayload(keyId overrideKeyId: String?) throws -> Data {
+        let unsigned = IosCurrentRunProvenance(
+            authority: authority,
+            surface: surface,
+            clientExecutionKind: clientExecutionKind,
+            platformIssue: platformIssue,
+            commitSha: commitSha,
+            buildId: buildId,
+            serverBinSha256: serverBinSha256,
+            runnerBinSha256: runnerBinSha256,
+            keyId: overrideKeyId,
+            runMac: nil
+        )
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys]
+        return try encoder.encode(unsigned)
+    }
+
+    public static func createSigned(
+        authority: String = "class_a_runner",
+        surface: String = IosStateJourneyContract.surface,
+        clientExecutionKind: String = IosStateJourneyContract.clientExecutionKind,
+        platformIssue: String = IosStateJourneyContract.platformIssue,
+        commitSha: String,
+        buildId: String,
+        serverBinSha256: String,
+        runnerBinSha256: String,
+        signingKey: IosJourneySigningKey
+    ) throws -> IosCurrentRunProvenance {
+        let draft = IosCurrentRunProvenance(
+            authority: authority,
+            surface: surface,
+            clientExecutionKind: clientExecutionKind,
+            platformIssue: platformIssue,
+            commitSha: commitSha,
+            buildId: buildId,
+            serverBinSha256: serverBinSha256,
+            runnerBinSha256: runnerBinSha256,
+            keyId: signingKey.keyId,
+            runMac: nil
+        )
+        let payload = try draft.canonicalSigningPayload(keyId: signingKey.keyId)
+        let mac = signingKey.signHex(domain: IosJourneySigningKey.currentRunMacDomainV2, payload: payload)
+        return IosCurrentRunProvenance(
+            authority: authority,
+            surface: surface,
+            clientExecutionKind: clientExecutionKind,
+            platformIssue: platformIssue,
+            commitSha: commitSha,
+            buildId: buildId,
+            serverBinSha256: serverBinSha256,
+            runnerBinSha256: runnerBinSha256,
+            keyId: signingKey.keyId,
+            runMac: mac
+        )
+    }
+
+    public func verifyProvenance(using key: IosJourneySigningKey?) -> IosJourneySignatureState {
+        guard let key else {
+            return .untrustedLocal
+        }
+        guard authority == "class_a_runner",
+              let keyId, keyId == key.keyId,
+              let runMac, !runMac.isEmpty,
+              let payload = try? canonicalSigningPayload(keyId: keyId) else {
+            return .rejected
+        }
+        return key.verifyHex(
+            domain: IosJourneySigningKey.currentRunMacDomainV2,
+            payload: payload,
+            expectedHex: runMac
+        ) ? .verified : .rejected
+    }
+}
+
+public enum IosJourneyReplayEvaluator {
+    public static func evaluate(
+        past: IosCounterexampleArtifact,
+        currentRun: IosCurrentRunProvenance,
+        signingKey: IosJourneySigningKey?,
+        currentFailureCode: String?,
+        mode: IosJourneyReplayMode,
+        preconditionsMatch: Bool = true,
+        repeatConfirmed: Bool = false
+    ) -> IosJourneyReplayVerdict {
+        guard signingKey != nil else {
+            return .untrustedLocal
+        }
+        guard past.contractVersion == IosStateJourneyContract.contractVersion else {
+            return .harnessError
+        }
+        let pastSignature = past.verifyProvenance(using: signingKey)
+        let currentSignature = currentRun.verifyProvenance(using: signingKey)
+        if pastSignature == .untrustedLocal || currentSignature == .untrustedLocal {
+            return .untrustedLocal
+        }
+        if pastSignature == .rejected || currentSignature == .rejected {
+            return .signatureRejected
+        }
+        guard past.commandsRedacted,
+              past.surface == IosStateJourneyContract.surface,
+              currentRun.surface == IosStateJourneyContract.surface,
+              past.clientExecutionKind == IosStateJourneyContract.clientExecutionKind,
+              currentRun.clientExecutionKind == IosStateJourneyContract.clientExecutionKind,
+              past.platformIssue == IosStateJourneyContract.platformIssue,
+              currentRun.platformIssue == IosStateJourneyContract.platformIssue,
+              !past.serverBinSha256.isEmpty,
+              !currentRun.serverBinSha256.isEmpty,
+              preconditionsMatch else {
+            return .harnessError
+        }
+
+        let sameServerBinary = past.serverBinSha256 == currentRun.serverBinSha256
+        if mode == .sameBuildOnly && !sameServerBinary {
+            return .harnessError
+        }
+
+        if let observedFailure = currentFailureCode {
+            return observedFailure == past.failureCode ? .reproduced : .differentFailure
+        }
+
+        if sameServerBinary {
+            return .flakyPass
+        }
+
+        if mode == .allowCrossBuildFixVerification && repeatConfirmed {
+            return .fixedPass
+        }
+
+        return .harnessError
     }
 }

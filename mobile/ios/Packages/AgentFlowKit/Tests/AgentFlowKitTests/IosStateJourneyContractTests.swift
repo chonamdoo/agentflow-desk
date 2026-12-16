@@ -306,6 +306,263 @@ final class IosStateJourneyContractTests: XCTestCase {
             XCTAssertFalse(encoded.contains("secret-prompt-token-xyz"))
             XCTAssertFalse(encoded.contains("secret-prompt-token-std"))
             XCTAssertFalse(encoded.contains("code=secret"))
+
+            let replayedFailure = evaluateInMemoryModel(shrunk.minimal, guardControl: .observeFault(mutation))
+            XCTAssertEqual(replayedFailure?.failureCode, mutation.violationCode)
+            XCTAssertNil(evaluateInMemoryModel(shrunk.minimal, guardControl: .enforced))
         }
+    }
+
+    func testReplayVerdictEnforcesContract45OrderSameBuildAndSignatureFailClosed() throws {
+        XCTAssertEqual(IosJourneyReplayVerdict.fixedPass.exitCode, 0)
+        XCTAssertEqual(IosJourneyReplayVerdict.reproduced.exitCode, 1)
+        XCTAssertEqual(IosJourneyReplayVerdict.harnessError.exitCode, 2)
+        XCTAssertEqual(IosJourneyReplayVerdict.differentFailure.exitCode, 3)
+        XCTAssertEqual(IosJourneyReplayVerdict.flakyPass.exitCode, 4)
+        XCTAssertEqual(IosJourneyReplayVerdict.signatureRejected.exitCode, 5)
+        XCTAssertEqual(IosJourneyReplayVerdict.untrustedLocal.exitCode, 6)
+
+        let rawSecret = "unit-secret-key-material-895"
+        let signingKey = try XCTUnwrap(IosJourneySigningKey(keyId: "key-ios-895", secretString: rawSecret))
+        let wrongKey = try XCTUnwrap(IosJourneySigningKey(keyId: "key-ios-895", secretString: "wrong-secret-material"))
+        XCTAssertFalse(String(reflecting: signingKey).contains(rawSecret))
+        XCTAssertFalse(String(describing: signingKey).contains(rawSecret))
+        XCTAssertTrue(String(describing: signingKey).contains("<redacted>"))
+
+        let shaOld = String(repeating: "a", count: 64)
+        let shaNew = String(repeating: "b", count: 64)
+        let runnerShaOld = String(repeating: "c", count: 64)
+        let runnerShaNew = String(repeating: "d", count: 64)
+        let unsignedArtifact = IosCounterexampleArtifact(
+            seed: 895,
+            provider: .codex,
+            buildId: "build-old",
+            commitSha: "commit-old",
+            serverBinSha256: shaOld,
+            controlledMutation: .c17ApprovalRaceAcceptsSecondDecision,
+            failureCode: IosJourneyControlledMutation.c17ApprovalRaceAcceptsSecondDecision.violationCode,
+            originalCommands: [.competeApprovalRace(requestKey: "apr-1", first: .deny, second: .approve)],
+            minimalCommands: [.competeApprovalRace(requestKey: "apr-1", first: .deny, second: .approve)],
+            sideEffects: IosJourneySideEffects(deniedSideEffects: 1)
+        )
+        let artifact = try unsignedArtifact.signed(using: signingKey)
+        let sameBuildCurrent = try IosCurrentRunProvenance.createSigned(
+            commitSha: "commit-old",
+            buildId: "build-old",
+            serverBinSha256: shaOld,
+            runnerBinSha256: runnerShaOld,
+            signingKey: signingKey
+        )
+        let metadataOnlyCurrent = try IosCurrentRunProvenance.createSigned(
+            commitSha: "commit-new-meta-only",
+            buildId: "build-new-meta-only",
+            serverBinSha256: shaOld,
+            runnerBinSha256: runnerShaNew,
+            signingKey: signingKey
+        )
+        let crossBuildCurrent = try IosCurrentRunProvenance.createSigned(
+            commitSha: "commit-new",
+            buildId: "build-new",
+            serverBinSha256: shaNew,
+            runnerBinSha256: runnerShaNew,
+            signingKey: signingKey
+        )
+
+        XCTAssertEqual(
+            IosJourneyReplayEvaluator.evaluate(
+                past: artifact,
+                currentRun: sameBuildCurrent,
+                signingKey: signingKey,
+                currentFailureCode: artifact.failureCode,
+                mode: .sameBuildOnly
+            ),
+            .reproduced
+        )
+
+        XCTAssertEqual(
+            IosJourneyReplayEvaluator.evaluate(
+                past: artifact,
+                currentRun: sameBuildCurrent,
+                signingKey: signingKey,
+                currentFailureCode: IosJourneyControlledMutation.c49RevokedCredentialAccepted.violationCode,
+                mode: .sameBuildOnly
+            ),
+            .differentFailure
+        )
+
+        XCTAssertEqual(
+            IosJourneyReplayEvaluator.evaluate(
+                past: artifact,
+                currentRun: sameBuildCurrent,
+                signingKey: signingKey,
+                currentFailureCode: nil,
+                mode: .sameBuildOnly
+            ),
+            .flakyPass
+        )
+
+        XCTAssertEqual(
+            IosJourneyReplayEvaluator.evaluate(
+                past: artifact,
+                currentRun: metadataOnlyCurrent,
+                signingKey: signingKey,
+                currentFailureCode: nil,
+                mode: .allowCrossBuildFixVerification,
+                repeatConfirmed: true
+            ),
+            .flakyPass
+        )
+
+        XCTAssertEqual(
+            IosJourneyReplayEvaluator.evaluate(
+                past: artifact,
+                currentRun: crossBuildCurrent,
+                signingKey: signingKey,
+                currentFailureCode: nil,
+                mode: .sameBuildOnly
+            ),
+            .harnessError
+        )
+
+        XCTAssertEqual(
+            IosJourneyReplayEvaluator.evaluate(
+                past: artifact,
+                currentRun: crossBuildCurrent,
+                signingKey: signingKey,
+                currentFailureCode: nil,
+                mode: .allowCrossBuildFixVerification,
+                repeatConfirmed: false
+            ),
+            .harnessError
+        )
+
+        XCTAssertEqual(
+            IosJourneyReplayEvaluator.evaluate(
+                past: artifact,
+                currentRun: crossBuildCurrent,
+                signingKey: signingKey,
+                currentFailureCode: nil,
+                mode: .allowCrossBuildFixVerification,
+                repeatConfirmed: true
+            ),
+            .fixedPass
+        )
+
+        XCTAssertEqual(
+            IosJourneyReplayEvaluator.evaluate(
+                past: artifact,
+                currentRun: crossBuildCurrent,
+                signingKey: nil,
+                currentFailureCode: nil,
+                mode: .allowCrossBuildFixVerification,
+                repeatConfirmed: true
+            ),
+            .untrustedLocal
+        )
+
+        XCTAssertEqual(
+            IosJourneyReplayEvaluator.evaluate(
+                past: artifact,
+                currentRun: crossBuildCurrent,
+                signingKey: wrongKey,
+                currentFailureCode: nil,
+                mode: .allowCrossBuildFixVerification,
+                repeatConfirmed: true
+            ),
+            .signatureRejected
+        )
+
+        XCTAssertEqual(
+            IosJourneyReplayEvaluator.evaluate(
+                past: unsignedArtifact,
+                currentRun: crossBuildCurrent,
+                signingKey: signingKey,
+                currentFailureCode: nil,
+                mode: .allowCrossBuildFixVerification,
+                repeatConfirmed: true
+            ),
+            .signatureRejected
+        )
+
+        let tamperedCurrentRun = IosCurrentRunProvenance(
+            authority: crossBuildCurrent.authority,
+            surface: crossBuildCurrent.surface,
+            clientExecutionKind: crossBuildCurrent.clientExecutionKind,
+            platformIssue: crossBuildCurrent.platformIssue,
+            commitSha: "tampered-commit",
+            buildId: crossBuildCurrent.buildId,
+            serverBinSha256: crossBuildCurrent.serverBinSha256,
+            runnerBinSha256: crossBuildCurrent.runnerBinSha256,
+            keyId: crossBuildCurrent.keyId,
+            runMac: crossBuildCurrent.runMac
+        )
+        XCTAssertEqual(
+            IosJourneyReplayEvaluator.evaluate(
+                past: artifact,
+                currentRun: tamperedCurrentRun,
+                signingKey: signingKey,
+                currentFailureCode: nil,
+                mode: .allowCrossBuildFixVerification,
+                repeatConfirmed: true
+            ),
+            .signatureRejected
+        )
+
+        let nonClassACurrentRun = try IosCurrentRunProvenance.createSigned(
+            authority: "exploration_mcp",
+            commitSha: "commit-new",
+            buildId: "build-new",
+            serverBinSha256: shaNew,
+            runnerBinSha256: runnerShaNew,
+            signingKey: signingKey
+        )
+        XCTAssertEqual(
+            IosJourneyReplayEvaluator.evaluate(
+                past: artifact,
+                currentRun: nonClassACurrentRun,
+                signingKey: signingKey,
+                currentFailureCode: nil,
+                mode: .allowCrossBuildFixVerification,
+                repeatConfirmed: true
+            ),
+            .signatureRejected
+        )
+
+        let syntheticClientCurrentRun = try IosCurrentRunProvenance.createSigned(
+            clientExecutionKind: "offline_mock_dom",
+            commitSha: "commit-new",
+            buildId: "build-new",
+            serverBinSha256: shaNew,
+            runnerBinSha256: runnerShaNew,
+            signingKey: signingKey
+        )
+        XCTAssertEqual(
+            IosJourneyReplayEvaluator.evaluate(
+                past: artifact,
+                currentRun: syntheticClientCurrentRun,
+                signingKey: signingKey,
+                currentFailureCode: nil,
+                mode: .allowCrossBuildFixVerification,
+                repeatConfirmed: true
+            ),
+            .harnessError
+        )
+
+        let rawData = try JSONEncoder().encode(unsignedArtifact)
+        var v1Dict = try XCTUnwrap(JSONSerialization.jsonObject(with: rawData) as? [String: Any])
+        v1Dict["contractVersion"] = 1
+        let v1Data = try JSONSerialization.data(withJSONObject: v1Dict)
+        let v1Artifact = try JSONDecoder().decode(IosCounterexampleArtifact.self, from: v1Data)
+        XCTAssertEqual(
+            IosJourneyReplayEvaluator.evaluate(
+                past: v1Artifact,
+                currentRun: crossBuildCurrent,
+                signingKey: signingKey,
+                currentFailureCode: nil,
+                mode: .allowCrossBuildFixVerification,
+                repeatConfirmed: true
+            ),
+            .harnessError
+        )
     }
 }
