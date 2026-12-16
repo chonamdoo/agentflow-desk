@@ -16,6 +16,7 @@ pub const PENDING_PLATFORM_ISSUES: [&str; 4] = ["#889", "#891", "#893", "#895"];
 pub const MIN_SIGNING_KEY_BYTES: usize = 16;
 
 const PROVENANCE_MAC_DOMAIN_V2: &[u8] = b"af-desk-gpui:state-model:v2:provenance-mac:";
+const PROVENANCE_RUN_MAC_DOMAIN_V2: &[u8] = b"af-desk-gpui:state-model:v2:current-run-mac:";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -372,21 +373,34 @@ impl GpuiJourneySigningKey {
     }
 
     pub fn sign_hex(&self, payload: &[u8]) -> String {
+        self.sign_hex_with_domain(PROVENANCE_MAC_DOMAIN_V2, payload)
+    }
+
+    pub fn sign_hex_with_domain(&self, domain: &[u8], payload: &[u8]) -> String {
         let key = hmac::Key::new(hmac::HMAC_SHA256, &self.secret);
-        let mut msg = Vec::with_capacity(PROVENANCE_MAC_DOMAIN_V2.len() + payload.len());
-        msg.extend_from_slice(PROVENANCE_MAC_DOMAIN_V2);
+        let mut msg = Vec::with_capacity(domain.len() + payload.len());
+        msg.extend_from_slice(domain);
         msg.extend_from_slice(payload);
         let tag = hmac::sign(&key, &msg);
         encode_lower_hex(tag.as_ref())
     }
 
     pub fn verify_hex(&self, payload: &[u8], expected_hex: &str) -> bool {
+        self.verify_hex_with_domain(PROVENANCE_MAC_DOMAIN_V2, payload, expected_hex)
+    }
+
+    pub fn verify_hex_with_domain(
+        &self,
+        domain: &[u8],
+        payload: &[u8],
+        expected_hex: &str,
+    ) -> bool {
         let Some(expected_bytes) = decode_hex(expected_hex) else {
             return false;
         };
         let key = hmac::Key::new(hmac::HMAC_SHA256, &self.secret);
-        let mut msg = Vec::with_capacity(PROVENANCE_MAC_DOMAIN_V2.len() + payload.len());
-        msg.extend_from_slice(PROVENANCE_MAC_DOMAIN_V2);
+        let mut msg = Vec::with_capacity(domain.len() + payload.len());
+        msg.extend_from_slice(domain);
         msg.extend_from_slice(payload);
         hmac::verify(&key, &msg, &expected_bytes).is_ok()
     }
@@ -660,12 +674,111 @@ impl GpuiCounterexampleArtifact {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GpuiCurrentRunProvenance {
+    pub authority: String,
+    pub surface: String,
+    pub client_kind: String,
+    pub commit_sha: String,
+    pub build_id: String,
+    pub server_bin_sha256: String,
+    pub runner_bin_sha256: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run_mac: Option<String>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct CurrentRunMacInput<'a> {
+    schema_version: u32,
+    authority: &'a str,
+    surface: &'a str,
+    client_kind: &'a str,
+    commit_sha: &'a str,
+    build_id: &'a str,
+    server_bin_sha256: &'a str,
+    runner_bin_sha256: &'a str,
+    key_id: Option<&'a str>,
+}
+
+impl GpuiCurrentRunProvenance {
+    pub fn create_signed(
+        commit_sha: &str,
+        build_id: &str,
+        server_bin_sha256: &str,
+        runner_bin_sha256: &str,
+        signing_key: &GpuiJourneySigningKey,
+    ) -> Result<Self, String> {
+        let mut run = Self {
+            authority: "class_a_runner".to_owned(),
+            surface: SURFACE.to_owned(),
+            client_kind: CLIENT_EXECUTION_KIND.to_owned(),
+            commit_sha: commit_sha.to_owned(),
+            build_id: build_id.to_owned(),
+            server_bin_sha256: server_bin_sha256.to_owned(),
+            runner_bin_sha256: runner_bin_sha256.to_owned(),
+            key_id: Some(signing_key.key_id().to_owned()),
+            run_mac: None,
+        };
+        let payload = run.compute_mac_payload_bytes()?;
+        run.run_mac =
+            Some(signing_key.sign_hex_with_domain(PROVENANCE_RUN_MAC_DOMAIN_V2, &payload));
+        Ok(run)
+    }
+
+    fn compute_mac_payload_bytes(&self) -> Result<Vec<u8>, String> {
+        let input = CurrentRunMacInput {
+            schema_version: STATE_MODEL_CONTRACT_VERSION,
+            authority: &self.authority,
+            surface: &self.surface,
+            client_kind: &self.client_kind,
+            commit_sha: &self.commit_sha,
+            build_id: &self.build_id,
+            server_bin_sha256: &self.server_bin_sha256,
+            runner_bin_sha256: &self.runner_bin_sha256,
+            key_id: self.key_id.as_deref(),
+        };
+        serde_json::to_vec(&input).map_err(|e| format!("serialize current run mac payload: {e}"))
+    }
+
+    pub fn verify_provenance(
+        &self,
+        signing_key: Option<&GpuiJourneySigningKey>,
+    ) -> Option<GpuiJourneyReplayVerdict> {
+        let Some(key) = signing_key else {
+            return Some(GpuiJourneyReplayVerdict::UntrustedLocal);
+        };
+        if self.authority != "class_a_runner" {
+            return Some(GpuiJourneyReplayVerdict::SignatureRejected);
+        }
+        let Some(key_id) = self.key_id.as_deref() else {
+            return Some(GpuiJourneyReplayVerdict::SignatureRejected);
+        };
+        let Some(mac) = self.run_mac.as_deref() else {
+            return Some(GpuiJourneyReplayVerdict::SignatureRejected);
+        };
+        if key_id != key.key_id() {
+            return Some(GpuiJourneyReplayVerdict::SignatureRejected);
+        }
+        let Ok(payload) = self.compute_mac_payload_bytes() else {
+            return Some(GpuiJourneyReplayVerdict::HarnessError);
+        };
+        if !key.verify_hex_with_domain(PROVENANCE_RUN_MAC_DOMAIN_V2, &payload, mac) {
+            return Some(GpuiJourneyReplayVerdict::SignatureRejected);
+        }
+        None
+    }
+}
+
 pub struct GpuiJourneyReplayJudge;
 
 impl GpuiJourneyReplayJudge {
     pub fn judge(
         recorded: &GpuiCounterexampleArtifact,
-        current_server_bin_sha256: &str,
+        current_run: &GpuiCurrentRunProvenance,
         replay_failure: Option<&GpuiJourneyFailure>,
         mode: GpuiJourneyReplayMode,
         signing_key: Option<&GpuiJourneySigningKey>,
@@ -673,6 +786,9 @@ impl GpuiJourneyReplayJudge {
     ) -> GpuiJourneyReplayVerdict {
         if let Some(auth_err) = recorded.verify_provenance(signing_key) {
             return auth_err;
+        }
+        if let Some(cur_err) = current_run.verify_provenance(signing_key) {
+            return cur_err;
         }
         let expected_pending: Vec<String> = PENDING_PLATFORM_ISSUES
             .iter()
@@ -689,6 +805,10 @@ impl GpuiJourneyReplayJudge {
             || recorded.client_execution_kind != CLIENT_EXECUTION_KIND
             || recorded.provenance.client_kind != CLIENT_EXECUTION_KIND
             || recorded.platform_issue != PLATFORM_ISSUE
+            || current_run.surface != SURFACE
+            || current_run.client_kind != CLIENT_EXECUTION_KIND
+            || current_run.commit_sha.trim().is_empty()
+            || current_run.build_id.trim().is_empty()
             || !recorded.commands_redacted
             || !recorded.surface_ui_evidence_verified
             || !has_valid_ui_evidence
@@ -700,7 +820,8 @@ impl GpuiJourneyReplayJudge {
             || recorded.original_command_count != recorded.original_commands.len()
             || !is_sha256_hex(&recorded.provenance.server_bin_sha256)
             || !is_sha256_hex(&recorded.provenance.runner_bin_sha256)
-            || !is_sha256_hex(current_server_bin_sha256)
+            || !is_sha256_hex(&current_run.server_bin_sha256)
+            || !is_sha256_hex(&current_run.runner_bin_sha256)
         {
             return GpuiJourneyReplayVerdict::HarnessError;
         }
@@ -708,7 +829,7 @@ impl GpuiJourneyReplayJudge {
         let same_binary = recorded
             .provenance
             .server_bin_sha256
-            .eq_ignore_ascii_case(current_server_bin_sha256);
+            .eq_ignore_ascii_case(&current_run.server_bin_sha256);
         if mode == GpuiJourneyReplayMode::SameBuildOnly && !same_binary {
             return GpuiJourneyReplayVerdict::HarnessError;
         }

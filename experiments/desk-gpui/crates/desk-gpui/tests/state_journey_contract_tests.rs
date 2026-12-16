@@ -2,8 +2,8 @@
 
 use desk_gpui::scenarios::state_journey_contract::{
     CLIENT_EXECUTION_KIND, GpuiAccessibilityElement, GpuiArtifactCreateParams,
-    GpuiCounterexampleArtifact, GpuiCounterexampleShrinker, GpuiJourneyActor,
-    GpuiJourneyApprovalAction, GpuiJourneyCommand, GpuiJourneyControlledMutation,
+    GpuiCounterexampleArtifact, GpuiCounterexampleShrinker, GpuiCurrentRunProvenance,
+    GpuiJourneyActor, GpuiJourneyApprovalAction, GpuiJourneyCommand, GpuiJourneyControlledMutation,
     GpuiJourneyFailure, GpuiJourneyGenerator, GpuiJourneyGuardControl, GpuiJourneyProvider,
     GpuiJourneyRedactor, GpuiJourneyReplayJudge, GpuiJourneyReplayMode, GpuiJourneyReplayVerdict,
     GpuiJourneySideEffects, GpuiJourneySigningKey, GpuiShortcutStep, GpuiWindowSize,
@@ -264,8 +264,35 @@ fn replay_judge_enforces_section_45_verdicts_and_exit_codes() {
     .expect("other key");
     let server_sha_a = sha256_hex(b"server-bin-a");
     let server_sha_b = sha256_hex(b"server-bin-b");
+    let runner_sha_1 = sha256_hex(b"desk-gpui-runner-v1");
+    let runner_sha_2 = sha256_hex(b"desk-gpui-runner-v2");
     assert!(is_sha256_hex(&server_sha_a));
     assert!(is_sha256_hex(&server_sha_b));
+
+    let current_run_a = GpuiCurrentRunProvenance::create_signed(
+        "85475969e",
+        "gpui-build-1",
+        &server_sha_a,
+        &runner_sha_1,
+        &key,
+    )
+    .expect("sign current run A");
+    let current_run_a_new_meta = GpuiCurrentRunProvenance::create_signed(
+        "deadbeef1",
+        "gpui-build-2",
+        &server_sha_a,
+        &runner_sha_2,
+        &key,
+    )
+    .expect("sign current run A with changed meta");
+    let current_run_b = GpuiCurrentRunProvenance::create_signed(
+        "deadbeef2",
+        "gpui-build-2",
+        &server_sha_b,
+        &runner_sha_2,
+        &key,
+    )
+    .expect("sign current run B");
 
     let artifact = sample_artifact(
         &key,
@@ -293,7 +320,7 @@ fn replay_judge_enforces_section_45_verdicts_and_exit_codes() {
 
     let reproduced = GpuiJourneyReplayJudge::judge(
         &artifact,
-        &server_sha_a,
+        &current_run_a,
         Some(&matching_failure),
         GpuiJourneyReplayMode::SameBuildOnly,
         Some(&key),
@@ -304,7 +331,7 @@ fn replay_judge_enforces_section_45_verdicts_and_exit_codes() {
 
     let different = GpuiJourneyReplayJudge::judge(
         &artifact,
-        &server_sha_a,
+        &current_run_a,
         Some(&different_failure),
         GpuiJourneyReplayMode::SameBuildOnly,
         Some(&key),
@@ -315,7 +342,7 @@ fn replay_judge_enforces_section_45_verdicts_and_exit_codes() {
 
     let flaky_same_binary = GpuiJourneyReplayJudge::judge(
         &artifact,
-        &server_sha_a,
+        &current_run_a_new_meta,
         None,
         GpuiJourneyReplayMode::AllowCrossBuildFixVerification,
         Some(&key),
@@ -326,7 +353,7 @@ fn replay_judge_enforces_section_45_verdicts_and_exit_codes() {
 
     let flaky_single_cross_build = GpuiJourneyReplayJudge::judge(
         &artifact,
-        &server_sha_b,
+        &current_run_b,
         None,
         GpuiJourneyReplayMode::AllowCrossBuildFixVerification,
         Some(&key),
@@ -340,7 +367,7 @@ fn replay_judge_enforces_section_45_verdicts_and_exit_codes() {
 
     let fixed = GpuiJourneyReplayJudge::judge(
         &artifact,
-        &server_sha_b,
+        &current_run_b,
         None,
         GpuiJourneyReplayMode::AllowCrossBuildFixVerification,
         Some(&key),
@@ -351,7 +378,7 @@ fn replay_judge_enforces_section_45_verdicts_and_exit_codes() {
 
     let same_build_mismatch = GpuiJourneyReplayJudge::judge(
         &artifact,
-        &server_sha_b,
+        &current_run_b,
         None,
         GpuiJourneyReplayMode::SameBuildOnly,
         Some(&key),
@@ -362,7 +389,7 @@ fn replay_judge_enforces_section_45_verdicts_and_exit_codes() {
 
     let untrusted = GpuiJourneyReplayJudge::judge(
         &artifact,
-        &server_sha_a,
+        &current_run_a,
         Some(&matching_failure),
         GpuiJourneyReplayMode::SameBuildOnly,
         None,
@@ -373,7 +400,7 @@ fn replay_judge_enforces_section_45_verdicts_and_exit_codes() {
 
     let wrong_key = GpuiJourneyReplayJudge::judge(
         &artifact,
-        &server_sha_a,
+        &current_run_a,
         Some(&matching_failure),
         GpuiJourneyReplayMode::SameBuildOnly,
         Some(&other_key),
@@ -386,7 +413,7 @@ fn replay_judge_enforces_section_45_verdicts_and_exit_codes() {
     tampered.build_id = "tampered-build".to_owned();
     let tampered_verdict = GpuiJourneyReplayJudge::judge(
         &tampered,
-        &server_sha_a,
+        &current_run_a,
         Some(&matching_failure),
         GpuiJourneyReplayMode::SameBuildOnly,
         Some(&key),
@@ -398,11 +425,75 @@ fn replay_judge_enforces_section_45_verdicts_and_exit_codes() {
     );
     assert_eq!(tampered_verdict.exit_code(), 5);
 
+    let mut tampered_current_run = current_run_b.clone();
+    tampered_current_run.server_bin_sha256 = sha256_hex(b"tampered-server");
+    let tampered_cur_verdict = GpuiJourneyReplayJudge::judge(
+        &artifact,
+        &tampered_current_run,
+        None,
+        GpuiJourneyReplayMode::AllowCrossBuildFixVerification,
+        Some(&key),
+        true,
+    );
+    assert_eq!(
+        tampered_cur_verdict,
+        GpuiJourneyReplayVerdict::SignatureRejected
+    );
+    assert_eq!(tampered_cur_verdict.exit_code(), 5);
+
+    let mut missing_mac_current_run = current_run_b.clone();
+    missing_mac_current_run.run_mac = None;
+    assert_eq!(
+        GpuiJourneyReplayJudge::judge(
+            &artifact,
+            &missing_mac_current_run,
+            None,
+            GpuiJourneyReplayMode::AllowCrossBuildFixVerification,
+            Some(&key),
+            true,
+        ),
+        GpuiJourneyReplayVerdict::SignatureRejected
+    );
+
+    let wrong_key_current_run = GpuiCurrentRunProvenance::create_signed(
+        "deadbeef2",
+        "gpui-build-2",
+        &server_sha_b,
+        &runner_sha_2,
+        &other_key,
+    )
+    .expect("sign current run with wrong key");
+    assert_eq!(
+        GpuiJourneyReplayJudge::judge(
+            &artifact,
+            &wrong_key_current_run,
+            None,
+            GpuiJourneyReplayMode::AllowCrossBuildFixVerification,
+            Some(&key),
+            true,
+        ),
+        GpuiJourneyReplayVerdict::SignatureRejected
+    );
+
+    let mut mcp_current_run = current_run_b.clone();
+    mcp_current_run.authority = "exploration_mcp".to_owned();
+    assert_eq!(
+        GpuiJourneyReplayJudge::judge(
+            &artifact,
+            &mcp_current_run,
+            None,
+            GpuiJourneyReplayMode::AllowCrossBuildFixVerification,
+            Some(&key),
+            true,
+        ),
+        GpuiJourneyReplayVerdict::SignatureRejected
+    );
+
     let mut v1_artifact = artifact.clone();
     v1_artifact.schema_version = 1;
     let v1_verdict = GpuiJourneyReplayJudge::judge(
         &v1_artifact,
-        &server_sha_b,
+        &current_run_b,
         None,
         GpuiJourneyReplayMode::AllowCrossBuildFixVerification,
         Some(&key),
@@ -436,7 +527,7 @@ fn replay_judge_enforces_section_45_verdicts_and_exit_codes() {
     assert!(!synthetic_artifact.surface_ui_evidence_verified);
     let synthetic_verdict = GpuiJourneyReplayJudge::judge(
         &synthetic_artifact,
-        &server_sha_a,
+        &current_run_a,
         Some(&matching_failure),
         GpuiJourneyReplayMode::SameBuildOnly,
         Some(&key),

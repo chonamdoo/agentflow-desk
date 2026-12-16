@@ -27,11 +27,11 @@ use crate::cli::Args;
 use crate::icons::DeskAssets;
 use crate::scenarios::state_journey_contract::{
     GpuiAccessibilityElement, GpuiArtifactCreateParams, GpuiCounterexampleArtifact,
-    GpuiJourneyActor, GpuiJourneyApprovalAction, GpuiJourneyCommand, GpuiJourneyControlledMutation,
-    GpuiJourneyFailure, GpuiJourneyGenerator, GpuiJourneyGuardControl, GpuiJourneyProvider,
-    GpuiJourneyReplayJudge, GpuiJourneyReplayMode, GpuiJourneyReplayVerdict,
-    GpuiJourneySideEffects, GpuiJourneySigningKey, GpuiShortcutStep, GpuiWindowSize, SURFACE,
-    sha256_hex,
+    GpuiCurrentRunProvenance, GpuiJourneyActor, GpuiJourneyApprovalAction, GpuiJourneyCommand,
+    GpuiJourneyControlledMutation, GpuiJourneyFailure, GpuiJourneyGenerator,
+    GpuiJourneyGuardControl, GpuiJourneyProvider, GpuiJourneyReplayJudge, GpuiJourneyReplayMode,
+    GpuiJourneyReplayVerdict, GpuiJourneySideEffects, GpuiJourneySigningKey, GpuiShortcutStep,
+    GpuiWindowSize, SURFACE, sha256_hex,
 };
 use crate::{CenterMode, DeskApp, build_app_keybindings};
 
@@ -2112,6 +2112,13 @@ async fn run_all_journeys(
             &signing_key,
         )?;
 
+        let current_run = GpuiCurrentRunProvenance::create_signed(
+            "local-head",
+            &build_id,
+            &server_bin_sha,
+            &runner_bin_sha,
+            &signing_key,
+        )?;
         let replay_fail = harness
             .execute_sequence(
                 cx,
@@ -2121,7 +2128,7 @@ async fn run_all_journeys(
             .await?;
         let verdict = GpuiJourneyReplayJudge::judge(
             &artifact,
-            &server_bin_sha,
+            &current_run,
             replay_fail.as_ref(),
             GpuiJourneyReplayMode::SameBuildOnly,
             Some(&signing_key),
@@ -2137,7 +2144,7 @@ async fn run_all_journeys(
 
         let flaky_verdict = GpuiJourneyReplayJudge::judge(
             &artifact,
-            &server_bin_sha,
+            &current_run,
             None,
             GpuiJourneyReplayMode::SameBuildOnly,
             Some(&signing_key),
@@ -2151,7 +2158,7 @@ async fn run_all_journeys(
 
         let untrusted = GpuiJourneyReplayJudge::judge(
             &artifact,
-            &server_bin_sha,
+            &current_run,
             replay_fail.as_ref(),
             GpuiJourneyReplayMode::SameBuildOnly,
             None,
@@ -2159,6 +2166,24 @@ async fn run_all_journeys(
         );
         if untrusted != GpuiJourneyReplayVerdict::UntrustedLocal || untrusted.exit_code() != 6 {
             return Err(format!("expected UntrustedLocal(6), got {untrusted:?}"));
+        }
+
+        let mut tampered_current = current_run.clone();
+        tampered_current.build_id = "tampered-current-run".to_owned();
+        let rejected_current = GpuiJourneyReplayJudge::judge(
+            &artifact,
+            &tampered_current,
+            replay_fail.as_ref(),
+            GpuiJourneyReplayMode::SameBuildOnly,
+            Some(&signing_key),
+            false,
+        );
+        if rejected_current != GpuiJourneyReplayVerdict::SignatureRejected
+            || rejected_current.exit_code() != 5
+        {
+            return Err(format!(
+                "expected SignatureRejected(5) for tampered current run, got {rejected_current:?}"
+            ));
         }
 
         let serialized =
