@@ -109,6 +109,17 @@ fn compact_title(raw: &str, max_chars: usize) -> String {
     }
 }
 
+fn extract_pr_number(pr_value: Option<&Value>) -> Option<u64> {
+    pr_value
+        .and_then(|pr| pr.get("number"))
+        .and_then(Value::as_u64)
+}
+
+fn spot_check_pr_number(item_obj: &Value) -> Option<u64> {
+    extract_pr_number(item_obj.get("pr"))
+        .or_else(|| extract_pr_number(item_obj.get("spotCheck").and_then(|spot| spot.get("pr"))))
+}
+
 fn build_follow_up_issue_body(item_id: &str, item_obj: &Value, entry: &Value) -> String {
     let item_title = item_obj
         .get("title")
@@ -119,11 +130,7 @@ fn build_follow_up_issue_body(item_id: &str, item_obj: &Value, entry: &Value) ->
     let mut lines = vec![format!(
         "Review follow-up from factory item `{item_id}` ({item_title})."
     )];
-    if let Some(pr_num) = item_obj
-        .get("pr")
-        .and_then(|p| p.get("number"))
-        .and_then(Value::as_u64)
-    {
+    if let Some(pr_num) = extract_pr_number(item_obj.get("pr")) {
         lines.push(format!("Source PR: #{pr_num}"));
     }
     if let Some(area) = entry
@@ -147,11 +154,7 @@ fn build_follow_up_issue_body(item_id: &str, item_obj: &Value, entry: &Value) ->
 
 fn build_spot_check_issue_title(item_obj: &Value, note: &str) -> String {
     let note_head = compact_title(note, 72);
-    if let Some(pr_num) = item_obj
-        .get("pr")
-        .and_then(|p| p.get("number"))
-        .and_then(Value::as_u64)
-    {
+    if let Some(pr_num) = spot_check_pr_number(item_obj) {
         compact_title(
             &format!("Spot-check follow-up (PR #{pr_num}): {note_head}"),
             MAX_SPOT_CHECK_ISSUE_TITLE_CHARS,
@@ -168,12 +171,7 @@ fn build_spot_check_issue_body(item_id: &str, item_obj: &Value, note: &str) -> S
     let mut lines = vec![format!(
         "Problem found during human spot-check of factory item `{item_id}`."
     )];
-    if let Some(pr_num) = item_obj
-        .get("pr")
-        .or_else(|| item_obj.get("spotCheck").and_then(|spot| spot.get("pr")))
-        .and_then(|p| p.get("number"))
-        .and_then(Value::as_u64)
-    {
+    if let Some(pr_num) = spot_check_pr_number(item_obj) {
         lines.push(format!("Source PR: #{pr_num}"));
     }
     lines.push(String::new());
@@ -759,6 +757,116 @@ mod tests {
             "retry fails",
         );
         assert!(body.contains("Source PR: #101"), "{body}");
+    }
+
+    #[test]
+    fn spot_check_pr_number_extracts_top_level_and_falls_back_to_spot_check_pr() {
+        assert_eq!(
+            spot_check_pr_number(&json!({ "pr": { "number": 42 } })),
+            Some(42)
+        );
+        assert_eq!(
+            spot_check_pr_number(&json!({
+                "pr": { "number": 42 },
+                "spotCheck": { "pr": { "number": 101 } }
+            })),
+            Some(42)
+        );
+        assert_eq!(
+            spot_check_pr_number(&json!({
+                "spotCheck": { "pr": { "number": 101 } }
+            })),
+            Some(101)
+        );
+        assert_eq!(
+            spot_check_pr_number(&json!({
+                "pr": null,
+                "spotCheck": { "pr": { "number": 101 } }
+            })),
+            Some(101)
+        );
+        assert_eq!(
+            spot_check_pr_number(&json!({
+                "pr": { "number": "42" },
+                "spotCheck": { "pr": { "number": 101 } }
+            })),
+            Some(101)
+        );
+        assert_eq!(
+            spot_check_pr_number(&json!({
+                "pr": { "number": -1 },
+                "spotCheck": { "pr": { "number": 101 } }
+            })),
+            Some(101)
+        );
+        assert_eq!(
+            spot_check_pr_number(&json!({
+                "pr": {},
+                "spotCheck": { "pr": { "number": 101 } }
+            })),
+            Some(101)
+        );
+        assert_eq!(spot_check_pr_number(&json!({})), None);
+        assert_eq!(
+            spot_check_pr_number(&json!({ "pr": null, "spotCheck": null })),
+            None
+        );
+        assert_eq!(
+            spot_check_pr_number(&json!({ "pr": null, "spotCheck": { "pr": null } })),
+            None
+        );
+        assert_eq!(
+            spot_check_pr_number(&json!({
+                "pr": { "number": "bad" },
+                "spotCheck": { "pr": { "number": -5 } }
+            })),
+            None
+        );
+    }
+
+    #[test]
+    fn spot_check_issue_title_and_body_include_pr_when_top_level_pr_present() {
+        let item = json!({ "pr": { "number": 42 } });
+        let title = build_spot_check_issue_title(&item, "retry fails");
+        let body = build_spot_check_issue_body("item-1", &item, "retry fails");
+        assert_eq!(title, "Spot-check follow-up (PR #42): retry fails");
+        assert!(body.contains("Source PR: #42"), "{body}");
+        assert!(body.contains("retry fails"), "{body}");
+    }
+
+    #[test]
+    fn spot_check_issue_title_and_body_fall_back_to_spot_check_pr_when_item_pr_is_null_or_absent() {
+        for item in [
+            json!({ "spotCheck": { "pr": { "number": 101, "url": "https://github.com/acme/demo/pull/101" } } }),
+            json!({ "pr": null, "spotCheck": { "pr": { "number": 101 } } }),
+            json!({ "pr": { "number": "invalid" }, "spotCheck": { "pr": { "number": 101 } } }),
+        ] {
+            let title = build_spot_check_issue_title(&item, "retry fails");
+            let body = build_spot_check_issue_body("item-1", &item, "retry fails");
+            assert_eq!(
+                title, "Spot-check follow-up (PR #101): retry fails",
+                "unexpected title for {item}"
+            );
+            assert!(
+                body.contains("Source PR: #101"),
+                "missing Source PR in body for {item}: {body}"
+            );
+        }
+    }
+
+    #[test]
+    fn spot_check_issue_title_and_body_omit_pr_when_both_sources_absent() {
+        for item in [
+            json!({}),
+            json!({ "pr": null, "spotCheck": { "pr": null } }),
+        ] {
+            let title = build_spot_check_issue_title(&item, "retry fails");
+            let body = build_spot_check_issue_body("item-1", &item, "retry fails");
+            assert_eq!(title, "Spot-check follow-up: retry fails");
+            assert!(!title.contains("PR #"), "{title}");
+            assert!(!body.contains("Source PR:"), "{body}");
+            assert!(body.contains("retry fails"), "{body}");
+        }
     }
 
     #[test]
