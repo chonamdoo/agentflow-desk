@@ -1,6 +1,7 @@
 package com.agentflow.mobile.core.designsystem.components
 
 import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.layout.size
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.remember
@@ -15,8 +16,10 @@ import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.StrokeJoin
 import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
+import com.agentflow.mobile.core.designsystem.R
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowTokens
 import com.agentflow.mobile.core.model.AgentHueSlot
 import com.agentflow.mobile.core.model.BotCharacterState
@@ -36,6 +39,10 @@ fun BrandLogo(
     tint: Color? = null,
 ) {
     val tokens = AgentFlowTokens.colors
+    if (withTileBackground && tint == null) {
+        Image(painterResource(R.drawable.af_brand_mark), contentDescription = null, modifier = modifier.size(size))
+        return
+    }
     val markColor = tint ?: tokens.tileFg
     val tileBg = tokens.tileBg
     val opticalSmall = !withTileBackground && size <= 22.dp

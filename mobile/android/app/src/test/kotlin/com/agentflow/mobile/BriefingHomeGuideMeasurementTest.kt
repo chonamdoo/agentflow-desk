@@ -447,8 +447,8 @@ class BriefingHomeGuideMeasurementTest {
             .assertIsDisplayed()
             .getUnclippedBoundsInRoot()
 
-        assertTrue("Project picker must sit inside composer card", pickerBounds.top.value >= cardBounds.top.value && pickerBounds.bottom.value <= cardBounds.bottom.value)
-        assertTrue("Permission control must sit inside composer card", permBounds.top.value >= cardBounds.top.value && permBounds.bottom.value <= cardBounds.bottom.value)
+        assertTrue("Project picker must sit above composer card", pickerBounds.bottom <= cardBounds.top)
+        assertTrue("Permission control must sit above composer card", permBounds.bottom <= cardBounds.top)
         assertTrue("Picker touch height >= 48dp", (pickerBounds.bottom - pickerBounds.top).value >= 48f)
         assertTrue("Permission touch height >= 48dp", (permBounds.bottom - permBounds.top).value >= 48f)
 

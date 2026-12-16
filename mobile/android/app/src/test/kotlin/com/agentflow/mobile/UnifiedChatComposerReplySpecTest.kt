@@ -21,6 +21,7 @@ import androidx.compose.ui.test.getUnclippedBoundsInRoot
 import androidx.compose.ui.test.junit4.v2.createComposeRule
 import androidx.compose.ui.test.longClick
 import androidx.compose.ui.test.onAllNodesWithTag
+import androidx.compose.ui.test.onLast
 import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
@@ -35,6 +36,8 @@ import com.agentflow.mobile.core.designsystem.theme.AgentFlowTheme
 import com.agentflow.mobile.core.model.ChatAttachmentDraft
 import com.agentflow.mobile.core.model.ChatModelOption
 import com.agentflow.mobile.core.model.ComposerUsage
+import com.agentflow.mobile.core.model.LimitLevel
+import com.agentflow.mobile.core.model.LimitWindowRow
 import com.agentflow.mobile.core.network.di.NetworkModule
 import com.agentflow.mobile.core.network.dto.SendMessageInputDto
 import com.agentflow.mobile.core.network.dto.SendMessageRequestDto
@@ -46,6 +49,7 @@ import com.agentflow.mobile.ui.components.ComposerContextButton
 import com.agentflow.mobile.ui.components.ComposerUsageScope
 import com.agentflow.mobile.ui.components.ComposerUsageSource
 import com.agentflow.mobile.ui.components.ComposerUsageState
+import com.agentflow.mobile.ui.components.remainingLimit
 import com.agentflow.mobile.ui.components.LocalComposerUsage
 import com.agentflow.mobile.ui.components.UnifiedChatComposer
 import com.agentflow.mobile.ui.screens.AppReleaseUpdateScreen
@@ -117,6 +121,18 @@ class UnifiedChatComposerReplySpecTest {
     }
 
     @Test
+    fun subscriptionRemainingUsesOnlyCurrentValidWindows() {
+        val row = LimitWindowRow("주간", 32, LimitLevel.OK, null, false)
+        assertEquals(68, remainingLimit(row))
+        assertEquals(0, remainingLimit(row.copy(usedPercent = 100)))
+        assertEquals(100, remainingLimit(row.copy(usedPercent = 0)))
+        assertEquals(null, remainingLimit(row.copy(stale = true)))
+        for (invalid in listOf(null, -1, 101)) {
+            assertEquals(null, remainingLimit(row.copy(usedPercent = invalid)))
+        }
+    }
+
+    @Test
     fun contextRefreshFailureKeepsReadingWithoutReloadingAtDismissAndIsolatesRoom() {
         val calls = mutableListOf<String>()
         var scope by mutableStateOf("bot:42")
@@ -143,15 +159,16 @@ class UnifiedChatComposerReplySpecTest {
                 }
             }
         }
-        composeRule.onNodeWithContentDescription("컨텍스트 32%").performClick()
+        composeRule.onNodeWithTag("composer-plus-button").performClick()
+        composeRule.onNodeWithContentDescription("컨텍스트 32%").performSemanticsAction(SemanticsActions.OnClick)
         composeRule.onNodeWithText("새로고침하지 못해 이전 사용량을 표시합니다.").assertIsDisplayed()
         composeRule.onNodeWithText("64,000", substring = true).assertIsDisplayed()
-        composeRule.onNode(SemanticsMatcher.keyIsDefined(SemanticsActions.Dismiss))
+        composeRule.onAllNodes(SemanticsMatcher.keyIsDefined(SemanticsActions.Dismiss)).onLast()
             .performSemanticsAction(SemanticsActions.Dismiss)
         composeRule.waitForIdle()
         composeRule.onNodeWithContentDescription("컨텍스트 32%").assertIsDisplayed()
         composeRule.runOnIdle { assertEquals(listOf("bot:42", "bot:42"), calls) }
-        composeRule.onNodeWithContentDescription("컨텍스트 32%").performClick()
+        composeRule.onNodeWithContentDescription("컨텍스트 32%").performSemanticsAction(SemanticsActions.OnClick)
         composeRule.onNodeWithText("82,000", substring = true).assertIsDisplayed()
         composeRule.onNodeWithText("새로고침하지 못해 이전 사용량을 표시합니다.").assertDoesNotExist()
         scope = "room:42"
@@ -169,7 +186,7 @@ class UnifiedChatComposerReplySpecTest {
         var source by mutableStateOf(first)
         composeRule.setContent {
             AgentFlowTheme(darkTheme = true) {
-                ComposerContextButton(source, "bot:42", busy = false, wide = true)
+                ComposerContextButton(source, "bot:42", busy = false)
             }
         }
         composeRule.onNodeWithContentDescription("컨텍스트 32%").assertIsDisplayed()
@@ -196,7 +213,7 @@ class UnifiedChatComposerReplySpecTest {
         }
         composeRule.setContent {
             AgentFlowTheme(darkTheme = true) {
-                ComposerContextButton(source, session, busy = true, wide = false)
+                ComposerContextButton(source, session, busy = true)
             }
         }
         composeRule.onNodeWithContentDescription("컨텍스트 미확인").assertIsDisplayed()
@@ -282,16 +299,19 @@ class UnifiedChatComposerReplySpecTest {
             fun bounds(tag: String) = composeRule.onNodeWithTag(tag).assertIsDisplayed().getUnclippedBoundsInRoot()
             val card = bounds("composer-container")
             val model = bounds("composer-model-picker")
-            val usage = bounds("composer-usage")
+            composeRule.onNodeWithTag("composer-usage").assertDoesNotExist()
             val send = bounds("composer-primary-action")
             assertTrue(bounds("composer-plus-button").right <= model.left)
-            assertTrue(model.right <= usage.left && usage.right <= send.left)
+            assertTrue(model.right <= send.left && model.right - model.left >= 48.dp)
             assertTrue(send.right <= card.right && card.right <= size.dp)
             assertTrue(card.bottom - card.top >= 108.dp)
-            assertTrue(usage.right - usage.left >= 44.dp)
-            assertTrue(send.right - send.left >= 44.dp)
+            assertTrue(bounds("composer-plus-button").right - bounds("composer-plus-button").left >= 48.dp)
+            assertTrue(send.right - send.left >= 48.dp)
         }
-        composeRule.onNodeWithContentDescription("컨텍스트 0%").performClick()
+        composeRule.onNodeWithTag("composer-plus-button").performClick()
+        val usage = composeRule.onNodeWithTag("composer-usage").assertIsDisplayed().getUnclippedBoundsInRoot()
+        assertTrue(usage.bottom - usage.top >= 48.dp && usage.right - usage.left >= 48.dp)
+        composeRule.onNodeWithContentDescription("컨텍스트 0%").performSemanticsAction(SemanticsActions.OnClick)
         composeRule.onNodeWithText("컨텍스트 · 0%").assertIsDisplayed()
     }
 
@@ -348,30 +368,26 @@ class UnifiedChatComposerReplySpecTest {
             val input = composeRule.onNodeWithTag("composer-input").getUnclippedBoundsInRoot()
             val send = composeRule.onNodeWithTag("composer-primary-action").getUnclippedBoundsInRoot()
             val ctx = composeRule.onNodeWithTag("composer-context-row").getUnclippedBoundsInRoot()
-            val mic = composeRule.onNodeWithTag("composer-voice-mic").getUnclippedBoundsInRoot()
+            composeRule.onNodeWithTag("composer-voice-mic").assertDoesNotExist()
 
             val plusW = (plus.right - plus.left).value
             val plusH = (plus.bottom - plus.top).value
             val sendW = (send.right - send.left).value
             val sendH = (send.bottom - send.top).value
-            val micW = (mic.right - mic.left).value
-            val micH = (mic.bottom - mic.top).value
             val plusGap = (plus.top - input.bottom).value
             val sendGap = (send.top - input.bottom).value
             val twoLineH = (input.bottom - input.top).value
 
-            println("ANDROID_COMPOSER_MEASURE theme=$theme case=2lines containerW=${(container.right - container.left).value} containerH=${(container.bottom - container.top).value} plus=${plusW}x${plusH} send=${sendW}x${sendH} mic=${micW}x${micH} plusGap=$plusGap sendGap=$sendGap inputW=${(input.right - input.left).value} inputH=$twoLineH ctxH=${(ctx.bottom - ctx.top).value}")
+            println("ANDROID_COMPOSER_MEASURE theme=$theme case=2lines containerW=${(container.right - container.left).value} containerH=${(container.bottom - container.top).value} plus=${plusW}x${plusH} send=${sendW}x${sendH} plusGap=$plusGap sendGap=$sendGap inputW=${(input.right - input.left).value} inputH=$twoLineH ctxH=${(ctx.bottom - ctx.top).value}")
 
-            assertEquals(44f, plusW, 0.5f)
-            assertEquals(44f, plusH, 0.5f)
-            assertEquals(44f, sendW, 0.5f)
-            assertEquals(44f, sendH, 0.5f)
-            assertEquals(44f, micW, 0.5f)
-            assertEquals(44f, micH, 0.5f)
+            assertEquals(48f, plusW, 0.5f)
+            assertEquals(48f, plusH, 0.5f)
+            assertEquals(48f, sendW, 0.5f)
+            assertEquals(48f, sendH, 0.5f)
             assertTrue(plusGap >= 0f)
             assertTrue(sendGap >= 0f)
             assertTrue(input.left <= plus.right && input.right >= send.left)
-            assertTrue(plus.right <= mic.left && mic.right <= send.left)
+            assertTrue(plus.right <= send.left)
             assertEquals(48f, twoLineH, 1.5f)
             assertTrue((container.right - container.left).value <= 333f)
 
@@ -391,6 +407,11 @@ class UnifiedChatComposerReplySpecTest {
             assertTrue("5+ lines must cap at <= 96dp (actual=$fiveLineH)", fiveLineH <= 96.5f)
 
             composeRule.onNodeWithTag("composer-plus-button").assertIsDisplayed().performClick()
+            val mic = composeRule.onNodeWithTag("composer-voice-mic").assertIsDisplayed().getUnclippedBoundsInRoot()
+            assertTrue(mic.bottom - mic.top >= 48.dp && mic.right - mic.left >= 48.dp)
+            composeRule.onNodeWithText("파일 추가").assertIsDisplayed().performSemanticsAction(SemanticsActions.OnClick)
+            composeRule.onNodeWithText("입력 도구").assertDoesNotExist()
+            composeRule.onNodeWithTag("composer-input").assertIsDisplayed()
         }
 
         currentFontScale = 1.5f

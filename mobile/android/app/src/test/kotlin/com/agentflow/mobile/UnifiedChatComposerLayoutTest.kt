@@ -120,9 +120,9 @@ class UnifiedChatComposerLayoutTest {
             val arrow = arrows[index].getUnclippedBoundsInRoot()
             val pill = pills[index].assertIsDisplayed().getUnclippedBoundsInRoot()
             assertTrue("$label icon outside pill", arrow.top >= pill.top && arrow.bottom <= pill.bottom)
-            val inset = pill.right - arrow.right - AgentFlowBorder.hairline
-            assertEquals(AgentFlowSpacing.s3u, inset)
-            assertEquals(AgentFlowComponentSize.iconSm, arrow.right - arrow.left)
+            val inset = pill.right - arrow.right
+            assertEquals(AgentFlowSpacing.s1_5u, inset)
+            assertEquals(AgentFlowComponentSize.iconMd, arrow.right - arrow.left)
         }
         arrows.assertCountEquals(labels.size)
     }
@@ -573,8 +573,8 @@ class UnifiedChatComposerLayoutTest {
             println("LAYOUT_MEASURE room_stale_$label left=${bounds.left.value} right=${bounds.right.value} top=${bounds.top.value} bottom=${bounds.bottom.value} width=${(bounds.right - bounds.left).value} height=${(bounds.bottom - bounds.top).value}")
             assertTrue(bounds.left.value >= 0f)
             assertTrue(bounds.right.value <= 360.5f)
-            assertEquals(44f, (bounds.right - bounds.left).value, 0.5f)
-            assertEquals(44f, (bounds.bottom - bounds.top).value, 0.5f)
+            assertEquals(48f, (bounds.right - bounds.left).value, 0.5f)
+            assertEquals(48f, (bounds.bottom - bounds.top).value, 0.5f)
             assertTrue(bounds.top.value > 500f)
             stopNode.performClick()
             pumpFrames()
@@ -644,8 +644,8 @@ class UnifiedChatComposerLayoutTest {
             println("LAYOUT_MEASURE room_composer_stopping dark=$isDark left=${bounds.left.value} right=${bounds.right.value} top=${bounds.top.value} bottom=${bounds.bottom.value} width=${(bounds.right - bounds.left).value} height=${(bounds.bottom - bounds.top).value}")
             assertTrue(bounds.left.value >= 0f)
             assertTrue(bounds.right.value <= 360.5f)
-            assertEquals(44f, (bounds.right - bounds.left).value, 0.5f)
-            assertEquals(44f, (bounds.bottom - bounds.top).value, 0.5f)
+            assertEquals(48f, (bounds.right - bounds.left).value, 0.5f)
+            assertEquals(48f, (bounds.bottom - bounds.top).value, 0.5f)
             assertTrue(bounds.top.value > 500f)
             stoppingNode.performClick()
             pumpFrames()

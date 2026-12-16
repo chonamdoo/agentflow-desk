@@ -33,12 +33,9 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.outlined.Mic
+import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material.icons.outlined.Settings
-import androidx.compose.material.icons.rounded.AttachFile
 import androidx.compose.material.icons.rounded.Close
-import androidx.compose.material.icons.rounded.PhotoCamera
-import androidx.compose.material.icons.rounded.PhotoLibrary
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.TextButton
 import androidx.compose.ui.focus.FocusRequester
@@ -119,6 +116,10 @@ import com.agentflow.mobile.domain.mvi.StarterDraftApplyMode
 import com.agentflow.mobile.domain.repository.RecentSessionLogin
 import com.agentflow.mobile.ui.components.ChatScreenList
 import com.agentflow.mobile.ui.components.UnifiedChatComposer
+import com.agentflow.mobile.ui.components.ChatAttachmentSheet
+import com.agentflow.mobile.ui.components.LocalMobileMenu
+import com.agentflow.mobile.ui.components.MobileActionRow
+import com.agentflow.mobile.ui.components.MobileMenuDrawer
 import com.agentflow.mobile.ui.components.rememberChatAttachmentPicker
 import com.agentflow.mobile.ui.components.rememberVoiceInputController
 import kotlinx.coroutines.ensureActive
@@ -225,7 +226,7 @@ fun BriefingScreen(
     )
 
     var showQuickMenu by rememberSaveable { mutableStateOf(false) }
-    var showQuickActions by rememberSaveable { mutableStateOf(false) }
+    var showFiles by rememberSaveable { mutableStateOf(false) }
     var showStarterProjectPicker by rememberSaveable { mutableStateOf(false) }
     var starterPickerOpener by remember { mutableStateOf<FocusRequester?>(null) }
     var restoreStarterPickerFocus by remember { mutableStateOf(false) }
@@ -323,7 +324,24 @@ fun BriefingScreen(
             .background(tokens.bg)
             .imePadding(),
     ) {
+        val showHeaderContext = isConnected && (projects.isNotEmpty() || state.selectedProjectId != null)
         HomeTopChrome(
+            projectSlot = if (showHeaderContext) {
+                {
+                    HomeComposerContextRow(
+                        projects = projects,
+                        selectedProjectId = state.selectedProjectId,
+                        writable = writable,
+                        activeScope = activeScope,
+                        disabled = state.isSending,
+                        onSelect = onSelectProjectTarget,
+                        onOpenSettings = onOpenSettings,
+                        onOpenProjects = onOpenProjects,
+                    )
+                }
+            } else {
+                null
+            },
             title = selectedProject?.name ?: "AgentFlow",
             statusPill = topStatusPill,
             onOpenDrawer = { showQuickMenu = true },
@@ -353,6 +371,7 @@ fun BriefingScreen(
                 )
             } else {
                 HomeIdleCanvas(
+                    onOpenBots = onOpenBots,
                     selectedProject = selectedProject,
                     projects = projects,
                     heroStatusPill = heroStatusPill,
@@ -420,7 +439,6 @@ fun BriefingScreen(
         }
 
         val canSelectModel = writable && !BriefingReducer.isProjectTargetedInput(state)
-        val showHeaderContext = isConnected && (projects.isNotEmpty() || state.selectedProjectId != null)
         val matches = if (canEditDraft && botAvailable && canSelectModel) {
             HomeBriefingHelpers.mentionSuggestions(state.input, mentionable)
         } else {
@@ -440,12 +458,30 @@ fun BriefingScreen(
                 Modifier
             },
             value = state.input,
-            placeholder = if (selectedProject != null) "요청을 입력하세요" else "메시지를 입력하세요",
+            placeholder = if (selectedProject != null) "요청을 입력하세요" else "메시지 또는 작업을 입력하세요…",
             canSend = canSend,
             isSending = state.isSending,
             onEdit = onEdit,
             onSend = { if (canSend) onSend(sessionId) },
-            onOpenPlus = { showQuickActions = true },
+            onOpenPlus = { showFiles = true },
+            inputToolsSlot = { dismiss ->
+                if (botAvailable && canSelectModel && !state.isSending && mentionable.isNotEmpty()) {
+                    MobileActionRow("봇 멘션", DsIcons.TabBots, hint = "@") {
+                        dismiss()
+                        onEdit(state.input + if (state.input.isBlank() || state.input.last().isWhitespace()) "@" else " @")
+                        composerFocus.requestFocus()
+                    }
+                }
+                MobileActionRow("프로젝트에서 시작", DsIcons.TabProjects) { dismiss(); onOpenProjects() }
+                MobileActionRow("확인함 열기", DsIcons.TabApprovals, hint = effectivePendingConfirmCount.takeIf { it > 0 }?.toString()) {
+                    dismiss()
+                    onOpenApprovals()
+                }
+                MobileActionRow("모바일 QA", DsIcons.CheckCircle, hint = pendingQaCount.takeIf { it > 0 }?.toString()) {
+                    dismiss()
+                    onOpenQaList()
+                }
+            },
             modelTargetId = sessionId.orEmpty(),
             currentModel = state.currentModel,
             selectedModel = state.selectedModel,
@@ -482,22 +518,6 @@ fun BriefingScreen(
                         }
                     }
                 }
-            },
-            headerContextSlot = if (showHeaderContext) {
-                {
-                    HomeComposerContextRow(
-                        projects = projects,
-                        selectedProjectId = state.selectedProjectId,
-                        writable = writable,
-                        activeScope = activeScope,
-                        disabled = state.isSending,
-                        onSelect = onSelectProjectTarget,
-                        onOpenSettings = onOpenSettings,
-                        onOpenProjects = onOpenProjects,
-                    )
-                }
-            } else {
-                null
             },
             errorBanner = if (botUnavailable) {
                 { NoticeBox(title = "선택한 봇을 사용할 수 없습니다. 멘션을 다시 선택하세요.", body = "", tone = NoticeTone.DANGER) }
@@ -566,6 +586,7 @@ fun BriefingScreen(
             statusPill = topStatusPill,
             projects = projects,
             onSearch = { showQuickMenu = false; onOpenSearch() },
+            onOpenApprovals = { showQuickMenu = false; onOpenApprovals() },
             onOpenBots = { showQuickMenu = false; onOpenBots() },
             onSelect = { id -> showQuickMenu = false; onSelectProjectTarget(id) },
             disabled = state.isSending,
@@ -600,49 +621,19 @@ fun BriefingScreen(
         )
     }
 
-    if (showQuickActions) {
-        HomeQuickActionsSheet(
-            pendingConfirmCount = effectivePendingConfirmCount,
-            pendingQaCount = pendingQaCount,
-            onDismiss = { showQuickActions = false },
-            onTakePhoto = {
-                showQuickActions = false
-                attachmentPicker.launchCamera()
-            },
-            onPickPhoto = {
-                showQuickActions = false
-                attachmentPicker.launchPhotoPicker()
-            },
-            onPickFile = {
-                showQuickActions = false
-                attachmentPicker.launchFilePicker()
-            },
-            onLaunchVoice = {
-                showQuickActions = false
-                voiceController.toggleListening()
-            },
-            onOpenApprovals = {
-                showQuickActions = false
-                onOpenApprovals()
-            },
-            onOpenProjects = {
-                showQuickActions = false
-                onOpenProjects()
-            },
-            onOpenBots = {
-                showQuickActions = false
-                onOpenBots()
-            },
-            onOpenQaList = {
-                showQuickActions = false
-                onOpenQaList()
-            },
+    if (showFiles) {
+        ChatAttachmentSheet(
+            onDismiss = { showFiles = false },
+            onTakePhoto = attachmentPicker.launchCamera,
+            onPickPhoto = attachmentPicker.launchPhotoPicker,
+            onPickFile = attachmentPicker.launchFilePicker,
         )
     }
 }
 
 @Composable
 private fun HomeTopChrome(
+    projectSlot: (@Composable () -> Unit)?,
     title: String,
     statusPill: HomeStatusPill,
     onOpenDrawer: () -> Unit,
@@ -656,12 +647,14 @@ private fun HomeTopChrome(
         modifier = modifier
             .fillMaxWidth()
             .heightIn(min = minHeight)
-            .padding(horizontal = AgentFlowSpacing.s4u, vertical = AgentFlowSpacing.s2u),
+            .padding(horizontal = AgentFlowSpacing.s3u, vertical = AgentFlowSpacing.s2u),
         horizontalArrangement = Arrangement.SpaceBetween,
         verticalAlignment = Alignment.CenterVertically,
     ) {
         FloatingDrawerButton(onClick = onOpenDrawer)
-        Text(
+        if (projectSlot != null) {
+            Box(Modifier.weight(1f), contentAlignment = Alignment.Center) { projectSlot() }
+        } else Text(
             text = title,
             modifier = Modifier
                 .weight(1f)
@@ -796,6 +789,7 @@ private fun FloatingConnectionStatusPill(
 
 @Composable
 private fun HomeIdleCanvas(
+    onOpenBots: () -> Unit,
     selectedProject: RegisteredProject?,
     projects: List<RegisteredProject>,
     heroStatusPill: HomeStatusPill?,
@@ -837,12 +831,12 @@ private fun HomeIdleCanvas(
             .verticalScroll(rememberScrollState())
             .testTag("home-idle-scroll")
             .padding(
-                start = AgentFlowSpacing.s4u,
-                end = AgentFlowSpacing.s4u,
+                start = AgentFlowSpacing.s3u,
+                end = AgentFlowSpacing.s3u,
                 top = AgentFlowSpacing.s2u,
-                bottom = AgentFlowSpacing.s4u,
+                bottom = AgentFlowSpacing.s3u,
             ),
-        verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s3u),
+        verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s3u, Alignment.CenterVertically),
     ) {
         if (hostStatus != null && hostStatus.mode != HostMode.NORMAL) {
             HostModeBanner(
@@ -901,29 +895,22 @@ private fun HomeIdleCanvas(
                 horizontalAlignment = Alignment.CenterHorizontally,
                 verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u),
             ) {
-                BrandLogo(
-                    size = 40.dp,
-                    withTileBackground = false,
-                    tint = tokens.ember.copy(alpha = 0.90f),
-                )
+                BrandLogo(size = AgentFlowComponentSize.controlMd)
                 Text(
                     text = selectedProject?.name ?: "무엇을 도와드릴까요?",
-                    style = MaterialTheme.typography.headlineSmall.copy(
-                        fontWeight = FontWeight.Bold,
-                    ),
+                    style = MaterialTheme.typography.titleLarge.copy(fontWeight = FontWeight.Bold),
                     color = tokens.fg,
                     textAlign = TextAlign.Center,
                 )
-                Text(
-                    text = if (selectedProject != null) {
-                        "목표나 아이디어를 한 줄로 적어 보세요."
-                    } else {
-                        "한 줄의 메모부터 함께 시작해요."
-                    },
-                    style = MaterialTheme.typography.bodyMedium,
-                    color = tokens.fg3,
-                    textAlign = TextAlign.Center,
-                )
+                if (selectedProject != null) {
+                    Text("목표나 아이디어를 한 줄로 적어 보세요.", style = MaterialTheme.typography.bodyMedium, color = tokens.fg3)
+                } else {
+                    TextButton(onClick = onOpenBots) {
+                        Icon(DsIcons.TabBots, null, Modifier.size(AgentFlowComponentSize.iconMd), tint = tokens.accent)
+                        Text("내 봇과 그룹", Modifier.padding(horizontal = AgentFlowSpacing.s2u), color = tokens.accent)
+                        Icon(DsIcons.Chevron, null, Modifier.size(AgentFlowComponentSize.iconMd), tint = tokens.accent)
+                    }
+                }
                 if (heroStatusPill != null) {
                     HeroActionPill(
                         pill = heroStatusPill,
@@ -1044,31 +1031,16 @@ private fun HomeStarterList(
     modifier: Modifier = Modifier,
 ) {
     val tokens = AgentFlowTokens.colors
-    val groupShape = RoundedCornerShape(AgentFlowRadius.xl)
-    Column(
-        modifier = modifier
-            .fillMaxWidth()
-            .testTag("home-starter-list"),
-        verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s3u),
-    ) {
+    val groupShape = RoundedCornerShape(AgentFlowRadius.lg)
+    Column(modifier.fillMaxWidth().testTag("home-starter-list")) {
         Column(
-            modifier = Modifier
-                .fillMaxWidth()
-                .clip(groupShape)
-                .background(tokens.s1, groupShape)
-                .border(AgentFlowBorder.hairline, tokens.line, groupShape)
-                .testTag("home-starter-group"),
+            modifier = Modifier.fillMaxWidth().testTag("home-starter-group"),
+            verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u),
         ) {
             items.forEachIndexed { index, item ->
-                if (index > 0) {
-                    HorizontalDivider(
-                        thickness = AgentFlowBorder.hairline,
-                        color = tokens.line,
-                    )
-                }
                 if (index == 0 && loadingFirst) {
                     Box(
-                        modifier = Modifier.fillMaxWidth().heightIn(min = 56.dp).padding(horizontal = AgentFlowSpacing.s4u),
+                        modifier = Modifier.fillMaxWidth().heightIn(min = AgentFlowLegacySpacing.dp56).padding(horizontal = AgentFlowSpacing.s4u),
                         contentAlignment = Alignment.CenterStart,
                     ) {
                         Text("자료에 맞는 예시를 불러오는 중", color = tokens.fg3, style = MaterialTheme.typography.bodyMedium)
@@ -1094,26 +1066,39 @@ private fun HomeStarterList(
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .heightIn(min = 56.dp)
+                        .heightIn(min = AgentFlowLegacySpacing.dp56)
+                        .clip(groupShape)
+                        .background(tokens.s1, groupShape)
+                        .border(AgentFlowBorder.hairline, tokens.line, groupShape)
                         .focusRequester(rowFocus)
                         .clickable(role = Role.Button, onClickLabel = actionLabel) { onSelect(item, rowFocus) }
-                        .padding(horizontal = AgentFlowSpacing.s4u, vertical = AgentFlowSpacing.s3u)
-                        .testTag("home-starter-row-${item.id}"),
+                        .testTag("home-starter-row-${item.id}")
+                        .padding(horizontal = AgentFlowSpacing.s4u, vertical = AgentFlowSpacing.s3u),
                     horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s3u),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
                     Box(
                         modifier = Modifier
-                            .size(36.dp)
+                            .size(AgentFlowComponentSize.avatarMd)
                             .clip(RoundedCornerShape(AgentFlowRadius.md))
-                            .background(tokens.s2, RoundedCornerShape(AgentFlowRadius.md)),
+                            .background(
+                                when (item.icon) {
+                                    HomeStarterIcon.EDIT -> tokens.accentTint
+                                    HomeStarterIcon.CHECKLIST -> tokens.done.copy(alpha = 0.12f)
+                                    HomeStarterIcon.FOLDER -> tokens.s2
+                                },
+                            ),
                         contentAlignment = Alignment.Center,
                     ) {
                         Icon(
                             imageVector = iconVector,
                             contentDescription = null,
-                            tint = tokens.fg2,
-                            modifier = Modifier.size(18.dp),
+                            tint = when (item.icon) {
+                                HomeStarterIcon.EDIT -> tokens.accentTintInk
+                                HomeStarterIcon.CHECKLIST -> tokens.done
+                                HomeStarterIcon.FOLDER -> tokens.fg2
+                            },
+                            modifier = Modifier.size(AgentFlowComponentSize.iconLg),
                         )
                     }
                     Text(
@@ -1126,20 +1111,12 @@ private fun HomeStarterList(
                         imageVector = trailingIcon,
                         contentDescription = null,
                         tint = tokens.fg3,
-                        modifier = Modifier.size(16.dp),
+                        modifier = Modifier.size(AgentFlowComponentSize.iconLg),
                     )
                 }
             }
         }
-        Text(
-            text = "보내기 전에 내용을 고칠 수 있어요.",
-            style = MaterialTheme.typography.labelMedium,
-            color = tokens.fg3,
-            textAlign = TextAlign.Center,
-            modifier = Modifier
-                .fillMaxWidth()
-                .testTag("home-starter-hint"),
-        )
+
     }
 }
 
@@ -1700,6 +1677,7 @@ private fun CompactSectionLink(
 private fun HomeQuickMenuSheet(
     statusPill: HomeStatusPill,
     projects: List<RegisteredProject>,
+    onOpenApprovals: () -> Unit,
     onSearch: () -> Unit,
     onOpenBots: () -> Unit,
     onSelect: (String) -> Unit,
@@ -1717,86 +1695,40 @@ private fun HomeQuickMenuSheet(
 ) {
     val tokens = AgentFlowTokens.colors
     var query by rememberSaveable { mutableStateOf("") }
-    AgentFlowModalBottomSheet(onDismissRequest = onDismiss) {
-        androidx.compose.foundation.lazy.LazyColumn(
-            modifier = Modifier.fillMaxWidth().navigationBarsPadding().imePadding().padding(horizontal = AgentFlowSpacing.s5u),
-            verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u),
-        ) {
-            item {
+    val actions = LocalMobileMenu.current
+    MobileMenuDrawer(
+        onDismiss = onDismiss,
+        onSettings = onOpenSettings,
+        title = {
             Row(
-                modifier = Modifier.fillMaxWidth().padding(bottom = AgentFlowSpacing.s1_5u),
-                horizontalArrangement = Arrangement.SpaceBetween,
+                horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
-                Row(
-                    horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2_5u),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    BrandLogo(size = 22.dp, withTileBackground = false, tint = tokens.ember)
-                    Text(
-                        text = "빠른 이동",
-                        style = MaterialTheme.typography.headlineSmall,
-                        color = tokens.fg,
-                    )
+                BrandLogo(size = AgentFlowComponentSize.avatarMd)
+                Column(Modifier.weight(1f)) {
+                    Text("AgentFlow", style = MaterialTheme.typography.titleMedium, color = tokens.fg)
+                    Text("빠른 이동", style = MaterialTheme.typography.labelMedium, color = tokens.fg2)
                 }
                 StatusPill(text = statusPill.label, tone = statusPill.tone)
             }
-
-            SearchInput("목록 필터", query, { query = it })
-            TextButton(onSearch) { Text("전체 대화 검색") }
-            TextButton(onOpenBots) { Text("봇 대화") }
-            }
-            item {
-            QuickMenuSheetRow(
-                title = "프로젝트",
-                subtitle = "진행 중인 작업 · PR과 변경 증거",
-                icon = DsIcons.Folder,
-                onClick = onOpenProjects,
-            )
-            QuickMenuSheetRow(
-                title = "모바일 QA",
-                subtitle = "검증 요청과 스크린샷 확인",
-                icon = DsIcons.CheckCircle,
-                badgeText = if (pendingQaCount > 0) "$pendingQaCount" else null,
-                badgeTone = StatusTone.NEEDS,
-                onClick = onOpenQaList,
-            )
-            QuickMenuSheetRow(
-                title = "알림",
-                subtitle = "승인 요청과 작업 알림 내역",
-                icon = DsIcons.Bell,
-                badgeText = if (unreadCount > 0) "$unreadCount" else null,
-                badgeTone = StatusTone.NEEDS,
-                onClick = onOpenNotifications,
-            )
-            QuickMenuSheetRow(
-                title = "전체 봇 멈춤",
-                subtitle = if (estopActive) "현재 모든 자동 작업이 멈춰 있습니다" else "긴급 정지 및 해제",
-                icon = DsIcons.Stop,
-                iconTint = tokens.failed,
-                badgeText = if (estopActive) "정지 중" else null,
-                badgeTone = StatusTone.FAILED,
-                onClick = onOpenHalt,
-            )
-            HorizontalDivider(thickness = 1.dp, color = tokens.line, modifier = Modifier.padding(vertical = AgentFlowSpacing.s0_5u))
-            QuickMenuSheetRow(
-                title = "설정",
-                subtitle = "알림 · 사용량 · 연결된 기기",
-                icon = Icons.Outlined.Settings,
-                onClick = onOpenSettings,
-            )
-            QuickMenuSheetRow(
-                title = "기기 연결",
-                subtitle = "QR 스캔 또는 수동 호스트 연결",
-                icon = DsIcons.QrGrid,
-                onClick = onOpenPairing,
-            )
-            }
-            items(projects.filter { it.name.contains(query.trim(), ignoreCase = true) }, key = { it.projectId }) { project ->
-                TextButton({ onSelect(project.projectId) }, enabled = !disabled, modifier = Modifier.fillMaxWidth()) {
-                    Text("${project.name} · 담당 PM")
-                }
-            }
+        },
+    ) {
+        SearchInput("목록 필터", query, { query = it })
+        MobileActionRow("전체 대화 검색", Icons.Rounded.Search, onClick = onSearch)
+        MobileActionRow("프로젝트", DsIcons.Folder, onClick = onOpenProjects)
+        MobileActionRow("내 봇과 그룹", DsIcons.TabBots, onClick = onOpenBots)
+        MobileActionRow("확인함", DsIcons.TabApprovals, onClick = onOpenApprovals)
+        SectionLabel("작업 도구")
+        if (actions != null) {
+            MobileActionRow("일정", DsIcons.Gauge) { onDismiss(); actions.onSchedule() }
+            MobileActionRow("운영 점검", DsIcons.Shield) { onDismiss(); actions.onOperations() }
+        }
+        MobileActionRow("모바일 QA", DsIcons.CheckCircle, hint = pendingQaCount.takeIf { it > 0 }?.toString(), onClick = onOpenQaList)
+        MobileActionRow("알림", DsIcons.Bell, hint = unreadCount.takeIf { it > 0 }?.toString(), onClick = onOpenNotifications)
+        MobileActionRow("전체 봇 멈춤", DsIcons.Stop, hint = if (estopActive) "정지 중" else null, onClick = onOpenHalt)
+        MobileActionRow("기기 연결", DsIcons.QrGrid, onClick = onOpenPairing)
+        projects.filter { it.name.contains(query.trim(), ignoreCase = true) }.forEach { project ->
+            MobileActionRow("${project.name} · 담당 PM", DsIcons.Folder, enabled = !disabled) { onSelect(project.projectId) }
         }
     }
 }
@@ -1834,94 +1766,6 @@ private fun QuickMenuSheetRow(
             StatusPill(text = badgeText, tone = badgeTone)
         } else {
             Icon(DsIcons.Chevron, contentDescription = null, tint = tokens.fg3, modifier = Modifier.size(18.dp))
-        }
-    }
-}
-
-@OptIn(ExperimentalMaterial3Api::class)
-@Composable
-private fun HomeQuickActionsSheet(
-    pendingConfirmCount: Int,
-    pendingQaCount: Int,
-    onDismiss: () -> Unit,
-    onTakePhoto: () -> Unit,
-    onPickPhoto: () -> Unit,
-    onPickFile: () -> Unit,
-    onLaunchVoice: () -> Unit,
-    onOpenApprovals: () -> Unit,
-    onOpenProjects: () -> Unit,
-    onOpenBots: () -> Unit,
-    onOpenQaList: () -> Unit,
-) {
-    val tokens = AgentFlowTokens.colors
-    AgentFlowModalBottomSheet(onDismissRequest = onDismiss) {
-        Column(
-            modifier = Modifier
-                .fillMaxWidth()
-                .verticalScroll(rememberScrollState())
-                .navigationBarsPadding()
-                .padding(horizontal = AgentFlowSpacing.s5u)
-                .padding(bottom = AgentFlowSpacing.s6u),
-            verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u),
-        ) {
-            Text(
-                text = "빠른 동작",
-                style = MaterialTheme.typography.headlineSmall,
-                color = tokens.fg,
-                modifier = Modifier.padding(bottom = AgentFlowSpacing.s1u),
-            )
-            QuickMenuSheetRow(
-                title = "사진 선택",
-                subtitle = "갤러리에서 이미지를 첨부합니다",
-                icon = Icons.Rounded.PhotoLibrary,
-                onClick = onPickPhoto,
-            )
-            QuickMenuSheetRow(
-                title = "파일 선택",
-                subtitle = "문서나 텍스트 파일을 첨부합니다",
-                icon = Icons.Rounded.AttachFile,
-                onClick = onPickFile,
-            )
-            QuickMenuSheetRow(
-                title = "카메라 촬영",
-                subtitle = "화면이나 문서를 촬영해 첨부합니다",
-                icon = Icons.Rounded.PhotoCamera,
-                onClick = onTakePhoto,
-            )
-            QuickMenuSheetRow(
-                title = "음성으로 입력",
-                subtitle = "음성은 지시 입력만 받으며 승인·정지 해제는 직접 눌러야 합니다",
-                icon = Icons.Outlined.Mic,
-                onClick = onLaunchVoice,
-            )
-            QuickMenuSheetRow(
-                title = "확인함 열기",
-                subtitle = "승인이 필요한 요청 검토",
-                icon = DsIcons.TabApprovals,
-                badgeText = if (pendingConfirmCount > 0) "$pendingConfirmCount" else null,
-                badgeTone = StatusTone.NEEDS,
-                onClick = onOpenApprovals,
-            )
-            QuickMenuSheetRow(
-                title = "봇 대화",
-                subtitle = "개별 봇과 대화 및 작업 상태 확인",
-                icon = DsIcons.TabBots,
-                onClick = onOpenBots,
-            )
-            QuickMenuSheetRow(
-                title = "프로젝트",
-                subtitle = "프로젝트별 변경 Diff와 증거 보기",
-                icon = DsIcons.TabProjects,
-                onClick = onOpenProjects,
-            )
-            QuickMenuSheetRow(
-                title = "모바일 QA",
-                subtitle = "모바일 검증 대기 및 결과 확인",
-                icon = DsIcons.CheckCircle,
-                badgeText = if (pendingQaCount > 0) "$pendingQaCount" else null,
-                badgeTone = StatusTone.NEEDS,
-                onClick = onOpenQaList,
-            )
         }
     }
 }
@@ -1981,13 +1825,16 @@ private fun HomeComposerContextRow(
                 horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s1u, Alignment.CenterHorizontally),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
-                Icon(
-                    imageVector = DsIcons.Folder,
-                    contentDescription = if (selectedProjectId == null) "프로젝트 선택" else null,
-                    tint = if (disabled) tokens.fg3 else tokens.accent,
-                    modifier = Modifier.size(AgentFlowSpacing.s4u),
-                )
-                if (selectedProjectId != null) {
+                if (selectedProjectId == null) {
+                    Text(
+                        text = "프로젝트 선택",
+                        modifier = Modifier.weight(1f, fill = false).semantics { contentDescription = "프로젝트 선택" },
+                        style = MaterialTheme.typography.labelLarge,
+                        color = tokens.fg,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                } else {
                     Text(
                         text = selected?.let { "${it.name} · PM 직접 요청" } ?: "받는 곳 다시 선택",
                         style = MaterialTheme.typography.labelLarge,

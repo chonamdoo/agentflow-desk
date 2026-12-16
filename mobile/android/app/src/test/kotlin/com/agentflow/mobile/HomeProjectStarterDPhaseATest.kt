@@ -263,15 +263,15 @@ class HomeProjectStarterDPhaseATest {
             composeRule.waitForIdle()
             composeRule.onAllNodesWithTag("home-loading-state").assertCountEquals(0)
             composeRule.onNodeWithText("무엇을 도와드릴까요?").assertIsDisplayed()
-            composeRule.onNodeWithText("한 줄의 메모부터 함께 시작해요.").assertIsDisplayed()
-            composeRule.onNodeWithText("보내기 전에 내용을 고칠 수 있어요.").assertIsDisplayed()
+            composeRule.onNodeWithText("내 봇과 그룹").assertIsDisplayed()
+            composeRule.onAllNodesWithTag("home-starter-hint").assertCountEquals(0)
 
             val row1 = composeRule.onNodeWithTag("home-starter-row-polish-writing").assertIsDisplayed().getUnclippedBoundsInRoot()
             val row2 = composeRule.onNodeWithTag("home-starter-row-organize-todos").assertIsDisplayed().getUnclippedBoundsInRoot()
             val row3 = composeRule.onNodeWithTag("home-starter-row-continue-project").assertIsDisplayed().getUnclippedBoundsInRoot()
 
-            assertTrue(row2.top.value >= row1.bottom.value)
-            assertTrue(row3.top.value >= row2.bottom.value)
+            assertEquals(8f, (row2.top - row1.bottom).value, 0.5f)
+            assertEquals(8f, (row3.top - row2.bottom).value, 0.5f)
             assertTrue(row1.right.value <= 360.5f)
             assertTrue(row2.right.value <= 360.5f)
             assertTrue(row3.right.value <= 360.5f)
@@ -525,13 +525,13 @@ class HomeProjectStarterDPhaseATest {
         assertTrue((statusBounds.bottom - statusBounds.top).value >= 48f)
         assertTrue(statusBounds.right.value <= 360.5f)
 
-        val plusBounds = composeRule.onNodeWithContentDescription("빠른 동작").getUnclippedBoundsInRoot()
-        assertTrue((plusBounds.right - plusBounds.left).value >= 44f)
-        assertTrue((plusBounds.bottom - plusBounds.top).value >= 44f)
+        val plusBounds = composeRule.onNodeWithContentDescription("입력 도구").getUnclippedBoundsInRoot()
+        assertTrue((plusBounds.right - plusBounds.left).value >= 48f)
+        assertTrue((plusBounds.bottom - plusBounds.top).value >= 48f)
 
         val sendBounds = composeRule.onNodeWithContentDescription("보내기").getUnclippedBoundsInRoot()
-        assertTrue((sendBounds.right - sendBounds.left).value >= 44f)
-        assertTrue((sendBounds.bottom - sendBounds.top).value >= 44f)
+        assertTrue((sendBounds.right - sendBounds.left).value >= 48f)
+        assertTrue((sendBounds.bottom - sendBounds.top).value >= 48f)
         assertTrue(sendBounds.right.value <= 360.5f)
 
         val removeBounds = composeRule.onNodeWithContentDescription("첨부 삭제").getUnclippedBoundsInRoot()
