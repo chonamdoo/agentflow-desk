@@ -550,11 +550,12 @@ async fn handle_create_repro_plan(ctx: &OncallReproContext<'_>) -> Response<Full
                 reserved: &reserved,
             },
         )?;
-        if let (Some(evicted), Some(db)) = (stored.2.as_deref(), evict_db.as_ref())
-            && let Err(err) = db.close_oncall_repro_request(evicted)
+        if let Some(db) = evict_db.as_ref()
+            && let Err(err) = close_orphaned_repro_requests(db, &data_dir)
         {
             eprintln!(
-                "oncall repro: closing the QA request of evicted plan {evicted} failed: {err}"
+                "oncall repro: sweeping QA requests of evicted plans failed: {}",
+                err.message
             );
         }
         Ok(stored)
@@ -593,6 +594,37 @@ fn binding_has_open_attempt(binding: &serde_json::Value) -> bool {
                 .and_then(serde_json::Value::as_str),
             Some("queued" | "leased" | "running")
         )
+}
+
+fn close_orphaned_repro_requests(db: &DeskDb, data_dir: &Path) -> Result<Vec<String>, OncallError> {
+    let stored: HashSet<String> = load_repro_runs(data_dir)?
+        .into_iter()
+        .map(|plan| plan.plan_id)
+        .collect();
+    let mut orphans: Vec<String> = db
+        .oncall_repro_bindings()
+        .map_err(OncallError::from_db)?
+        .into_iter()
+        .filter(|(plan_id, binding)| {
+            !stored.contains(plan_id)
+                && binding
+                    .get("requestState")
+                    .and_then(serde_json::Value::as_str)
+                    != Some("closed")
+        })
+        .map(|(plan_id, _)| plan_id)
+        .collect();
+    orphans.sort();
+    let mut closed = Vec::new();
+    for plan_id in orphans {
+        match db.close_oncall_repro_request(&plan_id) {
+            Ok(_) => closed.push(plan_id),
+            Err(err) => eprintln!(
+                "oncall repro: closing the QA request of evicted plan {plan_id} failed: {err}"
+            ),
+        }
+    }
+    Ok(closed)
 }
 
 async fn load_qa_bindings(
@@ -2344,6 +2376,68 @@ mod tests {
             protected: empty,
             reserved: empty,
         }
+    }
+
+    fn dispatch_for(plan_id: &str) -> OncallReproDispatch {
+        OncallReproDispatch {
+            plan_id: plan_id.to_string(),
+            project_id: "proj-1".to_string(),
+            platform: "android".to_string(),
+            commit_sha: "1234567890abcdef1234567890abcdef12345678".to_string(),
+            suite_version: "a".repeat(64),
+            target_node_id: "node-a".to_string(),
+            approved_by: "local-human".to_string(),
+            approved_by_kind: "desktop_owner".to_string(),
+            force_reassign: false,
+        }
+    }
+
+    #[test]
+    fn orphaned_repro_requests_whose_plan_was_evicted_are_closed_by_the_sweep() {
+        let data_dir = unit_temp_dir("orphan-sweep");
+        let db = DeskDb::open_in_memory(Some(&af_desk_db::test_support::migrations_dir()))
+            .expect("open db");
+        db.register_qa_node(&json!({
+            "nodeId": "node-a",
+            "sessionId": "sess-node-a",
+            "platforms": ["android"],
+            "projectIds": ["proj-1"],
+            "simulators": [{ "platform": "android", "udidOrAvd": "emu-a" }]
+        }))
+        .expect("register node");
+
+        let kept = sample_plan("Kept incident", Some("k-kept"));
+        let kept_id = kept.plan_id.clone();
+        let none = HashSet::new();
+        persist_new_plan(&data_dir, kept, &no_guards(&none)).expect("persist kept plan");
+        db.dispatch_oncall_repro_attempt(&dispatch_for(&kept_id))
+            .expect("dispatch kept plan");
+        db.dispatch_oncall_repro_attempt(&dispatch_for("plan-evicted-earlier"))
+            .expect("dispatch plan that is no longer stored");
+
+        let closed = close_orphaned_repro_requests(&db, &data_dir).expect("sweep");
+        assert_eq!(closed, vec!["plan-evicted-earlier".to_string()]);
+
+        let bindings = db.oncall_repro_bindings().expect("bindings");
+        assert_eq!(
+            bindings["plan-evicted-earlier"]["requestState"], "closed",
+            "the orphaned request must be closed"
+        );
+        assert_eq!(
+            bindings["plan-evicted-earlier"]["attemptState"],
+            "cancelled"
+        );
+        assert_eq!(
+            bindings[&kept_id]["requestState"], "approved",
+            "a request whose plan is still stored must stay open"
+        );
+        assert!(
+            close_orphaned_repro_requests(&db, &data_dir)
+                .expect("second sweep")
+                .is_empty(),
+            "a closed orphan is not closed again"
+        );
+        let _ = fs::remove_dir_all(&data_dir);
     }
 
     #[test]
