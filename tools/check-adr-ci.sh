@@ -155,6 +155,7 @@ SERVER_TEST_TARGETS=(
   "policy_reject_and_protected_path_e2e"
   "qa_lease_evidence_session_approver_e2e"
   "oncall_repro_class_b_off_claim_e2e"
+  "qa_node_report_evidence_real_node_e2e"
   "af_projection_recovery_e2e"
   "response_style_redelivery_e2e"
   "turn_error_retryable_e2e"
@@ -190,7 +191,7 @@ SERVER_TEST_TARGETS=(
 )
 
 SERVER_LIB_TEST_FILTERS=(
-  "orphaned_repro_requests"
+  "creating_a_plan_closes_repro_requests"
   "resolve_bot_turn_permission"
   "resolved_permission_for_bot_turn"
   "classify_bot_cwd"

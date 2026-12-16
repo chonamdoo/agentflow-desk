@@ -114,6 +114,10 @@ pub struct ExecutionOutput {
     pub artifacts: Vec<ProducedArtifact>,
 }
 
+const REPORT_ARTIFACT_PREFIX: &str = "report.";
+const SPAWN_GATE_READY_TIMEOUT: Duration = Duration::from_secs(10);
+const SPAWN_GATE_READY_BYTE: u8 = b'r';
+
 pub type CancelFuture = Pin<Box<dyn Future<Output = ()> + Send>>;
 pub type ResultFuture = Pin<Box<dyn Future<Output = ExecutionOutput> + Send>>;
 
@@ -158,16 +162,29 @@ impl ExecutionHandle {
         let Some(gate) = self.gate.as_mut() else {
             return self.process_identity.clone();
         };
-        if let Some(mut ready) = gate.ready.take() {
-            let mut byte = [0u8; 1];
-            let _ = ready.read(&mut byte).await;
-        }
-        self.process_identity = self.pgid.and_then(capture_process_identity);
+        let gate_ready = match gate.ready.take() {
+            Some(mut ready) => {
+                let mut byte = [0u8; 1];
+                matches!(
+                    tokio::time::timeout(SPAWN_GATE_READY_TIMEOUT, ready.read(&mut byte)).await,
+                    Ok(Ok(1))
+                ) && byte[0] == SPAWN_GATE_READY_BYTE
+            }
+            None => false,
+        };
+        self.process_identity = if gate_ready {
+            self.pgid.and_then(capture_process_identity)
+        } else {
+            None
+        };
         self.process_identity.clone()
     }
 
     pub async fn release(&mut self) {
-        if let Some(mut go) = self.gate.as_mut().and_then(|gate| gate.go.take()) {
+        let Some(mut go) = self.gate.as_mut().and_then(|gate| gate.go.take()) else {
+            return;
+        };
+        if self.process_identity.is_some() {
             let _ = go.write_all(b"go\n").await;
             let _ = go.flush().await;
         }
@@ -550,6 +567,20 @@ pub fn parse_app_qa_summary_v2(raw_text: &str, job: &QaJobContext) -> ExecutionO
             }
         }
     }
+
+    let report_attached = artifacts
+        .iter()
+        .any(|a| a.rel_path.starts_with(REPORT_ARTIFACT_PREFIX) && !a.bytes.is_empty());
+    let (verdict, code, failed_step) =
+        if matches!(verdict, QaVerdict::Pass | QaVerdict::Fail) && !report_attached {
+            (
+                QaVerdict::Blocked,
+                Some("no_report".to_string()),
+                Some("report_artifact_missing".to_string()),
+            )
+        } else {
+            (verdict, code, failed_step)
+        };
 
     ExecutionOutput {
         verdict,
@@ -1126,7 +1157,7 @@ impl QaExecutor for AppQaCliExecutor {
                     Some(st) => format!("app_qa_result_json_missing (exit: {st})"),
                     None => "app_qa_result_json_missing".to_string(),
                 };
-                blocked_output(&job_for_task, "report_missing", Some(step))
+                blocked_output(&job_for_task, "no_report", Some(step))
             } else {
                 match fs::read_to_string(&job_for_task.result_json_path) {
                     Ok(raw) => parse_app_qa_summary_v2(&raw, &job_for_task),
@@ -1175,8 +1206,10 @@ fn spawn_gate_command(app_qa_bin: &Path, args: &[String]) -> Command {
     const SPAWN_GATE_SCRIPT: &str = concat!(
         "printf r; exec >/dev/null; ",
         "IFS= read -r go || exit 75; [ \"$go\" = go ] || exit 75; ",
+        "t=0; c=; trap 't=1; [ -z \"$c\" ] || kill -TERM \"$c\" 2>/dev/null' TERM; ",
+        "[ \"$t\" = 0 ] || exit 143; ",
         "\"$@\" </dev/null & c=$!; ",
-        "t=0; trap 't=1; kill -TERM \"$c\" 2>/dev/null' TERM; ",
+        "[ \"$t\" = 0 ] || kill -TERM \"$c\" 2>/dev/null; ",
         "wait \"$c\"; rc=$?; ",
         "if [ \"$t\" = 1 ]; then wait \"$c\"; rc=$?; fi; exit \"$rc\"",
     );

@@ -2392,11 +2392,40 @@ mod tests {
         }
     }
 
-    #[test]
-    fn orphaned_repro_requests_whose_plan_was_evicted_are_closed_by_the_sweep() {
+    async fn create_plan_through_handler(
+        db: &Arc<DeskDb>,
+        data_dir: &Path,
+        title: &str,
+    ) -> StatusCode {
+        let body = serde_json::to_vec(&json!({
+            "title": title,
+            "incidentSummary": format!("503 failure for {title}"),
+            "errorLog": "HTTP 503",
+            "surface": "web",
+            "dedupeKey": "k-next",
+        }))
+        .expect("encode body");
+        let ctx = OncallReproContext {
+            data_dir,
+            db: Some(db),
+            host_mode: HostMode::Normal,
+            actor: "desktop_owner:local",
+            raw_query: None,
+            body: &body,
+            csp_host: None,
+            skip_csp: true,
+            class_b_off: false,
+        };
+        handle_create_repro_plan(&ctx).await.status()
+    }
+
+    #[tokio::test]
+    async fn creating_a_plan_closes_repro_requests_whose_plan_was_evicted_earlier() {
         let data_dir = unit_temp_dir("orphan-sweep");
-        let db = DeskDb::open_in_memory(Some(&af_desk_db::test_support::migrations_dir()))
-            .expect("open db");
+        let db = Arc::new(
+            DeskDb::open_in_memory(Some(&af_desk_db::test_support::migrations_dir()))
+                .expect("open db"),
+        );
         db.register_qa_node(&json!({
             "nodeId": "node-a",
             "sessionId": "sess-node-a",
@@ -2415,13 +2444,15 @@ mod tests {
         db.dispatch_oncall_repro_attempt(&dispatch_for("plan-evicted-earlier"))
             .expect("dispatch plan that is no longer stored");
 
-        let closed = close_orphaned_repro_requests(&db, &data_dir).expect("sweep");
-        assert_eq!(closed, vec!["plan-evicted-earlier".to_string()]);
+        assert_eq!(
+            create_plan_through_handler(&db, &data_dir, "Next incident").await,
+            StatusCode::CREATED
+        );
 
         let bindings = db.oncall_repro_bindings().expect("bindings");
         assert_eq!(
             bindings["plan-evicted-earlier"]["requestState"], "closed",
-            "the orphaned request must be closed"
+            "creating a plan must close the request whose plan is gone"
         );
         assert_eq!(
             bindings["plan-evicted-earlier"]["attemptState"],

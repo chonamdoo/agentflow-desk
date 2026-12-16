@@ -696,7 +696,7 @@ async fn run_once_happy_path_sends_lease_id_and_verifies_artifacts_sha256() {
     fs::write(&png_path, VALID_PNG).expect("write png fixture");
 
     let script = format!(
-        "#!/bin/sh\nset -eu\nprintf '%s\\n' \"$@\" > \"{}\"\nresult_json=\"\"\nwhile [ $# -gt 0 ]; do\n  if [ \"$1\" = \"--result-json\" ]; then\n    result_json=\"$2\"\n    shift 2\n  else\n    shift\n  fi\ndone\nsleep 0.14\nresult_dir=$(dirname \"$result_json\")\ncp \"{}\" \"$result_dir/shot-1.png\"\ncat <<'EOF' > \"$result_json\"\n{{\n  \"$schema\": \"app-qa/summary/v2\",\n  \"runId\": \"dq-req-happy-1-android-1\",\n  \"qaStatus\": \"PASS\",\n  \"deviceId\": \"emulator-5554\",\n  \"devices\": [{{\"platform\": \"android\", \"id\": \"emulator-5554\", \"name\": \"Pixel_8\"}}],\n  \"builtCommitSha\": \"abc123456789\",\n  \"checkoutSha\": \"abc123456789\",\n  \"artifactSha256\": \"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\n  \"installedSha256\": \"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\n  \"tests\": [{{\"id\": \"smoke.login\", \"qaStatus\": \"PASS\", \"deviceId\": \"emulator-5554\", \"durationMs\": 42}}],\n  \"artifacts\": [{{\"relPath\": \"shot-1.png\", \"path\": \"shot-1.png\", \"contentType\": \"image/png\"}}]\n}}\nEOF\n",
+        "#!/bin/sh\nset -eu\nprintf '%s\\n' \"$@\" > \"{}\"\nresult_json=\"\"\nwhile [ $# -gt 0 ]; do\n  if [ \"$1\" = \"--result-json\" ]; then\n    result_json=\"$2\"\n    shift 2\n  else\n    shift\n  fi\ndone\nsleep 0.14\nresult_dir=$(dirname \"$result_json\")\ncp \"{}\" \"$result_dir/shot-1.png\"\nprintf '<html>happy</html>' > \"$result_dir/report.html\"\ncat <<'EOF' > \"$result_json\"\n{{\n  \"$schema\": \"app-qa/summary/v2\",\n  \"runId\": \"dq-req-happy-1-android-1\",\n  \"reportPath\": \"report.html\",\n  \"qaStatus\": \"PASS\",\n  \"deviceId\": \"emulator-5554\",\n  \"devices\": [{{\"platform\": \"android\", \"id\": \"emulator-5554\", \"name\": \"Pixel_8\"}}],\n  \"builtCommitSha\": \"abc123456789\",\n  \"checkoutSha\": \"abc123456789\",\n  \"artifactSha256\": \"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\n  \"installedSha256\": \"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\",\n  \"tests\": [{{\"id\": \"smoke.login\", \"qaStatus\": \"PASS\", \"deviceId\": \"emulator-5554\", \"durationMs\": 42}}],\n  \"artifacts\": [{{\"relPath\": \"shot-1.png\", \"path\": \"shot-1.png\", \"contentType\": \"image/png\"}}]\n}}\nEOF\n",
         args_log.display(),
         png_path.display()
     );
@@ -724,7 +724,7 @@ async fn run_once_happy_path_sends_lease_id_and_verifies_artifacts_sha256() {
             attempt: 1,
             lease_id: "lease-happy-99".to_string(),
             verdict: "PASS".to_string(),
-            artifacts_uploaded: 2,
+            artifacts_uploaded: 3,
         }
     );
 
@@ -1261,6 +1261,8 @@ fn closed_world_verdict_mapping_never_fabricates_binding_or_required_test_ids() 
         required_test_ids: vec!["t1".to_string()],
         result_json_path: root.join("summary.json"),
     };
+    fs::write(root.join("report.html"), "<html>report</html>").expect("write report");
+    fs::write(root.join("empty-report.html"), "").expect("write empty report");
 
     let malformed = parse_app_qa_summary_v2("{not valid json", &job);
     assert_eq!(malformed.verdict, QaVerdict::Blocked);
@@ -1347,7 +1349,7 @@ fn closed_world_verdict_mapping_never_fabricates_binding_or_required_test_ids() 
 
     let fail_with_binding = parse_app_qa_summary_v2(
         &format!(
-            r#"{{"$schema":"app-qa/summary/v2","runId":"dq-req-v1-android-1","qaStatus":"PASS","deviceId":"emulator-5554","builtCommitSha":"deadbeef","artifactSha256":"{sha}","installedSha256":"{sha}","tests":[{{"id":"t1","qaStatus":"FAIL","deviceId":"emulator-5554"}}]}}"#
+            r#"{{"$schema":"app-qa/summary/v2","runId":"dq-req-v1-android-1","qaStatus":"PASS","reportPath":"report.html","deviceId":"emulator-5554","builtCommitSha":"deadbeef","artifactSha256":"{sha}","installedSha256":"{sha}","tests":[{{"id":"t1","qaStatus":"FAIL","deviceId":"emulator-5554"}}]}}"#
         ),
         &job,
     );
@@ -1410,7 +1412,7 @@ fn closed_world_verdict_mapping_never_fabricates_binding_or_required_test_ids() 
 
     let valid_device_summary = parse_app_qa_summary_v2(
         &format!(
-            r#"{{"$schema":"app-qa/summary/v2","runId":"dq-req-v1-android-1","qaStatus":"PASS","deviceId":"emulator-5554","devices":[{{"platform":"android","id":"emulator-5554","name":"Pixel_8"}}],"builtCommitSha":"deadbeef","checkoutSha":"deadbeef","artifactSha256":"{sha}","installedSha256":"{sha}","tests":[{{"id":"t1","qaStatus":"PASS","deviceId":"emulator-5554"}}]}}"#
+            r#"{{"$schema":"app-qa/summary/v2","runId":"dq-req-v1-android-1","qaStatus":"PASS","reportPath":"report.html","deviceId":"emulator-5554","devices":[{{"platform":"android","id":"emulator-5554","name":"Pixel_8"}}],"builtCommitSha":"deadbeef","checkoutSha":"deadbeef","artifactSha256":"{sha}","installedSha256":"{sha}","tests":[{{"id":"t1","qaStatus":"PASS","deviceId":"emulator-5554"}}]}}"#
         ),
         &job,
     );
@@ -1423,7 +1425,7 @@ fn closed_world_verdict_mapping_never_fabricates_binding_or_required_test_ids() 
 
     let valid_pass = parse_app_qa_summary_v2(
         &format!(
-            r#"{{"$schema":"app-qa/summary/v2","runId":"dq-req-v1-android-1","qaStatus":"PASS","deviceId":"emulator-5554","devices":[{{"platform":"android","id":"emulator-5554"}}],"builtCommitSha":"deadbeef","checkoutSha":"deadbeef","artifactSha256":"{sha}","installedSha256":"{sha}","tests":[{{"id":"t1","qaStatus":"PASS","deviceId":"emulator-5554"}}]}}"#
+            r#"{{"$schema":"app-qa/summary/v2","runId":"dq-req-v1-android-1","qaStatus":"PASS","reportPath":"report.html","deviceId":"emulator-5554","devices":[{{"platform":"android","id":"emulator-5554"}}],"builtCommitSha":"deadbeef","checkoutSha":"deadbeef","artifactSha256":"{sha}","installedSha256":"{sha}","tests":[{{"id":"t1","qaStatus":"PASS","reportPath":"report.html","deviceId":"emulator-5554"}}]}}"#
         ),
         &job,
     );
@@ -1432,6 +1434,28 @@ fn closed_world_verdict_mapping_never_fabricates_binding_or_required_test_ids() 
         valid_pass.app_qa_run_id.as_deref(),
         Some("dq-req-v1-android-1")
     );
+
+    for (label, report_field) in [
+        ("no_report_path", ""),
+        ("missing_report_file", r#""reportPath":"absent.html","#),
+        ("empty_report_file", r#""reportPath":"empty-report.html","#),
+    ] {
+        for status in ["PASS", "FAIL"] {
+            let out = parse_app_qa_summary_v2(
+                &format!(
+                    r#"{{"$schema":"app-qa/summary/v2","runId":"dq-req-v1-android-1","qaStatus":"{status}",{report_field}"deviceId":"emulator-5554","devices":[{{"platform":"android","id":"emulator-5554"}}],"builtCommitSha":"deadbeef","checkoutSha":"deadbeef","artifactSha256":"{sha}","installedSha256":"{sha}","tests":[{{"id":"t1","qaStatus":"{status}","deviceId":"emulator-5554"}}]}}"#
+                ),
+                &job,
+            );
+            assert_eq!(out.verdict, QaVerdict::Blocked, "{label} {status}");
+            assert_eq!(out.code.as_deref(), Some("no_report"), "{label} {status}");
+            assert_eq!(
+                out.failed_step.as_deref(),
+                Some("report_artifact_missing"),
+                "{label} {status}"
+            );
+        }
+    }
 
     let _ = fs::remove_dir_all(&root);
 }
@@ -2146,6 +2170,35 @@ async fn node_death_before_started_journal_never_lets_app_qa_touch_the_device() 
         .await
         .expect("released child finishes");
     assert!(touched.exists(), "released gate must run app-qa");
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn release_without_a_journaled_process_identity_never_runs_app_qa() {
+    let root = temp_dir("spawn-gate-no-identity");
+    let touched = root.join("touched");
+    let script = root.join("app-qa.sh");
+    write_executable_script(
+        &script,
+        &format!("#!/bin/sh\ntouch \"{}\"\n", touched.display()),
+    );
+
+    let mut handle =
+        AppQaCliExecutor::new(&script).start(gate_job_context(&root, "req-gate-no-identity"));
+    let _ = handle.wait_ready().await;
+    handle.process_identity = None;
+    handle.release().await;
+    let output = tokio::time::timeout(Duration::from_secs(5), handle.result)
+        .await
+        .expect("gated child exits without the go signal");
+    assert!(
+        !touched.exists(),
+        "app-qa must not run when restart recovery could not reap it"
+    );
+    assert_eq!(output.verdict, QaVerdict::Blocked);
+    assert_eq!(output.code.as_deref(), Some("no_report"));
 
     let _ = fs::remove_dir_all(&root);
 }
