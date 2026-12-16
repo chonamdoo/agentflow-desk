@@ -4466,7 +4466,7 @@ impl ThreadPane {
         cx.notify();
     }
 
-    fn is_search_filtering(&self) -> bool {
+    pub(crate) fn is_search_filtering(&self) -> bool {
         self.search_list_state.is_some()
     }
 

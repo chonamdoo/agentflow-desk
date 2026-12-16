@@ -740,6 +740,7 @@ pub fn run() {
                                 && app.sessions_meta.contains_key(&session_b_flow)
                                 && app.orchestrator_session_id.is_some()
                                 && app.active_session_id == app.orchestrator_session_id
+                                && app.setup_state.auto_entry_evaluated
                         })
                         .expect("read hydration state")
                 })
@@ -990,7 +991,7 @@ pub fn run() {
                         assert_eq!(
                             readiness,
                             PreSendReadiness::BlockedStaleTarget,
-                            "stale Home target must yield distinct BlockedStaleTarget readiness"
+                            "stale Home target must yield distinct BlockedStaleTarget"
                         );
                         let notice = readiness
                             .notice_message()

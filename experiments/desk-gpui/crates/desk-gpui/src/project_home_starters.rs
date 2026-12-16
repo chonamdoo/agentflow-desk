@@ -472,6 +472,7 @@ fn render_starter_cards_grid(
     grid = grid.tab_group();
     for (index, starter) in cards.iter().enumerate() {
         let on_select = on_select.clone();
+        let on_key_select = on_select.clone();
         let trailing_icon = match starter.action {
             StarterAction::OpenProjectResumePicker => IconName::ChevronRight,
             StarterAction::FillDraft { .. } => IconName::ArrowUp,
@@ -503,6 +504,15 @@ fn render_starter_cards_grid(
             d.items_center()
         })
         .on_click(move |_, window, cx| on_select(starter, window, cx))
+        .on_key_down(move |event: &gpui::KeyDownEvent, window, cx| {
+            let mods = event.keystroke.modifiers;
+            if matches!(event.keystroke.key.as_str(), "enter" | "space")
+                && !(mods.control || mods.alt || mods.platform || mods.shift)
+            {
+                on_key_select(starter, window, cx);
+                cx.stop_propagation();
+            }
+        })
         .child(
             div()
                 .flex()
@@ -750,9 +760,7 @@ pub(crate) fn render_home_starter_surface(
                 .child(STARTER_EDIT_HINT),
         );
 
-    if let Some(snapshot) = undo_snapshot
-        && snapshot.target == DraftTargetKey::Home
-    {
+    if let Some(snapshot) = undo_snapshot {
         inner = inner.child(render_undo_banner(
             snapshot,
             palette,

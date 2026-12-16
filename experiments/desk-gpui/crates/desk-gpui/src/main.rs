@@ -5225,6 +5225,7 @@ impl DeskApp {
             while let Ok(msg) = ui_rx.recv().await {
                 let updated = this.update(cx, |app, cx| {
                     app.handle_backend_msg(msg, &session_slot, cx);
+                    app.sync_pre_send_readiness_slot();
                     app.sync_bot_computer_stream(cx);
                 });
                 if updated.is_err() {
@@ -9078,12 +9079,14 @@ impl DeskApp {
                     .update(cx, |pane, cx| pane.apply_browser_update(id, *result, cx));
             }
             BackendMsg::ToggleDiffPane => {
-                let next = self.right_panel.toggle_diff_pane();
-                self.diff_manual_override = Some(next);
-                if next {
-                    self.hydrate_diff_if_needed(cx);
+                if !self.close_detached_evidence(cx) {
+                    let next = self.right_panel.toggle_diff_pane();
+                    self.diff_manual_override = Some(next);
+                    if next {
+                        self.hydrate_diff_if_needed(cx);
+                    }
+                    cx.notify();
                 }
-                cx.notify();
             }
             BackendMsg::SessionStarted(result) => match result {
                 Ok(StartSessionOutcome::Started { session_id, .. })
@@ -13807,6 +13810,7 @@ impl DeskApp {
         ) {
             self.last_workspace_mode = target;
         }
+        self.sync_pre_send_readiness_slot();
         self.sync_sidebar_selection(cx);
         match target {
             CenterMode::Home | CenterMode::Project => {
@@ -13965,12 +13969,7 @@ impl DeskApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if let Some(open) = self.evidence_window.take()
-            && open.update(cx, |_, w, _| w.remove_window()).is_ok()
-        {
-            self.diff_manual_override = Some(false);
-            self.right_panel.set_diff_open(false);
-            cx.notify();
+        if self.close_detached_evidence(cx) {
             return;
         }
         if self.right_panel.diff_open
@@ -14012,7 +14011,23 @@ impl DeskApp {
         cx.notify();
     }
 
+    fn close_detached_evidence(&mut self, cx: &mut Context<Self>) -> bool {
+        let closed = self
+            .evidence_window
+            .take()
+            .is_some_and(|open| open.update(cx, |_, w, _| w.remove_window()).is_ok());
+        if closed {
+            self.diff_manual_override = Some(false);
+            self.right_panel.set_diff_open(false);
+            cx.notify();
+        }
+        closed
+    }
+
     fn toggle_diff_pane(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.close_detached_evidence(cx) {
+            return;
+        }
         let next = self.right_panel.toggle_diff_pane();
         self.diff_manual_override = Some(next);
         if next {
@@ -15140,6 +15155,8 @@ impl DeskApp {
             project_home_starters::StarterTapOutcome::NeedsProtectionConfirm(pending) => {
                 self.pending_starter_prompt = Some(pending);
                 self.pending_starter_modal_focus = true;
+                self.thread_pane
+                    .update(cx, |pane, _| pane.send_held_by_modal = true);
                 cx.notify();
             }
         }
@@ -15601,7 +15618,11 @@ impl DeskApp {
 
         let show_home_starters = {
             let thread = self.thread_pane.read(cx);
-            !self.new_task_draft_mode && !thread.loading && thread.items.is_empty()
+            !self.new_task_draft_mode
+                && !thread.loading
+                && thread.items.is_empty()
+                && !thread.is_search_filtering()
+                && !thread.is_session_archived()
         };
         self.thread_pane.update(cx, |pane, _| {
             pane.set_suppress_empty_placeholder(show_home_starters);
@@ -15612,7 +15633,7 @@ impl DeskApp {
                 let thread = self.thread_pane.read(cx);
                 self.starter_undo_snapshot.as_ref().filter(|snapshot| {
                     snapshot.matches_current_draft(
-                        &project_home_starters::DraftTargetKey::Home,
+                        &self.current_draft_target_key(cx),
                         thread.composer.text(),
                         &thread.pending_attachments,
                     )
@@ -16239,7 +16260,10 @@ impl DeskApp {
                     .overflow_hidden();
                 let show_project_starters = project.is_some() && {
                     let thread = self.thread_pane.read(cx);
-                    !thread.loading && thread.items.is_empty()
+                    !thread.loading
+                        && thread.items.is_empty()
+                        && !thread.is_search_filtering()
+                        && !thread.is_session_archived()
                 };
                 self.thread_pane.update(cx, |pane, _| {
                     pane.set_suppress_empty_placeholder(show_project_starters);
@@ -19854,8 +19878,12 @@ impl Render for DeskApp {
         let mut root = div()
             .id("desk-app-root")
             .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+                let tab_mods = event.keystroke.modifiers;
                 if event.keystroke.key == "tab"
-                    && matches!(this.center_mode, CenterMode::Home | CenterMode::Project)
+                    && !(tab_mods.control || tab_mods.alt || tab_mods.platform)
+                    && (this.center_mode == CenterMode::Home
+                        || (this.center_mode == CenterMode::Project
+                            && this.project_tab == ProjectTab::Chat))
                     && this.thread_pane.read(cx).items.is_empty()
                     && !this.root_modal_open()
                 {
@@ -19921,6 +19949,11 @@ impl Render for DeskApp {
                     CenterMode::Home | CenterMode::Project | CenterMode::WorkspaceEmpty
                 ) {
                     this.center_mode = this.last_workspace_mode;
+                }
+                if let Some(detached) = this.evidence_window
+                    && detached.update(cx, |_, w, _| w.activate_window()).is_ok()
+                {
+                    return;
                 }
                 this.right_panel.close_image_preview();
                 this.right_panel.set_diff_open(true);
