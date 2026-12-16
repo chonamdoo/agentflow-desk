@@ -471,6 +471,8 @@ pub struct Project {
     pub updated_at: String,
     #[serde(default)]
     pub archived_at: Option<String>,
+    #[serde(default)]
+    pub kill_switch: bool,
 }
 
 /// Session lifecycle status from `@codeden/contracts` `SessionStatus`.

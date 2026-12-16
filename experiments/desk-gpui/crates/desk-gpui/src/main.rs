@@ -4397,6 +4397,7 @@ impl DeskApp {
                     });
                 },
             ));
+            modal.state.modal_open = false;
             modal.on_open_linked_session = Some(Arc::new(move |session_id| {
                 let _ = modal_open_session_tx.try_send(BackendMsg::SelectSession(session_id));
             }));
@@ -5460,7 +5461,7 @@ impl DeskApp {
         self.pending_starter_prompt = None;
         self.pending_target_suggestion = None;
         self.checkpoint_thread_draft(cx);
-        self.show_new_session_modal = false;
+        self.hide_new_session_modal(cx);
         self.new_task_draft_mode = true;
         self.active_project_id = target_pid.clone();
         self.sync_self_improvement_project_scope();
@@ -7194,10 +7195,15 @@ impl DeskApp {
                 .lock()
                 .expect("provider accounts")
                 .clear();
+            let modal_open = self.show_new_session_modal;
             self.new_session_modal.update(cx, |m, cx| {
                 m.state.set_registry(Default::default());
                 m.state.sync_accounts(Vec::new());
                 m.state.reset_for_connection(generation);
+                m.state.modal_open = modal_open;
+                if modal_open {
+                    m.ensure_starter_issues_loaded(cx);
+                }
                 cx.notify();
             });
             self.add_bot_modal.update(cx, |m, cx| {
@@ -9484,7 +9490,7 @@ impl DeskApp {
                         .lock()
                         .expect("pending_start")
                         .take();
-                    self.show_new_session_modal = false;
+                    self.hide_new_session_modal(cx);
                     self.new_task_draft_mode = false;
                     *self.draft_project_slot.lock().expect("draft_project") = None;
                     *self.draft_model_slot.lock().expect("draft_model") = None;
@@ -9556,10 +9562,7 @@ impl DeskApp {
                 }
                 Ok(StartSessionOutcome::Skipped) => {
                     *self.pending_start_submit.lock().expect("pending_start") = None;
-                    self.show_new_session_modal = false;
-                    self.new_session_modal.update(cx, |m, _| {
-                        m.state.submitting = false;
-                    });
+                    self.hide_new_session_modal(cx);
                     cx.notify();
                 }
                 Ok(StartSessionOutcome::Conflict {
@@ -12123,7 +12126,7 @@ impl DeskApp {
                 cx.notify();
             }
             BackendMsg::OpenProviderConnect(provider_id) => {
-                self.show_new_session_modal = false;
+                self.hide_new_session_modal(cx);
                 let (needs_login, reauth_account_id) = self.provider_reauth_info(&provider_id);
                 if needs_login && let Some(acct_id) = reauth_account_id {
                     self.navigate_to_settings(Some(crate::settings_pane::SettingsTab::General), cx);
@@ -13638,7 +13641,7 @@ impl DeskApp {
                                     is_github: p.kind.eq_ignore_ascii_case("github")
                                         || p.github.is_some(),
                                     archived: p.archived_at.is_some(),
-                                    kill_switch: false,
+                                    kill_switch: p.kill_switch,
                                 },
                             )
                         })
@@ -13652,9 +13655,7 @@ impl DeskApp {
                     .state
                     .sync_read_only_context(global_autonomy_read_only, read_only_project_ids);
                 modal.state.sync_disabled_providers(disabled_providers);
-                modal
-                    .state
-                    .sync_options(project_options, effective_provider_ids);
+                modal.sync_options_and_refresh(project_options, effective_provider_ids, cx);
                 modal.state.sync_picker_providers(enabled_modal_providers);
                 cx.notify();
             });
@@ -13699,22 +13700,15 @@ impl DeskApp {
             m.set_capabilities(caps_for_panes.clone(), cx);
         });
         let connection_for_modal = self.backend.connection_generation();
-        let offline_for_modal = !self.surface_state.connection.connected;
-        let host_mode_for_modal = self.surface_state.host_mode.mode;
-        let estop_for_modal = self.bots_estop;
+        let modal_open = self.show_new_session_modal;
         self.new_session_modal.update(cx, |m, cx| {
+            m.state.modal_open = modal_open;
             if m.state.host_connection != connection_for_modal {
                 m.state.reset_for_connection(connection_for_modal);
             }
-            m.state.sync_runtime_status(
-                offline_for_modal,
-                host_mode_for_modal,
-                estop_for_modal,
-                false,
-                false,
-            );
             m.set_capabilities(caps_for_panes, cx);
         });
+        self.sync_new_session_modal_runtime(cx);
 
         self.projects = project_overviews;
         cap_af_compositions_cache(&mut self.af_compositions_by_project, &self.projects);
@@ -14640,6 +14634,66 @@ impl DeskApp {
         }
     }
 
+    fn hide_new_session_modal(&mut self, cx: &mut Context<Self>) {
+        self.show_new_session_modal = false;
+        self.new_session_modal.update(cx, |modal, cx| {
+            modal.close_modal_cleanup(cx);
+        });
+    }
+
+    fn is_auth_locked_reason(raw: &str) -> bool {
+        let lower = raw.to_ascii_lowercase();
+        lower.contains("401")
+            || lower.contains("unauthorized")
+            || lower.contains("revoked")
+            || lower.contains("sign_in_required")
+    }
+
+    fn sync_new_session_modal_runtime(&self, cx: &mut Context<Self>) {
+        let is_offline = !self.surface_state.connection.connected;
+        let host_mode = self.surface_state.host_mode.mode;
+        let estop = self.bots_estop;
+        let auth_locked = self.backend.is_session_revoked()
+            || self
+                .remote_attach_progress
+                .as_ref()
+                .is_some_and(|progress| {
+                    matches!(
+                        progress.step_verify_exchange,
+                        crate::remote_attach::RemoteAttachStepState::Failed(_)
+                    ) || matches!(
+                        progress.step_issue_code,
+                        crate::remote_attach::RemoteAttachStepState::Failed(_)
+                    )
+                })
+            || self
+                .server_error
+                .as_deref()
+                .is_some_and(Self::is_auth_locked_reason)
+            || self
+                .surface_state
+                .connection
+                .disconnect_reason
+                .as_deref()
+                .is_some_and(Self::is_auth_locked_reason);
+        let readonly_scope = self.latest_gate.blocked;
+        let modal_open = self.show_new_session_modal;
+        self.new_session_modal.update(cx, |modal, cx| {
+            modal.state.modal_open = modal_open;
+            modal.state.sync_runtime_status(
+                is_offline,
+                host_mode,
+                estop,
+                auth_locked,
+                readonly_scope,
+            );
+            if modal_open {
+                modal.ensure_starter_issues_loaded(cx);
+            }
+            cx.notify();
+        });
+    }
+
     fn sync_safety_gates(&self, cx: &mut Context<Self>) {
         let host_mode = self.surface_state.host_mode.mode;
         let estop = self.bots_estop;
@@ -14659,13 +14713,7 @@ impl DeskApp {
                 cx.notify();
             }
         });
-        let is_offline = !self.surface_state.connection.connected;
-        self.new_session_modal.update(cx, |modal, cx| {
-            modal
-                .state
-                .sync_runtime_status(is_offline, host_mode, estop, false, false);
-            cx.notify();
-        });
+        self.sync_new_session_modal_runtime(cx);
         self.sync_pre_send_readiness_slot(cx);
     }
 
@@ -16579,7 +16627,7 @@ impl DeskApp {
     }
 
     fn select_session(&mut self, sid: String, cx: &mut Context<Self>) {
-        self.show_new_session_modal = false;
+        self.hide_new_session_modal(cx);
         self.pending_starter_prompt = None;
         self.pending_target_suggestion = None;
         self.checkpoint_thread_draft(cx);
@@ -20704,7 +20752,15 @@ impl Render for DeskApp {
             .child(self.render_status_bar(palette, confirm_count, viewport_width, cx));
 
         if self.show_new_session_modal {
-            root = root.child(render_modal_scrim(palette, self.new_session_modal.clone()));
+            root = root.child(
+                render_modal_scrim(palette, self.new_session_modal.clone()).on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, _, _, cx| {
+                        this.hide_new_session_modal(cx);
+                        cx.notify();
+                    }),
+                ),
+            );
         }
         if self.show_add_bot_modal {
             root = root.child(render_modal_scrim(palette, self.add_bot_modal.clone()));

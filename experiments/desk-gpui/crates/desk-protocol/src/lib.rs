@@ -358,7 +358,7 @@ pub use starter_issues::{
     StarterIssueLinkSource, StarterIssueReasonKind, StarterIssueRevalidationResponse,
     StarterIssueRevalidationStatus, StarterIssuesApiError, StarterIssuesErrorKind,
     StarterIssuesListResponse, StarterIssuesStatus, normalize_starter_issue_revalidation,
-    normalize_starter_issues_list, sanitize_starter_plain_text,
+    normalize_starter_issues_list, sanitize_starter_field, sanitize_starter_plain_text,
 };
 pub use state::{AppliedEvent, ConnectionState, DeskState, apply_domain_event, sort_projects};
 pub use tool_search::{

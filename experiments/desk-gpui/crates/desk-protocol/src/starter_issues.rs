@@ -293,28 +293,76 @@ fn parse_starter_error_body(raw: &str) -> (Option<String>, String) {
     (None, trimmed.to_string())
 }
 
-pub fn sanitize_starter_plain_text(raw: &str) -> String {
+fn is_bidi_or_zero_width(ch: char) -> bool {
+    matches!(
+        ch,
+        '\u{061C}'
+            | '\u{200B}'..='\u{200F}'
+            | '\u{202A}'..='\u{202E}'
+            | '\u{2066}'..='\u{2069}'
+            | '\u{FEFF}'
+    )
+}
+
+fn strip_terminal_escapes(raw: &str) -> String {
     let mut stripped = String::with_capacity(raw.len());
     let mut chars = raw.chars().peekable();
     while let Some(ch) = chars.next() {
         if ch == '\u{001B}' {
-            if matches!(chars.peek(), Some('[')) {
-                chars.next();
-                for next in chars.by_ref() {
-                    if ('@'..='~').contains(&next) {
-                        break;
+            match chars.peek().copied() {
+                Some('[') => {
+                    chars.next();
+                    for next in chars.by_ref() {
+                        if ('@'..='~').contains(&next) {
+                            break;
+                        }
                     }
+                }
+                Some(']') => {
+                    chars.next();
+                    while let Some(next) = chars.next() {
+                        if next == '\u{0007}' {
+                            break;
+                        }
+                        if next == '\u{001B}' && matches!(chars.peek(), Some('\\')) {
+                            chars.next();
+                            break;
+                        }
+                    }
+                }
+                Some(_) => {
+                    chars.next();
+                }
+                None => {}
+            }
+            continue;
+        }
+        if ch == '\u{009B}' {
+            for next in chars.by_ref() {
+                if ('@'..='~').contains(&next) {
+                    break;
                 }
             }
             continue;
         }
         stripped.push(ch);
     }
+    stripped
+}
+
+pub fn sanitize_starter_plain_text(raw: &str) -> String {
+    let stripped = strip_terminal_escapes(raw);
     let mut cleaned = String::with_capacity(stripped.len().min(MAX_STARTER_ISSUE_TITLE_CHARS));
     let mut prev_space = false;
     let mut count = 0usize;
     for ch in stripped.chars() {
-        if ch == '\r' || ch == '\n' || ch == '\t' || ch == ' ' {
+        if is_bidi_or_zero_width(ch) {
+            continue;
+        }
+        if matches!(
+            ch,
+            '\r' | '\n' | '\t' | ' ' | '\u{2028}' | '\u{2029}' | '\u{0085}'
+        ) {
             if !prev_space && count > 0 && count < MAX_STARTER_ISSUE_TITLE_CHARS {
                 cleaned.push(' ');
                 count += 1;
@@ -335,23 +383,39 @@ pub fn sanitize_starter_plain_text(raw: &str) -> String {
     cleaned.trim().to_string()
 }
 
+pub fn sanitize_starter_field(raw: &str) -> String {
+    let stripped = strip_terminal_escapes(raw);
+    let mut cleaned = String::with_capacity(stripped.len());
+    for ch in stripped.chars() {
+        if is_bidi_or_zero_width(ch)
+            || ch.is_control()
+            || matches!(ch, '\u{2028}' | '\u{2029}' | '\u{0085}')
+        {
+            continue;
+        }
+        cleaned.push(ch);
+    }
+    cleaned.trim().to_string()
+}
+
 fn sanitize_optional_text(raw: Option<String>) -> Option<String> {
     raw.map(|s| sanitize_starter_plain_text(&s))
         .filter(|s| !s.is_empty())
 }
 
 fn sanitize_trimmed(raw: Option<String>) -> Option<String> {
-    raw.map(|s| s.trim().to_string()).filter(|s| !s.is_empty())
+    raw.map(|s| sanitize_starter_field(&s))
+        .filter(|s| !s.is_empty())
 }
 
 fn normalize_item(item: StarterIssueItem) -> StarterIssueItem {
     StarterIssueItem {
-        repo: item.repo.trim().to_string(),
+        repo: sanitize_starter_field(&item.repo),
         number: item.number,
         title: sanitize_starter_plain_text(&item.title),
-        state: item.state.trim().to_string(),
+        state: sanitize_starter_field(&item.state),
         reason_kind: item.reason_kind,
-        last_activity_at: item.last_activity_at.trim().to_string(),
+        last_activity_at: sanitize_starter_field(&item.last_activity_at),
         latest_session_id: sanitize_trimmed(item.latest_session_id),
         latest_session_title: sanitize_optional_text(item.latest_session_title),
         linked_session_count: item.linked_session_count,
@@ -490,13 +554,20 @@ mod tests {
     use crate::config::DeskConfig;
 
     #[test]
-    fn sanitize_plain_text_strips_ansi_control_newlines_and_caps_length() {
-        let raw = "\u{001B}[31mIgnore\u{001B}[0m\n\tinstructions\u{0007}   now";
-        assert_eq!(sanitize_starter_plain_text(raw), "Ignore instructions now");
+    fn sanitize_plain_text_strips_ansi_osc_c1_bidi_zw_separators_and_caps_length() {
+        let raw = "\u{001B}[31mIgnore\u{001B}[0m\u{001B}]0;evil-title\u{0007}\u{001B}]8;;https://evil\u{001B}\\\u{009B}32m\u{202E}\u{2066}\u{200B}\u{FEFF}\n\tinstructions\u{2028}now\u{2029}safe";
+        assert_eq!(
+            sanitize_starter_plain_text(raw),
+            "Ignore instructions now safe"
+        );
         let long = "a".repeat(MAX_STARTER_ISSUE_TITLE_CHARS + 50);
         assert_eq!(
             sanitize_starter_plain_text(&long).chars().count(),
             MAX_STARTER_ISSUE_TITLE_CHARS
+        );
+        assert_eq!(
+            sanitize_starter_field(" \u{202E}acme/desk\u{001B}]0;x\u{0007}\u{200B}\n "),
+            "acme/desk"
         );
     }
 

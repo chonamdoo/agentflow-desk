@@ -2189,6 +2189,14 @@ impl BackendController {
         self.realtime_gen.load(Ordering::Acquire)
     }
 
+    pub(crate) fn is_session_revoked(&self) -> bool {
+        self.client_slot
+            .lock()
+            .expect("client slot")
+            .as_ref()
+            .is_some_and(DeskClient::is_session_revoked)
+    }
+
     fn client_for_view(&self, connection: u64) -> Option<DeskClient> {
         let slot = self.client_slot.lock().expect("client slot");
         if self.connection_generation() != connection {

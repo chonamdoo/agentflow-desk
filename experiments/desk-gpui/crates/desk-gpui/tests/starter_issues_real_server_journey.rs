@@ -13,9 +13,9 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use chrono::{SecondsFormat, Utc};
 use desk_protocol::{
-    CapabilityId, DeskClient, DeskConfig, HostMode, MessageAttachment, StarterIssueItem,
-    StarterIssueRevalidationStatus, StarterIssuesErrorKind, StarterIssuesStatus,
-    is_capability_available,
+    CapabilityId, DeskClient, DeskConfig, DeskError, HostMode, MessageAttachment, StarterIssueItem,
+    StarterIssueRevalidationStatus, StarterIssuesApiError, StarterIssuesErrorKind,
+    StarterIssuesStatus, is_capability_available,
 };
 use gpui::{
     App, AppContext, Application, AvailableSpace, Bounds, Context, IntoElement, ParentElement,
@@ -26,8 +26,7 @@ use serde_json::{Value, json};
 use crate::backend::{BackendController, BackendMsg};
 use crate::new_session_modal::{
     NewSessionModal, ProjectOption, StarterDraftFillOutcome, StarterDraftPreservationReason,
-    StarterIssueNoticeKind, StarterIssueRevalidationRequest, StarterPreSendOutcome,
-    StarterProjectMeta, StarterSubmitAction,
+    StarterIssueNoticeKind, StarterIssueRevalidationRequest, StarterProjectMeta,
 };
 use crate::theme::{ThemeMode, ThemePalette};
 use crate::ui_components::render_modal_scrim;
@@ -85,29 +84,36 @@ fn start_isolated_desk_server(
     fs::create_dir_all(&lock_dir).expect("create lock_dir");
     let migrations_dir = crate::test_server_bin::migrations_dir();
     let path_env = format!("{}:/usr/bin:/bin", bin_dir.display());
-    let child = Command::new(bin)
-        .args([
-            "--host",
-            "127.0.0.1",
-            "--port",
-            "0",
-            "--lock-home",
-            lock_dir.to_str().expect("lock_dir utf8"),
-            "--data-dir",
-            data_dir.to_str().expect("data_dir utf8"),
-            "--migrations-dir",
-            migrations_dir.to_str().expect("migrations_dir utf8"),
-        ])
-        .env("AFDESK_TOKEN", token)
-        .env("AFDESK_HOME", root)
-        .env("AF_DESK_HOME", root)
-        .env("HOME", fake_host_home)
-        .env("PATH", path_env)
-        .env_remove("AGY_HOME")
-        .stdout(Stdio::piped())
-        .stderr(Stdio::inherit())
-        .spawn()
-        .expect("spawn af-desk-server");
+    let mut cmd = Command::new(bin);
+    cmd.args([
+        "--host",
+        "127.0.0.1",
+        "--port",
+        "0",
+        "--lock-home",
+        lock_dir.to_str().expect("lock_dir utf8"),
+        "--data-dir",
+        data_dir.to_str().expect("data_dir utf8"),
+        "--migrations-dir",
+        migrations_dir.to_str().expect("migrations_dir utf8"),
+    ])
+    .env("AFDESK_TOKEN", token)
+    .env("AFDESK_HOME", root)
+    .env("AF_DESK_HOME", root)
+    .env("HOME", fake_host_home)
+    .env("PATH", path_env)
+    .env_remove("AGY_HOME")
+    .env_remove("GH_TOKEN")
+    .env_remove("GITHUB_TOKEN")
+    .env_remove("AF_STATE_ROOT")
+    .env_remove("AF_BIN")
+    .env_remove("AFDESK_PORT")
+    .env_remove("AFDESK_HOST")
+    .env_remove("AF_DESK_PORT")
+    .env_remove("AF_DESK_HOST")
+    .stdout(Stdio::piped())
+    .stderr(Stdio::inherit());
+    let child = cmd.spawn().expect("spawn af-desk-server");
     let mut guard = ChildGuard(Some(child));
     let stdout = guard
         .0
@@ -352,6 +358,10 @@ fn verify_starter_issues_real_server_journey(
     let submit_count_cb = Arc::clone(&submit_count);
     let opened_sessions: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
     let opened_sessions_cb = Arc::clone(&opened_sessions);
+    let backend_list = Arc::clone(&backend);
+    let caps_list = live_caps.clone();
+    let backend_reval = Arc::clone(&backend);
+    let caps_reval = live_caps.clone();
 
     let modal = cx.new(|cx| {
         let mut m = NewSessionModal::new(
@@ -361,41 +371,25 @@ fn verify_starter_issues_real_server_journey(
             }),
             Arc::new(|| {}),
         );
+        m.state.modal_open = false;
         m.state.reset_for_connection(conn_gen);
         m.set_capabilities(live_caps.clone(), cx);
         let mut meta = HashMap::new();
-        meta.insert(
-            "proj-alpha".to_string(),
-            StarterProjectMeta {
-                is_github: true,
-                archived: false,
-                kill_switch: false,
-            },
-        );
-        meta.insert(
-            "proj-beta".to_string(),
-            StarterProjectMeta {
-                is_github: true,
-                archived: false,
-                kill_switch: false,
-            },
-        );
-        meta.insert(
-            "proj-local".to_string(),
-            StarterProjectMeta {
-                is_github: false,
-                archived: false,
-                kill_switch: false,
-            },
-        );
-        meta.insert(
-            "proj-empty".to_string(),
-            StarterProjectMeta {
-                is_github: true,
-                archived: false,
-                kill_switch: false,
-            },
-        );
+        for (pid, is_gh) in [
+            ("proj-alpha", true),
+            ("proj-beta", true),
+            ("proj-local", false),
+            ("proj-empty", true),
+        ] {
+            meta.insert(
+                pid.to_string(),
+                StarterProjectMeta {
+                    is_github: is_gh,
+                    archived: false,
+                    kill_switch: false,
+                },
+            );
+        }
         m.state.sync_project_meta(meta);
         m.state.sync_options(
             vec![
@@ -418,29 +412,48 @@ fn verify_starter_issues_real_server_journey(
             ],
             vec!["claude".to_string(), "codex".to_string()],
         );
+        m.on_request_starter_issues = Some(Arc::new(move |project_id, request_seq| {
+            let _ = backend_list.load_starter_issues(
+                caps_list.as_ref(),
+                conn_gen,
+                project_id,
+                request_seq,
+            );
+        }));
+        m.on_revalidate_starter_issue = Some(Arc::new(
+            move |project_id, number, expected_repo, for_send, request_seq| {
+                let _ = backend_reval.revalidate_starter_issue(
+                    caps_reval.as_ref(),
+                    StarterIssueRevalidationRequest {
+                        connection: conn_gen,
+                        project_id,
+                        number,
+                        expected_repo,
+                        for_send,
+                        request_seq,
+                    },
+                );
+            },
+        ));
         m.on_open_linked_session = Some(Arc::new(move |sid| {
             opened_sessions_cb.lock().expect("opened").push(sid);
         }));
         m
     });
 
-    let (alpha_pid, alpha_seq) = modal.update(cx, |m, _| {
-        m.state
-            .begin_starter_issues_load()
-            .expect("begin alpha starter load")
-    });
-    assert!(backend.load_starter_issues(live_caps.as_ref(), conn_gen, alpha_pid, alpha_seq));
-    let alpha_res = wait_for_backend_msg(&ui_rx, Duration::from_secs(10), |msg| match msg {
-        BackendMsg::StarterIssuesLoaded {
-            connection,
-            project_id,
-            request_seq,
-            result,
-        } if connection == conn_gen && project_id == "proj-alpha" && request_seq == alpha_seq => {
-            Some(result)
-        }
-        _ => None,
-    })?;
+    modal.update(cx, |m, cx| m.open_modal(cx));
+    let (alpha_seq, alpha_res) =
+        wait_for_backend_msg(&ui_rx, Duration::from_secs(10), |msg| match msg {
+            BackendMsg::StarterIssuesLoaded {
+                connection,
+                project_id,
+                request_seq,
+                result,
+            } if connection == conn_gen && project_id == "proj-alpha" => {
+                Some((request_seq, result))
+            }
+            _ => None,
+        })?;
     let alpha_list = alpha_res
         .map(|boxed| *boxed)
         .map_err(|e| format!("alpha starter-issues failed: {e:?}"))?;
@@ -494,8 +507,21 @@ fn verify_starter_issues_real_server_journey(
         }
         _ => None,
     })?;
+    let preview_payload =
+        preview_res.map_err(|e| format!("preview revalidation failed unexpectedly: {e:?}"))?;
+    if !preview_payload.valid
+        || preview_payload.status != StarterIssueRevalidationStatus::Ok
+        || !preview_payload
+            .item
+            .as_ref()
+            .is_some_and(StarterIssueItem::is_open_state)
+    {
+        return Err(format!(
+            "expected valid open preview payload, got {preview_payload:?}"
+        ));
+    }
     modal.update(cx, |m, cx| {
-        assert!(m.apply_starter_issue_revalidation(&prev_req, preview_res, cx));
+        assert!(m.apply_starter_issue_revalidation(&prev_req, Ok(preview_payload), cx));
         let preview = m
             .state
             .starter_preview_issue
@@ -568,74 +594,142 @@ fn verify_starter_issues_real_server_journey(
     });
     assert_eq!(submit_count.load(Ordering::SeqCst), 0);
 
+    modal.update(cx, |m, cx| m.submit(cx));
+    let (open_seq, open_reval_res) =
+        wait_for_backend_msg(&ui_rx, Duration::from_secs(10), |msg| match msg {
+            BackendMsg::StarterIssueRevalidated {
+                connection,
+                project_id,
+                number,
+                for_send: true,
+                request_seq,
+                result,
+            } if connection == conn_gen && project_id == "proj-alpha" && number == 42 => {
+                Some((request_seq, result.map(|boxed| *boxed)))
+            }
+            _ => None,
+        })?;
+    let open_reval_payload =
+        open_reval_res.map_err(|e| format!("open positive control revalidation failed: {e:?}"))?;
+    assert!(open_reval_payload.is_send_allowed("acme/desk", 42));
+    modal.update(cx, |m, cx| {
+        let req = StarterIssueRevalidationRequest {
+            connection: conn_gen,
+            project_id: "proj-alpha".to_string(),
+            number: 42,
+            expected_repo: Some("acme/desk".to_string()),
+            for_send: true,
+            request_seq: open_seq,
+        };
+        assert!(m.apply_starter_issue_revalidation(&req, Ok(open_reval_payload), cx));
+        m.state.submitting = false;
+    });
+    assert_eq!(
+        submit_count.load(Ordering::SeqCst),
+        1,
+        "positive control: valid open issue must invoke real modal on_submit once"
+    );
+
+    modal.update(cx, |m, cx| {
+        m.submit(cx);
+        m.cancel_and_close(cx);
+    });
+    let (cancelled_seq, cancelled_reval) =
+        wait_for_backend_msg(&ui_rx, Duration::from_secs(10), |msg| match msg {
+            BackendMsg::StarterIssueRevalidated {
+                connection,
+                project_id,
+                number,
+                for_send: true,
+                request_seq,
+                result,
+            } if connection == conn_gen
+                && project_id == "proj-alpha"
+                && number == 42
+                && request_seq > open_seq =>
+            {
+                Some((request_seq, result.map(|boxed| *boxed)))
+            }
+            _ => None,
+        })?;
+    modal.update(cx, |m, cx| {
+        let req = StarterIssueRevalidationRequest {
+            connection: conn_gen,
+            project_id: "proj-alpha".to_string(),
+            number: 42,
+            expected_repo: Some("acme/desk".to_string()),
+            for_send: true,
+            request_seq: cancelled_seq,
+        };
+        assert!(!m.apply_starter_issue_revalidation(&req, cancelled_reval, cx));
+        m.open_modal(cx);
+    });
+    assert_eq!(
+        submit_count.load(Ordering::SeqCst),
+        1,
+        "closing modal while pre-send revalidation is in flight must suppress on_submit"
+    );
+
     run_sqlite(
         &db_path,
         "UPDATE github_issues SET state = 'closed' WHERE project_id = 'proj-alpha' AND number = 42;",
     )?;
-    let (ps_pid, ps_num, ps_repo, ps_seq) =
-        modal.update(cx, |m, _| match m.state.prepare_submit() {
-            StarterSubmitAction::NeedsPreSendRevalidation {
+    modal.update(cx, |m, cx| m.submit(cx));
+    let (closed_seq, closed_reval) =
+        wait_for_backend_msg(&ui_rx, Duration::from_secs(10), |msg| match msg {
+            BackendMsg::StarterIssueRevalidated {
+                connection,
                 project_id,
                 number,
-                expected_repo,
+                for_send: true,
                 request_seq,
-            } => (project_id, number, expected_repo, request_seq),
-            other => panic!("expected NeedsPreSendRevalidation, got {other:?}"),
-        });
-    assert!(backend.revalidate_starter_issue(
-        live_caps.as_ref(),
-        StarterIssueRevalidationRequest {
-            connection: conn_gen,
-            project_id: ps_pid,
-            number: ps_num,
-            expected_repo: Some(ps_repo),
-            for_send: true,
-            request_seq: ps_seq,
-        },
-    ));
-    let closed_reval = wait_for_backend_msg(&ui_rx, Duration::from_secs(10), |msg| match msg {
-        BackendMsg::StarterIssueRevalidated {
-            connection,
-            project_id,
-            number,
-            for_send: true,
-            request_seq,
-            result,
-        } if connection == conn_gen
-            && project_id == "proj-alpha"
-            && number == 42
-            && request_seq == ps_seq =>
-        {
-            Some(result.map(|boxed| *boxed))
-        }
-        _ => None,
-    })?;
+                result,
+            } if connection == conn_gen
+                && project_id == "proj-alpha"
+                && number == 42
+                && request_seq > cancelled_seq =>
+            {
+                Some((request_seq, result.map(|boxed| *boxed)))
+            }
+            _ => None,
+        })?;
     let closed_payload = closed_reval.map_err(|e| format!("closed reval error: {e:?}"))?;
     if closed_payload.valid || closed_payload.status != StarterIssueRevalidationStatus::Closed {
         return Err(format!(
             "expected closed revalidation status, got {closed_payload:?}"
         ));
     }
-    modal.update(cx, |m, _| {
-        let decision = m.state.apply_presend_revalidation(
-            conn_gen,
-            "proj-alpha",
-            42,
-            ps_seq,
-            Ok(closed_payload),
-        );
-        assert!(matches!(
-            decision,
-            StarterPreSendOutcome::BlockedPreservingDraft(_)
-        ));
+    modal.update(cx, |m, cx| {
+        let req = StarterIssueRevalidationRequest {
+            connection: conn_gen,
+            project_id: "proj-alpha".to_string(),
+            number: 42,
+            expected_repo: Some("acme/desk".to_string()),
+            for_send: true,
+            request_seq: closed_seq,
+        };
+        assert!(m.apply_starter_issue_revalidation(&req, Ok(closed_payload), cx));
         assert_eq!(m.state.composer.text(), "#42 재현 경로 정리해줘");
         assert_eq!(m.state.attachments.len(), 1);
-        assert!(m.state.selected_starter_issue.is_none());
+        assert!(
+            m.state
+                .selected_starter_issue
+                .as_ref()
+                .and_then(|r| r.blocked_reason.as_ref())
+                .is_some()
+        );
+        assert!(!m.state.submitting);
+        m.submit(cx);
         assert!(!m.state.submitting);
     });
-    assert_eq!(submit_count.load(Ordering::SeqCst), 0);
+    assert_eq!(
+        submit_count.load(Ordering::SeqCst),
+        1,
+        "closed issue and double-submit retry must remain fail-closed without bypassing revalidation"
+    );
 
     let (stale_pid, stale_seq) = modal.update(cx, |m, _| {
+        m.state.unlink_starter_issue();
         m.state.composer.clear();
         m.state.attachments.clear();
         m.state
@@ -656,7 +750,17 @@ fn verify_starter_issues_real_server_journey(
     let fresh_beta_live = rt
         .block_on(client.list_starter_issues("proj-beta", Some(3)))
         .map_err(|e| format!("beta fetch: {e}"))?;
+    let beta_issue_42 = fresh_beta_live.items[0].clone();
     modal.update(cx, |m, cx| {
+        assert!(m.apply_starter_issues_result(
+            conn_gen,
+            "proj-beta",
+            beta_seq,
+            Ok(fresh_beta_live.clone()),
+            cx
+        ));
+        assert_eq!(m.state.starter_issue_items().len(), 1);
+        assert_eq!(m.state.starter_issue_items()[0].repo, "other/app");
         assert!(!m.apply_starter_issues_result(
             conn_gen,
             "proj-alpha",
@@ -664,16 +768,45 @@ fn verify_starter_issues_real_server_journey(
             Ok(stale_alpha_live),
             cx
         ));
-        assert!(m.apply_starter_issues_result(
-            conn_gen,
-            "proj-beta",
-            beta_seq,
-            Ok(fresh_beta_live),
-            cx
-        ));
         assert_eq!(m.state.starter_issue_items().len(), 1);
         assert_eq!(m.state.starter_issue_items()[0].repo, "other/app");
     });
+
+    modal.update(cx, |m, cx| {
+        assert!(!m.state.starter_issue_items().is_empty());
+        assert!(matches!(
+            m.state
+                .fill_starter_issue_draft("proj-beta", &beta_issue_42),
+            StarterDraftFillOutcome::Filled { .. }
+        ));
+        assert!(m.state.selected_starter_issue.is_some());
+        let old_seq = m.state.starter_list_seq;
+        m.state.reset_for_connection(conn_gen + 1);
+        assert!(m.state.starter_issue_items().is_empty());
+        assert!(
+            m.state
+                .selected_starter_issue
+                .as_ref()
+                .and_then(|r| r.blocked_reason.as_ref())
+                .is_some(),
+            "non-empty draft after host switch must keep issue ref fail-closed"
+        );
+        m.submit(cx);
+        assert!(!m.state.submitting);
+        assert!(!m.apply_starter_issues_result(
+            conn_gen,
+            "proj-beta",
+            old_seq,
+            Ok(fresh_beta_live.clone()),
+            cx
+        ));
+        assert!(m.state.starter_issue_items().is_empty());
+
+        m.state.unlink_starter_issue();
+        m.state.composer.clear();
+        m.state.reset_for_connection(conn_gen);
+    });
+    assert_eq!(submit_count.load(Ordering::SeqCst), 1);
 
     let local_live = rt
         .block_on(client.list_starter_issues("proj-local", Some(3)))
@@ -717,10 +850,29 @@ fn verify_starter_issues_real_server_journey(
     let ro_cfg = DeskConfig::new(base_url.clone(), readonly_tok)
         .map_err(|e| format!("readonly DeskConfig: {e}"))?;
     let ro_client = DeskClient::new(ro_cfg).map_err(|e| format!("readonly DeskClient: {e}"))?;
+    let ro_list = rt
+        .block_on(ro_client.list_starter_issues("proj-beta", Some(3)))
+        .map_err(|e| format!("readonly list positive control must succeed: {e}"))?;
+    assert_eq!(ro_list.status, StarterIssuesStatus::Ok);
+    assert_eq!(ro_list.items.len(), 1);
+    let ro_inspect = rt
+        .block_on(ro_client.revalidate_starter_issue("proj-beta", 42, Some("other/app"), false))
+        .map_err(|e| format!("readonly inspect positive control must succeed: {e}"))?;
+    assert!(ro_inspect.valid);
     let ro_err = rt
         .block_on(ro_client.revalidate_starter_issue("proj-beta", 42, Some("other/app"), true))
         .expect_err("readonly scope must reject forSend=true");
-    let ro_api_err = desk_protocol::StarterIssuesApiError::from_desk_error(&ro_err);
+    match &ro_err {
+        DeskError::HttpStatus { status, .. } => assert_eq!(*status, 403),
+        other => {
+            return Err(format!(
+                "expected HTTP 403 for readonly forSend, got {other:?}"
+            ));
+        }
+    }
+    let ro_api_err = StarterIssuesApiError::from_desk_error(&ro_err);
+    assert_eq!(ro_api_err.status, Some(403));
+    assert_eq!(ro_api_err.code.as_deref(), Some("readonly_scope"));
     assert_eq!(
         ro_api_err.classify(true),
         StarterIssuesErrorKind::ReadOnlyScope
@@ -738,9 +890,6 @@ fn verify_starter_issues_real_server_journey(
             m.state.starter_issue_notice_kind(),
             StarterIssueNoticeKind::Offline
         );
-        m.state.reset_for_connection(conn_gen + 1);
-        assert!(m.state.starter_issue_items().is_empty());
-        assert!(m.state.selected_starter_issue.is_none());
     });
 
     let final_session_count: usize = run_sqlite(&db_path, "SELECT COUNT(*) FROM sessions;")?
@@ -755,7 +904,7 @@ fn verify_starter_issues_real_server_journey(
 
     server.shutdown();
     println!(
-        "starter_issues_real_server_journey: PASSED (live capability, open-linked filtering, read-only preview, #number-only draft, draft+attachment preservation, closed pre-send block, project/host sequence guard, readonly 403, dark+light 900x640+1280x800 layout)"
+        "starter_issues_real_server_journey: PASSED (auto-load on open, live capability, open-linked filtering, read-only preview, #number-only draft, draft+attachment preservation, open positive control submit, cancel-on-close suppression, closed double-submit fail-closed, fresh-before-stale project/host sequence guard, readonly positive inspect + 403 forSend, dark+light 900x640+1280x800 layout)"
     );
     Ok(())
 }

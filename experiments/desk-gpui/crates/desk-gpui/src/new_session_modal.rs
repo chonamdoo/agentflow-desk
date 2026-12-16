@@ -100,6 +100,7 @@ pub struct StarterIssueDraftRef {
     pub repo: String,
     pub number: i64,
     pub host_connection: u64,
+    pub blocked_reason: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -305,15 +306,28 @@ pub fn starter_api_error_block_message_ko(kind: &StarterIssuesErrorKind) -> &'st
     }
 }
 
-fn is_terminal_revalidation_invalidation(status: StarterIssueRevalidationStatus) -> bool {
-    matches!(
-        status,
-        StarterIssueRevalidationStatus::Closed
-            | StarterIssueRevalidationStatus::RepoMismatch
-            | StarterIssueRevalidationStatus::NotFound
-            | StarterIssueRevalidationStatus::NotLinked
-            | StarterIssueRevalidationStatus::Unlinked
-    )
+fn starter_host_changed_block_message_ko() -> &'static str {
+    "연결된 호스트가 바뀌어 이슈 연결을 다시 확인해야 해요. 초안과 첨부는 유지했으니 이슈 연결을 해제해 주세요."
+}
+
+fn starter_list_missing_block_message_ko(status: StarterIssuesStatus) -> &'static str {
+    match status {
+        StarterIssuesStatus::Ok => {
+            "선택한 이슈가 현재 열린 연결 이슈 목록에서 사라졌어요. 초안과 첨부는 유지했으니 이슈 연결을 해제해 주세요."
+        }
+        StarterIssuesStatus::Stale => {
+            starter_revalidation_block_message_ko(StarterIssueRevalidationStatus::Stale)
+        }
+        StarterIssuesStatus::Unlinked => {
+            starter_revalidation_block_message_ko(StarterIssueRevalidationStatus::Unlinked)
+        }
+        StarterIssuesStatus::SyncFailed => {
+            starter_revalidation_block_message_ko(StarterIssueRevalidationStatus::SyncFailed)
+        }
+        StarterIssuesStatus::NeverSynced => {
+            starter_revalidation_block_message_ko(StarterIssueRevalidationStatus::NeverSynced)
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -364,12 +378,16 @@ pub struct NewSessionState {
     pub estop_active: bool,
     pub auth_locked: bool,
     pub readonly_scope: bool,
+    pub server_auth_locked: bool,
+    pub server_readonly_scope: bool,
+    pub modal_open: bool,
     pub starter_hidden: bool,
     pub starter_force_expanded: bool,
     pub starter_guide_open: bool,
     pub starter_list_seq: u64,
     pub starter_detail_seq: u64,
     pub starter_presend_seq: u64,
+    pub starter_loaded_scope: Option<(u64, String)>,
     pub starter_load_state: StarterIssuesLoadState,
     pub starter_preview_issue: Option<StarterIssueItem>,
     pub starter_preview_loading_number: Option<i64>,
@@ -412,12 +430,16 @@ impl Default for NewSessionState {
             estop_active: false,
             auth_locked: false,
             readonly_scope: false,
+            server_auth_locked: false,
+            server_readonly_scope: false,
+            modal_open: true,
             starter_hidden: false,
             starter_force_expanded: false,
             starter_guide_open: false,
             starter_list_seq: 0,
             starter_detail_seq: 0,
             starter_presend_seq: 0,
+            starter_loaded_scope: None,
             starter_load_state: StarterIssuesLoadState::Idle,
             starter_preview_issue: None,
             starter_preview_loading_number: None,
@@ -573,6 +595,7 @@ impl NewSessionState {
         if prev_avail != next_avail {
             self.starter_list_seq = self.starter_list_seq.wrapping_add(1);
             self.starter_detail_seq = self.starter_detail_seq.wrapping_add(1);
+            self.starter_loaded_scope = None;
             self.starter_preview_issue = None;
             self.starter_preview_loading_number = None;
             self.starter_preview_error = None;
@@ -592,12 +615,22 @@ impl NewSessionState {
         auth_locked: bool,
         readonly_scope: bool,
     ) {
+        let was_offline = self.is_offline;
         let blocked_before = self.starter_block_kind();
         self.is_offline = is_offline;
         self.host_mode = host_mode;
         self.estop_active = estop_active;
-        self.auth_locked = auth_locked;
-        self.readonly_scope = readonly_scope;
+        self.auth_locked = auth_locked || self.server_auth_locked;
+        self.readonly_scope = readonly_scope || self.server_readonly_scope;
+        if was_offline && !is_offline {
+            self.starter_loaded_scope = None;
+            if matches!(
+                self.starter_load_state,
+                StarterIssuesLoadState::Failed(StarterIssuesErrorKind::Offline)
+            ) {
+                self.starter_load_state = StarterIssuesLoadState::Idle;
+            }
+        }
         if is_offline || self.starter_block_kind().is_some() {
             self.invalidate_pending_starter_detail();
             if self.starter_block_kind() != blocked_before
@@ -613,16 +646,27 @@ impl NewSessionState {
 
     pub fn reset_for_connection(&mut self, connection: u64) {
         self.host_connection = connection;
+        self.server_auth_locked = false;
+        self.server_readonly_scope = false;
+        self.auth_locked = false;
+        self.readonly_scope = false;
         self.starter_list_seq = self.starter_list_seq.wrapping_add(1);
         self.starter_detail_seq = self.starter_detail_seq.wrapping_add(1);
         self.starter_presend_seq = self.starter_presend_seq.wrapping_add(1);
+        self.starter_loaded_scope = None;
         self.starter_load_state = StarterIssuesLoadState::Idle;
         self.starter_preview_issue = None;
         self.starter_preview_loading_number = None;
         self.starter_preview_error = None;
-        self.selected_starter_issue = None;
+        if self.composer.text().trim().is_empty() && self.attachments.is_empty() {
+            self.selected_starter_issue = None;
+            self.starter_send_block_notice = None;
+        } else if let Some(selected) = self.selected_starter_issue.as_mut() {
+            let msg = starter_host_changed_block_message_ko().to_string();
+            selected.blocked_reason = Some(msg.clone());
+            self.starter_send_block_notice = Some(msg);
+        }
         self.starter_preserve_notice = None;
-        self.starter_send_block_notice = None;
         self.pending_starter_send = None;
         self.submitting = false;
     }
@@ -631,13 +675,22 @@ impl NewSessionState {
         self.starter_list_seq = self.starter_list_seq.wrapping_add(1);
         self.starter_detail_seq = self.starter_detail_seq.wrapping_add(1);
         self.starter_presend_seq = self.starter_presend_seq.wrapping_add(1);
+        self.starter_loaded_scope = None;
         self.starter_load_state = StarterIssuesLoadState::Idle;
         self.starter_preview_issue = None;
         self.starter_preview_loading_number = None;
         self.starter_preview_error = None;
-        self.selected_starter_issue = None;
+        if self.composer.text().trim().is_empty() && self.attachments.is_empty() {
+            self.selected_starter_issue = None;
+            self.starter_send_block_notice = None;
+        } else if let Some(selected) = self.selected_starter_issue.as_mut() {
+            let msg =
+                starter_revalidation_block_message_ko(StarterIssueRevalidationStatus::RepoMismatch)
+                    .to_string();
+            selected.blocked_reason = Some(msg.clone());
+            self.starter_send_block_notice = Some(msg);
+        }
         self.starter_preserve_notice = None;
-        self.starter_send_block_notice = None;
         if self.pending_starter_send.take().is_some() {
             self.submitting = false;
         }
@@ -657,8 +710,46 @@ impl NewSessionState {
 
     pub fn on_composer_edited(&mut self) {
         self.starter_preserve_notice = None;
-        self.starter_send_block_notice = None;
+        if self.composer.text().trim().is_empty() {
+            self.selected_starter_issue = None;
+            self.starter_send_block_notice = None;
+        } else if self
+            .selected_starter_issue
+            .as_ref()
+            .is_none_or(|issue| issue.blocked_reason.is_none())
+        {
+            self.starter_send_block_notice = None;
+        }
         self.invalidate_pending_starter_send();
+    }
+
+    pub fn needs_starter_issues_load(&self) -> bool {
+        if !self.modal_open || self.is_offline || !self.is_starter_issues_capability_available() {
+            return false;
+        }
+        let Some(project_id) = self.selected_project_id.as_ref() else {
+            return false;
+        };
+        let meta = self.selected_project_meta();
+        if meta.archived
+            || meta.kill_switch
+            || matches!(
+                self.starter_block_kind(),
+                Some(StarterBlockKind::AuthLocked)
+            )
+        {
+            return false;
+        }
+        let target_scope = (self.host_connection, project_id.clone());
+        if self.starter_loaded_scope.as_ref() == Some(&target_scope)
+            && matches!(
+                self.starter_load_state,
+                StarterIssuesLoadState::Loading | StarterIssuesLoadState::Loaded(_)
+            )
+        {
+            return false;
+        }
+        true
     }
 
     pub fn is_starter_issues_capability_available(&self) -> bool {
@@ -778,6 +869,7 @@ impl NewSessionState {
             self.starter_load_state = StarterIssuesLoadState::Unsupported;
             return None;
         }
+        self.starter_loaded_scope = Some((self.host_connection, project_id.clone()));
         self.starter_load_state = StarterIssuesLoadState::Loading;
         Some((project_id, self.starter_list_seq))
     }
@@ -797,7 +889,7 @@ impl NewSessionState {
         }
         match result {
             Ok(list) => {
-                if let Some(selected) = self.selected_starter_issue.as_ref()
+                if let Some(selected) = self.selected_starter_issue.as_mut()
                     && (selected.project_id != project_id
                         || list.status != StarterIssuesStatus::Ok
                         || !list.items.iter().any(|item| {
@@ -805,7 +897,13 @@ impl NewSessionState {
                                 && item.repo.eq_ignore_ascii_case(&selected.repo)
                         }))
                 {
-                    self.selected_starter_issue = None;
+                    if self.composer.text().trim().is_empty() && self.attachments.is_empty() {
+                        self.selected_starter_issue = None;
+                    } else {
+                        let msg = starter_list_missing_block_message_ko(list.status).to_string();
+                        selected.blocked_reason = Some(msg.clone());
+                        self.starter_send_block_notice = Some(msg);
+                    }
                 }
                 if let Some(preview) = self.starter_preview_issue.as_ref()
                     && (list.status != StarterIssuesStatus::Ok
@@ -816,11 +914,20 @@ impl NewSessionState {
                 {
                     self.starter_preview_issue = None;
                 }
+                self.starter_loaded_scope = Some((connection, project_id.to_string()));
                 self.starter_load_state = StarterIssuesLoadState::Loaded(list);
             }
             Err(err) => {
                 let kind = err.classify(false);
+                if kind == StarterIssuesErrorKind::Unauthorized {
+                    self.server_auth_locked = true;
+                    self.auth_locked = true;
+                } else if kind == StarterIssuesErrorKind::ReadOnlyScope {
+                    self.server_readonly_scope = true;
+                    self.readonly_scope = true;
+                }
                 self.starter_preview_issue = None;
+                self.starter_loaded_scope = None;
                 self.starter_load_state = if kind == StarterIssuesErrorKind::Unsupported {
                     StarterIssuesLoadState::Unsupported
                 } else {
@@ -1066,6 +1173,7 @@ impl NewSessionState {
             repo: clean_repo.to_string(),
             number: item.number,
             host_connection: self.host_connection,
+            blocked_reason: None,
         };
         self.composer.clear();
         self.composer.replace_text_in_range(None, &draft_text);
@@ -1109,6 +1217,10 @@ impl NewSessionState {
             self.starter_send_block_notice = None;
             return StarterSubmitAction::DirectSubmit(submit);
         };
+        if let Some(reason) = issue_ref.blocked_reason {
+            self.starter_send_block_notice = Some(reason.clone());
+            return StarterSubmitAction::Blocked(reason);
+        }
         if self.is_offline {
             let msg =
                 starter_api_error_block_message_ko(&StarterIssuesErrorKind::Offline).to_string();
@@ -1124,10 +1236,12 @@ impl NewSessionState {
         if issue_ref.host_connection != self.host_connection
             || submit.project_id.as_deref() != Some(issue_ref.project_id.as_str())
         {
-            self.selected_starter_issue = None;
             let msg =
                 starter_revalidation_block_message_ko(StarterIssueRevalidationStatus::RepoMismatch)
                     .to_string();
+            if let Some(selected) = self.selected_starter_issue.as_mut() {
+                selected.blocked_reason = Some(msg.clone());
+            }
             self.starter_send_block_notice = Some(msg.clone());
             return StarterSubmitAction::Blocked(msg);
         }
@@ -1162,6 +1276,10 @@ impl NewSessionState {
         request_seq: u64,
         result: Result<StarterIssueRevalidationResponse, StarterIssuesApiError>,
     ) -> StarterPreSendOutcome {
+        if !self.modal_open {
+            self.invalidate_pending_starter_send();
+            return StarterPreSendOutcome::StaleIgnored;
+        }
         let Some(pending) = self.pending_starter_send.as_ref() else {
             return StarterPreSendOutcome::StaleIgnored;
         };
@@ -1197,10 +1315,10 @@ impl NewSessionState {
                     } else {
                         resp.status
                     };
-                    if is_terminal_revalidation_invalidation(status) {
-                        self.selected_starter_issue = None;
-                    }
                     let msg = starter_revalidation_block_message_ko(status).to_string();
+                    if let Some(selected) = self.selected_starter_issue.as_mut() {
+                        selected.blocked_reason = Some(msg.clone());
+                    }
                     self.starter_send_block_notice = Some(msg.clone());
                     StarterPreSendOutcome::BlockedPreservingDraft(msg)
                 }
@@ -1208,6 +1326,13 @@ impl NewSessionState {
             Err(err) => {
                 self.submitting = false;
                 let kind = err.classify(true);
+                if kind == StarterIssuesErrorKind::Unauthorized {
+                    self.server_auth_locked = true;
+                    self.auth_locked = true;
+                } else if kind == StarterIssuesErrorKind::ReadOnlyScope {
+                    self.server_readonly_scope = true;
+                    self.readonly_scope = true;
+                }
                 let msg = starter_api_error_block_message_ko(&kind).to_string();
                 self.starter_send_block_notice = Some(msg.clone());
                 StarterPreSendOutcome::BlockedPreservingDraft(msg)
@@ -1526,10 +1651,49 @@ impl NewSessionModal {
         }
     }
 
+    pub fn open_modal(&mut self, cx: &mut Context<Self>) {
+        self.state.modal_open = true;
+        self.ensure_starter_issues_loaded(cx);
+        cx.notify();
+    }
+
+    pub fn close_modal_cleanup(&mut self, cx: &mut Context<Self>) {
+        self.state.modal_open = false;
+        self.model_picker_open = false;
+        self.state.invalidate_pending_starter_send();
+        self.state.close_starter_guide();
+        self.state.close_starter_issue_preview();
+        self.state.composer.unmark_text();
+        cx.notify();
+    }
+
+    pub fn cancel_and_close(&mut self, cx: &mut Context<Self>) {
+        self.close_modal_cleanup(cx);
+        (self.on_close)();
+    }
+
     pub fn set_capabilities(&mut self, capabilities: Option<Capabilities>, cx: &mut Context<Self>) {
         if self.state.capabilities != capabilities {
             self.state.set_capabilities(capabilities);
+            self.ensure_starter_issues_loaded(cx);
             cx.notify();
+        }
+    }
+
+    pub fn sync_options_and_refresh(
+        &mut self,
+        projects: Vec<ProjectOption>,
+        providers: Vec<String>,
+        cx: &mut Context<Self>,
+    ) {
+        self.state.sync_options(projects, providers);
+        self.ensure_starter_issues_loaded(cx);
+        cx.notify();
+    }
+
+    pub fn ensure_starter_issues_loaded(&mut self, cx: &mut Context<Self>) {
+        if self.state.needs_starter_issues_load() {
+            self.trigger_starter_issues_load(cx);
         }
     }
 
@@ -1735,7 +1899,10 @@ impl NewSessionModal {
         )
     }
 
-    fn submit(&mut self, cx: &mut Context<Self>) {
+    pub fn submit(&mut self, cx: &mut Context<Self>) {
+        if !self.state.modal_open {
+            return;
+        }
         match self.state.prepare_submit() {
             StarterSubmitAction::None => {}
             StarterSubmitAction::DirectSubmit(payload) => {
@@ -1799,11 +1966,8 @@ impl NewSessionModal {
                     cx.notify();
                     return;
                 }
-                self.state.invalidate_pending_starter_send();
-                self.state.composer.unmark_text();
-                (self.on_close)();
+                self.cancel_and_close(cx);
                 cx.stop_propagation();
-                cx.notify();
             }
             "enter" => {
                 if self.state.composer.is_composing() {
@@ -2847,7 +3011,6 @@ impl Render for NewSessionModal {
         let read_only_guard = self.state.read_only_guard_reason();
         let read_only_unsupported =
             self.model_picker_open && !self.state.selected_provider_supports_read_only();
-        let on_close = self.on_close.clone();
         let block_kind = self.state.starter_block_kind();
         let (action_bg, action_fg) =
             primary_action_style(palette, !submitting && block_kind.is_none());
@@ -2914,7 +3077,9 @@ impl Render for NewSessionModal {
                             .text_size(px(type_scale::legacy::T12))
                             .text_color(rgb(palette.fg3))
                             .cursor_pointer()
-                            .on_click(move |_, _, _| on_close())
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.cancel_and_close(cx);
+                            }))
                             .child("Esc"),
                     ),
             )
@@ -3079,10 +3244,17 @@ impl Render for NewSessionModal {
                                 .text_size(px(type_scale::XS2))
                                 .text_color(rgb(palette.fg2))
                                 .truncate()
-                                .child(format!(
-                                    "#{} 이슈 질문 초안 · 보내기 전에 연결·열림·권한을 다시 확인해요.",
-                                    issue_ref.number
-                                )),
+                                .child(if issue_ref.blocked_reason.is_some() {
+                                    format!(
+                                        "#{} 이슈 연결이 차단되었어요 · 이슈 연결을 해제하거나 내용을 고쳐 주세요.",
+                                        issue_ref.number
+                                    )
+                                } else {
+                                    format!(
+                                        "#{} 이슈 질문 초안 · 보내기 전에 연결·열림·권한을 다시 확인해요.",
+                                        issue_ref.number
+                                    )
+                                }),
                         )
                         .child(
                             div()
@@ -3679,6 +3851,7 @@ mod tests {
                     repo: "acme/desk".to_string(),
                     number: 42,
                     host_connection: 7,
+                    blocked_reason: None,
                 }),
                 auto_send_triggered: false,
             }
@@ -3880,16 +4053,27 @@ mod tests {
             StarterPreSendOutcome::BlockedPreservingDraft(_)
         ));
         assert!(!state.submitting);
-        assert!(state.selected_starter_issue.is_none());
+        assert!(
+            state
+                .selected_starter_issue
+                .as_ref()
+                .and_then(|r| r.blocked_reason.as_ref())
+                .is_some()
+        );
         assert_eq!(state.composer.text(), "#42 재현 경로 정리해줘");
         assert_eq!(state.attachments.len(), 1);
         assert!(state.starter_send_block_notice.is_some());
+        assert!(matches!(
+            state.prepare_submit(),
+            StarterSubmitAction::Blocked(_)
+        ));
 
         state.selected_starter_issue = Some(StarterIssueDraftRef {
             project_id: "proj-a".to_string(),
             repo: "acme/desk".to_string(),
             number: 42,
             host_connection: 3,
+            blocked_reason: None,
         });
         state.sync_runtime_status(true, HostMode::Normal, false, false, false);
         assert!(matches!(
@@ -3913,6 +4097,76 @@ mod tests {
         state.unlink_starter_issue();
         assert!(state.selected_starter_issue.is_none());
         assert_eq!(state.composer.text(), "#42 재현 경로 정리해줘");
+        assert!(matches!(
+            state.prepare_submit(),
+            StarterSubmitAction::DirectSubmit(_)
+        ));
+    }
+
+    #[test]
+    fn starter_close_or_context_switch_keeps_presend_fail_closed_and_blocks_stale_valid_response() {
+        let mut state = NewSessionState {
+            host_connection: 4,
+            ..Default::default()
+        };
+        state.set_capabilities(Some(starter_enabled_caps()));
+        state.sync_options(
+            vec![
+                ProjectOption {
+                    id: "proj-a".to_string(),
+                    name: "Alpha".to_string(),
+                },
+                ProjectOption {
+                    id: "proj-b".to_string(),
+                    name: "Beta".to_string(),
+                },
+            ],
+            vec!["claude".to_string()],
+        );
+        let issue = sample_starter_issue(42, "acme/desk", "Open issue");
+        assert!(matches!(
+            state.fill_starter_issue_draft("proj-a", &issue),
+            StarterDraftFillOutcome::Filled { .. }
+        ));
+        let StarterSubmitAction::NeedsPreSendRevalidation { request_seq, .. } =
+            state.prepare_submit()
+        else {
+            panic!("expected NeedsPreSendRevalidation");
+        };
+        state.modal_open = false;
+        state.invalidate_pending_starter_send();
+        let valid_resp = StarterIssueRevalidationResponse {
+            valid: true,
+            status: StarterIssueRevalidationStatus::Ok,
+            repo: Some("acme/desk".to_string()),
+            number: 42,
+            synced_at: Some("2026-12-16T12:00:00Z".to_string()),
+            stale_after_sec: 900,
+            item: Some(issue.clone()),
+        };
+        assert_eq!(
+            state.apply_presend_revalidation(4, "proj-a", 42, request_seq, Ok(valid_resp)),
+            StarterPreSendOutcome::StaleIgnored
+        );
+        assert!(!state.submitting);
+
+        state.modal_open = true;
+        state.cycle_project();
+        assert!(matches!(
+            state.prepare_submit(),
+            StarterSubmitAction::Blocked(_)
+        ));
+        assert!(matches!(
+            state.prepare_submit(),
+            StarterSubmitAction::Blocked(_)
+        ));
+
+        state.reset_for_connection(5);
+        assert!(matches!(
+            state.prepare_submit(),
+            StarterSubmitAction::Blocked(_)
+        ));
+        state.unlink_starter_issue();
         assert!(matches!(
             state.prepare_submit(),
             StarterSubmitAction::DirectSubmit(_)
