@@ -86,6 +86,10 @@ function isKnownFailedRetryable(slice: SwarmBatchSliceDetail): boolean {
   return slice.retryable && (slice.status === "failed" || slice.status === "withdrawn");
 }
 
+function isSliceRetryEligible(slice: SwarmBatchSliceDetail): boolean {
+  return isKnownFailedRetryable(slice) || (slice.retryable && isUnknownSlice(slice));
+}
+
 function knownFailedRetryRefs(batch: SwarmBatchDetail): string[] {
   return batch.slices
     .filter(isKnownFailedRetryable)
@@ -125,9 +129,11 @@ export function SwarmApproval({ projectId, updatedAt }: { projectId: string; upd
     retry: false,
   });
 
-  const settleBatch = async (batchId: string) => {
+  const settleBatch = async (scopeProjectId: string, batchId: string) => {
+    const queryKey = ["swarm-batches", scopeProjectId] as const;
     try {
-      await cache.invalidateQueries({ queryKey: ["swarm-batches", projectId] });
+      await cache.cancelQueries({ queryKey });
+      await cache.invalidateQueries({ queryKey });
     } finally {
       inFlightBatchesRef.current.delete(batchId);
     }
@@ -137,16 +143,18 @@ export function SwarmApproval({ projectId, updatedAt }: { projectId: string; upd
     networkMode: "always",
     retry: false,
     mutationFn: ({
+      scopeProjectId,
       batchId,
       planSha,
       action,
     }: {
+      scopeProjectId: string;
       batchId: string;
       planSha: string;
       action: "approve" | "reject";
     }) => {
       if (isClientDisconnected()) return Promise.reject(createOfflineApiError(lang));
-      return orchestration.decideBatch(projectId, batchId, planSha, action);
+      return orchestration.decideBatch(scopeProjectId, batchId, planSha, action);
     },
     onSuccess: (result, { action }) => {
       if (result.dispatchError) {
@@ -165,23 +173,25 @@ export function SwarmApproval({ projectId, updatedAt }: { projectId: string; upd
       }
     },
     onError: (error) => toast.error(error.message),
-    onSettled: (_data, _error, { batchId }) => settleBatch(batchId),
+    onSettled: (_data, _error, { scopeProjectId, batchId }) => settleBatch(scopeProjectId, batchId),
   });
 
   const retry = useMutation({
     networkMode: "always",
     retry: false,
     mutationFn: ({
+      scopeProjectId,
       batchId,
       planSha,
       sliceRefs,
     }: {
+      scopeProjectId: string;
       batchId: string;
       planSha: string;
       sliceRefs: readonly string[];
     }) => {
       if (isClientDisconnected()) return Promise.reject(createOfflineApiError(lang));
-      return orchestration.retryBatch(projectId, batchId, planSha, sliceRefs);
+      return orchestration.retryBatch(scopeProjectId, batchId, planSha, sliceRefs);
     },
     onSuccess: (result) => {
       const summary = t("role.swarmRetrySummary", {
@@ -196,7 +206,7 @@ export function SwarmApproval({ projectId, updatedAt }: { projectId: string; upd
       toast.success(summary);
     },
     onError: (error) => toast.error(error.message),
-    onSettled: (_data, _error, { batchId }) => settleBatch(batchId),
+    onSettled: (_data, _error, { scopeProjectId, batchId }) => settleBatch(scopeProjectId, batchId),
   });
 
   const refreshFailed = batchesQuery.isError;
@@ -212,15 +222,24 @@ export function SwarmApproval({ projectId, updatedAt }: { projectId: string; upd
   const handleDecide = (batchId: string, planSha: string, action: "approve" | "reject") => {
     if (!canAct()) return;
     inFlightBatchesRef.current.add(batchId);
-    decide.mutate({ batchId, planSha, action });
+    decide.mutate({ scopeProjectId: projectId, batchId, planSha, action });
   };
 
-  const handleRetry = (batchId: string, planSha: string, sliceRefs: readonly string[]) => {
+  const handleRetry = (batch: SwarmBatchDetail, sliceRefs: readonly string[]) => {
     const refs = sliceRefs.map((ref) => ref.trim());
     if (refs.length === 0 || refs.some((ref) => ref.length === 0)) return;
+    const eligibleRefs = new Set(
+      batch.slices.filter(isSliceRetryEligible).map((slice) => slice.ref.trim()),
+    );
+    if (refs.some((ref) => !eligibleRefs.has(ref))) return;
     if (!canAct()) return;
-    inFlightBatchesRef.current.add(batchId);
-    retry.mutate({ batchId, planSha, sliceRefs: refs });
+    inFlightBatchesRef.current.add(batch.batchId);
+    retry.mutate({
+      scopeProjectId: projectId,
+      batchId: batch.batchId,
+      planSha: batch.planSha,
+      sliceRefs: refs,
+    });
   };
 
   const loadErrorNotice = refreshFailed ? (
@@ -299,6 +318,8 @@ export function SwarmApproval({ projectId, updatedAt }: { projectId: string; upd
               {batch.slices.map((slice) => {
                 const statusMeta = sliceStatusMeta(slice.status);
                 const sliceIsUnknown = isUnknownSlice(slice);
+                const sliceCanRetry =
+                  !isProposed && isSliceRetryEligible(slice) && slice.ref.trim().length > 0;
 
                 return (
                   <li
@@ -328,14 +349,14 @@ export function SwarmApproval({ projectId, updatedAt }: { projectId: string; upd
                           </Badge>
                         )}
                       </div>
-                      {!isProposed && slice.retryable && slice.ref.trim().length > 0 && (
+                      {sliceCanRetry && (
                         <Button
                           size="xs"
                           variant="outline"
                           data-testid={`swarm-slice-retry-${slice.ref}`}
                           aria-label={`${t("role.swarmRetrySlice")} ${slice.ref}`}
                           disabled={isBusy || actionLocked}
-                          onClick={() => handleRetry(batch.batchId, batch.planSha, [slice.ref])}
+                          onClick={() => handleRetry(batch, [slice.ref])}
                         >
                           {t("role.swarmRetrySlice")}
                         </Button>
@@ -413,7 +434,7 @@ export function SwarmApproval({ projectId, updatedAt }: { projectId: string; upd
                   variant="default"
                   data-testid="swarm-batch-retry-failed"
                   disabled={isBusy || actionLocked}
-                  onClick={() => handleRetry(batch.batchId, batch.planSha, bulkRetryRefs)}
+                  onClick={() => handleRetry(batch, bulkRetryRefs)}
                 >
                   {t("role.swarmRetryFailed")}
                 </Button>
