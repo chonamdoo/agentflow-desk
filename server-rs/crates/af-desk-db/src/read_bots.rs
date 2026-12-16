@@ -612,7 +612,12 @@ fn subagent_runtime_uses_subscription_on_conn(
     conn: &Connection,
     canonical_id: &str,
 ) -> Result<bool, DbError> {
-    let cfg = bot_subagent_config_on_conn(conn, canonical_id)?.unwrap_or_default();
+    let raw = bot_flag_on_conn(conn, "bot_subagent_config", canonical_id)?;
+    let parsed = parse_bot_subagent_config_str(raw.as_deref());
+    if raw.is_some() && parsed.is_none() {
+        return Ok(true);
+    }
+    let cfg = parsed.unwrap_or_default();
     if cfg.mode == SUBAGENT_MODE_OFF {
         return Ok(false);
     }

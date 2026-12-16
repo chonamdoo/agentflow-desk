@@ -819,3 +819,82 @@ fn point_8_matches_the_preferred_harness_case_insensitively() {
     drop(db);
     fs::remove_dir_all(dir).expect("cleanup");
 }
+
+#[test]
+fn update_bot_binding_switch_rolls_back_with_rejected_preference() {
+    let (dir, db) = fixture("switch-atomic");
+    db.upsert_provider_binding(
+        "bind-api-2",
+        &json!({
+            "harness": "codex",
+            "model": "gpt-6.2",
+            "authMode": "vault_ref",
+            "vaultRef": "vault:codex_api",
+            "accountId": "acc-api"
+        }),
+    )
+    .expect("second api binding");
+    let generation = db.get_bot("b-open").expect("bot")["bindingGeneration"]
+        .as_i64()
+        .expect("generation");
+    assert_rejected_without_writes(&db, &dir, "binding switch with preference", |db| {
+        db.update_bot(
+            "b-open",
+            &json!({
+                "bindingId": "bind-api-2",
+                "expectedBindingGeneration": generation,
+                "agentHarness": "openai-responses",
+                "accountId": "acc-direct"
+            }),
+        )
+    });
+    assert_eq!(db.get_bot("b-open").expect("bot")["bindingId"], "bind-api");
+    drop(db);
+    fs::remove_dir_all(dir).expect("cleanup");
+}
+
+#[test]
+fn same_value_shared_binding_resave_still_checks_linked_bots() {
+    let (dir, db) = fixture("resave-same");
+    seed_open_channel_binding(&db, "b-direct-binding");
+    assert_rejected_without_writes(&db, &dir, "same value resave", |db| {
+        db.upsert_provider_binding(
+            "bind-direct",
+            &json!({
+                "harness": "codex",
+                "model": "gpt-6.2",
+                "authMode": "vault_ref",
+                "vaultRef": "vault:provider.acc-direct.apiKey",
+                "accountId": "acc-direct"
+            }),
+        )
+    });
+    drop(db);
+    fs::remove_dir_all(dir).expect("cleanup");
+}
+
+#[test]
+fn corrupt_subagent_config_requires_owner_only_chat() {
+    let (dir, db) = fixture("corrupt-subagent");
+    db.with_conn(|conn| {
+        Ok(conn.execute(
+            "UPDATE desk_flags SET value = '{not json' WHERE key = 'bot_subagent_config:b-open'",
+            [],
+        )?)
+    })
+    .map(|changed| assert_eq!(changed, 1, "subagent flag must exist"))
+    .expect("corrupt subagent config");
+    assert!(
+        db.bot_requires_owner_only_chat("b-open").expect("judgment"),
+        "unreadable subagent config must close"
+    );
+    let before = snapshot(&db);
+    assert_code(
+        db.upsert_bot_channel_binding("b-open", CONNECTOR, "owner_chat", false, &json!({})),
+        SUBSCRIPTION_CODE,
+        "open channel binding with corrupt subagent config",
+    );
+    assert_eq!(before, snapshot(&db));
+    drop(db);
+    fs::remove_dir_all(dir).expect("cleanup");
+}
