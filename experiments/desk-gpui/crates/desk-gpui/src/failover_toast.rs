@@ -1,3 +1,5 @@
+use crate::theme::dim;
+use crate::ui_components::render_fill_row;
 use desk_protocol::ProviderFailoverEvent;
 use gpui::{
     FontWeight, Hsla, InteractiveElement, ParentElement, Stateful, Styled, div, prelude::*, px,
@@ -34,7 +36,9 @@ impl FailoverToastState {
                 .unwrap_or_default();
             (
                 "사용량 한도 도달 · 대체 계정 모두 소진됨".to_string(),
-                format!("{from_name} 한도에 도달했으며 전환 가능한 다른 계정이 없습니다{reset_part}"),
+                format!(
+                    "{from_name} 한도에 도달했으며 전환 가능한 다른 계정이 없습니다{reset_part}"
+                ),
                 StatusTone::Needs,
             )
         } else if let Some(to) = &event.to {
@@ -94,7 +98,7 @@ pub fn render_failover_toast(
     div()
         .id("provider-failover-toast")
         .relative()
-        .w(px(360.0))
+        .w(px(dim::legacy::D360))
         .rounded(px(radius::LG))
         .bg(rgb(palette.s3))
         .border_1()
@@ -112,12 +116,7 @@ pub fn render_failover_toast(
                 .justify_between()
                 .gap(px(space::S2_5U))
                 .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap(px(space::S2U))
-                        .min_w_0()
-                        .flex_1()
+                    render_fill_row()
                         .child(icon_svg(IconName::Alert, 15.0, Hsla::from(rgb(tone_hex))))
                         .child(
                             div()

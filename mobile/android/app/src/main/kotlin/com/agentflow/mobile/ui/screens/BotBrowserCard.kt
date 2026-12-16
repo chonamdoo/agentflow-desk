@@ -54,7 +54,9 @@ import com.agentflow.mobile.core.designsystem.components.StatusPill
 import com.agentflow.mobile.core.designsystem.components.innerTopHighlight
 import com.agentflow.mobile.core.designsystem.components.sheetScrollBarrier
 import com.agentflow.mobile.core.designsystem.icons.DsIcons
+import com.agentflow.mobile.core.designsystem.theme.AgentFlowBorder
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowRadius
+import com.agentflow.mobile.core.designsystem.theme.AgentFlowSpacing
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowTokens
 import com.agentflow.mobile.core.model.BotBrowserActivityState
 import com.agentflow.mobile.core.model.BotBrowserCapabilityState
@@ -77,7 +79,7 @@ fun BotBrowserCapabilityRow(
     val tokens = AgentFlowTokens.colors
     Row(
         modifier = modifier.fillMaxWidth(),
-        horizontalArrangement = Arrangement.spacedBy(8.dp),
+        horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u),
         verticalAlignment = Alignment.CenterVertically,
     ) {
         StatusPill(
@@ -129,7 +131,7 @@ fun BotBrowserActivityCard(
         else -> "브라우저 활성" to StatusTone.RUNNING
     }
 
-    Column(modifier = modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+    Column(modifier = modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2_5u)) {
         // Server-authored Authority surface (`s2` + 1px inner top highlight + solid 20% fg hairline, r-lg)
         val authorityShape = RoundedCornerShape(AgentFlowRadius.lg)
         Column(
@@ -142,8 +144,8 @@ fun BotBrowserActivityCard(
                     shape = authorityShape,
                     borderColor = tokens.fg.copy(alpha = 0.20f),
                 )
-                .padding(14.dp),
-            verticalArrangement = Arrangement.spacedBy(10.dp),
+                .padding(AgentFlowSpacing.s3_5u),
+            verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2_5u),
         ) {
             Row(
                 modifier = Modifier.fillMaxWidth(),
@@ -151,7 +153,7 @@ fun BotBrowserActivityCard(
                 verticalAlignment = Alignment.CenterVertically,
             ) {
                 Row(
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
                     Icon(DsIcons.Shield, contentDescription = null, tint = tokens.fg2, modifier = Modifier.size(16.dp))
@@ -172,9 +174,9 @@ fun BotBrowserActivityCard(
                     modifier = Modifier
                         .fillMaxWidth()
                         .background(tokens.sunk, urlShape)
-                        .border(1.dp, tokens.line, urlShape)
-                        .padding(horizontal = 10.dp, vertical = 8.dp),
-                    verticalArrangement = Arrangement.spacedBy(2.dp),
+                        .border(AgentFlowBorder.hairline, tokens.line, urlShape)
+                        .padding(horizontal = AgentFlowSpacing.s2_5u, vertical = AgentFlowSpacing.s2u),
+                    verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s0_5u),
                 ) {
                     if (!displayOrigin.isNullOrBlank()) {
                         Text(
@@ -219,14 +221,14 @@ fun BotBrowserActivityCard(
                     modifier = Modifier
                         .fillMaxWidth()
                         .background(tokens.s1, trailShape)
-                        .border(1.dp, tokens.line, trailShape),
+                        .border(AgentFlowBorder.hairline, tokens.line, trailShape),
                 ) {
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
                             .heightIn(min = 48.dp)
                             .clickable(role = Role.Button) { stepsExpanded = !stepsExpanded }
-                            .padding(horizontal = 12.dp, vertical = 8.dp),
+                            .padding(horizontal = AgentFlowSpacing.s3u, vertical = AgentFlowSpacing.s2u),
                         horizontalArrangement = Arrangement.SpaceBetween,
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
@@ -247,8 +249,8 @@ fun BotBrowserActivityCard(
                     }
                     AnimatedVisibility(visible = stepsExpanded) {
                         Column(
-                            modifier = Modifier.padding(start = 12.dp, end = 12.dp, bottom = 10.dp),
-                            verticalArrangement = Arrangement.spacedBy(6.dp),
+                            modifier = Modifier.padding(start = AgentFlowSpacing.s3u, end = AgentFlowSpacing.s3u, bottom = AgentFlowSpacing.s2_5u),
+                            verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s1_5u),
                         ) {
                             activity.steps.forEach { step ->
                                 Row(
@@ -305,9 +307,9 @@ fun BotBrowserActivityCard(
                     .sheetScrollBarrier()
                     .verticalScroll(rememberScrollState())
                     .navigationBarsPadding()
-                    .padding(horizontal = 20.dp)
-                    .padding(bottom = 32.dp),
-                verticalArrangement = Arrangement.spacedBy(12.dp),
+                    .padding(horizontal = AgentFlowSpacing.s5u)
+                    .padding(bottom = AgentFlowSpacing.s7u),
+                verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s3u),
             ) {
                 Text("브라우저 화면 미리보기", style = MaterialTheme.typography.titleLarge, color = tokens.fg)
                 activity.currentUrl?.let {
@@ -365,7 +367,7 @@ private fun BrowserThumbnailBox(
             .heightIn(min = 120.dp, max = 180.dp)
             .clip(thumbShape)
             .background(tokens.sunk, thumbShape)
-            .border(1.dp, tokens.line, thumbShape)
+            .border(AgentFlowBorder.hairline, tokens.line, thumbShape)
             .clickable(role = Role.Button, onClick = onOpenPreview),
         contentAlignment = Alignment.Center,
     ) {
@@ -383,7 +385,7 @@ private fun BrowserThumbnailBox(
                     text = imageState.message,
                     style = MaterialTheme.typography.labelMedium,
                     color = tokens.fg3,
-                    modifier = Modifier.padding(12.dp),
+                    modifier = Modifier.padding(AgentFlowSpacing.s3u),
                 )
             }
             else -> {
@@ -398,7 +400,7 @@ private fun BrowserThumbnailBox(
             Box(
                 modifier = Modifier
                     .align(Alignment.TopEnd)
-                    .padding(8.dp),
+                    .padding(AgentFlowSpacing.s2u),
             ) {
                 StatusPill("민감 입력 가려짐", StatusTone.SEALED)
             }
@@ -439,8 +441,8 @@ private fun BotBrowserWallCard(
         Column(
             modifier = Modifier
                 .weight(1f)
-                .padding(14.dp),
-            verticalArrangement = Arrangement.spacedBy(8.dp),
+                .padding(AgentFlowSpacing.s3_5u),
+            verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u),
         ) {
             Row(
                 modifier = Modifier.fillMaxWidth(),
@@ -479,7 +481,7 @@ private fun BotBrowserWallCard(
             } else {
                 Row(
                     modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u),
                 ) {
                     PrimaryActionButton(
                         label = BotBrowserWallAlert.FINISH_LABEL_KO,

@@ -64,7 +64,12 @@ import com.agentflow.mobile.core.designsystem.components.SectionLabel
 import com.agentflow.mobile.core.designsystem.components.StatusPill
 import com.agentflow.mobile.core.designsystem.components.innerTopHighlight
 import com.agentflow.mobile.core.designsystem.icons.DsIcons
+import com.agentflow.mobile.core.designsystem.theme.AgentFlowBorder
+import com.agentflow.mobile.core.designsystem.theme.AgentFlowLegacyRadius
+import com.agentflow.mobile.core.designsystem.theme.AgentFlowLegacySpacing
+import com.agentflow.mobile.core.designsystem.theme.AgentFlowLegacyTypeScale
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowRadius
+import com.agentflow.mobile.core.designsystem.theme.AgentFlowSpacing
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowTokens
 import com.agentflow.mobile.core.model.HostProfile
 import com.agentflow.mobile.core.model.PairingPayload
@@ -116,7 +121,7 @@ private val ScopeBlocked = listOf(
 @Composable
 fun StepHeader(step: PairingStep, title: String, subtitle: String? = null) {
     val tokens = AgentFlowTokens.colors
-    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+    Column(verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s1u)) {
         ScreenTitle(title)
         val line = listOfNotNull(step.indexLabel, subtitle).joinToString(" · ")
         if (line.isNotBlank()) {
@@ -152,7 +157,7 @@ fun PairingScreen(
         ) {
             ScreenList(
                 modifier = Modifier.weight(1f),
-                spacing = 10.dp,
+                spacing = AgentFlowSpacing.s2_5u,
                 bottomPadding = 12.dp,
             ) {
                 item { BackHeader(onBack = actions.onClose, label = "뒤로") }
@@ -308,14 +313,14 @@ private fun QrScanner(onScanned: (String) -> Unit) {
         mutableStateOf(ContextCompat.checkSelfPermission(context, Manifest.permission.CAMERA) == PackageManager.PERMISSION_GRANTED)
     }
     val permission = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted = it }
-    val shape = RoundedCornerShape(18.dp)
+    val shape = RoundedCornerShape(AgentFlowLegacyRadius.dp18)
     Box(
         modifier = Modifier
             .fillMaxWidth()
             .aspectRatio(1f)
             .clip(shape)
             .background(tokens.sunk)
-            .border(1.dp, tokens.line2, shape),
+            .border(AgentFlowBorder.hairline, tokens.line2, shape),
         contentAlignment = Alignment.Center,
     ) {
         if (granted) {
@@ -361,9 +366,9 @@ private fun QrScanner(onScanned: (String) -> Unit) {
             AndroidView(factory = { view }, modifier = Modifier.fillMaxWidth().aspectRatio(1f))
         } else {
             Column(
-                modifier = Modifier.padding(24.dp),
+                modifier = Modifier.padding(AgentFlowSpacing.s6u),
                 horizontalAlignment = Alignment.CenterHorizontally,
-                verticalArrangement = Arrangement.spacedBy(12.dp),
+                verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s3u),
             ) {
                 Icon(DsIcons.QrGrid, null, tint = tokens.fg3, modifier = Modifier.size(40.dp))
                 Text("QR을 읽으려면 카메라 권한이 필요합니다.", style = MaterialTheme.typography.bodyMedium, color = tokens.fg2)
@@ -375,7 +380,7 @@ private fun QrScanner(onScanned: (String) -> Unit) {
 
 @Composable
 private fun LinkEntry(state: ConnectionUiState, actions: PairingActions) {
-    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+    Column(verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u)) {
         OutlinedTextField(
             value = state.pairingInput,
             onValueChange = actions.onUpdateInput,
@@ -406,15 +411,15 @@ private fun networkLabel(payload: PairingPayload): String {
 @Composable
 private fun QrSummary(payload: PairingPayload, state: ConnectionUiState, actions: PairingActions, nowMs: Long) {
     val tokens = AgentFlowTokens.colors
-    Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+    Column(verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s3u)) {
         Text(
             payload.primaryBaseUrl,
             style = MaterialTheme.typography.labelLarge.copy(fontFamily = FontFamily.Monospace),
             color = tokens.fg2,
             modifier = Modifier
                 .fillMaxWidth()
-                .background(tokens.sunk, RoundedCornerShape(12.dp))
-                .padding(14.dp),
+                .background(tokens.sunk, RoundedCornerShape(AgentFlowRadius.md))
+                .padding(AgentFlowSpacing.s3_5u),
         )
         DsCard {
             KeyValueRow("호스트", hostOf(payload))
@@ -443,13 +448,13 @@ private fun HostConfirmContent(payload: PairingPayload?, state: ConnectionUiStat
     if (payload == null) return
     val preview = state.hostPreview
     val code = state.pendingPairingConfirmation?.comparisonCode
-    Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+    Column(verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2_5u)) {
         if (code != null) {
             DsCard(contentPadding = 12) {
                 Column(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalAlignment = Alignment.CenterHorizontally,
-                    verticalArrangement = Arrangement.spacedBy(4.dp),
+                    verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s1u),
                 ) {
                     Text("데스크톱에 표시된 코드", style = MaterialTheme.typography.labelMedium, color = tokens.fg4)
                     Text(
@@ -457,7 +462,7 @@ private fun HostConfirmContent(payload: PairingPayload?, state: ConnectionUiStat
                         style = MaterialTheme.typography.displaySmall.copy(
                             fontFamily = FontFamily.Monospace,
                             fontWeight = FontWeight.Bold,
-                            fontSize = 28.sp,
+                            fontSize = AgentFlowLegacyTypeScale.size28,
                             letterSpacing = 4.sp,
                         ),
                         color = tokens.fg,
@@ -505,8 +510,8 @@ private fun HostConfirmActionFooter(
         Column(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(horizontal = 16.dp, vertical = 10.dp),
-            verticalArrangement = Arrangement.spacedBy(8.dp),
+                .padding(horizontal = AgentFlowSpacing.s4u, vertical = AgentFlowSpacing.s2_5u),
+            verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u),
         ) {
             PrimaryActionButton(
                 label = if (hasComparisonCode) "코드가 같습니다" else "주소가 같습니다",
@@ -529,7 +534,7 @@ private fun ManualConnect(state: ConnectionUiState, actions: PairingActions) {
         SecondaryActionButton("주소와 연결 코드로 직접 연결", { open = true }, Modifier.fillMaxWidth())
         return
     }
-    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+    Column(verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u)) {
         SectionLabel("직접 연결")
         OutlinedTextField(state.manualNameInput, actions.onUpdateManualName, label = { Text("이름") }, modifier = Modifier.fillMaxWidth())
         OutlinedTextField(state.manualHostInput, actions.onUpdateManualHost, label = { Text("호스트 주소") }, modifier = Modifier.fillMaxWidth())
@@ -552,7 +557,7 @@ private fun ManualConnect(state: ConnectionUiState, actions: PairingActions) {
 @Composable
 fun PermissionSummaryCard(scope: String?) {
     val tokens = AgentFlowTokens.colors
-    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+    Column(verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u)) {
         DsCard {
             KeyValueRow("권한", PrimaryUiLabels.pairingPermissionKo(scope))
         }
@@ -567,13 +572,13 @@ fun PermissionSummaryCard(scope: String?) {
 @Composable
 fun ScopeBlockedList() {
     val tokens = AgentFlowTokens.colors
-    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+    Column(verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u)) {
         SectionLabel("어느 권한이든 막히는 것")
         DsCard {
             ScopeBlocked.forEachIndexed { idx, (item, status) ->
                 if (idx > 0) HorizontalDivider(color = tokens.line)
                 Row(
-                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2_5u),
                     verticalAlignment = Alignment.CenterVertically,
                     modifier = Modifier.fillMaxWidth(),
                 ) {
@@ -608,9 +613,9 @@ private fun PermissionsStep(
         onDispose { lifecycle.removeObserver(observer) }
     }
 
-    Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+    Column(verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s3u)) {
         DsCard(contentPadding = 16) {
-            Row(horizontalArrangement = Arrangement.spacedBy(14.dp), verticalAlignment = Alignment.CenterVertically) {
+            Row(horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s3_5u), verticalAlignment = Alignment.CenterVertically) {
                 Icon(DsIcons.Fingerprint, null, tint = tokens.fg, modifier = Modifier.size(28.dp))
                 Column {
                     Text("지문 인증", style = MaterialTheme.typography.titleMedium, color = tokens.fg)
@@ -647,7 +652,7 @@ private fun PermissionsStep(
             }
         }
         DsCard(contentPadding = 16) {
-            Row(horizontalArrangement = Arrangement.spacedBy(14.dp), verticalAlignment = Alignment.CenterVertically) {
+            Row(horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s3_5u), verticalAlignment = Alignment.CenterVertically) {
                 Icon(DsIcons.Bell, null, tint = tokens.fg2, modifier = Modifier.size(28.dp))
                 Column {
                     Text("알림", style = MaterialTheme.typography.titleMedium, color = tokens.fg)
@@ -666,7 +671,7 @@ private fun PermissionsStep(
             }
         }
         DsCard(contentPadding = 16) {
-            Row(horizontalArrangement = Arrangement.spacedBy(14.dp), verticalAlignment = Alignment.Top) {
+            Row(horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s3_5u), verticalAlignment = Alignment.Top) {
                 Icon(DsIcons.Lock, null, tint = tokens.fg3, modifier = Modifier.size(20.dp))
                 Column {
                     Text("기기 키", style = MaterialTheme.typography.titleMedium, color = tokens.fg)
@@ -678,7 +683,7 @@ private fun PermissionsStep(
                 }
             }
             HorizontalDivider(color = tokens.line)
-            Row(horizontalArrangement = Arrangement.spacedBy(14.dp), verticalAlignment = Alignment.Top) {
+            Row(horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s3_5u), verticalAlignment = Alignment.Top) {
                 Icon(DsIcons.CheckCircle, null, tint = tokens.fg3, modifier = Modifier.size(20.dp))
                 Column {
                     Text("권한", style = MaterialTheme.typography.titleMedium, color = tokens.fg)
@@ -701,7 +706,7 @@ private fun PairedHeader(
 ) {
     val tokens = AgentFlowTokens.colors
     val cardShape = RoundedCornerShape(AgentFlowRadius.lg)
-    Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+    Column(verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s3u)) {
         ScreenTitle("연결됨")
         Row(
             modifier = Modifier
@@ -714,12 +719,12 @@ private fun PairedHeader(
                     shape = cardShape,
                     borderColor = tokens.done.copy(alpha = 0.38f),
                 )
-                .padding(15.dp),
-            horizontalArrangement = Arrangement.spacedBy(12.dp),
+                .padding(AgentFlowLegacySpacing.dp15),
+            horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s3u),
             verticalAlignment = Alignment.CenterVertically,
         ) {
             Icon(DsIcons.CheckCircle, contentDescription = null, tint = tokens.done, modifier = Modifier.size(24.dp))
-            Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(3.dp)) {
+            Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(AgentFlowLegacySpacing.dp3)) {
                 Text(
                     host?.let { "${hostLabel(it)}에 연결됐습니다" } ?: "연결됐습니다",
                     style = MaterialTheme.typography.titleMedium,

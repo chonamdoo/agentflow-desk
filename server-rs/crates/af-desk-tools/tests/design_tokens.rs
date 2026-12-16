@@ -644,7 +644,22 @@ fn build_valid_android_wiring(bundle: &af_desk_tools::design_tokens::DesignToken
             "    val {s}Size = GeneratedAgentFlowTypeScale.{s}Size\n    val {s}LineHeight = GeneratedAgentFlowTypeScale.{s}LineHeight\n"
         ));
     }
-    out.push_str("}\n");
+    out.push_str("}\nprivate val AgentFlowTypography = Typography(\n");
+    for (sym, role) in [
+        ("hero", "displayLarge"),
+        ("display", "displaySmall"),
+        ("h2", "headlineSmall"),
+        ("title", "titleMedium"),
+        ("body", "bodyLarge"),
+        ("ui", "labelLarge"),
+        ("xs2", "labelMedium"),
+        ("xs3", "labelSmall"),
+    ] {
+        out.push_str(&format!(
+            "    {role} = TextStyle(fontSize = GeneratedAgentFlowTypeScale.{sym}Size, lineHeight = GeneratedAgentFlowTypeScale.{sym}LineHeight, letterSpacing = (-0.3).sp),\n"
+        ));
+    }
+    out.push_str(")\n");
     for (name, gen_ref) in [
         ("AgentFlowDarkColors", "GeneratedAgentFlowDarkColors"),
         ("AgentFlowLightColors", "GeneratedAgentFlowLightColors"),
@@ -699,6 +714,13 @@ fn build_valid_ios_wiring(bundle: &af_desk_tools::design_tokens::DesignTokensBun
         let s = &token.symbols.swift;
         out.push_str(&format!(
             "    public static let {s}: CGFloat = GeneratedAgentFlowComponentSize.{s}\n"
+        ));
+    }
+    out.push_str("}\npublic enum AgentFlowTypeSize {\n");
+    for token in &bundle.primitives.typography {
+        let s = &token.symbols.swift;
+        out.push_str(&format!(
+            "    public static let {s}: CGFloat = GeneratedAgentFlowTypeSize.{s}\n"
         ));
     }
     out.push_str("}\npublic enum AgentFlowFont {\n");
@@ -977,4 +999,113 @@ fn terminal_palette_is_desktop_only_ordered_and_rejects_raw_gpui_ansi() {
             .any(|d| d.kind == TokenDriftKind::WiringDrift && d.detail.contains("ansi_16")),
         "raw ansi_16 must be rejected: {drift:?}"
     );
+}
+
+#[test]
+fn mobile_type_wrappers_and_material_roles_are_checked_independently() {
+    let root = repo_root();
+    let tmp = TempDir::new().expect("tempdir");
+    seed_sources(&root, tmp.path());
+    let bundle = load_bundle(
+        &tmp.path().join(COLORS_SOURCE_REL),
+        &tmp.path().join(PRIMITIVES_SOURCE_REL),
+    )
+    .expect("load bundle");
+    write_design_tokens(tmp.path(), &bundle, &TokenTarget::ALL).expect("write all");
+    let android = build_valid_android_wiring(&bundle);
+    let ios = build_valid_ios_wiring(&bundle);
+    let android_path = tmp.path().join(ANDROID_WIRING_REL);
+    let ios_path = tmp.path().join(IOS_WIRING_REL);
+    for p in [&android_path, &ios_path] {
+        fs::create_dir_all(p.parent().expect("parent")).expect("mkdir");
+    }
+    let opts = CheckOptions {
+        strict_wiring: true,
+        check_wiring: true,
+    };
+    let targets = [TokenTarget::Android, TokenTarget::Ios];
+    let run = |android_body: &str, ios_body: &str| {
+        fs::write(&android_path, android_body).expect("write android");
+        fs::write(&ios_path, ios_body).expect("write ios");
+        check_design_tokens(tmp.path(), &bundle, &targets, opts).expect("check")
+    };
+    let clean = run(&android, &ios);
+    assert!(
+        clean.is_empty(),
+        "complete type wiring must pass: {clean:?}"
+    );
+
+    let reordered = android.replacen(
+        "bodyLarge = TextStyle(fontSize = GeneratedAgentFlowTypeScale.bodySize, lineHeight = GeneratedAgentFlowTypeScale.bodyLineHeight, letterSpacing = (-0.3).sp)",
+        "bodyLarge = TextStyle(letterSpacing = (-0.32).sp, fontWeight = FontWeight(500), lineHeight = GeneratedAgentFlowTypeScale.bodyLineHeight, fontSize = GeneratedAgentFlowTypeScale.bodySize)",
+        1,
+    );
+    assert_ne!(reordered, android, "reorder mutation applied");
+    let reordered_drift = run(&reordered, &ios);
+    assert!(
+        reordered_drift.is_empty(),
+        "nested arguments before fontSize must pass: {reordered_drift:?}"
+    );
+
+    let cases = [
+        (
+            android.replacen(
+                "bodyLarge = TextStyle(fontSize = GeneratedAgentFlowTypeScale.bodySize,",
+                "bodyLarge = TextStyle(fontSize = GeneratedAgentFlowTypeScale.bodySize * 2,",
+                1,
+            ),
+            ios.clone(),
+            "AgentFlowTypography.bodyLarge",
+        ),
+        (
+            android.replacen(
+                "bodyLarge = TextStyle(fontSize = GeneratedAgentFlowTypeScale.bodySize",
+                "bodyLarge = TextStyle(fontSize = 17.sp",
+                1,
+            ),
+            ios.clone(),
+            "AgentFlowTypography.bodyLarge",
+        ),
+        (
+            android.replacen(
+                "bodyLarge = TextStyle(fontSize = GeneratedAgentFlowTypeScale.bodySize, lineHeight = GeneratedAgentFlowTypeScale.bodyLineHeight",
+                "bodyLarge = TextStyle(fontSize = GeneratedAgentFlowTypeScale.titleSize, lineHeight = GeneratedAgentFlowTypeScale.titleLineHeight",
+                1,
+            ),
+            ios.clone(),
+            "AgentFlowTypography.bodyLarge",
+        ),
+        (
+            android.replacen(
+                "val bodySize = GeneratedAgentFlowTypeScale.bodySize",
+                "val bodySize = 17.sp",
+                1,
+            ),
+            ios.clone(),
+            "AgentFlowTypeScale.bodySize",
+        ),
+        (
+            android.clone(),
+            ios.replacen(
+                "public static let body: CGFloat = GeneratedAgentFlowTypeSize.body",
+                "public static let body: CGFloat = 17",
+                1,
+            ),
+            "AgentFlowTypeSize.body",
+        ),
+    ];
+    for (android_body, ios_body, needle) in cases {
+        assert_ne!(
+            (&android_body, &ios_body),
+            (&android, &ios),
+            "{needle} mutation applied"
+        );
+        let drift = run(&android_body, &ios_body);
+        assert!(
+            drift
+                .iter()
+                .any(|d| d.kind == TokenDriftKind::WiringDrift && d.detail.contains(needle)),
+            "expected drift for {needle}: {drift:?}"
+        );
+    }
 }

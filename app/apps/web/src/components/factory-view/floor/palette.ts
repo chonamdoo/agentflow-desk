@@ -61,7 +61,7 @@ export function readPalette(
   const primary = token(style, "--primary", ok(0.66, 0.165, 58));
   const chart2 = token(style, "--chart-2", ok(0.6, 0.13, 230));
   const chart3 = token(style, "--chart-3", ok(0.62, 0.14, 155));
-  const chart4 = token(style, "--chart-4", ok(0.6, 0.17, 300));
+  const chart4 = token(style, "--chart-4", ok(0.6, 0.09, 245));
   return {
     dark,
     floor: dark ? ok(0.3, 0.008, 264) : ok(0.93, 0.006, 80),

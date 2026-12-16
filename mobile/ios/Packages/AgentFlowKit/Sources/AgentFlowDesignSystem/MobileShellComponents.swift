@@ -23,11 +23,11 @@ public struct AgentFlowCircleIconButton: View {
         let palette = AgentFlowPalette.resolved(for: colorScheme)
         let button = Button(action: action) {
             Image(systemName: systemName)
-                .font(.system(size: 18, weight: .medium))
+                .font(.system(size: AgentFlowLegacyTypeSize.v18, weight: .medium))
                 .foregroundStyle(palette.fg)
                 .frame(width: 44, height: 44)
                 .background(Circle().fill(palette.s1))
-                .overlay(Circle().strokeBorder(palette.line, lineWidth: 1))
+                .overlay(Circle().strokeBorder(palette.line, lineWidth: AgentFlowBorder.hairline))
                 .contentShape(Circle())
         }
         .buttonStyle(TactilePillButtonStyle())
@@ -64,11 +64,11 @@ public struct AgentFlowMobileHeader<Leading: View, Trailing: View>: View {
 
     public var body: some View {
         let palette = AgentFlowPalette.resolved(for: colorScheme)
-        HStack(spacing: 6) {
+        HStack(spacing: AgentFlowSpace.u1_5) {
             leading
                 .frame(minWidth: 44, alignment: .leading)
             Spacer(minLength: 0)
-            VStack(spacing: 4) {
+            VStack(spacing: AgentFlowSpace.u1) {
                 Text(title)
                     .font(AgentFlowFont.title.weight(.bold))
                     .foregroundStyle(palette.fg)
@@ -116,7 +116,7 @@ public struct AgentFlowGroupedBox<Content: View>: View {
         .frame(maxWidth: .infinity, alignment: .leading)
         .background(shape.fill(palette.s1))
         .clipShape(shape)
-        .overlay(shape.strokeBorder(palette.line, lineWidth: 1))
+        .overlay(shape.strokeBorder(palette.line, lineWidth: AgentFlowBorder.hairline))
     }
 }
 

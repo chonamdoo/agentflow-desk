@@ -1,3 +1,4 @@
+use crate::ui_components::render_row_between;
 use std::collections::HashMap;
 use std::ops::Range;
 use std::sync::Arc;
@@ -129,23 +130,17 @@ pub fn render_bot_slash_skill_popup(
             .filter(|v| !v.is_empty())
             .map(|v| format!("v{v}"));
 
-        let mut top_row = div()
-            .w_full()
-            .flex()
-            .items_center()
-            .justify_between()
-            .gap(px(space::S2U))
-            .child(
-                div()
-                    .min_w_0()
-                    .flex_1()
-                    .truncate()
-                    .font_family(MONO_FONT_FAMILY)
-                    .text_size(px(type_scale::UI))
-                    .font_weight(FontWeight::BOLD)
-                    .text_color(rgb(palette.fg))
-                    .child(slash_label),
-            );
+        let mut top_row = render_row_between().child(
+            div()
+                .min_w_0()
+                .flex_1()
+                .truncate()
+                .font_family(MONO_FONT_FAMILY)
+                .text_size(px(type_scale::UI))
+                .font_weight(FontWeight::BOLD)
+                .text_color(rgb(palette.fg))
+                .child(slash_label),
+        );
         if let Some(ver) = version_badge {
             top_row = top_row.child(render_mono_tag_chip(ver, palette));
         }

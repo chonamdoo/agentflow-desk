@@ -1,3 +1,4 @@
+use crate::theme::dim;
 use std::cell::RefCell;
 use std::rc::Rc;
 
@@ -228,7 +229,7 @@ pub fn render_project_header_tab_bar(
             let branch_probe = probe.clone();
             d.child(
                 div()
-                    .max_w(px(140.0))
+                    .max_w(px(dim::legacy::D140))
                     .overflow_hidden()
                     .line_clamp(1)
                     .text_ellipsis()

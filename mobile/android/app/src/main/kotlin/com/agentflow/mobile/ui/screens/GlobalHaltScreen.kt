@@ -30,7 +30,9 @@ import com.agentflow.mobile.core.designsystem.components.SecondaryActionButton
 import com.agentflow.mobile.core.designsystem.components.StatusPill
 import com.agentflow.mobile.core.designsystem.components.innerTopHighlight
 import com.agentflow.mobile.core.designsystem.icons.DsIcons
+import com.agentflow.mobile.core.designsystem.theme.AgentFlowLegacySpacing
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowRadius
+import com.agentflow.mobile.core.designsystem.theme.AgentFlowSpacing
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowTokens
 import com.agentflow.mobile.core.model.BotCharacterState
 import com.agentflow.mobile.core.model.StatusTone
@@ -72,11 +74,11 @@ fun GlobalHaltScreen(
                             shape = activeShape,
                             borderColor = tokens.failed.copy(alpha = 0.46f),
                         )
-                        .padding(15.dp),
-                    verticalArrangement = Arrangement.spacedBy(8.dp),
+                        .padding(AgentFlowLegacySpacing.dp15),
+                    verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u),
                 ) {
                     Row(
-                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s2u),
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
                         Icon(
@@ -111,7 +113,7 @@ fun GlobalHaltScreen(
             Column(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalAlignment = Alignment.CenterHorizontally,
-                verticalArrangement = Arrangement.spacedBy(12.dp),
+                verticalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s3u),
             ) {
                 BotAvatar(
                     seed = "agentflow-halt",

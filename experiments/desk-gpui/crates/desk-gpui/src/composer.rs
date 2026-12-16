@@ -1,3 +1,4 @@
+use crate::theme::dim;
 use std::borrow::Cow;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
@@ -14,7 +15,7 @@ use unicode_width::UnicodeWidthChar;
 
 use crate::icons::{IconName, icon_svg};
 use crate::ime::{offset_from_utf16, utf16_len};
-use crate::theme::{ThemePalette, radius, space, type_scale};
+use crate::theme::{ThemePalette, border, radius, space, type_scale};
 
 pub const CURSOR_BLINK_INTERVAL: Duration = Duration::from_millis(530);
 pub const COMPOSER_MAX_HEIGHT_PX: f32 = 160.0;
@@ -868,7 +869,8 @@ pub fn hit_test_wrapped_lines(
         let height = line.size(line_height).height.max(line_height);
         if position.y < y + height {
             let rel_x = (position.x - origin_x).max(px(0.0));
-            let rel_y = (position.y - y).clamp(px(0.0), (height - px(1.0)).max(px(0.0)));
+            let rel_y =
+                (position.y - y).clamp(px(0.0), (height - px(space::legacy::PX1)).max(px(0.0)));
             let local = line
                 .closest_index_for_position(gpui::point(rel_x, rel_y), line_height)
                 .unwrap_or_else(|ix| ix);
@@ -902,7 +904,7 @@ pub fn visual_vertical_move_utf8(
         gpui::point(origin_x, start_y),
         line_height,
     );
-    if delta_rows < 0 && caret.y <= start_y + px(1.0) {
+    if delta_rows < 0 && caret.y <= start_y + px(space::legacy::PX1) {
         return Some(0);
     }
     let target_y = caret.y + line_height * (delta_rows as f32) + line_height * 0.5;
@@ -974,7 +976,7 @@ pub fn build_composer_text_runs(
             background_color: Some(rgba(palette.ime_bg).into()),
             underline: Some(UnderlineStyle {
                 color: Some(rgb(palette.term_cursor).into()),
-                thickness: px(2.0),
+                thickness: px(border::THICK),
                 wavy: false,
             }),
             strikethrough: None,
@@ -1016,7 +1018,7 @@ pub fn compute_wrapped_caret(
     if lines.is_empty() {
         let (row, col) = compute_soft_wrapped_caret_coords(text, cursor_utf8, 48);
         return gpui::point(
-            origin.x + px((col as f32) * 7.5),
+            origin.x + px((col as f32) * type_scale::MONO_ADVANCE),
             origin.y + line_height * (row as f32),
         );
     }
@@ -1068,7 +1070,7 @@ pub fn paint_wrapped_selection(
     for (segment, line) in text.split('\n').zip(lines.iter()) {
         let seg_end = byte_offset + segment.len();
         let line_sz = line.size(line_height);
-        let max_line_w = line_sz.width.min(wrap_width).max(px(4.0));
+        let max_line_w = line_sz.width.min(wrap_width).max(px(space::S1U));
 
         if sel_end >= byte_offset && sel_start <= seg_end {
             let local_start = sel_start.saturating_sub(byte_offset).min(line.len());
@@ -1086,7 +1088,7 @@ pub fn paint_wrapped_selection(
                 let row_end = (f32::from(p1.y) / f32::from(line_height).max(1.0)).round() as usize;
 
                 if row_start == row_end {
-                    let w = (p1.x - p0.x).max(px(4.0));
+                    let w = (p1.x - p0.x).max(px(space::S1U));
                     window.paint_quad(gpui::fill(
                         Bounds::new(gpui::point(origin_x + p0.x, y + p0.y), size(w, line_height)),
                         color,
@@ -1101,7 +1103,7 @@ pub fn paint_wrapped_selection(
                         } else {
                             (px(0.0), max_line_w)
                         };
-                        let w = (x1 - x0).max(px(4.0));
+                        let w = (x1 - x0).max(px(space::S1U));
                         window.paint_quad(gpui::fill(
                             Bounds::new(gpui::point(origin_x + x0, row_y), size(w, line_height)),
                             color,
@@ -1110,7 +1112,10 @@ pub fn paint_wrapped_selection(
                 }
             } else if segment.is_empty() && sel_start <= byte_offset && sel_end > seg_end {
                 window.paint_quad(gpui::fill(
-                    Bounds::new(gpui::point(origin_x, y), size(px(6.0), line_height)),
+                    Bounds::new(
+                        gpui::point(origin_x, y),
+                        size(px(space::S1_5U), line_height),
+                    ),
                     color,
                 ));
             }
@@ -1964,7 +1969,7 @@ pub fn render_attachment_chips(
         let mut pill = div()
             .id((id_prefix, idx))
             .min_w(px(crate::theme::space::S8U))
-            .max_w(px(260.0))
+            .max_w(px(dim::legacy::D260))
             .overflow_hidden()
             .px(px(space::S2U))
             .py(px(space::legacy::PX4_5))
@@ -2002,7 +2007,7 @@ pub fn render_attachment_chips(
                 div()
                     .id(ElementId::Name(format!("{id_prefix}-rm-{idx}").into()))
                     .flex_shrink_0()
-                    .size(px(18.0))
+                    .size(px(space::legacy::PX18))
                     .rounded(px(radius::XS))
                     .hover(|s| s.bg(rgb(palette.s3)))
                     .flex()

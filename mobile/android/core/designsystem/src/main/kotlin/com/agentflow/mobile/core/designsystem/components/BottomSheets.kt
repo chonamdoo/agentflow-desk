@@ -50,7 +50,7 @@ fun AgentFlowModalBottomSheet(
         BottomSheetDefaults.DragHandle(
             width = 38.dp,
             height = 4.dp,
-            shape = RoundedCornerShape(8.dp),
+            shape = RoundedCornerShape(AgentFlowRadius.sm),
             color = bottomSheetDragHandleColor(AgentFlowTokens.colors),
         )
     },

@@ -1429,7 +1429,7 @@ fun AgentFlowAppShell(
                     onDismiss = settingsViewModel::dismissFailoverToast,
                     modifier = Modifier
                         .align(Alignment.TopCenter)
-                        .padding(16.dp),
+                        .padding(AgentFlowSpacing.s4u),
                 )
             }
             }

@@ -46,6 +46,8 @@ import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.launch
 import com.agentflow.mobile.core.designsystem.components.BotCharacter
+import com.agentflow.mobile.core.designsystem.theme.AgentFlowBorder
+import com.agentflow.mobile.core.designsystem.theme.AgentFlowLegacySpacing
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowSpacing
 import com.agentflow.mobile.core.designsystem.theme.AgentFlowTokens
 import com.agentflow.mobile.core.model.BotCharacterState
@@ -153,7 +155,7 @@ fun ChatScreenList(
             applyImePadding = false,
         ) {
             content()
-            item(key = "chat-end") { Spacer(Modifier.height(1.dp)) }
+            item(key = "chat-end") { Spacer(Modifier.height(AgentFlowLegacySpacing.dp1)) }
         }
         if (showJumpToBottom) {
             Spacer(
@@ -167,7 +169,7 @@ fun ChatScreenList(
                     .size(jumpSize)
                     .clip(CircleShape)
                     .background(tokens.s2, CircleShape)
-                    .border(1.dp, tokens.line2, CircleShape)
+                    .border(AgentFlowBorder.hairline, tokens.line2, CircleShape)
                     .clickable(role = Role.Button, onClickLabel = "맨 아래로 이동") {
                         follow.requestFollow()
                         val last = state.layoutInfo.totalItemsCount - 1
