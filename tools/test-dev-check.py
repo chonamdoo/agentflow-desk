@@ -88,8 +88,8 @@ class BuildChecks(unittest.TestCase):
         for task, args in [("server", ["--", "--nocapture"]), ("ios", ["--parallel", "--filter", "Foo"]),
                            ("web", ["--help"]), ("android", ["--wait", "7"])]:
             with self.subTest(task=task), patch.object(sys, "argv", ["dev-check", task, *args]):
-                with patch.dict(API, run=lambda *values: values):
-                    self.assertEqual(API["main"](), (task, args, 1800, False))
+                with patch.dict(API, run=lambda *values, force: (*values, force)):
+                    self.assertEqual(API["main"](), (task, args, 1800, False, False))
 
     def test_full_server_suite_cannot_enter_parallel_lane(self):
         for args in [[], ["--workspace", "--lib"], ["--all", "--test", "a"], ["--all-targets", "--lib"], ["--", "--test"]]:
@@ -101,8 +101,8 @@ class BuildChecks(unittest.TestCase):
     def test_parallel_named_test_argument(self):
         args = ["--test=room_summary_e2e", "--", "--nocapture"]
         with patch.object(sys, "argv", ["dev-check", "--parallel", "server", *args]):
-            with patch.dict(API, run=lambda *values: values):
-                self.assertEqual(API["main"](), ("server", args, 1800, True))
+            with patch.dict(API, run=lambda *values, force: (*values, force)):
+                self.assertEqual(API["main"](), ("server", args, 1800, True, False))
 
     def test_child_cannot_leak_a_lock_to_a_daemon(self):
         child = """
@@ -236,6 +236,200 @@ for fd in os.listdir("/dev/fd"):
         with contextlib.ExitStack() as stack, self.assertRaises(OSError):
             self.enter(stack, "client")
         self.assertEqual(target.read_text(), "kept")
+
+
+def git(root, *args):
+    subprocess.run(["git", "-C", str(root), "-c", "user.name=t", "-c", "user.email=t@t",
+                    "-c", "commit.gpgsign=false", *args], check=True, capture_output=True)
+
+
+class ChangeSelection(unittest.TestCase):
+    def test_web_change_runs_web_and_repo_wide_server_gates_only(self):
+        self.assertEqual(API["select"](["app/apps/web/src/main.tsx"]), ["web", "server"])
+
+    def test_server_change_skips_web(self):
+        self.assertEqual(API["select"](["server-rs/crates/af-protocol/src/lib.rs"]),
+                         ["ios", "android", "gpui", "server"])
+
+    def test_shared_fixture_and_unowned_paths(self):
+        self.assertEqual(API["select"](["design/tokens/colors.json"]), ["web", "ios", "android", "gpui", "server"])
+        self.assertEqual(API["select"](["mobile/android/app/build.gradle.kts"]), ["android", "server"])
+        self.assertEqual(API["select"](["appendix.md", "tools/dev-check.py"]), ["server"])
+        self.assertEqual(API["select"]([]), [])
+
+    def test_changed_files_cover_commits_worktree_untracked_and_renames(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            (root / "app").mkdir()
+            (root / "server-rs").mkdir()
+            (root / "app" / "a.ts").write_text("a")
+            (root / "server-rs" / "b.rs").write_text("b")
+            git(root, "init", "-q", "-b", "main")
+            git(root, "add", "-A")
+            git(root, "commit", "-q", "-m", "base")
+            git(root, "checkout", "-q", "-b", "topic")
+            git(root, "mv", "server-rs/b.rs", "app/b.rs")
+            git(root, "commit", "-q", "-m", "move")
+            (root / "app" / "a.ts").write_text("changed")
+            (root / "docs").mkdir()
+            (root / "docs" / "new.md").write_text("n")
+            with patch.dict(API, ROOT=root):
+                files = API["changed_files"]("main")
+            self.assertEqual(sorted(files), ["app/a.ts", "app/b.rs", "docs/new.md", "server-rs/b.rs"])
+
+    def test_changed_mode_runs_selected_suites_in_order_and_stops_at_first_failure(self):
+        calls = []
+
+        def fake(task, args, wait, parallel, force):
+            calls.append((task, args, wait, parallel, force))
+            return 3 if task == "android" else 0
+
+        output = io.StringIO()
+        files = ["mobile/android/x.kt", "app/x.ts"]
+        with patch.object(sys, "argv", ["dev-check", "--wait", "9", "changed", "main"]):
+            with patch.dict(API, run=fake, changed_files=lambda base: files), contextlib.redirect_stderr(output):
+                self.assertEqual(API["main"](), 3)
+        self.assertEqual(calls, [("web", [], 9, False, False), ("android", [], 9, False, False)])
+        plan = json.loads(output.getvalue().splitlines()[0])
+        self.assertEqual(plan["tasks"], ["web", "android", "server"])
+        self.assertEqual(plan["files"], 2)
+        self.assertNotIn("main", output.getvalue())
+
+    def test_changed_mode_rejects_parallel_lane_and_extra_arguments(self):
+        for argv in [["--parallel", "changed"], ["changed", "a", "b"]]:
+            with patch.object(sys, "argv", ["dev-check", *argv]):
+                with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as error:
+                    API["main"]()
+                self.assertEqual(error.exception.code, 2)
+
+
+class SameContentRuns(unittest.TestCase):
+    def setUp(self):
+        repo = tempfile.TemporaryDirectory()
+        locks = tempfile.TemporaryDirectory()
+        self.addCleanup(repo.cleanup)
+        self.addCleanup(locks.cleanup)
+        self.root = Path(repo.name)
+        self.folder = Path(locks.name)
+        (self.root / "app").mkdir()
+        (self.root / "app" / "a.ts").write_text("a")
+        (self.root / "other.md").write_text("o")
+        git(self.root, "init", "-q", "-b", "main")
+        git(self.root, "add", "-A")
+        git(self.root, "commit", "-q", "-m", "base")
+        self.counter = self.folder / "runs"
+        self.code = self.folder / "code"
+        self.code.write_text("0")
+        child = "import pathlib, sys; pathlib.Path(sys.argv[1]).open('a').write('x'); sys.exit(int(pathlib.Path(sys.argv[2]).read_text()))"
+        self.tasks = {"trial": ("client", None, [sys.executable, "-c", child, str(self.counter), str(self.code)])}
+        self.patcher = patch.dict(API, TASKS=self.tasks, READS={"trial": ("app",)}, ROOT=self.root,
+                                  pressure=lambda: 1)
+        self.patcher.start()
+        self.addCleanup(self.patcher.stop)
+
+    def check(self, *args, force=False):
+        output = io.StringIO()
+        with contextlib.redirect_stderr(output):
+            code = RUN("trial", list(args), 0, False, self.folder, force=force)
+        return code, json.loads(output.getvalue())
+
+    def runs(self):
+        return len(self.counter.read_text()) if self.counter.exists() else 0
+
+    def test_passed_content_is_not_rebuilt(self):
+        self.assertEqual(self.check()[0], 0)
+        code, record = self.check()
+        self.assertEqual((code, record["cached"], record["exit"]), (0, True, 0))
+        self.assertEqual(self.runs(), 1)
+
+    def test_unrelated_change_reuses_and_related_change_reruns(self):
+        self.check()
+        (self.root / "other.md").write_text("changed")
+        (self.root / "loose.txt").write_text("new")
+        self.assertTrue(self.check()[1]["cached"])
+        (self.root / "app" / "a.ts").write_text("edited")
+        self.assertFalse(self.check()[1]["cached"])
+        (self.root / "app" / "new.ts").write_text("untracked")
+        self.assertFalse(self.check()[1]["cached"])
+        git(self.root, "add", "-A")
+        git(self.root, "commit", "-q", "-m", "next")
+        self.assertTrue(self.check()[1]["cached"])
+        self.assertEqual(self.runs(), 3)
+
+    def test_arguments_failures_and_force_rerun(self):
+        self.check()
+        self.assertFalse(self.check("--other")[1]["cached"])
+        self.assertTrue(self.check(force=True)[1]["cached"] is False)
+        self.code.write_text("4")
+        (self.root / "app" / "a.ts").write_text("broken")
+        self.assertEqual(self.check()[0], 4)
+        self.assertEqual(self.check()[0], 4)
+        self.assertEqual(self.runs(), 5)
+
+    def test_run_reports_cpu_time(self):
+        record = self.check()[1]
+        self.assertGreaterEqual(record["cpu_s"], 0)
+        self.assertFalse(record["cached"])
+
+    def test_edit_during_run_is_not_recorded_as_passed(self):
+        edit = f"import pathlib; pathlib.Path({str(self.root / 'app' / 'a.ts')!r}).write_text('mid')"
+        self.tasks["trial"] = ("client", None, [sys.executable, "-c", edit])
+        self.assertEqual(self.check()[0], 0)
+        (self.root / "app" / "a.ts").write_text("a")
+        self.assertFalse(self.check()[1]["cached"])
+
+    def test_identical_concurrent_request_waits_and_reuses_result(self):
+        gate = self.folder / "release"
+        child = ("import pathlib, sys, time\n"
+                 "pathlib.Path(sys.argv[1]).open('a').write('x')\n"
+                 "print('ready', flush=True)\n"
+                 "while not pathlib.Path(sys.argv[2]).exists(): time.sleep(0.05)\n")
+        command = [sys.executable, "-c", child, str(self.counter), str(gate)]
+        self.tasks["trial"] = ("client", None, command)
+        script = ("import json, pathlib, runpy, sys\n"
+                  "run = runpy.run_path(sys.argv[1])['run']\n"
+                  "run.__globals__.update(TASKS={'trial': ('client', None, json.loads(sys.argv[4]))},\n"
+                  "    READS={'trial': ('app',)}, ROOT=pathlib.Path(sys.argv[3]), pressure=lambda: 1)\n"
+                  "sys.exit(run('trial', [], 0, True, pathlib.Path(sys.argv[2])))\n")
+        with subprocess.Popen([sys.executable, "-c", script, str(SCRIPT), str(self.folder), str(self.root),
+                               json.dumps(command)],
+                              stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True) as first:
+            self.assertEqual(first.stdout.readline().strip(), "ready")
+            threading.Timer(0.3, gate.touch).start()
+            output = io.StringIO()
+            started = time.monotonic()
+            with contextlib.redirect_stderr(output):
+                code = RUN("trial", [], 5, True, self.folder)
+            self.assertEqual(first.wait(timeout=5), 0)
+        record = json.loads(output.getvalue())
+        self.assertEqual((code, record["cached"]), (0, True))
+        self.assertGreaterEqual(time.monotonic() - started, 0.25)
+        self.assertEqual(self.runs(), 1)
+
+    def test_timeout_on_identical_running_request_does_not_start_a_child(self):
+        self.check()
+        (self.root / "app" / "a.ts").write_text("edited")
+        key = API["fingerprint"]("trial", [])
+        record = self.folder / f"af-desk-{os.getuid()}-passed" / key
+        with lock_handle(record) as holder:
+            fcntl.flock(holder, fcntl.LOCK_EX)
+            code, report = self.check()
+        self.assertEqual((code, report["waiting_for"]), (75, "same-check"))
+        self.assertEqual(self.runs(), 1)
+
+    def test_outside_git_runs_without_reuse(self):
+        with tempfile.TemporaryDirectory() as plain, patch.dict(API, ROOT=Path(plain)):
+            self.assertFalse(self.check()[1]["cached"])
+            self.assertFalse(self.check()[1]["cached"])
+        self.assertEqual(self.runs(), 2)
+
+    def test_linked_record_folder_is_refused(self):
+        target = self.folder / "elsewhere"
+        target.mkdir()
+        (self.folder / f"af-desk-{os.getuid()}-passed").symlink_to(target)
+        with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(OSError):
+            RUN("trial", [], 0, False, self.folder)
+        self.assertEqual(self.runs(), 0)
 
 
 if __name__ == "__main__":

@@ -126,7 +126,22 @@ python3 tools/dev-check.py --parallel web test/bot-summary-format.test.ts
 python3 tools/dev-check.py android :core:designsystem:testDebugUnitTest
 python3 tools/dev-check.py ios
 python3 tools/dev-check.py server --workspace
+python3 tools/dev-check.py changed
+python3 tools/dev-check.py changed main
 ```
+
+- `changed`는 기준 브랜치(기본 `origin/main`)와의 공통 조상부터 작업 트리까지 바뀐 파일(커밋·미커밋·추적하지 않는 파일)을 보고 영향을 받는 시험만 순서대로 한 번씩 실행합니다. 첫 실패에서 멈춥니다. 표준 오류의 `af-dev-check-plan` JSON에 바뀐 파일 수와 선택한 시험을 남깁니다. 시험마다 읽는 경로는 아래와 같습니다. 서버 시험은 배선·문서 게이트가 저장소 전체를 읽으므로 모든 변경에 실행합니다.
+
+  | 시험 | 읽는 경로 |
+  |---|---|
+  | `web` | `app/`, `design/`, `docs/` |
+  | `ios` | `mobile/ios/`, `design/`, `server-rs/` |
+  | `android` | `mobile/android/`, `design/`, `docs/`, `server-rs/` |
+  | `gpui` | `experiments/desk-gpui/`, `server-rs/`, `design/`, `tests/` |
+  | `server` | 저장소 전체 |
+
+  웹만 바꾸면 `web`과 `server`, 서버만 바꾸면 `ios`·`android`·`gpui`·`server`를 실행하고 웹 시험은 건너뜁니다. `changed`는 전체 시험을 실행하므로 `--parallel`과 함께 쓸 수 없습니다.
+- 같은 내용은 다시 빌드하지 않습니다. 시험이 읽는 경로의 파일 내용, 시험 이름과 인수가 같고 이전 실행이 통과했으면 실행하지 않고 `cached: true`로 0을 반환합니다. 커밋 여부와 작업 트리 위치는 구분하지 않습니다. 같은 내용의 시험이 이미 실행 중이면 끝날 때까지 기다린 뒤 통과 결과를 재사용합니다. 실패 결과와 실행 중 파일이 바뀐 결과는 재사용하지 않습니다. `--force`를 붙이면 다시 실행합니다. 통과 기록은 `/tmp/af-desk-<uid>-passed/`에 남습니다. `.gitignore`가 제외한 파일(설치된 의존성 등)은 비교하지 않으므로, 의존성을 다시 설치했으면 `--force`를 쓰세요. `build`와 Git 저장소 밖 실행은 재사용하지 않습니다.
 
 - 기본값은 단독 실행입니다. 병렬 실행은 메모리 압력이 정상일 때 Rust 그룹(서버·GPUI·빌드) 두 건과 클라이언트 그룹(Android·iOS·웹) 한 건까지 허용합니다. 두 번째 Rust 실행이 들어올 때 압력이 높으면 단독 실행을 기다립니다. 근거: `af-desk-server` 통합 시험 하나의 증분 재빌드 최대 RSS는 2.9GB이고 장비 메모리는 48GB입니다. 압력이 높거나 조회할 수 없으면 단독 실행합니다. 단독 실행이 공용 잠금을 기다리는 동안 다른 그룹의 새 시험도 기다립니다.
 - Rust 시험과 데스크톱 빌드의 `CARGO_BUILD_JOBS` 기본값은 6입니다. 기존 환경값이 있으면 유지합니다. Android·iOS·웹 시험은 작업자 수를 4로 지정합니다.
@@ -135,7 +150,7 @@ python3 tools/dev-check.py server --workspace
 - 외부 포트·서버·기기·공유 캐시를 쓰거나 전체 인수 시험을 돌릴 때는 병렬 옵션을 쓰지 마세요. 서버·GPUI의 병렬 시험은 `--test` 또는 `--lib`로 범위를 지정하세요. `--workspace`, `--all`, `--all-targets`는 단독으로 실행하세요. 선별 시험으로 전체 인수 검사를 대체하지 마세요. 전용 작업 트리와 출력 경로를 사용하세요.
 - 잠금은 실행기만 보유합니다. 중단할 때는 Ctrl+C를 사용하세요. 실행기를 강제 종료(`SIGKILL`)하면 빌드가 남을 수 있으므로 재실행 전에 확인하세요.
 - 명령 앞에 `--wait 60`을 넣으면 최대 대기 시간을 60초로 지정합니다. 기본은 1,800초입니다. 대기가 만료되면 `waiting_for`를 기록하고 75로 종료합니다. 실행을 시작한 명령에는 시간 제한을 걸지 않습니다.
-- 표준 오류의 `af-dev-check` JSON에 대기·실행 시간(초), 종료 코드, `wait4`가 보고한 최대 RSS(바이트)를 남깁니다. RSS는 별도 데몬을 포함한 전체 시스템 메모리 합계와 다릅니다. 실행기는 명령 인수나 환경값을 기록하지 않습니다. 잠금 시험은 `python3 tools/test-dev-check.py`로 실행합니다.
+- 표준 오류의 `af-dev-check` JSON에 대기·실행 시간(초), 종료 코드, 재사용 여부(`cached`), `wait4`가 보고한 CPU 시간(`cpu_s`, 사용자+시스템 초)과 최대 RSS(바이트)를 남깁니다. RSS는 별도 데몬을 포함한 전체 시스템 메모리 합계와 다릅니다. 실행기는 명령 인수나 환경값을 기록하지 않습니다. 잠금 시험은 `python3 tools/test-dev-check.py`로 실행합니다.
 
 
 ## 주요 기능 (v0.7.14)
