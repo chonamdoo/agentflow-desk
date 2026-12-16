@@ -21,3 +21,22 @@ pub fn report_qa_attempt_with_evidence_at(
 ) -> Result<serde_json::Value, crate::DbError> {
     db.report_qa_attempt_with_evidence_at(request_id, platform, attempt, input, commit_mono_ms)
 }
+
+pub fn report_qa_attempt_with_evidence_files_at(
+    db: &crate::DeskDb,
+    request_id: Option<&str>,
+    platform: Option<&str>,
+    attempt: Option<i64>,
+    input: &serde_json::Value,
+    evidence_root: &std::path::Path,
+    commit_then_pre_update_mono_ms: (i64, i64),
+) -> Result<serde_json::Value, crate::DbError> {
+    db.report_qa_attempt_with_evidence_files_at(
+        request_id,
+        platform,
+        attempt,
+        input,
+        evidence_root,
+        commit_then_pre_update_mono_ms,
+    )
+}

@@ -1,5 +1,8 @@
 #![forbid(unsafe_code)]
 
+#[path = "support/qa_evidence.rs"]
+mod qa_evidence;
+
 use std::fs;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -326,6 +329,7 @@ async fn qa_node_lease_expiry_and_six_link_binding_http_e2e() {
     assert_eq!(st, StatusCode::OK);
     assert_eq!(ios_hb["ok"], true);
 
+    qa_evidence::upload_qa_evidence(port, TEST_TOKEN, "req-http-1", "ios", 1).await;
     let (st, ios_pass) = send_json(
         port,
         "POST",
