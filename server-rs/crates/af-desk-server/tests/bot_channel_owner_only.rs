@@ -793,8 +793,16 @@ async fn owner_only_rejections_leave_bindings_untouched_over_http() {
         "vaultRef": "vault:provider.acc-direct.apiKey",
         "accountId": "acc-direct"
     });
+    let api_binding_2 = json!({
+        "harness": "codex",
+        "model": "gpt-6.2",
+        "authMode": "vault_ref",
+        "vaultRef": "vault:openai_api_key",
+        "accountId": "acc-api-key"
+    });
     for (binding_id, payload) in [
         ("bind-api-key", api_binding),
+        ("bind-api-2", api_binding_2),
         ("bind-direct", direct_binding.clone()),
     ] {
         let (st, body) = http_req(
@@ -849,6 +857,12 @@ async fn owner_only_rejections_leave_bindings_untouched_over_http() {
     .expect("seed open channel binding on a direct api bot");
     drop(db);
 
+    let (st, direct_before) = http_req(port, Method::GET, "/api/bots/bot-direct", None).await;
+    assert_eq!(st, StatusCode::OK, "bot-direct before: {direct_before}");
+    let (st, bindings_before) =
+        http_req(port, Method::GET, "/api/bots/provider-bindings", None).await;
+    assert_eq!(st, StatusCode::OK, "bindings before: {bindings_before}");
+
     let (st, err_body) = http_req(
         port,
         Method::PUT,
@@ -861,6 +875,27 @@ async fn owner_only_rejections_leave_bindings_untouched_over_http() {
         err_body["error"]["code"],
         "direct_api_owner_only_chat_required"
     );
+    assert_eq!(err_body["error"]["botId"], "bot-direct");
+
+    let (st, direct_after) = http_req(port, Method::GET, "/api/bots/bot-direct", None).await;
+    assert_eq!(st, StatusCode::OK, "bot-direct after: {direct_after}");
+    assert_eq!(direct_after["bot"]["bindingId"], "bind-direct");
+    assert_eq!(
+        direct_after["bot"]["bindingGeneration"],
+        direct_before["bot"]["bindingGeneration"]
+    );
+    assert_eq!(
+        direct_after["bot"]["policyEpoch"],
+        direct_before["bot"]["policyEpoch"]
+    );
+    assert_eq!(
+        direct_after["bot"]["updatedAt"],
+        direct_before["bot"]["updatedAt"]
+    );
+    let (st, bindings_after) =
+        http_req(port, Method::GET, "/api/bots/provider-bindings", None).await;
+    assert_eq!(st, StatusCode::OK, "bindings after: {bindings_after}");
+    assert_eq!(bindings_after, bindings_before);
 
     let (st, before) = http_req(port, Method::GET, "/api/bots/bot-open", None).await;
     assert_eq!(st, StatusCode::OK, "bot before: {before}");
@@ -873,23 +908,310 @@ async fn owner_only_rejections_leave_bindings_untouched_over_http() {
         Method::PATCH,
         "/api/bots/bot-open",
         Some(json!({
+            "bindingId": "bind-api-2",
+            "expectedBindingGeneration": generation,
+            "agentHarness": "openai-responses",
+            "accountId": "acc-direct",
+            "displayName": "Renamed"
+        })),
+    )
+    .await;
+    assert_eq!(
+        st,
+        StatusCode::FORBIDDEN,
+        "mixed patch with allowed switch: {err_body}"
+    );
+    assert_eq!(
+        err_body["error"]["code"],
+        "direct_api_owner_only_chat_required"
+    );
+    assert_eq!(err_body["error"]["botId"], "bot-open");
+
+    let (st, after) = http_req(port, Method::GET, "/api/bots/bot-open", None).await;
+    assert_eq!(
+        st,
+        StatusCode::OK,
+        "bot after allowed switch rollback: {after}"
+    );
+    assert_eq!(after["bot"]["bindingId"], "bind-api-key");
+    assert_eq!(after["bot"]["bindingGeneration"], json!(generation));
+    assert_eq!(after["bot"]["policyEpoch"], before["bot"]["policyEpoch"]);
+    assert_eq!(after["bot"]["displayName"], "bot-open");
+    assert_eq!(after["providerPreference"], before["providerPreference"]);
+
+    let (st, err_body) = http_req(
+        port,
+        Method::PATCH,
+        "/api/bots/bot-open",
+        Some(json!({
             "bindingId": "bind-direct",
             "expectedBindingGeneration": generation,
             "displayName": "Renamed"
         })),
     )
     .await;
-    assert_eq!(st, StatusCode::FORBIDDEN, "mixed patch: {err_body}");
+    assert_eq!(
+        st,
+        StatusCode::FORBIDDEN,
+        "mixed patch with direct switch: {err_body}"
+    );
     assert_eq!(
         err_body["error"]["code"],
         "direct_api_owner_only_chat_required"
     );
+    assert_eq!(err_body["error"]["botId"], "bot-open");
 
-    let (st, after) = http_req(port, Method::GET, "/api/bots/bot-open", None).await;
-    assert_eq!(st, StatusCode::OK, "bot after: {after}");
-    assert_eq!(after["bot"]["bindingId"], "bind-api-key");
-    assert_eq!(after["bot"]["bindingGeneration"], json!(generation));
-    assert_eq!(after["bot"]["displayName"], "bot-open");
+    let (st, after_direct) = http_req(port, Method::GET, "/api/bots/bot-open", None).await;
+    assert_eq!(
+        st,
+        StatusCode::OK,
+        "bot after direct switch rollback: {after_direct}"
+    );
+    assert_eq!(after_direct["bot"]["bindingId"], "bind-api-key");
+    assert_eq!(after_direct["bot"]["bindingGeneration"], json!(generation));
+    assert_eq!(
+        after_direct["bot"]["policyEpoch"],
+        before["bot"]["policyEpoch"]
+    );
+    assert_eq!(after_direct["bot"]["displayName"], "bot-open");
+
+    srv.shutdown().await;
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
+async fn corrupt_subagent_and_legacy_bot_pref_report_bot_id_and_status_over_http() {
+    let root = unique_temp_dir("corrupt-diagnostics");
+    let data_dir = root.join("data");
+    let lock_dir = root.join("lock");
+    fs::create_dir_all(&data_dir).expect("data dir");
+    fs::create_dir_all(&lock_dir).expect("lock dir");
+
+    let cfg = Config {
+        port: 0,
+        host: "127.0.0.1".to_string(),
+        token: TEST_TOKEN.to_string(),
+        allowed_origins: Vec::new(),
+        legacy_upstream: None,
+        shadow_log: None,
+        lock_home: lock_dir,
+        data_dir: Some(data_dir.clone()),
+        web_dir: None,
+        migrations_dir: Some(migrations_dir()),
+        version: "0.7.10-p5".to_string(),
+        instance_id: "inst-p5-corrupt-diag".to_string(),
+        attach_port: None,
+        headless_host: true,
+        host_mode: HostMode::Normal,
+        resume_cmd: None,
+    };
+    let srv = spawn_server_with_isolated_discovery(cfg, root.join("home"), root.join("bin"), true)
+        .await
+        .expect("spawn server");
+    let port = srv.port();
+
+    let (st, _) = http_req(
+        port,
+        Method::POST,
+        "/api/connectors",
+        Some(json!({ "id": "conn-slack", "kind": "slack", "label": "Slack" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+
+    let (st, body) = http_req(
+        port,
+        Method::POST,
+        "/api/provider-accounts",
+        Some(json!({
+            "id": "acc-api-key",
+            "providerKind": "codex",
+            "label": "OpenAI API",
+            "authMode": "api_key",
+            "vaultSecretRef": "vault:openai_api_key"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "api account: {body}");
+
+    let (st, body) = http_req(
+        port,
+        Method::PUT,
+        "/api/bots/provider-bindings/bind-api-key",
+        Some(json!({
+            "harness": "codex",
+            "model": "gpt-6.2",
+            "authMode": "vault_ref",
+            "vaultRef": "vault:openai_api_key",
+            "accountId": "acc-api-key"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "binding: {body}");
+
+    for bot_id in ["bot-corrupt-subagent", "bot-healthy"] {
+        let (st, body) = http_req(
+            port,
+            Method::POST,
+            "/api/bots",
+            Some(json!({
+                "botId": bot_id,
+                "slug": bot_id,
+                "displayName": bot_id,
+                "bindingId": "bind-api-key",
+                "agentHarness": "codex",
+                "accountId": "acc-api-key",
+                "subagentConfig": { "mode": "off" }
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CREATED, "bot {bot_id}: {body}");
+    }
+
+    let (st, body) = http_req(
+        port,
+        Method::PUT,
+        "/api/connectors/bots/bot-corrupt-subagent/bindings/conn-slack",
+        Some(json!({ "mode": "owner_chat", "ownerOnlyChat": false })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "open channel binding: {body}");
+
+    let db = DeskDb::open(&data_dir.join("agentflow.db"), Some(&migrations_dir()))
+        .expect("open server db");
+    db.with_conn(|conn| {
+        conn.execute(
+            "UPDATE desk_flags SET value = '{not json' WHERE key = 'bot_subagent_config:bot-corrupt-subagent'",
+            [],
+        )?;
+        Ok(())
+    })
+    .expect("corrupt subagent config");
+    drop(db);
+
+    let (st, detail) = http_req(port, Method::GET, "/api/bots/bot-corrupt-subagent", None).await;
+    assert_eq!(st, StatusCode::OK, "corrupt detail: {detail}");
+    assert_eq!(detail["subagentConfig"], Value::Null);
+    assert_eq!(detail["subagentConfigStatus"], "corrupt");
+    assert_eq!(detail["bot"]["subagentConfigStatus"], "corrupt");
+
+    let (st, healthy_detail) = http_req(port, Method::GET, "/api/bots/bot-healthy", None).await;
+    assert_eq!(st, StatusCode::OK, "healthy detail: {healthy_detail}");
+    assert_eq!(healthy_detail["subagentConfigStatus"], "valid");
+
+    let extract_accounts = |resp: &Value| -> Vec<Value> {
+        resp["accounts"]
+            .as_array()
+            .expect("accounts array")
+            .iter()
+            .map(|entry| entry["account"].clone())
+            .collect()
+    };
+
+    let (st, bots_list) = http_req(port, Method::GET, "/api/bots", None).await;
+    assert_eq!(st, StatusCode::OK, "bots list: {bots_list}");
+    let listed_corrupt = bots_list["bots"]
+        .as_array()
+        .expect("bots array")
+        .iter()
+        .find(|b| b["botId"] == "bot-corrupt-subagent")
+        .expect("corrupt bot in list");
+    assert_eq!(listed_corrupt["subagentConfig"], Value::Null);
+    assert_eq!(listed_corrupt["subagentConfigStatus"], "corrupt");
+
+    let (st, accounts_before) = http_req(port, Method::GET, "/api/provider-accounts", None).await;
+    assert_eq!(st, StatusCode::OK, "accounts before: {accounts_before}");
+
+    let (st, err_body) = http_req(
+        port,
+        Method::POST,
+        "/api/provider-accounts",
+        Some(json!({
+            "id": "acc-sub-blocked",
+            "providerKind": "codex",
+            "label": "Blocked Sub",
+            "authMode": "subscription_cli"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN, "sub account blocked: {err_body}");
+    assert_eq!(
+        err_body["error"]["code"],
+        "subscription_owner_only_required"
+    );
+    assert_eq!(err_body["error"]["botId"], "bot-corrupt-subagent");
+    assert!(
+        err_body["error"]["message"]
+            .as_str()
+            .is_some_and(|m| m.contains("bot-corrupt-subagent")),
+        "error message should name offending bot: {err_body}"
+    );
+
+    let (st, accounts_after) = http_req(port, Method::GET, "/api/provider-accounts", None).await;
+    assert_eq!(st, StatusCode::OK, "accounts after: {accounts_after}");
+    assert_eq!(
+        extract_accounts(&accounts_after),
+        extract_accounts(&accounts_before)
+    );
+
+    let (st, repaired) = http_req(
+        port,
+        Method::PATCH,
+        "/api/bots/bot-corrupt-subagent",
+        Some(json!({ "subagentConfig": { "mode": "off" } })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "repair subagent config: {repaired}");
+    let (st, repaired_detail) =
+        http_req(port, Method::GET, "/api/bots/bot-corrupt-subagent", None).await;
+    assert_eq!(st, StatusCode::OK, "repaired detail: {repaired_detail}");
+    assert_eq!(repaired_detail["subagentConfigStatus"], "valid");
+
+    let db = DeskDb::open(&data_dir.join("agentflow.db"), Some(&migrations_dir()))
+        .expect("open server db");
+    db.with_conn(|conn| {
+        conn.execute(
+            "DELETE FROM desk_flags WHERE key = 'bot_provider_pref:bot-corrupt-subagent'",
+            [],
+        )?;
+        conn.execute(
+            "INSERT INTO desk_flags (key, value, updated_at) VALUES ('bot_pref:bot-corrupt-subagent', '{bad pref', 1)",
+            [],
+        )?;
+        Ok(())
+    })
+    .expect("corrupt legacy bot_pref");
+    drop(db);
+
+    let (st, err_body) = http_req(
+        port,
+        Method::PATCH,
+        "/api/provider-accounts/acc-api-key",
+        Some(json!({ "enabled": false })),
+    )
+    .await;
+    assert_eq!(
+        st,
+        StatusCode::FORBIDDEN,
+        "corrupt bot_pref blocked: {err_body}"
+    );
+    assert_eq!(
+        err_body["error"]["code"],
+        "subscription_owner_only_required"
+    );
+    assert_eq!(err_body["error"]["botId"], "bot-corrupt-subagent");
+
+    let (st, accounts_after_pref) =
+        http_req(port, Method::GET, "/api/provider-accounts", None).await;
+    assert_eq!(
+        st,
+        StatusCode::OK,
+        "accounts after pref: {accounts_after_pref}"
+    );
+    assert_eq!(
+        extract_accounts(&accounts_after_pref),
+        extract_accounts(&accounts_before)
+    );
 
     srv.shutdown().await;
     let _ = fs::remove_dir_all(&root);

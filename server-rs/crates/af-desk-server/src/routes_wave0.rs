@@ -42,6 +42,8 @@ pub struct ErrorBody<'a> {
     pub capability: Option<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reason: Option<&'a str>,
+    #[serde(rename = "botId", skip_serializing_if = "Option::is_none")]
+    pub bot_id: Option<&'a str>,
 }
 
 #[derive(Debug, Serialize)]
@@ -456,6 +458,31 @@ pub fn json_error_opts(
                 message,
                 capability: None,
                 reason: None,
+                bot_id: None,
+            },
+        },
+        csp_host,
+        skip_csp,
+    )
+}
+
+pub fn json_error_for_bot_opts(
+    status: StatusCode,
+    code: &str,
+    message: &str,
+    bot_id: &str,
+    csp_host: Option<&str>,
+    skip_csp: bool,
+) -> Response<Full<Bytes>> {
+    json_response_opts(
+        status,
+        &ErrorEnvelope {
+            error: ErrorBody {
+                code,
+                message,
+                capability: None,
+                reason: None,
+                bot_id: Some(bot_id),
             },
         },
         csp_host,

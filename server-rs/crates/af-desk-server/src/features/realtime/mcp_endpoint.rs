@@ -1522,6 +1522,18 @@ fn db_error_to_jsonrpc(
             Some(json!({ "code": code })),
             ctx,
         ),
+        DbError::ForbiddenForBot {
+            code,
+            message,
+            bot_id,
+        } => jsonrpc_err(
+            id,
+            StatusCode::OK,
+            -32003,
+            &message,
+            Some(json!({ "code": code, "botId": bot_id })),
+            ctx,
+        ),
         other => jsonrpc_err(id, StatusCode::OK, -32000, &other.to_string(), None, ctx),
     }
 }

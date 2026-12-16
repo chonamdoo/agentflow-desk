@@ -260,6 +260,7 @@ fn void_pending_outbound_sends_for_bot_connector_on_tx(
 }
 
 fn normalize_channel_binding_allowlist_atomic(
+    bot_id: &str,
     owner_only: bool,
     requires_owner_only: Option<crate::read_bots::OwnerOnlyReason>,
     allowlist: &Value,
@@ -284,9 +285,10 @@ fn normalize_channel_binding_allowlist_atomic(
     if let Some(reason) = requires_owner_only
         && (!owner_only || allowlist_owner_only == Some(false))
     {
-        return Err(DbError::Forbidden {
+        return Err(DbError::ForbiddenForBot {
             code: reason.code(),
-            message: reason.message().to_string(),
+            message: format!("{} (botId: {bot_id})", reason.message()),
+            bot_id: bot_id.to_string(),
         });
     }
     if let Some(explicit) = allowlist_owner_only
@@ -1152,6 +1154,7 @@ impl DeskDb {
                 let requires_owner_only =
                     crate::read_bots::bot_owner_only_reason_on_conn(tx, self.data_dir(), &canonical)?;
                 let normalized_allowlist = normalize_channel_binding_allowlist_atomic(
+                    &canonical,
                     owner_only,
                     requires_owner_only,
                     allowlist,

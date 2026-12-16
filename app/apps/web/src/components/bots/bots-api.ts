@@ -163,6 +163,7 @@ export interface BotsStatusPayload {
 }
 
 export type BotWriteMode = "read_only" | "workspace_write";
+export type BotSubagentConfigStatus = "missing" | "valid" | "corrupt";
 
 export interface BotApiSummaryRow {
   readonly botId: string;
@@ -181,6 +182,7 @@ export interface BotApiSummaryRow {
   readonly execHostId?: string;
   readonly originTemplateId?: string | null;
   readonly avatarSeed?: string;
+  readonly subagentConfigStatus?: BotSubagentConfigStatus;
 }
 
 export interface BotMemoryNoteApiRow {
@@ -230,6 +232,7 @@ export interface BotDetailPayload {
     readonly model?: string | null;
   } | null;
   readonly instructionsMd?: string | null;
+  readonly subagentConfigStatus?: BotSubagentConfigStatus;
   readonly guaranteeGrade?: GuaranteeGradeBadgeInfo | null;
   readonly estopActive?: boolean;
   readonly estopEpoch?: number;
@@ -480,6 +483,9 @@ export function mapApiBotToRosterItem(row: BotApiSummaryRow): BotRosterItem {
       normalizeBotWriteMode(row.writeMode),
     ),
     soulSha256: row.soulSha256 ?? "",
+    ...(row.subagentConfigStatus !== undefined
+      ? { subagentConfigStatus: row.subagentConfigStatus }
+      : {}),
     modelLabel: "default",
     harnessLabel: `tier-${row.execTier ?? 0}`,
     currentRunId: null,
@@ -520,6 +526,14 @@ export function mergeBotDetailIntoRosterItem(
     effectiveWriteScope:
       readEffectiveWriteScope(bot.effectiveWriteScope, writeMode) ?? base.effectiveWriteScope,
     soulSha256: bot.soulSha256 ?? base.soulSha256,
+    ...(detail.subagentConfigStatus !== undefined ||
+    bot.subagentConfigStatus !== undefined ||
+    base.subagentConfigStatus !== undefined
+      ? {
+          subagentConfigStatus:
+            detail.subagentConfigStatus ?? bot.subagentConfigStatus ?? base.subagentConfigStatus,
+        }
+      : {}),
     modelLabel:
       detail.providerBinding?.model ?? detail.providerPreference?.model ?? base.modelLabel,
     harnessLabel:

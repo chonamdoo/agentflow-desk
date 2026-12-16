@@ -292,6 +292,7 @@ pub fn unavailable_response_with_message(
                 message,
                 capability: Some(capability.id()),
                 reason: Some(reason.as_str()),
+                bot_id: None,
             },
         },
         csp_host,

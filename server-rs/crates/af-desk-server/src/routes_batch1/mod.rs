@@ -21,7 +21,7 @@ use hyper::Response;
 use crate::capability::ProbeCtx;
 use crate::config::HostMode;
 use crate::model_discovery::ModelDiscoveryCache;
-use crate::routes_wave0::{HostRuntimeState, json_error_opts};
+use crate::routes_wave0::{HostRuntimeState, json_error_for_bot_opts, json_error_opts};
 
 pub const AF_INBOX_ID_PREFIX: &str = "af:";
 
@@ -128,6 +128,18 @@ pub fn db_error_response(err: DbError, ctx: &Batch1Context<'_>) -> Response<Full
             StatusCode::FORBIDDEN,
             code,
             &message,
+            ctx.csp_host,
+            ctx.skip_csp,
+        ),
+        DbError::ForbiddenForBot {
+            code,
+            message,
+            bot_id,
+        } => json_error_for_bot_opts(
+            StatusCode::FORBIDDEN,
+            code,
+            &message,
+            &bot_id,
             ctx.csp_host,
             ctx.skip_csp,
         ),

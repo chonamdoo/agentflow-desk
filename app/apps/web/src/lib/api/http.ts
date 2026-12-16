@@ -10,6 +10,7 @@ export interface ApiRequestErrorDetails {
   readonly diagnostic?: AfStartRefusalDiagnostic;
   readonly currentSha256?: string | null;
   readonly deferReason?: string;
+  readonly botId?: string;
   readonly conflictBody?: unknown;
 }
 
@@ -21,6 +22,7 @@ export class ApiRequestError extends Error {
   readonly diagnostic?: AfStartRefusalDiagnostic;
   readonly currentSha256?: string | null;
   readonly deferReason?: string;
+  readonly botId?: string;
   readonly conflictBody?: unknown;
 
   constructor(
@@ -42,6 +44,9 @@ export class ApiRequestError extends Error {
       }
       if (details.deferReason !== undefined) {
         this.deferReason = details.deferReason;
+      }
+      if (details.botId !== undefined) {
+        this.botId = details.botId;
       }
       if ("conflictBody" in details) {
         this.conflictBody = details.conflictBody;
@@ -132,7 +137,7 @@ export function createFetcher(origin: string, onUnauthorized?: (code: string) =>
         lockedEpoch = getComposerDraftAuthEpoch();
       }
       const payload = (await res.json().catch(() => null)) as {
-        error?: string | { code?: string; message?: string; deferReason?: string };
+        error?: string | { code?: string; message?: string; deferReason?: string; botId?: string };
         feature?: string;
         code?: number;
         stdout?: string;
@@ -157,6 +162,13 @@ export function createFetcher(origin: string, onUnauthorized?: (code: string) =>
         payload?.error !== null &&
         typeof payload.error.deferReason === "string"
           ? payload.error.deferReason
+          : undefined;
+      const botId =
+        typeof payload?.error === "object" &&
+        payload?.error !== null &&
+        typeof payload.error.botId === "string" &&
+        payload.error.botId.trim().length > 0
+          ? payload.error.botId.trim()
           : undefined;
       const conflictBody = res.status === 409 && payload !== null ? payload : undefined;
       const errCode = typeof payload?.error === "string" ? payload.error : payload?.error?.code;
@@ -184,16 +196,19 @@ export function createFetcher(origin: string, onUnauthorized?: (code: string) =>
             ...(diagnostic !== undefined ? { diagnostic } : {}),
             ...(currentSha256 !== undefined ? { currentSha256 } : {}),
             ...(deferReason !== undefined ? { deferReason } : {}),
+            ...(botId !== undefined ? { botId } : {}),
             ...(conflictBody !== undefined ? { conflictBody } : {}),
           }
         : diagnostic !== undefined ||
             currentSha256 !== undefined ||
             deferReason !== undefined ||
+            botId !== undefined ||
             conflictBody !== undefined
           ? {
               ...(diagnostic !== undefined ? { diagnostic } : {}),
               ...(currentSha256 !== undefined ? { currentSha256 } : {}),
               ...(deferReason !== undefined ? { deferReason } : {}),
+              ...(botId !== undefined ? { botId } : {}),
               ...(conflictBody !== undefined ? { conflictBody } : {}),
             }
           : undefined;
