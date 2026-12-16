@@ -1460,6 +1460,7 @@ mod c19_estop_hold_resume {
             .create_bot_run(
                 &bot_a,
                 &json!({ "domain": "custom", "routineId": rid_a, "overlapPolicy": "queue" }),
+                af_desk_db::UsageInitiatorKind::Unknown,
             )
             .expect("run 1");
         let r1_id = r1["runId"].as_str().expect("r1 id").to_string();
@@ -1467,6 +1468,7 @@ mod c19_estop_hold_resume {
             .create_bot_run(
                 &bot_a,
                 &json!({ "domain": "custom", "routineId": rid_a, "overlapPolicy": "queue" }),
+                af_desk_db::UsageInitiatorKind::Unknown,
             )
             .expect("run 2 queued");
         assert_eq!(r2["state"], "QUEUED");
@@ -1579,7 +1581,11 @@ mod c19_estop_hold_resume {
             .expect("bot id")
             .to_string();
         let run = db
-            .create_bot_run(&bot_id, &json!({ "domain": "custom", "prompt": "work" }))
+            .create_bot_run(
+                &bot_id,
+                &json!({ "domain": "custom", "prompt": "work" }),
+                af_desk_db::UsageInitiatorKind::Unknown,
+            )
             .expect("create run");
         let run_id = run["runId"].as_str().expect("run id").to_string();
         let approval = db
@@ -2516,7 +2522,11 @@ mod c19_estop_hold_resume {
             .expect("create bot");
         let bot_id = bot["botId"].as_str().expect("bot id").to_string();
         let run = db
-            .create_bot_run(&bot_id, &json!({ "domain": "custom", "prompt": "rb" }))
+            .create_bot_run(
+                &bot_id,
+                &json!({ "domain": "custom", "prompt": "rb" }),
+                af_desk_db::UsageInitiatorKind::Unknown,
+            )
             .expect("create run");
         let run_id = run["runId"].as_str().expect("run id").to_string();
         let conn_rec = db

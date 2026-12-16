@@ -87,7 +87,11 @@ fn writes_sessions_inbox_conflicts_factory_and_enforces_bot_security_guards() {
     let bot_id = bot["botId"].as_str().expect("botId").to_string();
 
     let run = db
-        .create_bot_run(&bot_id, &json!({ "domain": "custom" }))
+        .create_bot_run(
+            &bot_id,
+            &json!({ "domain": "custom" }),
+            af_desk_db::UsageInitiatorKind::Unknown,
+        )
         .expect("create run");
     let run_id = run["runId"].as_str().expect("runId").to_string();
     let step_id = run["stepId"].as_str().expect("stepId").to_string();
@@ -249,7 +253,11 @@ fn writes_sessions_inbox_conflicts_factory_and_enforces_bot_security_guards() {
 
     db.set_estop(true).expect("enable estop");
     let estop_err = db
-        .create_bot_run(&bot_id, &json!({ "domain": "custom" }))
+        .create_bot_run(
+            &bot_id,
+            &json!({ "domain": "custom" }),
+            af_desk_db::UsageInitiatorKind::Unknown,
+        )
         .expect_err("estopped bot run must fail");
     assert!(matches!(
         estop_err,

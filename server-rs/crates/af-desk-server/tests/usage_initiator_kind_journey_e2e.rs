@@ -756,6 +756,49 @@ async fn schedule_tick_is_owner_routine_and_mobile_role_sessions_cannot_forge_ow
         ["owner_routine"]
     );
 
+    fx.create_bot("forge-bot", "single_pass").await;
+    let (status, routine) = fx
+        .request(
+            Method::POST,
+            "/api/bots/forge-bot/routines",
+            Some(json!({
+                "routineId": "rt-forge",
+                "title": "Forge Routine",
+                "scheduleMode": "interval",
+                "intervalMinutes": 1440,
+                "timezone": "UTC",
+                "paused": false,
+                "promptMd": "forge check"
+            })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{routine}");
+    let (status, queued) = fx
+        .request_as(
+            Some(&mobile),
+            Method::POST,
+            "/api/bots/forge-bot/runs",
+            Some(json!({
+                "domain": "custom",
+                "routineId": "rt-forge",
+                "prompt": "forged queued run",
+                "state": "QUEUED",
+                "overlapPolicy": "queue",
+                "initiatorKind": "owner"
+            })),
+        )
+        .await;
+    assert!(status.is_success(), "{status} {queued}");
+    assert_eq!(queued["state"], "QUEUED", "{queued}");
+    fx.server
+        .run_test_routine_scheduler_tick(&mut sched, t0 + 1_810_000)
+        .await;
+    fx.wait_usage_turns("bot:forge-bot", 1).await;
+    assert_eq!(
+        kinds_of(&fx.ledger_kind_sets(), "bot:forge-bot"),
+        ["non_owner"]
+    );
+
     let (status, proj) = fx
         .request(
             Method::POST,
@@ -769,6 +812,20 @@ async fn schedule_tick_is_owner_routine_and_mobile_role_sessions_cannot_forge_ow
         .expect("project id")
         .to_string();
     let forged = json!({ "elevationGrant": "owner" });
+
+    let before = fx.session_initiators();
+    let (status, owner_orch) = fx
+        .request(
+            Method::POST,
+            "/api/orchestration/orchestrator/start-fresh",
+            Some(json!({ "provider": "claude" })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{owner_orch}");
+    assert_eq!(
+        fx.new_session_initiators(&before),
+        [("orchestrator".to_string(), "owner".to_string())]
+    );
 
     let before = fx.session_initiators();
     let (status, orch) = fx

@@ -4982,6 +4982,9 @@ async fn handle_bot_subroute(
                 return Some(resp);
             }
             let run_host_mode = ctx.host_state.current_mode();
+            let run_initiator = af_desk_db::UsageInitiatorKind::from_grant(
+                crate::policy_shadow::elevation_grant_for_actor(ctx.actor),
+            );
             let res = run_db(ctx.db, move |db| {
                 let bot_paused = crate::policy_shadow::is_bot_scope_paused(db, &bot_id);
                 if let Err(reason) =
@@ -4989,7 +4992,7 @@ async fn handle_bot_subroute(
                 {
                     return Err(crate::policy_shadow::stop_deny_db_error(reason));
                 }
-                db.create_bot_run(&bot_id, &body)
+                db.create_bot_run(&bot_id, &body, run_initiator)
             })
             .await;
             return Some(match res {

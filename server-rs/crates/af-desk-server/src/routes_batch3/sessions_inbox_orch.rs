@@ -885,13 +885,6 @@ fn ensure_role_session_with_enabled_provider(
     db.ensure_role_session_with_archived(role, project_id, force_new, &resolved, initiator)
 }
 
-fn role_session_initiator(
-    role: &str,
-    grant: af_protocol::policy::ElevationGrant,
-) -> af_desk_db::UsageInitiatorKind {
-    af_desk_db::UsageInitiatorKind::for_session_start(&json!({ "kind": role }), Some(grant), false)
-}
-
 struct RouteRoleWakePort<'a, 'b> {
     ctx: &'a Batch3Context<'b>,
 }
@@ -907,10 +900,7 @@ impl RoleWakePort for RouteRoleWakePort<'_, '_> {
         let data_dir = self.ctx.data_dir.to_path_buf();
         let role = target.role();
         let project_id = target.project_id().map(str::to_string);
-        let initiator = role_session_initiator(
-            role,
-            crate::policy_shadow::elevation_grant_for_actor(self.ctx.actor),
-        );
+        let initiator = af_desk_db::UsageInitiatorKind::Agent;
         async move {
             let (session, _, _) = run_db(db, move |db| {
                 ensure_role_session_with_enabled_provider(
@@ -3888,8 +3878,7 @@ async fn handle_orchestration(
         }
         let data_dir = ctx.data_dir.to_path_buf();
         let is_post = *method == Method::POST;
-        let orch_initiator = role_session_initiator(
-            "orchestrator",
+        let orch_initiator = af_desk_db::UsageInitiatorKind::from_grant(
             crate::policy_shadow::elevation_grant_for_actor(ctx.actor),
         );
         let res = run_db(ctx.db, move |db| {
@@ -4023,8 +4012,7 @@ async fn handle_orchestration(
             }
             let data_dir = ctx.data_dir.to_path_buf();
             let is_post = *method == Method::POST;
-            let pm_initiator = role_session_initiator(
-                "pm",
+            let pm_initiator = af_desk_db::UsageInitiatorKind::from_grant(
                 crate::policy_shadow::elevation_grant_for_actor(ctx.actor),
             );
             let res = run_db(ctx.db, move |db| {

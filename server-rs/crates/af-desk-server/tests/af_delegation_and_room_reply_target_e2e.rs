@@ -2661,6 +2661,7 @@ async fn approval_is_consumed_once_and_only_for_its_own_delegation() {
         .create_bot_run(
             SUBMIT_BOT,
             &json!({ "domain": "custom", "runId": "run-other" }),
+            af_desk_db::UsageInitiatorKind::Unknown,
         )
         .expect("create run");
     let other = rig.create_approved("run-other", "step-other", SUBMIT_PROJECT, SUBMIT_TASK);

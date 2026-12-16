@@ -311,6 +311,7 @@ async fn n03_c19_stop_prevents_restart_bypass_and_explicit_resume_recovers_queue
                 "workflowId": "wf-n03-restart",
                 "prompt": "1차 실행"
             }),
+            af_desk_db::UsageInitiatorKind::Unknown,
         )
         .expect("seed active run");
     assert_eq!(running["state"], "RUNNING");
@@ -326,6 +327,7 @@ async fn n03_c19_stop_prevents_restart_bypass_and_explicit_resume_recovers_queue
                 "workflowId": "wf-n03-restart",
                 "prompt": "2차 예약 대기 실행"
             }),
+            af_desk_db::UsageInitiatorKind::Unknown,
         )
         .expect("seed queued run");
     assert_eq!(queued["state"], "QUEUED");
@@ -502,6 +504,7 @@ async fn n03_r2_boot_reconcile_voids_approvals_trigger_pause_quiet_hours_deep_dr
                 "overlapPolicy": "queue",
                 "prompt": "active orphan run"
             }),
+            af_desk_db::UsageInitiatorKind::Unknown,
         )
         .expect("create active");
     let active_id = active["runId"].as_str().expect("active id").to_string();
@@ -534,6 +537,7 @@ async fn n03_r2_boot_reconcile_voids_approvals_trigger_pause_quiet_hours_deep_dr
                 "prompt": "OVERRIDE_PROMPT_PRESERVED_C19",
                 "triggerSource": "manual"
             }),
+            af_desk_db::UsageInitiatorKind::Unknown,
         )
         .expect("create queued override run");
     assert_eq!(queued["state"], "QUEUED");
@@ -571,6 +575,7 @@ async fn n03_r2_boot_reconcile_voids_approvals_trigger_pause_quiet_hours_deep_dr
                 "state": "QUEUED",
                 "prompt": "TRIGGER_PAUSED_OVERRIDE_PROMPT"
             }),
+            af_desk_db::UsageInitiatorKind::Unknown,
         )
         .expect("create queued trigger paused run");
     assert_eq!(tp_queued["state"], "QUEUED");
@@ -685,6 +690,7 @@ async fn n03_r2_boot_reconcile_voids_approvals_trigger_pause_quiet_hours_deep_dr
                 "overlapPolicy": "queue",
                 "prompt": "qh active"
             }),
+            af_desk_db::UsageInitiatorKind::Unknown,
         )
         .expect("qh active");
     assert_eq!(qh_active["state"], "RUNNING");
@@ -697,6 +703,7 @@ async fn n03_r2_boot_reconcile_voids_approvals_trigger_pause_quiet_hours_deep_dr
                 "overlapPolicy": "queue",
                 "prompt": "QUIET_HOURS_QUEUED_PROMPT"
             }),
+            af_desk_db::UsageInitiatorKind::Unknown,
         )
         .expect("qh queued");
     assert_eq!(qh_queued["state"], "QUEUED");

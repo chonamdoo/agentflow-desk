@@ -2606,7 +2606,12 @@ impl DeskDb {
         self.update_bot(bot_id, &json!({ "state": "archived" }))
     }
 
-    pub fn create_bot_run(&self, bot_id: &str, input: &Value) -> Result<Value, DbError> {
+    pub fn create_bot_run(
+        &self,
+        bot_id: &str,
+        input: &Value,
+        initiator_kind: crate::write_usage::UsageInitiatorKind,
+    ) -> Result<Value, DbError> {
         let bot = self.get_bot(bot_id)?;
         let bid = bot
             .get("botId")
@@ -2698,12 +2703,6 @@ impl DeskDb {
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(ToString::to_string);
-        let initiator_kind = crate::write_usage::UsageInitiatorKind::parse(
-            input
-                .get("initiatorKind")
-                .and_then(Value::as_str)
-                .unwrap_or_default(),
-        );
         let explicit_deep_drill = input.get("deepDrill").and_then(Value::as_bool);
         let now = now_millis();
         let step_id = new_uuid();
@@ -11579,6 +11578,7 @@ mod bot_name_dedup_tests {
             .create_bot_run(
                 &bot_id,
                 &json!({ "domain": "custom", "routineId": format!("{bot_id}:rt-queue"), "prompt": "p1" }),
+                crate::write_usage::UsageInitiatorKind::Unknown,
             )
             .expect("create q1");
         assert_eq!(q1["state"], "RUNNING");
@@ -11589,6 +11589,7 @@ mod bot_name_dedup_tests {
             .create_bot_run(
                 &bot_id,
                 &json!({ "domain": "custom", "routineId": format!("{bot_id}:rt-queue"), "prompt": "p2" }),
+                crate::write_usage::UsageInitiatorKind::Unknown,
             )
             .expect("create q2");
         assert_eq!(q2["state"], "QUEUED");
@@ -11649,12 +11650,14 @@ mod bot_name_dedup_tests {
             .create_bot_run(
                 &bot_id,
                 &json!({ "domain": "custom", "routineId": format!("{bot_id}:rt-allow") }),
+                crate::write_usage::UsageInitiatorKind::Unknown,
             )
             .expect("allow run 1");
         let a2 = db
             .create_bot_run(
                 &bot_id,
                 &json!({ "domain": "custom", "routineId": format!("{bot_id}:rt-allow") }),
+                crate::write_usage::UsageInitiatorKind::Unknown,
             )
             .expect("allow run 2 concurrent");
         assert_eq!(a1["state"], "RUNNING");
@@ -11697,6 +11700,7 @@ mod bot_name_dedup_tests {
                     "routineId": fc_rid,
                     "triggerSource": "first_chat"
                 }),
+                crate::write_usage::UsageInitiatorKind::Unknown,
             )
             .expect("trigger first_chat run");
         assert!(
@@ -11712,6 +11716,7 @@ mod bot_name_dedup_tests {
                 "routineId": fc_rid,
                 "triggerSource": "first_chat"
             }),
+            crate::write_usage::UsageInitiatorKind::Unknown,
         );
         assert!(matches!(
             dup_fc,
@@ -11888,7 +11893,11 @@ mod bot_name_dedup_tests {
             }
         ));
         let run_err = db
-            .create_bot_run(&bot_id, &json!({ "domain": "custom", "prompt": "hi" }))
+            .create_bot_run(
+                &bot_id,
+                &json!({ "domain": "custom", "prompt": "hi" }),
+                crate::write_usage::UsageInitiatorKind::Unknown,
+            )
             .expect_err("create_bot_run on remote ssh host must fail closed");
         assert!(matches!(
             run_err,
@@ -11932,7 +11941,11 @@ mod bot_name_dedup_tests {
             .expect("create bot");
         let bot_id = bot["botId"].as_str().expect("bot id").to_string();
         let run = db
-            .create_bot_run(&bot_id, &json!({ "domain": "custom", "prompt": "atomic" }))
+            .create_bot_run(
+                &bot_id,
+                &json!({ "domain": "custom", "prompt": "atomic" }),
+                crate::write_usage::UsageInitiatorKind::Unknown,
+            )
             .expect("create run");
         let run_id = run["runId"].as_str().expect("run id").to_string();
         let approval = db
@@ -12194,7 +12207,11 @@ mod bot_name_dedup_tests {
             .expect("create bot");
         let bot_id = bot["botId"].as_str().expect("bot id").to_string();
         let run = db
-            .create_bot_run(&bot_id, &json!({ "domain": "custom", "prompt": "pause" }))
+            .create_bot_run(
+                &bot_id,
+                &json!({ "domain": "custom", "prompt": "pause" }),
+                crate::write_usage::UsageInitiatorKind::Unknown,
+            )
             .expect("create run");
         let run_id = run["runId"].as_str().expect("run id").to_string();
         let approval = db

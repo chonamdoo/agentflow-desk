@@ -1977,7 +1977,10 @@ pub fn run_scheduler_tick_sync(
             "workflowId": slot.workflow_id,
             "triggerSource": slot.trigger_source,
         });
-        if db.create_bot_run(&slot.bot_id, &run_input).is_ok() {
+        if db
+            .create_bot_run(&slot.bot_id, &run_input, UsageInitiatorKind::OwnerRoutine)
+            .is_ok()
+        {
             started += 1;
         }
     }
@@ -2810,8 +2813,8 @@ pub(crate) async fn dispatch_bot_routine_run_with_source(
                 "overlapPolicy": overlap_policy,
                 "workflowId": workflow_id,
                 "triggerSource": source_owned,
-                "initiatorKind": initiator_kind.as_str(),
             }),
+            initiator_kind,
         )?;
         let wf_run_id = run
             .get("workflowRunId")
@@ -4038,6 +4041,7 @@ mod tests {
             .create_bot_run(
                 &bot_id,
                 &json!({ "domain": "custom", "routineId": routine_id }),
+                af_desk_db::UsageInitiatorKind::Unknown,
             )
             .expect("create run for estop check");
         let estop_run_id = estop_run["runId"].as_str().expect("estop runId");
@@ -5189,12 +5193,14 @@ mod tests {
             .create_bot_run(
                 &bot_id,
                 &json!({ "domain": "custom", "routineId": rid, "overlapPolicy": "queue" }),
+                af_desk_db::UsageInitiatorKind::Unknown,
             )
             .expect("run 1");
         let r2 = db
             .create_bot_run(
                 &bot_id,
                 &json!({ "domain": "custom", "routineId": rid, "overlapPolicy": "queue" }),
+                af_desk_db::UsageInitiatorKind::Unknown,
             )
             .expect("run 2 queued");
         assert_eq!(r1["state"], "RUNNING");
@@ -5248,6 +5254,7 @@ mod tests {
             .create_bot_run(
                 &bot_id,
                 &json!({ "domain": "custom", "routineId": rid, "overlapPolicy": "queue" }),
+                af_desk_db::UsageInitiatorKind::Unknown,
             )
             .expect("run 3 queued");
         assert_eq!(r3["state"], "QUEUED");
