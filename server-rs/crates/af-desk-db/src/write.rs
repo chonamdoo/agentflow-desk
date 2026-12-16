@@ -1319,6 +1319,18 @@ impl DeskDb {
         self.list_provider_accounts()
     }
 
+    pub fn ensure_direct_api_account_change_allowed(&self, id: &str) -> Result<(), DbError> {
+        self.with_conn(|conn| {
+            ensure_open_channel_bindings_for_account_change_on_conn(
+                conn,
+                self.data_dir(),
+                id,
+                false,
+                true,
+            )
+        })
+    }
+
     pub fn delete_provider_account(&self, id: &str) -> Result<(), DbError> {
         self.delete_provider_account_inner(id, false)
     }

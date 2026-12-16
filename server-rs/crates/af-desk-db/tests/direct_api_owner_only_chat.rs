@@ -678,3 +678,144 @@ fn direct_api_code_wins_when_several_open_bots_violate() {
     drop(db);
     fs::remove_dir_all(dir).expect("cleanup");
 }
+
+fn tighten(db: &DeskDb, bot: &str) {
+    db.upsert_bot_channel_binding(bot, CONNECTOR, "owner_chat", true, &json!({}))
+        .expect("owner-only channel binding");
+}
+
+fn resave_api_binding_with_direct_account(db: &DeskDb) -> Result<Value, DbError> {
+    db.upsert_provider_binding(
+        "bind-api",
+        &json!({
+            "harness": "codex",
+            "model": "gpt-6.2",
+            "authMode": "vault_ref",
+            "vaultRef": "vault:codex_api",
+            "accountId": "acc-direct"
+        }),
+    )
+}
+
+#[test]
+fn point_2_shared_binding_resave_checks_archived_linked_bots() {
+    let (dir, db) = fixture("p2-archived");
+    tighten(&db, "b-open");
+    db.create_bot(&json!({
+        "botId": "b-archived-linked",
+        "slug": "b-archived-linked",
+        "displayName": "Archived linked",
+        "bindingId": "bind-api",
+        "agentHarness": "codex",
+        "accountId": "acc-api",
+        "subagentConfig": { "mode": "off" }
+    }))
+    .expect("linked bot");
+    db.upsert_bot_channel_binding(
+        "b-archived-linked",
+        CONNECTOR,
+        "owner_chat",
+        false,
+        &json!({}),
+    )
+    .expect("open binding on a non-subscription bot");
+    db.archive_bot("b-archived-linked").expect("archive");
+    assert_rejected_without_writes(
+        &db,
+        &dir,
+        "archived linked bot",
+        resave_api_binding_with_direct_account,
+    );
+    drop(db);
+    fs::remove_dir_all(dir).expect("cleanup");
+}
+
+#[test]
+fn point_2_shared_binding_resave_checks_route_step_only_bots() {
+    let (dir, db) = fixture("p2-route-only");
+    tighten(&db, "b-open");
+    db.upsert_provider_binding(
+        "bind-other",
+        &json!({
+            "harness": "codex",
+            "model": "gpt-6.2",
+            "authMode": "vault_ref",
+            "vaultRef": "vault:codex_api",
+            "accountId": "acc-api"
+        }),
+    )
+    .expect("other binding");
+    db.create_bot(&json!({
+        "botId": "b-route-only",
+        "slug": "b-route-only",
+        "displayName": "Route only",
+        "bindingId": "bind-other",
+        "agentHarness": "codex",
+        "accountId": "acc-api",
+        "subagentConfig": { "mode": "off" }
+    }))
+    .expect("route only bot");
+    db.replace_bot_route_steps(
+        "b-route-only",
+        "default",
+        &[json!({ "seq": 1, "stepKey": "draft", "slot": "bot_draft", "bindingId": "bind-api" })],
+    )
+    .expect("route step on the shared binding");
+    db.upsert_bot_channel_binding("b-route-only", CONNECTOR, "owner_chat", false, &json!({}))
+        .expect("open binding on a non-subscription bot");
+    assert_rejected_without_writes(
+        &db,
+        &dir,
+        "route step only bot",
+        resave_api_binding_with_direct_account,
+    );
+    assert_eq!(
+        open_binding_state(&db, "b-route-only"),
+        (json!(false), json!(false))
+    );
+    assert_eq!(
+        db.list_bot_route_steps("b-route-only").expect("steps")[0]["bindingId"],
+        "bind-api"
+    );
+    drop(db);
+    fs::remove_dir_all(dir).expect("cleanup");
+}
+
+#[test]
+fn points_5_and_6_reject_reopening_an_owner_only_binding() {
+    let (dir, db) = fixture("reopen");
+    for bot in DIRECT_BOTS {
+        tighten(&db, bot);
+        assert_rejected_without_writes(&db, &dir, bot, |db| {
+            db.upsert_bot_channel_binding(bot, CONNECTOR, "owner_chat", false, &json!({}))
+        });
+        assert_rejected_without_writes(&db, &dir, bot, |db| {
+            db.upsert_bot_channel_binding_atomic(bot, CONNECTOR, "owner_chat", false, &json!({}))
+        });
+        assert_eq!(open_binding_state(&db, bot), (json!(true), json!(true)));
+    }
+    drop(db);
+    fs::remove_dir_all(dir).expect("cleanup");
+}
+
+#[test]
+fn point_8_matches_the_preferred_harness_case_insensitively() {
+    let (dir, db) = fixture("p8-case");
+    tighten(&db, "b-open");
+    seed_open_channel_binding(&db, "b-direct-binding");
+    db.with_conn(|conn| {
+        conn.execute(
+            "INSERT INTO desk_flags (key, value, updated_at) \
+             VALUES ('bot_provider_pref:b-direct-binding', ?1, 1) \
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            [r#"{"harness":"Codex","accountId":"acc-api","model":null}"#],
+        )?;
+        Ok(())
+    })
+    .expect("mixed case preference");
+    assert_rejected_without_writes(&db, &dir, "mixed case harness", |db| {
+        db.patch_settings_json(&dir, &json!({ "providers": { "disabled": ["codex"] } }))
+    });
+    drop(db);
+    fs::remove_dir_all(dir).expect("cleanup");
+}

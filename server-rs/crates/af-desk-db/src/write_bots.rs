@@ -1826,7 +1826,9 @@ pub(crate) fn ensure_open_channel_bindings_allow_disabled_providers_on_conn(
     for (canonical_id, _) in collect_active_open_channel_binding_bots_on_conn(conn)? {
         let pref_uses_newly_disabled = bot_provider_preference_on_conn(conn, &canonical_id)?
             .and_then(|pref| pref.harness)
-            .is_some_and(|harness| is_provider_disabled(&harness, newly_disabled));
+            .is_some_and(|harness| {
+                is_provider_disabled(&harness.trim().to_ascii_lowercase(), newly_disabled)
+            });
         if !pref_uses_newly_disabled {
             continue;
         }
@@ -5895,34 +5897,32 @@ impl DeskDb {
                 )?;
                 let mut bumped_bots = Vec::new();
                 if changed_existing {
-                    let mut bot_ids = HashSet::new();
+                    let mut linked: BTreeMap<String, bool> = BTreeMap::new();
                     {
                         let mut stmt = tx.prepare(
-                            "SELECT bot_id FROM bots WHERE binding_id = ?1 AND state != 'archived'",
-                        )?;
-                        let rows = stmt.query_map([bid], |r| r.get::<_, String>(0))?;
-                        for r in rows {
-                            bot_ids.insert(r?);
-                        }
-                    }
-                    {
-                        let mut stmt = tx.prepare(
-                            "SELECT DISTINCT brs.bot_id FROM bot_route_steps brs \
+                            "SELECT bot_id, state = 'archived' FROM bots WHERE binding_id = ?1 \
+                             UNION SELECT b.bot_id, b.state = 'archived' FROM bot_route_steps brs \
                              INNER JOIN bots b ON b.bot_id = brs.bot_id \
-                             WHERE brs.binding_id = ?1 AND b.state != 'archived'",
+                             WHERE brs.binding_id = ?1",
                         )?;
-                        let rows = stmt.query_map([bid], |r| r.get::<_, String>(0))?;
+                        let rows = stmt
+                            .query_map([bid], |r| Ok((r.get::<_, String>(0)?, r.get::<_, bool>(1)?)))?;
                         for r in rows {
-                            bot_ids.insert(r?);
+                            let (linked_bot_id, archived) = r?;
+                            linked.insert(linked_bot_id, archived);
                         }
                     }
-                    let mut sorted_ids: Vec<String> = bot_ids.into_iter().collect();
-                    sorted_ids.sort();
+                    let linked_ids: Vec<String> = linked.keys().cloned().collect();
                     ensure_bots_channel_bindings_allow_auth_on_conn(
                         tx,
                         self.data_dir(),
-                        &sorted_ids,
+                        &linked_ids,
                     )?;
+                    let sorted_ids: Vec<String> = linked
+                        .into_iter()
+                        .filter(|(_, archived)| !archived)
+                        .map(|(linked_bot_id, _)| linked_bot_id)
+                        .collect();
                     for affected_bot_id in sorted_ids {
                         tx.execute(
                             "UPDATE bots SET binding_generation = binding_generation + 1, \
