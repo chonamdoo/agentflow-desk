@@ -51,10 +51,11 @@ const DEFAULT_INIT_TIMEOUT: Duration = Duration::from_secs(15);
 const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
 const DEFAULT_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(1);
 const DEFAULT_MAX_CONCURRENT_INSTANCES: usize = 4;
-const DEFAULT_PER_INSTANCE_RSS_LIMIT_BYTES: u64 = 512 * 1024 * 1024;
-const DEFAULT_GLOBAL_RSS_LIMIT_BYTES: u64 = 1024 * 1024 * 1024;
+const DEFAULT_PER_INSTANCE_RSS_LIMIT_BYTES: u64 = 1024 * 1024 * 1024;
+const DEFAULT_GLOBAL_RSS_LIMIT_BYTES: u64 = 2048 * 1024 * 1024;
 const DEFAULT_SOFT_EVICTION_RATIO_PCT: u8 = 80;
 const DEFAULT_CIRCUIT_BREAKER_THRESHOLD: u32 = 2;
+const DEFAULT_PUSH_DIAGNOSTICS_WAIT: Duration = Duration::from_millis(2000);
 
 fn remaining_budget(deadline: Instant) -> Duration {
     deadline
@@ -130,6 +131,7 @@ pub struct LspManagerConfig {
     pub soft_eviction_ratio_pct: u8,
     pub memory_policy: MemoryEnforcementPolicy,
     pub circuit_breaker_threshold: u32,
+    pub push_diagnostics_wait: Duration,
     pub disabled_override: Option<bool>,
     pub enforcement_grade_override: Option<EnforcementGrade>,
     pub path_override: Option<OsString>,
@@ -149,6 +151,7 @@ impl Default for LspManagerConfig {
             soft_eviction_ratio_pct: DEFAULT_SOFT_EVICTION_RATIO_PCT,
             memory_policy: MemoryEnforcementPolicy::BestEffort,
             circuit_breaker_threshold: DEFAULT_CIRCUIT_BREAKER_THRESHOLD,
+            push_diagnostics_wait: DEFAULT_PUSH_DIAGNOSTICS_WAIT,
             disabled_override: None,
             enforcement_grade_override: None,
             path_override: None,
@@ -1229,16 +1232,21 @@ impl LspManager {
         let pgid = child.pgid();
         let cache_dir = child.cache_dir().to_path_buf();
 
-        let connection =
-            match LspConnection::handshake(root.clone(), stdin, stdout, self.config.init_timeout)
-                .await
-            {
-                Ok(conn) => conn,
-                Err(err) => {
-                    child.force_reap().await;
-                    return Err(err);
-                }
-            };
+        let connection = match LspConnection::handshake(
+            root.clone(),
+            stdin,
+            stdout,
+            self.config.init_timeout,
+            self.config.push_diagnostics_wait,
+        )
+        .await
+        {
+            Ok(conn) => conn,
+            Err(err) => {
+                child.force_reap().await;
+                return Err(err);
+            }
+        };
 
         let instance = Arc::new(ManagedInstance {
             key: key.clone(),

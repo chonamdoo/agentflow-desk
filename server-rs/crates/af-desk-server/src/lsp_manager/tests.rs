@@ -33,11 +33,13 @@ use super::{
 use crate::config::HostMode;
 use crate::providers::drivers::is_process_group_alive;
 
-const FAKE_LSP_PY: &str = r#"import json, os, sys, time
+const FAKE_LSP_PY: &str = r#"import json, os, sys, threading, time
 
 spawn_log = os.environ.get("FAKE_LSP_SPAWN_LOG", "")
 encoding = os.environ.get("FAKE_LSP_ENCODING", "utf-16")
 type_definition_enabled = os.environ.get("FAKE_LSP_TYPEDEF", "") == "1"
+pull_disabled = os.environ.get("FAKE_LSP_NO_PULL", "") == "1"
+send_lock = threading.Lock()
 docs = {}
 cancelled = set()
 request_count = 0
@@ -48,8 +50,9 @@ if spawn_log:
 
 def send(obj):
     raw = json.dumps(obj).encode("utf-8")
-    sys.stdout.buffer.write(f"Content-Length: {len(raw)}\r\n\r\n".encode("ascii") + raw)
-    sys.stdout.buffer.flush()
+    with send_lock:
+        sys.stdout.buffer.write(f"Content-Length: {len(raw)}\r\n\r\n".encode("ascii") + raw)
+        sys.stdout.buffer.flush()
 
 def read_msg():
     content_len = None
@@ -105,6 +108,21 @@ while True:
         ver = td.get("version", 1)
         text = td.get("text", "")
         docs[uri] = (ver, text)
+        if "DELAYED_PUSH" in text or "EMPTY_PUSH" in text:
+            delayed_items = [] if "EMPTY_PUSH" in text else [{
+                "range": {"start": {"line": 0, "character": 0}, "end": {"line": 0, "character": 5}},
+                "severity": 1,
+                "code": "PUSH01",
+                "source": "fake-lsp-push",
+                "message": f"delayed-v{ver}",
+            }]
+            threading.Timer(0.15, send, args=({
+                "jsonrpc": "2.0",
+                "method": "textDocument/publishDiagnostics",
+                "params": {"uri": uri, "version": ver, "diagnostics": delayed_items},
+            },)).start()
+        if "CRASH_MID_WAIT" in text:
+            threading.Timer(0.1, os._exit, args=(1,)).start()
         if "EMIT_DIAG" in text:
             send({
                 "jsonrpc": "2.0",
@@ -311,6 +329,10 @@ while True:
                     },
                 })
         send({"jsonrpc": "2.0", "id": msg_id, "result": items})
+    elif method == "textDocument/diagnostic" and "CRASH_ON_PULL" in docs.get((params.get("textDocument") or {}).get("uri", ""), (1, ""))[1]:
+        os._exit(1)
+    elif method == "textDocument/diagnostic" and pull_disabled:
+        send({"jsonrpc": "2.0", "id": msg_id, "error": {"code": -32601, "message": "Unhandled method textDocument/diagnostic"}})
     elif method == "textDocument/diagnostic":
         uri = (params.get("textDocument") or {}).get("uri", "")
         ver, text = docs.get(uri, (1, ""))
@@ -368,14 +390,29 @@ impl TempTestDir {
         encoding: &str,
         type_definition: bool,
     ) -> PathBuf {
+        self.write_fake_lsp_wrapper_with_flags(spawn_log, encoding, type_definition, false)
+    }
+
+    fn write_fake_lsp_wrapper_push_only(&self, spawn_log: &Path) -> PathBuf {
+        self.write_fake_lsp_wrapper_with_flags(spawn_log, "utf-16", false, true)
+    }
+
+    fn write_fake_lsp_wrapper_with_flags(
+        &self,
+        spawn_log: &Path,
+        encoding: &str,
+        type_definition: bool,
+        pull_disabled: bool,
+    ) -> PathBuf {
         let script_path = self.root.join("fake_lsp.py");
         fs::write(&script_path, FAKE_LSP_PY).expect("write fake lsp script");
         let wrapper_path = self.root.join(format!("fake-lsp-{}.sh", Uuid::new_v4()));
         let wrapper = format!(
-            "#!/bin/sh\nexport FAKE_LSP_SPAWN_LOG='{}'\nexport FAKE_LSP_ENCODING='{}'\nexport FAKE_LSP_TYPEDEF='{}'\nexec python3 -u '{}'\n",
+            "#!/bin/sh\nexport FAKE_LSP_SPAWN_LOG='{}'\nexport FAKE_LSP_ENCODING='{}'\nexport FAKE_LSP_TYPEDEF='{}'\nexport FAKE_LSP_NO_PULL='{}'\nexec python3 -u '{}'\n",
             spawn_log.display(),
             encoding,
             if type_definition { "1" } else { "0" },
+            if pull_disabled { "1" } else { "0" },
             script_path.display()
         );
         fs::write(&wrapper_path, wrapper).expect("write wrapper");
@@ -3395,4 +3432,288 @@ async fn ls4_type_definition_unsupported_vs_supported_and_pre_edit_impact_partia
     assert_eq!(summary.type_definitions[0].path, "src/types.rs");
     assert_eq!(summary.reference_count, 4);
     full.shutdown().await;
+}
+
+fn read_request(
+    worktree: &Path,
+    operation: ReadQueryKind,
+    path: &str,
+    buffer_text: &str,
+) -> LspReadRequest {
+    LspReadRequest {
+        language: LspLanguage::Rust,
+        worktree_root: worktree.display().to_string(),
+        operation,
+        raw_method: None,
+        path: Some(path.to_string()),
+        line: Some(0),
+        character: Some(0),
+        include_declaration: None,
+        query: None,
+        buffer_text: Some(buffer_text.to_string()),
+        timeout_ms: Some(5_000),
+    }
+}
+
+fn start_push_only_manager(
+    tmp: &TempTestDir,
+    push_diagnostics_wait: Option<Duration>,
+) -> (Arc<LspManager>, watch::Sender<bool>) {
+    let data_dir = tmp.path().join("data");
+    fs::create_dir_all(&data_dir).unwrap();
+    let wrapper = tmp.write_fake_lsp_wrapper_push_only(&tmp.path().join("spawns.log"));
+    let mut cfg = config_with_fake_rust(wrapper);
+    if let Some(wait) = push_diagnostics_wait {
+        cfg.push_diagnostics_wait = wait;
+    }
+    let (tx, rx) = watch::channel(false);
+    let manager = LspManager::start_with_options(
+        data_dir,
+        "test-host".to_string(),
+        cfg,
+        Arc::new(SystemRssSampler),
+        Arc::new(StrictOfflineRejectSource),
+        rx,
+        None,
+    );
+    (manager, tx)
+}
+
+#[tokio::test]
+async fn default_rss_limits_fit_multi_process_language_server_without_eviction() {
+    let cfg = LspManagerConfig::default();
+    assert_eq!(cfg.per_instance_rss_limit_bytes, 1024 * 1024 * 1024);
+    assert_eq!(cfg.global_rss_limit_bytes, 2048 * 1024 * 1024);
+    assert_eq!(cfg.soft_eviction_ratio_pct, 80);
+    assert_eq!(cfg.circuit_breaker_threshold, 2);
+    assert_eq!(cfg.push_diagnostics_wait, Duration::from_millis(2000));
+    let soft_limit = cfg.global_rss_limit_bytes * u64::from(cfg.soft_eviction_ratio_pct) / 100;
+    assert_eq!(soft_limit, 1_717_986_918);
+
+    let tmp = TempTestDir::new("default-rss");
+    let data_dir = tmp.path().join("data");
+    fs::create_dir_all(&data_dir).unwrap();
+    let wt = tmp.create_worktree("wt-a", &[("src/lib.rs", "fn a() {}\n")]);
+    let wrapper = tmp.write_fake_lsp_wrapper(&tmp.path().join("spawns.log"), "utf-16");
+    let sampler = Arc::new(MockRssSampler::new(650 * 1024 * 1024));
+    let (_tx, rx) = watch::channel(false);
+    let manager = LspManager::start_with_options(
+        data_dir,
+        "test-host".to_string(),
+        config_with_fake_rust(wrapper),
+        sampler.clone(),
+        Arc::new(StrictOfflineRejectSource),
+        rx,
+        None,
+    );
+
+    let first = manager
+        .query(read_request(
+            &wt,
+            ReadQueryKind::Definition,
+            "src/lib.rs",
+            "fn a() {}\n",
+        ))
+        .await
+        .expect("650 MiB instance spawns under default limits");
+    manager.enforce_rss_limits().await;
+    let st = manager.status().await;
+    assert_eq!(st.active_instances, 1);
+    assert_eq!(st.memory_evictions, 0);
+    assert!(st.degraded_keys.is_empty());
+
+    let second = manager
+        .query(read_request(
+            &wt,
+            ReadQueryKind::Definition,
+            "src/lib.rs",
+            "fn a() {}\n",
+        ))
+        .await
+        .expect("650 MiB instance keeps serving under default limits");
+    assert_eq!(second.pid, first.pid);
+
+    sampler.set_pid_rss(first.pid, 1100 * 1024 * 1024);
+    manager.enforce_rss_limits().await;
+    let over = manager.status().await;
+    assert_eq!(over.active_instances, 0);
+    assert_eq!(over.memory_evictions, 1);
+
+    manager.shutdown().await;
+}
+
+#[tokio::test]
+async fn push_only_server_delayed_diagnostics_returned_on_first_query() {
+    let tmp = TempTestDir::new("push-delayed");
+    let wt = tmp.create_worktree(
+        "wt-a",
+        &[("src/lib.rs", "DELAYED_PUSH\n"), ("src/warm.rs", "warm\n")],
+    );
+    let (manager, _tx) = start_push_only_manager(&tmp, None);
+    let _ = manager
+        .query(read_request(
+            &wt,
+            ReadQueryKind::DocumentSymbols,
+            "src/warm.rs",
+            "warm\n",
+        ))
+        .await
+        .expect("warm spawn");
+
+    let started = Instant::now();
+    let diag = manager
+        .query(read_request(
+            &wt,
+            ReadQueryKind::Diagnostics,
+            "src/lib.rs",
+            "DELAYED_PUSH\n",
+        ))
+        .await
+        .expect("first diagnostics query succeeds");
+    let elapsed = started.elapsed();
+
+    assert_eq!(diag.diagnostics.len(), 1, "first query must not be empty");
+    assert_eq!(diag.diagnostics[0].code.as_deref(), Some("PUSH01"));
+    assert_eq!(diag.diagnostics[0].message, "delayed-v1");
+    assert_eq!(diag.document_version, Some(1));
+    assert!(diag.diagnostics_generation.unwrap_or(0) >= 1);
+    assert!(
+        elapsed < Duration::from_millis(1_500),
+        "push wake took {elapsed:?}"
+    );
+
+    manager.shutdown().await;
+}
+
+#[tokio::test]
+async fn push_only_server_empty_diagnostics_wake_before_wait_cap() {
+    let tmp = TempTestDir::new("push-empty");
+    let wt = tmp.create_worktree(
+        "wt-a",
+        &[("src/lib.rs", "EMPTY_PUSH\n"), ("src/warm.rs", "warm\n")],
+    );
+    let (manager, _tx) = start_push_only_manager(&tmp, None);
+    let _ = manager
+        .query(read_request(
+            &wt,
+            ReadQueryKind::DocumentSymbols,
+            "src/warm.rs",
+            "warm\n",
+        ))
+        .await
+        .expect("warm spawn");
+
+    let started = Instant::now();
+    let diag = manager
+        .query(read_request(
+            &wt,
+            ReadQueryKind::Diagnostics,
+            "src/lib.rs",
+            "EMPTY_PUSH\n",
+        ))
+        .await
+        .expect("clean file diagnostics query succeeds");
+    let elapsed = started.elapsed();
+
+    assert!(diag.diagnostics.is_empty());
+    assert_eq!(diag.document_version, Some(1));
+    assert!(diag.diagnostics_generation.unwrap_or(0) >= 1);
+    assert!(
+        elapsed < Duration::from_millis(1_000),
+        "empty push must wake before the 2s cap, took {elapsed:?}"
+    );
+
+    manager.shutdown().await;
+}
+
+#[tokio::test]
+async fn silent_push_only_server_returns_empty_after_bounded_wait() {
+    let tmp = TempTestDir::new("push-silent");
+    let wt = tmp.create_worktree(
+        "wt-a",
+        &[("src/lib.rs", "silent\n"), ("src/warm.rs", "warm\n")],
+    );
+    let cap = Duration::from_millis(400);
+    let (manager, _tx) = start_push_only_manager(&tmp, Some(cap));
+    let _ = manager
+        .query(read_request(
+            &wt,
+            ReadQueryKind::DocumentSymbols,
+            "src/warm.rs",
+            "warm\n",
+        ))
+        .await
+        .expect("warm spawn");
+
+    let started = Instant::now();
+    let diag = manager
+        .query(read_request(
+            &wt,
+            ReadQueryKind::Diagnostics,
+            "src/lib.rs",
+            "silent\n",
+        ))
+        .await
+        .expect("silent server diagnostics must not fail");
+    let elapsed = started.elapsed();
+
+    assert!(diag.diagnostics.is_empty());
+    assert_eq!(diag.document_version, Some(1));
+    assert_eq!(diag.diagnostics_generation, Some(0));
+    assert!(elapsed >= cap, "returned before cap: {elapsed:?}");
+    assert!(
+        elapsed < Duration::from_millis(2_000),
+        "wait exceeded configured cap: {elapsed:?}"
+    );
+
+    manager.shutdown().await;
+}
+
+async fn assert_diagnostics_fail_fast_on_server_exit(label: &str, marker_text: &str) {
+    let tmp = TempTestDir::new(label);
+    let wt = tmp.create_worktree(
+        "wt-a",
+        &[("src/lib.rs", marker_text), ("src/warm.rs", "warm\n")],
+    );
+    let (manager, _tx) = start_push_only_manager(&tmp, None);
+    let _ = manager
+        .query(read_request(
+            &wt,
+            ReadQueryKind::DocumentSymbols,
+            "src/warm.rs",
+            "warm\n",
+        ))
+        .await
+        .expect("warm spawn");
+
+    let started = Instant::now();
+    let result = manager
+        .query(read_request(
+            &wt,
+            ReadQueryKind::Diagnostics,
+            "src/lib.rs",
+            marker_text,
+        ))
+        .await;
+    let elapsed = started.elapsed();
+
+    let err = result.expect_err("server exit must surface as an error, not empty diagnostics");
+    assert_eq!(err.code, "lsp_connection_closed");
+    assert_eq!(err.status, StatusCode::BAD_GATEWAY);
+    assert!(
+        elapsed < Duration::from_millis(1_500),
+        "server exit must wake the diagnostics wait before the 2s cap, took {elapsed:?}"
+    );
+
+    manager.shutdown().await;
+}
+
+#[tokio::test]
+async fn push_only_server_exit_mid_wait_wakes_diagnostics_with_connection_closed() {
+    assert_diagnostics_fail_fast_on_server_exit("push-crash-mid-wait", "CRASH_MID_WAIT\n").await;
+}
+
+#[tokio::test]
+async fn server_exit_during_diagnostic_pull_returns_connection_closed_immediately() {
+    assert_diagnostics_fail_fast_on_server_exit("pull-crash", "CRASH_ON_PULL\n").await;
 }
