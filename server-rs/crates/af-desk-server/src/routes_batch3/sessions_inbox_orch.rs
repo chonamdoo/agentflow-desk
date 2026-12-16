@@ -900,7 +900,9 @@ impl RoleWakePort for RouteRoleWakePort<'_, '_> {
         let data_dir = self.ctx.data_dir.to_path_buf();
         let role = target.role();
         let project_id = target.project_id().map(str::to_string);
-        let initiator = af_desk_db::UsageInitiatorKind::Agent;
+        let initiator = af_desk_db::UsageInitiatorKind::from_grant(
+            crate::policy_shadow::elevation_grant_for_actor(self.ctx.actor),
+        );
         async move {
             let (session, _, _) = run_db(db, move |db| {
                 ensure_role_session_with_enabled_provider(

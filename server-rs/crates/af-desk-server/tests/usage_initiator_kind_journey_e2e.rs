@@ -505,6 +505,30 @@ async fn session_bot_room_and_automation_starts_record_initiator_kind_over_http(
         "{breakdown}"
     );
 
+    let (status, breakdown_alias) = fx
+        .request(
+            Method::POST,
+            "/api/usage/breakdown",
+            Some(json!({ "groupBy": "by_initiator_kind", "from": today, "to": today })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{breakdown_alias}");
+    assert_eq!(
+        bucket_turns(&breakdown_alias, "buckets", "owner"),
+        3,
+        "{breakdown_alias}"
+    );
+    assert_eq!(
+        bucket_turns(&breakdown_alias, "buckets", "agent"),
+        1,
+        "{breakdown_alias}"
+    );
+    assert_eq!(
+        bucket_turns(&breakdown_alias, "buckets", "automation"),
+        1,
+        "{breakdown_alias}"
+    );
+
     fx.finish().await;
 }
 
@@ -843,6 +867,20 @@ async fn schedule_tick_is_owner_routine_and_mobile_role_sessions_cannot_forge_ow
     );
 
     let before = fx.session_initiators();
+    let (status, owner_pm) = fx
+        .request(
+            Method::POST,
+            &format!("/api/orchestration/projects/{project_id}/pm/start-fresh"),
+            Some(json!({ "provider": "claude" })),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{owner_pm}");
+    assert_eq!(
+        fx.new_session_initiators(&before),
+        [("pm".to_string(), "owner".to_string())]
+    );
+
+    let before = fx.session_initiators();
     let (status, pm) = fx
         .request_as(
             Some(&mobile),
@@ -856,6 +894,54 @@ async fn schedule_tick_is_owner_routine_and_mobile_role_sessions_cannot_forge_ow
         fx.new_session_initiators(&before),
         [("pm".to_string(), "non_owner".to_string())]
     );
+
+    for (proj_name, token, expected_kind) in [
+        ("OwnerWakeProj", TOKEN, "owner"),
+        ("MobileWakeProj", mobile.as_str(), "non_owner"),
+    ] {
+        let wake_dir = fx.root.join(proj_name);
+        fs::create_dir_all(&wake_dir).expect("wake dir");
+        let (status, wake_proj) = fx
+            .request(
+                Method::POST,
+                "/api/projects",
+                Some(json!({ "name": proj_name, "path": wake_dir.display().to_string() })),
+            )
+            .await;
+        assert_eq!(status, StatusCode::CREATED, "{wake_proj}");
+        let wake_pid = wake_proj["project"]["id"]
+            .as_str()
+            .expect("wake project id")
+            .to_string();
+        let before_wake = fx.session_initiators();
+        let (status, wake_msg) = fx
+            .request_as(
+                Some(token),
+                Method::POST,
+                &format!("/api/orchestration/projects/{wake_pid}/pm/messages"),
+                Some(json!({ "text": format!("wake pm as {expected_kind}") })),
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK, "{wake_msg}");
+        let created_wake: Vec<(String, String, String)> = fx
+            .session_initiators()
+            .into_iter()
+            .filter(|(id, _)| !before_wake.contains_key(id))
+            .map(|(id, (role, kind))| (id, role, kind))
+            .collect();
+        assert_eq!(created_wake.len(), 1, "{proj_name}: {created_wake:?}");
+        assert_eq!(created_wake[0].1, "pm", "{proj_name}: {created_wake:?}");
+        assert_eq!(
+            created_wake[0].2, expected_kind,
+            "{proj_name}: {created_wake:?}"
+        );
+        fx.wait_usage_turns(&created_wake[0].0, 1).await;
+        assert_eq!(
+            kinds_of(&fx.ledger_kind_sets(), &created_wake[0].0),
+            [expected_kind],
+            "{proj_name}"
+        );
+    }
 
     let before = fx.session_initiators();
     let (status, report) = fx

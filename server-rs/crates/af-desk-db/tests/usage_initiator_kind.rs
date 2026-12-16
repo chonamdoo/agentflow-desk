@@ -415,3 +415,107 @@ fn usage_report_groups_rows_by_initiator_kind_without_changing_totals() {
         .sum();
     assert_eq!(bucket_turns, report.totals.turns);
 }
+
+#[test]
+fn create_bot_run_uses_explicit_initiator_and_ignores_body_field() {
+    use std::collections::HashSet;
+
+    let db = open_db();
+    let bot = db
+        .create_bot(&json!({
+            "displayName": "Initiator Run Bot",
+            "role": "ops",
+            "agentHarness": "codex"
+        }))
+        .expect("create bot");
+    let bot_id = bot["botId"].as_str().expect("botId").to_string();
+    for (rid, title) in [
+        ("rt-forged", "Forged Queue"),
+        ("rt-sched", "Scheduled Queue"),
+        ("rt-legacy", "Legacy Queue"),
+    ] {
+        db.create_bot_routine(
+            &bot_id,
+            &json!({
+                "routineId": rid,
+                "title": title,
+                "scheduleMode": "daily",
+                "timeOfDay": "09:00",
+                "overlapPolicy": "queue",
+                "paused": false
+            }),
+        )
+        .expect("create routine");
+    }
+
+    let forged = db
+        .create_bot_run(
+            &bot_id,
+            &json!({
+                "domain": "custom",
+                "routineId": format!("{bot_id}:rt-forged"),
+                "prompt": "forged",
+                "state": "QUEUED",
+                "overlapPolicy": "queue",
+                "initiatorKind": "owner"
+            }),
+            UsageInitiatorKind::NonOwner,
+        )
+        .expect("create forged queued run");
+    let forged_id = forged["runId"].as_str().expect("forged runId").to_string();
+
+    let scheduled = db
+        .create_bot_run(
+            &bot_id,
+            &json!({
+                "domain": "custom",
+                "routineId": format!("{bot_id}:rt-sched"),
+                "prompt": "scheduled",
+                "state": "QUEUED",
+                "overlapPolicy": "queue",
+                "initiatorKind": "non_owner"
+            }),
+            UsageInitiatorKind::OwnerRoutine,
+        )
+        .expect("create scheduled queued run");
+    let sched_id = scheduled["runId"]
+        .as_str()
+        .expect("sched runId")
+        .to_string();
+
+    let legacy = db
+        .create_bot_run(
+            &bot_id,
+            &json!({
+                "domain": "custom",
+                "routineId": format!("{bot_id}:rt-legacy"),
+                "prompt": "legacy",
+                "state": "QUEUED",
+                "overlapPolicy": "queue"
+            }),
+            UsageInitiatorKind::Owner,
+        )
+        .expect("create legacy queued run");
+    let legacy_id = legacy["runId"].as_str().expect("legacy runId").to_string();
+    db.with_conn(|conn| {
+        conn.execute(
+            "DELETE FROM desk_flags WHERE key = ?1",
+            params![format!("routine_run_input:{legacy_id}")],
+        )?;
+        Ok(())
+    })
+    .expect("delete routine_run_input");
+
+    let ready = db
+        .list_ready_queued_routine_runs_excluding(&HashSet::new())
+        .expect("list ready queued runs");
+    let kind_for = |run_id: &str| {
+        ready
+            .iter()
+            .find(|row| row["runId"].as_str() == Some(run_id))
+            .and_then(|row| row["initiatorKind"].as_str())
+    };
+    assert_eq!(kind_for(&forged_id), Some("non_owner"), "{ready:?}");
+    assert_eq!(kind_for(&sched_id), Some("owner_routine"), "{ready:?}");
+    assert_eq!(kind_for(&legacy_id), Some("unknown"), "{ready:?}");
+}
