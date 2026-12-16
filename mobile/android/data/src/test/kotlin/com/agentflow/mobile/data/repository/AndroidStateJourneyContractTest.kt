@@ -12,6 +12,7 @@ import com.agentflow.mobile.core.model.MobileScope
 import com.agentflow.mobile.core.model.TailscaleTransportKind
 import com.agentflow.mobile.core.model.journey.AndroidCounterexampleArtifact
 import com.agentflow.mobile.core.model.journey.AndroidCounterexampleShrinker
+import com.agentflow.mobile.core.model.journey.AndroidCurrentRunProvenance
 import com.agentflow.mobile.core.model.journey.AndroidJourneyActor
 import com.agentflow.mobile.core.model.journey.AndroidJourneyApprovalAction
 import com.agentflow.mobile.core.model.journey.AndroidJourneyCommand
@@ -536,6 +537,21 @@ class AndroidStateJourneyContractTest {
     fun replayJudgeEnforcesSection45ProvenanceSameBuildOnlyAndExitCodes() {
         val signingKey = AndroidJourneySigningKey("k1", "hmac-secret-material-1".toByteArray())
         val wrongKey = AndroidJourneySigningKey("k1", "hmac-secret-material-2".toByteArray())
+        val runnerSha = "9".repeat(64)
+        val sameRun = AndroidCurrentRunProvenance.createSigned(
+            commitSha = "abc1234",
+            buildId = "b1",
+            serverBinSha256 = "1".repeat(64),
+            runnerBinSha256 = runnerSha,
+            signingKey = signingKey,
+        )
+        val crossBuildRun = AndroidCurrentRunProvenance.createSigned(
+            commitSha = "def5678",
+            buildId = "b2",
+            serverBinSha256 = "2".repeat(64),
+            runnerBinSha256 = runnerSha,
+            signingKey = signingKey,
+        )
         val recorded = AndroidCounterexampleArtifact.create(
             seed = 893L,
             provider = AndroidJourneyProvider.CLAUDE,
@@ -553,7 +569,7 @@ class AndroidStateJourneyContractTest {
             AndroidJourneyReplayVerdict.UNTRUSTED_LOCAL,
             AndroidJourneyReplayJudge.judge(
                 recorded = recorded,
-                currentServerBinSha256 = "1".repeat(64),
+                currentRun = sameRun,
                 replayFailure = null,
                 mode = AndroidJourneyReplayMode.SAME_BUILD_ONLY,
                 signingKey = null,
@@ -565,7 +581,7 @@ class AndroidStateJourneyContractTest {
             AndroidJourneyReplayVerdict.SIGNATURE_REJECTED,
             AndroidJourneyReplayJudge.judge(
                 recorded = recorded,
-                currentServerBinSha256 = "1".repeat(64),
+                currentRun = sameRun,
                 replayFailure = null,
                 mode = AndroidJourneyReplayMode.SAME_BUILD_ONLY,
                 signingKey = wrongKey,
@@ -578,7 +594,64 @@ class AndroidStateJourneyContractTest {
             AndroidJourneyReplayVerdict.SIGNATURE_REJECTED,
             AndroidJourneyReplayJudge.judge(
                 recorded = tampered,
-                currentServerBinSha256 = "1".repeat(64),
+                currentRun = sameRun,
+                replayFailure = null,
+                mode = AndroidJourneyReplayMode.SAME_BUILD_ONLY,
+                signingKey = signingKey,
+            ),
+        )
+
+        assertEquals(
+            AndroidJourneyReplayVerdict.SIGNATURE_REJECTED,
+            AndroidJourneyReplayJudge.judge(
+                recorded = recorded,
+                currentRun = sameRun.copy(buildId = "tampered-current-run"),
+                replayFailure = null,
+                mode = AndroidJourneyReplayMode.SAME_BUILD_ONLY,
+                signingKey = signingKey,
+            ),
+        )
+
+        assertEquals(
+            AndroidJourneyReplayVerdict.SIGNATURE_REJECTED,
+            AndroidJourneyReplayJudge.judge(
+                recorded = recorded,
+                currentRun = sameRun.copy(runMac = null),
+                replayFailure = null,
+                mode = AndroidJourneyReplayMode.SAME_BUILD_ONLY,
+                signingKey = signingKey,
+            ),
+        )
+
+        assertEquals(
+            AndroidJourneyReplayVerdict.SIGNATURE_REJECTED,
+            AndroidJourneyReplayJudge.judge(
+                recorded = recorded,
+                currentRun = AndroidCurrentRunProvenance.createSigned(
+                    commitSha = "abc1234",
+                    buildId = "b1",
+                    serverBinSha256 = "1".repeat(64),
+                    runnerBinSha256 = runnerSha,
+                    signingKey = wrongKey,
+                ),
+                replayFailure = null,
+                mode = AndroidJourneyReplayMode.SAME_BUILD_ONLY,
+                signingKey = signingKey,
+            ),
+        )
+
+        assertEquals(
+            AndroidJourneyReplayVerdict.SIGNATURE_REJECTED,
+            AndroidJourneyReplayJudge.judge(
+                recorded = recorded,
+                currentRun = AndroidCurrentRunProvenance.createSigned(
+                    commitSha = "abc1234",
+                    buildId = "b1",
+                    serverBinSha256 = "1".repeat(64),
+                    runnerBinSha256 = runnerSha,
+                    signingKey = signingKey,
+                    authority = "exploration_mcp",
+                ),
                 replayFailure = null,
                 mode = AndroidJourneyReplayMode.SAME_BUILD_ONLY,
                 signingKey = signingKey,
@@ -590,7 +663,7 @@ class AndroidStateJourneyContractTest {
             AndroidJourneyReplayVerdict.HARNESS_ERROR,
             AndroidJourneyReplayJudge.judge(
                 recorded = legacyV1,
-                currentServerBinSha256 = "2".repeat(64),
+                currentRun = crossBuildRun,
                 replayFailure = null,
                 mode = AndroidJourneyReplayMode.ALLOW_CROSS_BUILD_FIX_VERIFICATION,
                 signingKey = signingKey,
@@ -604,7 +677,7 @@ class AndroidStateJourneyContractTest {
             AndroidJourneyReplayVerdict.HARNESS_ERROR,
             AndroidJourneyReplayJudge.judge(
                 recorded = futureV3,
-                currentServerBinSha256 = "2".repeat(64),
+                currentRun = crossBuildRun,
                 replayFailure = null,
                 mode = AndroidJourneyReplayMode.ALLOW_CROSS_BUILD_FIX_VERIFICATION,
                 signingKey = signingKey,
@@ -617,7 +690,7 @@ class AndroidStateJourneyContractTest {
             AndroidJourneyReplayVerdict.HARNESS_ERROR,
             AndroidJourneyReplayJudge.judge(
                 recorded = wrongDriver,
-                currentServerBinSha256 = "2".repeat(64),
+                currentRun = crossBuildRun,
                 replayFailure = null,
                 mode = AndroidJourneyReplayMode.ALLOW_CROSS_BUILD_FIX_VERIFICATION,
                 signingKey = signingKey,
@@ -630,7 +703,7 @@ class AndroidStateJourneyContractTest {
             AndroidJourneyReplayVerdict.HARNESS_ERROR,
             AndroidJourneyReplayJudge.judge(
                 recorded = emptyMinimal,
-                currentServerBinSha256 = "2".repeat(64),
+                currentRun = crossBuildRun,
                 replayFailure = null,
                 mode = AndroidJourneyReplayMode.ALLOW_CROSS_BUILD_FIX_VERIFICATION,
                 signingKey = signingKey,
@@ -643,7 +716,7 @@ class AndroidStateJourneyContractTest {
             AndroidJourneyReplayVerdict.HARNESS_ERROR,
             AndroidJourneyReplayJudge.judge(
                 recorded = mismatchedCount,
-                currentServerBinSha256 = "2".repeat(64),
+                currentRun = crossBuildRun,
                 replayFailure = null,
                 mode = AndroidJourneyReplayMode.ALLOW_CROSS_BUILD_FIX_VERIFICATION,
                 signingKey = signingKey,
@@ -655,7 +728,7 @@ class AndroidStateJourneyContractTest {
             AndroidJourneyReplayVerdict.HARNESS_ERROR,
             AndroidJourneyReplayJudge.judge(
                 recorded = recorded,
-                currentServerBinSha256 = "2".repeat(64),
+                currentRun = crossBuildRun,
                 replayFailure = null,
                 mode = AndroidJourneyReplayMode.SAME_BUILD_ONLY,
                 signingKey = signingKey,
@@ -663,11 +736,18 @@ class AndroidStateJourneyContractTest {
         )
 
         val hexArtifact = recorded.copy(serverBinSha256 = "a".repeat(64)).signedWith(signingKey)
+        val upperHexRun = AndroidCurrentRunProvenance.createSigned(
+            commitSha = "changed-commit",
+            buildId = "changed-build",
+            serverBinSha256 = "A".repeat(64),
+            runnerBinSha256 = "8".repeat(64),
+            signingKey = signingKey,
+        )
         assertEquals(
             AndroidJourneyReplayVerdict.FLAKY_PASS,
             AndroidJourneyReplayJudge.judge(
                 recorded = hexArtifact,
-                currentServerBinSha256 = "A".repeat(64),
+                currentRun = upperHexRun,
                 replayFailure = null,
                 mode = AndroidJourneyReplayMode.ALLOW_CROSS_BUILD_FIX_VERIFICATION,
                 signingKey = signingKey,
@@ -685,7 +765,7 @@ class AndroidStateJourneyContractTest {
             AndroidJourneyReplayVerdict.REPRODUCED,
             AndroidJourneyReplayJudge.judge(
                 recorded = hexArtifact,
-                currentServerBinSha256 = "A".repeat(64),
+                currentRun = upperHexRun,
                 replayFailure = sameFailure,
                 mode = AndroidJourneyReplayMode.SAME_BUILD_ONLY,
                 signingKey = signingKey,
@@ -698,7 +778,7 @@ class AndroidStateJourneyContractTest {
             AndroidJourneyReplayVerdict.DIFFERENT_FAILURE,
             AndroidJourneyReplayJudge.judge(
                 recorded = recorded,
-                currentServerBinSha256 = "1".repeat(64),
+                currentRun = sameRun,
                 replayFailure = diffFailure,
                 mode = AndroidJourneyReplayMode.SAME_BUILD_ONLY,
                 signingKey = signingKey,
@@ -710,7 +790,7 @@ class AndroidStateJourneyContractTest {
             AndroidJourneyReplayVerdict.FLAKY_PASS,
             AndroidJourneyReplayJudge.judge(
                 recorded = recorded,
-                currentServerBinSha256 = "1".repeat(64),
+                currentRun = sameRun,
                 replayFailure = null,
                 mode = AndroidJourneyReplayMode.ALLOW_CROSS_BUILD_FIX_VERIFICATION,
                 signingKey = signingKey,
@@ -723,7 +803,7 @@ class AndroidStateJourneyContractTest {
             AndroidJourneyReplayVerdict.FLAKY_PASS,
             AndroidJourneyReplayJudge.judge(
                 recorded = recorded,
-                currentServerBinSha256 = "2".repeat(64),
+                currentRun = crossBuildRun,
                 replayFailure = null,
                 mode = AndroidJourneyReplayMode.ALLOW_CROSS_BUILD_FIX_VERIFICATION,
                 signingKey = signingKey,
@@ -734,7 +814,7 @@ class AndroidStateJourneyContractTest {
             AndroidJourneyReplayVerdict.FIXED_PASS,
             AndroidJourneyReplayJudge.judge(
                 recorded = recorded,
-                currentServerBinSha256 = "2".repeat(64),
+                currentRun = crossBuildRun,
                 replayFailure = null,
                 mode = AndroidJourneyReplayMode.ALLOW_CROSS_BUILD_FIX_VERIFICATION,
                 signingKey = signingKey,

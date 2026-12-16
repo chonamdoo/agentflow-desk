@@ -12,8 +12,11 @@ object AndroidStateJourneyContract {
     const val CONTRACT_VERSION: Int = 2
     const val SURFACE: String = "android"
     const val CLIENT_EXECUTION_KIND: String = "native_android_driver"
+    const val AUTHORITY_CLASS_A_RUNNER: String = "class_a_runner"
     const val PLATFORM_ISSUE: String = "#893"
     const val PARENT_CONTRACT_ISSUE: String = "#855"
+    const val ARTIFACT_MAC_DOMAIN_V2: String = "af-desk-android:state-model:v2:artifact-mac:"
+    const val CURRENT_RUN_MAC_DOMAIN_V2: String = "af-desk-android:state-model:v2:current-run-mac:"
 }
 
 @Serializable
@@ -248,7 +251,10 @@ data class AndroidCounterexampleArtifact(
 
     fun signedWith(signingKey: AndroidJourneySigningKey): AndroidCounterexampleArtifact = copy(
         keyId = signingKey.keyId,
-        provenanceMac = signingKey.signHex(canonicalPayloadForSigning(signingKey.keyId)),
+        provenanceMac = signingKey.signHexWithDomain(
+            AndroidStateJourneyContract.ARTIFACT_MAC_DOMAIN_V2,
+            canonicalPayloadForSigning(signingKey.keyId),
+        ),
     )
 
     fun verifyProvenance(signingKey: AndroidJourneySigningKey?): AndroidJourneyReplayVerdict? {
@@ -263,7 +269,13 @@ data class AndroidCounterexampleArtifact(
         if (expectedKeyId != signingKey.keyId) {
             return AndroidJourneyReplayVerdict.SIGNATURE_REJECTED
         }
-        if (!signingKey.verifyHex(canonicalPayloadForSigning(expectedKeyId), mac)) {
+        if (
+            !signingKey.verifyHexWithDomain(
+                AndroidStateJourneyContract.ARTIFACT_MAC_DOMAIN_V2,
+                canonicalPayloadForSigning(expectedKeyId),
+                mac,
+            )
+        ) {
             return AndroidJourneyReplayVerdict.SIGNATURE_REJECTED
         }
         return null
@@ -320,14 +332,22 @@ class AndroidJourneySigningKey(
         require(keyMaterial.isNotEmpty()) { "secretBytes must not be empty" }
     }
 
-    fun signHex(payload: String): String {
+    fun signHex(payload: String): String = signHexWithDomain("", payload)
+
+    fun signHexWithDomain(domain: String, payload: String): String {
         val mac = Mac.getInstance("HmacSHA256")
         mac.init(SecretKeySpec(keyMaterial, "HmacSHA256"))
+        if (domain.isNotEmpty()) {
+            mac.update(domain.toByteArray(Charsets.UTF_8))
+        }
         return mac.doFinal(payload.toByteArray(Charsets.UTF_8)).joinToString("") { "%02x".format(it) }
     }
 
-    fun verifyHex(payload: String, expectedHex: String): Boolean {
-        val actual = signHex(payload).toByteArray(Charsets.UTF_8)
+    fun verifyHex(payload: String, expectedHex: String): Boolean =
+        verifyHexWithDomain("", payload, expectedHex)
+
+    fun verifyHexWithDomain(domain: String, payload: String, expectedHex: String): Boolean {
+        val actual = signHexWithDomain(domain, payload).toByteArray(Charsets.UTF_8)
         val expected = expectedHex.lowercase().toByteArray(Charsets.UTF_8)
         return MessageDigest.isEqual(actual, expected)
     }
@@ -335,31 +355,111 @@ class AndroidJourneySigningKey(
     override fun toString(): String = "AndroidJourneySigningKey(keyId=$keyId, secret=<redacted>)"
 }
 
+@Serializable
+data class AndroidCurrentRunProvenance(
+    val authority: String,
+    val surface: String,
+    val clientExecutionKind: String,
+    val commitSha: String,
+    val buildId: String,
+    val serverBinSha256: String,
+    val runnerBinSha256: String,
+    val keyId: String? = null,
+    val runMac: String? = null,
+) {
+    fun canonicalPayloadForSigning(signingKeyId: String): String = CANONICAL_JSON.encodeToString(
+        copy(keyId = signingKeyId, runMac = null),
+    )
+
+    fun signedWith(signingKey: AndroidJourneySigningKey): AndroidCurrentRunProvenance = copy(
+        keyId = signingKey.keyId,
+        runMac = signingKey.signHexWithDomain(
+            AndroidStateJourneyContract.CURRENT_RUN_MAC_DOMAIN_V2,
+            canonicalPayloadForSigning(signingKey.keyId),
+        ),
+    )
+
+    fun verifyProvenance(signingKey: AndroidJourneySigningKey?): AndroidJourneyReplayVerdict? {
+        if (signingKey == null) {
+            return AndroidJourneyReplayVerdict.UNTRUSTED_LOCAL
+        }
+        if (authority != AndroidStateJourneyContract.AUTHORITY_CLASS_A_RUNNER) {
+            return AndroidJourneyReplayVerdict.SIGNATURE_REJECTED
+        }
+        val expectedKeyId = keyId ?: return AndroidJourneyReplayVerdict.SIGNATURE_REJECTED
+        val mac = runMac ?: return AndroidJourneyReplayVerdict.SIGNATURE_REJECTED
+        if (expectedKeyId != signingKey.keyId) {
+            return AndroidJourneyReplayVerdict.SIGNATURE_REJECTED
+        }
+        if (
+            !signingKey.verifyHexWithDomain(
+                AndroidStateJourneyContract.CURRENT_RUN_MAC_DOMAIN_V2,
+                canonicalPayloadForSigning(expectedKeyId),
+                mac,
+            )
+        ) {
+            return AndroidJourneyReplayVerdict.SIGNATURE_REJECTED
+        }
+        return null
+    }
+
+    companion object {
+        private val CANONICAL_JSON = Json {
+            encodeDefaults = true
+            prettyPrint = false
+        }
+
+        fun createSigned(
+            commitSha: String,
+            buildId: String,
+            serverBinSha256: String,
+            runnerBinSha256: String,
+            signingKey: AndroidJourneySigningKey,
+            authority: String = AndroidStateJourneyContract.AUTHORITY_CLASS_A_RUNNER,
+            surface: String = AndroidStateJourneyContract.SURFACE,
+            clientExecutionKind: String = AndroidStateJourneyContract.CLIENT_EXECUTION_KIND,
+        ): AndroidCurrentRunProvenance = AndroidCurrentRunProvenance(
+            authority = authority,
+            surface = surface,
+            clientExecutionKind = clientExecutionKind,
+            commitSha = commitSha,
+            buildId = buildId,
+            serverBinSha256 = serverBinSha256,
+            runnerBinSha256 = runnerBinSha256,
+        ).signedWith(signingKey)
+    }
+}
+
 object AndroidJourneyReplayJudge {
     fun judge(
         recorded: AndroidCounterexampleArtifact,
-        currentServerBinSha256: String,
+        currentRun: AndroidCurrentRunProvenance,
         replayFailure: AndroidJourneyFailure?,
         mode: AndroidJourneyReplayMode,
         signingKey: AndroidJourneySigningKey?,
         repeatedPassConsistent: Boolean = false,
     ): AndroidJourneyReplayVerdict {
-        val authError = recorded.verifyProvenance(signingKey)
-        if (authError != null) return authError
+        val recordedAuthError = recorded.verifyProvenance(signingKey)
+        if (recordedAuthError != null) return recordedAuthError
+        val currentAuthError = currentRun.verifyProvenance(signingKey)
+        if (currentAuthError != null) return currentAuthError
         if (
             recorded.surface != AndroidStateJourneyContract.SURFACE ||
+            currentRun.surface != AndroidStateJourneyContract.SURFACE ||
             recorded.clientExecutionKind != AndroidStateJourneyContract.CLIENT_EXECUTION_KIND ||
+            currentRun.clientExecutionKind != AndroidStateJourneyContract.CLIENT_EXECUTION_KIND ||
             !recorded.commandsRedacted ||
             recorded.failureCode.isBlank() ||
             recorded.minimalCommands.isEmpty() ||
             recorded.minimalCommandCount != recorded.minimalCommands.size ||
             recorded.originalCommandCount != recorded.originalCommands.size ||
             !isSha256Hex(recorded.serverBinSha256) ||
-            !isSha256Hex(currentServerBinSha256)
+            !isSha256Hex(currentRun.serverBinSha256) ||
+            !isSha256Hex(currentRun.runnerBinSha256)
         ) {
             return AndroidJourneyReplayVerdict.HARNESS_ERROR
         }
-        val sameBinary = recorded.serverBinSha256.equals(currentServerBinSha256, ignoreCase = true)
+        val sameBinary = recorded.serverBinSha256.equals(currentRun.serverBinSha256, ignoreCase = true)
         if (mode == AndroidJourneyReplayMode.SAME_BUILD_ONLY && !sameBinary) {
             return AndroidJourneyReplayVerdict.HARNESS_ERROR
         }
