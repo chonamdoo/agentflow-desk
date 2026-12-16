@@ -1495,3 +1495,140 @@ fn commit_time_revalidation_enforces_exact_expiry_boundary_node_revocation_devic
         })
     ));
 }
+
+#[test]
+fn interrupted_recovery_rejects_evidence_metadata_with_stale_lease() {
+    let db = open_mem();
+    db.register_qa_node(&json!({
+        "nodeId": "node-int-ev",
+        "sessionId": "sess-int-ev",
+        "platforms": ["android"],
+        "projectIds": ["proj-int-ev"],
+        "simulators": [
+            { "platform": "android", "udidOrAvd": "int-ev-android" }
+        ]
+    }))
+    .expect("register node");
+    db.create_qa_request(&json!({
+        "requestId": "req-int-ev",
+        "projectId": "proj-int-ev",
+        "afRun": "run-int-ev",
+        "commitSha": "abcdef1234",
+        "suiteId": "af-mobile-smoke",
+        "requiredPlatforms": ["android"]
+    }))
+    .expect("create request");
+    db.approve_qa_request("req-int-ev", "owner", None)
+        .expect("approve");
+
+    let claimed = db
+        .claim_qa_job(&json!({ "nodeId": "node-int-ev", "leaseTtlMs": 5000 }))
+        .expect("claim");
+    let lease_id = claimed["job"]["leaseId"]
+        .as_str()
+        .expect("leaseId")
+        .to_string();
+    db.start_qa_job_lease(
+        Some("req-int-ev"),
+        Some("android"),
+        Some(1),
+        &json!({
+            "leaseId": lease_id,
+            "nodeId": "node-int-ev",
+            "deviceId": "int-ev-android",
+            "leaseTtlMs": 5000
+        }),
+    )
+    .expect("start");
+
+    let (exp_pre, exp_run) = db
+        .sweep_expired_qa_leases_at(now_mono_ms() + 100_000)
+        .expect("expire running lease");
+    assert_eq!(exp_pre, 0);
+    assert_eq!(exp_run, 1);
+
+    let after_expiry = db.get_qa_request("req-int-ev").expect("get after expiry");
+    assert_eq!(after_expiry["attempts"][0]["state"], "unknown");
+    assert_eq!(after_expiry["attempts"][0]["verdict"], "unknown");
+    assert_eq!(after_expiry["attempts"][0]["reasonCode"], "interrupted");
+    assert_eq!(after_expiry["attempts"][0]["leaseId"], lease_id);
+    assert!(after_expiry["attempts"][0]["cancelRequestedAt"].is_null());
+
+    let recovery = json!({
+        "leaseId": lease_id,
+        "nodeId": "node-int-ev",
+        "verdict": "BLOCKED",
+        "code": "interrupted",
+        "reasonCode": "interrupted",
+        "failedStep": "recovered_interrupted_attempt"
+    });
+    let recover = |body: &serde_json::Value| {
+        db.report_qa_attempt_with_evidence_files(
+            Some("req-int-ev"),
+            Some("android"),
+            Some(1),
+            body,
+            &no_evidence_root(),
+        )
+    };
+
+    let valid_sha = "a".repeat(64);
+    let evidence_cases = [
+        ("built_commit_sha", "builtCommitSha", json!("abcdef1234")),
+        ("checkout_sha", "checkoutSha", json!("abcdef1234")),
+        ("artifact_sha256", "artifactSha256", json!(valid_sha)),
+        ("installed_sha256", "installedSha256", json!(valid_sha)),
+        (
+            "app_qa_run_id",
+            "appQaRunId",
+            json!("dq-req-int-ev-android-1"),
+        ),
+        (
+            "required_test_ids",
+            "requiredTestIds",
+            json!(["smoke.launch"]),
+        ),
+        ("required_test_ids_empty", "requiredTestIds", json!([])),
+        (
+            "required_test_ids_non_array",
+            "requiredTestIds",
+            json!("smoke.launch"),
+        ),
+        (
+            "required_test_ids_blank_entry",
+            "requiredTestIds",
+            json!([""]),
+        ),
+        (
+            "tests",
+            "tests",
+            json!([{ "id": "smoke.launch", "status": "PASS", "deviceId": "int-ev-android" }]),
+        ),
+        ("tests_empty", "tests", json!([])),
+    ];
+
+    for (label, key, value) in evidence_cases {
+        let mut with_evidence = recovery.clone();
+        with_evidence[key] = value;
+        let res = recover(&with_evidence);
+        assert!(
+            matches!(
+                res,
+                Err(DbError::Conflict {
+                    code: "stale_lease",
+                    ..
+                })
+            ),
+            "{label} ({key}) must be rejected with stale_lease, got {res:?}"
+        );
+        let unchanged = db.get_qa_request("req-int-ev").expect("get unchanged");
+        assert_eq!(unchanged["attempts"][0]["state"], "unknown", "{label}");
+        assert_eq!(unchanged["attempts"][0]["verdict"], "unknown", "{label}");
+    }
+
+    let recovered = recover(&recovery).expect("plain interrupted recovery must succeed");
+    assert_eq!(recovered["state"], "reported");
+    assert_eq!(recovered["verdict"], "BLOCKED");
+    assert_eq!(recovered["code"], "interrupted");
+    assert_eq!(recovered["reasonCode"], "interrupted");
+}
