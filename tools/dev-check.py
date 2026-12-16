@@ -108,8 +108,11 @@ def admit(stack, folder, lane, parallel, deadline):
 
 
 def git(*args, feed=b""):
-    done = subprocess.run(["git", "-C", str(ROOT), "--no-optional-locks", "-c", "core.quotepath=off", *args],
-                          input=feed, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+    try:
+        done = subprocess.run(["git", "-C", str(ROOT), "--no-optional-locks", "-c", "core.quotepath=off", *args],
+                              input=feed, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+    except OSError:
+        return 127, b""
     return done.returncode, done.stdout
 
 
@@ -178,7 +181,10 @@ def fingerprint(task, args):
         files[name] = mode.decode(), oid
     for name in changed + untracked:
         files.pop(name, None)
-    files.update(blobs(changed + untracked))
+    try:
+        files.update(blobs(changed + untracked))
+    except OSError:
+        return None
     digest = hashlib.sha256(json.dumps([task, TASKS[task][2] + list(args)]).encode())
     for name in sorted(files):
         mode, oid = files[name]

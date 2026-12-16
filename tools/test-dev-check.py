@@ -295,6 +295,13 @@ class ChangeSelection(unittest.TestCase):
         self.assertEqual(plan["files"], 2)
         self.assertNotIn("main", output.getvalue())
 
+    def test_changed_mode_outside_git_fails_without_running(self):
+        output = io.StringIO()
+        with tempfile.TemporaryDirectory() as plain, patch.dict(API, ROOT=Path(plain), run=None):
+            with patch.object(sys, "argv", ["dev-check", "changed"]), contextlib.redirect_stderr(output):
+                self.assertEqual(API["main"](), 1)
+        self.assertIn("merge base", output.getvalue())
+
     def test_changed_mode_rejects_parallel_lane_and_extra_arguments(self):
         for argv in [["--parallel", "changed"], ["changed", "a", "b"]]:
             with patch.object(sys, "argv", ["dev-check", *argv]):
@@ -422,6 +429,16 @@ class SameContentRuns(unittest.TestCase):
             self.assertFalse(self.check()[1]["cached"])
             self.assertFalse(self.check()[1]["cached"])
         self.assertEqual(self.runs(), 2)
+
+    def test_unhashable_content_or_missing_git_runs_without_reuse(self):
+        (self.root / "app" / "line\nbreak.ts").write_text("x")
+        self.assertFalse(self.check()[1]["cached"])
+        self.assertFalse(self.check()[1]["cached"])
+        (self.root / "app" / "line\nbreak.ts").unlink()
+        with patch.dict(os.environ, PATH=str(self.folder)):
+            self.assertFalse(self.check()[1]["cached"])
+            self.assertFalse(self.check()[1]["cached"])
+        self.assertEqual(self.runs(), 4)
 
     def test_linked_record_folder_is_refused(self):
         target = self.folder / "elsewhere"
