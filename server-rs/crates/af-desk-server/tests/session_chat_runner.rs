@@ -1794,6 +1794,23 @@ async fn patch_session_provider_and_account_switches_live_and_clears_resume_toke
     assert_eq!(st, StatusCode::OK);
     assert_eq!(enable_codex["enabled"], true);
 
+    for (account_id, provider_kind) in [("codex-acc-1", "codex"), ("agy-acc-2", "agy")] {
+        let (st, _) = http_req(
+            port,
+            Method::POST,
+            "/api/provider-accounts",
+            Some(json!({
+                "id": account_id,
+                "providerKind": provider_kind,
+                "label": account_id,
+                "authMode": "subscription_cli"
+            })),
+        )
+        .await
+        .expect("create provider account");
+        assert_eq!(st, StatusCode::CREATED);
+    }
+
     let (st, switched) = http_req(
         port,
         Method::PATCH,

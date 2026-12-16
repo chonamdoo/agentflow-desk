@@ -9288,6 +9288,10 @@ pub(crate) fn format_bot_channel_binding_error_ko(err: &DeskError) -> String {
         }
         DeskError::HttpStatus { status, message } => {
             let lower = message.to_ascii_lowercase();
+            if lower.contains("direct_api_owner_only_chat_required") {
+                return "직접 API 봇은 소유자 전용 대화를 켜야 외부 채널에 연결할 수 있습니다."
+                    .to_string();
+            }
             if lower.contains("subscription_owner_only_required") {
                 return "구독 로그인 봇은 소유자 전용 대화를 켜야 외부 채널에 연결할 수 있습니다."
                     .to_string();
@@ -13222,6 +13226,17 @@ Idle: 2
         assert!(msg.contains("구독 로그인 봇"));
         assert!(msg.contains("소유자 전용 대화"));
         assert!(!msg.contains("subscription_owner_only_required"));
+        assert!(!msg.contains("ownerOnlyChat"));
+
+        let direct = DeskError::HttpStatus {
+            status: 403,
+            message: r#"{"error":{"code":"direct_api_owner_only_chat_required","message":"Direct API bots require ownerOnlyChat=true"}}"#
+                .to_string(),
+        };
+        let msg = format_bot_channel_binding_error_ko(&direct);
+        assert!(msg.contains("직접 API 봇"));
+        assert!(msg.contains("소유자 전용 대화"));
+        assert!(!msg.contains("direct_api_owner_only_chat_required"));
         assert!(!msg.contains("ownerOnlyChat"));
 
         let estop = DeskError::HttpStatus {

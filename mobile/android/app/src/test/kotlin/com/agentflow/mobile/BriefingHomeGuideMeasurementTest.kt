@@ -17,6 +17,7 @@ import androidx.compose.ui.test.assertIsFocused
 import androidx.compose.ui.test.getUnclippedBoundsInRoot
 import androidx.compose.ui.test.hasSetTextAction
 import androidx.compose.ui.test.junit4.v2.createComposeRule
+import androidx.compose.ui.test.onAllNodesWithTag
 import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithTag
@@ -38,6 +39,8 @@ import com.agentflow.mobile.domain.mvi.HomeUiState
 import com.agentflow.mobile.domain.repository.RecentSessionLogin
 import com.agentflow.mobile.ui.screens.BriefingScreen
 import kotlinx.collections.immutable.persistentListOf
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Rule
@@ -227,6 +230,140 @@ class BriefingHomeGuideMeasurementTest {
         composeRule.onNodeWithText("닫기").performClick()
         assertEquals("우선순위를 정할 수 있도록 핵심 기준을 정리해 주세요.", draft)
         assertEquals(0, sendCount)
+    }
+
+    @Test
+    fun homeGuideInvalidatesPreviousMaterialStarterWhileRefreshingAndDropsSlowStaleRead() {
+        var canReadMaterials by mutableStateOf(true)
+        var snapshotTime by mutableStateOf("2026-12-13T00:00:00Z")
+        var selectedProjectId by mutableStateOf<String?>("proj-1")
+        var draft by mutableStateOf("")
+        val projects = seededProjects()
+        val home = loadedHome()
+        val pendingReads = mutableListOf<CompletableDeferred<String?>>()
+        val readProjectIds = mutableListOf<String>()
+        var cancelledReads = 0
+
+        composeRule.setContent {
+            AgentFlowTheme(darkTheme = true) {
+                BriefingScreen(
+                    modifier = Modifier.width(360.dp).height(740.dp),
+                    home = home.copy(
+                        snapshot = home.snapshot?.copy(
+                            projectMaterialsAvailable = canReadMaterials,
+                            generatedAt = snapshotTime,
+                        ),
+                    ),
+                    state = BriefingUiState(
+                        selectedProjectId = selectedProjectId,
+                        input = draft,
+                    ),
+                    unreadCount = 0,
+                    pendingConfirmCount = 0,
+                    estopActive = false,
+                    nowMs = 1_734_000_000_000L,
+                    onEdit = { draft = it },
+                    onSend = {},
+                    onRetry = {},
+                    onOpenSettings = {},
+                    onOpenNotifications = {},
+                    onOpenHalt = {},
+                    onOpenPairing = {},
+                    onOpenApprovals = {},
+                    activeScope = "mobile:standard",
+                    projects = projects,
+                    onReadMaterialKind = { _, id ->
+                        val deferred = CompletableDeferred<String?>()
+                        readProjectIds.add(id)
+                        pendingReads.add(deferred)
+                        try {
+                            deferred.await()
+                        } catch (e: CancellationException) {
+                            cancelledReads++
+                            throw e
+                        }
+                    },
+                )
+            }
+        }
+
+        composeRule.waitForIdle()
+        assertEquals(1, pendingReads.size)
+        composeRule.onNodeWithText("자료에 맞는 예시를 불러오는 중").performScrollTo().assertIsDisplayed()
+        composeRule.onAllNodesWithText("변경 검토하기").assertCountEquals(0)
+
+        pendingReads[0].complete("code")
+        composeRule.waitForIdle()
+        composeRule.onNodeWithTag("home-starter-row-review-change").performScrollTo().assertIsDisplayed()
+        composeRule.onAllNodesWithText("자료에 맞는 예시를 불러오는 중").assertCountEquals(0)
+
+        snapshotTime = "2026-12-13T00:00:15Z"
+        composeRule.waitForIdle()
+        assertEquals(2, pendingReads.size)
+        composeRule.onAllNodesWithTag("home-starter-row-review-change").assertCountEquals(0)
+        composeRule.onAllNodesWithText("변경 검토하기").assertCountEquals(0)
+        composeRule.onNodeWithText("자료에 맞는 예시를 불러오는 중").performScrollTo().assertIsDisplayed()
+
+        snapshotTime = "2026-12-13T00:00:30Z"
+        composeRule.waitForIdle()
+        assertEquals(3, pendingReads.size)
+        assertEquals(1, cancelledReads)
+        composeRule.onAllNodesWithText("변경 검토하기").assertCountEquals(0)
+        composeRule.onNodeWithText("자료에 맞는 예시를 불러오는 중").performScrollTo().assertIsDisplayed()
+
+        pendingReads[2].complete("data")
+        composeRule.waitForIdle()
+        composeRule.onNodeWithTag("home-starter-row-summarize-data").performScrollTo().assertIsDisplayed()
+        composeRule.onAllNodesWithText("자료에 맞는 예시를 불러오는 중").assertCountEquals(0)
+
+        pendingReads[1].complete("notes")
+        composeRule.waitForIdle()
+        composeRule.onNodeWithTag("home-starter-row-summarize-data").performScrollTo().assertIsDisplayed()
+        composeRule.onAllNodesWithText("빠진 준비 확인").assertCountEquals(0)
+        composeRule.onAllNodesWithText("변경 검토하기").assertCountEquals(0)
+
+        snapshotTime = "2026-12-13T00:00:45Z"
+        composeRule.waitForIdle()
+        assertEquals(4, pendingReads.size)
+        composeRule.onAllNodesWithTag("home-starter-row-summarize-data").assertCountEquals(0)
+        composeRule.onNodeWithText("자료에 맞는 예시를 불러오는 중").performScrollTo().assertIsDisplayed()
+
+        selectedProjectId = "proj-2"
+        composeRule.waitForIdle()
+        assertEquals(5, pendingReads.size)
+        assertEquals(listOf("proj-1", "proj-1", "proj-1", "proj-1", "proj-2"), readProjectIds)
+        assertEquals(2, cancelledReads)
+        composeRule.onNodeWithText("자료에 맞는 예시를 불러오는 중").performScrollTo().assertIsDisplayed()
+
+        pendingReads[4].complete("notes")
+        composeRule.waitForIdle()
+        composeRule.onNodeWithTag("home-starter-row-check-preparations").performScrollTo().assertIsDisplayed()
+
+        pendingReads[3].complete("code")
+        composeRule.waitForIdle()
+        composeRule.onNodeWithTag("home-starter-row-check-preparations").performScrollTo().assertIsDisplayed()
+        composeRule.onAllNodesWithText("변경 검토하기").assertCountEquals(0)
+
+        composeRule.onNodeWithTag("home-starter-row-check-preparations").performScrollTo().performClick()
+        assertEquals("메모를 바탕으로 빠진 준비가 있는지 확인할 점을 정리해 주세요.", draft)
+
+        draft = ""
+        snapshotTime = "2026-12-13T00:01:00Z"
+        composeRule.waitForIdle()
+        assertEquals(6, pendingReads.size)
+        composeRule.onAllNodesWithTag("home-starter-row-check-preparations").assertCountEquals(0)
+        composeRule.onNodeWithText("자료에 맞는 예시를 불러오는 중").performScrollTo().assertIsDisplayed()
+
+        canReadMaterials = false
+        composeRule.waitForIdle()
+        assertEquals(3, cancelledReads)
+        composeRule.onNodeWithTag("home-starter-row-neutral-first-line").performScrollTo().assertIsDisplayed()
+        composeRule.onAllNodesWithText("자료에 맞는 예시를 불러오는 중").assertCountEquals(0)
+
+        pendingReads[5].complete("code")
+        composeRule.waitForIdle()
+        composeRule.onNodeWithTag("home-starter-row-neutral-first-line").performScrollTo().assertIsDisplayed()
+        composeRule.onAllNodesWithText("변경 검토하기").assertCountEquals(0)
     }
 
     @Test

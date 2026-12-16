@@ -1100,12 +1100,15 @@ impl DeskDb {
                         account_id: Some(&aid),
                     },
                 )?;
-                if enabled && auth_mode == "subscription_cli" {
+                let direct_api = crate::read_bots::harness_is_direct_api(&provider_kind);
+                let subscription = enabled && auth_mode == "subscription_cli";
+                if subscription || direct_api {
                     ensure_open_channel_bindings_for_account_change_on_conn(
                         tx,
                         self.data_dir(),
                         &aid,
-                        true,
+                        subscription,
+                        direct_api,
                     )?;
                 }
                 Ok(())
@@ -1215,8 +1218,20 @@ impl DeskDb {
                         account_id: Some(&aid),
                     },
                 )?;
-                if let Some(enabled) = next_enabled
-                    && enabled != prev_enabled
+                let direct_api = crate::read_bots::provider_account_is_direct_api_on_conn(tx, &aid)?;
+                let enabled_changed = next_enabled.is_some_and(|enabled| enabled != prev_enabled);
+                if direct_api && (enabled_changed || rotate_key.is_some()) {
+                    ensure_open_channel_bindings_for_account_change_on_conn(
+                        tx,
+                        self.data_dir(),
+                        &aid,
+                        enabled_changed
+                            && next_enabled == Some(true)
+                            && auth_mode == "subscription_cli",
+                        true,
+                    )?;
+                } else if let Some(enabled) = next_enabled
+                    && enabled_changed
                 {
                     if enabled && auth_mode == "subscription_cli" {
                         ensure_open_channel_bindings_for_account_change_on_conn(
@@ -1224,12 +1239,14 @@ impl DeskDb {
                             self.data_dir(),
                             &aid,
                             true,
+                            false,
                         )?;
                     } else if !enabled && auth_mode != "subscription_cli" {
                         ensure_open_channel_bindings_for_account_change_on_conn(
                             tx,
                             self.data_dir(),
                             &aid,
+                            false,
                             false,
                         )?;
                     }
@@ -1302,6 +1319,18 @@ impl DeskDb {
         self.list_provider_accounts()
     }
 
+    pub fn ensure_direct_api_account_change_allowed(&self, id: &str) -> Result<(), DbError> {
+        self.with_conn(|conn| {
+            ensure_open_channel_bindings_for_account_change_on_conn(
+                conn,
+                self.data_dir(),
+                id,
+                false,
+                true,
+            )
+        })
+    }
+
     pub fn delete_provider_account(&self, id: &str) -> Result<(), DbError> {
         self.delete_provider_account_inner(id, false)
     }
@@ -1325,6 +1354,17 @@ impl DeskDb {
         let aid = id.to_string();
         self.with_conn(|conn| {
             with_write_tx(conn, |tx| {
+                let direct_api =
+                    crate::read_bots::provider_account_is_direct_api_on_conn(tx, &aid)?;
+                if direct_api {
+                    ensure_open_channel_bindings_for_account_change_on_conn(
+                        tx,
+                        self.data_dir(),
+                        &aid,
+                        false,
+                        true,
+                    )?;
+                }
                 tx.execute("DELETE FROM provider_accounts WHERE id = ?1", [&aid])?;
                 if revoke_key {
                     bump_provider_account_key_generation_on_conn(tx, &aid, None)?;
@@ -1338,11 +1378,12 @@ impl DeskDb {
                         account_id: Some(&aid),
                     },
                 )?;
-                if auth_mode != "subscription_cli" {
+                if !direct_api && auth_mode != "subscription_cli" {
                     ensure_open_channel_bindings_for_account_change_on_conn(
                         tx,
                         self.data_dir(),
                         &aid,
+                        false,
                         false,
                     )?;
                 }

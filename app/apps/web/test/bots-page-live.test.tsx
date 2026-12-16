@@ -1101,6 +1101,105 @@ describe("Track 2A BotsPage Live Hydration, Tickets, Callbacks, E-Stop, Packs & 
     }
   });
 
+  it("keeps keyboard focus on the status menu summary when a remote bot.estop_changed swaps the menu", async () => {
+    let wsListener: ((msg: UiServerMessage) => void) | null = null;
+    const baseClient = createMockClient();
+    const liveClient = {
+      ...baseClient,
+      subscribe: (_fromSeq: number, onMessage: (msg: UiServerMessage) => void) => {
+        wsListener = onMessage;
+        return () => {
+          if (wsListener === onMessage) wsListener = null;
+        };
+      },
+    };
+    const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const stopRealtime = startRealtime(liveClient, queryClient);
+    let estopState = false;
+    let estopEpoch = 1;
+
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input) => {
+      const path = new URL(String(input), "http://127.0.0.1:4317").pathname;
+      if (path === "/api/bots/status") {
+        return jsonResponse({
+          estop: estopState,
+          estopEpoch,
+          runDriverRunning: true,
+          classBEnabled: true,
+          arbiterOwner: "bot",
+          takeoverState: "AUTONOMOUS",
+        });
+      }
+      if (path === "/api/bots") return jsonResponse({ bots: [] });
+      if (path === "/api/bots/approvals") {
+        return jsonResponse({ estop: estopState, approvals: [], cards: [] });
+      }
+      if (path === "/api/bots/packs") return jsonResponse({ packs: [] });
+      if (path === "/api/bots/rooms") return jsonResponse({ rooms: [] });
+      if (path === "/api/studios") return jsonResponse({ studios: [] });
+      if (path === "/api/af/state") return jsonResponse({ projects: [] });
+      if (path === "/api/bots/library") return jsonResponse({ entries: [], total: 0 });
+      return jsonResponse({});
+    });
+
+    const emitEstop = (active: boolean, epoch: number) => {
+      estopState = active;
+      estopEpoch = epoch;
+      act(() => {
+        wsListener?.({
+          type: "bot_event",
+          event: {
+            type: "bot.estop_changed",
+            payload: { active, estopEpoch: epoch, channel: "mobile", reason: "remote_estop" },
+            ts: `2026-12-16T12:00:0${epoch}.000Z`,
+          },
+        });
+      });
+    };
+
+    try {
+      renderWithClient(<BotsPage />);
+      const statusBar = await waitFor(() => {
+        expect(wsListener).not.toBeNull();
+        const bar = screen.getByTestId("bots-status-bar");
+        expect(bar.textContent).toContain("정상 동작 중");
+        return bar;
+      });
+
+      const more = within(statusBar).getByLabelText("운영 상태 더보기");
+      act(() => more.focus());
+      expect(document.activeElement).toBe(more);
+
+      emitEstop(true, 2);
+      await waitFor(() => {
+        expect(statusBar.textContent).toContain("전체 봇 멈춤 활성");
+      });
+      const diagnostics = within(statusBar).getByText("문제 해결 정보");
+      expect(diagnostics.tagName).toBe("SUMMARY");
+      expect(document.activeElement).toBe(diagnostics);
+
+      emitEstop(false, 3);
+      await waitFor(() => {
+        expect(statusBar.textContent).toContain("정상 동작 중");
+      });
+      const restored = within(statusBar).getByLabelText("운영 상태 더보기");
+      expect(restored).not.toBe(more);
+      expect(document.activeElement).toBe(restored);
+
+      const createBot = screen.getByTestId("open-create-bot-btn");
+      act(() => createBot.focus());
+      expect(document.activeElement).toBe(createBot);
+      emitEstop(true, 4);
+      await waitFor(() => {
+        expect(statusBar.textContent).toContain("전체 봇 멈춤 활성");
+      });
+      expect(document.activeElement).not.toBe(within(statusBar).getByText("문제 해결 정보"));
+      expect(document.activeElement).not.toBe(screen.getByTestId("estop-toggle-btn"));
+    } finally {
+      stopRealtime();
+    }
+  });
+
   it("wires BotsPage room composer stop button to POST /api/bots/rooms/:roomId/stop and refreshes room state", async () => {
     let roomRunning = true;
     const stopCalls: string[] = [];
