@@ -22,5 +22,6 @@ CREATE INDEX `approved_recall_memories_project_idx` ON `approved_recall_memories
 CREATE TABLE `approved_recall_injections` (
 	`session_id` text PRIMARY KEY NOT NULL,
 	`turn_id` text NOT NULL,
-	`memory_ids` text NOT NULL
+	`memory_ids` text NOT NULL,
+	`planned_ids` text NOT NULL
 );

@@ -301,6 +301,7 @@ struct TurnDispatchEnv<'a> {
     realtime: &'a Arc<Batch4State>,
     data_dir: &'a Path,
     actor: &'a str,
+    recall_scope: crate::approved_recall::RecallProjectScope,
 }
 
 impl<'a> TurnDispatchEnv<'a> {
@@ -311,6 +312,7 @@ impl<'a> TurnDispatchEnv<'a> {
             realtime: ctx.realtime,
             data_dir: ctx.data_dir,
             actor: ctx.actor,
+            recall_scope: crate::approved_recall::recall_scope_for_request(ctx),
         }
     }
 }
@@ -354,6 +356,7 @@ pub(crate) async fn deliver_user_message_to_session(
         realtime,
         data_dir,
         actor: "bot:pm_runtime",
+        recall_scope: crate::approved_recall::RecallProjectScope::Unrestricted,
     };
     let sid = session_id.to_string();
     let lookup = sid.clone();
@@ -433,6 +436,7 @@ async fn dispatch_session_turn_action_locked(
     let sid_c = sid.clone();
     let data_dir_for_db = env.data_dir.to_path_buf();
     let actor_for_db = env.actor.to_string();
+    let recall_scope_for_db = env.recall_scope.clone();
     let mut body = body;
     let granted = grant.cloned();
     let metrics_enabled = crate::decision_metrics::is_enabled();
@@ -654,6 +658,7 @@ async fn dispatch_session_turn_action_locked(
                             &body,
                         ),
                         quoted_sources: &crate::approved_recall::quoted_sources_from_body(&body),
+                        scope: &recall_scope_for_db,
                     },
                 );
                 if !planned_memory_ids.is_empty() {
@@ -665,6 +670,21 @@ async fn dispatch_session_turn_action_locked(
                 Some((session, thread_id, turn_id, prompt, attachments, turn_wake)),
             )))
         } else {
+            let mut val = val;
+            if is_duplicate
+                && origin == TurnOrigin::Owner
+                && let Some(turn_id) = val.get("turnId").and_then(Value::as_str)
+            {
+                let planned = crate::approved_recall::planned_memory_ids_on_db(
+                    db,
+                    &data_dir_for_db,
+                    &sid_c,
+                    turn_id,
+                );
+                if !planned.is_empty() {
+                    val["plannedMemoryIds"] = json!(planned);
+                }
+            }
             Ok(Ok((val, None)))
         }
     })
@@ -975,6 +995,7 @@ impl RoleWakePort for EnvRoleWakePort {
                 realtime: &realtime,
                 data_dir: &data_dir,
                 actor: "system:role_wake",
+                recall_scope: crate::approved_recall::RecallProjectScope::Unrestricted,
             };
             let mut val = dispatch_session_turn_action_locked(
                 &env,
@@ -1930,6 +1951,7 @@ pub async fn handle(
             Err(err) => return Some(db_error_response(err, &b1)),
         };
         let create_quoted_sources = crate::approved_recall::quoted_sources_from_body(&body);
+        let create_recall_scope = crate::approved_recall::recall_scope_for_request(ctx);
         let created_res = run_db(ctx.db, move |db| db.create_session(&resolved)).await;
         let (mut session, mut seq) = match created_res {
             Ok(pair) => pair,
@@ -1996,6 +2018,7 @@ pub async fn handle(
                             direct_owner_launch: create_direct_owner_launch,
                             exclude_memory_ids: &create_exclude_memory_ids,
                             quoted_sources: &create_quoted_sources,
+                            scope: &create_recall_scope,
                         },
                     );
                     crate::policy_shadow::record_last_turn_provenance_db(
@@ -5061,6 +5084,7 @@ mod tests {
             realtime: &realtime,
             data_dir: &dir,
             actor: "owner",
+            recall_scope: crate::approved_recall::RecallProjectScope::Unrestricted,
         };
         super::dispatch_session_turn_action_locked(
             &env,

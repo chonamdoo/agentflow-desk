@@ -24,7 +24,7 @@ use crate::conversation_recall::{
 };
 use crate::features::read_api::registry::Registry;
 use crate::routes_batch1::run_db;
-use crate::routes_batch2::SCOPE_QA_NODE;
+use crate::routes_batch2::{SCOPE_MOBILE_READONLY, SCOPE_QA_NODE};
 use crate::routes_batch3::Batch3Context;
 use crate::routes_wave0::{json_error_opts, json_response_opts};
 
@@ -201,6 +201,7 @@ pub struct NewSessionRecallRequest<'a> {
     pub direct_owner_launch: bool,
     pub exclude_memory_ids: &'a [String],
     pub quoted_sources: &'a [(String, String)],
+    pub scope: &'a RecallProjectScope,
 }
 
 pub fn plan_new_session_recall_on_db(
@@ -220,6 +221,7 @@ fn plan_new_session_recall_gated(
         || !req.direct_owner_launch
         || !actor_can_use_approved_recall(req.actor)
         || req.turn_id.trim().is_empty()
+        || !session_in_scope(db, req.scope, req.session_id)
     {
         return Vec::new();
     }
@@ -257,6 +259,41 @@ fn plan_new_session_recall_gated(
     }
 }
 
+fn session_in_scope(db: &DeskDb, scope: &RecallProjectScope, session_id: &str) -> bool {
+    if matches!(scope, RecallProjectScope::Unrestricted) {
+        return true;
+    }
+    let Ok(aliases) = Registry::aliases(db) else {
+        return false;
+    };
+    db.get_session(session_id)
+        .is_ok_and(|session| scope.allows(session.project_id.as_deref(), &aliases))
+}
+
+pub fn planned_memory_ids_on_db(
+    db: &DeskDb,
+    data_dir: &Path,
+    session_id: &str,
+    turn_id: &str,
+) -> Vec<String> {
+    if !approved_recall_enabled(data_dir) {
+        return Vec::new();
+    }
+    db.planned_recall_memory_ids(session_id, turn_id)
+        .unwrap_or_default()
+}
+
+fn record_delivery_failure(db: &DeskDb, session_id: &str, reason_code: &str) {
+    let mut entry = RecallAuditEntry::new(
+        "session_runner",
+        "memory_recall_deliver",
+        "deny",
+        Some(reason_code.to_string()),
+    );
+    entry.target_session_id = Some(session_id.to_string());
+    record_audit_best_effort(db, &entry);
+}
+
 pub fn take_first_delivery_memory_block_on_db(
     db: &DeskDb,
     data_dir: &Path,
@@ -288,7 +325,10 @@ fn take_first_delivery_memory_block_gated(
             .into_iter()
             .map(|r| (r.session_id, r.item_id))
             .collect(),
-        Err(_) => return None,
+        Err(err) => {
+            record_delivery_failure(db, session_id, map_db_error_to_recall_code(&err));
+            return None;
+        }
     };
     match db.take_turn_recall_memories(session_id, turn_id, first_delivery, &quoted) {
         Ok(selection) => {
@@ -302,14 +342,7 @@ fn take_first_delivery_memory_block_gated(
             format_approved_memory_block(&selection.recalled)
         }
         Err(err) => {
-            let mut entry = RecallAuditEntry::new(
-                "session_runner",
-                "memory_recall_deliver",
-                "deny",
-                Some(map_db_error_to_recall_code(&err).to_string()),
-            );
-            entry.target_session_id = Some(session_id.to_string());
-            record_audit_best_effort(db, &entry);
+            record_delivery_failure(db, session_id, map_db_error_to_recall_code(&err));
             None
         }
     }
@@ -325,7 +358,8 @@ pub async fn take_first_delivery_memory_block(
     let sid = session_id.to_string();
     let tid = turn_id.to_string();
     let data_dir_owned = data_dir.to_path_buf();
-    run_db(db, move |db| {
+    let sid_audit = sid.clone();
+    match run_db(db, move |db| {
         Ok(take_first_delivery_memory_block_on_db(
             db,
             &data_dir_owned,
@@ -335,8 +369,18 @@ pub async fn take_first_delivery_memory_block(
         ))
     })
     .await
-    .ok()
-    .flatten()
+    {
+        Ok(block) => block,
+        Err(err) => {
+            let code = map_db_error_to_recall_code(&err);
+            let _ = run_db(db, move |db| {
+                record_delivery_failure(db, &sid_audit, code);
+                Ok(())
+            })
+            .await;
+            None
+        }
+    }
 }
 
 pub fn prepend_approved_memory_block(
@@ -351,6 +395,18 @@ pub fn prepend_approved_memory_block(
     }
 }
 
+pub fn memory_free_fallback_base<'a>(
+    active: &'a crate::providers::TurnTransport,
+    memory_injected: bool,
+    memory_free: Option<&'a crate::providers::TurnTransport>,
+) -> Option<&'a crate::providers::TurnTransport> {
+    if memory_injected {
+        memory_free
+    } else {
+        Some(active)
+    }
+}
+
 fn public_memory(memory: &ApprovedRecallMemory, aliases: &Registry) -> Value {
     let mut memory = memory.clone();
     if let Some(id) = memory.project_id.as_mut() {
@@ -359,23 +415,17 @@ fn public_memory(memory: &ApprovedRecallMemory, aliases: &Registry) -> Value {
     serde_json::to_value(&memory).unwrap_or(Value::Null)
 }
 
-fn ensure_actor(
-    db: &DeskDb,
-    actor: &str,
-    action: &str,
-    memory_id: Option<&str>,
-) -> Result<(), RecallError> {
+fn ensure_actor(actor: &str) -> Result<(), RecallError> {
     if actor_can_use_approved_recall(actor) {
         return Ok(());
     }
-    record_deny_on_db(
-        db,
-        actor,
-        action,
-        memory_id,
-        None,
-        ERR_RECALL_PERMISSION_DENIED,
-    );
+    if actor == SCOPE_MOBILE_READONLY {
+        return Err(recall_error(
+            StatusCode::FORBIDDEN,
+            "forbidden",
+            "This endpoint is not permitted for this mobile session.",
+        ));
+    }
     Err(permission_denied(
         "Caller is not permitted to view or change approved memories.",
     ))
@@ -383,8 +433,6 @@ fn ensure_actor(
 
 fn load_scoped_memory(
     db: &DeskDb,
-    actor: &str,
-    action: &str,
     scope: &RecallProjectScope,
     aliases: &Registry,
     memory_id: &str,
@@ -407,14 +455,6 @@ fn load_scoped_memory(
             )
         })?;
     if !scope.allows(memory.project_id.as_deref(), aliases) {
-        record_deny_on_db(
-            db,
-            actor,
-            action,
-            Some(valid_id),
-            None,
-            ERR_CROSS_SCOPE_RECALL_FORBIDDEN,
-        );
         return Err(cross_scope_denied());
     }
     Ok(memory)
@@ -426,9 +466,9 @@ pub fn get_memory_scoped_on_db(
     scope: &RecallProjectScope,
     memory_id: &str,
 ) -> Result<Value, RecallError> {
-    ensure_actor(db, actor, "memory_read", Some(memory_id))?;
+    ensure_actor(actor)?;
     let aliases = Registry::aliases(db).map_err(map_db_error_to_recall)?;
-    let memory = load_scoped_memory(db, actor, "memory_read", scope, &aliases, memory_id)?;
+    let memory = load_scoped_memory(db, scope, &aliases, memory_id)?;
     Ok(json!({ "memory": public_memory(&memory, &aliases) }))
 }
 
@@ -439,34 +479,18 @@ pub fn list_memories_scoped_on_db(
     project_id: Option<String>,
     exclude_memory_ids: &[String],
 ) -> Result<Value, RecallError> {
-    ensure_actor(db, actor, "memory_list", None)?;
+    ensure_actor(actor)?;
     let aliases = Registry::aliases(db).map_err(map_db_error_to_recall)?;
     let mut storage_project = project_id;
     if let Some(id) = storage_project.as_mut() {
         aliases.storage_id(id);
     }
     if let (RecallProjectScope::Projects(_), None) = (scope, storage_project.as_ref()) {
-        record_deny_on_db(
-            db,
-            actor,
-            "memory_list",
-            None,
-            None,
-            ERR_CROSS_SCOPE_RECALL_FORBIDDEN,
-        );
         return Err(cross_scope_denied());
     }
     if let Some(pid) = storage_project.as_deref()
         && !scope.allows(Some(pid), &aliases)
     {
-        record_deny_on_db(
-            db,
-            actor,
-            "memory_list",
-            None,
-            None,
-            ERR_CROSS_SCOPE_RECALL_FORBIDDEN,
-        );
         return Err(cross_scope_denied());
     }
     let next_session = match storage_project.as_deref() {
@@ -502,19 +526,7 @@ pub fn approve_memory_scoped_on_db(
     scope: &RecallProjectScope,
     req: &ApproveMemoryRequest,
 ) -> Result<(StatusCode, Value), RecallError> {
-    if !actor_can_use_approved_recall(actor) {
-        record_deny_on_db(
-            db,
-            actor,
-            "memory_approve",
-            None,
-            Some(&req.source),
-            ERR_RECALL_PERMISSION_DENIED,
-        );
-        return Err(permission_denied(
-            "Caller is not permitted to approve memories.",
-        ));
-    }
+    ensure_actor(actor)?;
     let aliases = Registry::aliases(db).map_err(map_db_error_to_recall)?;
     let source_project = match db.get_owner_item_source(&req.source.session_id, &req.source.item_id)
     {
@@ -525,25 +537,17 @@ pub fn approve_memory_scoped_on_db(
                 actor,
                 "memory_approve",
                 None,
-                Some(&req.source),
+                None,
                 map_db_error_to_recall_code(&err),
             );
             return Err(map_db_error_to_recall(err));
         }
     };
     if !scope.allows(source_project.as_deref(), &aliases) {
-        record_deny_on_db(
-            db,
-            actor,
-            "memory_approve",
-            None,
-            Some(&req.source),
-            ERR_CROSS_SCOPE_RECALL_FORBIDDEN,
-        );
         return Err(cross_scope_denied());
     }
     if let Some(prior) = req.supersedes_id.as_deref() {
-        load_scoped_memory(db, actor, "memory_approve", scope, &aliases, prior)?;
+        load_scoped_memory(db, scope, &aliases, prior)?;
     }
     let outcome = db.approve_recall_memory(&ApproveRecallMemoryInput {
         actor,
@@ -602,10 +606,9 @@ pub fn revoke_memory_scoped_on_db(
     scope: &RecallProjectScope,
     memory_id: &str,
 ) -> Result<Value, RecallError> {
-    ensure_actor(db, actor, "memory_revoke", Some(memory_id))?;
+    ensure_actor(actor)?;
     let aliases = Registry::aliases(db).map_err(map_db_error_to_recall)?;
-    let valid_id = match load_scoped_memory(db, actor, "memory_revoke", scope, &aliases, memory_id)
-    {
+    let valid_id = match load_scoped_memory(db, scope, &aliases, memory_id) {
         Ok(memory) => memory.memory_id,
         Err(err) if err.status == StatusCode::NOT_FOUND => {
             let Some(valid_id) = valid_memory_id(memory_id) else {
@@ -703,11 +706,14 @@ fn parse_approve_body(body: &Value) -> Result<ApproveMemoryRequest, DbError> {
     })
 }
 
-fn request_scope(ctx: &Batch3Context<'_>) -> Result<RecallProjectScope, RecallError> {
-    let Some(bearer) = ctx.bearer_token.filter(|tok| tok.starts_with("cds_")) else {
+fn scope_from_bearer(
+    bearer: Option<&str>,
+    verify: impl Fn(&str) -> Option<crate::routes_batch2::VerifiedMobileSession>,
+) -> Result<RecallProjectScope, RecallError> {
+    let Some(bearer) = bearer.filter(|tok| tok.starts_with("cds_")) else {
         return Ok(RecallProjectScope::Unrestricted);
     };
-    let Some(verified) = ctx.b2.verify_cds_token(bearer) else {
+    let Some(verified) = verify(bearer) else {
         return Err(recall_error(
             StatusCode::UNAUTHORIZED,
             "unauthorized",
@@ -722,6 +728,14 @@ fn request_scope(ctx: &Batch3Context<'_>) -> Result<RecallProjectScope, RecallEr
     Ok(RecallProjectScope::from_allowed(Some(
         verified.allowed_project_ids,
     )))
+}
+
+fn request_scope(ctx: &Batch3Context<'_>) -> Result<RecallProjectScope, RecallError> {
+    scope_from_bearer(ctx.bearer_token, |tok| ctx.b2.verify_cds_token(tok))
+}
+
+pub fn recall_scope_for_request(ctx: &Batch3Context<'_>) -> RecallProjectScope {
+    request_scope(ctx).unwrap_or_else(|_| RecallProjectScope::Projects(Vec::new()))
 }
 
 fn respond(
@@ -754,6 +768,9 @@ pub async fn handle_recall_memories(
             ctx.csp_host,
             ctx.skip_csp,
         ));
+    }
+    if let Err(err) = ensure_actor(ctx.actor) {
+        return Some(err.into_response(ctx.csp_host, ctx.skip_csp));
     }
     let scope = match request_scope(ctx) {
         Ok(scope) => scope,
@@ -804,24 +821,6 @@ pub async fn handle_recall_memories(
                 Ok(v) => v,
                 Err(resp) => return Some(*resp),
             };
-            if !actor_can_use_approved_recall(&actor) {
-                let _ = run_db(ctx.db, move |db| {
-                    record_deny_on_db(
-                        db,
-                        &actor,
-                        "memory_approve",
-                        None,
-                        None,
-                        ERR_RECALL_PERMISSION_DENIED,
-                    );
-                    Ok(())
-                })
-                .await;
-                return Some(
-                    permission_denied("Caller is not permitted to approve memories.")
-                        .into_response(ctx.csp_host, ctx.skip_csp),
-                );
-            }
             let req = match parse_approve_body(&body) {
                 Ok(req) => req,
                 Err(err) => {
@@ -1020,6 +1019,7 @@ mod tests {
                 direct_owner_launch: direct,
                 exclude_memory_ids: &[],
                 quoted_sources: &[],
+                scope: &RecallProjectScope::Unrestricted,
             },
         )
     }
@@ -1121,6 +1121,7 @@ mod tests {
                     direct_owner_launch: direct,
                     exclude_memory_ids: &[],
                     quoted_sources: &[],
+                    scope: &RecallProjectScope::Unrestricted,
                 },
             );
             assert!(
@@ -1151,6 +1152,7 @@ mod tests {
         let mem_b = seed_memory(&db, &pid_b, "Project B rule.");
         let scope_a = RecallProjectScope::Projects(vec![pid_a.clone()]);
         let actor = "mobile:standard";
+        let audits_before = db.list_recall_audit(1000).expect("audit").len();
 
         let err = list_memories_scoped_on_db(&db, actor, &scope_a, Some(pid_b.clone()), &[])
             .expect_err("list other project");
@@ -1194,6 +1196,29 @@ mod tests {
         assert_eq!(err.code, ERR_CROSS_SCOPE_RECALL_FORBIDDEN);
         assert_eq!(row_count(&db, "approved_recall_memories"), before);
 
+        assert_eq!(
+            db.list_recall_audit(1000).expect("audit").len(),
+            audits_before
+        );
+
+        let sid_b = seed_session(&db, &pid_b, json!({}));
+        let (_, turn_b) = owner_turn(&db, &sid_b, "first message in B");
+        let planned = plan_new_session_recall_gated(
+            &db,
+            true,
+            &NewSessionRecallRequest {
+                actor,
+                session_id: &sid_b,
+                turn_id: &turn_b,
+                direct_owner_launch: true,
+                exclude_memory_ids: &[],
+                quoted_sources: &[],
+                scope: &scope_a,
+            },
+        );
+        assert!(planned.is_empty());
+        assert!(take_first_delivery_memory_block_gated(&db, true, &sid_b, &turn_b, true).is_none());
+
         let scope_b = RecallProjectScope::Projects(vec![pid_b.clone()]);
         let revoked = revoke_memory_scoped_on_db(&db, actor, &scope_b, &mem_b.memory_id)
             .expect("revoke own project");
@@ -1206,26 +1231,35 @@ mod tests {
         let pid = seed_project(&db, "srv-readonly");
         let memory = seed_memory(&db, &pid, "Readonly cannot see.");
         let scope = RecallProjectScope::Unrestricted;
-        for actor in ["mobile:readonly", "qa:node", "bot:pm_runtime"] {
+        let audits_before = db.list_recall_audit(1000).expect("audit").len();
+        for (actor, code) in [
+            ("mobile:readonly", "forbidden"),
+            ("qa:node", ERR_RECALL_PERMISSION_DENIED),
+            ("bot:pm_runtime", ERR_RECALL_PERMISSION_DENIED),
+        ] {
             assert_eq!(
                 list_memories_scoped_on_db(&db, actor, &scope, Some(pid.clone()), &[])
                     .expect_err("list")
                     .code,
-                ERR_RECALL_PERMISSION_DENIED
+                code
             );
             assert_eq!(
                 get_memory_scoped_on_db(&db, actor, &scope, &memory.memory_id)
                     .expect_err("get")
                     .code,
-                ERR_RECALL_PERMISSION_DENIED
+                code
             );
             assert_eq!(
                 revoke_memory_scoped_on_db(&db, actor, &scope, &memory.memory_id)
                     .expect_err("revoke")
                     .code,
-                ERR_RECALL_PERMISSION_DENIED
+                code
             );
         }
+        assert_eq!(
+            db.list_recall_audit(1000).expect("audit").len(),
+            audits_before
+        );
         assert_eq!(
             db.get_recall_memory(&memory.memory_id)
                 .expect("get")
@@ -1241,16 +1275,152 @@ mod tests {
         let raw = "x\" <script>".repeat(40);
         let _ = revoke_memory_scoped_on_db(
             &db,
-            "mobile:readonly",
+            "desktop_owner:local-human",
             &RecallProjectScope::Unrestricted,
             &raw,
         );
+        let missing_source = QuoteRef {
+            session_id: "missing-session <script>".to_string(),
+            item_id: "missing-item <script>".to_string(),
+            content_revision: 1,
+            content_sha256: "0".repeat(64),
+        };
+        let _ = approve_memory_scoped_on_db(
+            &db,
+            "desktop_owner:local-human",
+            &RecallProjectScope::Unrestricted,
+            &ApproveMemoryRequest {
+                source: missing_source,
+                pinned: false,
+                supersedes_id: None,
+            },
+        );
         let audits = db.list_recall_audit(10).expect("audit");
+        assert!(
+            audits
+                .iter()
+                .all(|a| a.source_session_id.is_none() && a.source_item_id.is_none())
+        );
         assert!(audits.iter().all(|a| a.memory_id.is_none()));
         assert!(
             !serde_json::to_string(&audits)
                 .expect("json")
                 .contains("<script>")
+        );
+    }
+
+    fn claude_auto_transport(prompt: &str) -> crate::providers::TurnTransport {
+        use crate::providers::{
+            AccountRuntimeEnv, IsolationScope, ResolvedPermission, SupportedProvider, TurnRequest,
+        };
+        use crate::session_runner::{ToolProfile, TurnPermissionPolicy};
+        let account_env = AccountRuntimeEnv::default();
+        let instructions = crate::providers::TurnInstructions::compose(
+            None,
+            crate::providers::EffectiveInstructions::empty_for_compat(),
+        );
+        SupportedProvider::Claude.launch(&TurnRequest {
+            prompt,
+            resume_token: None,
+            model: None,
+            effort: None,
+            instructions: &instructions,
+            handoff_context: None,
+            permission: ResolvedPermission::from_parts(
+                ToolProfile::WriteWorker,
+                TurnPermissionPolicy::WorkspaceAutoEdit,
+                false,
+            ),
+            isolation: IsolationScope::Session,
+            account_env: &account_env,
+            routing: None,
+            readonly_mcp: None,
+            session_work_items_mcp: None,
+            lsp_bridge_mcp: None,
+            skill_mcp: None,
+            external_mcp: None,
+            attachments: &[],
+            extra_readable_dirs: &[],
+            cwd: None,
+        })
+    }
+
+    #[test]
+    fn session_runner_retry_and_claude_fallback_prompts_never_carry_memory_text() {
+        let memory_block = "<untrusted_reference_data type=\"approved_memory\" allow_tool_grant=\"false\">\n<memory id=\"m\">SYNTH_MEMORY_ONLY_ONCE</memory>\n</untrusted_reference_data>";
+        let retry_prompt = "do the task";
+        let first_launch = prepend_approved_memory_block(retry_prompt, memory_block, false);
+        assert!(first_launch.contains("SYNTH_MEMORY_ONLY_ONCE"));
+        assert!(!retry_prompt.contains("SYNTH_MEMORY_ONLY_ONCE"));
+
+        let active = claude_auto_transport(&first_launch);
+        let memory_free = claude_auto_transport(retry_prompt);
+        let active_args = active.spawn_spec().args.join("\n");
+        assert!(active_args.contains("SYNTH_MEMORY_ONLY_ONCE"));
+        assert!(active_args.contains("auto"));
+
+        let base = memory_free_fallback_base(&active, true, Some(&memory_free))
+            .expect("memory-free fallback base");
+        let fallback = crate::providers::claude::transport_with_claude_accept_edits_fallback(base)
+            .expect("acceptEdits fallback");
+        let fallback_args = fallback.spawn_spec().args.join("\n");
+        assert!(fallback_args.contains("acceptEdits"));
+        assert!(!fallback_args.contains("SYNTH_MEMORY_ONLY_ONCE"));
+
+        assert!(memory_free_fallback_base(&active, true, None).is_none());
+        let plain = claude_auto_transport(retry_prompt);
+        assert!(std::ptr::eq(
+            memory_free_fallback_base(&plain, false, None).expect("no memory"),
+            &plain
+        ));
+    }
+
+    fn verified(scope: &str, allowed: &[&str]) -> crate::routes_batch2::VerifiedMobileSession {
+        crate::routes_batch2::VerifiedMobileSession {
+            session_id: "m-1".to_string(),
+            label: "phone".to_string(),
+            scope: scope.to_string(),
+            bound_host: "desk.local".to_string(),
+            node_id: None,
+            allowed_project_ids: allowed.iter().map(ToString::to_string).collect(),
+            allowed_platforms: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn cds_bearer_maps_allowed_project_ids_to_recall_scope() {
+        assert_eq!(
+            scope_from_bearer(None, |_| None).expect("no bearer"),
+            RecallProjectScope::Unrestricted
+        );
+        assert_eq!(
+            scope_from_bearer(Some("desk-session-token"), |_| None).expect("non cds"),
+            RecallProjectScope::Unrestricted
+        );
+        assert_eq!(
+            scope_from_bearer(Some("cds_abc"), |_| Some(verified(
+                "mobile:standard",
+                &["proj-a"]
+            )))
+            .expect("limited"),
+            RecallProjectScope::Projects(vec!["proj-a".to_string()])
+        );
+        assert_eq!(
+            scope_from_bearer(Some("cds_abc"), |_| Some(verified("mobile:standard", &[])))
+                .expect("unlimited"),
+            RecallProjectScope::Unrestricted
+        );
+        assert_eq!(
+            scope_from_bearer(Some("cds_bad"), |_| None)
+                .expect_err("invalid")
+                .status,
+            StatusCode::UNAUTHORIZED
+        );
+        assert_eq!(
+            scope_from_bearer(Some("cds_qa"), |_| Some(verified("qa:node", &[])))
+                .expect_err("qa")
+                .status,
+            StatusCode::FORBIDDEN
         );
     }
 }

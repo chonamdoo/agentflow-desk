@@ -1118,6 +1118,9 @@ fn is_cds_denied_path(method: &Method, path: &str, scope: &str) -> bool {
     {
         return true;
     }
+    if scope == "mobile:readonly" && matches_path_prefix(path, "/api/recall/memories") {
+        return true;
+    }
     if scope == "mobile:readonly" {
         let readonly_action = is_read
             || (*method == Method::POST && path == "/api/policy/evaluate")
@@ -1908,6 +1911,31 @@ mod cds_denied_path_tests {
             ));
             assert!(is_cds_denied_path(&Method::GET, "/api/bots/backups", scope));
         }
+    }
+
+    #[test]
+    fn approved_recall_memories_are_denied_to_mobile_readonly_even_for_reads() {
+        for (method, path) in [
+            (Method::GET, "/api/recall/memories"),
+            (Method::GET, "/api/recall/memories/mem-1"),
+            (Method::POST, "/api/recall/memories"),
+            (Method::POST, "/api/recall/memories/mem-1/revoke"),
+        ] {
+            assert!(
+                is_cds_denied_path(&method, path, "mobile:readonly"),
+                "{method} {path}"
+            );
+        }
+        assert!(!is_cds_denied_path(
+            &Method::GET,
+            "/api/recall/memories",
+            "mobile:standard"
+        ));
+        assert!(!is_cds_denied_path(
+            &Method::GET,
+            "/api/search/transcripts",
+            "mobile:readonly"
+        ));
     }
 
     #[test]

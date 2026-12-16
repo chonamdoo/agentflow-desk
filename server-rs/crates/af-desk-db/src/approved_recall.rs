@@ -259,8 +259,9 @@ fn effective_memory_on_conn(
     conn: &Connection,
     mut memory: ApprovedRecallMemory,
 ) -> Result<ApprovedRecallMemory, DbError> {
-    if memory.status == STATUS_ACTIVE
-        && let Some(rev) = tombstone_rev_on_conn(conn, &memory.memory_id)?
+    let current_rank = status_tombstone_rev(&memory.status).unwrap_or(0);
+    if let Some(rev) = tombstone_rev_on_conn(conn, &memory.memory_id)?
+        && rev > current_rank
     {
         let (status, reason) = tombstone_status(rev);
         memory.status = status.to_string();
@@ -341,7 +342,8 @@ fn revalidate_memory_on_conn(
         status,
         reason_code: reason.to_string(),
     };
-    match memory.status.as_str() {
+    let effective = effective_memory_on_conn(conn, memory.clone())?;
+    match effective.status.as_str() {
         STATUS_ACTIVE => {}
         STATUS_SUPERSEDED => {
             return Ok(Err(repair(STATUS_SUPERSEDED, REASON_APPROVAL_SUPERSEDED)));
@@ -350,10 +352,6 @@ fn revalidate_memory_on_conn(
             return Ok(Err(repair(STATUS_INVALIDATED, REASON_APPROVAL_INVALIDATED)));
         }
         _ => return Ok(Err(repair(STATUS_REVOKED, ERR_APPROVAL_REVOKED))),
-    }
-    if let Some(rev) = tombstone_rev_on_conn(conn, &memory.memory_id)? {
-        let (status, reason) = tombstone_status(rev);
-        return Ok(Err(repair(status, reason)));
     }
     let source = match get_owner_item_source_on_conn(
         conn,
@@ -802,17 +800,45 @@ impl DeskDb {
         project_id: &str,
         exclude_memory_ids: &[String],
     ) -> Result<RecallSelection, DbError> {
-        self.with_write_tx(|tx| {
-            let candidates = active_candidates_on_conn(tx, project_id)?;
-            let (selection, repairs) = select_from_candidates_on_conn(
-                tx,
+        let select = |conn: &Connection| {
+            let candidates = active_candidates_on_conn(conn, project_id)?;
+            select_from_candidates_on_conn(
+                conn,
                 candidates,
                 Some(project_id),
                 exclude_memory_ids,
                 &[],
-            )?;
+            )
+        };
+        let (selection, repairs) = self.with_conn(|conn| select(conn))?;
+        if repairs.is_empty() {
+            return Ok(selection);
+        }
+        self.with_write_tx(|tx| {
+            let (selection, repairs) = select(tx)?;
             apply_repairs_on_conn(tx, &repairs)?;
             Ok(selection)
+        })
+    }
+
+    pub fn planned_recall_memory_ids(
+        &self,
+        session_id: &str,
+        turn_id: &str,
+    ) -> Result<Vec<String>, DbError> {
+        self.with_conn(|conn| {
+            let raw: Option<String> = conn
+                .query_row(
+                    "SELECT planned_ids FROM approved_recall_injections \
+                     WHERE session_id = ?1 AND turn_id = ?2",
+                    params![session_id, turn_id],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            match raw {
+                Some(raw_ids) => Ok(serde_json::from_str(&raw_ids)?),
+                None => Ok(Vec::new()),
+            }
         })
     }
 
@@ -860,10 +886,11 @@ impl DeskDb {
                 .iter()
                 .map(|r| r.memory.memory_id.as_str())
                 .collect();
+            let encoded = serde_json::to_string(&ids)?;
             tx.execute(
-                "INSERT INTO approved_recall_injections (session_id, turn_id, memory_ids) \
-                 VALUES (?1, ?2, ?3)",
-                params![session_id, turn_id, serde_json::to_string(&ids)?],
+                "INSERT INTO approved_recall_injections (session_id, turn_id, memory_ids, planned_ids) \
+                 VALUES (?1, ?2, ?3, ?3)",
+                params![session_id, turn_id, encoded],
             )?;
             Ok(NewSessionRecallPlan {
                 selection,
@@ -1758,6 +1785,105 @@ mod tests {
             db.take_turn_recall_memories(&sid, &turn_id, true, &[])
                 .expect("after")
                 .recalled
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn r2_restore_of_invalidated_backup_keeps_later_revocation_dominant() {
+        let dir = temp_dir("r2-inv-then-revoke");
+        let db_path = dir.join("agentflow.db");
+        let backup = dir.join("backup.db");
+        let db = DeskDb::open(&db_path, Some(&migrations_dir())).expect("open");
+        let pid = seed_project(&db, "r2-inv-revoke");
+        let src = seed_session(&db, Some(&pid), json!({}));
+        let (iid, _) = owner_message(&db, &src, "Invalidate then revoke.");
+        let memory = approve(
+            &db,
+            &quote_ref(&src, &iid, "Invalidate then revoke."),
+            false,
+        );
+        db.with_conn(|conn| {
+            conn.execute(
+                "UPDATE items SET data = json_set(json_set(data, '$.input.text', 'Edited.'), '$.contentRevision', 2) \
+                 WHERE session_id = ?1 AND id = ?2",
+                params![src, iid],
+            )?;
+            Ok(())
+        })
+        .expect("edit");
+        let (_, _, plan) = new_session_with_first_turn(&db, &pid, &[]);
+        assert!(plan.selection.recalled.is_empty());
+        assert_eq!(
+            db.get_recall_memory(&memory.memory_id)
+                .expect("get")
+                .expect("row")
+                .status,
+            STATUS_INVALIDATED
+        );
+        db.vacuum_into_verified(&backup).expect("backup");
+        assert!(
+            !db.revoke_recall_memory(&memory.memory_id)
+                .expect("revoke")
+                .already_revoked
+        );
+        db.close().expect("close");
+        drop(db);
+        restore(&dir, &db_path, &backup);
+        let reopened = DeskDb::open(&db_path, Some(&migrations_dir())).expect("reopen");
+        let loaded = reopened
+            .get_recall_memory(&memory.memory_id)
+            .expect("get")
+            .expect("row");
+        assert_eq!(loaded.status, STATUS_REVOKED);
+        assert!(
+            reopened
+                .revoke_recall_memory(&memory.memory_id)
+                .expect("re-revoke")
+                .already_revoked
+        );
+        let (src2_iid, _) = owner_message(&reopened, &src, "Replacement after restore.");
+        let err = reopened
+            .approve_recall_memory(&ApproveRecallMemoryInput {
+                actor: "desktop_owner:local-human",
+                source: &quote_ref(&src, &src2_iid, "Replacement after restore."),
+                pinned: false,
+                supersedes_id: Some(&memory.memory_id),
+            })
+            .expect_err("revoked memory cannot be superseded");
+        assert!(matches!(err, DbError::Conflict { .. }), "{err:?}");
+        reopened.close().expect("close");
+        drop(reopened);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn r2_planned_ids_stay_readable_after_first_delivery_for_duplicate_responses() {
+        let db = open_db();
+        let pid = seed_project(&db, "r2-planned");
+        let src = seed_session(&db, Some(&pid), json!({}));
+        let (iid, _) = owner_message(&db, &src, "Planned stays visible.");
+        let memory = approve(&db, &quote_ref(&src, &iid, "Planned stays visible."), false);
+        let (sid, turn_id, plan) = new_session_with_first_turn(&db, &pid, &[]);
+        assert_eq!(
+            recalled_ids(&plan.selection),
+            vec![memory.memory_id.clone()]
+        );
+        assert_eq!(
+            db.planned_recall_memory_ids(&sid, &turn_id)
+                .expect("planned"),
+            vec![memory.memory_id.clone()]
+        );
+        db.take_turn_recall_memories(&sid, &turn_id, true, &[])
+            .expect("deliver");
+        assert_eq!(
+            db.planned_recall_memory_ids(&sid, &turn_id)
+                .expect("planned"),
+            vec![memory.memory_id.clone()]
+        );
+        assert!(
+            db.planned_recall_memory_ids(&sid, "other-turn")
+                .expect("planned")
                 .is_empty()
         );
     }

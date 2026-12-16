@@ -407,17 +407,10 @@ fn body_requests_persistent_memory(
             .map_err(map_db_error_to_recall)?;
         return Ok(false);
     }
-    match body.get("excludeMemoryIds") {
-        None | Some(Value::Null) => Ok(false),
-        Some(Value::Array(arr)) if arr.is_empty() => Ok(false),
-        Some(Value::Array(_)) => Ok(true),
-        Some(_) => Err(RecallError {
-            status: StatusCode::BAD_REQUEST,
-            code: "invalid_request",
-            message: "excludeMemoryIds must be an array".to_string(),
-            capability: None,
-        }),
-    }
+    Ok(!matches!(
+        body.get("excludeMemoryIds"),
+        None | Some(Value::Null)
+    ))
 }
 
 pub fn record_idempotency_conflict_deny_on_db(
@@ -450,9 +443,31 @@ enum QuoteGateTarget<'a> {
     },
 }
 
+struct QuoteGates {
+    conversation_quote: State,
+    approved_recall_enabled: bool,
+}
+
+impl QuoteGates {
+    fn for_data_dir(data_dir: &Path) -> Self {
+        Self {
+            conversation_quote: conversation_quote_state_for_data_dir(Some(data_dir)),
+            approved_recall_enabled: crate::approved_recall::approved_recall_enabled(data_dir),
+        }
+    }
+}
+
+fn idempotency_check_payload(canonical_refs: &[QuoteRef], body: &Value) -> Value {
+    let mut payload = json!({ "quoteRefs": canonical_refs });
+    if let Some(excludes) = body.get("excludeMemoryIds") {
+        payload["excludeMemoryIds"] = excludes.clone();
+    }
+    payload
+}
+
 fn validate_and_prepare_quotes_inner(
     db: &DeskDb,
-    data_dir: &Path,
+    gates: QuoteGates,
     actor: &str,
     target: QuoteGateTarget<'_>,
     body: &mut Value,
@@ -466,19 +481,7 @@ fn validate_and_prepare_quotes_inner(
         QuoteGateTarget::NewSession { .. } => None,
     };
     let client_message_id = extract_optional_client_message_id(body);
-    if body_requests_persistent_memory(
-        body,
-        crate::approved_recall::approved_recall_enabled(data_dir),
-    )? {
-        let mut entry = RecallAuditEntry::new(
-            actor,
-            "one_shot_quote",
-            "deny",
-            Some(CAPABILITY_UNAVAILABLE_CODE.to_string()),
-        );
-        entry.target_session_id = target_session_id;
-        entry.client_message_id = client_message_id;
-        record_audit_best_effort(db, &entry);
+    if body_requests_persistent_memory(body, gates.approved_recall_enabled)? {
         return Err(RecallError::capability(
             Capability::SessionsApprovedRecall,
             Reason::Disabled,
@@ -498,7 +501,7 @@ fn validate_and_prepare_quotes_inner(
 
     let (raw_first_sid, raw_first_iid) = first_raw_source_ids(&raw_quote_refs);
 
-    if let State::Unavailable(reason) = conversation_quote_state_for_data_dir(Some(data_dir)) {
+    if let State::Unavailable(reason) = gates.conversation_quote {
         let mut entry = RecallAuditEntry::new(
             actor,
             "one_shot_quote",
@@ -588,7 +591,7 @@ fn validate_and_prepare_quotes_inner(
     {
         let canonical_refs = canonicalize_quote_refs(parsed_refs);
         let incoming_text = extract_incoming_message_text(body);
-        let check_payload = json!({ "quoteRefs": canonical_refs });
+        let check_payload = idempotency_check_payload(&canonical_refs, body);
         match check_client_message_idempotency(&existing_data_raw, incoming_text, &check_payload) {
             Ok(_) => {
                 if let Some(obj) = body.as_object_mut() {
@@ -675,7 +678,7 @@ pub fn validate_and_prepare_session_message_quotes_on_db(
 ) -> Result<Option<PendingRecallAllowAudit>, RecallError> {
     validate_and_prepare_quotes_inner(
         db,
-        data_dir,
+        QuoteGates::for_data_dir(data_dir),
         actor,
         QuoteGateTarget::ExistingSession(target_session_id),
         body,
@@ -692,7 +695,7 @@ pub fn validate_and_prepare_session_create_quotes_on_db(
 ) -> Result<Option<PendingRecallAllowAudit>, RecallError> {
     validate_and_prepare_quotes_inner(
         db,
-        data_dir,
+        QuoteGates::for_data_dir(data_dir),
         actor,
         QuoteGateTarget::NewSession {
             project_id: target_project_id,
@@ -959,5 +962,114 @@ mod tests {
         assert!(!actor_can_read_recall("anonymous"));
         assert!(!actor_can_read_recall("bot:pm_runtime"));
         assert!(!actor_can_quote_recall("bot:pm_runtime"));
+    }
+
+    #[test]
+    fn resend_with_quote_refs_and_exclude_memory_ids_is_duplicate_not_conflict() {
+        let db =
+            DeskDb::open_in_memory(Some(&af_desk_db::test_support::migrations_dir())).expect("db");
+        let (project, _) = db
+            .create_project(&json!({
+                "name": "CR2 resend",
+                "slug": "cr2-resend",
+                "path": "/tmp/af-cr2-resend"
+            }))
+            .expect("project");
+        let new_session = |db: &DeskDb| {
+            db.create_session(&json!({
+                "projectId": project.id,
+                "role": "agent",
+                "provider": "claude",
+                "cwd": "/tmp/af-cr2-resend"
+            }))
+            .expect("session")
+            .0
+            .id
+        };
+        let src = new_session(&db);
+        let target = new_session(&db);
+        let text = "Quoted owner rule.";
+        let turn = db
+            .append_session_turn_message(
+                &src,
+                "messages",
+                &json!({ "text": text }),
+                af_desk_db::write_sessions::TurnOrigin::Owner,
+            )
+            .expect("source");
+        let body = json!({
+            "input": { "text": "use it" },
+            "clientMessageId": "cmid-resend-1",
+            "quoteRefs": [{
+                "sessionId": src,
+                "itemId": turn["itemId"],
+                "contentRevision": 1,
+                "contentSha256": af_desk_db::conversation_recall::compute_content_sha256(text)
+            }],
+            "excludeMemoryIds": ["mem-b", "mem-a"]
+        });
+        let gates = || QuoteGates {
+            conversation_quote: State::Available,
+            approved_recall_enabled: true,
+        };
+        let mut first = body.clone();
+        let pending = validate_and_prepare_quotes_inner(
+            &db,
+            gates(),
+            "desktop_owner:local-human",
+            QuoteGateTarget::ExistingSession(&target),
+            &mut first,
+        )
+        .expect("first send");
+        assert!(pending.is_some());
+        db.append_session_turn_message(
+            &target,
+            "messages",
+            &first,
+            af_desk_db::write_sessions::TurnOrigin::Owner,
+        )
+        .expect("store first");
+        let mut resend = body.clone();
+        let dup = validate_and_prepare_quotes_inner(
+            &db,
+            gates(),
+            "desktop_owner:local-human",
+            QuoteGateTarget::ExistingSession(&target),
+            &mut resend,
+        );
+        assert!(dup.is_ok(), "{:?}", dup.err().map(|e| e.code));
+        let mut changed = body.clone();
+        changed["excludeMemoryIds"] = json!(["mem-c"]);
+        let conflict = validate_and_prepare_quotes_inner(
+            &db,
+            gates(),
+            "desktop_owner:local-human",
+            QuoteGateTarget::ExistingSession(&target),
+            &mut changed,
+        )
+        .expect_err("changed exclusions conflict");
+        assert_eq!(conflict.code, ERR_IDEMPOTENCY_KEY_CONFLICT);
+    }
+
+    #[test]
+    fn disabled_approved_recall_rejects_any_exclude_field_without_writing_audit() {
+        let db =
+            DeskDb::open_in_memory(Some(&af_desk_db::test_support::migrations_dir())).expect("db");
+        for excludes in [json!([]), json!(["mem-a"]), json!("bad")] {
+            let mut body = json!({ "input": { "text": "hi" }, "excludeMemoryIds": excludes });
+            let err = validate_and_prepare_quotes_inner(
+                &db,
+                QuoteGates {
+                    conversation_quote: State::Available,
+                    approved_recall_enabled: false,
+                },
+                "desktop_owner:local-human",
+                QuoteGateTarget::ExistingSession("s-any"),
+                &mut body,
+            )
+            .expect_err("disabled");
+            assert_eq!(err.status, StatusCode::SERVICE_UNAVAILABLE, "{excludes}");
+        }
+        assert!(db.list_recall_audit(10).expect("audit").is_empty());
     }
 }

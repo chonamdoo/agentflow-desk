@@ -8877,7 +8877,7 @@ pub fn spawn_session_turn_with_provenance(
         } else {
             None
         };
-        if let Some(memory_block) = crate::approved_recall::take_first_delivery_memory_block(
+        let first_launch_prompt = crate::approved_recall::take_first_delivery_memory_block(
             &db,
             &data_dir,
             &session.id,
@@ -8885,45 +8885,55 @@ pub fn spawn_session_turn_with_provenance(
             !is_queued_recovery,
         )
         .await
-        {
-            effective_prompt = crate::approved_recall::prepend_approved_memory_block(
+        .map(|memory_block| {
+            crate::approved_recall::prepend_approved_memory_block(
                 &effective_prompt,
                 &memory_block,
                 has_one_shot_quotes,
-            );
-        }
-        let launched_transport = match provider.try_launch_in(
-            Some(&data_dir),
-            &TurnRequest {
-                prompt: &effective_prompt,
-                resume_token: session.resume_token.as_deref(),
-                model: effective_session_model.as_deref(),
-                effort: session.effort.as_deref(),
-                instructions: &instructions,
-                handoff_context: handoff_context.as_deref(),
-                permission,
-                isolation: IsolationScope::Session,
-                account_env: &runtime_account_env,
-                routing: None,
-                readonly_mcp: session_readonly_mcp
-                    .as_ref()
-                    .map(|active| active.attachment.clone()),
-                session_work_items_mcp: session_work_items_mcp
-                    .as_ref()
-                    .map(|active| active.attachment.clone()),
-                lsp_bridge_mcp: session_lsp_bridge_mcp
-                    .as_ref()
-                    .map(|active| active.attachment.clone()),
-                skill_mcp: session_skill_mcp
-                    .as_ref()
-                    .map(|active| active.attachment.clone()),
-                external_mcp: session_external_mcp
-                    .as_ref()
-                    .map(|active| active.attachment.clone()),
-                attachments: &attachments,
-                extra_readable_dirs: &extra_readable_dirs,
-                cwd: Some(cli.cwd.as_path()),
-            },
+            )
+        });
+        let launch_session_turn = |launch_prompt: &str| {
+            provider.try_launch_in(
+                Some(&data_dir),
+                &TurnRequest {
+                    prompt: launch_prompt,
+                    resume_token: session.resume_token.as_deref(),
+                    model: effective_session_model.as_deref(),
+                    effort: session.effort.as_deref(),
+                    instructions: &instructions,
+                    handoff_context: handoff_context.as_deref(),
+                    permission,
+                    isolation: IsolationScope::Session,
+                    account_env: &runtime_account_env,
+                    routing: None,
+                    readonly_mcp: session_readonly_mcp
+                        .as_ref()
+                        .map(|active| active.attachment.clone()),
+                    session_work_items_mcp: session_work_items_mcp
+                        .as_ref()
+                        .map(|active| active.attachment.clone()),
+                    lsp_bridge_mcp: session_lsp_bridge_mcp
+                        .as_ref()
+                        .map(|active| active.attachment.clone()),
+                    skill_mcp: session_skill_mcp
+                        .as_ref()
+                        .map(|active| active.attachment.clone()),
+                    external_mcp: session_external_mcp
+                        .as_ref()
+                        .map(|active| active.attachment.clone()),
+                    attachments: &attachments,
+                    extra_readable_dirs: &extra_readable_dirs,
+                    cwd: Some(cli.cwd.as_path()),
+                },
+            )
+        };
+        let memory_free_transport = first_launch_prompt.as_ref().and_then(|_| {
+            launch_session_turn(&effective_prompt)
+                .ok()
+                .map(|transport| transport.with_trace(&trace))
+        });
+        let launched_transport = match launch_session_turn(
+            first_launch_prompt.as_deref().unwrap_or(&effective_prompt),
         ) {
             Ok(transport) => transport.with_trace(&trace),
             Err(err) => {
@@ -9055,11 +9065,16 @@ pub fn spawn_session_turn_with_provenance(
                     fallback_session.on_success();
                 }
                 Some(Err(ref err)) => {
-                    if let Some(fallback_transport) = fallback_session.fallback_on_error(
-                        &active_transport,
-                        err.code,
-                        &err.message,
-                    ) {
+                    if let Some(fallback_transport) =
+                        crate::approved_recall::memory_free_fallback_base(
+                            &active_transport,
+                            first_launch_prompt.is_some(),
+                            memory_free_transport.as_ref(),
+                        )
+                        .and_then(|base| {
+                            fallback_session.fallback_on_error(base, err.code, &err.message)
+                        })
+                    {
                         spawn_session_turn_shadow(SessionTurnShadowArgs {
                             db: &db,
                             state: &state,
