@@ -760,7 +760,7 @@ pub fn run() {
                     cx,
                     &app_entity,
                     "/pm \"GPUI 초안 경계 프로젝트\" 결제 흐름 점검",
-                    None,
+                    Some(make_attachment(&root_flow, "directive-keep.txt")),
                 );
                 settle_and_draw(cx, any_win).await;
                 let directive_target = app_entity
@@ -775,6 +775,17 @@ pub fn run() {
                     "Home bar must name the project a /pm directive is routed to"
                 );
                 println!("HOME_DIRECTIVE_TARGET_SHOWN project={project_id_flow}");
+                app_entity
+                    .update(cx, |app, cx| app.clear_home_directive_prefix(cx))
+                    .expect("clear the directive target");
+                let (cleared_text, cleared_files) = read_thread_draft(cx, &app_entity);
+                assert_eq!(cleared_text, "결제 흐름 점검");
+                assert_eq!(cleared_files, vec!["directive-keep.txt".to_string()]);
+                let cleared_target = app_entity
+                    .read_with(cx, |app, cx| app.current_home_target_summary(cx).target)
+                    .expect("read cleared target summary");
+                assert_eq!(cleared_target, PreSendTargetKind::HomeGeneral);
+                println!("HOME_DIRECTIVE_TARGET_CLEARED_KEEPS_BODY");
 
                 set_thread_draft(cx, &app_entity, "", None);
                 settle_and_draw(cx, any_win).await;

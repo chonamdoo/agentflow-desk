@@ -6698,6 +6698,7 @@ impl Render for ThreadPane {
         let compact_starter_composer = self.suppress_empty_placeholder
             && !self.loading
             && item_count == 0
+            && !self.search_open
             && !self.is_search_filtering();
         let mut root = div()
             .id("thread-pane")

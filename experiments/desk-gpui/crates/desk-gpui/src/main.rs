@@ -9015,6 +9015,7 @@ impl DeskApp {
                     self.center_mode,
                     CenterMode::Home | CenterMode::Project | CenterMode::WorkspaceEmpty
                 );
+                self.close_detached_evidence(cx);
                 self.right_panel.open_qa_browser(is_non_chat);
                 self.diff_manual_override = Some(true);
                 self.diff_pane
@@ -9029,6 +9030,7 @@ impl DeskApp {
                     self.center_mode,
                     CenterMode::Home | CenterMode::Project | CenterMode::WorkspaceEmpty
                 );
+                self.close_detached_evidence(cx);
                 self.right_panel.open_qa_browser(is_non_chat);
                 self.diff_manual_override = Some(true);
                 self.diff_pane
@@ -9043,6 +9045,7 @@ impl DeskApp {
                     self.center_mode,
                     CenterMode::Home | CenterMode::Project | CenterMode::WorkspaceEmpty
                 );
+                self.close_detached_evidence(cx);
                 self.right_panel.open_qa_browser(is_non_chat);
                 self.diff_manual_override = Some(true);
                 self.diff_pane.update(cx, |pane, cx| {
@@ -14044,6 +14047,7 @@ impl DeskApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.close_detached_evidence(cx);
         self.active_project_id = Some(project_id);
         self.sync_self_improvement_project_scope();
         self.center_mode = CenterMode::Project;
@@ -14538,6 +14542,7 @@ impl DeskApp {
                         .whitespace_nowrap()
                         .cursor_pointer()
                         .on_click(cx.listener(|this, _, _, cx| {
+                            this.close_detached_evidence(cx);
                             this.right_panel.open_qa_browser(true);
                             this.diff_manual_override = Some(true);
                             this.diff_pane
@@ -14552,8 +14557,7 @@ impl DeskApp {
 
         if in_workspace || self.center_mode == CenterMode::WorkspaceEmpty {
             if show_diff_btn {
-                let diff_open =
-                    self.right_panel.diff_open && self.right_panel.image_preview.is_none();
+                let diff_open = self.project_evidence_open(cx);
                 let diff_count = self.diff_file_count;
                 let diff_fg = if diff_open {
                     rgb(palette.text_primary)
@@ -15292,6 +15296,61 @@ impl DeskApp {
         })
     }
 
+    fn starter_modal_surface_shown(&self, cx: &App) -> bool {
+        matches!(self.center_mode, CenterMode::Home | CenterMode::Project)
+            && !self.thread_pane.read(cx).search_open
+    }
+
+    fn starter_surface_visible(&self, cx: &App) -> bool {
+        let thread = self.thread_pane.read(cx);
+        let empty_chat = !thread.loading
+            && thread.items.is_empty()
+            && !thread.search_open
+            && !thread.is_search_filtering()
+            && !thread.is_session_archived();
+        empty_chat
+            && match self.center_mode {
+                CenterMode::Home => !self.new_task_draft_mode,
+                CenterMode::Project => {
+                    self.project_tab == ProjectTab::Chat
+                        && !self
+                            .project_overview
+                            .as_ref()
+                            .is_some_and(|(id, _)| Some(id) == self.active_project_id.as_ref())
+                }
+                _ => false,
+            }
+    }
+
+    fn home_directive_routes_send(&self, cx: &App) -> bool {
+        self.center_mode == CenterMode::Home
+            && !self.new_task_draft_mode
+            && !self.thread_pane.read(cx).new_task_draft
+            && self
+                .home_project_target_slot
+                .lock()
+                .expect("home_project_target")
+                .is_none()
+    }
+
+    pub(crate) fn clear_home_directive_prefix(&mut self, cx: &mut Context<Self>) {
+        if !self.home_directive_routes_send(cx) {
+            return;
+        }
+        self.thread_pane.update(cx, |pane, cx| {
+            if let Some(directive) =
+                ui_components::home_project_request::parse_home_project_directive(
+                    pane.composer.text(),
+                )
+            {
+                pane.composer.clear();
+                pane.composer
+                    .replace_text_in_range(None, &directive.content);
+                cx.notify();
+            }
+        });
+    }
+
     pub(crate) fn current_home_target_summary(
         &self,
         cx: &App,
@@ -15305,8 +15364,8 @@ impl DeskApp {
             self.project_target_epochs.get(&target.project_id) != target.target_epoch.as_ref()
                 || !self.has_project(&target.project_id)
         });
-        let directive = recipient
-            .is_none()
+        let directive = self
+            .home_directive_routes_send(cx)
             .then(|| {
                 ui_components::home_project_request::parse_home_project_directive(
                     self.thread_pane.read(cx).composer.text(),
@@ -15550,6 +15609,7 @@ impl DeskApp {
                 }),
                 on_clear_target: Some(Arc::new(move |_, cx| {
                     app_clear_home.update(cx, |this, cx| {
+                        this.clear_home_directive_prefix(cx);
                         *this
                             .home_project_target_slot
                             .lock()
@@ -15616,14 +15676,7 @@ impl DeskApp {
                     )
             });
 
-        let show_home_starters = {
-            let thread = self.thread_pane.read(cx);
-            !self.new_task_draft_mode
-                && !thread.loading
-                && thread.items.is_empty()
-                && !thread.is_search_filtering()
-                && !thread.is_session_archived()
-        };
+        let show_home_starters = self.starter_surface_visible(cx);
         self.thread_pane.update(cx, |pane, _| {
             pane.set_suppress_empty_placeholder(show_home_starters);
         });
@@ -16258,13 +16311,7 @@ impl DeskApp {
                     .flex()
                     .flex_col()
                     .overflow_hidden();
-                let show_project_starters = project.is_some() && {
-                    let thread = self.thread_pane.read(cx);
-                    !thread.loading
-                        && thread.items.is_empty()
-                        && !thread.is_search_filtering()
-                        && !thread.is_session_archived()
-                };
+                let show_project_starters = project.is_some() && self.starter_surface_visible(cx);
                 self.thread_pane.update(cx, |pane, _| {
                     pane.set_suppress_empty_placeholder(show_project_starters);
                 });
@@ -19597,8 +19644,13 @@ impl Render for DeskApp {
                 self.delete_confirm_focus_handle.focus(window);
             }
         }
+        if self.pending_starter_prompt.is_some() && !self.starter_modal_surface_shown(cx) {
+            self.pending_starter_prompt = None;
+        }
         let starter_modal_open = self.pending_starter_prompt.is_some();
         if starter_modal_open
+            && !self.limit_switch_modal.is_open()
+            && self.remote_attach_progress.is_none()
             && (std::mem::take(&mut self.pending_starter_modal_focus)
                 || !self
                     .pending_starter_focus_handle
@@ -19610,12 +19662,12 @@ impl Render for DeskApp {
         self.thread_pane.update(cx, |pane, _| {
             pane.send_held_by_modal = starter_modal_open;
         });
-        if self.pending_bot_focus {
+        if self.pending_bot_focus && !starter_modal_open {
             self.pending_bot_focus = false;
             self.bots_pane
                 .update(cx, |pane, cx| pane.focus_composer(window, cx));
         }
-        if self.pending_thread_focus {
+        if self.pending_thread_focus && !starter_modal_open {
             self.pending_thread_focus = false;
             self.thread_pane
                 .update(cx, |pane, cx| pane.focus_composer(window, cx));
@@ -19881,10 +19933,7 @@ impl Render for DeskApp {
                 let tab_mods = event.keystroke.modifiers;
                 if event.keystroke.key == "tab"
                     && !(tab_mods.control || tab_mods.alt || tab_mods.platform)
-                    && (this.center_mode == CenterMode::Home
-                        || (this.center_mode == CenterMode::Project
-                            && this.project_tab == ProjectTab::Chat))
-                    && this.thread_pane.read(cx).items.is_empty()
+                    && this.starter_surface_visible(cx)
                     && !this.root_modal_open()
                 {
                     if event.keystroke.modifiers.shift {
@@ -19944,16 +19993,17 @@ impl Render for DeskApp {
                 this.navigate_to_settings(None, cx);
             }))
             .on_action(cx.listener(|this, _: &FocusDiff, window, cx| {
+                if let Some(detached) = this.evidence_window
+                    && detached.update(cx, |_, w, _| w.activate_window()).is_ok()
+                {
+                    cx.notify();
+                    return;
+                }
                 if !matches!(
                     this.center_mode,
                     CenterMode::Home | CenterMode::Project | CenterMode::WorkspaceEmpty
                 ) {
                     this.center_mode = this.last_workspace_mode;
-                }
-                if let Some(detached) = this.evidence_window
-                    && detached.update(cx, |_, w, _| w.activate_window()).is_ok()
-                {
-                    return;
                 }
                 this.right_panel.close_image_preview();
                 this.right_panel.set_diff_open(true);

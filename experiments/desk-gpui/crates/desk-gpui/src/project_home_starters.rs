@@ -472,7 +472,6 @@ fn render_starter_cards_grid(
     grid = grid.tab_group();
     for (index, starter) in cards.iter().enumerate() {
         let on_select = on_select.clone();
-        let on_key_select = on_select.clone();
         let trailing_icon = match starter.action {
             StarterAction::OpenProjectResumePicker => IconName::ChevronRight,
             StarterAction::FillDraft { .. } => IconName::ArrowUp,
@@ -504,15 +503,6 @@ fn render_starter_cards_grid(
             d.items_center()
         })
         .on_click(move |_, window, cx| on_select(starter, window, cx))
-        .on_key_down(move |event: &gpui::KeyDownEvent, window, cx| {
-            let mods = event.keystroke.modifiers;
-            if matches!(event.keystroke.key.as_str(), "enter" | "space")
-                && !(mods.control || mods.alt || mods.platform || mods.shift)
-            {
-                on_key_select(starter, window, cx);
-                cx.stop_propagation();
-            }
-        })
         .child(
             div()
                 .flex()
@@ -995,11 +985,6 @@ pub(crate) fn render_draft_protection_modal(
 
     let show_append = should_show_append_action(pending);
     let handles = action_focus.clone();
-    let key_actions = [
-        cancel_on_click.clone(),
-        overwrite_on_click.clone(),
-        append_on_click.clone(),
-    ];
     let mut dialog = div()
         .id("starter-draft-protection-dialog")
         .track_focus(focus_handle)
@@ -1016,11 +1001,10 @@ pub(crate) fn render_draft_protection_modal(
                 cx.stop_propagation();
             } else if matches!(event.keystroke.key.as_str(), "enter" | "space") {
                 let count = if show_append { 3 } else { 2 };
-                if let Some(index) = handles[..count]
+                if handles[..count]
                     .iter()
-                    .position(|handle| handle.is_focused(window))
+                    .any(|handle| handle.is_focused(window))
                 {
-                    key_actions[index](window, cx);
                     cx.stop_propagation();
                 }
             }
