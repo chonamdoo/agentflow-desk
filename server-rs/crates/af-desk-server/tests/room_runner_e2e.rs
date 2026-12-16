@@ -3860,9 +3860,15 @@ async fn room_mentions_reject_unknown_ambiguous_and_stop_and_send_hits_named_bot
         .request(Method::GET, "/api/rooms/room-c12", Value::Null)
         .await;
 
-    for content in [
-        "@does-not-exist Fresh topic after stop_and_send",
-        "@클로드 리뷰봇 Fresh topic after stop_and_send",
+    for (content, code) in [
+        (
+            "@does-not-exist Fresh topic after stop_and_send",
+            "invalid_reply_target",
+        ),
+        (
+            "@클로드 리뷰봇 Fresh topic after stop_and_send",
+            "ambiguous_bot_mention",
+        ),
     ] {
         let (status, rejected) = fixture
             .request(
@@ -3876,6 +3882,7 @@ async fn room_mentions_reject_unknown_ambiguous_and_stop_and_send_hits_named_bot
             )
             .await;
         assert_eq!(status, StatusCode::BAD_REQUEST, "{content}: {rejected}");
+        assert_eq!(rejected["error"]["code"], code, "{content}: {rejected}");
         let still_alive = std::process::Command::new("kill")
             .args(["-0", &slow_pid])
             .status()
@@ -3908,6 +3915,18 @@ async fn room_mentions_reject_unknown_ambiguous_and_stop_and_send_hits_named_bot
     assert_eq!(status, StatusCode::OK, "{restarted}");
     assert_eq!(restarted["steered"], false);
     assert_ne!(restarted["activeChainId"], slow_chain);
+    tokio::time::timeout(TIMEOUT, async {
+        while std::process::Command::new("kill")
+            .args(["-0", &slow_pid])
+            .status()
+            .expect("check slow pid")
+            .success()
+        {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("stop_and_send must terminate the interrupted codex child");
     let restarted_done = fixture.wait_for_room_state("room-c12", "COMPLETED").await;
     assert_eq!(fixture.call_count(), 4);
     assert_eq!(fixture.invocation(4, "provider"), "claude");

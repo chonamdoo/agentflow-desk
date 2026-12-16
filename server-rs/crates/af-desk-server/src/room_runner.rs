@@ -685,6 +685,16 @@ fn room_mention_candidates(member_bots: &[Value]) -> Vec<(&Value, String)> {
     candidates
 }
 
+fn is_developer_at_syntax(token: &str, rest: &str) -> bool {
+    if rest.starts_with(['/', '\\', '(', '[', '<']) {
+        return true;
+    }
+    let chars: Vec<char> = token.chars().collect();
+    chars
+        .windows(3)
+        .any(|w| w[1] == '.' && w[0].is_alphanumeric() && w[2].is_alphanumeric())
+}
+
 pub(crate) fn room_mention_rejection(prompt: &str, member_bots: &[Value]) -> Option<DbError> {
     let masked = mask_non_mention_regions(prompt);
     let candidates = room_mention_candidates(member_bots);
@@ -717,12 +727,13 @@ pub(crate) fn room_mention_rejection(prompt: &str, member_bots: &[Value]) -> Opt
         }
         match matched_ids.as_slice() {
             [] => {
-                let token: String = suffix
+                let raw_token: String = suffix
                     .chars()
                     .take_while(|ch| ch.is_alphanumeric() || matches!(ch, '_' | '-' | '.'))
                     .collect();
-                let token = token.trim_end_matches('.');
-                if !token.is_empty() {
+                let rest = &suffix[raw_token.len()..];
+                let token = raw_token.trim_end_matches('.');
+                if !token.is_empty() && !is_developer_at_syntax(token, rest) {
                     return Some(DbError::InvalidInput {
                         code: "invalid_reply_target",
                         message: format!(
@@ -6855,6 +6866,8 @@ mod tests {
             "@paused 다시 해줘",
             "@everyone 모두 답해줘",
             "@없는봇에게 부탁해",
+            "@does-not-exist.",
+            "@does-not-exist. 다시",
         ] {
             assert_eq!(code(prompt), Some("invalid_reply_target"), "{prompt}");
         }
@@ -6872,6 +6885,14 @@ mod tests {
             "```\n@ghost\n```\n@beta 진행",
             "@ 기호만 쓴 문장",
             "아무 멘션 없는 문장",
+            "npm i @types/node 해줘",
+            "@codeden/contracts 확인",
+            "@Override() 붙여줘",
+            "@Component[] 배열",
+            "@Inject<T> 제네릭",
+            "@scope\\pkg 경로",
+            "@example.com 확인",
+            "@v1.2 릴리스",
         ] {
             assert_eq!(code(prompt), None, "{prompt}");
         }
