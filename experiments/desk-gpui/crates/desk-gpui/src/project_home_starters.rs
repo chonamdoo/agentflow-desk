@@ -1332,8 +1332,9 @@ pub(crate) fn render_home_starter_surface(
     let layout = resolve_starter_grid_layout(workspace_width);
     let undo = home_surface_undo_snapshot(undo_snapshot, active_target);
     let resume = resume_hint.zip(callbacks.on_resume_session);
-    let condensed =
-        available_height < stacked_home_height(workspace_width, resume.is_some(), undo.is_some());
+    let condensed = available_height > 0.
+        && available_height
+            < stacked_home_height(workspace_width, resume.is_some(), undo.is_some());
     let compact_vertical = condensed || workspace_width < project_home_layout::DESKTOP_RAIL_MIN;
     let restoring = condensed && undo.is_some();
     let vertical_gap = if condensed {
