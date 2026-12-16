@@ -222,8 +222,17 @@ impl TerminalLine {
         self.spans.clear();
     }
 
+    fn shrink_to_fit(&mut self) {
+        self.text.shrink_to_fit();
+        self.spans.shrink_to_fit();
+    }
+
     fn retained_bytes(&self) -> usize {
-        self.text.len() + self.spans.len() * std::mem::size_of::<TerminalSpan>()
+        self.text.capacity().saturating_add(
+            self.spans
+                .capacity()
+                .saturating_mul(std::mem::size_of::<TerminalSpan>()),
+        )
     }
 
     pub fn highlights(&self, palette: &ThemePalette) -> Vec<(Range<usize>, HighlightStyle)> {
@@ -343,7 +352,8 @@ impl TerminalScreenBuffer {
     }
 
     fn commit_current_line(&mut self) {
-        let finished = std::mem::take(&mut self.current_line);
+        let mut finished = std::mem::take(&mut self.current_line);
+        finished.shrink_to_fit();
         self.total_bytes = self.total_bytes.saturating_add(finished.retained_bytes());
         self.lines.push_back(finished);
         while self.lines.len() > MAX_TERMINAL_LINES
@@ -2629,5 +2639,38 @@ mod tests {
         let (capped_lines, capped_bytes, _) = byte_capped.buffer_stats();
         assert!(capped_lines <= MAX_TERMINAL_LINES);
         assert!(capped_bytes <= MAX_TERMINAL_SCROLLBACK_BYTES);
+    }
+
+    #[test]
+    fn terminal_scrollback_accounts_allocated_capacity_after_colored_backspaces() {
+        let mut buf = TerminalScreenBuffer::default();
+        let colored = "\u{001b}[31ma\u{001b}[32mb".repeat(MAX_TERMINAL_LINE_BYTES / 2);
+        let erase = "\u{0008}".repeat(MAX_TERMINAL_LINE_BYTES - 1);
+        for _ in 0..MAX_TERMINAL_LINES {
+            buf.push_output(&colored);
+            buf.push_output(&erase);
+            buf.push_output("\u{001b}[0m\n");
+        }
+        let allocated = buf.lines.iter().fold(0usize, |acc, line| {
+            acc.saturating_add(line.text.capacity()).saturating_add(
+                line.spans
+                    .capacity()
+                    .saturating_mul(std::mem::size_of::<TerminalSpan>()),
+            )
+        });
+        let (line_count, total_bytes, _) = buf.buffer_stats();
+        assert!(line_count > 0);
+        assert_eq!(total_bytes, allocated);
+        assert!(allocated <= MAX_TERMINAL_SCROLLBACK_BYTES);
+        for line in &buf.lines {
+            assert_eq!(line.text, "a");
+            assert_eq!(
+                line.spans,
+                vec![TerminalSpan {
+                    range: 0..1,
+                    style: styled(Some(1), None),
+                }]
+            );
+        }
     }
 }
