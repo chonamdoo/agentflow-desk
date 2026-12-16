@@ -1957,6 +1957,7 @@ pub struct ThreadPane {
     pub(crate) streaming_md_cache: Arc<Mutex<StreamingMarkdownCache>>,
     pub layout_probe: Option<crate::bots_pane::LayoutProbe>,
     pub work_items_layout_probe: Option<ChildLayoutProbe>,
+    suppress_empty_placeholder: bool,
 }
 
 impl ThreadPane {
@@ -2139,7 +2140,12 @@ impl ThreadPane {
             streaming_md_cache: Arc::new(Mutex::new(StreamingMarkdownCache::default())),
             layout_probe: None,
             work_items_layout_probe: None,
+            suppress_empty_placeholder: false,
         }
+    }
+
+    pub fn set_suppress_empty_placeholder(&mut self, suppress: bool) {
+        self.suppress_empty_placeholder = suppress;
     }
 
     pub fn set_on_transition_work_item(&mut self, handler: WorkItemTransitionHandler) {
@@ -4137,6 +4143,10 @@ impl ThreadPane {
                 clear_form_draft_values(&done.scope, &done.block_id);
             }
         }
+    }
+
+    pub(crate) fn forget_restored_send(&mut self, id: u64) {
+        self.outbox.entries.remove(&id);
     }
 
     pub fn finish_send(
@@ -6676,6 +6686,10 @@ impl Render for ThreadPane {
             .as_deref()
             .and_then(|sel| self.items.iter().find(|it| it.id == sel).cloned());
 
+        let compact_starter_composer = self.suppress_empty_placeholder
+            && !self.loading
+            && item_count == 0
+            && !self.is_search_filtering();
         let mut root = div()
             .id("thread-pane")
             .key_context("ThreadPane")
@@ -6693,9 +6707,10 @@ impl Render for ThreadPane {
             }))
             .flex()
             .flex_col()
-            .min_h_0()
-            .size_full()
-            .overflow_hidden()
+            .when(compact_starter_composer, |d| d.w_full().flex_shrink_0())
+            .when(!compact_starter_composer, |d| {
+                d.flex_1().min_h_0().size_full().overflow_hidden()
+            })
             .bg(rgb(palette.bg));
 
         if self.show_header {
@@ -7077,6 +7092,7 @@ impl Render for ThreadPane {
                 .flex_1()
                 .w_full()
                 .min_h_0()
+                .overflow_hidden()
                 .when_some(self.layout_probe.clone(), |el, probe| {
                     el.on_children_prepainted(move |children, _, _| {
                         if let Ok(mut map) = probe.lock() {
@@ -7303,7 +7319,11 @@ impl Render for ThreadPane {
                 })
         };
 
-        let mut root = root.child(body);
+        let mut root = if compact_starter_composer {
+            root
+        } else {
+            root.child(body)
+        };
         if let Some(working_card) = self.build_working_card_data(Instant::now()) {
             let callbacks = Self::build_working_card_callbacks(cx.entity().clone());
             root = root.child(
@@ -7447,6 +7467,9 @@ impl Render for ThreadPane {
         let pane_for_remove = cx.entity().clone();
         let mut composer_card = render_composer_card(palette, composer_focused)
             .id("thread-composer-card")
+            .when(compact_starter_composer, |el| {
+                el.rounded(px(crate::theme::project_home_layout::DOCK_RADIUS))
+            })
             .drag_over::<ExternalPaths>(move |style, _, _, _| {
                 style.border_color(drop_border).bg(drop_bg)
             })
@@ -7479,25 +7502,34 @@ impl Render for ThreadPane {
             composer_card = composer_card.child(chips);
         }
 
-        let composer_card = composer_card
-            .when(turn_active && has_draft, |card| {
-                card.child(
-                    div()
-                        .px_3p5()
-                        .pt_2()
-                        .text_xs()
-                        .text_color(rgb(palette.fg3))
-                        .child("응답이 끝나면 보낼 수 있습니다."),
-                )
-            })
+        let composer_card = composer_card.when(turn_active && has_draft, |card| {
+            card.child(
+                div()
+                    .px(px(space::S3_5U))
+                    .pt(px(space::S2U))
+                    .text_size(px(type_scale::UI))
+                    .text_color(rgb(palette.fg3))
+                    .child("응답이 끝나면 보낼 수 있습니다."),
+            )
+        });
+        let mut attach_button = Some(render_attach_button(
+            "thread-attach-btn",
+            palette,
+            false,
+            move |_, cx| {
+                pane_for_attach.update(cx, |this, cx| this.open_attachment_picker(cx));
+            },
+        ));
+        let body = div().w_full().min_w_0().flex()
+            .when(compact_starter_composer, |el| el.items_center().gap(px(space::S2U)).px(px(space::S2_5U)).py(px(space::S2U)).children(attach_button.take()))
+            .when(!compact_starter_composer, |el| el.flex_col())
             .child(
                 div()
                     .w_full()
                     .min_w_0()
                     .border_0()
-                    .px(px(space::S3_5U))
-                    .pt(px(space::S3U))
-                    .pb(px(space::S1U))
+                    .when(compact_starter_composer, |el| el.flex_1().min_w_0())
+                    .when(!compact_starter_composer, |el| el.px(px(space::S3_5U)).pt(px(space::S3U)).pb(px(space::S1U)))
                     .when_some(self.layout_probe.clone(), |el, probe| {
                         el.on_children_prepainted(move |children, _, _| {
                             if let Ok(mut map) = probe.lock()
@@ -7544,9 +7576,8 @@ impl Render for ThreadPane {
                     .items_center()
                     .justify_between()
                     .gap(px(space::S2_5U))
-                    .px(px(space::S3_5U))
-                    .pt(px(space::S1_5U))
-                    .pb(px(space::S3U))
+                    .when(compact_starter_composer, |el| el.w_auto().flex_shrink_0())
+                    .when(!compact_starter_composer, |el| el.px(px(space::S3_5U)).pt(px(space::S1_5U)).pb(px(space::S3U)))
                     .when_some(self.layout_probe.clone(), |el, probe| {
                         el.on_children_prepainted(move |children, _, _| {
                             if let Ok(mut map) = probe.lock() {
@@ -7562,22 +7593,13 @@ impl Render for ThreadPane {
                     .child(
                         div()
                             .flex_1()
-                            .min_w(px(140.0))
+                            .when(!compact_starter_composer, |el| el.min_w(px(crate::theme::thread_layout::ATTACH_ROW_MIN)))
                             .max_w_full()
                             .flex()
                             .flex_wrap()
                             .items_center()
                             .gap(px(6.0))
-                            .child(render_attach_button(
-                                "thread-attach-btn",
-                                palette,
-                                false,
-                                move |_, cx| {
-                                    pane_for_attach.update(cx, |this, cx| {
-                                        this.open_attachment_picker(cx);
-                                    });
-                                },
-                            )),
+                            .children(attach_button),
                     )
                     .child(
                         div()
@@ -7688,9 +7710,9 @@ impl Render for ThreadPane {
                                 } else {
                                     div()
                                         .id("thread-send-btn")
-                                        .size(px(space::S7U))
+                                        .size(px(crate::theme::project_home_layout::SEND_HIT))
                                         .flex_shrink_0()
-                                        .rounded(px(radius::MD))
+                                        .rounded_full()
                                         .flex()
                                         .items_center()
                                         .justify_center()
@@ -7705,10 +7727,8 @@ impl Render for ThreadPane {
                                         .child(icon_svg(
                                             if lookup {
                                                 IconName::Search
-                                            } else if self.sending() {
-                                                IconName::ArrowUp
                                             } else {
-                                                IconName::ChevronRight
+                                                IconName::ArrowUp
                                             },
                                             15.0,
                                             Hsla::from(send_fg),
@@ -7718,6 +7738,7 @@ impl Render for ThreadPane {
                     ),
             );
 
+        let composer_card = composer_card.child(body);
         if !self.folded_approvals.is_empty() || !self.pending_approvals.is_empty() {
             let mut approvals_col = div()
                 .w_full()
@@ -7940,11 +7961,19 @@ impl Render for ThreadPane {
                 .w_full()
                 .flex_shrink_0()
                 .pt(px(spacing::COMPOSER_TOP_GAP_PX))
-                .pb(px(spacing::COMPOSER_BOTTOM_PAD_PX))
+                .pb(px(if compact_starter_composer {
+                    space::S1U
+                } else {
+                    spacing::COMPOSER_BOTTOM_PAD_PX
+                }))
                 .bg(rgb(palette.bg))
                 .child(centered_reading_row(
                     div()
                         .w_full()
+                        .when(compact_starter_composer, |el| {
+                            el.max_w(px(crate::theme::project_home_layout::CONTENT_MAX))
+                                .mx_auto()
+                        })
                         .when_some(self.layout_probe.clone(), |el, probe| {
                             let id = crate::composer::composer_probe_id(&composer_card);
                             el.on_children_prepainted(move |children, _, _| {
@@ -9354,7 +9383,7 @@ where
     };
     div()
         .id(id)
-        .size(px(32.0))
+        .size(px(crate::theme::project_home_layout::SEND_HIT))
         .rounded_full()
         .flex()
         .items_center()

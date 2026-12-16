@@ -44,6 +44,14 @@ pub(crate) mod mobile_pairing_view;
 pub(crate) mod model_picker;
 pub(crate) mod new_session_modal;
 pub(crate) mod project_header_bar;
+#[cfg(feature = "test-support")]
+pub mod project_home_confirm;
+#[cfg(not(feature = "test-support"))]
+pub(crate) mod project_home_confirm;
+#[cfg(feature = "test-support")]
+pub mod project_home_starters;
+#[cfg(not(feature = "test-support"))]
+pub(crate) mod project_home_starters;
 #[allow(dead_code)]
 pub(crate) mod provider_accounts_view;
 #[cfg(test)]
@@ -2181,6 +2189,7 @@ pub struct DeskApp {
     pub(crate) connections_pane: Entity<ConnectionsPane>,
     agent_config_pane: Entity<AgentConfigPane>,
     pub(crate) diff_pane: Entity<DiffPane>,
+    evidence_window: Option<gpui::WindowHandle<DiffPane>>,
     qa_pane: Entity<QaPane>,
     new_session_modal: Entity<NewSessionModal>,
     connect_wizard_modal: Entity<ConnectWizardModal>,
@@ -2325,6 +2334,14 @@ pub struct DeskApp {
     home_project_target_slot:
         Arc<Mutex<Option<ui_components::home_project_request::HomeProjectTarget>>>,
     home_project_request_state: ui_components::home_project_request::HomeProjectRequestUiState,
+    pre_send_readiness_slot: Arc<Mutex<project_home_confirm::PreSendReadiness>>,
+    pre_send_blocked_requests: Arc<Mutex<HashSet<u64>>>,
+    pending_starter_prompt: Option<project_home_starters::PendingStarterPrompt>,
+    pending_starter_modal_focus: bool,
+    pending_starter_focus_handle: FocusHandle,
+    starter_action_focus: [FocusHandle; 3],
+    starter_undo_snapshot: Option<project_home_starters::DraftUndoSnapshot>,
+    pending_target_suggestion: Option<project_home_confirm::TargetSuggestion>,
     pending_delete_confirm: Option<PendingDeleteConfirm>,
     pending_delete_confirm_focus: bool,
     delete_confirm_focus_handle: FocusHandle,
@@ -2336,6 +2353,9 @@ pub struct DeskApp {
     pending_new_project_starter: Option<PendingProjectStarterPrefill>,
     pending_project_draft_prefill: Option<(String, String)>,
     project_tasks_scroll: ScrollHandle,
+    home_starter_scroll: ScrollHandle,
+    home_request_banner_scroll: ScrollHandle,
+    project_starter_scroll: ScrollHandle,
     settings_scroll: ScrollHandle,
     setup_state: SetupViewState,
     setup_scroll: ScrollHandle,
@@ -2349,6 +2369,7 @@ pub struct DeskApp {
     self_improvement_settings_error: Option<String>,
     self_improvement_project_state: Option<desk_protocol::SelfImprovementProjectState>,
     show_sidebar: bool,
+    narrow_start_rail_expanded: bool,
     right_panel: RightPanelSlotState,
     diff_manual_override: Option<bool>,
     diff_file_count: usize,
@@ -3313,8 +3334,13 @@ impl DeskApp {
         let home_project_target_slot: Arc<
             Mutex<Option<ui_components::home_project_request::HomeProjectTarget>>,
         > = Arc::new(Mutex::new(None));
+        let pre_send_readiness_slot =
+            Arc::new(Mutex::new(project_home_confirm::PreSendReadiness::Ready));
+        let pre_send_blocked_requests = Arc::new(Mutex::new(HashSet::new()));
         let home_mode_for_send = home_mode_active_slot.clone();
         let home_target_for_send = home_project_target_slot.clone();
+        let pre_send_readiness_for_send = pre_send_readiness_slot.clone();
+        let pre_send_blocked_for_send = pre_send_blocked_requests.clone();
         let backend_for_send = backend.clone();
         let draft_project_for_send = draft_project_slot.clone();
         let draft_model_for_send = draft_model_slot.clone();
@@ -3347,6 +3373,22 @@ impl DeskApp {
             let mut pane = ThreadPane::new(
                 cx,
                 Arc::new(move |intent| {
+                    let readiness = *pre_send_readiness_for_send
+                        .lock()
+                        .expect("pre_send_readiness");
+                    if let Some(notice) = readiness.notice_message() {
+                        pre_send_blocked_for_send
+                            .lock()
+                            .expect("pre_send_blocked")
+                            .insert(intent.id);
+                        let _ = backend_for_send.ui_tx.try_send(BackendMsg::ChatSendFinished {
+                            request: intent.id,
+                            result: Err(thread_pane::chat_send::SendFailure::Rejected(
+                                notice.to_string(),
+                            )),
+                        });
+                        return;
+                    }
                     if home_mode_for_send.load(Ordering::Acquire)
                         && intent.content.start.is_none()
                     {
@@ -4927,6 +4969,7 @@ impl DeskApp {
             connections_pane,
             agent_config_pane,
             diff_pane,
+            evidence_window: None,
             qa_pane,
             new_session_modal,
             connect_wizard_modal,
@@ -5078,6 +5121,14 @@ impl DeskApp {
             home_project_target_slot,
             home_project_request_state:
                 ui_components::home_project_request::HomeProjectRequestUiState::Idle,
+            pre_send_readiness_slot,
+            pre_send_blocked_requests,
+            pending_starter_prompt: None,
+            pending_starter_modal_focus: false,
+            pending_starter_focus_handle: cx.focus_handle(),
+            starter_action_focus: std::array::from_fn(|_| cx.focus_handle().tab_stop(true)),
+            starter_undo_snapshot: None,
+            pending_target_suggestion: None,
             pending_delete_confirm: None,
             pending_delete_confirm_focus: false,
             delete_confirm_focus_handle: cx.focus_handle(),
@@ -5089,6 +5140,9 @@ impl DeskApp {
             pending_new_project_starter: None,
             pending_project_draft_prefill: None,
             project_tasks_scroll: ScrollHandle::new(),
+            home_starter_scroll: ScrollHandle::new(),
+            home_request_banner_scroll: ScrollHandle::new(),
+            project_starter_scroll: ScrollHandle::new(),
             settings_scroll: ScrollHandle::new(),
             setup_state: SetupViewState::default(),
             setup_scroll: ScrollHandle::new(),
@@ -5102,6 +5156,7 @@ impl DeskApp {
             self_improvement_settings_error: None,
             self_improvement_project_state: None,
             show_sidebar: true,
+            narrow_start_rail_expanded: false,
             right_panel: RightPanelSlotState::new(initial_show_diff),
             diff_manual_override: None,
             diff_file_count: 0,
@@ -5322,6 +5377,8 @@ impl DeskApp {
             .and_then(|pid| self.projects.iter().find(|p| p.id == pid))
             .map(|p| p.name.clone());
 
+        self.pending_starter_prompt = None;
+        self.pending_target_suggestion = None;
         self.show_new_session_modal = false;
         self.new_task_draft_mode = true;
         self.active_project_id = target_pid.clone();
@@ -5359,6 +5416,7 @@ impl DeskApp {
                 cx.notify();
             }
         });
+        self.sync_pre_send_readiness_slot();
         self.sync_sidebar_projects(cx);
         self.sync_thread_pending_approvals(cx);
         self.sync_sidebar_selection(cx);
@@ -6139,7 +6197,7 @@ impl DeskApp {
 
     fn refresh_active_workspace_inspector(&mut self, sid: &str, cx: &mut Context<Self>) {
         if !SecondaryHydrationTracker::should_hydrate_diff_now(
-            self.right_panel.diff_open,
+            self.right_panel.diff_open || self.evidence_window.is_some_and(|w| w.read(cx).is_ok()),
             self.bench_enabled,
         ) {
             self.hydration.pending_diff_session_id = Some(sid.to_string());
@@ -6170,7 +6228,10 @@ impl DeskApp {
         self.file_content_gen.fetch_add(1, Ordering::Relaxed);
         let t_gen = self.thread_gen.fetch_add(1, Ordering::Relaxed) + 1;
         self.diff_file_count = 0;
-        self.diff_manual_override = None;
+        self.diff_manual_override = self
+            .evidence_window
+            .is_some_and(|open| open.read(cx).is_ok())
+            .then_some(false);
         self.last_active_session_was_running = self
             .sessions_meta
             .get(sid)
@@ -6191,7 +6252,7 @@ impl DeskApp {
         });
         self.sync_thread_model_picker(cx);
         if SecondaryHydrationTracker::should_hydrate_diff_now(
-            self.right_panel.diff_open,
+            self.right_panel.diff_open || self.evidence_window.is_some_and(|w| w.read(cx).is_ok()),
             self.bench_enabled,
         ) {
             self.hydration.pending_diff_session_id = None;
@@ -6265,6 +6326,17 @@ impl DeskApp {
                 self.backend.load_global_slash_commands(key, None);
             }
         }
+    }
+
+    fn navigate_home(&mut self, session_slot: &Arc<Mutex<Option<String>>>, cx: &mut Context<Self>) {
+        self.pending_starter_prompt = None;
+        self.pending_target_suggestion = None;
+        self.center_mode = CenterMode::Home;
+        self.last_workspace_mode = CenterMode::Home;
+        self.activate_home_session(session_slot, cx);
+        self.sync_pre_send_readiness_slot();
+        self.sync_status_bar_usage(false);
+        cx.notify();
     }
 
     fn activate_home_session(
@@ -6462,17 +6534,32 @@ impl DeskApp {
                 }
                 match picker {
                     ProjectPicker::Recipient if this.center_mode == CenterMode::Home => {
-                        let target = this.projects.iter().find(|p| p.id == id).map(|p| {
-                            ui_components::home_project_request::HomeProjectTarget {
-                                project_id: p.id.clone(),
-                                project_name: p.name.clone(),
-                                target_epoch: this.project_target_epochs.get(id).cloned(),
-                            }
-                        });
+                        let target = if id.is_empty() {
+                            None
+                        } else {
+                            this.home_project_request_state
+                                .candidate_target(id)
+                                .or_else(|| {
+                                    this.projects.iter().find(|p| p.id == id).map(|p| {
+                                        ui_components::home_project_request::HomeProjectTarget {
+                                            project_id: p.id.clone(),
+                                            project_name: p.name.clone(),
+                                            target_epoch: this
+                                                .project_target_epochs
+                                                .get(id)
+                                                .cloned(),
+                                        }
+                                    })
+                                })
+                        };
+                        let selected_pid = target.as_ref().map(|t| t.project_id.clone());
                         *this
                             .home_project_target_slot
                             .lock()
                             .expect("home_project_target") = target;
+                        this.pending_target_suggestion = None;
+                        this.reconcile_home_target_change(selected_pid.as_deref(), cx);
+                        this.sync_pre_send_readiness_slot();
                         this.pending_thread_focus = true;
                     }
                     ProjectPicker::Switch if !id.is_empty() => {
@@ -6794,6 +6881,14 @@ impl DeskApp {
                 .lock()
                 .expect("home_project_target") = None;
             self.project_target_epochs.clear();
+            self.pending_starter_prompt = None;
+            self.starter_undo_snapshot = None;
+            self.pending_target_suggestion = None;
+            self.pre_send_blocked_requests
+                .lock()
+                .expect("pre_send_blocked")
+                .clear();
+            self.sync_pre_send_readiness_slot();
             self.factory_settings = None;
             self.factory_settings_busy = false;
             self.factory_settings_error = None;
@@ -7054,6 +7149,7 @@ impl DeskApp {
                     pane.connected = is_connected;
                     cx.notify();
                 });
+                self.sync_pre_send_readiness_slot();
                 cx.notify();
             }
             BackendMsg::RealtimeConnectionChanged(conn_state) => {
@@ -7092,6 +7188,7 @@ impl DeskApp {
                         self.surface_state
                             .on_transport_closed("realtime disconnected");
                         self.home_project_request_state.dismiss();
+                        self.pending_target_suggestion = None;
                         self.factory_stop
                             .update(cx, |control, cx| control.lost_transport(cx));
                         self.bots_pane
@@ -7107,6 +7204,7 @@ impl DeskApp {
                     pane.connected = is_connected;
                     cx.notify();
                 });
+                self.sync_pre_send_readiness_slot();
                 cx.notify();
             }
             BackendMsg::RequestQaRefresh { project_id, af_run } => {
@@ -7762,6 +7860,7 @@ impl DeskApp {
                 target_label,
                 content,
             } => {
+                self.starter_undo_snapshot = None;
                 self.home_project_request_state
                     .begin_send(target_label, content);
                 cx.notify();
@@ -7788,6 +7887,28 @@ impl DeskApp {
                     result,
                     |pid| names.get(pid).cloned(),
                 );
+                let ambiguous_first = match &self.home_project_request_state {
+                    ui_components::home_project_request::HomeProjectRequestUiState::Ambiguous {
+                        candidates,
+                        ..
+                    } => candidates
+                        .first()
+                        .map(|c| (c.project_id.clone(), c.project_name.clone())),
+                    _ => None,
+                };
+                if let Some((candidate_id, candidate_name)) = ambiguous_first {
+                    self.set_target_suggestion(
+                        project_home_confirm::PreSendTargetKind::ProjectPm {
+                            project_id: candidate_id,
+                            stale_epoch: false,
+                        },
+                        candidate_name,
+                        "요청과 일치하는 프로젝트 후보예요. 바꾸거나 취소할 수 있어요.".to_string(),
+                    );
+                } else {
+                    self.pending_target_suggestion = None;
+                }
+                self.sync_pre_send_readiness_slot();
                 cx.notify();
             }
             BackendMsg::HomeProjectConfirmFinished {
@@ -7805,19 +7926,31 @@ impl DeskApp {
                     .collect();
                 self.home_project_request_state
                     .apply_confirm_result(&binding_id, result, |pid| names.get(pid).cloned());
+                self.sync_pre_send_readiness_slot();
+                self.pending_target_suggestion = None;
                 cx.notify();
             }
             BackendMsg::SelectHomeProjectTarget(target) => {
+                let target = target.map(|t| {
+                    self.home_project_request_state
+                        .candidate_target(&t.project_id)
+                        .unwrap_or(t)
+                });
+                let selected_pid = target.as_ref().map(|t| t.project_id.clone());
                 *self
                     .home_project_target_slot
                     .lock()
                     .expect("home_project_target") = target;
+                self.pending_target_suggestion = None;
+                self.reconcile_home_target_change(selected_pid.as_deref(), cx);
+                self.sync_pre_send_readiness_slot();
                 cx.notify();
             }
             BackendMsg::ConfirmHomeProjectCandidate(project_id) => {
                 if let Some((binding_id, body)) =
                     self.home_project_request_state.begin_confirm(&project_id)
                 {
+                    self.pending_target_suggestion = None;
                     let generation = self.backend.connection_generation();
                     self.backend
                         .confirm_home_project_request(generation, binding_id, body);
@@ -7826,10 +7959,14 @@ impl DeskApp {
             }
             BackendMsg::DismissHomeProjectRequest => {
                 self.home_project_request_state.dismiss();
+                self.pending_target_suggestion = None;
+                self.sync_pre_send_readiness_slot();
                 cx.notify();
             }
             BackendMsg::SelectSession(sid) => self.select_session(sid, cx),
             BackendMsg::SelectProject(project_id) => {
+                self.pending_starter_prompt = None;
+                self.pending_target_suggestion = None;
                 self.project_overview = None;
                 let pending_task = self
                     .pending_project_task_slot
@@ -7928,6 +8065,7 @@ impl DeskApp {
                         }
                     }
                 }
+                self.sync_pre_send_readiness_slot();
                 self.sync_sidebar_projects(cx);
                 self.sync_thread_pending_approvals(cx);
                 self.sync_sidebar_selection(cx);
@@ -7938,13 +8076,7 @@ impl DeskApp {
                 self.refresh_thread_slash_commands(cx);
                 cx.notify();
             }
-            BackendMsg::NavigateHome => {
-                self.center_mode = CenterMode::Home;
-                self.last_workspace_mode = CenterMode::Home;
-                self.activate_home_session(session_slot, cx);
-                self.sync_status_bar_usage(false);
-                cx.notify();
-            }
+            BackendMsg::NavigateHome => self.navigate_home(session_slot, cx),
             BackendMsg::NavigateConfirm => {
                 self.center_mode = CenterMode::Confirm;
                 self.sync_sidebar_selection(cx);
@@ -8585,6 +8717,15 @@ impl DeskApp {
                 }
             }
             BackendMsg::ChatSendFinished { request, result } => {
+                let blocked_by_pre_send = self
+                    .pre_send_blocked_requests
+                    .lock()
+                    .expect("pre_send_blocked")
+                    .remove(&request);
+                let reject_notice = match &result {
+                    Err(thread_pane::chat_send::SendFailure::Rejected(msg)) => Some(msg.clone()),
+                    _ => None,
+                };
                 let (created, status) = match result {
                     Ok(sid) => (sid, Ok(())),
                     Err(failure) => (None, Err(failure)),
@@ -8593,6 +8734,31 @@ impl DeskApp {
                 let active = self
                     .thread_pane
                     .update(cx, |pane, cx| pane.finish_send(request, status, cx));
+                if blocked_by_pre_send {
+                    if let Some(intent) = active.as_ref() {
+                        self.thread_pane.update(cx, |pane, cx| {
+                            if pane.composer.text().is_empty()
+                                && pane.pending_attachments.is_empty()
+                            {
+                                project_home_starters::set_composer_text_cursor_end(
+                                    &mut pane.composer,
+                                    intent.content.text.as_ref(),
+                                );
+                                pane.pending_attachments = intent.content.files.clone();
+                                pane.forget_restored_send(request);
+                                cx.notify();
+                            }
+                        });
+                    }
+                    if let Some(msg) = reject_notice {
+                        self.action_notice = Some((msg, true));
+                        cx.notify();
+                    }
+                    return;
+                }
+                if sent {
+                    self.starter_undo_snapshot = None;
+                }
                 let Some(intent) = active.filter(|i| sent && i.generation == generation) else {
                     return;
                 };
@@ -9054,11 +9220,8 @@ impl DeskApp {
                             (cc, lc)
                         });
                         self.diff_file_count = changed_count;
-                        self.right_panel.set_diff_open(should_show_diff_after_load(
-                            self.bench_enabled,
-                            self.diff_manual_override,
-                            changed_count,
-                        ));
+                        let open = self.inline_diff_open_after_load(changed_count, cx);
+                        self.right_panel.set_diff_open(open);
                         if !self.diff_loaded_scheduled {
                             self.diff_loaded_scheduled = true;
                             self.pending_diff_loaded = Some((changed_count, line_count));
@@ -9134,14 +9297,13 @@ impl DeskApp {
                     cc
                 });
                 self.diff_file_count = changed_count;
-                self.right_panel.set_diff_open(should_show_diff_after_load(
-                    self.bench_enabled,
-                    self.diff_manual_override,
-                    changed_count,
-                ));
+                let open = self.inline_diff_open_after_load(changed_count, cx);
+                self.right_panel.set_diff_open(open);
                 cx.notify();
             }
             BackendMsg::SelectBot(bot_id) => {
+                self.pending_starter_prompt = None;
+                self.pending_target_suggestion = None;
                 self.active_bot_id = Some(bot_id.clone());
                 self.center_mode = CenterMode::Bots;
                 self.pending_bot_focus = true;
@@ -9167,6 +9329,8 @@ impl DeskApp {
                 cx.notify();
             }
             BackendMsg::SelectRoom(room_id) => {
+                self.pending_starter_prompt = None;
+                self.pending_target_suggestion = None;
                 self.center_mode = CenterMode::Bots;
                 self.pending_bot_focus = true;
                 self.bots_pane.update(cx, |pane, cx| {
@@ -9750,6 +9914,7 @@ impl DeskApp {
                 self.bot_roster_snapshot_at = Some(requested_at);
                 let had_bots = self.bots_count > 0 || self.active_bot_id.is_some();
                 self.bots_estop = estop;
+                self.sync_pre_send_readiness_slot();
                 self.bots_count = bots.len();
                 let next_selected = self
                     .active_bot_id
@@ -12719,6 +12884,8 @@ impl DeskApp {
             if let Some(current) = target_guard.as_mut() {
                 reconcile_home_recipient(current, &active_projects);
             }
+            drop(target_guard);
+            self.sync_pre_send_readiness_slot();
         }
 
         let inbox_views: Vec<InboxItemView> = state
@@ -13620,6 +13787,11 @@ impl DeskApp {
         self.backend.sync_bot_computer_stream(target_bot);
     }
 
+    fn focus_home(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.navigate_home(&self.session_slot.clone(), cx);
+        self.switch_session_submode(CenterMode::Home, window, cx);
+    }
+
     fn switch_session_submode(
         &mut self,
         target: CenterMode,
@@ -13732,6 +13904,110 @@ impl DeskApp {
         cx.notify();
     }
 
+    fn inline_diff_open_after_load(&self, changed_count: usize, cx: &App) -> bool {
+        let detached = self
+            .evidence_window
+            .is_some_and(|open| open.read(cx).is_ok());
+        !detached
+            && should_show_diff_after_load(
+                self.bench_enabled,
+                self.diff_manual_override,
+                changed_count,
+            )
+    }
+
+    fn focus_thread_target(&self) -> project_home_starters::FocusThreadTarget {
+        let owner = self.active_session_id.as_deref().and_then(|sid| {
+            self.sessions_meta
+                .get(sid)
+                .map(|meta| meta.project_id.as_deref())
+        });
+        project_home_starters::resolve_focus_thread_target(
+            self.active_project_id.as_deref(),
+            self.active_session_id.as_deref(),
+            self.orchestrator_session_id.as_deref(),
+            self.active_draft_project_id().as_deref(),
+            owner,
+        )
+    }
+
+    fn root_modal_open(&self) -> bool {
+        self.show_new_session_modal
+            || self.show_add_bot_modal
+            || self.show_add_project_modal
+            || self.show_mcp_install_modal
+            || self.show_routine_modal
+            || self.show_workflow_modal
+            || self.show_af_workflow_modal
+            || self.show_af_start_modal
+            || self.show_connect_wizard
+            || self.show_mobile_pairing_modal
+            || self.show_add_account_modal
+            || self.show_global_search_modal
+            || self.show_target_switcher_menu
+            || self.pending_delete_confirm.is_some()
+            || self.pending_starter_prompt.is_some()
+            || self.remote_attach_progress.is_some()
+            || self.limit_switch_modal.is_open()
+    }
+
+    fn project_evidence_open(&self, cx: &App) -> bool {
+        self.evidence_window
+            .is_some_and(|open| open.read(cx).is_ok())
+            || (self.right_panel.diff_open && self.right_panel.image_preview.is_none())
+    }
+
+    fn toggle_project_evidence(
+        &mut self,
+        workspace_width: f32,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(open) = self.evidence_window.take()
+            && open.update(cx, |_, w, _| w.remove_window()).is_ok()
+        {
+            self.diff_manual_override = Some(false);
+            self.right_panel.set_diff_open(false);
+            cx.notify();
+            return;
+        }
+        if !project_home_starters::should_use_modal_evidence_fallback(workspace_width) {
+            self.toggle_diff_pane(window, cx);
+            return;
+        }
+        self.open_project_evidence_window(WindowOptions::default(), cx);
+    }
+
+    fn open_project_evidence_window(&mut self, options: WindowOptions, cx: &mut Context<Self>) {
+        let owner = cx.weak_entity();
+        let pane = self.diff_pane.clone();
+        match cx.open_window(options, move |w, cx| {
+            w.set_window_title("프로젝트 근거");
+            w.on_window_should_close(cx, move |_, cx| {
+                let _ = owner.update(cx, |app, cx| {
+                    app.evidence_window = None;
+                    app.diff_manual_override = Some(false);
+                    app.right_panel.set_diff_open(false);
+                    cx.notify();
+                });
+                true
+            });
+            pane.read(cx).focus_handle.focus(w);
+            pane
+        }) {
+            Ok(handle) => {
+                self.evidence_window = Some(handle);
+                self.diff_manual_override = Some(false);
+                self.right_panel.set_diff_open(false);
+                self.hydrate_diff_if_needed(cx);
+            }
+            Err(error) => {
+                self.action_notice = Some((format!("근거 창을 열지 못했어요: {error}"), true))
+            }
+        }
+        cx.notify();
+    }
+
     fn toggle_diff_pane(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let next = self.right_panel.toggle_diff_pane();
         self.diff_manual_override = Some(next);
@@ -13827,6 +14103,7 @@ impl DeskApp {
                 cx.notify();
             }
         });
+        self.sync_pre_send_readiness_slot();
     }
 
     fn toggle_theme(&mut self, cx: &mut Context<Self>) {
@@ -13958,8 +14235,37 @@ impl DeskApp {
             .filter(|title| is_human_readable_title(title, Some(sid)))
     }
 
+    fn workspace_rail_width(&self, viewport: f32) -> f32 {
+        use crate::theme::project_home_layout::{DESKTOP_RAIL_MIN, rail_width};
+        if matches!(self.center_mode, CenterMode::Home | CenterMode::Project) {
+            let visible = if viewport < DESKTOP_RAIL_MIN {
+                self.narrow_start_rail_expanded
+            } else {
+                self.show_sidebar
+            };
+            if visible { rail_width(viewport) } else { 0. }
+        } else if self.show_sidebar {
+            SIDEBAR_WIDTH_PX
+        } else {
+            0.
+        }
+    }
+
+    fn toggle_workspace_rail(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if matches!(self.center_mode, CenterMode::Home | CenterMode::Project)
+            && f32::from(window.viewport_size().width)
+                < crate::theme::project_home_layout::DESKTOP_RAIL_MIN
+        {
+            self.narrow_start_rail_expanded = !self.narrow_start_rail_expanded;
+        } else {
+            self.show_sidebar = !self.show_sidebar;
+        }
+        cx.notify();
+    }
+
     fn render_top_header(
         &self,
+        viewport_width: f32,
         palette: &'static ThemePalette,
         confirm_count: usize,
         cx: &mut Context<Self>,
@@ -13999,7 +14305,7 @@ impl DeskApp {
             ("●", "준비됨", StatusTone::Done)
         };
 
-        let sidebar_open = self.show_sidebar;
+        let sidebar_open = self.workspace_rail_width(viewport_width) > 0.;
         let is_cloud_target = self.is_cloud_target_selected();
         let switcher_open = self.show_target_switcher_menu;
         let target_label = self.current_target_pill_label();
@@ -14043,10 +14349,9 @@ impl DeskApp {
                     .items_center()
                     .justify_center()
                     .cursor_pointer()
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.show_sidebar = !this.show_sidebar;
-                        cx.notify();
-                    }))
+                    .on_click(
+                        cx.listener(|this, _, window, cx| this.toggle_workspace_rail(window, cx)),
+                    )
                     .child(icon_svg(
                         IconName::PanelRight,
                         13.5,
@@ -14483,7 +14788,7 @@ impl DeskApp {
                     ),
             );
 
-        let header_pad_left = if self.show_sidebar || crate::theme::TRAFFIC_LIGHT_INSET_PX == 0.0 {
+        let header_pad_left = if sidebar_open || crate::theme::TRAFFIC_LIGHT_INSET_PX == 0.0 {
             16.0
         } else {
             crate::theme::TRAFFIC_LIGHT_INSET_PX + 4.0
@@ -14567,10 +14872,410 @@ impl DeskApp {
             )
     }
 
+    fn current_thread_draft_target_key(&self) -> Option<project_home_starters::DraftTargetKey> {
+        match self.center_mode {
+            CenterMode::Home | CenterMode::Project => {
+                Some(project_home_starters::resolve_thread_draft_owner(
+                    self.center_mode == CenterMode::Project,
+                    self.active_project_id.as_deref(),
+                    self.active_session_id.as_deref(),
+                    self.orchestrator_session_id.as_deref(),
+                    self.new_task_draft_mode,
+                ))
+            }
+            _ => None,
+        }
+    }
+
+    pub(crate) fn current_bots_draft_target_key(
+        &self,
+        cx: &App,
+    ) -> Option<project_home_starters::DraftTargetKey> {
+        let pane = self.bots_pane.read(cx);
+        if let Some(room_id) = pane.active_room_id() {
+            Some(project_home_starters::DraftTargetKey::Room(
+                room_id.to_string(),
+            ))
+        } else {
+            pane.selected_bot_id()
+                .map(str::to_string)
+                .map(project_home_starters::DraftTargetKey::Bot)
+        }
+    }
+
+    fn current_draft_target_key(
+        &self,
+        cx: &Context<Self>,
+    ) -> project_home_starters::DraftTargetKey {
+        if let Some(thread_target) = self.current_thread_draft_target_key() {
+            return thread_target;
+        }
+        if self.center_mode == CenterMode::Bots
+            && let Some(bot_target) = self.current_bots_draft_target_key(cx)
+        {
+            return bot_target;
+        }
+        project_home_starters::DraftTargetKey::Home
+    }
+
+    fn current_thread_pre_send_readiness(&self) -> project_home_confirm::PreSendReadiness {
+        if self.center_mode == CenterMode::Home
+            && matches!(
+                self.home_project_request_state,
+                ui_components::home_project_request::HomeProjectRequestUiState::Ambiguous { .. }
+            )
+        {
+            return project_home_confirm::PreSendReadiness::ResolvePreviousRequest;
+        }
+        let summary = match self.center_mode {
+            CenterMode::Home => {
+                let recipient = self
+                    .home_project_target_slot
+                    .lock()
+                    .expect("home_project_target")
+                    .clone();
+                let recipient_stale = recipient.as_ref().is_some_and(|target| {
+                    self.project_target_epochs.get(&target.project_id)
+                        != target.target_epoch.as_ref()
+                        || !self.has_project(&target.project_id)
+                });
+                project_home_confirm::build_home_target_summary(recipient.as_ref().map(|target| {
+                    (
+                        target.project_id.as_str(),
+                        target.project_name.as_str(),
+                        recipient_stale,
+                    )
+                }))
+            }
+            CenterMode::Project => {
+                if let Some(current_project) = self.active_project() {
+                    project_home_confirm::build_project_target_summary(
+                        &current_project.id,
+                        &current_project.name,
+                        current_project.branch.as_deref(),
+                        current_project.held,
+                    )
+                } else {
+                    project_home_confirm::build_home_target_summary(None)
+                }
+            }
+            _ => project_home_confirm::build_home_target_summary(None),
+        };
+        project_home_confirm::evaluate_pre_send_readiness(
+            self.surface_state.connection.connected,
+            self.surface_state.can_start_work(),
+            self.bots_estop,
+            &summary,
+        )
+    }
+
+    fn sync_pre_send_readiness_slot(&self) {
+        let readiness = self.current_thread_pre_send_readiness();
+        *self
+            .pre_send_readiness_slot
+            .lock()
+            .expect("pre_send_readiness") = readiness;
+    }
+
+    fn prune_stale_starter_undo_snapshot(&mut self, cx: &Context<Self>) {
+        let Some(target) = self.current_thread_draft_target_key() else {
+            return;
+        };
+        let should_clear = self.starter_undo_snapshot.as_ref().is_some_and(|snapshot| {
+            snapshot.target == target && {
+                let thread = self.thread_pane.read(cx);
+                !snapshot.matches_current_draft(
+                    &target,
+                    thread.composer.text(),
+                    &thread.pending_attachments,
+                )
+            }
+        });
+        if should_clear {
+            self.starter_undo_snapshot = None;
+        }
+    }
+
+    fn set_target_suggestion(
+        &mut self,
+        target: project_home_confirm::PreSendTargetKind,
+        display_name: String,
+        reason: String,
+    ) {
+        if let Some(existing) = self.pending_target_suggestion.as_mut() {
+            existing.replace(target, display_name, reason);
+        } else {
+            self.pending_target_suggestion = Some(project_home_confirm::TargetSuggestion::new(
+                target,
+                display_name,
+                reason,
+            ));
+        }
+    }
+
+    fn reconcile_home_target_change(
+        &mut self,
+        next_project_id: Option<&str>,
+        cx: &mut Context<Self>,
+    ) {
+        let pane = self.thread_pane.read(cx);
+        if pane.sending()
+            || !pane.composer.text().is_empty()
+            || !pane.pending_attachments.is_empty()
+        {
+            return;
+        }
+        if let Some(restored) = self
+            .home_project_request_state
+            .reconcile_target_change(next_project_id)
+        {
+            self.thread_pane.update(cx, |pane, cx| {
+                project_home_starters::set_composer_text_cursor_end(&mut pane.composer, &restored);
+                cx.notify();
+            });
+        }
+    }
+
+    fn apply_target_suggestion(&mut self, cx: &mut Context<Self>) {
+        let Some(suggestion) = self.pending_target_suggestion.take() else {
+            return;
+        };
+        if !suggestion.is_active() {
+            return;
+        }
+        let mut reconciled_project_id: Option<String> = None;
+        match suggestion.suggested_target {
+            project_home_confirm::PreSendTargetKind::HomeGeneral => {
+                *self
+                    .home_project_target_slot
+                    .lock()
+                    .expect("home_project_target") = None;
+            }
+            project_home_confirm::PreSendTargetKind::ProjectPm { project_id, .. } => {
+                if let Some(target) = self
+                    .home_project_request_state
+                    .candidate_target(&project_id)
+                    .or_else(|| {
+                        self.projects.iter().find(|p| p.id == project_id).map(|p| {
+                            ui_components::home_project_request::HomeProjectTarget {
+                                project_id: p.id.clone(),
+                                project_name: p.name.clone(),
+                                target_epoch: self.project_target_epochs.get(&p.id).cloned(),
+                            }
+                        })
+                    })
+                {
+                    reconciled_project_id = Some(target.project_id.clone());
+                    *self
+                        .home_project_target_slot
+                        .lock()
+                        .expect("home_project_target") = Some(target);
+                }
+            }
+            project_home_confirm::PreSendTargetKind::PersonalBot { bot_id } => {
+                self.reconcile_home_target_change(None, cx);
+                let _ = self.backend.ui_tx.try_send(BackendMsg::SelectBot(bot_id));
+            }
+            project_home_confirm::PreSendTargetKind::GroupRoom { room_id } => {
+                self.reconcile_home_target_change(None, cx);
+                let _ = self.backend.ui_tx.try_send(BackendMsg::SelectRoom(room_id));
+            }
+        }
+        self.reconcile_home_target_change(reconciled_project_id.as_deref(), cx);
+        self.sync_pre_send_readiness_slot();
+        self.pending_thread_focus = true;
+        cx.notify();
+    }
+
+    fn dismiss_target_suggestion(&mut self, cx: &mut Context<Self>) {
+        if let Some(suggestion) = self.pending_target_suggestion.as_mut() {
+            suggestion.dismiss();
+            cx.notify();
+        }
+    }
+
+    fn handle_project_home_starter_click(
+        &mut self,
+        starter: &'static project_home_starters::StarterCardSpec,
+        cx: &mut Context<Self>,
+    ) {
+        let target = self.current_draft_target_key(cx);
+        let mut undo_slot = self.starter_undo_snapshot.take();
+        let outcome = self.thread_pane.update(cx, |pane, cx| {
+            let outcome = project_home_starters::handle_starter_tap(
+                target,
+                starter,
+                &mut pane.composer,
+                &pane.pending_attachments,
+                &mut undo_slot,
+            );
+            if matches!(
+                outcome,
+                project_home_starters::StarterTapOutcome::AppliedDirectly
+            ) {
+                cx.notify();
+            }
+            outcome
+        });
+        self.starter_undo_snapshot = undo_slot;
+        match outcome {
+            project_home_starters::StarterTapOutcome::OpenProjectPicker => {
+                self.pick_project(ProjectPicker::Switch, cx);
+            }
+            project_home_starters::StarterTapOutcome::BlockedByImeComposition => {
+                self.action_notice = Some((
+                    "한글 조합을 마친 뒤 예시를 선택해 주세요.".to_string(),
+                    false,
+                ));
+                cx.notify();
+            }
+            project_home_starters::StarterTapOutcome::AppliedDirectly => {
+                self.pending_thread_focus = true;
+                cx.notify();
+            }
+            project_home_starters::StarterTapOutcome::NeedsProtectionConfirm(pending) => {
+                self.pending_starter_prompt = Some(pending);
+                self.pending_starter_modal_focus = true;
+                cx.notify();
+            }
+        }
+    }
+
+    fn resolve_project_home_starter_modal(
+        &mut self,
+        mode: Option<project_home_starters::StarterResolutionMode>,
+        cx: &mut Context<Self>,
+    ) {
+        let current_target = self.current_draft_target_key(cx);
+        let mut pending_slot = self.pending_starter_prompt.take();
+        let mut undo_slot = self.starter_undo_snapshot.take();
+        let outcome = self.thread_pane.update(cx, |pane, cx| {
+            let outcome = project_home_starters::resolve_pending_starter_slot(
+                &mut pending_slot,
+                &current_target,
+                mode,
+                &mut pane.composer,
+                &pane.pending_attachments,
+                &mut undo_slot,
+            );
+            if outcome == project_home_starters::StarterModalResolveOutcome::Applied {
+                cx.notify();
+            }
+            outcome
+        });
+        self.pending_starter_prompt = pending_slot;
+        self.starter_undo_snapshot = undo_slot;
+        match outcome {
+            project_home_starters::StarterModalResolveOutcome::Applied => {
+                self.pending_thread_focus = true;
+            }
+            project_home_starters::StarterModalResolveOutcome::KeptOpenForImeComposition => {
+                self.action_notice =
+                    Some(("한글 조합을 마친 뒤 다시 선택해 주세요.".to_string(), false));
+            }
+            project_home_starters::StarterModalResolveOutcome::Cancelled
+            | project_home_starters::StarterModalResolveOutcome::DiscardedTargetMismatch => {
+                self.schedule_workspace_focus();
+            }
+            project_home_starters::StarterModalResolveOutcome::NoPending => {}
+        }
+        cx.notify();
+    }
+
+    fn undo_project_home_starter(&mut self, cx: &mut Context<Self>) {
+        let target = self.current_draft_target_key(cx);
+        let mut undo_slot = self.starter_undo_snapshot.take();
+        let undone = self.thread_pane.update(cx, |pane, cx| {
+            let ok = project_home_starters::undo_last_starter_apply(
+                &target,
+                &mut pane.composer,
+                &pane.pending_attachments,
+                &mut undo_slot,
+            );
+            if ok {
+                cx.notify();
+            }
+            ok
+        });
+        self.starter_undo_snapshot = undo_slot;
+        if undone {
+            self.pending_thread_focus = true;
+        }
+        cx.notify();
+    }
+
+    fn home_resume_session_hint(
+        &self,
+        cx: &Context<Self>,
+    ) -> Option<project_home_starters::ResumeSessionHint> {
+        let sessions = &self.task_pane.read(cx).sessions;
+        let orch_id = self.orchestrator_session_id.as_deref();
+        let picked = sessions
+            .iter()
+            .find(|s| Some(s.id.as_str()) != orch_id && s.status == "failed")
+            .or_else(|| {
+                sessions.iter().find(|s| {
+                    Some(s.id.as_str()) != orch_id
+                        && matches!(s.status.as_str(), "waiting" | "running" | "interrupted")
+                })
+            })
+            .or_else(|| sessions.iter().find(|s| Some(s.id.as_str()) != orch_id))?;
+        let project_label = picked
+            .project_id
+            .as_deref()
+            .and_then(|pid| self.projects.iter().find(|p| p.id == pid))
+            .map(|p| p.name.as_str())
+            .unwrap_or("최근 대화");
+        let title = if picked.title.trim().is_empty() {
+            "최근 대화 이어가기".to_string()
+        } else {
+            picked.title.clone()
+        };
+        Some(project_home_starters::ResumeSessionHint {
+            session_id: picked.id.clone(),
+            title,
+            subtitle: format!("{project_label} · {}", picked.status),
+        })
+    }
+
+    fn project_problem_session_hint(
+        &self,
+        project_id: &str,
+        cx: &Context<Self>,
+    ) -> Option<project_home_starters::ResumeSessionHint> {
+        let sessions = &self.task_pane.read(cx).sessions;
+        let orch_id = self.orchestrator_session_id.as_deref();
+        let picked = sessions
+            .iter()
+            .find(|s| {
+                Some(s.id.as_str()) != orch_id
+                    && s.project_id.as_deref() == Some(project_id)
+                    && s.status == "failed"
+            })
+            .or_else(|| {
+                sessions.iter().find(|s| {
+                    Some(s.id.as_str()) != orch_id
+                        && s.project_id.as_deref() == Some(project_id)
+                        && s.status == "waiting"
+                })
+            })?;
+        let title = if picked.title.trim().is_empty() {
+            "이전 문제 대화로 이동".to_string()
+        } else {
+            picked.title.clone()
+        };
+        Some(project_home_starters::ResumeSessionHint {
+            session_id: picked.id.clone(),
+            title,
+            subtitle: format!("문제 상태 · {}", picked.status),
+        })
+    }
+
     fn render_home_body(
         &self,
         palette: &'static ThemePalette,
         confirm_count: usize,
+        workspace_width: f32,
         cx: &mut Context<Self>,
     ) -> gpui::Div {
         let mut col = div()
@@ -14622,15 +15327,14 @@ impl DeskApp {
 
                 let mut card = div()
                     .id(("home-project-pill", ix))
-                    .min_w_0()
                     .max_w_full()
                     .relative()
                     .flex()
                     .items_center()
                     .gap(px(space::S2U))
-                    .px(px(space::legacy::PX11))
-                    .py(px(6.5))
-                    .rounded(px(11.0))
+                    .px(px(space::S3U))
+                    .py(px(space::S1_5U))
+                    .rounded(px(radius::LG))
                     .bg(rgb(palette.s1))
                     .hover(|s| s.bg(rgb(palette.s2)))
                     .border_1()
@@ -14645,15 +15349,16 @@ impl DeskApp {
                     }))
                     .child(icon_svg(
                         IconName::Folder,
-                        13.0,
+                        theme::type_scale::UI,
                         Hsla::from(rgb(palette.fg3)),
                     ))
                     .child(
                         div()
-                            .text_size(px(type_scale::legacy::T12))
+                            .flex_1()
+                            .min_w_0()
+                            .text_size(px(type_scale::UI))
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(rgb(palette.fg))
-                            .min_w_0()
                             .truncate()
                             .child(project.name.clone()),
                     );
@@ -14662,8 +15367,8 @@ impl DeskApp {
                     let (fg, bg, border) = palette.badge_colors(tone);
                     card.child(
                         div()
-                            .px(px(6.5))
-                            .py(px(1.5))
+                            .px(px(space::S1_5U))
+                            .py(px(space::S0_5U))
                             .rounded_full()
                             .bg(bg)
                             .border_1()
@@ -14679,9 +15384,9 @@ impl DeskApp {
                         div()
                             .flex()
                             .items_center()
-                            .gap(px(4.5))
+                            .gap(px(space::S1U))
                             .pl(px(space::S0_5U))
-                            .child(div().size(px(5.5)).rounded_full().bg(dot_color))
+                            .child(div().size(px(space::S1_5U)).rounded_full().bg(dot_color))
                             .child(
                                 div()
                                     .text_size(px(type_scale::XS2))
@@ -14750,72 +15455,80 @@ impl DeskApp {
             .lock()
             .expect("home_project_target")
             .clone();
-        if !self.projects.is_empty() || recipient.is_some() {
-            let label = recipient.as_ref().map(|target| {
-                if self.project_target_epochs.get(&target.project_id)
-                    != target.target_epoch.as_ref()
-                    || !self.has_project(&target.project_id)
-                {
-                    format!("다시 선택하세요 · {}", target.project_name)
-                } else {
-                    target.project_name.clone()
-                }
-            });
-            let target_bar = div()
-                .w_full()
-                .flex()
-                .items_center()
-                .gap(px(space::S2U))
-                .child(
-                    ui_components::render_secondary_button_frame("home-pick-recipient", palette)
-                        .tooltip(bots_pane::build_room_hint_tooltip("받는 곳 선택", palette))
-                        .child(icon_svg(
-                            IconName::Folder,
-                            theme::workspace_empty::BUTTON_ICON_PX,
-                            Hsla::from(rgb(palette.fg2)),
-                        ))
-                        .when_some(label, |button, name| {
-                            button
-                                .min_w_0()
-                                .flex_1()
-                                .child(div().flex_1().min_w_0().truncate().child(name))
-                        })
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.pick_project(ProjectPicker::Recipient, cx);
-                        })),
+        let recipient_stale = recipient.as_ref().is_some_and(|target| {
+            self.project_target_epochs.get(&target.project_id) != target.target_epoch.as_ref()
+                || !self.has_project(&target.project_id)
+        });
+        let home_summary =
+            project_home_confirm::build_home_target_summary(recipient.as_ref().map(|target| {
+                (
+                    target.project_id.as_str(),
+                    target.project_name.as_str(),
+                    recipient_stale,
                 )
-                .child(
-                    ui_components::render_secondary_button(
-                        "home-add-project",
-                        "프로젝트 추가",
-                        palette,
-                    )
-                    .on_click(cx.listener(|this, _, _, _| {
+            }));
+        let home_readiness = self.current_thread_pre_send_readiness();
+        let evidence_open = self.project_evidence_open(cx);
+        let app_change_home = cx.entity();
+        let app_clear_home = cx.entity();
+        let app_add_proj_home = cx.entity();
+        let app_panel_home = cx.entity();
+        let app_apply_sugg = cx.entity();
+        let app_dismiss_sugg = cx.entity();
+        let pre_send_bar = project_home_confirm::render_pre_send_target_bar(
+            &home_summary,
+            home_readiness,
+            self.pending_target_suggestion.as_ref(),
+            workspace_width,
+            evidence_open,
+            palette,
+            project_home_confirm::PreSendBarCallbacks {
+                on_change_target: (!self.projects.is_empty() || recipient.is_some()).then(|| {
+                    Arc::new(move |_: &mut Window, cx: &mut App| {
+                        app_change_home.update(cx, |this, cx| {
+                            this.pick_project(ProjectPicker::Recipient, cx);
+                        });
+                    }) as project_home_confirm::PreSendWindowAction
+                }),
+                on_clear_target: Some(Arc::new(move |_, cx| {
+                    app_clear_home.update(cx, |this, cx| {
+                        *this
+                            .home_project_target_slot
+                            .lock()
+                            .expect("home_project_target") = None;
+                        this.pending_target_suggestion = None;
+                        this.reconcile_home_target_change(None, cx);
+                        this.sync_pre_send_readiness_slot();
+                        cx.notify();
+                    });
+                })),
+                on_add_project: Some(Arc::new(move |_, cx| {
+                    app_add_proj_home.update(cx, |this, _| {
                         let _ = this.backend.ui_tx.try_send(BackendMsg::OpenAddProjectModal);
-                    })),
-                );
-            col = col.child(
-                div()
-                    .w_full()
-                    .flex_shrink_0()
-                    .px(px(theme::space::S6U))
-                    .pt(px(theme::space::S1U))
-                    .pb(px(theme::space::S1U))
-                    .flex()
-                    .justify_center()
-                    .child(
-                        div()
-                            .w_full()
-                            .max_w(px(THREAD_READING_MAX_WIDTH_PX))
-                            .child(target_bar),
-                    ),
-            );
-        }
+                    });
+                })),
+                on_toggle_evidence_panel: Some(Arc::new(move |window, cx| {
+                    app_panel_home.update(cx, |this, cx| {
+                        this.toggle_project_evidence(workspace_width, window, cx);
+                    });
+                })),
+                on_apply_suggestion: Some(Arc::new(move |_, cx| {
+                    app_apply_sugg.update(cx, |this, cx| {
+                        this.apply_target_suggestion(cx);
+                    });
+                })),
+                on_dismiss_suggestion: Some(Arc::new(move |_, cx| {
+                    app_dismiss_sugg.update(cx, |this, cx| {
+                        this.dismiss_target_suggestion(cx);
+                    });
+                })),
+            },
+        );
 
         let confirm_tx = self.backend.ui_tx.clone();
         let dismiss_tx = self.backend.ui_tx.clone();
         let open_tx = self.backend.ui_tx.clone();
-        if let Some(status_card) =
+        let status_card_wrap =
             ui_components::home_project_request::render_home_project_request_card(
                 &self.home_project_request_state,
                 palette,
@@ -14829,11 +15542,9 @@ impl DeskApp {
                     let _ = open_tx.try_send(BackendMsg::SelectProject(pid));
                 }),
             )
-        {
-            col = col.child(
+            .map(|status_card| {
                 div()
                     .w_full()
-                    .flex_shrink_0()
                     .px(px(theme::space::S6U))
                     .pt(px(theme::space::S1U))
                     .pb(px(theme::space::S1U))
@@ -14844,8 +15555,103 @@ impl DeskApp {
                             .w_full()
                             .max_w(px(THREAD_READING_MAX_WIDTH_PX))
                             .child(status_card),
+                    )
+            });
+
+        let show_home_starters = {
+            let thread = self.thread_pane.read(cx);
+            !self.new_task_draft_mode && !thread.loading && thread.items.is_empty()
+        };
+        self.thread_pane.update(cx, |pane, _| {
+            pane.set_suppress_empty_placeholder(show_home_starters);
+        });
+        if show_home_starters {
+            let resume_hint = self.home_resume_session_hint(cx);
+            let active_undo = {
+                let thread = self.thread_pane.read(cx);
+                self.starter_undo_snapshot.as_ref().filter(|snapshot| {
+                    snapshot.matches_current_draft(
+                        &project_home_starters::DraftTargetKey::Home,
+                        thread.composer.text(),
+                        &thread.pending_attachments,
+                    )
+                })
+            };
+            let app_starter = cx.entity();
+            let app_resume = cx.entity();
+            let app_undo = cx.entity();
+            let mut upper_scroll = div()
+                .w_full()
+                .min_h_full()
+                .flex()
+                .flex_col()
+                .justify_center();
+            if let Some(status_wrap) = status_card_wrap {
+                upper_scroll = upper_scroll.child(status_wrap);
+            }
+            upper_scroll = upper_scroll.child(project_home_starters::render_home_starter_surface(
+                workspace_width,
+                resume_hint.as_ref(),
+                active_undo,
+                palette,
+                project_home_starters::StarterSurfaceCallbacks {
+                    on_select_starter: Arc::new(move |starter, _, cx| {
+                        app_starter.update(cx, |this, cx| {
+                            this.handle_project_home_starter_click(starter, cx);
+                        });
+                    }),
+                    on_resume_session: Some(Arc::new(move |sid, _, cx| {
+                        app_resume.update(cx, |this, cx| {
+                            this.select_session(sid, cx);
+                        });
+                    })),
+                    on_undo_starter: Some(Arc::new(move |_, cx| {
+                        app_undo.update(cx, |this, cx| {
+                            this.undo_project_home_starter(cx);
+                        });
+                    })),
+                },
+            ));
+            col = col.child(
+                div()
+                    .id("home-starter-scroll-viewport")
+                    .block()
+                    .flex_1()
+                    .min_h_0()
+                    .w_full()
+                    .overflow_y_scroll()
+                    .track_scroll(&self.home_starter_scroll)
+                    .child(upper_scroll),
+            );
+            return col.child(pre_send_bar).child(
+                div()
+                    .flex_shrink_0()
+                    .w_full()
+                    .child(self.thread_pane.clone()),
+            );
+        }
+
+        if let Some(status_wrap) = status_card_wrap {
+            col = col.child(
+                div()
+                    .id("home-request-banner-scroll")
+                    .block()
+                    .flex_shrink_0()
+                    .w_full()
+                    .max_h(gpui::relative(0.28))
+                    .overflow_y_scroll()
+                    .track_scroll(&self.home_request_banner_scroll)
+                    .child(
+                        div()
+                            .w_full()
+                            .flex()
+                            .flex_col()
+                            .child(pre_send_bar)
+                            .child(status_wrap),
                     ),
             );
+        } else {
+            col = col.child(pre_send_bar);
         }
 
         col.child(
@@ -14853,6 +15659,9 @@ impl DeskApp {
                 .flex_1()
                 .min_h_0()
                 .w_full()
+                .flex()
+                .flex_col()
+                .overflow_hidden()
                 .child(self.thread_pane.clone()),
         )
     }
@@ -14880,6 +15689,8 @@ impl DeskApp {
     }
 
     fn select_session(&mut self, sid: String, cx: &mut Context<Self>) {
+        self.pending_starter_prompt = None;
+        self.pending_target_suggestion = None;
         self.project_overview = None;
         self.new_task_draft_mode = false;
         *self.draft_project_slot.lock().expect("draft_project") = None;
@@ -14928,6 +15739,7 @@ impl DeskApp {
             self.center_mode = CenterMode::Home;
             self.last_workspace_mode = CenterMode::Home;
         }
+        self.sync_pre_send_readiness_slot();
         self.sync_sidebar_projects(cx);
         self.sync_thread_pending_approvals(cx);
         self.sync_sidebar_selection(cx);
@@ -14939,6 +15751,22 @@ impl DeskApp {
         self.refresh_thread_slash_commands(cx);
         self.sync_status_bar_usage(true);
         cx.notify();
+    }
+
+    fn view_archived_session(&mut self, pid: &str, sid: &str, cx: &mut Context<Self>) {
+        if self.center_mode == CenterMode::Project
+            && self.active_project_id.as_deref() == Some(pid)
+            && self.has_project(pid)
+        {
+            self.search_return_focus = None;
+            self.project_tab = ProjectTab::Chat;
+            self.select_session(sid.to_owned(), cx);
+            self.thread_pane.update(cx, |pane, cx| {
+                pane.archive_project_id = Some(pid.to_owned());
+                pane.session_archived = true;
+                cx.notify();
+            });
+        }
     }
 
     fn open_project_archive(&mut self, cx: &mut Context<Self>) {
@@ -14953,21 +15781,7 @@ impl DeskApp {
         if self.open_directory(
             "보관함 · 읽기 전용 대화",
             Vec::new(),
-            move |this, id, _, cx| {
-                if this.center_mode == CenterMode::Project
-                    && this.active_project_id.as_ref() == Some(&pid)
-                    && this.has_project(&pid)
-                {
-                    this.search_return_focus = None;
-                    this.project_tab = ProjectTab::Chat;
-                    this.select_session(id.to_owned(), cx);
-                    this.thread_pane.update(cx, |pane, cx| {
-                        pane.archive_project_id = Some(pid.clone());
-                        pane.session_archived = true;
-                        cx.notify();
-                    });
-                }
-            },
+            move |this, id, _, cx| this.view_archived_session(&pid, id, cx),
             cx,
         ) {
             self.global_search_modal
@@ -15265,9 +16079,11 @@ impl DeskApp {
     fn render_project_body(
         &self,
         palette: &'static ThemePalette,
+        workspace_width: f32,
         cx: &mut Context<Self>,
     ) -> gpui::Div {
         let project = self.active_project().cloned();
+        let layout_probe = self.thread_pane.read(cx).layout_probe.clone();
         let task_count = project.as_ref().map(|p| p.tasks.len()).unwrap_or(0);
         let can_start = self.surface_state.can_start_work();
         let (action_bg, action_fg) = primary_action_style(palette, can_start);
@@ -15295,6 +16111,20 @@ impl DeskApp {
             project_header_bar::ProjectHeaderBarActions {
                 on_chat: Box::new(cx.listener(|this, _, window, cx| {
                     this.project_overview = None;
+                    if let (
+                        project_home_starters::FocusThreadTarget::Home
+                        | project_home_starters::FocusThreadTarget::Project {
+                            reload_orchestrator: true,
+                        },
+                        Some(pid),
+                    ) = (this.focus_thread_target(), this.active_project_id.clone())
+                    {
+                        this.handle_backend_msg(
+                            BackendMsg::SelectProject(pid),
+                            &this.session_slot.clone(),
+                            cx,
+                        );
+                    }
                     this.project_tab = ProjectTab::Chat;
                     this.thread_pane.read(cx).focus_handle.focus(window);
                     cx.notify();
@@ -15358,11 +16188,127 @@ impl DeskApp {
             (Some((current, section)), _) => {
                 self.render_project_overview(current, section, palette, cx)
             }
-            (_, ProjectTab::Chat) => div()
-                .flex_1()
-                .min_h_0()
-                .w_full()
-                .child(self.thread_pane.clone()),
+            (_, ProjectTab::Chat) => {
+                let mut chat_col = div()
+                    .flex_1()
+                    .min_h_0()
+                    .w_full()
+                    .flex()
+                    .flex_col()
+                    .overflow_hidden();
+                let show_project_starters = project.is_some() && {
+                    let thread = self.thread_pane.read(cx);
+                    !thread.loading && thread.items.is_empty()
+                };
+                self.thread_pane.update(cx, |pane, _| {
+                    pane.set_suppress_empty_placeholder(show_project_starters);
+                });
+                if let Some(current_project) = project.as_ref() {
+                    let project_summary = project_home_confirm::build_project_target_summary(
+                        &current_project.id,
+                        &current_project.name,
+                        current_project.branch.as_deref(),
+                        current_project.held,
+                    );
+                    let project_readiness = project_home_confirm::evaluate_pre_send_readiness(
+                        self.surface_state.connection.connected,
+                        self.surface_state.can_start_work(),
+                        self.bots_estop,
+                        &project_summary,
+                    );
+                    let evidence_open = self.project_evidence_open(cx);
+                    let app_switch_proj = cx.entity();
+                    let app_panel_proj = cx.entity();
+                    let target_bar = project_home_confirm::render_pre_send_target_bar(
+                        &project_summary,
+                        project_readiness,
+                        None,
+                        workspace_width,
+                        evidence_open,
+                        palette,
+                        project_home_confirm::PreSendBarCallbacks {
+                            on_change_target: Some(Arc::new(move |_, cx| {
+                                app_switch_proj.update(cx, |this, cx| {
+                                    this.pick_project(ProjectPicker::Switch, cx);
+                                });
+                            })),
+                            on_clear_target: None,
+                            on_add_project: None,
+                            on_toggle_evidence_panel: Some(Arc::new(move |window, cx| {
+                                app_panel_proj.update(cx, |this, cx| {
+                                    this.toggle_project_evidence(workspace_width, window, cx);
+                                });
+                            })),
+                            on_apply_suggestion: None,
+                            on_dismiss_suggestion: None,
+                        },
+                    );
+                    if show_project_starters {
+                        let active_target = self.current_draft_target_key(cx);
+                        let problem_hint =
+                            self.project_problem_session_hint(&current_project.id, cx);
+                        let active_undo = {
+                            let thread = self.thread_pane.read(cx);
+                            self.starter_undo_snapshot.as_ref().filter(|snapshot| {
+                                snapshot.matches_current_draft(
+                                    &active_target,
+                                    thread.composer.text(),
+                                    &thread.pending_attachments,
+                                )
+                            })
+                        };
+                        let app_starter = cx.entity();
+                        let app_resume = cx.entity();
+                        let app_undo = cx.entity();
+                        chat_col = chat_col.child(
+                            div()
+                                .id("project-starter-scroll-viewport")
+                                .block()
+                                .flex_1()
+                                .min_h_0()
+                                .w_full()
+                                .overflow_y_scroll()
+                                .track_scroll(&self.project_starter_scroll)
+                                .child(project_home_starters::render_project_starter_surface(
+                                    &active_target,
+                                    &current_project.name,
+                                    layout_probe.as_ref(),
+                                    workspace_width,
+                                    problem_hint.as_ref(),
+                                    active_undo,
+                                    palette,
+                                    project_home_starters::StarterSurfaceCallbacks {
+                                        on_select_starter: Arc::new(move |starter, _, cx| {
+                                            app_starter.update(cx, |this, cx| {
+                                                this.handle_project_home_starter_click(starter, cx);
+                                            });
+                                        }),
+                                        on_resume_session: Some(Arc::new(move |sid, _, cx| {
+                                            app_resume.update(cx, |this, cx| {
+                                                this.select_session(sid, cx);
+                                            });
+                                        })),
+                                        on_undo_starter: Some(Arc::new(move |_, cx| {
+                                            app_undo.update(cx, |this, cx| {
+                                                this.undo_project_home_starter(cx);
+                                            });
+                                        })),
+                                    },
+                                )),
+                        );
+                    }
+                    chat_col = chat_col.child(target_bar);
+                }
+                chat_col.child(
+                    div()
+                        .w_full()
+                        .when(show_project_starters, |el| el.flex_shrink_0())
+                        .when(!show_project_starters, |el| {
+                            el.flex_1().min_h_0().flex().flex_col().overflow_hidden()
+                        })
+                        .child(self.thread_pane.clone()),
+                )
+            }
             (_, ProjectTab::TasksPr) => {
                 let project_id_for_tab = project
                     .as_ref()
@@ -15876,7 +16822,12 @@ impl DeskApp {
             .flex()
             .flex_col()
             .overflow_hidden()
-            .child(tab_bar)
+            .child(tab_bar.when_some(layout_probe.as_ref(), |el, probe| {
+                el.on_children_prepainted(project_home_starters::record_children(
+                    probe,
+                    &["project-tabs"],
+                ))
+            }))
             .child(
                 div()
                     .w_full()
@@ -15887,6 +16838,17 @@ impl DeskApp {
                     .gap(px(space::S2U))
                     .px(px(space::S4U))
                     .py(px(space::S1U))
+                    .when_some(layout_probe.as_ref(), |el, probe| {
+                        el.on_children_prepainted(project_home_starters::record_children(
+                            probe,
+                            &[
+                                "project-overview",
+                                "project-environment",
+                                "project-connections",
+                                "project-manager",
+                            ],
+                        ))
+                    })
                     .children(
                         [
                             ("project-overview", "개요", ProjectDetail::Overview),
@@ -17337,8 +18299,19 @@ impl DeskApp {
             self.center_mode == CenterMode::Home && !self.new_task_draft_mode,
             Ordering::Release,
         );
+        self.sync_pre_send_readiness_slot();
+        self.prune_stale_starter_undo_snapshot(cx);
+        let mode_workspace_width =
+            available_workspace_width(viewport_width, self.workspace_rail_width(viewport_width));
+        if !matches!(self.center_mode, CenterMode::Home | CenterMode::Project) {
+            self.thread_pane.update(cx, |pane, _| {
+                pane.set_suppress_empty_placeholder(false);
+            });
+        }
         let center = match self.center_mode {
-            CenterMode::Home => self.render_home_body(palette, confirm_count, cx),
+            CenterMode::Home => {
+                self.render_home_body(palette, confirm_count, mode_workspace_width, cx)
+            }
             CenterMode::Setup => {
                 let ui_tx = self.backend.ui_tx.clone();
                 render_setup_body(
@@ -17358,14 +18331,23 @@ impl DeskApp {
                 .h_full()
                 .overflow_hidden()
                 .child(self.inbox_pane.clone()),
-            CenterMode::Project => self.render_project_body(palette, cx),
+            CenterMode::Project => self.render_project_body(palette, mode_workspace_width, cx),
             CenterMode::Bots => div()
                 .flex_1()
                 .min_w_0()
                 .min_h_0()
                 .h_full()
+                .flex()
+                .flex_col()
                 .overflow_hidden()
-                .child(self.bots_pane.clone()),
+                .child(
+                    div()
+                        .flex_1()
+                        .min_h_0()
+                        .w_full()
+                        .overflow_hidden()
+                        .child(self.bots_pane.clone()),
+                ),
             CenterMode::Connections => div()
                 .flex_1()
                 .min_w_0()
@@ -17434,10 +18416,17 @@ impl DeskApp {
         let active_right_panel = self
             .right_panel
             .resolve_active_panel(is_chat_workspace, is_bots_view);
-        let show_diff_drawer = active_right_panel == ActiveRightPanel::DiffOrBrowser;
+        let detached = self
+            .evidence_window
+            .is_some_and(|open| open.read(cx).is_ok());
+        let show_diff_drawer = !detached && active_right_panel == ActiveRightPanel::DiffOrBrowser;
 
         self.diff_pane.update(cx, |pane, cx| {
-            pane.set_inspector_context(show_diff_drawer, self.active_project_id.as_deref(), cx);
+            pane.set_inspector_context(
+                detached || show_diff_drawer,
+                self.active_project_id.as_deref(),
+                cx,
+            );
         });
 
         use workflow_progress::WorkflowDrawer;
@@ -17487,11 +18476,7 @@ impl DeskApp {
                 );
                 let width = available_workspace_width(
                     viewport_width,
-                    if self.show_sidebar {
-                        SIDEBAR_WIDTH_PX
-                    } else {
-                        0.0
-                    },
+                    self.workspace_rail_width(viewport_width),
                 );
                 return workflow_progress::with_drawer(center, panel, width);
             }
@@ -17516,14 +18501,8 @@ impl DeskApp {
             self.workflow_drawer = WorkflowDrawer::Closed;
         }
 
-        let workspace_width = available_workspace_width(
-            viewport_width,
-            if self.show_sidebar {
-                SIDEBAR_WIDTH_PX
-            } else {
-                0.0
-            },
-        );
+        let workspace_width =
+            available_workspace_width(viewport_width, self.workspace_rail_width(viewport_width));
 
         if show_diff_drawer {
             let layout = resolve_right_drawer_layout(workspace_width, DIFF_PANE_WIDTH_PX);
@@ -18553,6 +19532,12 @@ impl Render for DeskApp {
                 self.delete_confirm_focus_handle.focus(window);
             }
         }
+        if self.pending_starter_modal_focus {
+            self.pending_starter_modal_focus = false;
+            if self.pending_starter_prompt.is_some() {
+                self.pending_starter_focus_handle.focus(window);
+            }
+        }
         if self.pending_bot_focus {
             self.pending_bot_focus = false;
             self.bots_pane
@@ -18598,7 +19583,7 @@ impl Render for DeskApp {
             .flex()
             .flex_col()
             .overflow_hidden()
-            .child(self.render_top_header(palette, confirm_count, cx));
+            .child(self.render_top_header(viewport_width, palette, confirm_count, cx));
 
         if let Some(banner) = render_disconnect_banner(&self.surface_state.connection, palette, {
             let backend = self.backend.clone();
@@ -18820,7 +19805,20 @@ impl Render for DeskApp {
 
         let mut root = div()
             .id("desk-app-root")
-            .on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
+            .on_key_down(cx.listener(|this, event: &KeyDownEvent, window, cx| {
+                if event.keystroke.key == "tab"
+                    && matches!(this.center_mode, CenterMode::Home | CenterMode::Project)
+                    && this.thread_pane.read(cx).items.is_empty()
+                    && !this.root_modal_open()
+                {
+                    if event.keystroke.modifiers.shift {
+                        window.focus_prev();
+                    } else {
+                        window.focus_next();
+                    }
+                    cx.stop_propagation();
+                    return;
+                }
                 if this.show_target_switcher_menu && event.keystroke.key == "escape" {
                     this.show_target_switcher_menu = false;
                     cx.stop_propagation();
@@ -18842,16 +19840,29 @@ impl Render for DeskApp {
                 cx.notify();
             }))
             .on_action(cx.listener(|this, _: &FocusThread, window, cx| {
-                let target = if this.active_project_id.is_some() {
-                    CenterMode::Project
-                } else {
-                    CenterMode::Home
+                let target = match (this.focus_thread_target(), this.active_project_id.clone()) {
+                    (
+                        project_home_starters::FocusThreadTarget::Project {
+                            reload_orchestrator,
+                        },
+                        Some(pid),
+                    ) => {
+                        if reload_orchestrator {
+                            this.handle_backend_msg(
+                                BackendMsg::SelectProject(pid),
+                                &this.session_slot.clone(),
+                                cx,
+                            );
+                        }
+                        CenterMode::Project
+                    }
+                    _ => CenterMode::Home,
                 };
                 this.project_tab = ProjectTab::Chat;
                 this.switch_session_submode(target, window, cx);
             }))
             .on_action(cx.listener(|this, _: &FocusHome, window, cx| {
-                this.switch_session_submode(CenterMode::Home, window, cx);
+                this.focus_home(window, cx);
             }))
             .on_action(cx.listener(|this, _: &OpenSettings, _, cx| {
                 this.navigate_to_settings(None, cx);
@@ -18890,9 +19901,8 @@ impl Render for DeskApp {
                     let _ = this.backend.ui_tx.try_send(BackendMsg::OpenGlobalSearch);
                 }
             }))
-            .on_action(cx.listener(|this, _: &ToggleSidebar, _, cx| {
-                this.show_sidebar = !this.show_sidebar;
-                cx.notify();
+            .on_action(cx.listener(|this, _: &ToggleSidebar, window, cx| {
+                this.toggle_workspace_rail(window, cx)
             }))
             .on_action(cx.listener(|this, _: &ToggleTheme, _, cx| {
                 this.toggle_theme(cx);
@@ -18941,10 +19951,10 @@ impl Render for DeskApp {
                     .flex()
                     .flex_row()
                     .overflow_hidden()
-                    .when(self.show_sidebar, |d| {
+                    .when(self.workspace_rail_width(viewport_width) > 0., |d| {
                         d.child(
                             div()
-                                .w(px(SIDEBAR_WIDTH_PX))
+                                .w(px(self.workspace_rail_width(viewport_width)))
                                 .h_full()
                                 .min_h_0()
                                 .flex_shrink_0()
@@ -19002,6 +20012,40 @@ impl Render for DeskApp {
         }
         if let Some(confirm) = self.pending_delete_confirm.clone() {
             root = root.child(self.render_delete_confirm_modal(&confirm, palette, cx));
+        }
+        if let Some(pending) = self.pending_starter_prompt.clone() {
+            let app_append = cx.entity();
+            let app_overwrite = cx.entity();
+            let app_cancel = cx.entity();
+            root = root.child(project_home_starters::render_draft_protection_modal(
+                &pending,
+                &self.pending_starter_focus_handle,
+                &self.starter_action_focus,
+                palette,
+                project_home_starters::DraftProtectionCallbacks {
+                    on_append: Arc::new(move |_, cx| {
+                        app_append.update(cx, |this, cx| {
+                            this.resolve_project_home_starter_modal(
+                                Some(project_home_starters::StarterResolutionMode::Append),
+                                cx,
+                            );
+                        });
+                    }),
+                    on_overwrite: Arc::new(move |_, cx| {
+                        app_overwrite.update(cx, |this, cx| {
+                            this.resolve_project_home_starter_modal(
+                                Some(project_home_starters::StarterResolutionMode::Overwrite),
+                                cx,
+                            );
+                        });
+                    }),
+                    on_cancel: Arc::new(move |_, cx| {
+                        app_cancel.update(cx, |this, cx| {
+                            this.resolve_project_home_starter_modal(None, cx);
+                        });
+                    }),
+                },
+            ));
         }
         if let Some(toast) = &self.failover_toast
             && !toast.is_expired(now_epoch_ms())

@@ -4833,6 +4833,10 @@ impl BotsPane {
         self.active_room_id.as_deref()
     }
 
+    pub fn selected_bot_id(&self) -> Option<&str> {
+        self.selected_bot_id.as_deref()
+    }
+
     pub fn room_summary_by_id(&self, room_id: &str) -> Option<&RoomSummary> {
         self.room_details
             .get(room_id)
@@ -13041,7 +13045,7 @@ impl BotsPane {
                 } else {
                     div()
                         .id("room-submit-btn")
-                        .size(px(32.0))
+                        .size(px(crate::theme::project_home_layout::SEND_HIT))
                         .flex_shrink_0()
                         .rounded_full()
                         .flex()
@@ -13946,8 +13950,8 @@ impl BotsPane {
                                 } else {
                                     div()
                                         .id("bots-run-submit-btn")
-                                        .size(px(space::S7U))
-                                        .rounded(px(radius::MD))
+                                        .size(px(crate::theme::project_home_layout::SEND_HIT))
+                                        .rounded_full()
                                         .flex()
                                         .items_center()
                                         .justify_center()
@@ -13961,11 +13965,7 @@ impl BotsPane {
                                             this.trigger_submit(cx);
                                         }))
                                         .child(icon_svg(
-                                            if self.busy {
-                                                IconName::ArrowUp
-                                            } else {
-                                                IconName::ChevronRight
-                                            },
+                                            IconName::ArrowUp,
                                             15.0,
                                             Hsla::from(submit_fg),
                                         ))

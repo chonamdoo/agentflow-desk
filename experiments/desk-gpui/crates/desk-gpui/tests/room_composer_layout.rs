@@ -21,6 +21,7 @@ use crate::theme::{ThemeMode, ThemePalette};
 use crate::thread_pane::ThreadPane;
 
 const EPS: f32 = 1.5;
+const DESIGN_HIT_PX: f32 = 38.0;
 
 fn px_f(v: Pixels) -> f32 {
     f32::from(v)
@@ -932,11 +933,11 @@ fn measure_running_room_composer_stop_and_send_matrix(
                 check_inside(&tag, "primary_action_btn", action_btn, card, failures);
                 check_inside(&tag, "workspace_footer", footer, pane_bounds, failures);
 
-                if (px_f(action_btn.size.width) - 32.0).abs() > EPS
-                    || (px_f(action_btn.size.height) - 32.0).abs() > EPS
+                if (px_f(action_btn.size.width) - DESIGN_HIT_PX).abs() > EPS
+                    || (px_f(action_btn.size.height) - DESIGN_HIT_PX).abs() > EPS
                 {
                     failures.push(format!(
-                        "{tag}: primary_action_btn expected 32x32, got {:.1}x{:.1}",
+                        "{tag}: primary_action_btn expected {DESIGN_HIT_PX}x{DESIGN_HIT_PX}, got {:.1}x{:.1}",
                         px_f(action_btn.size.width),
                         px_f(action_btn.size.height),
                     ));

@@ -213,3 +213,8 @@ harness = false
 name = "mac_app_update_real_server_journey"
 path = "tests/entrypoints/run_mac_app_update_real_server_journey.rs"
 harness = false
+
+[[test]]
+name = "project_home_layout_real_server_journey"
+path = "tests/entrypoints/run_project_home_layout_real_server_journey.rs"
+harness = false

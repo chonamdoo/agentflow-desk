@@ -83,3 +83,6 @@ pub mod setup_onboarding_layout;
 pub mod ui_layout_audit;
 #[path = "../ux_reliability_layout.rs"]
 pub mod ux_reliability_layout;
+#[cfg(unix)]
+#[path = "../project_home_layout_real_server_journey.rs"]
+pub mod project_home_layout_real_server_journey;
