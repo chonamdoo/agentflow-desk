@@ -1647,7 +1647,7 @@ impl Render for ConnectWizardModal {
 
         let mut header_left = div().flex().flex_col().gap(px(space::S1U)).child(
             div()
-                .text_size(px(type_scale::legacy::T16))
+                .text_size(px(type_scale::MESSAGE))
                 .font_weight(FontWeight::BOLD)
                 .text_color(rgb(palette.fg))
                 .child("외부 채널 연결"),

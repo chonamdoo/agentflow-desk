@@ -934,6 +934,18 @@ pub struct MarkdownBlockStyle {
     pub line_height_px: f32,
 }
 
+impl MarkdownBlockStyle {
+    pub(crate) fn message(palette: &'static ThemePalette, base_color: Rgba, code_bg: Rgba) -> Self {
+        Self {
+            palette,
+            base_color,
+            code_bg,
+            text_size_px: type_scale::MESSAGE,
+            line_height_px: type_scale::LH_MESSAGE,
+        }
+    }
+}
+
 /// Shared selection, link-handling, and monotonic block-ID context for Markdown block rendering.
 #[derive(Clone)]
 pub struct MarkdownBlockTextCtx {
@@ -8587,13 +8599,7 @@ fn render_assistant_message(
             cx,
         );
     });
-    let md_style = MarkdownBlockStyle {
-        palette,
-        base_color: rgb(palette.fg),
-        code_bg: palette.inline_code_bg(),
-        text_size_px: 14.0,
-        line_height_px: 24.0,
-    };
+    let md_style = MarkdownBlockStyle::message(palette, rgb(palette.fg), palette.inline_code_bg());
     let md_ctx = MarkdownBlockTextCtx {
         card_ix: ix,
         section: 1,
@@ -8625,8 +8631,8 @@ fn render_assistant_message(
                         .w_full()
                         .min_w_0()
                         .max_w_full()
-                        .text_size(px(type_scale::BODY))
-                        .line_height(px(type_scale::legacy::LH_24))
+                        .text_size(px(md_style.text_size_px))
+                        .line_height(px(md_style.line_height_px))
                         .text_color(rgb(palette.fg))
                         .child(
                             SelectableText::new(

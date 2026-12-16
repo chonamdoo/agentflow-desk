@@ -1,6 +1,7 @@
 import { ArrowRight, type LucideIcon } from "lucide-react";
 import type { ComponentPropsWithoutRef, ReactNode } from "react";
 import { Logo } from "@/components/shell/logo";
+import { shellMetrics } from "@/lib/shell-metrics";
 import { cn } from "@/lib/utils";
 
 export function RequestHeading({
@@ -16,7 +17,7 @@ export function RequestHeading({
 }) {
   return (
     <div className="request-heading">
-      {icon ?? <Logo tile className="size-11" />}
+      {icon ?? <Logo tile size={shellMetrics.homeLogo} className="mb-[var(--s4u)]" />}
       <div className="flex max-w-full items-center justify-center gap-2">
         <h2 className="min-w-0">{title}</h2>
         {badge}

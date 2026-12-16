@@ -320,6 +320,71 @@ async fn settle_and_draw(cx: &mut gpui::AsyncApp, any_win: AnyWindowHandle) {
 }
 
 #[cfg(feature = "gallery-observe")]
+fn assert_product_header(nodes: &[gpui::observe::ObservedNode], stage: &str, width: u32) {
+    let control = |id: &str| {
+        let (index, node) = nodes
+            .iter()
+            .enumerate()
+            .find(|(_, node)| node.id.as_deref() == Some(id))
+            .unwrap_or_else(|| panic!("missing {id} in {stage} at {width}"));
+        assert!(
+            node.bounds.size.width > px(0.)
+                && node.bounds.left() >= node.clip.left()
+                && node.bounds.right() <= node.clip.right(),
+            "{id} clipped in {stage} at {width}: {:?} in {:?}",
+            node.bounds,
+            node.clip,
+        );
+        index
+    };
+    let index = control("header-status-pill");
+    let pill = &nodes[index];
+    let mut label_found = false;
+    for node in nodes
+        .iter()
+        .skip(index + 1)
+        .take_while(|node| node.depth > pill.depth)
+    {
+        if let Some(text) = &node.text {
+            label_found |= text.text.chars().any(char::is_alphanumeric);
+            let start = node.bounds.left();
+            let end = start + px(text.width);
+            assert!(
+                text.width > 0.
+                    && text.shown == text.text
+                    && text.lines == 1
+                    && start >= pill.bounds.left()
+                    && end <= pill.bounds.right()
+                    && start >= node.clip.left()
+                    && end <= node.clip.right(),
+                "status text clipped in {stage} at {width}: {start:?}..{end:?} in {:?}",
+                pill.bounds,
+            );
+        }
+    }
+    assert!(label_found, "missing status text in {stage} at {width}");
+    assert!(nodes[control("header-target-switcher-btn")].bounds.right() <= pill.bounds.left());
+    let mut edge = pill.bounds.right();
+    for id in [
+        "header-toggle-diff-btn",
+        "home-start-fresh-btn",
+        "home-new-task-btn",
+        "header-confirm-bell-btn",
+        "header-search-pill-btn",
+    ] {
+        if stage == "project" && id.starts_with("home-") {
+            continue;
+        }
+        let button = &nodes[control(id)];
+        assert!(
+            edge <= button.bounds.left(),
+            "overlap with {id} in {stage} at {width}"
+        );
+        edge = button.bounds.right();
+    }
+}
+
+#[cfg(feature = "gallery-observe")]
 async fn capture_product(
     cx: &mut gpui::AsyncApp,
     app: &Entity<DeskApp>,
@@ -348,6 +413,32 @@ async fn capture_product(
             let ((w,h,mut bytes),rows)=window.update(cx,|_,win,cx| {
                 win.observe_begin(); win.draw(cx).clear(); let nodes=win.observe_take();
                 let rect=|b: gpui::Bounds<gpui::Pixels>| [f32::from(b.origin.x),f32::from(b.origin.y),f32::from(b.size.width),f32::from(b.size.height)];
+                if matches!(stage, "home" | "project") {
+                    assert_product_header(&nodes, stage, width);
+                }
+                if matches!(stage, "home" | "starter") {
+                    let visible = |id: &str| {
+                        let node = nodes.iter().find(|node| node.id.as_deref() == Some(id))
+                            .unwrap_or_else(|| panic!("missing {id} in {stage} at {width}x{height}"));
+                        assert!(
+                            node.bounds.size.height > px(0.)
+                                && node.bounds.size.width > px(0.)
+                                && node.bounds.top() >= node.clip.top()
+                                && node.bounds.bottom() <= node.clip.bottom()
+                                && node.bounds.left() >= node.clip.left()
+                                && node.bounds.right() <= node.clip.right(),
+                            "{id} clipped in {stage} at {width}x{height}"
+                        );
+                    };
+                    visible("thread-composer-card");
+                    if stage == "starter" {
+                        visible("project-home-starter-undo");
+                    } else {
+                        for card in home_starter_cards() {
+                            visible(card.id);
+                        }
+                    }
+                }
                 let rows=nodes.into_iter().filter(|n| n.id.is_some() || n.text.is_some()).map(|n| json!({"id":n.id,"bounds":rect(n.bounds),"clip":rect(n.clip),"text_node":n.text.is_some()})).collect::<Vec<_>>();
                 (win.observe_render_image().expect("actual Metal frame"),rows)
             }).expect("read Metal and accessibility geometry");

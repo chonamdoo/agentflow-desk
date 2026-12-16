@@ -560,7 +560,7 @@
     gap: 7px;
     min-height: 34px;
     padding: 0 14px;
-    border-radius: var(--r-md);
+    border-radius: var(--r-button);
     font-size: var(--t-ui);
     font-weight: 620;
     cursor: pointer;
@@ -572,9 +572,9 @@
       inset 0 0 0 1px var(--line-2),
       var(--lift-1);
     transition:
-      background-color var(--dur-1) var(--e-out),
-      transform var(--dur-2) var(--e-spring),
-      box-shadow var(--dur-2) var(--e-spring);
+      background-color var(--dur-exit) var(--e-out),
+      transform var(--dur-enter) var(--e-spring),
+      box-shadow var(--dur-enter) var(--e-spring);
   }
   .btn .od-icon {
     --od-icon-size: 15px;
@@ -2666,7 +2666,9 @@
 }
 
 .markdown {
-  @apply text-[14px] leading-[1.65] text-foreground/90;
+  @apply text-foreground/90;
+  font-size: var(--t-message);
+  line-height: var(--lh-message);
   overflow-wrap: break-word;
 }
 .markdown > * + * {

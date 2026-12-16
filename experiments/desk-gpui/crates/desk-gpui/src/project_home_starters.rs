@@ -1020,6 +1020,7 @@ fn render_starter_trailing(action: StarterAction, palette: &'static ThemePalette
 }
 
 fn render_starter_cards_grid(
+    condensed: bool,
     cards: &'static [StarterCardSpec; 3],
     layout: StarterGridLayout,
     palette: &'static ThemePalette,
@@ -1075,6 +1076,7 @@ fn render_starter_cards_grid(
         .px(px(space::S4U))
         .py(px(match layout {
             StarterGridLayout::ThreeColumn => space::S4U,
+            StarterGridLayout::SingleColumn if condensed => space::S1_5U,
             StarterGridLayout::SingleColumn => space::S3U,
         }))
         .rounded(px(radius::XL))
@@ -1280,8 +1282,47 @@ fn render_undo_banner(
     row
 }
 
+fn stacked_home_height(width: f32, resume: bool, undo: bool) -> f32 {
+    let metrics = &*crate::theme::SHELL_METRICS;
+    let narrow = width < project_home_layout::DESKTOP_RAIL_MIN;
+    let gap = if narrow { space::S2U } else { space::S3_5U };
+    let padding = space::S2U + if narrow { space::S2U } else { space::S4U };
+    let mut height = padding
+        + metrics.home_logo_size(width)
+        + space::S1_5U
+        + type_scale::LH_HERO
+        + gap
+        + type_scale::LH_XS2
+        + gap;
+    if !narrow {
+        height += space::S1_5U + type_scale::LH_BODY;
+    }
+    height += match resolve_starter_grid_layout(width) {
+        StarterGridLayout::ThreeColumn => project_home_layout::STARTER_HEIGHT,
+        StarterGridLayout::SingleColumn => {
+            let count = home_starter_cards().len() as f32;
+            count * (component_size::AVATAR_MD + 2. * (space::S3U + border::HAIRLINE))
+                + (count - 1.) * space::S2U
+        }
+    };
+    if resume {
+        height += type_scale::LH_XS2
+            + space::S1_5U
+            + type_scale::LH_UI
+            + space::S0_5U
+            + type_scale::LH_XS2
+            + 2. * (space::S2_5U + border::HAIRLINE)
+            + gap;
+    }
+    if undo {
+        height += component_size::CONTROL_MD + 2. * (space::S2U + border::HAIRLINE) + gap;
+    }
+    height
+}
+
 pub(crate) fn render_home_starter_surface(
     workspace_width: f32,
+    available_height: f32,
     resume_hint: Option<&ResumeSessionHint>,
     undo_snapshot: Option<&DraftUndoSnapshot>,
     active_target: &DraftTargetKey,
@@ -1289,13 +1330,23 @@ pub(crate) fn render_home_starter_surface(
     callbacks: StarterSurfaceCallbacks,
 ) -> Div {
     let layout = resolve_starter_grid_layout(workspace_width);
-    let compact_vertical = workspace_width < project_home_layout::DESKTOP_RAIL_MIN;
-    let vertical_gap = if compact_vertical {
+    let undo = home_surface_undo_snapshot(undo_snapshot, active_target);
+    let resume = resume_hint.zip(callbacks.on_resume_session);
+    let condensed = available_height > 0.
+        && available_height
+            < stacked_home_height(workspace_width, resume.is_some(), undo.is_some());
+    let compact_vertical = condensed || workspace_width < project_home_layout::DESKTOP_RAIL_MIN;
+    let restoring = condensed && undo.is_some();
+    let vertical_gap = if condensed {
+        space::S1U
+    } else if compact_vertical {
         space::S2U
     } else {
         space::S3_5U
     };
-    let top_pad = if compact_vertical {
+    let top_pad = if condensed {
+        space::S1U
+    } else if compact_vertical {
         space::S2U
     } else {
         space::S4U
@@ -1307,56 +1358,48 @@ pub(crate) fn render_home_starter_surface(
         .flex_col()
         .items_center()
         .gap(px(vertical_gap))
-        .child(
-            div()
-                .w_full()
-                .flex()
-                .flex_col()
-                .items_center()
-                .gap(px(space::S1_5U))
-                .when(!compact_vertical, |row| {
-                    row.child(
-                        div()
-                            .size(px(project_home_layout::HERO_TILE))
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .rounded(px(radius::LG))
-                            .bg(rgb(palette.s1))
-                            .border_1()
-                            .border_color(rgba(palette.line2))
-                            .shadow(palette.lift_1())
-                            .child(icon_svg(
-                                IconName::BrandMark,
-                                space::S5U,
-                                Hsla::from(rgb(palette.ring)),
-                            )),
-                    )
-                })
-                .child(
-                    div()
-                        .text_size(px(if compact_vertical {
-                            type_scale::DISPLAY
+        .when(!restoring, |d| {
+            d.child(
+                div()
+                    .w_full()
+                    .flex()
+                    .when(condensed, |d| d.flex_row().justify_center())
+                    .when(!condensed, |d| d.flex_col())
+                    .items_center()
+                    .gap(px(space::S1_5U))
+                    .child(
+                        crate::icons::brand_logo(if condensed {
+                            crate::theme::SHELL_METRICS.sidebar.logo
                         } else {
-                            project_home_layout::HEADLINE
-                        }))
-                        .line_height(px(type_scale::LH_HERO))
-                        .font_weight(FontWeight::BOLD)
-                        .text_color(rgb(palette.fg))
-                        .child(HOME_TITLE),
-                )
-                .when(!compact_vertical, |row| {
-                    row.child(
-                        div()
-                            .text_size(px(type_scale::BODY))
-                            .line_height(px(type_scale::LH_BODY))
-                            .text_color(rgb(palette.fg3))
-                            .child(HOME_SUBTITLE),
+                            crate::theme::SHELL_METRICS.home_logo_size(workspace_width)
+                        })
+                        .id("home-brand-logo"),
                     )
-                }),
-        );
+                    .child(
+                        div()
+                            .text_size(px(if compact_vertical {
+                                type_scale::DISPLAY
+                            } else {
+                                project_home_layout::HEADLINE
+                            }))
+                            .line_height(px(type_scale::LH_HERO))
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(rgb(palette.fg))
+                            .child(HOME_TITLE),
+                    )
+                    .when(!compact_vertical, |row| {
+                        row.child(
+                            div()
+                                .text_size(px(type_scale::BODY))
+                                .line_height(px(type_scale::LH_BODY))
+                                .text_color(rgb(palette.fg3))
+                                .child(HOME_SUBTITLE),
+                        )
+                    }),
+            )
+        });
 
-    if let (Some(hint), Some(on_resume)) = (resume_hint, callbacks.on_resume_session) {
+    if let Some((hint, on_resume)) = resume {
         inner = inner.child(
             div()
                 .w_full()
@@ -1377,21 +1420,24 @@ pub(crate) fn render_home_starter_surface(
 
     inner = inner
         .child(render_starter_cards_grid(
+            condensed,
             home_starter_cards(),
             layout,
             palette,
             callbacks.on_select_starter,
             None,
         ))
-        .child(
-            div()
-                .text_size(px(type_scale::XS2))
-                .line_height(px(type_scale::LH_XS2))
-                .text_color(rgb(palette.fg3))
-                .child(STARTER_EDIT_HINT),
-        );
+        .when(!restoring, |d| {
+            d.child(
+                div()
+                    .text_size(px(type_scale::XS2))
+                    .line_height(px(type_scale::LH_XS2))
+                    .text_color(rgb(palette.fg3))
+                    .child(STARTER_EDIT_HINT),
+            )
+        });
 
-    if let Some(snapshot) = home_surface_undo_snapshot(undo_snapshot, active_target) {
+    if let Some(snapshot) = undo {
         inner = inner.child(render_undo_banner(
             snapshot,
             palette,
@@ -1548,6 +1594,7 @@ pub(crate) fn render_project_starter_surface(
 
     inner = inner
         .child(render_starter_cards_grid(
+            false,
             project_neutral_starter_cards(),
             layout,
             palette,
@@ -1815,6 +1862,17 @@ pub(crate) fn render_draft_protection_modal(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn home_height_accounts_for_resume_undo_and_card_columns() {
+        let narrow = stacked_home_height(640., true, false);
+        assert!(narrow > 387. && narrow <= 427.);
+        assert!(stacked_home_height(640., false, false) < narrow);
+        assert!(stacked_home_height(640., true, true) > narrow);
+        assert!(stacked_home_height(900., true, false) > 313.);
+        assert!(stacked_home_height(900., true, false) < narrow);
+        assert!(stacked_home_height(1280., true, false) <= 473.);
+    }
+
     #[test]
     fn scope_confirmation_and_parked_drafts_respect_their_owner() {
         let account_a = DraftConnectionScope::Bound(Arc::from("s#acct:a"));

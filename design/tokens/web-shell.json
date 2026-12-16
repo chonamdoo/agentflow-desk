@@ -1,0 +1,14 @@
+{
+  "sidebar": {
+    "minWidth": 240,
+    "maxWidth": 272,
+    "viewportShare": 0.19,
+    "brandInset": 18,
+    "logo": 30
+  },
+  "headerHeight": 60,
+  "homeLogo": 52,
+  "macHeaderHeight": 58,
+  "compactHeaderHeight": 64,
+  "compactHomeLogo": 46
+}

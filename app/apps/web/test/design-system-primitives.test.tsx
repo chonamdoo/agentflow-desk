@@ -75,10 +75,10 @@ describe("AgentFlow v2 CSS design tokens", () => {
       expect(dark).toContain(`${token.symbols.css}: ${token.dark.web};`);
     }
     const requiredTokens = [
-      "--bg: #07090f;",
-      "--bg: #f6f7fa;",
-      "--ring: #95bcff;",
-      "--ring: #2a58ae;",
+      "--bg: #10141c;",
+      "--bg: #f6f8fb;",
+      "--ring: #95bdff;",
+      "--ring: #2757d9;",
       "--r-xl: 16px;",
       "--r-pill: 999px;",
       "--dur-1: 120ms;",
@@ -89,10 +89,10 @@ describe("AgentFlow v2 CSS design tokens", () => {
     }
   });
 
-  it("maps primary action fill and ink to neutral action tokens via SSOT aliases", () => {
-    expect(generatedTokensCss).toContain("--action: #eceef2;");
-    expect(generatedTokensCss).toContain("--action-ink: #12151a;");
-    expect(generatedTokensCss).toContain("--action: #21252b;");
+  it("maps primary action fill and ink to the shared blue action tokens via SSOT aliases", () => {
+    expect(generatedTokensCss).toContain("--action: #91b7ff;");
+    expect(generatedTokensCss).toContain("--action-ink: #091b3b;");
+    expect(generatedTokensCss).toContain("--action: #2757d9;");
     expect(generatedTokensCss).toContain("--action-ink: #ffffff;");
     expect(css).toContain("--primary: var(--action);");
     expect(css).toContain("--primary-foreground: var(--action-ink);");
@@ -138,17 +138,29 @@ describe("AgentFlow v2 CSS design tokens", () => {
 });
 
 describe("BrandLogo and BrandWordmark", () => {
-  it("switches to the small optical master at or below 20px", () => {
+  it("uses the supplied artwork unchanged in the public web asset", () => {
+    const published = readFileSync(resolve(import.meta.dirname, "../public/favicon.svg"), "utf8");
+    const source = readFileSync(
+      resolve(import.meta.dirname, "../../../../design/ui/agentflow/assets/agentflow.svg"),
+      "utf8",
+    );
+    expect(published).toBe(source);
+  });
+
+  it("uses the official artwork at any size and exposes only named logos", () => {
     const { container, rerender } = render(<BrandLogo size={16} />);
-    const small = container.querySelector("svg");
-    expect(small?.getAttribute("data-master")).toBe("small");
-    expect(small?.querySelector("path")?.getAttribute("stroke-width")).toBe("36");
+    const small = container.querySelector("img");
+    expect(small?.getAttribute("src")).toBe("/favicon.svg");
+    expect(small?.getAttribute("width")).toBe("16");
+    expect(small?.getAttribute("height")).toBe("16");
+    expect(small?.getAttribute("alt")).toBe("");
+    expect(screen.queryByRole("img")).toBeNull();
 
     rerender(<BrandLogo size={32} variant="mono" label="AgentFlow" />);
-    const standard = container.querySelector("svg");
-    expect(standard?.getAttribute("data-master")).toBe("standard");
-    expect(standard?.getAttribute("aria-label")).toBe("AgentFlow");
-    expect(standard?.querySelector("g")?.getAttribute("fill")).toBe("currentColor");
+    const standard = screen.getByRole("img", { name: "AgentFlow" });
+    expect(standard.getAttribute("src")).toBe("/favicon.svg");
+    expect(standard.getAttribute("width")).toBe("32");
+    expect(standard.getAttribute("height")).toBe("32");
   });
 
   it("renders tile and wordmark variants", () => {
@@ -158,7 +170,10 @@ describe("BrandLogo and BrandWordmark", () => {
         <BrandWordmark />
       </>,
     );
-    expect(container.querySelector('[data-slot="brand-logo-tile"]')).toBeTruthy();
+    expect(
+      container.querySelectorAll('img[data-slot="brand-logo"][src="/favicon.svg"]'),
+    ).toHaveLength(2);
+    expect(container.querySelector('img[data-variant="tile"]')?.getAttribute("width")).toBe("40");
     expect(screen.getByText("AgentFlow")).toBeTruthy();
   });
 });
