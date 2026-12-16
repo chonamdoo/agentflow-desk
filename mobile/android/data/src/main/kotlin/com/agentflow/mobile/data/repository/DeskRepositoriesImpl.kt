@@ -216,8 +216,22 @@ class DeskSnapshotRepositoryImpl @Inject constructor(
         } catch (ce: CancellationException) {
             throw ce
         } catch (t: Throwable) {
+            if (t !is UnauthorizedSessionException && isStillActiveHost(requestHost)) {
+                approvalFeedStore.recordFetchFailure(sessionKey, generation, fetchFailureFeedState(t))
+            }
             Result.failure(t)
         }
+    }
+
+    private fun fetchFailureFeedState(error: Throwable): ApprovalFeedState.Error = when (error) {
+        is SerializationException, is IllegalArgumentException -> ApprovalFeedState.Error(
+            kind = ApprovalReadFailureKind.MALFORMED_RESPONSE,
+            message = "스냅샷 응답 형식을 해석하지 못했습니다. 잠시 후 다시 시도하세요.",
+        )
+        else -> ApprovalFeedState.Error(
+            kind = ApprovalReadFailureKind.OFFLINE,
+            message = "서버에 연결할 수 없어 승인 요청을 확인하지 못했습니다. 연결을 확인하고 다시 시도하세요.",
+        )
     }
 
     private fun isStillActiveHost(requestHost: HostProfile): Boolean =
