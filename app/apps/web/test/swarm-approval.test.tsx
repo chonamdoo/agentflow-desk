@@ -1,5 +1,5 @@
-import { QueryClientProvider } from "@tanstack/react-query";
-import { act, fireEvent, screen, waitFor } from "@testing-library/react";
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { SwarmApproval } from "@/components/orchestration/swarm-approval";
 import { TooltipProvider } from "@/components/ui/tooltip";
@@ -14,6 +14,8 @@ import type {
 import { createFetcher } from "@/lib/api/http";
 import { httpOrchestrationApi } from "@/lib/api/http-orchestration";
 import { createMockClient } from "@/lib/api/mock";
+import type { ConnectionState } from "@/lib/api/realtime-socket";
+import { startRealtime } from "@/lib/realtime";
 import {
   dispatchSwarmBatchFrame,
   onSwarmBatchFrame,
@@ -182,6 +184,22 @@ function clientWithOrchestration(
       ...overrides,
     },
   };
+}
+
+function renderSwarmWithRealtime(projectId: string, updatedAt: string, client: CodeDenClient) {
+  const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  const stop = startRealtime(client, queryClient);
+  const view = (nextUpdatedAt: string) => (
+    <ClientProvider client={client}>
+      <QueryClientProvider client={queryClient}>
+        <TooltipProvider>
+          <SwarmApproval projectId={projectId} updatedAt={nextUpdatedAt} />
+        </TooltipProvider>
+      </QueryClientProvider>
+    </ClientProvider>
+  );
+  const rendered = render(view(updatedAt));
+  return { ...rendered, queryClient, stop, view };
 }
 
 beforeEach(() => {
@@ -981,5 +999,291 @@ describe("SwarmApproval C21/C53 approval, partial failure, unknown state, and ex
     if (parsed) dispatchSwarmBatchFrame(parsed);
     unsubscribe();
     expect(received).toEqual(["retried:partial_failure"]);
+  });
+
+  it("cancels an in-flight initial load and never shows approve or reject buttons when another tab approves concurrently", async () => {
+    const pendingLists: Array<(value: ListResult) => void> = [];
+    const listBatches = vi.fn<CodeDenClient["orchestration"]["listBatches"]>(
+      () =>
+        new Promise<ListResult>((resolve) => {
+          pendingLists.push(resolve);
+        }),
+    );
+    const decideBatch = vi.fn<CodeDenClient["orchestration"]["decideBatch"]>();
+    const client = clientWithOrchestration({ listBatches, decideBatch });
+    const { stop } = renderSwarmWithRealtime("p1", "2026-12-16T01:00:00Z", client);
+    try {
+      await waitFor(() => expect(listBatches).toHaveBeenCalledTimes(1));
+      expect(screen.queryByTestId("swarm-batch-approve")).toBeNull();
+
+      act(() => {
+        dispatchSwarmBatchFrame({
+          type: "swarm_batch",
+          action: "approved",
+          projectId: "p1",
+          batchId: "batch-1",
+          planSha: "sha-v1",
+          state: "active",
+          at: "2026-12-16T01:00:05Z",
+        });
+      });
+
+      await waitFor(() => expect(listBatches).toHaveBeenCalledTimes(2));
+
+      await act(async () => {
+        pendingLists[0]?.({ batches: [makeBatch()] });
+      });
+      expect(screen.queryByTestId("swarm-batch-approve")).toBeNull();
+      expect(screen.queryByTestId("swarm-batch-reject")).toBeNull();
+
+      await act(async () => {
+        pendingLists[1]?.({
+          batches: [
+            makeBatch({
+              state: "active",
+              approvedAt: "2026-12-16T01:00:05Z",
+              consumedAt: "2026-12-16T01:00:05Z",
+              slices: [makeSlice("alpha"), makeSlice("beta"), makeSlice("gamma")],
+            }),
+          ],
+        });
+      });
+
+      const card = await screen.findByTestId("swarm-batch-batch-1");
+      expect(card.getAttribute("data-batch-state")).toBe("active");
+      expect(screen.getByTestId("swarm-slice-run-id-alpha").textContent).toContain(
+        "af-run-alpha-1",
+      );
+      expect(screen.queryByTestId("swarm-batch-approve")).toBeNull();
+      expect(screen.queryByTestId("swarm-batch-reject")).toBeNull();
+      expect(decideBatch).not.toHaveBeenCalled();
+    } finally {
+      stop();
+    }
+  });
+
+  it("enforces monotonic terminal rejection when another tab rejects during initial load even against stale fetch results", async () => {
+    const pendingLists: Array<(value: ListResult) => void> = [];
+    const listBatches = vi.fn<CodeDenClient["orchestration"]["listBatches"]>(
+      () =>
+        new Promise<ListResult>((resolve) => {
+          pendingLists.push(resolve);
+        }),
+    );
+    const decideBatch = vi.fn<CodeDenClient["orchestration"]["decideBatch"]>();
+    const client = clientWithOrchestration({ listBatches, decideBatch });
+    const { stop } = renderSwarmWithRealtime("p1", "2026-12-16T01:00:00Z", client);
+    try {
+      await waitFor(() => expect(listBatches).toHaveBeenCalledTimes(1));
+
+      act(() => {
+        dispatchSwarmBatchFrame({
+          type: "swarm_batch",
+          action: "rejected",
+          projectId: "p1",
+          batchId: "batch-1",
+          planSha: "sha-v1",
+          state: "rejected",
+          at: "2026-12-16T01:00:06Z",
+        });
+      });
+
+      await waitFor(() => expect(listBatches).toHaveBeenCalledTimes(2));
+
+      await act(async () => {
+        pendingLists[0]?.({ batches: [makeBatch()] });
+      });
+      expect(screen.queryByTestId("swarm-batch-approve")).toBeNull();
+      expect(screen.queryByTestId("swarm-batch-reject")).toBeNull();
+
+      await act(async () => {
+        pendingLists[1]?.({ batches: [makeBatch()] });
+      });
+      await waitFor(() => expect(screen.queryByTestId("swarm-batches-panel")).toBeNull());
+      expect(screen.queryByTestId("swarm-batch-approve")).toBeNull();
+      expect(screen.queryByTestId("swarm-batch-reject")).toBeNull();
+      expect(decideBatch).not.toHaveBeenCalled();
+    } finally {
+      stop();
+    }
+  });
+
+  it("immediately hides approve and reject buttons and cancels an in-flight updatedAt re-query on concurrent cross-tab approval", async () => {
+    const pendingLists: Array<(value: ListResult) => void> = [];
+    let listCalls = 0;
+    const listBatches = vi.fn<CodeDenClient["orchestration"]["listBatches"]>(() => {
+      listCalls += 1;
+      if (listCalls === 1) return Promise.resolve({ batches: [makeBatch()] });
+      return new Promise<ListResult>((resolve) => {
+        pendingLists.push(resolve);
+      });
+    });
+    const decideBatch = vi.fn<CodeDenClient["orchestration"]["decideBatch"]>();
+    const client = clientWithOrchestration({ listBatches, decideBatch });
+    const { rerender, stop, view } = renderSwarmWithRealtime("p1", "2026-12-16T01:00:00Z", client);
+    try {
+      await screen.findByTestId("swarm-batch-approve");
+      expect(listBatches).toHaveBeenCalledTimes(1);
+
+      rerender(view("2026-12-16T01:05:00Z"));
+      await waitFor(() => expect(listBatches).toHaveBeenCalledTimes(2));
+
+      act(() => {
+        dispatchSwarmBatchFrame({
+          type: "swarm_batch",
+          action: "approved",
+          projectId: "p1",
+          batchId: "batch-1",
+          planSha: "sha-v1",
+          state: "active",
+          at: "2026-12-16T01:05:01Z",
+        });
+      });
+
+      await waitFor(() => expect(screen.queryByTestId("swarm-batch-approve")).toBeNull());
+      expect(screen.queryByTestId("swarm-batch-reject")).toBeNull();
+      await waitFor(() => expect(listBatches).toHaveBeenCalledTimes(3));
+
+      await act(async () => {
+        pendingLists[0]?.({ batches: [makeBatch()] });
+      });
+      expect(screen.queryByTestId("swarm-batch-approve")).toBeNull();
+      expect(screen.queryByTestId("swarm-batch-reject")).toBeNull();
+
+      await act(async () => {
+        pendingLists[1]?.({
+          batches: [
+            makeBatch({
+              state: "active",
+              approvedAt: "2026-12-16T01:05:01Z",
+              consumedAt: "2026-12-16T01:05:01Z",
+              slices: [makeSlice("alpha"), makeSlice("beta"), makeSlice("gamma")],
+            }),
+          ],
+        });
+      });
+
+      await waitFor(() =>
+        expect(screen.getByTestId("swarm-slice-run-id-beta").textContent).toContain(
+          "af-run-beta-1",
+        ),
+      );
+      expect(screen.queryByTestId("swarm-batch-approve")).toBeNull();
+      expect(screen.queryByTestId("swarm-batch-reject")).toBeNull();
+      expect(decideBatch).not.toHaveBeenCalled();
+    } finally {
+      stop();
+    }
+  });
+
+  it("coalesces back-to-back realtime frames during initial load without re-exposing approve or reject buttons", async () => {
+    const pendingLists: Array<(value: ListResult) => void> = [];
+    const listBatches = vi.fn<CodeDenClient["orchestration"]["listBatches"]>(
+      () =>
+        new Promise<ListResult>((resolve) => {
+          pendingLists.push(resolve);
+        }),
+    );
+    const client = clientWithOrchestration({ listBatches });
+    const { stop } = renderSwarmWithRealtime("p1", "2026-12-16T01:00:00Z", client);
+    try {
+      await waitFor(() => expect(listBatches).toHaveBeenCalledTimes(1));
+
+      act(() => {
+        dispatchSwarmBatchFrame({
+          type: "swarm_batch",
+          action: "revised",
+          projectId: "p1",
+          batchId: "batch-1",
+          planSha: "sha-v2",
+          state: "proposed",
+          at: "2026-12-16T01:00:02Z",
+        });
+        dispatchSwarmBatchFrame({
+          type: "swarm_batch",
+          action: "approved",
+          projectId: "p1",
+          batchId: "batch-1",
+          planSha: "sha-v2",
+          state: "active",
+          at: "2026-12-16T01:00:03Z",
+        });
+      });
+
+      await waitFor(() => expect(listBatches).toHaveBeenCalledTimes(2));
+
+      await act(async () => {
+        pendingLists[0]?.({ batches: [makeBatch({ planSha: "sha-v1", state: "proposed" })] });
+      });
+      expect(screen.queryByTestId("swarm-batch-approve")).toBeNull();
+      expect(screen.queryByTestId("swarm-batch-reject")).toBeNull();
+
+      await act(async () => {
+        pendingLists[1]?.({
+          batches: [
+            makeBatch({
+              planSha: "sha-v2",
+              state: "active",
+              approvedAt: "2026-12-16T01:00:03Z",
+              consumedAt: "2026-12-16T01:00:03Z",
+              slices: [makeSlice("alpha"), makeSlice("beta"), makeSlice("gamma")],
+            }),
+          ],
+        });
+      });
+
+      const card = await screen.findByTestId("swarm-batch-batch-1");
+      expect(card.getAttribute("data-batch-state")).toBe("active");
+      expect(screen.queryByTestId("swarm-batch-approve")).toBeNull();
+      expect(screen.queryByTestId("swarm-batch-reject")).toBeNull();
+    } finally {
+      stop();
+    }
+  });
+
+  it("re-queries active swarm batches when the realtime socket opens after a pre-open initial fetch", async () => {
+    const connectionListeners = new Set<(state: ConnectionState) => void>();
+    let listCalls = 0;
+    const listBatches = vi.fn<CodeDenClient["orchestration"]["listBatches"]>(async () => {
+      listCalls += 1;
+      if (listCalls === 1) return { batches: [makeBatch()] };
+      return {
+        batches: [
+          makeBatch({
+            state: "active",
+            approvedAt: "2026-12-16T01:00:04Z",
+            consumedAt: "2026-12-16T01:00:04Z",
+            slices: [makeSlice("alpha"), makeSlice("beta"), makeSlice("gamma")],
+          }),
+        ],
+      };
+    });
+    const base = clientWithOrchestration({ listBatches });
+    const client: CodeDenClient = {
+      ...base,
+      onConnectionChange(listener) {
+        connectionListeners.add(listener);
+        listener("connecting");
+        return () => connectionListeners.delete(listener);
+      },
+    };
+    const { stop } = renderSwarmWithRealtime("p1", "2026-12-16T01:00:00Z", client);
+    try {
+      await screen.findByTestId("swarm-batch-approve");
+      expect(listBatches).toHaveBeenCalledTimes(1);
+
+      act(() => {
+        for (const listener of connectionListeners) listener("open");
+      });
+
+      await waitFor(() => expect(listBatches).toHaveBeenCalledTimes(2));
+      await waitFor(() => expect(screen.queryByTestId("swarm-batch-approve")).toBeNull());
+      expect(screen.queryByTestId("swarm-batch-reject")).toBeNull();
+      expect(screen.getByTestId("swarm-batch-batch-1").getAttribute("data-batch-state")).toBe(
+        "active",
+      );
+    } finally {
+      stop();
+    }
   });
 });

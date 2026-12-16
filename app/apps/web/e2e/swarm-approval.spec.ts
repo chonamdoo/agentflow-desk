@@ -311,3 +311,192 @@ test("partial failure displays unknown status, requires explicit retry, and pres
     await server.stop();
   }
 });
+
+test("concurrent cross-tab approval during initial fetch converges without re-exposing approve or reject buttons", async ({
+  context,
+  page,
+}) => {
+  const server = await startE2eServer({ useAfStub: true, env: planningProvider() });
+  let releaseStaleFetches = () => {};
+  const staleFetchesGate = new Promise<void>((resolve) => {
+    releaseStaleFetches = resolve;
+  });
+  let settledTab: Awaited<ReturnType<typeof context.newPage>> | undefined;
+  let racingTab: Awaited<ReturnType<typeof context.newPage>> | undefined;
+  try {
+    const headers = { authorization: `Bearer ${server.token}` };
+    await page.request.post(`${server.url}/api/setup/complete`, { headers, data: {} });
+    const project = await page.request.post(`${server.url}/api/projects`, {
+      headers,
+      data: { name: "Swarm cross-tab review", path: server.repo },
+    });
+    expect(project.ok()).toBeTruthy();
+    const {
+      project: { id },
+    } = await project.json();
+    writeFileSync(
+      join(server.afStateDir, "board.json"),
+      JSON.stringify({
+        schema: "af-board/1",
+        projects: [
+          {
+            id,
+            path: server.repo,
+            kit: { version: "0.2.0", capabilities: ["run"], differs_from_machine: false },
+            board: { cards: [], runs: [], requests: [] },
+          },
+        ],
+      }),
+    );
+    writeFileSync(
+      join(server.afStateDir, "swarm-stub-config.json"),
+      JSON.stringify({ realWorktrees: true }),
+    );
+    const role = await page.request.post(`${server.url}/api/orchestration/projects/${id}/pm`, {
+      headers,
+      data: { provider: "claude" },
+    });
+    expect(role.ok()).toBeTruthy();
+
+    await page.goto(server.launchUrl);
+    await page.goto(`${server.url}/projects/${id}/pm`);
+    const composer = page.getByRole("combobox", { name: /^(Message|메시지)$/ });
+    await composer.fill("Plan two independent changes");
+    await composer.press("Enter");
+
+    const approveTabA = page.getByTestId("swarm-batch-approve");
+    await expect(approveTabA).toBeVisible();
+    const batchesResponse = await page.request.get(
+      `${server.url}/api/projects/${id}/swarm/batches?state=all`,
+      { headers },
+    );
+    expect(batchesResponse.ok()).toBeTruthy();
+    const {
+      batches: [batch],
+    } = await batchesResponse.json();
+    if (!batch) throw new Error("Expected proposed swarm batch");
+
+    settledTab = await context.newPage();
+    await settledTab.goto(`${server.url}/projects/${id}/pm`);
+    await expect(settledTab.getByTestId("swarm-batch-approve")).toBeVisible();
+
+    racingTab = await context.newPage();
+    await racingTab.addInitScript(() => {
+      const targetWindow = window as unknown as { __swarmDecisionButtonsSeen?: boolean };
+      targetWindow.__swarmDecisionButtonsSeen = false;
+      const check = () => {
+        if (
+          document.querySelector('[data-testid="swarm-batch-approve"]') ||
+          document.querySelector('[data-testid="swarm-batch-reject"]')
+        ) {
+          targetWindow.__swarmDecisionButtonsSeen = true;
+        }
+      };
+      const start = () => {
+        check();
+        new MutationObserver(check).observe(document.documentElement, {
+          childList: true,
+          subtree: true,
+        });
+      };
+      if (document.documentElement) start();
+      else document.addEventListener("DOMContentLoaded", start, { once: true });
+    });
+
+    let wsHelloSeen = false;
+    let markWsHello = () => {};
+    const wsHelloReady = new Promise<void>((resolve) => {
+      markWsHello = resolve;
+    });
+    racingTab.on("websocket", (ws) => {
+      ws.on("framereceived", (frame) => {
+        if (typeof frame.payload !== "string") return;
+        try {
+          const parsed = JSON.parse(frame.payload) as { type?: unknown };
+          if (parsed.type === "hello") {
+            wsHelloSeen = true;
+            markWsHello();
+          }
+        } catch {}
+      });
+    });
+
+    let approvalTriggered = false;
+    let markStaleFetchAfterHello = () => {};
+    const staleFetchAfterHelloReady = new Promise<void>((resolve) => {
+      markStaleFetchAfterHello = resolve;
+    });
+    let markPostApprovalFetch = () => {};
+    const postApprovalFetchReady = new Promise<void>((resolve) => {
+      markPostApprovalFetch = resolve;
+    });
+
+    await racingTab.route(`**/api/projects/${id}/swarm/batches*`, async (route) => {
+      if (!approvalTriggered) {
+        const afterHello = wsHelloSeen;
+        const staleResponse = await route.fetch();
+        if (afterHello) {
+          markStaleFetchAfterHello();
+        }
+        await staleFetchesGate;
+        await route.fulfill({ response: staleResponse }).catch(() => {});
+        return;
+      }
+      markPostApprovalFetch();
+      await route.continue();
+    });
+
+    await racingTab.goto(`${server.url}/projects/${id}/pm`);
+    await wsHelloReady;
+    await staleFetchAfterHelloReady;
+
+    approvalTriggered = true;
+    const approveResponsePromise = page.waitForResponse((r) =>
+      r.url().endsWith(`/batches/${batch.batchId}/approve`),
+    );
+    await approveTabA.click();
+    const approveResponse = await approveResponsePromise;
+    expect(approveResponse.ok(), `HTTP ${approveResponse.status()}`).toBeTruthy();
+
+    await expect(page.getByTestId(`swarm-batch-${batch.batchId}`)).toHaveAttribute(
+      "data-batch-state",
+      "active",
+    );
+    await expect(page.getByTestId("swarm-batch-approve")).toHaveCount(0);
+    await expect(page.getByTestId("swarm-batch-reject")).toHaveCount(0);
+
+    await expect(settledTab.getByTestId(`swarm-batch-${batch.batchId}`)).toHaveAttribute(
+      "data-batch-state",
+      "active",
+    );
+    await expect(settledTab.getByTestId("swarm-batch-approve")).toHaveCount(0);
+    await expect(settledTab.getByTestId("swarm-batch-reject")).toHaveCount(0);
+    await expect(settledTab.getByTestId("swarm-slice-run-id-alpha")).toBeVisible();
+    await expect(settledTab.getByTestId("swarm-slice-run-id-beta")).toBeVisible();
+
+    await postApprovalFetchReady;
+    releaseStaleFetches();
+
+    await expect(racingTab.getByTestId(`swarm-batch-${batch.batchId}`)).toHaveAttribute(
+      "data-batch-state",
+      "active",
+    );
+    await expect(racingTab.getByTestId("swarm-slice-run-id-alpha")).toBeVisible();
+    await expect(racingTab.getByTestId("swarm-slice-run-id-beta")).toBeVisible();
+    await expect(racingTab.getByTestId("swarm-batch-approve")).toHaveCount(0);
+    await expect(racingTab.getByTestId("swarm-batch-reject")).toHaveCount(0);
+
+    const decisionButtonsEverShown = await racingTab.evaluate(
+      () =>
+        (window as unknown as { __swarmDecisionButtonsSeen?: boolean })
+          .__swarmDecisionButtonsSeen === true,
+    );
+    expect(decisionButtonsEverShown).toBe(false);
+    expect(readAfStartCalls(server.afStateDir)).toHaveLength(2);
+  } finally {
+    releaseStaleFetches();
+    await racingTab?.close().catch(() => {});
+    await settledTab?.close().catch(() => {});
+    await server.stop();
+  }
+});

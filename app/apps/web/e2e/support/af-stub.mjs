@@ -159,6 +159,7 @@ function start(board) {
     desired: "live",
     intent_pending: false,
     attempt: { task: origin ? "flow-task" : "term-task", n: 1 },
+    waiting: { kind: "none" },
     waiting_on: "none",
     scope: {
       frozen: false,
