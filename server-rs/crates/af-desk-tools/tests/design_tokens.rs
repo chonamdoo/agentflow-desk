@@ -84,7 +84,7 @@ fn live_repo_design_tokens_match_source_of_truth() {
     assert_eq!(bundle.colors.tokens.len(), 39);
     assert_eq!(bundle.primitives.radii.len(), 7);
     assert_eq!(bundle.primitives.typography.len(), 8);
-    assert_eq!(bundle.primitives.borders.len(), 2);
+    assert_eq!(bundle.primitives.borders.len(), 3);
     assert_eq!(bundle.primitives.durations.len(), 4);
     assert_eq!(bundle.primitives.opacity.len(), 5);
     assert_eq!(bundle.primitives.component_sizes.len(), 14);
@@ -1125,4 +1125,237 @@ fn mobile_type_wrappers_and_material_roles_are_checked_independently() {
             "expected drift for {needle}: {drift:?}"
         );
     }
+}
+
+#[test]
+fn fractional_border_token_generates_all_four_platforms_and_rejects_invalid_or_duplicated_wiring() {
+    let root = repo_root();
+    let tmp = TempDir::new().expect("tempdir");
+    let (_, primitives_raw) = seed_sources(&root, tmp.path());
+
+    let bundle = load_bundle(
+        &tmp.path().join(COLORS_SOURCE_REL),
+        &tmp.path().join(PRIMITIVES_SOURCE_REL),
+    )
+    .expect("load bundle with fractional focus border");
+    let focus = bundle
+        .primitives
+        .borders
+        .iter()
+        .find(|b| b.id == "focus")
+        .expect("focus border token");
+    assert_eq!(focus.px, 1.5);
+
+    let rendered = render_all(&bundle).expect("render all");
+    assert!(
+        rendered[WEB_TOKENS_OUT_REL].contains("  --border-focus: 1.5px;\n"),
+        "web css missing --border-focus: 1.5px"
+    );
+    assert!(
+        rendered[GPUI_TOKENS_OUT_REL].contains("    pub const FOCUS: f32 = 1.5;\n"),
+        "gpui rs missing pub const FOCUS: f32 = 1.5"
+    );
+    assert!(
+        rendered[ANDROID_TOKENS_OUT_REL].contains("    val focus = 1.5.dp\n"),
+        "android kt missing val focus = 1.5.dp"
+    );
+    assert!(
+        rendered[IOS_TOKENS_OUT_REL].contains("    static let focus: CGFloat = 1.5\n"),
+        "ios swift missing static let focus: CGFloat = 1.5"
+    );
+
+    write_design_tokens(tmp.path(), &bundle, &TokenTarget::ALL).expect("write initial");
+    let before_web = fs::read_to_string(tmp.path().join(WEB_TOKENS_OUT_REL)).expect("web");
+    let before_gpui = fs::read_to_string(tmp.path().join(GPUI_TOKENS_OUT_REL)).expect("gpui");
+    let before_android =
+        fs::read_to_string(tmp.path().join(ANDROID_TOKENS_OUT_REL)).expect("android");
+    let before_ios = fs::read_to_string(tmp.path().join(IOS_TOKENS_OUT_REL)).expect("ios");
+
+    let updated_primitives = primitives_raw.replacen("\"px\": 1.5,", "\"px\": 1.75,", 1);
+    assert_ne!(updated_primitives, primitives_raw);
+    let updated_path = tmp.path().join("updated-primitives.json");
+    fs::write(&updated_path, &updated_primitives).expect("write updated primitives");
+    let updated_bundle = load_bundle(&tmp.path().join(COLORS_SOURCE_REL), &updated_path)
+        .expect("load updated fractional border");
+    write_design_tokens(tmp.path(), &updated_bundle, &TokenTarget::ALL).expect("write updated");
+
+    assert_only_matching_lines_changed(
+        &before_web,
+        &fs::read_to_string(tmp.path().join(WEB_TOKENS_OUT_REL)).expect("web after"),
+        "--border-focus: 1.75px;",
+        "web fractional border",
+    );
+    assert_only_matching_lines_changed(
+        &before_gpui,
+        &fs::read_to_string(tmp.path().join(GPUI_TOKENS_OUT_REL)).expect("gpui after"),
+        "pub const FOCUS: f32 = 1.75;",
+        "gpui fractional border",
+    );
+    assert_only_matching_lines_changed(
+        &before_android,
+        &fs::read_to_string(tmp.path().join(ANDROID_TOKENS_OUT_REL)).expect("android after"),
+        "val focus = 1.75.dp",
+        "android fractional border",
+    );
+    assert_only_matching_lines_changed(
+        &before_ios,
+        &fs::read_to_string(tmp.path().join(IOS_TOKENS_OUT_REL)).expect("ios after"),
+        "static let focus: CGFloat = 1.75",
+        "ios fractional border",
+    );
+
+    write_design_tokens(tmp.path(), &bundle, &TokenTarget::ALL).expect("restore initial");
+
+    let colors_path = tmp.path().join(COLORS_SOURCE_REL);
+    let bad_primitives_path = tmp.path().join("bad-border-primitives.json");
+    let reject_border = |mutate: &dyn Fn(&mut serde_json::Value), needle: &str| {
+        let mut json: serde_json::Value =
+            serde_json::from_str(&primitives_raw).expect("parse primitives json");
+        mutate(&mut json);
+        fs::write(
+            &bad_primitives_path,
+            serde_json::to_string_pretty(&json).expect("serialize bad primitives"),
+        )
+        .expect("write bad primitives");
+        let err = load_bundle(&colors_path, &bad_primitives_path).expect_err(needle);
+        assert!(err.contains(needle), "expected {needle:?} in {err:?}");
+    };
+    reject_border(
+        &|json| {
+            json["borders"][1]["px"] = serde_json::json!(0.0);
+        },
+        "strictly ascending > 0",
+    );
+    reject_border(
+        &|json| {
+            json["borders"][1]["px"] = serde_json::json!(-0.5);
+        },
+        "strictly ascending > 0",
+    );
+    reject_border(
+        &|json| {
+            json["borders"][1]["px"] = serde_json::json!(1.0);
+        },
+        "strictly ascending > 0",
+    );
+    reject_border(
+        &|json| {
+            json["borders"][1]["px"] = serde_json::json!(2.5);
+        },
+        "strictly ascending > 0",
+    );
+    reject_border(
+        &|json| {
+            let borders = json["borders"].as_array_mut().expect("borders array");
+            borders.retain(|b| b.get("id").and_then(serde_json::Value::as_str) != Some("focus"));
+        },
+        "missing required border token \"focus\"",
+    );
+
+    let mut non_finite_bundle = bundle.clone();
+    non_finite_bundle.primitives.borders[1].px = f64::NAN;
+    let nan_err = af_desk_tools::design_tokens::validate_bundle(&non_finite_bundle)
+        .expect_err("NaN border px must fail");
+    assert!(nan_err.contains("finite"));
+
+    let valid_web = "@import \"./styles/generated-tokens.css\";\n.app { color: var(--fg); }\n";
+    let valid_gpui = build_valid_gpui_wiring(&bundle).replacen(
+        "pub mod border {\n    pub use super::generated_tokens::border::*;\n}",
+        "pub mod border {\n    pub use super::generated_tokens::border::*;\n    pub mod legacy {\n        pub const W1_5: f32 = super::FOCUS;\n    }\n}",
+        1,
+    );
+    let valid_android = build_valid_android_wiring(&bundle);
+    let valid_ios = build_valid_ios_wiring(&bundle);
+
+    for (rel, body) in [
+        (WEB_WIRING_REL, valid_web),
+        (GPUI_WIRING_REL, valid_gpui.as_str()),
+        (ANDROID_WIRING_REL, valid_android.as_str()),
+        (IOS_WIRING_REL, valid_ios.as_str()),
+    ] {
+        let p = tmp.path().join(rel);
+        fs::create_dir_all(p.parent().expect("parent")).expect("mkdir");
+        fs::write(p, body).expect("write wiring");
+    }
+
+    let strict_opts = CheckOptions {
+        strict_wiring: true,
+        check_wiring: true,
+    };
+    let clean = check_design_tokens(tmp.path(), &bundle, &TokenTarget::ALL, strict_opts)
+        .expect("check clean focus border wiring");
+    assert!(
+        clean.is_empty(),
+        "delegated focus border (including GPUI border::legacy::W1_5 = super::FOCUS) must pass: {clean:?}"
+    );
+
+    fs::write(
+        tmp.path().join(WEB_WIRING_REL),
+        format!("{valid_web}:root {{ --border-focus: 1.5px; }}\n"),
+    )
+    .expect("override web focus border");
+    fs::write(
+        tmp.path().join(GPUI_WIRING_REL),
+        valid_gpui.replacen(
+            "pub const W1_5: f32 = super::FOCUS;",
+            "pub const W1_5: f32 = 1.5;",
+            1,
+        ),
+    )
+    .expect("override gpui legacy border");
+    fs::write(
+        tmp.path().join(ANDROID_WIRING_REL),
+        valid_android.replacen(
+            "val focus = GeneratedAgentFlowBorder.focus",
+            "val focus = 1.5.dp",
+            1,
+        ),
+    )
+    .expect("override android focus border");
+    fs::write(
+        tmp.path().join(IOS_WIRING_REL),
+        valid_ios.replacen(
+            "public static let focus: CGFloat = GeneratedAgentFlowBorder.focus",
+            "public static let focus: CGFloat = 1.5",
+            1,
+        ),
+    )
+    .expect("override ios focus border");
+
+    let border_drift = check_design_tokens(tmp.path(), &bundle, &TokenTarget::ALL, strict_opts)
+        .expect("check focus border overrides");
+    for (rel, needle) in [
+        (WEB_WIRING_REL, "--border-focus"),
+        (GPUI_WIRING_REL, "W1_5 = 1.5"),
+        (ANDROID_WIRING_REL, "AgentFlowBorder.focus"),
+        (IOS_WIRING_REL, "AgentFlowBorder.focus"),
+    ] {
+        assert!(
+            border_drift.iter().any(|d| d.path == rel
+                && d.kind == TokenDriftKind::WiringDrift
+                && d.detail.contains(needle)),
+            "expected WiringDrift containing {needle:?} for {rel}, got: {border_drift:?}"
+        );
+    }
+
+    fs::write(
+        tmp.path().join(GPUI_WIRING_REL),
+        valid_gpui.replacen(
+            "pub use super::generated_tokens::border::*;",
+            "pub use super::generated_tokens::border::*;\n    pub const FOCUS: f32 = 1.5;",
+            1,
+        ),
+    )
+    .expect("override gpui FOCUS const");
+    let gpui_const_drift =
+        check_design_tokens(tmp.path(), &bundle, &[TokenTarget::Gpui], strict_opts)
+            .expect("check gpui FOCUS manual const");
+    assert!(
+        gpui_const_drift.iter().any(|d| {
+            d.path == GPUI_WIRING_REL
+                && d.kind == TokenDriftKind::WiringDrift
+                && d.detail.contains("border::FOCUS")
+        }),
+        "manual border::FOCUS in GPUI theme.rs must be rejected: {gpui_const_drift:?}"
+    );
 }

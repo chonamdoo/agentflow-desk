@@ -182,6 +182,11 @@
       "symbols": { "css": "--border-hairline", "rust": "HAIRLINE", "kotlin": "hairline", "swift": "hairline" }
     },
     {
+      "id": "focus",
+      "px": 1.5,
+      "symbols": { "css": "--border-focus", "rust": "FOCUS", "kotlin": "focus", "swift": "focus" }
+    },
+    {
       "id": "thick",
       "px": 2,
       "symbols": { "css": "--border-thick", "rust": "THICK", "kotlin": "thick", "swift": "thick" }

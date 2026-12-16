@@ -14,6 +14,7 @@ enum GeneratedAgentFlowRadius {
 
 enum GeneratedAgentFlowBorder {
     static let hairline: CGFloat = 1
+    static let focus: CGFloat = 1.5
     static let thick: CGFloat = 2
 }
 
