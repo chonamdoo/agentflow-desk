@@ -46,6 +46,7 @@ data class ProjectSessionRecallUiState(
     val isLoadedMemoriesOnce: Boolean = false,
     val loadedMemoriesProjectId: String? = null,
     val memoriesError: ConversationRecallBlockReason? = null,
+    val pendingRevokeMemory: RecallMemory? = null,
     val revokingMemoryId: String? = null,
     val memoryNotice: String? = null,
 ) {
@@ -71,7 +72,9 @@ data class ProjectSessionRecallActions(
     val onToggleApprovePinned: (Boolean) -> Unit = {},
     val onConfirmApproveMemory: () -> Unit = {},
     val onToggleExcludeMemory: (memoryId: String) -> Unit = {},
-    val onRevokeMemory: (memoryId: String) -> Unit = {},
+    val onRequestRevokeMemory: (RecallMemory) -> Unit = {},
+    val onDismissRevokeMemoryDialog: () -> Unit = {},
+    val onConfirmRevokeMemory: () -> Unit = {},
     val onRefreshMemories: () -> Unit = {},
     val onDismissSendBlock: () -> Unit = {},
     val onDismissNotice: () -> Unit = {},

@@ -372,7 +372,7 @@ internal fun NextSessionApprovedMemoriesCard(
                         Text(if (excluded) "다시 포함" else "이번에는 빼기")
                     }
                     TextButton(
-                        onClick = { actions.onRevokeMemory(memory.memoryId) },
+                        onClick = { actions.onRequestRevokeMemory(memory) },
                         enabled = canEdit && !isSending && !recall.isVerifyingForSend && recall.revokingMemoryId == null,
                         modifier = Modifier.testTag("recall-quick-revoke-${memory.memoryId}"),
                     ) {
@@ -380,6 +380,14 @@ internal fun NextSessionApprovedMemoriesCard(
                     }
                 }
             }
+        }
+        if (!canEdit && plannedMemories.isNotEmpty()) {
+            Text(
+                text = "읽기 전용 또는 잠금 상태에서는 승인 기억 제외나 철회를 변경할 수 없습니다.",
+                style = MaterialTheme.typography.labelSmall,
+                color = tokens.fg3,
+                modifier = Modifier.testTag("recall-next-session-readonly-notice"),
+            )
         }
         val skipped = plan?.skipped.orEmpty()
         if (skipped.isNotEmpty()) {
@@ -391,6 +399,39 @@ internal fun NextSessionApprovedMemoriesCard(
                 modifier = Modifier.testTag("recall-skipped-summary"),
             )
         }
+    }
+
+    val pendingRevoke = recall.pendingRevokeMemory
+    if (pendingRevoke != null) {
+        val isRevoking = recall.revokingMemoryId != null
+        AlertDialog(
+            onDismissRequest = { if (!isRevoking) actions.onDismissRevokeMemoryDialog() },
+            modifier = Modifier.testTag("recall-session-revoke-dialog"),
+            title = { Text("승인한 기억 철회") },
+            text = {
+                Text(
+                    "이 승인 기억(${pendingRevoke.memoryId})을 철회합니다. 원래 대화 기록은 유지되지만 이후 새 대화에는 포함되지 않습니다. 이미 외부로 전송된 요청은 회수되지 않습니다.",
+                )
+            },
+            confirmButton = {
+                TextButton(
+                    onClick = actions.onConfirmRevokeMemory,
+                    enabled = !isRevoking,
+                    modifier = Modifier.testTag("recall-session-revoke-confirm"),
+                ) {
+                    Text(if (isRevoking) "철회 중…" else "철회")
+                }
+            },
+            dismissButton = {
+                TextButton(
+                    onClick = actions.onDismissRevokeMemoryDialog,
+                    enabled = !isRevoking,
+                    modifier = Modifier.testTag("recall-session-revoke-cancel"),
+                ) {
+                    Text("취소")
+                }
+            },
+        )
     }
 }
 
@@ -998,6 +1039,23 @@ internal fun ApprovedMemoriesScreen(
                 )
             }
         }
+        val effectiveWritable = writable && MobileScope.isMobileOwner(host.scope)
+        val showMemoryList = state.memories.isNotEmpty() || memoryGate.isAllowed
+        if (!effectiveWritable && showMemoryList) {
+            item {
+                val readonlyBody = if (!MobileScope.isMobileOwner(host.scope)) {
+                    ConversationRecallBlockReason.Readonly.userFacingMessageKo
+                } else {
+                    "읽기 전용 상태에서는 승인한 기억을 철회하거나 변경할 수 없습니다."
+                }
+                NoticeBox(
+                    title = "읽기 전용",
+                    body = readonlyBody,
+                    tone = NoticeTone.INFO,
+                    modifier = Modifier.testTag("approved-memories-readonly-notice"),
+                )
+            }
+        }
         if (state.capabilitiesError != null) {
             item {
                 NoticeBox(
@@ -1007,7 +1065,7 @@ internal fun ApprovedMemoriesScreen(
                     modifier = Modifier.testTag("approved-memories-capabilities-error"),
                 )
             }
-        } else if (!state.isLoadingCapabilities && !memoryGate.isAllowed) {
+        } else if (!state.isLoadingCapabilities && !showMemoryList) {
             item {
                 NoticeBox(
                     title = "승인한 기억을 사용할 수 없어요",
@@ -1058,7 +1116,7 @@ internal fun ApprovedMemoriesScreen(
                 val memory = state.memories[idx]
                 ApprovedMemoryRowCard(
                     memory = memory,
-                    writable = writable && MobileScope.isMobileOwner(host.scope),
+                    writable = effectiveWritable,
                     verifiedSource = state.verifiedSourceByMemoryId[memory.memoryId],
                     sourceError = state.sourceErrorByMemoryId[memory.memoryId],
                     isLoadingSource = memory.memoryId in state.loadingSourceMemoryIds,
@@ -1258,6 +1316,14 @@ private fun ApprovedMemoryRowCard(
                         .testTag("approved-memory-revoke-${memory.memoryId}"),
                 )
             }
+        }
+        if (memory.isActive && !writable) {
+            Text(
+                text = "읽기 전용 상태에서는 철회할 수 없습니다.",
+                style = MaterialTheme.typography.labelSmall,
+                color = tokens.fg3,
+                modifier = Modifier.testTag("approved-memory-revoke-disabled-reason-${memory.memoryId}"),
+            )
         }
     }
 }

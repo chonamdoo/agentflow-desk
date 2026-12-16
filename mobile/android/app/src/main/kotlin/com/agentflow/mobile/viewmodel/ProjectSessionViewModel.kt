@@ -20,6 +20,7 @@ import com.agentflow.mobile.core.model.ProjectSessionDetail
 import com.agentflow.mobile.core.model.ProjectSessionMessage
 import com.agentflow.mobile.core.model.ProjectSessionSummary
 import com.agentflow.mobile.core.model.QuoteRef
+import com.agentflow.mobile.core.model.RecallMemory
 import com.agentflow.mobile.core.model.SessionWorkItem
 import com.agentflow.mobile.core.model.SessionWorkItemConflictException
 import com.agentflow.mobile.core.model.SessionWorkItemHistoryEntry
@@ -305,7 +306,9 @@ class ProjectSessionViewModel internal constructor(
         onToggleApprovePinned = ::toggleRecallApprovePinned,
         onConfirmApproveMemory = ::confirmApproveMemory,
         onToggleExcludeMemory = ::toggleExcludeMemoryForSend,
-        onRevokeMemory = ::revokeNextSessionMemory,
+        onRequestRevokeMemory = ::requestRevokeNextSessionMemory,
+        onDismissRevokeMemoryDialog = ::dismissRevokeNextSessionMemoryDialog,
+        onConfirmRevokeMemory = ::confirmRevokeNextSessionMemory,
         onRefreshMemories = ::refreshNextSessionMemories,
         onDismissSendBlock = ::dismissRecallSendBlock,
         onDismissNotice = ::dismissRecallNotice,
@@ -481,6 +484,45 @@ class ProjectSessionViewModel internal constructor(
         workItemsGeneration += 1L
         workItemsHistoryGeneration += 1L
         workItemsSessionEpoch += 1L
+        val current = mutableState.value
+        if (sessionId == null || current.sessionId == sessionId) {
+            if (current.workItems.isMutating ||
+                current.workItems.isLoading ||
+                current.workItems.isLoadingHistory ||
+                current.starter.isLoading ||
+                current.starter.isRevalidatingForSend ||
+                current.recall.isVerifyingForSend ||
+                current.recall.isSearching ||
+                current.recall.isLoadingSource ||
+                current.recall.isLoadingMemories ||
+                current.recall.isLoadingCapabilities ||
+                current.recall.isApprovingMemory ||
+                current.recall.revokingMemoryId != null ||
+                current.recall.pendingRevokeMemory != null
+            ) {
+                mutableState.value = current.copy(
+                    workItems = current.workItems.copy(
+                        isMutating = false,
+                        isLoading = false,
+                        isLoadingHistory = false,
+                    ),
+                    starter = current.starter.copy(
+                        isLoading = false,
+                        isRevalidatingForSend = false,
+                    ),
+                    recall = current.recall.copy(
+                        isVerifyingForSend = false,
+                        isSearching = false,
+                        isLoadingSource = false,
+                        isLoadingMemories = false,
+                        isLoadingCapabilities = false,
+                        isApprovingMemory = false,
+                        revokingMemoryId = null,
+                        pendingRevokeMemory = null,
+                    ),
+                )
+            }
+        }
     }
 
     fun setVisible(sessionId: String, visible: Boolean) {
@@ -2303,6 +2345,31 @@ class ProjectSessionViewModel internal constructor(
         )
     }
 
+    fun requestRevokeNextSessionMemory(memory: RecallMemory) {
+        val current = mutableState.value
+        if (current.sessionId.isBlank() || current.recall.revokingMemoryId != null || current.isSending) return
+        mutableState.value = current.copy(
+            recall = current.recall.copy(
+                pendingRevokeMemory = memory,
+                memoryNotice = null,
+            ),
+        )
+    }
+
+    fun dismissRevokeNextSessionMemoryDialog() {
+        val current = mutableState.value
+        if (current.recall.revokingMemoryId != null) return
+        mutableState.value = current.copy(
+            recall = current.recall.copy(pendingRevokeMemory = null),
+        )
+    }
+
+    fun confirmRevokeNextSessionMemory() {
+        val current = mutableState.value
+        val target = current.recall.pendingRevokeMemory ?: return
+        revokeNextSessionMemory(target.memoryId)
+    }
+
     fun revokeNextSessionMemory(memoryId: String) {
         val current = mutableState.value
         val sessionId = current.sessionId
@@ -2311,13 +2378,19 @@ class ProjectSessionViewModel internal constructor(
         if (sessionId.isBlank() || current.recall.revokingMemoryId != null) return
         if (host == null || repo == null || current.isConnectionLost) {
             mutableState.value = current.copy(
-                recall = current.recall.copy(memoriesError = ConversationRecallBlockReason.Offline),
+                recall = current.recall.copy(
+                    pendingRevokeMemory = null,
+                    memoriesError = ConversationRecallBlockReason.Offline,
+                ),
             )
             return
         }
         if (!MobileScope.isMobileOwner(host.scope)) {
             mutableState.value = current.copy(
-                recall = current.recall.copy(memoriesError = ConversationRecallBlockReason.Readonly),
+                recall = current.recall.copy(
+                    pendingRevokeMemory = null,
+                    memoriesError = ConversationRecallBlockReason.Readonly,
+                ),
             )
             return
         }
@@ -2346,6 +2419,7 @@ class ProjectSessionViewModel internal constructor(
                 }
                 mutableState.value = latest.copy(
                     recall = latest.recall.copy(
+                        pendingRevokeMemory = null,
                         revokingMemoryId = null,
                         excludedMemoryIds = (latest.recall.excludedMemoryIds - memoryId).toImmutableSet(),
                         memoryNotice = notice,
@@ -2363,6 +2437,7 @@ class ProjectSessionViewModel internal constructor(
                 }
                 mutableState.value = mutableState.value.copy(
                     recall = mutableState.value.recall.copy(
+                        pendingRevokeMemory = null,
                         revokingMemoryId = null,
                         memoriesError = reason,
                     ),
@@ -2605,6 +2680,7 @@ class ProjectSessionViewModel internal constructor(
             errorMessage = null,
         )
         val usesRecallPayload = quoteRefs.isNotEmpty() || excludeMemoryIds.isNotEmpty() || clientMessageId != null
+        val originatingHost = hostRepository?.activeProfile?.value
         viewModelScope.launch {
             val sendResult = if (usesRecallPayload) {
                 repository.sendMessage(
@@ -2714,7 +2790,7 @@ class ProjectSessionViewModel internal constructor(
                 .onFailure { error ->
                     if (error is CancellationException) throw error
                     if (error is UnauthorizedSessionException) {
-                        hostRepository?.activeProfile?.value?.let { sessionExpiry?.expire(it) }
+                        originatingHost?.let { sessionExpiry?.expire(it) }
                     }
                     val pending = pendingSendsById.remove(sendId) ?: return@onFailure
                     val latest = mutableState.value

@@ -323,6 +323,16 @@ class ConversationRecallRepositoryImplTest {
     }
 
     @Test
+    fun oversizedOptionalProjectIdFailsClosedWithoutNetworkCall() = runTest {
+        val oversized = "p".repeat(201)
+        val searchResult = recallRepo.searchOwnerTranscripts(query = "hello", projectId = oversized)
+        assertTrue(searchResult.exceptionOrNull() is IllegalArgumentException)
+        val listResult = recallRepo.listMemories(projectId = oversized)
+        assertTrue(listResult.exceptionOrNull() is IllegalArgumentException)
+        assertEquals(0, server.requestCount)
+    }
+
+    @Test
     fun sendMessageSendsOnlyQuoteRefsWithoutRawTextAndPreservesMaterialRefusalErrors() = runTest {
         server.enqueue(MockResponse().setBody("""{"status":"running","plannedMemoryIds":["mem-2"]}"""))
         val ref = QuoteRef("sess-src", "item-src", 3L, shaA)

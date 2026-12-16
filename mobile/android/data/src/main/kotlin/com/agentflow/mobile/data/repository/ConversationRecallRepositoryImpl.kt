@@ -87,8 +87,8 @@ class ConversationRecallRepositoryImpl @Inject constructor(
             api.searchOwnerTranscripts(
                 query = trimmedQuery,
                 speaker = ConversationRecallContract.SPEAKER_OWNER,
-                projectId = normalizedOptionalId(projectId),
-                sessionId = normalizedOptionalId(sessionId),
+                projectId = normalizedOptionalId(projectId, "프로젝트"),
+                sessionId = normalizedOptionalId(sessionId, "세션"),
                 role = cleanRole,
                 includeArchived = includeArchived,
                 limit = clampedLimit,
@@ -154,7 +154,7 @@ class ConversationRecallRepositoryImpl @Inject constructor(
         val excludesQuery = validatedExcludes.takeIf { it.isNotEmpty() }?.joinToString(",")
         val body = unwrapResponse(
             api.listMemories(
-                projectId = normalizedOptionalId(projectId),
+                projectId = normalizedOptionalId(projectId, "프로젝트"),
                 excludeMemoryIds = excludesQuery,
                 binding = binding,
             ),
@@ -371,10 +371,13 @@ class ConversationRecallRepositoryImpl @Inject constructor(
         updatedAt = dto.updatedAt,
     )
 
-    private fun normalizedOptionalId(raw: String?): String? {
+    private fun normalizedOptionalId(raw: String?, label: String): String? {
         val trimmed = raw?.trim().orEmpty()
-        if (trimmed.isEmpty() || trimmed.length > ConversationRecallContract.MAX_IDENTIFIER_CHARS) {
+        if (trimmed.isEmpty()) {
             return null
+        }
+        if (trimmed.length > ConversationRecallContract.MAX_IDENTIFIER_CHARS) {
+            throw IllegalArgumentException("유효하지 않은 ${label} 식별자입니다.")
         }
         return trimmed
     }

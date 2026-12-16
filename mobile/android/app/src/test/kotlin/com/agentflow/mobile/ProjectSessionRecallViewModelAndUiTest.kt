@@ -8,6 +8,7 @@ import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.assertIsEnabled
 import androidx.compose.ui.test.assertIsNotEnabled
 import androidx.compose.ui.test.hasScrollAction
+import androidx.compose.ui.test.hasTestTag
 import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.junit4.v2.createComposeRule
 import androidx.compose.ui.test.onNodeWithTag
@@ -206,9 +207,14 @@ class ProjectSessionRecallViewModelAndUiTest {
         var fetchSourceGate: CompletableDeferred<Unit>? = null,
     ) : ConversationRecallRepository {
         var fetchSourceCalls = 0
+        var approveCalls = mutableListOf<ApproveRecallMemoryInput>()
         var revokeCalls = mutableListOf<String>()
+        var loadCapabilitiesGate: CompletableDeferred<Unit>? = null
 
-        override suspend fun loadCapabilities(): Result<ConversationRecallCapabilities> = Result.success(capabilities)
+        override suspend fun loadCapabilities(): Result<ConversationRecallCapabilities> {
+            loadCapabilitiesGate?.await()
+            return Result.success(capabilities)
+        }
 
         override suspend fun searchOwnerTranscripts(
             query: String,
@@ -257,6 +263,7 @@ class ProjectSessionRecallViewModelAndUiTest {
         }
 
         override suspend fun approveMemory(input: ApproveRecallMemoryInput): Result<ApproveRecallMemoryResult> {
+            approveCalls.add(input)
             val mem = RecallMemory(
                 memoryId = "mem-new",
                 approvedBy = "mobile:standard",
@@ -398,8 +405,147 @@ class ProjectSessionRecallViewModelAndUiTest {
         assertEquals(listOf(src.quoteRef), sessionRepo.sentCalls.single().quoteRefs)
         assertTrue(sessionRepo.sentCalls.single().clientMessageId?.isNotBlank() == true)
         assertTrue(vm.state.value.recall.attachedQuotes.isEmpty())
+        assertTrue("One-shot quote must never promote to persistent memory", recallRepo.approveCalls.isEmpty())
 
         vm.closeSession("sess-new")
+        runCurrent()
+    }
+
+    @Test
+    fun persistentMemoryApprovalRequiresExplicitConfirmAndDoesNotAttachQuote() = runTest(testDispatcher) {
+        val hostRepo = FakeHostRepo(testHost())
+        val sessionRepo = FakeSessionRepo()
+        val src = sampleSource()
+        val recallRepo = FakeRecallRepo(
+            searchHits = listOf(
+                OwnerTranscriptSearchHit(
+                    sessionId = src.sessionId,
+                    threadId = src.threadId,
+                    itemId = src.itemId,
+                    anchorItemId = src.itemId,
+                    kind = src.kind,
+                    speakerOrigin = src.speakerOrigin,
+                    projectId = src.projectId,
+                    visibilityScope = src.visibilityScope,
+                    snippet = src.text,
+                    createdAt = src.createdAt,
+                ),
+            ),
+            sources = mutableMapOf(src.id to src),
+        )
+        val vm = ProjectSessionViewModel(
+            repository = sessionRepo,
+            hostRepository = hostRepo,
+            sessionExpiry = SessionExpiry(),
+            recallRepository = recallRepo,
+        )
+        vm.openSession("sess-empty", projectName = "AgentFlow")
+        runCurrent()
+
+        vm.openRecallSearchSheet()
+        runCurrent()
+        vm.editRecallSearchQuery("단위 테스트")
+        vm.submitRecallSearch()
+        runCurrent()
+        vm.inspectRecallSearchHit(vm.state.value.recall.searchHits.single())
+        runCurrent()
+
+        vm.openRecallApproveDialog()
+        assertTrue(vm.state.value.recall.isApproveDialogOpen)
+        assertTrue("Opening approve dialog must not call approveMemory", recallRepo.approveCalls.isEmpty())
+
+        vm.dismissRecallApproveDialog()
+        assertFalse(vm.state.value.recall.isApproveDialogOpen)
+        assertTrue("Cancelling approve dialog must not call approveMemory", recallRepo.approveCalls.isEmpty())
+
+        vm.openRecallApproveDialog()
+        vm.toggleRecallApprovePinned(true)
+        vm.confirmApproveMemory()
+        runCurrent()
+
+        assertEquals(1, recallRepo.approveCalls.size)
+        assertTrue(recallRepo.approveCalls.single().pinned)
+        assertEquals(src.itemId, recallRepo.approveCalls.single().itemId)
+        assertTrue("Approving memory must not attach one-shot quote", vm.state.value.recall.attachedQuotes.isEmpty())
+        assertTrue(vm.state.value.recall.nextSessionMemories.any { it.memoryId == "mem-new" })
+        assertFalse(vm.state.value.recall.isApproveDialogOpen)
+
+        vm.closeSession("sess-empty")
+        runCurrent()
+    }
+
+    @Test
+    fun defaultProjectSessionRepositoryFailsClosedOnRecallArguments() = runTest(testDispatcher) {
+        val plainRepo = object : ProjectSessionRepository {
+            var legacySendCalls = 0
+            override suspend fun loadSession(sessionId: String): Result<ProjectSessionDetail> =
+                Result.failure(UnsupportedOperationException())
+            override suspend fun sendMessage(sessionId: String, text: String, selection: ChatModelOption?): Result<String> {
+                legacySendCalls += 1
+                return Result.success("ok")
+            }
+        }
+        val quoteFailure = plainRepo.sendMessage(
+            sessionId = "sess-1",
+            text = "hi",
+            selection = null,
+            attachments = emptyList(),
+            quoteRefs = listOf(QuoteRef("s", "i", 1L, shaA)),
+            excludeMemoryIds = emptyList(),
+            clientMessageId = null,
+        )
+        assertTrue(quoteFailure.exceptionOrNull() is UnsupportedOperationException)
+
+        val excludeFailure = plainRepo.sendMessage(
+            sessionId = "sess-1",
+            text = "hi",
+            selection = null,
+            attachments = emptyList(),
+            quoteRefs = emptyList(),
+            excludeMemoryIds = listOf("mem-1"),
+            clientMessageId = null,
+        )
+        assertTrue(excludeFailure.exceptionOrNull() is UnsupportedOperationException)
+        assertEquals(0, plainRepo.legacySendCalls)
+    }
+
+    @Test
+    fun closeSessionClearsInFlightRecallFlagsSoReopenIsNotStuck() = runTest(testDispatcher) {
+        val hostRepo = FakeHostRepo(testHost())
+        val sessionRepo = FakeSessionRepo()
+        val src = sampleSource()
+        val gate = CompletableDeferred<Unit>()
+        val recallRepo = FakeRecallRepo(
+            sources = mutableMapOf(src.id to src),
+            fetchSourceGate = gate,
+        )
+        val vm = ProjectSessionViewModel(
+            repository = sessionRepo,
+            hostRepository = hostRepo,
+            sessionExpiry = SessionExpiry(),
+            recallRepository = recallRepo,
+        )
+        vm.openSession("sess-1", projectName = "AgentFlow")
+        runCurrent()
+
+        vm.attachQuoteFromSource(src)
+        vm.editInput("검증 중 닫기")
+        vm.sendMessage()
+        runCurrent()
+        assertTrue(vm.state.value.recall.isVerifyingForSend)
+
+        vm.closeSession("sess-1")
+        assertFalse(vm.state.value.recall.isVerifyingForSend)
+        assertNull(vm.state.value.recall.revokingMemoryId)
+
+        recallRepo.fetchSourceGate = null
+        vm.openSession("sess-1", projectName = "AgentFlow")
+        runCurrent()
+        vm.sendMessage()
+        runCurrent()
+        assertEquals(1, sessionRepo.sentCalls.size)
+
+        vm.closeSession("sess-1")
         runCurrent()
     }
 
@@ -474,13 +620,18 @@ class ProjectSessionRecallViewModelAndUiTest {
     }
 
     @Test
-    fun emptySessionLoadsPlannedMemoriesSupportsExcludeAndFailClosedHostReset() = runTest(testDispatcher) {
-        val hostRepo = FakeHostRepo(testHost())
+    fun emptySessionLoadsPlannedMemoriesSupportsExcludeConfirmRevokeAndNonTautologicalHostReset() = runTest(testDispatcher) {
+        val hostA = testHost(id = "host-1")
+        val hostB = testHost(id = "host-2", baseUrl = "http://127.0.0.1:19391")
+        val hostRepo = FakeHostRepo(hostA)
         val sessionRepo = FakeSessionRepo()
-        val mem = sampleMemory("mem-1")
+        val mem1 = sampleMemory("mem-1")
+        val mem2 = sampleMemory("mem-2")
+        val src = sampleSource()
         val recallRepo = FakeRecallRepo(
-            memories = mutableListOf(mem),
-            plannedMemoryIds = mutableListOf(mem.memoryId),
+            sources = mutableMapOf(src.id to src),
+            memories = mutableListOf(mem1, mem2),
+            plannedMemoryIds = mutableListOf(mem1.memoryId, mem2.memoryId),
         )
         val vm = ProjectSessionViewModel(
             repository = sessionRepo,
@@ -491,10 +642,24 @@ class ProjectSessionRecallViewModelAndUiTest {
         vm.openSession("sess-empty", projectName = "AgentFlow")
         runCurrent()
 
-        assertEquals(listOf("mem-1"), vm.state.value.recall.nextSessionPlan?.memoryIds)
+        assertEquals(listOf("mem-1", "mem-2"), vm.state.value.recall.nextSessionPlan?.memoryIds)
+        assertEquals(2, vm.state.value.recall.nextSessionMemories.size)
+
+        vm.requestRevokeNextSessionMemory(mem2)
+        assertEquals(mem2, vm.state.value.recall.pendingRevokeMemory)
+        assertTrue("Requesting revoke on session card must wait for confirmation", recallRepo.revokeCalls.isEmpty())
+        vm.dismissRevokeNextSessionMemoryDialog()
+        assertNull(vm.state.value.recall.pendingRevokeMemory)
+        assertTrue(recallRepo.revokeCalls.isEmpty())
+
+        vm.requestRevokeNextSessionMemory(mem2)
+        vm.confirmRevokeNextSessionMemory()
+        runCurrent()
+        assertEquals(listOf("mem-2"), recallRepo.revokeCalls)
+        assertNull(vm.state.value.recall.pendingRevokeMemory)
+
         vm.toggleExcludeMemoryForSend("mem-1")
         assertEquals(setOf("mem-1"), vm.state.value.recall.excludedMemoryIds)
-
         vm.editInput("이번 요청에서는 mem-1 제외")
         vm.sendMessage()
         runCurrent()
@@ -502,6 +667,25 @@ class ProjectSessionRecallViewModelAndUiTest {
         assertEquals(1, sessionRepo.sentCalls.size)
         assertEquals(listOf("mem-1"), sessionRepo.sentCalls.single().excludeMemoryIds)
         assertTrue(vm.state.value.recall.excludedMemoryIds.isEmpty())
+
+        vm.attachQuoteFromSource(src)
+        assertTrue(vm.state.value.recall.attachedQuotes.isNotEmpty())
+        assertTrue(vm.state.value.recall.nextSessionMemories.isNotEmpty())
+
+        hostRepo.activeProfile.value = hostB
+        vm.editInput("다른 호스트로 전환 뒤 전송 시도")
+        vm.sendMessage()
+        runCurrent()
+        assertEquals(1, sessionRepo.sentCalls.size)
+        assertEquals(ConversationRecallBlockReason.HostContextChanged, vm.state.value.recall.sendBlockReason)
+        assertTrue(vm.state.value.recall.attachedQuotes.isEmpty())
+
+        hostRepo.activeProfile.value = hostA
+        vm.openSession("sess-empty-2", projectName = "AgentFlow")
+        runCurrent()
+        vm.attachQuoteFromSource(src)
+        assertTrue(vm.state.value.recall.attachedQuotes.isNotEmpty())
+        assertTrue(vm.state.value.recall.nextSessionMemories.isNotEmpty())
 
         vm.resetConnection()
         assertTrue(vm.state.value.recall.attachedQuotes.isEmpty())
@@ -576,22 +760,32 @@ class ProjectSessionRecallViewModelAndUiTest {
         assertEquals(src.text, vm.state.value.verifiedSourceByMemoryId[mem.memoryId]?.text)
 
         vm.requestRevoke(mem)
+        assertEquals(mem, vm.state.value.pendingRevokeMemory)
+        assertTrue("requestRevoke must not execute before confirmation", recallRepo.revokeCalls.isEmpty())
+        vm.dismissRevokeDialog()
+        assertNull(vm.state.value.pendingRevokeMemory)
+        assertTrue("dismissRevokeDialog must not execute revoke", recallRepo.revokeCalls.isEmpty())
+
+        vm.requestRevoke(mem)
+        assertEquals(mem, vm.state.value.pendingRevokeMemory)
         vm.confirmRevoke()
         runCurrent()
         assertEquals(listOf("mem-1"), recallRepo.revokeCalls)
         assertEquals(RecallMemoryStatus.REVOKED, vm.state.value.memories.single().status)
 
+        val capGate = CompletableDeferred<Unit>()
+        recallRepo.loadCapabilitiesGate = capGate
         hostRepo.activeProfile.value = hostB
-        recallRepo.memories.clear()
-        recallRepo.auditEntries.clear()
         vm.syncHost(hostB, defaultProjectId = "proj-2")
+        assertTrue("Host switch must immediately clear prior host memories before reload completes", vm.state.value.memories.isEmpty())
+        assertTrue("Host switch must immediately clear prior verified sources", vm.state.value.verifiedSourceByMemoryId.isEmpty())
+        assertTrue("Host switch must immediately clear prior audit entries", vm.state.value.auditEntries.isEmpty())
+        capGate.complete(Unit)
         runCurrent()
-        assertTrue(vm.state.value.memories.isEmpty())
-        assertTrue(vm.state.value.verifiedSourceByMemoryId.isEmpty())
     }
 
     @Test
-    fun projectSessionScreenDisablesQuoteRemovalWhileVerifyingAndShowsReadonlyReason() {
+    fun projectSessionScreenDisablesQuoteRemovalWhileVerifying() {
         val src = sampleSource()
         val draft = AttachedQuoteDraft.fromSource(src, hostId = "host-1")
         val verifyingState = ProjectSessionUiState(
@@ -626,6 +820,118 @@ class ProjectSessionRecallViewModelAndUiTest {
         composeRule.onNodeWithTag("recall-verifying-banner").assertIsDisplayed()
         composeRule.onNodeWithTag("recall-quote-chip-${src.itemId}").assertIsDisplayed()
         composeRule.onNodeWithTag("recall-remove-quote-${src.itemId}").assertIsNotEnabled()
+    }
+
+    @Test
+    fun projectSessionReadonlyDisablesRecallMutationsAndDisplaysKoreanReasons() {
+        val src = sampleSource()
+        val mem = sampleMemory("mem-1")
+        val readonlyState = ProjectSessionUiState(
+            sessionId = "sess-1",
+            projectName = "AgentFlow",
+            session = ProjectSessionSummary("sess-1", "proj-1", "테스트", "idle"),
+            recall = ProjectSessionRecallUiState(
+                capabilities = ConversationRecallCapabilities.ALL_AVAILABLE,
+                isSearchSheetOpen = true,
+                inspectedSource = src,
+                nextSessionMemories = persistentListOf(mem),
+                nextSessionPlan = RecallNextSessionPlan(listOf(mem.memoryId), emptyList(), 128),
+            ),
+        )
+        composeRule.setContent {
+            AgentFlowTheme {
+                Box(modifier = Modifier.width(360.dp).height(800.dp)) {
+                    ProjectSessionScreen(
+                        state = readonlyState,
+                        scope = MobileScope.MOBILE_READONLY.wire,
+                        estopActive = false,
+                        hostMode = HostMode.NORMAL,
+                        onEditInput = {},
+                        onSendMessage = {},
+                        onLoadModels = { Result.success(emptyList()) },
+                        onSelectModel = {},
+                        onRetry = {},
+                        onBack = {},
+                        recallActions = ProjectSessionRecallActions(),
+                    )
+                }
+            }
+        }
+        composeRule.onNodeWithTag("recall-source-verbatim-text").assertIsDisplayed()
+        composeRule.onNodeWithTag("recall-action-quote-once").assertIsNotEnabled()
+        composeRule.onNodeWithTag("recall-action-approve-memory").assertIsNotEnabled()
+        composeRule.onNodeWithTag("recall-quote-disabled-reason").assertIsDisplayed()
+        composeRule.onNodeWithTag("recall-approve-disabled-reason").assertIsDisplayed()
+    }
+
+    @Test
+    fun sessionCardShowsReadonlyReasonAndRevokeConfirmationDialog() {
+        val mem = sampleMemory("mem-1")
+        var confirmed = false
+        val stateWithDialog = ProjectSessionUiState(
+            sessionId = "sess-1",
+            projectName = "AgentFlow",
+            session = ProjectSessionSummary("sess-1", "proj-1", "테스트", "idle"),
+            recall = ProjectSessionRecallUiState(
+                capabilities = ConversationRecallCapabilities.ALL_AVAILABLE,
+                nextSessionMemories = persistentListOf(mem),
+                nextSessionPlan = RecallNextSessionPlan(listOf(mem.memoryId), emptyList(), 128),
+                pendingRevokeMemory = mem,
+            ),
+        )
+        composeRule.setContent {
+            AgentFlowTheme {
+                Box(modifier = Modifier.width(360.dp).height(800.dp)) {
+                    ProjectSessionScreen(
+                        state = stateWithDialog,
+                        scope = MobileScope.MOBILE_READONLY.wire,
+                        estopActive = false,
+                        hostMode = HostMode.NORMAL,
+                        onEditInput = {},
+                        onSendMessage = {},
+                        onLoadModels = { Result.success(emptyList()) },
+                        onSelectModel = {},
+                        onRetry = {},
+                        onBack = {},
+                        recallActions = ProjectSessionRecallActions(onConfirmRevokeMemory = { confirmed = true }),
+                    )
+                }
+            }
+        }
+        composeRule.onNodeWithTag("recall-session-revoke-dialog").assertIsDisplayed()
+        composeRule.onNodeWithTag("recall-session-revoke-confirm").assertIsEnabled().performClick()
+        assertTrue(confirmed)
+        composeRule.onNode(hasScrollAction()).performScrollToNode(hasTestTag("recall-next-session-readonly-notice"))
+        composeRule.onNodeWithTag("recall-next-session-readonly-notice").assertIsDisplayed()
+        composeRule.onNodeWithTag("recall-exclude-toggle-mem-1").assertIsNotEnabled()
+        composeRule.onNodeWithTag("recall-quick-revoke-mem-1").assertIsNotEnabled()
+    }
+
+    @Test
+    fun approvedMemoriesScreenReadonlyShowsListWithDisabledRevokeAndKoreanReason() {
+        val mem = sampleMemory("mem-1")
+        composeRule.setContent {
+            AgentFlowTheme {
+                ApprovedMemoriesScreen(
+                    state = ApprovedMemoriesUiState(
+                        hostKey = "host-1",
+                        selectedProjectId = "proj-1",
+                        capabilities = ConversationRecallCapabilities.ALL_AVAILABLE,
+                        memories = persistentListOf(mem),
+                    ),
+                    host = testHost(scope = MobileScope.MOBILE_READONLY.wire),
+                    projects = emptyList(),
+                    writable = false,
+                    actions = ApprovedMemoriesActions(),
+                    onBack = {},
+                    onOpenPairing = {},
+                )
+            }
+        }
+        composeRule.onNodeWithTag("approved-memories-readonly-notice").assertIsDisplayed()
+        composeRule.onNode(hasScrollAction()).performScrollToNode(hasTestTag("approved-memory-card-mem-1"))
+        composeRule.onNodeWithTag("approved-memory-revoke-mem-1").assertIsNotEnabled()
+        composeRule.onNodeWithTag("approved-memory-revoke-disabled-reason-mem-1").assertIsDisplayed()
     }
 
     @Test

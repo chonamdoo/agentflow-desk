@@ -32,18 +32,20 @@ class ConversationRecallPolicyTest {
     }
 
     @Test
-    fun canonicalizeQuoteRefsDeduplicatesDropsInvalidAndCapsAtEight() {
-        val refs = (1..10).map { i ->
-            QuoteRef("sess-$i", "item-$i", 1L, validShaA)
-        } + listOf(
+    fun canonicalizeQuoteRefsDeduplicatesDropsInvalidBeforeCapAndCapsAtEight() {
+        val refs = listOf(
             QuoteRef("sess-1", "item-1", 1L, validShaA),
-            QuoteRef("sess-bad", "item-bad", 0L, validShaA),
-            QuoteRef("sess-bad2", "item-bad2", 1L, "not-a-sha"),
-        )
+            QuoteRef("sess-1", "item-1", 2L, validShaB),
+            QuoteRef("sess-bad-rev", "item-bad-rev", 0L, validShaA),
+            QuoteRef("sess-bad-sha", "item-bad-sha", 1L, "not-a-sha"),
+        ) + (2..10).map { i ->
+            QuoteRef("sess-$i", "item-$i", 1L, validShaA)
+        }
         val canonical = ConversationRecallPolicy.canonicalizeQuoteRefs(refs)
         assertEquals(ConversationRecallContract.MAX_QUOTE_REFS, canonical.size)
-        assertEquals("sess-1", canonical.first().sessionId)
-        assertEquals("sess-8", canonical.last().sessionId)
+        assertEquals((1..8).map { "sess-$it" }, canonical.map { it.sessionId })
+        assertEquals(1L, canonical.first().contentRevision)
+        assertEquals(validShaA, canonical.first().contentSha256)
     }
 
     @Test

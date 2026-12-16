@@ -83,6 +83,9 @@ class ProjectSessionRecallRealServerE2eTest {
 
         verifySnapshotCapabilitiesSchema(baseUrl, adminToken)
         val seededSourceText = verifySeededOwnerSourceSchema(baseUrl, adminToken, seedSessionId, seedItemId)
+        val baselineAuditIds = readAuditEntries(baseUrl, adminToken)
+            .mapNotNull { it["auditId"]?.jsonPrimitive?.contentOrNull }
+            .toSet()
         val initialLedgerCount = readSessionItemCount(baseUrl, adminToken, sessionId)
 
         val intent = Intent(Intent.ACTION_VIEW, Uri.parse(pairUri), instrumentation.targetContext, MainActivity::class.java)
@@ -147,7 +150,13 @@ class ProjectSessionRecallRealServerE2eTest {
                 initialLedgerCount,
                 readSessionItemCount(baseUrl, adminToken, sessionId),
             )
-            verifyAuditContainsOnlyIdentifiers(baseUrl, adminToken)
+            verifyNewUiAuditEntryIsIdentifierOnly(
+                baseUrl = baseUrl,
+                token = adminToken,
+                baselineAuditIds = baselineAuditIds,
+                expectedItemId = seedItemId,
+                forbiddenTexts = listOf(seededSourceText, seedQuery),
+            )
         }
         assertTrue("Recall E2E journey exceeded 60s", SystemClock.elapsedRealtime() <= deadlineMs)
     }
@@ -220,20 +229,58 @@ class ProjectSessionRecallRealServerE2eTest {
         return items.size
     }
 
-    private fun verifyAuditContainsOnlyIdentifiers(baseUrl: String, token: String) {
-        val (code, root) = httpGetJson("$baseUrl/api/recall/audit?limit=20", token)
+    private fun readAuditEntries(baseUrl: String, token: String): List<JsonObject> {
+        val (code, root) = httpGetJson("$baseUrl/api/recall/audit?limit=50", token)
         assertEquals("GET /api/recall/audit must return 200", 200, code)
         val items = root["items"] as? JsonArray
             ?: error("Missing 'items' array in GET /api/recall/audit")
-        assertTrue("Expected at least one recall audit entry after source read", items.isNotEmpty())
-        items.forEach { element ->
-            val obj = element.jsonObject
+        return items.map { it.jsonObject }
+    }
+
+    private fun verifyNewUiAuditEntryIsIdentifierOnly(
+        baseUrl: String,
+        token: String,
+        baselineAuditIds: Set<String>,
+        expectedItemId: String,
+        forbiddenTexts: List<String>,
+    ) {
+        val allowedKeys = setOf(
+            "auditId",
+            "actor",
+            "action",
+            "sourceSessionId",
+            "sourceItemId",
+            "memoryId",
+            "targetSessionId",
+            "clientMessageId",
+            "at",
+            "decision",
+            "reasonCode",
+        )
+        val entries = readAuditEntries(baseUrl, token)
+        val newEntries = entries.filter { entry ->
+            val id = entry["auditId"]?.jsonPrimitive?.contentOrNull.orEmpty()
+            id.isNotEmpty() && id !in baselineAuditIds
+        }
+        assertTrue(
+            "Expected at least one NEW source_read audit entry created by the UI for item $expectedItemId",
+            newEntries.any { entry ->
+                entry["action"]?.jsonPrimitive?.contentOrNull == "source_read" &&
+                    entry["sourceItemId"]?.jsonPrimitive?.contentOrNull == expectedItemId
+            },
+        )
+        entries.forEach { obj ->
+            val unexpectedKeys = obj.keys - allowedKeys
+            assertTrue("Audit entry contains disallowed keys: $unexpectedKeys", unexpectedKeys.isEmpty())
             assertTrue("Audit entry must include auditId", !obj["auditId"]?.jsonPrimitive?.contentOrNull.isNullOrBlank())
             assertTrue("Audit entry must include action", !obj["action"]?.jsonPrimitive?.contentOrNull.isNullOrBlank())
             assertTrue("Audit entry must include decision", !obj["decision"]?.jsonPrimitive?.contentOrNull.isNullOrBlank())
-            assertFalse("Audit entry must never include raw 'text'", obj.containsKey("text"))
-            assertFalse("Audit entry must never include raw 'snippet'", obj.containsKey("snippet"))
-            assertFalse("Audit entry must never include raw 'content'", obj.containsKey("content"))
+            obj.values.forEach { value ->
+                val raw = value.toString()
+                forbiddenTexts.filter { it.isNotEmpty() }.forEach { forbidden ->
+                    assertFalse("Audit entry value must never contain raw text or query", raw.contains(forbidden))
+                }
+            }
         }
     }
 
