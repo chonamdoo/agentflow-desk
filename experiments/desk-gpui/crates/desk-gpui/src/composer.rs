@@ -1974,13 +1974,16 @@ impl ComposerLayout {
     }
     pub fn context(
         self,
-        percent: Option<f32>,
+        display: &crate::thread_pane::SessionContextDisplayModel,
         expanded: bool,
         palette: &'static ThemePalette,
         toggle: ContextToggleBounds,
         can_configure: bool,
     ) -> Stateful<Div> {
-        let percent = percent.filter(|p| p.is_finite()).map(|p| p.clamp(0., 100.));
+        let percent = display
+            .used_percent_clamped
+            .filter(|p| p.is_finite())
+            .map(|p| p.clamp(0., 100.));
         let ring = gpui::canvas(
             |_, _, _| (),
             move |bounds, _, window, _| {
@@ -2040,14 +2043,29 @@ impl ComposerLayout {
             .hover(|s| s.bg(rgb(palette.s2)))
             .when(expanded, |d| d.bg(rgb(palette.s3)))
             .tooltip(crate::bots_pane::build_room_hint_tooltip(
-                if can_configure {
+                if display.stale {
+                    "갱신 실패 · 이전 사용량"
+                } else if can_configure {
                     "컨텍스트 사용량 및 압축 설정"
                 } else {
                     "컨텍스트 사용량"
                 },
                 palette,
             ))
-            .child(ring)
+            .child(
+                div()
+                    .relative()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .size(px(component_size::ICON_LG))
+                    .child(div().absolute().inset_0().child(ring))
+                    .children(
+                        display
+                            .meter_mark()
+                            .filter(|_| display.stale || !self.percent),
+                    ),
+            )
             .when(self.percent, |d| {
                 d.child(percent.map_or_else(|| "—".to_owned(), |p| format!("{p:.0}%")))
             })

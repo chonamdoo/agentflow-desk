@@ -7,6 +7,7 @@ import com.agentflow.mobile.core.model.TailscaleTransportKind
 import com.agentflow.mobile.core.network.di.NetworkModule
 import com.agentflow.mobile.core.network.interceptor.ActiveHostRegistry
 import com.agentflow.mobile.core.network.interceptor.DynamicHostInterceptor
+import com.agentflow.mobile.domain.repository.UnauthorizedSessionException
 import kotlinx.serialization.json.jsonObject
 import okhttp3.mockwebserver.MockResponse
 import okhttp3.mockwebserver.MockWebServer
@@ -46,16 +47,67 @@ class HostFeatureRepositoriesTest {
     @Test
     fun contextUsageRejectsOtherSessionAndAcceptsNextMatchingResponse() = runTest {
         MockWebServer().use { server ->
-            val registry = ActiveHostRegistry().apply { update(server.url("/").toString().trimEnd('/'), "test-token") }
+            val hosts = FakeHostRepository()
+            val host = requireNotNull(hosts.activeProfile.value).copy(baseUrl = server.url("/").toString().trimEnd('/'))
+            hosts.activeProfile.value = host
+            val registry = ActiveHostRegistry().apply { update(host.baseUrl, "test-token", host.id, host.pairedAtEpochMs) }
             val client = NetworkModule.provideOkHttpClient(DynamicHostInterceptor(registry))
             val api = NetworkModule.provideApiService(NetworkModule.provideRetrofit(client, NetworkModule.provideJson()))
-            val repo = UsageRepositoryImpl(FakeHostRepository(), api)
-            server.enqueue(MockResponse().setBody("""{"sessionId":"bot:42","contextUsage":{"usageStatus":"observed","usedPercent":99}}"""))
-            server.enqueue(MockResponse().setBody("""{"sessionId":"room:42","contextUsage":null}"""))
-            server.enqueue(MockResponse().setBody("""{"sessionId":"room:42","contextUsage":{"usageStatus":"observed","usedPercent":41}}"""))
-            assertTrue(repo.sessionUsage("room:42").isFailure)
-            assertTrue(repo.sessionUsage("room:42").isFailure)
-            assertEquals(41.0, repo.sessionUsage("room:42").getOrThrow().percent)
+            val repo = UsageRepositoryImpl(hosts, api, registry)
+            for (invalid in listOf(
+                """{"sessionId":"bot:42","contextUsage":{"usageStatus":"observed","usedTokens":99,"usedPercent":99}}""",
+                """{"sessionId":"room:42","contextUsage":null}""",
+                """{"sessionId":"room:42","contextUsage":{"usageStatus":"unavailable"}}""",
+                """{"sessionId":"room:42","contextUsage":{"usageStatus":"unknown","usedTokens":0}}""",
+                """{"sessionId":"room:42","contextUsage":{"usageStatus":"observed","contextWindowTokens":200000}}""",
+                """{"sessionId":"room:42","contextUsage":{"usageStatus":"observed","usedPercent":41}}""",
+            )) {
+                server.enqueue(MockResponse().setBody(invalid))
+                assertTrue(repo.sessionUsage(host, "room:42").isFailure)
+            }
+            server.enqueue(MockResponse().setBody("""{"sessionId":"room:42","contextUsage":{"usageStatus":"unknown","contextWindowTokens":200000}}"""))
+            server.enqueue(MockResponse().setBody("""{"sessionId":"room:42","contextUsage":{"usageStatus":"observed","usedTokens":0,"usedPercent":0}}"""))
+            server.enqueue(MockResponse().setBody("""{"sessionId":"room:42","contextUsage":{"usageStatus":"observed","usedTokens":41,"usedPercent":41}}"""))
+            val unknown = repo.sessionUsage(host, "room:42").getOrThrow()
+            assertNull(unknown.percent)
+            assertEquals(200000L, unknown.capacity)
+            val zero = repo.sessionUsage(host, "room:42").getOrThrow()
+            assertEquals(0L, zero.used)
+            assertEquals(0.0, zero.percent)
+            assertEquals(41.0, repo.sessionUsage(host, "room:42").getOrThrow().percent)
+            val request = server.takeRequest()
+            assertEquals("/api/usage/sessions/room:42", request.path)
+            assertEquals("Bearer test-token", request.getHeader("Authorization"))
+            server.enqueue(MockResponse().setResponseCode(401))
+            assertTrue(repo.sessionUsage(host, "room:42").exceptionOrNull() is UnauthorizedSessionException)
+            assertTrue(registry.snapshot()?.isRevoked == true)
+        }
+    }
+
+    @Test
+    fun contextUsageRejectsChangedEndpointWithSameHostAndSessionIds() = runTest {
+        MockWebServer().use { first ->
+            MockWebServer().use { second ->
+                val hosts = FakeHostRepository()
+                val host = requireNotNull(hosts.activeProfile.value).copy(baseUrl = first.url("/").toString().trimEnd('/'))
+                val next = host.copy(baseUrl = second.url("/").toString().trimEnd('/'))
+                hosts.activeProfile.value = host
+                val registry = ActiveHostRegistry().apply { update(host.baseUrl, "test-token", host.id, host.pairedAtEpochMs) }
+                val client = NetworkModule.provideOkHttpClient(DynamicHostInterceptor(registry))
+                val api = NetworkModule.provideApiService(NetworkModule.provideRetrofit(client, NetworkModule.provideJson()))
+                val repo = UsageRepositoryImpl(hosts, api, registry)
+                first.enqueue(MockResponse().setBody("""{"sessionId":"bot:42","contextUsage":{"usageStatus":"observed","usedTokens":4}}"""))
+                second.enqueue(MockResponse().setBody("""{"sessionId":"bot:42","contextUsage":{"usageStatus":"observed","usedTokens":17}}"""))
+                assertEquals(4L, repo.sessionUsage(host, "bot:42").getOrThrow().used)
+                registry.update(next.baseUrl, "test-token", next.id, next.pairedAtEpochMs)
+                assertTrue(repo.sessionUsage(host, "bot:42").isFailure)
+                assertTrue(repo.sessionUsage(next, "bot:42").isFailure)
+                hosts.activeProfile.value = next
+                assertTrue(repo.sessionUsage(host, "bot:42").isFailure)
+                assertEquals(0, second.requestCount)
+                assertEquals(17L, repo.sessionUsage(next, "bot:42").getOrThrow().used)
+                assertEquals(1, second.requestCount)
+            }
         }
     }
 

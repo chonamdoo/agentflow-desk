@@ -2725,6 +2725,9 @@ impl ThreadPane {
             changed = true;
         }
         if self.session_context_usage != context_usage {
+            if context_usage.is_none() {
+                self.context_panel_expanded = false;
+            }
             self.session_context_usage = context_usage;
             changed = true;
         }
@@ -5666,7 +5669,9 @@ impl gpui::Element for ComposerInputHook {
 
         self.pane.update(cx, |pane, cx| {
             let old = crate::composer::ComposerLayout::from_input(pane.composer_bounds);
-            if old != crate::composer::ComposerLayout::from_input(Some(bounds)) {
+            if old != crate::composer::ComposerLayout::from_input(Some(bounds))
+                || (pane.context_panel_expanded && pane.composer_bounds != Some(bounds))
+            {
                 cx.notify();
             }
             pane.composer_bounds = Some(bounds);
@@ -7655,10 +7660,10 @@ impl Render for ThreadPane {
                             )
                             .when(!self.new_task_draft && self.session_id.is_some(), |d| {
                                 d.when_some(self.session_context_usage.as_ref(), |d, usage| {
-                                    let pct = build_session_context_display(usage).used_percent_clamped;
+                                    let display = build_session_context_display(usage).with_freshness(self.session_usage_stale);
                                     let toggle = self.context_toggle_bounds.clone();
                                     d.child(
-                                        layout.context(pct, self.context_panel_expanded, palette, toggle, true)
+                                        layout.context(&display, self.context_panel_expanded, palette, toggle, true)
                                             .on_click(cx.listener(|this, _, _, cx| {
                                                 this.close_model_picker(cx);
                                                 this.context_panel_expanded = !this.context_panel_expanded;
@@ -10466,6 +10471,7 @@ pub fn should_show_compact_suggestion_for_context(
 pub struct SessionContextDisplayModel {
     pub model_label: Option<String>,
     pub is_observed: bool,
+    pub stale: bool,
     pub usage_summary: String,
     pub used_percent_clamped: Option<f32>,
     pub owner_label: &'static str,
@@ -10477,7 +10483,18 @@ pub struct SessionContextDisplayModel {
 }
 
 impl SessionContextDisplayModel {
+    pub(crate) fn meter_mark(&self) -> Option<&'static str> {
+        if self.stale {
+            Some("!")
+        } else if !self.is_observed {
+            Some("–")
+        } else {
+            None
+        }
+    }
+
     pub(crate) fn with_freshness(mut self, stale: bool) -> Self {
+        self.stale = stale;
         if stale {
             self.usage_summary = format!("갱신 실패 · 이전 사용량\n{}", self.usage_summary);
         }
@@ -10587,6 +10604,7 @@ pub fn build_session_context_display(
             .filter(|m| !m.is_empty())
             .map(ToString::to_string),
         is_observed,
+        stale: false,
         usage_summary,
         used_percent_clamped,
         owner_label,
@@ -12697,6 +12715,14 @@ mod tests {
         };
         let d_zero = build_session_context_display(&observed_zero);
         assert!(d_zero.is_observed);
+        assert_eq!(d_unknown.meter_mark(), Some("–"));
+        assert_eq!(
+            build_session_context_display(&observed_zero)
+                .with_freshness(true)
+                .meter_mark(),
+            Some("!")
+        );
+        assert_eq!(d_zero.meter_mark(), None);
         assert_eq!(d_zero.usage_summary, "0 / 1.0M · 잔량 1.0M · 0%");
         assert_eq!(d_zero.used_percent_clamped, Some(0.0));
         assert_eq!(d_zero.owner_label, "세션");

@@ -1689,7 +1689,7 @@ impl gpui::Element for SearchQueryInputHook {
     ) -> (gpui::LayoutId, Self::RequestLayoutState) {
         let mut style = gpui::Style::default();
         style.size.width = gpui::relative(1.0).into();
-        style.size.height = px(space::S7U).into();
+        style.size.height = px(component_size::COMPACT_FIELD_HEIGHT).into();
         (window.request_layout(style, [], cx), ())
     }
 

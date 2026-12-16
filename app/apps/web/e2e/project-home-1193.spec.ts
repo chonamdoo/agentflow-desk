@@ -63,9 +63,13 @@ async function touchBox(button: Locator) {
 
 async function openConversation(page: Page, url: string, sessionId: string) {
   const [response] = await Promise.all([
-    page.waitForResponse(
-      (res) => new URL(res.url()).pathname === `/api/usage/sessions/${sessionId}`,
-    ),
+    page.waitForResponse((res) => {
+      const endpoint = new URL(res.url());
+      return (
+        endpoint.origin === new URL(url).origin &&
+        endpoint.pathname === `/api/usage/sessions/${sessionId}`
+      );
+    }),
     page.goto(url),
   ]);
   expect(response.status()).toBe(200);

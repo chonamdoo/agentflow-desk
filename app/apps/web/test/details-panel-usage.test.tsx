@@ -388,6 +388,15 @@ describe("DetailsPanel context window (§12.6: cost sources are labelled honestl
       await contextWindow("— / 200K tokens");
       expect(meter.title).not.toContain("Previous usage");
       expect(screen.queryByText(/Showing the last reported context usage/)).toBeNull();
+      read.mockResolvedValue({ ...initial, contextUsage: undefined });
+      await act(() => queryClient.refetchQueries({ queryKey: usageKeys.session(sessionId) }));
+      await screen.findByText("Showing the last reported context usage.");
+      expect(meter.title).toContain("Previous usage");
+      await contextWindow("— / 200K tokens");
+      read.mockResolvedValue(initial);
+      await act(() => queryClient.refetchQueries({ queryKey: usageKeys.session(sessionId) }));
+      await waitFor(() => expect(meter.title).not.toContain("Previous usage"));
+      expect(screen.getByTestId("context-window-reading").textContent).toContain("75%");
     },
   );
 

@@ -429,7 +429,7 @@ final class AppUpdateAndComposerTests: XCTestCase {
             )
             XCTAssertFalse(room.id.isEmpty)
             for sessionID in ["room:\(room.id)", "bot:room-release-check"] {
-                let usage = try await liveRepo.fetchContextUsage(sessionID: sessionID)
+                let usage = try await liveRepo.fetchContextUsage(for: ComposerUsageScope(profile: profile, sessionID: sessionID))
                 XCTAssertNotNil(usage, "Usage session id mismatch: \(sessionID)")
             }
 
@@ -691,7 +691,7 @@ final class AppUpdateAndComposerTests: XCTestCase {
         let decoder = JSONDecoder()
         let unknown = try decoder.decode(ComposerUsage.self, from: Data(#"{"usageStatus":"unknown","usedPercent":0}"#.utf8))
         XCTAssertNil(unknown.percent)
-        let zero = try decoder.decode(ComposerUsage.self, from: Data(#"{"usageStatus":"observed","usedPercent":0}"#.utf8))
+        let zero = try decoder.decode(ComposerUsage.self, from: Data(#"{"usageStatus":"observed","usedTokens":0,"usedPercent":0}"#.utf8))
         XCTAssertEqual(zero.percent, 0)
     }
 

@@ -158,7 +158,7 @@ export function useSessionUsage(sessionId: string | undefined) {
       if (current.sessionId !== sessionId) throw new Error("session_usage_id_mismatch");
       if (current.contextUsage != null) return current;
       const previous = client.getQueryData<SessionUsage>(queryKey);
-      if (previous?.sessionId !== sessionId || previous?.contextUsage?.usageStatus !== "observed") {
+      if (previous?.sessionId !== sessionId || previous?.contextUsage == null) {
         return current;
       }
       return { ...current, contextUsage: previous.contextUsage, contextStale: true };

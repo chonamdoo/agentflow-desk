@@ -1,27 +1,13 @@
 import AgentFlowDomain
 import Foundation
 
-struct ComposerUsageScope: Hashable, Sendable {
-    let hostID: String
-    let baseURL: URL
-    let environmentID: String?
-    let sessionID: String
-
-    init(profile: RemoteHostProfile, sessionID: String) {
-        hostID = profile.id
-        baseURL = profile.baseURL
-        environmentID = profile.environmentId
-        self.sessionID = sessionID
-    }
-}
-
 struct ComposerUsageState {
     struct Request: Equatable, Sendable {
         let scope: ComposerUsageScope
         fileprivate let id = UUID()
 
         func load(using repository: any ComposerUsageRepository) async -> ComposerUsage? {
-            try? await repository.fetchContextUsage(sessionID: scope.sessionID)
+            try? await repository.fetchContextUsage(for: scope)
         }
     }
 

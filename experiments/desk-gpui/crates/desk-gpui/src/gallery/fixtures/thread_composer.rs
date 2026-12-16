@@ -12,6 +12,10 @@ use crate::thread_pane::chat_send::{SendFailure, SendIntent};
 const SOURCES: &[&str] = &["thread_pane.rs", "send_recovery.rs", "slash_commands.rs"];
 const SESSION_ID: &str = "session-demo";
 
+fn expected_composer_actions() -> Vec<String> {
+    super::sv(&["svg-button:thread-attach-btn", "svg-button:thread-send-btn"])
+}
+
 pub const ENTRIES: &[GalleryEntry] = &[
     GalleryEntry {
         screen: ScreenId::ThreadComposer,
@@ -21,7 +25,7 @@ pub const ENTRIES: &[GalleryEntry] = &[
         viewports: ViewportSet::DEFAULT,
         themes: ThemeSet::DEFAULT,
         sources: SOURCES,
-        expect: None,
+        expect: Some(expected_composer_actions),
         min_nodes: None,
     },
     GalleryEntry {
@@ -32,7 +36,7 @@ pub const ENTRIES: &[GalleryEntry] = &[
         viewports: ViewportSet::DEFAULT,
         themes: ThemeSet::DEFAULT,
         sources: SOURCES,
-        expect: None,
+        expect: Some(expected_composer_actions),
         min_nodes: None,
     },
     GalleryEntry {
@@ -43,7 +47,7 @@ pub const ENTRIES: &[GalleryEntry] = &[
         viewports: ViewportSet::DEFAULT,
         themes: ThemeSet::DEFAULT,
         sources: SOURCES,
-        expect: None,
+        expect: Some(expected_composer_actions),
         min_nodes: None,
     },
 ];

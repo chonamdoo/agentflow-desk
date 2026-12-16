@@ -5075,7 +5075,7 @@ impl BotsPane {
         Some(
             layout
                 .context(
-                    display.used_percent_clamped,
+                    &display,
                     expanded,
                     palette,
                     self.context_toggle_bounds.clone(),
@@ -8742,7 +8742,9 @@ impl gpui::Element for BotsComposerInputHook {
 
         self.pane.update(cx, |pane, cx| {
             let old = crate::composer::ComposerLayout::from_input(pane.composer_bounds);
-            if old != crate::composer::ComposerLayout::from_input(Some(bounds)) {
+            if old != crate::composer::ComposerLayout::from_input(Some(bounds))
+                || (pane.context_panel_for.is_some() && pane.composer_bounds != Some(bounds))
+            {
                 cx.notify();
             }
             pane.composer_bounds = Some(bounds);
@@ -9218,7 +9220,9 @@ impl Render for BotsPane {
         }
 
         root = root.child(body);
-        if self.context_panel_for != self.usage_id() {
+        if self.context_panel_for.is_some()
+            && (self.context_panel_for != self.usage_id() || self.usage_display().is_none())
+        {
             self.context_panel_for = None;
         }
         if self.context_panel_for.is_some()

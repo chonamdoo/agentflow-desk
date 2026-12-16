@@ -161,6 +161,7 @@ import {
   type BotResultChecklistResult,
   type BotRoomMessageRow,
   type BotRunSummaryRow,
+  type BotUpload,
   type BotWriteMode,
   type CommitRoomCardPayload,
   type CommitRoomCardResult,
@@ -422,6 +423,7 @@ export interface BotWorkspaceProps {
     prompt: string,
     projectId?: string,
     materialRef?: MaterialRef,
+    upload?: BotUpload,
   ) => unknown;
   readonly onToggleRoutine?: (botId: string, routineId: string, paused: boolean) => void;
   readonly onOpenCreateBot?: () => void;
@@ -622,6 +624,26 @@ function subscribeBotConnectivity(notify: () => void) {
     window.removeEventListener("online", notify);
     window.removeEventListener("offline", notify);
   };
+}
+
+const uploadRequests = new WeakMap<
+  readonly ComposerAttachment[],
+  { key: string; clientMessageId: string }
+>();
+
+function prepareBotUpload(
+  files: readonly ComposerAttachment[],
+  botId: string,
+  text: string,
+  material?: MaterialRef,
+): BotUpload {
+  const key = JSON.stringify([botId, text, material]);
+  let request = uploadRequests.get(files);
+  if (request?.key !== key) {
+    request = { key, clientMessageId: roomRequestId() };
+    uploadRequests.set(files, request);
+  }
+  return { clientMessageId: request.clientMessageId, attachments: toInputAttachments([...files]) };
 }
 
 function canEditBotPrompt(epoch: number) {
@@ -1133,6 +1155,9 @@ export function BotWorkspace({
   const runPromptRef = useRef<HTMLTextAreaElement>(null);
   const roomPromptRef = useRef<HTMLTextAreaElement>(null);
   const roomPromptRevision = useRef(0);
+  const botFileInputRef = useRef<HTMLInputElement>(null);
+  const readingBotFiles = useRef(false);
+  const [botFilesBusy, setBotFilesBusy] = useState(false);
   const roomFileInputRef = useRef<HTMLInputElement>(null);
   const roomReplyTriggerRef = useRef<HTMLButtonElement>(null);
   const botRunsListRef = useRef<HTMLDivElement>(null);
@@ -1327,6 +1352,8 @@ export function BotWorkspace({
     return key ? state.entries[key] : undefined;
   });
   const runPrompt = !promptLocked ? (activeBotDraftEntry?.text ?? "") : "";
+  const botFiles = promptLocked ? undefined : activeBotDraftEntry?.attachments;
+  const hasBotFiles = Boolean(botFiles?.length);
   const runPromptCaret = activeBotDraftEntry?.caret ?? runPrompt.length;
   const setRunPrompt = useCallback(
     (value: string, caret?: number) => {
@@ -1399,6 +1426,7 @@ export function BotWorkspace({
   const runPromptInputDisabled = promptLocked || estopActive || runBusy;
   const canEditRunPrompt = () => !promptLocked && canEditBotPrompt(draftEpoch);
   const directSendDisabled =
+    botFilesBusy ||
     botSendLocked ||
     disconnected ||
     estopActive ||
@@ -2014,6 +2042,34 @@ export function BotWorkspace({
       [roomId]: nextTarget,
     }));
     setRoomReplyMenuOpen(false);
+  };
+
+  const handleAttachBotFiles = async (files: File[]) => {
+    if (
+      !files.length ||
+      !activeHandle ||
+      readingBotFiles.current ||
+      runPromptInputDisabled ||
+      !canEditBotPrompt(draftEpoch)
+    )
+      return;
+    const store = useBotDraftStore.getState();
+    const existing = store.readDraft(activeHandle)?.attachments;
+    readingBotFiles.current = true;
+    setBotFilesBusy(true);
+    try {
+      const { attachments, issues } = await filesToAttachments(files, existing);
+      const current = useBotDraftStore.getState();
+      if (!canEditBotPrompt(draftEpoch) || !current.resolveHandleKey(activeHandle)) return;
+      for (const issue of issues) toast.error(issue.message);
+      if (!attachments.length) return;
+      const live = current.readDraft(activeHandle)?.attachments;
+      if (live !== existing && (live?.length || existing?.length)) return;
+      current.writeAttachments(activeHandle, [...(live ?? []), ...attachments]);
+    } finally {
+      readingBotFiles.current = false;
+      setBotFilesBusy(false);
+    }
   };
 
   const handleAttachRoomFiles = async (roomId: string, files: File[]) => {
@@ -2908,7 +2964,7 @@ export function BotWorkspace({
   };
 
   const clearRunPromptInput = useCallback(() => {
-    useBotDraftStore.getState().clearDraftWithHandle(activeHandle);
+    useBotDraftStore.getState().writeDraft(activeHandle, "", 0);
     setSlashDismissedAt(null);
     setMentionDismissedAt(null);
   }, [activeHandle]);
@@ -2981,6 +3037,8 @@ export function BotWorkspace({
   const submitDirectRun = useCallback(() => {
     if (
       !activeBot ||
+      !activeHandle ||
+      readingBotFiles.current ||
       directSendDisabled ||
       composingPrompt.current ||
       !canEditBotPrompt(draftEpoch) ||
@@ -2990,9 +3048,11 @@ export function BotWorkspace({
       return;
     }
     const trimmed = runPrompt.trim();
-    if (!trimmed) {
+    if (!trimmed && !botFiles?.length) {
       return;
     }
+    const live = useBotDraftStore.getState().readDraft(activeHandle);
+    if (live?.text !== runPrompt || live.attachments !== botFiles) return;
     const commandToken = trimmed.split(/\s+/, 1)[0]?.toLowerCase() ?? "";
     if (commandToken === "/pause") {
       onToggleBotState?.(activeBot.botId, "paused");
@@ -3027,9 +3087,12 @@ export function BotWorkspace({
     const submittedDraft = runPrompt;
     const attachedBotMaterial = botMaterialRef;
     setBotMaterialBlocked(null);
-    const submitToken = attachedBotMaterial
-      ? null
-      : useBotDraftStore.getState().beginSubmit(activeHandle);
+    const material = attachedBotMaterial ? toWireMaterialRef(attachedBotMaterial) : undefined;
+    const upload = botFiles?.length
+      ? prepareBotUpload(botFiles, submittedBotId, trimmed, material)
+      : undefined;
+    const submitToken =
+      attachedBotMaterial && !upload ? null : useBotDraftStore.getState().beginSubmit(activeHandle);
     setPendingStarter(null);
     setStarterUndo(null);
     setSlashDismissedAt(null);
@@ -3071,7 +3134,7 @@ export function BotWorkspace({
       }
       if (attachedBotMaterial) {
         const currentEntry = useBotDraftStore.getState().readDraft(submittedHandle);
-        if (currentEntry?.text === submittedDraft) {
+        if (!upload && currentEntry?.text === submittedDraft) {
           useBotDraftStore.getState().clearDraftWithHandle(submittedHandle);
         }
         setBotMaterialBlocked(null);
@@ -3087,9 +3150,17 @@ export function BotWorkspace({
         }
       }
     };
-    const result = attachedBotMaterial
-      ? onRunBot(submittedBotId, trimmed, undefined, toWireMaterialRef(attachedBotMaterial))
-      : onRunBot(submittedBotId, trimmed);
+    let result: unknown;
+    try {
+      result = upload
+        ? onRunBot(submittedBotId, trimmed, undefined, material, upload)
+        : attachedBotMaterial
+          ? onRunBot(submittedBotId, trimmed, undefined, material)
+          : onRunBot(submittedBotId, trimmed);
+    } catch {
+      restoreSubmittedDraft();
+      return;
+    }
     if (result && typeof (result as PromiseLike<unknown>).then === "function") {
       void (result as PromiseLike<unknown>).then(handleSendOutcome, () => {
         restoreSubmittedDraft();
@@ -3101,6 +3172,7 @@ export function BotWorkspace({
     activeBot,
     activeHandle,
     botMaterialRef,
+    botFiles,
     clearRunPromptInput,
     directSendDisabled,
     draftEpoch,
@@ -4310,6 +4382,37 @@ export function BotWorkspace({
                 </div>
               ) : null}
               <ComposerFrame aria-label={t("bots.workspace.toBot", { name: activeBot.name })}>
+                <input
+                  key={activeHandle?.editGen}
+                  ref={botFileInputRef}
+                  data-testid="bot-attach-input"
+                  type="file"
+                  hidden
+                  multiple
+                  disabled={runPromptInputDisabled || botFilesBusy || !activeHandle}
+                  onChange={(event) => {
+                    const files = Array.from(event.currentTarget.files ?? []);
+                    event.currentTarget.value = "";
+                    void handleAttachBotFiles(files);
+                  }}
+                />
+                {botFiles?.length ? (
+                  <AttachmentStrip
+                    items={[...botFiles]}
+                    onRemove={(id) => {
+                      if (
+                        runPromptInputDisabled ||
+                        readingBotFiles.current ||
+                        !canEditBotPrompt(draftEpoch)
+                      )
+                        return;
+                      useBotDraftStore.getState().writeAttachments(
+                        activeHandle,
+                        botFiles.filter((file) => file.id !== id),
+                      );
+                    }}
+                  />
+                ) : null}
                 <div className="relative w-full">
                   {slashMenuOpen && (
                     <SuggestionMenu
@@ -4455,8 +4558,13 @@ export function BotWorkspace({
                   />
                 </div>
                 <ComposerToolbar className="justify-between">
+                  <ComposerAttachButton
+                    data-testid="bot-attach-btn"
+                    disabled={runPromptInputDisabled || botFilesBusy || !activeHandle}
+                    onClick={() => botFileInputRef.current?.click()}
+                  />
                   <span
-                    className="min-w-0 flex-1 truncate text-xs text-muted-foreground"
+                    className="ml-auto min-w-0 truncate text-xs text-muted-foreground"
                     title={activeBot.modelLabel}
                   >
                     {activeBot.modelLabel}
@@ -4470,6 +4578,7 @@ export function BotWorkspace({
                   )}
                   {(Boolean(streamingChatMessage) || runBusy) &&
                   !runPrompt.trim() &&
+                  !hasBotFiles &&
                   onToggleBotState ? (
                     <button
                       type="button"
@@ -4487,7 +4596,7 @@ export function BotWorkspace({
                       data-testid="bot-run-submit-btn"
                       disabled={
                         directSendDisabled ||
-                        !runPrompt.trim() ||
+                        (!runPrompt.trim() && !hasBotFiles) ||
                         (activeBot.status === "paused" && !isPausedAllowedLocalCommand(runPrompt))
                       }
                       aria-label={runBusy ? "전송 중..." : "보내기"}

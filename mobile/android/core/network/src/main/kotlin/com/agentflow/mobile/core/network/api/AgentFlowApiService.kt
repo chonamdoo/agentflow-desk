@@ -343,7 +343,7 @@ interface AgentFlowApiService {
     ): Response<HomeProjectRequestResponseDto>
 
     @GET("/api/usage/sessions/{id}")
-    suspend fun getSessionUsage(@Path("id") id: String): Response<SessionUsageDto>
+    suspend fun getSessionUsage(@Path("id") id: String, @Tag binding: HostBinding): Response<SessionUsageDto>
 
     @GET("/api/usage/report")
     suspend fun getUsageReport(

@@ -466,9 +466,8 @@ pub(crate) fn render_sized_model_picker_trigger(
                 crate::theme::component_size::CONTROL_SM + space::S0_5U,
                 |l| l.button(),
             )))
-            .pl(px(space::S2_5U))
-            .pr(px(space::S3U))
-            .when(compact, |d| d.px(px(space::S1_5U)))
+            .when(!compact, |d| d.pl(px(space::S2_5U)).pr(px(space::S3U)))
+            .when(compact && !icon_only, |d| d.px(px(space::S1_5U)))
             .when(icon_only, |d| {
                 d.w(px(crate::theme::composer_layout::COMPACT_SEND))
                     .justify_center()

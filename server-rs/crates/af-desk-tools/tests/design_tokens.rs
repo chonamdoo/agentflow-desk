@@ -1047,7 +1047,24 @@ fn mobile_type_wrappers_and_material_roles_are_checked_independently() {
         "nested arguments before fontSize must pass: {reordered_drift:?}"
     );
 
+    let wrapped = android.replacen(
+        "val bodySize = GeneratedAgentFlowTypeScale.bodySize",
+        "val bodySize =\n        GeneratedAgentFlowTypeScale.bodySize",
+        1,
+    );
+    assert_ne!(wrapped, android);
+    assert!(run(&wrapped, &ios).is_empty());
+
     let cases = [
+        (
+            android.replacen(
+                "GeneratedAgentFlowTypeScale.bodyLineHeight, letterSpacing = (-0.3).sp)",
+                "GeneratedAgentFlowTypeScale.bodyLineHeight, letterSpacing = (-0.3).sp).copy(fontSize = 17.sp)",
+                1,
+            ),
+            ios.clone(),
+            "AgentFlowTypography.bodyLarge",
+        ),
         (
             android.replacen(
                 "bodyLarge = TextStyle(fontSize = GeneratedAgentFlowTypeScale.bodySize,",

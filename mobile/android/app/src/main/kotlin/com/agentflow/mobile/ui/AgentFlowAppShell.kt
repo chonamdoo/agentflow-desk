@@ -560,8 +560,10 @@ fun AgentFlowAppShell(
             }
             Box(Modifier.weight(1f)) {
             androidx.compose.runtime.CompositionLocalProvider(
-                com.agentflow.mobile.ui.components.LocalComposerUsage provides activeHost?.let {
-                    com.agentflow.mobile.ui.components.ComposerUsageSource(it.id, it.baseUrl, it.pairedAtEpochMs, usageViewModel::sessionUsage)
+                com.agentflow.mobile.ui.components.LocalComposerUsage provides activeHost?.let { host ->
+                    com.agentflow.mobile.ui.components.ComposerUsageSource(host.id, host.baseUrl, host.pairedAtEpochMs) { id ->
+                        usageViewModel.sessionUsage(host, id)
+                    }
                 },
             ) {
             NavDisplay(

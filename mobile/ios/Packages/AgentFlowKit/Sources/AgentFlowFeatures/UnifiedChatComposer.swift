@@ -307,6 +307,7 @@ struct UnifiedChatComposer: View {
         let currentAttachments = attachments?.wrappedValue ?? []
         let compact = availableWidth < ComposerLayoutMetrics.buttonTouchTarget * 6
         let wide = availableWidth >= ComposerLayoutMetrics.buttonTouchTarget * 8
+        let showEffort = availableWidth >= ComposerLayoutMetrics.buttonTouchTarget * 9
         let showVoice = !inRoom || voiceController.state.isListening
             || (text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && currentAttachments.isEmpty)
 
@@ -515,14 +516,15 @@ struct UnifiedChatComposer: View {
                                 currentModel: modelConfig.currentModel,
                                 selection: modelConfig.selection,
                                 compact: compact,
-                                showEffort: wide
+                                showEffort: showEffort
                             )
                             .composerDisabled(modelConfig.isDisabled)
                         } else {
-                            ComposerModelChipLabel(
+                            ComposerModelControlLabel(
                                 title: modelConfig.selection.wrappedValue?.label
                                     ?? modelConfig.currentModel
                                     ?? "기본 모델",
+                                compact: compact,
                                 isDisabled: true
                             )
                             .frame(minHeight: ComposerLayoutMetrics.buttonTouchTarget)
@@ -532,11 +534,14 @@ struct UnifiedChatComposer: View {
                         let scope = ComposerUsageScope(profile: usageSource.profile, sessionID: usageID)
                         ComposerUsageButton(repository: usageSource.repository, scope: scope, busy: isRunning || isSending, wide: wide)
                             .id(scope)
+                            .fixedSize(horizontal: true, vertical: false)
+                            .layoutPriority(1)
                     }
                     if showVoice && !compact {
-                        voiceMicControl
+                        voiceMicControl.layoutPriority(1)
                     }
                     primaryActionControl(palette: palette, isDark: isDark, currentAttachments: currentAttachments)
+                        .layoutPriority(1)
                 }
             }
             .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { availableWidth = $0 }

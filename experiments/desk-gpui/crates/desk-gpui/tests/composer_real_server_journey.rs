@@ -1567,9 +1567,15 @@ pub fn run() {
                 pane.select_room(Some(room_id.clone()), cx);
                 assert_eq!(pane.usage_id().as_deref(), Some(fixture.room_usage.session_id.as_str()));
                 pane.apply_usage_result(&fixture.room_usage.session_id, Some(fixture.room_usage.clone()), cx);
-                pane.apply_usage_result(&fixture.bot_usage.session_id, Some(fixture.bot_usage.clone()), cx);
                 let id = &fixture.room_usage.session_id;
-                let fresh = pane.usage_display().expect("room usage after late bot response").usage_summary;
+                let fresh = pane.usage_display().expect("room usage before late bot response").usage_summary;
+                let mut late = fixture.bot_usage.clone();
+                let context = late.context_usage.as_mut().expect("bot context");
+                context.usage_status = "observed".to_owned();
+                context.used_tokens = Some(4321);
+                assert_ne!(crate::thread_pane::build_session_context_display(context).usage_summary, fresh);
+                pane.apply_usage_result(&fixture.bot_usage.session_id, Some(late), cx);
+                assert_eq!(pane.usage_display().expect("room usage after late bot response").usage_summary, fresh);
                 pane.apply_usage_result(id, None, cx);
                 assert!(pane.usage_display().expect("retained on failure").usage_summary.contains("갱신 실패"));
                 pane.apply_usage_result(id, Some(fixture.room_usage.clone()), cx);

@@ -1,7 +1,9 @@
 package com.agentflow.mobile.ui.components
 
+import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -10,6 +12,7 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.sizeIn
 import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.MaterialTheme
@@ -56,7 +59,7 @@ internal fun ComposerContextButton(source: ComposerUsageSource, id: String, busy
     var expanded by remember(scope) { mutableStateOf(false) }
     var refresh by remember(scope) { mutableIntStateOf(0) }
     LaunchedEffect(scope, busy, refresh) {
-        if (!busy || expanded) {
+        if (!busy || expanded || state.reading == null) {
             state.refresh(source.read)
         }
     }
@@ -76,13 +79,23 @@ internal fun ComposerContextButton(source: ComposerUsageSource, id: String, busy
         horizontalArrangement = Arrangement.spacedBy(AgentFlowSpacing.s1u, Alignment.CenterHorizontally),
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        CircularProgressIndicator(
-            progress = { ((percent ?: 0.0) / 100).toFloat().coerceIn(0f, 1f) },
-            modifier = Modifier.size(AgentFlowComponentSize.iconLg).clearAndSetSemantics {},
-            color = colors.ring,
-            trackColor = colors.line2,
-            strokeWidth = AgentFlowBorder.thick,
-        )
+        Box(contentAlignment = Alignment.Center) {
+            CircularProgressIndicator(
+                progress = { ((percent ?: 0.0) / 100).toFloat().coerceIn(0f, 1f) },
+                modifier = Modifier.size(AgentFlowComponentSize.iconLg).clearAndSetSemantics {},
+                color = colors.ring,
+                trackColor = colors.line2,
+                strokeWidth = AgentFlowBorder.thick,
+            )
+            if (percent == null) {
+                Box(
+                    Modifier
+                        .size(AgentFlowSpacing.s2u, AgentFlowBorder.thick)
+                        .background(colors.fg2, CircleShape)
+                        .testTag("composer-usage-unknown"),
+                )
+            }
+        }
         if (wide && percent != null) {
             Text(
                 label,
