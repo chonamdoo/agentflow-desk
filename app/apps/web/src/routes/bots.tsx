@@ -1804,6 +1804,7 @@ function ScopedBotsPage({
           <div
             ref={dispatchErrorRef}
             role="alert"
+            tabIndex={-1}
             data-testid="bots-dispatch-error"
             className="line-clamp-2 min-w-0 flex-1 wrap-anywhere text-xs font-medium text-destructive"
           >
@@ -2291,6 +2292,7 @@ function ScopedBotsPage({
           onOpenChange={setDispatchErrorOpen}
           testId="bots-dispatch-error-dialog"
           title="운영 오류"
+          returnFocusTo={dispatchErrorOverflow ? undefined : dispatchErrorRef}
         >
           <Textarea
             readOnly
