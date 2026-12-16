@@ -1,0 +1,185 @@
+{
+  "name": "1440x900-dark",
+  "reference": {
+    "header": [
+      272,
+      0,
+      1168,
+      58
+    ],
+    "sidebarHeader": [
+      0,
+      0,
+      271,
+      60
+    ],
+    "sidebarLogo": [
+      18,
+      14.5,
+      30,
+      30
+    ],
+    "homeLogo": [
+      830,
+      250.390625,
+      52,
+      52
+    ]
+  },
+  "product": {
+    "header": [
+      302.5,
+      0,
+      1137.5,
+      58
+    ],
+    "sidebarHeader": [
+      0,
+      0,
+      301.5,
+      60
+    ],
+    "sidebarLogo": [
+      80,
+      14.5,
+      30,
+      30
+    ],
+    "homeLogo": [
+      845.5,
+      212,
+      52,
+      52
+    ]
+  },
+  "controls": [
+    {
+      "id": "header-toggle-sidebar-btn",
+      "bounds": [
+        318.5,
+        14.5,
+        28,
+        28
+      ],
+      "clip": [
+        318.5,
+        13.5,
+        760,
+        30
+      ],
+      "text_node": false
+    },
+    {
+      "id": "header-target-switcher-btn",
+      "bounds": [
+        356.5,
+        13.5,
+        75,
+        30
+      ],
+      "clip": [
+        318.5,
+        13.5,
+        760,
+        30
+      ],
+      "text_node": false
+    },
+    {
+      "id": "header-status-pill",
+      "bounds": [
+        515.5,
+        17,
+        63,
+        23
+      ],
+      "clip": [
+        318.5,
+        13.5,
+        760,
+        30
+      ],
+      "text_node": false
+    },
+    {
+      "id": "header-toggle-diff-btn",
+      "bounds": [
+        1090.5,
+        13,
+        85,
+        31
+      ],
+      "clip": [
+        302.5,
+        0,
+        1137.5,
+        870
+      ],
+      "text_node": false
+    },
+    {
+      "id": "home-start-fresh-btn",
+      "bounds": [
+        1182.5,
+        13,
+        72.5,
+        31
+      ],
+      "clip": [
+        302.5,
+        0,
+        1137.5,
+        870
+      ],
+      "text_node": false
+    },
+    {
+      "id": "home-new-task-btn",
+      "bounds": [
+        1262,
+        14,
+        68.5,
+        29
+      ],
+      "clip": [
+        302.5,
+        0,
+        1137.5,
+        870
+      ],
+      "text_node": false
+    },
+    {
+      "id": "header-confirm-bell-btn",
+      "bounds": [
+        1337.5,
+        14.5,
+        28,
+        28
+      ],
+      "clip": [
+        302.5,
+        0,
+        1137.5,
+        870
+      ],
+      "text_node": false
+    },
+    {
+      "id": "header-search-pill-btn",
+      "bounds": [
+        1372.5,
+        13.5,
+        51.5,
+        30
+      ],
+      "clip": [
+        302.5,
+        0,
+        1137.5,
+        870
+      ],
+      "text_node": false
+    }
+  ]
+}
