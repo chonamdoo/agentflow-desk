@@ -9,6 +9,7 @@ import {
 import { act, fireEvent, screen, waitFor } from "@testing-library/react";
 import { useState } from "react";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { ComposerContext } from "@/components/composer/context-window";
 import { GeneralSettings } from "@/components/settings/sections-core";
 import { createHttpUsageApi, usageKeys } from "@/components/usage/api";
 import { mockUsageApi } from "@/components/usage/mock-data";
@@ -354,6 +355,41 @@ describe("DetailsPanel context window (§12.6: cost sources are labelled honestl
     await contextWindow("0 / 200K tokens · 0%");
     expect(screen.queryByText(/Showing (the last reported context|previous) usage/)).toBeNull();
   });
+
+  it.each(["bot:demo", "room:demo"] as const)(
+    "keeps the %s meter open on missing context and respects a fresh unknown reading",
+    async (sessionId) => {
+      const initial = { ...observedUsage(), sessionId };
+      const read = vi
+        .spyOn(mockUsageApi, "session")
+        .mockResolvedValueOnce(initial)
+        .mockResolvedValue({ ...initial, contextUsage: undefined });
+      const { queryClient } = renderWithClient(
+        <ComposerContext usageSessionId={sessionId} refreshKey="ready" />,
+      );
+      const meter = await screen.findByRole("button", { name: /Context .*75%/ });
+      fireEvent.click(meter);
+      await screen.findByText("Showing the last reported context usage.");
+      expect(meter.title).toContain("Previous usage");
+      expect(screen.getByTestId("context-window-reading").textContent).toContain("75%");
+      read.mockResolvedValue(
+        SessionUsage.parse({
+          ...initial,
+          contextUsage: {
+            ...initial.contextUsage,
+            usageStatus: "unknown",
+            usedTokens: null,
+            remainingTokens: null,
+            usedPercent: null,
+          },
+        }),
+      );
+      await act(() => queryClient.refetchQueries({ queryKey: usageKeys.session(sessionId) }));
+      await contextWindow("— / 200K tokens");
+      expect(meter.title).not.toContain("Previous usage");
+      expect(screen.queryByText(/Showing the last reported context usage/)).toBeNull();
+    },
+  );
 
   it("never displays another conversation's reading or reuses its context on an empty response", async () => {
     const a = observedUsage();
