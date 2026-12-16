@@ -214,12 +214,20 @@ object HomeBriefingHelpers {
         return trimmed
     }
 
-    fun homeStartItems(selectedProject: RegisteredProject?): List<HomeStarterItem> =
-        if (selectedProject == null) {
-            HOME_NEUTRAL_STARTERS
-        } else {
-            PROJECT_NEUTRAL_FALLBACK_STARTERS
+    fun homeStartItems(selectedProject: RegisteredProject?, recentKind: String? = null): List<HomeStarterItem> {
+        if (selectedProject == null) return HOME_NEUTRAL_STARTERS
+        val materialStarter = when (recentKind) {
+            "document" -> HOME_NEUTRAL_STARTERS.first()
+            "notes" -> HomeStarterItem("check-preparations", "빠진 준비 확인", HomeStarterIcon.CHECKLIST,
+                HomeStarterAction.InsertPrompt("메모를 바탕으로 빠진 준비가 있는지 확인할 점을 정리해 주세요."))
+            "code" -> HomeStarterItem("review-change", "변경 검토하기", HomeStarterIcon.CHECKLIST,
+                HomeStarterAction.InsertPrompt("변경 사항을 검토할 때 확인할 점을 정리해 주세요."))
+            "data" -> HomeStarterItem("summarize-data", "자료 요약하기", HomeStarterIcon.EDIT,
+                HomeStarterAction.InsertPrompt("자료에서 확인할 수 있는 주요 특징을 정리해 주세요."))
+            else -> return PROJECT_NEUTRAL_FALLBACK_STARTERS
         }
+        return listOf(materialStarter, PROJECT_NEUTRAL_FALLBACK_STARTERS[1], PROJECT_NEUTRAL_FALLBACK_STARTERS.last())
+    }
 
     fun resolveTopStatusPill(
         contentState: HomeContentState,

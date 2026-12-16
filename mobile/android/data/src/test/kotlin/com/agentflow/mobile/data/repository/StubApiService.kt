@@ -2,6 +2,7 @@ package com.agentflow.mobile.data.repository
 
 import com.agentflow.mobile.core.network.api.AgentFlowApiService
 import com.agentflow.mobile.core.network.interceptor.HostBinding
+import com.agentflow.mobile.core.network.dto.ProjectMaterialKindsDto
 import com.agentflow.mobile.core.network.interceptor.ActiveHostRegistry
 import com.agentflow.mobile.domain.repository.SessionExpiry
 import com.agentflow.mobile.domain.repository.DeskRealtimeRepository
@@ -121,6 +122,7 @@ import retrofit2.Response
 
 /** Every endpoint answers a harmless default or fails loudly; each test overrides only what its path touches. */
 open class StubApiService : AgentFlowApiService {
+    override suspend fun getRecentProjectMaterialKind(projectId: String, binding: HostBinding): Response<ProjectMaterialKindsDto> = unused()
     override suspend fun getAuthStatus(): Response<AuthStatusDto> = Response.success(AuthStatusDto())
     override suspend fun getSnapshot(): Response<SnapshotResponseDto> = Response.success(SnapshotResponseDto())
     override suspend fun getBots(): Response<BotsListResponseDto> = Response.success(BotsListResponseDto())

@@ -54,6 +54,8 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -119,6 +121,7 @@ import com.agentflow.mobile.ui.components.ChatScreenList
 import com.agentflow.mobile.ui.components.UnifiedChatComposer
 import com.agentflow.mobile.ui.components.rememberChatAttachmentPicker
 import com.agentflow.mobile.ui.components.rememberVoiceInputController
+import kotlinx.coroutines.flow.collectLatest
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -171,6 +174,7 @@ fun BriefingScreen(
     onChoiceSelected: (String) -> Unit = {},
     onOpenProjectSession: (projectId: String, projectName: String, sessionId: String) -> Unit = { _, _, _ -> },
     onRecentSessionLogin: suspend (HostProfile, ProjectSessionSummary) -> RecentSessionLogin? = { _, _ -> null },
+    onReadMaterialKind: suspend (HostProfile, String) -> String? = { _, _ -> null },
     modifier: Modifier = Modifier,
 ) {
     val tokens = AgentFlowTokens.colors
@@ -362,6 +366,9 @@ fun BriefingScreen(
                     onOpenProjectSession = onOpenProjectSession,
                     activeHost = home.activeHost,
                     onRecentSessionLogin = onRecentSessionLogin,
+                    canReadMaterials = home.snapshot?.projectMaterialsAvailable == true,
+                    snapshotTime = home.snapshot?.generatedAt,
+                    onReadMaterialKind = onReadMaterialKind,
                     onClickHeroPill = { heroStatusPill?.let { handlePillAction(it.action) } },
                     onSelectStarter = handleStarterSelected,
                 )
@@ -640,7 +647,7 @@ private fun HomeTopChrome(
 ) {
     val tokens = AgentFlowTokens.colors
     val config = LocalConfiguration.current
-    val minHeight = if (config.screenHeightDp <= 760 && config.screenWidthDp <= 760) 60.dp else 72.dp
+    val minHeight = com.agentflow.mobile.ui.components.tabTopBarMinHeight(config.screenWidthDp, config.screenHeightDp)
     Row(
         modifier = modifier
             .fillMaxWidth()
@@ -767,12 +774,11 @@ private fun FloatingConnectionStatusPill(
             horizontalArrangement = Arrangement.spacedBy(7.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            Box(
-                modifier = Modifier
-                    .size(7.dp)
-                    .clip(CircleShape)
-                    .background(toneColor, CircleShape),
-            )
+            if (pill.tone == StatusTone.DONE) {
+                Icon(DsIcons.Device, null, Modifier.size(18.dp), tint = textColor)
+            } else {
+                Box(Modifier.size(7.dp).clip(CircleShape).background(toneColor, CircleShape))
+            }
             Text(
                 text = pill.label,
                 style = MaterialTheme.typography.labelLarge,
@@ -802,6 +808,9 @@ private fun HomeIdleCanvas(
     onOpenProjectSession: (projectId: String, projectName: String, sessionId: String) -> Unit,
     activeHost: HostProfile?,
     onRecentSessionLogin: suspend (HostProfile, ProjectSessionSummary) -> RecentSessionLogin?,
+    canReadMaterials: Boolean,
+    snapshotTime: String?,
+    onReadMaterialKind: suspend (HostProfile, String) -> String?,
     onClickHeroPill: () -> Unit,
     onSelectStarter: (HomeStarterItem, FocusRequester) -> Unit,
     modifier: Modifier = Modifier,
@@ -999,8 +1008,22 @@ private fun HomeIdleCanvas(
             }
 
             if (showStarters) {
+                val projectId = selectedProject?.projectId
+                val fallback = remember(projectId) { HomeBriefingHelpers.homeStartItems(selectedProject) }
+                var items by remember(activeHost, projectId, canReadMaterials) {
+                    mutableStateOf(if (activeHost != null && projectId != null && canReadMaterials) null else fallback)
+                }
+                val latestSnapshot = rememberUpdatedState(snapshotTime)
+                LaunchedEffect(activeHost, projectId, canReadMaterials) {
+                    if (activeHost != null && projectId != null && canReadMaterials) {
+                        snapshotFlow { latestSnapshot.value }.collectLatest {
+                            items = HomeBriefingHelpers.homeStartItems(selectedProject, onReadMaterialKind(activeHost, projectId))
+                        }
+                    }
+                }
                 HomeStarterList(
-                    items = HomeBriefingHelpers.homeStartItems(selectedProject),
+                    items = items ?: fallback,
+                    loadingFirst = items == null,
                     onSelect = onSelectStarter,
                 )
             }
@@ -1011,6 +1034,7 @@ private fun HomeIdleCanvas(
 @Composable
 private fun HomeStarterList(
     items: List<HomeStarterItem>,
+    loadingFirst: Boolean,
     onSelect: (HomeStarterItem, FocusRequester) -> Unit,
     modifier: Modifier = Modifier,
 ) {
@@ -1037,12 +1061,16 @@ private fun HomeStarterList(
                         color = tokens.line,
                     )
                 }
-                val rowFocus = remember(item.id) { FocusRequester() }
-                val tint = when (item.icon) {
-                    HomeStarterIcon.EDIT -> tokens.accent
-                    HomeStarterIcon.CHECKLIST -> tokens.done
-                    HomeStarterIcon.FOLDER -> tokens.running
+                if (index == 0 && loadingFirst) {
+                    Box(
+                        modifier = Modifier.fillMaxWidth().heightIn(min = 56.dp).padding(horizontal = AgentFlowSpacing.s4u),
+                        contentAlignment = Alignment.CenterStart,
+                    ) {
+                        Text("자료에 맞는 예시를 불러오는 중", color = tokens.fg3, style = MaterialTheme.typography.bodyMedium)
+                    }
+                    return@forEachIndexed
                 }
+                val rowFocus = remember { FocusRequester() }
                 val iconVector = when (item.icon) {
                     HomeStarterIcon.EDIT -> DsIcons.EditNote
                     HomeStarterIcon.CHECKLIST -> DsIcons.Checklist
@@ -1073,13 +1101,13 @@ private fun HomeStarterList(
                         modifier = Modifier
                             .size(36.dp)
                             .clip(RoundedCornerShape(AgentFlowRadius.md))
-                            .background(tint.copy(alpha = 0.16f), RoundedCornerShape(AgentFlowRadius.md)),
+                            .background(tokens.s2, RoundedCornerShape(AgentFlowRadius.md)),
                         contentAlignment = Alignment.Center,
                     ) {
                         Icon(
                             imageVector = iconVector,
                             contentDescription = null,
-                            tint = tint,
+                            tint = tokens.fg2,
                             modifier = Modifier.size(18.dp),
                         )
                     }

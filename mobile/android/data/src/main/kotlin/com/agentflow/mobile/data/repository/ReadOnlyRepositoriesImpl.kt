@@ -193,6 +193,18 @@ class QuickInstructionRepositoryImpl @Inject constructor(
     private val registry: ActiveHostRegistry,
 ) : QuickInstructionRepository {
 
+    override suspend fun recentProjectMaterialKind(host: HostProfile, projectId: String): Result<String?> = runSuspendCatching {
+        val endpoint = registry.snapshot() ?: return@runSuspendCatching null
+        if (hostRepository.activeProfile.value != host || endpoint.isRevoked ||
+            endpoint.hostId != host.id || endpoint.pairedAtEpochMs != host.pairedAtEpochMs || endpoint.baseUrl != host.baseUrl
+        ) return@runSuspendCatching null
+        val response = api.getRecentProjectMaterialKind(projectId, endpoint.binding)
+        if (!response.isSuccessful || registry.snapshot() !== endpoint || endpoint.isRevoked ||
+            hostRepository.activeProfile.value != host
+        ) return@runSuspendCatching null
+        response.body()?.takeIf { it.projectId == projectId }?.items?.firstOrNull()?.takeIf { it.projectId == projectId }?.kind
+    }
+
     override suspend fun recentSessionLogin(
         host: HostProfile,
         session: ProjectSessionSummary,

@@ -15,6 +15,7 @@ import com.agentflow.mobile.core.network.dto.MobileDevicesResponseDto
 import com.agentflow.mobile.core.network.dto.OrchestratorSessionResponseDto
 import com.agentflow.mobile.core.network.dto.PushTokenRemovedDto
 import com.agentflow.mobile.core.network.dto.PushTokenRequestDto
+import com.agentflow.mobile.core.network.dto.ProjectMaterialKindsDto
 import com.agentflow.mobile.core.network.dto.PushTokenResponseDto
 import com.agentflow.mobile.core.network.dto.RevokeDeviceResponseDto
 import com.agentflow.mobile.core.network.dto.BotApprovalsResponseDto
@@ -291,6 +292,12 @@ interface AgentFlowApiService {
 
     @GET("/api/bots/{botId}/chat-models")
     suspend fun getBotChatModels(@Path("botId") botId: String): Response<ChatModelsResponseDto>
+
+    @GET("/api/projects/{id}/materials?limit=1")
+    suspend fun getRecentProjectMaterialKind(
+        @Path("id") projectId: String,
+        @Tag binding: HostBinding,
+    ): Response<ProjectMaterialKindsDto>
 
     @GET("/api/sessions/{id}/snapshot?turns=1&countEarlier=false")
     suspend fun getRecentSessionTurn(
