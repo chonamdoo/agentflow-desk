@@ -3281,10 +3281,13 @@ mod tests {
     fn is_unattended_session_on_db_fails_closed_on_db_read_error() {
         let (_dir, db) = temp_db();
         let (session, _) = db
-            .create_session(&json!({
-                "provider": "claude",
-                "cwd": "/tmp",
-            }))
+            .create_session(
+                &json!({
+                    "provider": "claude",
+                    "cwd": "/tmp",
+                }),
+                af_desk_db::UsageInitiatorKind::Unknown,
+            )
             .expect("create attended session");
 
         assert!(

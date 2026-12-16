@@ -301,7 +301,10 @@ async fn diff_endpoints_populate_per_turn_selector_turns_and_roundtrip_turn_diff
     let db =
         DeskDb::open(&root.join("data/agentflow.db"), Some(&migrations_dir())).expect("open db");
     let (session, _) = db
-        .create_session(&json!({ "cwd": repo.to_str().expect("repo path") }))
+        .create_session(
+            &json!({ "cwd": repo.to_str().expect("repo path") }),
+            af_desk_db::UsageInitiatorKind::Unknown,
+        )
         .expect("create session");
 
     let ev1 = json!({

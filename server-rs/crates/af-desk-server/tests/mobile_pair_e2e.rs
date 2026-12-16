@@ -731,7 +731,10 @@ async fn mobile_pair_e2e_flow_and_revocation() {
         let db = state.db.as_ref().expect("database");
         let seed = |name: &str| {
             let (s, _) = db
-                .create_session(&json!({"provider":"claude", "cwd":root}))
+                .create_session(
+                    &json!({"provider":"claude", "cwd":root}),
+                    af_desk_db::UsageInitiatorKind::Unknown,
+                )
                 .unwrap();
             db.append_session_turn_message(
                 &s.id,
@@ -1495,7 +1498,10 @@ async fn revoked_ws_separates_pre_revoke_queue_and_blocks_post_revoke_frames() {
             let state = srv.state();
             let db = state.db.as_ref().expect("db");
             let (s, _) = db
-                .create_session(&json!({"provider":"claude", "cwd":root}))
+                .create_session(
+                    &json!({"provider":"claude", "cwd":root}),
+                    af_desk_db::UsageInitiatorKind::Unknown,
+                )
                 .expect("seed pre-revoke session");
             db.append_session_turn_message(
                 &s.id,

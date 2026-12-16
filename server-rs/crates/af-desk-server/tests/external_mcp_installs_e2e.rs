@@ -790,11 +790,14 @@ done
         .lock()
         .expect("lock") = Some(fake_agy);
     let (sess_err, _) = db
-        .create_session(&json!({
-            "provider": "agy",
-            "autonomy": "auto",
-            "cwd": srv.root_dir.display().to_string()
-        }))
+        .create_session(
+            &json!({
+                "provider": "agy",
+                "autonomy": "auto",
+                "cwd": srv.root_dir.display().to_string()
+            }),
+            af_desk_db::UsageInitiatorKind::Unknown,
+        )
         .expect("create agy session");
     let turn_err = db
         .append_session_turn_message(
@@ -930,11 +933,14 @@ printf '%s\n' '{{"type":"result","result":"claude ok"}}'
     *state.test_provider_bin.lock().expect("lock") = Some(claude_cli);
 
     let (sess_c, _) = db
-        .create_session(&json!({
-            "provider": "claude",
-            "autonomy": "auto",
-            "cwd": dir.display().to_string()
-        }))
+        .create_session(
+            &json!({
+                "provider": "claude",
+                "autonomy": "auto",
+                "cwd": dir.display().to_string()
+            }),
+            af_desk_db::UsageInitiatorKind::Unknown,
+        )
         .expect("create claude session");
     let turn_c = db
         .append_session_turn_message(
@@ -1008,11 +1014,14 @@ done
     );
     *state.test_provider_bin.lock().expect("lock") = Some(agy_cli);
     let (sess_a, _) = db
-        .create_session(&json!({
-            "provider": "agy",
-            "autonomy": "auto",
-            "cwd": dir.display().to_string()
-        }))
+        .create_session(
+            &json!({
+                "provider": "agy",
+                "autonomy": "auto",
+                "cwd": dir.display().to_string()
+            }),
+            af_desk_db::UsageInitiatorKind::Unknown,
+        )
         .expect("create agy session");
     let turn_a = db
         .append_session_turn_message(
@@ -1069,11 +1078,14 @@ printf '%s\n' '{{"type":"item.completed","item":{{"type":"agent_message","text":
     );
     *state.test_provider_bin.lock().expect("lock") = Some(codex_cli);
     let (sess_x, _) = db
-        .create_session(&json!({
-            "provider": "codex",
-            "autonomy": "auto",
-            "cwd": dir.display().to_string()
-        }))
+        .create_session(
+            &json!({
+                "provider": "codex",
+                "autonomy": "auto",
+                "cwd": dir.display().to_string()
+            }),
+            af_desk_db::UsageInitiatorKind::Unknown,
+        )
         .expect("create codex session");
     let turn_x = db
         .append_session_turn_message(

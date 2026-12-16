@@ -366,7 +366,7 @@ async fn agy_read_only_and_unattended_paths_fail_closed_with_zero_spawn_and_zero
     .into_iter()
     .enumerate()
     {
-        let (legacy, _) = db.create_session(&body).expect("seed legacy session");
+        let (legacy, _) = db.create_session(&body, af_desk_db::UsageInitiatorKind::Unknown).expect("seed legacy session");
         let (st, msg) = fx
             .req(
                 Method::POST,
@@ -404,12 +404,15 @@ async fn agy_read_only_and_unattended_paths_fail_closed_with_zero_spawn_and_zero
     }
 
     let (legacy_q_sess, _) = db
-        .create_session(&json!({
-            "role": "pm",
-            "projectId": "proj-fc",
-            "provider": "agy",
-            "cwd": fx.root.join("repo").display().to_string()
-        }))
+        .create_session(
+            &json!({
+                "role": "pm",
+                "projectId": "proj-fc",
+                "provider": "agy",
+                "cwd": fx.root.join("repo").display().to_string()
+            }),
+            af_desk_db::UsageInitiatorKind::Unknown,
+        )
         .expect("seed legacy queued session");
     let (queued_msg, _) = db
         .enqueue_session_message(

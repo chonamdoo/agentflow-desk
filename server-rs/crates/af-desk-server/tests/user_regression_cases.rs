@@ -556,7 +556,12 @@ async fn turn_diff_keeps_recorded_patches_separate_from_the_dirty_worktree() {
     }
     fs::write(&path, "unrelated working tree change\n").unwrap();
     let db = DeskDb::open(&root.join("data/agentflow.db"), Some(&migrations_dir())).unwrap();
-    let (session, _) = db.create_session(&json!({"cwd": repo})).unwrap();
+    let (session, _) = db
+        .create_session(
+            &json!({"cwd": repo}),
+            af_desk_db::UsageInitiatorKind::Unknown,
+        )
+        .unwrap();
     let first = json!({"files": [
         {"path":"shared.txt","action":"read","state":"read"},
         {"path":"shared.txt","action":"edit","state":"applied","patch":"@@ -1 +1 @@\n-old\n+first\n"}
@@ -619,8 +624,12 @@ async fn turn_diff_without_a_workdir_distinguishes_missing_evidence_from_missing
     let server = spawn_in_process_server(&root, None).await;
     let db = DeskDb::open(&root.join("data/agentflow.db"), Some(&migrations_dir())).unwrap();
     let input = json!({"cwd":root.join("removed-worktree")});
-    let (session, _) = db.create_session(&input).unwrap();
-    let (other, _) = db.create_session(&input).unwrap();
+    let (session, _) = db
+        .create_session(&input, af_desk_db::UsageInitiatorKind::Unknown)
+        .unwrap();
+    let (other, _) = db
+        .create_session(&input, af_desk_db::UsageInitiatorKind::Unknown)
+        .unwrap();
     let evidence = json!({"files": [
         {"path":"missing","action":"edit","state":"applied"},
         {"path":"empty","action":"add","state":"applied","patch":""},
@@ -663,7 +672,10 @@ async fn turn_diff_aggregates_same_turn_messages_and_error_items_in_position_ord
     let server = spawn_in_process_server(&root, None).await;
     let db = DeskDb::open(&root.join("data/agentflow.db"), Some(&migrations_dir())).unwrap();
     let (session, _) = db
-        .create_session(&json!({"cwd": root.join("missing")}))
+        .create_session(
+            &json!({"cwd": root.join("missing")}),
+            af_desk_db::UsageInitiatorKind::Unknown,
+        )
         .unwrap();
     let (status, body) = request_session_diff(server.port(), &session.id).await;
     assert_eq!(status, StatusCode::CONFLICT);
@@ -759,7 +771,10 @@ async fn turn_diff_bounds_the_chronological_prefix_across_messages() {
     let server = spawn_in_process_server(&root, None).await;
     let db = DeskDb::open(&root.join("data/agentflow.db"), Some(&migrations_dir())).unwrap();
     let (session, _) = db
-        .create_session(&json!({"cwd": root.join("missing")}))
+        .create_session(
+            &json!({"cwd": root.join("missing")}),
+            af_desk_db::UsageInitiatorKind::Unknown,
+        )
         .unwrap();
     let patch = "+".repeat(4095);
     let records = |start: usize, count: usize| {
@@ -2253,7 +2268,10 @@ printf '%s\n' '{"type":"item.completed","item":{"type":"agent_message","text":"r
     *state.test_provider_bin.lock().unwrap() = Some(fake_cli);
     let realtime = Arc::new(Batch4State::default());
     let (session, _) = db
-        .create_session(&json!({"provider":"claude", "role":"agent"}))
+        .create_session(
+            &json!({"provider":"claude", "role":"agent"}),
+            af_desk_db::UsageInitiatorKind::Unknown,
+        )
         .unwrap();
     let sid = session.id;
     let prior = db

@@ -2930,7 +2930,13 @@ mod tests {
             .create_project(&json!({ "name": "pm-turn", "path": dir.to_string_lossy() }))
             .expect("project");
         let (session, _, _) = db
-            .ensure_role_session_with_archived("pm", Some(&project.id), false, &json!({}))
+            .ensure_role_session_with_archived(
+                "pm",
+                Some(&project.id),
+                false,
+                &json!({}),
+                af_desk_db::UsageInitiatorKind::Unknown,
+            )
             .expect("pm session");
         (Arc::new(db), session, project.id)
     }

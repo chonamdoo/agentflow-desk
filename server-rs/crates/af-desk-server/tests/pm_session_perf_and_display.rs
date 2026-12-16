@@ -202,13 +202,16 @@ async fn get_session_detail_returns_position_33_assistant_message_with_file_evid
         }))
         .expect("create project");
     let (session, _) = db
-        .create_session(&json!({
-            "projectId": project.id,
-            "role": "pm",
-            "provider": "claude",
-            "model": "claude-opus-5-5",
-            "cwd": harness.repo_dir.display().to_string(),
-        }))
+        .create_session(
+            &json!({
+                "projectId": project.id,
+                "role": "pm",
+                "provider": "claude",
+                "model": "claude-opus-5-5",
+                "cwd": harness.repo_dir.display().to_string(),
+            }),
+            af_desk_db::UsageInitiatorKind::Unknown,
+        )
         .expect("create session");
     let thread_id = session.root_thread_id.clone().expect("root thread");
     let now = "2026-12-03T11:49:41.265127+00:00";
@@ -546,13 +549,16 @@ printf '%s\n' '{"type":"result","subtype":"success","result":"깔끔하게 새 �
         }))
         .expect("create project");
     let (session, _) = db
-        .create_session(&json!({
-            "projectId": project.id,
-            "role": "pm",
-            "provider": "claude",
-            "model": "claude-opus-5-5",
-            "cwd": harness.repo_dir.display().to_string(),
-        }))
+        .create_session(
+            &json!({
+                "projectId": project.id,
+                "role": "pm",
+                "provider": "claude",
+                "model": "claude-opus-5-5",
+                "cwd": harness.repo_dir.display().to_string(),
+            }),
+            af_desk_db::UsageInitiatorKind::Unknown,
+        )
         .expect("create session");
     let thread_id = session.root_thread_id.clone().expect("root thread");
     let now = "2026-12-02T09:09:30.645199+00:00";
@@ -654,13 +660,16 @@ printf '%s\n' '{"type":"result","subtype":"success","result":"네, 말씀하세�
         }))
         .expect("create project");
     let (session, _) = db
-        .create_session(&json!({
-            "projectId": project.id,
-            "role": "pm",
-            "provider": "claude",
-            "model": "claude-opus-5-5",
-            "cwd": harness.repo_dir.display().to_string(),
-        }))
+        .create_session(
+            &json!({
+                "projectId": project.id,
+                "role": "pm",
+                "provider": "claude",
+                "model": "claude-opus-5-5",
+                "cwd": harness.repo_dir.display().to_string(),
+            }),
+            af_desk_db::UsageInitiatorKind::Unknown,
+        )
         .expect("create session");
     let thread_id = session.root_thread_id.clone().expect("root thread");
 
@@ -771,12 +780,15 @@ printf '%s\n' '{"type":"result","subtype":"success","result":"네, 말씀하세�
     );
 
     let (turn_timeout_sess, _) = db
-        .create_session(&json!({
-            "projectId": project.id,
-            "role": "pm",
-            "provider": "claude",
-            "cwd": harness.repo_dir.display().to_string(),
-        }))
+        .create_session(
+            &json!({
+                "projectId": project.id,
+                "role": "pm",
+                "provider": "claude",
+                "cwd": harness.repo_dir.display().to_string(),
+            }),
+            af_desk_db::UsageInitiatorKind::Unknown,
+        )
         .expect("create timeout clear session");
     let tt_thread = turn_timeout_sess.root_thread_id.clone().expect("tt thread");
     db.with_conn(|conn| {
@@ -1187,14 +1199,17 @@ printf '{"type":"result","subtype":"success","session_id":"cli-auto-cwd-1","resu
         }))
         .expect("create project");
     let (session, _) = db
-        .create_session(&json!({
-            "projectId": project.id,
-            "role": "pm",
-            "provider": "claude",
-            "model": "claude-opus-5-5",
-            "cwd": harness.repo_dir.display().to_string(),
-            "startMeta": { "autonomyExplicit": false }
-        }))
+        .create_session(
+            &json!({
+                "projectId": project.id,
+                "role": "pm",
+                "provider": "claude",
+                "model": "claude-opus-5-5",
+                "cwd": harness.repo_dir.display().to_string(),
+                "startMeta": { "autonomyExplicit": false }
+            }),
+            af_desk_db::UsageInitiatorKind::Unknown,
+        )
         .expect("create pm session");
 
     db.with_conn(|conn| {
@@ -1302,13 +1317,16 @@ printf '{"type":"result","subtype":"success","session_id":"cli-sup-1","result":"
         }))
         .expect("create project");
     let (session, _) = db
-        .create_session(&json!({
-            "projectId": project.id,
-            "role": "worker",
-            "provider": "claude",
-            "autonomy": "supervised",
-            "cwd": harness.repo_dir.display().to_string(),
-        }))
+        .create_session(
+            &json!({
+                "projectId": project.id,
+                "role": "worker",
+                "provider": "claude",
+                "autonomy": "supervised",
+                "cwd": harness.repo_dir.display().to_string(),
+            }),
+            af_desk_db::UsageInitiatorKind::Unknown,
+        )
         .expect("create explicit supervised session");
 
     let (status, _) = harness
@@ -1350,12 +1368,15 @@ exit 0
         }))
         .expect("create project");
     let (session, _) = db
-        .create_session(&json!({
-            "projectId": project.id,
-            "role": "pm",
-            "provider": "claude",
-            "cwd": ".",
-        }))
+        .create_session(
+            &json!({
+                "projectId": project.id,
+                "role": "pm",
+                "provider": "claude",
+                "cwd": ".",
+            }),
+            af_desk_db::UsageInitiatorKind::Unknown,
+        )
         .expect("create session");
     db.with_conn(|conn| {
         conn.execute(
@@ -1435,12 +1456,15 @@ printf '{"type":"result","subtype":"success","session_id":"cli-fb-1","result":"f
         }))
         .expect("create project");
     let (session, _) = db
-        .create_session(&json!({
-            "projectId": project.id,
-            "role": "worker",
-            "provider": "claude",
-            "cwd": harness.repo_dir.display().to_string(),
-        }))
+        .create_session(
+            &json!({
+                "projectId": project.id,
+                "role": "worker",
+                "provider": "claude",
+                "cwd": harness.repo_dir.display().to_string(),
+            }),
+            af_desk_db::UsageInitiatorKind::Unknown,
+        )
         .expect("create session");
 
     let (status, _) = harness

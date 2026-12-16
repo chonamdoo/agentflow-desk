@@ -840,18 +840,29 @@ fn find_last_user_prompt(
     ("Continue the previous task.".to_string(), Vec::new())
 }
 
+#[derive(Clone, Copy)]
+struct RoleSessionStart {
+    force_new: bool,
+    is_write_request: bool,
+    initiator: af_desk_db::UsageInitiatorKind,
+}
+
 fn ensure_role_session_with_enabled_provider(
     db: &DeskDb,
     data_dir: &Path,
     role: &str,
     project_id: Option<&str>,
-    force_new: bool,
     body: &Value,
-    is_write_request: bool,
+    start: RoleSessionStart,
 ) -> Result<(SessionRecord, i64, Option<String>), DbError> {
+    let RoleSessionStart {
+        force_new,
+        is_write_request,
+        initiator,
+    } = start;
     if !force_new && db.active_role_session_id(role, project_id)?.is_some() {
         let (session, seq, archived) =
-            db.ensure_role_session_with_archived(role, project_id, false, body)?;
+            db.ensure_role_session_with_archived(role, project_id, false, body, initiator)?;
         if is_write_request
             && !crate::providers::read_only_supported(
                 Some(data_dir),
@@ -871,7 +882,7 @@ fn ensure_role_session_with_enabled_provider(
     ) {
         return Err(agy_ro_conflict_err());
     }
-    db.ensure_role_session_with_archived(role, project_id, force_new, &resolved)
+    db.ensure_role_session_with_archived(role, project_id, force_new, &resolved, initiator)
 }
 
 struct RouteRoleWakePort<'a, 'b> {
@@ -889,6 +900,9 @@ impl RoleWakePort for RouteRoleWakePort<'_, '_> {
         let data_dir = self.ctx.data_dir.to_path_buf();
         let role = target.role();
         let project_id = target.project_id().map(str::to_string);
+        let initiator = af_desk_db::UsageInitiatorKind::from_grant(
+            crate::policy_shadow::elevation_grant_for_actor(self.ctx.actor),
+        );
         async move {
             let (session, _, _) = run_db(db, move |db| {
                 ensure_role_session_with_enabled_provider(
@@ -896,9 +910,12 @@ impl RoleWakePort for RouteRoleWakePort<'_, '_> {
                     &data_dir,
                     role,
                     project_id.as_deref(),
-                    false,
                     &json!({}),
-                    true,
+                    RoleSessionStart {
+                        force_new: false,
+                        is_write_request: true,
+                        initiator,
+                    },
                 )
             })
             .await?;
@@ -967,9 +984,12 @@ impl RoleWakePort for EnvRoleWakePort {
                     &data_dir,
                     role,
                     project_id.as_deref(),
-                    false,
                     &json!({}),
-                    true,
+                    RoleSessionStart {
+                        force_new: false,
+                        is_write_request: true,
+                        initiator: af_desk_db::UsageInitiatorKind::Agent,
+                    },
                 )
             })
             .await?;
@@ -1971,7 +1991,15 @@ pub async fn handle(
             Err(err) => return Some(db_error_response(err, &b1)),
         };
         let create_quoted_sources = crate::approved_recall::quoted_sources_from_body(&body);
-        let created_res = run_db(ctx.db, move |db| db.create_session(&resolved)).await;
+        let create_initiator = af_desk_db::UsageInitiatorKind::for_session_start(
+            resolved.get("startedBy").unwrap_or(&Value::Null),
+            Some(create_actor_grant),
+            false,
+        );
+        let created_res = run_db(ctx.db, move |db| {
+            db.create_session(&resolved, create_initiator)
+        })
+        .await;
         let (mut session, mut seq) = match created_res {
             Ok(pair) => pair,
             Err(err) => return Some(db_error_response(err, &b1)),
@@ -2743,7 +2771,11 @@ pub async fn handle(
                         return Err(agy_ro_conflict_err());
                     }
                     let registry = session_registry(db, &source)?;
-                    let (mut session, seq) = db.fork_session(&sid, &resolved)?;
+                    let (mut session, seq) = db.fork_session(
+                        &sid,
+                        &resolved,
+                        af_desk_db::UsageInitiatorKind::from_grant(fork_actor_grant),
+                    )?;
                     registry.session(&mut session);
                     Ok((session, seq))
                 })
@@ -3375,7 +3407,11 @@ async fn handle_session_side_chat(ctx: &Batch3Context<'_>, sid: String) -> Respo
             req_body.insert("turnId".to_string(), Value::String(tid));
         }
         let registry = session_registry(db, &source)?;
-        let (session, seq) = db.create_side_chat_session(&sid_create, &Value::Object(req_body))?;
+        let (session, seq) = db.create_side_chat_session(
+            &sid_create,
+            &Value::Object(req_body),
+            af_desk_db::UsageInitiatorKind::from_grant(side_actor_grant),
+        )?;
         Ok((session, seq, registry))
     })
     .await;
@@ -3844,15 +3880,21 @@ async fn handle_orchestration(
         }
         let data_dir = ctx.data_dir.to_path_buf();
         let is_post = *method == Method::POST;
+        let orch_initiator = af_desk_db::UsageInitiatorKind::from_grant(
+            crate::policy_shadow::elevation_grant_for_actor(ctx.actor),
+        );
         let res = run_db(ctx.db, move |db| {
             ensure_role_session_with_enabled_provider(
                 db,
                 &data_dir,
                 "orchestrator",
                 None,
-                force_new,
                 &body,
-                is_post,
+                RoleSessionStart {
+                    force_new,
+                    is_write_request: is_post,
+                    initiator: orch_initiator,
+                },
             )
         })
         .await;
@@ -3972,6 +4014,9 @@ async fn handle_orchestration(
             }
             let data_dir = ctx.data_dir.to_path_buf();
             let is_post = *method == Method::POST;
+            let pm_initiator = af_desk_db::UsageInitiatorKind::from_grant(
+                crate::policy_shadow::elevation_grant_for_actor(ctx.actor),
+            );
             let res = run_db(ctx.db, move |db| {
                 let _ = db.get_project(&project_id)?;
                 ensure_role_session_with_enabled_provider(
@@ -3979,9 +4024,12 @@ async fn handle_orchestration(
                     &data_dir,
                     "pm",
                     Some(&project_id),
-                    force_new,
                     &body,
-                    is_post,
+                    RoleSessionStart {
+                        force_new,
+                        is_write_request: is_post,
+                        initiator: pm_initiator,
+                    },
                 )
             })
             .await;
@@ -4519,7 +4567,10 @@ mod tests {
         let migrations = af_desk_db::test_support::migrations_dir();
         let db = Arc::new(DeskDb::open_in_memory(Some(&migrations)).expect("in-memory db"));
         let (session, _) = db
-            .create_session(&json!({ "provider": "claude", "cwd": "/tmp/ws" }))
+            .create_session(
+                &json!({ "provider": "claude", "cwd": "/tmp/ws" }),
+                af_desk_db::UsageInitiatorKind::Unknown,
+            )
             .expect("create session");
         let running = db
             .append_session_turn_message(
@@ -4673,7 +4724,10 @@ mod tests {
         );
 
         let (mut idle_session, _) = db
-            .create_session(&json!({ "provider": "claude", "role": "pm", "cwd": "/tmp/ws" }))
+            .create_session(
+                &json!({ "provider": "claude", "role": "pm", "cwd": "/tmp/ws" }),
+                af_desk_db::UsageInitiatorKind::Unknown,
+            )
             .expect("create idle session");
         idle_session.resume_token = Some("claude-compact-tok-1".to_string());
         let first_turn = crate::session_runner::prepare_session_turn_context(
@@ -4766,7 +4820,10 @@ mod tests {
         let migrations = af_desk_db::test_support::migrations_dir();
         let db = Arc::new(DeskDb::open_in_memory(Some(&migrations)).expect("in-memory db"));
         let (parent, _) = db
-            .create_session(&json!({ "provider": "claude", "cwd": "/tmp/ws" }))
+            .create_session(
+                &json!({ "provider": "claude", "cwd": "/tmp/ws" }),
+                af_desk_db::UsageInitiatorKind::Unknown,
+            )
             .expect("create parent session");
         let _ = db
             .append_session_turn_message(
@@ -4860,7 +4917,10 @@ mod tests {
         assert_eq!(nested_json["error"]["code"], "side_chat_nested");
 
         let (agy_parent, _) = db
-            .create_session(&json!({ "provider": "agy", "cwd": "/tmp/ws" }))
+            .create_session(
+                &json!({ "provider": "agy", "cwd": "/tmp/ws" }),
+                af_desk_db::UsageInitiatorKind::Unknown,
+            )
             .expect("create agy session");
         let agy_resp = super::handle(
             &Method::POST,
@@ -4979,8 +5039,14 @@ mod tests {
         let (project, _) = db
             .create_project(&json!({ "name": "env-wake", "path": dir.to_string_lossy() }))
             .expect("project");
-        db.ensure_role_session_with_archived("pm", Some(&project.id), false, &json!({}))
-            .expect("pm session");
+        db.ensure_role_session_with_archived(
+            "pm",
+            Some(&project.id),
+            false,
+            &json!({}),
+            af_desk_db::UsageInitiatorKind::Unknown,
+        )
+        .expect("pm session");
         let sid = db
             .active_role_session_id("pm", Some(&project.id))
             .expect("lookup")
@@ -5026,7 +5092,10 @@ mod tests {
 
     fn seed_decision_card_session(db: &Arc<af_desk_db::DeskDb>, cwd: &Path) -> String {
         let (session, _) = db
-            .create_session(&json!({ "provider": "claude", "cwd": cwd.to_string_lossy() }))
+            .create_session(
+                &json!({ "provider": "claude", "cwd": cwd.to_string_lossy() }),
+                af_desk_db::UsageInitiatorKind::Unknown,
+            )
             .expect("session");
         let turn = db
             .append_session_turn_message(
@@ -5170,12 +5239,15 @@ mod tests {
             }))
             .expect("project");
         let (session, _) = db
-            .create_session(&json!({
-                "projectId": project.id,
-                "role": "agent",
-                "provider": "claude",
-                "cwd": dir.display().to_string()
-            }))
+            .create_session(
+                &json!({
+                    "projectId": project.id,
+                    "role": "agent",
+                    "provider": "claude",
+                    "cwd": dir.display().to_string()
+                }),
+                af_desk_db::UsageInitiatorKind::Unknown,
+            )
             .expect("session");
         let sessions_before = db
             .list_sessions(None, None, None, true)

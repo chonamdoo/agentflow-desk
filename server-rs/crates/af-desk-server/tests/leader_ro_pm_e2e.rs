@@ -578,11 +578,14 @@ sys.exit(1)
         DeskDb::open(&h.data_dir.join("agentflow.db"), Some(&migrations_dir())).expect("open db"),
     );
     let (legacy_pm, _) = db
-        .create_session(&json!({
-            "projectId": project_id,
-            "provider": "agy",
-            "role": "pm"
-        }))
+        .create_session(
+            &json!({
+                "projectId": project_id,
+                "provider": "agy",
+                "role": "pm"
+            }),
+            af_desk_db::UsageInitiatorKind::Unknown,
+        )
         .expect("seed pm agy session");
     assert_eq!(legacy_pm.role, "pm");
     assert_eq!(legacy_pm.autonomy, "read_only");

@@ -1102,7 +1102,10 @@ mod tests {
                 .expect("db"),
         );
         let sid = db
-            .create_session(&json!({"provider": "codex", "cwd": "/tmp"}))
+            .create_session(
+                &json!({"provider": "codex", "cwd": "/tmp"}),
+                af_desk_db::UsageInitiatorKind::Unknown,
+            )
             .expect("session")
             .0
             .id;

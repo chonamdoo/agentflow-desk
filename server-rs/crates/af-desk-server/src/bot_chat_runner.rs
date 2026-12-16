@@ -12,7 +12,7 @@ use af_desk_db::read_bots::{
 };
 use af_desk_db::write_sessions::ChatTurnModel;
 use af_desk_db::{
-    BotMessagePhase, BotResumeRotation, DbError, DeskDb, RateLimitWindowRecord,
+    BotMessagePhase, BotResumeRotation, DbError, DeskDb, RateLimitWindowRecord, UsageInitiatorKind,
     is_provider_disabled, normalize_provider_id, read_disabled_providers,
     truncate_preview_ellipsis,
 };
@@ -1176,6 +1176,7 @@ struct BotTurnModelOverride {
     file_sink: Option<FileEvidenceSink>,
     pinned_skill: Option<(String, String)>,
     elevation_grant: af_protocol::policy::ElevationGrant,
+    initiator_kind: UsageInitiatorKind,
 }
 
 impl Default for BotTurnModelOverride {
@@ -1191,6 +1192,7 @@ impl Default for BotTurnModelOverride {
             file_sink: None,
             pinned_skill: None,
             elevation_grant: af_protocol::policy::ElevationGrant::Owner,
+            initiator_kind: UsageInitiatorKind::Unknown,
         }
     }
 }
@@ -1251,6 +1253,7 @@ pub struct BotChatTurn {
     pub(crate) file_sink: FileEvidenceSink,
     pub(crate) pinned_skill: Option<(String, String)>,
     pub(crate) elevation_grant: af_protocol::policy::ElevationGrant,
+    pub(crate) initiator_kind: UsageInitiatorKind,
     direct_cwd: Option<PathBuf>,
     memory_boundary: MemoryInjectionBoundary,
     delegation: Option<DirectDelegation>,
@@ -1323,6 +1326,7 @@ impl BotChatTurn {
             ticket: None,
             readonly_mcp_budget: self.readonly_mcp_budget.clone(),
             elevation_grant: self.elevation_grant,
+            initiator_kind: self.initiator_kind,
         }
     }
 }
@@ -1599,6 +1603,7 @@ fn prepare_chat_turn(
         (_, BotChatOrigin::Routine) => af_protocol::policy::ElevationGrant::Absent,
         _ => af_protocol::policy::ElevationGrant::Owner,
     };
+    let initiator_kind = direct.map_or(UsageInitiatorKind::Unknown, UsageInitiatorKind::from_grant);
     let conversation_id = result["conversationId"]
         .as_str()
         .expect("stored conversation id");
@@ -1624,6 +1629,7 @@ fn prepare_chat_turn(
         file_sink: FileEvidenceSink::default(),
         pinned_skill: None,
         elevation_grant,
+        initiator_kind,
         direct_cwd,
         memory_boundary,
         delegation,
@@ -2175,10 +2181,15 @@ struct BotUsageAttribution {
     turn_id_override: Option<String>,
     role: String,
     source: String,
+    initiator_kind: UsageInitiatorKind,
 }
 
 impl BotUsageAttribution {
-    fn from_origin(bot_id: &str, origin: &BotChatOrigin) -> Self {
+    fn from_origin(
+        bot_id: &str,
+        origin: &BotChatOrigin,
+        initiator_kind: UsageInitiatorKind,
+    ) -> Self {
         match origin {
             BotChatOrigin::Direct | BotChatOrigin::Routine => Self {
                 session_id: format!("bot:{bot_id}"),
@@ -2187,6 +2198,7 @@ impl BotUsageAttribution {
                 turn_id_override: None,
                 role: "bot".to_string(),
                 source: "bot".to_string(),
+                initiator_kind,
             },
             BotChatOrigin::Session {
                 session_id,
@@ -2201,11 +2213,16 @@ impl BotUsageAttribution {
                 turn_id_override: Some(turn_id.clone()),
                 role: format!("bot:{bot_id}"),
                 source: "bot".to_string(),
+                initiator_kind,
             },
         }
     }
 
-    fn subagent_for_origin(bot_id: &str, origin: &BotChatOrigin) -> Self {
+    fn subagent_for_origin(
+        bot_id: &str,
+        origin: &BotChatOrigin,
+        initiator_kind: UsageInitiatorKind,
+    ) -> Self {
         match origin {
             BotChatOrigin::Direct | BotChatOrigin::Routine => Self {
                 session_id: format!("bot:{bot_id}"),
@@ -2214,6 +2231,7 @@ impl BotUsageAttribution {
                 turn_id_override: None,
                 role: format!("bot:{bot_id}:subagent"),
                 source: "bot".to_string(),
+                initiator_kind,
             },
             BotChatOrigin::Session {
                 session_id,
@@ -2226,6 +2244,7 @@ impl BotUsageAttribution {
                 turn_id_override: None,
                 role: format!("bot:{bot_id}:subagent"),
                 source: "bot".to_string(),
+                initiator_kind,
             },
         }
     }
@@ -2995,7 +3014,8 @@ impl BotCliTurn {
             })
             .await
             .map_err(bot_db_error)?;
-        let usage_attribution = BotUsageAttribution::from_origin(&bot_id, origin);
+        let usage_attribution =
+            BotUsageAttribution::from_origin(&bot_id, origin, model_override.initiator_kind);
         Self::resolve_with_spec(
             runtime,
             BotCliSpec {
@@ -3070,6 +3090,7 @@ impl BotCliTurn {
                 file_sink: Some(Arc::clone(&turn.file_sink)),
                 pinned_skill: turn.pinned_skill.clone(),
                 elevation_grant: turn.elevation_grant,
+                initiator_kind: turn.initiator_kind,
             },
         )
         .await
@@ -3098,6 +3119,7 @@ impl BotCliTurn {
                 file_sink: Some(Arc::clone(&turn.file_sink)),
                 pinned_skill: turn.pinned_skill.clone(),
                 elevation_grant: turn.elevation_grant,
+                initiator_kind: turn.initiator_kind,
             },
         )
         .await
@@ -3156,6 +3178,7 @@ impl BotCliTurn {
             role: self.usage_attribution.role.clone(),
             source: self.usage_attribution.source.clone(),
             automation_id: None,
+            initiator_kind: self.usage_attribution.initiator_kind,
             codex_thread_id: None,
             codex_is_resumed: false,
             prefix_sha256,
@@ -4134,6 +4157,7 @@ async fn run_delegated_bot_turn(
         BotTurnModelOverride {
             readonly_mcp_budget: host_turn.readonly_mcp_budget.clone(),
             elevation_grant: af_protocol::policy::ElevationGrant::Absent,
+            initiator_kind: host_turn.initiator_kind,
             ..BotTurnModelOverride::default()
         },
     )
@@ -6217,7 +6241,8 @@ async fn run_single_subagent_task(
     }
     check_bot_active(runtime, turn).await?;
     let sub_trace = InvocationTrace::child(turn.trace.invocation_id.clone());
-    let sub_attr = BotUsageAttribution::subagent_for_origin(turn.bot_id(), &turn.origin);
+    let sub_attr =
+        BotUsageAttribution::subagent_for_origin(turn.bot_id(), &turn.origin, turn.initiator_kind);
     let display_name = sanitize_progress_display_name(turn.bot["displayName"].as_str());
     let role_name = task_call
         .slot
@@ -9091,6 +9116,7 @@ printf '%s\\n' '{{\"thread_id\":\"bot-sem\",\"last_agent_message\":\"sem ok\"}}'
             turn_id_override: Some("sess-turn-1".to_string()),
             role: "bot:b1".to_string(),
             source: "bot".to_string(),
+            initiator_kind: UsageInitiatorKind::Owner,
         };
         assert_eq!(
             attr.resolve_target_ids("conv-1", "msg-1:failover"),
@@ -9123,6 +9149,26 @@ printf '%s\\n' '{{\"thread_id\":\"bot-sem\",\"last_agent_message\":\"sem ok\"}}'
         assert_eq!(
             attr.resolve_target_ids("conv-1", "msg-1:failover:notanumber"),
             ("thr-override".to_string(), "sess-turn-1".to_string())
+        );
+    }
+
+    #[test]
+    fn bot_usage_attribution_carries_the_explicit_initiator_for_every_origin() {
+        for kind in UsageInitiatorKind::ALL {
+            for origin in [BotChatOrigin::Direct, BotChatOrigin::Routine] {
+                assert_eq!(
+                    BotUsageAttribution::from_origin("b1", &origin, kind).initiator_kind,
+                    kind
+                );
+                assert_eq!(
+                    BotUsageAttribution::subagent_for_origin("b1", &origin, kind).initiator_kind,
+                    kind
+                );
+            }
+        }
+        assert_eq!(
+            BotTurnModelOverride::default().initiator_kind,
+            UsageInitiatorKind::Unknown
         );
     }
 

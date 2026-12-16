@@ -273,6 +273,11 @@ pub(crate) async fn handle_usage_breakdown(
                     .map(breakdown_bucket_json)
                     .collect(),
                 "day" | "by_day" => report.by_day.iter().map(breakdown_bucket_json).collect(),
+                "initiator_kind" | "by_initiator_kind" => report
+                    .by_initiator_kind
+                    .iter()
+                    .map(breakdown_bucket_json)
+                    .collect(),
                 "af_run" | "by_af_run" => af.runs.iter().map(af_run_bucket_json).collect(),
                 "af_task" | "by_af_task" => af.tasks.iter().map(af_task_bucket_json).collect(),
                 _ => Vec::new(),

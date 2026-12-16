@@ -150,11 +150,14 @@ impl TestServer {
 
 fn narrowed_supervised_permission(db: &DeskDb) -> ResolvedPermission {
     let (session, _) = db
-        .create_session(&json!({
-            "provider": "claude",
-            "role": "worker",
-            "autonomy": "supervised"
-        }))
+        .create_session(
+            &json!({
+                "provider": "claude",
+                "role": "worker",
+                "autonomy": "supervised"
+            }),
+            af_desk_db::UsageInitiatorKind::Unknown,
+        )
         .expect("create developer session");
     let input = AutonomyInput {
         requested: AutonomyLevel::WorkspaceAuto,
@@ -185,11 +188,14 @@ fn narrowed_supervised_permission(db: &DeskDb) -> ResolvedPermission {
 
 fn owner_interactive_supervised_permission(db: &DeskDb) -> ResolvedPermission {
     let (session, _) = db
-        .create_session(&json!({
-            "provider": "codex",
-            "role": "worker",
-            "autonomy": "supervised"
-        }))
+        .create_session(
+            &json!({
+                "provider": "codex",
+                "role": "worker",
+                "autonomy": "supervised"
+            }),
+            af_desk_db::UsageInitiatorKind::Unknown,
+        )
         .expect("create codex session");
     let input = AutonomyInput {
         requested: AutonomyLevel::Supervised,

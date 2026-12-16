@@ -989,20 +989,26 @@ mod tests {
     fn create_unless_estopped_blocks_non_af_and_allows_af_bound_atomically() {
         let db = test_db();
         let (non_af_sess, _) = db
-            .create_session(&json!({
-                "role": "agent",
-                "provider": "claude",
-                "title": "Desk Session",
-                "cwd": "/tmp"
-            }))
+            .create_session(
+                &json!({
+                    "role": "agent",
+                    "provider": "claude",
+                    "title": "Desk Session",
+                    "cwd": "/tmp"
+                }),
+                crate::write_usage::UsageInitiatorKind::Unknown,
+            )
             .expect("create non-af session");
         let (af_sess, _) = db
-            .create_session(&json!({
-                "role": "worker",
-                "provider": "claude",
-                "title": "AF Session",
-                "cwd": "/tmp"
-            }))
+            .create_session(
+                &json!({
+                    "role": "worker",
+                    "provider": "claude",
+                    "title": "AF Session",
+                    "cwd": "/tmp"
+                }),
+                crate::write_usage::UsageInitiatorKind::Unknown,
+            )
             .expect("create af session");
         db.with_conn(|conn| {
             conn.execute(

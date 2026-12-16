@@ -134,6 +134,7 @@ export function mockReport(q: UsageQuery): UsageReport {
     },
     averages: { perSessionUsd: 2.1, perMergedPrUsd: 6.8, mergedPrs: 11 },
     billing: { claude: "subscription", codex: "subscription" },
+    byInitiatorKind: [],
   };
 }
 

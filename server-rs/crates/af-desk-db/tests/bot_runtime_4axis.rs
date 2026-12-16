@@ -200,7 +200,11 @@ fn model_swap_preserves_identity_and_enforces_binding_generation_cas_and_harness
     let epoch_before_swap = bot_after_pin["policyEpoch"].as_i64().unwrap();
 
     let run = db
-        .create_bot_run("bot-swap", &json!({ "domain": "research" }))
+        .create_bot_run(
+            "bot-swap",
+            &json!({ "domain": "research" }),
+            af_desk_db::UsageInitiatorKind::Unknown,
+        )
         .expect("create run");
     let run_id = run["runId"].as_str().unwrap().to_string();
     let step_id = run["stepId"].as_str().unwrap().to_string();
@@ -958,7 +962,11 @@ fn event_chain_5tuple_and_legacy_reader_and_skill_single_authority() {
     .expect("create bot");
 
     let run = db
-        .create_bot_run("bot-ev", &json!({ "domain": "custom" }))
+        .create_bot_run(
+            "bot-ev",
+            &json!({ "domain": "custom" }),
+            af_desk_db::UsageInitiatorKind::Unknown,
+        )
         .expect("create run");
     let run_id = run["runId"].as_str().unwrap().to_string();
     let step_id = run["stepId"].as_str().unwrap().to_string();

@@ -2584,12 +2584,12 @@ mod tests {
         let f = fixture().await;
         let own = f
             .db
-            .create_session(&json!({ "provider": "claude", "role": "worker", "cwd": "/tmp", "projectId": PROJECT }))
+            .create_session(&json!({ "provider": "claude", "role": "worker", "cwd": "/tmp", "projectId": PROJECT }), af_desk_db::UsageInitiatorKind::Unknown)
             .unwrap()
             .0;
         let foreign = f
             .db
-            .create_session(&json!({ "provider": "claude", "role": "worker", "cwd": "/tmp", "projectId": "proj-b" }))
+            .create_session(&json!({ "provider": "claude", "role": "worker", "cwd": "/tmp", "projectId": "proj-b" }), af_desk_db::UsageInitiatorKind::Unknown)
             .unwrap()
             .0;
         let ok = call(
@@ -3056,7 +3056,7 @@ mod tests {
         for role in ["pm", "orchestrator"] {
             let session = f
                 .db
-                .create_session(&json!({ "provider": "claude", "role": role, "cwd": "/tmp", "projectId": PROJECT }))
+                .create_session(&json!({ "provider": "claude", "role": role, "cwd": "/tmp", "projectId": PROJECT }), af_desk_db::UsageInitiatorKind::Unknown)
                 .unwrap()
                 .0;
             let result = call(

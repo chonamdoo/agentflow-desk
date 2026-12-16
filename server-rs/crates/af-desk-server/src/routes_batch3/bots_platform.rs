@@ -2551,6 +2551,7 @@ async fn room_delivery_action(
                     deep_drill,
                     owner_initiated,
                     elevation_grant: grant,
+                    initiator_kind: af_desk_db::UsageInitiatorKind::from_grant(grant),
                 },
                 Some(claim.turn_seq),
             );
@@ -2668,6 +2669,9 @@ async fn handle_rooms_route(
                                             ctx.actor,
                                         ),
                                     elevation_grant: grant,
+                                    initiator_kind: af_desk_db::UsageInitiatorKind::from_grant(
+                                        grant,
+                                    ),
                                 },
                             );
                         }
@@ -3077,6 +3081,9 @@ async fn handle_rooms_route(
                                 deep_drill: room_deep_drill,
                                 owner_initiated,
                                 elevation_grant: room_msg_grant,
+                                initiator_kind: af_desk_db::UsageInitiatorKind::from_grant(
+                                    room_msg_grant,
+                                ),
                             },
                         );
                     } else if is_stop_and_send && !has_members {
@@ -3204,6 +3211,7 @@ async fn handle_rooms_route(
                                 ctx.actor,
                             ),
                             elevation_grant: grant,
+                            initiator_kind: af_desk_db::UsageInitiatorKind::from_grant(grant),
                         },
                     );
                     Some(json_response_opts(
@@ -4974,6 +4982,9 @@ async fn handle_bot_subroute(
                 return Some(resp);
             }
             let run_host_mode = ctx.host_state.current_mode();
+            let run_initiator = af_desk_db::UsageInitiatorKind::from_grant(
+                crate::policy_shadow::elevation_grant_for_actor(ctx.actor),
+            );
             let res = run_db(ctx.db, move |db| {
                 let bot_paused = crate::policy_shadow::is_bot_scope_paused(db, &bot_id);
                 if let Err(reason) =
@@ -4981,7 +4992,7 @@ async fn handle_bot_subroute(
                 {
                     return Err(crate::policy_shadow::stop_deny_db_error(reason));
                 }
-                db.create_bot_run(&bot_id, &body)
+                db.create_bot_run(&bot_id, &body, run_initiator)
             })
             .await;
             return Some(match res {
@@ -7159,6 +7170,9 @@ async fn handle_bot_subroute(
                 bot_id,
                 routine_id,
                 run_opts.prompt_override,
+                af_desk_db::UsageInitiatorKind::from_grant(
+                    crate::policy_shadow::elevation_grant_for_actor(ctx.actor),
+                ),
             )
             .await;
             return Some(match res {

@@ -55,6 +55,7 @@ fn room_message_index_used_and_bot_stream_survives_full_vacuum() {
         .create_bot_run(
             "bot-stream-1",
             &json!({ "domain": "research", "prompt": "test" }),
+            af_desk_db::UsageInitiatorKind::Unknown,
         )
         .expect("create bot run");
     let run_id = run["runId"].as_str().expect("runId").to_string();

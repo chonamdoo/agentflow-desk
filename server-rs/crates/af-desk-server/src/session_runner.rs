@@ -9,10 +9,10 @@ use af_desk_db::write_sessions::{EverydayLens, SessionModeKind, TurnOrigin};
 use af_desk_db::write_usage::CodexCumulativeContext;
 use af_desk_db::{
     DbError, DeskDb, RecordRateLimitWindowInput, RecordTurnUsageInput, SessionLatestUsage,
-    SessionRecord, is_placeholder_session_cwd, is_resume_poisoning_failure_code,
-    is_retryable_failure_code, normalize_autonomy_level, normalize_provider_id,
-    read_sessions_settings, read_settings_json, resolve_session_cwd_from_project,
-    worktree_path_covers_cwd,
+    SessionRecord, UsageInitiatorKind, is_placeholder_session_cwd,
+    is_resume_poisoning_failure_code, is_retryable_failure_code, normalize_autonomy_level,
+    normalize_provider_id, read_sessions_settings, read_settings_json,
+    resolve_session_cwd_from_project, worktree_path_covers_cwd,
 };
 use af_redact::redact_sensitive_text_untruncated;
 use af_skill_bundle::auto_resolve::{
@@ -6062,6 +6062,9 @@ async fn run_session_bot_handoff(
     let (payload, bot_turn) = run_db(&runtime.db, move |db| {
         let selected = db.turn_subscription_model(&session_id, &turn_id)?;
         let turn_effort = db.turn_effort_patch(&session_id, &turn_id)?;
+        let session_initiator = db
+            .session_usage_attribution(&session_id)?
+            .map_or(UsageInitiatorKind::Unknown, |attr| attr.initiator_kind);
         let (response, mut bot_turn) = prepare_bot_chat_turn(
             db,
             &bot_id,
@@ -6085,6 +6088,7 @@ async fn run_session_bot_handoff(
             turn.attachments = handoff_attachments;
             turn.attachment_context = handoff_attachment_context;
             turn.elevation_grant = provenance.grant;
+            turn.initiator_kind = session_initiator;
             if let Some(mut sel) = selected {
                 if sel.preserve_account_if_same_provider
                     && sel.account_id.is_none()
@@ -6254,6 +6258,7 @@ pub(crate) struct UsagePersistenceTarget {
     pub(crate) role: String,
     pub(crate) source: String,
     pub(crate) automation_id: Option<String>,
+    pub(crate) initiator_kind: UsageInitiatorKind,
     pub(crate) codex_thread_id: Option<String>,
     pub(crate) codex_is_resumed: bool,
     pub(crate) prefix_sha256: Option<String>,
@@ -6393,6 +6398,7 @@ pub(crate) async fn persist_usage_snapshot(
     let role = target.role;
     let source = target.source;
     let automation_id = target.automation_id;
+    let initiator_kind = target.initiator_kind;
     let codex_thread_id = snapshot
         .codex_thread_id
         .as_deref()
@@ -6463,6 +6469,7 @@ pub(crate) async fn persist_usage_snapshot(
                 peak_context_tokens: snapshot.peak_context_tokens(),
                 started_at,
                 usage_observed: snapshot.usage_observed,
+                initiator_kind,
             });
             let codex_ctx = (matches!(usage_mode, UsageMode::CumulativeThread)
                 && !codex_thread_id.trim().is_empty())
@@ -6592,6 +6599,7 @@ async fn persist_session_turn_usage(
             role: a.role,
             source: a.source,
             automation_id: a.automation_id,
+            initiator_kind: a.initiator_kind,
             codex_thread_id,
             codex_is_resumed,
             prefix_sha256,
@@ -6611,6 +6619,7 @@ async fn persist_session_turn_usage(
             role: session.role.clone(),
             source: "user".to_string(),
             automation_id: None,
+            initiator_kind: UsageInitiatorKind::Unknown,
             codex_thread_id,
             codex_is_resumed,
             prefix_sha256,
@@ -13445,12 +13454,15 @@ done
             af_desk_db::DeskDb::open(&dir.join("test.sqlite"), Some(&migrations)).expect("db"),
         );
         let (sess, _) = db
-            .create_session(&json!({
-                "provider": "agy",
-                "model": "gemini-4-neon",
-                "role": "pm",
-                "cwd": dir.display().to_string()
-            }))
+            .create_session(
+                &json!({
+                    "provider": "agy",
+                    "model": "gemini-4-neon",
+                    "role": "pm",
+                    "cwd": dir.display().to_string()
+                }),
+                af_desk_db::UsageInitiatorKind::Unknown,
+            )
             .expect("create session");
         let sid = sess.id;
 
@@ -13465,6 +13477,7 @@ done
             role: "pm".to_string(),
             source: "user".to_string(),
             automation_id: None,
+            initiator_kind: super::UsageInitiatorKind::Owner,
             codex_thread_id: None,
             codex_is_resumed: false,
             prefix_sha256: None,
@@ -13592,12 +13605,15 @@ done
             af_desk_db::DeskDb::open(&dir.join("test.sqlite"), Some(&migrations)).expect("db"),
         );
         let (sess, _) = db
-            .create_session(&json!({
-                "provider": "agy",
-                "model": "gemini-4-neon",
-                "role": "pm",
-                "cwd": dir.display().to_string()
-            }))
+            .create_session(
+                &json!({
+                    "provider": "agy",
+                    "model": "gemini-4-neon",
+                    "role": "pm",
+                    "cwd": dir.display().to_string()
+                }),
+                af_desk_db::UsageInitiatorKind::Unknown,
+            )
             .expect("create session");
         let sid = sess.id;
 
@@ -13612,6 +13628,7 @@ done
             role: "pm".to_string(),
             source: "user".to_string(),
             automation_id: None,
+            initiator_kind: super::UsageInitiatorKind::Owner,
             codex_thread_id: None,
             codex_is_resumed: false,
             prefix_sha256: None,
@@ -13674,12 +13691,15 @@ done
             af_desk_db::DeskDb::open(&dir.join("test.sqlite"), Some(&migrations)).expect("db"),
         );
         let (sess, _) = db
-            .create_session(&json!({
-                "provider": "agy",
-                "model": "gemini-4-neon",
-                "role": "pm",
-                "cwd": dir.display().to_string()
-            }))
+            .create_session(
+                &json!({
+                    "provider": "agy",
+                    "model": "gemini-4-neon",
+                    "role": "pm",
+                    "cwd": dir.display().to_string()
+                }),
+                af_desk_db::UsageInitiatorKind::Unknown,
+            )
             .expect("create session");
         let sid = sess.id;
 
@@ -13694,6 +13714,7 @@ done
             role: "pm".to_string(),
             source: "user".to_string(),
             automation_id: None,
+            initiator_kind: super::UsageInitiatorKind::Owner,
             codex_thread_id: None,
             codex_is_resumed: false,
             prefix_sha256: None,
@@ -13763,12 +13784,15 @@ done
             .expect("project");
         let pid = proj.id;
         let (sess, _) = db
-            .create_session(&json!({
-                "projectId": pid,
-                "provider": "agy",
-                "role": "pm",
-                "cwd": dir.display().to_string()
-            }))
+            .create_session(
+                &json!({
+                    "projectId": pid,
+                    "provider": "agy",
+                    "role": "pm",
+                    "cwd": dir.display().to_string()
+                }),
+                af_desk_db::UsageInitiatorKind::Unknown,
+            )
             .expect("session");
         let sid = sess.id;
         db.with_conn(|conn| {
@@ -13834,12 +13858,15 @@ done
         db.upsert_self_improvement_lesson(&alpha.id, "Verify the checkpoint", None)
             .unwrap();
         let (mut orch_session, _) = db
-            .create_session(&json!({
-                "provider": "claude",
-                "role": "orchestrator",
-                "projectId": alpha.id,
-                "cwd": dir.display().to_string()
-            }))
+            .create_session(
+                &json!({
+                    "provider": "claude",
+                    "role": "orchestrator",
+                    "projectId": alpha.id,
+                    "cwd": dir.display().to_string()
+                }),
+                af_desk_db::UsageInitiatorKind::Unknown,
+            )
             .expect("create orchestrator session");
 
         let turn1 = super::prepare_session_turn_context(
@@ -14001,6 +14028,7 @@ done
                 role: "pm".to_string(),
                 source: "user".to_string(),
                 automation_id: None,
+                initiator_kind: super::UsageInitiatorKind::Owner,
                 codex_thread_id: None,
                 codex_is_resumed: false,
                 prefix_sha256: Some(prefix_hash.clone()),
@@ -14448,7 +14476,10 @@ python3 -c 'import sys; sys.stderr.buffer.write(b\"E\" * 98304)'\n",
         let migrations = af_desk_db::test_support::migrations_dir();
         let db = af_desk_db::DeskDb::open_in_memory(Some(&migrations)).expect("db");
         let (sess, _) = db
-            .create_session(&json!({ "provider": "claude", "cwd": "/tmp" }))
+            .create_session(
+                &json!({ "provider": "claude", "cwd": "/tmp" }),
+                af_desk_db::UsageInitiatorKind::Unknown,
+            )
             .expect("session");
         let t1 = db
             .append_session_turn_message(
@@ -14913,10 +14944,13 @@ python3 -c 'import sys; sys.stderr.buffer.write(b\"E\" * 98304)'\n",
         let realtime = std::sync::Arc::new(crate::event_hub::Batch4State::default());
 
         let (mut sess, _) = db
-            .create_session(&json!({
-                "provider": "claude",
-                "cwd": dir.display().to_string()
-            }))
+            .create_session(
+                &json!({
+                    "provider": "claude",
+                    "cwd": dir.display().to_string()
+                }),
+                af_desk_db::UsageInitiatorKind::Unknown,
+            )
             .expect("create session");
         sess.mcp_servers = Some(json!([{
             "name": "private-mcp",
@@ -14986,13 +15020,16 @@ python3 -c 'import sys; sys.stderr.buffer.write(b\"E\" * 98304)'\n",
         );
 
         let (unattended_sess, _) = db
-            .create_session(&json!({
-                "provider": "agy",
-                "role": "worker",
-                "startedBy": "schedule",
-                "autonomy": "supervised",
-                "cwd": dir.display().to_string()
-            }))
+            .create_session(
+                &json!({
+                    "provider": "agy",
+                    "role": "worker",
+                    "startedBy": "schedule",
+                    "autonomy": "supervised",
+                    "cwd": dir.display().to_string()
+                }),
+                af_desk_db::UsageInitiatorKind::Unknown,
+            )
             .expect("unattended session");
         assert!(super::is_unattended_session(&unattended_sess));
         assert_eq!(
@@ -15214,10 +15251,13 @@ python3 -c 'import sys; sys.stderr.buffer.write(b\"E\" * 98304)'\n",
         let realtime = std::sync::Arc::new(crate::event_hub::Batch4State::default());
 
         let (sess, _) = db
-            .create_session(&json!({
-                "provider": "agy",
-                "cwd": dir.display().to_string()
-            }))
+            .create_session(
+                &json!({
+                    "provider": "agy",
+                    "cwd": dir.display().to_string()
+                }),
+                af_desk_db::UsageInitiatorKind::Unknown,
+            )
             .expect("create session");
         let turn_val = db
             .append_session_turn_message(
@@ -15290,12 +15330,15 @@ python3 -c 'import sys; sys.stderr.buffer.write(b\"E\" * 98304)'\n",
         let db = af_desk_db::DeskDb::open(&dir.join("desk.sqlite"), Some(&migrations)).expect("db");
 
         let (ro_sess, _) = db
-            .create_session(&json!({
-                "provider": "claude",
-                "role": "orchestrator",
-                "autonomy": "full",
-                "cwd": dir.display().to_string()
-            }))
+            .create_session(
+                &json!({
+                    "provider": "claude",
+                    "role": "orchestrator",
+                    "autonomy": "full",
+                    "cwd": dir.display().to_string()
+                }),
+                af_desk_db::UsageInitiatorKind::Unknown,
+            )
             .expect("ro session");
         let ro_profile = super::effective_session_tool_profile(&ro_sess);
         assert_eq!(ro_profile, ToolProfile::ReadOnlyExplorer);
@@ -15305,13 +15348,16 @@ python3 -c 'import sys; sys.stderr.buffer.write(b\"E\" * 98304)'\n",
         );
 
         let (unattended_sess, _) = db
-            .create_session(&json!({
-                "provider": "codex",
-                "role": "worker",
-                "startedBy": "schedule",
-                "autonomy": "auto",
-                "cwd": dir.display().to_string()
-            }))
+            .create_session(
+                &json!({
+                    "provider": "codex",
+                    "role": "worker",
+                    "startedBy": "schedule",
+                    "autonomy": "auto",
+                    "cwd": dir.display().to_string()
+                }),
+                af_desk_db::UsageInitiatorKind::Unknown,
+            )
             .expect("unattended session");
         let unattended_profile = super::effective_session_tool_profile(&unattended_sess);
         assert_eq!(unattended_profile, ToolProfile::NoTools);
@@ -15321,12 +15367,15 @@ python3 -c 'import sys; sys.stderr.buffer.write(b\"E\" * 98304)'\n",
         );
 
         let (supervised_sess, _) = db
-            .create_session(&json!({
-                "provider": "claude",
-                "role": "worker",
-                "autonomy": "supervised",
-                "cwd": dir.display().to_string()
-            }))
+            .create_session(
+                &json!({
+                    "provider": "claude",
+                    "role": "worker",
+                    "autonomy": "supervised",
+                    "cwd": dir.display().to_string()
+                }),
+                af_desk_db::UsageInitiatorKind::Unknown,
+            )
             .expect("supervised session");
         assert_eq!(
             resolve_turn_permission_policy(&supervised_sess, ToolProfile::WriteWorker),
@@ -15334,12 +15383,15 @@ python3 -c 'import sys; sys.stderr.buffer.write(b\"E\" * 98304)'\n",
         );
 
         let (auto_sess, _) = db
-            .create_session(&json!({
-                "provider": "codex",
-                "role": "worker",
-                "autonomy": "auto",
-                "cwd": dir.display().to_string()
-            }))
+            .create_session(
+                &json!({
+                    "provider": "codex",
+                    "role": "worker",
+                    "autonomy": "auto",
+                    "cwd": dir.display().to_string()
+                }),
+                af_desk_db::UsageInitiatorKind::Unknown,
+            )
             .expect("auto session");
         assert_eq!(
             resolve_turn_permission_policy(&auto_sess, ToolProfile::WriteWorker),
@@ -15347,12 +15399,15 @@ python3 -c 'import sys; sys.stderr.buffer.write(b\"E\" * 98304)'\n",
         );
 
         let (full_sess, _) = db
-            .create_session(&json!({
-                "provider": "claude",
-                "role": "worker",
-                "autonomy": "full",
-                "cwd": dir.display().to_string()
-            }))
+            .create_session(
+                &json!({
+                    "provider": "claude",
+                    "role": "worker",
+                    "autonomy": "full",
+                    "cwd": dir.display().to_string()
+                }),
+                af_desk_db::UsageInitiatorKind::Unknown,
+            )
             .expect("full session");
         assert_eq!(
             resolve_turn_permission_policy(&full_sess, ToolProfile::WriteWorker),
@@ -15360,12 +15415,15 @@ python3 -c 'import sys; sys.stderr.buffer.write(b\"E\" * 98304)'\n",
         );
 
         let (pm_sess, _) = db
-            .create_session(&json!({
-                "provider": "claude",
-                "role": "pm",
-                "autonomy": "full",
-                "cwd": dir.display().to_string()
-            }))
+            .create_session(
+                &json!({
+                    "provider": "claude",
+                    "role": "pm",
+                    "autonomy": "full",
+                    "cwd": dir.display().to_string()
+                }),
+                af_desk_db::UsageInitiatorKind::Unknown,
+            )
             .expect("pm session");
         let pm_profile = super::effective_session_tool_profile(&pm_sess);
         assert_eq!(pm_profile, ToolProfile::ReadOnlyExplorer);
@@ -15556,12 +15614,15 @@ python3 -c 'import sys; sys.stderr.buffer.write(b\"E\" * 98304)'\n",
             }))
             .expect("create project");
         let (worker_sess, _) = db
-            .create_session(&json!({
-                "projectId": proj.id,
-                "provider": "claude",
-                "role": "worker",
-                "cwd": project_dir.display().to_string(),
-            }))
+            .create_session(
+                &json!({
+                    "projectId": proj.id,
+                    "provider": "claude",
+                    "role": "worker",
+                    "cwd": project_dir.display().to_string(),
+                }),
+                af_desk_db::UsageInitiatorKind::Unknown,
+            )
             .expect("create worker session");
         let turn = db
             .append_session_turn_message(
@@ -15674,12 +15735,15 @@ python3 -c 'import sys; sys.stderr.buffer.write(b\"E\" * 98304)'\n",
         assert_eq!(proj.autonomy_mode, "assisted");
 
         let human_omitted = db
-            .create_session(&json!({
-                "projectId": proj.id,
-                "provider": "claude",
-                "role": "worker",
-                "cwd": project_dir.display().to_string(),
-            }))
+            .create_session(
+                &json!({
+                    "projectId": proj.id,
+                    "provider": "claude",
+                    "role": "worker",
+                    "cwd": project_dir.display().to_string(),
+                }),
+                af_desk_db::UsageInitiatorKind::Unknown,
+            )
             .expect("create omitted human session")
             .0;
         assert_eq!(human_omitted.autonomy, "auto");
@@ -15842,13 +15906,16 @@ python3 -c 'import sys; sys.stderr.buffer.write(b\"E\" * 98304)'\n",
             json!({ "kind": "automation" }),
         ] {
             let unattended = db
-                .create_session(&json!({
-                    "projectId": proj.id,
-                    "provider": "claude",
-                    "role": "worker",
-                    "startedBy": started_by,
-                    "cwd": project_dir.display().to_string(),
-                }))
+                .create_session(
+                    &json!({
+                        "projectId": proj.id,
+                        "provider": "claude",
+                        "role": "worker",
+                        "startedBy": started_by,
+                        "cwd": project_dir.display().to_string(),
+                    }),
+                    af_desk_db::UsageInitiatorKind::Unknown,
+                )
                 .expect("create unattended")
                 .0;
             assert_eq!(unattended.autonomy, "supervised");
@@ -15899,10 +15966,14 @@ python3 -c 'import sys; sys.stderr.buffer.write(b\"E\" * 98304)'\n",
         )
         .expect("resolve human session");
         let (human_sess, _) = db
-            .create_session(&resolved_body)
+            .create_session(&resolved_body, af_desk_db::UsageInitiatorKind::Unknown)
             .expect("create human session");
         let (forked_sess, _) = db
-            .fork_session(&human_sess.id, &json!({}))
+            .fork_session(
+                &human_sess.id,
+                &json!({}),
+                af_desk_db::UsageInitiatorKind::Unknown,
+            )
             .expect("fork inherited session");
 
         db.patch_settings_json(
@@ -15977,16 +16048,23 @@ python3 -c 'import sys; sys.stderr.buffer.write(b\"E\" * 98304)'\n",
         );
 
         let (explicit_sess, _) = db
-            .create_session(&json!({
-                "projectId": proj.id,
-                "provider": "claude",
-                "role": "worker",
-                "autonomy": "supervised",
-                "cwd": project_dir.display().to_string(),
-            }))
+            .create_session(
+                &json!({
+                    "projectId": proj.id,
+                    "provider": "claude",
+                    "role": "worker",
+                    "autonomy": "supervised",
+                    "cwd": project_dir.display().to_string(),
+                }),
+                af_desk_db::UsageInitiatorKind::Unknown,
+            )
             .expect("create explicit session");
         let (forked_explicit, _) = db
-            .fork_session(&explicit_sess.id, &json!({}))
+            .fork_session(
+                &explicit_sess.id,
+                &json!({}),
+                af_desk_db::UsageInitiatorKind::Unknown,
+            )
             .expect("fork explicit session");
         db.update_project(&proj.id, &json!({ "autonomy": "full" }))
             .expect("set project autonomy full");
@@ -15995,13 +16073,16 @@ python3 -c 'import sys; sys.stderr.buffer.write(b\"E\" * 98304)'\n",
         assert_eq!(eff_forked_explicit.as_str(), "supervised");
 
         let (unattended_sess, _) = db
-            .create_session(&json!({
-                "projectId": proj.id,
-                "provider": "claude",
-                "role": "worker",
-                "startedBy": { "kind": "cron" },
-                "cwd": project_dir.display().to_string(),
-            }))
+            .create_session(
+                &json!({
+                    "projectId": proj.id,
+                    "provider": "claude",
+                    "role": "worker",
+                    "startedBy": { "kind": "cron" },
+                    "cwd": project_dir.display().to_string(),
+                }),
+                af_desk_db::UsageInitiatorKind::Unknown,
+            )
             .expect("create unattended session");
         let (_, eff_unattended, ask_unattended) =
             super::load_session_policy_autonomy(&db, &data_dir, &unattended_sess, None, None).await;
@@ -16047,12 +16128,15 @@ python3 -c 'import sys; sys.stderr.buffer.write(b\"E\" * 98304)'\n",
             }))
             .expect("project");
         let (mut session, _) = db
-            .create_session(&json!({
-                "projectId": proj.id,
-                "provider": "claude",
-                "role": "pm",
-                "cwd": workspace.display().to_string(),
-            }))
+            .create_session(
+                &json!({
+                    "projectId": proj.id,
+                    "provider": "claude",
+                    "role": "pm",
+                    "cwd": workspace.display().to_string(),
+                }),
+                af_desk_db::UsageInitiatorKind::Unknown,
+            )
             .expect("session");
 
         let day1 = chrono::NaiveDate::from_ymd_opt(2026, 12, 3).expect("day1");
@@ -16355,12 +16439,15 @@ python3 -c 'import sys; sys.stderr.buffer.write(b\"E\" * 98304)'\n",
             }))
             .expect("project");
         let (sess, _) = db
-            .create_session(&json!({
-                "projectId": proj.id,
-                "provider": "claude",
-                "role": "worker",
-                "cwd": dir.display().to_string(),
-            }))
+            .create_session(
+                &json!({
+                    "projectId": proj.id,
+                    "provider": "claude",
+                    "role": "worker",
+                    "cwd": dir.display().to_string(),
+                }),
+                af_desk_db::UsageInitiatorKind::Unknown,
+            )
             .expect("session");
 
         let wait_completed = |db: &af_desk_db::DeskDb, sid: &str, expected: usize| {
@@ -16996,7 +17083,10 @@ python3 -c 'import sys; sys.stderr.buffer.write(b\"E\" * 98304)'\n",
         let db =
             af_desk_db::DeskDb::open(&dir.join("test.sqlite"), Some(&migrations)).expect("open db");
         let (sess, _) = db
-            .create_session(&json!({ "provider": "claude", "cwd": dir.display().to_string() }))
+            .create_session(
+                &json!({ "provider": "claude", "cwd": dir.display().to_string() }),
+                af_desk_db::UsageInitiatorKind::Unknown,
+            )
             .expect("create session");
         let mut db_turns = Vec::new();
         let mut db_items = Vec::new();
@@ -17175,11 +17265,14 @@ python3 -c 'import sys; sys.stderr.buffer.write(b\"E\" * 98304)'\n",
         )
         .unwrap();
         let (mut session, _) = db
-            .create_session(&json!({
-                "provider": "claude",
-                "accountId": "acc-c1",
-                "cwd": "/tmp/ws"
-            }))
+            .create_session(
+                &json!({
+                    "provider": "claude",
+                    "accountId": "acc-c1",
+                    "cwd": "/tmp/ws"
+                }),
+                af_desk_db::UsageInitiatorKind::Unknown,
+            )
             .unwrap();
         session.id = "missing-session-id".to_string();
 
@@ -17262,11 +17355,14 @@ python3 -c 'import sys; sys.stderr.buffer.write(b\"E\" * 98304)'\n",
         );
         let realtime = std::sync::Arc::new(crate::event_hub::Batch4State::default());
         let (session, _) = db
-            .create_session(&json!({
-                "provider": "claude",
-                "accountId": "acc-c1",
-                "cwd": "/tmp/ws"
-            }))
+            .create_session(
+                &json!({
+                    "provider": "claude",
+                    "accountId": "acc-c1",
+                    "cwd": "/tmp/ws"
+                }),
+                af_desk_db::UsageInitiatorKind::Unknown,
+            )
             .unwrap();
 
         let t1 = db
@@ -17379,12 +17475,15 @@ python3 -c 'import sys; sys.stderr.buffer.write(b\"E\" * 98304)'\n",
 
         for provider in ["claude", "codex", "agy"] {
             let (session, _) = db
-                .create_session(&json!({
-                    "projectId": proj.id,
-                    "provider": provider,
-                    "role": "worker",
-                    "cwd": workspace.display().to_string(),
-                }))
+                .create_session(
+                    &json!({
+                        "projectId": proj.id,
+                        "provider": provider,
+                        "role": "worker",
+                        "cwd": workspace.display().to_string(),
+                    }),
+                    af_desk_db::UsageInitiatorKind::Unknown,
+                )
                 .expect("session");
 
             let active = super::prepare_session_turn_context_with_options(
@@ -17485,12 +17584,15 @@ python3 -c 'import sys; sys.stderr.buffer.write(b\"E\" * 98304)'\n",
         let wt_sub_s = wt_sub.to_string_lossy().to_string();
 
         let (sub_sess, _) = db
-            .create_session(&json!({
-                "provider": "codex",
-                "role": "worker",
-                "cwd": wt_sub_s,
-                "worktreePath": wt_s
-            }))
+            .create_session(
+                &json!({
+                    "provider": "codex",
+                    "role": "worker",
+                    "cwd": wt_sub_s,
+                    "worktreePath": wt_s
+                }),
+                af_desk_db::UsageInitiatorKind::Unknown,
+            )
             .unwrap();
         let resolved_sub = super::resolve_effective_session_cwd(&db, &data_dir, &sub_sess)
             .await
@@ -17563,13 +17665,16 @@ python3 -c 'import sys; sys.stderr.buffer.write(b\"E\" * 98304)'\n",
             .create_project(&json!({ "name": "f5a-removed-proj", "path": proj_s }))
             .unwrap();
         let (scoped_sess, _) = db
-            .create_session(&json!({
-                "projectId": proj.id,
-                "provider": "codex",
-                "role": "worker",
-                "cwd": wt_sub_s,
-                "worktreePath": wt_s
-            }))
+            .create_session(
+                &json!({
+                    "projectId": proj.id,
+                    "provider": "codex",
+                    "role": "worker",
+                    "cwd": wt_sub_s,
+                    "worktreePath": wt_s
+                }),
+                af_desk_db::UsageInitiatorKind::Unknown,
+            )
             .unwrap();
         db.mark_session_worktree_removed(&scoped_sess.id).unwrap();
         let scoped_removed = db.get_session(&scoped_sess.id).unwrap();
@@ -17582,12 +17687,15 @@ python3 -c 'import sys; sys.stderr.buffer.write(b\"E\" * 98304)'\n",
         assert_eq!(resolved_scoped, proj_s);
 
         let (unscoped_sess, _) = db
-            .create_session(&json!({
-                "provider": "codex",
-                "role": "worker",
-                "cwd": wt_sub_s,
-                "worktreePath": wt_s
-            }))
+            .create_session(
+                &json!({
+                    "provider": "codex",
+                    "role": "worker",
+                    "cwd": wt_sub_s,
+                    "worktreePath": wt_s
+                }),
+                af_desk_db::UsageInitiatorKind::Unknown,
+            )
             .unwrap();
         db.mark_session_worktree_removed(&unscoped_sess.id).unwrap();
         let unscoped_removed = db.get_session(&unscoped_sess.id).unwrap();
@@ -17624,12 +17732,15 @@ python3 -c 'import sys; sys.stderr.buffer.write(b\"E\" * 98304)'\n",
         for mode in super::SessionModeKind::ALL {
             if !mode.is_everyday() {
                 let (code_sess, _) = db
-                    .create_session(&json!({
-                        "provider": "claude",
-                        "role": "agent",
-                        "sessionMode": mode.as_wire_str(),
-                        "cwd": "."
-                    }))
+                    .create_session(
+                        &json!({
+                            "provider": "claude",
+                            "role": "agent",
+                            "sessionMode": mode.as_wire_str(),
+                            "cwd": "."
+                        }),
+                        af_desk_db::UsageInitiatorKind::Unknown,
+                    )
                     .unwrap();
                 let prepared = super::prepare_session_turn_context(
                     &db,
@@ -17650,13 +17761,16 @@ python3 -c 'import sys; sys.stderr.buffer.write(b\"E\" * 98304)'\n",
             }
 
             let (no_lens_sess, _) = db
-                .create_session(&json!({
-                    "projectId": null,
-                    "provider": "claude",
-                    "role": "agent",
-                    "sessionMode": mode.as_wire_str(),
-                    "cwd": "."
-                }))
+                .create_session(
+                    &json!({
+                        "projectId": null,
+                        "provider": "claude",
+                        "role": "agent",
+                        "sessionMode": mode.as_wire_str(),
+                        "cwd": "."
+                    }),
+                    af_desk_db::UsageInitiatorKind::Unknown,
+                )
                 .unwrap();
             let prepared_no_lens = super::prepare_session_turn_context(
                 &db,
@@ -17681,14 +17795,17 @@ python3 -c 'import sys; sys.stderr.buffer.write(b\"E\" * 98304)'\n",
 
             for lens in super::EverydayLens::ALL {
                 let (sess, _) = db
-                    .create_session(&json!({
-                        "projectId": null,
-                        "provider": "claude",
-                        "role": "agent",
-                        "sessionMode": mode.as_wire_str(),
-                        "lens": lens.as_wire_str(),
-                        "cwd": "."
-                    }))
+                    .create_session(
+                        &json!({
+                            "projectId": null,
+                            "provider": "claude",
+                            "role": "agent",
+                            "sessionMode": mode.as_wire_str(),
+                            "lens": lens.as_wire_str(),
+                            "cwd": "."
+                        }),
+                        af_desk_db::UsageInitiatorKind::Unknown,
+                    )
                     .unwrap();
                 let prepared = super::prepare_session_turn_context(
                     &db,
@@ -17744,13 +17861,16 @@ python3 -c 'import sys; sys.stderr.buffer.write(b\"E\" * 98304)'\n",
         let realtime = std::sync::Arc::new(crate::event_hub::Batch4State::default());
 
         let (sess, _) = db
-            .create_session(&json!({
-                "projectId": null,
-                "role": "agent",
-                "provider": "claude",
-                "sessionMode": "ideation",
-                "lens": "decision_2x2"
-            }))
+            .create_session(
+                &json!({
+                    "projectId": null,
+                    "role": "agent",
+                    "provider": "claude",
+                    "sessionMode": "ideation",
+                    "lens": "decision_2x2"
+                }),
+                af_desk_db::UsageInitiatorKind::Unknown,
+            )
             .unwrap();
         assert_eq!(sess.session_mode, Some(json!("ideation")));
         assert_eq!(sess.lens, Some(json!("decision_2x2")));
@@ -17798,10 +17918,13 @@ python3 -c 'import sys; sys.stderr.buffer.write(b\"E\" * 98304)'\n",
 
         std::fs::remove_file(&argv_log).unwrap();
         let (corrupt_sess, _) = db
-            .create_session(&json!({
-                "provider": "claude",
-                "role": "agent"
-            }))
+            .create_session(
+                &json!({
+                    "provider": "claude",
+                    "role": "agent"
+                }),
+                af_desk_db::UsageInitiatorKind::Unknown,
+            )
             .unwrap();
         db.with_conn(|conn| {
             conn.execute(
@@ -17917,14 +18040,17 @@ python3 -c 'import sys; sys.stderr.buffer.write(b\"E\" * 98304)'\n",
         .unwrap();
 
         let (mut session, _) = db
-            .create_session(&json!({
-                "projectId": null,
-                "role": "agent",
-                "provider": "claude",
-                "accountId": "acc-c1",
-                "sessionMode": "ideation",
-                "lens": "decision_2x2"
-            }))
+            .create_session(
+                &json!({
+                    "projectId": null,
+                    "role": "agent",
+                    "provider": "claude",
+                    "accountId": "acc-c1",
+                    "sessionMode": "ideation",
+                    "lens": "decision_2x2"
+                }),
+                af_desk_db::UsageInitiatorKind::Unknown,
+            )
             .unwrap();
         let permission = super::ResolvedPermission::from_session_policy(
             &session,
@@ -17936,11 +18062,14 @@ python3 -c 'import sys; sys.stderr.buffer.write(b\"E\" * 98304)'\n",
         ));
 
         let (code_session, _) = db
-            .create_session(&json!({
-                "provider": "claude",
-                "role": "agent",
-                "cwd": dir.display().to_string()
-            }))
+            .create_session(
+                &json!({
+                    "provider": "claude",
+                    "role": "agent",
+                    "cwd": dir.display().to_string()
+                }),
+                af_desk_db::UsageInitiatorKind::Unknown,
+            )
             .unwrap();
         let code_permission = super::ResolvedPermission::from_session_policy(
             &code_session,
@@ -18118,10 +18247,13 @@ python3 -c 'import sys; sys.stderr.buffer.write(b\"E\" * 98304)'\n",
         let realtime = std::sync::Arc::new(crate::event_hub::Batch4State::default());
 
         let (sess, _) = db
-            .create_session(&json!({
-                "provider": "codex",
-                "role": "agent"
-            }))
+            .create_session(
+                &json!({
+                    "provider": "codex",
+                    "role": "agent"
+                }),
+                af_desk_db::UsageInitiatorKind::Unknown,
+            )
             .unwrap();
         let t1 = db
             .append_session_turn_message(
@@ -18207,10 +18339,13 @@ python3 -c 'import sys; sys.stderr.buffer.write(b\"E\" * 98304)'\n",
 
         std::fs::remove_file(&argv_log).unwrap();
         let (sess2, _) = db
-            .create_session(&json!({
-                "provider": "codex",
-                "role": "agent"
-            }))
+            .create_session(
+                &json!({
+                    "provider": "codex",
+                    "role": "agent"
+                }),
+                af_desk_db::UsageInitiatorKind::Unknown,
+            )
             .unwrap();
         let s2_t1 = db
             .append_session_turn_message(
@@ -18314,7 +18449,10 @@ python3 -c 'import sys; sys.stderr.buffer.write(b\"E\" * 98304)'\n",
         );
         let realtime = Arc::new(Batch4State::default());
         let (sess, _) = db
-            .create_session(&json!({ "provider": "codex", "cwd": dir.display().to_string() }))
+            .create_session(
+                &json!({ "provider": "codex", "cwd": dir.display().to_string() }),
+                af_desk_db::UsageInitiatorKind::Unknown,
+            )
             .expect("session");
         let appended = db
             .append_session_turn_message(
@@ -18552,7 +18690,10 @@ python3 -c 'import sys; sys.stderr.buffer.write(b\"E\" * 98304)'\n",
         );
         let realtime = Arc::new(Batch4State::default());
         let (sess, _) = db
-            .create_session(&json!({ "provider": "codex", "cwd": dir.display().to_string() }))
+            .create_session(
+                &json!({ "provider": "codex", "cwd": dir.display().to_string() }),
+                af_desk_db::UsageInitiatorKind::Unknown,
+            )
             .expect("session");
         let appended = db
             .append_session_turn_message(
@@ -18733,11 +18874,14 @@ python3 -c 'import sys; sys.stderr.buffer.write(b\"E\" * 98304)'\n",
             af_desk_db::DeskDb::open_in_memory(Some(&af_desk_db::test_support::migrations_dir()))
                 .unwrap();
         let (session, _) = db
-            .create_session(&json!({
-                "provider": "claude",
-                "role": "agent",
-                "cwd": "/tmp/ws"
-            }))
+            .create_session(
+                &json!({
+                    "provider": "claude",
+                    "role": "agent",
+                    "cwd": "/tmp/ws"
+                }),
+                af_desk_db::UsageInitiatorKind::Unknown,
+            )
             .unwrap();
 
         let supervised_interactive = super::ResolvedPermission::from_session_policy(
@@ -18980,13 +19124,16 @@ sys.stdout.flush()
         assert!(applied.is_complete());
 
         let (mut session, _) = db
-            .create_session(&json!({
-                "projectId": project.id,
-                "role": "agent",
-                "provider": "claude",
-                "accountId": "acc-c1",
-                "cwd": work_dir.display().to_string()
-            }))
+            .create_session(
+                &json!({
+                    "projectId": project.id,
+                    "role": "agent",
+                    "provider": "claude",
+                    "accountId": "acc-c1",
+                    "cwd": work_dir.display().to_string()
+                }),
+                af_desk_db::UsageInitiatorKind::Unknown,
+            )
             .unwrap();
         let turn_val = db
             .append_session_turn_message(

@@ -1578,6 +1578,8 @@ impl DeskDb {
                 BTreeMap::new();
             let mut project_map: BTreeMap<String, (TokenCountsSummary, HashSet<String>)> =
                 BTreeMap::new();
+            let mut initiator_map: BTreeMap<String, (TokenCountsSummary, HashSet<String>)> =
+                BTreeMap::new();
 
             let day_len = days.len();
             let mut series_provider: HashMap<String, SeriesAccumulator> = HashMap::new();
@@ -1692,6 +1694,17 @@ impl DeskDb {
                     &sample,
                     &row.session_id,
                 );
+                add_bucket_usage(
+                    initiator_map
+                        .entry(
+                            crate::write_usage::UsageInitiatorKind::parse(&row.initiator_kind)
+                                .as_str()
+                                .to_string(),
+                        )
+                        .or_insert_with(|| (empty_totals(), HashSet::new())),
+                    &sample,
+                    &row.session_id,
+                );
 
                 billing
                     .entry(norm_provider.clone())
@@ -1790,6 +1803,7 @@ impl DeskDb {
             let by_provider = map_session_buckets(provider_map, None);
             let by_model = map_session_buckets(model_map, None);
             let by_project = map_session_buckets(project_map, Some(&project_names));
+            let by_initiator_kind = map_session_buckets(initiator_map, None);
 
             let previous_totals = compute_previous_totals(
                 conn,
@@ -1958,6 +1972,7 @@ impl DeskDb {
                 by_provider,
                 by_model,
                 by_project,
+                by_initiator_kind,
             })
         })
     }
@@ -3942,6 +3957,7 @@ struct LedgerReportRow {
     ts: String,
     cache_write_5m_tokens: i64,
     cache_write_1h_tokens: i64,
+    initiator_kind: String,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -4500,7 +4516,7 @@ fn load_ledger_report_rows(
 ) -> Result<Vec<LedgerReportRow>, DbError> {
     let (where_sql, args) = build_usage_where(range, filters.project_id);
     let sql = format!(
-        "SELECT session_id, provider, model, project_id, role, source, automation_id, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, reasoning_tokens, reported_cost_usd, ts, cache_write_5m_tokens, cache_write_1h_tokens
+        "SELECT session_id, provider, model, project_id, role, source, automation_id, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, reasoning_tokens, reported_cost_usd, ts, cache_write_5m_tokens, cache_write_1h_tokens, initiator_kind
          FROM usage_ledger{where_sql} ORDER BY ts ASC"
     );
     let mut stmt = conn.prepare(&sql)?;
@@ -4522,6 +4538,7 @@ fn load_ledger_report_rows(
             ts: r.get(13)?,
             cache_write_5m_tokens: r.get(14)?,
             cache_write_1h_tokens: r.get(15)?,
+            initiator_kind: r.get(16)?,
         })
     })?;
     let mut out = Vec::new();

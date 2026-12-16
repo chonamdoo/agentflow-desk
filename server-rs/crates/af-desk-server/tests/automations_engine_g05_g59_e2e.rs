@@ -805,11 +805,14 @@ async fn g05_g59_manual_overlap_conflict_and_cancel_stops_session_turn_regressio
 
     let db = state.db.as_ref().expect("db");
     let (sess1, _) = db
-        .create_session(&json!({
-            "title": "[자동화] Overlap Guarded",
-            "provider": "claude",
-            "projectId": pid
-        }))
+        .create_session(
+            &json!({
+                "title": "[자동화] Overlap Guarded",
+                "provider": "claude",
+                "projectId": pid
+            }),
+            af_desk_db::UsageInitiatorKind::Unknown,
+        )
         .expect("sess1");
     let run1 = db
         .create_automation_run_with_details(AutomationRunSpec {

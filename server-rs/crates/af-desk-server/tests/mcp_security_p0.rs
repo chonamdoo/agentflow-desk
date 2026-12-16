@@ -321,7 +321,10 @@ async fn mcp_enforces_cross_bot_idor_and_global_tool_scopes_over_real_loopback_h
     .expect("pin b");
 
     let (sess, _) = db
-        .create_session(&json!({ "provider": "claude", "role": "worker", "cwd": "/tmp" }))
+        .create_session(
+            &json!({ "provider": "claude", "role": "worker", "cwd": "/tmp" }),
+            af_desk_db::UsageInitiatorKind::Unknown,
+        )
         .expect("create sess");
     db.issue_mcp_token("http-bot-a-tok", "bot", &bot_a, None)
         .expect("issue bot a tok");

@@ -1992,12 +1992,15 @@ mod tests {
     fn work_items_crud_ordering_and_snapshot_inclusion() {
         let db = open_test_db();
         let (session, _) = db
-            .create_session(&json!({
-                "provider": "claude",
-                "role": "pm",
-                "cwd": "/tmp",
-                "title": "Work item test"
-            }))
+            .create_session(
+                &json!({
+                    "provider": "claude",
+                    "role": "pm",
+                    "cwd": "/tmp",
+                    "title": "Work item test"
+                }),
+                crate::write_usage::UsageInitiatorKind::Unknown,
+            )
             .expect("create session");
 
         let out_b = db
@@ -2063,11 +2066,14 @@ mod tests {
     fn self_reported_verified_done_without_evidence_is_rejected_by_rust_and_sqlite() {
         let db = open_test_db();
         let (session, _) = db
-            .create_session(&json!({
-                "provider": "claude",
-                "role": "worker",
-                "cwd": "/tmp"
-            }))
+            .create_session(
+                &json!({
+                    "provider": "claude",
+                    "role": "worker",
+                    "cwd": "/tmp"
+                }),
+                crate::write_usage::UsageInitiatorKind::Unknown,
+            )
             .expect("create session");
 
         let create_err = db
@@ -2167,11 +2173,14 @@ mod tests {
     fn non_terminal_status_clears_evidence_and_blocks_stale_or_preseeded_verified_done_bypass() {
         let db = open_test_db();
         let (session, _) = db
-            .create_session(&json!({
-                "provider": "claude",
-                "role": "worker",
-                "cwd": "/tmp"
-            }))
+            .create_session(
+                &json!({
+                    "provider": "claude",
+                    "role": "worker",
+                    "cwd": "/tmp"
+                }),
+                crate::write_usage::UsageInitiatorKind::Unknown,
+            )
             .expect("create session");
 
         let seeded = db
@@ -2273,11 +2282,14 @@ mod tests {
 
         let db = open_test_db();
         let (session, _) = db
-            .create_session(&json!({
-                "provider": "claude",
-                "role": "worker",
-                "cwd": "/tmp"
-            }))
+            .create_session(
+                &json!({
+                    "provider": "claude",
+                    "role": "worker",
+                    "cwd": "/tmp"
+                }),
+                crate::write_usage::UsageInitiatorKind::Unknown,
+            )
             .expect("create session");
 
         db.upsert_session_work_item(
@@ -2561,10 +2573,16 @@ mod tests {
 
         let db = open_test_db();
         let (sess_a, _) = db
-            .create_session(&json!({ "provider": "claude", "role": "worker", "cwd": "/tmp" }))
+            .create_session(
+                &json!({ "provider": "claude", "role": "worker", "cwd": "/tmp" }),
+                crate::write_usage::UsageInitiatorKind::Unknown,
+            )
             .expect("create sess a");
         let (sess_b, _) = db
-            .create_session(&json!({ "provider": "claude", "role": "worker", "cwd": "/tmp" }))
+            .create_session(
+                &json!({ "provider": "claude", "role": "worker", "cwd": "/tmp" }),
+                crate::write_usage::UsageInitiatorKind::Unknown,
+            )
             .expect("create sess b");
 
         let a_out = db
@@ -2638,10 +2656,16 @@ mod tests {
     fn legacy_single_pk_work_items_table_migrates_to_composite_pk() {
         let db = open_test_db();
         let (sess_a, _) = db
-            .create_session(&json!({ "provider": "claude", "role": "worker", "cwd": "/tmp" }))
+            .create_session(
+                &json!({ "provider": "claude", "role": "worker", "cwd": "/tmp" }),
+                crate::write_usage::UsageInitiatorKind::Unknown,
+            )
             .expect("create sess a");
         let (sess_b, _) = db
-            .create_session(&json!({ "provider": "claude", "role": "worker", "cwd": "/tmp" }))
+            .create_session(
+                &json!({ "provider": "claude", "role": "worker", "cwd": "/tmp" }),
+                crate::write_usage::UsageInitiatorKind::Unknown,
+            )
             .expect("create sess b");
 
         db.with_conn(|conn| {
@@ -2695,10 +2719,16 @@ mod tests {
     fn legacy_single_pk_work_items_table_preserves_assignee_dependencies_and_revision() {
         let db = open_test_db();
         let (sess_a, _) = db
-            .create_session(&json!({ "provider": "claude", "role": "worker", "cwd": "/tmp" }))
+            .create_session(
+                &json!({ "provider": "claude", "role": "worker", "cwd": "/tmp" }),
+                crate::write_usage::UsageInitiatorKind::Unknown,
+            )
             .expect("create sess a");
         let (sess_b, _) = db
-            .create_session(&json!({ "provider": "claude", "role": "worker", "cwd": "/tmp" }))
+            .create_session(
+                &json!({ "provider": "claude", "role": "worker", "cwd": "/tmp" }),
+                crate::write_usage::UsageInitiatorKind::Unknown,
+            )
             .expect("create sess b");
 
         db.with_conn(|conn| {
@@ -2762,7 +2792,10 @@ mod tests {
 
         let db = open_test_db();
         let (sess_direct, _) = db
-            .create_session(&json!({ "provider": "claude", "role": "worker", "cwd": "/tmp" }))
+            .create_session(
+                &json!({ "provider": "claude", "role": "worker", "cwd": "/tmp" }),
+                crate::write_usage::UsageInitiatorKind::Unknown,
+            )
             .expect("create direct session");
         db.upsert_session_work_item(
             &sess_direct.id,
@@ -2818,12 +2851,15 @@ mod tests {
             }))
             .expect("create project");
         let (sess_proj, _) = db
-            .create_session(&json!({
-                "provider": "claude",
-                "role": "worker",
-                "cwd": "/tmp/af-archived-proj-work-items",
-                "projectId": project.id
-            }))
+            .create_session(
+                &json!({
+                    "provider": "claude",
+                    "role": "worker",
+                    "cwd": "/tmp/af-archived-proj-work-items",
+                    "projectId": project.id
+                }),
+                crate::write_usage::UsageInitiatorKind::Unknown,
+            )
             .expect("create project session");
         db.upsert_session_work_item(
             &sess_proj.id,
@@ -2876,7 +2912,10 @@ mod tests {
     fn open_and_full_lists_prioritize_in_progress_then_blocked_then_open() {
         let db = open_test_db();
         let (session, _) = db
-            .create_session(&json!({ "provider": "claude", "role": "worker", "cwd": "/tmp" }))
+            .create_session(
+                &json!({ "provider": "claude", "role": "worker", "cwd": "/tmp" }),
+                crate::write_usage::UsageInitiatorKind::Unknown,
+            )
             .expect("create session");
 
         let items = vec![
@@ -2958,7 +2997,10 @@ mod tests {
 
         let db = open_test_db();
         let (session, _) = db
-            .create_session(&json!({ "provider": "claude", "role": "worker", "cwd": "/tmp" }))
+            .create_session(
+                &json!({ "provider": "claude", "role": "worker", "cwd": "/tmp" }),
+                crate::write_usage::UsageInitiatorKind::Unknown,
+            )
             .expect("create session");
 
         let empty_err = db
@@ -3107,11 +3149,14 @@ mod tests {
             }))
             .expect("create project");
         let (session, _) = db
-            .create_session(&json!({
-                "provider": "claude",
-                "projectId": proj.id,
-                "cwd": "/tmp/archived-snapshot-project"
-            }))
+            .create_session(
+                &json!({
+                    "provider": "claude",
+                    "projectId": proj.id,
+                    "cwd": "/tmp/archived-snapshot-project"
+                }),
+                crate::write_usage::UsageInitiatorKind::Unknown,
+            )
             .expect("create session");
 
         let before = db
@@ -3157,10 +3202,16 @@ mod tests {
 
         let db = open_test_db();
         let (session, _) = db
-            .create_session(&json!({ "provider": "claude", "role": "worker", "cwd": "/tmp" }))
+            .create_session(
+                &json!({ "provider": "claude", "role": "worker", "cwd": "/tmp" }),
+                crate::write_usage::UsageInitiatorKind::Unknown,
+            )
             .expect("create session");
         let (other_session, _) = db
-            .create_session(&json!({ "provider": "claude", "role": "worker", "cwd": "/tmp" }))
+            .create_session(
+                &json!({ "provider": "claude", "role": "worker", "cwd": "/tmp" }),
+                crate::write_usage::UsageInitiatorKind::Unknown,
+            )
             .expect("create other session");
 
         db.upsert_session_work_item(
@@ -3359,7 +3410,10 @@ mod tests {
 
         let db = open_test_db();
         let (session, _) = db
-            .create_session(&json!({ "provider": "claude", "role": "worker", "cwd": "/tmp" }))
+            .create_session(
+                &json!({ "provider": "claude", "role": "worker", "cwd": "/tmp" }),
+                crate::write_usage::UsageInitiatorKind::Unknown,
+            )
             .expect("create session");
 
         let bad_create_rev = db
@@ -3591,7 +3645,10 @@ mod tests {
     fn incremental_schema_upgrade_adds_assignee_depends_and_revision_columns() {
         let db = open_test_db();
         let (session, _) = db
-            .create_session(&json!({ "provider": "claude", "role": "worker", "cwd": "/tmp" }))
+            .create_session(
+                &json!({ "provider": "claude", "role": "worker", "cwd": "/tmp" }),
+                crate::write_usage::UsageInitiatorKind::Unknown,
+            )
             .expect("create session");
 
         db.with_conn(|conn| {
@@ -3650,7 +3707,10 @@ mod tests {
 
         let db = open_test_db();
         let (session, _) = db
-            .create_session(&json!({ "provider": "claude", "role": "worker", "cwd": "/tmp" }))
+            .create_session(
+                &json!({ "provider": "claude", "role": "worker", "cwd": "/tmp" }),
+                crate::write_usage::UsageInitiatorKind::Unknown,
+            )
             .expect("create session");
 
         db.upsert_session_work_item(
@@ -3806,10 +3866,16 @@ mod tests {
 
         let db = open_test_db();
         let (session, _) = db
-            .create_session(&json!({ "provider": "claude", "role": "worker", "cwd": "/tmp" }))
+            .create_session(
+                &json!({ "provider": "claude", "role": "worker", "cwd": "/tmp" }),
+                crate::write_usage::UsageInitiatorKind::Unknown,
+            )
             .expect("create session");
         let (other_session, _) = db
-            .create_session(&json!({ "provider": "claude", "role": "worker", "cwd": "/tmp" }))
+            .create_session(
+                &json!({ "provider": "claude", "role": "worker", "cwd": "/tmp" }),
+                crate::write_usage::UsageInitiatorKind::Unknown,
+            )
             .expect("create other session");
 
         db.upsert_session_work_item(

@@ -1284,6 +1284,7 @@ impl RunningServer {
             routine_id.into(),
             prompt,
             Some(gate),
+            af_desk_db::UsageInitiatorKind::Unknown,
         )
         .await
     }

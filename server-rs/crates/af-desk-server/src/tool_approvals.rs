@@ -1413,12 +1413,15 @@ mod tests {
                 .expect("open memory db"),
         );
         let (sess, _) = db
-            .create_session(&json!({
-                "role": "agent",
-                "provider": "claude",
-                "title": "Non-AF",
-                "cwd": "/tmp"
-            }))
+            .create_session(
+                &json!({
+                    "role": "agent",
+                    "provider": "claude",
+                    "title": "Non-AF",
+                    "cwd": "/tmp"
+                }),
+                af_desk_db::UsageInitiatorKind::Unknown,
+            )
             .expect("create session");
         db.set_estop_with_expired_approvals(true)
             .expect("enable estop");

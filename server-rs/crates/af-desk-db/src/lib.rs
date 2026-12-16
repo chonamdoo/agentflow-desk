@@ -191,4 +191,6 @@ pub use write_sessions::{
     is_retryable_failure_code, resolve_leader_project_workspace_path,
     resolve_session_cwd_from_project, worktree_path_covers_cwd,
 };
-pub use write_usage::{RecordRateLimitWindowInput, RecordTurnUsageInput, SessionUsageAttribution};
+pub use write_usage::{
+    RecordRateLimitWindowInput, RecordTurnUsageInput, SessionUsageAttribution, UsageInitiatorKind,
+};

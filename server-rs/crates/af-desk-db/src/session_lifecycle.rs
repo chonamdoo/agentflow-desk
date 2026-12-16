@@ -8,6 +8,7 @@ use crate::models::{
 use crate::read::{SESSION_SELECT, get_inbox_item_on_conn, get_session_on_conn, row_to_session};
 use crate::write::{append_event_on_conn, now_iso, with_write_tx};
 use crate::write_sessions::create_session_on_conn;
+use crate::write_usage::UsageInitiatorKind;
 
 const ACTIVE_SESSION_STATUS_PREDICATE: &str =
     "status IN ('created', 'queued', 'starting', 'running', 'waiting', 'idle')";
@@ -371,6 +372,7 @@ impl DeskDb {
         issue_number: i64,
         title: &str,
         body: &Value,
+        initiator: UsageInitiatorKind,
     ) -> Result<(Value, i64), DbError> {
         let pid = project_id.trim();
         if pid.is_empty() || issue_number <= 0 {
@@ -450,7 +452,7 @@ impl DeskDb {
                         started_by,
                         status,
                     );
-                    let (session, seq) = create_session_on_conn(tx, &session_input)?;
+                    let (session, seq) = create_session_on_conn(tx, &session_input, initiator)?;
                     let session_val = serialize_session_record_value(&session)?;
                     let open_ids = find_open_triage_item_ids(tx, pid, issue_number)?;
                     for item_id in &open_ids {
@@ -556,6 +558,7 @@ impl DeskDb {
         &self,
         item_id: &str,
         body: &Value,
+        initiator: UsageInitiatorKind,
     ) -> Result<(Value, i64), DbError> {
         let now = now_iso();
         self.with_conn(|conn| {
@@ -763,7 +766,7 @@ impl DeskDb {
                     json!({ "kind": "user" }),
                     session_status,
                 );
-                let (session, _) = create_session_on_conn(tx, &session_input)?;
+                let (session, _) = create_session_on_conn(tx, &session_input, initiator)?;
                 let session_val = serialize_session_record_value(&session)?;
                 let resolution = if let Some(reason) = force_reason {
                     json!({
@@ -1168,7 +1171,13 @@ mod tests {
         .expect("seed triage lifecycle fixtures");
 
         let report_err = db
-            .report_triage_ready("p-triage", 88, "Legacy issue", &json!({ "summary": "dup" }))
+            .report_triage_ready(
+                "p-triage",
+                88,
+                "Legacy issue",
+                &json!({ "summary": "dup" }),
+                crate::write_usage::UsageInitiatorKind::Unknown,
+            )
             .expect_err("report_triage_ready must reject legacy-role active work_key");
         assert!(matches!(
             report_err,
@@ -1179,7 +1188,11 @@ mod tests {
         ));
 
         let accept_conflict_err = db
-            .accept_triage_inbox_item("triage:p-triage:88", &json!({}))
+            .accept_triage_inbox_item(
+                "triage:p-triage:88",
+                &json!({}),
+                crate::write_usage::UsageInitiatorKind::Unknown,
+            )
             .expect_err(
                 "accept_triage_inbox_item conflict branch must reject legacy-role work_key",
             );
@@ -1195,6 +1208,7 @@ mod tests {
             .accept_triage_inbox_item(
                 "triage:p-triage:88",
                 &json!({ "conflict": { "action": "join", "sessionId": "s-legacy-issue" } }),
+                crate::write_usage::UsageInitiatorKind::Unknown,
             )
             .expect_err("accept_triage_inbox_item join by id must reject legacy-role work_key");
         assert!(matches!(
@@ -1209,6 +1223,7 @@ mod tests {
             .accept_triage_inbox_item(
                 "triage:p-triage:88",
                 &json!({ "conflict": { "action": "join" } }),
+                crate::write_usage::UsageInitiatorKind::Unknown,
             )
             .expect_err(
                 "accept_triage_inbox_item join by work_key must reject legacy-role work_key",
@@ -1242,7 +1257,11 @@ mod tests {
         .expect("verify zero partial writes and healthy db mutex");
 
         let (conflict_res, seq_conflict) = db
-            .accept_triage_inbox_item("triage:p-triage:89", &json!({}))
+            .accept_triage_inbox_item(
+                "triage:p-triage:89",
+                &json!({}),
+                crate::write_usage::UsageInitiatorKind::Unknown,
+            )
             .expect("normal triage conflict accept must succeed after legacy rejection");
         assert_eq!(conflict_res["start"]["status"], "conflict");
         assert_eq!(conflict_res["start"]["existing"]["id"], "s-normal-issue");
@@ -1253,6 +1272,7 @@ mod tests {
             .accept_triage_inbox_item(
                 "triage:p-triage:89",
                 &json!({ "conflict": { "action": "join", "sessionId": "s-normal-issue" } }),
+                crate::write_usage::UsageInitiatorKind::Unknown,
             )
             .expect("normal triage join must succeed after legacy rejection");
         assert_eq!(join_res["start"]["status"], "joined");
@@ -1261,7 +1281,13 @@ mod tests {
         assert!(seq_join > seq_conflict);
 
         let (report_ok, seq_report) = db
-            .report_triage_ready("p-triage", 89, "Normal issue", &json!({ "summary": "dup" }))
+            .report_triage_ready(
+                "p-triage",
+                89,
+                "Normal issue",
+                &json!({ "summary": "dup" }),
+                crate::write_usage::UsageInitiatorKind::Unknown,
+            )
             .expect("normal report_triage_ready must succeed after legacy rejection");
         assert_eq!(report_ok["status"], "already_running");
         assert_eq!(report_ok["existing"]["id"], "s-normal-issue");

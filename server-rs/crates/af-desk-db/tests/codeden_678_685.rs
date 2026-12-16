@@ -16,33 +16,42 @@ fn find_active_session_by_work_key_filters_active_and_project() {
     let db = DeskDb::open_in_memory(Some(&migrations_dir())).expect("open in-memory db");
 
     let (completed_sess, _) = db
-        .create_session(&json!({
-            "projectId": "proj-a",
-            "role": "agent",
-            "workKey": "issue:10",
-            "status": "completed"
-        }))
+        .create_session(
+            &json!({
+                "projectId": "proj-a",
+                "role": "agent",
+                "workKey": "issue:10",
+                "status": "completed"
+            }),
+            af_desk_db::UsageInitiatorKind::Unknown,
+        )
         .expect("create completed session");
     assert_eq!(completed_sess.status, "completed");
 
     let (active_a, _) = db
-        .create_session(&json!({
-            "projectId": "proj-a",
-            "role": "agent",
-            "workKey": "issue:10",
-            "status": "running",
-            "title": "#10 Active A"
-        }))
+        .create_session(
+            &json!({
+                "projectId": "proj-a",
+                "role": "agent",
+                "workKey": "issue:10",
+                "status": "running",
+                "title": "#10 Active A"
+            }),
+            af_desk_db::UsageInitiatorKind::Unknown,
+        )
         .expect("create active session");
 
     let (active_b, _) = db
-        .create_session(&json!({
-            "projectId": "proj-b",
-            "role": "agent",
-            "workKey": "issue:10",
-            "status": "waiting",
-            "title": "#10 Active B"
-        }))
+        .create_session(
+            &json!({
+                "projectId": "proj-b",
+                "role": "agent",
+                "workKey": "issue:10",
+                "status": "waiting",
+                "title": "#10 Active B"
+            }),
+            af_desk_db::UsageInitiatorKind::Unknown,
+        )
         .expect("create active session b");
 
     db.with_conn(|conn| {
@@ -81,6 +90,7 @@ fn triage_report_deduplicates_active_work_and_accept_settles_without_conflict_ca
             42,
             "Fix session leak",
             &json!({ "summary": "Needs fix" }),
+            af_desk_db::UsageInitiatorKind::Unknown,
         )
         .expect("report triage ready -> inbox");
     assert!(seq1 > 0);
@@ -98,19 +108,23 @@ fn triage_report_deduplicates_active_work_and_accept_settles_without_conflict_ca
             42,
             "Fix session leak",
             &json!({ "summary": "Still open" }),
+            af_desk_db::UsageInitiatorKind::Unknown,
         )
         .expect("duplicate open inbox report");
     assert_eq!(report_dup["status"], "inbox");
     assert_eq!(report_dup["item"]["id"], item_id);
 
     let (active_sess, _) = db
-        .create_session(&json!({
-            "projectId": "proj-1",
-            "role": "agent",
-            "workKey": "issue:42",
-            "status": "running",
-            "title": "#42 Fix session leak"
-        }))
+        .create_session(
+            &json!({
+                "projectId": "proj-1",
+                "role": "agent",
+                "workKey": "issue:42",
+                "status": "running",
+                "title": "#42 Fix session leak"
+            }),
+            af_desk_db::UsageInitiatorKind::Unknown,
+        )
         .expect("create active session");
 
     let (dedup_res, seq2) = db
@@ -119,6 +133,7 @@ fn triage_report_deduplicates_active_work_and_accept_settles_without_conflict_ca
             42,
             "Fix session leak",
             &json!({ "summary": "Duplicate report" }),
+            af_desk_db::UsageInitiatorKind::Unknown,
         )
         .expect("dedup active work");
     assert!(seq2 > seq1);
@@ -144,6 +159,7 @@ fn triage_report_deduplicates_active_work_and_accept_settles_without_conflict_ca
             99,
             "Auto start issue",
             &json!({ "policyAllowStart": true }),
+            af_desk_db::UsageInitiatorKind::Unknown,
         )
         .expect("policyAllowStart starts session");
     assert_eq!(started_res["status"], "started");
@@ -151,7 +167,13 @@ fn triage_report_deduplicates_active_work_and_accept_settles_without_conflict_ca
     assert_eq!(started_res["session"]["workKey"], "issue:99");
 
     let (report_accept, _) = db
-        .report_triage_ready("proj-1", 55, "Race condition", &json!({ "summary": "Ask" }))
+        .report_triage_ready(
+            "proj-1",
+            55,
+            "Race condition",
+            &json!({ "summary": "Ask" }),
+            af_desk_db::UsageInitiatorKind::Unknown,
+        )
         .expect("create open triage item for #55");
     let item_55_id = report_accept["item"]["id"]
         .as_str()
@@ -159,17 +181,24 @@ fn triage_report_deduplicates_active_work_and_accept_settles_without_conflict_ca
         .to_string();
 
     let (active_55, _) = db
-        .create_session(&json!({
-            "projectId": "proj-1",
-            "role": "agent",
-            "workKey": "issue:55",
-            "status": "waiting",
-            "title": "#55 Race condition"
-        }))
+        .create_session(
+            &json!({
+                "projectId": "proj-1",
+                "role": "agent",
+                "workKey": "issue:55",
+                "status": "waiting",
+                "title": "#55 Race condition"
+            }),
+            af_desk_db::UsageInitiatorKind::Unknown,
+        )
         .expect("create active #55 session");
 
     let (accept_conflict, _) = db
-        .accept_triage_inbox_item(&item_55_id, &json!({}))
+        .accept_triage_inbox_item(
+            &item_55_id,
+            &json!({}),
+            af_desk_db::UsageInitiatorKind::Unknown,
+        )
         .expect("accept settles on existing active work");
     assert_eq!(accept_conflict["item"]["status"], "resolved");
     assert_eq!(accept_conflict["start"]["status"], "conflict");
@@ -190,6 +219,7 @@ fn triage_report_deduplicates_active_work_and_accept_settles_without_conflict_ca
             77,
             "Fresh issue",
             &json!({ "summary": "Start me" }),
+            af_desk_db::UsageInitiatorKind::Unknown,
         )
         .expect("create open triage item for #77");
     let item_77_id = report_fresh["item"]["id"]
@@ -197,7 +227,11 @@ fn triage_report_deduplicates_active_work_and_accept_settles_without_conflict_ca
         .expect("item 77 id")
         .to_string();
     let (accept_ok, _) = db
-        .accept_triage_inbox_item(&item_77_id, &json!({}))
+        .accept_triage_inbox_item(
+            &item_77_id,
+            &json!({}),
+            af_desk_db::UsageInitiatorKind::Unknown,
+        )
         .expect("accept starts new session");
     assert_eq!(accept_ok["item"]["status"], "resolved");
     assert_eq!(accept_ok["start"]["status"], "started");
@@ -209,12 +243,15 @@ fn runner_lifecycle_events_transition_orchestrator_and_project_sessions() {
     let db = DeskDb::open_in_memory(Some(&migrations_dir())).expect("open in-memory db");
 
     let (orch, _) = db
-        .create_session(&json!({
-            "role": "orchestrator",
-            "title": "Main Orchestrator",
-            "status": "waiting",
-            "cwd": "/tmp/ws"
-        }))
+        .create_session(
+            &json!({
+                "role": "orchestrator",
+                "title": "Main Orchestrator",
+                "status": "waiting",
+                "cwd": "/tmp/ws"
+            }),
+            af_desk_db::UsageInitiatorKind::Unknown,
+        )
         .expect("create orchestrator");
     assert!(orch.project_id.is_none());
 
@@ -266,12 +303,15 @@ fn runner_lifecycle_events_transition_orchestrator_and_project_sessions() {
     assert!(orch_turns_after.iter().all(|t| t.status == "completed"));
 
     let (proj_sess, _) = db
-        .create_session(&json!({
-            "projectId": "proj-1",
-            "role": "agent",
-            "status": "running",
-            "workKey": "issue:123"
-        }))
+        .create_session(
+            &json!({
+                "projectId": "proj-1",
+                "role": "agent",
+                "status": "running",
+                "workKey": "issue:123"
+            }),
+            af_desk_db::UsageInitiatorKind::Unknown,
+        )
         .expect("create project session");
     let (failed_sess, _) = db
         .apply_runner_session_lifecycle_event(
@@ -293,11 +333,14 @@ fn runner_lifecycle_events_transition_orchestrator_and_project_sessions() {
     );
 
     let (cancel_sess, _) = db
-        .create_session(&json!({
-            "projectId": "proj-1",
-            "role": "agent",
-            "status": "waiting"
-        }))
+        .create_session(
+            &json!({
+                "projectId": "proj-1",
+                "role": "agent",
+                "status": "waiting"
+            }),
+            af_desk_db::UsageInitiatorKind::Unknown,
+        )
         .expect("create waiting session");
     let (interrupted, _) = db
         .apply_runner_session_lifecycle_event(
@@ -331,12 +374,15 @@ fn triage_treats_idle_non_archived_session_as_active_work() {
         .create_project(&json!({ "name": "IdleDedup", "path": "/tmp/idle-dedup" }))
         .expect("create project");
     let (idle_session, _) = db
-        .create_session(&json!({
-            "projectId": project.id,
-            "role": "agent",
-            "status": "idle",
-            "workKey": "issue:91"
-        }))
+        .create_session(
+            &json!({
+                "projectId": project.id,
+                "role": "agent",
+                "status": "idle",
+                "workKey": "issue:91"
+            }),
+            af_desk_db::UsageInitiatorKind::Unknown,
+        )
         .expect("create idle session");
     let (report, _) = db
         .report_triage_ready(
@@ -344,6 +390,7 @@ fn triage_treats_idle_non_archived_session_as_active_work() {
             91,
             "Idle issue still active",
             &json!({ "issue": { "number": 91, "title": "Idle issue still active" } }),
+            af_desk_db::UsageInitiatorKind::Unknown,
         )
         .expect("report triage ready");
     assert_eq!(report["status"], "already_running");

@@ -1135,7 +1135,10 @@ mod tests {
                 dst.insert(k.clone(), v.clone());
             }
         }
-        db.create_session(&body).expect("session").0.id
+        db.create_session(&body, af_desk_db::UsageInitiatorKind::Unknown)
+            .expect("session")
+            .0
+            .id
     }
 
     fn owner_turn(db: &DeskDb, sid: &str, text: &str) -> (String, String) {
@@ -1578,7 +1581,7 @@ mod tests {
             .id;
         let memory_text = "SYNTH_RUNNER_MEMORY_ONCE";
         let src = db
-            .create_session(&json!({ "projectId": pid, "role": "agent", "provider": "codex", "cwd": dir.display().to_string() }))
+            .create_session(&json!({ "projectId": pid, "role": "agent", "provider": "codex", "cwd": dir.display().to_string() }), af_desk_db::UsageInitiatorKind::Unknown)
             .expect("source session")
             .0
             .id;
@@ -1593,7 +1596,7 @@ mod tests {
             .expect("approve")
             .memory;
         let session = db
-            .create_session(&json!({ "projectId": pid, "role": "agent", "provider": "codex", "cwd": dir.display().to_string() }))
+            .create_session(&json!({ "projectId": pid, "role": "agent", "provider": "codex", "cwd": dir.display().to_string() }), af_desk_db::UsageInitiatorKind::Unknown)
             .expect("session")
             .0;
         let turn = db
@@ -1834,12 +1837,15 @@ mod tests {
             .0
             .id;
         let new_session = || {
-            db.create_session(&json!({
-                "projectId": pid,
-                "role": "worker",
-                "provider": "claude",
-                "cwd": dir.display().to_string()
-            }))
+            db.create_session(
+                &json!({
+                    "projectId": pid,
+                    "role": "worker",
+                    "provider": "claude",
+                    "cwd": dir.display().to_string()
+                }),
+                af_desk_db::UsageInitiatorKind::Unknown,
+            )
             .expect("session")
             .0
             .id

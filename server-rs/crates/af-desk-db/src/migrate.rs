@@ -246,6 +246,7 @@ fn migrate_directory(conn: &Connection, migrations_dir: Option<&Path>) -> Result
 fn finish_schema(conn: &Connection) -> Result<(), DbError> {
     ensure_qa_and_room_schema(conn)?;
     ensure_usage_ledger_schema(conn)?;
+    ensure_session_initiator_schema(conn)?;
     crate::self_improvement::ensure_self_improvement_schema(conn)?;
     crate::work_items::ensure_work_items_schema(conn)?;
     crate::factory::ensure_factory_spot_check_schema(conn)?;
@@ -646,6 +647,28 @@ fn ensure_usage_ledger_schema(conn: &Connection) -> Result<(), DbError> {
         "usage_ledger",
         "tokens_observed",
         "INTEGER NOT NULL DEFAULT 1",
+    )?;
+    add_column_if_missing(
+        conn,
+        &mut cols,
+        "usage_ledger",
+        "initiator_kind",
+        "TEXT NOT NULL DEFAULT 'unknown'",
+    )?;
+    Ok(())
+}
+
+fn ensure_session_initiator_schema(conn: &Connection) -> Result<(), DbError> {
+    if !has_table(conn, "sessions")? {
+        return Ok(());
+    }
+    let mut cols = table_columns(conn, "sessions")?;
+    add_column_if_missing(
+        conn,
+        &mut cols,
+        "sessions",
+        "initiator_kind",
+        "TEXT NOT NULL DEFAULT 'unknown'",
     )?;
     Ok(())
 }

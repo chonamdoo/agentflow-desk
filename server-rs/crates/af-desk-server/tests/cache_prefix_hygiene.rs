@@ -184,12 +184,15 @@ async fn resumed_claude_session_keeps_append_system_prompt_byte_identical_when_t
         }))
         .expect("project");
     let (mut session, _) = db
-        .create_session(&json!({
-            "projectId": proj.id,
-            "provider": "claude",
-            "role": "pm",
-            "cwd": workspace.display().to_string(),
-        }))
+        .create_session(
+            &json!({
+                "projectId": proj.id,
+                "provider": "claude",
+                "role": "pm",
+                "cwd": workspace.display().to_string(),
+            }),
+            af_desk_db::UsageInitiatorKind::Unknown,
+        )
         .expect("session");
 
     let turn1 = prepare_session_turn_context(

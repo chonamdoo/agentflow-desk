@@ -23,10 +23,13 @@ fn open_db() -> DeskDb {
 }
 
 fn new_session(db: &DeskDb) -> String {
-    db.create_session(&json!({"provider": "codex", "cwd": "/tmp"}))
-        .expect("create session")
-        .0
-        .id
+    db.create_session(
+        &json!({"provider": "codex", "cwd": "/tmp"}),
+        af_desk_db::UsageInitiatorKind::Unknown,
+    )
+    .expect("create session")
+    .0
+    .id
 }
 
 fn append(db: &DeskDb, sid: &str, text: &str, origin: TurnOrigin) -> Value {

@@ -326,6 +326,7 @@ async fn backup_restore_persists_lists_validates_and_sanitizes_per_contract() {
             .create_bot_run(
                 &bot_id,
                 &json!({ "domain": "custom", "prompt": "backup probe" }),
+                af_desk_db::UsageInitiatorKind::Unknown,
             )
             .expect("create bot run");
         let rid = run["runId"].as_str().expect("runId").to_string();

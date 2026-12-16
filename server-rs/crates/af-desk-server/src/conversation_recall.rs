@@ -1061,12 +1061,15 @@ mod tests {
             }))
             .expect("project");
         let new_session = |db: &DeskDb| {
-            db.create_session(&json!({
-                "projectId": project.id,
-                "role": "agent",
-                "provider": "claude",
-                "cwd": "/tmp/af-cr2-resend"
-            }))
+            db.create_session(
+                &json!({
+                    "projectId": project.id,
+                    "role": "agent",
+                    "provider": "claude",
+                    "cwd": "/tmp/af-cr2-resend"
+                }),
+                af_desk_db::UsageInitiatorKind::Unknown,
+            )
             .expect("session")
             .0
             .id
@@ -1235,20 +1238,26 @@ mod tests {
             }))
             .expect("proj b");
         let (sess_a, _) = db
-            .create_session(&json!({
-                "projectId": proj_a.id,
-                "role": "agent",
-                "provider": "claude",
-                "cwd": "/tmp/af-b2-search-a"
-            }))
+            .create_session(
+                &json!({
+                    "projectId": proj_a.id,
+                    "role": "agent",
+                    "provider": "claude",
+                    "cwd": "/tmp/af-b2-search-a"
+                }),
+                af_desk_db::UsageInitiatorKind::Unknown,
+            )
             .expect("sess a");
         let (sess_b, _) = db
-            .create_session(&json!({
-                "projectId": proj_b.id,
-                "role": "agent",
-                "provider": "claude",
-                "cwd": "/tmp/af-b2-search-b"
-            }))
+            .create_session(
+                &json!({
+                    "projectId": proj_b.id,
+                    "role": "agent",
+                    "provider": "claude",
+                    "cwd": "/tmp/af-b2-search-b"
+                }),
+                af_desk_db::UsageInitiatorKind::Unknown,
+            )
             .expect("sess b");
         let text_a = "SYNTH_B2_SHARED_NEEDLE project A owner note";
         let text_b = "SYNTH_B2_SHARED_NEEDLE project B secret note";
@@ -1464,7 +1473,10 @@ mod tests {
             if let Some(id) = pid {
                 payload["projectId"] = json!(id);
             }
-            db.create_session(&payload).expect("session").0.id
+            db.create_session(&payload, af_desk_db::UsageInitiatorKind::Unknown)
+                .expect("session")
+                .0
+                .id
         };
         let sess_a1 = mk_sess(Some(&proj_a.id));
         let sess_a2 = mk_sess(Some(&proj_a.id));
@@ -1704,12 +1716,15 @@ mod tests {
             }))
             .expect("proj b");
         let (sess_b, _) = db
-            .create_session(&json!({
-                "projectId": proj_b.id,
-                "role": "agent",
-                "provider": "claude",
-                "cwd": "/tmp/af-1506-oracle-b"
-            }))
+            .create_session(
+                &json!({
+                    "projectId": proj_b.id,
+                    "role": "agent",
+                    "provider": "claude",
+                    "cwd": "/tmp/af-1506-oracle-b"
+                }),
+                af_desk_db::UsageInitiatorKind::Unknown,
+            )
             .expect("sess b");
         db.append_session_turn_message(
             &sess_b.id,
@@ -1789,12 +1804,15 @@ mod tests {
             }))
             .expect("proj");
         let (target, _) = db
-            .create_session(&json!({
-                "projectId": proj.id,
-                "role": "agent",
-                "provider": "claude",
-                "cwd": "/tmp/af-1506-audit"
-            }))
+            .create_session(
+                &json!({
+                    "projectId": proj.id,
+                    "role": "agent",
+                    "provider": "claude",
+                    "cwd": "/tmp/af-1506-audit"
+                }),
+                af_desk_db::UsageInitiatorKind::Unknown,
+            )
             .expect("target");
         let raw_oversize_sid = format!("RAW_OVERSIZE_SID_{}", "x".repeat(250));
         let raw_oversize_iid = format!("RAW_OVERSIZE_IID_{}", "y".repeat(250));
@@ -1914,12 +1932,15 @@ mod tests {
         assert_ne!(proj.id, af_public_id);
 
         let (agent_sess, _) = db
-            .create_session(&json!({
-                "projectId": proj.id,
-                "role": "agent",
-                "provider": "claude",
-                "cwd": repo.display().to_string()
-            }))
+            .create_session(
+                &json!({
+                    "projectId": proj.id,
+                    "role": "agent",
+                    "provider": "claude",
+                    "cwd": repo.display().to_string()
+                }),
+                af_desk_db::UsageInitiatorKind::Unknown,
+            )
             .expect("agent session");
         let agent_msg = db
             .append_session_turn_message(
@@ -1935,12 +1956,15 @@ mod tests {
             .to_string();
 
         let (bot_sess, _) = db
-            .create_session(&json!({
-                "projectId": proj.id,
-                "role": "agent",
-                "provider": "claude",
-                "cwd": repo.display().to_string()
-            }))
+            .create_session(
+                &json!({
+                    "projectId": proj.id,
+                    "role": "agent",
+                    "provider": "claude",
+                    "cwd": repo.display().to_string()
+                }),
+                af_desk_db::UsageInitiatorKind::Unknown,
+            )
             .expect("bot session");
         let bot_msg = db
             .append_session_turn_message(

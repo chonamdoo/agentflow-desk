@@ -2237,10 +2237,16 @@ mod tests {
         let computer_use = Arc::new(ComputerUseManager::new());
 
         let (sess_a, _) = db
-            .create_session(&json!({ "provider": "claude", "role": "worker", "cwd": "/tmp" }))
+            .create_session(
+                &json!({ "provider": "claude", "role": "worker", "cwd": "/tmp" }),
+                af_desk_db::UsageInitiatorKind::Unknown,
+            )
             .expect("create sess a");
         let (sess_b, _) = db
-            .create_session(&json!({ "provider": "claude", "role": "worker", "cwd": "/tmp" }))
+            .create_session(
+                &json!({ "provider": "claude", "role": "worker", "cwd": "/tmp" }),
+                af_desk_db::UsageInitiatorKind::Unknown,
+            )
             .expect("create sess b");
 
         db.upsert_session_work_item(
@@ -2750,10 +2756,16 @@ mod tests {
         let computer_use = Arc::new(ComputerUseManager::new());
 
         let (sess_a, _) = db
-            .create_session(&json!({ "provider": "claude", "role": "worker", "cwd": "/tmp" }))
+            .create_session(
+                &json!({ "provider": "claude", "role": "worker", "cwd": "/tmp" }),
+                af_desk_db::UsageInitiatorKind::Unknown,
+            )
             .expect("create sess a");
         let (sess_b, _) = db
-            .create_session(&json!({ "provider": "claude", "role": "worker", "cwd": "/tmp" }))
+            .create_session(
+                &json!({ "provider": "claude", "role": "worker", "cwd": "/tmp" }),
+                af_desk_db::UsageInitiatorKind::Unknown,
+            )
             .expect("create sess b");
 
         db.issue_mcp_token(

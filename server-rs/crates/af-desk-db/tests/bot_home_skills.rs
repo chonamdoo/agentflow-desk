@@ -758,7 +758,11 @@ fn activation_fails_closed_on_tamper_extra_symlink_unapproved_script_and_pin_con
     .expect("create bot");
 
     let run = db
-        .create_bot_run("bot-act", &json!({ "domain": "custom" }))
+        .create_bot_run(
+            "bot-act",
+            &json!({ "domain": "custom" }),
+            af_desk_db::UsageInitiatorKind::Unknown,
+        )
         .expect("create run");
     let run_id = run["runId"].as_str().expect("runId").to_string();
     let commit = "1111111111111111111111111111111111111111";

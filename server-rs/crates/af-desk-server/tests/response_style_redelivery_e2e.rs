@@ -323,11 +323,14 @@ async fn resumed_turn_without_a_recorded_style_hash_treats_the_style_as_changed(
 
     for provider in ["claude", "codex", "agy"] {
         let (mut session, _) = db
-            .create_session(&json!({
-                "provider": provider,
-                "role": "worker",
-                "cwd": repo_dir.display().to_string(),
-            }))
+            .create_session(
+                &json!({
+                    "provider": provider,
+                    "role": "worker",
+                    "cwd": repo_dir.display().to_string(),
+                }),
+                af_desk_db::UsageInitiatorKind::Unknown,
+            )
             .expect("session");
         session.resume_token = Some(format!("{provider}-tok-before-restart"));
 
@@ -402,11 +405,14 @@ impl PrepareEnv {
     fn resumed_session(&self, provider: &str) -> af_desk_db::SessionRecord {
         let (mut session, _) = self
             .db
-            .create_session(&json!({
-                "provider": provider,
-                "role": "worker",
-                "cwd": self.cwd,
-            }))
+            .create_session(
+                &json!({
+                    "provider": provider,
+                    "role": "worker",
+                    "cwd": self.cwd,
+                }),
+                af_desk_db::UsageInitiatorKind::Unknown,
+            )
             .expect("session");
         session.resume_token = Some(format!("{provider}-tok-live"));
         session

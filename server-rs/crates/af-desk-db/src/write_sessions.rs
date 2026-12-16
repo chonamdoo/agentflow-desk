@@ -14,6 +14,7 @@ use crate::read::{
 };
 use crate::settings::{is_known_provider_id, normalize_provider_id};
 use crate::write::{append_event_on_conn, new_uuid, now_iso, with_write_tx};
+use crate::write_usage::UsageInitiatorKind;
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -1502,16 +1503,18 @@ fn inspect_git_branch_or_head(dir: &Path) -> Option<String> {
 pub(crate) fn create_session_on_conn(
     tx: &Connection,
     input: &Value,
+    initiator: UsageInitiatorKind,
 ) -> Result<(SessionRecord, i64), DbError> {
-    create_session_on_conn_with_data_dir(tx, input, None)
+    create_session_on_conn_with_data_dir(tx, input, None, initiator)
 }
 
 pub(crate) fn create_session_on_conn_with_data_dir(
     tx: &Connection,
     input: &Value,
     data_dir: Option<&Path>,
+    initiator: UsageInitiatorKind,
 ) -> Result<(SessionRecord, i64), DbError> {
-    create_session_on_conn_with_git_refs(tx, input, data_dir, &SessionGitRefs::default())
+    create_session_on_conn_with_git_refs(tx, input, data_dir, &SessionGitRefs::default(), initiator)
 }
 
 fn create_session_on_conn_with_git_refs(
@@ -1519,6 +1522,7 @@ fn create_session_on_conn_with_git_refs(
     input: &Value,
     data_dir: Option<&Path>,
     git_refs: &SessionGitRefs<'_>,
+    initiator: UsageInitiatorKind,
 ) -> Result<(SessionRecord, i64), DbError> {
     let id = input
         .get("id")
@@ -1732,6 +1736,7 @@ fn create_session_on_conn_with_git_refs(
         .as_ref()
         .map(serde_json::to_string)
         .transpose()?;
+    let initiator_kind = initiator;
     let status = input
         .get("status")
         .and_then(Value::as_str)
@@ -1849,8 +1854,8 @@ fn create_session_on_conn_with_git_refs(
     tx.execute(
         "INSERT INTO sessions (id, project_id, role, parent_session_id, started_by, \
          purpose, work_key, scope, title, provider, model, effort, autonomy, status, \
-         cwd, worktree_path, branch, base_branch, root_thread_id, created_at, updated_at, plan_mode, forked_from, account_id, issue, start_meta) \
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?20, ?21, ?22, ?23, ?24, ?25)",
+         cwd, worktree_path, branch, base_branch, root_thread_id, created_at, updated_at, plan_mode, forked_from, account_id, issue, start_meta, initiator_kind) \
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?20, ?21, ?22, ?23, ?24, ?25, ?26)",
         params![
             id,
             project_id,
@@ -1876,7 +1881,8 @@ fn create_session_on_conn_with_git_refs(
             forked_from,
             account_id,
             issue_json,
-            start_meta_json
+            start_meta_json,
+            initiator_kind.as_str()
         ],
     )?;
     tx.execute(
@@ -1986,7 +1992,11 @@ impl DeskDb {
         Ok(inspect_git_branch_or_head(Path::new(&effective_cwd)))
     }
 
-    pub fn create_session(&self, input: &Value) -> Result<(SessionRecord, i64), DbError> {
+    pub fn create_session(
+        &self,
+        input: &Value,
+        initiator: UsageInitiatorKind,
+    ) -> Result<(SessionRecord, i64), DbError> {
         let data_dir = self.data_dir().map(Path::to_path_buf);
         let detected_branch = self.resolve_public_session_git_branch(input)?;
         let git_refs = SessionGitRefs {
@@ -1995,7 +2005,13 @@ impl DeskDb {
         };
         self.with_conn(|conn| {
             with_write_tx(conn, |tx| {
-                create_session_on_conn_with_git_refs(tx, input, data_dir.as_deref(), &git_refs)
+                create_session_on_conn_with_git_refs(
+                    tx,
+                    input,
+                    data_dir.as_deref(),
+                    &git_refs,
+                    initiator,
+                )
             })
         })
     }
@@ -2005,6 +2021,7 @@ impl DeskDb {
         input: &Value,
         branch: Option<&str>,
         base_branch: Option<&str>,
+        initiator: UsageInitiatorKind,
     ) -> Result<(SessionRecord, i64), DbError> {
         let data_dir = self.data_dir().map(Path::to_path_buf);
         let git_refs = SessionGitRefs {
@@ -2013,7 +2030,13 @@ impl DeskDb {
         };
         self.with_conn(|conn| {
             with_write_tx(conn, |tx| {
-                create_session_on_conn_with_git_refs(tx, input, data_dir.as_deref(), &git_refs)
+                create_session_on_conn_with_git_refs(
+                    tx,
+                    input,
+                    data_dir.as_deref(),
+                    &git_refs,
+                    initiator,
+                )
             })
         })
     }
@@ -4164,6 +4187,7 @@ impl DeskDb {
         &self,
         source_id: &str,
         body: &Value,
+        initiator: UsageInitiatorKind,
     ) -> Result<(SessionRecord, i64), DbError> {
         let source = self.get_session(source_id)?;
         let title = body
@@ -4263,13 +4287,14 @@ impl DeskDb {
             "forkedFrom": forked_from,
             "accountId": source.account_id
         });
-        self.create_session(&input)
+        self.create_session(&input, initiator)
     }
 
     pub fn create_side_chat_session(
         &self,
         source_id: &str,
         body: &Value,
+        initiator: UsageInitiatorKind,
     ) -> Result<(SessionRecord, i64), DbError> {
         let source = self.get_session(source_id)?;
         source.validate_wire_role()?;
@@ -4372,7 +4397,7 @@ impl DeskDb {
             "forkedFrom": forked_from,
             "accountId": source.account_id
         });
-        self.create_session(&input)
+        self.create_session(&input, initiator)
     }
 
     pub fn enqueue_session_message(
@@ -4671,9 +4696,10 @@ impl DeskDb {
         project_id: Option<&str>,
         force_new: bool,
         body: &Value,
+        initiator: UsageInitiatorKind,
     ) -> Result<(SessionRecord, i64), DbError> {
         let (session, seq, _) =
-            self.ensure_role_session_with_archived(role, project_id, force_new, body)?;
+            self.ensure_role_session_with_archived(role, project_id, force_new, body, initiator)?;
         Ok((session, seq))
     }
 
@@ -4683,6 +4709,7 @@ impl DeskDb {
         project_id: Option<&str>,
         force_new: bool,
         body: &Value,
+        initiator: UsageInitiatorKind,
     ) -> Result<(SessionRecord, i64, Option<String>), DbError> {
         let mut payload = body.clone();
         if let Some(obj) = payload.as_object_mut() {
@@ -4708,8 +4735,12 @@ impl DeskDb {
                         let existing = get_session_on_conn(tx, &id)?;
                         return Ok((existing, 0, None));
                     }
-                    let (created, seq) =
-                        create_session_on_conn_with_data_dir(tx, &payload, data_dir.as_deref())?;
+                    let (created, seq) = create_session_on_conn_with_data_dir(
+                        tx,
+                        &payload,
+                        data_dir.as_deref(),
+                        initiator,
+                    )?;
                     return Ok((created, seq, None));
                 }
                 let mut stmt = tx.prepare(
@@ -4739,8 +4770,12 @@ impl DeskDb {
                     )?;
                     append_session_archived_on_conn(tx, &updated)?;
                 }
-                let (created, seq) =
-                    create_session_on_conn_with_data_dir(tx, &payload, data_dir.as_deref())?;
+                let (created, seq) = create_session_on_conn_with_data_dir(
+                    tx,
+                    &payload,
+                    data_dir.as_deref(),
+                    initiator,
+                )?;
                 Ok((created, seq, archived_primary))
             })
         })
@@ -5026,7 +5061,10 @@ mod tests {
     fn subscription_model_follows_its_queued_message() {
         let db = DeskDb::open_in_memory(Some(&migrations_dir())).unwrap();
         let (session, _) = db
-            .create_session(&json!({"provider":"codex","cwd":"/tmp","effort":"high"}))
+            .create_session(
+                &json!({"provider":"codex","cwd":"/tmp","effort":"high"}),
+                crate::write_usage::UsageInitiatorKind::Unknown,
+            )
             .unwrap();
         db.append_session_turn_message(
             &session.id,
@@ -5212,13 +5250,16 @@ mod tests {
             ),
         ] {
             let (created, _) = db
-                .create_session(&json!({
-                    "provider": raw_provider,
-                    "model": model,
-                    "effort": effort,
-                    "accountId": account_id,
-                    "cwd": "/tmp"
-                }))
+                .create_session(
+                    &json!({
+                        "provider": raw_provider,
+                        "model": model,
+                        "effort": effort,
+                        "accountId": account_id,
+                        "cwd": "/tmp"
+                    }),
+                    crate::write_usage::UsageInitiatorKind::Unknown,
+                )
                 .expect("create session");
             assert_eq!(created.provider, expected_provider);
             assert_eq!(created.model.as_deref(), Some(model));
@@ -5237,7 +5278,10 @@ mod tests {
     fn turn_diff_interrupted_evidence_is_idempotent_and_does_not_change_the_next_turn() {
         let db = DeskDb::open_in_memory(Some(&migrations_dir())).unwrap();
         let (session, _) = db
-            .create_session(&json!({"provider":"codex","cwd":"/tmp"}))
+            .create_session(
+                &json!({"provider":"codex","cwd":"/tmp"}),
+                crate::write_usage::UsageInitiatorKind::Unknown,
+            )
             .unwrap();
         let first = db
             .append_session_turn_message(
@@ -5286,7 +5330,10 @@ mod tests {
     fn append_session_turn_message_respects_when_busy_queue_without_interrupting_active_turn() {
         let db = DeskDb::open_in_memory(Some(&migrations_dir())).expect("open db");
         let (sess, _) = db
-            .create_session(&json!({ "provider": "claude", "cwd": "/tmp" }))
+            .create_session(
+                &json!({ "provider": "claude", "cwd": "/tmp" }),
+                crate::write_usage::UsageInitiatorKind::Unknown,
+            )
             .expect("create session");
 
         let t1 = db
@@ -5477,7 +5524,10 @@ mod tests {
     fn multi_queued_turns_preserve_timeline_order_when_first_queued_starts() {
         let db = DeskDb::open_in_memory(Some(&migrations_dir())).expect("open db");
         let (sess, _) = db
-            .create_session(&json!({ "provider": "claude", "cwd": "/tmp" }))
+            .create_session(
+                &json!({ "provider": "claude", "cwd": "/tmp" }),
+                crate::write_usage::UsageInitiatorKind::Unknown,
+            )
             .expect("create session");
 
         let ta = db
@@ -5546,7 +5596,10 @@ mod tests {
     fn session_turn_and_queue_enforce_client_message_id_idempotency() {
         let db = DeskDb::open_in_memory(Some(&migrations_dir())).expect("open db");
         let (sess, _) = db
-            .create_session(&json!({ "provider": "claude", "cwd": "/tmp" }))
+            .create_session(
+                &json!({ "provider": "claude", "cwd": "/tmp" }),
+                crate::write_usage::UsageInitiatorKind::Unknown,
+            )
             .expect("create session");
 
         let first = db
@@ -5667,16 +5720,22 @@ mod tests {
     fn shared_worktree_check_detects_other_live_sessions_only() {
         let db = DeskDb::open_in_memory(Some(&migrations_dir())).expect("open db");
         let (s1, _) = db
-            .create_session(&json!({
-                "provider": "codex",
-                "cwd": "/tmp/wt-shared"
-            }))
+            .create_session(
+                &json!({
+                    "provider": "codex",
+                    "cwd": "/tmp/wt-shared"
+                }),
+                crate::write_usage::UsageInitiatorKind::Unknown,
+            )
             .expect("create s1");
         let (s2, _) = db
-            .create_session(&json!({
-                "provider": "codex",
-                "cwd": "/tmp/wt-shared"
-            }))
+            .create_session(
+                &json!({
+                    "provider": "codex",
+                    "cwd": "/tmp/wt-shared"
+                }),
+                crate::write_usage::UsageInitiatorKind::Unknown,
+            )
             .expect("create s2");
         db.with_conn(|conn| {
             conn.execute(
@@ -5716,10 +5775,16 @@ mod tests {
     fn repair_orphaned_running_turns_preserves_queued_session_status_on_restart() {
         let db = DeskDb::open_in_memory(Some(&migrations_dir())).expect("open db");
         let (sess_with_queue, _) = db
-            .create_session(&json!({ "provider": "codex", "cwd": "/tmp" }))
+            .create_session(
+                &json!({ "provider": "codex", "cwd": "/tmp" }),
+                crate::write_usage::UsageInitiatorKind::Unknown,
+            )
             .expect("session with queue");
         let (sess_without_queue, _) = db
-            .create_session(&json!({ "provider": "codex", "cwd": "/tmp" }))
+            .create_session(
+                &json!({ "provider": "codex", "cwd": "/tmp" }),
+                crate::write_usage::UsageInitiatorKind::Unknown,
+            )
             .expect("session without queue");
 
         db.append_session_turn_message(
@@ -5770,16 +5835,23 @@ mod tests {
             .expect("create project");
 
         let (inherited_src, _) = db
-            .create_session(&json!({
-                "projectId": proj.id,
-                "provider": "claude",
-                "autonomy": "auto",
-                "startMeta": { "autonomyExplicit": false },
-                "cwd": "/tmp/fork-proj"
-            }))
+            .create_session(
+                &json!({
+                    "projectId": proj.id,
+                    "provider": "claude",
+                    "autonomy": "auto",
+                    "startMeta": { "autonomyExplicit": false },
+                    "cwd": "/tmp/fork-proj"
+                }),
+                crate::write_usage::UsageInitiatorKind::Unknown,
+            )
             .expect("create inherited source");
         let (forked_inherited, _) = db
-            .fork_session(&inherited_src.id, &json!({}))
+            .fork_session(
+                &inherited_src.id,
+                &json!({}),
+                crate::write_usage::UsageInitiatorKind::Unknown,
+            )
             .expect("fork inherited source");
         assert_eq!(forked_inherited.autonomy, "auto");
         assert_eq!(
@@ -5795,6 +5867,7 @@ mod tests {
             .fork_session(
                 &inherited_src.id,
                 &json!({ "autonomy": "read_only", "startMeta": { "autonomyExplicit": false } }),
+                crate::write_usage::UsageInitiatorKind::Unknown,
             )
             .expect("fork inherited source with resolved read_only");
         assert_eq!(forked_resolved_override.autonomy, "read_only");
@@ -5808,7 +5881,11 @@ mod tests {
         );
 
         let (forked_explicit_req, _) = db
-            .fork_session(&inherited_src.id, &json!({ "autonomy": "supervised" }))
+            .fork_session(
+                &inherited_src.id,
+                &json!({ "autonomy": "supervised" }),
+                crate::write_usage::UsageInitiatorKind::Unknown,
+            )
             .expect("fork with explicit request autonomy");
         assert_eq!(forked_explicit_req.autonomy, "supervised");
         assert_eq!(
@@ -5821,17 +5898,21 @@ mod tests {
         );
 
         let (explicit_src, _) = db
-            .create_session(&json!({
-                "projectId": proj.id,
-                "provider": "codex",
-                "autonomy": "read_only",
-                "cwd": "/tmp/fork-proj"
-            }))
+            .create_session(
+                &json!({
+                    "projectId": proj.id,
+                    "provider": "codex",
+                    "autonomy": "read_only",
+                    "cwd": "/tmp/fork-proj"
+                }),
+                crate::write_usage::UsageInitiatorKind::Unknown,
+            )
             .expect("create explicit source");
         let (forked_from_explicit, _) = db
             .fork_session(
                 &explicit_src.id,
                 &json!({ "autonomy": "full", "startMeta": { "autonomyExplicit": false } }),
+                crate::write_usage::UsageInitiatorKind::Unknown,
             )
             .expect("fork explicit source preserves source autonomy");
         assert_eq!(forked_from_explicit.autonomy, "read_only");
@@ -5856,61 +5937,79 @@ mod tests {
             .expect("create project");
 
         let (omitted_worker, _) = db
-            .create_session(&json!({
-                "projectId": proj.id,
-                "provider": "claude",
-                "role": "worker"
-            }))
+            .create_session(
+                &json!({
+                    "projectId": proj.id,
+                    "provider": "claude",
+                    "role": "worker"
+                }),
+                crate::write_usage::UsageInitiatorKind::Unknown,
+            )
             .expect("omitted worker cwd");
         assert_eq!(omitted_worker.cwd, "/tmp/cwd-proj-root");
         assert_eq!(omitted_worker.autonomy, "auto");
 
         let (dot_worker, _) = db
-            .create_session(&json!({
-                "projectId": proj.id,
-                "provider": "claude",
-                "role": "worker",
-                "cwd": "."
-            }))
+            .create_session(
+                &json!({
+                    "projectId": proj.id,
+                    "provider": "claude",
+                    "role": "worker",
+                    "cwd": "."
+                }),
+                crate::write_usage::UsageInitiatorKind::Unknown,
+            )
             .expect("dot worker cwd");
         assert_eq!(dot_worker.cwd, "/tmp/cwd-proj-root");
 
         let (omitted_pm, _) = db
-            .create_session(&json!({
-                "projectId": proj.id,
-                "provider": "claude",
-                "role": "pm"
-            }))
+            .create_session(
+                &json!({
+                    "projectId": proj.id,
+                    "provider": "claude",
+                    "role": "pm"
+                }),
+                crate::write_usage::UsageInitiatorKind::Unknown,
+            )
             .expect("omitted pm cwd");
         assert_eq!(omitted_pm.cwd, ".");
         assert_eq!(omitted_pm.autonomy, "read_only");
 
         let (dot_pm, _) = db
-            .create_session(&json!({
-                "projectId": proj.id,
-                "provider": "claude",
-                "role": "pm",
-                "cwd": "."
-            }))
+            .create_session(
+                &json!({
+                    "projectId": proj.id,
+                    "provider": "claude",
+                    "role": "pm",
+                    "cwd": "."
+                }),
+                crate::write_usage::UsageInitiatorKind::Unknown,
+            )
             .expect("dot pm cwd");
         assert_eq!(dot_pm.cwd, ".");
         assert_eq!(dot_pm.autonomy, "read_only");
 
         let (explicit, _) = db
-            .create_session(&json!({
-                "projectId": proj.id,
-                "provider": "claude",
-                "role": "pm",
-                "cwd": "/tmp/custom-workdir"
-            }))
+            .create_session(
+                &json!({
+                    "projectId": proj.id,
+                    "provider": "claude",
+                    "role": "pm",
+                    "cwd": "/tmp/custom-workdir"
+                }),
+                crate::write_usage::UsageInitiatorKind::Unknown,
+            )
             .expect("explicit cwd");
         assert_eq!(explicit.cwd, "/tmp/custom-workdir");
 
         let (no_project, _) = db
-            .create_session(&json!({
-                "provider": "claude",
-                "role": "orchestrator"
-            }))
+            .create_session(
+                &json!({
+                    "provider": "claude",
+                    "role": "orchestrator"
+                }),
+                crate::write_usage::UsageInitiatorKind::Unknown,
+            )
             .expect("no project");
         assert_eq!(no_project.cwd, ".");
 
@@ -5928,31 +6027,40 @@ mod tests {
             .expect("create file project");
         let expected_leader = super::resolve_leader_project_workspace_path(&data_dir, &f_proj.id);
         let (pm_file, _) = file_db
-            .create_session(&json!({
-                "projectId": f_proj.id,
-                "provider": "claude",
-                "role": "pm"
-            }))
+            .create_session(
+                &json!({
+                    "projectId": f_proj.id,
+                    "provider": "claude",
+                    "role": "pm"
+                }),
+                crate::write_usage::UsageInitiatorKind::Unknown,
+            )
             .expect("create pm on file db");
         assert_eq!(pm_file.autonomy, "read_only");
         assert_eq!(pm_file.cwd, expected_leader.display().to_string());
         let (pm_file_repo_cwd, _) = file_db
-            .create_session(&json!({
-                "projectId": f_proj.id,
-                "provider": "codex",
-                "role": "pm",
-                "cwd": "/tmp/file-proj-root"
-            }))
+            .create_session(
+                &json!({
+                    "projectId": f_proj.id,
+                    "provider": "codex",
+                    "role": "pm",
+                    "cwd": "/tmp/file-proj-root"
+                }),
+                crate::write_usage::UsageInitiatorKind::Unknown,
+            )
             .expect("pm with repo cwd resolves to leader dir");
         assert_eq!(pm_file_repo_cwd.autonomy, "read_only");
         assert_eq!(pm_file_repo_cwd.cwd, expected_leader.display().to_string());
         let (pm_file_wt_and_subdir, _) = file_db
-            .create_session(&json!({
-                "projectId": f_proj.id,
-                "provider": "claude",
-                "worktreePath": "/tmp/file-proj-root",
-                "cwd": "/tmp/file-proj-root/nested/subdir"
-            }))
+            .create_session(
+                &json!({
+                    "projectId": f_proj.id,
+                    "provider": "claude",
+                    "worktreePath": "/tmp/file-proj-root",
+                    "cwd": "/tmp/file-proj-root/nested/subdir"
+                }),
+                crate::write_usage::UsageInitiatorKind::Unknown,
+            )
             .expect("pm ignoring worktreePath and redirecting project subdir");
         assert_eq!(pm_file_wt_and_subdir.role, "pm");
         assert_eq!(pm_file_wt_and_subdir.autonomy, "read_only");
@@ -5962,12 +6070,15 @@ mod tests {
             expected_leader.display().to_string()
         );
         let (pm_file_wt_only, _) = file_db
-            .create_session(&json!({
-                "projectId": f_proj.id,
-                "provider": "claude",
-                "role": "pm",
-                "worktreePath": "/tmp/some-worktree"
-            }))
+            .create_session(
+                &json!({
+                    "projectId": f_proj.id,
+                    "provider": "claude",
+                    "role": "pm",
+                    "worktreePath": "/tmp/some-worktree"
+                }),
+                crate::write_usage::UsageInitiatorKind::Unknown,
+            )
             .expect("pm with worktreePath resolves to leader dir");
         assert_eq!(pm_file_wt_only.worktree_path, None);
         assert_eq!(pm_file_wt_only.cwd, expected_leader.display().to_string());
@@ -5999,7 +6110,10 @@ mod tests {
     fn compact_marks_open_turns_interrupted_and_preserves_completed_turns() {
         let db = DeskDb::open_in_memory(Some(&migrations_dir())).unwrap();
         let (session, _) = db
-            .create_session(&json!({ "provider": "claude", "cwd": "/tmp/ws" }))
+            .create_session(
+                &json!({ "provider": "claude", "cwd": "/tmp/ws" }),
+                crate::write_usage::UsageInitiatorKind::Unknown,
+            )
             .expect("create session");
 
         let finished = db
@@ -6057,7 +6171,10 @@ mod tests {
     fn unsupported_derived_session_actions_fail_closed_without_interrupting_turns() {
         let db = DeskDb::open_in_memory(Some(&migrations_dir())).unwrap();
         let (session, _) = db
-            .create_session(&json!({ "provider": "claude", "cwd": "/tmp/ws" }))
+            .create_session(
+                &json!({ "provider": "claude", "cwd": "/tmp/ws" }),
+                crate::write_usage::UsageInitiatorKind::Unknown,
+            )
             .expect("create session");
 
         let running = db
@@ -6126,7 +6243,10 @@ mod tests {
     fn next_queued_session_turn_with_attachments_and_register_artifact_roundtrip() {
         let db = DeskDb::open_in_memory(Some(&migrations_dir())).unwrap();
         let (session, _) = db
-            .create_session(&json!({ "provider": "codex", "cwd": "/tmp/ws" }))
+            .create_session(
+                &json!({ "provider": "codex", "cwd": "/tmp/ws" }),
+                crate::write_usage::UsageInitiatorKind::Unknown,
+            )
             .expect("create session");
 
         let _running = db
@@ -6204,11 +6324,14 @@ mod tests {
     fn account_reseed_flag_tracks_account_changes_and_clears_explicitly() {
         let db = DeskDb::open_in_memory(Some(&migrations_dir())).unwrap();
         let (session, _) = db
-            .create_session(&json!({
-                "provider": "claude",
-                "accountId": "acc-c1",
-                "cwd": "/tmp/ws"
-            }))
+            .create_session(
+                &json!({
+                    "provider": "claude",
+                    "accountId": "acc-c1",
+                    "cwd": "/tmp/ws"
+                }),
+                crate::write_usage::UsageInitiatorKind::Unknown,
+            )
             .expect("create session");
         assert!(!db.has_session_account_reseed(&session.id).unwrap());
 
@@ -6264,11 +6387,14 @@ mod tests {
     fn complete_session_turn_clears_reseed_only_when_identity_matches_and_not_skipped() {
         let db = DeskDb::open_in_memory(Some(&migrations_dir())).unwrap();
         let (session, _) = db
-            .create_session(&json!({
-                "provider": "claude",
-                "accountId": "acc-c1",
-                "cwd": "/tmp/ws"
-            }))
+            .create_session(
+                &json!({
+                    "provider": "claude",
+                    "accountId": "acc-c1",
+                    "cwd": "/tmp/ws"
+                }),
+                crate::write_usage::UsageInitiatorKind::Unknown,
+            )
             .expect("create session");
         db.update_session(&session.id, &json!({ "accountId": "acc-c2" }))
             .unwrap();
@@ -6438,23 +6564,38 @@ mod tests {
             .create_project(&json!({ "name": "f5a-proj", "path": proj_s }))
             .unwrap();
         let (sess, _) = db
-            .create_session(&json!({
-                "projectId": proj.id,
-                "provider": "codex",
-                "role": "worker",
-                "cwd": wt_sub_s,
-                "worktreePath": wt_s
-            }))
+            .create_session(
+                &json!({
+                    "projectId": proj.id,
+                    "provider": "codex",
+                    "role": "worker",
+                    "cwd": wt_sub_s,
+                    "worktreePath": wt_s
+                }),
+                crate::write_usage::UsageInitiatorKind::Unknown,
+            )
             .unwrap();
         assert_eq!(sess.cwd, wt_sub_s);
         assert_eq!(sess.worktree_path.as_deref(), Some(wt_s.as_str()));
 
-        let (forked_live, _) = db.fork_session(&sess.id, &json!({})).unwrap();
+        let (forked_live, _) = db
+            .fork_session(
+                &sess.id,
+                &json!({}),
+                crate::write_usage::UsageInitiatorKind::Unknown,
+            )
+            .unwrap();
         assert_eq!(forked_live.cwd, wt_sub_s);
         assert_eq!(forked_live.worktree_path.as_deref(), Some(wt_s.as_str()));
 
         db.mark_session_worktree_removed(&sess.id).unwrap();
-        let (forked_removed, _) = db.fork_session(&sess.id, &json!({})).unwrap();
+        let (forked_removed, _) = db
+            .fork_session(
+                &sess.id,
+                &json!({}),
+                crate::write_usage::UsageInitiatorKind::Unknown,
+            )
+            .unwrap();
         assert_eq!(forked_removed.cwd, proj_s);
         assert_eq!(forked_removed.worktree_path, None);
 
@@ -6511,13 +6652,16 @@ mod tests {
             .create_project(&json!({ "name": "f5a-sym-proj", "path": proj_s }))
             .unwrap();
         let (ext_sess, _) = db
-            .create_session(&json!({
-                "projectId": proj.id,
-                "provider": "codex",
-                "role": "worker",
-                "cwd": ext_link_s,
-                "worktreePath": wt_s
-            }))
+            .create_session(
+                &json!({
+                    "projectId": proj.id,
+                    "provider": "codex",
+                    "role": "worker",
+                    "cwd": ext_link_s,
+                    "worktreePath": wt_s
+                }),
+                crate::write_usage::UsageInitiatorKind::Unknown,
+            )
             .unwrap();
         assert_eq!(ext_sess.cwd, wt_s);
 
@@ -6538,13 +6682,16 @@ mod tests {
         assert!(super::worktree_path_covers_cwd(&wt_s, &canon_wt_sub_s));
 
         let (legacy_alias_sess, _) = db
-            .create_session(&json!({
-                "projectId": proj.id,
-                "provider": "codex",
-                "role": "worker",
-                "cwd": wt_sub_s,
-                "worktreePath": wt_s
-            }))
+            .create_session(
+                &json!({
+                    "projectId": proj.id,
+                    "provider": "codex",
+                    "role": "worker",
+                    "cwd": wt_sub_s,
+                    "worktreePath": wt_s
+                }),
+                crate::write_usage::UsageInitiatorKind::Unknown,
+            )
             .unwrap();
         db.with_conn(|conn| {
             conn.execute(
@@ -6556,18 +6703,27 @@ mod tests {
         .unwrap();
         db.mark_session_worktree_removed(&legacy_alias_sess.id)
             .unwrap();
-        let (forked_legacy, _) = db.fork_session(&legacy_alias_sess.id, &json!({})).unwrap();
+        let (forked_legacy, _) = db
+            .fork_session(
+                &legacy_alias_sess.id,
+                &json!({}),
+                crate::write_usage::UsageInitiatorKind::Unknown,
+            )
+            .unwrap();
         assert_eq!(forked_legacy.cwd, proj_s);
         assert_eq!(forked_legacy.worktree_path, None);
 
         let (rebased_sess, _) = db
-            .create_session(&json!({
-                "projectId": proj.id,
-                "provider": "codex",
-                "role": "worker",
-                "cwd": alias_sub_s,
-                "worktreePath": wt_s
-            }))
+            .create_session(
+                &json!({
+                    "projectId": proj.id,
+                    "provider": "codex",
+                    "role": "worker",
+                    "cwd": alias_sub_s,
+                    "worktreePath": wt_s
+                }),
+                crate::write_usage::UsageInitiatorKind::Unknown,
+            )
             .unwrap();
         assert_eq!(rebased_sess.cwd, wt_sub_s);
         assert!(super::worktree_path_covers_cwd(&wt_s, &rebased_sess.cwd));
@@ -6575,7 +6731,13 @@ mod tests {
         std::fs::remove_dir_all(&wt).unwrap();
         assert!(super::worktree_path_covers_cwd(&wt_s, &rebased_sess.cwd));
         db.mark_session_worktree_removed(&rebased_sess.id).unwrap();
-        let (forked_rebased, _) = db.fork_session(&rebased_sess.id, &json!({})).unwrap();
+        let (forked_rebased, _) = db
+            .fork_session(
+                &rebased_sess.id,
+                &json!({}),
+                crate::write_usage::UsageInitiatorKind::Unknown,
+            )
+            .unwrap();
         assert_eq!(forked_rebased.cwd, proj_s);
         assert_eq!(forked_rebased.worktree_path, None);
 
@@ -6588,11 +6750,14 @@ mod tests {
         for mode in super::SessionModeKind::ALL {
             if !mode.is_everyday() {
                 let (code_sess, _) = db
-                    .create_session(&json!({
-                        "provider": "claude",
-                        "role": "agent",
-                        "sessionMode": mode.as_wire_str(),
-                    }))
+                    .create_session(
+                        &json!({
+                            "provider": "claude",
+                            "role": "agent",
+                            "sessionMode": mode.as_wire_str(),
+                        }),
+                        crate::write_usage::UsageInitiatorKind::Unknown,
+                    )
                     .unwrap();
                 assert_eq!(code_sess.session_mode, Some(json!("code")));
                 assert_eq!(code_sess.lens, None);
@@ -6600,14 +6765,17 @@ mod tests {
             }
             for lens in super::EverydayLens::ALL {
                 let (created, _) = db
-                    .create_session(&json!({
-                        "projectId": null,
-                        "role": "agent",
-                        "provider": "claude",
-                        "sessionMode": mode.as_wire_str(),
-                        "lens": lens.as_wire_str(),
-                        "input": { "text": "Compare options" }
-                    }))
+                    .create_session(
+                        &json!({
+                            "projectId": null,
+                            "role": "agent",
+                            "provider": "claude",
+                            "sessionMode": mode.as_wire_str(),
+                            "lens": lens.as_wire_str(),
+                            "input": { "text": "Compare options" }
+                        }),
+                        crate::write_usage::UsageInitiatorKind::Unknown,
+                    )
                     .unwrap();
                 assert_eq!(created.session_mode, Some(json!(mode.as_wire_str())));
                 assert_eq!(created.lens, Some(json!(lens.as_wire_str())));
@@ -6722,7 +6890,7 @@ mod tests {
             ),
         ] {
             let err = db
-                .create_session(&payload)
+                .create_session(&payload, crate::write_usage::UsageInitiatorKind::Unknown)
                 .expect_err("invalid everyday payload must fail closed");
             match err {
                 crate::DbError::InvalidInput { code, .. } => assert_eq!(code, expected_code),
@@ -6744,23 +6912,26 @@ mod tests {
             .unwrap();
 
         let (pm_masked, _) = db
-            .create_session(&json!({
-                "projectId": proj.id,
-                "role": "pm",
-                "provider": "claude",
-                "sessionMode": null,
-                "lens": null,
-                "startMeta": {
-                    "sessionMode": "ideation",
-                    "session_mode": "doc",
-                    "lens": "decision_2x2",
-                    "meta": {
-                        "sessionMode": "general",
-                        "session_mode": "ideation",
-                        "lens": "free_brainstorm"
+            .create_session(
+                &json!({
+                    "projectId": proj.id,
+                    "role": "pm",
+                    "provider": "claude",
+                    "sessionMode": null,
+                    "lens": null,
+                    "startMeta": {
+                        "sessionMode": "ideation",
+                        "session_mode": "doc",
+                        "lens": "decision_2x2",
+                        "meta": {
+                            "sessionMode": "general",
+                            "session_mode": "ideation",
+                            "lens": "free_brainstorm"
+                        }
                     }
-                }
-            }))
+                }),
+                crate::write_usage::UsageInitiatorKind::Unknown,
+            )
             .unwrap();
         assert_eq!(pm_masked.session_mode, None);
         assert_eq!(pm_masked.lens, None);
@@ -6769,34 +6940,40 @@ mod tests {
         assert_eq!(pm_fetched.lens, None);
 
         let (agent_masked, _) = db
-            .create_session(&json!({
-                "provider": "claude",
-                "role": "agent",
-                "sessionMode": null,
-                "lens": null,
-                "startMeta": {
-                    "sessionMode": "bogus",
-                    "session_mode": "bogus2",
-                    "lens": 99
-                }
-            }))
+            .create_session(
+                &json!({
+                    "provider": "claude",
+                    "role": "agent",
+                    "sessionMode": null,
+                    "lens": null,
+                    "startMeta": {
+                        "sessionMode": "bogus",
+                        "session_mode": "bogus2",
+                        "lens": 99
+                    }
+                }),
+                crate::write_usage::UsageInitiatorKind::Unknown,
+            )
             .unwrap();
         assert_eq!(agent_masked.session_mode, None);
         assert_eq!(agent_masked.lens, None);
 
         let (code_nested_masked, _) = db
-            .create_session(&json!({
-                "provider": "claude",
-                "role": "agent",
-                "sessionMode": "code",
-                "lens": null,
-                "startMeta": {
-                    "meta": {
-                        "sessionMode": "ideation",
-                        "lens": "decision_2x2"
+            .create_session(
+                &json!({
+                    "provider": "claude",
+                    "role": "agent",
+                    "sessionMode": "code",
+                    "lens": null,
+                    "startMeta": {
+                        "meta": {
+                            "sessionMode": "ideation",
+                            "lens": "decision_2x2"
+                        }
                     }
-                }
-            }))
+                }),
+                crate::write_usage::UsageInitiatorKind::Unknown,
+            )
             .unwrap();
         assert_eq!(code_nested_masked.session_mode, Some(json!("code")));
         assert_eq!(code_nested_masked.lens, None);
@@ -6811,15 +6988,24 @@ mod tests {
     fn fork_session_preserves_everyday_mode_and_lens_and_read_normalizes_or_preserves_malformed() {
         let db = DeskDb::open_in_memory(Some(&crate::test_support::migrations_dir())).unwrap();
         let (src, _) = db
-            .create_session(&json!({
-                "projectId": null,
-                "role": "agent",
-                "provider": "claude",
-                "sessionMode": "ideation",
-                "lens": "decision_2x2"
-            }))
+            .create_session(
+                &json!({
+                    "projectId": null,
+                    "role": "agent",
+                    "provider": "claude",
+                    "sessionMode": "ideation",
+                    "lens": "decision_2x2"
+                }),
+                crate::write_usage::UsageInitiatorKind::Unknown,
+            )
             .unwrap();
-        let (forked, _) = db.fork_session(&src.id, &json!({})).unwrap();
+        let (forked, _) = db
+            .fork_session(
+                &src.id,
+                &json!({}),
+                crate::write_usage::UsageInitiatorKind::Unknown,
+            )
+            .unwrap();
         assert_eq!(forked.session_mode, Some(json!("ideation")));
         assert_eq!(forked.lens, Some(json!("decision_2x2")));
 
@@ -6829,13 +7015,17 @@ mod tests {
                 &json!({
                     "startMeta": { "session_mode": "doc" }
                 }),
+                crate::write_usage::UsageInitiatorKind::Unknown,
             )
             .unwrap();
         assert_eq!(forked_override.session_mode, Some(json!("doc")));
         assert_eq!(forked_override.lens, Some(json!("decision_2x2")));
 
         let (probe, _) = db
-            .create_session(&json!({ "provider": "claude", "role": "agent" }))
+            .create_session(
+                &json!({ "provider": "claude", "role": "agent" }),
+                crate::write_usage::UsageInitiatorKind::Unknown,
+            )
             .unwrap();
         for (raw_meta, expected_mode, expected_lens) in [
             (
@@ -6918,7 +7108,12 @@ mod tests {
             json!(42),
             json!({}),
         ] {
-            let err = db.create_session(&json!({ "role": invalid })).unwrap_err();
+            let err = db
+                .create_session(
+                    &json!({ "role": invalid }),
+                    crate::write_usage::UsageInitiatorKind::Unknown,
+                )
+                .unwrap_err();
             assert!(
                 matches!(
                     err,
@@ -6933,20 +7128,32 @@ mod tests {
         assert_eq!(db.head_seq().unwrap(), seq0);
 
         let (agent, _) = db
-            .create_session(&json!({ "role": "agent", "title": "Web Session" }))
+            .create_session(
+                &json!({ "role": "agent", "title": "Web Session" }),
+                crate::write_usage::UsageInitiatorKind::Unknown,
+            )
             .unwrap();
         let (worker, worker_seq) = db
-            .create_session(&json!({ "role": " worker ", "title": "Auto Worker" }))
+            .create_session(
+                &json!({ "role": " worker ", "title": "Auto Worker" }),
+                crate::write_usage::UsageInitiatorKind::Unknown,
+            )
             .unwrap();
         assert_eq!(worker.role, "worker");
         let worker_events = db.list_events_after(worker_seq - 1, 1).unwrap();
         assert_eq!(worker_events[0].payload["session"]["role"], "worker");
 
         let (legacy, _) = db
-            .create_session(&json!({ "role": "worker", "title": "Keep Title" }))
+            .create_session(
+                &json!({ "role": "worker", "title": "Keep Title" }),
+                crate::write_usage::UsageInitiatorKind::Unknown,
+            )
             .unwrap();
         let (legacy_alias, _) = db
-            .create_session(&json!({ "role": "worker", "title": "Keep Alias Title" }))
+            .create_session(
+                &json!({ "role": "worker", "title": "Keep Alias Title" }),
+                crate::write_usage::UsageInitiatorKind::Unknown,
+            )
             .unwrap();
         db.with_conn(|conn| {
             conn.execute(
@@ -6981,7 +7188,13 @@ mod tests {
                     ..
                 }
             ));
-            let fork_err = db.fork_session(target_id, &json!({})).unwrap_err();
+            let fork_err = db
+                .fork_session(
+                    target_id,
+                    &json!({}),
+                    crate::write_usage::UsageInitiatorKind::Unknown,
+                )
+                .unwrap_err();
             assert!(matches!(
                 fork_err,
                 crate::DbError::InvalidInput {
@@ -6990,7 +7203,11 @@ mod tests {
                 }
             ));
             let side_chat_err = db
-                .create_side_chat_session(target_id, &json!({}))
+                .create_side_chat_session(
+                    target_id,
+                    &json!({}),
+                    crate::write_usage::UsageInitiatorKind::Unknown,
+                )
                 .unwrap_err();
             assert!(matches!(
                 side_chat_err,
@@ -7084,16 +7301,23 @@ mod tests {
             .create_project(&json!({ "name": "ForkContract", "path": "/tmp/fork-contract" }))
             .unwrap();
         let (source, _) = db
-            .create_session(&json!({
-                "projectId": proj.id,
-                "role": "agent",
-                "provider": "claude",
-                "title": "Source session",
-                "cwd": "/tmp/fork-contract"
-            }))
+            .create_session(
+                &json!({
+                    "projectId": proj.id,
+                    "role": "agent",
+                    "provider": "claude",
+                    "title": "Source session",
+                    "cwd": "/tmp/fork-contract"
+                }),
+                crate::write_usage::UsageInitiatorKind::Unknown,
+            )
             .unwrap();
         let (forked, _) = db
-            .fork_session(&source.id, &json!({ "turnId": "turn-42" }))
+            .fork_session(
+                &source.id,
+                &json!({ "turnId": "turn-42" }),
+                crate::write_usage::UsageInitiatorKind::Unknown,
+            )
             .unwrap();
         assert_eq!(forked.started_by, json!({ "kind": "user" }));
         assert_eq!(
@@ -7107,14 +7331,17 @@ mod tests {
         );
 
         let (legacy_input_sess, _) = db
-            .create_session(&json!({
-                "projectId": proj.id,
-                "role": "agent",
-                "provider": "codex",
-                "startedBy": "human",
-                "forkedFrom": source.id,
-                "cwd": "/tmp/fork-contract"
-            }))
+            .create_session(
+                &json!({
+                    "projectId": proj.id,
+                    "role": "agent",
+                    "provider": "codex",
+                    "startedBy": "human",
+                    "forkedFrom": source.id,
+                    "cwd": "/tmp/fork-contract"
+                }),
+                crate::write_usage::UsageInitiatorKind::Unknown,
+            )
             .unwrap();
         assert_eq!(legacy_input_sess.started_by, json!({ "kind": "user" }));
         assert_eq!(
@@ -7216,37 +7443,46 @@ mod tests {
         let db = DeskDb::open_in_memory(Some(&migrations_dir())).unwrap();
 
         let (git_sess, _) = db
-            .create_session(&json!({
-                "provider": "claude",
-                "role": "agent",
-                "cwd": git_repo.to_string_lossy(),
-                "branch": "forged/evil-branch",
-                "baseBranch": "forged/evil-base"
-            }))
+            .create_session(
+                &json!({
+                    "provider": "claude",
+                    "role": "agent",
+                    "cwd": git_repo.to_string_lossy(),
+                    "branch": "forged/evil-branch",
+                    "baseBranch": "forged/evil-base"
+                }),
+                crate::write_usage::UsageInitiatorKind::Unknown,
+            )
             .expect("create git session");
         assert_eq!(git_sess.branch.as_deref(), Some("feat/c04-real"));
         assert_eq!(git_sess.base_branch, None);
 
         let (non_git_sess, _) = db
-            .create_session(&json!({
-                "provider": "claude",
-                "role": "agent",
-                "cwd": non_git_dir.to_string_lossy(),
-                "branch": "forged/non-git",
-                "baseBranch": "forged/base"
-            }))
+            .create_session(
+                &json!({
+                    "provider": "claude",
+                    "role": "agent",
+                    "cwd": non_git_dir.to_string_lossy(),
+                    "branch": "forged/non-git",
+                    "baseBranch": "forged/base"
+                }),
+                crate::write_usage::UsageInitiatorKind::Unknown,
+            )
             .expect("create non-git session");
         assert_eq!(non_git_sess.branch, None);
         assert_eq!(non_git_sess.base_branch, None);
 
         run_git(&["checkout", "--detach", "HEAD"]);
         let (detached_sess, _) = db
-            .create_session(&json!({
-                "provider": "claude",
-                "role": "agent",
-                "cwd": git_repo.to_string_lossy(),
-                "branch": "forged/detached"
-            }))
+            .create_session(
+                &json!({
+                    "provider": "claude",
+                    "role": "agent",
+                    "cwd": git_repo.to_string_lossy(),
+                    "branch": "forged/detached"
+                }),
+                crate::write_usage::UsageInitiatorKind::Unknown,
+            )
             .expect("create detached head session");
         assert_eq!(detached_sess.branch.as_deref(), Some(head_sha.as_str()));
         assert_eq!(detached_sess.base_branch, None);
@@ -7260,6 +7496,7 @@ mod tests {
                 }),
                 Some("af/review/c04-child"),
                 Some("feat/c04-real"),
+                crate::write_usage::UsageInitiatorKind::Unknown,
             )
             .expect("create derived session");
         assert_eq!(derived_sess.branch.as_deref(), Some("af/review/c04-child"));
@@ -7274,11 +7511,14 @@ mod tests {
         let db = DeskDb::open_in_memory(Some(&migrations_dir())).unwrap();
         for role in ["worker", "agent"] {
             let (sess, _) = db
-                .create_session(&json!({
-                    "provider": "claude",
-                    "role": role,
-                    "cwd": "/tmp"
-                }))
+                .create_session(
+                    &json!({
+                        "provider": "claude",
+                        "role": role,
+                        "cwd": "/tmp"
+                    }),
+                    crate::write_usage::UsageInitiatorKind::Unknown,
+                )
                 .expect("create session");
             db.set_session_archived(&sess.id, true).expect("archive");
 
@@ -7341,11 +7581,14 @@ mod tests {
         }
 
         let (pm_sess, _) = db
-            .create_session(&json!({
-                "provider": "claude",
-                "role": "pm",
-                "cwd": "/tmp"
-            }))
+            .create_session(
+                &json!({
+                    "provider": "claude",
+                    "role": "pm",
+                    "cwd": "/tmp"
+                }),
+                crate::write_usage::UsageInitiatorKind::Unknown,
+            )
             .expect("create pm");
         db.set_session_archived(&pm_sess.id, true)
             .expect("archive pm");

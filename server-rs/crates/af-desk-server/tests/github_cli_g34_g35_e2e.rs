@@ -258,12 +258,15 @@ exit 1
         }))
         .expect("create second proj");
     let (sess, _) = db
-        .create_session(&json!({
-            "projectId": proj.id,
-            "title": "Fix pipeline",
-            "provider": "claude",
-            "branch": "feat/fix-7"
-        }))
+        .create_session(
+            &json!({
+                "projectId": proj.id,
+                "title": "Fix pipeline",
+                "provider": "claude",
+                "branch": "feat/fix-7"
+            }),
+            af_desk_db::UsageInitiatorKind::Unknown,
+        )
         .expect("create session");
     db.with_conn(|conn| {
         conn.execute(
@@ -744,17 +747,20 @@ exit 1
         }))
         .expect("create proj");
     let (sess, _) = db
-        .create_session(&json!({
-            "projectId": proj.id,
-            "title": "Issue 19 work",
-            "provider": "claude",
-            "branch": "feat/other",
-            "issue": {
-                "number": 19,
-                "url": "https://github.com/acme/min/issues/19",
-                "title": "Closed issue"
-            }
-        }))
+        .create_session(
+            &json!({
+                "projectId": proj.id,
+                "title": "Issue 19 work",
+                "provider": "claude",
+                "branch": "feat/other",
+                "issue": {
+                    "number": 19,
+                    "url": "https://github.com/acme/min/issues/19",
+                    "title": "Closed issue"
+                }
+            }),
+            af_desk_db::UsageInitiatorKind::Unknown,
+        )
         .expect("create session");
     drop(db);
 

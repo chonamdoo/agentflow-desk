@@ -934,6 +934,7 @@ mod tests {
                 Some(&record.id),
                 false,
                 &serde_json::json!({}),
+                af_desk_db::UsageInitiatorKind::Unknown,
             )
             .expect("pm session");
         (db, record.id, pm_session.id)
@@ -1004,6 +1005,7 @@ mod tests {
                 Some(&record.id),
                 false,
                 &serde_json::json!({}),
+                af_desk_db::UsageInitiatorKind::Unknown,
             )
             .expect("pm session");
         let port = RecordingPort::new(pm_session.id);
