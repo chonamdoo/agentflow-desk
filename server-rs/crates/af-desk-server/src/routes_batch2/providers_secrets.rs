@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ffi::OsString;
 use std::fs;
 use std::io::ErrorKind;
@@ -92,6 +92,8 @@ fn is_direct_api_account(account: &Value) -> bool {
         .is_some_and(|kind| crate::capability::Capability::for_direct_api_runtime(kind).is_some())
 }
 
+mod direct_api;
+
 pub async fn handle(
     method: &Method,
     path: &str,
@@ -118,9 +120,19 @@ pub async fn handle(
                     Err(r) => return Some(*r),
                 };
                 if let Some(rejection) =
-                    direct_api_account_rejection(body.get("providerKind"), ctx, false)
+                    direct_api_account_rejection(body.get("providerKind"), ctx, true)
                 {
                     return Some(rejection);
+                }
+                if let Some(raw_kind) = body
+                    .get("providerKind")
+                    .and_then(Value::as_str)
+                    .filter(|raw| {
+                        crate::capability::Capability::for_direct_api_runtime(raw).is_some()
+                    })
+                    .map(ToString::to_string)
+                {
+                    return Some(direct_api::create(ctx, body, &raw_kind).await);
                 }
                 let api_key = extract_non_empty_api_key(&mut body);
                 let requested_auth_mode = body
@@ -485,6 +497,7 @@ pub async fn handle(
                         Ok(v) => v,
                         Err(r) => return Some(*r),
                     };
+                    let serial = direct_api::acquire(ctx).await;
                     let existing = {
                         let lookup_id = id.clone();
                         match run_db(ctx.db, move |db| db.get_provider_account(&lookup_id)).await {
@@ -495,12 +508,31 @@ pub async fn handle(
                     if let Some(rejection) = direct_api_account_rejection(
                         body.get("providerKind"),
                         ctx,
-                        false,
+                        true,
                     )
                     .or_else(|| {
-                        direct_api_account_rejection(Some(&existing["providerKind"]), ctx, false)
+                        direct_api_account_rejection(Some(&existing["providerKind"]), ctx, true)
                     }) {
                         return Some(rejection);
+                    }
+                    if body
+                        .get("providerKind")
+                        .and_then(Value::as_str)
+                        .is_some_and(|raw| {
+                            crate::capability::Capability::for_direct_api_runtime(raw).is_some()
+                        })
+                        && !is_direct_api_account(&existing)
+                    {
+                        return Some(json_error_opts(
+                            StatusCode::BAD_REQUEST,
+                            "invalid_request",
+                            "providerKind cannot be changed",
+                            ctx.csp_host,
+                            ctx.skip_csp,
+                        ));
+                    }
+                    if is_direct_api_account(&existing) {
+                        return Some(direct_api::patch(ctx, serial, id, existing, body).await);
                     }
                     let api_key = match take_patch_api_key(&mut body) {
                         Ok(PatchApiKey::Omitted) => None,
@@ -596,18 +628,25 @@ pub async fn handle(
                     });
                 }
                 (&Method::DELETE, None) => {
-                    if !crate::oncall_repro::is_owner_approval_actor(ctx.actor) {
-                        let lookup_id = id.clone();
+                    let serial = direct_api::acquire(ctx).await;
+                    let lookup_id = id.clone();
+                    let existing =
                         match run_db(ctx.db, move |db| db.get_provider_account(&lookup_id)).await {
-                            Ok(acc) if is_direct_api_account(&acc) => {
-                                return direct_api_account_rejection(
-                                    Some(&acc["providerKind"]),
-                                    ctx,
-                                    true,
-                                );
-                            }
-                            Ok(_) | Err(DbError::NotFound { .. }) => {}
+                            Ok(acc) => acc,
                             Err(err) => return Some(db_error_response(err, &b1)),
+                        };
+                    if is_direct_api_account(&existing) {
+                        if let Some(rejection) =
+                            direct_api_account_rejection(Some(&existing["providerKind"]), ctx, true)
+                        {
+                            return Some(rejection);
+                        }
+                        if direct_api::uses_key_file(&existing)
+                            && let Some(capability) = existing["providerKind"]
+                                .as_str()
+                                .and_then(crate::capability::Capability::for_direct_api_runtime)
+                        {
+                            return Some(direct_api::delete(ctx, serial, id, capability).await);
                         }
                     }
                     let delete_id = id.clone();
@@ -624,9 +663,10 @@ pub async fn handle(
                             None
                         };
                         let remaining_has_ref = if let Some(ref key) = secret_key {
-                            db.list_provider_accounts()?
-                                .iter()
-                                .any(|acc| account_vault_secret_key(acc) == Some(key.as_str()))
+                            db.list_provider_accounts()?.iter().any(|acc| {
+                                !direct_api::uses_key_file(acc)
+                                    && account_vault_secret_key(acc) == Some(key.as_str())
+                            })
                         } else {
                             false
                         };
@@ -2161,6 +2201,7 @@ static PROBE_CACHE_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
 
 struct AccountStatusContext {
     secrets_map: BTreeMap<String, String>,
+    direct_ready: HashSet<String>,
     probes_map: BTreeMap<String, AccountProbeSnapshot>,
     windows_by_account: HashMap<String, Vec<RateLimitWindowRecord>>,
 }
@@ -2169,6 +2210,7 @@ impl AccountStatusContext {
     fn with_secrets_and_probes(data_dir: &Path, secrets_map: BTreeMap<String, String>) -> Self {
         Self {
             secrets_map,
+            direct_ready: HashSet::new(),
             probes_map: read_probes_map(data_dir),
             windows_by_account: HashMap::new(),
         }
@@ -2184,6 +2226,22 @@ async fn load_account_status_context_with_secrets(
     ctx: &Batch2Context<'_>,
     secrets_map: BTreeMap<String, String>,
 ) -> AccountStatusContext {
+    build_account_status_context(ctx, secrets_map, None).await
+}
+
+async fn load_account_status_context_with_ready(
+    ctx: &Batch2Context<'_>,
+    direct_ready: HashSet<String>,
+) -> AccountStatusContext {
+    let secrets = read_secrets_map(ctx.data_dir);
+    build_account_status_context(ctx, secrets, Some(direct_ready)).await
+}
+
+async fn build_account_status_context(
+    ctx: &Batch2Context<'_>,
+    secrets_map: BTreeMap<String, String>,
+    direct_ready: Option<HashSet<String>>,
+) -> AccountStatusContext {
     let probes_map = read_probes_map(ctx.data_dir);
     let windows = run_db(ctx.db, |db| db.usage_limits())
         .await
@@ -2196,8 +2254,13 @@ async fn load_account_status_context_with_secrets(
             .or_default()
             .push(win);
     }
+    let direct_ready = match direct_ready {
+        Some(ready) => ready,
+        None => direct_api::ready_account_ids(ctx).await,
+    };
     AccountStatusContext {
         secrets_map,
+        direct_ready,
         probes_map,
         windows_by_account,
     }
@@ -2858,10 +2921,7 @@ async fn probe_non_quota_account(
     (snap, true)
 }
 
-fn infer_account_auth_state(
-    account: &Value,
-    secrets_map: &BTreeMap<String, String>,
-) -> &'static str {
+fn infer_account_auth_state(account: &Value, status_ctx: &AccountStatusContext) -> &'static str {
     let enabled = account
         .get("enabled")
         .and_then(Value::as_bool)
@@ -2871,9 +2931,12 @@ fn infer_account_auth_state(
         .and_then(Value::as_str)
         .unwrap_or("subscription_cli");
     if auth_mode == "api_key" {
-        let has_key = account_vault_secret_key(account)
-            .and_then(|k| secrets_map.get(k))
-            .is_some_and(|v| !v.trim().is_empty());
+        let has_key = match direct_api::key_ready(account, &status_ctx.direct_ready) {
+            Some(ready) => ready,
+            None => account_vault_secret_key(account)
+                .and_then(|k| status_ctx.secrets_map.get(k))
+                .is_some_and(|v| !v.trim().is_empty()),
+        };
         return if has_key { "ready" } else { "missing_key" };
     }
     if !enabled {
@@ -2960,13 +3023,16 @@ fn wrap_provider_account_with_status(account: Value, status_ctx: &AccountStatusC
         .get("authMode")
         .and_then(Value::as_str)
         .unwrap_or("subscription_cli");
-    let baseline_auth = infer_account_auth_state(&account, &status_ctx.secrets_map);
-    let stored =
-        if !enabled || archived || (auth_mode == "api_key" && baseline_auth == "missing_key") {
-            None
-        } else {
-            status_ctx.probes_map.get(&account_id)
-        };
+    let baseline_auth = infer_account_auth_state(&account, status_ctx);
+    let stored = if !enabled
+        || archived
+        || is_direct_api_account(&account)
+        || (auth_mode == "api_key" && baseline_auth == "missing_key")
+    {
+        None
+    } else {
+        status_ctx.probes_map.get(&account_id)
+    };
     let (auth_state, account_email, login_expires_at, checked_at, error_message, quota_status) =
         match stored {
             Some(snap) => (
